@@ -600,6 +600,32 @@ impl Drop for DriveClaim<'_> {
 /// Upper bound a synchronous caller waits for another thread's drive of the same workflow.
 const DRIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// The brief lines that carry what was asked: `Issue brief: …` first (the brief, or the
+/// person's own words when there is no brief, or the title), then the person's words when a
+/// brief summarises them.
+pub(crate) fn request_lines(params: &Value) -> Vec<String> {
+    let text = |v: &Value| {
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let brief = text(&params["brief"]);
+    let request = text(&params["input"]["original_request"]);
+    match (brief, request) {
+        (Some(brief), Some(request)) if brief != request => vec![
+            format!("Issue brief: {brief}"),
+            format!("The person's request, in their own words: {request}"),
+        ],
+        (Some(brief), _) => vec![format!("Issue brief: {brief}")],
+        (None, Some(request)) => vec![format!("Issue brief: {request}")],
+        (None, None) => text(&params["title"])
+            .map(|title| format!("Issue brief: {title}"))
+            .into_iter()
+            .collect(),
+    }
+}
+
 pub(crate) fn stage_title(stage_id: &str) -> &str {
     match stage_id {
         "research" => "Research",
@@ -3138,11 +3164,15 @@ impl Workflows {
                 .map(|id| require_document(c, id))
                 .collect::<Result<Vec<_>>>()
         })?;
-        if let Some(brief) = wf.params["brief"].as_str() {
-            extra.insert(0, format!("Issue brief: {brief}"));
+        // The request goes first: a run started from chat carries the person's own words in
+        // `input.original_request`, often with no brief at all.
+        for (i, line) in request_lines(&wf.params).into_iter().enumerate() {
+            extra.insert(i, line);
         }
         if let Some(c) = self.stage_clarifications(&wf.workflow_id, "ambiguity", wf.generation)? {
-            extra.push(format!("Clarifications: {c}"));
+            if let Some(text) = crate::lifecycle::clarifications_text(&c) {
+                extra.push(text);
+            }
         }
         if let Some(doc) = self.read(|c| crate::requirements::driver::approved_document(c, wf))? {
             extra.push(format!(

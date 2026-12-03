@@ -623,6 +623,8 @@ describe("Tam golden completion stamp", () => {
       engineChoice: "full",
       engineChoosable: true,
       entitled: true,
+      seatExpiresAtMs: null,
+      seatRefreshable: true,
       authUrl: "https://desktop.tamma.dev",
       activeLogin: null,
       activeRuns: 0,

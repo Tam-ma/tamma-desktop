@@ -203,7 +203,7 @@ export type DaemonOp =
   | { op: "document_list"; issue_id?: string; workflow_id?: string; document_type?: string; limit?: number }
   | { op: "document_lineage"; document_id?: string; issue_id?: string }
   | { op: "task_inbox"; state?: "pending" | "resolved" | "cancelled" | "all"; workflow_id?: string; limit?: number }
-  | { op: "task_respond"; task_id: string; expected_revision: number; command_id?: string; response: "accept" | "request_revision" | "reject" | "escalate" | "retry"; feedback?: string; reason?: string; wait?: boolean; choice?: string }
+  | { op: "task_respond"; task_id: string; expected_revision: number; command_id?: string; response: "accept" | "request_revision" | "reject" | "escalate" | "retry"; feedback?: string; reason?: string; wait?: boolean; choice?: string; answers?: { questionId: string; answer: string }[] }
   // D8-6 connectors, branch stacks and document publishing
   | { op: "connector_account_list"; kind?: string }
   | {

@@ -9,7 +9,6 @@ import { CATALOGS, directionOf, format, I18nStore, i18n, LOCALE_STORAGE_KEY, LOC
 // The automation tutorial (`tutorial.*`) ships in English first; see the regex below.
 const englishFallback = new Set([
   "tammaAi.requestLength",
-  "tammaAi.acceptRegister",
   "tammaAi.sent.intro",
   "tammaAi.sent.request",
   "tammaAi.sent.results",

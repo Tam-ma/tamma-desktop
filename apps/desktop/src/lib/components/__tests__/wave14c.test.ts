@@ -71,26 +71,28 @@ describe("Wave 14C Tamma AI panel", () => {
     vi.restoreAllMocks();
   });
 
-  it("starts Free, switches to Tamma AI, registers and revokes the device", async () => {
+  it("starts Free, switches to Tamma AI, links and unlinks the device", async () => {
     const spy = vi.spyOn(daemon, "request");
     render(TammaAiPanel);
     await waitFor(() => expect(screen.getByTestId("tamma-ai-mode")).toHaveAttribute("data-mode", "free_basic_local"));
     expect(screen.getByRole("radio", { name: "On this computer" })).toHaveAttribute("aria-checked", "true");
     expect(screen.getByTestId("tamma-ai-mode")).toHaveTextContent("Your coding tools plan the steps themselves. Free.");
-    expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Not in use. Planning on this computer.");
+    // The demo account is signed in: the page says so, and that this computer isn't linked.
+    expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Signed in. This computer isn't linked yet.");
+    expect(screen.getByTestId("tamma-ai-registered")).toHaveTextContent("Not linked");
     expect(screen.getByTestId("tamma-ai-device")).toHaveTextContent("dev-demo0c0ffee");
-    expect(screen.queryByTestId("tamma-ai-register")).toBeNull();
+    expect(screen.getByTestId("tamma-ai-link-why")).toHaveTextContent("Linking turns Tamma AI on.");
 
     await userEvent.click(screen.getByRole("radio", { name: "Tamma AI" }));
     await waitFor(() => expect(screen.getByTestId("tamma-ai-mode")).toHaveAttribute("data-mode", "paid_tamma_ai"));
-    expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Signed in. Connect this computer to use Tamma AI.");
+    expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Signed in. This computer isn't linked yet.");
 
-    await userEvent.click(screen.getByRole("button", { name: "Accept and connect this computer" }));
-    await waitFor(() => expect(screen.getByTestId("tamma-ai-registered")).toHaveTextContent("Yes"));
+    await userEvent.click(screen.getByRole("button", { name: "Accept and link this computer" }));
+    await waitFor(() => expect(screen.getByTestId("tamma-ai-registered")).toHaveTextContent("Linked"));
     expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Connected to Tamma AI");
 
-    await userEvent.click(screen.getByRole("button", { name: "Disconnect this computer" }));
-    await waitFor(() => expect(screen.getByTestId("tamma-ai-registered")).toHaveTextContent("No"));
+    await userEvent.click(screen.getByRole("button", { name: "Unlink this computer" }));
+    await waitFor(() => expect(screen.getByTestId("tamma-ai-registered")).toHaveTextContent("Not linked"));
 
     expect(opsSent(spy).map((op)=>op["op"]).indexOf("brain_workflow_consent")).toBeLessThan(opsSent(spy).map((op)=>op["op"]).indexOf("brain_device_register"));
     const allowed = new Set(["op", "tamma_ai_enabled", "label", "device_id"]);
@@ -115,7 +117,7 @@ describe("Wave 14C Tamma AI panel", () => {
 
     // Signed in and connected, the account names the engine in use.
     expect(screen.queryByTestId("tamma-ai-engine-in-use")).toBeNull();
-    await tammaAi.register(true);
+    await tammaAi.link(true);
     await waitFor(() => expect(screen.getByTestId("tamma-ai-engine-in-use")).toHaveTextContent("Engine in use: Tamma AI (full)"));
 
     await userEvent.click(lite);
@@ -140,8 +142,7 @@ describe("Wave 14C Tamma AI panel", () => {
     await waitFor(() => expect(screen.getByRole("alert")).toHaveAttribute("data-code", "ENTITLEMENT.TAMMA_AI_REQUIRED"));
     expect(screen.getByRole("alert")).toHaveTextContent("This needs Tamma AI");
 
-    await tammaAi.setEnabled(true);
-    await tammaAi.register();
+    await tammaAi.link(true);
     await tammaAi.startRun("legacy.v0", "Old flow");
     await waitFor(() => expect(screen.getByRole("alert")).toHaveAttribute("data-code", "WORKFLOW.VERSION_RETIRED"));
     expect(screen.getByRole("alert")).toHaveTextContent("workflow version was retired");

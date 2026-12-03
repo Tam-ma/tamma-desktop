@@ -36,6 +36,15 @@ pub struct PtyCursor {
     pub offset: u64,
 }
 
+/// One answer to a clarity-check question, sent with `task_respond` accept.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ClarificationAnswer {
+    #[serde(rename = "questionId")]
+    pub question_id: String,
+    pub answer: String,
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewComment {
@@ -925,6 +934,9 @@ pub enum DaemonOp {
         /// An agent question's chosen option (`option_{n}`), only with `accept`.
         #[serde(default)]
         choice: Option<String>,
+        /// A clarity check's answers (`[{questionId, answer}]`), only with `accept`.
+        #[serde(default)]
+        answers: Option<Vec<ClarificationAnswer>>,
     },
     ConnectorAccountList {
         #[serde(default)]
@@ -3120,6 +3132,7 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             reason,
             wait,
             choice,
+            answers,
         } => {
             if *expected_revision < 1 {
                 return Err(bad("expected_revision must be >= 1"));
@@ -3170,6 +3183,27 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                     return Err(bad("choice must be option_<n> and only with accept"));
                 }
                 m.insert("choice".into(), json!(c));
+            }
+            if let Some(answers) = answers {
+                if resp != "accept" || answers.is_empty() || answers.len() > 128 {
+                    return Err(bad("answers must be 1 to 128 answers, only with accept"));
+                }
+                // Well inside the daemon's 1 MiB frame, with room for the rest of the request.
+                const MAX_ANSWERS_BYTES: usize = 512 * 1024;
+                if answers.iter().map(|a| a.answer.len()).sum::<usize>() > MAX_ANSWERS_BYTES {
+                    return Err(bad("the answers are too long together; shorten some"));
+                }
+                let mut out = Vec::with_capacity(answers.len());
+                for a in answers {
+                    if a.answer.chars().count() > 4000 {
+                        return Err(bad("an answer must be at most 4000 characters"));
+                    }
+                    out.push(json!({
+                        "questionId": id("questionId", &a.question_id)?,
+                        "answer": text("answer", &a.answer, MAX_BODY)?,
+                    }));
+                }
+                m.insert("answers".into(), json!(out));
             }
             "task.respond"
         }
@@ -5434,6 +5468,53 @@ mod tests {
             .unwrap()
         )
         .is_err());
+    }
+
+    #[test]
+    fn task_respond_carries_clarification_answers_only_with_accept() {
+        let (m, p) = plan(
+            &op(json!({"op": "task_respond", "task_id": "task-1", "expected_revision": 1, "response": "accept",
+                       "answers": [{"questionId": "a1", "answer": "Per account."}]}))
+            .unwrap(),
+        )
+        .expect("answers with accept are valid");
+        assert_eq!(m, "task.respond");
+        assert_eq!(
+            p["answers"],
+            json!([{"questionId": "a1", "answer": "Per account."}])
+        );
+        for bad in [
+            json!({"op": "task_respond", "task_id": "task-1", "expected_revision": 1, "response": "reject",
+                   "answers": [{"questionId": "a1", "answer": "x"}]}),
+            json!({"op": "task_respond", "task_id": "task-1", "expected_revision": 1, "response": "accept", "answers": []}),
+        ] {
+            assert!(plan(&op(bad).unwrap()).is_err());
+        }
+        // As many answers as a clarity check may have questions (128), and no more.
+        let answers = |n: usize| -> Vec<Value> {
+            (0..n)
+                .map(|i| json!({"questionId": format!("q{i}"), "answer": "yes"}))
+                .collect()
+        };
+        let respond = |n: usize| {
+            op(
+                json!({"op": "task_respond", "task_id": "task-1", "expected_revision": 1,
+                      "response": "accept", "answers": answers(n)}),
+            )
+            .unwrap()
+        };
+        assert!(plan(&respond(128)).is_ok());
+        assert!(plan(&respond(129)).is_err());
+        // Answers that pass one by one but together would not fit the daemon's frame.
+        let big: Vec<Value> = (0..128)
+            .map(|i| json!({"questionId": format!("q{i}"), "answer": "\u{1F600}".repeat(3000)}))
+            .collect();
+        let req = op(
+            json!({"op": "task_respond", "task_id": "task-1", "expected_revision": 1,
+                            "response": "accept", "answers": big}),
+        )
+        .unwrap();
+        assert!(plan(&req).is_err());
     }
 
     #[test]

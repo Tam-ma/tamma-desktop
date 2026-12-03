@@ -51,6 +51,10 @@ export interface BrainStatus {
   engineChoosable: boolean;
   /** Whether the signed-in seat includes Tamma AI. */
   entitled: boolean;
+  /** When the stored seat value expires (null when unknown or signed out). */
+  seatExpiresAtMs: number | null;
+  /** Whether tammad can renew the seat on its own. */
+  seatRefreshable: boolean;
   /** Identity portal origin (safe link or empty). */
   authUrl: string;
   activeLogin: BrainLogin | null;
@@ -296,6 +300,8 @@ export function normalizeBrainStatus(v: unknown): BrainStatus {
     engineChoice: engineOf(o["engine_choice"]) ?? "full",
     engineChoosable: signedIn && b(o["engine_choosable"]),
     entitled: signedIn && b(o["tamma_ai_entitled"]),
+    seatExpiresAtMs: signedIn ? nOrNull(o["seat_expires_at_ms"]) : null,
+    seatRefreshable: signedIn && b(o["seat_refreshable"]),
     authUrl: safeLink(o["auth_url"]) ? s(o["auth_url"]) : "",
     activeLogin: normalizeBrainLogin(o["active_login"]),
     activeRuns: Math.max(0, n(o["active_runs"])),

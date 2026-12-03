@@ -3,6 +3,9 @@
   revocation, with inline guidance for ENTITLEMENT.TAMMA_AI_REQUIRED and
   WORKFLOW.VERSION_RETIRED.
 
+  Every line about the account (connection, "This computer", the link button) reads one derived
+  state, `tammaAi.account`, so the page can't say "Signed in" and "not connected" at once.
+
   Wave 16B account: one-click browser sign-in. "Sign in" asks tammad to start the device flow;
   the panel shows the verification link (https / loopback only) and the user code, polls until
   approved, then shows the plan, Upgrade / Manage plan and Sign out. No credential is ever
@@ -13,6 +16,7 @@
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
   import { tammaAi } from "../../brain/brain.svelte";
+  import { linkButtonKey, safeCode } from "../../brain/account-state";
   import { accountUrl, denialMessageKey, isReconnectingReason, isTerminalRunStatus, runStatusKey, shortThumb } from "../../brain/tamma-ai";
   import { i18n } from "../../i18n/i18n.svelte";
   import type { MessageKey } from "../../i18n/catalog.en";
@@ -36,6 +40,8 @@
     return () => clearInterval(t);
   });
   const paid = $derived(st?.enabled ?? false);
+  // One account story for the whole page (see account-state.ts).
+  const account = $derived(tammaAi.account);
   const login = $derived(tammaAi.login);
   const verifyLink = $derived(login?.verificationUriComplete ?? login?.verificationUri ?? null);
   const verificationPage = $derived(login?.verificationUri);
@@ -50,6 +56,14 @@
   }
 
 </script>
+
+{#snippet linkError()}
+  {#if account.linkError}
+    <p class="text-xs text-warn" role="alert" data-testid="tamma-ai-link-error" data-code={account.linkErrorCode}>
+      {i18n.t("tammaAi.link.failedTitle")} {i18n.t(account.linkError, { code: account.linkErrorCode ?? "" })}
+    </p>
+  {/if}
+{/snippet}
 
 <section class="card flex flex-col gap-3 p-4" aria-labelledby="prefs-tamma-ai" data-testid="tamma-ai-panel">
   <h2 id="prefs-tamma-ai" class="flex items-center gap-2 text-sm font-semibold"><Icon name="sparkles" size={15} class="text-faint" />{i18n.t("tammaAi.title")}</h2>
@@ -66,15 +80,20 @@
 
     <dl class="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-xs">
       <dt class="text-muted">{i18n.t("tammaAi.connection")}</dt>
-      <dd data-testid="tamma-ai-connection">
-        {#if !paid}{i18n.t("tammaAi.conn.off")}{:else if !st.signedIn}{i18n.t("tammaAi.conn.signedOut")}{:else if !st.registered}{i18n.t("tammaAi.conn.unregistered")}{:else}<span class="text-ok">{i18n.t("tammaAi.conn.ready")}</span>{/if}
+      <dd data-testid="tamma-ai-connection" data-phase={account.phase}>
+        {#if account.phase === "expired"}<span class="text-warn">{i18n.t("tammaAi.conn.expired")}</span>
+        {:else if account.phase === "signedOut"}{paid ? i18n.t("tammaAi.conn.signedOut") : i18n.t("tammaAi.conn.off")}
+        {:else if account.phase === "notLinked"}{i18n.t("tammaAi.conn.unregistered")}
+        {:else if account.phase === "linkFailed"}<span class="text-warn">{i18n.t("tammaAi.conn.linkFailed")}</span>
+        {:else if account.phase === "linkedLocal"}{i18n.t("tammaAi.conn.linkedLocal")}
+        {:else}<span class="text-ok">{i18n.t("tammaAi.conn.ready")}</span>{/if}
       </dd>
       <dt class="text-muted">{i18n.t("tammaAi.registered")}</dt>
-      <dd data-testid="tamma-ai-registered">{st.registered ? i18n.t("tammaAi.yes") : i18n.t("tammaAi.no")}</dd>
+      <dd data-testid="tamma-ai-registered" data-linked={account.linked}>{account.linked ? i18n.t("tammaAi.linked") : i18n.t("tammaAi.notLinked")}</dd>
     </dl>
     {#if paid}
       <!-- The engine a paid seat's new runs use; a free seat always uses Lite. -->
-      {@const choosable = st.engineChoosable}
+      {@const choosable = account.signedIn && st.engineChoosable}
       <div class="flex flex-col gap-1.5" data-testid="tamma-ai-engine" data-engine={st.engine} data-choice={st.engineChoice}>
         <span id="prefs-tamma-ai-engine" class="text-xs text-muted">{i18n.t("tammaAi.engine")}</span>
         <div class="seg self-start" role="radiogroup" aria-labelledby="prefs-tamma-ai-engine">
@@ -90,7 +109,7 @@
           {/each}
         </div>
         <p class="text-xs text-muted" data-testid="tamma-ai-engine-note">
-          {#if choosable}{i18n.t("tammaAi.engine.body")}{:else if st.signedIn}{i18n.t("tammaAi.engine.freeOnly")}{:else}{i18n.t("tammaAi.engine.signedOut")}{/if}
+          {#if choosable}{i18n.t("tammaAi.engine.body")}{:else if account.signedIn}{i18n.t("tammaAi.engine.freeOnly")}{:else}{i18n.t("tammaAi.engine.signedOut")}{/if}
         </p>
       </div>
     {/if}
@@ -109,21 +128,8 @@
 
     <div class="flex flex-col gap-2 rounded-md border border-line p-3" data-testid="tamma-ai-account" aria-labelledby="prefs-tamma-ai-account">
       <h3 id="prefs-tamma-ai-account" class="text-xs font-semibold">{i18n.t("tammaAi.account")}</h3>
-      {#if st.signedIn}
-        <p class="text-xs" data-testid="tamma-ai-signed-in" data-tier={st.seatTier}>{i18n.t("tammaAi.signedIn", { tier: i18n.t(`tammaAi.tier.${st.seatTier}`) })}</p>
-        {#if paid && st.registered}
-          <p class="text-xs" data-testid="tamma-ai-engine-in-use" data-engine={st.engine}>{i18n.t("tammaAi.engine.inUse", { engine: i18n.t(`tammaAi.engine.name.${st.engine}`) })}</p>
-        {/if}
-        {#if !st.entitled}
-          <p class="text-xs text-warn" data-testid="tamma-ai-not-entitled">{i18n.t("tammaAi.notEntitled")}</p>
-        {/if}
-        <div class="flex flex-wrap gap-2">
-          {#if manageLink}
-            <a class="btn btn-sm" href={manageLink} target="_blank" rel="noopener noreferrer" data-testid="tamma-ai-manage-plan"><Icon name="external" size={13} />{i18n.t("tammaAi.managePlan")}</a>
-          {/if}
-          <button type="button" class="btn btn-sm" disabled={tammaAi.busy} onclick={() => tammaAi.signOut()} data-testid="tamma-ai-sign-out"><Icon name="power" size={13} />{i18n.t("tammaAi.signOut")}</button>
-        </div>
-      {:else if login?.status === "pending"}
+      <!-- A sign-in in progress comes first: it may be replacing an expired one. -->
+      {#if login?.status === "pending"}
         {#if isReconnectingReason(login.reason)}
           <p class="text-xs text-warn" role="status" data-testid="tamma-ai-sign-in-note">{i18n.t("tammaAi.signIn.reconnecting")}</p>
         {/if}
@@ -144,6 +150,27 @@
         {/if}
         <p class="text-xs text-muted" aria-live="polite">{i18n.t("tammaAi.signIn.waiting")}</p>
         <button type="button" class="btn btn-sm self-start" onclick={() => tammaAi.cancelSignIn()} data-testid="tamma-ai-sign-in-cancel"><Icon name="x" size={13} />{i18n.t("tammaAi.signIn.cancel")}</button>
+      {:else if account.signedIn}
+        <p class="text-xs" data-testid="tamma-ai-signed-in" data-tier={st.seatTier}>{i18n.t("tammaAi.signedIn", { tier: i18n.t(`tammaAi.tier.${st.seatTier}`) })}</p>
+        {#if account.engine}
+          <p class="text-xs" data-testid="tamma-ai-engine-in-use" data-engine={account.engine}>{i18n.t("tammaAi.engine.inUse", { engine: i18n.t(`tammaAi.engine.name.${account.engine}`) })}</p>
+        {/if}
+        {#if !st.entitled}
+          <p class="text-xs text-warn" data-testid="tamma-ai-not-entitled">{i18n.t("tammaAi.notEntitled")}</p>
+        {/if}
+        <div class="flex flex-wrap gap-2">
+          {#if manageLink}
+            <a class="btn btn-sm" href={manageLink} target="_blank" rel="noopener noreferrer" data-testid="tamma-ai-manage-plan"><Icon name="external" size={13} />{i18n.t("tammaAi.managePlan")}</a>
+          {/if}
+          <button type="button" class="btn btn-sm" disabled={tammaAi.busy} onclick={() => tammaAi.signOut()} data-testid="tamma-ai-sign-out"><Icon name="power" size={13} />{i18n.t("tammaAi.signOut")}</button>
+        </div>
+      {:else if account.phase === "expired"}
+        <!-- A stored seat that can't be used any more is not "Signed in". -->
+        <p class="text-xs text-warn" role="status" data-testid="tamma-ai-expired">{i18n.t("tammaAi.expired")}</p>
+        <div class="flex flex-wrap gap-2">
+          <button type="button" class="btn btn-sm btn-primary" disabled={tammaAi.busy} onclick={() => tammaAi.signIn()} data-testid="tamma-ai-sign-in"><Icon name="key" size={13} />{i18n.t("tammaAi.signInAgain")}</button>
+          <button type="button" class="btn btn-sm" disabled={tammaAi.busy} onclick={() => tammaAi.signOut()} data-testid="tamma-ai-sign-out"><Icon name="power" size={13} />{i18n.t("tammaAi.signOut")}</button>
+        </div>
       {:else}
         <p class="text-xs text-muted">{i18n.t("tammaAi.signIn.body")}</p>
         {#if login && login.status !== "completed"}
@@ -162,21 +189,28 @@
       <LegalLinks links={["your-data"]} place="account" />
     </div>
 
-    <div class="flex flex-wrap gap-2">
-      {#if paid && st.signedIn && !st.registered}
-        {#if !st.workflowConsent}
-          <div class="basis-full text-xs" data-testid="tamma-ai-consent">
+    {#if account.phase === "notLinked" || account.phase === "linkFailed"}
+      <!-- Signed in but not linked: say why, show a failure's plain reason, offer to link. -->
+      <div class="flex flex-col gap-2" data-testid="tamma-ai-link" data-phase={account.phase}>
+        <p class="text-xs text-muted" data-testid="tamma-ai-link-why">{i18n.t(paid ? "tammaAi.link.why" : "tammaAi.link.whyOff")}</p>
+        {@render linkError()}
+        {#if !account.notice}
+          <div class="text-xs" data-testid="tamma-ai-consent">
             <TammaAiSentNotice place="consent" />
           </div>
         {/if}
-        <button type="button" class="btn btn-sm btn-primary" disabled={tammaAi.busy} onclick={() => tammaAi.register(!st.workflowConsent)} data-testid="tamma-ai-register"><Icon name="key" size={13} />{i18n.t(st.workflowConsent ? "tammaAi.register" : "tammaAi.acceptRegister")}</button>
-      {/if}
-      {#if paid && st.registered}
+        <button type="button" class="btn btn-sm btn-primary self-start" disabled={tammaAi.busy || !account.entitled} onclick={() => tammaAi.link(!account.notice)} data-testid="tamma-ai-link-button"><Icon name="key" size={13} />{i18n.t(linkButtonKey(account))}</button>
+      </div>
+    {:else if account.linkError}
+      <!-- Linked, but turning Tamma AI on (or accepting the notice) failed. -->
+      {@render linkError()}
+    {:else if account.phase === "ready"}
+      <div class="flex flex-wrap gap-2">
         <button type="button" class="btn btn-sm" disabled={tammaAi.busy} onclick={() => tammaAi.revoke()} data-testid="tamma-ai-revoke"><Icon name="shield" size={13} />{i18n.t("tammaAi.revoke")}</button>
-      {/if}
-    </div>
+      </div>
+    {/if}
 
-    {#if st.signedIn && tammaAi.waits.length > 0}
+    {#if account.signedIn && tammaAi.waits.length > 0}
       <div data-testid="tamma-ai-waits">
         {#each tammaAi.waits as wait (wait.runId + "/" + wait.waitId)}
           <BrainWaitCard {wait} {now} onRespond={(choice, answer) => tammaAi.respond(wait, choice, answer)} />
@@ -184,7 +218,7 @@
       </div>
     {/if}
 
-    {#if st.signedIn && tammaAi.lastRun}
+    {#if account.signedIn && tammaAi.lastRun}
       {@const run = tammaAi.lastRun}
       {@const completion =
         daemon.state.completions[run.runId] ??
@@ -263,7 +297,7 @@
     {@const g = tammaAi.failure.guidance}
     <div class="flex items-start gap-2 rounded-md border border-line bg-surface-2 p-2.5 text-xs" role="alert" data-testid="tamma-ai-guidance" data-code={tammaAi.failure.code}>
       <Icon name="info" size={14} class="mt-px shrink-0 text-warn" />
-      <p>{g ? i18n.t(`tammaAi.guide.${g}`) : i18n.t("tammaAi.guide.generic", { message: tammaAi.failure.message })}</p>
+      <p>{g ? i18n.t(`tammaAi.guide.${g}`) : i18n.t("tammaAi.guide.generic", { code: safeCode(tammaAi.failure.code) ?? "BRAIN.LOCAL_STATE" })}</p>
     </div>
   {/if}
 </section>

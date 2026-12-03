@@ -16,6 +16,8 @@
 pub(crate) mod clarity;
 pub(crate) mod review_triage;
 
+use std::collections::{HashMap, HashSet};
+
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -168,6 +170,10 @@ struct RunContext {
     /// They advance `round` (so turn ids stay unique) but do not spend the review budget.
     #[serde(default, skip_serializing_if = "is_zero")]
     needs_person_rounds: u32,
+    /// The round from which the review budget counts. A person who asks for another revision
+    /// after the budget ran out starts a new one; the reviewer's open issues stay.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    review_budget_from: u32,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -359,6 +365,257 @@ fn agent_input(d: &StoredDocument) -> AgentInput {
         document_type: d.envelope.document_type,
         body: d.envelope.body.clone(),
     }
+}
+
+/// Prefix of the review note that carries the person's own words when they ask for another
+/// revision after the review rounds ran out.
+const PERSON_NOTE: &str = "The person asked for another revision: ";
+
+/// How the reviewer of a document judges it. Without these rules a fresh reviewer each
+/// round found new hardening to ask for (limits, old data, more tests) and the plan never
+/// converged.
+const REVIEW_RULES: &str = "How to review:\n\
+- Judge the document against the request, the person's answers and any approved requirements above, and the repository as it is. Do not ask for work the request does not ask for.\n\
+- Use blocking or major only for a problem within the request that would make the result wrong, unsafe or incomplete: a requested behaviour missing or wrong, a correctness or security defect in what is planned, or a plan that cannot be carried out.\n\
+- Everything else is minor or nit, including hardening beyond the request (extreme or theoretical limits, old data the request does not mention, extra tests, rare edge cases). List these as follow-ups; they do not block.\n\
+- Reply approve when no blocking or major issue remains, and still list the minor and nit issues. Reply request_changes only when at least one blocking or major issue remains.\n";
+
+/// The extra rule for a re-review: check the earlier issues first, and do not move the goal.
+const RE_REVIEW_RULES: &str = "This is a re-review. First check each issue from the previous review against the author's answer in addressedComments (\"fixed: how\" or \"out of scope: why\") and the document. An answer alone closes nothing: an issue answered \"fixed\" is closed only when the document now handles it, and one answered \"out of scope\" only when the request and approved requirements support the reason. If the document still shows the problem, keep the issue open under the same id at its severity and say what is still missing. Otherwise do not raise an answered issue again. An issue with no answer is still open. A new blocking or major issue must either come from this revision or be a defect within the request that makes the requested behaviour wrong; report anything else as minor.\n";
+
+/// One review note per issue (`id [severity] description → proposed action`), or the summary
+/// when the review lists no issues.
+fn review_issue_notes(review: &Value) -> Vec<String> {
+    let notes: Vec<String> = review["issues"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|i| {
+            format!(
+                "{} [{}] {} → {}",
+                i["id"].as_str().unwrap_or_default(),
+                i["severity"].as_str().unwrap_or("note"),
+                i["description"].as_str().unwrap_or_default(),
+                i["proposedAction"].as_str().unwrap_or_default()
+            )
+        })
+        .collect();
+    if notes.is_empty() {
+        return review["summary"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| vec![s.to_owned()])
+            .unwrap_or_default();
+    }
+    notes
+}
+
+/// A `request_changes` review whose issues are all minor or nit asks for nothing that blocks:
+/// it approves, and its issues stay on the review as follow-ups. Blocking and major issues,
+/// a `request_changes` with no issues at all, and an issue that was blocking or major in the
+/// previous review (`prior_blockers`, by id) still ask for another round.
+fn approve_minor_only(review: &mut Value, prior_blockers: &HashSet<String>) {
+    let Some(issues) = review["issues"].as_array() else {
+        return;
+    };
+    if review["verdict"] == "request_changes"
+        && !issues.is_empty()
+        && issues.iter().all(|i| {
+            matches!(i["severity"].as_str(), Some("minor" | "nit"))
+                && !i["id"]
+                    .as_str()
+                    .is_some_and(|id| prior_blockers.contains(id))
+        })
+    {
+        review["verdict"] = json!("approve");
+    }
+}
+
+/// An earlier blocking or major issue that comes back under the same id keeps that severity
+/// in the stored review: a later round cannot downgrade it to minor and then approve on it.
+/// A review that approves with such an issue asks for changes instead.
+fn keep_prior_severity(review: &mut Value, prior: &HashMap<String, String>) {
+    let mut restored = false;
+    for issue in review["issues"].as_array_mut().into_iter().flatten() {
+        let Some(severity) = issue["id"].as_str().and_then(|id| prior.get(id)) else {
+            continue;
+        };
+        if matches!(issue["severity"].as_str(), Some("minor" | "nit")) {
+            issue["severity"] = json!(severity);
+            restored = true;
+        }
+    }
+    if restored && review["verdict"] == "approve" {
+        review["verdict"] = json!("request_changes");
+    }
+}
+
+/// The 128 characters an issue id may have.
+const MAX_ISSUE_ID: usize = 128;
+
+/// A panel member's issue id without its `r<n>-` prefix, short enough that the prefixed id
+/// fits [`MAX_ISSUE_ID`]: a longer one keeps its start and a hash of the whole id, so two
+/// long ids never merge. The same id always gives the same result.
+fn panel_issue_suffix(reviewer: usize, id: &str) -> String {
+    use sha2::Digest;
+    let room = MAX_ISSUE_ID - format!("r{reviewer}-").len();
+    if id.len() <= room {
+        return id.to_owned();
+    }
+    let hash = hex::encode(&sha2::Sha256::digest(id.as_bytes())[..6]);
+    // Ids are ASCII (the schema's pattern), so any byte is a boundary.
+    format!("{}-{hash}", &id[..room - hash.len() - 1])
+}
+
+/// A panel member's issue id in the stored review, `r<n>-<id>`, within [`MAX_ISSUE_ID`] so a
+/// plan revision can name it in addressedComments.
+fn panel_issue_id(reviewer: usize, id: &str) -> String {
+    format!("r{reviewer}-{}", panel_issue_suffix(reviewer, id))
+}
+
+/// One reviewer's issues from a stored review: all of them, or for a panel member those
+/// prefixed `prefix`, with the prefix taken off (the ids that reviewer gave them).
+fn reviewer_issues(review: &Value, prefix: Option<&str>) -> Vec<Value> {
+    review["issues"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|issue| match prefix {
+            None => Some(issue.clone()),
+            Some(p) => {
+                let id = issue["id"].as_str()?.strip_prefix(p)?;
+                let mut issue = issue.clone();
+                issue["id"] = json!(id);
+                Some(issue)
+            }
+        })
+        .collect()
+}
+
+/// The earlier issues a re-review checks first: every blocking and major one, then minor ones
+/// up to 24 lines in all, each cut to 800 bytes so the prompt stays bounded.
+fn previous_issue_lines(issues: &[Value]) -> Vec<String> {
+    const MAX_PREVIOUS_ISSUES: usize = 24;
+    const MAX_ISSUE_TEXT: usize = 800;
+    let is_blocker = |i: &&Value| matches!(i["severity"].as_str(), Some("blocking" | "major"));
+    let blockers: Vec<&Value> = issues.iter().filter(is_blocker).collect();
+    let minors: Vec<&Value> = issues.iter().filter(|i| !is_blocker(i)).collect();
+    let shown_minors = MAX_PREVIOUS_ISSUES
+        .saturating_sub(blockers.len())
+        .min(minors.len());
+    let omitted = minors.len() - shown_minors;
+    let mut lines: Vec<String> = blockers
+        .into_iter()
+        .chain(minors.into_iter().take(shown_minors))
+        .flat_map(|i| review_issue_notes(&json!({"issues": [i]})))
+        .map(|mut line| {
+            if line.len() > MAX_ISSUE_TEXT {
+                let mut cut = MAX_ISSUE_TEXT;
+                while !line.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                line.truncate(cut);
+                line.push('…');
+            }
+            line
+        })
+        .collect();
+    if omitted > 0 {
+        lines.push(format!("…and {omitted} more minor issues."));
+    }
+    lines
+}
+
+/// The issues a plan revision must answer in `addressedComments`: the blocking and major
+/// issues of the review that asked for it.
+fn issues_to_address(review: &Value) -> Vec<String> {
+    review["issues"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| matches!(i["severity"].as_str(), Some("blocking" | "major")))
+        .filter_map(|i| i["id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// A repairable violation for each of `required` that the plan's `addressedComments` leaves
+/// out (or answers with an empty response).
+fn unaddressed_issues(plan: &Value, required: &[String]) -> Vec<Violation> {
+    let answered: HashSet<&str> = plan["addressedComments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["response"].as_str().is_some_and(is_issue_answer))
+        .filter_map(|c| c["issueId"].as_str())
+        .collect();
+    required
+        .iter()
+        .filter(|id| !answered.contains(id.as_str()))
+        .map(|id| {
+            Violation::new(
+                "PLAN.REVIEW_ISSUE_UNADDRESSED",
+                "/addressedComments".into(),
+                format!(
+                    "review issue {id} needs an entry in addressedComments whose response starts with \"fixed:\" and says how the plan changed, or with \"out of scope:\" and says why the request does not include it"
+                ),
+                true,
+            )
+        })
+        .collect()
+}
+
+/// A response that answers a review issue: `fixed: <how>` or `out of scope: <why>`, with
+/// something after the prefix.
+fn is_issue_answer(response: &str) -> bool {
+    let r = response.trim_start().to_ascii_lowercase();
+    ["fixed", "out of scope"].iter().any(|p| {
+        r.strip_prefix(p).is_some_and(|rest| {
+            let rest = rest.trim_start();
+            rest.strip_prefix([':', '-', '\u{2014}', '\u{2013}', '.'])
+                .is_some_and(|why| !why.trim().is_empty())
+        })
+    })
+}
+
+/// The person's clarification answers as a brief line for later stages, or `None` when there
+/// are none. Each answer is paired with its question; a reply in their own words is kept as is.
+pub(crate) fn clarifications_text(c: &Value) -> Option<String> {
+    let mut lines = Vec::new();
+    for a in c["answers"].as_array().into_iter().flatten() {
+        let answer = a["answer"].as_str().map(str::trim).unwrap_or_default();
+        if answer.is_empty() {
+            continue;
+        }
+        match a["question"]
+            .as_str()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+        {
+            Some(q) => lines.push(format!("- Question: {q}\n  Answer: {answer}")),
+            None => lines.push(format!(
+                "- {}: {answer}",
+                a["questionId"].as_str().unwrap_or("Answer")
+            )),
+        }
+    }
+    if let Some(text) = c["clarified_requirement"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        lines.push(format!("- Clarified requirement: {text}"));
+    }
+    for reply in c["replies"].as_array().into_iter().flatten() {
+        if let Some(text) = reply.as_str().map(str::trim).filter(|t| !t.is_empty()) {
+            lines.push(format!("- In their own words: {text}"));
+        }
+    }
+    (!lines.is_empty()).then(|| {
+        format!(
+            "The person's answers to the clarity check (they decide these points; follow them):\n{}",
+            lines.join("\n")
+        )
+    })
 }
 
 fn lifecycle_event(
@@ -774,6 +1031,21 @@ impl Workflows {
                     }
                 }
             }
+            // A plan revision answers each blocking or major issue of the review that asked
+            // for it, so the next review can check them instead of finding them again.
+            if report.ok && spec.document_type == DocumentTypeKey::Plan && run.round > 0 {
+                if let (Some(b), Some(review_id)) = (&body, &run.last_review_id) {
+                    if let Some(review) = get_document(tx, review_id)? {
+                        if review.envelope.body["verdict"] == "request_changes" {
+                            let missing =
+                                unaddressed_issues(b, &issues_to_address(&review.envelope.body));
+                            if !missing.is_empty() {
+                                report = ValidationReport::from_violations(missing);
+                            }
+                        }
+                    }
+                }
+            }
             if !report.ok {
                 op_annotate(tx, &op_id, &report.violations, None)?;
                 let codes: Vec<&str> = report.violations.iter().map(|v| v.code.as_str()).collect();
@@ -982,8 +1254,61 @@ impl Workflows {
         let mut bodies: Vec<Value> = Vec::new();
         // Run history: which account and model reviewed, and how independent it was.
         let mut reviewer_routes: Vec<Value> = Vec::new();
+        // The reviewer sees what was asked (the request, the person's answers, approved
+        // requirements), the producer's own inputs, and on a re-review the issues it raised.
+        let mut brief = format!(
+            "Review the {} document against its contract and the request below.",
+            spec.document_type.name()
+        );
+        for line in &ctx.brief_extra {
+            brief.push('\n');
+            brief.push_str(line);
+        }
+        brief.push('\n');
+        brief.push_str(REVIEW_RULES);
+        let previous_review = match &run.last_review_id {
+            Some(id) if run.round > 0 => {
+                self.read(|c| get_document(c, id))?.map(|r| r.envelope.body)
+            }
+            _ => None,
+        };
+        let mut inputs = vec![agent_input(&doc)];
+        inputs.extend(
+            ctx.inputs
+                .iter()
+                .filter(|d| d.envelope.document_id != doc.envelope.document_id)
+                .map(agent_input),
+        );
         for i in 0..spec.reviewers {
             let op_id = format!("{}:review:r{}:{}:{i}", run.run_id, run.round, doc_id);
+            // Each reviewer of a panel sees its own earlier issues under the ids it gave them
+            // (the stored review prefixes them `r<n>-`).
+            let prefix = (spec.reviewers > 1).then(|| format!("r{}-", i + 1));
+            let own_previous = previous_review
+                .as_ref()
+                .map(|r| reviewer_issues(r, prefix.as_deref()))
+                .unwrap_or_default();
+            let prior_severity: HashMap<String, String> = own_previous
+                .iter()
+                .filter(|i| matches!(i["severity"].as_str(), Some("blocking" | "major")))
+                .filter_map(|i| {
+                    Some((
+                        i["id"].as_str()?.to_owned(),
+                        i["severity"].as_str()?.to_owned(),
+                    ))
+                })
+                .collect();
+            let prior_blockers: HashSet<String> = prior_severity.keys().cloned().collect();
+            let mut brief = brief.clone();
+            if !own_previous.is_empty() {
+                brief.push_str(RE_REVIEW_RULES);
+                brief.push_str("Issues from the previous review:\n");
+                for note in previous_issue_lines(&own_previous) {
+                    brief.push_str("- ");
+                    brief.push_str(&note);
+                    brief.push('\n');
+                }
+            }
             let req = AgentRequest {
                 approval_policy: ctx.approval_policy.clone(),
                 cwd: ctx.cwd.clone(),
@@ -1004,11 +1329,8 @@ impl Workflows {
                 },
                 action: "review".into(),
                 document_type: DocumentTypeKey::Review,
-                brief: format!(
-                    "Review the {} document against its contract and the issue.",
-                    spec.document_type.name()
-                ),
-                inputs: vec![agent_input(&doc)],
+                brief,
+                inputs: inputs.clone(),
                 previous: None,
                 violations: Vec::new(),
                 review_notes: Vec::new(),
@@ -1033,7 +1355,18 @@ impl Workflows {
                     && b["subject"] == subject.to_value()
             });
             match body {
-                Some(b) if valid => {
+                Some(mut b) if valid => {
+                    // A panel member's ids are compared as they are stored (a long one is
+                    // shortened there), so a repeated long id is still recognized.
+                    if spec.reviewers > 1 {
+                        for issue in b["issues"].as_array_mut().into_iter().flatten() {
+                            if let Some(id) = issue["id"].as_str() {
+                                issue["id"] = json!(panel_issue_suffix(i as usize + 1, id));
+                            }
+                        }
+                    }
+                    keep_prior_severity(&mut b, &prior_severity);
+                    approve_minor_only(&mut b, &prior_blockers);
                     let blocking = b["issues"]
                         .as_array()
                         .is_some_and(|is| is.iter().any(|x| x["severity"] == "blocking"));
@@ -1117,8 +1450,7 @@ impl Workflows {
                 for issue in b["issues"].as_array().cloned().unwrap_or_default() {
                     let mut issue = issue;
                     if bodies.len() > 1 {
-                        issue["id"] = json!(format!(
-                            "r{}-{}",
+                        issue["id"] = json!(panel_issue_id(
                             i + 1,
                             issue["id"].as_str().unwrap_or("issue")
                         ));
@@ -1213,8 +1545,10 @@ impl Workflows {
                         json!({"review_id": env.document_id, "round": run.round + 1}),
                     )?;
                     // Rounds spent on a producer's questions are not review revisions.
-                    let review_rounds =
-                        run.round.saturating_sub(run.context.needs_person_rounds);
+                    let review_rounds = run
+                        .round
+                        .saturating_sub(run.context.review_budget_from)
+                        .saturating_sub(run.context.needs_person_rounds);
                     if review_rounds >= self.cfg.limits.max_rounds {
                         return self.escalate(
                             tx,
@@ -1228,25 +1562,9 @@ impl Workflows {
                     }
                     run.round += 1;
                     run.context.previous = Some(doc.envelope.body.clone());
-                    run.context.notes = issues
-                        .iter()
-                        .map(|i| {
-                            format!(
-                                "{} [{}] {} → {}",
-                                i["id"].as_str().unwrap_or_default(),
-                                i["severity"].as_str().unwrap_or("note"),
-                                i["description"].as_str().unwrap_or_default(),
-                                i["proposedAction"].as_str().unwrap_or_default()
-                            )
-                        })
-                        .collect();
+                    run.context.notes = review_issue_notes(&review_body);
                     if run.context.notes.is_empty() {
-                        run.context.notes.push(
-                            review_body["summary"]
-                                .as_str()
-                                .unwrap_or_default()
-                                .to_owned(),
-                        );
+                        run.context.notes.push(String::new());
                     }
                     run.phase = Phase::Produce;
                     save_run(tx, &run, None, &now)
@@ -1647,9 +1965,47 @@ impl Workflows {
                     run.phase = Phase::Done;
                 }
                 ("clarification", "accept") => {
+                    let questions = bm.request["questions"].as_array();
+                    let answers: Vec<Value> = response["answers"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|a| {
+                            let mut a = a.clone();
+                            let question = questions
+                                .into_iter()
+                                .flatten()
+                                .find(|q| q["questionId"] == a["questionId"])
+                                .and_then(|q| q["question"].as_str());
+                            if let (Some(q), Some(o)) = (question, a.as_object_mut()) {
+                                o.entry("question").or_insert_with(|| json!(q));
+                            }
+                            a
+                        })
+                        .collect();
+                    // Answers from an earlier clarity check stay; a new answer to the same question
+                    // (same id and text) replaces the old one.
+                    let earlier = run.context.clarifications.clone().unwrap_or(Value::Null);
+                    let same = |a: &Value, b: &Value| {
+                        a["questionId"] == b["questionId"] && a["question"] == b["question"]
+                    };
+                    let mut merged: Vec<Value> = earlier["answers"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|old| !answers.iter().any(|new| same(old, new)))
+                        .cloned()
+                        .collect();
+                    merged.extend(answers);
+                    let replies = earlier["replies"].clone();
                     run.context.clarifications = Some(json!({
-                        "answers": response["answers"],
-                        "clarified_requirement": response["clarified_requirement"],
+                        "answers": merged,
+                        "clarified_requirement": if response["clarified_requirement"].is_string() {
+                            response["clarified_requirement"].clone()
+                        } else {
+                            earlier["clarified_requirement"].clone()
+                        },
+                        "replies": replies,
                     }));
                     run.phase = if spec.reviewers > 0 {
                         Phase::Review
@@ -1685,6 +2041,20 @@ impl Workflows {
                     run.round += 1;
                     run.repair_attempt = 0;
                     run.context.violations.clear();
+                    if gate == "clarification" {
+                        // A reply in the person's own words answers the clarity check: it
+                        // reaches the planner as they wrote it, not only through the analyst's
+                        // rewrite.
+                        if let Some(text) =
+                            feedback.as_deref().map(str::trim).filter(|t| !t.is_empty())
+                        {
+                            let c = run.context.clarifications.get_or_insert_with(|| json!({}));
+                            match c["replies"].as_array_mut() {
+                                Some(replies) => replies.push(json!(text)),
+                                None => c["replies"] = json!([text]),
+                            }
+                        }
+                    }
                     if bm.request["outcome"] == LifecycleOutcome::NeedsPerson.as_str() {
                         // The answer to a stop reply goes back with the question it answers,
                         // after the notes the step already had (earlier answers, or the
@@ -1700,6 +2070,27 @@ impl Workflows {
                                 .iter()
                                 .map(|a| format!("{}{a}", crate::ports::PERSON_ANSWERED)),
                         );
+                    } else if gate == "escalation"
+                        && bm.request["outcome"] == LifecycleOutcome::RoundsExhausted.as_str()
+                    {
+                        // The person wants another try after the review rounds ran out: the
+                        // reviewer's open issues stay in front of the author (their note comes
+                        // after them, not instead of them), and the person's decision starts a
+                        // new review budget.
+                        let review = match bm.request["evidence"]["review_id"].as_str() {
+                            Some(id) => get_document(tx, id)?,
+                            None => match &run.last_review_id {
+                                Some(id) => get_document(tx, id)?,
+                                None => None,
+                            },
+                        };
+                        let mut notes = review
+                            .map(|r| review_issue_notes(&r.envelope.body))
+                            .unwrap_or_default();
+                        notes.extend(feedback.iter().map(|f| format!("{PERSON_NOTE}{f}")));
+                        run.context.notes = notes;
+                        run.context.review_budget_from = run.round;
+                        run.context.needs_person_rounds = 0;
                     } else {
                         run.context.notes = feedback.clone().into_iter().collect();
                     }
@@ -2029,6 +2420,137 @@ fn acceptance_summary(key: DocumentTypeKey) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_blocking_issue_needs_a_fixed_or_out_of_scope_answer() {
+        let required = vec![
+            "A".to_owned(),
+            "B".to_owned(),
+            "C".to_owned(),
+            "D".to_owned(),
+        ];
+        let plan = json!({"addressedComments": [
+            {"issueId": "A", "response": "fixed: the limit is keyed on the account id."},
+            {"issueId": "B", "response": "Out of scope - the request does not cover old records."},
+            {"issueId": "C", "response": "Will look at this."},
+            {"issueId": "D", "response": "fixed:"},
+        ]});
+        let open: Vec<String> = unaddressed_issues(&plan, &required)
+            .into_iter()
+            .map(|v| v.message)
+            .collect();
+        assert_eq!(open.len(), 2, "{open:?}");
+        assert!(open[0].starts_with("review issue C "), "{open:?}");
+        assert!(open[1].starts_with("review issue D "), "{open:?}");
+        assert!(unaddressed_issues(&json!({}), &required).len() == 4);
+    }
+
+    #[test]
+    fn a_prior_blocker_reported_as_minor_still_asks_for_changes() {
+        let blockers: HashSet<String> = ["LIMIT_KEY".to_owned()].into();
+        let mut review = json!({"verdict": "request_changes", "issues": [
+            {"id": "LIMIT_KEY", "severity": "minor"}, {"id": "NEW", "severity": "nit"}]});
+        approve_minor_only(&mut review, &blockers);
+        assert_eq!(review["verdict"], "request_changes");
+        let mut review =
+            json!({"verdict": "request_changes", "issues": [{"id": "NEW", "severity": "minor"}]});
+        approve_minor_only(&mut review, &blockers);
+        assert_eq!(review["verdict"], "approve");
+        let mut review =
+            json!({"verdict": "request_changes", "issues": [{"id": "NEW", "severity": "major"}]});
+        approve_minor_only(&mut review, &HashSet::new());
+        assert_eq!(review["verdict"], "request_changes");
+        let mut review = json!({"verdict": "request_changes", "issues": []});
+        approve_minor_only(&mut review, &HashSet::new());
+        assert_eq!(review["verdict"], "request_changes");
+    }
+
+    #[test]
+    fn a_panel_reviewer_sees_its_own_issues_under_its_own_ids() {
+        let stored = json!({"issues": [
+            {"id": "r1-A", "severity": "major"}, {"id": "r2-A", "severity": "minor"},
+            {"id": "r2-B", "severity": "blocking"}]});
+        let ids = |v: Vec<Value>| {
+            v.iter()
+                .map(|i| i["id"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(reviewer_issues(&stored, Some("r1-"))), ["A"]);
+        assert_eq!(ids(reviewer_issues(&stored, Some("r2-"))), ["A", "B"]);
+        assert_eq!(
+            ids(reviewer_issues(&stored, None)),
+            ["r1-A", "r2-A", "r2-B"]
+        );
+    }
+
+    #[test]
+    fn previous_issues_are_bounded_blockers_first() {
+        let mut issues: Vec<Value> = (0..40)
+            .map(|n| json!({"id": format!("M{n}"), "severity": "minor", "description": "x".repeat(2000)}))
+            .collect();
+        issues.push(json!({"id": "B", "severity": "blocking", "description": "late blocker"}));
+        let lines = previous_issue_lines(&issues);
+        assert!(lines[0].starts_with("B [blocking]"), "{}", lines[0]);
+        assert_eq!(lines.len(), 25);
+        assert!(lines.iter().all(|l| l.len() <= 803));
+        assert_eq!(lines[24], "…and 17 more minor issues.");
+    }
+
+    #[test]
+    fn every_earlier_blocker_is_listed_however_many() {
+        let mut issues: Vec<Value> = (0..30)
+            .map(|n| json!({"id": format!("J{n}"), "severity": "major", "description": "d"}))
+            .collect();
+        issues.push(json!({"id": "M", "severity": "minor", "description": "d"}));
+        let lines = previous_issue_lines(&issues);
+        assert_eq!(lines.len(), 31, "30 blockers and the minor-issue count");
+        assert!(lines[29].starts_with("J29 [major]"), "{}", lines[29]);
+        assert_eq!(lines[30], "…and 1 more minor issues.");
+    }
+
+    #[test]
+    fn a_downgraded_blocker_keeps_its_severity_in_the_stored_review() {
+        let prior: HashMap<String, String> =
+            [("LIMIT_KEY".to_owned(), "blocking".to_owned())].into();
+        let mut review = json!({"verdict": "request_changes", "issues": [
+            {"id": "LIMIT_KEY", "severity": "minor"}, {"id": "NEW", "severity": "nit"}]});
+        keep_prior_severity(&mut review, &prior);
+        assert_eq!(review["issues"][0]["severity"], "blocking");
+        assert_eq!(review["issues"][1]["severity"], "nit");
+        // The next round reads it as a blocker again, so a third minor report cannot approve.
+        let next: HashSet<String> = issues_to_address(&review).into_iter().collect();
+        assert!(next.contains("LIMIT_KEY"));
+    }
+
+    #[test]
+    fn a_panel_issue_id_fits_the_id_limit() {
+        let long = "A".repeat(128);
+        let id = panel_issue_id(2, &long);
+        assert_eq!(id.len(), 128);
+        assert!(id.starts_with("r2-AAA"));
+        assert!(crate::documents::schemas::STABLE_ID_RE.is_match(&id));
+        assert_eq!(panel_issue_id(1, "SHORT"), "r1-SHORT");
+        // Two long ids with the same start stay apart; the same id gives the same result,
+        // also when it is shortened again.
+        let other = format!("{}B", "A".repeat(127));
+        assert_ne!(panel_issue_id(2, &long), panel_issue_id(2, &other));
+        assert_eq!(panel_issue_id(2, &long), id);
+        assert_eq!(panel_issue_id(2, &panel_issue_suffix(2, &long)), id);
+    }
+
+    #[test]
+    fn an_approval_that_downgrades_an_earlier_blocker_asks_for_changes() {
+        let prior: HashMap<String, String> = [("STALE".to_owned(), "major".to_owned())].into();
+        let mut review =
+            json!({"verdict": "approve", "issues": [{"id": "STALE", "severity": "minor"}]});
+        keep_prior_severity(&mut review, &prior);
+        assert_eq!(review["verdict"], "request_changes");
+        assert_eq!(review["issues"][0]["severity"], "major");
+        let mut review =
+            json!({"verdict": "approve", "issues": [{"id": "OTHER", "severity": "minor"}]});
+        keep_prior_severity(&mut review, &prior);
+        assert_eq!(review["verdict"], "approve");
+    }
 
     fn v(s: &str) -> Option<(String, bool)> {
         Some((s.to_owned(), false))
