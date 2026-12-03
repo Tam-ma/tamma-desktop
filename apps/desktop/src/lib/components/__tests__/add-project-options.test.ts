@@ -325,13 +325,13 @@ describe("Add project targets (the computer each option runs on)", () => {
       label: () => "Studio Mac",
       pickFolder: async () => { steps.push("pickFolder"); return undefined; },
       addFolder: add,
-      projectsRoot: async () => ({ path: "/Users/other/Code", isDefault: false }),
-      setProjectsRoot: async () => ({ path: "/Users/other/Code", isDefault: false }),
+      projectsRoot: async () => ({ path: "/srv/other/Code", isDefault: false }),
+      setProjectsRoot: async () => ({ path: "/srv/other/Code", isDefault: false }),
       pickProjectsRoot: async () => null,
-      previewNew: async (name) => ({ path: `/Users/other/Code/${name}` }),
-      previewClone: async (url) => ({ path: `/Users/other/Code/${url.split("/").pop()?.replace(/\.git$/, "")}` }),
-      create: async (name) => { steps.push(`create ${name}`); return { path: `/Users/other/Code/${name}` }; },
-      clone: async (url) => { steps.push(`clone ${url}`); return { path: "/Users/other/Code/shop" }; },
+      previewNew: async (name) => ({ path: `/srv/other/Code/${name}` }),
+      previewClone: async (url) => ({ path: `/srv/other/Code/${url.split("/").pop()?.replace(/\.git$/, "")}` }),
+      create: async (name) => { steps.push(`create ${name}`); return { path: `/srv/other/Code/${name}` }; },
+      clone: async (url) => { steps.push(`clone ${url}`); return { path: "/srv/other/Code/shop" }; },
       cancelClone: async () => true,
       cloneHosts: async () => [{ accountId: "gh-other", kind: "github", host: "github.com", label: "GitHub · other" }],
       hostRepos: async () => ["other/shop"],
@@ -364,24 +364,24 @@ describe("Add project targets (the computer each option runs on)", () => {
 
       // New project: preview, root, create and add, all on the other computer.
       await userEvent.type(screen.getByTestId("add-project-new-name"), "shop");
-      expect(await screen.findByTestId("add-project-new-preview")).toHaveTextContent("Creates /Users/other/Code/shop");
-      expect(screen.getByTestId("add-project-root")).toHaveTextContent("/Users/other/Code");
+      expect(await screen.findByTestId("add-project-new-preview")).toHaveTextContent("Creates /srv/other/Code/shop");
+      expect(screen.getByTestId("add-project-root")).toHaveTextContent("/srv/other/Code");
       await userEvent.click(screen.getByTestId("add-project-new-submit"));
-      await waitFor(() => expect(steps).toEqual(["create shop", "addFolder /Users/other/Code/shop"]));
+      await waitFor(() => expect(steps).toEqual(["create shop", "addFolder /srv/other/Code/shop"]));
 
       // Local folder: the folder dialog and a typed path.
       steps.length = 0;
       await userEvent.click(tab("folder"));
       await userEvent.click(screen.getByTestId("add-project-prompt"));
-      await userEvent.type(screen.getByTestId("add-project-path"), "/Users/other/app{Enter}");
-      await waitFor(() => expect(steps).toEqual(["pickFolder", "addFolder /Users/other/app"]));
+      await userEvent.type(screen.getByTestId("add-project-path"), "/srv/other/app{Enter}");
+      await waitFor(() => expect(steps).toEqual(["pickFolder", "addFolder /srv/other/app"]));
 
       // Git URL.
       steps.length = 0;
       await userEvent.click(tab("url"));
       await userEvent.type(screen.getByTestId("add-project-url"), "https://github.com/other/shop.git");
       await userEvent.click(screen.getByTestId("add-project-url-submit"));
-      await waitFor(() => expect(steps).toEqual(["clone https://github.com/other/shop.git", "addFolder /Users/other/Code/shop"]));
+      await waitFor(() => expect(steps).toEqual(["clone https://github.com/other/shop.git", "addFolder /srv/other/Code/shop"]));
 
       // From GitHub or GitLab: that computer's own accounts and repositories.
       steps.length = 0;
@@ -390,7 +390,7 @@ describe("Add project targets (the computer each option runs on)", () => {
       expect(screen.getByTestId("add-project-host-select")).toHaveDisplayValue("GitHub · other");
       await userEvent.click(within(repos).getByRole("radio", { name: "other/shop" }));
       await userEvent.click(screen.getByTestId("add-project-host-submit"));
-      await waitFor(() => expect(steps).toEqual(["clone https://github.com/other/shop.git", "addFolder /Users/other/Code/shop"]));
+      await waitFor(() => expect(steps).toEqual(["clone https://github.com/other/shop.git", "addFolder /srv/other/Code/shop"]));
 
       // Nothing ran on this computer.
       expect(request).not.toHaveBeenCalled();
