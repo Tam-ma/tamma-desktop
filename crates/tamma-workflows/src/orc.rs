@@ -203,32 +203,32 @@ pub(crate) fn run_not_done(
     message: &str,
     now: &str,
 ) -> Result<()> {
-    if !orc_run(wf) {
-        return Ok(());
+    // The thread hears it whoever started the run; the Orchestrator only about its own runs.
+    if orc_run(wf) {
+        let id = record_message(
+            tx,
+            &OrcMessage {
+                channel: "run",
+                direction: "inbound",
+                project_id: &wf.project_id,
+                kind: "run.not_done",
+                body: json!({
+                    "text": format!(
+                        "Run {} is not done. Its own checks failed ({message}); it waits for the person. Do not report it as done or completed.",
+                        wf.workflow_id
+                    ),
+                    "workflow_id": wf.workflow_id,
+                }),
+                correlation_id: Some(&wf.workflow_id),
+                causation_id: Some(&wf.workflow_id),
+            },
+            now,
+        )?;
+        tx.execute(
+            "UPDATE orc_messages SET state = 'noted' WHERE message_id = ?1",
+            [id],
+        )?;
     }
-    let id = record_message(
-        tx,
-        &OrcMessage {
-            channel: "run",
-            direction: "inbound",
-            project_id: &wf.project_id,
-            kind: "run.not_done",
-            body: json!({
-                "text": format!(
-                    "Run {} is not done. Its own checks failed ({message}); it waits for the person. Do not report it as done or completed.",
-                    wf.workflow_id
-                ),
-                "workflow_id": wf.workflow_id,
-            }),
-            correlation_id: Some(&wf.workflow_id),
-            causation_id: Some(&wf.workflow_id),
-        },
-        now,
-    )?;
-    tx.execute(
-        "UPDATE orc_messages SET state = 'noted' WHERE message_id = ?1",
-        [id],
-    )?;
     let text = format!(
         "{message}. This run is not done: Tamma's own checks failed, and it is waiting for you."
     );
@@ -1143,7 +1143,10 @@ impl Workflows {
                    CASE WHEN json_extract(escalation, '$.code') = 'not_done'
                           OR (status = 'completed'
                               AND json_extract(outputs, '$.completion_check.verdict') != 'all_done')
-                        THEN 'not_done' ELSE status END,
+                        THEN 'not_done'
+                        WHEN status = 'completed'
+                          AND json_extract(outputs, '$.completion_check.verdict') IS NULL
+                        THEN 'unverified' ELSE status END,
                    stage_index, graph, params, updated_at
                  FROM workflows
                  WHERE project_id = ?1
@@ -1173,7 +1176,9 @@ impl Workflows {
                             Some(s) => format!("active ({status}, stage: {s})"),
                             None => format!("active ({status})"),
                         },
-                        "completed" | "dry_run_completed" => "completed".to_owned(),
+                        "completed" => "completed".to_owned(),
+                        "dry_run_completed" => "dry run finished (nothing landed; not done)".to_owned(),
+                        "unverified" => "finished, but not verified as done".to_owned(),
                         "not_done" => "NOT done (its own completion checks failed; never report it as done)".to_owned(),
                         "failed" => "failed".to_owned(),
                         "rejected" => "failed (rejected)".to_owned(),

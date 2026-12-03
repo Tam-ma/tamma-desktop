@@ -192,6 +192,11 @@ pub(crate) fn required_new_tests(texts: &[&str]) -> Option<u32> {
         "folder",
         "case",
     ];
+    static WIRING_RE: OnceLock<Regex> = OnceLock::new();
+    let wiring = WIRING_RE.get_or_init(|| {
+        Regex::new(r"(?i)^-?\s*(?:to|into|in|on)\s+(?:the\s+|our\s+|a\s+)?(?:ci|pipeline|pipelines|workflow|workflows|build|job|jobs|github|actions|config|runner|suite|matrix|pre-commit|hooks?)\b")
+            .expect("wiring pattern")
+    });
     let mut need: Option<u32> = None;
     for text in texts {
         for caps in re.captures_iter(text) {
@@ -211,6 +216,11 @@ pub(crate) fn required_new_tests(texts: &[&str]) -> Option<u32> {
             if NOT_TESTS.contains(&after.as_str()) {
                 continue;
             }
+            // "Add tests to CI": wiring existing tests somewhere, not writing new ones.
+            let rest = caps.name("after").map_or("", |m| &text[m.start()..]);
+            if wiring.is_match(rest) {
+                continue;
+            }
             let n = caps
                 .name("n")
                 .and_then(|m| number_word(m.as_str()))
@@ -226,12 +236,44 @@ pub(crate) fn removal_allowed(texts: &[&str]) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(?:remove|removing|delete|deleting|drop|dropping|skip|skipping|disable|disabling|retire|retiring)\b[^.\n]{0,40}?\btests?\b|\btests?\b[^.\n]{0,30}?\b(?:can|may|should)\s+be\s+(?:removed|deleted|dropped|skipped|disabled|retired)\b",
+            r"(?i)\b(?:remove|removing|delete|deleting|drop|dropping|skip|skipping|disable|disabling|retire|retiring)\s+(?P<mid>(?:[a-z0-9_-]+\s+){0,3}?)tests?\b|\btests?\s+(?P<mid2>(?:[a-z0-9_-]+\s+){0,3}?)(?:can|may|should)\s+be\s+(?:removed|deleted|dropped|skipped|disabled|retired)\b",
         )
         .expect("removal pattern")
     });
+    // The words between the verb and "tests" must describe the tests, not start a new clause
+    // ("remove old retry logic and update tests" allows nothing).
+    const CLAUSE: &[&str] = &[
+        "and",
+        "or",
+        "then",
+        "but",
+        "so",
+        "update",
+        "updating",
+        "fix",
+        "fixing",
+        "add",
+        "adding",
+        "keep",
+        "keeping",
+        "with",
+        "logic",
+        "code",
+        "feature",
+        "function",
+        "functions",
+    ];
     texts.iter().any(|text| {
-        re.find_iter(text).any(|m| {
+        re.captures_iter(text).any(|caps| {
+            let m = caps.get(0).expect("whole match");
+            let mid = caps
+                .name("mid")
+                .or_else(|| caps.name("mid2"))
+                .map_or("", |g| g.as_str())
+                .to_ascii_lowercase();
+            if mid.split_whitespace().any(|w| CLAUSE.contains(&w)) {
+                return false;
+            }
             let before = text[..m.start()].to_ascii_lowercase();
             let tail: String = before
                 .chars()
@@ -263,9 +305,10 @@ pub(crate) struct TestDiff {
     pub new_skips: u32,
     /// Assertions removed and neither moved nor replaced by a real assertion in the same file.
     pub removed_assertions: u32,
-    /// Added lines of the files that hold tests (they can name criteria).
+    /// The names of the test cases the change adds (or their marker line when unnamed);
+    /// a criterion is covered by a test whose name names it.
     #[serde(skip)]
-    pub added_test_lines: Vec<String>,
+    pub added_cases: Vec<String>,
 }
 
 fn is_focus(t: &str) -> bool {
@@ -296,9 +339,82 @@ fn rust_marker(t: &str) -> bool {
     t.starts_with("#[test]") || t.starts_with("#[tokio::test")
 }
 
+/// A test case one side of the diff declares: its name when it can be read, and its line.
+#[derive(Debug, Clone)]
+struct Case {
+    name: Option<String>,
+    line: String,
+}
+
+/// The test cases a run of changed lines declares. A Rust `#[test]` takes its name from the
+/// `fn` that follows it; other runners from the marker line (`it("…")`, `def test_…`).
+fn cases(lines: &[String], rust: bool) -> Vec<Case> {
+    static NAME: OnceLock<Regex> = OnceLock::new();
+    let name_re = NAME.get_or_init(|| {
+        Regex::new(r#"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)|\bdef\s+(test[A-Za-z0-9_]*)|\bfunc\s+(Test[A-Za-z0-9_]*)|"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`([^`]*)`"#)
+            .expect("test name pattern")
+    });
+    let name_of = |t: &str| {
+        name_re.captures(t).and_then(|c| {
+            (1..=6)
+                .find_map(|i| c.get(i))
+                .map(|m| m.as_str().to_owned())
+        })
+    };
+    let mut out: Vec<Case> = Vec::new();
+    let mut pending: Option<usize> = None;
+    for l in lines {
+        let t = l.trim_start();
+        if rust {
+            if rust_marker(t) {
+                out.push(Case {
+                    name: None,
+                    line: t.to_owned(),
+                });
+                pending = Some(out.len() - 1);
+            } else if let Some(i) = pending {
+                if t.contains("fn ") {
+                    out[i].name = name_of(t);
+                    out[i].line = format!("{} {t}", out[i].line);
+                    pending = None;
+                }
+            }
+        } else if trusted::test_markers(t) > 0 {
+            out.push(Case {
+                name: name_of(t),
+                line: t.to_owned(),
+            });
+        }
+    }
+    out
+}
+
+/// The paths a `git diff` touches, on either side of a rename.
+pub(crate) fn changed_files(diff: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git a/") {
+            if let Some((a, b)) = rest.rsplit_once(" b/") {
+                for p in [a, b] {
+                    if !out.iter().any(|o| o == p) {
+                        out.push(p.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Reads `git diff -U0 -M <base> <landed>`: which test files went, the tests added and
 /// removed, the skips added and the assertions dropped. A renamed file is not deleted.
-pub(crate) fn test_diff(diff: &str) -> TestDiff {
+/// `base_test_files` are the files that held tests at the base commit (a Rust file with
+/// `#[test]`s outside a test path), so an edit there is read as a test edit.
+///
+/// Tests are matched by name across files, so a test moved elsewhere is neither removed nor
+/// new, and adding one test never makes up for removing another elsewhere. Unnamed cases
+/// (or a renamed one) are netted within their own file only.
+pub(crate) fn test_diff(diff: &str, base_test_files: &[String]) -> TestDiff {
     let mut files: BTreeMap<String, FileDiff> = BTreeMap::new();
     let mut file = String::new();
     for line in diff.lines() {
@@ -329,31 +445,21 @@ pub(crate) fn test_diff(diff: &str) -> TestDiff {
         }
     }
     let mut out = TestDiff::default();
-    let (mut added_markers, mut removed_markers) = (0u32, 0u32);
     let norm = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut removed_asserts: BTreeMap<&String, Vec<String>> = BTreeMap::new();
     let mut added_asserts: BTreeMap<&String, Vec<String>> = BTreeMap::new();
+    // Every named case added or removed anywhere: a name on both sides moved.
+    let mut added_names: Vec<String> = Vec::new();
+    let mut removed_names: Vec<String> = Vec::new();
+    let mut per_file: Vec<(Vec<Case>, Vec<Case>)> = Vec::new();
     for (path, f) in &files {
         let rust = path.ends_with(".rs");
-        let marks = |lines: &[String]| -> u32 {
-            lines
-                .iter()
-                .filter(|l| {
-                    let t = l.trim_start();
-                    if rust {
-                        rust_marker(t)
-                    } else {
-                        trusted::test_markers(t) > 0
-                    }
-                })
-                .count() as u32
-        };
+        let (added, removed) = (cases(&f.added, rust), cases(&f.removed, rust));
+        added_names.extend(added.iter().filter_map(|c| c.name.clone()));
+        removed_names.extend(removed.iter().filter_map(|c| c.name.clone()));
         let tests_here = trusted::is_test_path(path)
-            || (rust
-                && f.added
-                    .iter()
-                    .chain(&f.removed)
-                    .any(|l| rust_marker(l.trim_start())));
+            || base_test_files.iter().any(|b| b == path)
+            || (rust && !(added.is_empty() && removed.is_empty()));
         if !tests_here {
             // Skips count wherever they are added (in-file Rust tests live in `src`).
             out.new_skips += f
@@ -366,8 +472,6 @@ pub(crate) fn test_diff(diff: &str) -> TestDiff {
         if f.deleted {
             out.deleted_test_files.push(path.clone());
         }
-        added_markers += marks(&f.added);
-        removed_markers += marks(&f.removed);
         let mut in_attribute = false;
         for l in &f.added {
             let t = l.trim();
@@ -387,7 +491,6 @@ pub(crate) fn test_diff(diff: &str) -> TestDiff {
             if trusted::is_assertion(t) {
                 added_asserts.entry(path).or_default().push(norm(t));
             }
-            out.added_test_lines.push(l.clone());
         }
         if !f.deleted {
             for l in &f.removed {
@@ -397,9 +500,29 @@ pub(crate) fn test_diff(diff: &str) -> TestDiff {
                 }
             }
         }
+        per_file.push((added, removed));
     }
-    out.added_tests = added_markers.saturating_sub(removed_markers);
-    out.removed_tests = removed_markers.saturating_sub(added_markers);
+    let take = |pool: &mut Vec<String>, name: &Option<String>| {
+        name.as_ref()
+            .and_then(|n| pool.iter().position(|p| p == n))
+            .map(|i| pool.swap_remove(i))
+            .is_some()
+    };
+    for (added, removed) in per_file {
+        let new: Vec<Case> = added
+            .into_iter()
+            .filter(|c| !take(&mut removed_names, &c.name))
+            .collect();
+        let gone = removed
+            .into_iter()
+            .filter(|c| !take(&mut added_names, &c.name))
+            .count() as u32;
+        let new_n = new.len() as u32;
+        out.added_tests += new_n.saturating_sub(gone);
+        out.removed_tests += gone.saturating_sub(new_n);
+        out.added_cases
+            .extend(new.into_iter().map(|c| c.name.unwrap_or(c.line)));
+    }
     // A removed assertion added back anywhere moved; the rest must be replaced by as many real
     // assertions added in the same file.
     let mut spare: Vec<(&String, String)> = added_asserts
@@ -424,9 +547,11 @@ pub(crate) fn test_diff(diff: &str) -> TestDiff {
     out
 }
 
-/// The run or deploy scripts the requirements (or the ask) name that exist in the landed
-/// `package.json`: backticked names and `npm|pnpm|yarn|bun [run] <name>`. Long-running scripts
-/// (`start`, `dev`, `serve`, `preview`) and the test, lint and build checks are left out.
+/// The run or deploy scripts the requirements (or the ask) name that the project's
+/// `package.json` declares at the base or the landed commit (`scripts`): backticked names and
+/// `npm|pnpm|yarn|bun [run] <name>`. Long-running scripts (`start`, `dev`, `serve`, `preview`)
+/// and the test, lint and build checks are left out. A named script the change deleted stays
+/// in the list, so its absence fails the gate instead of passing it.
 pub(crate) fn named_run_scripts(texts: &[&str], scripts: &BTreeMap<String, String>) -> Vec<String> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
@@ -478,16 +603,60 @@ pub(crate) fn package_scripts(package_json: Option<&str>) -> BTreeMap<String, St
         .unwrap_or_default()
 }
 
-/// Whether a script (with its `pre`/`post` hooks) reads the same at both commits.
-pub(crate) fn script_unchanged(
+/// Whether running `argv` on the landed commit runs code this change edited: a package script
+/// (or its `pre`/`post` hook) that differs from the base, a script or argument naming a file
+/// the change touched, or the package manager's own settings. A command that is neither a
+/// package script nor names a changed file (`cargo test`, `pytest`) is not changed here; the
+/// pinned checks judge those.
+pub(crate) fn command_changed(
+    argv: &[String],
     base: &BTreeMap<String, String>,
     landed: &BTreeMap<String, String>,
-    name: &str,
+    changed: &[String],
 ) -> bool {
-    base.contains_key(name)
-        && [name.to_owned(), format!("pre{name}"), format!("post{name}")]
+    let touched = |text: &str| {
+        text.split(|c: char| c.is_whitespace() || "\"'=;&|()<>,".contains(c))
+            .map(|t| t.trim_start_matches("./"))
+            .any(|t| !t.is_empty() && changed.iter().any(|f| f == t))
+    };
+    if argv.iter().any(|a| touched(a)) {
+        return true;
+    }
+    let Some(pm) = argv.first().map(String::as_str) else {
+        return false;
+    };
+    if !["npm", "pnpm", "yarn", "bun"].contains(&pm) {
+        return false;
+    }
+    const SETTINGS: &[&str] = &[
+        ".npmrc",
+        ".yarnrc",
+        ".yarnrc.yml",
+        ".pnpmfile.cjs",
+        "bunfig.toml",
+    ];
+    if changed.iter().any(|f| SETTINGS.contains(&f.as_str())) {
+        return true;
+    }
+    let name = match argv.get(1).map(String::as_str) {
+        Some("run" | "run-script") => argv.get(2).map(String::as_str),
+        Some("test" | "t") => Some("test"),
+        Some(other) => Some(other),
+        None => None,
+    };
+    let Some(name) = name else {
+        return false;
+    };
+    let keys = [name.to_owned(), format!("pre{name}"), format!("post{name}")];
+    if !base.contains_key(name) && !landed.contains_key(name) {
+        // Not a script: the manager runs a binary or a built-in command.
+        return false;
+    }
+    keys.iter().any(|k| base.get(k) != landed.get(k))
+        || keys
             .iter()
-            .all(|k| base.get(k) == landed.get(k))
+            .filter_map(|k| landed.get(k))
+            .any(|text| touched(text))
 }
 
 /// The package manager the landed tree's lockfile names (npm by default).
@@ -526,8 +695,31 @@ pub(crate) fn excerpt(output: &str) -> String {
 pub(crate) struct Answers {
     /// Criterion ids a person checked by hand: (id, by, at).
     pub manual: Vec<(String, String, String)>,
-    /// Commands a person confirmed, with the landed commit they were confirmed for.
-    pub confirmed: Vec<(String, Vec<String>)>,
+    /// Commands a person confirmed: the landed commit and the command's digest
+    /// ([`argv_digest`]); the command itself is not kept on the question.
+    pub confirmed: Vec<(String, String)>,
+}
+
+/// A command's digest, as the not-done question records the commands it asks about.
+pub(crate) fn argv_digest(argv: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(
+        serde_json::to_string(argv).unwrap_or_default().as_bytes(),
+    ))
+}
+
+/// The sentences of a person's note that say something affirmatively: a sentence with a
+/// negation ("I did not check AC-1", "cannot confirm") says nothing here.
+fn affirmed(note: &str) -> Vec<&str> {
+    static NEG: OnceLock<Regex> = OnceLock::new();
+    let neg = NEG.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:not|no|never|cannot|cant|nor|without|unable|unconfirmed|unchecked|untested)\b|n['\u{2019}]t\b")
+            .expect("negation pattern")
+    });
+    note.split(['.', ';', '!', '?', '\n'])
+        .flat_map(|s| s.split(" but "))
+        .filter(|s| !s.trim().is_empty() && !neg.is_match(s))
+        .collect()
 }
 
 /// Whether a principal is a person (not the Orchestrator or a cancellation).
@@ -555,6 +747,9 @@ pub(crate) fn answers(conn: &Connection, wf: &WorkflowRow) -> Result<Answers> {
             r.get::<_, String>(3)?,
         ))
     })?;
+    static CONFIRM: OnceLock<Regex> = OnceLock::new();
+    let confirm =
+        CONFIRM.get_or_init(|| Regex::new(r"(?i)\bconfirm(?:s|ed)?\b").expect("confirm pattern"));
     let mut out = Answers::default();
     for row in rows {
         let (request, response, by, at) = row?;
@@ -567,26 +762,26 @@ pub(crate) fn answers(conn: &Connection, wf: &WorkflowRow) -> Result<Answers> {
             continue;
         }
         let note = response["feedback"].as_str().unwrap_or_default();
+        let said = affirmed(note);
         for id in request["criteria_missing"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
         {
-            if names_criterion(id, note) {
+            if said.iter().any(|s| names_criterion(id, s)) {
                 out.manual.push((id.to_owned(), by.clone(), at.clone()));
             }
         }
-        if note.to_ascii_lowercase().contains("confirm") {
+        if said.iter().any(|s| confirm.is_match(s)) {
             let revision = request["revision"].as_str().unwrap_or_default().to_owned();
-            for argv in request["needs_confirmation"]
+            for digest in request["needs_confirmation"]
                 .as_array()
                 .into_iter()
                 .flatten()
+                .filter_map(Value::as_str)
             {
-                if let Ok(argv) = serde_json::from_value::<Vec<String>>(argv.clone()) {
-                    out.confirmed.push((revision.clone(), argv));
-                }
+                out.confirmed.push((revision.clone(), digest.to_owned()));
             }
         }
     }
@@ -622,6 +817,8 @@ pub(crate) struct Inputs<'a> {
     pub ask: Vec<&'a str>,
     /// `git diff -U0 -M <base> <landed>`; `None` when it could not be read.
     pub diff: Option<&'a str>,
+    /// Files outside test paths that held tests at the base commit.
+    pub base_test_files: Vec<String>,
     pub answers: Answers,
     /// The named run commands and what became of each (`passed`, `failed`,
     /// `needs_confirmation`, `skipped`).
@@ -653,7 +850,7 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
         .unwrap_or_default();
     let need = required_new_tests(&texts);
     let allowed = removal_allowed(&texts);
-    let diff = inp.diff.map(test_diff);
+    let diff = inp.diff.map(|d| test_diff(d, &inp.base_test_files));
 
     let (tests_kept, test_count, acceptance, mut missing) = match (&diff, inp.landed) {
         (Some(d), true) => {
@@ -708,9 +905,11 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
             };
             let mut missing = Vec::new();
             for c in &criteria {
+                // A new test whose name names the criterion, in a suite that passed and
+                // whose runner reported the tests it ran.
                 let by_test = inp.tests_passed
-                    && inp.tests_counted != Some(0)
-                    && d.added_test_lines.iter().any(|l| names_criterion(&c.id, l));
+                    && inp.tests_counted.is_some_and(|n| n > 0)
+                    && d.added_cases.iter().any(|l| names_criterion(&c.id, l));
                 let by_hand = inp.answers.manual.iter().any(|(id, _, _)| *id == c.id);
                 if !by_test && !by_hand {
                     missing.push(c.id.clone());
@@ -750,6 +949,8 @@ pub(crate) fn evaluate(inp: &Inputs<'_>) -> Outcome {
         skipped()
     } else if inp.run_commands.iter().all(|r| r["state"] == "passed") {
         Ok(())
+    } else if inp.run_commands.iter().any(|r| r["state"] == "missing") {
+        Err("The run command the requirements name is missing from the landed change.".into())
     } else if inp
         .run_commands
         .iter()
@@ -823,20 +1024,6 @@ pub(crate) fn not_done_message(failed: &[String]) -> String {
     }
 }
 
-/// A command as it may be shown on the question: arguments that look like paths are hidden.
-fn shown(argv: &[String]) -> String {
-    argv.iter()
-        .map(|a| {
-            if a.contains('/') || a.contains('\\') {
-                "…".to_owned()
-            } else {
-                a.clone()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 /// Holds a run whose completion check did not pass: it waits for the person with a not-done
 /// question instead of completing. The thread, the events and the run's status say
 /// "Not done: <checks>". Returns the message.
@@ -854,7 +1041,14 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, check: &Value, now: &str) 
     let message = not_done_message(&failed);
     let evidence = check.get("verification").cloned().unwrap_or(Value::Null);
     let local = wf_local_evidence(tx, &wf.workflow_id)?;
-    let needs_confirmation = local["needs_confirmation"].clone();
+    // The question keeps the commands' digests only; the commands stay in the local evidence.
+    let needs_confirmation: Vec<String> = local["needs_confirmation"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| serde_json::from_value::<Vec<String>>(c.clone()).ok())
+        .map(|argv| argv_digest(&argv))
+        .collect();
     let criteria_missing = local["criteria_missing"].clone();
     let attempt: i64 = tx.query_row(
         "SELECT COUNT(*) FROM bookmarks WHERE workflow_id = ?1 AND gate = ?2 AND subject_id = ?3",
@@ -890,15 +1084,15 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, check: &Value, now: &str) 
             ids.join(", ")
         ));
     }
-    if let Some(cmds) = needs_confirmation.as_array().filter(|a| !a.is_empty()) {
-        let cmds: Vec<String> = cmds
-            .iter()
-            .filter_map(|c| serde_json::from_value::<Vec<String>>(c.clone()).ok())
-            .map(|c| format!("`{}`", shown(&c)))
-            .collect();
+    if !needs_confirmation.is_empty() {
+        let n = needs_confirmation.len();
+        let (s, are, them) = if n == 1 {
+            ("", "is", "it")
+        } else {
+            ("s", "are", "them")
+        };
         summary.push_str(&format!(
-            " These commands changed or are not confirmed yet: {}. Reply \"confirm\" to let Tamma run them.",
-            cmds.join(", ")
+            " {n} check or run command{s} changed in this change or {are} not confirmed yet; the run's details list {them}. Reply \"confirm\" to let Tamma run {them} for this commit."
         ));
     }
     let task = create_task(
@@ -952,9 +1146,12 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, check: &Value, now: &str) 
     .emit(tx)?;
     // A scheduled occurrence ends here, as not done (its schedule may run again).
     if let Some(occ) = &wf.occurrence_id {
+        // The run is bound to its occurrence here too: a synchronous dispatch that is held
+        // before it returns no longer finds the occurrence `claimed` to bind it.
         tx.execute(
-            "UPDATE occurrences SET state = 'not_done', updated_at = ?2 WHERE occurrence_id = ?1",
-            params![occ, now],
+            "UPDATE occurrences SET state = 'not_done', workflow_id = COALESCE(workflow_id, ?3),
+               updated_at = ?2 WHERE occurrence_id = ?1",
+            params![occ, now, wf.workflow_id],
         )?;
     }
     crate::orc::run_not_done(tx, wf, &message, now)?;
@@ -987,22 +1184,17 @@ pub(crate) fn release(
         return Ok(false);
     }
     if let Some(bm) = esc["user_escalation_bookmark"].as_str() {
-        tx.execute(
-            "UPDATE bookmarks SET closed_at = ?2, consumed_by = ?3, response = ?4
-             WHERE bookmark_id = ?1 AND closed_at IS NULL",
-            params![
-                bm,
-                now,
-                principal,
-                json!({"decision": "check_again", "by": principal}).to_string()
-            ],
+        crate::tasks::consume_bookmark(
+            tx,
+            bm,
+            principal,
+            &json!({"decision": "check_again", "by": principal}),
+            now,
         )?;
-        tx.execute(
-            "UPDATE tasks SET state = 'cancelled', revision = revision + 1, updated_at = ?2
-             WHERE bookmark_id = ?1 AND state = 'pending'",
-            params![bm, now],
-        )?;
+        crate::tasks::cancel_task_for_bookmark(tx, bm, now)?;
     }
+    // A passing result cached for this same commit and environment is reused unless the
+    // person asked to re-run the tests.
     let sql = if force_retest {
         "UPDATE workflows SET status = 'running', escalation = NULL, outputs = json_remove(outputs, '$.completion_check', '$.completion_test_cache'), updated_at = ?2 WHERE workflow_id = ?1"
     } else {
@@ -1094,6 +1286,11 @@ mod tests {
         assert_eq!(required_new_tests(&["Fix the paging bug."]), None);
         assert_eq!(required_new_tests(&["Add the test runner to CI"]), None);
         assert_eq!(required_new_tests(&["Add a test file for later"]), None);
+        assert_eq!(required_new_tests(&["Add tests to CI"]), None);
+        assert_eq!(
+            required_new_tests(&["add the tests into the pipeline"]),
+            None
+        );
     }
 
     #[test]
@@ -1102,6 +1299,10 @@ mod tests {
         assert!(removal_allowed(&["The old snapshot tests may be deleted."]));
         assert!(!removal_allowed(&["Do not remove any tests."]));
         assert!(!removal_allowed(&["Fix the export."]));
+        assert!(!removal_allowed(&[
+            "Remove old retry logic and update tests"
+        ]));
+        assert!(removal_allowed(&["Delete the old snapshot tests."]));
     }
 
     #[test]
@@ -1185,10 +1386,10 @@ mod tests {
             &["    #[test]", "    fn adds() { assert_eq!(add(1, 1), 2); }"],
             &[],
         );
-        let t = test_diff(&d);
+        let t = test_diff(&d, &[]);
         assert_eq!(t.added_tests, 1);
         let renamed = "diff --git a/tests/a.rs b/tests/b.rs\nsimilarity index 100%\nrename from tests/a.rs\nrename to tests/b.rs\n";
-        assert!(test_diff(renamed).deleted_test_files.is_empty());
+        assert!(test_diff(renamed, &[]).deleted_test_files.is_empty());
     }
 
     #[test]
@@ -1279,9 +1480,15 @@ mod tests {
         );
         assert!(named_run_scripts(&["Run `test`."], &scripts).is_empty());
         let base = package_scripts(Some(r#"{"scripts":{"deploy:local":"sh d.sh"}}"#));
-        assert!(script_unchanged(&base, &scripts, "deploy:local"));
+        let argv = |s: &str| -> Vec<String> { s.split(' ').map(str::to_owned).collect() };
+        assert!(!command_changed(
+            &argv("pnpm run deploy:local"),
+            &base,
+            &scripts,
+            &[]
+        ));
         assert!(
-            !script_unchanged(&base, &scripts, "smoke"),
+            command_changed(&argv("pnpm run smoke"), &base, &scripts, &[]),
             "new in this change"
         );
         assert_eq!(manager_for(&["pnpm-lock.yaml"], None), "pnpm");
@@ -1304,6 +1511,159 @@ mod tests {
             .clone()
             .unwrap_err()
             .contains("confirmation"));
+        // A named script the change deleted fails, it does not drop out of the gate.
+        inp.run_commands = vec![json!({"state": "missing"})];
+        assert!(check(&evaluate(&inp), "run_command")
+            .clone()
+            .unwrap_err()
+            .contains("missing"));
+    }
+
+    #[test]
+    fn a_check_runs_changed_code_when_its_script_args_or_files_changed() {
+        let argv = |s: &str| -> Vec<String> { s.split(' ').map(str::to_owned).collect() };
+        let base = package_scripts(Some(
+            r#"{"scripts":{"test":"vitest run","smoke":"node scripts/smoke.js"}}"#,
+        ));
+        let edited = package_scripts(Some(
+            r#"{"scripts":{"test":"exit 0","smoke":"node scripts/smoke.js"}}"#,
+        ));
+        let none: &[String] = &[];
+        // Extra arguments do not hide an edited script.
+        assert!(command_changed(
+            &argv("npm run test -- --ci"),
+            &base,
+            &edited,
+            none
+        ));
+        assert!(command_changed(&argv("npm test"), &base, &edited, none));
+        assert!(!command_changed(&argv("npm test"), &base, &base, none));
+        // An unchanged script entry that runs a file the change edited.
+        let smoke = ["scripts/smoke.js".to_owned()];
+        assert!(command_changed(
+            &argv("npm run smoke"),
+            &base,
+            &base,
+            &smoke
+        ));
+        // A command naming a changed file, and the package manager's settings.
+        assert!(command_changed(
+            &argv("node verify.js"),
+            &base,
+            &base,
+            &["verify.js".to_owned()]
+        ));
+        assert!(command_changed(
+            &argv("npm test"),
+            &base,
+            &base,
+            &[".npmrc".to_owned()]
+        ));
+        // Not a script and no changed file named: the pinned checks judge it.
+        assert!(!command_changed(
+            &argv("cargo test"),
+            &base,
+            &base,
+            &["src/lib.rs".to_owned()]
+        ));
+        assert!(!command_changed(&argv("yarn jest"), &base, &base, none));
+    }
+
+    #[test]
+    fn a_note_counts_only_what_it_says_affirmatively() {
+        assert!(affirmed("I did not check AC-1 and cannot confirm the script").is_empty());
+        assert!(affirmed("I haven't confirmed it.").is_empty());
+        let said = affirmed("I checked AC-2 by hand. I did not check AC-1.");
+        assert!(said.iter().any(|s| names_criterion("AC-2", s)));
+        assert!(!said.iter().any(|s| names_criterion("AC-1", s)));
+        assert_eq!(affirmed("Confirm, run it.").len(), 1);
+        assert_ne!(argv_digest(&["npm".into()]), argv_digest(&["pnpm".into()]));
+    }
+
+    #[test]
+    fn tests_are_matched_by_name_so_moves_and_unrelated_additions_do_not_count() {
+        // Moved to another file: neither removed nor new.
+        let moved = format!(
+            "{}{}",
+            diff(
+                "tests/a.rs",
+                false,
+                &[],
+                &["#[test]", "fn keeps_total() { assert!(t()); }"]
+            ),
+            diff(
+                "tests/b.rs",
+                false,
+                &["#[test]", "fn keeps_total() { assert!(t()); }"],
+                &[]
+            )
+        );
+        let t = test_diff(&moved, &[]);
+        assert_eq!((t.added_tests, t.removed_tests), (0, 0), "{t:?}");
+        // Moved in from a file outside the test paths: not new.
+        let moved_in = format!(
+            "{}{}",
+            diff("src/checks.js", false, &[], &["it('keeps total', () => {"]),
+            diff(
+                "tests/checks.test.js",
+                false,
+                &["it('keeps total', () => {"],
+                &[]
+            )
+        );
+        assert_eq!(test_diff(&moved_in, &[]).added_tests, 0);
+        // A new test elsewhere does not make up for a removed one.
+        let swapped = format!(
+            "{}{}",
+            diff("tests/a.rs", false, &[], &["#[test]", "fn old_case() {}"]),
+            diff("tests/b.rs", false, &["#[test]", "fn new_case() {}"], &[])
+        );
+        let t = test_diff(&swapped, &[]);
+        assert_eq!((t.added_tests, t.removed_tests), (1, 1), "{t:?}");
+        // The only assertion of an in-file Rust test dropped, its `#[test]` untouched.
+        let inline = diff(
+            "src/lib.rs",
+            false,
+            &[],
+            &["        assert_eq!(add(1, 1), 2);"],
+        );
+        assert_eq!(
+            test_diff(&inline, &[]).removed_assertions,
+            0,
+            "not known as a test file"
+        );
+        assert_eq!(
+            test_diff(&inline, &["src/lib.rs".to_owned()]).removed_assertions,
+            1
+        );
+    }
+
+    #[test]
+    fn a_criterion_needs_a_test_named_for_it_and_a_counted_run() {
+        // A comment naming the criterion is not a test of it.
+        let comment = diff(
+            "tests/export.rs",
+            false,
+            &["// AC-1 and AC-2", "#[test]", "fn unrelated() {}"],
+            &[],
+        );
+        let o = evaluate(&inputs(&comment, "Export", Some(DOC)));
+        assert_eq!(o.criteria_missing, ["AC-1", "AC-2"]);
+        // A runner that reported no count proves no test ran.
+        let named = diff(
+            "tests/export.rs",
+            false,
+            &[
+                "#[test]",
+                "fn ac1_downloads() {}",
+                "#[test]",
+                "fn ac2_admin() {}",
+            ],
+            &[],
+        );
+        let mut uncounted = inputs(&named, "Export", Some(DOC));
+        uncounted.tests_counted = None;
+        assert_eq!(evaluate(&uncounted).criteria_missing, ["AC-1", "AC-2"]);
     }
 
     #[test]
@@ -1341,6 +1701,5 @@ mod tests {
             not_done_message(&["tests_on_base".into(), "acceptance".into()]),
             "Not done: tests_on_base, acceptance"
         );
-        assert_eq!(shown(&["node".into(), "/home/dev/x.js".into()]), "node …");
     }
 }

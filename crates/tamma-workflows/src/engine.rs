@@ -2336,8 +2336,9 @@ impl Workflows {
     ) -> Result<()> {
         if let Some(occ) = &wf.occurrence_id {
             tx.execute(
-                "UPDATE occurrences SET state = ?2, updated_at = ?3 WHERE occurrence_id = ?1",
-                params![occ, state, now],
+                "UPDATE occurrences SET state = ?2, workflow_id = COALESCE(workflow_id, ?4),
+                   updated_at = ?3 WHERE occurrence_id = ?1",
+                params![occ, state, now, wf.workflow_id],
             )?;
         }
         Ok(())

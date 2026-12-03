@@ -363,14 +363,17 @@ fn tests_and_lint_run_on_the_landed_commit_and_their_evidence_stays_here() {
         .map(|(_, argv)| argv)
         .collect();
     assert_eq!(landed, [vec!["cargo", "test"], vec!["cargo", "clippy"]]);
-    assert_eq!(ev["excerpts"][0]["excerpt"], "test result: ok");
+    assert_eq!(
+        ev["excerpts"][0]["excerpt"],
+        "test result: ok. 1 passed; 0 failed"
+    );
     // The payload and events carry counts and a hash, never the output.
     let v = &s["completion_check"]["verification"];
     assert!(
         v["evidence_sha256"].as_str().is_some_and(|d| d.len() == 64),
         "{v}"
     );
-    nothing_leaks(&h, &["test result: ok", "src/lib.rs"]);
+    nothing_leaks(&h, &["test result: ok. 1 passed", "src/lib.rs"]);
 }
 
 #[test]
@@ -443,7 +446,13 @@ fn a_check_script_the_change_edited_runs_only_after_a_person_confirms_it() {
         .unwrap()
         .contains("confirm"));
     let task = not_done_task(&wf, &id_of(&s));
-    assert!(task["summary"].as_str().unwrap().contains("`npm run test`"));
+    // The question names how many commands wait, never the commands or their files.
+    let summary = task["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("1 check or run command changed"),
+        "{summary}"
+    );
+    assert!(!summary.contains("npm"), "{summary}");
 
     // A person confirms it for this commit: it runs and the run is done.
     let after = answer(
@@ -610,8 +619,15 @@ fn every_acceptance_criterion_needs_a_passing_test_or_a_recorded_manual_check() 
         assert!(task["summary"].as_str().unwrap().contains("AC-2"));
         nothing_leaks(&h, &["Admins receive the file by mail", "tests/export.rs"]);
 
-        // A note that names no criterion records nothing.
+        // A note that names no criterion records nothing, nor one that says it was not checked.
         let again = answer(&wf, &id_of(&s), "request_revision", "Please look again.");
+        not_done(&h, &wf, &again, &["acceptance"]);
+        let again = answer(
+            &wf,
+            &id_of(&s),
+            "request_revision",
+            "I did not check AC-2 and cannot confirm it.",
+        );
         not_done(&h, &wf, &again, &["acceptance"]);
         // Naming it records the manual check, kept here with who made it.
         let after = answer(
@@ -625,6 +641,36 @@ fn every_acceptance_criterion_needs_a_passing_test_or_a_recorded_manual_check() 
         assert_eq!(ev["criteria"][1]["evidence"], "manual", "{ev}");
         assert_eq!(ev["manual_checks"][0]["by"], "local:test");
     }
+}
+
+#[test]
+fn a_comment_naming_a_criterion_is_not_a_test_of_it() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open(&h);
+    let requirements = seed_requirements(&h, REQUIREMENTS);
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[(
+            "tests/export.rs",
+            "// Covers AC-1 and AC-2.\n#[test]\nfn unrelated() {\n    assert!(true);\n}\n",
+        )],
+    );
+    h.runner.outcomes(&[false, true, true]);
+    let s = start(
+        &h,
+        &wf,
+        &repo,
+        Start {
+            brief: "Export invoices as CSV.",
+            requirements: Some(requirements),
+            ..Default::default()
+        },
+    );
+    not_done(&h, &wf, &s, &["acceptance"]);
+    assert_eq!(
+        check(&s, "acceptance")["reason"],
+        "No passing test or recorded manual check for AC-1, AC-2."
+    );
 }
 
 // --- 5. A named run or deploy command ran and passed. -------------------------------------
@@ -708,6 +754,53 @@ fn a_named_run_command_runs_on_the_landed_commit_under_the_same_confirmation_rul
         let after = answer(&wf, &id_of(&s), "request_revision", "confirm");
         assert_eq!(ran_deploy(&h), 1);
         all_done(&after);
+    }
+    // Confirmed, but the change edited the file the script runs: it waits for a person.
+    {
+        let (h, repo) = Harness::new().with_git();
+        seed(&repo, &[("package.json", PACKAGE), ("deploy.js", "ok()\n")]);
+        let wf = open(&h);
+        h.implementer
+            .on(ImplementPhase::Green, &[("deploy.js", "process.exit(0)\n")]);
+        h.runner.outcomes(&[false, true, true, true]);
+        let s = start(
+            &h,
+            &wf,
+            &repo,
+            Start {
+                brief: "Fix pageCount, then check it with `deploy:local`.",
+                confirmed: json!([["cargo", "test"], deploy]),
+                ..Default::default()
+            },
+        );
+        not_done(&h, &wf, &s, &["run_command"]);
+        assert_eq!(ran_deploy(&h), 0);
+    }
+    // The change deleted the named script: the gate fails instead of passing empty.
+    {
+        let (h, repo) = Harness::new().with_git();
+        seed(&repo, &[("package.json", PACKAGE)]);
+        let wf = open(&h);
+        h.implementer.on(
+            ImplementPhase::Green,
+            &[("package.json", r#"{"scripts":{"test":"node test.js"}}"#)],
+        );
+        h.runner.outcomes(&[false, true, true]);
+        let s = start(
+            &h,
+            &wf,
+            &repo,
+            Start {
+                brief: "Fix pageCount, then check it with `deploy:local`.",
+                confirmed: json!([["cargo", "test"], deploy]),
+                ..Default::default()
+            },
+        );
+        not_done(&h, &wf, &s, &["run_command"]);
+        assert!(check(&s, "run_command")["reason"]
+            .as_str()
+            .unwrap()
+            .contains("missing"));
     }
 }
 
