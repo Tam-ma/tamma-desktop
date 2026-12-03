@@ -58,6 +58,7 @@ export class DemoBrain {
   private deviceId = "dev-demo0c0ffee";
   private deviceGen = 1;
   private registered = false;
+  private engine: "full" | "lite" = "full";
   private signedIn = true;
   private login: DemoLogin | null = null;
   private polls = 0;
@@ -83,6 +84,9 @@ export class DemoBrain {
       signed_in: this.signedIn,
       email: this.signedIn ? "demo@tamma.dev" : null,
       seat_tier: this.signedIn ? "pro" : "free",
+      engine: this.signedIn ? this.engine : "lite",
+      engine_choice: this.engine,
+      engine_choosable: this.signedIn,
       tamma_ai_entitled: this.signedIn,
       seat_refreshable: this.signedIn,
       auth_url: DEMO_AUTH_URL,
@@ -149,6 +153,7 @@ export class DemoBrain {
         return { accepted: true };
       case "brain_configure":
         if (op.tamma_ai_enabled !== undefined) this.enabled = op.tamma_ai_enabled;
+        if (op.engine !== undefined) this.engine = op.engine;
         return this.status();
       case "brain_device_register":
         if (!this.enabled) throw new TransportError("ENTITLEMENT.TAMMA_AI_REQUIRED", "Tamma AI is off");

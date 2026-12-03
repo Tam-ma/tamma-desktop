@@ -72,6 +72,28 @@
       <dt class="text-muted">{i18n.t("tammaAi.registered")}</dt>
       <dd data-testid="tamma-ai-registered">{st.registered ? i18n.t("tammaAi.yes") : i18n.t("tammaAi.no")}</dd>
     </dl>
+    {#if paid}
+      <!-- The engine a paid seat's new runs use; a free seat always uses Lite. -->
+      {@const choosable = st.engineChoosable}
+      <div class="flex flex-col gap-1.5" data-testid="tamma-ai-engine" data-engine={st.engine} data-choice={st.engineChoice}>
+        <span id="prefs-tamma-ai-engine" class="text-xs text-muted">{i18n.t("tammaAi.engine")}</span>
+        <div class="seg self-start" role="radiogroup" aria-labelledby="prefs-tamma-ai-engine">
+          {#each ["full", "lite"] as const as engine (engine)}
+            <button
+              type="button"
+              role="radio"
+              aria-checked={choosable ? st.engineChoice === engine : st.engine === engine}
+              disabled={!choosable || tammaAi.busy}
+              onclick={() => tammaAi.setEngine(engine)}
+              data-testid={`tamma-ai-engine-${engine}`}>{i18n.t(`tammaAi.engine.${engine}`)}</button
+            >
+          {/each}
+        </div>
+        <p class="text-xs text-muted" data-testid="tamma-ai-engine-note">
+          {#if choosable}{i18n.t("tammaAi.engine.body")}{:else if st.signedIn}{i18n.t("tammaAi.engine.freeOnly")}{:else}{i18n.t("tammaAi.engine.signedOut")}{/if}
+        </p>
+      </div>
+    {/if}
     <!-- Technical identifiers: useful for support and self-hosting, out of the way otherwise. -->
     <details class="text-xs" data-testid="tamma-ai-advanced">
       <summary class="cursor-pointer select-none text-muted" aria-label={i18n.t("tammaAi.advanced")} data-testid="tamma-ai-advanced-toggle">{i18n.t("tammaAi.advanced")}</summary>

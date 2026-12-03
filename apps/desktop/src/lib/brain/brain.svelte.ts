@@ -14,7 +14,7 @@ import { toTransportError } from "../ipc/transport";
 import { daemon } from "../stores/daemon.svelte";
 import { rolesPrompt } from "../stores/rolesPrompt.svelte";
 import { ui } from "../stores/ui.svelte";
-import { guidanceFor, normalizeBrainLogin, normalizeBrainRun, normalizeBrainStatus, normalizeBrainWaits, type BrainGuidance, type BrainLogin, type BrainRun, type BrainStatus, type BrainWait } from "./tamma-ai";
+import { guidanceFor, normalizeBrainLogin, normalizeBrainRun, normalizeBrainStatus, normalizeBrainWaits, type BrainEngine, type BrainGuidance, type BrainLogin, type BrainRun, type BrainStatus, type BrainWait } from "./tamma-ai";
 
 /** Label sent with a sign-in started from the Desktop. */
 const DESKTOP_LABEL = "Tamma Desktop";
@@ -92,6 +92,11 @@ class TammaAiStore {
 
   async setEnabled(on: boolean): Promise<void> {
     await this.act({ op: "brain_configure", tamma_ai_enabled: on });
+  }
+
+  /** A paid seat's engine for new runs (tammad registers this computer for it if needed). */
+  async setEngine(engine: BrainEngine): Promise<void> {
+    await this.act({ op: "brain_configure", engine });
   }
 
   async register(acceptNotice = false): Promise<void> {

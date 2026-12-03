@@ -29,6 +29,9 @@ export interface BrainLogin {
 
 export type SeatTier = "free" | "pro" | "team" | "enterprise";
 
+/** A Tamma AI engine: the full Brain, or Tamma AI Lite. */
+export type BrainEngine = "full" | "lite";
+
 export interface BrainStatus {
   mode: BrainMode;
   enabled: boolean;
@@ -40,6 +43,12 @@ export interface BrainStatus {
   signedIn: boolean;
   email?: string | null;
   seatTier: SeatTier;
+  /** The engine new runs use (a free seat: always Lite). */
+  engine: BrainEngine;
+  /** A paid seat's choice (`full` by default). */
+  engineChoice: BrainEngine;
+  /** Whether the choice applies: a paid seat, signed in. */
+  engineChoosable: boolean;
   /** Whether the signed-in seat includes Tamma AI. */
   entitled: boolean;
   /** Identity portal origin (safe link or empty). */
@@ -166,6 +175,10 @@ const SEAT_TIERS = new Set<string>(["free", "pro", "team", "enterprise"]);
 const LOGIN_STATES = new Set<string>(["pending", "completed", "denied", "expired", "failed", "cancelled"]);
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
+function engineOf(v: unknown): BrainEngine | null {
+  return v === "full" || v === "lite" ? v : null;
+}
+
 function tierOf(v: unknown): SeatTier | null {
   return typeof v === "string" && SEAT_TIERS.has(v) ? (v as SeatTier) : null;
 }
@@ -279,6 +292,9 @@ export function normalizeBrainStatus(v: unknown): BrainStatus {
     signedIn,
     email: signedIn && email && email.includes("@") && email.length <= 254 ? email.trim() : null,
     seatTier: tierOf(o["seat_tier"]) ?? "free",
+    engine: engineOf(o["engine"]) ?? "full",
+    engineChoice: engineOf(o["engine_choice"]) ?? "full",
+    engineChoosable: signedIn && b(o["engine_choosable"]),
     entitled: signedIn && b(o["tamma_ai_entitled"]),
     authUrl: safeLink(o["auth_url"]) ? s(o["auth_url"]) : "",
     activeLogin: normalizeBrainLogin(o["active_login"]),

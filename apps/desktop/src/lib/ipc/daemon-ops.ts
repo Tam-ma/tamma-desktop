@@ -243,7 +243,7 @@ export type DaemonOp =
   // server-side `workflow_id` plus issue fields only — never a workflow definition.
   | { op: "brain_status" }
   | { op: "brain_workflow_consent" }
-  | { op: "brain_configure"; tamma_ai_enabled?: boolean }
+  | { op: "brain_configure"; tamma_ai_enabled?: boolean; engine?: "full" | "lite" }
   | { op: "brain_device_register"; label?: string }
   | { op: "brain_device_revoke"; device_id?: string }
   | { op: "brain_run_start"; workflow_id: string; title: string; summary?: string; labels?: string[]; language?: string }
