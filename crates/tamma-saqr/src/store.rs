@@ -120,6 +120,8 @@ pub(crate) fn open(path: &Path) -> Result<Connection> {
     )?;
     ensure_column(&conn, "pairing_requests", "remote_host_id", "TEXT")?;
     ensure_column(&conn, "pairing_requests", "account_subject", "TEXT")?;
+    // SHA-256 of method + canonical params; null on rows written before it existed.
+    ensure_column(&conn, "receipts", "request_digest", "TEXT")?;
     Ok(conn)
 }
 

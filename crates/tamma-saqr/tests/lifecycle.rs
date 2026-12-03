@@ -916,3 +916,47 @@ fn a_duplicate_arriving_mid_run_waits_and_never_runs_twice() {
         "at-most-once execution"
     );
 }
+
+#[test]
+fn a_reused_command_id_with_a_different_body_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path());
+    let phone = DeviceKeys::generate();
+    h.pair(&phone);
+    let mut s = h.session(&phone).unwrap();
+    let id = cid();
+    let first = h.send_text(&mut s, "orc.prompt", &id, "ship it").unwrap();
+    assert_eq!(first["duplicate"], json!(false));
+    // A retry of the same command is a duplicate.
+    let retry = h.send_text(&mut s, "orc.prompt", &id, "ship it").unwrap();
+    assert_eq!(retry["duplicate"], json!(true));
+    // The same id with another body, or another method, is refused, not answered with the
+    // first receipt.
+    assert_eq!(
+        h.send_text(&mut s, "orc.prompt", &id, "delete it")
+            .err()
+            .map(|e| e.code),
+        Some(codes::COMMAND_ID_REUSED)
+    );
+    assert_eq!(
+        h.send_text(&mut s, "orc.steer", &id, "ship it")
+            .err()
+            .map(|e| e.code),
+        Some(codes::COMMAND_ID_REUSED)
+    );
+    // A held copy of the original still dedupes.
+    let held = s
+        .seal_offline(
+            "orc.prompt",
+            json!({"text": "ship it"}),
+            &id,
+            h.now(),
+            60_000,
+        )
+        .unwrap();
+    let r = h
+        .call("remote.envelope.ingest", json!({"frame": b64url(&held)}))
+        .unwrap();
+    assert_eq!(r["duplicate"], json!(true));
+    assert_eq!(h.recorder.commands.lock().unwrap().len(), 1);
+}
