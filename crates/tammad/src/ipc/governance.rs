@@ -204,6 +204,10 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
             Some("answer Tamma's requirements questions")
         }
         "requirements.cancel" => Some("cancel gathering requirements"),
+        // A debugging or coding run's questions (could not reproduce, no root cause, intake):
+        // only the person answers them or stops the run; an agent never answers its own wait.
+        "devruns.respond" => Some("answer Tamma's debugging questions"),
+        "devruns.cancel" => Some("cancel a debugging or coding run"),
         "brain.configure" => Some("change Tamma AI service configuration"),
         "remote.config.set" => Some("change remote access settings"),
         "device.pair.start" => Some("start device pairing"),
@@ -518,7 +522,8 @@ fn unattended_answer_allowed(state: &ServerState, method: &str, raw: Option<&Val
             | "provider.turn.approval.respond"
             | "task.respond"
             | "requirements.respond"
-            | "requirements.route" => true,
+            | "requirements.route"
+            | "devruns.respond" => true,
             // `tamma unattended approve-start`: exactly what Desktop's "Start" sends.
             "orc.approve_start" => {
                 only_keys(raw, &["project_id", "proposal_id"])

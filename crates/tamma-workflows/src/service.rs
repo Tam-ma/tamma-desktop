@@ -104,6 +104,8 @@ pub struct Ports {
     pub agent_pids: tamma_core::agent_pids::AgentPidRegistry,
     /// Runs the requirements stages' model turns (`product_owner` cells).
     pub requirements: Arc<dyn crate::requirements::stages::RequirementsModel>,
+    /// Runs debug and coding stage turns. `None`: implement stages keep their own loop.
+    pub dev_agent: Option<Arc<dyn crate::devruns::stages::DevAgent>>,
 }
 
 impl Ports {
@@ -120,6 +122,7 @@ impl Ports {
             native: None,
             agent_pids,
             requirements: Arc::new(crate::requirements::stages::UnavailableRequirementsModel),
+            dev_agent: None,
         }
     }
 }
@@ -191,6 +194,8 @@ pub struct WorkflowsConfig {
     pub resume_on_recover: bool,
     /// The requirements stage in front of work requests.
     pub requirements: crate::requirements::RequirementsConfig,
+    /// Debug and coding runs behind implement stages.
+    pub devruns: crate::devruns::DevRunsConfig,
 }
 
 impl WorkflowsConfig {
@@ -203,6 +208,7 @@ impl WorkflowsConfig {
             limits: Limits::default(),
             resume_on_recover: true,
             requirements: crate::requirements::RequirementsConfig::default(),
+            devruns: crate::devruns::DevRunsConfig::default(),
         }
     }
 
@@ -249,6 +255,9 @@ pub trait CloudPlanner: Send + Sync {
     }
 }
 
+/// What a cancelled debug or coding run wakes: (the work run, the coding run of a hand-off).
+pub(crate) type WakeTargets = (Option<String>, Option<String>);
+
 /// The workflow runtime.
 pub struct Workflows {
     conn: Mutex<Connection>,
@@ -259,6 +268,9 @@ pub struct Workflows {
     pub(crate) driving: Mutex<HashMap<String, bool>>,
     /// Signalled whenever a driver releases its claim (synchronous callers wait on it).
     pub(crate) drive_done: Condvar,
+    /// Cancelled debug and coding runs whose waiter wakes once the run's driver stops: the
+    /// driver's run id → (the work run, the coding run) to wake. Changed only under `driving`.
+    pub(crate) devrun_wake_on_exit: Mutex<HashMap<String, WakeTargets>>,
     pub(crate) project_folder: Mutex<Option<ProjectFolder>>,
     /// The folder of a project that is still registered (no fallback to past runs).
     pub(crate) registered_project: Mutex<Option<ProjectFolder>>,
@@ -279,6 +291,8 @@ pub struct Workflows {
     pub(crate) peer_transport: Mutex<Arc<dyn crate::orc::peer::PeerTransport>>,
     /// The Brain's `desktop-requirements` backend (installed by the host when signed in).
     pub(crate) requirements_brain: Mutex<Option<Arc<dyn crate::requirements::RequirementsBackend>>>,
+    /// The Brain's `desktop-debug` and `desktop-coding` backends (installed when signed in).
+    pub(crate) dev_brain: Mutex<Vec<Arc<dyn crate::devruns::DevBackend>>>,
 }
 
 impl std::fmt::Debug for Workflows {
@@ -304,6 +318,7 @@ impl Workflows {
             cfg,
             driving: Mutex::new(HashMap::new()),
             drive_done: Condvar::new(),
+            devrun_wake_on_exit: Mutex::new(HashMap::new()),
             project_config: Mutex::new(None),
             role_prompts: Mutex::new(None),
             project_folder: Mutex::new(None),
@@ -320,6 +335,7 @@ impl Workflows {
                 crate::orc::peer::LocalOnlyPeerTransport::default(),
             )),
             requirements_brain: Mutex::new(None),
+            dev_brain: Mutex::new(Vec::new()),
         })
     }
 
@@ -590,6 +606,17 @@ impl Workflows {
         } else {
             0
         };
+        let devruns = if self.cfg.resume_on_recover {
+            match self.devruns_resume(serde_json::json!({})) {
+                Ok(v) => v["runs"].as_array().map_or(0, Vec::len),
+                Err(e) => {
+                    tracing::warn!(error = %e, "devruns resume failed");
+                    0
+                }
+            }
+        } else {
+            0
+        };
         if self.cfg.resume_on_recover {
             for wf in self.running_workflows()? {
                 match self.drive(&wf) {
@@ -611,6 +638,7 @@ impl Workflows {
             "wakes_redelivered": wakes,
             "resumed": resumed,
             "requirements_open": requirements,
+            "devruns_open": devruns,
         }))
     }
 }

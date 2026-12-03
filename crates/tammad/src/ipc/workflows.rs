@@ -20,6 +20,7 @@
 //! | `schedule.create` / `list` / `pause` / `resume` / `run_now` / `history` / `trigger` | D4-6 schedule ledger |
 //! | `repo.hygiene.status` / `run` / `proposal` / `keep` / `replaced` | The `repo-hygiene` check; only `proposal` names files, and only on this computer |
 //! | `requirements.list` / `get` / `resume` / `respond` / `route` / `cancel` | The requirements stage in front of work: ongoing runs, answers, restart, cancel (only the person answers) |
+//! | `devruns.list` / `get` / `resume` / `respond` / `cancel` | Debugging and test-first coding runs behind implement stages: the hunt or the change, the waits, restart, cancel (only the person answers) |
 
 use std::sync::Arc;
 
@@ -41,6 +42,7 @@ pub(crate) const PREFIXES: &[&str] = &[
     "schedule.",
     "repo.hygiene.",
     "requirements.",
+    "devruns.",
 ];
 
 pub(crate) fn handles(method: &str) -> bool {
@@ -112,6 +114,11 @@ pub(super) fn call(
         "requirements.respond" => wf.requirements_respond(raw, principal),
         "requirements.route" => wf.requirements_route(raw, principal),
         "requirements.cancel" => wf.requirements_cancel(raw, principal),
+        "devruns.list" => wf.devruns_list(raw),
+        "devruns.get" => wf.devruns_get(raw),
+        "devruns.resume" => wf.devruns_resume(raw),
+        "devruns.respond" => wf.devruns_respond(raw, principal),
+        "devruns.cancel" => wf.devruns_cancel(raw, principal),
         other => Err(WorkflowError::new(
             ErrorCode::MethodNotFound,
             format!("unknown method `{other}`"),

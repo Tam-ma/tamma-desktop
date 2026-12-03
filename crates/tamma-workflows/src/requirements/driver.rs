@@ -96,12 +96,12 @@ pub(crate) fn project_thread(project_id: &str) -> String {
 
 /// A salted, one-way id for the server: the same local id always maps to the same wire id,
 /// and the wire id says nothing about the local one (`t-…`, `p-…`, `r-…`).
-fn wire_id(salt: &str, kind: &str, value: &str) -> String {
+pub(crate) fn wire_id(salt: &str, kind: &str, value: &str) -> String {
     let digest = stages::sha256_hex(format!("{salt}\n{kind}\n{value}").as_bytes());
     format!("{kind}-{}", &digest[..32])
 }
 
-fn salt(conn: &Connection) -> Result<String> {
+pub(crate) fn salt(conn: &Connection) -> Result<String> {
     const KEY: &str = "requirements.salt";
     let read = |c: &Connection| -> Result<Option<String>> {
         Ok(
@@ -201,7 +201,7 @@ struct RouteParams {
 
 /// Principals that are never the person: Tamma itself, schedules and agents. They cannot
 /// answer a requirements question (an agent never answers its own `await_human`).
-fn is_agent_principal(principal: &str) -> bool {
+pub(crate) fn is_agent_principal(principal: &str) -> bool {
     crate::orc::parse_principal(principal).is_some()
         || ["schedule:", "agent:", "requirements", "tamma:"]
             .iter()
