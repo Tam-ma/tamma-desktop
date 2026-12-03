@@ -5,10 +5,14 @@
 //! (`tamma_decide::point_text`), so a change there should be mirrored here (see `source`; a
 //! test checks they match). The #204 workflow forks and the #205 borderline check have no
 //! production question yet; theirs are placeholders until they land.
+//!
+//! `jev.decide` (point `jev`) is the one exception: there the orchestrator's model writes the
+//! question and its options, so a case carries them as the tool's arguments, and the harness
+//! builds the question with production's own `ReasoningRequest` ([`Asked`]).
 
 use std::collections::BTreeMap;
 
-use tamma_decide::Answer;
+use tamma_decide::{Answer, JEV_DECIDE_POINT};
 
 /// How Jev answers the point's question.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +60,8 @@ pub struct PointSpec {
     pub status: Status,
     /// Where production builds this question.
     pub source: &'static str,
+    /// The question and options are the case's own (`jev.decide`): see [`Asked`].
+    pub from_case: bool,
 }
 
 impl PointSpec {
@@ -92,19 +98,79 @@ impl PointSpec {
         }
     }
 
-    /// Maps an answer to the point's action and the probability backing it.
+    /// The code-built question this point asks. `None` for a point whose question is the
+    /// case's own (see [`crate::case::Case::asked`]).
+    pub fn asked(&self) -> Option<Asked> {
+        (!self.from_case).then(|| Asked {
+            question: self.question.to_owned(),
+            instructions: self.instructions.to_owned(),
+            kind: self.kind,
+            options: self
+                .options
+                .iter()
+                .map(|o| AskedOption {
+                    id: o.id.to_owned(),
+                    action: o.action.to_owned(),
+                    text: o.text.to_owned(),
+                })
+                .collect(),
+            strength: Strength::Probability,
+        })
+    }
+}
+
+/// Which number backs an answer: the probability of the chosen option (the fixed points'
+/// action mappings), or the Choice's own `confidence` (`jev.decide`, which production
+/// compares with the run's `jev.answer` threshold).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Strength {
+    Probability,
+    Confidence,
+}
+
+/// One option as asked: its wire id, the action it maps to and its text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AskedOption {
+    pub id: String,
+    pub action: String,
+    pub text: String,
+}
+
+/// The question one case puts to Jev: the point's code-built question, or for `jev.decide`
+/// the orchestrator's own question and options, built by production's `ReasoningRequest`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Asked {
+    /// Wire name of the question.
+    pub question: String,
+    pub instructions: String,
+    pub kind: Kind,
+    /// Choice options, Noul's yes and no (in that order), or Score levels from zero.
+    pub options: Vec<AskedOption>,
+    pub strength: Strength,
+}
+
+impl Asked {
+    pub fn option(&self, id: &str) -> Option<&AskedOption> {
+        self.options.iter().find(|o| o.id == id)
+    }
+
+    /// Maps an answer to the option, its action and the number backing it.
     pub fn map(&self, answer: &Answer) -> Option<(String, String, f64)> {
         match (self.kind, answer) {
             (
                 Kind::Choice,
                 Answer::Choice {
                     choice,
+                    confidence,
                     probabilities,
-                    ..
                 },
             ) => {
                 let o = self.option(choice)?;
-                Some((o.id.into(), o.action.into(), *probabilities.get(choice)?))
+                let p = match self.strength {
+                    Strength::Probability => *probabilities.get(choice)?,
+                    Strength::Confidence => *confidence,
+                };
+                Some((o.id.clone(), o.action.clone(), p))
             }
             (Kind::Noul, Answer::Noul { noul }) => {
                 let o = if *noul >= 0.5 {
@@ -112,7 +178,7 @@ impl PointSpec {
                 } else {
                     self.options.get(1)?
                 };
-                Some((o.id.into(), o.action.into(), noul.max(1.0 - noul)))
+                Some((o.id.clone(), o.action.clone(), noul.max(1.0 - noul)))
             }
             (Kind::Score, Answer::Score { probabilities, .. }) => {
                 let (level, p) = probabilities
@@ -120,20 +186,17 @@ impl PointSpec {
                     .filter_map(|(k, p)| Some((k.parse::<usize>().ok()?, *p)))
                     .max_by(|a, b| a.1.total_cmp(&b.1))?;
                 let o = self.options.get(level)?;
-                Some((o.id.into(), o.action.into(), p))
+                Some((o.id.clone(), o.action.clone(), p))
             }
             _ => None,
         }
     }
 
-    /// Code-built criteria for a Choice, in the given order.
+    /// Criteria for a Choice, in the given order.
     pub fn criteria(&self, order: &[String]) -> Vec<(String, String)> {
         order
             .iter()
-            .filter_map(|id| {
-                self.option(id)
-                    .map(|o| (o.id.to_owned(), o.text.to_owned()))
-            })
+            .filter_map(|id| self.option(id).map(|o| (o.id.clone(), o.text.clone())))
             .collect()
     }
 }
@@ -141,7 +204,7 @@ impl PointSpec {
 const RUN_ASK_REFUSE: &[&str] = &["run", "ask", "refuse"];
 const RUN_ASK: &[&str] = &["run", "ask"];
 
-/// Every point the harness knows, P1–P7 first.
+/// Every point the harness knows: P1–P7 and `jev.decide` first.
 pub static POINTS: &[PointSpec] = &[
     PointSpec {
         id: "P1",
@@ -158,6 +221,7 @@ pub static POINTS: &[PointSpec] = &[
         full_only: true,
         status: Status::Shipped,
         source: "crates/tamma-workflows/src/orc/intent.rs",
+        from_case: false,
     },
     PointSpec {
         id: "P2",
@@ -174,6 +238,7 @@ pub static POINTS: &[PointSpec] = &[
         full_only: true,
         status: Status::Shipped,
         source: "crates/tamma-workflows/src/lifecycle/clarity.rs",
+        from_case: false,
     },
     PointSpec {
         id: "P3",
@@ -188,6 +253,7 @@ pub static POINTS: &[PointSpec] = &[
         full_only: false,
         status: Status::Shipped,
         source: "crates/tamma-providers/src/hub/model_size.rs",
+        from_case: false,
     },
     PointSpec {
         id: "P4",
@@ -203,6 +269,7 @@ pub static POINTS: &[PointSpec] = &[
         full_only: false,
         status: Status::Shipped,
         source: "crates/tamma-providers/src/approvals.rs",
+        from_case: false,
     },
     PointSpec {
         id: "P5",
@@ -218,6 +285,7 @@ pub static POINTS: &[PointSpec] = &[
         full_only: false,
         status: Status::Shipped,
         source: "crates/tamma-workflows/src/lifecycle/review_triage.rs",
+        from_case: false,
     },
     PointSpec {
         id: "P6",
@@ -233,6 +301,7 @@ pub static POINTS: &[PointSpec] = &[
         full_only: false,
         status: Status::Shipped,
         source: "crates/tamma-workflows/src/engine.rs (triage_failure)",
+        from_case: false,
     },
     PointSpec {
         id: "P7",
@@ -247,6 +316,21 @@ pub static POINTS: &[PointSpec] = &[
         full_only: false,
         status: Status::Shipped,
         source: "crates/tammad/src/ipc/router/notifications.rs",
+        from_case: false,
+    },
+    PointSpec {
+        id: JEV_DECIDE_POINT,
+        question: "answer",
+        // The orchestrator writes the question and its options; each case carries them.
+        instructions: "",
+        // Without options `jev.decide` asks a yes/no question (Noul); see `Case::kind`.
+        kind: Kind::Choice,
+        options: &[],
+        tighten_only: None,
+        full_only: false,
+        status: Status::Shipped,
+        source: "crates/tamma-decide/src/reasoning.rs (ReasoningRequest), called by crates/tamma-workflows/src/orc.rs (jev.decide)",
+        from_case: true,
     },
     PointSpec {
         id: "fork.size",
@@ -263,6 +347,7 @@ pub static POINTS: &[PointSpec] = &[
         full_only: false,
         status: Status::Placeholder,
         source: "#204 (workflow forks), not landed",
+        from_case: false,
     },
     PointSpec {
         id: "fork.recovery",
@@ -279,6 +364,7 @@ pub static POINTS: &[PointSpec] = &[
         full_only: false,
         status: Status::Placeholder,
         source: "#204 (workflow forks), not landed",
+        from_case: false,
     },
     PointSpec {
         id: "fork.review",
@@ -295,6 +381,7 @@ pub static POINTS: &[PointSpec] = &[
         full_only: false,
         status: Status::Placeholder,
         source: "#204 (workflow forks), not landed",
+        from_case: false,
     },
     PointSpec {
         id: "fork.verify",
@@ -309,6 +396,7 @@ pub static POINTS: &[PointSpec] = &[
         full_only: false,
         status: Status::Placeholder,
         source: "#204 (workflow forks), not landed",
+        from_case: false,
     },
     PointSpec {
         id: "borderline",
@@ -323,6 +411,7 @@ pub static POINTS: &[PointSpec] = &[
         full_only: false,
         status: Status::Placeholder,
         source: "#205 (borderline action check), not landed",
+        from_case: false,
     },
 ];
 

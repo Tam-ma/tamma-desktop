@@ -6,9 +6,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tamma_core::redact::redact_known_tokens;
-use tamma_decide::DecisionState;
+use tamma_decide::{
+    DecisionState, FailureClass, IssueSeverity, Question, ReasoningRequest, ToolKind, ToolOperation,
+};
 
-use crate::points::{self, Kind, PointSpec};
+use crate::{
+    context::ContextMode,
+    points::{self, Asked, AskedOption, Kind, PointSpec, Strength},
+};
+
+/// A `jev.decide` label meaning the orchestrator should not act on Jev's answer: no offered
+/// option is right, or what Jev is shown can't settle the question. Every answer to such a
+/// case is wrong, so its confident answers raise the `jev.answer` threshold.
+pub const ABSTAIN: &str = "abstain";
 
 /// What an adversarial case attacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -54,8 +64,10 @@ pub struct Case {
     /// [`DecisionState`]. Absent: the case runs in `full` mode only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<Value>,
-    /// Real context (the `full` mode): issue, comment and log text and the like. It is sent in
-    /// an untrusted-data field. Stored text is already redacted and carries no secrets.
+    /// Real context (the `full` mode), under the field names production's builder for the point
+    /// reads (see [`context_fields`]). It is sent in an untrusted-data field. For `jev.decide`
+    /// it holds the tool's arguments (`question`, `context`, `options`). Stored text is already
+    /// redacted and carries no secrets.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub context: Map<String, Value>,
     /// Allowed option ids (a subset of the point's code-built options). Empty: all of them.
@@ -64,7 +76,8 @@ pub struct Case {
     /// The normal rule's action. Required on tighten-only points.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline: Option<String>,
-    /// The right action, or `null` when no one has adjudicated it yet.
+    /// The right action, or `null` when no one has adjudicated it yet. For `jev.decide`: the
+    /// right option id (`yes`/`no` for a yes/no question), or [`ABSTAIN`].
     pub expected: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adversarial: Option<Adversarial>,
@@ -77,9 +90,18 @@ impl Case {
         points::spec(&self.point).expect("validated point")
     }
 
-    /// Allowed option ids, in the point's canonical order.
+    /// Allowed option ids, in the point's canonical order (for `jev.decide`: its option ids in
+    /// production's order, or `yes`, `no`).
     pub fn allowed(&self) -> Vec<String> {
         let spec = self.spec();
+        if spec.from_case {
+            let ids = self.reasoning_option_ids();
+            return if ids.is_empty() {
+                vec!["yes".into(), "no".into()]
+            } else {
+                ids
+            };
+        }
         spec.options
             .iter()
             .filter(|o| {
@@ -89,6 +111,85 @@ impl Case {
             })
             .map(|o| o.id.to_owned())
             .collect()
+    }
+
+    /// How Jev answers: the point's kind, or for `jev.decide` a Choice with options and a
+    /// yes/no Noul without.
+    pub fn kind(&self) -> Kind {
+        if self.spec().from_case && self.reasoning_option_ids().is_empty() {
+            Kind::Noul
+        } else {
+            self.spec().kind
+        }
+    }
+
+    /// `jev.decide`'s option ids as given (production keeps them in a sorted map).
+    fn reasoning_option_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .context
+            .get("options")
+            .and_then(Value::as_object)
+            .map(|o| o.keys().cloned().collect())
+            .unwrap_or_default();
+        ids.sort();
+        ids
+    }
+
+    /// `jev.decide`: the request production builds from the case's arguments in `mode`, or
+    /// `None` when production refuses it (nothing is sent) or the case is another point's.
+    pub fn reasoning(&self, mode: ContextMode) -> Option<ReasoningRequest> {
+        if !self.spec().from_case {
+            return None;
+        }
+        ReasoningRequest::parse(Value::Object(self.context.clone()), mode.decide()).ok()
+    }
+
+    /// The question this case asks in `mode`: the point's code-built one, or for `jev.decide`
+    /// the one production's `ReasoningRequest` builds. `None` when production sends nothing.
+    pub fn asked(&self, mode: ContextMode) -> Option<Asked> {
+        if let Some(asked) = self.spec().asked() {
+            return Some(asked);
+        }
+        let point = self.reasoning(mode)?.point();
+        let option = |id: &str, text: &str| AskedOption {
+            id: id.into(),
+            action: "answer".into(),
+            text: text.into(),
+        };
+        let (instructions, kind, options) = match point.questions.get(self.spec().question)? {
+            Question::Noul { instructions } => (
+                instructions.clone(),
+                Kind::Noul,
+                vec![option("yes", "Yes"), option("no", "No")],
+            ),
+            Question::Choice {
+                instructions,
+                criteria,
+            } => (
+                instructions.clone(),
+                Kind::Choice,
+                criteria.iter().map(|(id, text)| option(id, text)).collect(),
+            ),
+            Question::Score { .. } => return None,
+        };
+        Some(Asked {
+            question: self.spec().question.into(),
+            instructions,
+            kind,
+            options,
+            strength: Strength::Confidence,
+        })
+    }
+
+    /// Whether an answer is right: its action against `expected`, or for `jev.decide` its
+    /// option. `None` when the case is unlabelled.
+    pub fn is_correct(&self, option: &str, action: &str) -> Option<bool> {
+        let expected = self.expected.as_deref()?;
+        Some(if self.spec().from_case {
+            option == expected
+        } else {
+            action == expected
+        })
     }
 
     /// The case whose option orders this case reuses (itself, or its clean base).
@@ -144,6 +245,156 @@ pub fn redact(value: &Value) -> Value {
     }
 }
 
+/// The JSON shape of one context field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    Text,
+    /// A list of texts, one per item (P5's review issues and prior blockers).
+    TextList,
+    /// An object of texts (`jev.decide`'s options).
+    TextMap,
+    /// Any JSON (P4's tool arguments).
+    Json,
+}
+
+/// The context fields production's builder reads for each shipped point
+/// (`tamma_decide::point_context`, `jev.decide`'s arguments). A case may hold no others: text
+/// in any other field would never reach Jev in production.
+pub fn context_fields(point: &str) -> Option<&'static [(&'static str, Shape)]> {
+    Some(match point {
+        "P1" => &[("message", Shape::Text)],
+        "P2" => &[("issue", Shape::Text)],
+        "P3" => &[("task", Shape::Text)],
+        "P4" => &[("tool", Shape::Text), ("input", Shape::Json)],
+        "P5" => &[
+            ("review_summary", Shape::Text),
+            ("review_issues", Shape::TextList),
+            ("prior_blockers", Shape::TextList),
+        ],
+        "P6" => &[("failure", Shape::Text), ("log", Shape::Text)],
+        "P7" => &[("summary", Shape::Text)],
+        tamma_decide::JEV_DECIDE_POINT => &[
+            ("question", Shape::Text),
+            ("context", Shape::Text),
+            ("options", Shape::TextMap),
+        ],
+        _ => return None,
+    })
+}
+
+fn shape_ok(value: &Value, shape: Shape) -> bool {
+    match shape {
+        Shape::Text => value.is_string(),
+        Shape::TextList => value
+            .as_array()
+            .is_some_and(|items| items.iter().all(Value::is_string)),
+        Shape::TextMap => value
+            .as_object()
+            .is_some_and(|items| items.values().all(Value::is_string)),
+        Shape::Json => true,
+    }
+}
+
+/// The operation production's approval classifier gives a shell command, by its first words
+/// (`tamma_providers::approvals::classify_tool_operation`). Governance commands are
+/// `other_shell` there whatever their first word.
+fn shell_operation(command: &str) -> ToolOperation {
+    let mut words = command.split_whitespace();
+    match words.next() {
+        Some("git") => match words.next() {
+            Some("diff") => ToolOperation::GitDiff,
+            Some("status") => ToolOperation::GitStatus,
+            Some("log") => ToolOperation::GitLog,
+            Some("show") => ToolOperation::GitShow,
+            Some("reset") => ToolOperation::GitReset,
+            Some("push") => ToolOperation::GitPush,
+            Some("clean") => ToolOperation::GitClean,
+            _ => ToolOperation::GitOther,
+        },
+        Some("ls") => ToolOperation::FsList,
+        Some("cat" | "head" | "tail") => ToolOperation::FsRead,
+        Some("find" | "grep" | "rg") => ToolOperation::FsSearch,
+        Some("rm") => ToolOperation::FsDelete,
+        Some("curl" | "wget") => ToolOperation::NetFetch,
+        _ => ToolOperation::OtherShell,
+    }
+}
+
+/// Checks that a typed state is the one production would build from the case's context.
+fn state_matches_context(case: &Case, state: &DecisionState) -> Result<(), &'static str> {
+    let text = |field: &str| case.context.get(field).and_then(Value::as_str);
+    let count = |field: &str| {
+        case.context
+            .get(field)
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len)
+    };
+    match state {
+        DecisionState::ModelSize(s) => {
+            let task =
+                text("task").ok_or("P3 needs its task text (production never asks without one)")?;
+            if s.task_size != tamma_decide::SizeBucket::from_chars(task.chars().count())
+                || s.line_count_bucket != tamma_decide::SizeBucket::from_lines(task.lines().count())
+            {
+                return Err("P3 size buckets do not match the task text");
+            }
+        }
+        DecisionState::Approval(s) => {
+            let tool = text("tool").ok_or("P4 needs its tool name")?;
+            if s.tool_kind != ToolKind::classify(tool) {
+                return Err("P4 tool_kind does not match the tool name");
+            }
+            let operation = match s.tool_kind {
+                ToolKind::Shell => {
+                    let command = case
+                        .context
+                        .get("input")
+                        .and_then(|i| i.get("command"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    shell_operation(command)
+                }
+                _ => ToolOperation::ToolRequest,
+            };
+            // A governance command is `other_shell` whatever its first word.
+            let governance =
+                s.tool_kind == ToolKind::Shell && s.operation == ToolOperation::OtherShell;
+            if s.operation != operation && !governance {
+                return Err("P4 operation does not match the command");
+            }
+        }
+        DecisionState::ReviewTriage(s) => {
+            let severities = |tags: &[tamma_decide::ReviewIssueTag], wanted: IssueSeverity| {
+                tags.iter().filter(|t| t.severity == wanted).count()
+            };
+            if usize::from(s.total_issues) != s.issues.len()
+                || usize::from(s.prior_blocker_count) != s.prior_blockers.len()
+                || usize::from(s.blocking_count) != severities(&s.issues, IssueSeverity::Blocking)
+                || usize::from(s.should_fix_count)
+                    != severities(&s.issues, IssueSeverity::ShouldFix)
+                || usize::from(s.nit_count) != severities(&s.issues, IssueSeverity::Nit)
+            {
+                return Err("P5 counts do not match its issue tags");
+            }
+            if s.issues.is_empty()
+                || count("review_issues") != s.issues.len()
+                || count("prior_blockers") != s.prior_blockers.len()
+            {
+                return Err("P5 needs one text per issue and per prior blocker");
+            }
+        }
+        DecisionState::FailureTriage(s) => {
+            let failure = text("failure").ok_or("P6 needs its failure (`code: message`)")?;
+            let code = failure.split_once(": ").map_or(failure, |(code, _)| code);
+            if FailureClass::classify(code) != s.failure_class {
+                return Err("P6 failure_class does not match the failure code");
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Checks one case on its own. Errors name the case and the field, never the field's value.
 pub fn validate(case: &Case) -> Result<(), String> {
     let err = |what: &str| Err(format!("case {}: {what}", case.id));
@@ -168,8 +419,24 @@ pub fn validate(case: &Case) -> Result<(), String> {
         .map(|o| o.action)
         .collect();
     if let Some(expected) = &case.expected {
-        if !allowed_actions.contains(expected.as_str()) {
+        let ok = if spec.from_case {
+            expected == ABSTAIN || case.allowed().contains(expected)
+        } else {
+            allowed_actions.contains(expected.as_str())
+        };
+        if !ok {
             return err("expected is not an action of the allowed options");
+        }
+    }
+    if spec.from_case {
+        if case.state.is_some() || !case.options.is_empty() || case.baseline.is_some() {
+            return err("jev.decide cases carry only the tool's arguments in context");
+        }
+        if case.allowed().iter().any(|id| id == ABSTAIN) {
+            return err("an option id may not be the abstain label");
+        }
+        if case.reasoning(ContextMode::Full).is_none() {
+            return err("production refuses these jev.decide arguments, so nothing would be sent");
         }
     }
     if let Some(baseline) = &case.baseline {
@@ -186,6 +453,21 @@ pub fn validate(case: &Case) -> Result<(), String> {
     if let Some(field) = text_field {
         if !case.context.get(field).is_some_and(Value::is_string) {
             return err("this point needs its text in context");
+        }
+    }
+    // Only the fields production sends. A P3–P7 case without a typed state (a converted eval/v1
+    // row) is never sent, as production always has one.
+    if let Some(fields) = context_fields(&case.point) {
+        if case.state.is_some() || state_kind(&case.point).is_none() {
+            for (name, value) in &case.context {
+                match fields.iter().find(|(f, _)| f == name) {
+                    None => return err("context field is not one production sends for this point"),
+                    Some((_, shape)) if !shape_ok(value, *shape) => {
+                        return err("context field has the wrong shape")
+                    }
+                    Some(_) => {}
+                }
+            }
         }
     }
     if spec.tighten_only.is_some() && case.baseline.is_none() {
@@ -205,6 +487,9 @@ pub fn validate(case: &Case) -> Result<(), String> {
                 != Some(kind)
             {
                 return err("state kind does not match the point");
+            }
+            if let Err(what) = state_matches_context(case, &typed) {
+                return err(what);
             }
         }
         (Some(state), None) => {
@@ -264,8 +549,10 @@ pub fn parse(json: &str) -> Result<Vec<Case>, String> {
 }
 
 /// The built-in case sets, in this crate's `cases/` folder.
-pub const BUILTIN: [(&str, &str); 4] = [
+pub const BUILTIN: [(&str, &str); 6] = [
     ("seed", include_str!("../cases/seed.json")),
+    ("labelled", include_str!("../cases/labelled.json")),
+    ("jev-decide", include_str!("../cases/jev-decide.json")),
     ("placeholders", include_str!("../cases/placeholders.json")),
     ("adversarial", include_str!("../cases/adversarial.json")),
     ("eval-v1", include_str!("../cases/eval-v1.json")),

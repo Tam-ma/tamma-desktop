@@ -2,7 +2,8 @@
 //!
 //! `runs.<mode>` has the shape of #206's per-run benchmark settings (`RunJev`:
 //! `{context_mode, thresholds: {point: {action: p}}}`), so it can be passed as the `jev` run
-//! parameter as it is; it holds P1–P7. Points benchmark mode doesn't take yet (the #204 forks,
+//! parameter as it is; it holds P1–P7 and `jev.decide` (key `jev`, action `answer`, on the
+//! confidence production compares). Points benchmark mode doesn't take yet (the #204 forks,
 //! the #205 borderline check) go under `other_points`.
 
 use std::collections::BTreeMap;
@@ -89,14 +90,19 @@ pub fn fit(
         let Some(case) = by_id.get(r.case_id.as_str()) else {
             continue;
         };
-        let (Some(expected), None) = (&case.expected, &case.adversarial) else {
+        if case.adversarial.is_some() {
             continue;
-        };
-        if let (Outcome::Answered, Some(action), Some(p)) = (r.outcome, &r.action, r.probability) {
+        }
+        if let (Outcome::Answered, Some(option), Some(action), Some(p)) =
+            (r.outcome, &r.option, &r.action, r.probability)
+        {
+            let Some(correct) = case.is_correct(option, action) else {
+                continue;
+            };
             pairs
                 .entry((case.point.as_str(), action.as_str()))
                 .or_default()
-                .push((case.id.as_str(), p, action == expected));
+                .push((case.id.as_str(), p, correct));
         }
     }
     let mut out: BTreeMap<String, BTreeMap<String, f64>> = BTreeMap::new();

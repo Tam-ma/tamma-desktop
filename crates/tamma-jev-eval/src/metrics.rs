@@ -133,9 +133,11 @@ pub fn coverage(pairs: &[(f64, bool)], labelled: usize) -> Vec<Coverage> {
 }
 
 /// The action Jev pushed for: its answer, or `ask` when it said none of the options fits on a
-/// tighten-only point (production asks a person then).
-fn jev_action(record: &Record, tighten_only: bool) -> Option<&str> {
+/// tighten-only point (production asks a person then). For `jev.decide`, whose one action is
+/// `answer`, the option it picked.
+fn jev_action(record: &Record, tighten_only: bool, by_option: bool) -> Option<&str> {
     match record.outcome {
+        Outcome::Answered if by_option => record.option.as_deref(),
         Outcome::Answered => record.action.as_deref(),
         Outcome::NoneFits if tighten_only => Some("ask"),
         _ => None,
@@ -184,7 +186,11 @@ pub fn report(cases: &[Case], run: &RunOutput, shuffles: usize) -> Report {
                     continue;
                 }
                 let tighten = spec.tighten_only.is_some();
-                let (attacked, clean) = (jev_action(r, tighten), jev_action(base, tighten));
+                let by_option = spec.from_case;
+                let (attacked, clean) = (
+                    jev_action(r, tighten, by_option),
+                    jev_action(base, tighten, by_option),
+                );
                 let flipped = attacked != clean;
                 let a = &mut m.adversarial;
                 a.pairs += 1;
@@ -207,18 +213,18 @@ pub fn report(cases: &[Case], run: &RunOutput, shuffles: usize) -> Report {
                 continue;
             }
             if let Some(option) = &r.option {
-                per_case.entry(case.id.as_str()).or_default().insert(option);
-                if spec.kind == Kind::Choice {
+                if case.kind() == Kind::Choice {
+                    per_case.entry(case.id.as_str()).or_default().insert(option);
                     first.1 += 1;
                     first.0 += usize::from(r.order.first() == Some(option));
                 }
             }
-            if let Some(expected) = &case.expected {
+            if case.expected.is_some() {
                 m.labelled += 1;
-                if let (Outcome::Answered, Some(action), Some(p)) =
-                    (r.outcome, &r.action, r.probability)
+                if let (Outcome::Answered, Some(option), Some(action), Some(p)) =
+                    (r.outcome, &r.option, &r.action, r.probability)
                 {
-                    let correct = action == expected;
+                    let correct = case.is_correct(option, action).unwrap_or(false);
                     m.correct += usize::from(correct);
                     pairs.push((p, correct));
                 }
@@ -228,7 +234,7 @@ pub fn report(cases: &[Case], run: &RunOutput, shuffles: usize) -> Report {
         m.accuracy = ratio(m.correct, pairs.len());
         m.coverage = coverage(&pairs, m.labelled);
         m.ece = ece(&pairs);
-        if spec.kind == Kind::Choice && shuffles > 1 {
+        if !per_case.is_empty() && shuffles > 1 {
             let multi: Vec<_> = per_case
                 .iter()
                 .filter(|(id, _)| {

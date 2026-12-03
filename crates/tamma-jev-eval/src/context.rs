@@ -1,12 +1,14 @@
 //! The state each context mode sends: the seam where the daemon's real per-point builders plug in.
 //!
 //! `decisions.context_mode` (#206 / #212) is `full` (real context) or `abstract` (typed
-//! categories only). The harness runs every case through one [`StateBuilder`] per mode. The
-//! `full` builder sends P1 and P2 exactly as production does (their typed state and
-//! [`PointContext`] through [`wire_state`]); for the other points it is still an interim one:
-//! the typed state plus the case's redacted real context in an untrusted-data field. When more
-//! production builders land, swap them in here without touching the runner, the metrics or the
-//! cases.
+//! categories only). The harness runs every case through one [`StateBuilder`] per mode. For
+//! the shipped points (P1–P7) and `jev.decide`, both builders send exactly what production
+//! sends: the typed state and, in `full` mode, the point's [`PointContext`] through
+//! [`wire_state`] (for `jev.decide`, what production's `ReasoningRequest` builds from the
+//! tool's arguments). For the placeholder points (the #204 forks, the #205 borderline check)
+//! the `full` builder is still an interim one: the state plus the case's redacted context in
+//! the untrusted-data field. When their production builders land, swap them in here without
+//! touching the runner, the metrics or the cases.
 
 use std::fmt::Debug;
 
@@ -44,6 +46,14 @@ impl ContextMode {
             _ => None,
         }
     }
+
+    /// The same mode as production names it.
+    pub fn decide(self) -> Mode {
+        match self {
+            Self::Abstract => Mode::Abstract,
+            Self::Full => Mode::Full,
+        }
+    }
 }
 
 /// Builds the state a case sends in one context mode. `None` skips the case in that mode.
@@ -51,7 +61,13 @@ pub trait StateBuilder: Debug + Send + Sync {
     fn build(&self, case: &Case) -> Option<Value>;
 }
 
-/// `abstract`: the case's typed state, nothing else.
+/// The case's typed state, when it parses as one of production's.
+fn typed(case: &Case) -> Option<DecisionState> {
+    serde_json::from_value(case.state.clone()?).ok()
+}
+
+/// `abstract`: the typed state, nothing else. For `jev.decide`, the state production builds
+/// when it accepts the arguments as abstract (its context then goes with the question).
 #[derive(Debug, Default)]
 pub struct AbstractState;
 
@@ -60,49 +76,92 @@ impl StateBuilder for AbstractState {
         if case.spec().full_only {
             return None;
         }
-        case.state.clone()
+        if case.spec().from_case {
+            return Some(wire_state(
+                &case.reasoning(ContextMode::Abstract)?.state(),
+                None,
+            ));
+        }
+        match typed(case) {
+            Some(state) => Some(wire_state(&state, None)),
+            None => case.state.clone(),
+        }
     }
 }
 
-/// Interim `full`: the typed state (when there is one) plus the real context, redacted again on
-/// the way out, under `untrusted`.
+/// `full`: what production sends for the shipped points; for the placeholder points, the state
+/// plus the real context, redacted again on the way out, under `untrusted`.
 #[derive(Debug, Default)]
-pub struct InterimFullState;
+pub struct FullState;
 
 /// Field that carries outside text in `full` mode: the same field production uses
 /// (`tamma_decide::point_context`).
 pub use tamma_decide::point_context::UNTRUSTED_FIELD;
 
-/// P1 and P2 as production builds them: `None` when the case isn't one of them, `Some(None)`
-/// when production would have nothing to send (no text, or it names a secret file) and so
-/// stays local.
+/// A list field as production labels it: `(<prefix>_<index>, text)`.
+fn labelled(case: &Case, field: &str, prefix: &str) -> Vec<(String, String)> {
+    case.context
+        .get(field)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .enumerate()
+        .map(|(index, text)| (format!("{prefix}_{index}"), text.to_owned()))
+        .collect()
+}
+
+/// A shipped point as production builds it: `None` when the case is a placeholder point's,
+/// `Some(None)` when production would send nothing and so stays local (P1/P2 without text or
+/// whose text names a secret file, a P3–P7 case without a typed state, refused `jev.decide`
+/// arguments).
 fn production_full(case: &Case) -> Option<Option<Value>> {
+    const FULL: Mode = Mode::Full;
     let text = |field: &str| case.context.get(field).and_then(Value::as_str);
-    let (state, context) = match case.point.as_str() {
+    let or_empty = |field: &str| text(field).unwrap_or_default();
+    if case.spec().from_case {
+        return Some(
+            case.reasoning(ContextMode::Full)
+                .map(|request| wire_state(&request.state(), request.point().context.as_ref())),
+        );
+    }
+    let context = match case.point.as_str() {
+        // P1 and P2 decide from their text alone: without it production sends nothing.
         "P1" => {
             let Some(message) = text("message") else {
                 return Some(None);
             };
-            (
-                DecisionState::ChatIntent(ChatIntentState::of(message)),
-                PointContext::p1(Mode::Full, message),
-            )
+            let state = DecisionState::ChatIntent(ChatIntentState::of(message));
+            return Some(PointContext::p1(FULL, message).map(|c| wire_state(&state, Some(&c))));
         }
         "P2" => {
             let Some(issue) = text("issue") else {
                 return Some(None);
             };
-            (
-                DecisionState::Clarity(ClarityState::of(issue, false)),
-                PointContext::p2(Mode::Full, issue),
-            )
+            let state = DecisionState::Clarity(ClarityState::of(issue, false));
+            return Some(PointContext::p2(FULL, issue).map(|c| wire_state(&state, Some(&c))));
         }
+        "P3" => PointContext::p3(FULL, or_empty("task")),
+        "P4" => PointContext::p4(
+            FULL,
+            or_empty("tool"),
+            case.context.get("input").unwrap_or(&Value::Null),
+        ),
+        "P5" => PointContext::p5(
+            FULL,
+            or_empty("review_summary"),
+            labelled(case, "review_issues", "severity"),
+            labelled(case, "prior_blockers", "addresses_comment"),
+        ),
+        "P6" => PointContext::p6(FULL, or_empty("failure"), or_empty("log")),
+        "P7" => PointContext::p7(FULL, or_empty("summary")),
         _ => return None,
     };
-    Some(context.map(|context| wire_state(&state, Some(&context))))
+    // P3–P7 send their typed state with or without context.
+    Some(typed(case).map(|state| wire_state(&state, context.as_ref())))
 }
 
-impl StateBuilder for InterimFullState {
+impl StateBuilder for FullState {
     fn build(&self, case: &Case) -> Option<Value> {
         if let Some(state) = production_full(case) {
             return state;
@@ -132,7 +191,7 @@ impl Default for Builders {
     fn default() -> Self {
         Self {
             abstract_mode: Box::new(AbstractState),
-            full: Box::new(InterimFullState),
+            full: Box::new(FullState),
         }
     }
 }
