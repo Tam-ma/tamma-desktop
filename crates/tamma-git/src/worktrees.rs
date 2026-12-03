@@ -136,6 +136,17 @@ impl Workspace {
         self.start_setup(rec, &project_root)
     }
 
+    /// [`Self::create`], with the setup plan resolved from `setup_root` (the project folder)
+    /// rather than from the checkout it was made from (another worktree, for stacked work).
+    pub fn create_with_setup_root(
+        &self,
+        req: &CreateRequest,
+        setup_root: &Path,
+    ) -> Result<WorktreeRecord> {
+        let (rec, _) = self.create_checkout(req)?;
+        self.start_setup(rec, setup_root)
+    }
+
     /// Lands `new` on the local branch `base` without writing in any checkout. When no working
     /// tree has `base` checked out, the ref fast-forwards with a compare-and-swap; otherwise it
     /// is left alone and the work waits on its own branch.
@@ -905,6 +916,70 @@ impl Workspace {
             landing: Landing::Merged,
             message: None,
         })
+    }
+
+    /// Moves a clean, detached managed worktree to the freshly fetched remote default branch.
+    /// `Ok(false)` leaves it as it is: it has a branch, holds edits, someone committed in it or
+    /// switched it to a branch since it was last placed (noted on the record), or there is no
+    /// remote.
+    pub fn refresh_detached_from_origin(&self, worktree_id: &str) -> Result<bool> {
+        let rec = self.get(worktree_id)?;
+        if rec.mode != CheckoutMode::Detached
+            || rec.ownership_state != Ownership::Active
+            || self.is_dirty(&rec.worktree_path)?
+        {
+            return Ok(false);
+        }
+        let repo = RepoIdentity::discover(&self.git, &rec.worktree_path)?;
+        // Network I/O happens before the repository lock is taken.
+        let Some((remote, branch)) = self.fetch_origin_default(&repo.toplevel) else {
+            return Ok(false);
+        };
+        let oid = self
+            .git
+            .resolve_commit(
+                &rec.worktree_path,
+                &format!("refs/remotes/{remote}/{branch}"),
+            )?
+            .oid;
+        let _guard = self.locks.lock(&repo);
+        // Re-check everything under the lock, right before moving it.
+        let rec = self.get(worktree_id)?;
+        let head = self.git.head(&rec.worktree_path)?;
+        let on_branch = self
+            .git
+            .cmd(&rec.worktree_path)
+            .args(["symbolic-ref", "-q", "HEAD"])
+            .run_allow_fail()?
+            .success();
+        let moved = on_branch || head != rec.head;
+        if rec.ownership_state != Ownership::Active || moved || self.is_dirty(&rec.worktree_path)? {
+            if moved {
+                self.mutate(|m| {
+                    if let Some(r) = m.worktree_mut(worktree_id) {
+                        r.note = Some("not refreshed: a commit or branch was made in it".into());
+                        r.updated_at = tamma_core::now_rfc3339();
+                    }
+                    Ok(())
+                })?;
+            }
+            return Ok(false);
+        }
+        if head.as_deref() != Some(oid.as_str()) {
+            self.git
+                .cmd(&rec.worktree_path)
+                .args(["checkout", "--quiet", "--detach", oid.as_str()])
+                .run()?;
+        }
+        self.mutate(|m| {
+            if let Some(r) = m.worktree_mut(worktree_id) {
+                r.head = Some(oid.clone());
+                r.note = None;
+                r.updated_at = tamma_core::now_rfc3339();
+            }
+            Ok(())
+        })?;
+        Ok(true)
     }
 
     /// Whether the checkout contains tracked or non-ignored untracked changes.

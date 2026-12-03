@@ -356,7 +356,15 @@ async fn pipeline(command: &'static str, card: bool) {
         )
         .await;
     }
-    let marker = std::fs::read_to_string(repo.join("approved.txt")).ok();
+    // The research turn runs in the run's own worktree, never in the person's checkout.
+    let turn_cwd = std::path::PathBuf::from(
+        fake_provider::calls(home.dir.path())[0]["cwd"]
+            .as_str()
+            .unwrap(),
+    );
+    assert_ne!(turn_cwd, repo.canonicalize().unwrap(), "{command}");
+    assert!(turn_cwd.components().any(|c| c.as_os_str() == "worktrees"));
+    let marker = std::fs::read_to_string(turn_cwd.join("approved.txt")).ok();
     if card {
         let cards = announced(&page);
         assert_eq!(cards.len(), 1, "{command}: {page}");
@@ -378,16 +386,13 @@ async fn pipeline(command: &'static str, card: bool) {
             "{command}"
         );
     }
-    assert!(!repo.join("out").exists(), "{command}");
-    assert_eq!(
-        std::fs::read_to_string(repo.join("x")).unwrap(),
-        "must survive\n"
-    );
-    // The request came from inside the project, so `README.md` and `src` resolved there.
-    assert_eq!(
-        fake_provider::calls(home.dir.path())[0]["cwd"],
-        json!(repo.canonicalize().unwrap())
-    );
+    for dir in [&repo, &turn_cwd] {
+        assert!(!dir.join("out").exists(), "{command}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("x")).unwrap(),
+            "must survive\n"
+        );
+    }
     call(&mut c, "workflow.cancel", json!({"workflow_id":id})).await;
     assert_eq!(settled(&mut c, &id).await["status"], "cancelled");
     daemon.shutdown().await;

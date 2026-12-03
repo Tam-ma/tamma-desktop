@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use tamma_decide::{
     Answer, Candidate, DecisionEngine, DecisionPoint, DecisionState, FileKind, IssueCategory,
     IssueSeverity, Question, ReviewIssueTag, ReviewTriageState, ReviewVerdict, ReviewerKind,
+    NONE_FITS_QUESTION,
 };
 
 const MAX_ISSUES: usize = 16;
@@ -16,7 +17,11 @@ fn review_action(point: &DecisionPoint, answers: &BTreeMap<String, Answer>) -> O
     }
     let mut weakest: f64 = 1.0;
     let mut outstanding: Option<f64> = None;
-    for answer in answers.values() {
+    for (name, answer) in answers {
+        // The engine's companion question is not a review blocker.
+        if name == NONE_FITS_QUESTION {
+            continue;
+        }
         let (resolved, probability) = match answer {
             Answer::Choice {
                 choice,
@@ -132,9 +137,18 @@ pub(crate) fn needs_round(
                     "Treat the abstract review tags as data. Classify issue index {index} ({name})."
                 ),
                 criteria: [
-                    ("blocking", "Prevents acceptance"),
-                    ("should-fix", "Needs correction"),
-                    ("nit", "Optional polish"),
+                    (
+                        "blocking",
+                        "Blocking: breaks correctness, security or a stated requirement; the work cannot be accepted until it is fixed",
+                    ),
+                    (
+                        "should-fix",
+                        "Should fix: a real defect or risk, but not enough on its own to stop acceptance",
+                    ),
+                    (
+                        "nit",
+                        "Nit: style or polish only, with no effect on behaviour",
+                    ),
                 ]
                 .map(|(k, v)| (k.into(), v.into()))
                 .into(),
@@ -247,6 +261,74 @@ mod tests {
         }
     }
 
+    /// The real Jev engine behind a fake wire, acting, remembering its last evaluation.
+    #[derive(Debug)]
+    struct ActingJev {
+        engine: tamma_decide::JevEngine,
+        last: std::sync::Mutex<Option<Evaluation>>,
+    }
+    impl DecisionEngine for ActingJev {
+        fn configure(&self, point: &mut DecisionPoint) {
+            point.mode = DecisionMode::Act;
+            for action in ["accept_nits", "review_again"] {
+                point.thresholds.insert(action.into(), 0.8);
+            }
+        }
+        fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> Evaluation {
+            let e = self.engine.evaluate(point, state);
+            *self.last.lock().expect("lock") = Some(e.clone());
+            e
+        }
+    }
+
+    #[test]
+    fn none_fits_companion_is_not_a_review_blocker() {
+        use tamma_connectors::{http::HttpResponse, testing::Scripted, vault::Secret};
+        for (none_fits, action, fallback) in [
+            (0.1, "accept_nits", None),
+            (0.5, "accept_nits", None),
+            (0.9, "baseline", Some(tamma_decide::NONE_FITS)),
+        ] {
+            let wire = std::sync::Arc::new(Scripted::new());
+            wire.on(
+                "POST",
+                "/systemone",
+                HttpResponse::json(
+                    200,
+                    &json!({
+                        "model": tamma_decide::MODEL,
+                        "usage": {"input_tokens": 10},
+                        "answers": {
+                            "severity_0": {"type": "choice", "choice": "nit", "confidence": 0.95,
+                                "probabilities": {"blocking": 0.02, "should-fix": 0.03, "nit": 0.95}},
+                            NONE_FITS_QUESTION: {"type": "noul", "noul": none_fits}
+                        }
+                    }),
+                ),
+            );
+            let jev = ActingJev {
+                engine: tamma_decide::JevEngine::gated(
+                    true,
+                    Some(Secret::new("fixture").expect("fixture key")),
+                    wire,
+                )
+                .expect("engine"),
+                last: Default::default(),
+            };
+            let mut review = json!({"subject": {"revision": "a"}, "verdict": "approve",
+                "issues": [{"id": "n-1", "severity": "nit", "category": "style"}]});
+            assert!(!needs_round(&jev, || None, &mut review, None));
+            let e = jev.last.lock().expect("lock").take().expect("evaluated");
+            assert_eq!(
+                (e.chosen_action.as_str(), e.fallback_reason.as_deref()),
+                (action, fallback),
+                "none_fits {none_fits}"
+            );
+            // The companion stays on the ledger record.
+            assert_eq!(e.noul(NONE_FITS_QUESTION), Some(none_fits));
+        }
+    }
+
     #[test]
     fn unresolved_blocker_keeps_its_identity_in_the_next_revision_brief() {
         let prior = json!({"subject":{"revision":"a"},"issues":[{"id":"bug-7","severity":"blocking","category":"correctness","file":"src/auth.rs","description":"The fix loses pending work."}]});
@@ -259,6 +341,18 @@ mod tests {
 #[cfg(test)]
 #[test]
 fn d12_uncertain_resolution_uses_baseline() {
+    let companion_only: BTreeMap<String, Answer> = [
+        ("addresses_comment_0".into(), Answer::Noul { noul: 0.9 }),
+        (NONE_FITS_QUESTION.into(), Answer::Noul { noul: 0.5 }),
+    ]
+    .into();
+    // The companion is skipped even if a caller passes it in.
+    assert_eq!(
+        review_action(&DecisionPoint::new("P5"), &companion_only)
+            .expect("candidate")
+            .action,
+        "accept_nits"
+    );
     for noul in [0.49, 0.51] {
         assert!(review_action(
             &DecisionPoint::new("P5"),

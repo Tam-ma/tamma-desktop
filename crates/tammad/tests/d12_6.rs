@@ -85,6 +85,9 @@ async fn scenario(command: &str, ask: bool) {
         &["init", "-q", "-b", "main"][..],
         &["config", "user.name", "Tamma Test"],
         &["config", "user.email", "test@example.invalid"],
+        &["config", "commit.gpgsign", "false"],
+        // The run's stages work in its own worktree, which needs a commit to check out.
+        &["commit", "-q", "--allow-empty", "--no-verify", "-m", "init"],
     ] {
         assert!(std::process::Command::new("git")
             .args(args)

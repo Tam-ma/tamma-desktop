@@ -1075,7 +1075,13 @@ fn git_changes_inside_the_copy_are_caught_and_never_reach_the_live_repo() {
         );
         assert_eq!(designer.calls(), 1, "{name}");
         assert!(run["outputs"].get("ux_design").is_none(), "{name}: {run}");
-        assert_eq!(git(&repo, &["for-each-ref"]), refs_before, "{name}");
+        // Tamma's own checkpoint of the run's checkout is not a change from the copy.
+        let refs = git(&repo, &["for-each-ref"])
+            .lines()
+            .filter(|l| !l.contains("\trefs/tamma/cp/"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(refs, refs_before, "{name}");
         assert_eq!(git(&repo, &["status", "--porcelain"]), "", "{name}");
         assert!(!repo.join(".git/hooks/pre-commit").exists(), "{name}");
         assert_eq!(leftover_snapshots(&h), Vec::<String>::new(), "{name}");
@@ -1417,18 +1423,27 @@ fn lfs_pointers_export_ignore_and_submodules_are_handled() {
 
     // A stand-in `lfs` filter in the project's own settings takes the place of any Git LFS
     // installed on this computer, so the test behaves the same with or without it. It records
-    // where it ran and fails, like Git LFS with no object store. Neither building the copy nor
-    // checking the live project may run it. (Tamma's own implementation worktree later checks
-    // files out for real, which may.)
+    // where it ran. Neither building the copy nor checking the live project may run it. (The
+    // run's own worktree, where the earlier stages work, checks files out for real, which may:
+    // there it passes the content through.)
     let filter_ran = repo.join(".git").join("filter-ran");
     let marker = filter_ran.to_str().unwrap().replace('\\', "/");
     for (setting, value) in [
-        ("clean", format!("pwd >> '{marker}'; exit 1")),
-        ("smudge", format!("pwd >> '{marker}'; exit 1")),
-        ("process", format!("pwd >> '{marker}'; exit 1")),
+        ("clean", format!("pwd >> '{marker}'; cat")),
+        ("smudge", format!("pwd >> '{marker}'; cat")),
         ("required", "true".to_owned()),
     ] {
         git(&repo, &["config", &format!("filter.lfs.{setting}"), &value]);
+    }
+    // An installed Git LFS sets a global `filter.lfs.process`, which wins over `smudge`: replace
+    // it with one that records where it ran and passes pointers through (no object store here).
+    let lfs = std::process::Command::new("git")
+        .args(["lfs", "version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if lfs {
+        let process = format!("pwd >> '{marker}'; GIT_LFS_SKIP_SMUDGE=1 git-lfs filter-process");
+        git(&repo, &["config", "filter.lfs.process", &process]);
     }
     // Write the working-tree files directly (a checkout would run the filter). Their timestamps
     // are newer than the index, so `git status` must look at them.
@@ -1518,6 +1533,25 @@ fn programs_planted_in_live_git_settings_never_run_during_the_check() {
         "a planted program ran: {:?}",
         std::fs::read_to_string(&marker)
     );
+
+    // Cancelling the failed run keeps its checkout and runs no Git at all: not even the check
+    // for whether its branch was pushed.
+    h.faults.arm("cancel.remote_check", 1);
+    let id = run["workflow_id"].as_str().unwrap();
+    wf.workflow_cancel(json!({"workflow_id": id}), "local:test")
+        .unwrap();
+    assert_eq!(
+        h.faults.remaining("cancel.remote_check"),
+        1,
+        "the remote check ran"
+    );
+    let run = status(&wf, id);
+    assert!(
+        run.to_string()
+            .contains("the project's Git settings were changed"),
+        "{run}"
+    );
+    assert!(!marker.exists(), "a planted program ran on cancel");
 }
 
 #[test]

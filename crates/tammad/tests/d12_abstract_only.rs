@@ -29,6 +29,23 @@ use tamma_workflows::{
 };
 
 const MARKER: &str = "CANARY_CONCRETE_LEAK_9F4E2A";
+/// Every option id a fixed decision point may send. Option text never comes from outside input.
+const CODE_BUILT_OPTION_IDS: &[&str] = &[
+    "run",
+    "ask",
+    "refuse",
+    "blocking",
+    "should-fix",
+    "nit",
+    "transient-retry",
+    "needs-user",
+    "stop",
+    "proceed",
+    "escalate",
+    "allow_session",
+    "allow_once",
+    "deny",
+];
 
 #[derive(Debug)]
 struct RecordingJev {
@@ -272,7 +289,8 @@ async fn concrete_marker_never_appears_in_any_outgoing_typesafe_request() {
                         "choice": "nit",
                         "confidence": 0.95,
                         "probabilities": {"blocking": 0.02, "should-fix": 0.03, "nit": 0.95}
-                    }
+                    },
+                    "none_fits": {"type": "noul", "noul": 0.1}
                 }
             }),
         ),
@@ -507,6 +525,24 @@ async fn concrete_marker_never_appears_in_any_outgoing_typesafe_request() {
             );
         }
         let parsed: Value = serde_json::from_str(body_str).unwrap();
+        // Option text is built only by code: every option id comes from a closed set, and
+        // every description states its policy boundary ("<option>: when it is right").
+        for question in parsed["questions"].as_object().unwrap().values() {
+            if question["type"] != "choice" {
+                continue;
+            }
+            for (id, description) in question["criteria"].as_object().unwrap() {
+                assert!(
+                    CODE_BUILT_OPTION_IDS.contains(&id.as_str()),
+                    "option id {id}"
+                );
+                let description = description.as_str().unwrap();
+                assert!(
+                    description.contains(": "),
+                    "no policy boundary: {description}"
+                );
+            }
+        }
         let kind = parsed["state"]["kind"].as_str().unwrap().to_owned();
         if kind == "approval" && parsed["state"]["tool_kind"] == "external_tool" {
             saw_external_tool = true;
