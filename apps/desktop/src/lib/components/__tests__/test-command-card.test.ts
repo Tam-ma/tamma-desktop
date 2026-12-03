@@ -1,0 +1,139 @@
+import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { i18n } from "../../i18n/i18n.svelte";
+import type { LawhDecision, StoredEvent } from "../../ipc/types";
+import { daemon } from "../../stores/daemon.svelte";
+import { applyStoredEvents } from "../../stores/projection";
+import { initialDaemonState, type Effect } from "../../stores/reducer";
+import DecisionCard from "../lawh/DecisionCard.svelte";
+
+// The card as it arrives through events: its commands stay out of them.
+function published(): StoredEvent {
+  return {
+    seq: "1",
+    event_id: "ev-1",
+    type: "LAWH.DECISION.PUBLISHED",
+    schema_version: 1,
+    recorded_at: "2026-12-03T22:11:58.914Z",
+    correlation_id: "corr-1",
+    payload: {
+      decisionId: "task-tc1",
+      projectId: "roombook",
+      title: "Which command checks work in this project?",
+      summary: "Tamma checks its work by running this project's tests. Confirm the command it found, edit it, or decline: runs then end not done.",
+      url: "",
+      severity: "normal",
+      options: [
+        { id: "accept", label: "Confirm", votes: 0, recommended: true },
+        { id: "request_revision", label: "Edit", votes: 0, recommended: false },
+        { id: "reject", label: "Decline", votes: 0, recommended: false },
+      ],
+      source: "task",
+      taskKind: "test_command",
+      revision: 1,
+      workflowId: "test-command:roombook",
+      subject: { kind: "test_command" },
+    },
+    tags: [],
+  };
+}
+
+function resetStore(): void {
+  daemon.stop();
+  Object.assign(daemon.state, initialDaemonState());
+  daemon.connection.phase = "connected";
+  daemon.state.live = { state: "connected", daemon: null, reason: null };
+  i18n.setExperimental([]);
+  i18n.setLocale("en");
+}
+
+beforeEach(() => {
+  localStorage.clear();
+  resetStore();
+});
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  resetStore();
+});
+
+function arrived(): { decision: LawhDecision; effects: Effect[] } {
+  const effects: Effect[] = [];
+  applyStoredEvents(daemon.state, [published()], false, effects);
+  return { decision: daemon.state.decisions.find((d) => d.id === "task-tc1")!, effects };
+}
+
+describe("A test command card", () => {
+  it("waits for its commands without saying none were found or letting the person answer", async () => {
+    const { decision, effects } = arrived();
+    expect(effects).toContainEqual({ type: "tasks.refresh", workflowIds: ["test-command:roombook"] });
+    const view = render(DecisionCard, { props: { decision } });
+    expect(screen.getByTestId("test-command-status")).toHaveTextContent("Checking this project's files for a test command");
+    expect(screen.queryByText(/found no test command/)).toBeNull();
+    expect(screen.getByTestId("test-command-input")).toBeDisabled();
+    expect(screen.getByTestId("test-command-confirm")).toBeDisabled();
+    expect(screen.getByTestId("decision-option-reject")).toBeDisabled();
+
+    // Loaded: the found command, ready to confirm.
+    await view.rerender({ decision: { ...decision, testCommandCandidates: ["npm run test", "npm run lint"] } });
+    expect(screen.getByTestId("test-command-status")).toHaveTextContent("Run this command to check work?");
+    expect(screen.getByTestId("test-command-input")).toHaveValue("npm run test");
+    expect(screen.getByTestId("test-command-input")).toBeEnabled();
+    expect(screen.getByTestId("test-command-confirm")).toBeEnabled();
+    expect(screen.getByTestId("decision-option-reject")).toBeEnabled();
+
+    // None found: said only once the files were read.
+    await view.rerender({ decision: { ...decision, testCommandCandidates: [] } });
+    expect(screen.getByTestId("test-command-status")).toHaveTextContent("Tamma found no test command in this project's files.");
+    expect(screen.getByTestId("test-command-input")).toBeEnabled();
+    expect(screen.getByTestId("decision-option-reject")).toBeEnabled();
+  });
+
+  it("says so when its commands could not be loaded, and lets the person try again or type one", async () => {
+    const { decision } = arrived();
+    const retry = vi.spyOn(daemon, "loadTestCommandCandidates").mockResolvedValue();
+    render(DecisionCard, { props: { decision: { ...decision, testCommandLoadFailed: true } } });
+    expect(screen.getByTestId("test-command-status")).toHaveTextContent("couldn't load the test command it found");
+    expect(screen.queryByText(/found no test command/)).toBeNull();
+    expect(screen.getByTestId("test-command-input")).toBeEnabled();
+    expect(screen.getByTestId("decision-option-reject")).toBeEnabled();
+    await fireEvent.click(screen.getByTestId("test-command-retry"));
+    expect(retry).toHaveBeenCalledWith("test-command:roombook");
+  });
+
+  it("without its workflow, asks the person to type a command and offers no Try again", () => {
+    const { decision } = arrived();
+    const { workflowId: _dropped, ...withoutWorkflow } = decision;
+    render(DecisionCard, { props: { decision: withoutWorkflow } });
+    expect(screen.getByTestId("test-command-status")).toHaveTextContent("Type the command that runs its tests, or decline.");
+    expect(screen.getByTestId("test-command-status")).not.toHaveTextContent("Try again");
+    expect(screen.queryByTestId("test-command-retry")).toBeNull();
+    expect(screen.getByTestId("test-command-input")).toBeEnabled();
+  });
+
+  it("sends nothing when Enter is pressed while it loads", async () => {
+    const { decision } = arrived();
+    const answer = vi.spyOn(daemon, "answerDecision");
+    expect(decision.testCommandCandidates).toBeUndefined();
+    render(DecisionCard, { props: { decision } });
+    await fireEvent.submit(screen.getByTestId("test-command-form"));
+    expect(answer).not.toHaveBeenCalled();
+  });
+
+  it("keeps what the person typed when the found commands arrive later", async () => {
+    const { decision } = arrived();
+    const view = render(DecisionCard, { props: { decision: { ...decision, testCommandLoadFailed: true } } });
+    await fireEvent.input(screen.getByTestId("test-command-input"), { target: { value: "node --test" } });
+    await view.rerender({ decision: { ...decision, testCommandCandidates: ["npm run test", "npm run lint"] } });
+    expect(screen.getByTestId("test-command-input")).toHaveValue("node --test");
+  });
+
+  it("shows the loading text in Arabic too", () => {
+    i18n.setExperimental(["arabic"]);
+    i18n.setLocale("ar");
+    const { decision } = arrived();
+    render(DecisionCard, { props: { decision } });
+    expect(screen.getByTestId("test-command-status")).toHaveTextContent("يبحث Tamma في ملفات هذا المشروع عن أمر اختبار");
+  });
+});

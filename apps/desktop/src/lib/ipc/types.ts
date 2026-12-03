@@ -577,8 +577,13 @@ export interface LawhDecision {
   stepTitles?: Record<string, string>;
   /** True when this decision card represents an escalated ("Needs you") workflow gate. */
   escalated?: boolean;
-  /** A test command card's suggested commands (found from the project's files), as typed text. */
+  /**
+   * A test command card's suggested commands (found from the project's files), as typed text.
+   * Undefined until loaded from the task inbox (events never carry them); `[]` when none were found.
+   */
   testCommandCandidates?: string[];
+  /** A test command card whose commands could not be loaded (after retries): the person may retry or type one. */
+  testCommandLoadFailed?: boolean;
   /** A clarification task's open questions, each answered in its own field. */
   questions?: { id: string; text: string; impact: string | null }[];
 }
