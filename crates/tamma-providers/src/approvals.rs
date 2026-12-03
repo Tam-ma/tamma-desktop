@@ -562,6 +562,8 @@ impl ReadPolicy {
         let mut success = BTreeSet::from([cwd.to_owned()]);
         let mut failure = BTreeSet::new();
         let mut used_configured = false;
+        // Read once, and only when a part might be one of them.
+        let declared = std::cell::OnceCell::new();
         for (condition, stages) in list {
             let active = match condition {
                 Condition::Always => {
@@ -577,7 +579,9 @@ impl ReadPolicy {
                 let plain = segment
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b" ./_-'\"".contains(&b));
-                if !plain && (!posix || segment == command) {
+                // A POSIX shell keeps quoted text literal (`command_list` already left out
+                // what still expands there); any other shell gets only plain words.
+                if !plain && !posix {
                     return ScopeKind::OutOfScope;
                 }
                 let Some(argv) = shlex::split(segment) else {
@@ -600,11 +604,16 @@ impl ReadPolicy {
                 }
                 // A confirmed command may sit in a list or lead a pipeline: every other part is
                 // checked on its own, and the only redirects kept go to the terminal or null. It
-                // must run in the project root and read nothing piped into it.
+                // must run in the project root and read nothing piped into it. The project's
+                // manifest-declared test, lint and build commands count as confirmed (#244).
                 let configured = plain
                     && stage == 0
                     && active.iter().all(|dir| dir == root)
-                    && self.commands.iter().any(|c| same_command(c, &argv))
+                    && (self.commands.iter().any(|c| same_command(c, &argv))
+                        || declared
+                            .get_or_init(|| declared_commands(root))
+                            .iter()
+                            .any(|c| same_command(c, &argv)))
                     && Self::configured_command(root, &words);
                 if configured {
                     used_configured = true;
@@ -1049,6 +1058,12 @@ fn command_list(command: &str, posix: bool) -> Option<Vec<(Condition, Vec<&str>)
             b if b.is_ascii_alphanumeric() || b"./_-'\"".contains(&b) => {}
             b'|' | b';' | b'&' if posix && quote.is_some() => {}
             b'{' | b'}' | b'$' if quote == Some(b'\'') => {}
+            // To a POSIX shell quoted text is one literal argument, so a pattern such as
+            // "^(ok|fail)" or "✔" is safe there. Inside double quotes `$` and the backquote
+            // still expand, `\` escapes and `!` can expand history, so those stay out.
+            // Control characters stay out everywhere.
+            b if posix && quote == Some(b'\'') && literal_byte(b) => {}
+            b if posix && quote == Some(b'"') && literal_byte(b) && !b"$`\\!".contains(&b) => {}
             _ => return None,
         }
         i += 1;
@@ -1056,6 +1071,54 @@ fn command_list(command: &str, posix: bool) -> Option<Vec<(Condition, Vec<&str>)
     stages.push(&command[start..end.unwrap_or(i)]);
     list.push((condition, stages));
     quote.is_none().then_some(list)
+}
+
+/// A byte a quoted argument may hold: printable ASCII or part of a UTF-8 character.
+fn literal_byte(b: u8) -> bool {
+    b >= 0x20 && b != 0x7f
+}
+
+/// The project's own test, lint and build commands, as its manifest declares them: the
+/// `test`, `lint` and `build` scripts of `package.json` (run with the package manager its
+/// lockfile names) and Cargo's `test`, `build`, `check` and `clippy` for a Cargo project.
+/// Only these fixed spellings count; whatever the manifest's script runs is the project's
+/// own code, as it is for a confirmed `npm run test`.
+fn declared_commands(root: &Path) -> Vec<Vec<String>> {
+    let file = |name: &str| {
+        root.join(name)
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file())
+    };
+    let argv = |words: &[&str]| words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
+    let mut declared = Vec::new();
+    if file("Cargo.toml") {
+        for sub in ["test", "build", "check", "clippy"] {
+            declared.push(argv(&["cargo", sub]));
+        }
+    }
+    let manifest = root.join("package.json");
+    let small_file = manifest
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= 256 * 1024);
+    let scripts = small_file
+        .then(|| std::fs::read(&manifest).ok())
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    if let Some(manifest) = scripts {
+        let manager = if file("pnpm-lock.yaml") {
+            "pnpm"
+        } else if file("yarn.lock") {
+            "yarn"
+        } else {
+            "npm"
+        };
+        for script in ["test", "lint", "build"] {
+            if manifest["scripts"][script].is_string() {
+                declared.push(argv(&[manager, "run", script]));
+            }
+        }
+    }
+    declared
 }
 
 /// True when `argv` runs the confirmed command. `npm test`, `pnpm test` and `yarn test` run
@@ -1077,6 +1140,15 @@ fn same_command(confirmed: &[String], argv: &[String]) -> bool {
 fn pipeline_filter(words: &[&str]) -> bool {
     match words {
         ["head" | "tail", count] => count.strip_prefix('-').is_some_and(decimal),
+        ["head" | "tail", "-n", count] => decimal(count),
+        // One pattern and no file: grep reads only its input. No `-r`, which searches the
+        // working directory when it has no file, and no `-f`, which reads a file.
+        ["grep", rest @ ..] => match rest.split_last() {
+            Some((pattern, flags)) => {
+                !pattern.starts_with('-') && flags.iter().all(|f| grep_flags(f, "EFvicnwoxhHs"))
+            }
+            None => false,
+        },
         ["wc", flags @ ..] => flags
             .iter()
             .all(|f| matches!(*f, "-l" | "-w" | "-c" | "-m")),
@@ -1096,6 +1168,12 @@ fn pipeline_filter(words: &[&str]) -> bool {
             .is_some_and(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')),
         _ => false,
     }
+}
+
+/// One short grep option word, such as `-n` or `-rnE`, made only of `allowed` letters.
+fn grep_flags(word: &str, allowed: &str) -> bool {
+    word.strip_prefix('-')
+        .is_some_and(|letters| !letters.is_empty() && letters.chars().all(|c| allowed.contains(c)))
 }
 
 fn decimal(s: &str) -> bool {
@@ -1187,10 +1265,12 @@ fn read_command(words: &[&str], root: &Path, cwd: &Path) -> bool {
         }
         "rg" if args == ["--files"] => return true,
         "grep" | "rg" => {
-            let args = &args[args
-                .iter()
-                .take_while(|s| matches!(**s, "-n" | "-i" | "-r" | "-rn" | "-l"))
-                .count()..];
+            // rg reads some of grep's letters differently (`-E` names an encoding there).
+            let flag = |s: &str| match program {
+                "grep" => grep_flags(s, "nirlLEFvwcoxhHs"),
+                _ => matches!(s, "-n" | "-i" | "-r" | "-rn" | "-l"),
+            };
+            let args = &args[args.iter().take_while(|s| flag(s)).count()..];
             let Some((pattern, paths)) = args.split_first() else {
                 return false;
             };
@@ -2160,6 +2240,164 @@ mod tests {
         assert!(!same_command(&argv("npm run test"), &argv("pnpm test")));
         assert!(!same_command(&argv("bun run test"), &argv("bun test")));
         assert!(!same_command(&argv("npm run lint"), &argv("npm lint")));
+    }
+
+    /// Issue #244: the shapes of the six Bash calls that asked at 75 in a benchmark run (a
+    /// one-line fix in a small Node project). The Orchestrator's own turn and the first fix run
+    /// had no confirmed commands, and the agents filtered test output with `grep -E` and a
+    /// quoted pattern. The project's declared test and lint scripts and read-only commands now
+    /// run inside it; arbitrary code, removals, writes and anything outside it still ask.
+    #[test]
+    fn benchmark_shell_shapes_at_75() {
+        let tmp = tempfile::tempdir().unwrap();
+        let worktree = tmp.path().join("worktree");
+        let elsewhere = tmp.path().join("elsewhere");
+        for dir in [&worktree, &elsewhere] {
+            for sub in ["src", "test", "scripts"] {
+                std::fs::create_dir_all(dir.join(sub)).unwrap();
+            }
+            for file in [
+                "README.md",
+                "src/duration.js",
+                "test/duration.test.js",
+                "scripts/lint.mjs",
+            ] {
+                std::fs::write(dir.join(file), "").unwrap();
+            }
+            std::fs::write(
+                dir.join("package.json"),
+                r#"{"scripts": {"test": "node --test", "lint": "node scripts/lint.mjs"}}"#,
+            )
+            .unwrap();
+        }
+        let argv = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        // The Orchestrator's turn and the first run confirmed nothing; the second confirmed both.
+        let unconfirmed = ReadPolicy {
+            dial: 75,
+            ..Default::default()
+        };
+        let confirmed = ReadPolicy {
+            commands: vec![argv("npm run test"), argv("npm run lint")],
+            ..unconfirmed.clone()
+        };
+        let shell = |command: &str, cwd: Option<&Path>| ApprovalRequest {
+            request_id: "r".into(),
+            tool_name: "Bash".into(),
+            input: match cwd {
+                Some(dir) => json!({"command": command, "cwd": dir}),
+                None => json!({"command": command}),
+            },
+            tool_use_id: None,
+            suggestions: None,
+        };
+        let automatic = [
+            // 1. The Orchestrator checks the failure itself.
+            r#"npm test 2>&1 | grep -E "^not ok|^# (pass|fail)|expected|actual" | head -20"#,
+            // 2. Research in the first run (no confirmed commands).
+            "cat -n test/duration.test.js; cat -n scripts/lint.mjs; cat -n README.md; npm run test 2>&1 | tail -30; npm run lint 2>&1 | tail -5",
+            // 4. and 5. Implement: tests, lint and status, filtered with a quoted pattern.
+            r#"npm test 2>&1 | grep -E "^(✔|✖|ℹ (pass|fail|tests))"; npm run lint 2>&1 | tail -2; git status --short"#,
+            r#"npm test 2>&1 | grep -E "^ℹ (tests|pass|fail)"; npm run lint 2>&1 | tail -1; git diff --stat; git status --short"#,
+            // Read-only commands on their own, with quoted patterns.
+            r#"grep -rnE 'total (=|\+=)' src"#,
+            r#"grep -E '^(a|b)$' README.md"#,
+            "npm test 2>&1 | grep -vc 'ok' | head -n 5",
+            "ls -la",
+            "git diff",
+            "rg --files",
+        ];
+        for policy in [&unconfirmed, &confirmed] {
+            for command in automatic {
+                let req = shell(command, None);
+                assert!(policy.allows(Some(&worktree), &req), "{command}");
+                assert!(!policy.refused(Some(&worktree), &req), "{command}");
+                let below = ReadPolicy {
+                    dial: 74,
+                    ..policy.clone()
+                };
+                assert!(!below.allows(Some(&worktree), &req), "74: {command}");
+                // The same command run in another folder asks.
+                assert!(
+                    !policy.allows(Some(&worktree), &shell(command, Some(&elsewhere))),
+                    "elsewhere: {command}"
+                );
+                // So does any shell that would not keep the quoted pattern literal.
+                if command.contains(['"', '\'']) {
+                    assert!(
+                        !policy.allows_shell(&worktree, &worktree, command, false),
+                        "non-POSIX: {command}"
+                    );
+                }
+            }
+            for command in [
+                // 3. Research in the second run: `node -e` runs any code it is given.
+                r#"cat -n test/duration.test.js; npm test 2>&1 | tail -30; node -e "import('./src/duration.js').then(m=>console.log(m.parseDuration('1h30m')))""#,
+                // 6. Review fix: removes a file.
+                r#"git status --short; git rm -q test/duration.test.js 2>/dev/null || rm test/duration.test.js; npm test 2>&1 | grep -E "^ℹ (tests|pass|fail)""#,
+                // Side-effect variants of the shapes above.
+                r#"npm test 2>&1 | grep -E "^ok" > out.txt"#,
+                r#"npm test 2>&1 | grep -E "^ok" | tee out.txt"#,
+                r#"npm test 2>&1 | grep -E "$(rm -rf src)""#,
+                r#"npm test 2>&1 | grep -E "`rm -rf src`""#,
+                r#"npm test 2>&1 | grep -E "\(""#,
+                r#"npm test 2>&1 | grep -E "!!""#,
+                r#"npm test 2>&1 | grep -E "^ok" | sh"#,
+                "npm test 2>&1 | grep -f patterns",
+                "npm test 2>&1 | grep -E",
+                r#"npm test && rm "README.md""#,
+                r#"npm test; (rm README.md)"#,
+                r#"FOO=1 npm test"#,
+                r#"npm test -- --update-snapshots"#,
+                r#"npm run lint -- --fix"#,
+                r#"npm run build"#,
+                r#"npm run deploy"#,
+                r#"npm install"#,
+                r#"cat -n ../elsewhere/README.md"#,
+                r#"grep -rn "x" ../elsewhere"#,
+                r#"grep -rn "x" $HOME"#,
+                r#"grep -R "x" src"#,
+                r#"cd src && npm test"#,
+                "npm test 2>&1 | grep -E \"^ok\nrm -rf src\"",
+            ] {
+                assert!(
+                    !policy.allows(Some(&worktree), &shell(command, None)),
+                    "{command}"
+                );
+            }
+        }
+        // Only the manifest's own scripts and spellings count, and a linked manifest does not.
+        std::fs::write(
+            worktree.join("package.json"),
+            r#"{"scripts": {"test": "x", "lint": "x", "build": "x", "deploy": "x"}}"#,
+        )
+        .unwrap();
+        for (command, expected) in [
+            ("npm run build", true),
+            ("npm run deploy", false),
+            ("pnpm run test", false),
+        ] {
+            assert_eq!(
+                unconfirmed.allows(Some(&worktree), &shell(command, None)),
+                expected,
+                "{command}"
+            );
+        }
+        std::fs::write(worktree.join("pnpm-lock.yaml"), "").unwrap();
+        assert!(unconfirmed.allows(Some(&worktree), &shell("pnpm test", None)));
+        assert!(!unconfirmed.allows(Some(&worktree), &shell("npm run test", None)));
+        std::fs::write(worktree.join("Cargo.toml"), "").unwrap();
+        assert!(unconfirmed.allows(Some(&worktree), &shell("cargo test 2>&1 | tail -5", None)));
+        assert!(!unconfirmed.allows(Some(&worktree), &shell("cargo run", None)));
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(worktree.join("package.json")).unwrap();
+            std::os::unix::fs::symlink(
+                elsewhere.join("package.json"),
+                worktree.join("package.json"),
+            )
+            .unwrap();
+            assert!(!unconfirmed.allows(Some(&worktree), &shell("pnpm test", None)));
+        }
     }
 }
 

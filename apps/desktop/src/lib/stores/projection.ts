@@ -198,6 +198,7 @@ const WAKE_REASON: Record<string, string> = {
   wake: "Scheduled wake-up",
   file: "Watched files changed",
   alert: "Watched issues or alerts changed",
+  "run.failed": "A run stopped, so Tamma is looking at what to do next",
 };
 
 type Payload = Record<string, unknown>;

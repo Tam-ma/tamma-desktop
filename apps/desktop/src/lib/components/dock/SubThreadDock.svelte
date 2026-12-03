@@ -127,7 +127,7 @@
     {:else if ui.dockSplit && secondary}
       <PaneGroup direction="horizontal">
         <Pane defaultSize={50} minSize={20}>{#key primary.id}<SubThreadView sub={primary} />{/key}</Pane>
-        <PaneResizer aria-label="Resize split view" data-testid="resize-dock-split" />
+        <PaneResizer aria-label={i18n.t("pane.resize.split")} data-testid="resize-dock-split" />
         <Pane defaultSize={50} minSize={20}>{#key secondary.id}<SubThreadView sub={secondary} />{/key}</Pane>
       </PaneGroup>
     {:else}

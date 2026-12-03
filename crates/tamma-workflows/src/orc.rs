@@ -134,6 +134,93 @@ pub(crate) fn ensure_orc(conn: &Connection, project_id: &str, now: &str) -> Resu
     Ok(id)
 }
 
+/// Wake-ups in a row, since the person last wrote, after which a failed run makes the
+/// Orchestrator ask instead of trying again.
+const RUN_FAILED_RETRIES: i64 = 2;
+
+/// Records a wake-up for the Orchestrator when a run it is responsible for fails (#255), in the
+/// transaction that records the failure. Returns the trigger's message id to dispatch.
+///
+/// A failed run otherwise stops in silence: the Orchestrator's last reply said the run was
+/// going, the run has no pending card, and nothing happens until the person writes. The wake
+/// tells it to start the run again with the cause fixed, or ask the person a real question.
+/// After [`RUN_FAILED_RETRIES`] such wakes since the person last wrote it is told to ask.
+/// Only runs it started, or started from its proposal, wake it; runs a person started
+/// directly report their failure to that person.
+pub(crate) fn run_failed_wake(
+    tx: &Connection,
+    wf: &crate::engine::WorkflowRow,
+    message: &str,
+    now: &str,
+) -> Result<Option<String>> {
+    let orc_started = wf.params["started_by"]
+        .as_str()
+        .is_some_and(|by| parse_principal(by).is_some());
+    let from_proposal = wf.params["input"]["original_request"].is_string();
+    if !orc_started && !from_proposal {
+        return Ok(None);
+    }
+    let project = wf.project_id.as_str();
+    let earlier: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM orc_messages
+         WHERE project_id = ?1 AND channel = 'trigger' AND kind = 'run.failed'
+           AND seq > COALESCE((SELECT MAX(seq) FROM orc_messages
+                               WHERE project_id = ?1 AND channel = 'chat' AND kind = 'user'), 0)",
+        [project],
+        |r| r.get(0),
+    )?;
+    let stage = wf
+        .graph
+        .get(wf.stage_index)
+        .map_or("unknown", crate::engine::StageDef::id);
+    let next = if earlier >= RUN_FAILED_RETRIES {
+        format!(
+            "Runs have now stopped {} times in a row since the person last wrote. Don't start another run. Tell the person what went wrong and ask them one specific question about how to go on.",
+            earlier + 1
+        )
+    } else {
+        "Nothing more happens on it by itself, and the person has no question waiting. Check its status, then either fix the cause and start it again, or ask the person one specific question you need answered. Don't end your reply without doing one of those.".to_owned()
+    };
+    let text = format!(
+        "Run {} stopped before it finished, at its {stage} step: {message} {next}",
+        wf.workflow_id
+    );
+    let orc_id = ensure_orc(tx, project, now)?;
+    let message_id = record_message(
+        tx,
+        &OrcMessage {
+            channel: "trigger",
+            direction: "inbound",
+            project_id: project,
+            kind: "run.failed",
+            body: json!({
+                "text": text,
+                "workflow_id": wf.workflow_id,
+                "stage_id": stage,
+                "retries": earlier,
+            }),
+            correlation_id: Some(&wf.workflow_id),
+            causation_id: Some(&wf.workflow_id),
+        },
+        now,
+    )?;
+    ev(
+        "ORC.TRIGGER.RECEIVED",
+        json!({
+            "projectId": project,
+            "orcId": orc_id,
+            "kind": "run.failed",
+            "workflowId": wf.workflow_id,
+            "messageId": message_id,
+        }),
+    )
+    .tag("projectId", project)
+    .tag("orcId", &orc_id)
+    .tag("workflowId", &wf.workflow_id)
+    .emit(tx)?;
+    Ok(Some(message_id))
+}
+
 /// The principal a project's agent acts as: `orc:{project_id}:{orc_id}`.
 pub fn principal(project_id: &str, orc_id: &str) -> String {
     format!("orc:{project_id}:{orc_id}")
