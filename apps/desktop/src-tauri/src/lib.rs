@@ -30,8 +30,8 @@ pub fn run() {
     // (D5-1 AC2/AC8). Another home, such as a benchmark copy's, runs on its own.
     let instance = single_instance::claim_or_exit();
     tauri::Builder::default()
-        .plugin(single_instance::plugin(instance, shell::on_second_instance))
         .plugin(tauri_plugin_deep_link::init())
+        .plugin(single_instance::plugin(instance, shell::on_second_instance))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())

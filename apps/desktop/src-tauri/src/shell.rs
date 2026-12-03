@@ -207,9 +207,16 @@ pub fn setup<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn std::error::Err
 
     {
         use tauri_plugin_deep_link::DeepLinkExt;
+        // Only the copy on the default home claims `tamma://`; another home's copy (the
+        // benchmark build) runs alongside it and must not redirect the person's links.
         #[cfg(any(windows, target_os = "linux"))]
-        if let Err(e) = app.deep_link().register_all() {
-            eprintln!("tamma:// registration failed: {e}");
+        if crate::single_instance::is_default_home(
+            std::env::var("TAMMA_HOME").ok().as_deref(),
+            crate::daemon_link::user_home().as_deref(),
+        ) {
+            if let Err(e) = app.deep_link().register_all() {
+                eprintln!("tamma:// registration failed: {e}");
+            }
         }
         let h = handle.clone();
         app.deep_link().on_open_url(move |event| {
