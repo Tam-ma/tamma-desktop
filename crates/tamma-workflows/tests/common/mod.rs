@@ -29,6 +29,10 @@ pub struct Harness {
     pub events: Arc<Mutex<Vec<WorkflowEvent>>>,
     pub workspace: Option<Arc<tamma_git::Workspace>>,
     pub native: Option<Arc<tamma_computer_use::NativeRuntime>>,
+    /// Debug and coding stage turns (`None`: implement stages keep their own loop).
+    pub dev_agent: Option<Arc<tamma_workflows::devruns::stages::ScriptedDevAgent>>,
+    /// A runner that replaces `runner` (test output with counts).
+    pub test_runner: Option<Arc<dyn tamma_workflows::ports::CommandRunner>>,
 }
 
 impl Harness {
@@ -48,6 +52,8 @@ impl Harness {
             events: Arc::new(Mutex::new(Vec::new())),
             workspace: None,
             native: None,
+            dev_agent: None,
+            test_runner: None,
         }
     }
 
@@ -84,12 +90,19 @@ impl Harness {
         cfg.ports = Ports {
             agent: self.agent.clone(),
             implementer: self.implementer.clone(),
-            runner: self.runner.clone(),
+            runner: self
+                .test_runner
+                .clone()
+                .unwrap_or_else(|| self.runner.clone()),
             forge: self.forge.clone(),
             chat: self.chat.clone(),
             workspace: self.workspace.clone(),
             hub: None,
             native: self.native.clone(),
+            dev_agent: self.dev_agent.clone().map(|a| {
+                let a: Arc<dyn tamma_workflows::devruns::stages::DevAgent> = a;
+                a
+            }),
             ..Ports::with_agent_pids(agent_pids)
         };
         cfg.clock = self.clock.clone();

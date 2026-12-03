@@ -22,10 +22,10 @@ tauri-build = { version = "2.7", features = [] }
 tempfile = "3"
 tamma-core = { path = "../../../crates/tamma-core" }
 tauri = { version = "~2.12", features = ["tray-icon"] }
-tauri-plugin-single-instance = { version = "2.5", features = ["deep-link"] }
 tauri-plugin-deep-link = "2.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 url = "2"
 open = "5.4.4"
 notify-rust = "4.18"

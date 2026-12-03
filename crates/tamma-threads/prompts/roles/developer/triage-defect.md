@@ -1,8 +1,8 @@
 ---
-variables: subjectJson, planJson, conventions, repairNotes
+variables: subjectJson, planJson, workItemJson, conventions, repairNotes
 enableTools: false
 maxTokens: 4096
-version: 3
+version: 4
 ---
 Review the draft triage decision below before it is accepted.
 
@@ -14,6 +14,10 @@ Review the draft triage decision below before it is accepted.
 {{planJson}}
 [/document]
 
+[work_item]
+{{workItemJson}}
+[/work_item]
+
 [conventions]
 {{conventions}}
 [/conventions]
@@ -24,7 +28,7 @@ Review the draft triage decision below before it is accepted.
 
 Check whether the draft's kind, complexity and automation level are realistic from an implementation standpoint: a complex defect marked trivial, or a risky change marked safe to automate, is an issue. You are checking the draft, not replacing it: do not produce your own classification.
 
-You judge the document; you do not rewrite it. Review what the document says: the work item it came from is not among your inputs unless the document quotes it, so raise a missing requirement only when the document's own text shows the gap. Each issue names the part of the document it concerns (a task id, section or field), what is wrong, and the change that resolves it. Stay inside your review area; other reviewers cover the rest.
+You judge the document; you do not rewrite it. `[work_item]` is the work item the document answers: check the document against it, and raise a requirement the document misses. When `[work_item]` is empty, review what the document says, and raise a missing requirement only when the document's own text shows the gap. Each issue names the part of the document it concerns (a task id, section or field), what is wrong, and the change that resolves it. Stay inside your review area; other reviewers cover the rest.
 
 Decision:
 - `approve`: nothing has to change before the document is used. Minor issues and suggestions may remain.

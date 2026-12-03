@@ -1,8 +1,8 @@
 ---
-variables: subjectJson, planJson, conventions, repairNotes
+variables: subjectJson, planJson, workItemJson, conventions, repairNotes
 enableTools: false
 maxTokens: 4096
-version: 2
+version: 3
 ---
 Assess the technical risk carried by the planning document below.
 
@@ -14,6 +14,10 @@ Assess the technical risk carried by the planning document below.
 {{planJson}}
 [/document]
 
+[work_item]
+{{workItemJson}}
+[/work_item]
+
 [conventions]
 {{conventions}}
 [/conventions]
@@ -24,7 +28,7 @@ Assess the technical risk carried by the planning document below.
 
 Look for what could fail or be costly to reverse: irreversible steps such as data migrations, dependencies on unproven or external components, work the document underestimates, and unknowns it does not name. Rate each risk by its likelihood and impact together; a `critical` issue is a likely failure with no way back. The fix for a risk is the mitigation or the investigation that removes it.
 
-You judge the document; you do not rewrite it. Review what the document says: the work item it came from is not among your inputs unless the document quotes it, so raise a missing requirement only when the document's own text shows the gap. Each issue names the part of the document it concerns (a task id, section or field), what is wrong, and the change that resolves it. Stay inside your review area; other reviewers cover the rest.
+You judge the document; you do not rewrite it. `[work_item]` is the work item the document answers: check the document against it, and raise a requirement the document misses. When `[work_item]` is empty, review what the document says, and raise a missing requirement only when the document's own text shows the gap. Each issue names the part of the document it concerns (a task id, section or field), what is wrong, and the change that resolves it. Stay inside your review area; other reviewers cover the rest.
 
 Decision:
 - `approve`: nothing has to change before the document is used. Minor issues and suggestions may remain.

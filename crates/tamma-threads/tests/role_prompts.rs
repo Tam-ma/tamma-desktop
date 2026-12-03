@@ -36,7 +36,7 @@ fn project_row(role: &str, action: &str, body: &str) -> (String, Value) {
 fn the_vendored_store_is_built_in_and_valid() {
     let r = config::resolve(&Inputs::default());
     assert!(!r.has_errors(), "{:?}", r.errors());
-    assert_eq!(role_prompts::SAAS_PROMPTS.len(), 133);
+    assert_eq!(role_prompts::SAAS_PROMPTS.len(), 137);
     assert_eq!(role_prompts::SAAS_PROMPTS_COMMIT.len(), 40);
     let l = builtin();
     for (role, action, body) in role_prompts::SAAS_PROMPTS {
@@ -63,7 +63,7 @@ fn the_vendored_store_is_built_in_and_valid() {
     );
     assert_eq!(p.front_matter.enable_tools, Some(true));
     assert_eq!(p.front_matter.max_tokens, Some(16384));
-    assert_eq!(p.front_matter.version, Some(2));
+    assert_eq!(p.front_matter.version, Some(3));
     assert!(p
         .template()
         .starts_with("Fix the defect described below with the smallest change"));
@@ -420,7 +420,7 @@ fn settings_lists_edits_and_resets_user_prompts() {
     let repo = fx.repo_str();
     let list = ok(&t, "config.prompts", json!({"repo_path": repo}));
     assert_eq!(list["commit"], role_prompts::SAAS_PROMPTS_COMMIT);
-    assert_eq!(list["prompts"].as_array().unwrap().len(), 133);
+    assert_eq!(list["prompts"].as_array().unwrap().len(), 137);
     let entry = find(&list, "senior_developer", "code-review");
     assert_eq!(entry["source"], "builtin");
     assert_eq!(entry["stages"], json!(["review"]));

@@ -1,8 +1,8 @@
 ---
-variables: subjectJson, planJson, a11yStandard, conventions, repairNotes
+variables: subjectJson, planJson, workItemJson, a11yStandard, conventions, repairNotes
 enableTools: false
 maxTokens: 4096
-version: 2
+version: 3
 ---
 Audit the design document below (a UI spec or a description of a UI change) against the accessibility standard.
 
@@ -13,6 +13,10 @@ Audit the design document below (a UI spec or a description of a UI change) agai
 [document]
 {{planJson}}
 [/document]
+
+[work_item]
+{{workItemJson}}
+[/work_item]
 
 [accessibility_standard]
 {{a11yStandard}}
@@ -28,7 +32,7 @@ Audit the design document below (a UI spec or a description of a UI change) agai
 
 Audit against the standard in `[accessibility_standard]`; when it is empty, use WCAG 2.2 level AA and say so in `summary`. Go through the document surface by surface: semantics and labelling, keyboard operability, focus management, contrast, and announcements of state changes. Each issue's `category` names the clause of the standard it breaks.
 
-You judge the document; you do not rewrite it. Review what the document says: the work item it came from is not among your inputs unless the document quotes it, so raise a missing requirement only when the document's own text shows the gap. Each issue names the part of the document it concerns (a task id, section or field), what is wrong, and the change that resolves it. Stay inside your review area; other reviewers cover the rest.
+You judge the document; you do not rewrite it. `[work_item]` is the work item the document answers: check the document against it, and raise a requirement the document misses. When `[work_item]` is empty, review what the document says, and raise a missing requirement only when the document's own text shows the gap. Each issue names the part of the document it concerns (a task id, section or field), what is wrong, and the change that resolves it. Stay inside your review area; other reviewers cover the rest.
 
 Decision:
 - `approve`: nothing has to change before the document is used. Minor issues and suggestions may remain.

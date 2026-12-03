@@ -60,6 +60,9 @@ impl Home {
         // These tests are about what runs once work starts; the requirements stage in front of
         // it has its own tests (`tamma-workflows/tests/requirements.rs`, `requirements_ipc`).
         config.workflows.requirements.gate_work = false;
+        // Implement stages run their own loop here; debug and coding runs have their own tests
+        // (`tamma-workflows/tests/devruns.rs`, `devruns_ipc`).
+        config.workflows.devruns.enabled = false;
         config
     }
 

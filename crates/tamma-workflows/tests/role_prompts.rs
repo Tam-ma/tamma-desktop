@@ -96,17 +96,18 @@ fn stages_carry_their_role_action_prompt() {
     );
     // Stages outside the stage map keep Tamma's contract alone.
     assert_eq!(prompt_of(K::Findings).role_prompt, None);
-    // Implementation (a feature) uses implement-feature, in every phase.
+    // Implementation (a feature) uses implement-feature to make the tests pass; red writes
+    // the failing tests with the tester's cell, which does not say to make them pass.
     let implement = h.implementer.calls();
-    assert!(!implement.is_empty());
+    assert!(implement.iter().any(|c| c.phase != ImplementPhase::Red));
     for call in &implement {
-        assert_eq!(
-            call.role_prompt.as_deref(),
-            Some("ROLE PROMPT developer/implement-feature")
-        );
-        assert!(call
-            .render_prompt()
-            .starts_with("ROLE PROMPT developer/implement-feature"));
+        let want = if call.phase == ImplementPhase::Red {
+            "ROLE PROMPT tester/write-tests"
+        } else {
+            "ROLE PROMPT developer/implement-feature"
+        };
+        assert_eq!(call.role_prompt.as_deref(), Some(want));
+        assert!(call.render_prompt().starts_with(want));
     }
     // Prompts resolve against the project folder's layers.
     let seen = seen.lock().unwrap();
@@ -120,11 +121,14 @@ fn bugs_implement_with_implement_fix() {
     let (h, _) = run("Fix crash on save");
     let implement = h.implementer.calls();
     assert!(!implement.is_empty());
+    assert!(implement.iter().any(|c| c.phase == ImplementPhase::Red));
     for call in implement {
-        assert_eq!(
-            call.role_prompt.as_deref(),
-            Some("ROLE PROMPT developer/implement-fix")
-        );
+        let want = if call.phase == ImplementPhase::Red {
+            "ROLE PROMPT tester/write-tests"
+        } else {
+            "ROLE PROMPT developer/implement-fix"
+        };
+        assert_eq!(call.role_prompt.as_deref(), Some(want));
     }
 }
 
