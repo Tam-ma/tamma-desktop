@@ -796,10 +796,13 @@ impl Workflows {
                     let kind = w.kind.clone();
                     row.wait = Some(w);
                     // A server run's wait is answered by the person only: automation approves
-                    // local runs, never a Tamma AI wait, and never a document written on
-                    // assumptions in place of the person's answers (unless they chose to skip).
-                    let on_assumptions = row.assumed
-                        && data.assumption_reason.as_deref() != Some("user_skipped");
+                    // local runs, never a Tamma AI wait, and never a document that settles
+                    // anything by assumption, whether in place of an answer or on the writer's
+                    // own reading: the person sees those (unless they chose to skip questions).
+                    let assumes = row.assumed
+                        || data.document.as_deref().is_some_and(stages::states_assumptions);
+                    let on_assumptions =
+                        assumes && data.assumption_reason.as_deref() != Some("user_skipped");
                     let automated = row.engine == "local"
                         && row.stage == APPROVE
                         && !on_assumptions
@@ -815,7 +818,7 @@ impl Workflows {
                         } else if automated {
                             "Tamma wrote the requirements; your automation level approves them.".into()
                         } else if on_assumptions {
-                            "Tamma wrote the requirements on assumptions where questions went unanswered. Check the assumptions, then approve them or ask for a change.".into()
+                            "Tamma wrote the requirements with assumptions for you to check. Check them, then approve the requirements or ask for a change.".into()
                         } else {
                             "Tamma wrote the requirements. Approve them or ask for a change.".into()
                         };

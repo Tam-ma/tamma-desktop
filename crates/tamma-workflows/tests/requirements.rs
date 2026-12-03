@@ -610,6 +610,87 @@ fn decisions_that_change_the_tested_behaviour_go_to_the_person_at_any_automation
         .contains("Answer: Half up to the cent; the last part takes the remainder"));
 }
 
+/// The writer settling a point on its own reading (an assumption in the document) does not get
+/// approved by automation either; a person who chose to skip the questions keeps it.
+#[test]
+fn automation_approves_only_requirements_without_assumptions_unless_the_person_skipped() {
+    let written = |assumptions: Value| {
+        json!({"issueId": "local", "criteria": [
+            {"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV."}],
+            "summary": "Invoice export.", "outOfScope": [], "assumptions": assumptions})
+    };
+    // A clear request, but the writer assumes something: the person approves.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 100);
+    model.push(
+        "write",
+        written(json!(["Totals round half up to the cent."])),
+    );
+    let (work, run) = start(
+        &wf,
+        "Add a CSV export button to the invoices page for admins",
+    );
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(work_status(&wf, &work), "waiting");
+
+    // The person skips the questions: their choice, so automation approves.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 100);
+    model.push("assess", vague());
+    model.push("write", written(json!(["Admins only."])));
+    let (_, run) = start(&wf, "Let people export invoices");
+    assert_eq!(get(&wf, &run)["stage"], "ask");
+    respond(&wf, &run, "proceed");
+    let r = get(&wf, &run);
+    assert_eq!(r["assumption_reason"], "user_skipped", "{r}");
+    assert_eq!(r["status"], "completed", "{r}");
+}
+
+/// More decisions than one round can ask: the rest get a round of their own even when the
+/// answers opened nothing new.
+#[test]
+fn decisions_beyond_one_rounds_questions_get_another_round() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 100);
+    let decision = |n: usize| {
+        json!({"type": "missing", "description": format!("Decision {n} is open."), "severity": "high",
+               "recommendation": format!("Decide point {n}.")})
+    };
+    model.push(
+        "assess",
+        json!({"score": 0.8, "rationale": "Six open decisions.",
+               "ambiguities": (1..=6).map(decision).collect::<Vec<_>>()}),
+    );
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": (1..=5).map(|n| format!("Point {n}?")).collect::<Vec<_>>()}),
+    );
+    model.push(
+        "assess",
+        json!({"score": 0.6, "rationale": "One decision left.", "ambiguities": [decision(6)]}),
+    );
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": ["Point 6?"]}),
+    );
+    let (_, run) = start(&wf, "Let people export invoices");
+    let r = get(&wf, &run);
+    assert_eq!(r["wait"]["questions"].as_array().unwrap().len(), 5, "{r}");
+    answer_all(&wf, &run, "Settled.");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "the sixth decision is asked: {r}");
+    assert_eq!(r["round"], 2);
+    assert_eq!(r["wait"]["questions"][0]["text"], "Point 6?");
+}
+
 /// A document written on assumptions in place of unanswered questions waits for the person
 /// even when the automation level would approve it.
 #[test]
