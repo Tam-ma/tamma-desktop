@@ -119,6 +119,33 @@ fn advance(r: NextStepResponse) -> DevAdvance {
     }
 }
 
+/// A step or answer Tamma AI refuses for good. The response to an earlier delivery was lost
+/// (the server moved on: `stale_step`, `replay_detected`), or the run token no longer works.
+/// The protocol cannot fetch the current directive again, so resending would fail forever:
+/// the run halts and the person sees why.
+fn refused(token: &str, e: BrainClientError) -> Result<DevAdvance> {
+    let (code, message) = match e.code() {
+        Some(ErrorCode::StaleStep | ErrorCode::ReplayDetected) => (
+            "step_lost",
+            "Tamma AI moved past this step and its answer was lost. Start the run again.",
+        ),
+        Some(ErrorCode::InvalidRunToken | ErrorCode::RunTokenExpired) => (
+            "run_token_rejected",
+            "Tamma AI no longer accepts this run. Start the run again.",
+        ),
+        _ => return Err(remote_error(e)),
+    };
+    Ok(DevAdvance {
+        token: token.to_owned(),
+        decision: DevDecision::Halt {
+            code: code.into(),
+            message: message.into(),
+        },
+        remote_run_id: None,
+        stale: false,
+    })
+}
+
 impl DevBackend for BrainDev {
     fn kind(&self) -> Kind {
         self.kind
@@ -175,9 +202,10 @@ impl DevBackend for BrainDev {
             stage_id: stage_id.to_owned(),
             receipt: wire_receipt(receipt)?,
         };
-        self.block(self.service.devrun_next_step(&req))
-            .map(advance)
-            .map_err(remote_error)
+        match self.block(self.service.devrun_next_step(&req)) {
+            Ok(r) => Ok(advance(r)),
+            Err(e) => refused(token, e),
+        }
     }
 
     fn respond(
@@ -188,12 +216,16 @@ impl DevBackend for BrainDev {
         answer: Option<&str>,
         _: i64,
     ) -> Result<DevAdvance> {
-        self.block(
-            self.service
-                .devrun_respond(token, wait_id, choice, answer, answer.is_some()),
-        )
-        .map(advance)
-        .map_err(remote_error)
+        match self.block(self.service.devrun_respond(
+            token,
+            wait_id,
+            choice,
+            answer,
+            answer.is_some(),
+        )) {
+            Ok(r) => Ok(advance(r)),
+            Err(e) => refused(token, e),
+        }
     }
 
     fn cancel(&self, token: &str) -> Result<DevAdvance> {
@@ -253,6 +285,45 @@ mod tests {
     use tamma_workflows::devruns::receipt::{
         CodingCheck, CodingReceipt, DebugReceipt, DocKind, DocSummary, HypothesisRef, Status,
     };
+
+    fn api(code: ErrorCode) -> BrainClientError {
+        BrainClientError::Api {
+            status: 409,
+            code: Some(code),
+            message: "/home/dev/shop".into(),
+            retry_after_ms: None,
+        }
+    }
+
+    #[test]
+    fn a_step_tamma_ai_moved_past_halts_the_run_instead_of_resending_forever() {
+        for (code, halt) in [
+            (ErrorCode::StaleStep, "step_lost"),
+            (ErrorCode::ReplayDetected, "step_lost"),
+            (ErrorCode::InvalidRunToken, "run_token_rejected"),
+            (ErrorCode::RunTokenExpired, "run_token_rejected"),
+        ] {
+            let a = refused("tok", api(code)).unwrap();
+            assert_eq!(a.token, "tok");
+            assert!(!a.stale);
+            match a.decision {
+                DevDecision::Halt { code, message } => {
+                    assert_eq!(code, halt);
+                    assert!(!message.contains("/home/"));
+                }
+                d => panic!("not a halt: {d:?}"),
+            }
+        }
+        // Anything else is a call that failed this time: the runtime sends it again.
+        for code in [
+            ErrorCode::Unavailable,
+            ErrorCode::RateLimited,
+            ErrorCode::Conflict,
+        ] {
+            assert!(refused("tok", api(code)).is_err());
+        }
+        assert!(refused("tok", BrainClientError::Transport("down".into())).is_err());
+    }
 
     #[test]
     fn the_runtimes_receipts_fit_the_cells_shape() {

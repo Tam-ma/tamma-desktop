@@ -287,6 +287,31 @@ async fn debug_run(c: &mut Client) -> Option<Value> {
         .cloned()
 }
 
+/// The person approves the work's checkout (`effect:worktree.create`) when it is asked for.
+/// Returns whether an approval was open.
+async fn approve_worktree(c: &mut Client) -> bool {
+    let wfs = c.call("workflow.list", json!({})).await.unwrap();
+    for w in wfs["workflows"].as_array().into_iter().flatten() {
+        let inbox = c
+            .call("task.inbox", json!({"workflow_id": w["workflow_id"]}))
+            .await
+            .unwrap();
+        for t in inbox["tasks"].as_array().into_iter().flatten() {
+            if t["action_key"] == "effect:worktree.create" {
+                c.call(
+                    "task.respond",
+                    json!({"task_id": t["task_id"], "expected_revision": t["revision"],
+                        "response": "accept", "command_id": format!("accept-{}", t["task_id"])}),
+                )
+                .await
+                .unwrap();
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn state_bytes(dir: &std::path::Path) -> Vec<u8> {
     let mut out = Vec::new();
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -343,12 +368,13 @@ async fn requirements_that_name_desktop_debug_start_the_hunt_here_with_the_same_
     .await
     .unwrap();
 
-    let run = until!(
-        "the debug run's question",
-        &mut c,
-        &mock,
+    // The hunt needs the work's checkout: it waits for the person's approval first.
+    let mut asked = false;
+    let run = until!("the debug run's question", &mut c, &mock, {
+        asked |= approve_worktree(&mut c).await;
         debug_run(&mut c).await
-    );
+    });
+    assert!(asked, "the checkout was created without an approval");
     assert_eq!(run["engine"], "brain", "{run}");
     assert_eq!(run["workflow_id"], debug::WORKFLOW_ID);
     let started: Vec<Value> = mock
@@ -415,6 +441,27 @@ async fn requirements_that_name_desktop_debug_start_the_hunt_here_with_the_same_
     });
     assert_eq!(done["status"], "escalated", "{}", done["outcome_code"]);
     assert_eq!(mock.dev_runs()[0].3.as_deref(), Some("escalated"));
+    // The work run escalates with it (it does not fail): the person sees it in the inbox.
+    let work = until!("the work run to escalate", &mut c, &mock, {
+        let wfs = c.call("workflow.list", json!({})).await.unwrap();
+        let id = wfs["workflows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|w| w["definition_id"] == "tamma-ai.issue-to-pr")
+            .map(|w| w["workflow_id"].clone());
+        match id {
+            Some(id) => {
+                let st = c
+                    .call("workflow.status", json!({"workflow_id": id}))
+                    .await
+                    .unwrap();
+                (st["status"] == "escalated").then_some(st)
+            }
+            None => None,
+        }
+    });
+    assert_eq!(work["escalation"]["source"], "tamma_ai", "{work}");
 
     let sent = mock
         .request_bodies()

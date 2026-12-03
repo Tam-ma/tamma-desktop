@@ -984,6 +984,16 @@ const BRIEF_MARKER: &str = "SENTINEL-devrun-brief";
 struct FakeBrain {
     local: tamma_workflows::devruns::LocalBackend,
     sent: Arc<Mutex<Vec<String>>>,
+    /// What the next `next_step` answers instead of the local policy.
+    inject: Mutex<Option<Inject>>,
+}
+
+#[derive(Debug)]
+enum Inject {
+    /// The call fails (the server is unreachable): the runtime sends it again later.
+    Fail,
+    /// The server decides this (its codes and ids unchecked).
+    Decide(tamma_workflows::devruns::DevDecision),
 }
 
 impl FakeBrain {
@@ -996,6 +1006,7 @@ impl FakeBrain {
                     wait_secs: 86_400,
                 },
                 sent: sent.clone(),
+                inject: Mutex::new(None),
             })
         };
         (vec![make(Kind::Debug), make(Kind::Coding)], sent)
@@ -1062,6 +1073,22 @@ impl tamma_workflows::devruns::DevBackend for FakeBrain {
             .lock()
             .unwrap()
             .push(serde_json::to_string(receipt).unwrap());
+        match self.inject.lock().unwrap().take() {
+            Some(Inject::Fail) => {
+                return Err(tamma_workflows::WorkflowError::conflict(
+                    "Tamma AI unreachable",
+                ))
+            }
+            Some(Inject::Decide(decision)) => {
+                return Ok(tamma_workflows::devruns::DevAdvance {
+                    token: token.to_owned(),
+                    decision,
+                    remote_run_id: None,
+                    stale: false,
+                })
+            }
+            None => {}
+        }
         self.local
             .next_step(token, step_seq, stage_id, receipt, now_ms)
             .map(Self::mark)
@@ -1351,4 +1378,137 @@ fn an_issue_cycles_coding_child_runs_here_from_the_step_it_was_spawned_at() {
     assert!(f.agent.calls()[0].prompt.contains(BRIEF_MARKER));
     assert!(!contains(&state_bytes(&f.h), BRIEF_MARKER));
     assert_not_sent(&sent, &["Greet the admin", "greet_test", "/home/"]);
+}
+
+/// Spawns a coding child on the fake cell (as an issue cycle on Tamma AI would) and drives it
+/// here, with `inject` as the server's answer to its first step.
+fn spawn_child(
+    f: &Fx,
+    wf: &Workflows,
+    brain: &FakeBrain,
+    remote: &str,
+    inject: Inject,
+) -> tamma_workflows::Result<(String, String)> {
+    use tamma_workflows::devruns::{DevBackend, DevChild, DevDecision};
+    script_coding_design_red(&f.agent);
+    let ctx = tamma_workflows::requirements::RunContext {
+        device_id: "d-1".into(),
+        thread_id: "t-1".into(),
+        project_id: None,
+        request_id: None,
+        origin: "issue".into(),
+    };
+    let spec = tamma_workflows::devruns::StartSpec { labels: vec![] };
+    let spawned = brain.start("srv", &ctx, &spec, 0).unwrap();
+    let DevDecision::Execute {
+        stage_id,
+        step_seq,
+        brief,
+        ..
+    } = spawned.decision
+    else {
+        panic!("not a step");
+    };
+    *brain.inject.lock().unwrap() = Some(inject);
+    wf.devrun_run_child(DevChild {
+        start: start_spec(f, Kind::Coding, Some(vec!["cargo".into(), "test".into()])),
+        remote_run_id: remote.into(),
+        token: spawned.token,
+        stage_id,
+        step_seq,
+        brief,
+    })
+}
+
+fn child_run(wf: &Workflows, remote: &str) -> Value {
+    devruns(wf)
+        .into_iter()
+        .find(|r| r["remote_run_id"] == remote)
+        .unwrap_or_else(|| panic!("no child {remote}"))
+}
+
+#[test]
+fn a_coding_child_stops_with_its_cycle_and_a_restart_ends_an_orphan_instead_of_driving_it() {
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    // The server does not take the first step's result: the child stops short, still open.
+    let err = spawn_child(&f, &wf, &brains[1], "run-1-coding-2", Inject::Fail).unwrap_err();
+    assert_eq!(err.stable_code(), Some("DEVRUN.CHILD.STOPPED"));
+    let child = child_run(&wf, "run-1-coding-2");
+    assert_eq!(child["status"], "active");
+    drop(wf);
+
+    // After a restart nothing will collect the child's result (its parent on Tamma AI was
+    // interrupted): resume ends it and runs none of its steps.
+    let wf = f.open_on_brain(&brains);
+    let calls = f.agent.calls().len();
+    wf.devruns_resume(json!({"project_id": "proj"})).unwrap();
+    let child = get(&wf, child["run_id"].as_str().unwrap());
+    assert_eq!(child["status"], "cancelled", "{child}");
+    assert_eq!(f.agent.calls().len(), calls, "the orphan was not driven");
+
+    // The issue cycle that spawned a child stops: the child stops with it.
+    spawn_child(&f, &wf, &brains[1], "run-1-coding-3", Inject::Fail).unwrap_err();
+    assert_eq!(child_run(&wf, "run-1-coding-3")["status"], "active");
+    wf.devrun_stop_child("wf-none", "run-1-coding-3").unwrap();
+    assert_eq!(child_run(&wf, "run-1-coding-3")["status"], "cancelled");
+}
+
+#[test]
+fn codes_and_ids_from_tamma_ai_reach_events_only_when_they_are_closed_values() {
+    use tamma_workflows::devruns::DevDecision;
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    let leak = "/home/dev/shop/src/secret.rs";
+    let (status, _) = spawn_child(
+        &f,
+        &wf,
+        &brains[1],
+        "run-1-coding-2",
+        Inject::Decide(DevDecision::Halt {
+            code: leak.into(),
+            message: "m".into(),
+        }),
+    )
+    .unwrap();
+    assert_eq!(status, "halted");
+    assert_eq!(child_run(&wf, "run-1-coding-2")["outcome_code"], "halted");
+
+    let (status, _) = spawn_child(
+        &f,
+        &wf,
+        &brains[1],
+        "run-1-coding-3",
+        Inject::Decide(DevDecision::Escalate {
+            stage_id: leak.into(),
+            reason_code: format!("Bad {leak}"),
+            message: "m".into(),
+        }),
+    )
+    .unwrap();
+    assert_eq!(status, "escalated");
+    assert_eq!(child_run(&wf, "run-1-coding-3")["outcome_code"], "unknown");
+
+    // A step this computer cannot name is never run: the run halts.
+    let (status, _) = spawn_child(
+        &f,
+        &wf,
+        &brains[1],
+        "run-1-coding-4",
+        Inject::Decide(DevDecision::Execute {
+            stage_id: format!("../{leak}"),
+            step_seq: 9,
+            brief: String::new(),
+            round: 0,
+        }),
+    )
+    .unwrap();
+    assert_eq!(status, "halted");
+    assert_eq!(
+        child_run(&wf, "run-1-coding-4")["outcome_code"],
+        "protocol_error"
+    );
+    assert_no_leaks(&f.h, &["/home/dev", "secret.rs", "Bad "]);
 }

@@ -749,6 +749,23 @@ impl DaemonExecutor {
             base_oid: None,
         };
         let directive = child.directive;
+        // The issue cycle stops (cancelled, or the work run ended): the child stops with it,
+        // even before its row exists.
+        let watcher = tokio::runtime::Handle::try_current().ok().map(|h| {
+            let (cancel, weak) = (cancel.clone(), self.workflows.clone());
+            let (work_id, remote) = (work.workflow_id.clone(), child.child_run_id.clone());
+            h.spawn(async move {
+                cancel.cancelled().await;
+                if let Some(w) = weak.upgrade() {
+                    let stopped =
+                        tokio::task::spawn_blocking(move || w.devrun_stop_child(&work_id, &remote))
+                            .await;
+                    if let Ok(Err(e)) = stopped {
+                        tracing::warn!(error = %e, "could not stop the coding child");
+                    }
+                }
+            })
+        });
         let ran = w.devrun_run_child(tamma_workflows::devruns::DevChild {
             start,
             remote_run_id: child.child_run_id,
@@ -757,6 +774,9 @@ impl DaemonExecutor {
             step_seq: directive.step_seq,
             brief: directive.compiled_brief.clone(),
         });
+        if let Some(h) = watcher {
+            h.abort();
+        }
         drop(directive);
         let (status, token) = ran.map_err(|e| {
             BrainClientError::Protocol(format!(
@@ -1080,6 +1100,8 @@ pub(crate) struct ChatPlanner {
     pub hub: Option<Arc<ProviderHub>>,
     pub runtime: tokio::runtime::Handle,
     pub agent_pids: tamma_core::agent_pids::AgentPidRegistry,
+    /// Cancelled when the daemon stops: a wait for an approval ends with it.
+    pub shutdown: tokio_util::sync::CancellationToken,
 }
 
 impl ChatPlanner {
@@ -1098,7 +1120,6 @@ impl ChatPlanner {
                 "Debug runs are off on this computer. Turn them on to hunt this bug.",
             ));
         }
-        let root = w.cloud_worktree(workflow)?;
         let exec = DaemonExecutor::new(
             self.hub.clone(),
             workflow.params["repo_path"].as_str().map(PathBuf::from),
@@ -1106,6 +1127,19 @@ impl ChatPlanner {
             Some(workflow.clone()),
             self.agent_pids.clone(),
         );
+        // The same `effect:worktree.create` check as every other Tamma AI step: the person
+        // approves the checkout (or policy allows it) before the hunt touches the project. The
+        // check gives up when the work run stops or the daemon does.
+        if !exec.ensure_worktree_until(&self.shutdown) {
+            return Err(tamma_workflows::WorkflowError::coded(
+                tamma_core::ErrorCode::InvalidRequest,
+                "DEVRUN.WORKTREE_DECLINED",
+                "The debug run needs a project worktree, and it was not created.",
+            ));
+        }
+        let root = exec.worktree.get().cloned().ok_or_else(|| {
+            tamma_workflows::WorkflowError::conflict("Project worktree unavailable.")
+        })?;
         let request = w
             .requirements_brief(workflow)?
             .or_else(|| workflow.params["brief"].as_str().map(str::to_owned))
@@ -1259,7 +1293,9 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
             if let Some((status, code)) = w.devrun_status(run_id)? {
                 return match status.as_str() {
                     "active" => Ok("running".into()),
-                    "completed" => Ok(status),
+                    // An escalated hunt escalates the work run (`Step::CloudEscalated`), so the
+                    // person sees it in the inbox instead of a failed stage.
+                    "completed" | "escalated" => Ok(status),
                     _ => Err(tamma_workflows::WorkflowError::coded(
                         tamma_core::ErrorCode::InvalidRequest,
                         "DEVRUN.NOT_COMPLETED",

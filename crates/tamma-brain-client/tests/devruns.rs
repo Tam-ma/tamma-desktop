@@ -390,6 +390,9 @@ async fn an_issue_cycles_coding_child_is_driven_by_the_executor() {
     assert!(parent.is_some());
     assert_eq!(outcome.as_deref(), Some("completed"));
     // The executor drove it, and its final token was the parent's completion proof.
-    assert_eq!(*exec.children.lock().unwrap(), std::slice::from_ref(child_id));
+    assert_eq!(
+        *exec.children.lock().unwrap(),
+        std::slice::from_ref(child_id)
+    );
     assert!(mock.fan_in_verified());
 }

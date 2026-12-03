@@ -528,6 +528,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
             hub: server_state.providers.clone(),
             runtime: tokio::runtime::Handle::current(),
             agent_pids: server_state.agent_pids.clone(),
+            shutdown: shutdown.clone(),
         }));
         // Signed in with a seat, the requirements stage runs on Tamma AI (`desktop-requirements`);
         // otherwise new runs use the local engine. Installed before recovery resumes open runs.
