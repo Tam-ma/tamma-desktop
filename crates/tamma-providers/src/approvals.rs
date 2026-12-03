@@ -150,7 +150,7 @@ pub struct ReadPolicy {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_roots: Vec<PathBuf>,
     /// Commits `git diff`, `git log` and `git show` may name besides `HEAD`: the run's base
-    /// and the change under review (full ids; an abbreviation of 7 or more hex digits works).
+    /// and the change under review, as full ids (a short id could be a ref someone made).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revisions: Vec<String>,
 }
@@ -527,6 +527,15 @@ impl ReadPolicy {
         self.env_denied(root, req) || self.outside_project(root, req).is_some()
     }
 
+    /// True when the environment floor puts this request before a person at this policy's
+    /// dial, or refuses it: Tamma's data, paths Tamma can't resolve, a guarded environment.
+    /// A step with no person to ask (a Tamma AI step) leaves such a request out.
+    pub fn floor_holds(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
+        crate::env_access::floor_entry(root, req, &self.floor_roots(root, req)).is_some_and(|f| {
+            f.refused || f.is_always_human() || f.level.is_none_or(|level| level > self.dial)
+        })
+    }
+
     /// Path and command bounds, independent of the human or policy granting approval.
     pub fn in_scope(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
         self.scope_kind(root, req) != ScopeKind::OutOfScope
@@ -650,10 +659,7 @@ impl ReadPolicy {
             return ScopeKind::OutOfScope;
         };
         let roots = self.readable_roots(root);
-        let extra = Readable {
-            roots: &roots,
-            revisions: &self.revisions,
-        };
+        let extra = Readable::new(&roots, &self.revisions);
         let compound = list.len() > 1;
         // Keep the possible directories for each exit status separately. A failed
         // cd leaves cwd unchanged, and a skipped pipeline preserves its status.
@@ -1466,10 +1472,21 @@ const PLAIN_GIT_FLAGS: &[&str] = &[
 /// `git diff`, `log` or `show` with no revision but `HEAD`: display options, and paths inside
 /// the root that cannot be read as a revision (no `^`, `~`, `:`, `@`, `{` or `..`).
 fn plain_git(sub: &str, args: &[&str], root: &Path, cwd: &Path) -> bool {
-    match args {
+    // `git log -n N`: the count is not a path.
+    let mut rest: Vec<&str> = Vec::new();
+    let mut words = args.iter();
+    while let Some(&a) = words.next() {
+        if sub == "log" && a == "-n" {
+            match words.next() {
+                Some(n) if n.parse::<u32>().is_ok() => continue,
+                _ => return false,
+            }
+        }
+        rest.push(a);
+    }
+    match rest.as_slice() {
         ["HEAD"] => true,
-        ["-n", n] => sub == "log" && n.parse::<u32>().is_ok(),
-        _ => args.iter().all(|a| {
+        _ => rest.iter().all(|a| {
             PLAIN_GIT_FLAGS.contains(a)
                 || (!a.starts_with('-')
                     && !a.contains(['^', '~', ':', '@', '{'])
@@ -1479,34 +1496,94 @@ fn plain_git(sub: &str, args: &[&str], root: &Path, cwd: &Path) -> bool {
     }
 }
 
-/// True when git, run in `root`, starts no external diff or text conversion program: no
-/// `GIT_EXTERNAL_DIFF`, and no `diff.external`, `diff.<driver>.command` or
-/// `diff.<driver>.textconv` in any config it reads there. False when git cannot tell.
-fn no_diff_programs(root: &Path) -> bool {
-    if std::env::var_os("GIT_EXTERNAL_DIFF").is_some() {
-        return false;
-    }
+/// Programs git may start in a folder, from the config and environment it reads there.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct GitPrograms {
+    /// An external diff or text conversion program (`GIT_EXTERNAL_DIFF`, `diff.external`,
+    /// `diff.<driver>.command`, `diff.<driver>.textconv`). `--no-ext-diff --no-textconv`
+    /// turn these off.
+    diff: bool,
+    /// One those flags don't turn off: a clean filter (`filter.<name>.clean` or `.process`,
+    /// other than Git LFS's own), a pager (`core.pager`, `pager.<command>`, `GIT_PAGER`,
+    /// other than `less`, `more` or `cat`) or an fsmonitor hook (`core.fsmonitor` naming a
+    /// program).
+    other: bool,
+}
+
+/// The programs git would start in `cwd`. When git can't tell, both kinds count.
+fn git_programs(cwd: &Path) -> GitPrograms {
+    let unknown = GitPrograms {
+        diff: true,
+        other: true,
+    };
+    let pager_ok = |v: &str| {
+        let v = v.trim();
+        let program = v.split_whitespace().next().unwrap_or_default();
+        v.is_empty()
+            || matches!(
+                v,
+                "true" | "false" | "yes" | "no" | "on" | "off" | "1" | "0"
+            )
+            || (matches!(program, "less" | "more" | "cat")
+                && v.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || " -+=".contains(c)))
+    };
+    let mut found = GitPrograms {
+        diff: std::env::var_os("GIT_EXTERNAL_DIFF").is_some(),
+        other: std::env::var("GIT_PAGER").is_ok_and(|v| !pager_ok(&v))
+            || std::env::var_os("GIT_PAGER").is_some_and(|v| v.to_str().is_none()),
+    };
     let env: Vec<(String, String)> = std::env::vars().collect();
-    let args = ["config", "--includes", "--get-regexp", r"^diff\."].map(String::from);
+    let args = [
+        "config",
+        "--includes",
+        "--null",
+        "--get-regexp",
+        r"^(diff|filter|pager)\.|^core\.(pager|fsmonitor)$",
+    ]
+    .map(String::from);
     let mut cmd = crate::detect::build_command_no_window("git", &args, &env);
-    cmd.current_dir(root)
+    cmd.current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     let Ok(out) = cmd.output() else {
-        return false;
+        return unknown;
     };
     match out.status.code() {
-        // No diff setting at all.
-        Some(1) => true,
-        Some(0) => String::from_utf8_lossy(&out.stdout).lines().all(|line| {
-            let key = line
-                .split_whitespace()
-                .next()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            key != "diff.external" && !key.ends_with(".command") && !key.ends_with(".textconv")
-        }),
-        _ => false,
+        // None of these settings.
+        Some(1) => found,
+        Some(0) => {
+            // Each entry is `key\nvalue\0` (or `key\0` with no value): a name can't hide
+            // behind a blank.
+            for entry in out.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+                let Ok(entry) = std::str::from_utf8(entry) else {
+                    return unknown;
+                };
+                let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+                let key = key.to_ascii_lowercase();
+                if key.starts_with("diff.") {
+                    found.diff |= key == "diff.external"
+                        || key.ends_with(".command")
+                        || key.ends_with(".textconv");
+                } else if key.starts_with("filter.") {
+                    let lfs = matches!(
+                        value.trim(),
+                        "git-lfs clean -- %f" | "git-lfs smudge -- %f" | "git-lfs filter-process"
+                    );
+                    found.other |= (key.ends_with(".clean") || key.ends_with(".process")) && !lfs;
+                } else if key == "core.fsmonitor" {
+                    found.other |= !matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "" | "true" | "false" | "yes" | "no" | "on" | "off" | "1" | "0"
+                    );
+                } else {
+                    // `core.pager`, `pager.<command>`.
+                    found.other |= !pager_ok(value);
+                }
+            }
+            found
+        }
+        _ => unknown,
     }
 }
 
@@ -1515,9 +1592,29 @@ struct Readable<'a> {
     /// Canonical read roots.
     roots: &'a [PathBuf],
     revisions: &'a [String],
+    /// The programs git may start, per folder, read once per check.
+    git: std::cell::RefCell<BTreeMap<PathBuf, GitPrograms>>,
 }
 
-impl Readable<'_> {
+impl<'a> Readable<'a> {
+    fn new(roots: &'a [PathBuf], revisions: &'a [String]) -> Self {
+        Self {
+            roots,
+            revisions,
+            git: Default::default(),
+        }
+    }
+
+    /// What git may start in `cwd`. A project check earlier in the same command may change
+    /// it, but that check already runs code the agent wrote, with the same reach.
+    fn git_programs(&self, cwd: &Path) -> GitPrograms {
+        *self
+            .git
+            .borrow_mut()
+            .entry(cwd.to_owned())
+            .or_insert_with(|| git_programs(cwd))
+    }
+
     fn path(&self, root: &Path, cwd: &Path, arg: &str) -> bool {
         readable(root, self.roots, cwd, arg)
     }
@@ -1573,6 +1670,7 @@ impl Readable<'_> {
             && paths
                 .iter()
                 .all(|p| !p.starts_with('-') && !p.starts_with(':') && contained(root, cwd, p))
+            && !self.git_programs(cwd).other
     }
 }
 
@@ -1647,12 +1745,14 @@ fn read_command(words: &[&str], root: &Path, cwd: &Path, extra: &Readable<'_>) -
                 let off = ["--no-ext-diff", "--no-textconv"]
                     .iter()
                     .all(|f| rest.contains(f));
-                return off || no_diff_programs(root);
+                let programs = extra.git_programs(cwd);
+                return !programs.other && (off || !programs.diff);
             }
             // The run's own commits: a reviewer reads the change against its base.
             [sub @ ("show" | "log" | "diff"), rest @ ..] => {
                 return extra.git_read(sub, rest, root, cwd);
             }
+            ["status", ..] if extra.git_programs(cwd).other => return false,
             ["status", rest @ ..] => (
                 rest,
                 &[
@@ -2112,7 +2212,6 @@ mod tests {
                     "rg --pre cmd data .",
                     "git diff --output file",
                     "git diff --no-ext-diff --no-textconv --output=file",
-                    "git log --no-ext-diff --no-textconv -n 5",
                     "git -c diff.external=sh diff --no-ext-diff --no-textconv",
                     "git --git-dir=.git diff --no-ext-diff --no-textconv",
                     "git --work-tree=/ diff --no-ext-diff --no-textconv",

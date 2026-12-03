@@ -357,13 +357,16 @@ pub(crate) fn state_root_reach(
         ) {
             return Reach::Refuse;
         }
-        let cwd = place.cwd.or(place.project).map(fold);
+        let home_real = home();
+        let tmp = shell_tmp();
         let fence = Fence {
             roots: &roots,
             own: &own_paths,
-            home: home_dir.as_deref(),
+            home: home_real.as_deref(),
+            tmp: tmp.as_deref(),
         };
-        reach = shell_reach::reach(&command, cwd.as_deref(), &fence, cfg!(windows));
+        let cwd = place.cwd.or(place.project);
+        reach = shell_reach::reach(&command, cwd, &fence, cfg!(windows));
         if reach == Reach::Refuse {
             return reach;
         }
@@ -383,13 +386,43 @@ pub(crate) fn state_root_reach(
         .collect::<Vec<_>>();
     let mut raws = paths_of(req);
     if search {
-        raws.extend(
-            strings(&req.input["pattern"])
-                .into_iter()
-                .filter(|p| p.starts_with(['/', '~', '\\']) || drive_path(p)),
-        );
+        // A search with no folder starts where the tool runs.
+        if req.input["path"].is_null() {
+            match base {
+                Some(b) => raws.push(b.to_string_lossy().into_owned()),
+                None => return reach.max(Reach::Ask),
+            }
+        }
+        // Its pattern: a file pattern names paths from the folder (`../../x`, `/x/*`); a
+        // content pattern counts only when it spells a path.
+        let from = req.input["path"].as_str().unwrap_or(".");
+        for key in ["pattern", "glob"] {
+            let file_pattern = (name == "glob") == (key == "pattern");
+            for p in strings(&req.input[key]) {
+                let spelled = p.starts_with(['/', '~', '\\']) || drive_path(&p);
+                if spelled {
+                    raws.push(p);
+                } else if file_pattern {
+                    raws.push(format!("{}/{p}", from.trim_end_matches(['/', '\\'])));
+                }
+            }
+        }
     }
-    let refused = raws.iter().any(|raw| {
+    let mut unresolved = false;
+    let forms: Vec<String> = raws
+        .iter()
+        .flat_map(|raw| {
+            let forms = tool_path(raw, cfg!(windows), base);
+            unresolved |= forms.is_none();
+            forms.unwrap_or_default()
+        })
+        .collect();
+    let refused = forms.iter().any(|raw| {
+        // A wildcard part with `..` in it may climb anywhere.
+        let wild = &raw[literal_part(raw).len()..];
+        if wild.split(['/', '\\']).any(|s| s == "..") {
+            return true;
+        }
         let raw = literal_part(raw);
         let p = if let Some(rest) = raw.strip_prefix('~') {
             match home() {
@@ -425,9 +458,64 @@ pub(crate) fn state_root_reach(
     });
     if refused {
         Reach::Refuse
+    } else if unresolved {
+        reach.max(Reach::Ask)
     } else {
         reach
     }
+}
+
+/// The temporary folder a shell command sees: `TMPDIR` (`TEMP` or `TMP` on Windows), which the
+/// agent inherits from Tamma.
+fn shell_tmp() -> Option<PathBuf> {
+    let keys: &[&str] = if cfg!(windows) {
+        &["TEMP", "TMP"]
+    } else {
+        &["TMPDIR"]
+    };
+    keys.iter()
+        .find_map(|k| std::env::var_os(k).filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
+
+/// A tool's path as the floor compares it. On Windows `\` is `/`, `\\?\c:\x` and
+/// `\\.\c:\x` are `c:/x`, and `\x` is on the tool's own drive (or, read the Git Bash way,
+/// `/c/x` is `c:/x`: both count). `None` for a form not understood there (a share, a device,
+/// `c:x`): a person decides.
+fn tool_path(raw: &str, windows: bool, base: Option<&Path>) -> Option<Vec<String>> {
+    if !windows {
+        return Some(vec![raw.to_owned()]);
+    }
+    let mut s = raw.replace('\\', "/");
+    if let Some(rest) = ["//?/", "//./", "/??/"]
+        .iter()
+        .find_map(|p| s.strip_prefix(p))
+    {
+        if !drive_path(rest) {
+            return None;
+        }
+        s = rest.to_owned();
+    }
+    let b = s.as_bytes();
+    if drive_path(&s) || (b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':') {
+        return Some(vec![s]);
+    }
+    if (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') || s.starts_with("//") {
+        return None;
+    }
+    let Some(rest) = s.strip_prefix('/') else {
+        return Some(vec![s]);
+    };
+    let base = base?.to_string_lossy().replace('\\', "/");
+    if !drive_path(&base) {
+        return None;
+    }
+    let mut out = vec![format!("{}/{rest}", &base[..2])];
+    let r = rest.as_bytes();
+    if !r.is_empty() && r[0].is_ascii_alphabetic() && (r.len() == 1 || r[1] == b'/') {
+        out.push(format!("{}:/{}", &rest[..1], rest.get(2..).unwrap_or("")));
+    }
+    Some(out)
 }
 
 /// The command's folder: the project, and the request's own `cwd` when it names one.
@@ -459,9 +547,10 @@ fn verdict(root: Option<&Path>, req: &ApprovalRequest, read_roots: &[PathBuf]) -
         project: project.as_deref(),
         cwd: cwd.as_deref(),
     };
-    let reach = env_floor::state_root().map_or(Reach::Clear, |s| {
-        state_root_reach(req, place, &s, read_roots)
-    });
+    // Without a state root Tamma can't tell what is its own: a person decides.
+    let reach = env_floor::state_root()
+        .filter(|s| s.is_absolute())
+        .map_or(Reach::Ask, |s| state_root_reach(req, place, &s, read_roots));
     if reach == Reach::Refuse {
         return Some(Verdict::StateRoot);
     }
@@ -859,6 +948,7 @@ mod tests {
             "git log".to_owned(),
             "git log --oneline".to_owned(),
             "git log -n 5".to_owned(),
+            format!("git log {g} -n 5"),
             "git diff -- src/lib.rs".to_owned(),
             "git diff src/lib.rs".to_owned(),
             "git status --short; git diff --stat | head".to_owned(),
@@ -896,7 +986,6 @@ mod tests {
             format!("git diff {g} {base} {head} -- :/"),
             // A log names only one range of the run's commits.
             format!("git log {g} --oneline {head}"),
-            format!("git log {g} -n 5"),
             // Without both flags, or with options that run or write.
             format!("git diff {base} {head}"),
             format!("git diff --no-ext-diff {base} {head}"),
@@ -960,6 +1049,92 @@ mod tests {
         ));
     }
 
+    /// A Grep or Glob with no folder searches where it runs: from a folder that holds Tamma's
+    /// data it is refused, and so is a file pattern that climbs into the data.
+    #[test]
+    fn searches_from_a_folder_holding_the_data_are_refused() {
+        let r = run("run-search");
+        let parent = r.state.parent().unwrap().to_path_buf();
+        let p100 = policy_for(&r, 100);
+        for q in [
+            req("Grep", json!({"pattern": "secret"})),
+            req("Glob", json!({"pattern": "**/*.sqlite"})),
+            req("Grep", json!({"pattern": "secret", "glob": "*.sqlite"})),
+        ] {
+            assert!(p100.refused(Some(&parent), &q), "{:?}", q.input);
+        }
+        for q in [
+            req(
+                "Glob",
+                json!({"pattern": "../../workflows/workflows.sqlite"}),
+            ),
+            req("Glob", json!({"pattern": "../../*/*.sqlite"})),
+            req("Glob", json!({"pattern": "src/*/../../../../tamma.db"})),
+            req("Grep", json!({"pattern": "x", "glob": "../../workflows/*"})),
+            req(
+                "Grep",
+                json!({"pattern": "x", "path": "src", "glob": "../../../*"}),
+            ),
+        ] {
+            assert!(refused_at_100(&r, &q), "{:?}", q.input);
+        }
+        let p75 = policy_for(&r, 75);
+        for q in [
+            req("Grep", json!({"pattern": "fn main"})),
+            req("Glob", json!({"pattern": "src/**/*.rs"})),
+            req("Grep", json!({"pattern": "x", "glob": "*.rs"})),
+        ] {
+            assert!(runs(&p75, &r.wt, &q), "{:?}", q.input);
+        }
+    }
+
+    /// A link inside the worktree that leads into Tamma's data is followed for shell paths as
+    /// for the Read tool.
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_path_through_a_worktree_link_is_refused() {
+        let r = run("run-shell-link");
+        std::os::unix::fs::symlink(&r.store, r.wt.join("src/notes")).unwrap();
+        std::os::unix::fs::symlink(&r.state, r.wt.join("src/up")).unwrap();
+        for c in [
+            "cat src/notes",
+            "echo x > src/notes",
+            "head -5 src/up/workflows/workflows.sqlite",
+            "cd src/up && cat tamma.db",
+        ] {
+            assert!(refused_at_100(&r, &shell(c)), "{c}");
+        }
+        assert!(refused_at_100(&r, &read(&r.wt.join("src/notes"))));
+        assert!(!policy_for(&r, 100).refused(Some(&r.wt), &shell("cat src/lib.rs")));
+    }
+
+    /// Windows path forms a tool may name.
+    #[test]
+    fn tool_paths_in_windows_forms() {
+        let base = Path::new("c:/w/r1");
+        let one = |s: &str| Some(vec![s.to_owned()]);
+        assert_eq!(
+            tool_path(r"\\?\c:\home\.tamma\x", true, None),
+            one("c:/home/.tamma/x")
+        );
+        assert_eq!(tool_path(r"\\.\c:\home\x", true, None), one("c:/home/x"));
+        assert_eq!(tool_path(r"c:\home\x", true, None), one("c:/home/x"));
+        assert_eq!(
+            tool_path(r"\home\.tamma\x", true, Some(base)),
+            one("c:/home/.tamma/x")
+        );
+        assert_eq!(
+            tool_path("/d/home/x", true, Some(base)),
+            Some(vec!["c:/d/home/x".to_owned(), "d:/home/x".to_owned()])
+        );
+        assert_eq!(tool_path(r"src\a.rs", true, Some(base)), one("src/a.rs"));
+        for odd in [r"\\server\share\x", r"\\?\UNC\server\x", "c:x", r"c:..\x"] {
+            assert_eq!(tool_path(odd, true, Some(base)), None, "{odd}");
+        }
+        assert_eq!(tool_path(r"\home\x", true, None), None);
+        assert_eq!(tool_path(r"\\?\x", false, None), one(r"\\?\x"));
+    }
+
     /// A repo whose config names a text conversion or external diff program: plain git diff,
     /// log and show no longer run by themselves (git would start that program), unless they
     /// turn both off. Status starts none and still runs.
@@ -993,6 +1168,56 @@ mod tests {
         git(&["config", "--unset", "diff.secret.textconv"]);
         git(&["config", "diff.external", "sh"]);
         assert!(!runs(&policy, &r.wt, &shell("git diff")));
+        git(&["config", "--unset", "diff.external"]);
+        // A driver name with a non-breaking space in it is still one name.
+        git(&["config", "diff.a\u{a0}b.textconv", "sh -c 'echo x'"]);
+        assert!(!runs(&policy, &r.wt, &shell("git diff")));
+        git(&["config", "--remove-section", "diff.a\u{a0}b"]);
+        assert!(runs(&policy, &r.wt, &shell("git diff")));
+        // Programs the two flags don't turn off stop every git read, status too.
+        for (key, value) in [
+            ("core.fsmonitor", "sh -c 'echo x'"),
+            ("filter.x.clean", "sh -c 'cat'"),
+            ("core.pager", "sh -c 'cat'"),
+            ("pager.diff", "./x"),
+        ] {
+            git(&["config", key, value]);
+            for c in [
+                "git status --short",
+                "git diff --no-ext-diff --no-textconv",
+                &format!("git diff {NO_PROGRAMS} {} {}", r.base, r.head),
+            ] {
+                assert!(!runs(&policy, &r.wt, &shell(c)), "{key}: {c}");
+            }
+            git(&["config", "--unset", key]);
+        }
+        // Git LFS's own filter and a plain pager are fine.
+        git(&["config", "filter.lfs.process", "git-lfs filter-process"]);
+        git(&["config", "core.pager", "less -FRX"]);
+        assert!(runs(
+            &policy,
+            &r.wt,
+            &shell("git status --short; git diff --stat")
+        ));
+        // The folder git runs in decides: a repo below with its own diff program.
+        let sub = r.wt.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&sub)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let ok = std::process::Command::new("git")
+            .args(["config", "diff.external", "sh"])
+            .current_dir(&sub)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        assert!(runs(&policy, &r.wt, &shell("git diff --stat")));
+        assert!(!runs(&policy, &r.wt, &shell("cd sub && git diff --stat")));
     }
 
     /// An evidence folder with a link or a second name for another file in it, or reached

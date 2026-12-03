@@ -122,7 +122,7 @@ fn set_escalation_field(tx: &Connection, wf: &WorkflowRow, key: &str, value: Val
     Ok(())
 }
 
-fn existing_checkout(
+pub(crate) fn existing_checkout(
     ws: &tamma_git::Workspace,
     wf: &WorkflowRow,
 ) -> tamma_git::Result<Option<tamma_git::WorktreeRecord>> {

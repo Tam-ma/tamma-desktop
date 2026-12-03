@@ -12,7 +12,7 @@
 //!
 //! Nothing here leaves the computer. Events and logs never name the folder or its files.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -37,7 +37,8 @@ static WRITING: Mutex<()> = Mutex::new(());
 
 /// What Tamma AI steps measured, by run id and then by file name: memory only, so nothing an
 /// agent or a test script writes on disk can pose as it.
-pub(crate) type LiveEvidence = Mutex<HashMap<String, BTreeMap<String, String>>>;
+/// Kept per run, oldest run first.
+pub(crate) type LiveEvidence = Mutex<Vec<(String, BTreeMap<String, String>)>>;
 
 const README: &str = "Tamma's own records for this run, read only. Tamma rewrites this folder from its store before each step, so editing it changes nothing.\n\nchecks/       the test and lint output Tamma ran itself, by stage\nlive/         the checks Tamma ran in a Tamma AI step\ndevruns/      the coding and debug runs: their reports and last test output\ndone-evidence.json  what the done checks measured (the run is not done until they pass)\n";
 
@@ -353,7 +354,8 @@ fn write_folder(
 
 /// The run's commits a reviewer may name to git: its base and the changes under review.
 pub fn revisions(wf: &WorkflowRow, base: Option<&str>) -> Vec<String> {
-    let hex = |s: &str| (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit());
+    // Full ids only: the read rules take nothing shorter.
+    let hex = |s: &str| (40..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit());
     let mut out: Vec<String> = base.into_iter().map(str::to_owned).collect();
     for v in wf.outputs.values() {
         for key in ["base_oid", "head"] {
@@ -377,6 +379,25 @@ pub fn note(policy: &tamma_providers::approvals::ReadPolicy) -> Option<String> {
     ))
 }
 
+/// Keeps one live output for a run. The run moves to the back; past the cap, the run that
+/// kept nothing for longest goes.
+fn keep_live(
+    live: &mut Vec<(String, BTreeMap<String, String>)>,
+    id: &str,
+    name: &str,
+    text: String,
+) {
+    let mut files = match live.iter().position(|(k, _)| k == id) {
+        Some(at) => live.remove(at).1,
+        None => BTreeMap::new(),
+    };
+    files.insert(name.to_owned(), text);
+    live.push((id.to_owned(), files));
+    if live.len() > MAX_LIVE_RUNS {
+        live.remove(0);
+    }
+}
+
 impl Workflows {
     /// The run's evidence folder, built from the store now. `None` when it cannot be built
     /// safely (the turn then runs without it).
@@ -388,8 +409,9 @@ impl Workflows {
             .live_evidence
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&wf.workflow_id)
-            .cloned()
+            .iter()
+            .find(|(id, _)| *id == wf.workflow_id)
+            .map(|(_, files)| files.clone())
             .unwrap_or_default();
         let files = self.read(|c| files_of(c, wf, &live)).ok()?;
         write_folder(&self.cfg.dir, &wf.workflow_id, &files).ok()
@@ -405,9 +427,16 @@ impl Workflows {
 
     /// The run's commits by its id, from the run as stored now (see [`revisions`]).
     pub fn run_revisions(&self, workflow_id: &str) -> Vec<String> {
-        self.read(|c| crate::engine::load_workflow(c, workflow_id))
-            .map(|wf| revisions(&wf, None))
-            .unwrap_or_default()
+        let Ok(wf) = self.read(|c| crate::engine::load_workflow(c, workflow_id)) else {
+            return Vec::new();
+        };
+        let record = self
+            .cfg
+            .ports
+            .workspace
+            .as_ref()
+            .and_then(|ws| crate::engine::existing_checkout(ws, &wf).ok().flatten());
+        revisions(&wf, record.as_ref().map(|r| r.resolved_base_oid.as_str()))
     }
 
     /// Keeps one output Tamma measured during a Tamma AI step (`live/<name>.txt`) for the
@@ -418,14 +447,7 @@ impl Workflows {
         }
         {
             let mut live = self.live_evidence.lock().unwrap_or_else(|e| e.into_inner());
-            if !live.contains_key(workflow_id) && live.len() >= MAX_LIVE_RUNS {
-                if let Some(oldest) = live.keys().next().cloned() {
-                    live.remove(&oldest);
-                }
-            }
-            live.entry(workflow_id.to_owned())
-                .or_default()
-                .insert(name.to_owned(), cut(text));
+            keep_live(&mut live, workflow_id, name, cut(text));
         }
         self.run_evidence(workflow_id)
     }
@@ -435,6 +457,22 @@ impl Workflows {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn live_checks_drop_the_oldest_run_first() {
+        let mut live = Vec::new();
+        for k in 0..MAX_LIVE_RUNS {
+            keep_live(&mut live, &format!("r{k}"), "checks", "x".into());
+        }
+        // The first run keeps something new: it is now the latest.
+        keep_live(&mut live, "r0", "checks", "y".into());
+        keep_live(&mut live, "new", "checks", "z".into());
+        let ids: Vec<&str> = live.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids.len(), MAX_LIVE_RUNS);
+        assert!(!ids.contains(&"r1"));
+        assert_eq!(&ids[ids.len() - 2..], ["r0", "new"]);
+        assert_eq!(live[ids.len() - 2].1["checks"], "y");
+    }
 
     #[test]
     fn only_plain_ids_get_a_folder() {

@@ -343,7 +343,7 @@ impl Workflows {
             drive_done: Condvar::new(),
             devrun_wake_on_exit: Mutex::new(HashMap::new()),
             dev_briefs: Mutex::new(HashMap::new()),
-            live_evidence: Mutex::new(HashMap::new()),
+            live_evidence: Mutex::new(Vec::new()),
             live_children: Mutex::new(HashMap::new()),
             project_config: Mutex::new(None),
             test_command_store: Mutex::new(None),

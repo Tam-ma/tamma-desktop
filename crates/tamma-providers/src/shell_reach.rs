@@ -1,22 +1,35 @@
 //! Whether a shell command reaches Tamma's own data: which paths each program of the command
 //! reads, lists, writes or searches, as far as the text tells.
 //!
-//! - **Refuse**: a resolvable path a program uses lands under the state root (outside the run's
-//!   own folders), a wildcard can match into it, or a recursive search starts from a folder
-//!   that holds it (`grep -r x ~`, `rg x ~`, `find ~`).
-//! - **Ask**: a program that reads, lists, writes or searches gets a path Tamma cannot resolve
-//!   before it runs (`a=/x; cat $a$b`, `cat $(…)`, `xargs cat`), or a recursive search with no
-//!   path starts in a folder that holds the data (`rg x` with the home folder as cwd). A person
-//!   decides at every dial.
-//! - Otherwise nothing: printing a path (`echo $HOME`), listing the home folder (`cd ~ && ls`)
-//!   or any command that names no such path keeps the usual rules.
+//! Until this floor moves onto the command map's normalizer (#320), the reading is strictly
+//! fail-closed. It judges only plain commands; anything else asks a person.
 //!
-//! The text is read like a POSIX shell (quotes, escapes, `$(…)`, heredocs, redirections, `cd`,
-//! `for` loops and plain assignments). On Windows, `\` is a separator and `%NAME%` and
-//! `$env:NAME` are variables. Paths are compared lower case.
+//! - **Refuse**: a path a program is given lands under the state root (outside the run's own
+//!   folders, links followed), a wildcard can match into it, or a recursive search starts
+//!   from a folder that holds it (`grep -r x ~`, `rg x ~`, `find ~`). Paths written inside a
+//!   word (a script, a `-c` value) count too.
+//! - **Ask** (a person, at every dial): anything this reading does not fully understand. That
+//!   is command substitution, backticks, `$'…'`, heredocs and here-strings, braces, `~user`,
+//!   subshells and functions, `eval`, `source`, aliases, `sh -c`, inline interpreter code,
+//!   `xargs`, `read`, `printf -v`, `+=`, changing `IFS`, `CDPATH` or `HOME`, wrappers with
+//!   options, a variable that splits into several words, and any program given a value Tamma
+//!   cannot resolve. A recursive search with no path from a folder that holds the data asks
+//!   too.
+//! - Otherwise nothing: printing a path (`echo $HOME`), listing the home folder (`cd ~ && ls`)
+//!   and plain commands that name no such path keep the usual rules.
+//!
+//! A plain program the lists here don't know (`cargo test`, `node build.js`) is judged by the
+//! paths in its words only. What it does inside is out of reach of any text check, so asking
+//! about it would add a prompt to every build and test without closing anything.
+//!
+//! On Windows, `\` is a separator, `%NAME%` and `$env:NAME` are variables, `\\?\` paths, Git
+//! Bash's `/c/…` and root-relative `\…` are resolved, and a share or a cmd `^` asks. Paths are
+//! compared lower case.
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
+
+use crate::env_access::landing;
 
 /// What a command does with Tamma's data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -26,12 +39,16 @@ pub(crate) enum Reach {
     Refuse,
 }
 
-/// The folders that decide: the state root's spellings, the run's own folders under it that a
-/// command may name, and the home folder. All folded (lower case).
+/// The folders that decide.
 pub(crate) struct Fence<'a> {
+    /// The state root's spellings, folded (lower case).
     pub roots: &'a [PathBuf],
+    /// The run's own folders under it that a command may name, folded.
     pub own: &'a [PathBuf],
+    /// The home folder.
     pub home: Option<&'a Path>,
+    /// The shell's temporary folder (`$TMPDIR`, or `%TEMP%`/`%TMP%` on Windows).
+    pub tmp: Option<&'a Path>,
 }
 
 /// A character that was quoted or escaped: literal, never a wildcard or a variable.
@@ -41,13 +58,13 @@ const LIT_QUESTION: char = '\u{E002}';
 const LIT_BRACKET: char = '\u{E003}';
 const LIT_BRACE: char = '\u{E004}';
 const LIT_PERCENT: char = '\u{E005}';
+/// A `$` inside double quotes: its value is not split into words or expanded as a wildcard.
+const QUOTED_DOLLAR: char = '\u{E006}';
 /// Output of a command substitution: nothing Tamma can resolve.
 const OPAQUE: char = '\u{E010}';
 
 /// Most candidate values one word expands to before it counts as unresolvable.
 const MAX_CANDIDATES: usize = 16;
-/// Most nested `sh -c` levels read.
-const MAX_DEPTH: u8 = 4;
 
 fn literal(c: char) -> char {
     match c {
@@ -64,12 +81,24 @@ fn literal(c: char) -> char {
 fn unliteral(s: &str) -> String {
     s.chars()
         .map(|c| match c {
-            LIT_DOLLAR => '$',
+            LIT_DOLLAR | QUOTED_DOLLAR => '$',
             LIT_STAR => '*',
             LIT_QUESTION => '?',
             LIT_BRACKET => '[',
             LIT_BRACE => '{',
             LIT_PERCENT => '%',
+            c => c,
+        })
+        .collect()
+}
+
+/// A value put in unquoted: the shell expands its wildcards, quoted or not where it was set.
+fn unglob(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            LIT_STAR => '*',
+            LIT_QUESTION => '?',
+            LIT_BRACKET => '[',
             c => c,
         })
         .collect()
@@ -92,16 +121,26 @@ enum Tok {
     Redirect(Redirect),
 }
 
-/// Splits the command into words, separators and redirections. Heredoc bodies and comments
-/// are skipped (they are data).
-fn lex(text: &str, posix: bool) -> Vec<Tok> {
+/// A `~` at a word's start (or after `=` or `:`) that is not `~` or `~/…`: `~user`, `~+`, `~-`.
+fn odd_tilde(chars: &[char], i: usize, word: &str, in_word: bool) -> bool {
+    let at_start = !in_word || word.ends_with(['=', ':']);
+    let next = chars.get(i + 1).copied();
+    at_start
+        && !matches!(next, None | Some('/'))
+        && !next.is_some_and(|c| c.is_whitespace() || ";|&<>)".contains(c))
+}
+
+/// Splits the command into words, separators and redirections, and tells whether it holds
+/// anything this reading does not fully understand (see the module docs). Heredoc bodies and
+/// comments are skipped.
+fn lex(text: &str, posix: bool) -> (Vec<Tok>, bool) {
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
     let mut word = String::new();
     let mut in_word = false;
     let mut want_delim: Option<bool> = None;
     let mut heredocs: Vec<(String, bool)> = Vec::new();
-    let mut in_backtick = false;
+    let mut odd = false;
     let mut i = 0;
     let flush = |word: &mut String,
                  in_word: &mut bool,
@@ -118,17 +157,22 @@ fn lex(text: &str, posix: bool) -> Vec<Tok> {
             None => out.push(Tok::Word(w)),
         }
     };
+    macro_rules! flush {
+        () => {
+            flush(
+                &mut word,
+                &mut in_word,
+                &mut out,
+                &mut want_delim,
+                &mut heredocs,
+            )
+        };
+    }
     while i < chars.len() {
         let c = chars[i];
         match c {
             '\n' => {
-                flush(
-                    &mut word,
-                    &mut in_word,
-                    &mut out,
-                    &mut want_delim,
-                    &mut heredocs,
-                );
+                flush!();
                 out.push(Tok::Sep);
                 i += 1;
                 // Heredoc bodies: skip each up to its delimiter line.
@@ -154,15 +198,11 @@ fn lex(text: &str, posix: bool) -> Vec<Tok> {
                 }
                 continue;
             }
-            c if c.is_whitespace() => {
-                flush(
-                    &mut word,
-                    &mut in_word,
-                    &mut out,
-                    &mut want_delim,
-                    &mut heredocs,
-                );
+            '\r' => {
+                odd = true;
+                flush!();
             }
+            c if c.is_whitespace() => flush!(),
             '#' if !in_word => {
                 while i < chars.len() && chars[i] != '\n' {
                     i += 1;
@@ -176,12 +216,21 @@ fn lex(text: &str, posix: bool) -> Vec<Tok> {
                     word.push(literal(chars[i]));
                     i += 1;
                 }
+                if i >= chars.len() {
+                    odd = true;
+                }
             }
             '"' => {
                 in_word = true;
                 i += 1;
-                while i < chars.len() && chars[i] != '"' {
-                    let d = chars[i];
+                loop {
+                    let Some(&d) = chars.get(i) else {
+                        odd = true;
+                        break;
+                    };
+                    if d == '"' {
+                        break;
+                    }
                     if posix && d == '\\' && i + 1 < chars.len() {
                         let next = chars[i + 1];
                         if matches!(next, '$' | '`' | '"' | '\\' | '\n') {
@@ -192,22 +241,30 @@ fn lex(text: &str, posix: bool) -> Vec<Tok> {
                             continue;
                         }
                         word.push('\\');
-                    } else if d == '$' && chars.get(i + 1) == Some(&'(') || d == '`' {
+                    } else if d == '`' || (d == '$' && chars.get(i + 1) == Some(&'(')) {
                         // A substitution inside quotes: its output is unknown.
+                        odd = true;
                         word.push(OPAQUE);
                     } else if d == '$' && chars.get(i + 1) == Some(&'{') {
-                        // `"${name}"`: the braces belong to the variable.
-                        while i < chars.len() && chars[i] != '}' && chars[i] != '"' {
-                            word.push(chars[i]);
-                            i += 1;
-                        }
-                        if chars.get(i) == Some(&'}') {
-                            word.push('}');
-                            i += 1;
+                        // Only a plain `"${name}"`.
+                        let rest: String = chars[i + 2..].iter().collect();
+                        match rest.find(['}', '"']) {
+                            Some(end) if rest[end..].starts_with('}') && is_name(&rest[..end]) => {
+                                word.push(QUOTED_DOLLAR);
+                                word.push('{');
+                                word.push_str(&rest[..end]);
+                                word.push('}');
+                                i += end + 3;
+                            }
+                            _ => {
+                                odd = true;
+                                word.push(OPAQUE);
+                                i += 2;
+                            }
                         }
                         continue;
                     } else if d == '$' {
-                        word.push('$');
+                        word.push(QUOTED_DOLLAR);
                     } else {
                         word.push(literal(d));
                     }
@@ -223,45 +280,68 @@ fn lex(text: &str, posix: bool) -> Vec<Tok> {
                     i += 1;
                 }
             }
-            '$' if chars.get(i + 1) == Some(&'(') => {
-                // `$(…)` / `$((…))`: the word gets an unknown part; what runs inside is read as
-                // commands of its own.
+            '$' if posix && matches!(chars.get(i + 1), Some('\'' | '"')) => {
+                // `$'…'` and `$"…"`: escapes and translations this reading does not follow.
+                odd = true;
                 in_word = true;
                 word.push(OPAQUE);
-                flush(
-                    &mut word,
-                    &mut in_word,
-                    &mut out,
-                    &mut want_delim,
-                    &mut heredocs,
-                );
+            }
+            '$' if chars.get(i + 1) == Some(&'(') => {
+                // `$(…)` / `$((…))`: the word gets an unknown part; what runs inside is read
+                // as commands of its own.
+                odd = true;
+                in_word = true;
+                word.push(OPAQUE);
+                flush!();
                 out.push(Tok::Sep);
                 i += 2;
                 continue;
             }
-            '`' => {
-                if !in_backtick {
-                    in_word = true;
-                    word.push(OPAQUE);
+            '$' if chars.get(i + 1) == Some(&'{') => {
+                // Only a plain `${name}`.
+                let rest: String = chars[i + 2..].iter().collect();
+                in_word = true;
+                match rest.find('}') {
+                    Some(end) if is_name(&rest[..end]) => {
+                        word.push_str("${");
+                        word.push_str(&rest[..end]);
+                        word.push('}');
+                        i += end + 3;
+                    }
+                    _ => {
+                        odd = true;
+                        word.push(OPAQUE);
+                        i += 2;
+                    }
                 }
-                flush(
-                    &mut word,
-                    &mut in_word,
-                    &mut out,
-                    &mut want_delim,
-                    &mut heredocs,
-                );
+                continue;
+            }
+            '`' => {
+                odd = true;
+                in_word = true;
+                word.push(OPAQUE);
+                flush!();
                 out.push(Tok::Sep);
-                in_backtick = !in_backtick;
+            }
+            '~' if posix && odd_tilde(&chars, i, &word, in_word) => {
+                odd = true;
+                in_word = true;
+                word.push(c);
+            }
+            '{' | '}' => {
+                // Brace expansion or a command group.
+                odd = true;
+                in_word = true;
+                word.push(c);
+            }
+            '^' if !posix => {
+                // A cmd escape.
+                odd = true;
+                in_word = true;
+                word.push(c);
             }
             '&' if chars.get(i + 1) == Some(&'>') => {
-                flush(
-                    &mut word,
-                    &mut in_word,
-                    &mut out,
-                    &mut want_delim,
-                    &mut heredocs,
-                );
+                flush!();
                 out.push(Tok::Redirect(Redirect::Path));
                 i += 2;
                 if chars.get(i) == Some(&'>') {
@@ -269,14 +349,14 @@ fn lex(text: &str, posix: bool) -> Vec<Tok> {
                 }
                 continue;
             }
-            ';' | '&' | '|' | '(' | ')' => {
-                flush(
-                    &mut word,
-                    &mut in_word,
-                    &mut out,
-                    &mut want_delim,
-                    &mut heredocs,
-                );
+            ';' | '&' | '|' => {
+                flush!();
+                out.push(Tok::Sep);
+            }
+            '(' | ')' => {
+                // A subshell, a function, process substitution or arithmetic.
+                odd = true;
+                flush!();
                 out.push(Tok::Sep);
             }
             '<' | '>' => {
@@ -285,20 +365,17 @@ fn lex(text: &str, posix: bool) -> Vec<Tok> {
                     word.clear();
                     in_word = false;
                 }
-                flush(
-                    &mut word,
-                    &mut in_word,
-                    &mut out,
-                    &mut want_delim,
-                    &mut heredocs,
-                );
+                flush!();
                 let rest: String = chars[i..chars.len().min(i + 3)].iter().collect();
                 let (kind, len) = if rest.starts_with("<<<") {
+                    odd = true;
                     (Some(Redirect::Here), 3)
                 } else if rest.starts_with("<<-") {
+                    odd = true;
                     want_delim = Some(true);
                     (None, 3)
                 } else if rest.starts_with("<<") {
+                    odd = true;
                     want_delim = Some(false);
                     (None, 2)
                 } else if rest.starts_with(">&") || rest.starts_with("<&") {
@@ -322,14 +399,8 @@ fn lex(text: &str, posix: bool) -> Vec<Tok> {
         }
         i += 1;
     }
-    flush(
-        &mut word,
-        &mut in_word,
-        &mut out,
-        &mut want_delim,
-        &mut heredocs,
-    );
-    out
+    flush!();
+    (out, odd)
 }
 
 /// One simple command: its words and its redirections' targets.
@@ -373,7 +444,6 @@ const PRINTERS: &[&str] = &[
     "sleep",
     "exit",
     "return",
-    "unset",
     "set",
     "shift",
     "wait",
@@ -384,105 +454,89 @@ const PRINTERS: &[&str] = &[
     "write-output",
 ];
 
-/// Programs that read, list, write or search the paths they are given.
-const READERS: &[&str] = &[
-    "cat",
-    "tac",
-    "head",
-    "tail",
-    "less",
-    "more",
-    "bat",
-    "nl",
-    "ls",
-    "dir",
-    "tree",
-    "du",
-    "find",
-    "fd",
-    "grep",
-    "egrep",
-    "fgrep",
-    "zgrep",
-    "rg",
-    "ag",
-    "ack",
-    "sed",
-    "awk",
-    "gawk",
-    "cut",
-    "sort",
-    "uniq",
-    "wc",
-    "file",
-    "stat",
-    "strings",
-    "xxd",
-    "od",
-    "hexdump",
-    "base64",
-    "md5sum",
-    "md5",
-    "sha1sum",
-    "sha256sum",
-    "shasum",
-    "cp",
-    "mv",
-    "rm",
-    "ln",
-    "rsync",
-    "scp",
-    "tar",
-    "zip",
-    "unzip",
-    "gzip",
-    "gunzip",
-    "sqlite3",
-    "diff",
-    "cmp",
-    "jq",
-    "yq",
-    "column",
-    "paste",
-    "join",
-    "comm",
-    "split",
-    "readlink",
-    "realpath",
-    "source",
-    ".",
-    "touch",
-    "tee",
-    "chmod",
-    "chown",
-    "open",
-    "xdg-open",
-    "get-content",
-    "gc",
-    "select-string",
-    "sls",
-    "get-childitem",
-    "gci",
-    "findstr",
-    "copy",
-    "xcopy",
-    "robocopy",
-    "type",
-    "set-content",
-    "out-file",
-    "remove-item",
-    "copy-item",
-    "move-item",
-];
-
 /// Programs that walk a whole tree from each folder they are given (or from the current one).
 const WALKERS: &[&str] = &[
     "rg", "ag", "ack", "fd", "find", "tree", "du", "rsync", "tar",
 ];
 
-/// Programs that run the rest of their arguments as another command.
+/// Programs that run the rest of their words as another command.
 const WRAPPERS: &[&str] = &[
-    "sudo", "nohup", "nice", "command", "exec", "builtin", "stdbuf",
+    "sudo",
+    "doas",
+    "nohup",
+    "nice",
+    "ionice",
+    "chrt",
+    "taskset",
+    "setsid",
+    "caffeinate",
+    "unbuffer",
+    "command",
+    "exec",
+    "builtin",
+    "stdbuf",
+];
+
+/// Programs and shell words whose effect this reading does not follow: they run text as
+/// commands, change how later words are read, or set variables from what they read.
+const UNFOLLOWED: &[&str] = &[
+    "eval",
+    "source",
+    ".",
+    "alias",
+    "unalias",
+    "shopt",
+    "setopt",
+    "enable",
+    "trap",
+    "function",
+    "case",
+    "select",
+    "coproc",
+    "read",
+    "mapfile",
+    "readarray",
+    "getopts",
+    "let",
+    "declare",
+    "typeset",
+    "xargs",
+    "parallel",
+    "fc",
+    "hash",
+    "bind",
+    "complete",
+    "compgen",
+    "watch",
+    "cmd",
+    "powershell",
+    "powershell_ise",
+    "pwsh",
+    "invoke-expression",
+    "iex",
+    "start-process",
+    "invoke-command",
+];
+
+/// POSIX shells: they run a script file, or text (`-c`, standard input) this reading does not
+/// follow.
+const SHELLS: &[&str] = &[
+    "sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "csh", "tcsh", "busybox",
+];
+
+/// Variables that change how the shell reads what follows, or what `~` and `cd` mean.
+const SHELL_STATE: &[&str] = &[
+    "home",
+    "ifs",
+    "cdpath",
+    "bash_env",
+    "env",
+    "prompt_command",
+    "globignore",
+    "oldpwd",
+    "pwd",
+    "shellopts",
+    "bashopts",
 ];
 
 fn base_name(program: &str) -> &str {
@@ -503,6 +557,19 @@ fn assignment(word: &str) -> Option<(&str, &str)> {
     is_name(name).then_some((name, value))
 }
 
+/// `name+=value` or `name[i]=value`: an assignment this reading does not follow.
+fn odd_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    let (name, append) = match name.strip_suffix('+') {
+        Some(n) => (n, true),
+        None => (name, false),
+    };
+    let base = name.split('[').next().unwrap_or(name);
+    is_name(base) && (append || name != base)
+}
+
 /// True when `program` walks a whole tree because of its flags (`grep -r`, `ls -R`,
 /// `cp -a`, `Get-ChildItem -Recurse`, `findstr /s`).
 fn recursive_flags(program: &str, args: &[String]) -> bool {
@@ -520,9 +587,14 @@ fn recursive_flags(program: &str, args: &[String]) -> bool {
         "grep" | "egrep" | "fgrep" | "zgrep" => {
             short(&['r', 'R'])
                 || long(&["--recursive", "--dereference-recursive"])
-                || args
-                    .windows(2)
-                    .any(|w| w[0] == "-d" && w[1].eq_ignore_ascii_case("recurse"))
+                || args.iter().any(|a| {
+                    a.strip_prefix("--directories=")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("recurse"))
+                })
+                || args.windows(2).any(|w| {
+                    matches!(w[0].as_str(), "-d" | "--directories")
+                        && w[1].eq_ignore_ascii_case("recurse")
+                })
         }
         "ls" => short(&['R']) || long(&["--recursive"]),
         "cp" | "scp" | "chmod" | "chown" | "rm" | "zip" => {
@@ -608,13 +680,302 @@ fn search_paths<'a>(program: &str, args: &'a [String]) -> Option<Vec<&'a str>> {
     (!paths.is_empty()).then_some(paths)
 }
 
-/// Whether a wildcard segment can match a name (`.` names only by a pattern that starts with
-/// one). A class or a brace counts as matching anything.
-fn glob_match(pattern: &str, name: &str) -> bool {
-    if pattern.contains(['[', '{']) {
-        return !name.starts_with('.') || pattern.starts_with('.');
+/// For an interpreter: whether it runs inline code (`python -c`, `node -e`, `perl -ne`) or
+/// code from standard input (no script given). `None` for any other program.
+fn inline_code(program: &str, args: &[String]) -> Option<bool> {
+    let (letters, longs, info): (&[char], &[&str], &[&str]) = match program {
+        p if p.starts_with("python") || p.starts_with("pypy") => {
+            (&['c'], &["command"], &["--version", "-V", "--help", "-h"])
+        }
+        "node" | "nodejs" | "bun" => (
+            &['e', 'p'],
+            &["eval", "print"],
+            &["--version", "-v", "--help", "-h", "--test"],
+        ),
+        "perl" => (&['e', 'E'], &[], &["--version", "-v"]),
+        "ruby" => (&['e'], &[], &["--version", "-v"]),
+        "php" => (&['r'], &[], &["--version", "-v"]),
+        "lua" | "luajit" | "rscript" | "osascript" => (&['e'], &[], &["--version", "-v"]),
+        "deno" => {
+            let sub = args.iter().find(|a| !a.starts_with('-'));
+            return Some(sub.is_none_or(|s| matches!(s.as_str(), "eval" | "repl")));
+        }
+        _ => return None,
+    };
+    let mut operand = false;
+    for a in args {
+        if a == "-" {
+            return Some(true);
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            if longs
+                .iter()
+                .any(|l| long == *l || long.starts_with(&format!("{l}=")))
+            {
+                return Some(true);
+            }
+            continue;
+        }
+        if let Some(short) = a.strip_prefix('-') {
+            if short.contains(letters) && !info.contains(&a.as_str()) {
+                return Some(true);
+            }
+            continue;
+        }
+        operand = true;
+        break;
     }
-    if name.starts_with('.') && !pattern.starts_with('.') {
+    Some(!operand && !args.iter().any(|a| info.contains(&a.as_str())))
+}
+
+/// An awk program that runs commands, reads other files or writes (`system`, `getline`, `|`,
+/// `print > f`), or one this reading can't see (`-f file`, other options).
+fn awk_runs(args: &[String]) -> bool {
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        let a = unliteral(a);
+        if a == "-v" || a == "-F" {
+            i += 2;
+            continue;
+        }
+        if a.starts_with("-F") || a.starts_with("-v") || a == "--" {
+            i += 1;
+            continue;
+        }
+        if a.starts_with('-') {
+            return true;
+        }
+        let redirect = a.match_indices('>').any(|(k, _)| {
+            let after = a[k + 1..].trim_start_matches(['>', ' ']);
+            !a[k + 1..].starts_with('=')
+                && after
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c == '"' || c == '(' || c == '_' || c.is_alphabetic())
+        });
+        return a.contains("system") || a.contains("getline") || a.contains('|') || redirect;
+    }
+    false
+}
+
+/// The index just past the `d`-delimited part that opens at `at` (`/re/`).
+fn delimited(cs: &[char], at: usize, d: char) -> Option<usize> {
+    let mut i = at + 1;
+    while i < cs.len() {
+        if cs[i] == '\\' {
+            i += 2;
+            continue;
+        }
+        if cs[i] == d {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// A sed script of plain commands only: addresses, then `p`, `d`, `q`, `n`, `s///` with plain
+/// flags and the like. `e`, `r`, `w` (which run or open files) and anything not read here
+/// are not plain.
+fn sed_plain(script: &str) -> bool {
+    let cs: Vec<char> = unliteral(script).chars().collect();
+    let n = cs.len();
+    let mut i = 0;
+    loop {
+        while i < n && (cs[i].is_whitespace() || cs[i] == ';') {
+            i += 1;
+        }
+        if i >= n {
+            return true;
+        }
+        for _ in 0..2 {
+            if i < n && (cs[i].is_ascii_digit() || cs[i] == '$') {
+                while i < n && (cs[i].is_ascii_digit() || "$~+".contains(cs[i])) {
+                    i += 1;
+                }
+            } else if i < n && cs[i] == '/' {
+                let Some(end) = delimited(&cs, i, '/') else {
+                    return false;
+                };
+                i = end;
+                while i < n && "IM".contains(cs[i]) {
+                    i += 1;
+                }
+            }
+            if i < n && cs[i] == ',' {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        while i < n && (cs[i] == ' ' || cs[i] == '!') {
+            i += 1;
+        }
+        let Some(&cmd) = cs.get(i) else {
+            return false;
+        };
+        match cmd {
+            'p' | 'd' | 'q' | 'Q' | '=' | 'n' | 'N' | 'P' | 'D' | 'g' | 'G' | 'h' | 'H' | 'x'
+            | 'l' | '{' | '}' => {
+                i += 1;
+                while i < n && cs[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            's' | 'y' => {
+                let Some(&d) = cs.get(i + 1) else {
+                    return false;
+                };
+                if d == '\\' || d.is_whitespace() {
+                    return false;
+                }
+                let Some(mid) = delimited(&cs, i + 1, d) else {
+                    return false;
+                };
+                let Some(end) = delimited(&cs, mid - 1, d) else {
+                    return false;
+                };
+                i = end;
+                if cmd == 's' {
+                    while i < n && "gpiImM0123456789".contains(cs[i]) {
+                        i += 1;
+                    }
+                }
+            }
+            _ => return false,
+        }
+        if i < n && !(cs[i].is_whitespace() || cs[i] == ';' || cs[i] == '}') {
+            return false;
+        }
+    }
+}
+
+/// A sed command whose script runs or opens something (`e`, `r`, `w`), comes from a file, or
+/// uses an option this reading doesn't know.
+fn sed_runs(args: &[String]) -> bool {
+    const PLAIN: &str = "nErsuz";
+    let mut scripts: Vec<&str> = Vec::new();
+    let mut from_operand = true;
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        i += 1;
+        if let Some(s) = a.strip_prefix("--expression=") {
+            scripts.push(s);
+            from_operand = false;
+            continue;
+        }
+        match a.as_str() {
+            "-e" | "--expression" => {
+                scripts.push(args.get(i).map_or("", String::as_str));
+                from_operand = false;
+                i += 1;
+            }
+            "--" | "--quiet" | "--silent" | "--regexp-extended" | "--separate" | "--unbuffered"
+            | "--null-data" | "--posix" | "--sandbox" | "--debug" => {}
+            s if s.starts_with("-i") || s.starts_with("--in-place") => {}
+            s if s.starts_with('-') && !s.starts_with("--") && s.len() > 1 => {
+                let letters = &s[1..];
+                match letters.strip_suffix('e') {
+                    Some(rest) if rest.chars().all(|c| PLAIN.contains(c)) => {
+                        scripts.push(args.get(i).map_or("", String::as_str));
+                        from_operand = false;
+                        i += 1;
+                    }
+                    _ if letters.chars().all(|c| PLAIN.contains(c)) => {}
+                    _ => return true,
+                }
+            }
+            s if s.starts_with('-') => return true,
+            s => {
+                if from_operand {
+                    scripts.push(s);
+                    from_operand = false;
+                }
+            }
+        }
+    }
+    scripts.iter().any(|s| !sed_plain(s))
+}
+
+/// Options that make a known program run another one, or open what its other words don't
+/// say (`find -exec`, `rg --pre`, `tar --to-command`, sqlite3 dot commands).
+fn runs_more(program: &str, args: &[String]) -> bool {
+    let any = |f: &dyn Fn(&str) -> bool| args.iter().any(|a| f(&unliteral(a)));
+    match program {
+        "find" => any(&|a| {
+            matches!(
+                a,
+                "-exec"
+                    | "-execdir"
+                    | "-ok"
+                    | "-okdir"
+                    | "-fprint"
+                    | "-fprint0"
+                    | "-fprintf"
+                    | "-fls"
+            )
+        }),
+        "fd" => any(&|a| matches!(a, "-x" | "--exec" | "-X" | "--exec-batch")),
+        "rg" => any(&|a| a.starts_with("--pre")),
+        "tar" => any(&|a| {
+            a == "-I"
+                || a == "-F"
+                || [
+                    "--to-command",
+                    "--use-compress-program",
+                    "--checkpoint-action",
+                    "--info-script",
+                    "--new-volume-script",
+                    "--rsh-command",
+                ]
+                .iter()
+                .any(|f| a.starts_with(f))
+        }),
+        "rsync" => any(&|a| a == "-e" || a.starts_with("--rsh") || a.starts_with("--rsync-path")),
+        "scp" => any(&|a| a.starts_with("-S") || a.starts_with("-o") || a.starts_with("-F")),
+        "zip" => any(&|a| a == "-TT" || a.starts_with("--unzip-command")),
+        "sort" => any(&|a| a.starts_with("--compress-program")),
+        "split" => any(&|a| a.starts_with("--filter")),
+        "sqlite3" => any(&|a| {
+            let a = a.to_ascii_lowercase();
+            [
+                ".shell",
+                ".system",
+                ".load",
+                ".read",
+                ".import",
+                ".once",
+                ".output",
+                ".open",
+                ".save",
+                ".backup",
+                ".restore",
+                ".excel",
+                "-cmd",
+                "-init",
+                "readfile",
+                "writefile",
+                "edit(",
+                "load_extension",
+            ]
+            .iter()
+            .any(|k| a.contains(k))
+        }),
+        "awk" | "gawk" | "mawk" | "nawk" => awk_runs(args),
+        "sed" | "gsed" => sed_runs(args),
+        _ => false,
+    }
+}
+
+/// Whether a wildcard segment can match a name. On POSIX shells a `*` or `?` skips names that
+/// start with `.` (only a pattern that starts with one matches them); on Windows it doesn't.
+/// A class counts as matching anything.
+fn glob_match(pattern: &str, name: &str, windows: bool) -> bool {
+    let dot_rule = !windows && name.starts_with('.') && !pattern.starts_with('.');
+    if pattern.contains(['[', '{']) {
+        return !dot_rule;
+    }
+    if dot_rule {
         return false;
     }
     fn go(p: &[char], n: &[char]) -> bool {
@@ -648,6 +1009,10 @@ fn lexical(p: &Path) -> PathBuf {
     out
 }
 
+fn fold(p: &Path) -> PathBuf {
+    PathBuf::from(p.to_string_lossy().to_ascii_lowercase())
+}
+
 fn drive_path(word: &str) -> bool {
     let b = word.as_bytes();
     b.len() >= 2
@@ -656,9 +1021,30 @@ fn drive_path(word: &str) -> bool {
         && (b.len() == 2 || matches!(b[2], b'/' | b'\\'))
 }
 
+/// The parts of a word that look like paths (`../x` in `open('../x')`), split at the
+/// punctuation that code and option values put around them.
+fn path_tokens(value: &str) -> Vec<String> {
+    unliteral(value)
+        .split(|c: char| c.is_whitespace() || "'\"(),;<>|=+`{}[]".contains(c))
+        .filter(|t| t.contains('/') || t.starts_with('~'))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// A word with its variables put in: each value it can take, or `None` when one of them is
-/// not known before the command runs.
+/// not known before the command runs (or splits into several words).
 type Values = Option<Vec<String>>;
+
+/// How a program uses a word.
+#[derive(Clone, Copy, PartialEq)]
+enum Use {
+    /// Printed or tested only.
+    Print,
+    /// The value of an assignment: checked where it is used.
+    Assign,
+    /// Anything else: a program may open it.
+    Open,
+}
 
 struct Walk<'a> {
     fence: &'a Fence<'a>,
@@ -667,9 +1053,10 @@ struct Walk<'a> {
     cwds: Vec<PathBuf>,
     /// A `cd` went somewhere Tamma cannot resolve.
     lost: bool,
+    /// `CDPATH` is set: a `cd` to a bare name may go anywhere.
+    cdpath: bool,
     vars: HashMap<String, Vec<String>>,
     reach: Reach,
-    depth: u8,
 }
 
 impl Walk<'_> {
@@ -678,12 +1065,30 @@ impl Walk<'_> {
     }
 
     fn under(&self, p: &Path) -> bool {
+        let p = fold(p);
         self.fence.roots.iter().any(|r| p.starts_with(r))
             && !self.fence.own.iter().any(|o| p.starts_with(o))
     }
 
     fn holds(&self, p: &Path) -> bool {
-        self.fence.roots.iter().any(|r| r.starts_with(p))
+        let p = fold(p);
+        self.fence.roots.iter().any(|r| r.starts_with(&p))
+    }
+
+    /// A variable's values, or `None` when it is not known.
+    fn var(&self, name: &str) -> Values {
+        let name = name.to_ascii_lowercase();
+        if let Some(v) = self.vars.get(&name) {
+            return Some(v.clone());
+        }
+        let path = |p: &Path| p.to_string_lossy().into_owned();
+        match name.as_str() {
+            "home" | "userprofile" => Some(vec![path(self.fence.home?)]),
+            "pwd" => (!self.lost && !self.cwds.is_empty())
+                .then(|| self.cwds.iter().map(|c| path(c)).collect()),
+            "tmpdir" | "tmp" | "temp" => Some(vec![path(self.fence.tmp?)]),
+            _ => None,
+        }
     }
 
     /// Puts in the variables of a word (`$x`, `${x}`, `%x%`, `~`).
@@ -691,36 +1096,46 @@ impl Walk<'_> {
         if word.contains(OPAQUE) {
             return None;
         }
-        let home = self.fence.home.map(|h| h.to_string_lossy().into_owned());
         let mut outs = vec![String::new()];
         let chars: Vec<char> = word.chars().collect();
         let mut i = 0;
         if chars.first() == Some(&'~') && (chars.len() == 1 || chars[1] == '/') {
-            outs = vec![home.clone()?];
+            outs = vec![self.fence.home?.to_string_lossy().into_owned()];
             i = 1;
         }
         while i < chars.len() {
             let c = chars[i];
-            let var = if c == '$' {
-                let rest: String = chars[i + 1..].iter().collect();
-                if let Some(inner) = rest.strip_prefix('{') {
-                    let end = inner.find('}')?;
-                    let name = &inner[..end];
-                    if !is_name(name) {
-                        return None;
+            let quoted = c == QUOTED_DOLLAR;
+            let var = if c == '$' || quoted {
+                match chars.get(i + 1) {
+                    Some('{') => {
+                        let rest: String = chars[i + 2..].iter().collect();
+                        let end = rest.find('}')?;
+                        let name = &rest[..end];
+                        if !is_name(name) {
+                            return None;
+                        }
+                        i += end + 3;
+                        Some(name.to_owned())
                     }
-                    i += end + 3;
-                    Some(name.to_owned())
-                } else {
-                    let name: String = rest
-                        .chars()
-                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                        .collect();
-                    if !is_name(&name) {
-                        return None;
+                    Some(&n) if n.is_ascii_alphabetic() || n == '_' => {
+                        let name: String = chars[i + 1..]
+                            .iter()
+                            .take_while(|c| c.is_ascii_alphanumeric() || **c == '_')
+                            .collect();
+                        i += name.len() + 1;
+                        Some(name)
                     }
-                    i += name.len() + 1;
-                    Some(name)
+                    // `$1`, `$@`, `$?` and the like: known only when it runs.
+                    Some(&n) if n.is_ascii_digit() || "@*#?$!-".contains(n) => return None,
+                    // A `$` that starts nothing (`grep x$`).
+                    _ => {
+                        for o in &mut outs {
+                            o.push('$');
+                        }
+                        i += 1;
+                        None
+                    }
                 }
             } else if c == '%' && self.windows {
                 let rest: String = chars[i + 1..].iter().collect();
@@ -745,10 +1160,16 @@ impl Walk<'_> {
                 None
             };
             let Some(name) = var else { continue };
-            let name = name.to_ascii_lowercase();
-            let values: Vec<String> = match name.as_str() {
-                "home" | "userprofile" => vec![home.clone()?],
-                _ => self.vars.get(&name)?.clone(),
+            let values = self.var(&name)?;
+            let values: Vec<String> = if quoted {
+                values
+            } else {
+                // Unquoted, a value with blanks splits into several words (by `IFS`, which
+                // may be anything): not followed.
+                if values.iter().any(|v| v.chars().any(char::is_whitespace)) {
+                    return None;
+                }
+                values.iter().map(|v| unglob(v)).collect()
             };
             outs = outs
                 .iter()
@@ -761,35 +1182,109 @@ impl Walk<'_> {
         Some(outs)
     }
 
+    fn set_var(&mut self, name: &str, value: &str) {
+        let key = name.to_ascii_lowercase();
+        if SHELL_STATE.contains(&key.as_str()) {
+            self.raise(Reach::Ask);
+        }
+        match self.expand(value) {
+            Some(v) => {
+                self.vars.insert(key, v);
+            }
+            None => {
+                self.vars.remove(&key);
+            }
+        }
+        // An assigned path is checked where it is used; a plain one is checked here too.
+        self.arg(value, Use::Assign, false);
+    }
+
+    /// On Windows, the absolute forms of a path: `c:/x`, Git Bash's `/c/x` as `c:/x`, and `/x`
+    /// on each drive in play. Empty when it is relative;
+    /// `None` for a form not understood (a share, a device, `c:x`).
+    fn win_absolute(&self, fixed: &str) -> Option<Vec<String>> {
+        if drive_path(fixed) {
+            return Some(vec![fixed.to_owned()]);
+        }
+        let b = fixed.as_bytes();
+        if (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') || fixed.starts_with("//") {
+            return None;
+        }
+        let Some(rest) = fixed.strip_prefix('/') else {
+            return Some(Vec::new());
+        };
+        let mut drives: Vec<String> = self
+            .fence
+            .roots
+            .iter()
+            .chain(self.cwds.iter())
+            .filter_map(|p| {
+                let s = p.to_string_lossy().to_ascii_lowercase();
+                drive_path(&s).then(|| s[..1].to_owned())
+            })
+            .collect();
+        drives.sort();
+        drives.dedup();
+        let mut out: Vec<String> = drives.iter().map(|d| format!("{d}:/{rest}")).collect();
+        // Git Bash: `/c/x` is `c:/x`.
+        let r = rest.as_bytes();
+        if !r.is_empty() && r[0].is_ascii_alphabetic() && (r.len() == 1 || r[1] == b'/') {
+            out.push(format!("{}:/{}", &rest[..1], rest.get(2..).unwrap_or("")));
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
     /// Where a (variable-free) path text lands from each possible folder, with the wildcard
-    /// part that follows its fixed folder. `None` when it is relative and a `cd` was lost.
+    /// part that follows its fixed folder. `None` when Tamma cannot tell.
     fn places(&self, text: &str) -> Option<Vec<(PathBuf, Vec<String>)>> {
-        let cut = text.find(['*', '?', '[', '{']);
-        let (fixed, wild) = match cut {
+        // `\\?\c:\x` and `\\.\c:\x` are `c:/x`; any other such form is not read here.
+        let text = match ["//?/", "//./", "/??/"]
+            .iter()
+            .find_map(|p| text.strip_prefix(p))
+        {
+            Some(rest) if self.windows => {
+                if !drive_path(rest) {
+                    return None;
+                }
+                rest
+            }
+            _ => text,
+        };
+        let text = if text == "~" || text.starts_with("~/") {
+            let home = self.fence.home?.to_string_lossy().into_owned();
+            format!("{home}{}", &text[1..])
+        } else {
+            text.to_owned()
+        };
+        let (fixed, wild) = match text.find(['*', '?', '[']) {
             Some(at) => {
                 let dir_end = text[..at].rfind('/').map_or(0, |s| s + 1);
                 (&text[..dir_end], &text[dir_end..])
             }
-            None => (text, ""),
+            None => (text.as_str(), ""),
         };
         let wild: Vec<String> = wild
             .split('/')
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase)
             .collect();
-        let fixed = unliteral(fixed).to_ascii_lowercase();
-        if fixed.starts_with('/') || drive_path(&fixed) {
-            return Some(vec![(lexical(Path::new(&fixed)), wild)]);
-        }
-        if self.lost || self.cwds.is_empty() {
-            return None;
-        }
-        Some(
-            self.cwds
-                .iter()
-                .map(|c| (lexical(&c.join(&fixed)), wild.clone()))
-                .collect(),
-        )
+        let fixed = unliteral(fixed);
+        let absolute = if self.windows {
+            self.win_absolute(&fixed)?
+        } else if fixed.starts_with('/') {
+            vec![fixed.clone()]
+        } else {
+            Vec::new()
+        };
+        let bases: Vec<PathBuf> = if !absolute.is_empty() {
+            absolute.into_iter().map(PathBuf::from).collect()
+        } else {
+            if self.lost || self.cwds.is_empty() {
+                return None;
+            }
+            self.cwds.iter().map(|c| c.join(&fixed)).collect()
+        };
+        Some(bases.iter().map(|b| (lexical(b), wild.clone())).collect())
     }
 
     /// True when a wildcard after `fixed` can name the state root or something in it.
@@ -800,8 +1295,9 @@ impl Walk<'_> {
         if wild.iter().any(|w| w == "..") {
             return true;
         }
+        let fixed = fold(fixed);
         self.fence.roots.iter().any(|r| {
-            let Ok(rest) = r.strip_prefix(fixed) else {
+            let Ok(rest) = r.strip_prefix(&fixed) else {
                 return false;
             };
             let names: Vec<String> = rest
@@ -810,13 +1306,13 @@ impl Walk<'_> {
                 .collect();
             if names.is_empty() {
                 // The wildcard is inside the root itself.
-                return !self.fence.own.iter().any(|o| o.starts_with(fixed));
+                return !self.fence.own.iter().any(|o| o.starts_with(&fixed));
             }
             for (seg, name) in wild.iter().zip(&names) {
                 if seg.contains("**") {
                     return true;
                 }
-                if !glob_match(seg, name) {
+                if !glob_match(seg, name, self.windows) {
                     return false;
                 }
             }
@@ -824,10 +1320,22 @@ impl Walk<'_> {
         })
     }
 
+    /// Refuses a path in the data (as written, or where its links lead), a wildcard that can
+    /// match into it, or a walk from a folder that holds it.
+    fn check(&mut self, path: &Path, wild: &[String], walker: bool) {
+        let real = landing(path);
+        for p in [path, real.as_path()] {
+            if self.under(p) || self.wild_reaches(p, wild) || (walker && self.holds(p)) {
+                self.raise(Reach::Refuse);
+            }
+        }
+    }
+
     /// Checks one argument (or redirect target) of a program.
-    fn arg(&mut self, word: &str, opener: bool, walker: bool, printer: bool) {
+    fn arg(&mut self, word: &str, usage: Use, walker: bool) {
+        let asks = usage == Use::Open;
         let Some(values) = self.expand(word) else {
-            if opener {
+            if asks {
                 self.raise(Reach::Ask);
             }
             return;
@@ -846,29 +1354,46 @@ impl Walk<'_> {
                 }
             }
             for text in texts.iter().filter(|t| !t.is_empty()) {
-                let absolute = text.starts_with('/') || drive_path(text);
+                let absolute = text.starts_with('/')
+                    || drive_path(text)
+                    || text == "~"
+                    || text.starts_with("~/");
                 // Printing a path opens nothing: only an absolute one under the root counts,
                 // as it always did, and a wildcard the shell expands into it.
-                if printer && !absolute && !text.contains(['*', '?', '[']) {
+                if usage == Use::Print && !absolute && !text.contains(['*', '?', '[']) {
                     continue;
                 }
                 let Some(places) = self.places(text) else {
-                    if opener {
+                    if asks {
                         self.raise(Reach::Ask);
                     }
                     continue;
                 };
                 for (path, wild) in places {
-                    // Into the data (or a wildcard that can match into it), or a recursive
-                    // walk from a folder that holds it.
-                    if self.under(&path)
-                        || self.wild_reaches(&path, &wild)
-                        || (walker && !printer && self.holds(&path))
-                    {
-                        self.raise(Reach::Refuse);
+                    self.check(&path, &wild, walker && usage != Use::Print);
+                }
+            }
+            // Paths written inside the word: code, a `-c` value, `--x=a,b`.
+            if usage != Use::Print {
+                let whole = unliteral(&value);
+                for token in path_tokens(&value) {
+                    if token == whole {
+                        continue;
+                    }
+                    for (path, wild) in self.places(&token).into_iter().flatten() {
+                        self.check(&path, &wild, false);
                     }
                 }
             }
+        }
+    }
+
+    /// The words of a command this reading does not follow: a person decides, unless a path
+    /// in them is refused.
+    fn unfollowed(&mut self, args: &[String]) {
+        self.raise(Reach::Ask);
+        for a in args {
+            self.arg(a, Use::Open, false);
         }
     }
 
@@ -876,27 +1401,21 @@ impl Walk<'_> {
         // Redirect targets are always opened.
         for (kind, target) in &s.redirects {
             match kind {
-                Redirect::Here => {}
+                Redirect::Here => self.raise(Reach::Ask),
                 Redirect::Fd if target == "-" || target.chars().all(|c| c.is_ascii_digit()) => {}
-                _ => self.arg(target, true, false, false),
+                _ => self.arg(target, Use::Open, false),
             }
         }
         let mut words: &[String] = &s.words;
         // Leading assignments set variables for what follows.
         while let Some((first, rest)) = words.split_first() {
-            let Some((name, value)) = assignment(first) else {
+            if let Some((name, value)) = assignment(first) {
+                self.set_var(name, value);
+            } else if odd_assignment(first) {
+                self.unfollowed(std::slice::from_ref(first));
+            } else {
                 break;
-            };
-            match self.expand(value) {
-                Some(v) => {
-                    self.vars.insert(name.to_ascii_lowercase(), v);
-                }
-                None => {
-                    self.vars.remove(&name.to_ascii_lowercase());
-                }
             }
-            // An assigned path is checked where it is used; a plain one is checked here too.
-            self.arg(value, false, false, false);
             words = rest;
         }
         // Keywords and wrappers in front of the program.
@@ -904,51 +1423,46 @@ impl Walk<'_> {
             let Some((first, rest)) = words.split_first() else {
                 return;
             };
-            match base_name(&first.to_ascii_lowercase()) {
-                "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "{" | "}"
-                | "time" | "done" | "fi" | "esac" | "export" | "local" | "readonly" | "declare" => {
-                    if matches!(
-                        first.to_ascii_lowercase().as_str(),
-                        "export" | "local" | "readonly" | "declare"
-                    ) {
-                        // `export X=~/.tamma`: assignments.
-                        for w in rest {
-                            if let Some((name, value)) = assignment(w) {
-                                match self.expand(value) {
-                                    Some(v) => {
-                                        self.vars.insert(name.to_ascii_lowercase(), v);
-                                    }
-                                    None => {
-                                        self.vars.remove(&name.to_ascii_lowercase());
-                                    }
-                                }
-                                self.arg(value, false, false, false);
-                            }
+            let lower = first.to_ascii_lowercase();
+            match base_name(&lower) {
+                "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "time"
+                | "done" | "fi" | "esac" => words = rest,
+                "export" | "local" | "readonly" => {
+                    // `export X=~/.tamma`: assignments.
+                    for w in rest {
+                        if let Some((name, value)) = assignment(w) {
+                            self.set_var(name, value);
+                        } else if w.starts_with('-') || odd_assignment(w) {
+                            self.unfollowed(std::slice::from_ref(w));
                         }
-                        return;
                     }
-                    words = rest;
+                    return;
                 }
-                w if WRAPPERS.contains(&w) => words = rest,
+                w if WRAPPERS.contains(&w) => match rest.first() {
+                    // `command -v x` only prints where `x` is.
+                    Some(f) if w == "command" && matches!(f.as_str(), "-v" | "-V") => return,
+                    Some(f) if f.starts_with('-') => return self.unfollowed(rest),
+                    _ => words = rest,
+                },
                 "env" => {
                     words = rest;
                     while let Some((f, r)) = words.split_first() {
-                        if f.starts_with('-') || assignment(f).is_some() {
-                            if let Some((_, v)) = assignment(f) {
-                                self.arg(v, false, false, false);
-                            }
-                            words = r;
-                        } else {
-                            break;
+                        if f.starts_with('-') {
+                            return self.unfollowed(words);
                         }
+                        let Some((name, value)) = assignment(f) else {
+                            break;
+                        };
+                        self.set_var(name, value);
+                        words = r;
                     }
                 }
                 "timeout" => {
                     words = rest;
-                    if let Some((f, r)) = words.split_first() {
-                        if f.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-                            words = r;
-                        }
+                    match words.split_first() {
+                        Some((f, _)) if f.starts_with('-') => return self.unfollowed(words),
+                        Some((f, r)) if f.starts_with(|c: char| c.is_ascii_digit()) => words = r,
+                        _ => {}
                     }
                 }
                 _ => break,
@@ -957,13 +1471,13 @@ impl Walk<'_> {
         let Some((program, args)) = words.split_first() else {
             return;
         };
-        let Some(program) = self.expand(program).and_then(|v| v.into_iter().next()) else {
+        let named = self
+            .expand(program)
+            .filter(|v| v.len() == 1)
+            .and_then(|v| v.into_iter().next());
+        let Some(program) = named else {
             // A program Tamma cannot name: what it opens is unknown.
-            self.raise(Reach::Ask);
-            for a in args {
-                self.arg(a, true, false, false);
-            }
-            return;
+            return self.unfollowed(args);
         };
         let program = base_name(&unliteral(&program).to_ascii_lowercase()).to_owned();
         let program = program.trim_end_matches(".exe").to_owned();
@@ -971,8 +1485,11 @@ impl Walk<'_> {
             "for" => {
                 // `for f in a b c`: f takes each word's values.
                 if let [var, kw, values @ ..] = args {
-                    let var = &var.to_ascii_lowercase();
-                    if kw == "in" && is_name(var) {
+                    let key = var.to_ascii_lowercase();
+                    if kw == "in" && is_name(&key) {
+                        if SHELL_STATE.contains(&key.as_str()) {
+                            self.raise(Reach::Ask);
+                        }
                         let mut all = Vec::new();
                         let mut known = true;
                         for v in values {
@@ -982,16 +1499,17 @@ impl Walk<'_> {
                             }
                         }
                         if known && all.len() <= MAX_CANDIDATES {
-                            self.vars.insert(var.clone(), all);
+                            self.vars.insert(key, all);
                         } else {
-                            self.vars.remove(var.as_str());
+                            self.vars.remove(&key);
                         }
                         for v in values {
-                            self.arg(v, false, false, false);
+                            self.arg(v, Use::Assign, false);
                         }
+                        return;
                     }
                 }
-                return;
+                return self.unfollowed(args);
             }
             "cd" | "pushd" | "set-location" | "sl" | "chdir" => {
                 let target = args.iter().find(|a| !a.starts_with('-'));
@@ -1003,6 +1521,12 @@ impl Walk<'_> {
                     }
                     return;
                 };
+                let bare = !target.starts_with(['.', '/', '~', '$', QUOTED_DOLLAR, '%'])
+                    && !drive_path(target);
+                if self.cdpath && bare {
+                    // `CDPATH` may send a bare name anywhere.
+                    self.lost = true;
+                }
                 match self.expand(target).map(|v| {
                     v.iter()
                         .filter_map(|t| self.places(t))
@@ -1011,10 +1535,12 @@ impl Walk<'_> {
                 }) {
                     Some(places) if !places.is_empty() => {
                         for (p, wild) in places {
-                            if self.under(&p) || self.wild_reaches(&p, &wild) {
-                                self.raise(Reach::Refuse);
-                            }
+                            self.check(&p, &wild, false);
                             if wild.is_empty() {
+                                let real = landing(&p);
+                                if real != p {
+                                    self.cwds.push(real);
+                                }
                                 self.cwds.push(p);
                             } else {
                                 self.lost = true;
@@ -1025,55 +1551,39 @@ impl Walk<'_> {
                 }
                 return;
             }
-            "xargs" => {
-                // The paths come from its input: unknown. A reader behind it asks.
-                let inner = args.iter().find(|a| !a.starts_with('-'));
-                if inner.is_some_and(|p| {
-                    let p = p.to_ascii_lowercase();
-                    let p = base_name(&p);
-                    READERS.contains(&p) || WALKERS.contains(&p)
-                }) {
-                    self.raise(Reach::Ask);
+            "popd" => {
+                self.lost = true;
+                return;
+            }
+            "unset" => {
+                for a in args {
+                    let key = a.to_ascii_lowercase();
+                    if a.starts_with('-') || SHELL_STATE.contains(&key.as_str()) {
+                        self.raise(Reach::Ask);
+                    }
+                    self.vars.remove(&key);
                 }
                 return;
             }
-            "sh" | "bash" | "zsh" | "dash" | "ksh" | "powershell" | "pwsh" | "cmd" => {
-                let script = args.iter().position(|a| {
-                    matches!(
-                        a.to_ascii_lowercase().as_str(),
-                        "-c" | "/c" | "-command" | "-lc" | "-ic"
-                    )
-                });
-                if let Some(at) = script {
-                    match args.get(at + 1) {
-                        Some(text) if self.depth < MAX_DEPTH && !text.contains(OPAQUE) => {
-                            let inner = unliteral(text);
-                            let mut nested = Walk {
-                                fence: self.fence,
-                                windows: self.windows,
-                                cwds: self.cwds.clone(),
-                                lost: self.lost,
-                                vars: self.vars.clone(),
-                                reach: Reach::Clear,
-                                depth: self.depth + 1,
-                            };
-                            nested.run(&inner);
-                            self.raise(nested.reach);
-                        }
-                        _ => self.raise(Reach::Ask),
-                    }
-                    return;
-                }
+            "printf" if args.iter().any(|a| a.starts_with("-v")) => {
+                return self.unfollowed(args);
+            }
+            p if UNFOLLOWED.contains(&p) => return self.unfollowed(args),
+            // A shell runs a script file like any program, or text not followed here.
+            p if SHELLS.contains(&p) && args.first().is_none_or(|a| a.starts_with(['-', '+'])) => {
+                return self.unfollowed(args);
+            }
+            p if inline_code(p, args) == Some(true) || runs_more(p, args) => {
+                return self.unfollowed(args);
             }
             _ => {}
         }
         let printer = PRINTERS.contains(&program.as_str());
         let walker =
             !printer && (WALKERS.contains(&program.as_str()) || recursive_flags(&program, args));
-        let opener = !printer
-            && (READERS.contains(&program.as_str()) || WALKERS.contains(&program.as_str()));
+        let usage = if printer { Use::Print } else { Use::Open };
         for a in args {
-            self.arg(a, opener, walker, printer);
+            self.arg(a, usage, walker);
         }
         // A walk with no folder starts where the command is.
         let walks_here = match program.as_str() {
@@ -1102,12 +1612,20 @@ impl Walk<'_> {
                 ("${env:userprofile}", "$userprofile"),
                 ("$env:userprofile", "$userprofile"),
                 ("$env:home", "$home"),
+                ("${env:temp}", "$temp"),
+                ("$env:temp", "$temp"),
+                ("${env:tmp}", "$tmp"),
+                ("$env:tmp", "$tmp"),
             ] {
                 text = replace_ci(&text, from, to);
             }
             text = text.replace('\\', "/");
         }
-        for s in simple_commands(lex(&text, !self.windows)) {
+        let (tokens, odd) = lex(&text, !self.windows);
+        if odd {
+            self.raise(Reach::Ask);
+        }
+        for s in simple_commands(tokens) {
             self.command(&s);
         }
     }
@@ -1134,9 +1652,9 @@ pub(crate) fn reach(command: &str, cwd: Option<&Path>, fence: &Fence<'_>, window
         windows,
         cwds: cwd.map(Path::to_path_buf).into_iter().collect(),
         lost: false,
+        cdpath: std::env::var_os("CDPATH").is_some_and(|v| !v.is_empty()),
         vars: HashMap::new(),
         reach: Reach::Clear,
-        depth: 0,
     };
     walk.run(command);
     walk.reach
@@ -1146,29 +1664,25 @@ pub(crate) fn reach(command: &str, cwd: Option<&Path>, fence: &Fence<'_>, window
 mod tests {
     use super::*;
 
-    fn fence_parts() -> (Vec<PathBuf>, Vec<PathBuf>, PathBuf) {
-        (
-            vec![PathBuf::from("/home/u/.tamma")],
-            vec![
-                PathBuf::from("/home/u/.tamma/worktrees/r1"),
-                PathBuf::from("/home/u/.tamma/workflows/runs/r1/evidence"),
-            ],
-            PathBuf::from("/home/u"),
-        )
-    }
+    const WT: &str = "/home/u/.tamma/worktrees/r1";
+    const PROJECT: &str = "/home/u/code/p";
 
     fn check(command: &str, cwd: &str) -> Reach {
-        let (roots, own, home) = fence_parts();
+        let roots = vec![PathBuf::from("/home/u/.tamma")];
+        let own = vec![
+            PathBuf::from(WT),
+            PathBuf::from("/home/u/.tamma/workflows/runs/r1/evidence"),
+        ];
+        let home = PathBuf::from("/home/u");
+        let tmp = PathBuf::from("/tmp/run-1");
         let fence = Fence {
             roots: &roots,
             own: &own,
             home: Some(&home),
+            tmp: Some(&tmp),
         };
         reach(command, Some(Path::new(cwd)), &fence, false)
     }
-
-    const WT: &str = "/home/u/.tamma/worktrees/r1";
-    const PROJECT: &str = "/home/u/code/p";
 
     #[test]
     fn paths_a_program_opens_in_tammas_data_are_refused() {
@@ -1176,9 +1690,11 @@ mod tests {
             ("cat ~/.tamma/tamma.db", PROJECT),
             ("cat $HOME/.tamma/tamma.db", PROJECT),
             ("cat \"${HOME}\"/.tamma/tamma.db", PROJECT),
+            ("cat \"$HOME/.tamma/tamma.db\"", PROJECT),
             ("cat ~/'.tamma'/tamma.db", PROJECT),
             ("cat ~/.ta\\mma/tamma.db", PROJECT),
             ("cat ../../tamma.db", WT),
+            ("cat $PWD/../../tamma.db", WT),
             ("cd .. && cat ../tamma.db", WT),
             ("cd ~/.tamma && cat tamma.db", PROJECT),
             ("ls ~/.tam*/workflows", PROJECT),
@@ -1189,9 +1705,17 @@ mod tests {
             ("a=~/.tamma; cat $a/tamma.db", PROJECT),
             ("for f in ../../tamma.db; do cat \"$f\"; done", WT),
             ("bash -c 'cat ~/.tamma/tamma.db'", PROJECT),
+            ("eval 'cat ../../tamma.db'", WT),
+            (
+                "node -e \"require('fs').readFileSync('../../tamma.db')\"",
+                WT,
+            ),
+            ("dd if=../../tamma.db", WT),
+            ("git -C ../.. log", WT),
             ("cp src/x ../r2/x", WT),
             ("grep -r secret ~", PROJECT),
             ("grep -rn secret /home", PROJECT),
+            ("grep --directories=recurse x ~", PROJECT),
             ("rg secret ~", PROJECT),
             ("find ~ -name '*.sqlite'", PROJECT),
             ("du -sh ~", PROJECT),
@@ -1205,7 +1729,7 @@ mod tests {
     }
 
     #[test]
-    fn printing_or_listing_a_folder_above_is_not_refused() {
+    fn plain_commands_that_name_no_data_keep_the_usual_rules() {
         for (cmd, cwd) in [
             ("echo $HOME", PROJECT),
             ("echo ~", PROJECT),
@@ -1218,6 +1742,7 @@ mod tests {
             ("echo ../../x", WT),
             ("cat src/lib.rs && git diff --stat", WT),
             ("grep -rn foo src", WT),
+            ("grep 'x$' src/a.rs", WT),
             ("rg foo", WT),
             ("find . -name '*.rs'", WT),
             ("for f in src/*.js; do echo \"== $f\"; cat \"$f\"; done", WT),
@@ -1226,22 +1751,34 @@ mod tests {
                 "cat /home/u/.tamma/workflows/runs/r1/evidence/checks/a.txt",
                 WT,
             ),
-            (
-                "cat > test/x.js <<'EOF'\nconst p = $HOME;\ncat $x\nEOF\nnode --test",
-                WT,
-            ),
             ("npm test 2>&1 | tail -3; echo \"exit $?\"", WT),
             ("export PATH=$HOME/.cargo/bin:$PATH && cargo test", WT),
+            ("cargo test", WT),
+            ("timeout 60 cargo test", WT),
+            ("npm run build", WT),
+            ("python -m pytest -q", WT),
+            ("node build.js", WT),
+            ("bash scripts/check.sh", WT),
+            ("command -v cargo", WT),
+            ("git commit -m \"fix: x\"", WT),
+            ("msg=\"fix bug\"; git commit -m \"$msg\"", WT),
+            ("sed -n '1,10p' src/lib.rs", WT),
+            ("sed -i 's/a/b/g' src/x.rs", WT),
+            ("awk -F: '{print $1}' src/a.txt", WT),
+            ("cat \"$PWD/src/app.js\"", WT),
+            ("cat \"$TMPDIR/out.txt\"", WT),
+            ("npm test > \"$TMPDIR/log\" 2>&1", WT),
         ] {
             assert_eq!(check(cmd, cwd), Reach::Clear, "{cmd}");
         }
     }
 
     #[test]
-    fn paths_tamma_cannot_resolve_ask() {
+    fn what_this_reading_does_not_follow_asks() {
         for (cmd, cwd) in [
             ("a=/home; cat $a$b", PROJECT),
             ("cat $SOME_FILE", PROJECT),
+            ("cargo test $FILTER", WT),
             ("cat $(cat list.txt)", PROJECT),
             ("cat `cat list.txt`", PROJECT),
             ("git ls-files | xargs cat", WT),
@@ -1251,6 +1788,17 @@ mod tests {
             ("cd \"$X\" && cat a.txt", PROJECT),
             ("while read f; do cat \"$f\"; done < list.txt", PROJECT),
             ("sh -c \"$CMD\"", PROJECT),
+            (
+                "cat > test/x.js <<'EOF'\nconst p = 1;\nEOF\nnode --test",
+                WT,
+            ),
+            ("python3 -c 'print(1)'", WT),
+            ("perl -ne 'print' src/a.txt", WT),
+            ("awk 'BEGIN { system(\"id\") }'", WT),
+            ("sed 's/.*/id/e' src/a.txt", WT),
+            ("rg --pre ./x foo", WT),
+            ("echo hi | sh", WT),
+            ("git commit -m \"$(cat msg.txt)\"", WT),
         ] {
             assert_eq!(check(cmd, cwd), Reach::Ask, "{cmd}");
         }
@@ -1264,6 +1812,56 @@ mod tests {
         );
     }
 
+    /// Escapes found in review: each is refused or asks, never passes.
+    #[test]
+    fn constructs_not_followed_never_pass() {
+        for cmd in [
+            "echo \"$(cat ../../tamma.db)\"",
+            "a=\"$(cat ../../tamma.db)\"",
+            "echo \"`cat ../../tamma.db`\"",
+            "echo $'\\'' ; cat ../../tamma.db ; echo $'\\''",
+            "cat $'\\x2e\\x2e/\\x2e\\x2e/tamma.db'",
+            "cat <<EOF\n$(cat ../../tamma.db)\nEOF",
+            "sh <<'EOF'\ncat ../../tamma.db\nEOF",
+            "bash <<< 'cat ../../tamma.db'",
+            "cat <<EOF\r\nhi\r\nEOF\r\ncat ../../tamma.db",
+            "cat ~/{.tamma,x}/tamma.db",
+            "cat /home/{u/.tamma,x}/tamma.db",
+            "cat {../..,x}/tamma.db",
+            "cat ~u/.tamma/tamma.db",
+            "cat ~-/.tamma/tamma.db",
+            "cd ~u/.tamma && cat tamma.db",
+            "shopt -s dotglob; cat ~/*/tamma.db",
+            "c=\"cat ../../tamma.db\"; $c",
+            "f=\"x ../../tamma.db\"; cat $f",
+            "IFS=_; cmd=cat_../../tamma.db; $cmd",
+            "a=/home/u; a+=/.tamma; cat \"$a/tamma.db\"",
+            "f=ok; while read f; do cat \"$f\"; done < list.txt",
+            "a=/tmp; printf -v a '%s/%s' /home/u .tamma; cat \"$a/tamma.db\"",
+            "a=/tmp; unset a; cat \"$a/tamma.db\"",
+            "CDPATH=/home/u cd .tamma && cat tamma.db",
+            "HOME=/home/u/.tamma; cat ~/tamma.db",
+            "bash -c -- 'cat ../../tamma.db'",
+            "bash -ec 'cat ../../tamma.db'",
+            "shopt -s expand_aliases; alias e='cat ../../tamma.db'; e",
+            "source <(echo 'cat ../../tamma.db')",
+            "bash -c 'cat \"$1\"' _ ../../tamma.db",
+            "echo ../../tamma.db | xargs -n 1 cat",
+            "git ls-files | xargs -I {} cat {}",
+            "nice -n 10 cat $SOME_FILE",
+            "stdbuf -oL cat $SOME_FILE",
+            "command -p cat $SOME_FILE",
+            "env -C ~ grep -r secret .",
+            "env -S 'cat ../../tamma.db'",
+            "dd if=$(echo ../../tamma.db)",
+            "zcat $SOME_FILE",
+            "echo() { dd if=\"$1\"; }; echo ../../tamma.db",
+            "find . -name x -exec cat {} +",
+        ] {
+            assert!(check(cmd, WT) >= Reach::Ask, "{cmd}");
+        }
+    }
+
     #[test]
     fn windows_spellings() {
         let roots = vec![PathBuf::from("c:/users/x/.tamma")];
@@ -1273,6 +1871,7 @@ mod tests {
             roots: &roots,
             own: &own,
             home: Some(&home),
+            tmp: None,
         };
         let wt = Path::new("c:/users/x/.tamma/worktrees/r1");
         let at = |c: &str| reach(c, Some(wt), &fence, true);
@@ -1284,6 +1883,10 @@ mod tests {
             r"Get-Content $env:USERPROFILE\.tamma\tamma.db",
             r"type ..\..\tamma.db",
             r"Get-ChildItem -Recurse C:\Users\x",
+            r"type \\?\C:\Users\x\.tamma\tamma.db",
+            r"type \Users\x\.tamma\tamma.db",
+            r"cat /c/users/x/.tamma/tamma.db",
+            r"Get-Content C:\Users\x\*\tamma.db",
         ] {
             assert_eq!(at(c), Reach::Refuse, "{c}");
         }
@@ -1295,16 +1898,36 @@ mod tests {
         ] {
             assert_eq!(at(c), Reach::Clear, "{c}");
         }
-        assert_eq!(at(r"type %SOMEFILE%"), Reach::Ask);
+        for c in [
+            r"type %SOMEFILE%",
+            r"type \\server\share\x",
+            r"type c:..\..\tamma.db",
+            r"type C:\Users\x\.ta^mma\tamma.db",
+        ] {
+            assert!(at(c) >= Reach::Ask, "{c}");
+        }
     }
 
     #[test]
     fn heredoc_bodies_and_comments_are_data() {
-        let tokens = lex("cat > a <<'eof'\nrm -rf ~\neof\nls # cat ~/.tamma", true);
+        let (tokens, odd) = lex("cat > a <<'eof'\nrm -rf ~\neof\nls # cat ~/.tamma", true);
+        assert!(odd);
         let words: Vec<_> = simple_commands(tokens)
             .into_iter()
             .map(|s| s.words.join(" "))
             .collect();
         assert_eq!(words, ["cat", "ls"]);
+    }
+
+    #[test]
+    fn plain_text_is_not_odd() {
+        for text in [
+            "cat src/a.rs && git diff --stat",
+            "grep -n \"foo bar\" src/*.rs | head -5",
+            "echo \"$HOME\" ${HOME} ~/x a=~/y",
+            "git log HEAD~1 --oneline",
+        ] {
+            assert!(!lex(text, true).1, "{text}");
+        }
     }
 }

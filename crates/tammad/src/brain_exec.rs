@@ -1436,13 +1436,16 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
 
 /// The bounds every tool call of a Tamma AI step keeps, as a local turn does: in scope (the
 /// worktree, the run's evidence folder and commits, the confirmed commands), and nothing the
-/// environment floor refuses (Tamma's own data, the labels, a server it must not reach).
+/// environment floor refuses (Tamma's own data, the labels, a server it must not reach) or
+/// puts before a person (paths Tamma can't resolve): the step has no one to ask.
 fn within_bounds(
     policy: &tamma_providers::approvals::ReadPolicy,
     scope: Option<&std::path::Path>,
     request: &ApprovalRequest,
 ) -> bool {
-    policy.in_scope(scope, request) && !policy.refused(scope, request)
+    policy.in_scope(scope, request)
+        && !policy.refused(scope, request)
+        && !policy.floor_holds(scope, request)
 }
 
 /// What a Tamma AI step may read besides its worktree: the run's evidence folder and the
@@ -1589,6 +1592,12 @@ mod tests {
         ] {
             assert!(!ok(&r), "{:?}", r.input);
         }
+        // What the floor puts before a person is out too: a step has no one to ask.
+        let above = state.parent().unwrap();
+        let search = shell("rg secret".into());
+        assert!(policy.in_scope(Some(above), &search));
+        assert!(!policy.refused(Some(above), &search));
+        assert!(!super::within_bounds(&policy, Some(above), &search));
         // Without a run there is nothing to read beyond the worktree.
         let bare = super::read_access(None, Vec::new(), None);
         assert!(!super::within_bounds(
