@@ -80,9 +80,12 @@ fn stages_carry_their_role_action_prompt() {
     let rendered = plan.render_prompt();
     assert!(rendered.starts_with("ROLE PROMPT architect/plan-system-design"));
     assert!(rendered.contains("## Tamma step contract"));
+    assert!(rendered.contains("Reply with only the JSON object."));
+    // A first attempt has no repair section; the stop rule closes the contract.
+    assert!(!rendered.contains(tamma_workflows::ports::REPAIR_HEADING));
     assert!(rendered
         .trim_end()
-        .ends_with("Reply with only the JSON object."));
+        .ends_with("Tamma asks the person and runs this step again with their answer."));
     assert_eq!(
         prompt_of(K::TestSpec).role_prompt.as_deref(),
         Some("ROLE PROMPT tester/write-tests")

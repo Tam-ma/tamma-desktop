@@ -306,22 +306,78 @@ pub fn resolve(l: &Layers, role: &str, action: &str) -> Result<RolePrompt, Promp
     })
 }
 
+/// What an input Desktop carries in its own step contract renders as.
+pub const IN_CONTRACT: &str = "(provided in Tamma's step contract below)";
+
+/// Inputs the SaaS cells declare that no Desktop step contract carries (Desktop runs in the
+/// checkout and does not number its attempts in the prompt). They are not sent, so they render
+/// as empty text, which the role's `_system` prompt reads as "not supplied".
+pub const NOT_IN_CONTRACT: &[&str] = &[
+    "repository",
+    "branch",
+    "branchName",
+    "attemptNumber",
+    "contextIds",
+];
+
 /// Renders one template (front matter stripped) with what Desktop knows: the role and a
 /// conventions line. Inputs Desktop passes in its own contract (plan, issue, diff, …) render as
-/// a pointer to that contract. Malformed placeholders are an error.
+/// a pointer to that contract; the inputs in [`NOT_IN_CONTRACT`] are not sent and render empty.
+/// Malformed placeholders are an error.
 pub fn render_template(raw: &str, wire_role: &str) -> Result<String, String> {
     let template = split_front_matter(raw).1;
-    let mut vars = Map::new();
-    vars.insert("role".into(), json!(wire_role.replace('_', " ")));
-    vars.insert(
+    let mut sent = Map::new();
+    sent.insert("role".into(), json!(wire_role.replace('_', " ")));
+    sent.insert(
         "conventions".into(),
         json!("Follow the repository's own conventions (AGENTS.md, CLAUDE.md and existing code)."),
     );
     for name in super::placeholders(template)? {
-        vars.entry(name)
-            .or_insert_with(|| json!("(provided in Tamma's step contract below)"));
+        if !NOT_IN_CONTRACT.contains(&name.as_str()) {
+            sent.entry(name).or_insert_with(|| json!(IN_CONTRACT));
+        }
+    }
+    render_sent(template, &sent)
+}
+
+/// Renders `{{name}}` placeholders the way the SaaS prompt store does since its December 2026
+/// audit: a variable that was sent renders its value, and one that was not sent renders as
+/// empty text, never as a literal `{{name}}`. Inputs sit in `[name] … [/name]` blocks, so a
+/// value cannot close a block early: any `[/name]` inside it is written `[\/name]`.
+pub fn render_sent(template: &str, sent: &Map<String, Value>) -> Result<String, String> {
+    let mut vars = Map::new();
+    for name in super::placeholders(template)? {
+        let value = match sent.get(&name) {
+            Some(Value::String(s)) => neutralise_block_closers(s),
+            Some(other) => neutralise_block_closers(&other.to_string()),
+            None => String::new(),
+        };
+        vars.insert(name, Value::String(value));
     }
     super::render(template, &vars)
+}
+
+/// `[/name]` (a block closer: letters, digits, `_` or `-` between `[/` and `]`) becomes
+/// `[\/name]`; every other character is kept.
+pub fn neutralise_block_closers(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(at) = rest.find("[/") {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 2..];
+        let name_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+            .count();
+        if name_len > 0 && after.as_bytes().get(name_len) == Some(&b']') {
+            out.push_str("[\\/");
+        } else {
+            out.push_str("[/");
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The text a Desktop turn receives: the role's `_system` prompt, then the action template,

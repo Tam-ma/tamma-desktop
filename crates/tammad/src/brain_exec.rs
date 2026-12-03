@@ -339,6 +339,8 @@ Return a JSON object with:
                                             t.as_str()
                                                 .or_else(|| t["title"].as_str())
                                                 .or_else(|| t["summary"].as_str())
+                                                // The audited planning cells name a task by its description.
+                                                .or_else(|| t["description"].as_str())
                                                 .map(str::to_owned)
                                         })
                                         .collect::<Vec<_>>()
@@ -841,25 +843,54 @@ fn check_command(root: &Path, check: &str) -> Option<(&'static str, Vec<String>)
     Some((family, argv.iter().map(|s| (*s).to_owned()).collect()))
 }
 
+/// Whether a reviewer approved, from any reply shape a review cell has asked for:
+/// * `{"verdict": "approve" | "request_changes" | "reject"}` (the contract this step appends);
+/// * `{"decision": "approve" | "request-changes" | "needs-discussion"}` (the Review shape the
+///   audited plan-review and triage-review cells ask for);
+/// * `{"summary": {"decision": "APPROVE" | "REQUEST_CHANGES"}}` (the code-review cells);
+/// * `{"verdict": {"decision": "APPROVE" | "REQUEST_CHANGES" | "NEEDS_DISCUSSION"}}` (the review
+///   cells before the audit, which a stored run can still produce).
+///
+/// `needs-discussion` is the reviewer's stop rule (a person has to decide): never an approval.
+/// `None` when the reply names no decision.
+fn review_approved(doc: &Value) -> Option<bool> {
+    let raw = doc["verdict"]
+        .as_str()
+        .or_else(|| doc["decision"].as_str())
+        .or_else(|| doc["summary"]["decision"].as_str())
+        .or_else(|| doc["verdict"]["decision"].as_str())?;
+    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "approve" => Some(true),
+        "request_changes" | "reject" | "needs_discussion" => Some(false),
+        _ => None,
+    }
+}
+
+/// Severities that block delivery whatever the decision says.
+const BLOCKING_SEVERITIES: &[&str] = &["blocking", "critical"];
+/// The lowest severity of each review shape: optional polish on a review that approved.
+const POLISH_SEVERITIES: &[&str] = &["nit", "suggestion", "style"];
+
 fn reviewer_verdict_details(bytes: &[u8]) -> Option<(bool, usize)> {
     let text = std::str::from_utf8(bytes).ok()?;
     let doc = tamma_workflows::ports::extract_json_object(text)?;
     let issues = doc["issues"].as_array();
-    if issues.is_some_and(|list| list.iter().any(|i| i["severity"] == "blocking")) {
+    let severity_in = |i: &Value, set: &[&str]| {
+        i["severity"]
+            .as_str()
+            .is_some_and(|s| set.contains(&s.to_ascii_lowercase().as_str()))
+    };
+    if issues.is_some_and(|list| list.iter().any(|i| severity_in(i, BLOCKING_SEVERITIES))) {
         return Some((false, issues.map_or(0, Vec::len)));
     }
-    let approved = match doc["verdict"].as_str()? {
-        "approve" => true,
-        "request_changes" | "reject" => false,
-        _ => return None,
-    };
+    let approved = review_approved(&doc)?;
     // A nit on a review that approved is accepted as optional polish, as in a local run's
     // completion check. Every other issue, and any issue on a review that did not approve,
     // still needs a response.
     let open_comments = issues
         .into_iter()
         .flatten()
-        .filter(|i| !(approved && i["severity"] == "nit"))
+        .filter(|i| !(approved && severity_in(i, POLISH_SEVERITIES)))
         .count();
     Some((approved, open_comments))
 }
@@ -1125,6 +1156,58 @@ mod tests {
             ),
             Some((true, 1))
         );
+    }
+
+    #[test]
+    fn the_audited_review_shapes_are_read_and_the_old_ones_still_are() {
+        let details = |json: &str| reviewer_verdict_details(json.as_bytes());
+        // plan-review and the triage reviews: the Review shape.
+        assert_eq!(
+            details(
+                r#"{"subject":{"kind":"document","documentId":"d","documentType":"plan"},"decision":"approve","summary":"Checked the tasks.","issues":[{"severity":"suggestion","category":"naming","description":"d","suggestedFix":"f"}]}"#
+            ),
+            Some((true, 0))
+        );
+        assert_eq!(
+            details(
+                r#"{"decision":"request-changes","summary":"s","issues":[{"severity":"major","category":"scope","description":"d","suggestedFix":"f"}]}"#
+            ),
+            Some((false, 1))
+        );
+        // The stop rule: a person has to decide. Not an approval, and not a missing verdict.
+        assert_eq!(
+            details(r#"{"decision":"needs-discussion","summary":"s","issues":[]}"#),
+            Some((false, 0))
+        );
+        // A critical issue blocks even an approve.
+        assert_eq!(
+            details(r#"{"decision":"approve","summary":"s","issues":[{"severity":"critical"}]}"#),
+            Some((false, 1))
+        );
+        // code-review: the decision sits in `summary`; `style` is polish.
+        assert_eq!(
+            details(
+                r#"{"issues":[{"severity":"style"},{"severity":"minor"}],"summary":{"decision":"APPROVE","text":"t"}}"#
+            ),
+            Some((true, 1))
+        );
+        assert_eq!(
+            details(r#"{"issues":[],"summary":{"decision":"REQUEST_CHANGES","text":"t"}}"#),
+            Some((false, 0))
+        );
+        // The shape the review cells asked for before the audit.
+        assert_eq!(
+            details(
+                r#"{"issues":[],"verdict":{"decision":"APPROVE","summary":"s","blockingIssues":[]}}"#
+            ),
+            Some((true, 0))
+        );
+        assert_eq!(
+            details(r#"{"issues":[],"verdict":{"decision":"NEEDS_DISCUSSION"}}"#),
+            Some((false, 0))
+        );
+        // Still fail-closed on an unknown decision.
+        assert_eq!(details(r#"{"decision":"maybe","issues":[]}"#), None);
     }
 
     #[test]

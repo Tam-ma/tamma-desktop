@@ -173,6 +173,97 @@ fn typed_escalations_and_human_recovery() {
 }
 
 #[test]
+fn a_stop_reply_becomes_a_question_for_the_person() {
+    let h = Harness::new();
+    let wf = h.open();
+    // The producer stops: a person has to decide. No repair round, no failure.
+    h.agent.push_body(
+        K::TriageDecision,
+        json!({"needsPerson": "Is this a bug or a feature request?"}),
+    );
+    let s = start(&wf, "adl.triage");
+    assert_eq!(s["status"], "waiting", "{s}");
+    let id = s["workflow_id"].as_str().unwrap();
+    let task = pending_task(&wf, id);
+    assert_eq!(task["kind"], "escalation");
+    assert_eq!(task["reason"], "NeedsPerson");
+    assert!(
+        task["title"]
+            .as_str()
+            .unwrap()
+            .contains("needs your answer"),
+        "{task}"
+    );
+    assert!(
+        task["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Is this a bug or a feature request?"),
+        "{task}"
+    );
+    assert!(h
+        .events_of("WORKFLOW.LIFECYCLE.REPAIR_REQUESTED")
+        .is_empty());
+    let triage_calls = || -> Vec<_> {
+        h.agent
+            .calls()
+            .into_iter()
+            .filter(|c| c.document_type == K::TriageDecision)
+            .collect()
+    };
+    assert_eq!(triage_calls().len(), 1);
+    assert!(triage_calls()[0]
+        .render_prompt()
+        .contains("{\"needsPerson\":"));
+
+    // The person's answer runs the stage again, with the question it answers.
+    let r = respond(
+        &wf,
+        &task,
+        "request_revision",
+        json!({"feedback": "A bug: it used to work."}),
+    );
+    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    let calls = triage_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[1].review_notes,
+        vec![
+            "You asked the person: Is this a bug or a feature request?".to_owned(),
+            "A bug: it used to work.".to_owned()
+        ]
+    );
+}
+
+#[test]
+fn a_repair_turn_lists_violations_under_the_heading_the_role_prompts_name() {
+    let h = Harness::new();
+    let wf = h.open();
+    h.agent.push_body(K::TriageDecision, json!({"bogus": true}));
+    let s = start(&wf, "adl.triage");
+    assert_eq!(s["status"], "completed", "{s}");
+    let calls: Vec<_> = h
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.document_type == K::TriageDecision)
+        .collect();
+    assert_eq!(calls.len(), 2);
+    let repair = calls[1].render_prompt();
+    let at = repair
+        .find("## Previous attempt failed validation\n")
+        .expect("repair section");
+    // It closes the prompt, so "an input ends with" it, and lists every violation.
+    assert!(repair[at..]
+        .lines()
+        .skip(1)
+        .all(|l| l.starts_with("Violation ")));
+    assert!(!calls[0]
+        .render_prompt()
+        .contains("Previous attempt failed validation"));
+}
+
+#[test]
 fn clarification_gate_feeds_answers_forward() {
     let h = Harness::new();
     let wf = h.open();
