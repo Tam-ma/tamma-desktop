@@ -746,6 +746,12 @@ pub fn looks_like_gui_launch(path: Option<&str>) -> bool {
     })
 }
 
+/// Readers left waiting after their [`login_shell_path`] call returned, on a pipe a program the
+/// shell started (one that left the process group) keeps open. At most one: no new shell while
+/// one is.
+#[cfg(unix)]
+static LEFT_READERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Reads `PATH` from the person's login shell: `shell -l -c` printing only `PATH` between
 /// markers, run from the home folder with a minimal environment, stdin closed and stderr
 /// dropped. Stopped (with everything it started) after `timeout`. Only the `PATH` value is
@@ -762,11 +768,8 @@ pub fn login_shell_path(
     use std::process::{Command, Stdio};
     use std::time::Instant;
 
-    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU8, Ordering};
     use std::sync::Arc;
-    // Readers left waiting after their call returned, on a pipe a program the shell started
-    // (one that left the process group) keeps open. At most one: no new shell while one is.
-    static LEFT_READERS: AtomicUsize = AtomicUsize::new(0);
     const RUNNING: u8 = 0;
     const DONE: u8 = 1;
     const LEFT: u8 = 2;
@@ -1232,6 +1235,26 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    /// Tests that run a login shell take turns: a shell whose reader is still finishing makes
+    /// the next one refuse to start ("an earlier login shell is still running"), so each test
+    /// starts only once the one before it has let go of its reader.
+    fn one_login_shell_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+        use std::sync::atomic::Ordering;
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let turn = TURN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while LEFT_READERS.load(Ordering::SeqCst) > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "an earlier test's login shell reader never finished"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        turn
+    }
+
     fn write_exec(path: &Path, body: &str) {
         let dir = path.parent().expect("a parent folder");
         std::fs::create_dir_all(dir).expect("create the folder");
@@ -1358,6 +1381,7 @@ mod tests {
 
     #[test]
     fn login_shell_path_reads_only_path() {
+        let _turn = one_login_shell_at_a_time();
         let tmp = tempfile::tempdir().unwrap();
         let shell = tmp.path().join("fake-shell");
         // A stand-in for `$SHELL -l -c <script>`: a profile that prints, then the script.
@@ -1374,6 +1398,7 @@ mod tests {
 
     #[test]
     fn login_shell_that_hangs_is_stopped_at_the_timeout() {
+        let _turn = one_login_shell_at_a_time();
         let tmp = tempfile::tempdir().unwrap();
         let shell = tmp.path().join("slow-shell");
         write_exec(&shell, "#!/bin/sh\n/bin/sleep 30 &\n/bin/sleep 30\n");
@@ -1385,6 +1410,7 @@ mod tests {
 
     #[test]
     fn login_shell_failure_falls_back_cleanly() {
+        let _turn = one_login_shell_at_a_time();
         let tmp = tempfile::tempdir().unwrap();
         let failing = tmp.path().join("failing-shell");
         write_exec(&failing, "#!/bin/sh\nexit 3\n");
@@ -1465,6 +1491,7 @@ mod tests {
 
     #[test]
     fn a_changed_login_shell_path_is_picked_up_when_checked_again() {
+        let _turn = one_login_shell_at_a_time();
         let tmp = tempfile::tempdir().unwrap();
         let shell = tmp.path().join("fake-shell");
         let set = |dir: &str| {
@@ -1501,6 +1528,7 @@ mod tests {
 
     #[test]
     fn quick_refresh_adds_a_new_folder_without_reading_the_shell_again() {
+        let _turn = one_login_shell_at_a_time();
         let tmp = tempfile::tempdir().unwrap();
         let shell = tmp.path().join("counting-shell");
         let count = tmp.path().join("count");
