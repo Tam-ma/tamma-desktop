@@ -14,9 +14,7 @@ use tamma_brain_client::protocol::{
     RunOrigin, StepReceipt as WireReceipt,
 };
 use tamma_brain_client::{BrainClientError, BrainService};
-use tamma_workflows::devruns::{
-    DevAdvance, DevBackend, DevDecision, Kind, StartSpec, StepReceipt,
-};
+use tamma_workflows::devruns::{DevAdvance, DevBackend, DevDecision, Kind, StartSpec, StepReceipt};
 use tamma_workflows::requirements::{ActiveRun, RunContext};
 use tamma_workflows::{Result, WorkflowError};
 
@@ -31,7 +29,9 @@ pub(crate) struct BrainDev {
 
 impl std::fmt::Debug for BrainDev {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BrainDev").field("kind", &self.kind).finish()
+        f.debug_struct("BrainDev")
+            .field("kind", &self.kind)
+            .finish()
     }
 }
 
@@ -139,7 +139,13 @@ impl DevBackend for BrainDev {
         self.service.devruns_available()
     }
 
-    fn start(&self, run_id: &str, ctx: &RunContext, spec: &StartSpec, _: i64) -> Result<DevAdvance> {
+    fn start(
+        &self,
+        run_id: &str,
+        ctx: &RunContext,
+        spec: &StartSpec,
+        _: i64,
+    ) -> Result<DevAdvance> {
         let ctx = self.wire_context(ctx)?;
         let started = self
             .block(
@@ -182,13 +188,10 @@ impl DevBackend for BrainDev {
         answer: Option<&str>,
         _: i64,
     ) -> Result<DevAdvance> {
-        self.block(self.service.devrun_respond(
-            token,
-            wait_id,
-            choice,
-            answer,
-            answer.is_some(),
-        ))
+        self.block(
+            self.service
+                .devrun_respond(token, wait_id, choice, answer, answer.is_some()),
+        )
         .map(advance)
         .map_err(remote_error)
     }
@@ -254,7 +257,8 @@ mod tests {
     #[test]
     fn the_runtimes_receipts_fit_the_cells_shape() {
         let mut r = StepReceipt::with_status(Status::Succeeded);
-        r.documents.push(DocSummary::of(DocKind::TestReport, "2 failed"));
+        r.documents
+            .push(DocSummary::of(DocKind::TestReport, "2 failed"));
         r.tests_passed = Some(false);
         r.debug = Some(DebugReceipt {
             hypotheses: Some(vec![HypothesisRef {

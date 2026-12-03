@@ -63,7 +63,9 @@ fn wire(d: DevDecision) -> Value {
             stage_id,
             reason_code,
             message,
-        } => json!({"kind": "escalate", "body": {"stage_id": stage_id, "reason_code": reason_code, "message": message}}),
+        } => {
+            json!({"kind": "escalate", "body": {"stage_id": stage_id, "reason_code": reason_code, "message": message}})
+        }
         DevDecision::Halt { message, .. } => {
             json!({"kind": "halt", "body": {"code": "step_budget_exhausted", "message": message}})
         }
@@ -259,7 +261,10 @@ async fn dump(c: &mut Client, mock: &MockBrain) {
         );
     }
     for r in devruns["runs"].as_array().into_iter().flatten() {
-        eprintln!("devrun {} {} {} {} {}", r["kind"], r["status"], r["stage"], r["phase"], r["last_error"]);
+        eprintln!(
+            "devrun {} {} {} {} {}",
+            r["kind"], r["status"], r["stage"], r["phase"], r["last_error"]
+        );
     }
     let paths: Vec<String> = mock
         .requests()
@@ -325,7 +330,12 @@ async fn requirements_that_name_desktop_debug_start_the_hunt_here_with_the_same_
     .unwrap();
 
     // The person approves the requirements; the server names `desktop-debug` next.
-    let req = until!("the requirements approval", &mut c, &mock, approval(&mut c).await);
+    let req = until!(
+        "the requirements approval",
+        &mut c,
+        &mock,
+        approval(&mut c).await
+    );
     c.call(
         "requirements.respond",
         json!({"run_id": req["run_id"], "wait_id": req["wait"]["wait_id"], "choice": "approve"}),
@@ -333,7 +343,12 @@ async fn requirements_that_name_desktop_debug_start_the_hunt_here_with_the_same_
     .await
     .unwrap();
 
-    let run = until!("the debug run's question", &mut c, &mock, debug_run(&mut c).await);
+    let run = until!(
+        "the debug run's question",
+        &mut c,
+        &mock,
+        debug_run(&mut c).await
+    );
     assert_eq!(run["engine"], "brain", "{run}");
     assert_eq!(run["workflow_id"], debug::WORKFLOW_ID);
     let started: Vec<Value> = mock
@@ -365,7 +380,12 @@ async fn requirements_that_name_desktop_debug_start_the_hunt_here_with_the_same_
     d.shutdown().await;
     let d = daemon(&home, &mock, &chat, &agent).await;
     let mut c = client(&d).await;
-    let after = until!("the same question after a restart", &mut c, &mock, debug_run(&mut c).await);
+    let after = until!(
+        "the same question after a restart",
+        &mut c,
+        &mock,
+        debug_run(&mut c).await
+    );
     assert_eq!(after["run_id"], run["run_id"]);
     assert_eq!(after["wait"]["wait_id"], run["wait"]["wait_id"]);
     let detail = c

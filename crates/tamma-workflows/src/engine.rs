@@ -4353,8 +4353,7 @@ impl Workflows {
                         .as_ref()
                         .map_or_else(|| "issue".to_owned(), |s| s.origin.clone()),
                     request_id: Some(
-                        source
-                            .map_or_else(|| wf.workflow_id.clone(), |s| s.request_id),
+                        source.map_or_else(|| wf.workflow_id.clone(), |s| s.request_id),
                     ),
                     test_command: Some(argv.to_vec()),
                     lint_command: lint.cloned(),

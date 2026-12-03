@@ -1001,9 +1001,7 @@ impl FakeBrain {
         (vec![make(Kind::Debug), make(Kind::Coding)], sent)
     }
 
-    fn mark(
-        a: tamma_workflows::devruns::DevAdvance,
-    ) -> tamma_workflows::devruns::DevAdvance {
+    fn mark(a: tamma_workflows::devruns::DevAdvance) -> tamma_workflows::devruns::DevAdvance {
         use tamma_workflows::devruns::DevDecision;
         let decision = match a.decision {
             DevDecision::Execute {
@@ -1174,7 +1172,8 @@ fn on_tamma_ai_a_debug_hunt_runs_here_and_sends_only_closed_values() {
     assert!(by_agent.is_err());
 
     script_debug_hunt(&f.agent, "ROOT CAUSE: the CSV writer drops the header.");
-    let answers = vec![json!({"question_id": r["wait"]["questions"][0]["id"], "answer": "MANGO CSV"})];
+    let answers =
+        vec![json!({"question_id": r["wait"]["questions"][0]["id"], "answer": "MANGO CSV"})];
     wf.devruns_respond(
         json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "answer", "answers": answers}),
         "local:test",
@@ -1208,7 +1207,12 @@ fn on_tamma_ai_a_debug_hunt_runs_here_and_sends_only_closed_values() {
     );
     assert_no_leaks(
         &f.h,
-        &[SECRET_TASK, "dev@example.invalid", "ROOT CAUSE", BRIEF_MARKER],
+        &[
+            SECRET_TASK,
+            "dev@example.invalid",
+            "ROOT CAUSE",
+            BRIEF_MARKER,
+        ],
     );
 }
 
@@ -1284,7 +1288,13 @@ fn on_tamma_ai_the_needs_debug_retry_carries_the_root_cause_hash_not_its_text() 
     assert_past_implement(&wf, &work);
     assert_not_sent(
         &sent,
-        &[SECRET_TASK, "ROOT CAUSE", "greet_test", "Design: greet", "/home/"],
+        &[
+            SECRET_TASK,
+            "ROOT CAUSE",
+            "greet_test",
+            "Design: greet",
+            "/home/",
+        ],
     );
     assert!(!contains(&state_bytes(&f.h), BRIEF_MARKER));
 }

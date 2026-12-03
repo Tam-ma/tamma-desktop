@@ -141,7 +141,9 @@ pub trait ExactCallExecutor: Send + Sync + 'static {
         _child: SubWorkflowSpawn,
         _cancel: &CancellationToken,
     ) -> BrainResult<ChildRun> {
-        Err(BrainClientError::Protocol("child runs are driven here".into()))
+        Err(BrainClientError::Protocol(
+            "child runs are driven here".into(),
+        ))
     }
 }
 
@@ -850,9 +852,12 @@ impl RemoteRunDriver {
                 let exec = self.exec.clone();
                 let cancel = self.cancel.clone();
                 let parent = parent_id.to_owned();
-                let ran = tokio::task::spawn_blocking(move || exec.run_child(&parent, child, &cancel))
-                    .await
-                    .map_err(|_| BrainClientError::Protocol("the child run stopped".into()))??;
+                let ran =
+                    tokio::task::spawn_blocking(move || exec.run_child(&parent, child, &cancel))
+                        .await
+                        .map_err(|_| {
+                            BrainClientError::Protocol("the child run stopped".into())
+                        })??;
                 let st = match ran.outcome {
                     ChildOutcome::Completed => status::COMPLETED,
                     ChildOutcome::Escalated => status::ESCALATED,

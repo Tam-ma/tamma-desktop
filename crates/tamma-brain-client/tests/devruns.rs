@@ -14,8 +14,8 @@ use tamma_brain_client::devruns::{
 };
 use tamma_brain_client::mock::{DevPolicy, MockBrain};
 use tamma_brain_client::protocol::{
-    ActiveRunsRequest, ChildOutcome, Decision, ExactCall, NextStepRequest,
-    RunContext, RunOrigin, StepReceipt, SubWorkflowSpawn,
+    ActiveRunsRequest, ChildOutcome, Decision, ExactCall, NextStepRequest, RunContext, RunOrigin,
+    StepReceipt, SubWorkflowSpawn,
 };
 use tamma_brain_client::{
     BrainClientError, BrainConfig, BrainResult, BrainService, CallOutcome, ChildRun,
@@ -141,7 +141,9 @@ impl ExactCallExecutor for Exec {
         };
         let r = tokio::runtime::Handle::current().block_on(svc.devrun_next_step(&req))?;
         let Decision::Complete(_) = r.decision else {
-            return Err(BrainClientError::Protocol("the child did not complete".into()));
+            return Err(BrainClientError::Protocol(
+                "the child did not complete".into(),
+            ));
         };
         Ok(ChildRun {
             outcome: ChildOutcome::Completed,
@@ -227,9 +229,7 @@ async fn a_debug_run_starts_with_a_fixed_title_and_sends_only_closed_values() {
         .unwrap();
     assert_eq!(body["workflow_id"], DESKTOP_DEBUG_WORKFLOW_ID);
     assert_eq!(body["issue"]["title"], "Desktop bug report");
-    assert!(body["issue"]["summary"]
-        .as_str()
-        .is_none_or(str::is_empty));
+    assert!(body["issue"]["summary"].as_str().is_none_or(str::is_empty));
     assert_eq!(body["issue"]["labels"], json!(["tamma:backend-bug"]));
     assert_eq!(body["run_context"]["thread_id"], "t-abc");
     // The same request id returns the same run.
@@ -342,7 +342,13 @@ async fn the_needs_debug_retry_answers_with_a_root_cause_hash_only() {
     assert_eq!(mock.count("/v1/workflows/respond"), sent_before);
     let answer = format!("root cause document sha256:{HEX}");
     let next = svc
-        .devrun_respond(&waiting.run_token, &wait.wait_id, "retry", Some(&answer), true)
+        .devrun_respond(
+            &waiting.run_token,
+            &wait.wait_id,
+            "retry",
+            Some(&answer),
+            true,
+        )
         .await
         .unwrap();
     let Decision::Execute(step) = next.decision else {
@@ -384,6 +390,6 @@ async fn an_issue_cycles_coding_child_is_driven_by_the_executor() {
     assert!(parent.is_some());
     assert_eq!(outcome.as_deref(), Some("completed"));
     // The executor drove it, and its final token was the parent's completion proof.
-    assert_eq!(*exec.children.lock().unwrap(), [child_id.clone()]);
+    assert_eq!(*exec.children.lock().unwrap(), std::slice::from_ref(child_id));
     assert!(mock.fan_in_verified());
 }

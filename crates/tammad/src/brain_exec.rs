@@ -109,7 +109,11 @@ impl DaemonExecutor {
         let Some(wf) = self.workflow.as_ref() else {
             return false;
         };
-        if !self.allowed_until(cancel, "effect:worktree.create", "Create a project worktree?") {
+        if !self.allowed_until(
+            cancel,
+            "effect:worktree.create",
+            "Create a project worktree?",
+        ) {
             return false;
         }
         let Some(path) = self
@@ -775,10 +779,7 @@ impl DaemonExecutor {
 impl ExactCallExecutor for DaemonExecutor {
     fn takes_child(&self, workflow_id: &str) -> bool {
         workflow_id == tamma_brain_client::devruns::DESKTOP_CODING_WORKFLOW_ID
-            && self
-                .workflows
-                .upgrade()
-                .is_some_and(|w| w.devruns_ready())
+            && self.workflows.upgrade().is_some_and(|w| w.devruns_ready())
     }
 
     fn run_child(
