@@ -1139,64 +1139,62 @@ impl Workflows {
         })
     }
 
-    /// Runs Tamma's own completion check on a standalone Tamma AI run (one a person started
-    /// from the Tamma AI panel) when it ends, and records the verdict through
+    /// Runs Tamma's own completion check on a standalone Tamma AI run (one started from the
+    /// Tamma AI panel or `tamma ai run start`) when it ends, and records the verdict through
     /// [`DecisionModule`] (`DecisionKind::Completion`).
     ///
-    /// The server saying `completed` is not evidence: such a run has no project workflow, no
-    /// local review, no verified tests and no landed change, so those checks fail and the run
-    /// is not done. A server-completed run that fails here also emits `WORKFLOW.RUN.NOT_DONE`
-    /// (check ids only), and `brain.run.status` reports it as `not_done`.
-    pub fn standalone_completion(&self, run_id: &str, status: &str) -> Result<Option<Value>> {
+    /// The server saying `completed` is not evidence. Such a run works in the project folder
+    /// (`folder`) without a commit or a local review, so what Tamma can check is that work
+    /// itself: the project's confirmed test and lint commands run in that folder and must
+    /// pass, and none may name a file the uncommitted work changed. A project with no
+    /// confirmed test command has nothing to verify, and the run is not done. A
+    /// server-completed run that fails here also emits `WORKFLOW.RUN.NOT_DONE` (check ids
+    /// only), and `brain.run.status` reports it as `not_done`.
+    pub fn standalone_completion(
+        &self,
+        run_id: &str,
+        status: &str,
+        folder: Option<&Path>,
+    ) -> Result<Option<Value>> {
         let id = format!("brain-{run_id}");
-        let now = self.now();
-        self.tx(|conn| {
-            if let Some(raw) = conn
-                .query_row(
-                    "SELECT payload FROM outbox WHERE event_type=?1 AND
-                    json_extract(payload,'$.workflow_id')=?2 ORDER BY id DESC LIMIT 1",
-                    params![EVENT, id],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?
-            {
-                return Ok(Some(serde_json::from_str(&raw)?));
-            }
-            let server_completed = status == "completed";
-            let checks = vec![
+        let recorded = |conn: &Connection| -> Result<Option<Value>> {
+            conn.query_row(
+                "SELECT payload FROM outbox WHERE event_type=?1 AND
+                json_extract(payload,'$.workflow_id')=?2 ORDER BY id DESC LIMIT 1",
+                params![EVENT, id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|raw| serde_json::from_str(&raw).map_err(Into::into))
+            .transpose()
+        };
+        if let Some(done) = self.read(|c| recorded(c))? {
+            return Ok(Some(done));
+        }
+        let server_completed = status == "completed";
+        let mut checks = if server_completed {
+            vec![
+                Check::new("end_state", Ok(())),
+                Check::new("tests_on_head", self.standalone_tests(folder)),
+            ]
+        } else {
+            vec![
                 Check::new(
                     "end_state",
-                    if server_completed {
-                        Ok(())
-                    } else {
-                        Err(format!("Remote execution ended with status {status}."))
-                    },
+                    Err(format!("Remote execution ended with status {status}.")),
                 ),
                 Check::new(
-                    "tasks",
-                    Err("The remote receipt does not verify each plan task.".into()),
+                    "tests_on_head",
+                    Err("The run did not complete, so its work was not checked.".into()),
                 ),
-                Check::new(
-                    "review",
-                    Err("No local approval of the landed change.".into()),
-                ),
-                Check::new(
-                    "tests_on_base",
-                    Err("No post-merge verification on the base branch.".into()),
-                ),
-                Check::new(
-                    "landed",
-                    Err("No project-bound merge or pull request receipt.".into()),
-                ),
-                Check::new(
-                    "nothing_waiting",
-                    Err("Outstanding decisions have not been verified.".into()),
-                ),
-                Check::new(
-                    "ask_completed",
-                    Err("The landed result is unavailable for the Chat role to check.".into()),
-                ),
-            ];
+            ]
+        };
+        let now = self.now();
+        self.tx(|conn| {
+            if let Some(done) = recorded(conn)? {
+                return Ok(Some(done));
+            }
+            let all_local_ok = checks.iter().all(|c| c.ok);
             let failed_checks =
                 u16::try_from(checks.iter().filter(|c| !c.ok).count()).unwrap_or(u16::MAX);
             let policy = crate::policy::load_policy(conn)?;
@@ -1206,30 +1204,46 @@ impl Workflows {
                 &id,
                 &policy,
                 dial,
-                false,
+                all_local_ok,
                 failed_checks,
             );
             let (decision, audit) = DecisionModule::with_rules(dial).decide_with_audit(&req);
+            let governed_done =
+                decision.is_proceed() && decision.choice.as_ref() == Some(&ChoiceId::done());
+            if all_local_ok && !governed_done {
+                checks.push(Check::new(
+                    "decision_gate",
+                    Err(
+                        "Completion requires your confirmation at the current automation level."
+                            .into(),
+                    ),
+                ));
+            }
+            let verdict = if all_local_ok && governed_done {
+                "all_done"
+            } else {
+                "not_finished"
+            };
             let tamma = record_tamma_decision(
                 conn,
                 crate::orc::DEFAULT_PROJECT,
                 &id,
-                "not_finished",
+                verdict,
                 &decision,
                 &audit,
                 &now,
             )?;
             let value = report(
                 &id,
-                checks,
+                checks.clone(),
                 vec![],
                 0,
-                "",
+                "The project's confirmed checks pass on the run's work.",
                 Some(&audit.audit_id),
                 Some(&tamma),
             );
             ev(EVENT, value.clone()).tag("workflowId", &id).emit(conn)?;
-            if server_completed {
+            if server_completed && verdict != "all_done" {
                 let failed: Vec<String> = value["checks"]
                     .as_array()
                     .into_iter()
@@ -1255,6 +1269,99 @@ impl Workflows {
             }
             Ok(Some(value))
         })
+    }
+
+    /// The project's confirmed test (and lint) commands on a standalone run's work in
+    /// `folder`. Reasons name no paths and carry no output.
+    fn standalone_tests(&self, folder: Option<&Path>) -> std::result::Result<(), String> {
+        let folder = folder.ok_or("No project folder holds this run's work.")?;
+        let resolve = self
+            .project_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let config = resolve.and_then(|r| r(folder).ok()).unwrap_or(Value::Null);
+        let confirmed: Vec<Vec<String>> =
+            serde_json::from_value(config["confirmed_commands"].clone()).unwrap_or_default();
+        let nothing = || "Nothing to verify: confirm the project's test command.".to_owned();
+        let mut commands = Vec::new();
+        for key in ["test_command", "lint_command"] {
+            let argv: Vec<String> = serde_json::from_value(config[key].clone()).unwrap_or_default();
+            if argv.is_empty() {
+                if key == "test_command" {
+                    return Err(nothing());
+                }
+                continue;
+            }
+            if !confirmed.contains(&argv) {
+                return Err(if key == "test_command" {
+                    nothing()
+                } else {
+                    "Confirm the project's lint command.".to_owned()
+                });
+            }
+            commands.push((key, argv));
+        }
+        // A check command whose file the run's uncommitted work changed proves nothing until a
+        // person confirms it (the same rule as a project run).
+        let changed: Vec<String> = self
+            .cfg
+            .ports
+            .workspace
+            .as_ref()
+            .and_then(|ws| {
+                ws.git()
+                    .cmd(folder)
+                    .args(["status", "--porcelain", "--untracked-files=all", "-z"])
+                    .run()
+                    .ok()
+            })
+            .map(|out| {
+                String::from_utf8_lossy(&out.stdout)
+                    .split('\0')
+                    .filter(|e| e.len() > 3)
+                    .map(|e| e[3..].to_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let base_scripts = crate::done_gates::package_scripts(
+            self.cfg
+                .ports
+                .workspace
+                .as_ref()
+                .and_then(|ws| {
+                    ws.git()
+                        .cmd(folder)
+                        .args(["show", "HEAD:package.json"])
+                        .run()
+                        .ok()
+                })
+                .map(|v| String::from_utf8_lossy(&v.stdout).into_owned())
+                .as_deref(),
+        );
+        let landed_scripts = crate::done_gates::package_scripts(
+            std::fs::read_to_string(folder.join("package.json"))
+                .ok()
+                .as_deref(),
+        );
+        for (key, argv) in &commands {
+            if crate::done_gates::command_changed(argv, &base_scripts, &landed_scripts, &changed) {
+                return Err(format!(
+                    "The run changed the project's {key}'s files; a person confirms it first."
+                ));
+            }
+        }
+        for (key, argv) in commands {
+            let outcome = self
+                .cfg
+                .ports
+                .runner
+                .run(folder, &argv, self.cfg.limits.test_timeout);
+            if !outcome.passed() {
+                return Err(format!("The project's {key} failed on the run's work."));
+            }
+        }
+        Ok(())
     }
 
     /// Preserve operator input sent directly to a workflow-owned provider turn.
@@ -2118,7 +2225,9 @@ impl Workflows {
                         text: "Completion check".into(),
                         prompt,
                         allowed_tools: None,
-                        workflow_id: None,
+                        // Its own turn key: the project's chat key may be busy with an Orchestrator turn
+                        // (a wake-up about this very run), and one key holds one live turn.
+                        workflow_id: Some(format!("{}:completion", wf.workflow_id)),
                         run_id: Some(wf.workflow_id.clone()),
                         model: None,
                         options: None,
@@ -2236,7 +2345,9 @@ impl Workflows {
                     text: "Completion check".into(),
                     prompt,
                     allowed_tools: None,
-                    workflow_id: None,
+                    // Its own turn key: the project's chat key may be busy with an Orchestrator turn
+                    // (a wake-up about this very run), and one key holds one live turn.
+                    workflow_id: Some(format!("{}:completion", wf.workflow_id)),
                     run_id: Some(wf.workflow_id.clone()),
                     model: None,
                     options: None,

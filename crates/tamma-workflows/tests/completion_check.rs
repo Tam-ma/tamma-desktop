@@ -512,10 +512,10 @@ fn jev_only_sees_abstract_inputs_and_can_only_tighten_completion() {
 fn standalone_tamma_ai_runs_are_checked_locally_even_when_the_server_says_completed() {
     let h = Harness::new();
     let wf = h.open();
-    // The server marking a standalone run completed is not evidence: Tamma's own check finds
-    // nothing local (no review, no verified tests, nothing landed), so the run is not done.
+    // The server marking a standalone run completed is not evidence: with no project folder
+    // holding the run's work, Tamma has nothing to check, so the run is not done.
     let completed = wf
-        .standalone_completion("run-completed-1", "completed")
+        .standalone_completion("run-completed-1", "completed", None)
         .unwrap()
         .expect("a server-completed standalone run is checked too");
     assert_eq!(completed["verdict"], "not_finished");
@@ -526,8 +526,7 @@ fn standalone_tamma_ai_runs_are_checked_locally_even_when_the_server_says_comple
         .filter(|c| c["ok"] != true)
         .map(|c| c["id"].as_str().unwrap())
         .collect();
-    assert!(!failed.contains(&"end_state"), "{completed}");
-    assert!(failed.contains(&"landed") && failed.contains(&"tests_on_base"));
+    assert_eq!(failed, ["tests_on_head"], "{completed}");
     assert_eq!(
         wf.recorded_brain_completion("run-completed-1").unwrap(),
         Some(completed.clone())
@@ -543,14 +542,14 @@ fn standalone_tamma_ai_runs_are_checked_locally_even_when_the_server_says_comple
     );
     // Checking again returns the same verdict and emits nothing new.
     assert_eq!(
-        wf.standalone_completion("run-completed-1", "completed")
+        wf.standalone_completion("run-completed-1", "completed", None)
             .unwrap(),
         Some(completed)
     );
     assert_eq!(h.events_of("WORKFLOW.RUN.NOT_DONE").len(), 1);
 
     let check = wf
-        .standalone_completion("run-remote-1", "failed")
+        .standalone_completion("run-remote-1", "failed", None)
         .unwrap()
         .expect("failed standalone run should record a completion check");
     assert_eq!(check["workflow_id"], "brain-run-remote-1");
@@ -566,6 +565,74 @@ fn standalone_tamma_ai_runs_are_checked_locally_even_when_the_server_says_comple
     assert!(audits
         .iter()
         .any(|a| a["decisionKind"] == "completion" && a["runId"] == "brain-run-remote-1"));
+}
+
+/// A standalone run's work in the project folder is done only when the project's confirmed
+/// commands pass on it there; a command whose file the run changed waits for a person.
+#[test]
+fn a_standalone_run_is_done_only_when_the_confirmed_commands_pass_on_its_work() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let config = |test: Value| {
+        Arc::new(move |_: &Path| {
+            Ok(json!({"test_command": test.clone(), "confirmed_commands": [["node", "check.js"]]}))
+        })
+    };
+    // No confirmed test command: nothing to verify.
+    wf.set_project_config(config(json!(["node", "other.js"])));
+    let none = wf
+        .standalone_completion("run-a", "completed", Some(&repo))
+        .unwrap()
+        .unwrap();
+    assert_eq!(none["verdict"], "not_finished", "{none}");
+    assert!(none.to_string().contains("Nothing to verify"), "{none}");
+
+    // The run's work passes the confirmed command: done, and no not-done event.
+    wf.set_project_config(config(json!(["node", "check.js"])));
+    std::fs::write(repo.join("feature.txt"), "work\n").unwrap();
+    h.runner.outcomes(&[true]);
+    let done = wf
+        .standalone_completion("run-b", "completed", Some(&repo))
+        .unwrap()
+        .unwrap();
+    assert_eq!(done["verdict"], "all_done", "{done}");
+    assert_eq!(h.runner.calls().last().unwrap().0, repo);
+    let not_done = h.events_of("WORKFLOW.RUN.NOT_DONE");
+    assert!(
+        not_done.iter().all(|e| e["run_id"] != "run-b"),
+        "{not_done:?}"
+    );
+
+    // It fails there: not done.
+    h.runner.outcomes(&[false]);
+    let failing = wf
+        .standalone_completion("run-c", "completed", Some(&repo))
+        .unwrap()
+        .unwrap();
+    assert_eq!(failing["verdict"], "not_finished", "{failing}");
+    assert!(h
+        .events_of("WORKFLOW.RUN.NOT_DONE")
+        .iter()
+        .any(|e| e["run_id"] == "run-c" && e["failed_checks"] == json!(["tests_on_head"])));
+
+    // The run edited the check script itself: not run, waits for a person.
+    std::fs::write(repo.join("check.js"), "process.exit(0)\n").unwrap();
+    let calls = h.runner.calls().len();
+    let edited = wf
+        .standalone_completion("run-d", "completed", Some(&repo))
+        .unwrap()
+        .unwrap();
+    assert_eq!(edited["verdict"], "not_finished", "{edited}");
+    assert_eq!(h.runner.calls().len(), calls, "the edited check is not run");
+    // Nothing local leaks into the events: no folder path.
+    let path = repo.to_string_lossy().into_owned();
+    assert!(h
+        .events_of("WORKFLOW.RUN.NOT_DONE")
+        .iter()
+        .chain(h.events_of("WORKFLOW.COMPLETION.CHECKED").iter())
+        .all(|e| !e.to_string().contains(&path)));
 }
 
 #[derive(Debug)]
