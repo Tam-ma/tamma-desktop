@@ -93,7 +93,7 @@ class SyncTest(unittest.TestCase):
         self.assertIn("missing: roles/tester/_system.md (vs saas-prompts.sha256)", problems)
 
     def test_secret_like_content_is_refused(self):
-        upstream(self.src, {"developer/leak.md": ACTION + "see /Users/someone/notes and ghp_" + "x" * 30 + "\n"})
+        upstream(self.src, {"developer/leak.md": ACTION + "see /" + "Users/someone/notes and ghp_" + "x" * 30 + "\n"})
         self.assertEqual(self.run_main("sync", COMMIT_A, "--source", str(self.src)), 2)
         self.assertFalse((self.vendor / "roles").exists())
         hits = sync["scan"](sync["collect"](self.src))
