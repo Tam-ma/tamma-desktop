@@ -6,7 +6,9 @@
 //! Each tool's result is logged when it changes: its path, or "not found" with every folder
 //! looked in. Nothing else from the environment is logged.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -17,6 +19,7 @@ use tamma_core::tool_path::{self, Refreshed, Resolver, ToolPathCache};
 pub const WATCH_DEBOUNCE: Duration = Duration::from_secs(1);
 
 /// How often the watcher looks for an install folder created since (nothing reports that).
+#[cfg(unix)]
 const RESCAN: Duration = Duration::from_secs(60);
 
 /// Builds the tool `PATH` for this process and makes it the one every process Tamma starts
