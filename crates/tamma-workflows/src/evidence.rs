@@ -377,7 +377,7 @@ pub fn revisions(wf: &WorkflowRow, base: Option<&str>) -> Vec<String> {
 pub fn note(policy: &tamma_providers::approvals::ReadPolicy) -> Option<String> {
     let dir = policy.read_roots.first()?;
     Some(format!(
-        "Tamma's own records for this run are in {} (read only): the test and lint output Tamma ran itself, the coding and debug reports, and the done checks' evidence. Read them with your file-read or search tool, or with cat, ls, head, tail or grep. They are what Tamma measured, not what a step reported. To read the run's commits, give git diff, git show and git log --no-ext-diff --no-textconv and full commit ids (git log takes one range, base..head), with any paths after --.",
+        "Tamma's own records for this run are in {} (read only): the test and lint output Tamma ran itself, the coding and debug reports, and the done checks' evidence. Read them with your file-read or search tool, or with cat, ls, head, tail or grep (in a shell command, put the path in single quotes). They are what Tamma measured, not what a step reported. To read the run's commits, give git diff, git show and git log --no-ext-diff --no-textconv and full commit ids (git log takes one range, base..head), with any paths after --.",
         dir.display()
     ))
 }

@@ -1021,6 +1021,39 @@ fn drive_path(word: &str) -> bool {
         && (b.len() == 2 || matches!(b[2], b'/' | b'\\'))
 }
 
+/// What follows a Windows device prefix (`\\?\`, `\\.\` or `\??\`, with `\` written `/`).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Device<'a> {
+    /// No such prefix: the path as written.
+    No(&'a str),
+    /// A drive path behind it: `\\?\C:\x` is `C:/x`.
+    Drive(&'a str),
+    /// Anything else behind it (a share through `UNC\`, a pipe, a volume id, a bare drive):
+    /// not read here, so a person decides.
+    Other,
+}
+
+/// Splits a Windows device prefix off a path whose `\` are already `/`. A `?` quoted in a
+/// shell word (kept as a literal marker) counts as `?`. Pure: callers apply it on Windows only.
+pub(crate) fn device_prefix(text: &str) -> Device<'_> {
+    let quoted = LIT_QUESTION.to_string();
+    for p in ["//?/", "//./", "/??/"] {
+        for form in [p.to_owned(), p.replace('?', &quoted)] {
+            if let Some(rest) = text.strip_prefix(form.as_str()) {
+                let b = rest.as_bytes();
+                let drive =
+                    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/';
+                return if drive {
+                    Device::Drive(rest)
+                } else {
+                    Device::Other
+                };
+            }
+        }
+    }
+    Device::No(text)
+}
+
 /// The parts of a word that look like paths (`../x` in `open('../x')`), split at the
 /// punctuation that code and option values put around them.
 fn path_tokens(value: &str) -> Vec<String> {
@@ -1049,6 +1082,9 @@ enum Use {
 struct Walk<'a> {
     fence: &'a Fence<'a>,
     windows: bool,
+    /// `\` escapes the next character, as in a POSIX shell (Git Bash on Windows). Otherwise it
+    /// is a path separator, as in cmd and PowerShell.
+    escapes: bool,
     /// Every folder the command may be in by now (a `cd` adds one; conditions are not followed).
     cwds: Vec<PathBuf>,
     /// A `cd` went somewhere Tamma cannot resolve.
@@ -1238,16 +1274,9 @@ impl Walk<'_> {
     /// part that follows its fixed folder. `None` when Tamma cannot tell.
     fn places(&self, text: &str) -> Option<Vec<(PathBuf, Vec<String>)>> {
         // `\\?\c:\x` and `\\.\c:\x` are `c:/x`; any other such form is not read here.
-        let text = match ["//?/", "//./", "/??/"]
-            .iter()
-            .find_map(|p| text.strip_prefix(p))
-        {
-            Some(rest) if self.windows => {
-                if !drive_path(rest) {
-                    return None;
-                }
-                rest
-            }
+        let text = match device_prefix(text) {
+            Device::Drive(rest) if self.windows => rest,
+            Device::Other if self.windows => return None,
             _ => text,
         };
         let text = if text == "~" || text.starts_with("~/") {
@@ -1619,11 +1648,21 @@ impl Walk<'_> {
             ] {
                 text = replace_ci(&text, from, to);
             }
-            text = text.replace('\\', "/");
+            if !self.escapes {
+                text = text.replace('\\', "/");
+            }
         }
-        let (tokens, odd) = lex(&text, !self.windows);
+        let (mut tokens, odd) = lex(&text, self.escapes);
         if odd {
             self.raise(Reach::Ask);
+        }
+        // Git Bash: a `\` left after quotes and escapes is a Windows path separator.
+        if self.windows && self.escapes {
+            for t in &mut tokens {
+                if let Tok::Word(w) = t {
+                    *w = w.replace('\\', "/");
+                }
+            }
         }
         for s in simple_commands(tokens) {
             self.command(&s);
@@ -1646,18 +1685,36 @@ fn replace_ci(text: &str, from: &str, to: &str) -> String {
 }
 
 /// What `command`, run in `cwd`, does with Tamma's data (see the module docs).
-pub(crate) fn reach(command: &str, cwd: Option<&Path>, fence: &Fence<'_>, windows: bool) -> Reach {
-    let mut walk = Walk {
-        fence,
-        windows,
-        cwds: cwd.map(Path::to_path_buf).into_iter().collect(),
-        lost: false,
-        cdpath: std::env::var_os("CDPATH").is_some_and(|v| !v.is_empty()),
-        vars: HashMap::new(),
-        reach: Reach::Clear,
+///
+/// On Windows, `bash` says the command may run in a POSIX shell (Git Bash, for a `Bash` tool),
+/// where `\` escapes; it is then read both ways, with `\` as an escape and as a separator,
+/// and the stricter answer counts.
+pub(crate) fn reach(
+    command: &str,
+    cwd: Option<&Path>,
+    fence: &Fence<'_>,
+    windows: bool,
+    bash: bool,
+) -> Reach {
+    let read = |escapes: bool| {
+        let mut walk = Walk {
+            fence,
+            windows,
+            escapes,
+            cwds: cwd.map(Path::to_path_buf).into_iter().collect(),
+            lost: false,
+            cdpath: std::env::var_os("CDPATH").is_some_and(|v| !v.is_empty()),
+            vars: HashMap::new(),
+            reach: Reach::Clear,
+        };
+        walk.run(command);
+        walk.reach
     };
-    walk.run(command);
-    walk.reach
+    if windows && bash {
+        read(false).max(read(true))
+    } else {
+        read(!windows)
+    }
 }
 
 #[cfg(test)]
@@ -1681,7 +1738,7 @@ mod tests {
             home: Some(&home),
             tmp: Some(&tmp),
         };
-        reach(command, Some(Path::new(cwd)), &fence, false)
+        reach(command, Some(Path::new(cwd)), &fence, false, false)
     }
 
     #[test]
@@ -1874,7 +1931,7 @@ mod tests {
             tmp: None,
         };
         let wt = Path::new("c:/users/x/.tamma/worktrees/r1");
-        let at = |c: &str| reach(c, Some(wt), &fence, true);
+        let at = |c: &str| reach(c, Some(wt), &fence, true, false);
         for c in [
             r"type C:\Users\x\.tamma\tamma.db",
             r"Get-Content C:/USERS/X/.TAMMA/workflows/workflows.sqlite",
@@ -1905,6 +1962,99 @@ mod tests {
             r"type C:\Users\x\.ta^mma\tamma.db",
         ] {
             assert!(at(c) >= Reach::Ask, "{c}");
+        }
+    }
+
+    /// A `Bash` tool on Windows runs Git Bash, where `\` escapes: its commands are read both
+    /// ways (escape and separator), and the stricter answer counts. `\\?\` paths are the same
+    /// folders as `C:\…` in either reading, quoted or not.
+    #[test]
+    fn git_bash_reads_both_ways() {
+        let roots = vec![PathBuf::from("c:/users/x/.tamma")];
+        let own = vec![
+            PathBuf::from("c:/users/x/.tamma/worktrees/r1"),
+            PathBuf::from("c:/users/x/.tamma/workflows/runs/r1/evidence"),
+        ];
+        let home = PathBuf::from("c:/users/x");
+        let fence = Fence {
+            roots: &roots,
+            own: &own,
+            home: Some(&home),
+            tmp: None,
+        };
+        let wt = Path::new("c:/users/x/.tamma/worktrees/r1");
+        let bash = |c: &str| reach(c, Some(wt), &fence, true, true);
+        // Git Bash reads `.ta\mma` as `.tamma`; a literal reading would not.
+        let escaped = r"cat /c/users/x/.ta\mma/tamma.db";
+        assert_eq!(reach(escaped, Some(wt), &fence, true, false), Reach::Clear);
+        for c in [
+            escaped,
+            r"cat C:/USERS/x/.t\amma/workflows/workflows.sqlite",
+            r"cat C:\\USERS\\x\\.tamma\\tamma.db",
+            r"cat 'C:\Users\x\.tamma\tamma.db'",
+            r#"cat "C:\Users\x\.tamma\workflows\workflows.sqlite""#,
+            r"cat C:\Users\x\.tamma\tamma.db",
+            r"cat '\\?\C:\Users\x\.tamma\workflows\runs\r2\evidence\checks.txt'",
+            r"cat '\\?\C:\Users\x\.tamma\workflows\workflows.sqlite'",
+            r"cat \\?\C:\Users\x\.tamma\workflows\workflows.sqlite",
+            r"cat '//?/C:/users/x/.tamma/tamma.db'",
+        ] {
+            assert_eq!(bash(c), Reach::Refuse, "{c}");
+        }
+        for c in [
+            r"cat 'C:\Users\x\.tamma\workflows\runs\r1\evidence\checks.txt'",
+            r"cat '\\?\C:\Users\x\.tamma\workflows\runs\r1\evidence\checks.txt'",
+            r"cat '\\?\C:\Users\x\.tamma\worktrees\r1\src\lib.rs'",
+            "cat C:/users/x/.tamma/workflows/runs/r1/evidence/checks.txt",
+            "cat src/lib.rs",
+            "cargo test",
+        ] {
+            assert_eq!(bash(c), Reach::Clear, "{c}");
+        }
+        // Unquoted, Git Bash takes the backslashes out (`C:Usersx…`): Tamma can't tell where
+        // that is, so a person decides.
+        let mangled = r"cat C:\Users\x\.tamma\workflows\runs\r1\evidence\checks.txt";
+        assert_eq!(bash(mangled), Reach::Ask);
+        // The shape a Windows run sent: Git Bash reads it as `\?C:Users…` (not the evidence),
+        // so it never runs as a read of the folder; under another run it is refused.
+        let ci = r"cat \\?\C:\Users\x\.tamma\workflows\runs\r1\evidence\checks.txt";
+        assert_ne!(bash(ci), Reach::Refuse);
+        let other = r"cat \\?\C:\Users\x\.tamma\workflows\runs\r2\evidence\checks.txt";
+        assert_eq!(bash(other), Reach::Refuse);
+        // A share or device behind the prefix is not read: a person decides.
+        for c in [
+            r"cat '\\?\UNC\server\share\x'",
+            r"cat '\\.\pipe\x'",
+            r"cat '\\?\Volume{0}\x'",
+        ] {
+            assert_eq!(bash(c), Reach::Ask, "{c}");
+        }
+    }
+
+    /// The Windows device prefixes, on every platform (callers apply them on Windows only).
+    #[test]
+    fn device_prefixes() {
+        for (text, rest) in [
+            ("//?/C:/x", "C:/x"),
+            ("//./c:/x/y", "c:/x/y"),
+            ("/??/c:/", "c:/"),
+            ("//\u{E002}/C:/Users/x", "C:/Users/x"),
+        ] {
+            assert_eq!(device_prefix(text), Device::Drive(rest), "{text}");
+        }
+        for text in [
+            "//?/UNC/server/share/x",
+            "//?/unc/server/share",
+            "//./pipe/x",
+            "//?/Volume{0}/x",
+            "//?/C:",
+            "//?/C:x",
+            "//./PhysicalDrive0",
+        ] {
+            assert_eq!(device_prefix(text), Device::Other, "{text}");
+        }
+        for text in ["C:/x", "//server/share", "/c/x", "src/a.rs", "//?x", ""] {
+            assert_eq!(device_prefix(text), Device::No(text), "{text}");
         }
     }
 

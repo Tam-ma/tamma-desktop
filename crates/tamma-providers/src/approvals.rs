@@ -2160,6 +2160,23 @@ mod tests {
         }
     }
 
+    /// A POSIX shell (Git Bash for `Bash` on Windows) takes an unquoted `\` as an escape:
+    /// `cat \\?\C:\…\checks.txt` reads `\?C:…`, not that file, so it is never a read in scope.
+    /// A read root, even in its `\\?\` spelling, is named only quoted.
+    #[test]
+    fn unquoted_backslash_paths_are_not_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let policy = ReadPolicy::default();
+        for cmd in [
+            r"cat \\?\C:\Users\x\.tamma\workflows\runs\r1\evidence\checks.txt",
+            r"cat C:\Users\x\src\a.rs",
+            r"ls src\x",
+        ] {
+            assert!(!policy.allows_shell(root, root, cmd, true), "{cmd}");
+        }
+    }
+
     #[test]
     fn unspecified_windows_shell_keeps_literal_reader_grammar() {
         let dir = tempfile::tempdir().unwrap();

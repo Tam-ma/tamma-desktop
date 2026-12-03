@@ -1538,11 +1538,12 @@ mod tests {
             suggestions: None,
         };
         let path = |p: &std::path::Path| p.join("checks.txt").to_string_lossy().into_owned();
+        // Quoted: on Windows `Bash` is Git Bash, where an unquoted `\` is an escape.
         let shell = |c: String| req("Bash", serde_json::json!({ "command": c }));
         let ok = |r: &ApprovalRequest| super::within_bounds(&policy, Some(&wt), r);
         for r in [
             req("Read", serde_json::json!({"file_path": path(&evidence)})),
-            shell(format!("cat {}", path(&evidence))),
+            shell(format!("cat '{}'", path(&evidence))),
             shell(format!("git diff {g} {b} {h}")),
             shell(format!("git log {g} --oneline {b}..{h}")),
             req(
@@ -1563,8 +1564,8 @@ mod tests {
                 "Read",
                 serde_json::json!({"file_path": store.to_string_lossy()}),
             ),
-            shell(format!("cat {}", path(&other))),
-            shell(format!("cat {}", store.display())),
+            shell(format!("cat '{}'", path(&other))),
+            shell(format!("cat '{}'", store.display())),
             shell("cat ../../workflows/workflows.sqlite".into()),
             req(
                 "Grep",

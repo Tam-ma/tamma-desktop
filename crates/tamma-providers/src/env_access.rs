@@ -16,7 +16,7 @@ use tamma_decide::decision::{ActionEntry, DecisionReason, ReasonCode};
 use tamma_decide::env_floor::{self, EnvAction, Floor, Place, LABELS_FILE};
 
 use crate::driver::ApprovalRequest;
-use crate::shell_reach::{self, Fence, Reach};
+use crate::shell_reach::{self, Device, Fence, Reach};
 
 /// Tool names that run a shell command, across harnesses (compared lower case).
 const SHELL_TOOLS: &[&str] = &[
@@ -270,6 +270,13 @@ fn drive_path(word: &str) -> bool {
 /// folder. A wildcard or variable stands for the folder before it; any other word resolves
 /// to nothing here (the shell reading in [`crate::shell_reach`] resolves the rest).
 fn word_path(word: &str, home: Option<&Path>) -> Option<PathBuf> {
+    // `\\?\c:\x` and `\\.\c:\x` (`//?/c:/x` here) are `c:/x` on Windows. Another device form
+    // names no path here; the shell reading asks about it.
+    let word = match shell_reach::device_prefix(word) {
+        Device::Drive(rest) if cfg!(windows) => rest,
+        Device::Other if cfg!(windows) => return None,
+        _ => word,
+    };
     let spelling = HOME_SPELLINGS
         .iter()
         .find(|s| word == **s || word.strip_prefix(**s).is_some_and(|r| r.starts_with('/')));
@@ -374,7 +381,9 @@ pub(crate) fn state_root_reach(
             tmp: tmp.as_deref(),
         };
         let cwd = place.cwd.or(place.project);
-        reach = shell_reach::reach(&command, cwd, &fence, cfg!(windows));
+        // Claude's and OpenCode's `Bash` run Git Bash on Windows.
+        let bash = req.tool_name.eq_ignore_ascii_case("bash");
+        reach = shell_reach::reach(&command, cwd, &fence, cfg!(windows), bash);
         if reach == Reach::Refuse {
             return reach;
         }
@@ -495,14 +504,10 @@ fn tool_path(raw: &str, windows: bool, base: Option<&Path>) -> Option<Vec<String
         return Some(vec![raw.to_owned()]);
     }
     let mut s = raw.replace('\\', "/");
-    if let Some(rest) = ["//?/", "//./", "/??/"]
-        .iter()
-        .find_map(|p| s.strip_prefix(p))
-    {
-        if !drive_path(rest) {
-            return None;
-        }
-        s = rest.to_owned();
+    match shell_reach::device_prefix(&s) {
+        Device::Drive(rest) => s = rest.to_owned(),
+        Device::Other => return None,
+        Device::No(_) => {}
     }
     let b = s.as_bytes();
     if drive_path(&s) || (b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':') {
@@ -1178,9 +1183,37 @@ mod tests {
         ] {
             assert!(runs(&policy, &r.wt, &q), "{:?}", q.input);
         }
-        for q in [read(&file(&verbatim(&r.other))), read(&verbatim(&r.store))] {
-            assert!(policy.refused(Some(&r.wt), &q), "{:?}", q.input);
-            assert!(!runs(&policy, &r.wt, &q), "{:?}", q.input);
+        // `Bash` is Git Bash here: a quoted path in either spelling reads the evidence.
+        let quoted = |p: &Path| format!("'{}'", p.display());
+        for p in [file(&evidence), file(&r.evidence)] {
+            let q = shell(format!("cat {}", quoted(&p)));
+            assert!(runs(&policy, &r.wt, &q), "{:?}", q.input);
+        }
+        // cmd and PowerShell quote differently (and PowerShell's `-Path` takes `?` as a
+        // wildcard), so a generic shell is not read as a read-only command: it may not name the
+        // folder, like any other path in Tamma's data.
+        let generic = |c: String| req("shell", json!({ "command": c }));
+        for p in [file(&evidence), file(&r.evidence)] {
+            for c in ["type", "Get-Content"] {
+                let q = generic(format!("{c} {}", quoted(&p)));
+                assert!(policy.refused(Some(&r.wt), &q), "{:?}", q.input);
+            }
+        }
+        let other = file(&verbatim(&r.other));
+        let store = verbatim(&r.store);
+        for p in [&other, &store] {
+            let q = quoted(p);
+            for q in [
+                read(p),
+                shell(format!("cat {q}")),
+                shell(format!("cat {}", p.display())),
+                generic(format!("type {q}")),
+                generic(format!("Get-Content {q}")),
+                generic(format!("type {}", p.display())),
+            ] {
+                assert!(policy.refused(Some(&r.wt), &q), "{:?}", q.input);
+                assert!(!runs(&policy, &r.wt, &q), "{:?}", q.input);
+            }
         }
         // A `\\?\` state root that does not exist yet still covers its plain spelling.
         let missing = r.state.join("not-yet");
