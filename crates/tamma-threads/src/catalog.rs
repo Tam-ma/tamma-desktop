@@ -371,6 +371,17 @@ impl Threads {
         }
     }
 
+    /// Whether a new top-level thread in this project gets its own managed worktree
+    /// (`project.thread_mode = "worktree"`, the default) or works in the project folder
+    /// (`"local"`). Read ONLY from Tamma-owned runtime config, like `project.setup`: a cloned
+    /// repository cannot commit its way into the person's own checkout.
+    pub fn thread_mode_is_local(&self, repo: &Path) -> bool {
+        self.inputs(Some(repo)).is_ok_and(|inputs| {
+            runtime_value(&inputs.runtime, "project.thread_mode").and_then(Value::as_str)
+                == Some("local")
+        })
+    }
+
     pub(crate) fn config_resolve(&self, raw: Value) -> Result<Value> {
         let p: ScopeParams = parse(raw)?;
         let repo = repo_of(p.repo_path.as_ref())?;

@@ -508,8 +508,17 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
     }
     let chat = call(&mut c, "orc.chat", json!({"text":text,"project_id":"shop"})).await;
     let calls = fx.chat.calls();
-    assert_eq!(calls[0].cwd.as_ref(), Some(&folder));
-    assert_eq!(calls[1].cwd.as_ref(), Some(&folder));
+    // The orch's turn runs in the project's own orch worktree, never in the person's folder.
+    for call in &calls[..2] {
+        let cwd = call.cwd.as_ref().expect("the orch turn has a folder");
+        assert_ne!(cwd, &folder);
+        assert!(
+            cwd.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("orc-")),
+            "{}",
+            cwd.display()
+        );
+    }
     assert!(calls[0]
         .prompt
         .contains("Configured lint_command: [\"node\",\"--version\"]"));
@@ -850,7 +859,11 @@ async fn implementation_report(scenario: &str) {
     let worktrees = call(&mut c, "worktree.list", json!({})).await;
     assert!(worktrees["worktrees"].as_array().unwrap().is_empty());
     let calls = fake_provider::calls(home.dir.path());
-    assert_eq!(calls[0]["cwd"], json!(repo.canonicalize().unwrap()));
+    // Even the first stage runs in the run's own worktree, never in the person's checkout.
+    assert_ne!(calls[0]["cwd"], json!(repo.canonicalize().unwrap()));
+    assert!(std::path::Path::new(calls[0]["cwd"].as_str().unwrap())
+        .components()
+        .any(|c| c.as_os_str() == "worktrees"));
     let repairs: Vec<_> = calls
         .iter()
         .filter(|t| {

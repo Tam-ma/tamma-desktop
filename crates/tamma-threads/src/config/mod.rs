@@ -1254,6 +1254,16 @@ pub fn validate(v: &Value) -> Vec<Diagnostic> {
             "expected a list of environment variable names (not TAMMA_*)",
         ));
     }
+    if !matches!(
+        v["project"]["thread_mode"].as_str(),
+        Some("worktree" | "local")
+    ) {
+        out.push(Diagnostic::error(
+            "CONFIG.INVALID_VALUE",
+            "project.thread_mode",
+            "expected worktree or local",
+        ));
+    }
     if v["project"]
         .get("jev_reasoning")
         .is_some_and(|on| !on.is_boolean())

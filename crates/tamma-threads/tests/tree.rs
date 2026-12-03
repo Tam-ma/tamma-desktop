@@ -52,7 +52,16 @@ fn state(t: &tamma_threads::Threads, id: &str) -> String {
 fn worktree_child_runs_merges_back_and_cancel_preserves_dirty_edits() {
     let fx = Fx::new();
     let t = fx.threads();
-    let parent = root(&fx, &t, true);
+    // A parent that works in the person's own checkout (a root thread otherwise gets its own
+    // worktree).
+    let parent = ok(
+        &t,
+        "thread.create",
+        json!({"title": "Ship payments", "role": "orc", "project_id": "payments", "repo_path": fx.repo_str(), "workspace_mode": "shared"}),
+    )["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     let d = ok(
         &t,
@@ -1247,7 +1256,15 @@ fn only_a_root_thread_without_a_base_starts_from_origin() {
 
     // A delegated child merges back into its parent's local checkout: it keeps the local base
     // and targets the parent's branch.
-    let parent = root(&fx, &t, true);
+    let parent = ok(
+        &t,
+        "thread.create",
+        json!({"title": "Local", "role": "orc", "project_id": "payments",
+            "repo_path": fx.repo_str(), "workspace_mode": "shared"}),
+    )["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let d = ok(
         &t,
         "thread.delegate",
@@ -1258,4 +1275,276 @@ fn only_a_root_thread_without_a_base_starts_from_origin() {
         d["thread"]["options"]["target_branch"], "refs/heads/main",
         "{d}"
     );
+}
+
+fn same_dir(a: &str, b: &std::path::Path) -> bool {
+    std::fs::canonicalize(a).unwrap() == std::fs::canonicalize(b).unwrap()
+}
+
+#[test]
+fn a_root_thread_gets_its_own_worktree_unless_the_project_runs_local() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let create = || {
+        ok(
+            &t,
+            "thread.create",
+            json!({"title": "Work", "role": "orc", "project_id": "payments", "repo_path": fx.repo_str()}),
+        )
+    };
+
+    // Default `project.thread_mode = "worktree"`: a managed checkout, never the project folder.
+    let v = create();
+    assert_eq!(v["workspace_mode"], "worktree", "{v}");
+    assert_eq!(v["workspace_state"], "ready", "{v}");
+    let path = v["worktree_path"].as_str().unwrap();
+    assert!(!same_dir(path, &fx.repo), "{v}");
+    assert!(v["branch"]
+        .as_str()
+        .unwrap()
+        .starts_with("refs/heads/tamma/"));
+
+    // A repository cannot switch the person's checkout on: a committed setting is ignored.
+    std::fs::create_dir_all(fx.repo.join(".tamma")).unwrap();
+    std::fs::write(
+        fx.repo.join(".tamma/local.toml"),
+        "[project]\nthread_mode = \"local\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fx.repo.join(".tamma/config.toml"),
+        "[project]\nthread_mode = \"local\"\n",
+    )
+    .unwrap();
+    assert_eq!(create()["workspace_mode"], "worktree");
+    std::fs::remove_dir_all(fx.repo.join(".tamma")).unwrap();
+
+    // The person's own runtime setting keeps today's behaviour: the project folder.
+    let set = |value: Value| {
+        t.call(
+            "config.set_local",
+            "test",
+            json!({"repo_path": fx.repo_str(), "scope": "runtime", "path": "project.thread_mode", "value": value}),
+        )
+    };
+    set(json!("local")).unwrap();
+    let v = create();
+    assert_eq!(v["workspace_mode"], "shared", "{v}");
+    assert!(same_dir(v["repo_path"].as_str().unwrap(), &fx.repo));
+    assert!(v["worktree_path"].is_null());
+    assert!(set(json!("elsewhere")).is_err(), "only worktree or local");
+    set(json!("worktree")).unwrap();
+    assert_eq!(create()["workspace_mode"], "worktree");
+}
+
+#[test]
+fn delegated_children_and_panels_never_work_in_the_project_folder() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    // A parent working in the project folder (the `local` choice).
+    let parent = ok(
+        &t,
+        "thread.create",
+        json!({"title": "Local", "role": "orc", "project_id": "payments",
+            "repo_path": fx.repo_str(), "workspace_mode": "shared"}),
+    )["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // A writing role, and a role marked read-only whose turns are not tool-restricted: both get
+    // their own checkout when no isolation is asked for.
+    for role in ["implementer", "planner"] {
+        let d = ok(
+            &t,
+            "thread.delegate",
+            json!({"parent_thread_id": parent, "role": role, "task": "Child"}),
+        );
+        let child = &d["thread"];
+        assert_eq!(child["workspace_mode"], "worktree", "{role}: {d}");
+        assert!(!same_dir(
+            child["worktree_path"].as_str().unwrap(),
+            &fx.repo
+        ));
+    }
+    // An explicit choice is still honoured.
+    let d = ok(
+        &t,
+        "thread.delegate",
+        json!({"parent_thread_id": parent, "role": "planner", "task": "Look", "isolation": "shared"}),
+    );
+    assert_eq!(d["thread"]["workspace_mode"], "shared");
+
+    // Review panel members of a parent in the project folder get their own checkouts.
+    let p = ok(
+        &t,
+        "thread.panel",
+        json!({"parent_thread_id": parent, "subject": "the ledger change", "members": 2}),
+    );
+    for m in p["members"].as_array().unwrap() {
+        let v = get(&t, m["thread_id"].as_str().unwrap());
+        assert_eq!(v["thread"]["workspace_mode"], "worktree", "{v}");
+        assert!(!same_dir(
+            v["thread"]["worktree_path"].as_str().unwrap(),
+            &fx.repo
+        ));
+    }
+}
+
+#[test]
+fn a_child_of_a_worktree_thread_keeps_the_project_folder_for_its_settings() {
+    let fx = Fx::new();
+    // Record which folder each checkout's setup plan is resolved from.
+    let setup_roots = std::sync::Arc::new(std::sync::Mutex::new(Vec::<std::path::PathBuf>::new()));
+    let seen = setup_roots.clone();
+    fx.workspace.set_setup_hooks(
+        std::sync::Arc::new(move |root: &std::path::Path| {
+            seen.lock().unwrap().push(root.to_owned());
+            tamma_git::SetupPlan::NoScript
+        }),
+        std::sync::Arc::new(|_, _| {}),
+    );
+    let t = fx.threads();
+    let root = ok(
+        &t,
+        "thread.create",
+        json!({"title": "Work", "role": "orc", "project_id": "payments", "repo_path": fx.repo_str()}),
+    );
+    assert_eq!(root["workspace_mode"], "worktree");
+    let root_wt = root["worktree_path"].as_str().unwrap().to_owned();
+    for isolation in ["worktree", "shared"] {
+        let d = ok(
+            &t,
+            "thread.delegate",
+            json!({"parent_thread_id": root["thread_id"], "role": "planner", "task": "Child", "isolation": isolation}),
+        );
+        let child = &d["thread"];
+        // Config, setup and governance resolve from the project folder, not a checkout.
+        assert!(
+            same_dir(child["repo_path"].as_str().unwrap(), &fx.repo),
+            "{d}"
+        );
+        let wt = child["worktree_path"].as_str().unwrap();
+        if isolation == "shared" {
+            // A shared child works in its parent's checkout.
+            assert_eq!(wt, root_wt);
+        } else {
+            // A stacked checkout starts from the parent's checkout.
+            assert_ne!(wt, root_wt);
+            assert_eq!(
+                common::git(std::path::Path::new(wt), &["rev-parse", "HEAD"]),
+                common::git(std::path::Path::new(&root_wt), &["rev-parse", "HEAD"])
+            );
+        }
+    }
+    // The root's checkout and the stacked child's both took their setup from the project
+    // folder, never from the parent's checkout.
+    let roots = setup_roots.lock().unwrap().clone();
+    assert_eq!(roots.len(), 2, "{roots:?}");
+    for root in &roots {
+        assert!(same_dir(&root.to_string_lossy(), &fx.repo), "{roots:?}");
+    }
+}
+
+#[test]
+fn a_repository_with_no_commit_gets_no_worktree() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let empty = fx.base.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    common::git(&empty, &["init", "-q", "-b", "main"]);
+    // A thread that would write is refused, never sent to the project folder.
+    for mode in [None, Some("worktree"), Some("orch")] {
+        let mut params = json!({"title": "New", "role": "orc", "project_id": "fresh", "repo_path": empty.to_string_lossy()});
+        if let Some(mode) = mode {
+            params["workspace_mode"] = json!(mode);
+        }
+        assert_eq!(
+            err_code(&t, "thread.create", params),
+            "THREAD.WORKSPACE_UNAVAILABLE",
+            "{mode:?}"
+        );
+    }
+    // A thread that asked for the project folder gets it, but its implementer does not.
+    let v = ok(
+        &t,
+        "thread.create",
+        json!({"title": "New", "role": "orc", "project_id": "fresh", "repo_path": empty.to_string_lossy(), "workspace_mode": "shared"}),
+    );
+    assert_eq!(v["workspace_mode"], "shared", "{v}");
+    assert_eq!(
+        err_code(
+            &t,
+            "thread.delegate",
+            json!({"parent_thread_id": v["thread_id"], "role": "implementer", "task": "Start"}),
+        ),
+        "THREAD.WORKSPACE_UNAVAILABLE"
+    );
+    assert!(fx.workspace.list(None).unwrap().is_empty());
+}
+
+#[test]
+fn the_project_threads_children_never_share_its_orch_worktree() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let project = ok(
+        &t,
+        "thread.create",
+        json!({"title": "Payments", "role": "orc", "project_id": "payments", "repo_path": fx.repo_str(), "workspace_mode": "orch"}),
+    );
+    assert_eq!(project["workspace_mode"], "orch", "{project}");
+    assert_eq!(project["workspace_state"], "ready", "{project}");
+    let orch = project["worktree_path"].as_str().unwrap().to_owned();
+    // Even an explicit `shared` child gets its own checkout, stacked on the orch worktree.
+    let d = ok(
+        &t,
+        "thread.delegate",
+        json!({"parent_thread_id": project["thread_id"], "role": "planner", "task": "Child", "isolation": "shared"}),
+    );
+    let child = &d["thread"];
+    assert_eq!(child["workspace_mode"], "worktree", "{d}");
+    let wt = child["worktree_path"].as_str().unwrap();
+    assert_ne!(wt, orch);
+    assert_eq!(
+        common::git(std::path::Path::new(wt), &["rev-parse", "HEAD"]),
+        common::git(std::path::Path::new(&orch), &["rev-parse", "HEAD"])
+    );
+    // The project thread has no branch to merge into.
+    assert_eq!(
+        err_code(
+            &t,
+            "thread.merge_back",
+            json!({"thread_id": child["thread_id"]})
+        ),
+        "THREAD.WORKSPACE_UNAVAILABLE"
+    );
+}
+
+#[test]
+fn a_parent_whose_checkout_is_not_ready_cannot_delegate() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let root = ok(
+        &t,
+        "thread.create",
+        json!({"title": "Work", "role": "orc", "project_id": "payments", "repo_path": fx.repo_str()}),
+    );
+    assert_eq!(root["workspace_mode"], "worktree");
+    // As while its checkout is still being made.
+    let db = rusqlite::Connection::open(fx.home.join("threads/threads.sqlite")).unwrap();
+    db.execute(
+        "UPDATE threads SET worktree_path = NULL, workspace_state = 'pending' WHERE thread_id = ?1",
+        [root["thread_id"].as_str().unwrap()],
+    )
+    .unwrap();
+    for isolation in ["worktree", "shared", "scratch"] {
+        assert_eq!(
+            err_code(
+                &t,
+                "thread.delegate",
+                json!({"parent_thread_id": root["thread_id"], "role": "planner", "task": "Child", "isolation": isolation}),
+            ),
+            "THREAD.WORKSPACE_UNAVAILABLE",
+            "{isolation}"
+        );
+    }
 }

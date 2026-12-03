@@ -1,0 +1,116 @@
+//! The orchestrator's own checkout. Its chat turn, and the project thread's turns, never run in
+//! the person's project folder: each project gets one managed, detached worktree, made once
+//! (from the fetched remote default when there is one).
+//!
+//! One turn at a time uses it: a turn takes an exclusive lease, and other turns wait their turn
+//! in order. Holding the lease, a turn first moves the checkout to the latest remote default
+//! when it holds no edits.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+use sha2::{Digest, Sha256};
+
+/// A first-come, first-served lock: tickets are served in the order they were taken.
+#[derive(Debug, Default)]
+struct Lease {
+    state: Mutex<(u64, u64)>, // (next ticket, now serving)
+    turn: Condvar,
+}
+
+impl Lease {
+    fn take(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let ticket = s.0;
+        s.0 += 1;
+        while s.1 != ticket {
+            s = self.turn.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn give_back(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.1 += 1;
+        self.turn.notify_all();
+    }
+}
+
+/// Each orch worktree's lease, keyed by the workspace's state root and the orch id (so two
+/// workspaces, such as parallel tests or two daemons' states, never share a lease).
+type Leases = Mutex<HashMap<String, Arc<Lease>>>;
+
+fn leases() -> &'static Leases {
+    static LEASES: OnceLock<Leases> = OnceLock::new();
+    LEASES.get_or_init(Leases::default)
+}
+
+/// The registry key of a project's orch worktree (a project id may hold any printable text).
+pub fn checkout_id(project: &str) -> String {
+    let digest = Sha256::digest(project.as_bytes());
+    let hex: String = digest.iter().take(12).map(|b| format!("{b:02x}")).collect();
+    format!("orc-{hex}")
+}
+
+/// One turn's exclusive hold on the orch worktree, released when dropped. `path` is `None`
+/// when no checkout can be made (no workspace service, not a Git folder, no commit yet, or Git
+/// failed): the turn then runs without a folder, never in the project folder.
+#[derive(Debug)]
+pub struct OrcWorkdir {
+    pub path: Option<PathBuf>,
+    lease: Option<Arc<Lease>>,
+}
+
+impl Drop for OrcWorkdir {
+    fn drop(&mut self) {
+        if let Some(lease) = &self.lease {
+            lease.give_back();
+        }
+    }
+}
+
+/// Waits for the project's orch worktree, then finds or makes it (refreshing it when clean)
+/// and holds it for one turn.
+pub fn acquire(ws: Option<&tamma_git::Workspace>, project: &str, root: &Path) -> OrcWorkdir {
+    let Some(ws) = ws else {
+        return OrcWorkdir {
+            path: None,
+            lease: None,
+        };
+    };
+    let id = checkout_id(project);
+    let lease = leases()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(format!("{}\0{id}", ws.root().display()))
+        .or_default()
+        .clone();
+    lease.take();
+    // From here the lease is released on every path when `held` drops.
+    let mut held = OrcWorkdir {
+        path: None,
+        lease: Some(lease),
+    };
+    let existing = ws.list(Some(root)).ok().and_then(|l| {
+        l.into_iter()
+            .find(|w| w.workflow_id == id && w.mode == tamma_git::CheckoutMode::Detached)
+    });
+    let rec = match existing {
+        Some(rec) => {
+            let _ = ws.refresh_detached_from_origin(&rec.worktree_id);
+            rec
+        }
+        None => match ws.create(&tamma_git::CreateRequest {
+            repo_path: root.to_owned(),
+            workflow_id: id,
+            base_ref: "HEAD".into(),
+            mode: tamma_git::CheckoutMode::Detached,
+            start_from_origin: true,
+        }) {
+            Ok(rec) => rec,
+            Err(_) => return held,
+        },
+    };
+    held.path = ws.active_path(&rec.worktree_id).ok();
+    held
+}
