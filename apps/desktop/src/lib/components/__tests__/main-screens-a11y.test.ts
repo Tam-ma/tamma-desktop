@@ -203,6 +203,29 @@ describe("main screens: every interactive control is named and tagged", () => {
     }
     expect([...new Set(problems)]).toEqual([]);
   }, 60_000); // Renders every Settings page and waits for each to load; slower than the 5 s default.
+
+  // #245: the project's Jev reasoning switch is on the audited Projects page, named in both languages.
+  it("Settings → Projects: the Jev reasoning switch is named and tagged, in English and Arabic", async () => {
+    await renderShell();
+    ui.showSettings("git", "projects");
+    flushSync();
+    const content = await screen.findByTestId("settings-content");
+    await settle(content);
+    const toggle = within(content).getByTestId("project-jev-reasoning-tamma-desktop");
+    expect(toggle).toHaveAccessibleName(en["project.jevReasoningLabel"].replace("{name}", "TammaDesktop"));
+    expect(toggle).toHaveAccessibleDescription(en["project.jevReasoningHint"]);
+    expect(report("settings/git/projects", content)).toEqual([]);
+    i18n.setExperimental(["arabic"]);
+    try {
+      i18n.setLocale("ar");
+      flushSync();
+      await waitFor(() => expect(within(content).getByTestId("project-jev-reasoning-tamma-desktop")).toHaveAccessibleName(ar["project.jevReasoningLabel"].replace("{name}", "TammaDesktop")));
+      expect(report("settings/git/projects (ar)", content)).toEqual([]);
+    } finally {
+      i18n.setLocale("en");
+      i18n.setExperimental([]);
+    }
+  });
 });
 
 describe("auditControls catches what it is for", () => {

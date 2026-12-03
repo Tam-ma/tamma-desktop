@@ -1,25 +1,29 @@
 ---
-variables: role, targetCode, refactoringGoal, conventions
+variables: targetCode, refactoringGoal, conventions
 enableTools: true
 maxTokens: 8192
-version: 1
+version: 2
 ---
-You are a {{role}} refactoring the target code to achieve the stated refactoring goal.
+Refactor the target code to reach the stated goal without changing its behaviour.
 
-## Target Code
+[target_code]
 {{targetCode}}
+[/target_code]
 
-## Refactoring Goal
+[refactoring_goal]
 {{refactoringGoal}}
+[/refactoring_goal]
 
-## Conventions
+[conventions]
 {{conventions}}
+[/conventions]
 
-The refactoring must preserve behavior — no functional changes. Follow the project conventions provided above.
+The public behaviour stays the same: same inputs, same outputs, same errors. Existing tests pass unchanged. If the goal cannot be reached without a behaviour change, stop and say which behaviour would change.
 
-Provide the complete refactored code for each file.
+Work in the checkout: read the code with your tools, edit the files in place, and run the project's build and tests. If you have no file-editing tool, output each changed file in full as a fenced block whose info string is the file path.
 
-Output each file as:
-```path/to/file
-// refactored contents
-```
+Do not commit, push or open a pull request, and do not print secrets or environment variables. When the task cannot be done as described, stop and say why instead of changing something else.
+
+End with a short plain-text report: the files you changed, the commands you ran, and their results.
+
+When the task or the instructions after it ask for a report file such as `.tamma/report.json`, also write that file in exactly the shape they give. The caller reads that file, not your reply.

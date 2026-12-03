@@ -104,7 +104,10 @@ pub(crate) async fn dispatch(
             "threads are unavailable: thread state failed to open at daemon start",
         )
     })?;
-    let changes_config = matches!(method, "config.set_local" | "config.reset_section");
+    let changes_config = matches!(
+        method,
+        "config.set_local" | "config.reset_section" | "project.jev_reasoning.set"
+    );
     let changes_projects = matches!(method, "project.add" | "project.remove");
     let method = method.to_owned();
     let principal = peer.principal.as_str().to_owned();

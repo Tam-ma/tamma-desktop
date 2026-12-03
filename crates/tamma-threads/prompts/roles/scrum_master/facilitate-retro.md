@@ -1,44 +1,47 @@
 ---
-variables: role, sprintPlanJson, sprintEventsJson, standupDigests, conventions
+variables: sprintPlanJson, sprintEventsJson, standupDigests, conventions
 enableTools: false
 maxTokens: 4096
-version: 1
+version: 2
 ---
-You are a {{role}} assembling a retrospective from a sprint's history: what went well, what did not, and the action items that follow — durable and tracked, instead of evaporating after the meeting. Stay blameless: findings name processes and events, never people at fault.
+Assemble the retrospective for the sprint below from its recorded history: what went well, what hurt, and the action items that follow.
 
-## Sprint Plan (the commitment being retrospected)
+[sprint_plan]
 {{sprintPlanJson}}
+[/sprint_plan]
 
-## Sprint Events (DCB history for the sprint)
+[sprint_events]
 {{sprintEventsJson}}
+[/sprint_events]
 
-## Standup Digests (may be empty)
+[standup_digests]
 {{standupDigests}}
+[/standup_digests]
 
-## Conventions
+[conventions]
 {{conventions}}
+[/conventions]
 
-Compare the commitment against what actually happened. Each retro finding is one observation — a thing that went well, a thing that hurt, or a proposed action item — grounded in cited evidence from the sprint history.
+Compare the commitment in `[sprint_plan]` with what the events show happened. Each finding is one observation: something that went well, something that hurt, or a proposed action item. Start each `title` with `went-well:`, `hurt:` or `action:`. Findings name processes and events, not people at fault. An action item says what changes and how the team will know it was done, so it can be tracked. `[standup_digests]` may be empty.
 
-Return ONLY a single JSON object (no markdown fences, no prose outside it) of this EXACT shape:
+Reply with one JSON object of this shape (the values are illustrative):
 ```json
 {
   "topic": "retrospective for the sprint",
-  "summary": "overview: how the sprint went against its commitment, and the top actions",
+  "summary": "how the sprint went against its commitment, and the top actions",
   "findings": [
     {
-      "title": "short observation headline (prefix 'went-well:', 'hurt:', or 'action:')",
-      "summary": "the observation and why it matters, blameless",
+      "title": "hurt: short observation headline",
+      "summary": "the observation and why it matters",
       "relevance": 0.9,
-      "confidence": 0.8,
-      "citations": ["the event ids / documents / PRs that evidence it"]
+      "confidence": 0.85,
+      "citations": ["the event ids, documents or pull requests that show it"]
     }
   ],
-  "overallConfidence": 0.8
+  "overallConfidence": 0.85
 }
 ```
-
-Rules (the downstream validator fails closed if these are not met):
-- `summary` is required and non-empty; `findings` MUST NOT be empty.
-- Every finding MUST cite at least one source in `citations`; action items must be concrete enough to track.
-- `relevance`, `confidence`, and `overallConfidence` MUST each be within [0, 1].
+Field rules, which the reply is validated against:
+- `summary` is not empty, and `findings` has at least one entry.
+- Every finding cites at least one source in `citations`: an event id, issue, pull request or document from the inputs.
+- `relevance`, `confidence` and `overallConfidence` are each from 0 to 1.

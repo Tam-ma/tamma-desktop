@@ -1,45 +1,19 @@
 ---
-variables: role, prDescription, diff, conventions
+variables: analysis, skillLevel
 enableTools: false
-maxTokens: 8192
-version: 1
+maxTokens: 4096
+version: 2
 ---
-You are a {{role}} giving mentoring feedback on a less experienced developer's pull request.
+Turn the review analysis below into mentoring feedback for the developer who wrote the change.
 
-## PR Description
-{{prDescription}}
+[analysis]
+{{analysis}}
+[/analysis]
 
-## Diff
-{{diff}}
+[skill_level]
+{{skillLevel}}
+[/skill_level]
 
-## Conventions
-{{conventions}}
+For each problem in the analysis, explain why it matters and which practice or pattern avoids it, then say what to change. Pitch the explanation at the developer's skill level: spell out fundamentals for a junior developer, and go straight to trade-offs for an experienced one. When `[skill_level]` is empty, write for a mid-level developer. Start with the problems that matter most. Cover only what the analysis reports; do not add problems of your own.
 
-Frame each issue as teaching: explain why it matters and which pattern to reach for, not just what to change.
-
-Review with your {{role}} lens:
-   - Apply your role-specific expertise to the diff
-
-If no issues are found, explicitly state "No issues found" with a brief explanation of what you verified.
-
-Output as JSON:
-```json
-{
-  "issues": [
-    {
-      "file": "...",
-      "line": "...",
-      "severity": "critical|major|minor|style",
-      "category": "bug|security|performance|convention|test-coverage",
-      "issue": "...",
-      "fix": "..."
-    }
-  ],
-  "summary": {
-    "decision": "APPROVE|REQUEST_CHANGES|COMMENT",
-    "text": "...",
-    "filesReviewed": 0,
-    "issuesBySeverity": {"critical": 0, "major": 0, "minor": 0, "style": 0}
-  }
-}
-```
+Reply in plain text addressed to the developer: one short paragraph per problem, then one sentence on what the change did well if the analysis shows it. If the analysis reports no problems, say so in one or two sentences.

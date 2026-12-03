@@ -425,13 +425,16 @@ impl DocumentState {
     }
 }
 
-/// The four closed unhandleable lifecycle outcomes.
+/// The closed lifecycle outcomes a stage cannot handle by itself: the four the SaaS contract
+/// names, plus `NeedsPerson`, a producer's stop reply (the inputs are not enough, or the work
+/// needs a decision only a person can make).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LifecycleOutcome {
     ReviewUndecidable,
     AmbiguityAboveThreshold,
     RoundsExhausted,
     ValidationExhausted,
+    NeedsPerson,
 }
 
 impl LifecycleOutcome {
@@ -440,6 +443,7 @@ impl LifecycleOutcome {
         LifecycleOutcome::AmbiguityAboveThreshold,
         LifecycleOutcome::RoundsExhausted,
         LifecycleOutcome::ValidationExhausted,
+        LifecycleOutcome::NeedsPerson,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -448,6 +452,7 @@ impl LifecycleOutcome {
             LifecycleOutcome::AmbiguityAboveThreshold => "AmbiguityAboveThreshold",
             LifecycleOutcome::RoundsExhausted => "RoundsExhausted",
             LifecycleOutcome::ValidationExhausted => "ValidationExhausted",
+            LifecycleOutcome::NeedsPerson => "NeedsPerson",
         }
     }
 
@@ -562,7 +567,7 @@ mod tests {
                 assert!(S::ALL.iter().all(|t| !s.can_transition(*t)), "{s:?}");
             }
         }
-        assert_eq!(LifecycleOutcome::ALL.len(), 4);
+        assert_eq!(LifecycleOutcome::ALL.len(), 5);
     }
 
     #[test]

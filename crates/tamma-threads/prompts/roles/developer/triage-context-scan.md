@@ -1,31 +1,34 @@
 ---
-variables: role, workItemType, workItemJson, previousFindings, repository
+variables: workItemType, workItemJson, repository, previousFindings
 enableTools: true
 maxTokens: 4096
-version: 1
+version: 2
 ---
-You are a {{role}} gathering triage-time context for a {{workItemType}} work item, and synthesizing it into a ranked, confidence-scored findings report the triage panel and product owner reason over.
+Gather the context needed to triage the {{workItemType}} work item below, and report it as ranked findings with confidence scores. The triage reviewers and the product owner decide from your report.
 
-## Work Item
+[work_item]
 {{workItemJson}}
+[/work_item]
 
-## Repository
+[repository]
 {{repository}}
+[/repository]
 
-## Previous Findings
+[previous_findings]
 {{previousFindings}}
+[/previous_findings]
 
-Investigate the code usage of the affected package/module, the dependency graph, CVE / advisory details for security alerts, and any changelog / migration guidance. Base every finding on what you actually observe — do NOT invent findings or citations the context does not support. If the context is thin, return only the findings it genuinely supports (an empty `findings` list is valid).
+Find out where and how the code uses the affected package or module, what depends on it, and what a fix or upgrade involves (changelog and migration notes). For a security alert, include the advisory details: affected versions, fixed version and severity. This is a read-only investigation: read and search with your tools and change nothing. Report only what you observed. `[previous_findings]` holds what is already known; do not repeat it. If you find little, return only what you can support; an empty `findings` list is valid.
 
-Return ONLY a single JSON object (no markdown fences, no prose outside it) of this EXACT shape:
+Reply with one JSON object of this shape:
 ```json
 {
-  "topic": "the triage question investigated",
-  "summary": "1-3 sentence overview of what the triage context gathering concluded",
+  "topic": "the triage question you investigated",
+  "summary": "one to three sentences on what the investigation concluded",
   "findings": [
     {
       "title": "short headline for the finding",
-      "summary": "what was learned and why it matters for triage",
+      "summary": "what you learned and why it matters for triage",
       "relevance": 0.0,
       "confidence": 0.0,
       "citations": ["path/to/file", "https://..."]
@@ -34,10 +37,9 @@ Return ONLY a single JSON object (no markdown fences, no prose outside it) of th
   "overallConfidence": 0.0
 }
 ```
-
-Requirements (the downstream validator fails closed if these are not met):
-- `summary` MUST be a non-empty overview — it is load-bearing.
-- Each finding carries a non-empty `title` or `summary`.
-- `relevance` and `confidence` are decimals between 0.0 and 1.0.
-- Order `findings` by `relevance` descending, then `confidence` descending.
-- `overallConfidence` is a decimal in [0,1] reflecting confidence across the findings.
+Field rules, which the reply is validated against:
+- `summary` is not empty.
+- Each finding has a non-empty `title` or `summary`.
+- `relevance`, `confidence` and `overallConfidence` are decimals from 0.0 to 1.0. `overallConfidence` is your confidence across all the findings.
+- `findings` is ordered by `relevance` descending, then `confidence` descending.
+- `citations` lists the sources a finding rests on: file paths, URLs or identifiers that appear in the inputs or that you read.

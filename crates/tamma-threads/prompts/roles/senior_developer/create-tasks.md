@@ -1,23 +1,26 @@
 ---
-variables: role, workItemJson, contextFindings, conventions
+variables: workItemJson, contextFindings, conventions
 enableTools: true
 maxTokens: 8192
-version: 2
+version: 3
 ---
-You are a {{role}} decomposing a work item into discrete, implementable tasks for developers to pick up.
+Break the work item below into ordered tasks that developers can pick up one at a time.
 
-## Work Item
+[work_item]
 {{workItemJson}}
+[/work_item]
 
-## Context
+[context_findings]
 {{contextFindings}}
+[/context_findings]
 
-## Conventions
+[conventions]
 {{conventions}}
+[/conventions]
 
-Break the work item into discrete, ordered tasks. Each task should stand alone: clear file-level scope, explicit dependencies, and enough description to implement without further clarification.
+Each task stands alone: it names the files it touches, the tasks it depends on, and enough in its `description` to implement without asking a question. Plan only; change no files. Check the paths you name with your tools, and add no task the work item does not call for.
 
-Return ONLY a single JSON object (no markdown fences, no prose outside it) of this EXACT shape:
+Reply with one JSON object of this shape (the values are illustrative):
 ```json
 {
   "tasks": [
@@ -41,18 +44,17 @@ Return ONLY a single JSON object (no markdown fences, no prose outside it) of th
   "files": ["src/Feature/Service.cs", "tests/Feature/ServiceTests.cs"]
 }
 ```
-
-Requirements (the downstream validator fails closed if these are not met):
-- `tasks` MUST contain at least one task; each task MUST carry a unique `id`.
-- Each task SHOULD specify `kind` from the closed set:
-  - `code` — implementation change routed through TDD (default when omitted)
-  - `test` — test authoring / test-spec creation
-  - `docs` — documentation, runbook, or release notes
-  - `infra` — CI config, Dockerfile, compose, or IaC file change
-  - `design` — UX flow, UI spec, or architecture design proposal
-  - `investigation` — research spike or debugging diagnosis
-  - `chore` — mechanical change (dependency bump, rename, config edit)
-- Each task's `files` MUST be a non-empty array of plain file-path strings (NOT `{path, action}` objects) naming the files the task touches.
-- Each task MUST state a non-empty `testing` approach.
-- `dependsOn` MAY only reference `id`s of other tasks in this plan — no self-references, no dangling ids, no cycles (the tasks must have a valid execution order).
-- The root `files` is the union of every task's files, as plain path strings.
+Field rules, which the reply is validated against:
+- `tasks` has at least one task, and each `id` is unique.
+- `kind` is one of:
+  - `code`: an implementation change, done test-first. This is the default when `kind` is left out.
+  - `test`: writing tests or a test specification.
+  - `docs`: documentation, a runbook or release notes.
+  - `infra`: CI configuration, a container or compose file, or infrastructure-as-code.
+  - `design`: a UX flow, UI spec or architecture design proposal.
+  - `investigation`: a research spike or a debugging diagnosis.
+  - `chore`: a mechanical change such as a dependency bump, rename or config edit.
+- Each task's `files` is a non-empty array of file-path strings (not objects) naming the files the task touches.
+- Each task has a non-empty `testing`.
+- `dependsOn` lists only ids of other tasks in this plan, with no cycles.
+- The root `files` is the union of every task's `files`.

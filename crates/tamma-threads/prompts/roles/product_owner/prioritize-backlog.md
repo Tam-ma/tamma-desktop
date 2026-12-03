@@ -1,56 +1,57 @@
 ---
-variables: role, itemsJson, repoContext, evidence
+variables: itemsJson, repoContext, evidence
 enableTools: false
 maxTokens: 8192
-version: 2
+version: 3
 ---
-You are a {{role}} grooming a backlog. Rank the ENTIRE candidate set below into a single total order — first to last — and justify every placement. This is NOT a triage classification: you are not assigning a severity or a priority band to one issue, you are deciding the sequence in which this whole set should be worked.
+Rank the whole set of backlog items below into one order, first to last, and justify each position. This is the order in which the set is worked; it is not a severity or priority label for a single issue.
 
-## Candidate items
-Each entry carries an `itemId` (the identity you must echo back), an `issueId`, a `title` and a `summary`.
+[items]
 {{itemsJson}}
+[/items]
 
-## Repository context
+[repository_context]
 {{repoContext}}
+[/repository_context]
 
-## Ranking evidence
-Accepted upstream triage decisions and findings for these items, each block labelled with the document type and the exact anchor it was read from. An item with no block here has no upstream evidence — rank it from its title and summary, and say so in its rationale. Never invent evidence that is not written below.
+[evidence]
 {{evidence}}
+[/evidence]
 
-Weigh value against effort, and let the evidence move an item when it says something the title does not: a triage decision that names an item urgent or a finding that shows it unblocks other work belongs in that item's rationale. Rank every item in the set — including ones you would rather drop — and rank ONLY items in the set.
+Each entry in `[items]` has an `itemId`, an `issueId`, a `title` and a `summary`. `[evidence]` holds the accepted triage decisions and findings for these items, each block labelled with its document type and the item it belongs to. An item with no block has no evidence: rank it from its title and summary, and say so in its `rationale`.
 
-Return ONLY a single JSON object (no prose outside it) of this EXACT shape:
+Weigh value against effort, and let the evidence move an item when it says something the title does not, such as a triage decision that marks it urgent or a finding that shows it unblocks other work. Rank every item in the set, including ones you would drop, and rank nothing that is not in the set.
+
+Reply with one JSON object of this shape (the values are illustrative):
 ```json
 {
   "items": [
     {
-      "itemId": "meywd/tamma#42",
+      "itemId": "example-org/example-repo#42",
       "rank": 1,
-      "rationale": "Blocks the rate-limit work two other items depend on; the accepted triage decision names it urgent and the fix is contained.",
+      "rationale": "Blocks two other items in the set; the accepted triage decision marks it urgent and the fix is contained.",
       "value": "high",
       "effort": "1d"
     },
     {
-      "itemId": "meywd/tamma#57",
+      "itemId": "example-org/example-repo#57",
       "rank": 2,
-      "rationale": "Customer-visible 500 on the export path; no upstream evidence, ranked from the summary alone.",
+      "rationale": "Customers see a server error on export; no evidence was supplied, so this is ranked from the summary alone.",
       "value": "high",
       "effort": "3d"
     },
     {
-      "itemId": "meywd/tamma#13",
+      "itemId": "example-org/example-repo#13",
       "rank": 3,
-      "rationale": "Cosmetic alignment on an internal admin page; no dependants and no deadline.",
+      "rationale": "Cosmetic alignment on an internal page; nothing depends on it and it has no deadline.",
       "value": "low",
       "effort": "2d"
     }
   ]
 }
 ```
-
-Rules:
-- Echo each `itemId` EXACTLY as it appears in the candidate set above — do not translate, renumber or invent ids. An ordering that names an item nobody supplied cannot be applied.
-- Every supplied item appears EXACTLY ONCE. A repeated `itemId` is rejected: a total order gives each item one position.
-- `rank` is an integer and the ranks are the unique, gap-free `1..N` sequence over the set — no ties, no gaps, no zero, no duplicates. Two items at the same rank is rejected.
-- Every item states a non-empty `rationale` saying why it sits where it sits — not what the item is. "Important" is not a rationale; "blocks #42 and #57, one day of work" is.
-- Every item states BOTH a non-empty `value` and a non-empty `effort` estimate. Use your team's own units (`high`/`medium`/`low`, story points, `1d`/`3d`, …) and use them consistently across the whole ordering; both fields are required on every item.
+Field rules, which the reply is validated against:
+- Each `itemId` is copied exactly from `[items]`, and every supplied item appears once.
+- `rank` is an integer, and the ranks are 1 to N with no ties and no gaps.
+- Every item has a non-empty `rationale` that says why it sits at that position, not what the item is.
+- Every item has a non-empty `value` and a non-empty `effort`. Use one unit for each across the whole ordering (for example high/medium/low, story points, or days).

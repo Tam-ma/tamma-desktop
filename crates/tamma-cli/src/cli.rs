@@ -161,6 +161,8 @@ Exit codes:
   4   bad seat token or Fast-decisions key
   13  network error (the key could not be checked)
   14  OS keychain unavailable
+  3   the project's Tamma settings have errors (jev-reasoning on)
+  6   no project has that id (jev-reasoning)
   2   usage error, including a secret given on the command line
   5   daemon unavailable";
 
@@ -237,6 +239,17 @@ pub enum UnattendedAction {
     /// Accept the Tamma AI cloud workflow notice (workflow consent).
     #[command(after_help = UNATTENDED_EXIT_CODES)]
     WorkflowConsent,
+    /// Let a project's Tamma ask Jev (Fast decisions) while it reasons, as the switch in
+    /// Tamma Desktop's Settings → Projects does. Jev still answers only with Fast-decisions
+    /// consent and a key.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    JevReasoning {
+        /// The project's id (`tamma project add <path>` prints it).
+        #[arg(long, value_name = "ID")]
+        project: String,
+        #[arg(value_enum, value_name = "on|off")]
+        state: OnOff,
+    },
     /// List or answer what is waiting for a person: tool approvals and workflow gates (push,
     /// pull request, merge). Also after runs have started.
     #[command(after_help = UNATTENDED_EXIT_CODES)]

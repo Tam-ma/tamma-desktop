@@ -513,6 +513,16 @@ export class DaemonStore {
     return id ? { instance_id: id, model: s(first["model"]) } : null;
   }
 
+  /** Whether the project's Tamma may ask Jev while it reasons (`project.jev_reasoning`). */
+  async projectJevReasoning(projectId: string): Promise<boolean> {
+    return b(obj(await this.call({ op: "project_jev_reasoning_get", project_id: projectId }))["enabled"]);
+  }
+
+  /** Turns it on or off; returns the value now in effect. Consent and a key are still needed. */
+  async setProjectJevReasoning(projectId: string, enabled: boolean): Promise<boolean> {
+    return b(obj(await this.call({ op: "project_jev_reasoning_set", project_id: projectId, enabled }))["enabled"]);
+  }
+
   /**
    * Choose the project's own Tamma model (null = follow the global order). The chosen
    * model goes first; the global order follows it so running out still falls back.

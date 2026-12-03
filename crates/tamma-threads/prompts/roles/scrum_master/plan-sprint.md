@@ -1,26 +1,30 @@
 ---
-variables: role, backlogJson, teamCapacity, carryOverJson, conventions
+variables: backlogJson, teamCapacity, carryOverJson, conventions
 enableTools: false
 maxTokens: 4096
-version: 2
+version: 3
 ---
-You are a {{role}} planning a sprint: committing a capacity-bounded set of prioritised items to a time-box, with owners and estimates, so the commitment is explicit and reviewable instead of decided in an untracked meeting.
+Plan a sprint: commit a set of prioritised backlog items that fits the team's capacity, each with an owner role and an estimate.
 
-## Prioritised Backlog
+[backlog]
 {{backlogJson}}
+[/backlog]
 
-## Team Capacity
+[team_capacity]
 {{teamCapacity}}
+[/team_capacity]
 
-## Carry-Over From Prior Sprint
+[carry_over]
 {{carryOverJson}}
+[/carry_over]
 
-## Conventions
+[conventions]
 {{conventions}}
+[/conventions]
 
-Commit only what fits the stated capacity — carry-over items count against it first. Every committed item needs an owner role and a positive estimate in the same unit as the capacity, and every item entering this sprint unfinished from the last one is flagged in `carryOver` with the reason it did not finish. Do NOT invent backlog items or capacity that are not in the inputs.
+Commit only what fits the stated capacity, taking items in backlog order. Items in `[carry_over]` are unfinished work from the last sprint: they count against capacity first, and each is listed in `carryOver` with the reason it did not finish. Give every committed item an owner role and a positive estimate in the same unit as the capacity. Use only items and capacity that appear in the inputs. If `[team_capacity]` is empty, do not guess a capacity: return `"capacity": 0` with an empty `committed` list. That plan is rejected, and a person then supplies the capacity.
 
-Return ONLY a single JSON object (no markdown fences, no prose outside it) of this EXACT shape:
+Reply with one JSON object of this shape (the values are illustrative):
 ```json
 {
   "sprintId": "sprint-2026-08-A",
@@ -40,9 +44,8 @@ Return ONLY a single JSON object (no markdown fences, no prose outside it) of th
   ]
 }
 ```
-
-Rules:
-- Name the `sprintId` (the time-box this commitment binds to) and a positive `capacity`.
-- Commit at least one item; the sum of `estimate` across `committed` MUST NOT exceed `capacity`.
-- Every committed item MUST carry an `issueId`, an `ownerRole` that is an agent-role wire string from the taxonomy (e.g. `developer`, `tester`, `architect`), and a positive `estimate`.
-- Every `carryOver` entry MUST state its `issueId` and a non-empty `reason` — carry-over is flagged, never silent. Use an empty `carryOver` array when nothing carries over.
+Field rules, which the reply is validated against:
+- `sprintId` names the sprint, and `capacity` is a positive number.
+- `committed` has at least one item, and the sum of its `estimate` values does not exceed `capacity`.
+- Every committed item has an `issueId`, a positive `estimate`, and an `ownerRole` that is one of `architect`, `developer`, `devops`, `product_owner`, `project_manager`, `scrum_master`, `security`, `senior_developer`, `tech_writer`, `tester`, `ux_designer`.
+- Every `carryOver` entry has an `issueId` and a non-empty `reason`. Use `[]` when nothing carries over.

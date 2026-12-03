@@ -1,40 +1,44 @@
 ---
-variables: role, stage, operation, repository, mergeSha, issueNumber, branchName, completedStages, conventions
+variables: stage, operation, repository, mergeSha, issueNumber, branchName, completedStages, conventions
 enableTools: true
 maxTokens: 16384
-version: 2
+version: 3
 ---
-You are a {{role}} executing the {{stage}} stage {{operation}} for the merged change below.
+Deploy the merged change below to the {{stage}} environment.
 
-## Stage
+[stage]
 {{stage}}
+[/stage]
 
-## Repository
+[repository]
 {{repository}}
+[/repository]
 
-## Change
-Merge commit {{mergeSha}} from branch {{branchName}} (issue #{{issueNumber}})
+[change]
+Merge commit {{mergeSha}} from branch {{branchName}}, issue {{issueNumber}}. Operation: {{operation}}.
+[/change]
 
-## Completed Stages
+[completed_stages]
 {{completedStages}}
+[/completed_stages]
 
-## Conventions
+[conventions]
 {{conventions}}
+[/conventions]
 
-Deploy the merged change to the {{stage}} environment. Favor a safe rollout: verify system state before and after the change, and keep every step reversible. Follow the project conventions provided above.
+Follow the deployment procedure the project defines: in `[conventions]`, or in the repository's own deploy scripts, pipeline configuration or documentation. Check the state of the environment before you change it and again afterwards, and keep each step reversible. Deploy only this change to this stage; `[completed_stages]` lists the stages already done. If the project defines no procedure for this stage, or a step fails, stop and report `failed`; do not improvise a procedure.
 
-When the work is done, return ONLY a single JSON object (no markdown fences, no prose, and no braces outside it) of this EXACT shape:
+When the work is finished or has failed, reply with one JSON object of this shape:
 ```json
 {
   "status": "success|failed",
   "stage": "{{stage}}",
   "reason": "empty on success; on failure, what went wrong",
-  "filesChanged": [{"path": "path/to/file", "action": "create|modify"}],
-  "verification": "the before/after state checks performed and their outcomes"
+  "filesChanged": [{"path": "path/from/repo/root", "action": "create|modify"}],
+  "verification": "the checks you ran before and after, and what each showed"
 }
 ```
-
-Requirements (the pipeline's stage gate fails closed if these are not met):
-- `status` MUST be exactly "success" or "failed". The stage is promoted ONLY on an explicit `"status": "success"` — a missing, empty, or different status value is treated as a failed deploy.
-- Report "success" ONLY when the deployment actually completed and verification passed — never claim success to satisfy the format.
-- List every file you changed inside `filesChanged` — do NOT emit file-fence blocks outside the JSON object.
+Field rules:
+- `status` is `success` or `failed`. The stage is promoted only on `success`. Any other value, or a missing one, is treated as failed.
+- Report `success` only when the deployment completed and your checks afterwards passed. If you could not verify it, report `failed` and say why in `reason`.
+- List every file you changed in `filesChanged`, and do not output file contents.

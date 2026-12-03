@@ -1,26 +1,29 @@
 ---
-variables: role, workItemJson, findings, conventions
+variables: workItemJson, findings, conventions
 enableTools: false
 maxTokens: 4096
-version: 2
+version: 3
 ---
-You are a {{role}} decomposing a complex issue into an ORDERED set of smaller, independently implementable sub-tasks so the team can deliver it incrementally with continuous integration.
+Break the issue below into an ordered set of smaller sub-tasks that can each be implemented and merged on their own.
 
-## Issue / Work Item
+[work_item]
 {{workItemJson}}
+[/work_item]
 
-## Gathered Context (codebase / prior art)
+[gathered_context]
 {{findings}}
+[/gathered_context]
 
-## Conventions
+[conventions]
 {{conventions}}
+[/conventions]
 
-Break the work into sub-tasks each sized between 2 and 8 hours INCLUSIVE (a hard limit — estimates outside it are rejected) with a clear definition of done; together the sub-tasks must fully deliver the parent issue's intent. Base the breakdown on the issue and context provided — do NOT invent scope the issue does not call for, and do NOT fabricate dependencies. Only reference sub-task ids you actually define.
+Size each sub-task between 2 and 8 hours, and give each a definition of done. Together the sub-tasks deliver what the issue asks for and nothing more. Take scope and dependencies from the issue and the context; a dependency exists only when one sub-task cannot start before another is finished.
 
-Return ONLY a single JSON object (no markdown fences, no prose outside it) of this EXACT shape:
+Reply with one JSON object of this shape (the values are illustrative):
 ```json
 {
-  "summary": "1-3 sentence overview of the breakdown and how it preserves the issue's intent",
+  "summary": "one to three sentences on the breakdown and how it covers what the issue asks for",
   "subtasks": [
     {
       "id": "ST-1",
@@ -43,11 +46,10 @@ Return ONLY a single JSON object (no markdown fences, no prose outside it) of th
   ]
 }
 ```
-
-Requirements (the downstream parser fails closed if these are not met):
-- `summary` MUST be a non-empty overview — it is load-bearing (it records intent preservation).
-- `subtasks` MUST contain at least one sub-task; each MUST carry a non-empty `id` and at least a `title` or `description`.
-- `id`s MUST be unique within the decomposition.
-- `estimateHours` MUST be a number between 2 and 8 inclusive (values outside fail validation); `complexity` is one of `low`, `medium`, `high`.
-- Every entry in `dependsOn` MUST be the `id` of another sub-task in this decomposition (no self-references, no dangling ids).
-- Order `subtasks` so each sub-task's prerequisites appear before it.
+Field rules, which the reply is validated against:
+- `summary` is not empty.
+- `subtasks` has at least one entry. Each has a unique, non-empty `id` and a `title` or `description`.
+- `estimateHours` is a number from 2 to 8 inclusive. Split a sub-task that needs more than 8 hours, and merge one that needs less than 2 into a neighbour.
+- `complexity` is `low`, `medium` or `high`.
+- Every entry in `dependsOn` is the `id` of another sub-task in this reply.
+- `subtasks` is ordered so that each sub-task comes after the ones it depends on.

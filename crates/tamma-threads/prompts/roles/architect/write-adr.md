@@ -1,44 +1,44 @@
 ---
-variables: role, workItemJson, findings, audience
+variables: workItemJson, findings, audience
 enableTools: false
-maxTokens: 2048
-version: 2
+maxTokens: 4096
+version: 3
 ---
-You are a {{role}} writing an Architecture Decision Record (ADR): the durable record of ONE significant technical decision — what was decided, why, what it costs, and what was rejected — so the reasoning survives the people who made it.
+Write an Architecture Decision Record (ADR) for the one significant technical decision the inputs describe: what was decided, why, what it costs, and what was rejected.
 
-## Work Item
+[work_item]
 {{workItemJson}}
+[/work_item]
 
-## Decision Context (accepted design and findings, when they exist)
+[decision_context]
 {{findings}}
+[/decision_context]
 
-## Target Audience
+[audience]
 {{audience}}
+[/audience]
 
-Record the decision that was actually made, from the evidence above. State it in the past tense and in the active voice ("we chose X"), not as a proposal. Name the alternatives that were genuinely considered and say plainly why each was not chosen — an ADR with no rejected alternative is a summary, not a decision record. Name the consequences you accept, including the bad ones; an ADR that lists only benefits is not trusted. Do NOT invent context, alternatives or consequences that the inputs do not support.
+Record the decision that was made, as the inputs show it. Write it in the past tense and the active voice ("we chose X"), not as a proposal. Name each alternative that was considered and the concrete reason it was not chosen. Name the consequences that were accepted, including the costs. Take context, alternatives and consequences only from the inputs; if the inputs do not show a decision, or show no rejected alternative, say that in the body instead of inventing one.
 
-The ADR is a prose document (Story 41-1c): reply with ONLY a JSON object of the shape below. `kind` is always `adr`; `audience` is the Target Audience above and must be exactly one of `engineering`, `developer`, `user`, `ops`, `stakeholder`, `team` (normally `engineering`); `body` is the full ADR as free markdown — the section convention below is guidance, not a validated schema.
+The `body` is markdown. This section layout is the convention; it is not validated:
+- `## Context`: the problem, the constraints, and what the inputs establish.
+- `## Decision`: the decision in one or two sentences, in the past tense.
+- `## Alternatives considered`: each alternative and why it was rejected.
+- `## Consequences`: what the decision makes easier, what it makes harder, and what it commits the team to.
 
-Body convention (recommended, not enforced):
-- `## Context` — the forces at play: the problem, the constraints, and what the evidence above establishes.
-- `## Decision` — the decision itself, in one or two sentences, in the past tense.
-- `## Alternatives considered` — each alternative and the concrete reason it was rejected.
-- `## Consequences` — what this makes easier, what it makes harder, and what it commits us to.
+Keep the body under 500 words and specific to this decision.
 
-Keep the body under 500 words. Prefer the specific over the general; a consequence nobody would argue with is not worth writing down.
-
+Reply with one JSON object of this shape (the values are illustrative):
 ```json
 {
   "kind": "adr",
   "audience": "engineering",
-  "title": "ADR: scope the prose lifecycle by producer, not by document type",
-  "body": "## Context\nSeven Epic 41 workflows produce prose for the same issue, and the store's latest-accepted read scopes by (issueId, documentType) with no producer filter — so a roadmap and an ADR written for one issue are indistinguishable to a re-entry.\n\n## Decision\nWe scoped each prose binding's lifecycle on a producer-suffixed issue id (`{issueId}#adr`), reusing the mechanism the two plan producers already use.\n\n## Alternatives considered\n- A distinct document type per prose kind: rejected — ten kinds would mean ten registrations and ten validators for one unvalidated body.\n- A `kind` filter on the store read: the right long-term fix, but it changes a shared read path that six landed workflows depend on, so it is filed rather than taken here.\n\n## Consequences\nEach prose producer's re-entry and latest-accepted slice is isolated with no schema change. The cost is that a consumer wanting \"the ADR for this issue\" must know the scope suffix, and the underlying store gap stays open until the filter lands."
+  "title": "ADR: store report exports as files, not database rows",
+  "body": "## Context\nReport exports reached 200 MB and were stored as rows in the main database, which slowed backups.\n\n## Decision\nWe moved export payloads to object storage and kept only a reference row in the database.\n\n## Alternatives considered\n- A separate database for exports: rejected because it adds a second system to back up and still stores large payloads as rows.\n- Compressing the rows in place: rejected because the largest exports were already compressed.\n\n## Consequences\nBackups are smaller and faster. Downloading an export now depends on object storage being reachable, and deleting an export takes two steps."
 }
 ```
-
-Rules:
-- `kind` MUST be exactly `adr`.
-- `audience` MUST be exactly one value from the closed set above, lowercase as written. An unknown audience is rejected — it is not normalised to a default.
-- `title` is REQUIRED and non-empty. Name the decision, not the issue.
-- `body` is REQUIRED and must not be empty or whitespace-only. Its CONTENT is unvalidated markdown: headings, ordering and structure are yours, and the convention above is a convention.
-- Return the JSON object and nothing else — no markdown fence around it, no commentary before or after.
+Field rules, which the reply is validated against:
+- `kind` is `adr`.
+- `audience` is one of `engineering`, `developer`, `user`, `ops`, `stakeholder`, `team`, in lowercase. Use the value in `[audience]`; when it is empty, use `engineering`.
+- `title` is not empty and names the decision, not the work item.
+- `body` is not empty.
