@@ -506,14 +506,63 @@ fn read_alias(nvm: &Path, name: &str) -> Option<String> {
 /// (Tamma's data folder with its worktrees), no `node_modules` folder (a project's own
 /// programs), and not a folder anyone can write to (such as `/tmp`).
 pub fn usable_entry(entry: &Path, excluded: &[PathBuf]) -> bool {
-    entry.is_absolute()
-        && !in_node_modules(entry)
-        && !std::fs::canonicalize(entry).is_ok_and(|real| in_node_modules(&real))
-        && !entry
+    if !entry.is_absolute()
+        || in_node_modules(entry)
+        || entry
             .components()
             .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-        && !inside_any(entry, excluded)
-        && !anyone_can_write(entry)
+    {
+        return false;
+    }
+    let facts = folder_facts(entry);
+    !facts.real.as_deref().is_some_and(in_node_modules)
+        && !inside_any_with(entry, facts.real.as_deref(), excluded)
+        && !facts.writable_by_others
+}
+
+/// How long what [`folder_facts`] found about a folder is reused. Every lookup and every
+/// process Tamma starts checks each `PATH` folder; on Windows each check opens the folder
+/// twice (its real path, its access list).
+const FOLDER_FACTS_AGE: Duration = Duration::from_secs(10);
+
+/// What the checks in [`usable_entry`] read from the file system about one folder.
+#[derive(Debug, Clone)]
+struct FolderFacts {
+    real: Option<PathBuf>,
+    writable_by_others: bool,
+}
+
+/// [`FolderFacts`] for `dir`, read again when older than [`FOLDER_FACTS_AGE`].
+fn folder_facts(dir: &Path) -> FolderFacts {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::Instant;
+    static CACHE: Mutex<Option<HashMap<PathBuf, (Instant, FolderFacts)>>> = Mutex::new(None);
+    if let Some((at, facts)) = CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|c| c.get(dir))
+    {
+        if at.elapsed() < FOLDER_FACTS_AGE {
+            return facts.clone();
+        }
+    }
+    // Read without the lock: a slow folder never holds up the others.
+    let facts = FolderFacts {
+        real: std::fs::canonicalize(dir).ok(),
+        writable_by_others: anyone_can_write(dir),
+    };
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = cache.get_or_insert_with(HashMap::new);
+    if cache.len() >= 4096 {
+        cache.retain(|_, (at, _)| at.elapsed() < FOLDER_FACTS_AGE);
+        if cache.len() >= 4096 {
+            cache.clear();
+        }
+    }
+    cache.insert(dir.to_path_buf(), (Instant::now(), facts.clone()));
+    facts
 }
 
 /// Whether `path` has a `node_modules` folder in it (case ignored: Windows and macOS ignore it).
@@ -527,7 +576,7 @@ fn in_node_modules(path: &Path) -> bool {
 /// or on Windows its access list lets Everyone, Users or Authenticated Users add files): such a
 /// folder is never searched ([`usable_entry`]).
 pub fn writable_by_others(dir: &Path) -> bool {
-    anyone_can_write(dir)
+    folder_facts(dir).writable_by_others
 }
 
 /// Whether `path`, as written or with its links resolved, is inside one of `roots` (each also
@@ -536,10 +585,14 @@ pub fn inside_any(path: &Path, roots: &[PathBuf]) -> bool {
     if roots.is_empty() {
         return false;
     }
-    let real = std::fs::canonicalize(path).ok();
+    inside_any_with(path, std::fs::canonicalize(path).ok().as_deref(), roots)
+}
+
+/// [`inside_any`] with `path`'s real path already read (the roots' come from [`folder_facts`]).
+fn inside_any_with(path: &Path, real: Option<&Path>, roots: &[PathBuf]) -> bool {
     roots.iter().any(|root| {
-        let real_root = std::fs::canonicalize(root).ok();
-        [Some(path), real.as_deref()]
+        let real_root = folder_facts(root).real;
+        [Some(path), real]
             .into_iter()
             .flatten()
             .any(|p| p.starts_with(root) || real_root.as_ref().is_some_and(|r| p.starts_with(r)))
@@ -1062,10 +1115,11 @@ impl ToolPathCache {
         }
     }
 
-    /// Merges again with the last login-shell `PATH`, without running the shell (the registry,
-    /// on Windows, is read again: that is quick): picks up an install folder created since, or a
-    /// `Path` an installer just changed, at once. Never waits: when a read is in progress, does
-    /// nothing. Returns whether the `PATH` changed.
+    /// Merges again with the last login-shell (or registry) `PATH`, without reading it again:
+    /// picks up an install folder created since, at once. The registry is read by
+    /// [`Self::refresh`] (Settings, Check again, `WM_SETTINGCHANGE`, and in the background after
+    /// this). Never waits: when a read is in progress, does nothing. Returns whether the `PATH`
+    /// changed.
     pub fn quick_refresh(&self) -> bool {
         let Ok(mut last) = self.last.try_lock() else {
             return false;
@@ -1073,11 +1127,7 @@ impl ToolPathCache {
         let Some((at, old)) = last.as_ref() else {
             return false;
         };
-        let live = if self.resolver.registry.is_some() {
-            self.resolver.read_live()
-        } else {
-            old.login_shell.clone()
-        };
+        let live = old.login_shell.clone();
         let entries = self.resolver.merged(&live);
         if entries == old.entries {
             return false;
@@ -1758,19 +1808,20 @@ mod windows_tests {
             .unwrap()
             .contains(&*new.display().to_string()));
 
-        // A missing tool reads the registry again at once, without waiting.
+        // A missing tool merges again without reading the registry; the next refresh reads it.
         reg.set(
             EnvScope::User,
             "TAMMA_TEST_TOOLS",
             &root.join("moved").display().to_string(),
             false,
         );
-        assert!(cache.quick_refresh());
+        assert!(!cache.quick_refresh());
+        std::thread::sleep(MIN_REREAD);
+        assert!(cache.refresh(Duration::ZERO).changed);
         assert!(cache
             .current()
             .unwrap()
             .contains(&*root.join(r"moved\bin").display().to_string()));
-        assert!(!cache.quick_refresh());
     }
 
     fn with_acl(dir: &Path, sddl: &str) {
