@@ -796,9 +796,13 @@ impl Workflows {
                     let kind = w.kind.clone();
                     row.wait = Some(w);
                     // A server run's wait is answered by the person only: automation approves
-                    // local runs, never a Tamma AI wait.
+                    // local runs, never a Tamma AI wait, and never a document written on
+                    // assumptions in place of the person's answers (unless they chose to skip).
+                    let on_assumptions = row.assumed
+                        && data.assumption_reason.as_deref() != Some("user_skipped");
                     let automated = row.engine == "local"
                         && row.stage == APPROVE
+                        && !on_assumptions
                         && crate::policy::decide(tx, &DocumentTypeKey::AcceptanceCriteria.action_key())?.automated;
                     if fresh {
                         event(tx, "REQUIREMENTS.RUN.WAITING", &row, json!({"waitId": wait_id, "kind": kind, "questions": questions, "automated": automated}))?;
@@ -810,6 +814,8 @@ impl Workflows {
                             }
                         } else if automated {
                             "Tamma wrote the requirements; your automation level approves them.".into()
+                        } else if on_assumptions {
+                            "Tamma wrote the requirements on assumptions where questions went unanswered. Check the assumptions, then approve them or ask for a change.".into()
                         } else {
                             "Tamma wrote the requirements. Approve them or ask for a change.".into()
                         };

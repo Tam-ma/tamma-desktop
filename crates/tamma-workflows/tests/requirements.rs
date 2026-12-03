@@ -549,6 +549,93 @@ fn the_round_cap_writes_the_document_on_stated_assumptions() {
         .contains("The question rounds ran out"));
 }
 
+/// Replay of a run that went to planning without asking anything: the assessment scored the
+/// request below the threshold while listing open decisions that change the tested
+/// behaviour. Those decisions now wait for the person as questions, even at the highest
+/// automation level, and only the person can answer them.
+#[test]
+fn decisions_that_change_the_tested_behaviour_go_to_the_person_at_any_automation_level() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 100);
+    model.push(
+        "assess",
+        json!({"score": 0.3, "confidence": 0.7, "rationale": "Mostly clear.", "ambiguities": [
+            {"type": "missing", "description": "The rounding rule is not given.", "severity": "high",
+             "recommendation": "Decide how converted amounts are rounded."},
+            {"type": "implicit", "description": "Whether parts must add up to the total.", "severity": "medium",
+             "recommendation": "Decide how parts are kept equal to the total."},
+            {"type": "vague", "description": "The label wording.", "severity": "low",
+             "recommendation": "Pick a label."}
+        ]}),
+    );
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [
+            {"text": "How are converted amounts rounded?", "options": ["Half up to the cent"]},
+            {"text": "How do parts stay equal to the total?", "options": ["Largest remainder"]}
+        ]}),
+    );
+    let (work, run) = start(&wf, "Let people export invoices");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["wait"]["questions"].as_array().unwrap().len(), 2);
+    assert_eq!(work_status(&wf, &work), "waiting");
+    assert!(h.agent.calls().is_empty(), "nothing is planned on a guess");
+    assert!(model
+        .last_prompt("ask")
+        .contains("Decide how converted amounts are rounded."));
+    // An agent cannot answer for the person.
+    let wait_id = r["wait"]["wait_id"].clone();
+    let by_agent = wf.requirements_respond(
+        json!({"run_id": run, "wait_id": wait_id, "choice": "answer",
+               "answers": [{"question_id": "r1q1", "answer": "Half up"}]}),
+        "agent:orchestrator",
+    );
+    assert!(by_agent.is_err(), "{by_agent:?}");
+    // The person's answers settle them; the document is written from the answers, not on
+    // assumptions, so the automation level may approve it.
+    answer_all(
+        &wf,
+        &run,
+        "Half up to the cent; the last part takes the remainder",
+    );
+    let r = get(&wf, &run);
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["assumed"], false);
+    assert!(model
+        .last_prompt("write")
+        .contains("Answer: Half up to the cent; the last part takes the remainder"));
+}
+
+/// A document written on assumptions in place of unanswered questions waits for the person
+/// even when the automation level would approve it.
+#[test]
+fn automation_does_not_approve_requirements_written_on_assumptions() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 1);
+    set_dial(&wf, 100);
+    model.push("assess", vague());
+    model.push(
+        "incorporate",
+        json!({"phase": "resolution", "clarifiedRequirement": "Admins export.",
+        "remainingAmbiguities": ["Should exports include archived invoices?"], "resolved": false}),
+    );
+    model.push("assess", vague());
+    let (work, run) = start(&wf, "Let people export invoices");
+    answer_all(&wf, &run, "Admins");
+    let r = get(&wf, &run);
+    assert_eq!(r["assumption_reason"], "round_cap", "{r}");
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "the person approves: {r}");
+    assert_eq!(work_status(&wf, &work), "waiting");
+    respond(&wf, &run, "approve");
+    assert_eq!(get(&wf, &run)["status"], "completed");
+}
+
 #[test]
 fn restart_at_each_waiting_step_resumes_the_same_step_questions_and_thread() {
     for with_brain in [false, true] {
