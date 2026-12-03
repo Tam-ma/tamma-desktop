@@ -293,7 +293,9 @@ fn next_step_for(failure: &Check, open_review_comments: usize) -> Value {
             };
             json!({"action": "address_review", "label": label})
         }
-        "tests_on_base" => json!({"action": "rerun_tests", "label": "Re-run tests"}),
+        "tests_on_base" | "tests_on_head" => {
+            json!({"action": "rerun_tests", "label": "Re-run tests"})
+        }
         "tests_kept" | "test_count" | "acceptance" | "run_command" => {
             json!({"action": "answer_decision", "label": "Answer decision"})
         }
@@ -872,12 +874,20 @@ impl Premerge {
 
     /// The not-done check as `hold` reads it.
     pub(crate) fn as_check(&self, audit_id: &str) -> Value {
+        let next_step = self
+            .checks
+            .iter()
+            .find(|c| !c.ok)
+            .map_or(Value::Null, |c| next_step_for(c, 0));
         json!({
             "verdict": "not_finished",
             "stage": "before_merge",
             "checks": self.checks,
             "audit_id": audit_id,
             "verification": self.wire,
+            "next_step": next_step,
+            "asked_items": [],
+            "summary": crate::done_gates::not_done_message(&self.failed()),
         })
     }
 }
@@ -1027,14 +1037,15 @@ impl Workflows {
         })
     }
 
-    /// Records a local `not_finished` completion verdict through [`DecisionModule`]
-    /// (`DecisionKind::Completion`) for a standalone Tamma AI run that did not complete.
-    /// Completed standalone runs have no project workflow or landed git artifact and return
-    /// `Ok(None)` so they are never falsely stamped `not_finished`.
+    /// Runs Tamma's own completion check on a standalone Tamma AI run (one a person started
+    /// from the Tamma AI panel) when it ends, and records the verdict through
+    /// [`DecisionModule`] (`DecisionKind::Completion`).
+    ///
+    /// The server saying `completed` is not evidence: such a run has no project workflow, no
+    /// local review, no verified tests and no landed change, so those checks fail and the run
+    /// is not done. A server-completed run that fails here also emits `WORKFLOW.RUN.NOT_DONE`
+    /// (check ids only), and `brain.run.status` reports it as `not_done`.
     pub fn standalone_completion(&self, run_id: &str, status: &str) -> Result<Option<Value>> {
-        if status == "completed" {
-            return Ok(None);
-        }
         let id = format!("brain-{run_id}");
         let now = self.now();
         self.tx(|conn| {
@@ -1049,10 +1060,15 @@ impl Workflows {
             {
                 return Ok(Some(serde_json::from_str(&raw)?));
             }
+            let server_completed = status == "completed";
             let checks = vec![
                 Check::new(
                     "end_state",
-                    Err(format!("Remote execution ended with status {status}.")),
+                    if server_completed {
+                        Ok(())
+                    } else {
+                        Err(format!("Remote execution ended with status {status}."))
+                    },
                 ),
                 Check::new(
                     "tasks",
@@ -1111,6 +1127,30 @@ impl Workflows {
                 Some(&tamma),
             );
             ev(EVENT, value.clone()).tag("workflowId", &id).emit(conn)?;
+            if server_completed {
+                let failed: Vec<String> = value["checks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|c| c["ok"] != true)
+                    .filter_map(|c| c["id"].as_str().map(str::to_owned))
+                    .collect();
+                ev(
+                    "WORKFLOW.RUN.NOT_DONE",
+                    json!({
+                        "workflow_id": id,
+                        "run_id": run_id,
+                        "project_id": crate::orc::DEFAULT_PROJECT,
+                        "status": "not_done",
+                        "server_status": status,
+                        "verdict": value["verdict"],
+                        "failed_checks": failed,
+                        "message": crate::done_gates::not_done_message(&failed),
+                    }),
+                )
+                .tag("workflowId", &id)
+                .emit(conn)?;
+            }
             Ok(Some(value))
         })
     }

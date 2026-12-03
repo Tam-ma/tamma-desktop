@@ -226,6 +226,20 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     wf.workflow_cancel(json!({"workflow_id": s["workflow_id"]}), "local:test")
         .unwrap();
 
+    // A check failing before merge starts the run's one automatic fix round.
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.runner.outcomes(&[false, true, false]);
+    let fixed = wf.workflow_start(json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-FIX", "project_id": "proj", "repo_path": repo_s, "test_command": ["make", "test"]}), "local:test").unwrap();
+    assert!(
+        h.events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.event_type == "WORKFLOW.RUN.FIXING"),
+        "{fixed}"
+    );
+
     // Failure + resume.
     drop(wf);
     let mut cfg = h.config();
@@ -455,20 +469,6 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
         Some(v) => std::env::set_var("GIT_CONFIG_GLOBAL", v),
         None => std::env::remove_var("GIT_CONFIG_GLOBAL"),
     }
-
-    // A check failing before merge starts the run's one automatic fix round.
-    wf.governance_dial_set(json!({"value": 100}), "local:test")
-        .unwrap();
-    h.runner.outcomes(&[false, true, false]);
-    let fixed = wf.workflow_start(json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-FIX", "project_id": "proj", "repo_path": repo_s, "test_command": ["make", "test"]}), "local:test").unwrap();
-    assert!(
-        h.events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|e| e.event_type == "WORKFLOW.RUN.FIXING"),
-        "{fixed}"
-    );
 
     // Repository check: a planted secret and folder never reach an event, only counts.
     std::fs::write(repo.join("CANARY_HYG_7Q.env"), "x").unwrap();

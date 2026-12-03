@@ -146,6 +146,12 @@ async fn reviewer_sees_user_messages_sent_after_plan_approval() {
                 "lint.js",
                 "if (require('fs').readFileSync('page.js','utf8').includes('FIXME')) throw Error('Remove FIXME');",
             ),
+            // The project's runner runs every `*.test.js`: the change adds a test file, never
+            // edits the command Tamma's own check runs.
+            (
+                "test.js",
+                "global.test = (name, fn) => fn();\nfor (const f of require('fs').readdirSync('.').filter((f) => f.endsWith('.test.js'))) require('./' + f);\n",
+            ),
         ],
     );
     // The person works on another branch, so landing on `main` moves only its ref.
@@ -157,7 +163,7 @@ async fn reviewer_sees_user_messages_sent_after_plan_approval() {
         home.dir.path(),
         "example",
         json!({"rules":[
-            {"match":"Write a failing regression test","wait_for_steer":true,"files":{"regression.test.js":"require('node:assert/strict').equal(require('./page')(25,10),3);"}},
+            {"match":"Write a failing regression test","wait_for_steer":true,"files":{"regression.test.js":"test('pageCount(25,10) returns three pages', () => {\n  require('node:assert/strict').equal(require('./page')(25,10),3);\n});\n"}},
             {"match":"Implement the plan and make","files":{"page.js":"module.exports = (n,s) => Math.ceil(n/s);"}},
             {"match":"Fix the diagnosed verification failure","files":{"page.js":"module.exports = (n,s) => Math.ceil(n/s);"}}
         ]}),
@@ -171,7 +177,7 @@ async fn reviewer_sees_user_messages_sent_after_plan_approval() {
         &mut c,
         "workflow.start",
         json!({"definition_id":"adl.issue-to-pr","project_id":"example","repo_path":repo,"wait":false,"base_ref":"main",
-               "test_command":["node","regression.test.js"],"lint_command":["node","lint.js"]}),
+               "test_command":["node","test.js"],"lint_command":["node","lint.js"]}),
     )
     .await;
     let id = started["workflow_id"].as_str().unwrap().to_owned();
@@ -264,7 +270,7 @@ async fn reviewer_sees_user_messages_sent_after_plan_approval() {
         "Local Developer <local@example.invalid>\nImplement single-flight refresh with backoff."
     );
     assert!(Command::new("node")
-        .arg("regression.test.js")
+        .arg("test.js")
         .current_dir(&repo)
         .status()
         .unwrap()

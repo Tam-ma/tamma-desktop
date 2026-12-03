@@ -143,6 +143,22 @@ fn start_params(wait: bool) -> Value {
     })
 }
 
+/// The server completed a standalone run; Tamma's own check found nothing local that shows it
+/// is done (no review, no verified tests, nothing landed), so it reports the run as not done.
+fn assert_not_done_locally(run: &Value) {
+    assert_eq!(run["server_status"], "completed", "{run}");
+    assert_eq!(run["status"], "not_done", "{run}");
+    let check = &run["completion_check"];
+    assert_eq!(check["verdict"], "not_finished", "{run}");
+    let end_state = check["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "end_state")
+        .unwrap();
+    assert_eq!(end_state["ok"], true, "{run}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn brain_ipc_free_then_paid_full_run() {
     let claims = tamma_brain_client::device::b64e(br#"{"seat_tier":"team"}"#);
@@ -290,8 +306,7 @@ async fn brain_ipc_free_then_paid_full_run() {
     common::rank_every_role(&mut c, &[("ranked", "")]).await;
 
     let run = c.call("brain.run.start", start_params(true)).await.unwrap();
-    assert_eq!(run["status"], "completed", "{run}");
-    assert!(run["completion_check"].is_null(), "{run}");
+    assert_not_done_locally(&run);
     assert_eq!(run["children"].as_array().unwrap().len(), 2);
     assert_eq!(run["children_completed"], 2);
     assert!(mock.fan_in_verified());
@@ -448,8 +463,7 @@ async fn paid_run_executes_restricted_provider_turn_through_an_enforcing_driver(
         )
         .await
         .unwrap();
-    assert_eq!(run["status"], "completed", "{run}");
-    assert!(run["completion_check"].is_null(), "{run}");
+    assert_not_done_locally(&run);
 
     // The non-enforcing account was skipped; the enforcing one ran with the exact restrictions.
     assert!(factory.account("lax").requests().is_empty());
@@ -649,14 +663,12 @@ async fn browser_sign_in_over_ipc_registers_refreshes_and_signs_out() {
     rank_an_account(&mut c).await;
 
     let run = c.call("brain.run.start", start_params(true)).await.unwrap();
-    assert_eq!(run["status"], "completed", "{run}");
-    assert!(run["completion_check"].is_null(), "{run}");
+    assert_not_done_locally(&run);
     assert_eq!(auth.count("/api/v1/token/refresh"), 1);
     let current = auth.minted_seats().last().cloned().unwrap();
     mock.ledger().revoke(&current);
     let run = c.call("brain.run.start", start_params(true)).await.unwrap();
-    assert_eq!(run["status"], "completed", "{run}");
-    assert!(run["completion_check"].is_null(), "{run}");
+    assert_not_done_locally(&run);
     assert_eq!(auth.count("/api/v1/token/refresh"), 2);
     assert!(!auth.reuse_detected());
     responses.push(run);

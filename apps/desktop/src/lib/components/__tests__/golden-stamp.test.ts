@@ -674,9 +674,9 @@ describe("Tam golden completion stamp", () => {
     expect(screen.queryByTestId("tam-stamp")).toBeNull();
     failedView.unmount();
 
-    // Standalone Tamma AI run keeps its own `completed` status while its separate
-    // `WORKFLOW.COMPLETION.CHECKED` verdict (`brain-{runId}`) is `not_finished`,
-    // showing the "Not finished" chip and card and never the stamp.
+    // A standalone Tamma AI run the server marked `completed` whose own check
+    // (`WORKFLOW.COMPLETION.CHECKED`, `brain-{runId}`) is `not_finished` shows
+    // "Not done: <checks>" and the card, never "Completed" or the stamp.
     tammaAi.lastRun = { ...tammaAi.lastRun, runId: "run-ai-3", status: "completed" };
     applyStoredEvents(
       daemon.state,
@@ -696,7 +696,10 @@ describe("Tam golden completion stamp", () => {
     );
     const unfinishedAi = render(TammaAiPanel);
     const unfinishedCard = screen.getByTestId("tamma-ai-run-status");
-    expect(within(unfinishedCard).getByTestId("tamma-ai-run-state")).toHaveTextContent("Not finished");
+    const unfinishedChip = within(unfinishedCard).getByTestId("tamma-ai-run-state");
+    expect(unfinishedChip).toHaveTextContent("Not done: landed");
+    expect(unfinishedChip).toHaveAttribute("data-status", "not_done");
+    expect(unfinishedChip).not.toHaveTextContent("Completed");
     expect(within(unfinishedCard).queryByTestId("tam-stamp")).toBeNull();
     expect(unfinishedCard).toHaveTextContent("Not finished: No project-bound merge or pull request receipt.");
     unfinishedAi.unmount();
@@ -733,12 +736,15 @@ describe("Tam golden completion stamp", () => {
     );
     readyAi.unmount();
 
-    // Standalone historical / completed Tamma AI run with NO completion event recorded shows
-    // neither "Not finished" nor the stamp.
+    // A server-completed Tamma AI run with NO completion check recorded yet is "Not checked
+    // yet": never "Completed", "Not done" or the stamp.
     tammaAi.lastRun = { ...tammaAi.lastRun, runId: "run-ai-history", status: "completed" };
     const historyView = render(TammaAiPanel);
     const historyCard = screen.getByTestId("tamma-ai-run-status");
-    expect(within(historyCard).getByTestId("tamma-ai-run-state")).not.toHaveTextContent("Not finished");
+    const historyChip = within(historyCard).getByTestId("tamma-ai-run-state");
+    expect(historyChip).toHaveTextContent("Not checked yet");
+    expect(historyChip).not.toHaveTextContent("Completed");
+    expect(historyChip).not.toHaveTextContent("Not done");
     expect(within(historyCard).queryByTestId("tam-stamp")).toBeNull();
     expect(within(historyCard).queryByTestId("run-completion-card")).toBeNull();
     historyView.unmount();

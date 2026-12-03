@@ -212,6 +212,10 @@
       {@const allDone = !runBlocked && isCompletionAllDone(completion)}
       {@const completionNotFinished = !runBlocked && completion?.verdict === "not_finished"}
       {@const completionReadyToMerge = !runBlocked && completion?.verdict === "ready_to_merge"}
+      <!-- The server saying "completed" is not done: until Tamma's own check is recorded it is
+           shown as not checked yet, never as completed. -->
+      {@const unchecked = !completion && (run.status === "completed" || run.status === "done")}
+      {@const failedChecks = (completion?.checks ?? []).filter((c) => !c.ok).map((c) => c.id)}
       <div class="flex flex-col gap-2 rounded-md border border-border bg-surface-2 p-2.5 text-xs" aria-live="polite" data-testid="tamma-ai-run-status">
         <div class="flex flex-wrap items-center gap-2">
           <span class="font-semibold">{i18n.t("tammaAi.run.statusHeading")}</span>
@@ -221,18 +225,24 @@
             data-status={allDone
               ? "done"
               : completionNotFinished
-                ? "not_finished"
+                ? "not_done"
                 : completionReadyToMerge
                   ? "ready_to_merge"
-                  : run.status}
+                  : unchecked
+                    ? "unchecked"
+                    : run.status}
           >
             {allDone
               ? i18n.t("tammaAi.run.status.done")
               : completionNotFinished
-                ? i18n.t("tammaAi.run.status.not_finished")
+                ? failedChecks.length > 0
+                  ? i18n.t("tammaAi.run.status.notDoneChecks", { checks: failedChecks.join(", ") })
+                  : i18n.t("tammaAi.run.status.not_done")
                 : completionReadyToMerge
                   ? i18n.t("completion.readyToMerge")
-                  : i18n.t(runStatusKey(run.status) as MessageKey)}
+                  : unchecked
+                    ? i18n.t("tammaAi.run.status.unchecked")
+                    : i18n.t(runStatusKey(run.status) as MessageKey)}
           </span>
         </div>
         {#if completion && (!runBlocked || completion.verdict === "not_finished")}

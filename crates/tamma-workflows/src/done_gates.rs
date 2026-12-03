@@ -173,7 +173,8 @@ pub(crate) fn plan_acceptance_violations(
     let same = |a: &str, b: &str| criterion_test_prefix(a) == criterion_test_prefix(b);
     let mut out = Vec::new();
     for c in &criteria {
-        let entries: Vec<&(&str, &str)> = planned.iter().filter(|(id, _)| same(id, &c.id)).collect();
+        let entries: Vec<&(&str, &str)> =
+            planned.iter().filter(|(id, _)| same(id, &c.id)).collect();
         if entries.is_empty() {
             out.push(Violation::new(
                 "PLAN.ACCEPTANCE_TEST_MISSING",
@@ -1317,6 +1318,63 @@ mod tests {
 
     fn check<'o>(o: &'o Outcome, id: &str) -> &'o std::result::Result<(), String> {
         &o.checks.iter().find(|(c, _)| *c == id).unwrap().1
+    }
+
+    #[test]
+    fn a_plan_maps_every_criterion_to_a_test_named_with_its_id() {
+        let codes = |plan: Value| -> Vec<(String, String)> {
+            plan_acceptance_violations(DOC, &plan)
+                .into_iter()
+                .map(|v| (v.code, v.pointer))
+                .collect()
+        };
+        let mapped = json!({"acceptanceTests": [
+            {"criterion": "AC-1", "test": "ac1_csv_downloads"},
+            {"criterion": "AC-2", "test": "test_ac_2_admins_get_mail"},
+        ]});
+        assert!(codes(mapped).is_empty());
+        // No mapping at all: each criterion is missing its test.
+        assert_eq!(
+            codes(json!({})),
+            [
+                (
+                    "PLAN.ACCEPTANCE_TEST_MISSING".to_owned(),
+                    "/acceptanceTests".to_owned()
+                ),
+                (
+                    "PLAN.ACCEPTANCE_TEST_MISSING".to_owned(),
+                    "/acceptanceTests".to_owned()
+                ),
+            ]
+        );
+        // A test not named with its criterion's id, and a criterion the requirements lack.
+        let wrong = json!({"acceptanceTests": [
+            {"criterion": "AC-1", "test": "csv_downloads"},
+            {"criterion": "AC-2", "test": "ac2_mail"},
+            {"criterion": "AC-9", "test": "ac9_pdf"},
+        ]});
+        assert_eq!(
+            codes(wrong),
+            [
+                (
+                    "PLAN.ACCEPTANCE_TEST_UNNAMED".to_owned(),
+                    "/acceptanceTests".to_owned()
+                ),
+                (
+                    "PLAN.UNKNOWN_CRITERION".to_owned(),
+                    "/acceptanceTests/2/criterion".to_owned()
+                ),
+            ]
+        );
+        // Requirements without criteria ask nothing of the plan.
+        assert!(plan_acceptance_violations("# Requirements\n", &json!({})).is_empty());
+        let missing = &plan_acceptance_violations(DOC, &json!({}))[0];
+        assert!(missing.repairable);
+        assert!(
+            missing.message.contains("\"test\": \"ac1_…\""),
+            "{}",
+            missing.message
+        );
     }
 
     #[test]

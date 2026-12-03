@@ -848,7 +848,13 @@ impl ImplementRequest {
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|e| Some(format!("{} → {}", e["criterion"].as_str()?, e["test"].as_str()?)))
+            .filter_map(|e| {
+                Some(format!(
+                    "{} → {}",
+                    e["criterion"].as_str()?,
+                    e["test"].as_str()?
+                ))
+            })
             .collect();
         if !named.is_empty() && self.phase != ImplementPhase::Fix {
             prompt.push_str(&format!(

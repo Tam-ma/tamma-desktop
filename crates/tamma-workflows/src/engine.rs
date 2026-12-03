@@ -4678,7 +4678,11 @@ impl Workflows {
     /// effect: effects are cached per generation, and a re-run push or merge returns its
     /// cached result instead of the fixed commit.
     fn premerge_gate(&self, wf: &WorkflowRow, action_key: &str) -> Result<Option<Option<String>>> {
-        const GATED: [&str; 3] = ["effect:git.push", "effect:forge.pr.create", "effect:forge.pr.merge"];
+        const GATED: [&str; 3] = [
+            "effect:git.push",
+            "effect:forge.pr.create",
+            "effect:forge.pr.merge",
+        ];
         if !GATED.contains(&action_key) {
             return Ok(None);
         }
@@ -4690,10 +4694,18 @@ impl Workflows {
         else {
             return Ok(None);
         };
-        let Some(head) = wf.outputs.get(&implement_id).and_then(|o| o["head"].as_str()) else {
+        let Some(head) = wf
+            .outputs
+            .get(&implement_id)
+            .and_then(|o| o["head"].as_str())
+        else {
             return Ok(None);
         };
-        if wf.outputs.get("premerge_check").is_some_and(|p| p["revision"] == head && p["passed"] == true) {
+        if wf
+            .outputs
+            .get("premerge_check")
+            .is_some_and(|p| p["revision"] == head && p["passed"] == true)
+        {
             return Ok(None);
         }
         // The person stopped a run that was not done: nothing is pushed or merged.
@@ -4735,7 +4747,11 @@ impl Workflows {
             return Ok(None);
         }
         let failed = result.failed();
-        let rounds = wf.outputs.get("fix_rounds").and_then(Value::as_u64).unwrap_or(0);
+        let rounds = wf
+            .outputs
+            .get("fix_rounds")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let effects_done: i64 = self.read(|c| {
             Ok(c.query_row(
                 "SELECT COUNT(*) FROM effects WHERE effect_key LIKE ?1 ESCAPE '\\' AND state = 'done'",
@@ -4743,13 +4759,39 @@ impl Workflows {
                 |r| r.get(0),
             )?)
         })?;
-        if rounds < 1 && effects_done == 0 {
+        // A check that only a person can clear (a changed command waiting for their OK, or a
+        // gate skipped behind one) is no work for an agent: it goes straight to the person.
+        let needs_person = result.local["needs_confirmation"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty());
+        let fixable = |c: &&crate::completion::Check| -> bool {
+            if c.ok || c.reason.as_deref() == Some("Skipped until earlier checks pass.") {
+                return false;
+            }
+            match c.id.as_str() {
+                "tests_on_head" => {
+                    !(needs_person
+                        && result.local["commands"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .all(|c| c["exit_code"] == 0))
+                }
+                "run_command" => result.local["run_commands"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|r| r["state"] != "passed" && r["state"] != "needs_confirmation"),
+                _ => true,
+            }
+        };
+        let to_fix: Vec<&crate::completion::Check> = result.checks.iter().filter(fixable).collect();
+        if rounds < 1 && effects_done == 0 && !to_fix.is_empty() {
+            let fixing: Vec<String> = to_fix.iter().map(|c| c.id.clone()).collect();
             // One automatic fix round, limited to the failed checks: the implement stage gets
             // them as review comments, with the evidence excerpts (kept on this computer).
-            let issues: Vec<Value> = result
-                .checks
+            let issues: Vec<Value> = to_fix
                 .iter()
-                .filter(|c| !c.ok)
                 .map(|c| {
                     json!({
                         "id": format!("check-{}", c.id),
@@ -4762,7 +4804,10 @@ impl Workflows {
                 .collect();
             let review = json!({
                 "verdict": "request_changes",
-                "summary": format!("Tamma's own checks failed before merge: {}. Fix only these checks.", failed.join(", ")),
+                "summary": format!(
+                    "Tamma's own checks failed before merge: {}. Fix only these checks.",
+                    fixing.join(", ")
+                ),
                 "issues": issues,
                 "evidence": {
                     "excerpts": result.local["excerpts"],
@@ -4774,7 +4819,8 @@ impl Workflows {
             let round = outputs[&implement_id]["review_round"].as_u64().unwrap_or(0);
             outputs[&implement_id]["review_round"] = json!(round + 1);
             outputs[&implement_id]["pending_review"] = review;
-            outputs[&implement_id]["pending_review_id"] = json!(format!("done-check-{}", rounds + 1));
+            outputs[&implement_id]["pending_review_id"] =
+                json!(format!("done-check-{}", rounds + 1));
             outputs.insert("fix_rounds".into(), json!(rounds + 1));
             outputs.insert("done_evidence".into(), result.local.clone());
             outputs.insert(
@@ -4797,9 +4843,9 @@ impl Workflows {
                 if changed != 1 {
                     return Ok(None);
                 }
-                wf_event(tx, "WORKFLOW.RUN.FIXING", wf, "running", json!({"stage_id": stage_id, "failed_checks": failed, "round": rounds + 1, "verification": result.wire}))?;
+                wf_event(tx, "WORKFLOW.RUN.FIXING", wf, "running", json!({"stage_id": stage_id, "failed_checks": fixing, "round": rounds + 1, "verification": result.wire}))?;
                 sub_thread(tx, wf, &wf.graph[implement_index], "SUBTHREAD.STATUS.CHANGED", "running", None)?;
-                crate::orc::run_fixing(tx, wf, &failed, &now)
+                crate::orc::run_fixing(tx, wf, &fixing, &now)
             })?;
             if let Some(message_id) = wake {
                 if self.unprompted_work_allowed()? {
@@ -4810,7 +4856,10 @@ impl Workflows {
         }
         // Still failing after the fix round (or something was already pushed): the run is not
         // done and waits for the person. Nothing is merged.
-        let audit = format!("premerge-{}", &result.revision[..result.revision.len().min(12)]);
+        let audit = format!(
+            "premerge-{}",
+            &result.revision[..result.revision.len().min(12)]
+        );
         let check = result.as_check(&audit);
         let wake = self.tx(|tx| {
             let cur = load_workflow(tx, &wf.workflow_id)?;

@@ -509,19 +509,45 @@ fn jev_only_sees_abstract_inputs_and_can_only_tighten_completion() {
 }
 
 #[test]
-fn standalone_tamma_ai_run_records_completion_check_and_decision_audit() {
+fn standalone_tamma_ai_runs_are_checked_locally_even_when_the_server_says_completed() {
     let h = Harness::new();
     let wf = h.open();
-    // N-D: completed standalone runs must return None and emit no bogus `not_finished` verdict.
+    // The server marking a standalone run completed is not evidence: Tamma's own check finds
+    // nothing local (no review, no verified tests, nothing landed), so the run is not done.
+    let completed = wf
+        .standalone_completion("run-completed-1", "completed")
+        .unwrap()
+        .expect("a server-completed standalone run is checked too");
+    assert_eq!(completed["verdict"], "not_finished");
+    let failed: Vec<&str> = completed["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["ok"] != true)
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert!(!failed.contains(&"end_state"), "{completed}");
+    assert!(failed.contains(&"landed") && failed.contains(&"tests_on_base"));
+    assert_eq!(
+        wf.recorded_brain_completion("run-completed-1").unwrap(),
+        Some(completed.clone())
+    );
+    let not_done = h.events_of("WORKFLOW.RUN.NOT_DONE");
+    assert_eq!(not_done.len(), 1, "{not_done:?}");
+    assert_eq!(not_done[0]["workflow_id"], "brain-run-completed-1");
+    assert_eq!(not_done[0]["server_status"], "completed");
+    assert_eq!(not_done[0]["failed_checks"], json!(failed));
+    assert_eq!(
+        not_done[0]["message"],
+        format!("Not done: {}", failed.join(", "))
+    );
+    // Checking again returns the same verdict and emits nothing new.
     assert_eq!(
         wf.standalone_completion("run-completed-1", "completed")
             .unwrap(),
-        None
+        Some(completed)
     );
-    assert_eq!(
-        wf.recorded_brain_completion("run-completed-1").unwrap(),
-        None
-    );
+    assert_eq!(h.events_of("WORKFLOW.RUN.NOT_DONE").len(), 1);
 
     let check = wf
         .standalone_completion("run-remote-1", "failed")
@@ -530,6 +556,8 @@ fn standalone_tamma_ai_run_records_completion_check_and_decision_audit() {
     assert_eq!(check["workflow_id"], "brain-run-remote-1");
     assert_eq!(check["verdict"], "not_finished");
     assert!(check["audit_id"].as_str().is_some());
+    // A run that did not complete is failed, not "not done": no not-done event.
+    assert_eq!(h.events_of("WORKFLOW.RUN.NOT_DONE").len(), 1);
 
     let recorded = wf.recorded_brain_completion("run-remote-1").unwrap();
     assert_eq!(recorded, Some(check));

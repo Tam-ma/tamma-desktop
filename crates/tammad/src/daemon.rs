@@ -1109,12 +1109,9 @@ async fn open_brain(
                 .unwrap_or_default();
             Some(Arc::new(svc.with_standalone_observer(Arc::new(
                 move |id, status| {
-                    // Only record a failure verdict for standalone Brain runs that did not
-                    // complete. Completed standalone runs have no project workflow or landed
-                    // git artifact and must remain completed with no completion verdict.
-                    if status == "completed" {
-                        return;
-                    }
+                    // Every standalone run gets Tamma's own check when it ends, a run the
+                    // server marked completed included: it is shown and reported as done
+                    // only if that check passes.
                     if let Some(workflows) = workflows.upgrade() {
                         if let Err(e) = workflows.standalone_completion(id, status) {
                             tracing::warn!(error = %e, "could not record local completion check");
