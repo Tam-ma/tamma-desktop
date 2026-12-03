@@ -2,7 +2,7 @@
 variables: errorContext, stackTrace, relevantCode, recentChanges, conventions
 enableTools: true
 maxTokens: 8192
-version: 2
+version: 3
 ---
 Diagnose the failure below and specify its fix.
 
@@ -26,7 +26,7 @@ Diagnose the failure below and specify its fix.
 {{conventions}}
 [/conventions]
 
-Use the stack trace and the recent changes to reconstruct how the failure happens before you propose a fix. Name the root cause, not the symptom, and the smallest fix that removes it. Read the code with your tools when the inputs do not show enough.
+Use the stack trace and the recent changes to reconstruct how the failure happens before you propose a fix. Look at the evidence first: the logs (the app's and the runtime's), the actual data (stored state, requests and responses), the config and what changed. When you run experiments to test a cause, change one variable at a time, write down what you predict before you run each one, and record the command and what it printed. Name the root cause, not the symptom, and the smallest fix that removes it. Read the code with your tools when the inputs do not show enough.
 
 Reply with one JSON object of this shape:
 ```json
