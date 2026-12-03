@@ -766,14 +766,18 @@ impl DaemonExecutor {
                 }
             })
         });
-        let ran = w.devrun_run_child(tamma_workflows::devruns::DevChild {
-            start,
-            remote_run_id: child.child_run_id,
-            token: child.child_run_token,
-            stage_id: directive.stage_id.clone(),
-            step_seq: directive.step_seq,
-            brief: directive.compiled_brief.clone(),
-        });
+        let stopped = || cancel.is_cancelled();
+        let ran = w.devrun_run_child(
+            tamma_workflows::devruns::DevChild {
+                start,
+                remote_run_id: child.child_run_id,
+                token: child.child_run_token,
+                stage_id: directive.stage_id.clone(),
+                step_seq: directive.step_seq,
+                brief: directive.compiled_brief.clone(),
+            },
+            &stopped,
+        );
         if let Some(h) = watcher {
             h.abort();
         }
@@ -1131,6 +1135,15 @@ impl ChatPlanner {
         // approves the checkout (or policy allows it) before the hunt touches the project. The
         // check gives up when the work run stops or the daemon does.
         if !exec.ensure_worktree_until(&self.shutdown) {
+            // The daemon stopped while the approval was open: the work run is not failed; it
+            // asks again after the restart.
+            if self.shutdown.is_cancelled() {
+                return Err(tamma_workflows::WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    tamma_workflows::ports::DAEMON_STOPPING,
+                    "Tamma is stopping.",
+                ));
+            }
             return Err(tamma_workflows::WorkflowError::coded(
                 tamma_core::ErrorCode::InvalidRequest,
                 "DEVRUN.WORKTREE_DECLINED",

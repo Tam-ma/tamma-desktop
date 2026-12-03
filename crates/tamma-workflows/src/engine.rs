@@ -1489,6 +1489,9 @@ impl Workflows {
                 Ok(Some(status)) => return Ok(status),
                 Ok(None) => self.cfg.faults.hit("workflow.stage.after_commit")?,
                 Err(e) if e.stable_code() == Some("FAULT.INJECTED") => return Err(e),
+                // The daemon is stopping mid-step: the run stays as it is and goes on after
+                // the restart.
+                Err(e) if e.stable_code() == Some(crate::ports::DAEMON_STOPPING) => return Err(e),
                 Err(e) if e.stable_code() == Some(crate::ports::WAITING_FOR_LIMITS) => {
                     // Every account for this step is out of usage: wait for a reset, never fail.
                     match self.wait_for_limits(&wf, &e)? {

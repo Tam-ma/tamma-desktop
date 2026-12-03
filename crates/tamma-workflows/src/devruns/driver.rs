@@ -122,6 +122,14 @@ pub struct DevChild {
     pub brief: String,
 }
 
+fn child_stopped() -> WorkflowError {
+    WorkflowError::coded(
+        tamma_core::ErrorCode::Conflict,
+        "DEVRUN.CHILD.STOPPED",
+        "The coding step stopped before it ended. Tamma tries again.",
+    )
+}
+
 /// Where a spawned child starts.
 struct ChildInit {
     remote_run_id: String,
@@ -466,7 +474,22 @@ impl Workflows {
     /// trusts are measured here), from the step the spawn carried to its end. Returns how it
     /// ended and its final token (the parent's completion proof). A child never waits for a
     /// person: the cell escalates instead.
-    pub fn devrun_run_child(&self, child: DevChild) -> Result<(String, String)> {
+    pub fn devrun_run_child(
+        &self,
+        child: DevChild,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<(String, String)> {
+        // The spawned step names a coding stage, or nothing is recorded (its id would reach
+        // the run row and `DEVRUN.RUN.STARTED`).
+        if !coding::STAGE_IDS.contains(&child.stage_id.as_str())
+            || !is_wait_id(&child.remote_run_id)
+        {
+            return Err(WorkflowError::coded(
+                tamma_core::ErrorCode::InvalidRequest,
+                "DEVRUN.CHILD.PROTOCOL",
+                "Tamma AI spawned a coding step this computer cannot run.",
+            ));
+        }
         let backend = self.dev_backend(child.start.kind, "brain")?;
         let mut start = child.start;
         start.work_stage = child_stage(&child.remote_run_id);
@@ -486,23 +509,39 @@ impl Workflows {
             stage_id: child.stage_id,
             step_seq: child.step_seq,
         };
+        // The cycle stopped before this child was registered: it never starts.
+        if stopped() {
+            return Err(child_stopped());
+        }
         let (id, _) = self.devrun_start_inner(&start, backend, Some((&init, child.brief)))?;
-        if lock(&self.live_children)
-            .get(&key)
-            .copied()
-            .unwrap_or(false)
+        if stopped()
+            || lock(&self.live_children)
+                .get(&key)
+                .copied()
+                .unwrap_or(false)
         {
             self.devrun_stop(&id)?;
+            lock(&self.dev_briefs).remove(&id);
         } else {
             // A spawn retried after this child stopped short goes on from where it is.
             self.devrun_drive(&id)?;
         }
         let row = self.read(|c| store::load(c, &id))?;
         if row.status == status::ACTIVE {
+            return Err(child_stopped());
+        }
+        // Halted here, not by the cell (a lost step, a token it refused, a step it sent that
+        // cannot run): the token held is not a final one, so there is no completion proof.
+        if row.status == status::HALTED
+            && matches!(
+                row.outcome_code.as_deref(),
+                Some("step_lost" | "run_token_rejected" | "protocol_error")
+            )
+        {
             return Err(WorkflowError::coded(
                 tamma_core::ErrorCode::Conflict,
-                "DEVRUN.CHILD.STOPPED",
-                "The coding step stopped before it ended. Tamma tries again.",
+                "DEVRUN.CHILD.LOST",
+                "The coding step lost its place on Tamma AI.",
             ));
         }
         Ok((row.status, row.bookmark_token.unwrap_or_default()))
@@ -1080,6 +1119,12 @@ impl Workflows {
         let agent = self.cfg.ports.dev_agent.clone().ok_or_else(|| {
             WorkflowError::invalid("No agent can run debugging and coding steps.")
         })?;
+        // Cancelled while this driver prepared the step: no turn starts. (A cancel that lands
+        // between this check and the turn's start ends the turn at its time limit; its reply
+        // is dropped below.)
+        if self.read(|c| store::load(c, &row.run_id))?.status != status::ACTIVE {
+            return Ok(None);
+        }
         let reply = agent.turn(&turn);
         // Cancelled during the turn: nothing is measured or recorded.
         if self.read(|c| store::load(c, &row.run_id))?.status != status::ACTIVE {
@@ -1910,6 +1955,8 @@ pub(crate) fn closed_decision(d: DevDecision) -> DevDecision {
         }
         DevDecision::Await(mut w) => {
             w.reason_code = w.reason_code.filter(|c| is_code(c));
+            // Choices are ids the person picks and `DEVRUN.RUN.ANSWERED` records.
+            w.options.retain(|o| is_code(&o.id));
             if !is_code(&w.kind) {
                 w.kind = "question".into();
             }
@@ -1956,4 +2003,58 @@ fn is_spawned_child(wf: &Workflows, row: &DevRunRow) -> Result<bool> {
             .work_stage
             .as_deref()
             .is_some_and(|s| s.starts_with("child/")))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::requirements::{ReqWait, WaitChoice};
+
+    fn wait(stage: &str, id: &str) -> ReqWait {
+        ReqWait {
+            wait_id: id.into(),
+            stage_id: stage.into(),
+            kind: "question".into(),
+            reason_code: Some("/home/dev/x".into()),
+            question: String::new(),
+            options: vec![
+                WaitChoice::new("more_info", "More"),
+                WaitChoice::new("/home/dev/shop", "Leak"),
+            ],
+            questions: vec![],
+            expires_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn only_closed_codes_and_ids_pass() {
+        let DevDecision::Await(w) = closed_decision(DevDecision::Await(wait("experiment", "w-1")))
+        else {
+            panic!("not a wait");
+        };
+        assert_eq!(w.reason_code, None);
+        assert_eq!(
+            w.options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+            ["more_info"]
+        );
+        for d in [
+            DevDecision::Await(wait("../x", "w-1")),
+            DevDecision::Await(wait("experiment", "w 1")),
+            DevDecision::Execute {
+                stage_id: "Fix/This".into(),
+                step_seq: 1,
+                brief: String::new(),
+                round: 0,
+            },
+        ] {
+            assert!(
+                matches!(closed_decision(d), DevDecision::Halt { ref code, .. } if code == "protocol_error")
+            );
+        }
+        assert!(matches!(
+            closed_decision(DevDecision::Halt { code: "a b".into(), message: String::new() }),
+            DevDecision::Halt { ref code, .. } if code == "halted"
+        ));
+    }
 }
