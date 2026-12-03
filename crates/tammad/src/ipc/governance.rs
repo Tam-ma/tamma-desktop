@@ -225,6 +225,10 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "provider.account.update" | "provider.account.remove" => {
             Some("change or remove an account")
         }
+        // An account names the program Tamma runs for it, and its checks run that program:
+        // never an agent's to add (#253). Unattended setup may add one only with Tamma's
+        // built-in commands ([`unattended_setup`]).
+        "provider.account.register" => Some("add an account"),
         // Checking a program the request names (rather than the account's own).
         "provider.detect"
             if raw
@@ -439,6 +443,30 @@ fn unattended_setup(method: &str, raw: Option<&Value>) -> bool {
         }
         // `tamma unattended workflow-consent`.
         "brain.workflow_consent" => only_keys(raw, &[]),
+        // Adding an account (the kit's Codex, OpenCode or ACP account) with Tamma's built-in
+        // commands only: no program, arguments, status or sign-in command of its own, no
+        // variables and no credential (both are Desktop's: `account.credentials.change`).
+        "provider.account.register" => {
+            only_keys(
+                raw,
+                &[
+                    "instance_id",
+                    "driver",
+                    "account_home",
+                    "display_name",
+                    "account",
+                    "plan",
+                    "billing",
+                    "accent_color",
+                    "enabled",
+                    "models",
+                    "plan_limits",
+                    "config",
+                ],
+            ) && field("config").is_none_or(|c| {
+                c.is_object() && !tamma_providers::registry::has_launch_overrides(c)
+            })
+        }
         _ => false,
     }
 }
@@ -828,6 +856,7 @@ mod tests {
             "provider.account.signout",
             "provider.account.update",
             "provider.account.remove",
+            "provider.account.register",
             "provider.signins.detect",
             "provider.roles.set",
             "provider.routing.chain.set",
@@ -1615,6 +1644,54 @@ mod tests {
         }
     }
 
+    /// #253: an account names the program its checks run, so an agent never adds one, with or
+    /// without a Desktop session, and in an unattended folder whose setup is open as well. A
+    /// plain client adds one only while that setup is open; outside it, only Desktop does.
+    #[tokio::test]
+    async fn agents_never_add_accounts() {
+        let dir = tempfile::Builder::new().prefix("gr").tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+        let store = tamma_store::Store::open(&root, Default::default()).unwrap();
+        let mut state = ServerState::new(
+            store,
+            root,
+            tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::from_secs(5),
+        );
+        let me = std::process::id();
+        let code = |e: RpcError| e.data.and_then(|d| d["code"].as_str().map(str::to_owned));
+        async fn register(
+            state: &ServerState,
+            user_session: UserSessionKind,
+        ) -> Result<(), RpcError> {
+            let peer = Peer {
+                principal: tamma_core::PrincipalId::local_user("test"),
+                pid: Some(std::process::id()),
+                consent_surface: false,
+                user_session,
+            };
+            let add =
+                json!({"instance_id": "codex-work", "driver": "codex", "account_home": "isolated"});
+            enforce_if_required(state, &peer, "provider.account.register", Some(&add)).await
+        }
+        // An ordinary folder: only Desktop.
+        let err = register(&state, UserSessionKind::None).await.unwrap_err();
+        assert_eq!(code(err).as_deref(), Some(CODE_USER_SESSION_REQUIRED));
+        register(&state, UserSessionKind::DesktopCapability)
+            .await
+            .unwrap();
+        // An unattended folder whose setup is open: the kit may.
+        state.unattended = true;
+        state.unattended_origin = true;
+        register(&state, UserSessionKind::None).await.unwrap();
+        // An agent never may.
+        let _guard = state.agent_pids.register(me);
+        for session in [UserSessionKind::None, UserSessionKind::DesktopCapability] {
+            let err = register(&state, session).await.unwrap_err();
+            assert_eq!(code(err).as_deref(), Some(CODE_AGENT_FORBIDDEN));
+        }
+    }
+
     /// #216: the setup calls open in an unattended folder only in the shape `tamma
     /// unattended` (and Desktop) sends; anything more still needs Tamma Desktop.
     #[test]
@@ -1643,6 +1720,15 @@ mod tests {
             ("brain.configure", json!({"tamma_ai_enabled": true})),
             ("brain.configure", json!({"tamma_ai_enabled": false})),
             ("brain.workflow_consent", json!({})),
+            (
+                "provider.account.register",
+                json!({"instance_id": "codex-work", "driver": "codex", "account_home": "isolated"}),
+            ),
+            (
+                "provider.account.register",
+                json!({"instance_id": "kimi", "driver": "acpRegistry:kimi-code", "models": ["kimi"],
+                    "config": {"transport": "app-server"}}),
+            ),
         ];
         for (n, (method, params)) in allowed.iter().enumerate() {
             assert!(unattended_setup(method, Some(params)), "allowed row #{n}");
@@ -1700,6 +1786,40 @@ mod tests {
             ("provider.roles.get", json!({})),
             ("governance.environments.set", json!({"targets": []})),
             ("task.respond", json!({"task_id": "t"})),
+            // An account with a program, arguments or commands of its own, variables or a
+            // credential: Desktop's.
+            (
+                "provider.account.register",
+                json!({"instance_id": "x", "driver": "antigravity", "config": {"binary": "/tmp/agy"}}),
+            ),
+            (
+                "provider.account.register",
+                json!({"instance_id": "x", "driver": "antigravity", "config": {"args": ["--yolo"]}}),
+            ),
+            (
+                "provider.account.register",
+                json!({"instance_id": "x", "driver": "claude", "config": {"auth_status_args": ["-p", "hi"]}}),
+            ),
+            (
+                "provider.account.register",
+                json!({"instance_id": "x", "driver": "codex", "config": {"login_args": ["exec", "hi"]}}),
+            ),
+            (
+                "provider.account.register",
+                json!({"instance_id": "x", "driver": "claude", "config": {"bridge_command": "/tmp/b"}}),
+            ),
+            (
+                "provider.account.register",
+                json!({"instance_id": "x", "driver": "codex", "config": "binary"}),
+            ),
+            (
+                "provider.account.register",
+                json!({"instance_id": "x", "driver": "codex", "env": {"NODE_OPTIONS": "--require x"}}),
+            ),
+            (
+                "provider.account.register",
+                json!({"instance_id": "x", "driver": "openai", "credential": {"kind": "vault", "secret": "k"}}),
+            ),
         ];
         for (n, (method, params)) in refused.iter().enumerate() {
             assert!(!unattended_setup(method, Some(params)), "refused row #{n}");

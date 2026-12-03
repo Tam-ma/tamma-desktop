@@ -51,6 +51,26 @@ pub enum InstanceState {
 
 pub use tamma_core::protocol::AccountHome;
 
+/// Account settings that change which program Tamma runs for an account, or how: its own
+/// program, arguments, sign-in status or sign-in command, bridge, extension or home folder.
+pub const LAUNCH_CONFIG_KEYS: &[&str] = &[
+    "binary",
+    "args",
+    "auth_status_args",
+    "login_args",
+    "bridge_command",
+    "mcp_extension",
+    "node_binary",
+    "user_home",
+];
+
+/// Whether an account's `config` sets any of [`LAUNCH_CONFIG_KEYS`].
+pub fn has_launch_overrides(config: &Value) -> bool {
+    LAUNCH_CONFIG_KEYS
+        .iter()
+        .any(|k| config.get(k).is_some_and(|v| !v.is_null()))
+}
+
 /// One configured account.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderInstance {
@@ -127,6 +147,15 @@ pub struct AuthIdentity {
 }
 
 impl ProviderInstance {
+    /// Whether every check of this account runs only Tamma's built-in commands: the vendor's
+    /// own program from the search path (or the reviewed recipe of a registry agent), with
+    /// the built-in arguments and no variables of the account's own. Only then may a quiet
+    /// check run without sealing an unattended data folder (#246); anything else could run a
+    /// model, a prompt or another program.
+    pub fn runs_builtin_commands(&self) -> bool {
+        !has_launch_overrides(&self.config) && self.env.is_empty() && self.secret_env.is_empty()
+    }
+
     /// Whether routing may admit new work on this instance.
     pub fn admissible(&self) -> bool {
         self.enabled && self.state == InstanceState::Active && self.driver.is_known()

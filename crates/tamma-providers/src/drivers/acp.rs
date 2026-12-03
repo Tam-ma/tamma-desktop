@@ -589,6 +589,7 @@ impl AcpDriver {
                         program: &launch.program,
                         env: &launch.env,
                         cwd: &launch.cwd,
+                        agent_pids: &ctx.agent_pids,
                     },
                     crate::clock::Clock::now_ms(&crate::clock::SystemClock),
                     &account_models(ctx),
@@ -1425,6 +1426,7 @@ impl ProviderDriver for AcpDriver {
                 &launch.env.into_iter().collect::<Vec<_>>(),
                 Some(&launch.cwd),
                 std::time::Duration::from_secs(10),
+                &ctx.agent_pids,
             )
             .map_err(|_| ProviderError::new(ErrorKind::Unavailable, "could not start agy"))?;
             if result.success {

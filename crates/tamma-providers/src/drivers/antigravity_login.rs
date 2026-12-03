@@ -309,13 +309,19 @@ impl BrowserHelper {
 
     /// Runs the helper the way `agy` would, with a link that never resolves, and checks it
     /// only reports it.
-    fn preflight(&self, browser: &str, env: &std::collections::BTreeMap<String, String>) -> bool {
+    fn preflight(
+        &self,
+        browser: &str,
+        env: &std::collections::BTreeMap<String, String>,
+        agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
+    ) -> bool {
         let Ok(out) = crate::detect::run_probe_command(
             browser,
             &[PREFLIGHT_URL.to_owned()],
             &env.clone().into_iter().collect::<Vec<_>>(),
             None,
             Duration::from_secs(10),
+            agent_pids,
         ) else {
             return false;
         };
@@ -578,7 +584,7 @@ fn sign_in(
     let browser = helper
         .and_then(|h| {
             h.browser_value()
-                .filter(|browser| h.preflight(browser, &env))
+                .filter(|browser| h.preflight(browser, &env, &ctx.agent_pids))
         })
         .ok_or_else(|| {
             failed(
@@ -896,13 +902,14 @@ mod tests {
             [(HELPER_ENV.to_owned(), "1".to_owned())].into();
         let helper = test_helper(dir.path());
         let browser = helper.browser_value().unwrap();
-        assert!(helper.preflight(&browser, &env));
+        let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+        assert!(helper.preflight(&browser, &env, &pids));
         let noisy = dir.path().join("noisy");
         std::fs::write(&noisy, "#!/bin/sh\necho opened\n").unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&noisy, std::fs::Permissions::from_mode(0o755)).unwrap();
         let noisy = BrowserHelper::new(noisy);
-        assert!(!noisy.preflight(&noisy.browser_value().unwrap(), &env));
+        assert!(!noisy.preflight(&noisy.browser_value().unwrap(), &env, &pids));
     }
 
     #[test]

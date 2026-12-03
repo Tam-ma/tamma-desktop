@@ -63,6 +63,12 @@ async fn gate_on(client: &mut Client, method: &str, params: Value) -> Option<Str
     }
 }
 
+/// An Antigravity account running a program of the caller's choosing.
+fn add_account() -> Value {
+    json!({"instance_id": "x", "driver": "antigravity", "account_home": "isolated",
+        "config": {"binary": "/nonexistent-agy/agy"}})
+}
+
 async fn plain(daemon: &tammad::RunningDaemon) -> Client {
     Client::connect_and_hello(daemon.endpoint(), "kit")
         .await
@@ -89,9 +95,15 @@ async fn a_plain_client_answers_in_a_sealed_benchmark_folder_but_an_agent_never(
     for (method, params) in other_answers() {
         assert_eq!(gate_on(&mut kit, method, params).await, None, "{method}");
     }
-    // Setup itself is closed once sealed.
+    // Setup itself is closed once sealed, adding an account included.
     assert_eq!(
         gate_on(&mut kit, "governance.dial.set", json!({"value": 90}))
+            .await
+            .as_deref(),
+        Some(CODE_USER_SESSION_REQUIRED)
+    );
+    assert_eq!(
+        gate_on(&mut kit, "provider.account.register", add_account())
             .await
             .as_deref(),
         Some(CODE_USER_SESSION_REQUIRED)
@@ -125,9 +137,16 @@ async fn a_plain_client_answers_in_a_sealed_benchmark_folder_but_an_agent_never(
         Some(CODE_USER_SESSION_REQUIRED)
     );
 
-    // An agent process (this test process plays one) is refused all the same.
+    // An agent process (this test process plays one) is refused all the same, and never adds
+    // an account (whose checks would run a program it chose).
     let _agent = daemon.agent_pids().register(std::process::id());
     assert_eq!(gate(&mut kit).await.as_deref(), Some(CODE_AGENT_FORBIDDEN));
+    assert_eq!(
+        gate_on(&mut kit, "provider.account.register", add_account())
+            .await
+            .as_deref(),
+        Some(CODE_AGENT_FORBIDDEN)
+    );
     for (method, params) in other_answers() {
         assert_eq!(
             gate_on(&mut kit, method, params).await.as_deref(),

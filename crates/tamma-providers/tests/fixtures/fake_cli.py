@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stand-in Codex, OpenCode and ACP (kimi) CLIs for the quiet-check tests: each call is
+"""Stand-in Codex, OpenCode, Claude and ACP (kimi) CLIs for the quiet-check tests: each call is
 logged next to the script, and each answers only what a quiet check asks."""
 import json
 import os
@@ -11,7 +11,8 @@ with open(os.path.join(os.path.dirname(os.path.realpath(__file__)), "calls"), "a
     log.write(" ".join([name] + args) + "\n")
 
 if args == ["--version"]:
-    print({"codex": "codex-cli 0.80.0", "opencode": "1.0.0", "kimi": "kimi 2.8.1"}[name])
+    print({"codex": "codex-cli 0.80.0", "opencode": "1.0.0", "kimi": "kimi 2.8.1",
+           "claude": "2.3.4 (Claude Code)"}[name])
     sys.exit(0)
 if name == "codex" and args == ["login", "status"]:
     print("Logged in using ChatGPT")
