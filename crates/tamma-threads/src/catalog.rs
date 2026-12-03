@@ -218,8 +218,12 @@ fn valid_path(path: &str) -> Result<()> {
 }
 
 fn is_active_decision_key(key: &str) -> bool {
-    matches!(key, "consent" | "act_enabled") || tamma_decide::POINT_IDS.contains(&key)
+    tamma_decide::SETTINGS_KEYS.contains(&key) || tamma_decide::POINT_IDS.contains(&key)
 }
+
+/// `decisions.consent_version` is stamped by the daemon when consent is given, never written
+/// by a client: stamping it onto an older consent would skip giving consent again.
+const CONSENT_VERSION_KEY: &str = "consent_version";
 
 fn is_stale_decision_runtime_path(path: &str) -> bool {
     let parts = config::split_path(path);
@@ -233,6 +237,10 @@ fn validate_decisions_write(path: &str, value: &Value) -> Result<()> {
         return Ok(());
     }
     match parts.get(1).copied() {
+        Some(CONSENT_VERSION_KEY) => Err(ThreadsError::invalid_coded(
+            codes::CONFIG_INVALID,
+            "decisions.consent_version is set when consent is given",
+        )),
         Some(key) if !is_active_decision_key(key) => Err(ThreadsError::invalid_coded(
             codes::CONFIG_INVALID,
             format!(
@@ -300,12 +308,20 @@ impl Threads {
     }
 
     /// Daemon-wide opt-in. Project files cannot consent on the user's behalf.
+    /// `context_mode` is read only from Tamma-owned runtime config, never from a file a
+    /// repository or folder could carry; anything else there means the default (`full`).
     pub fn decision_settings(&self) -> Option<tamma_decide::DecisionSettings> {
-        let config = config::resolve(&self.inputs(None).ok()?);
+        let inputs = self.inputs(None).ok()?;
+        let config = config::resolve(&inputs);
         if config.has_errors() {
             return None;
         }
-        serde_json::from_value(config.value["decisions"].clone()).ok()
+        let mut settings: tamma_decide::DecisionSettings =
+            serde_json::from_value(config.value["decisions"].clone()).ok()?;
+        settings.context_mode = runtime_value(&inputs.runtime, "decisions.context_mode")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        Some(settings)
     }
 
     pub fn workflow_project_config(&self, repo: &Path) -> Result<Value> {
@@ -527,8 +543,21 @@ impl Threads {
             ));
         }
         validate_decisions_write(&p.path, &p.value)?;
+        let mut p = p;
+        if p.path == "decisions" {
+            // Only giving consent sets the version (below), never a copied settings object.
+            if let Some(obj) = p.value.as_object_mut() {
+                obj.remove(CONSENT_VERSION_KEY);
+            }
+        }
         let repo = repo_of(p.repo_path.as_ref())?;
         let mut edits = Vec::new();
+        // Giving consent records the consent text version it was given under.
+        let consenting = match p.path.as_str() {
+            "decisions.consent" => p.value == json!(true),
+            "decisions" => p.value["consent"] == json!(true),
+            _ => false,
+        };
         if p.path == "config.studio" {
             if let Some(value) = p.value.get("autonomy") {
                 edits.push(Edit {
@@ -541,6 +570,12 @@ impl Threads {
             path: p.path,
             value: Some(p.value),
         });
+        if consenting {
+            edits.push(Edit {
+                path: format!("decisions.{CONSENT_VERSION_KEY}"),
+                value: Some(json!(tamma_decide::CONSENT_VERSION)),
+            });
+        }
         self.apply(
             repo.as_deref(),
             p.scope.as_deref(),

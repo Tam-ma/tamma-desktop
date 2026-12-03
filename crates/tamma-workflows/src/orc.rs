@@ -411,6 +411,9 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
 /// `project.jev_reasoning = true`, and answered only with Fast decisions consent and a key.
 const JEV_DECIDE: &str = "jev.decide";
 const JEV_REASONING_KEY: &str = "jev_reasoning";
+/// `jev.decide` in `full` context mode (the default): real text, never secrets.
+const JEV_DECIDE_FULL_DESCRIPTION: &str = "Ask Jev, a fast decision model, a question and get its answer. You may include the real code and text it needs, but never secrets, keys or the content of secret files such as .env or ~/.ssh. Args: question; optional context; optional options ({\"short_id\": \"description\"}, 2-8; without options it is a yes/no question). If it fails, carry on without it.";
+/// `jev.decide` in `abstract` context mode (opt-in privacy).
 const JEV_DECIDE_DESCRIPTION: &str = "Ask Jev, a fast decision model, an abstract question and get its answer. Never include paths, file, repository or issue names, issue text, links or secrets: describe the situation in general terms. Args: question; optional context; optional options ({\"short_id\": \"abstract description\"}, 2-8; without options it is a yes/no question). If it fails, carry on without it.";
 
 #[derive(Debug, Deserialize)]
@@ -429,6 +432,10 @@ struct ChatParams {
     /// The run this turn's usage counts toward (a benchmark run spanning several turns).
     #[serde(default)]
     run_id: Option<String>,
+    /// A benchmark run's Jev settings (context mode and act thresholds). Needs `run_id`, and
+    /// only a benchmark data folder accepts them; recorded on the run.
+    #[serde(default)]
+    jev: Option<tamma_decide::RunJev>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -798,6 +805,7 @@ impl Workflows {
         speaker: &str,
         root: Option<&(String, String)>,
         hint: intent::FlowHint,
+        run_id: Option<&str>,
     ) -> Result<(String, tamma_providers::approvals::ReadPolicy)> {
         let checks = root
             .map(|(_, path)| suggested_checks(Path::new(path)))
@@ -811,6 +819,13 @@ impl Workflows {
         let mut repos = self.project_repos(project)?;
         repos.extend(root.map(|(_, path)| std::path::PathBuf::from(path)));
         let own_scope = Some(tamma_providers::own_scope::OwnScope { repos });
+        let jev_description = (configured[JEV_REASONING_KEY] == true).then(|| {
+            // The mode `jev.decide` enforces for this run (`orc_jev_decide`).
+            match self.cfg.ports.decisions.context_mode(run_id) {
+                tamma_decide::ContextMode::Full => JEV_DECIDE_FULL_DESCRIPTION,
+                tamma_decide::ContextMode::Abstract => JEV_DECIDE_DESCRIPTION,
+            }
+        });
         self.read(|c| {
             let pending: i64 = c.query_row(
                 "SELECT COUNT(*) FROM tasks WHERE project_id = ?1 AND state = 'pending'",
@@ -853,8 +868,8 @@ impl Workflows {
             for (name, action, _, description) in TOOLS {
                 out.push_str(&format!("- {name}: {description}{}\n", action.map(|a| format!(" [governed by {a}]")).unwrap_or_default()));
             }
-            if configured[JEV_REASONING_KEY] == true {
-                out.push_str(&format!("- {JEV_DECIDE}: {JEV_DECIDE_DESCRIPTION}\n"));
+            if let Some(description) = jev_description {
+                out.push_str(&format!("- {JEV_DECIDE}: {description}\n"));
             }
             out.push_str("Recent context (oldest first):\n");
             let mut stmt = c.prepare(
@@ -1012,12 +1027,14 @@ impl Workflows {
         root: Option<&(String, String)>,
     ) -> Value {
         let outcome = if self.jev_reasoning_enabled(root) {
-            tamma_decide::ReasoningRequest::parse(call.args.clone()).and_then(|request| {
+            let decisions = &self.cfg.ports.decisions;
+            let mode = decisions.context_mode(chat.run_id.as_deref());
+            tamma_decide::ReasoningRequest::parse(call.args.clone(), mode).and_then(|request| {
                 let usage = tamma_decide::UsageScope {
                     project_id: Some(project.to_owned()),
                     run_id: chat.run_id.clone(),
                 };
-                self.cfg.ports.decisions.reason(&request, &usage)
+                decisions.reason(&request, &usage)
             })
         } else {
             Err(tamma_decide::ReasoningError::Disabled)
@@ -1303,6 +1320,21 @@ impl Workflows {
         if let Some(run_id) = &p.run_id {
             stable_id("run_id", run_id)?;
         }
+        if let Some(jev) = &p.jev {
+            let run_id = p
+                .run_id
+                .as_deref()
+                .ok_or_else(|| WorkflowError::invalid("jev settings need a run_id"))?;
+            self.cfg
+                .ports
+                .decisions
+                .start_run(run_id, jev)
+                .map_err(|e| WorkflowError::invalid(format!("{}: {e}", e.code())))?;
+        } else {
+            // A chat without Jev settings: a later turn of the same benchmark run keeps its
+            // settings; any other run ends the earlier benchmark run's act mode.
+            self.cfg.ports.decisions.enter_run(p.run_id.as_deref());
+        }
         let root = match root {
             Some(root) => Some(root),
             None => self
@@ -1541,12 +1573,14 @@ impl Workflows {
                 .map(|c| c.enabled())
                 .transpose()?
                 .unwrap_or(false);
+        let run_id = self.orc_run_key(&project, &message_id, t.run_id, root.as_ref())?;
         let (mut prompt, approval_policy) = self.orc_prompt(
             &project,
             &text,
             t.speaker,
             root.as_ref(),
             hint.unwrap_or(intent::FlowHint::Baseline),
+            run_id.as_deref(),
         )?;
         if cloud_enabled {
             prompt.push_str("\nPlanning uses Tamma AI. When calling workflow.start include a playbook argument: issue-to-pr for ordinary work, bugfix-fast for a focused repair, or parallel-feature for independent feature tasks. Keep the normal approval rules.");
@@ -1569,7 +1603,7 @@ impl Workflows {
             text: text.clone(),
             allowed_tools: None,
             workflow_id: None,
-            run_id: self.orc_run_key(&project, &message_id, t.run_id, root.as_ref())?,
+            run_id,
             model: t.model.clone(),
             options: t.options.clone(),
         };

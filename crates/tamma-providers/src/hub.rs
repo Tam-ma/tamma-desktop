@@ -4933,6 +4933,11 @@ impl ProviderHub {
                     Err(err) => return Err(err),
                 };
                 let explanation = hint.as_ref().and_then(|h| h.apply(&mut e, &inner.state));
+                if let (Some(h), Some(payload)) = (&hint, &explanation) {
+                    if h.changed_outcome(payload) {
+                        h.report_change(self.decisions.as_ref());
+                    }
+                }
                 let mut events = inner.state.episode_events(&e, now, false);
                 let Some(selection) = e.selection().cloned() else {
                     self.save(inner)?;

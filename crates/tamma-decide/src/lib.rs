@@ -25,6 +25,28 @@ pub const RETRY_AFTER_CAP: Duration = Duration::from_secs(2);
 pub const POINT_IDS: [&str; 5] = ["P3", "P4", "P5", "P6", "P7"];
 /// Internal TypeSafe Jev point ID for the shared decision module (`JevDecider`).
 pub const DECISION_MODULE_POINT_ID: &str = "decision_module";
+/// Version of the Fast-decisions consent text. A consent given under an older text does not
+/// count: nothing is sent until the person accepts the current text.
+pub const CONSENT_VERSION: u32 = 2;
+
+/// What Jev requests may carry. `full` (the default) sends each point's real context, with
+/// known credential shapes redacted and nothing from secret files; `abstract` is an opt-in
+/// privacy setting that sends only abstract wording.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ContextMode {
+    #[default]
+    Full,
+    Abstract,
+}
+impl ContextMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Abstract => "abstract",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
@@ -190,6 +212,24 @@ pub trait DecisionEngine: Debug + Send + Sync {
         None
     }
     fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> Evaluation;
+    /// The context mode for Jev requests in `run_id` (a benchmark run's own, else the runtime
+    /// setting).
+    fn context_mode(&self, _run_id: Option<&str>) -> ContextMode {
+        ContextMode::default()
+    }
+    /// Starts a benchmark run's Jev settings: every point acts with the run's thresholds.
+    /// Only a benchmark (unattended) data folder accepts them.
+    fn start_run(&self, _run_id: &str, _jev: &RunJev) -> Result<(), RunJevError> {
+        Err(RunJevError::NotBenchmark)
+    }
+    /// An orchestrator chat for `run_id` started without Jev settings. The fixed points'
+    /// calls belong to that run from now on: a benchmark run started earlier with that id
+    /// keeps acting, and any other run (or none) ends the earlier benchmark run's act mode.
+    fn enter_run(&self, _run_id: Option<&str>) {}
+    /// The caller applied a Jev answer (the evaluation with this correlation id and
+    /// `inputs_hash`) and it changed the outcome compared with the normal rule. Marks the call
+    /// in the per-run Jev record.
+    fn outcome_changed(&self, _correlation_id: uuid::Uuid, _inputs_hash: &str) {}
     /// Asks Jev an abstract reasoning question for the orchestrator (`jev.decide`) and records
     /// its usage as a `jev` row under `usage`. Engines without Jev answer `Unavailable`.
     fn reason(
@@ -232,7 +272,7 @@ impl DecisionEngine for RulesEngine {
 }
 
 mod policy;
-pub use policy::{DecisionSettings, PointPolicy, RoleModelPair};
+pub use policy::{DecisionSettings, PointPolicy, RoleModelPair, SETTINGS_KEYS};
 mod jev;
 pub use jev::{Candidate, JevEngine, KeyCheckOutcome};
 mod reasoning;
@@ -240,6 +280,8 @@ pub use reasoning::{
     check_abstract, ReasoningAnswer, ReasoningError, ReasoningRequest, ReasoningState, UsageScope,
     REASONING_POINT_ID,
 };
+mod run;
+pub use run::{RunJev, RunJevError, BENCHMARK_POINTS, JEV_DECIDE_POINT};
 pub mod decision;
 pub mod env_floor;
 pub mod matrix;
