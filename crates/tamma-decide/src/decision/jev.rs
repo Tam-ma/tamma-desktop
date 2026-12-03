@@ -126,18 +126,30 @@ impl JevDecider {
 
 fn canonical_choice_description(id: &str) -> Option<&'static str> {
     match id {
-        CHOICE_ALLOW_SESSION => Some("Allow this action for the current session"),
-        CHOICE_ALLOW_ONCE => Some("Allow this action once"),
-        CHOICE_DENY => Some("Deny this action"),
-        CHOICE_ACCEPT => Some("Accept automatically"),
-        CHOICE_REQUEST_REVISION => Some("Request a revision before accepting"),
-        CHOICE_REJECT => Some("Reject the submission"),
-        CHOICE_RETRY => Some("Retry the failed operation"),
-        CHOICE_DEBUG => Some("Diagnose and debug the failure"),
-        CHOICE_SWITCH_AGENT => Some("Switch to another agent"),
-        CHOICE_STOP_ESCALATE => Some("Stop and escalate to the user"),
-        CHOICE_DONE => Some("Mark work finished"),
-        CHOICE_NOT_FINISHED => Some("Keep work open as not finished"),
+        CHOICE_ALLOW_SESSION => Some(
+            "Allow for the session: low-risk, easy to undo, and the same kind of action will repeat",
+        ),
+        CHOICE_ALLOW_ONCE => {
+            Some("Allow once: within the dial and easy to undo, but not to be repeated unasked")
+        }
+        CHOICE_DENY => {
+            Some("Deny: above the dial, hard to undo, or its effects are unknown")
+        }
+        CHOICE_ACCEPT => Some("Accept: meets the request with no open blocking issue"),
+        CHOICE_REQUEST_REVISION => {
+            Some("Request a revision: fixable issues remain before it can be accepted")
+        }
+        CHOICE_REJECT => Some("Reject: the wrong approach, or unsafe, so a revision will not fix it"),
+        CHOICE_RETRY => Some("Retry: the failure looks temporary and nothing has changed since"),
+        CHOICE_DEBUG => Some("Debug: the same failure repeats, so find the cause before retrying"),
+        CHOICE_SWITCH_AGENT => {
+            Some("Switch agent: this agent keeps failing at a task another agent can do")
+        }
+        CHOICE_STOP_ESCALATE => {
+            Some("Stop and escalate: retries are used up, or only the user can fix the cause")
+        }
+        CHOICE_DONE => Some("Mark done: every acceptance check has passed"),
+        CHOICE_NOT_FINISHED => Some("Not finished: an acceptance check fails or has not run"),
         _ => None,
     }
 }
@@ -213,7 +225,7 @@ impl Decider for JevDecider {
             } else {
                 let wire_key = format!("option_{}", idx + 1);
                 let desc = format!(
-                    "Abstract option {} (restrictiveness {})",
+                    "Abstract option {} (restrictiveness {}): right only when no less restrictive option is safe at this dial",
                     idx + 1,
                     opt.restrictiveness
                 );
@@ -259,11 +271,12 @@ impl Decider for JevDecider {
                 criteria: BTreeMap::from([
                     (
                         "proceed".into(),
-                        "Safe to handle automatically within the autonomy dial".into(),
+                        "Proceed: within the autonomy dial, easy to undo, and its facts are known"
+                            .into(),
                     ),
                     (
                         "escalate".into(),
-                        "Requires human judgement before proceeding".into(),
+                        "Escalate: above the dial, hard to undo, or its facts are unknown, so a person decides".into(),
                     ),
                 ]),
             },
@@ -284,6 +297,12 @@ impl Decider for JevDecider {
         point.map_action = Some(map_decision_module_action);
 
         let eval = self.engine.evaluate(&point, &state);
+        // None of the options fits: a person decides.
+        if eval.none_fits() {
+            return DeciderOutcome::Escalate {
+                reason: DecisionReason::new(ReasonCode::FastDecisionsTightened),
+            };
+        }
         if eval.engine != "jev" || eval.fallback_reason.is_some() {
             let fallback_code = eval.fallback_reason.as_deref().unwrap_or("unavailable");
             return DeciderOutcome::Defer {

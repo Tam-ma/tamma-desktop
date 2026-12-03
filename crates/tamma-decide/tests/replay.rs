@@ -50,7 +50,7 @@ fn sample_state() -> DecisionState {
         line_count_bucket: SizeBucket::Tiny,
     })
 }
-const OK: &str = r#"{"model":"jev-1.14.0","answers":{"gap":{"type":"noul","noul":0.3},"intent":{"type":"choice","choice":"chat","confidence":0.8,"probabilities":{"work":0.1,"chat":0.9}},"level":{"type":"score","score":0.2,"confidence":0.7,"probabilities":{"0":0.8,"1":0.2}}},"usage":{"input_tokens":120,"output_tokens":12}}"#;
+const OK: &str = r#"{"model":"jev-1.14.0","answers":{"gap":{"type":"noul","noul":0.3},"intent":{"type":"choice","choice":"chat","confidence":0.9,"probabilities":{"work":0.1,"chat":0.9}},"none_fits":{"type":"noul","noul":0.1},"level":{"type":"score","score":0.2,"confidence":0.7,"probabilities":{"0":0.8,"1":0.2}}},"usage":{"input_tokens":120,"output_tokens":12}}"#;
 
 fn replay(point: &DecisionPoint, script: &[(u16, u64, Option<&str>)]) -> (Evaluation, Vec<String>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -147,12 +147,14 @@ fn statuses_and_bounded_retries() {
         let (e, _) = replay(&point(), &[(status, 0, None)]);
         assert_eq!(e.fallback_reason.as_deref(), Some(reason));
     }
-    for status in [429, 529] {
+    for (status, busy) in [(429, "rate_limited"), (529, "overloaded")] {
         let (e, sent) = replay(&point(), &[(status, 0, Some("0")), (200, 0, None)]);
         assert_eq!(sent[0], sent[1]);
         assert_eq!(e.engine, "jev");
-        let (e, _) = replay(&point(), &[(status, 0, Some("60"))]);
-        assert_eq!(e.fallback_reason.as_deref(), Some("deadline"));
+        // A server wait beyond the cap is not honoured: fall back at once, no retry.
+        let (e, sent) = replay(&point(), &[(status, 0, Some("60"))]);
+        assert_eq!(e.fallback_reason.as_deref(), Some(busy));
+        assert_eq!(sent.len(), 1);
     }
 }
 #[test]
@@ -188,12 +190,12 @@ fn mapped_action_requires_supporting_threshold() {
         }),
         _ => None,
     });
-    p.thresholds.insert("answer".into(), 0.85);
+    p.thresholds.insert("answer".into(), 0.95);
     let (e, _) = replay(&p, &[(200, 0, None)]);
     assert_eq!(e.fallback_reason.as_deref(), Some("below_threshold"));
     assert_eq!(e.chosen_action, "baseline");
     assert_eq!(e.input_tokens, 120);
-    p.thresholds.insert("answer".into(), 0.75);
+    p.thresholds.insert("answer".into(), 0.85);
     let (e, _) = replay(&p, &[(200, 0, None)]);
     assert_eq!(e.chosen_action, "answer");
 }
@@ -234,8 +236,129 @@ fn d12_choice_requires_winner() {
             OK.replace(r#""choice":"chat""#, r#""choice":"work""#),
         )],
     );
-    assert_eq!(e.fallback_reason.as_deref(), Some("invalid_response"));
+    assert_eq!(e.fallback_reason.as_deref(), Some("choice_not_argmax"));
     assert!(e.answers.is_empty());
+}
+
+#[test]
+fn choice_confidence_must_match_its_probability() {
+    for (confidence, reason) in [("0.885", None), ("0.85", Some("confidence_mismatch"))] {
+        let response = OK.replace(
+            r#""confidence":0.9,"#,
+            &format!(r#""confidence":{confidence},"#),
+        );
+        let (e, calls) = scripted(&point(), vec![HttpResponse::new(200, response)]);
+        assert_eq!((e.fallback_reason.as_deref(), calls), (reason, 1));
+        assert_eq!(e.answers.is_empty(), reason.is_some());
+    }
+}
+
+#[test]
+fn choice_points_carry_a_none_fits_companion() {
+    let wire = Arc::new(Scripted::new());
+    wire.on("POST", "systemone", HttpResponse::new(200, OK));
+    let engine =
+        JevEngine::gated(true, Some(Secret::new("fixture").unwrap()), wire.clone()).unwrap();
+    let e = engine.evaluate(&point(), &sample_state());
+    assert_eq!(e.fallback_reason, None);
+    assert!(!e.none_fits());
+    let body: Value = serde_json::from_slice(wire.requests()[0].body.as_ref().unwrap()).unwrap();
+    assert_eq!(body["questions"][NONE_FITS_QUESTION]["type"], "noul");
+
+    // A point without a Choice question gets no companion.
+    let mut p = point();
+    p.questions.remove("intent");
+    let response = OK.replace(
+        r#""intent":{"type":"choice","choice":"chat","confidence":0.9,"probabilities":{"work":0.1,"chat":0.9}},"none_fits":{"type":"noul","noul":0.1},"#,
+        "",
+    );
+    let wire = Arc::new(Scripted::new());
+    wire.on("POST", "systemone", HttpResponse::new(200, response));
+    let engine =
+        JevEngine::gated(true, Some(Secret::new("fixture").unwrap()), wire.clone()).unwrap();
+    let e = engine.evaluate(&p, &sample_state());
+    assert_eq!(e.fallback_reason, None);
+    let body: Value = serde_json::from_slice(wire.requests()[0].body.as_ref().unwrap()).unwrap();
+    assert!(body["questions"].get(NONE_FITS_QUESTION).is_none());
+
+    // The name is reserved.
+    let mut p = point();
+    p.questions.insert(
+        NONE_FITS_QUESTION.into(),
+        Question::Noul {
+            instructions: "x".into(),
+        },
+    );
+    let (e, calls) = scripted(&p, vec![]);
+    assert_eq!(
+        (e.fallback_reason.as_deref(), calls),
+        (Some("invalid_point"), 0)
+    );
+}
+
+#[test]
+fn confident_none_fits_falls_back_for_a_person() {
+    let with = |noul: &str| OK.replace(r#""noul":0.1}"#, &format!(r#""noul":{noul}}}"#));
+    let mut p = point();
+    p.mode = DecisionMode::Act;
+    p.map_action = Some(|_, _| {
+        Some(Candidate {
+            action: "answer".into(),
+            probability: 1.0,
+        })
+    });
+    p.thresholds.insert("answer".into(), 0.5);
+    // Below the Noul certainty the choice stands.
+    let (e, _) = scripted(&p, vec![HttpResponse::new(200, with("0.6"))]);
+    assert_eq!(
+        (e.fallback_reason.as_deref(), e.chosen_action.as_str()),
+        (None, "answer")
+    );
+    assert!(!e.none_fits());
+    // A confident yes overrides the chosen option; the answers stay on the record.
+    let (e, _) = scripted(&p, vec![HttpResponse::new(200, with("0.8"))]);
+    assert!(e.none_fits());
+    assert_eq!(e.fallback_reason.as_deref(), Some(NONE_FITS));
+    assert_eq!(e.chosen_action, "baseline");
+    assert_eq!(e.noul(NONE_FITS_QUESTION), Some(0.8));
+    // A malformed companion makes the whole response unusable.
+    let bad = OK.replace(
+        r#""none_fits":{"type":"noul","noul":0.1}"#,
+        r#""none_fits":{"type":"noul","noul":1.5}"#,
+    );
+    let (e, _) = scripted(&p, vec![HttpResponse::new(200, bad)]);
+    assert_eq!(e.fallback_reason.as_deref(), Some("invalid_response"));
+}
+
+#[test]
+fn rate_limits_get_exactly_one_retry() {
+    let mut p = point();
+    p.retry_budget = 2;
+    let busy = || HttpResponse::new(429, "").with_header("retry-after-ms", "10");
+    let (e, calls) = scripted(&p, vec![busy(), busy(), HttpResponse::new(200, OK)]);
+    assert_eq!(
+        (e.fallback_reason.as_deref(), calls),
+        (Some("rate_limited"), 2)
+    );
+    // Over the cap: no retry at all.
+    let (e, calls) = scripted(
+        &p,
+        vec![HttpResponse::new(529, "").with_header("retry-after-ms", "2500")],
+    );
+    assert_eq!(
+        (e.fallback_reason.as_deref(), calls),
+        (Some("overloaded"), 1)
+    );
+    // The HTTP Retry-After header alone is honoured.
+    let (e, calls) = scripted(
+        &p,
+        vec![
+            HttpResponse::new(429, "").with_header("retry-after", "1"),
+            HttpResponse::new(200, OK),
+        ],
+    );
+    assert_eq!((e.engine.as_str(), calls), ("jev", 2));
+    assert!(e.latency_ms >= 1000);
 }
 
 #[test]
@@ -304,7 +427,53 @@ fn invalid_retry_ms_uses_seconds_and_terminal_statuses_never_retry() {
 
 #[test]
 fn rounded_choice_tie_is_accepted() {
-    let response = OK.replace(r#""work":0.1,"chat":0.9"#, r#""work":0.502,"chat":0.498"#);
+    let response = OK
+        .replace(r#""work":0.1,"chat":0.9"#, r#""work":0.502,"chat":0.498"#)
+        .replace(r#""confidence":0.9,"#, r#""confidence":0.5,"#);
     let (e, _) = scripted(&point(), vec![HttpResponse::new(200, response)]);
     assert_eq!(e.choice("intent"), Some("chat"));
+}
+
+#[test]
+fn shuffled_option_order_maps_back_by_id() {
+    let ids = ["a", "b", "c", "d", "e", "f"];
+    let mut p = DecisionPoint::new("P3");
+    p.mode = DecisionMode::Observe;
+    p.questions.insert(
+        "pick".into(),
+        Question::Choice {
+            instructions: "Pick one".into(),
+            criteria: ids.map(|id| (id.into(), format!("Option {id}"))).into(),
+        },
+    );
+    let probabilities: serde_json::Map<String, Value> = ids
+        .iter()
+        .map(|id| (id.to_string(), json!(if *id == "c" { 0.5 } else { 0.1 })))
+        .collect();
+    let response = json!({
+        "model": MODEL,
+        "usage": {"input_tokens": 10},
+        "answers": {"pick": {"type": "choice", "choice": "c", "confidence": 0.5,
+            "probabilities": probabilities}},
+    });
+    let mut orders = std::collections::BTreeSet::new();
+    for _ in 0..12 {
+        let wire = Arc::new(Scripted::new());
+        wire.on("POST", "systemone", HttpResponse::json(200, &response));
+        let engine =
+            JevEngine::gated(true, Some(Secret::new("fixture").unwrap()), wire.clone()).unwrap();
+        let e = engine.evaluate(&p, &sample_state());
+        assert_eq!(e.fallback_reason, None);
+        assert_eq!(e.choice("pick"), Some("c"));
+        let order = e.option_order["pick"].clone();
+        let mut sorted = order.clone();
+        sorted.sort();
+        assert_eq!(sorted, ids);
+        // The wire carries the options in the recorded (shuffled) order.
+        let body = String::from_utf8(wire.requests()[0].body.clone().unwrap()).unwrap();
+        let at = |id: &str| body.find(&format!("\"Option {id}\"")).unwrap();
+        assert!(order.windows(2).all(|w| at(&w[0]) < at(&w[1])));
+        orders.insert(order);
+    }
+    assert!(orders.len() > 1, "option order is shuffled per call");
 }
