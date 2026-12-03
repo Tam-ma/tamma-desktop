@@ -197,7 +197,9 @@ pub enum UnattendedAction {
         #[arg(hide = true, trailing_var_arg = true, allow_hyphen_values = true)]
         argv_secret: Vec<String>,
     },
-    /// Give Fast-decisions consent.
+    /// Give Fast-decisions consent: Fast decisions sends real code and text from your work
+    /// to TypeSafe, under TypeSafe's published data terms. Secrets and secret files are never
+    /// sent.
     #[command(after_help = UNATTENDED_EXIT_CODES)]
     DecisionsConsent,
 }
@@ -729,6 +731,9 @@ pub enum AiRunAction {
         #[arg(long, value_enum, default_value_t = AnsweredByArg::User)]
         answered_by: AnsweredByArg,
     },
+    /// Every Fast-decisions (Jev) call of a run: point, mode, answer (ids and probabilities
+    /// only), whether it changed the outcome, tokens and cost. Read from this computer.
+    JevCalls { run_id: String },
     /// A run's events from Tamma AI (ids and outcomes only).
     Events {
         run_id: String,

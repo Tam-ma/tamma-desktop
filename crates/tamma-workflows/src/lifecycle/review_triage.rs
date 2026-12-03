@@ -168,7 +168,7 @@ pub(crate) fn needs_round(
     if point.mode == tamma_decide::DecisionMode::Off {
         return mandatory || baseline;
     }
-    point.correlation_id = operation();
+    point.correlation_id = Some(operation().unwrap_or_else(uuid::Uuid::now_v7));
     let state = DecisionState::ReviewTriage(ReviewTriageState {
         verdict: ReviewVerdict::classify(review["verdict"].as_str()),
         reviewer_kind: reviewer_kind_of(review),
@@ -185,6 +185,11 @@ pub(crate) fn needs_round(
     let evaluation = engine.evaluate(&point, &state);
     if point.mode != tamma_decide::DecisionMode::Act || evaluation.chosen_action != "review_again" {
         return mandatory || baseline;
+    }
+    if !(mandatory || baseline) {
+        if let Some(correlation) = point.correlation_id {
+            engine.outcome_changed(correlation, &evaluation.inputs_hash);
+        }
     }
     // Carry the reason for another round into the fix brief and the next pinned review.
     // The provider's original reply remains in the operation journal.

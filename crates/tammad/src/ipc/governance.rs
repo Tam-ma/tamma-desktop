@@ -157,6 +157,8 @@ pub const GOVERNANCE_CONFIG_KEYS: &[&str] = &[
     "decisions.act_enabled",
 ];
 
+const BENCHMARK_RUN_ACTION: &str = "set a benchmark run's Fast-decisions settings";
+
 /// Returns `Some(human_action_description)` when `(method, params)` mutates governance,
 /// policy, overrides, approval decisions, trust configuration, terminals, or login PTYs and
 /// therefore requires a verified Desktop capability session.
@@ -242,6 +244,14 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "provider.routing.switching.set" => Some("change how Tamma switches AI accounts"),
         // A person's check of an out-of-usage account: it may send one small real request.
         "provider.limits.try_again" => Some("check whether an account is available again"),
+        // A benchmark run's Jev act thresholds and context mode: never from an agent. (With a
+        // turn pick as well, the pick's Desktop-only rule below applies.)
+        "orc.chat"
+            if raw.and_then(|v| v.get("jev")).is_some_and(|v| !v.is_null())
+                && !names_turn_pick(raw) =>
+        {
+            Some(BENCHMARK_RUN_ACTION)
+        }
         // A person's pick of the account, model or options for one turn (the message box, a
         // live switch). The ranking is still checked; only Desktop may make the pick.
         "orc.chat" | "provider.turn.run" if names_turn_pick(raw) => {
@@ -350,6 +360,11 @@ pub(crate) async fn enforce_if_required(
     match peer.user_session {
         UserSessionKind::DesktopCapability => Ok(()),
         UserSessionKind::None if unattended_answer_allowed(state, method) => Ok(()),
+        // The benchmark kit (a plain local client, already known not to be an agent) starts
+        // its runs in a benchmark folder; the decision service refuses them anywhere else.
+        UserSessionKind::None if state.unattended_origin && action == BENCHMARK_RUN_ACTION => {
+            Ok(())
+        }
         UserSessionKind::None => Err(user_session_required(action)),
     }
 }
@@ -812,6 +827,20 @@ mod tests {
             );
         }
         assert!(required_action("orc.chat", Some(&json!({"text": "hi", "model": null}))).is_none());
+        // A benchmark run's Jev settings never come from an agent; with a turn pick as well,
+        // the pick's Desktop-only rule applies.
+        let jev = json!({"text": "go", "run_id": "b1", "jev": {"context_mode": "abstract"}});
+        assert_eq!(
+            required_action("orc.chat", Some(&jev)),
+            Some(BENCHMARK_RUN_ACTION)
+        );
+        let mut picked = jev.clone();
+        picked["options"] = json!({"fast_mode": true});
+        assert_eq!(
+            required_action("orc.chat", Some(&picked)),
+            Some("choose the account or model for a turn")
+        );
+        assert!(required_action("orc.chat", Some(&json!({"text": "hi", "jev": null}))).is_none());
         assert!(required_action("provider.turn.run", Some(&json!({"input": "hi"}))).is_none());
         assert!(required_action("forge.pr.merge", Some(&json!({"confirmed": true}))).is_some());
         assert!(required_action("forge.pr.merge", Some(&json!({"confirmed": false}))).is_none());

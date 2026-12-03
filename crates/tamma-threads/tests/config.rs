@@ -554,3 +554,85 @@ fn jev_reasoning_comes_only_from_tamma_owned_runtime_config() {
     write(&fx.repo.join(".tamma/config.toml"), "autonomy = [\n");
     assert_eq!(on(&t), json!(false));
 }
+
+#[test]
+fn decisions_context_mode_comes_only_from_tamma_owned_runtime_config() {
+    use tamma_decide::ContextMode;
+    let fx = Fx::new();
+    let t = fx.threads();
+    let mode = |t: &tamma_threads::Threads| t.decision_settings().unwrap().context_mode;
+    assert_eq!(mode(&t), ContextMode::Full, "full by default");
+
+    // A repository's committed files never set it, and neither does a file in the data folder.
+    write(
+        &fx.repo.join(".tamma/decisions.toml"),
+        "consent = true\ncontext_mode = \"abstract\"\n",
+    );
+    write(
+        &fx.repo.join(".tamma/local.toml"),
+        "[decisions]\ncontext_mode = \"abstract\"\n",
+    );
+    write(
+        &fx.home.join("decisions.toml"),
+        "consent = false\ncontext_mode = \"abstract\"\n",
+    );
+    assert_eq!(mode(&t), ContextMode::Full);
+    // A repository's own runtime row is not the daemon-wide setting either.
+    t.call(
+        "config.set_local",
+        "test",
+        json!({"repo_path": fx.repo_str(), "scope": "runtime", "path": "decisions.context_mode", "value": "abstract"}),
+    )
+    .unwrap();
+    assert_eq!(mode(&t), ContextMode::Full);
+
+    // The person opts in to the abstract privacy mode in Tamma-owned runtime config.
+    t.call(
+        "config.set_local",
+        "test",
+        json!({"path": "decisions.context_mode", "value": "abstract"}),
+    )
+    .unwrap();
+    assert_eq!(mode(&t), ContextMode::Abstract);
+    assert!(t
+        .call(
+            "config.set_local",
+            "test",
+            json!({"path": "decisions.context_mode", "value": "everything"}),
+        )
+        .is_err());
+}
+
+#[test]
+fn giving_consent_stamps_the_current_consent_version() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let settings = |t: &tamma_threads::Threads| t.decision_settings().unwrap();
+    // A consent from before the consent text changed does not count.
+    write(&fx.home.join("decisions.toml"), "consent = true\n");
+    assert!(settings(&t).consent && !settings(&t).consented());
+    // A client cannot stamp the version itself, alone or inside a settings object.
+    assert!(t
+        .call(
+            "config.set_local",
+            "test",
+            json!({"path": "decisions.consent_version", "value": tamma_decide::CONSENT_VERSION}),
+        )
+        .is_err());
+    t.call(
+        "config.set_local",
+        "test",
+        json!({"path": "decisions", "value": {"consent": false, "consent_version": tamma_decide::CONSENT_VERSION}}),
+    )
+    .unwrap();
+    assert!(!settings(&t).consented());
+    // Giving consent again records the current version.
+    t.call(
+        "config.set_local",
+        "test",
+        json!({"path": "decisions.consent", "value": true}),
+    )
+    .unwrap();
+    assert_eq!(settings(&t).consent_version, tamma_decide::CONSENT_VERSION);
+    assert!(settings(&t).consented());
+}

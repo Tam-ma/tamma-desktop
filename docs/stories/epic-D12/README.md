@@ -120,7 +120,7 @@ A first-party Effect provider exists (`@effect/ai-typesafe`, `TypeSafeDecisionMo
   - Jev is used only after the user enters their own TypeSafe key AND turns on consent on that page (and enables at least one decision point). Without consent or without a key, zero TypeSafe requests are sent.
   - Tamma Desktop never requires it.
 - **Key storage:** in the OS keychain (macOS Keychain, Windows Credential Manager, or Linux system keyring) through the existing connector vault, never in plain config, never in logs, and never returned to the UI (only saved/not saved + last 4 characters).
-- **Consent:** on first use, plain English: "Fast decisions sends TypeSafe only action types, your automation level and abstract counts and categories. Never code, commands, file paths, issue text or your messages." With an on/off per active decision point (P3–P7).
+- **Consent:** on first use, plain English. Since consent version 2 (#206) it says that real code and text go to TypeSafe under its published data terms (see `docs/guides/FAST-DECISIONS.md`); a consent given under the earlier abstract-only text no longer counts. With an on/off per active decision point (P3–P7).
 - **Plain-English UI:**
   - The copy guard's banned words stay banned.
   - The settings label is "Fast decisions (TypeSafe Jev)".

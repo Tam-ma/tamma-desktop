@@ -652,6 +652,13 @@ async fn project_conversation_fork_review_and_merge() {
         call(&mut c, "project.add", json!({"path":fx.repo})).await["project_id"],
         id
     );
+    // This project works in its own folder (`local`), so children merge back into it.
+    call(
+        &mut c,
+        "config.set_local",
+        json!({"repo_path":fx.repo,"scope":"runtime","path":"project.thread_mode","value":"local"}),
+    )
+    .await;
     fake_provider::register(
         &mut c,
         fx.home.dir.path(),
@@ -674,7 +681,10 @@ async fn project_conversation_fork_review_and_merge() {
     )
     .await;
     let chat_calls = fake_provider::calls(fx.home.dir.path());
-    assert!(chat_calls.iter().any(|c| c["cwd"] == json!(fx.repo)
+    assert!(chat_calls.iter().any(|c| c["cwd"] != json!(fx.repo)
+        && c["cwd"].as_str().is_some_and(|cwd| Path::new(cwd)
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("orc-")))
         && c["prompt"]
             .as_str()
             .is_some_and(|prompt| prompt.contains(id))));
@@ -745,5 +755,84 @@ async fn project_conversation_fork_review_and_merge() {
     );
     call(&mut c, "project.remove", json!({"project_id":id})).await;
     assert!(fx.repo.join(".git").exists());
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_project_thread_works_in_the_orch_worktree() {
+    let fx = Fx::new();
+    let mut cfg = fx.home.config();
+    cfg.threads.auto_drive = false;
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut c = client(&daemon).await;
+    let project = call(&mut c, "project.add", json!({"path":fx.repo})).await;
+    let id = project["project_id"].as_str().unwrap();
+    fake_provider::register(&mut c, fx.home.dir.path(), json!([{"match":"","files":{}}])).await;
+    fake_provider::rank_project(
+        &mut c,
+        id,
+        json!([{"instance_id":"fixture","model":"fixture-model"}]),
+    )
+    .await;
+    call(&mut c, "orc.chat", json!({"project_id":id,"text":"Hello"})).await;
+
+    // One Tamma worktree for the project: the orch's. The project thread has none of its own.
+    let roots = call(&mut c, "thread.list", json!({"project_id":id})).await;
+    let root = roots["threads"][0].clone();
+    assert_eq!(root["workspace_mode"], "orch", "{root}");
+    let orch = PathBuf::from(root["worktree_path"].as_str().unwrap());
+    assert_ne!(orch, fx.repo);
+    assert!(
+        orch.file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("orc-")),
+        "{}",
+        orch.display()
+    );
+    let trees = call(&mut c, "worktree.list", json!({})).await;
+    let trees = trees["worktrees"].as_array().unwrap();
+    assert_eq!(trees.len(), 1, "{trees:?}");
+    assert_eq!(trees[0]["worktree_path"], json!(orch));
+
+    // Its own turn runs there.
+    let thread = &root["thread_id"];
+    call(
+        &mut c,
+        "thread.send",
+        json!({"thread_id":thread,"text":"Look around"}),
+    )
+    .await;
+    call(&mut c, "thread.drive", json!({"thread_id":thread})).await;
+    let calls = fake_provider::calls(fx.home.dir.path());
+    let turn = calls
+        .iter()
+        .rev()
+        .find(|t| {
+            t["prompt"]
+                .as_str()
+                .is_some_and(|p| p.contains("Look around"))
+        })
+        .expect("the project thread's turn ran");
+    assert_eq!(turn["cwd"], json!(orch), "{turn}");
+
+    // A child it delegates is stacked on the orch worktree's commit.
+    let child = call(
+        &mut c,
+        "thread.delegate",
+        json!({"parent_thread_id":thread,"role":"coder","task":"Edit","confirmed":true}),
+    )
+    .await;
+    let wt = PathBuf::from(child["thread"]["worktree_path"].as_str().unwrap());
+    let head = |p: &Path| {
+        String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(p)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+    };
+    assert_eq!(head(&wt), head(&orch));
     daemon.shutdown().await;
 }

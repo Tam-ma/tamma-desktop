@@ -1581,7 +1581,7 @@ impl Workflows {
         if !retry && !ask {
             return Ok(None);
         }
-        self.tx(|tx| {
+        let applied = self.tx(|tx| {
             let cur = load_workflow(tx, &wf.workflow_id)?;
             if cur.generation != wf.generation || cur.stage_index != wf.stage_index || cur.status != "running" {
                 return Ok(None);
@@ -1629,7 +1629,15 @@ impl Workflows {
                 "stage_id": stage.id(), "bookmark_id": bm.bookmark_id, "gate": "failure"
             }))?;
             Ok(Some("waiting"))
-        })
+        })?;
+        if applied.is_some() {
+            // Without Jev the failure takes its normal path; Jev retried it or asked for help.
+            self.cfg
+                .ports
+                .decisions
+                .outcome_changed(operation, &evaluation.inputs_hash);
+        }
+        Ok(applied)
     }
 
     /// The person chose "Review it myself" for this run: their accept / reject is the review.
@@ -1946,6 +1954,10 @@ impl Workflows {
         let mut cleanup = None;
         let mut capture = None;
         let mut local_error = json!({});
+        // A turn changed the live project's Git settings: running Git in any checkout of it
+        // could start what was planted, so the run's checkout is left exactly as it is.
+        let tampered = e.stable_code() == Some(crate::design_snapshot::LIVE_REPO_MODIFIED);
+        let worktree = worktree.filter(|_| !tampered);
         if let (Some(ws), Some(row)) = (&self.cfg.ports.workspace, worktree) {
             match ws.capture_failed(&row.worktree_id) {
                 Ok(cp) => {
@@ -2038,8 +2050,22 @@ impl Workflows {
             return self
                 .record_cancel_cleanup(workflow_id, json!({"outcome": "nothing_to_remove"}));
         };
-        let kept = self.branch_keep_reason(ws, workflow_id, &row);
         let mut summary = json!({"worktree_id": row.worktree_id, "branch": row.branch});
+        // As in a failed run: after a turn changed the live project's Git settings, no Git
+        // command runs in any checkout of it (checked before the branch is looked at).
+        let tampered = self
+            .read(|c| load_workflow(c, workflow_id))
+            .ok()
+            .and_then(|wf| wf.escalation)
+            .is_some_and(|e| e["code"] == crate::design_snapshot::LIVE_REPO_MODIFIED);
+        if tampered {
+            return self.record_kept_checkout(
+                workflow_id,
+                summary,
+                "the project's Git settings were changed during the run".into(),
+            );
+        }
+        let kept = self.branch_keep_reason(ws, workflow_id, &row);
         let cp = match ws.capture_failed(&row.worktree_id) {
             Ok(cp) => cp,
             // A checkout removed behind the runtime's back has nothing left to capture.
@@ -2964,6 +2990,30 @@ impl Workflows {
         })
     }
 
+    /// Where a stage's turn runs: the run's own managed worktree, made now when an earlier
+    /// stage runs before implementation (the implement stage reuses it). Never the project
+    /// folder while a checkout can be made; the folder only without the workspace service. A
+    /// repository with no commit yet has nothing to check out: its stages run without a folder.
+    fn stage_cwd(&self, wf: &WorkflowRow) -> Result<Option<PathBuf>> {
+        let repo = wf.params["repo_path"].as_str().map(PathBuf::from);
+        let Some(ws) = &self.cfg.ports.workspace else {
+            return Ok(repo);
+        };
+        let git_err = |e: tamma_git::GitError| WorkflowError::conflict(e.to_string());
+        if let Some(id) = wf.outputs.values().find_map(|s| s["worktree_id"].as_str()) {
+            return ws.active_path(id).map(Some).map_err(git_err);
+        }
+        let Some(repo) = repo else {
+            return Ok(None);
+        };
+        let rec = match workflow_checkout(ws, wf, &repo, || self.start_from_origin(wf, &repo)) {
+            Ok(rec) => rec,
+            Err(_) if ws.git().resolve_commit(&repo, "HEAD").is_err() => return Ok(None),
+            Err(e) => return Err(git_err(e)),
+        };
+        ws.active_path(&rec.worktree_id).map(Some).map_err(git_err)
+    }
+
     fn stage_ctx(
         &self,
         wf: &WorkflowRow,
@@ -2983,16 +3033,7 @@ impl Workflows {
         if let Some(c) = self.stage_clarifications(&wf.workflow_id, "ambiguity", wf.generation)? {
             extra.push(format!("Clarifications: {c}"));
         }
-        let mut cwd = wf.params["repo_path"].as_str().map(PathBuf::from);
-        if let (Some(ws), Some(id)) = (
-            &self.cfg.ports.workspace,
-            wf.outputs.values().find_map(|s| s["worktree_id"].as_str()),
-        ) {
-            cwd = Some(
-                ws.active_path(id)
-                    .map_err(|e| WorkflowError::conflict(e.to_string()))?,
-            );
-        }
+        let cwd = self.stage_cwd(wf)?;
         Ok(StageCtx {
             turn_integrity: None,
             approval_policy: self.approval_policy(wf)?,

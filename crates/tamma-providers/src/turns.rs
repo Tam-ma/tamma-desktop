@@ -393,13 +393,8 @@ impl LiveTurn {
         let (review, _) = entry.get_or_init(|| {
             // Run ApprovalReview first so any P4 fast-decisions tightening (Run -> Ask) is
             // reflected accurately in the emitted decision audit.
-            let mut review = ApprovalReview::evaluate(
-                self.decisions.as_ref(),
-                &self.turn_id,
-                req,
-                baseline,
-                self.policy.dial,
-            );
+            let mut review =
+                ApprovalReview::evaluate(self.decisions.as_ref(), req, baseline, self.policy.dial);
             let mut final_disposition = if review.disposition == Disposition::Run {
                 baseline
             } else {

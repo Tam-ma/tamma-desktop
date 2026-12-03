@@ -360,10 +360,10 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
             provider_config.default_mcp_servers = vec![spec];
         }
     }
-    let decisions = Arc::new(crate::decisions::DecisionService::new(
-        &config,
-        store.clone(),
-    ));
+    let decisions = Arc::new(
+        crate::decisions::DecisionService::new(&config, store.clone())
+            .with_benchmark(server_state.unattended_origin),
+    );
     server_state.decisions = Some(decisions.clone());
     let decisions: Arc<dyn tamma_decide::DecisionEngine> =
         config.decision_engine.clone().unwrap_or(decisions);

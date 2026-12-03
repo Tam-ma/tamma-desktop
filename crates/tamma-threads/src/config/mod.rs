@@ -934,7 +934,7 @@ fn strip_retired_decision_keys(value: &mut Value, prov: &mut BTreeMap<String, &'
     let retired: Vec<String> = decisions
         .keys()
         .filter(|k| {
-            !matches!(k.as_str(), "consent" | "act_enabled")
+            !tamma_decide::SETTINGS_KEYS.contains(&k.as_str())
                 && !tamma_decide::POINT_IDS.contains(&k.as_str())
         })
         .cloned()
@@ -1252,6 +1252,16 @@ pub fn validate(v: &Value) -> Vec<Diagnostic> {
             "CONFIG.INVALID_VALUE",
             "project.setup_env",
             "expected a list of environment variable names (not TAMMA_*)",
+        ));
+    }
+    if !matches!(
+        v["project"]["thread_mode"].as_str(),
+        Some("worktree" | "local")
+    ) {
+        out.push(Diagnostic::error(
+            "CONFIG.INVALID_VALUE",
+            "project.thread_mode",
+            "expected worktree or local",
         ));
     }
     if v["project"]
