@@ -1,7 +1,8 @@
 /**
  * Fast structured decisions (Epic D12 / Story D12-8): settings model, catalog
- * policy serialization (`decisions.consent`, `decisions.P3`..`decisions.P7`),
- * and plain-English decision explanations. P1 and P2 stay permanently local.
+ * policy serialization (`decisions.consent`, `decisions.P1`..`decisions.P7`),
+ * and plain-English decision explanations. P1 and P2 are asked only with full
+ * context: in privacy (abstract) mode they stay local and send nothing.
  *
  * All user-facing wording stays plain English and complies with the desktop
  * copy guard (no internal subsystem names).
@@ -9,7 +10,7 @@
 import { en } from "../i18n/catalog.en";
 import type { DecisionPointPolicyWire, DecisionRoleModelPairWire } from "../ipc/daemon-ops";
 
-export const DECISION_POINT_IDS = ["P3", "P4", "P5", "P6", "P7"] as const;
+export const DECISION_POINT_IDS = ["P1", "P2", "P3", "P4", "P5", "P6", "P7"] as const;
 export type DecisionPointId = (typeof DECISION_POINT_IDS)[number];
 
 /** Internal wire point ID emitted for shared decision-module evaluations. */
@@ -96,9 +97,23 @@ export interface DecisionPointMeta {
   description: string;
   /** P4 can only tighten safety checks, never skip them. */
   tightenOnly?: boolean;
+  /** Asked only with full context; in privacy (abstract) mode it sends nothing. */
+  fullOnly?: boolean;
 }
 
 export const DECISION_POINT_META: readonly DecisionPointMeta[] = [
+  {
+    id: "P1",
+    label: "Chat intent",
+    description: "Reads your chat message to tell a question from a request for work or a settings change. Starting work still needs your approval.",
+    fullOnly: true,
+  },
+  {
+    id: "P2",
+    label: "Clarity check",
+    description: "Reads an issue to judge whether it is clear enough to plan, needs one question to its author, or needs your decision.",
+    fullOnly: true,
+  },
   {
     id: "P3",
     label: "Model size per task",
@@ -157,6 +172,8 @@ export function defaultFastDecisionSettings(): FastDecisionSettings {
     contextMode: "full",
     actEnabled: false,
     points: {
+      P1: defaultPointPolicy(),
+      P2: defaultPointPolicy(),
       P3: defaultPointPolicy(),
       P4: defaultPointPolicy(),
       P5: defaultPointPolicy(),
@@ -462,9 +479,8 @@ function appliedOutcomeClause(record: DecisionEvaluationRecord): string {
   const modelName = formatModelName(record.outcome?.actualModel);
   switch (record.pointId) {
     case "P1":
-      if (record.chosenAction === "propose_work") return "so it picked the matching flow";
-      if (record.chosenAction === "settings") return "so it routed to settings";
-      return "so it answered directly";
+      if (record.chosenAction === "propose_work") return "so it proposed the work for your approval";
+      return "so it replied without starting work";
     case "P2":
       if (record.chosenAction === "plan") return "so it moved straight to planning";
       if (record.chosenAction === "clarify") return "so it asked a clarifying question first";

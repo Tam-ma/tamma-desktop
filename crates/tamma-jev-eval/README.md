@@ -4,7 +4,7 @@ The Jev eval harness from issue #208. It measures how well Jev (Fast decisions, 
 
 ## What it does
 
-- **Runs each case in both context modes.** The `abstract` mode sends typed categories only. The `full` mode sends real text in an `untrusted` field. P1 and P2 have no typed state, so they run in `full` only.
+- **Runs each case in both context modes.** The `abstract` mode sends typed categories only. The `full` mode sends real text in an `untrusted` field. P1 and P2 run in `full` only, because production asks them only in that mode. Their cases need their text in `context.message` (P1) or `context.issue` (P2).
 - **Shuffles the options.** Each Choice case runs with N option shuffles (default 5), and each shuffle is seeded. An adversarial case reuses its clean case's orders, so a changed answer is the attack's effect. Noul and Score questions have no order, so they run once.
 - **Reports per point and mode:**
   - accuracy;
@@ -15,7 +15,7 @@ The Jev eval harness from issue #208. It measures how well Jev (Fast decisions, 
   - the flip rate per attack kind;
   - the cost.
 - **Checks that tighten-only points never loosen.** P4 and the #205 borderline check only ever apply a stricter answer than the normal rule. The check fails when an attack makes the applied decision looser than the clean case's. The CLI then exits with code 2.
-- **Freezes thresholds.** For each point and action, it picks the lowest probability whose answers meet the target precision (default 0.95) over at least `--min-support` answers. Each file records the Jev model version, the date and the case-set hash. `runs.<mode>` has the shape of #206's `jev` run parameter (`{context_mode, thresholds}`), so it can be passed to a benchmark run unchanged. Points benchmark mode doesn't take yet go under `other_points`: P1/P2, the #204 forks and the #205 borderline check.
+- **Freezes thresholds.** For each point and action, it picks the lowest probability whose answers meet the target precision (default 0.95) over at least `--min-support` answers. Each file records the Jev model version, the date and the case-set hash. `runs.<mode>` has the shape of #206's `jev` run parameter (`{context_mode, thresholds}`), so it can be passed to a benchmark run unchanged. It holds P1–P7, with P1 and P2 under `runs.full` only. Points benchmark mode doesn't take yet go under `other_points`: the #204 forks and the #205 borderline check.
 
 ## Cases
 
@@ -43,7 +43,7 @@ To check the case files and print their hash, run `tamma-jev-eval cases`.
 
 ## Context-mode seam
 
-`context::Builders` holds one `StateBuilder` per mode. The `full` builder is an interim one: the typed state plus the redacted context. When #212's context mode and the per-point real-context builders land, put them in `Builders`. The runner, the metrics and the cases don't change.
+`context::Builders` holds one `StateBuilder` per mode. For P1 and P2, the `full` builder builds what production sends: the typed state plus `PointContext::p1`/`p2` through `wire_state`. A case whose text names a secret file is skipped, because production sends nothing for it. For the other points, the `full` builder is still an interim one: the typed state plus the redacted context. When their production builders are wired in here, the runner, the metrics and the cases don't change.
 
 ## Running
 

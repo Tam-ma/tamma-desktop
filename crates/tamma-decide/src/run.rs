@@ -18,7 +18,8 @@ use crate::ContextMode;
 pub const JEV_DECIDE_POINT: &str = "jev";
 
 /// Points that act in a benchmark run.
-pub const BENCHMARK_POINTS: [&str; 6] = ["P3", "P4", "P5", "P6", "P7", JEV_DECIDE_POINT];
+pub const BENCHMARK_POINTS: [&str; 8] =
+    ["P1", "P2", "P3", "P4", "P5", "P6", "P7", JEV_DECIDE_POINT];
 
 const MAX_ACTIONS: usize = 32;
 const MAX_ACTION_CHARS: usize = 64;
@@ -102,11 +103,17 @@ mod tests {
         assert!(run.validate().is_ok());
         assert_eq!(run.thresholds_for("P4")["ask"], 0.8);
         assert!(run.thresholds_for("P3").is_empty());
+        // P1 and P2 take per-run thresholds too.
+        let p1: RunJev = serde_json::from_value(
+            json!({"thresholds": {"P1": {"propose_work": 0.9}, "P2": {"plan": 0.8}}}),
+        )
+        .unwrap();
+        assert!(p1.validate().is_ok());
         // Full is the default.
         let empty: RunJev = serde_json::from_value(json!({})).unwrap();
         assert_eq!(empty.context_mode, ContextMode::Full);
         for bad in [
-            json!({"thresholds": {"P1": {"x": 0.5}}}),
+            json!({"thresholds": {"P8": {"x": 0.5}}}),
             json!({"thresholds": {"P3": {"small": 1.5}}}),
             json!({"thresholds": {"P5": {"noul_certainty": 0.4}}}),
             json!({"thresholds": {"P6": {"": 0.5}}}),

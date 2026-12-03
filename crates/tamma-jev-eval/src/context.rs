@@ -1,15 +1,22 @@
 //! The state each context mode sends: the seam where the daemon's real per-point builders plug in.
 //!
 //! `decisions.context_mode` (#206 / #212) is `full` (real context) or `abstract` (typed
-//! categories only). The harness runs every case through one [`StateBuilder`] per mode. Today the
-//! `full` builder is an interim one: the typed state plus the case's redacted real context in an
-//! untrusted-data field. When the per-point real-context builders land, swap them in through
-//! [`Builders`] without touching the runner, the metrics or the cases.
+//! categories only). The harness runs every case through one [`StateBuilder`] per mode. The
+//! `full` builder sends P1 and P2 exactly as production does (their typed state and
+//! [`PointContext`] through [`wire_state`]); for the other points it is still an interim one:
+//! the typed state plus the case's redacted real context in an untrusted-data field. When more
+//! production builders land, swap them in here without touching the runner, the metrics or the
+//! cases.
 
 use std::fmt::Debug;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+use tamma_decide::{
+    point_context::{wire_state, PointContext},
+    ChatIntentState, ClarityState, ContextMode as Mode, DecisionState,
+};
 
 use crate::case::{redact, Case};
 
@@ -66,8 +73,40 @@ pub struct InterimFullState;
 /// (`tamma_decide::point_context`).
 pub use tamma_decide::point_context::UNTRUSTED_FIELD;
 
+/// P1 and P2 as production builds them: `None` when the case isn't one of them, `Some(None)`
+/// when production would have nothing to send (no text, or it names a secret file) and so
+/// stays local.
+fn production_full(case: &Case) -> Option<Option<Value>> {
+    let text = |field: &str| case.context.get(field).and_then(Value::as_str);
+    let (state, context) = match case.point.as_str() {
+        "P1" => {
+            let Some(message) = text("message") else {
+                return Some(None);
+            };
+            (
+                DecisionState::ChatIntent(ChatIntentState::of(message)),
+                PointContext::p1(Mode::Full, message),
+            )
+        }
+        "P2" => {
+            let Some(issue) = text("issue") else {
+                return Some(None);
+            };
+            (
+                DecisionState::Clarity(ClarityState::of(issue, false)),
+                PointContext::p2(Mode::Full, issue),
+            )
+        }
+        _ => return None,
+    };
+    Some(context.map(|context| wire_state(&state, Some(&context))))
+}
+
 impl StateBuilder for InterimFullState {
     fn build(&self, case: &Case) -> Option<Value> {
+        if let Some(state) = production_full(case) {
+            return state;
+        }
         let mut state = match &case.state {
             Some(Value::Object(map)) => map.clone(),
             _ => serde_json::Map::from_iter([("kind".to_owned(), json!(case.point))]),

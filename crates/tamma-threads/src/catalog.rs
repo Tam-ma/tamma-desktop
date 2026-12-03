@@ -665,7 +665,7 @@ impl Threads {
                     }
                 }
             }
-            // Drop retired decision point keys (e.g. v0.1.11 P1/P2) on save.
+            // Drop unknown decision point keys on save.
             if let Some(decisions) = doc.get_mut("decisions").and_then(Value::as_object_mut) {
                 decisions.retain(|k, _| is_active_decision_key(k));
             }
@@ -681,7 +681,7 @@ impl Threads {
                 runtime_rows.push((e.path.clone(), e.value.clone()));
             }
             if touches_decisions {
-                // Drop retired decision point overrides (e.g. v0.1.11 P1/P2) on the next save.
+                // Drop unknown decision point overrides on the next save.
                 let stale_paths: Vec<String> = candidate
                     .runtime
                     .iter()

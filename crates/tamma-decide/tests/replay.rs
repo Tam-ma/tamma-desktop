@@ -164,16 +164,43 @@ fn timeout_and_disabled_points() {
     let (e, _) = replay(&p, &[(200, 550, None)]);
     assert_eq!(e.fallback_reason.as_deref(), Some("deadline"));
     assert!(e.latency_ms < 500);
-    // P1 and P2 are permanently disabled and rejected before any HTTP call.
-    for disabled in ["P1", "P2"] {
+    // P1 and P2 decide from real text alone: without their real context (abstract mode)
+    // nothing is sent.
+    for local in ["P1", "P2"] {
         let mut dp = point();
-        dp.id = disabled.into();
+        dp.id = local.into();
         let (e, calls) = scripted(&dp, vec![]);
         assert_eq!(
             (e.fallback_reason.as_deref(), calls),
-            (Some("invalid_point"), 0)
+            (Some("context_required"), 0)
         );
     }
+    // With it they are sent, the text only under the untrusted field.
+    let wire = Arc::new(Scripted::new());
+    wire.on(
+        "POST",
+        "systemone",
+        HttpResponse::json(200, &serde_json::from_str::<Value>(OK).unwrap()),
+    );
+    let engine =
+        JevEngine::gated(true, Some(Secret::new("fixture").unwrap()), wire.clone()).unwrap();
+    let mut p1 = point();
+    p1.id = "P1".into();
+    p1.context = tamma_decide::point_context::PointContext::p1(
+        tamma_decide::ContextMode::Full,
+        "Add a flag to export",
+    );
+    let state = tamma_decide::DecisionState::ChatIntent(tamma_decide::ChatIntentState::of(
+        "Add a flag to export",
+    ));
+    let e = engine.evaluate(&p1, &state);
+    assert_eq!(e.engine, "jev", "{:?}", e.fallback_reason);
+    let sent: Value = serde_json::from_slice(wire.requests()[0].body.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        sent["state"]["untrusted"]["message"],
+        json!("Add a flag to export")
+    );
+    assert!(!sent["questions"].to_string().contains("Add a flag"));
 }
 #[test]
 fn mapped_action_requires_supporting_threshold() {

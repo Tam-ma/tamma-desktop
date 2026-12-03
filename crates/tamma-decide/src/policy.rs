@@ -177,7 +177,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn v0_1_11_config_with_p1_p7_loads_and_drops_retired_points() {
+    fn v0_1_11_config_with_p1_p7_loads() {
         let legacy = json!({
             "consent": true,
             "P1": {"mode": "act", "thresholds": {"propose_work": 0.8}, "deadline_ms": 1500, "retry_budget": 1},
@@ -199,8 +199,9 @@ mod tests {
         assert!(parsed.valid());
         assert!(parsed.consent);
         assert_eq!(parsed.points.len(), POINT_IDS.len());
-        assert!(!parsed.points.contains_key("P1"));
-        assert!(!parsed.points.contains_key("P2"));
+        // P1 and P2 are active points again (#206): their rows load like any other.
+        assert_eq!(parsed.points["P1"].mode, DecisionMode::Act);
+        assert_eq!(parsed.points["P2"].mode, DecisionMode::Observe);
         assert_eq!(parsed.points["P3"].mode, DecisionMode::Recommend);
         assert_eq!(parsed.points["P3"].deadline_ms, 1200);
         assert_eq!(parsed.points["P3"].role_models["implementer"].small, "mini");
@@ -217,8 +218,11 @@ mod tests {
         assert_eq!(parsed.context_mode, ContextMode::Full);
 
         let reserialized = serde_json::to_value(&parsed).unwrap();
-        assert!(reserialized.get("P1").is_none());
-        assert!(reserialized.get("P2").is_none());
+        assert_eq!(reserialized["P2"]["mode"], json!("observe"));
+        // Unknown point keys are still dropped on load.
+        let unknown: DecisionSettings =
+            serde_json::from_value(json!({"consent": false, "P9": {"mode": "act"}})).unwrap();
+        assert!(!unknown.points.contains_key("P9"));
         assert_eq!(reserialized["consent"], json!(true));
     }
 

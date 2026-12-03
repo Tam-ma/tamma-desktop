@@ -465,6 +465,42 @@ pub enum NotificationClass {
     Approval,
 }
 
+/// P1 typed state: the chat message's coarse size. The message itself travels only as real
+/// context (`full` mode); without it P1 is never sent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatIntentState {
+    pub message_size: SizeBucket,
+    pub line_count_bucket: SizeBucket,
+}
+
+impl ChatIntentState {
+    pub fn of(message: &str) -> Self {
+        Self {
+            message_size: SizeBucket::from_chars(message.chars().count()),
+            line_count_bucket: SizeBucket::from_lines(message.lines().count()),
+        }
+    }
+}
+
+/// P2 typed state: the issue brief's coarse size and whether research findings exist. The
+/// issue text travels only as real context (`full` mode); without it P2 is never sent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClarityState {
+    pub brief_size: SizeBucket,
+    pub line_count_bucket: SizeBucket,
+    pub has_findings: bool,
+}
+
+impl ClarityState {
+    pub fn of(brief: &str, has_findings: bool) -> Self {
+        Self {
+            brief_size: SizeBucket::from_chars(brief.chars().count()),
+            line_count_bucket: SizeBucket::from_lines(brief.lines().count()),
+            has_findings,
+        }
+    }
+}
+
 /// Abstract P3 state: role category and coarse size buckets only.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelSizeState {
@@ -560,6 +596,8 @@ pub struct ModuleDecisionState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DecisionState {
+    ChatIntent(ChatIntentState),
+    Clarity(ClarityState),
     ModelSize(ModelSizeState),
     Approval(ApprovalState),
     ReviewTriage(ReviewTriageState),

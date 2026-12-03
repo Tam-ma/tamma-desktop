@@ -1102,6 +1102,7 @@ export const en = {
   "fastDecisions.contextMode.title": "Send only abstract categories (privacy mode)",
   "fastDecisions.contextMode.description": "Off by default. When on, fast decisions sends only action types, counts and categories instead of real code and text. Decisions may be less accurate.",
   "fastDecisions.contextMode.saveError": "Could not update privacy mode.",
+  "fastDecisions.points.fullOnly": "Asked only with full context. In privacy mode it stays on your device and sends nothing.",
   "fastDecisions.sharedDecisionsLabel": "Shared decisions",
   "visualVerify.stageTitle": "Check app screens",
   "visualVerify.passed": "App screens passed visual checks.",

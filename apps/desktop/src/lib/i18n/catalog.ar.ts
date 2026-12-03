@@ -1103,6 +1103,7 @@ export const ar: Record<MessageKey, string> = {
   "fastDecisions.contextMode.title": "إرسال الفئات المجردة فقط (وضع الخصوصية)",
   "fastDecisions.contextMode.description": "متوقف افتراضيًا. عند تشغيله، ترسل القرارات السريعة أنواع الإجراءات والأعداد والفئات فقط بدلًا من الشيفرة والنصوص الفعلية. قد تكون القرارات أقل دقة.",
   "fastDecisions.contextMode.saveError": "تعذّر تحديث وضع الخصوصية.",
+  "fastDecisions.points.fullOnly": "لا يُطلب إلا مع السياق الكامل. في وضع الخصوصية يبقى على جهازك ولا يُرسل شيئًا.",
   "fastDecisions.sharedDecisionsLabel": "Shared decisions",
   "visualVerify.stageTitle": "Check app screens",
   "visualVerify.passed": "App screens passed visual checks.",

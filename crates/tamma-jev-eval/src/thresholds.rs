@@ -2,8 +2,8 @@
 //!
 //! `runs.<mode>` has the shape of #206's per-run benchmark settings (`RunJev`:
 //! `{context_mode, thresholds: {point: {action: p}}}`), so it can be passed as the `jev` run
-//! parameter as it is. Points benchmark mode doesn't take yet (P1/P2, the #204 forks, the #205
-//! borderline check) go under `other_points`.
+//! parameter as it is; it holds P1–P7. Points benchmark mode doesn't take yet (the #204 forks,
+//! the #205 borderline check) go under `other_points`.
 
 use std::collections::BTreeMap;
 

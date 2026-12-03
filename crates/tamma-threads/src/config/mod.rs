@@ -926,8 +926,8 @@ pub fn resolve(inputs: &Inputs) -> Resolved {
     }
 }
 
-/// Drops retired/unknown `decisions.<key>` entries (such as v0.1.11 `P1`/`P2`) from the
-/// resolved config so upgraded installations keep `consent` and `P3`–`P7` valid.
+/// Drops unknown `decisions.<key>` entries from the resolved config so upgraded installations
+/// keep `consent` and the active points (`P1`–`P7`) valid.
 fn strip_retired_decision_keys(value: &mut Value, prov: &mut BTreeMap<String, &'static str>) {
     let Some(decisions) = value.get_mut("decisions").and_then(Value::as_object_mut) else {
         return;

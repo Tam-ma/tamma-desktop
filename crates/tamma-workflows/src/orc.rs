@@ -1598,7 +1598,10 @@ impl Workflows {
         let text = t.text.to_owned();
         let root = t.root.cloned();
         let command_id = t.command_id;
-        let hint = intent::flow_hint(self.cfg.ports.decisions.as_ref(), &text, &message_id);
+        // P1 reads only a person's chat message, never a wake-up.
+        let hint = (t.speaker == "User")
+            .then(|| intent::flow_hint(self.cfg.ports.decisions.as_ref(), &text, &message_id))
+            .flatten();
         let cloud_enabled = t.allow_cloud
             && self
                 .cloud

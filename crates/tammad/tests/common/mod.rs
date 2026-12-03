@@ -105,3 +105,88 @@ pub async fn rank_every_role(client: &mut Client, entries: &[(&str, &str)]) {
         .await
         .unwrap();
 }
+
+/// A Jev stand-in for one point in act mode: every option's threshold is 0.8, it answers the
+/// point's one choice question with `answer` (or falls back with `fallback`), and it records
+/// what each call carried and which outcomes changed.
+#[derive(Debug)]
+pub struct ScriptedJev {
+    pub point: &'static str,
+    pub question: &'static str,
+    pub options: &'static [(&'static str, &'static str)],
+    pub context_mode: tamma_decide::ContextMode,
+    pub answer: Option<(&'static str, f64)>,
+    pub fallback: Option<&'static str>,
+    pub calls: std::sync::Mutex<Vec<Option<tamma_decide::point_context::PointContext>>>,
+    pub changed: std::sync::atomic::AtomicUsize,
+}
+
+impl ScriptedJev {
+    pub fn new(
+        point: &'static str,
+        question: &'static str,
+        options: &'static [(&'static str, &'static str)],
+    ) -> Self {
+        Self {
+            point,
+            question,
+            options,
+            context_mode: tamma_decide::ContextMode::Full,
+            answer: None,
+            fallback: None,
+            calls: Default::default(),
+            changed: Default::default(),
+        }
+    }
+}
+
+impl tamma_decide::DecisionEngine for ScriptedJev {
+    fn configure(&self, point: &mut tamma_decide::DecisionPoint) {
+        if point.id == self.point {
+            point.mode = tamma_decide::DecisionMode::Act;
+            for (id, _) in self.options {
+                point.thresholds.insert((*id).into(), 0.8);
+            }
+        }
+    }
+    fn context_mode(&self, _run_id: Option<&str>) -> tamma_decide::ContextMode {
+        self.context_mode
+    }
+    fn outcome_changed(&self, _correlation_id: uuid::Uuid, _inputs_hash: &str) {
+        self.changed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn evaluate(
+        &self,
+        point: &tamma_decide::DecisionPoint,
+        state: &tamma_decide::DecisionState,
+    ) -> tamma_decide::Evaluation {
+        let mut e = tamma_decide::RulesEngine.evaluate(point, state);
+        if point.id != self.point {
+            return e;
+        }
+        self.calls.lock().unwrap().push(point.context.clone());
+        if let Some((choice, p)) = self.answer {
+            let rest = (1.0 - p) / (self.options.len() - 1) as f64;
+            let probabilities = self
+                .options
+                .iter()
+                .map(|(id, _)| ((*id).to_owned(), if *id == choice { p } else { rest }))
+                .collect();
+            e.answers.insert(
+                self.question.into(),
+                tamma_decide::Answer::Choice {
+                    choice: choice.into(),
+                    confidence: p,
+                    probabilities,
+                },
+            );
+            e.engine = "jev".into();
+            e.fallback_reason = self.fallback.map(Into::into);
+            if self.fallback.is_none() {
+                e.chosen_action = choice.into();
+            }
+        }
+        e
+    }
+}

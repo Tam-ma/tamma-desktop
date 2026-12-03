@@ -2,8 +2,9 @@
 //! comments, failure logs, file paths, command arguments, and MCP tool names, and runs every
 //! decision point (P1–P7) against a recording fake TypeSafe transport.
 //! - `abstract` context mode: the marker NEVER appears in any outgoing request.
-//! - `full` context mode: P3–P7 send it only as untrusted data, under the request state's
-//!   `untrusted` field, never in a question or an option; P1/P2 still send nothing.
+//! - `full` context mode: every point sends it only as untrusted data, under the request
+//!   state's `untrusted` field, never in a question or an option. P1 and P2 call Jev only in
+//!   this mode: in `abstract` mode they stay local and send nothing.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 mod common;
 
@@ -38,6 +39,11 @@ use tamma_workflows::{
 const MARKER: &str = "CANARY_CONCRETE_LEAK_9F4E2A";
 /// Every option id a fixed decision point may send. Option text never comes from outside input.
 const CODE_BUILT_OPTION_IDS: &[&str] = &[
+    "answer",
+    "propose_work",
+    "settings",
+    "plan",
+    "clarify",
     "run",
     "ask",
     "refuse",
@@ -117,6 +123,28 @@ impl ChatModel for PlainChat {
     }
 }
 
+/// A confident Jev answer to one choice question.
+fn choice(question: &str, chosen: &str, options: &[&str]) -> HttpResponse {
+    let rest = 0.1 / (options.len() - 1) as f64;
+    let probabilities: serde_json::Map<String, Value> = options
+        .iter()
+        .map(|o| {
+            (
+                (*o).to_owned(),
+                json!(if *o == chosen { 0.9 } else { rest }),
+            )
+        })
+        .collect();
+    HttpResponse::json(
+        200,
+        &json!({
+            "model": MODEL,
+            "usage": {"input_tokens": 30},
+            "answers": {question: {"type": "choice", "choice": chosen, "confidence": 0.9, "probabilities": probabilities}}
+        }),
+    )
+}
+
 /// Runs every decision point with the marker in its real context; returns the requests sent.
 async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
     let wire = Arc::new(Scripted::new());
@@ -139,8 +167,22 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
         .await
         .unwrap();
 
-    // 1. P1 (chat intent): permanently off — must make 0 HTTP calls even with MARKER in message.
+    // P1 and P2 send their text only in full mode; abstract mode keeps them local.
+    let p1_p2_calls = usize::from(mode == ContextMode::Full);
+
+    // 1. P1 (chat intent): MARKER in the message.
     jev.enable_only("P1");
+    if mode == ContextMode::Full {
+        wire.on(
+            "POST",
+            "/systemone",
+            choice(
+                "intent",
+                "propose_work",
+                &["answer", "propose_work", "settings"],
+            ),
+        );
+    }
     c.call(
         "orc.chat",
         json!({
@@ -151,10 +193,17 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
     )
     .await
     .unwrap();
-    assert_eq!(wire.requests().len(), 0, "P1 must never call TypeSafe");
+    assert_eq!(wire.requests().len(), p1_p2_calls, "P1 calls");
 
-    // 2. P2 (clarity check): permanently off — must make 0 HTTP calls even with MARKER in brief.
+    // 2. P2 (clarity check): MARKER in the issue brief.
     jev.enable_only("P2");
+    if mode == ContextMode::Full {
+        wire.on(
+            "POST",
+            "/systemone",
+            choice("clarity", "plan", &["plan", "clarify", "escalate"]),
+        );
+    }
     c.call("governance.dial.set", json!({"value": 100}))
         .await
         .unwrap();
@@ -172,7 +221,8 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
         .await
         .unwrap();
     assert_eq!(wf_p2["status"], "completed");
-    assert_eq!(wire.requests().len(), 0, "P2 must never call TypeSafe");
+    assert_eq!(wire.requests().len(), 2 * p1_p2_calls, "P2 calls");
+    let before_p3 = wire.requests().len();
 
     // 3. P3 (model size): MARKER in task prompt -> sends only abstract ModelSizeState.
     jev.enable_only("P3");
@@ -226,7 +276,11 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
     )
     .await
     .unwrap();
-    assert_eq!(wire.requests().len(), 1, "P3 should record 1 request");
+    assert_eq!(
+        wire.requests().len() - before_p3,
+        1,
+        "P3 should record 1 request"
+    );
 
     // 4. P4 (approvals): Bash command arguments, MCP tool name, AND non-MCP custom tool name containing MARKER.
     jev.enable_only("P4");
@@ -281,7 +335,7 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
     };
     ApprovalReview::evaluate(jev.as_ref(), &custom_req, Disposition::Ask, 75);
     assert_eq!(
-        wire.requests().len(),
+        wire.requests().len() - before_p3,
         4,
         "P4 should record 3 requests (shell + mcp + custom tool)"
     );
@@ -336,7 +390,11 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
         .await
         .unwrap();
     assert_eq!(wf_p5["status"], "completed");
-    assert_eq!(wire.requests().len(), 5, "P5 should record 1 request");
+    assert_eq!(
+        wire.requests().len() - before_p3,
+        5,
+        "P5 should record 1 request"
+    );
 
     // 6. P6 (failure triage): MARKER in error message / failure logs.
     jev.enable_only("P6");
@@ -381,7 +439,11 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
         .await
         .unwrap();
     assert_eq!(wf_p6["status"], "failed");
-    assert_eq!(wire.requests().len(), 6, "P6 should record 1 request");
+    assert_eq!(
+        wire.requests().len() - before_p3,
+        6,
+        "P6 should record 1 request"
+    );
 
     // 7. P7 (notifications): MARKER in committed event payload.
     jev.enable_only("P7");
@@ -434,7 +496,11 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
     )
     .await
     .unwrap();
-    assert_eq!(wire.requests().len(), 7, "P7 should record 1 request");
+    assert_eq!(
+        wire.requests().len() - before_p3,
+        7,
+        "P7 should record 1 request"
+    );
 
     // 8. Shared DecisionModule with acting JevDecider: concrete canary in LocalContext,
     //    project_id, run_id, label, and custom help options must NEVER appear on the wire.
@@ -509,7 +575,7 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
         tamma_decide::decision::DeciderKind::FastDecisions
     );
     assert_eq!(
-        wire.requests().len(),
+        wire.requests().len() - before_p3,
         8,
         "acting JevDecider should record 1 request"
     );
@@ -638,11 +704,13 @@ async fn full_mode_sends_real_context_only_as_untrusted_data() {
             with_context.insert(kind);
         }
     }
-    // P3–P7 each sent the real context (P1/P2 stay local and sent nothing).
+    // P1–P7 each sent the real context.
     assert_eq!(
         with_context,
         [
             "approval",
+            "chat_intent",
+            "clarity",
             "failure_triage",
             "model_size",
             "notification",
