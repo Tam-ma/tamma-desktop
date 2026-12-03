@@ -135,9 +135,13 @@ impl Compatibility {
 
 /// Resolves the state root from an explicit `--home`, then `$TAMMA_HOME`, then `~/.tamma`.
 pub fn resolve_root(home: Option<PathBuf>) -> Result<StateRoot, CliError> {
-    let explicit =
-        home.or_else(|| std::env::var_os(tamma_core::paths::TAMMA_HOME_ENV).map(PathBuf::from));
-    Ok(StateRoot::resolve_from(explicit)?)
+    Ok(StateRoot::resolve_from(explicit_home(home))?)
+}
+
+/// `--home`, else `$TAMMA_HOME`; `None` means the default `~/.tamma`.
+pub fn explicit_home(home: Option<PathBuf>) -> Option<PathBuf> {
+    home.or_else(|| std::env::var_os(tamma_core::paths::TAMMA_HOME_ENV).map(PathBuf::from))
+        .filter(|p| !p.as_os_str().is_empty())
 }
 
 /// `true` when the environment disables bootstrap.
@@ -228,6 +232,18 @@ async fn bootstrap_with_auth(
 /// Spawns the daemon detached from this terminal. Its stdio goes nowhere: the daemon writes
 /// its own redacted log under `<root>/logs/`.
 pub fn spawn_daemon(root: &StateRoot) -> Result<(), CliError> {
+    let mut cmd = daemon_command(root)?;
+    detach(&mut cmd);
+    cmd.spawn().map(drop).map_err(|e| {
+        CliError::unavailable(format!(
+            "failed to start tammad: {e} (daemon log: {})",
+            root.log_path().display()
+        ))
+    })
+}
+
+/// The auto-started daemon's command line and environment.
+fn daemon_command(root: &StateRoot) -> Result<Command, CliError> {
     let mut cmd = match std::env::var_os(DAEMON_BIN_ENV).filter(|v| !v.is_empty()) {
         Some(bin) => {
             let mut c = Command::new(bin);
@@ -252,13 +268,12 @@ pub fn spawn_daemon(root: &StateRoot) -> Result<(), CliError> {
     for (var, _) in tamma_core::tool_folders::TOOL_FOLDER_VARS {
         cmd.env_remove(var);
     }
-    detach(&mut cmd);
-    cmd.spawn().map(drop).map_err(|e| {
-        CliError::unavailable(format!(
-            "failed to start tammad: {e} (daemon log: {})",
-            root.log_path().display()
-        ))
-    })
+    // A secret given to this command (`TAMMA_JEV_KEY`, `TAMMA_SEAT_JWT`) never outlives it in
+    // the daemon's environment, or reaches its terminals and agents.
+    for var in tamma_core::unattended::SECRET_ENV {
+        cmd.env_remove(var);
+    }
+    Ok(cmd)
 }
 
 #[cfg(unix)]
@@ -323,4 +338,25 @@ pub async fn wait_for_stop(root: &StateRoot, timeout: Duration) -> bool {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn the_auto_started_daemon_never_inherits_setup_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = StateRoot::open(dir.path()).unwrap();
+        let cmd = daemon_command(&root).unwrap();
+        let removed: Vec<_> = cmd
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        for var in tamma_core::unattended::SECRET_ENV {
+            assert!(removed.iter().any(|r| r == var), "{var} must be removed");
+        }
+    }
 }

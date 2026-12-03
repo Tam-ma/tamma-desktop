@@ -351,11 +351,13 @@ async fn non_desktop_pty_spawn_carries_agent_marker_and_strips_session_secrets()
                 argv: Some(vec![
                     "/bin/sh".into(),
                     "-c".into(),
-                    "printf 'MARKER=%s SECRET=%s\\n' \"$TAMMA_AGENT_SESSION\" \"$TAMMA_USER_SESSION_SECRET\"".into(),
+                    "printf 'MARKER=%s SECRET=%s%s%s\\n' \"$TAMMA_AGENT_SESSION\" \"$TAMMA_USER_SESSION_SECRET\" \"$TAMMA_JEV_KEY\" \"$TAMMA_SEAT_JWT\"".into(),
                 ]),
                 env: vec![
                     ("TAMMA_AGENT_SESSION".into(), String::new()),
                     ("TAMMA_USER_SESSION_SECRET".into(), "leaked-secret".into()),
+                    ("TAMMA_JEV_KEY".into(), "leaked-jev-key".into()),
+                    ("TAMMA_SEAT_JWT".into(), "leaked-seat".into()),
                 ],
                 size: None,
                 workflow_id: None,
@@ -378,10 +380,7 @@ async fn non_desktop_pty_spawn_carries_agent_marker_and_strips_session_secrets()
         output.contains("MARKER=1 SECRET="),
         "expected TAMMA_AGENT_SESSION=1 and stripped secret, got: {output:?}"
     );
-    assert!(
-        !output.contains("leaked-secret"),
-        "secret leaked: {output:?}"
-    );
+    assert!(!output.contains("leaked-"), "secret leaked: {output:?}");
     sup.shutdown();
 }
 

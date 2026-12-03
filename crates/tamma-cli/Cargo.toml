@@ -35,6 +35,7 @@ zeroize.workspace = true
 portable-pty.workspace = true
 tamma-workflows.workspace = true
 tamma-brain-client = { workspace = true, features = ["mock"] }
+tamma-connectors = { workspace = true, features = ["test-fixtures"] }
 tamma-providers.workspace = true
 tamma-saqr.workspace = true
 tempfile.workspace = true

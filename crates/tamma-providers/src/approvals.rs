@@ -781,7 +781,8 @@ fn argv_is_governance(words: &[String]) -> bool {
     };
     let next = words.get(sub + 1).map(|s| s.to_ascii_lowercase());
     match cmd.as_str() {
-        "dial" | "decide" | "policy" | "approve" | "consent" | "remote" | "keys" | "brain" => true,
+        "dial" | "decide" | "policy" | "approve" | "consent" | "remote" | "keys" | "brain"
+        | "unattended" => true,
         "decision" => matches!(
             next.as_deref(),
             Some("key" | "keys" | "set" | "clear" | "verify")
@@ -894,6 +895,9 @@ pub fn is_governance_command(command: &str) -> bool {
                         | "remote"
                         | "keys"
                         | "brain"
+                        | "unattended"
+                        | "decisions-key"
+                        | "decisions-consent"
                 )
             }) || lower_tokens.windows(2).any(|w| {
                 (w[0] == "config" && matches!(w[1].as_str(), "set" | "reset"))
@@ -975,6 +979,9 @@ pub fn is_governance_command(command: &str) -> bool {
                 | "remote"
                 | "keys"
                 | "brain"
+                | "unattended"
+                | "decisions-key"
+                | "decisions-consent"
         )
     });
     (has_tamma_word || has_interpreter) && has_gov_keyword
@@ -1809,6 +1816,10 @@ mod tests {
             "tamma inbox respond t-1 --option accept",
             "tamma devices approve req-1 --sas ABCD",
             "tamma lawh answer dec-1 --option a",
+            "tamma unattended decisions-consent",
+            "tamma --home /home/kit/run unattended decisions-key --key-stdin",
+            "tamma unattended signin --token-stdin < seat",
+            "$(which tamma) unattended decisions-key",
             "env tamma dial 100",
             "env -u TAMMA_AGENT_SESSION tamma dial 100",
             "command tamma dial 100",

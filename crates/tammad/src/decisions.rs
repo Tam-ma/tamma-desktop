@@ -355,6 +355,9 @@ impl DecisionEngine for DecisionService {
         result
     }
 }
+/// `data.code` when the OS credential store cannot be used for the Fast-decisions key.
+pub const CODE_KEYCHAIN_UNAVAILABLE: &str = "DECISION.KEYCHAIN_UNAVAILABLE";
+
 pub(crate) async fn dispatch(
     state: &ServerState,
     method: &str,
@@ -411,7 +414,16 @@ pub(crate) async fn dispatch(
                 .verify_key()
                 .map(|(valid, status)| json!({"valid": valid, "status": status})),
         }
-        .map_err(|e| RpcError::new(e.code, e.message))
+        .map_err(|e| {
+            let internal = e.code == ErrorCode::Internal;
+            let err = RpcError::new(e.code, e.message);
+            // Only the credential store fails this way here (a missing key is `NotFound`).
+            if internal {
+                err.with_data(json!({"code": CODE_KEYCHAIN_UNAVAILABLE}))
+            } else {
+                err
+            }
+        })
     })
     .await
     .map_err(|_| RpcError::new(ErrorCode::Internal, "decision credential task failed"))?

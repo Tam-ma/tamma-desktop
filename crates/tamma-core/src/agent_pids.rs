@@ -5,9 +5,8 @@
 //! or approve actions on the user's behalf.
 
 use std::collections::{HashMap, HashSet};
-#[cfg(test)]
-use std::sync::OnceLock;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Environment marker injected into every provider/agent process launched by `tammad`.
 /// Governance CLI commands refuse to execute whenever this marker is present, regardless of TTY.
@@ -20,9 +19,24 @@ pub const AGENT_SESSION_ENV: &str = "TAMMA_AGENT_SESSION";
 /// Intentionally does NOT implement `Default` (and exposes no global fallback outside `#[cfg(test)]`)
 /// so any new spawn site that forgets to thread the daemon's registry fails to compile instead of
 /// failing open.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AgentPidRegistry {
     pids: Arc<Mutex<HashMap<u32, usize>>>,
+    /// Set by the first [`register`](Self::register) and never cleared.
+    ever: Arc<AtomicBool>,
+    /// Runs once, inside the first `register` (before it returns).
+    on_first: Arc<OnceLock<FirstHook>>,
+}
+
+type FirstHook = Box<dyn Fn() + Send + Sync>;
+
+impl std::fmt::Debug for AgentPidRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentPidRegistry")
+            .field("pids", &self.pids)
+            .field("ever_registered", &self.ever_registered())
+            .finish_non_exhaustive()
+    }
 }
 
 impl AgentPidRegistry {
@@ -34,6 +48,23 @@ impl AgentPidRegistry {
     pub fn new() -> Self {
         Self {
             pids: Arc::new(Mutex::new(HashMap::new())),
+            ever: Arc::new(AtomicBool::new(false)),
+            on_first: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// Whether any agent process was ever registered here (live or since exited).
+    pub fn ever_registered(&self) -> bool {
+        self.ever.load(Ordering::SeqCst)
+    }
+
+    /// Sets `hook` to run inside the first [`register`](Self::register), before it returns
+    /// (at most one hook; later calls are ignored). Runs at once when an agent already ran.
+    pub fn on_first_register(&self, hook: impl Fn() + Send + Sync + 'static) {
+        if self.on_first.set(Box::new(hook)).is_ok() && self.ever_registered() {
+            if let Some(hook) = self.on_first.get() {
+                hook();
+            }
         }
     }
 
@@ -47,6 +78,11 @@ impl AgentPidRegistry {
     /// Records `pid` as a launched provider/agent process in this registry until the returned
     /// guard is dropped.
     pub fn register(&self, pid: u32) -> AgentPidGuard {
+        if !self.ever.swap(true, Ordering::SeqCst) {
+            if let Some(hook) = self.on_first.get() {
+                hook();
+            }
+        }
         let mut map = self.pids.lock().unwrap_or_else(|p| p.into_inner());
         *map.entry(pid).or_insert(0) += 1;
         AgentPidGuard {
@@ -138,6 +174,33 @@ mod tests {
         assert!(reg.contains(pid));
         drop(g2);
         assert!(!reg.contains(pid));
+    }
+
+    #[test]
+    fn the_first_registration_runs_the_hook_once_and_is_remembered() {
+        use std::sync::atomic::AtomicUsize;
+        let reg = AgentPidRegistry::new();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let r = runs.clone();
+        reg.on_first_register(move || {
+            r.fetch_add(1, Ordering::SeqCst);
+        });
+        assert!(!reg.ever_registered());
+        drop(reg.register(4_000_003));
+        drop(reg.clone().register(4_000_004));
+        assert!(reg.ever_registered());
+        assert!(reg.snapshot().is_empty());
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        // A hook set after an agent already ran runs at once.
+        let late = AgentPidRegistry::new();
+        drop(late.register(4_000_005));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let r = runs.clone();
+        late.on_first_register(move || {
+            r.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 
     #[test]

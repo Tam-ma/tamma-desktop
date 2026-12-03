@@ -115,6 +115,9 @@ pub struct ServerState {
     pub native_consent_executable: Option<std::path::PathBuf>,
     /// Per-launch user-session capability secret for governance/policy changes (redacted `Debug`).
     pub user_session_secret: super::UserSessionSecret,
+    /// The data folder passed [`tamma_core::unattended::check`] at start and Desktop did not
+    /// launch this daemon: Fast-decisions setup may then come from a plain local client.
+    pub unattended: bool,
     /// Per-daemon registry of live provider/agent/runner child PIDs (isolated per daemon instance).
     pub agent_pids: tamma_core::agent_pids::AgentPidRegistry,
     /// Extra tracked agent PIDs (used in tests alongside `agent_pids`).
@@ -170,6 +173,7 @@ impl ServerState {
             native_consent: super::ConsentProof::default(),
             native_consent_executable: None,
             user_session_secret: super::UserSessionSecret::generate(),
+            unattended: false,
             agent_pids,
             extra_agent_pids: Mutex::new(std::collections::HashSet::new()),
             brain: None,

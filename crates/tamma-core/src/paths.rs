@@ -128,7 +128,7 @@ impl StateRoot {
     }
 }
 
-fn default_root() -> Result<PathBuf, CoreError> {
+pub(crate) fn default_root() -> Result<PathBuf, CoreError> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .filter(|h| !h.is_empty())

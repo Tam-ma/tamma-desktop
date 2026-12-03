@@ -215,6 +215,8 @@ pub enum StartError {
     Bind(std::io::Error),
     #[error("publishing daemon metadata: {0}")]
     Publish(std::io::Error),
+    #[error("cannot end unattended mode for this data folder: {0}")]
+    Unattended(std::io::Error),
 }
 
 /// A running daemon.
@@ -228,9 +230,15 @@ pub struct RunningDaemon {
     user_session_secret: crate::ipc::UserSessionSecret,
     shutdown: CancellationToken,
     task: JoinHandle<()>,
+    agent_pids: tamma_core::agent_pids::AgentPidRegistry,
 }
 
 impl RunningDaemon {
+    /// The daemon's registry of live agent processes (for embedders and tests).
+    pub fn agent_pids(&self) -> &tamma_core::agent_pids::AgentPidRegistry {
+        &self.agent_pids
+    }
+
     pub fn endpoint(&self) -> &std::path::Path {
         &self.info.endpoint
     }
@@ -267,6 +275,8 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         Err(LockError::Held { holder }) => return Err(StartError::AlreadyRunning { holder }),
         Err(LockError::Io(e)) => return Err(StartError::Lock(e)),
     };
+    // Before any state is opened: a Desktop launch that cannot end unattended mode stops here.
+    let unattended = unattended_folder(&config).map_err(StartError::Unattended)?;
 
     let store = {
         let root = root.clone();
@@ -312,6 +322,17 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         .clone()
         .unwrap_or_else(crate::ipc::UserSessionSecret::generate);
     server_state.user_session_secret = user_session_secret.clone();
+    server_state.unattended = unattended;
+    if unattended {
+        // Setup is over once an agent has run: seal the folder at the first agent process.
+        let sealed_root = config.state_root.path().to_path_buf();
+        server_state.agent_pids.on_first_register(move || {
+            match tamma_core::unattended::seal(&sealed_root) {
+                Ok(()) => tracing::warn!("an agent started: unattended setup is now closed"),
+                Err(e) => tracing::warn!(error = %e, "cannot write the unattended seal"),
+            }
+        });
+    }
     let pty = Arc::new(tamma_pty::PtySupervisor::new(
         config.pty.clone(),
         server_state.agent_pids.clone(),
@@ -526,6 +547,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     let decision_port = state.providers.as_ref().map(|hub| hub.decisions.clone());
     #[cfg(test)]
     let test_state = state.clone();
+    let agent_pids = state.agent_pids.clone();
     let task = tokio::spawn(serve(state, listener, lock, config));
     Ok(RunningDaemon {
         #[cfg(test)]
@@ -536,6 +558,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         user_session_secret,
         shutdown,
         task,
+        agent_pids,
     })
 }
 
@@ -566,6 +589,28 @@ fn install_worktree_setup(
             );
         }),
     );
+}
+
+/// Whether this daemon serves an unattended data folder (`tamma unattended init`). A daemon
+/// Tamma Desktop launched (it holds Desktop's session secret) removes the marker instead: a
+/// folder Desktop has used is never unattended again.
+fn unattended_folder(config: &DaemonConfig) -> std::io::Result<bool> {
+    let root = config.state_root.path();
+    if config.user_session_secret.is_some() {
+        if tamma_core::unattended::revoke(root)? {
+            tracing::warn!(
+                "Tamma Desktop opened an unattended data folder; it is no longer unattended"
+            );
+        }
+        return Ok(false);
+    }
+    let unattended = tamma_core::unattended::check(root).is_ok();
+    if unattended {
+        tracing::warn!(
+            "unattended data folder: Fast-decisions key and consent may be set without Tamma Desktop"
+        );
+    }
+    Ok(unattended)
 }
 
 /// Opens the Git workspace registry and reconciles it with Git (restart recovery). A missing
