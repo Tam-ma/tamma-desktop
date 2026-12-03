@@ -35,6 +35,10 @@ const ERROR_KEYS: Record<string, MessageKey> = {
   "PROJECT.URL_LOCAL": "project.url.error.local",
   "PROJECT.URL_CREDENTIALS": "project.url.error.credentials",
   "PROJECT.URL_NAME": "project.url.error.name",
+  "PROJECT.PATH_EMPTY": "project.path.empty",
+  "PROJECT.PATH_RELATIVE": "project.path.relative",
+  "PROJECT.PATH_INVALID": "project.path.invalid",
+  "GIT.CLONE_TIMEOUT": "project.git.error.timeout",
   "GIT.NOT_FOUND": "project.git.error.notFound",
   "GIT.INIT_FAILED": "project.git.error.init",
   "GIT.AUTH": "project.git.error.auth",
@@ -106,19 +110,36 @@ export function checkGitUrl(raw: string): GitUrlCheck {
   if (!url) return fail("project.url.error.empty");
   // eslint-disable-next-line no-control-regex
   if (url.length > 2048 || /[\s\u0000-\u001f\u007f]/.test(url) || url.startsWith("-")) return fail("project.url.error.invalid");
+  // git doesn't read `\` as a separator, but URL parsers do: `https://github.com\@evil/…`
+  // would pass as github.com and connect to evil. A drive or share path is a folder.
+  if (url.includes("\\")) return fail(/^[A-Za-z]:/.test(url) || url.startsWith("\\\\") ? "project.url.error.local" : "project.url.error.invalid");
   if (/^[A-Za-z0-9+.-]+::/.test(url)) return fail("project.url.error.transport");
   const scheme = /^([^:/]+):\/\//.exec(url)?.[1]?.toLowerCase();
   if (url.includes("://")) {
     if (scheme !== "https" && scheme !== "ssh") return fail("project.url.error.transport");
+    // The authority as typed: ASCII only, no @ for https (a user name there is a token), at
+    // most one for ssh, and the parsed host and user must be exactly the typed ones.
+    const authority = url.slice(url.indexOf("://") + 3).split("/")[0] ?? "";
+    // eslint-disable-next-line no-control-regex
+    if (!/^[\x00-\x7f]*$/.test(authority) || !/^[\x00-\x7f]*$/.test(scheme ?? "")) return fail("project.url.error.invalid");
+    const ats = authority.split("@").length - 1;
+    if (scheme === "https" && ats > 0) return fail("project.url.error.credentials");
+    if (ats > 1) return fail("project.url.error.invalid");
+    const at = authority.indexOf("@");
+    const rawUser = at < 0 ? "" : authority.slice(0, at);
+    if (rawUser.includes(":")) return fail("project.url.error.credentials");
+    const hostPort = authority.slice(at + 1);
+    const rawHost = /^(.*):\d*$/.exec(hostPort)?.[1] ?? hostPort;
     let parsed: URL;
     try {
       parsed = new URL(url);
     } catch {
       return fail("project.url.error.invalid");
     }
-    if (parsed.password || (scheme === "https" && parsed.username)) return fail("project.url.error.credentials");
+    if (parsed.password) return fail("project.url.error.credentials");
     const host = parsed.hostname;
-    if (!HOST.test(host) || (parsed.username && !USER.test(parsed.username)) || parsed.search || parsed.hash || !pathOk(parsed.pathname)) {
+    if (!HOST.test(host) || host.toLowerCase() !== rawHost.toLowerCase() || parsed.username !== rawUser
+      || (parsed.username && !USER.test(parsed.username)) || parsed.search || parsed.hash || !pathOk(parsed.pathname)) {
       return fail("project.url.error.invalid");
     }
     const name = nameFromPath(parsed.pathname);
@@ -140,28 +161,42 @@ export function checkGitUrl(raw: string): GitUrlCheck {
 // New project, clone, no project (each runs on an Add project target)
 // ---------------------------------------------------------------------------
 
+/** How a New project or clone ended. Only `added` closes the dialog and clears the input. */
+export type AddOutcome =
+  | { kind: "added"; notice?: AddProjectNotice }
+  | { kind: "cancelled" }
+  | { kind: "error"; message: string };
+
+/** Registers the folder the target just made; a refusal says the folder is there but not added. */
+async function addMade(target: AddProjectTarget, path: string): Promise<AddOutcome> {
+  const { added, notice } = await target.addFolder(path);
+  if (added) return notice ? { kind: "added", notice } : { kind: "added" };
+  const reason = notice?.message ?? i18n.t("project.add.notConnected");
+  return { kind: "error", message: i18n.t("project.add.madeNotAdded", { path, reason }) };
+}
+
 /** Makes `<root>/<name>` and runs `git init` on the target, then adds it like a typed folder. */
-export async function createNewProject(name: string, target: AddProjectTarget = thisComputer): Promise<AddProjectNotice | undefined> {
+export async function createNewProject(name: string, target: AddProjectTarget = thisComputer): Promise<AddOutcome> {
   let path: string;
   try {
     ({ path } = await target.create(name));
   } catch (error) {
-    return { level: "error", message: addProjectError(error) };
+    return { kind: "error", message: addProjectError(error) };
   }
-  return target.addFolder(path);
+  return addMade(target, path);
 }
 
 /** Clones a Git URL into `<root>/<name>` on the target, then adds it like a typed folder. */
-export async function cloneIntoProjects(url: string, requestId: string, target: AddProjectTarget = thisComputer): Promise<AddProjectNotice | undefined> {
+export async function cloneIntoProjects(url: string, requestId: string, target: AddProjectTarget = thisComputer): Promise<AddOutcome> {
   let path: string;
   try {
     ({ path } = await target.clone(url, requestId));
   } catch (error) {
-    return isCancelled(error) ? { level: "info", message: i18n.t("project.clone.cancelled") } : { level: "error", message: addProjectError(error) };
+    return isCancelled(error) ? { kind: "cancelled" } : { kind: "error", message: addProjectError(error) };
   } finally {
     cloneProgress.clear(requestId);
   }
-  return target.addFolder(path);
+  return addMade(target, path);
 }
 
 /** Opens the scratch thread: a thread with no project folder. */

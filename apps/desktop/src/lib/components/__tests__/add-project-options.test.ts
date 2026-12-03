@@ -14,7 +14,7 @@ import type { DaemonOp } from "../../ipc/daemon-ops";
 import { TransportError } from "../../ipc/transport";
 import type { CommandName } from "../../ipc/types";
 import {
-  checkGitUrl, cloneProgress, filterRepos, projectNameError, repoCloneUrl,
+  addProjectError, checkGitUrl, cloneProgress, filterRepos, projectNameError, repoCloneUrl,
 } from "../../shell/new-project.svelte";
 import { addProjectTargets, THIS_COMPUTER, type AddProjectTarget } from "../../shell/add-project-target.svelte";
 import { daemon } from "../../stores/daemon.svelte";
@@ -208,16 +208,53 @@ describe("Add project options", () => {
       expect(cloneProgress.byRequest[requestId]).toBeUndefined();
     });
 
-    it("Cancel stops the clone and adds nothing", async () => {
+    it("Cancel stops the clone, adds nothing and keeps the dialog open with the URL", async () => {
       const { request, call } = fakeHost();
-      render(AddProjectPrompt, { props: { initial: "url" } });
+      const ondone = vi.fn();
+      ui.notice = null;
+      render(AddProjectPrompt, { props: { initial: "url", ondone } });
       await userEvent.type(screen.getByTestId("add-project-url"), "git@github.com:octo/blog.git");
       await userEvent.click(screen.getByTestId("add-project-url-submit"));
       await userEvent.click(await screen.findByTestId("add-project-clone-cancel"));
       expect(request).toHaveBeenCalledWith("project_clone_cancel", { requestId: expect.any(String) });
       await waitFor(() => expect(screen.queryByTestId("add-project-clone-progress")).toBeNull());
       expect(call).not.toHaveBeenCalledWith(expect.objectContaining({ op: "project_add" }));
-      expect(ui.notice?.message).toBe(en["project.clone.cancelled"]);
+      expect(ondone).not.toHaveBeenCalled();
+      expect(screen.getByTestId("add-project-url")).toHaveValue("git@github.com:octo/blog.git");
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(ui.notice).toBeNull();
+      expect(screen.getByTestId("add-project-url-submit")).toBeEnabled();
+    });
+
+    it("says the folder was cloned but not added when Tamma disconnects meanwhile", async () => {
+      const { call } = fakeHost();
+      const ondone = vi.fn();
+      render(AddProjectPrompt, { props: { initial: "url", ondone } });
+      await userEvent.type(screen.getByTestId("add-project-url"), "https://github.com/octo/shop.git");
+      await userEvent.click(screen.getByTestId("add-project-url-submit"));
+      await screen.findByTestId("add-project-clone-progress");
+      daemon.state.live = { state: "disconnected", daemon: null, reason: "offline" };
+      finishClone?.("ok");
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent(`Made ${ROOT}/shop, but it wasn't added`);
+      expect(alert).toHaveTextContent(en["project.add.notConnected"]);
+      expect(call).not.toHaveBeenCalledWith(expect.objectContaining({ op: "project_add" }));
+      expect(ondone).not.toHaveBeenCalled();
+    });
+
+    it("a clone that finishes after the prompt closed changes nothing", async () => {
+      const { request, call } = fakeHost();
+      const ondone = vi.fn();
+      const { unmount } = render(AddProjectPrompt, { props: { initial: "url", ondone } });
+      await userEvent.type(screen.getByTestId("add-project-url"), "https://github.com/octo/late.git");
+      await userEvent.click(screen.getByTestId("add-project-url-submit"));
+      await screen.findByTestId("add-project-clone-progress");
+      unmount();
+      // Closing the prompt cancels the clone on the computer running it.
+      expect(request).toHaveBeenCalledWith("project_clone_cancel", { requestId: expect.any(String) });
+      await waitFor(() => expect(finishClone).not.toBeNull());
+      expect(call).not.toHaveBeenCalledWith(expect.objectContaining({ op: "project_add" }));
+      expect(ondone).not.toHaveBeenCalled();
     });
 
     it.each([
@@ -229,6 +266,10 @@ describe("Add project options", () => {
       ["/home/dev/repo", "project.url.error.local"],
       ["C:\\code\\repo", "project.url.error.local"],
       ["https://user:token@github.com/o/r.git", "project.url.error.credentials"],
+      ["https://ghp_secret123\\@github.com/o/r.git", "project.url.error.invalid"],
+      ["https://user:1234\\@evil.invalid/o/r.git", "project.url.error.invalid"],
+      ["https://github.com\\@evil.invalid/o/r.git", "project.url.error.invalid"],
+      ["https://github.com@evil.invalid/o/r.git", "project.url.error.credentials"],
     ] as const)("refuses %j before anything runs", async (url, key) => {
       const { request } = fakeHost();
       render(AddProjectPrompt, { props: { initial: "url" } });
@@ -297,6 +338,33 @@ describe("Add project options", () => {
     expect(problems).toEqual([]);
   });
 
+  it("Local folder: a cancelled folder dialog keeps the dialog open", async () => {
+    const { call } = fakeHost();
+    call.mockResolvedValue(null);
+    const ondone = vi.fn();
+    render(AddProjectPrompt, { props: { ondone } });
+    await userEvent.click(screen.getByTestId("add-project-prompt"));
+    expect(call).toHaveBeenCalledWith({ op: "project_add" });
+    expect(ondone).not.toHaveBeenCalled();
+    call.mockResolvedValue({ project_id: "p-picked", name: "picked", path: "/home/dev/picked" });
+    await userEvent.click(screen.getByTestId("add-project-prompt"));
+    await waitFor(() => expect(ondone).toHaveBeenCalledTimes(1));
+  });
+
+  it("From GitHub or GitLab: a failed account list can be read again", async () => {
+    const { call } = fakeHost();
+    const accounts = call.getMockImplementation()!;
+    call.mockImplementation(async (op: DaemonOp) => {
+      if (op.op === "connector_account_list") throw new Error("offline");
+      return accounts(op);
+    });
+    render(AddProjectPrompt, { props: { initial: "host" } });
+    expect(await screen.findByTestId("add-project-host-none")).toHaveTextContent(en["project.host.loadFailed"]);
+    call.mockImplementation(accounts);
+    await userEvent.click(screen.getByTestId("add-project-host-retry"));
+    expect(await screen.findByTestId("add-project-host-repos")).toBeInTheDocument();
+  });
+
   it("Start without a project opens the scratch thread", async () => {
     fakeHost();
     daemon.state.projects.push({ id: "scratch", name: "Scratch", scratch: true, branch: null, pr: null, status: "idle", currentTask: "", activeSubThreads: 0, pendingDecisions: 0, completed: false } as never);
@@ -318,12 +386,12 @@ describe("Add project targets (the computer each option runs on)", () => {
     const add = (path: string) => {
       steps.push(`addFolder ${path}`);
       daemon.state.activeProjectId = null;
-      return Promise.resolve(undefined);
+      return Promise.resolve({ added: true });
     };
     const target: AddProjectTarget = {
       id: "studio-mac",
       label: () => "Studio Mac",
-      pickFolder: async () => { steps.push("pickFolder"); return undefined; },
+      pickFolder: async () => { steps.push("pickFolder"); return { added: false }; },
       addFolder: add,
       projectsRoot: async () => ({ path: "/srv/other/Code", isDefault: false }),
       setProjectsRoot: async () => ({ path: "/srv/other/Code", isDefault: false }),
@@ -338,6 +406,35 @@ describe("Add project targets (the computer each option runs on)", () => {
     };
     return { target, steps };
   }
+
+  it("Cancel reaches the computer running the clone, and no Connectors link shows for it", async () => {
+    const { request } = fakeHost();
+    const { target } = otherComputer();
+    let release: (() => void) | null = null;
+    const cancelClone = vi.fn(async () => { release?.(); return true; });
+    const remote: AddProjectTarget = {
+      ...target,
+      cloneHosts: async () => [],
+      clone: () => new Promise((_, reject) => { release = () => reject(new TransportError("GIT.CLONE_CANCELLED", "cancelled")); }),
+      cancelClone,
+    };
+    const unregister = addProjectTargets.register(remote);
+    try {
+      render(AddProjectPrompt, { props: { initial: "host", initialTarget: "studio-mac" } });
+      expect(await screen.findByTestId("add-project-host-none")).toBeInTheDocument();
+      expect(screen.queryByTestId("add-project-host-connect")).toBeNull();
+      await userEvent.click(tab("url"));
+      await userEvent.type(screen.getByTestId("add-project-url"), "https://github.com/other/shop.git");
+      await userEvent.click(screen.getByTestId("add-project-url-submit"));
+      await userEvent.click(await screen.findByTestId("add-project-clone-cancel"));
+      expect(cancelClone).toHaveBeenCalledWith(expect.any(String));
+      expect(request).not.toHaveBeenCalledWith("project_clone_cancel", expect.anything());
+      await waitFor(() => expect(screen.queryByTestId("add-project-clone-progress")).toBeNull());
+      expect(screen.getByTestId("add-project-url")).toHaveValue("https://github.com/other/shop.git");
+    } finally {
+      unregister();
+    }
+  });
 
   it("shows no computer selector while this computer is the only target", () => {
     const { request } = fakeHost();
@@ -392,6 +489,10 @@ describe("Add project targets (the computer each option runs on)", () => {
       await userEvent.click(screen.getByTestId("add-project-host-submit"));
       await waitFor(() => expect(steps).toEqual(["clone https://github.com/other/shop.git", "addFolder /srv/other/Code/shop"]));
 
+      // Settings and Connectors are on this computer: no links to them for another one.
+      expect(screen.getByTestId("add-project-root")).toBeInTheDocument();
+      expect(screen.queryByTestId("add-project-root-change")).toBeNull();
+
       // Nothing ran on this computer.
       expect(request).not.toHaveBeenCalled();
       expect(call).not.toHaveBeenCalled();
@@ -414,6 +515,28 @@ describe("Add project checks (feedback while typing)", () => {
     expect(projectNameError("nul.tar.gz")).toBe("project.new.error.reserved");
     expect(projectNameError("trailing.")).toBe("project.new.error.invalid");
     expect(projectNameError("x".repeat(101))).toBe("project.new.error.invalid");
+  });
+
+  it("refusals of a typed path from the host are shown in the UI's language", () => {
+    expect(addProjectError(new TransportError("PROJECT.PATH_RELATIVE", "x"))).toBe(en["project.path.relative"]);
+    expect(addProjectError(new TransportError("PROJECT.PATH_EMPTY", "x"))).toBe(en["project.path.empty"]);
+    expect(addProjectError(new TransportError("PROJECT.PATH_INVALID", "x"))).toBe(en["project.path.invalid"]);
+    expect(addProjectError(new TransportError("GIT.CLONE_TIMEOUT", "x"))).toBe(en["project.git.error.timeout"]);
+  });
+
+  it("Git URLs: the backslash payloads a URL parser reads differently from git", () => {
+    for (const url of [
+      "https://ghp_secret123\\@github.com/o/r.git",
+      "https://user:1234\\@evil.invalid/o/r.git",
+      "https://github.com\\@evil.invalid/o/r.git",
+      "git@github.com:o\\r.git",
+    ]) expect(checkGitUrl(url)).toEqual({ ok: false, error: "project.url.error.invalid" });
+    expect(checkGitUrl("C:\\code\\repo")).toEqual({ ok: false, error: "project.url.error.local" });
+    expect(checkGitUrl("https://github.com@evil.invalid/o/r")).toEqual({ ok: false, error: "project.url.error.credentials" });
+    expect(checkGitUrl("https://gіthub.com/o/r.git")).toEqual({ ok: false, error: "project.url.error.invalid" });
+    expect(checkGitUrl("ssh://a@b@host/o/r")).toEqual({ ok: false, error: "project.url.error.invalid" });
+    expect(checkGitUrl("ssh://u:pw@host/o/r")).toEqual({ ok: false, error: "project.url.error.credentials" });
+    expect(checkGitUrl("ssh://git@Host.example:22/o/r.git")).toEqual({ ok: true, name: "r" });
   });
 
   it("Git URLs", () => {

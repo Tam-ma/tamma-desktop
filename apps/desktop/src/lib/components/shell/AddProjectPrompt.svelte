@@ -10,11 +10,11 @@
   import type { MessageKey } from "../../i18n/catalog.en";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
-  import type { AddProjectNotice } from "../../shell/add-project";
-  import { addProjectTargets, THIS_COMPUTER, type CloneHost } from "../../shell/add-project-target.svelte";
+  import type { AddProjectResult } from "../../shell/add-project";
+  import { addProjectTargets, THIS_COMPUTER, type AddProjectTarget, type CloneHost } from "../../shell/add-project-target.svelte";
   import {
     ADD_PROJECT_OPTIONS, addProjectError, checkGitUrl, cloneIntoProjects, cloneProgress, createNewProject,
-    filterRepos, projectNameError, repoCloneUrl, startWithoutProject, type AddProjectOption,
+    filterRepos, projectNameError, repoCloneUrl, startWithoutProject, type AddOutcome, type AddProjectOption,
   } from "../../shell/new-project.svelte";
 
   let { initial = "folder", initialTarget = THIS_COMPUTER, ondone = undefined }:
@@ -27,6 +27,10 @@
   // svelte-ignore state_referenced_locally
   let targetId = $state(initialTarget);
   const target = $derived(addProjectTargets.get(targetId));
+  /** Settings and Connectors open on this computer, so their links show only for it. */
+  const local = $derived(target.id === THIS_COMPUTER);
+  /** Set once the prompt is gone: late answers then change nothing. */
+  let destroyed = false;
   const OPTION_LABELS: Record<AddProjectOption, MessageKey> = {
     folder: "project.option.folder", new: "project.option.new", host: "project.option.host", url: "project.option.url",
   };
@@ -36,15 +40,26 @@
   let error = $state("");
   let busy = $state(false);
 
-  /** Shows a notice from adding the folder; true when the project was added. */
-  function finish(notice: AddProjectNotice | undefined, setError: (m: string) => void): boolean {
-    if (notice?.level === "error") {
-      setError(notice.message);
+  /**
+   * Shows how adding ended; true only when the project was added (the dialog then closes).
+   * A cancel or an error keeps the dialog open with what was typed.
+   */
+  function finish(outcome: AddOutcome): boolean {
+    if (destroyed) return false;
+    if (outcome.kind === "error") {
+      error = outcome.message;
       return false;
     }
-    if (notice) ui.notice = notice;
+    if (outcome.kind === "cancelled") return false;
+    if (outcome.notice) ui.notice = outcome.notice;
     ondone?.();
     return true;
+  }
+
+  function folderOutcome({ added, notice }: AddProjectResult): AddOutcome {
+    if (notice?.level === "error") return { kind: "error", message: notice.message };
+    if (!added) return { kind: "cancelled" };
+    return notice ? { kind: "added", notice } : { kind: "added" };
   }
 
   async function addTyped(event: SubmitEvent) {
@@ -53,17 +68,21 @@
     busy = true;
     error = "";
     try {
-      if (finish(await target.addFolder(path), (m) => (error = m))) path = "";
+      if (finish(folderOutcome(await target.addFolder(path)))) path = "";
     } finally {
       busy = false;
     }
   }
 
   async function addFromDialog() {
-    const before = daemon.state.activeProjectId;
-    const notice = await target.pickFolder();
-    if (notice) ui.notice = notice;
-    if (daemon.state.activeProjectId !== before) ondone?.();
+    if (busy) return;
+    busy = true;
+    error = "";
+    try {
+      finish(folderOutcome(await target.pickFolder()));
+    } finally {
+      busy = false;
+    }
   }
 
   // -- The projects root, shown under New project and the clone options.
@@ -116,15 +135,16 @@
     busy = true;
     error = "";
     try {
-      if (finish(await createNewProject(name, target), (m) => (error = m))) name = "";
+      if (finish(await createNewProject(name, target))) name = "";
     } finally {
       busy = false;
     }
   }
 
   // -- Clone (a Git URL, or a repository of a connected host), with progress and Cancel.
-  let requestId = $state<string | null>(null);
-  const progress = $derived(requestId ? cloneProgress.byRequest[requestId] : undefined);
+  /** The running clone and the computer it runs on, so Cancel reaches that computer. */
+  let active = $state<{ id: string; target: AddProjectTarget } | null>(null);
+  const progress = $derived(active ? cloneProgress.byRequest[active.id] : undefined);
   const progressText = $derived(progress
     ? progress.percent === null
       ? `${i18n.t(`project.clone.phase.${progress.phase}`)}…`
@@ -135,20 +155,25 @@
     if (busy) return false;
     busy = true;
     error = "";
-    const id = crypto.randomUUID();
-    requestId = id;
+    const run = { id: crypto.randomUUID(), target };
+    active = run;
     try {
-      return finish(await cloneIntoProjects(url, id, target), (m) => (error = m));
+      return finish(await cloneIntoProjects(url, run.id, run.target));
     } finally {
-      requestId = null;
-      busy = false;
+      if (!destroyed) {
+        active = null;
+        busy = false;
+      }
     }
   }
 
   function cancel() {
-    if (requestId) void target.cancelClone(requestId);
+    if (active) void active.target.cancelClone(active.id);
   }
-  onDestroy(cancel);
+  onDestroy(() => {
+    cancel();
+    destroyed = true;
+  });
 
   // -- Git URL
   let url = $state("");
@@ -172,6 +197,8 @@
   // -- From a connected host
   let hosts = $state<CloneHost[] | null>(null);
   let hostsFor = "";
+  /** Bumped by "Try again" to read the accounts again. */
+  let hostsReload = $state(0);
   let hostsFailed = $state(false);
   let accountId = $state("");
   let repos = $state<string[] | null>(null);
@@ -183,6 +210,7 @@
 
   $effect(() => {
     const on = target;
+    void hostsReload;
     if (option !== "host" || !daemon.isLive || hostsFor === on.id) return;
     hostsFor = on.id;
     hosts = null;
@@ -190,7 +218,8 @@
     accountId = "";
     on.cloneHosts().then(
       (list) => { if (hostsFor === on.id) { hosts = list; accountId = list[0]?.accountId ?? ""; } },
-      () => { if (hostsFor === on.id) { hosts = []; hostsFailed = true; } },
+      // A failed read is tried again on the next visit or with "Try again".
+      () => { if (hostsFor === on.id) { hosts = []; hostsFailed = true; hostsFor = ""; } },
     );
   });
   $effect(() => {
@@ -259,7 +288,7 @@
   </div>
 
   {#if option === "folder"}
-    <button class="btn btn-primary" disabled={!daemon.isLive} onclick={() => void addFromDialog()} data-testid="add-project-prompt">{i18n.t("project.folder")}</button>
+    <button class="btn btn-primary" disabled={!daemon.isLive || busy} onclick={() => void addFromDialog()} data-testid="add-project-prompt">{i18n.t("project.folder")}</button>
     <p class="text-xs text-muted">{i18n.t("project.drop")}</p>
     <form class="flex w-full max-w-sm flex-col gap-1" onsubmit={addTyped} data-testid="add-project-path-form">
       <label class="text-xs text-muted" for="{uid}-path">{i18n.t("project.path.label")}</label>
@@ -312,7 +341,11 @@
         <p class="text-xs text-muted" role="status">{i18n.t("project.host.loading")}</p>
       {:else if hosts.length === 0}
         <p class="text-xs text-muted" data-testid="add-project-host-none">{hostsFailed ? i18n.t("project.host.loadFailed") : i18n.t("project.host.none")}</p>
-        <button type="button" class="btn btn-sm self-center" onclick={() => openSettings("connectors", "main")} data-testid="add-project-host-connect">{i18n.t("project.host.connect")}</button>
+        {#if hostsFailed}
+          <button type="button" class="btn btn-sm self-center" onclick={() => (hostsReload += 1)} data-testid="add-project-host-retry">{i18n.t("project.host.retry")}</button>
+        {:else if local}
+          <button type="button" class="btn btn-sm self-center" onclick={() => openSettings("connectors", "main")} data-testid="add-project-host-connect">{i18n.t("project.host.connect")}</button>
+        {/if}
       {:else}
         <div class="flex flex-col gap-1">
           <label class="text-xs text-muted" for="{uid}-host">{i18n.t("project.host.label")}</label>
@@ -355,7 +388,7 @@
     </form>
   {/if}
 
-  {#if requestId}
+  {#if active}
     <div class="flex w-full max-w-md items-center gap-2" data-testid="add-project-clone-progress">
       <progress class="h-1.5 min-w-0 flex-1" max="100" value={progress?.percent ?? undefined} aria-label={progressText}></progress>
       <span class="shrink-0 text-xs text-muted" role="status" aria-live="polite">{progressText}</span>
@@ -366,7 +399,9 @@
   {#if option !== "folder" && root}
     <p class="text-2xs text-faint" data-testid="add-project-root">
       <span class="font-mono" dir="ltr">{i18n.t("project.root.in", { path: root })}</span>
-      <button type="button" class="ms-1 underline hover:text-fg" onclick={() => openSettings("git", "projects")} data-testid="add-project-root-change">{i18n.t("project.root.change")}</button>
+      {#if local}
+        <button type="button" class="ms-1 underline hover:text-fg" onclick={() => openSettings("git", "projects")} data-testid="add-project-root-change">{i18n.t("project.root.change")}</button>
+      {/if}
     </p>
   {/if}
 

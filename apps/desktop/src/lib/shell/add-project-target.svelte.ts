@@ -14,7 +14,7 @@ import { i18n } from "../i18n/i18n.svelte";
 import type { ProjectsRoot, ProjectTarget } from "../ipc/types";
 import { daemon } from "../stores/daemon.svelte";
 import { ui } from "../stores/ui.svelte";
-import { addProject, addProjectFromPath, type AddProjectNotice } from "./add-project";
+import { addPathResult, addProjectResult, type AddProjectResult } from "./add-project";
 
 export interface CloneHost {
   accountId: string;
@@ -30,9 +30,9 @@ export interface AddProjectTarget {
   /** Shown in the computer selector (only when there is more than one target). */
   label(): string;
   /** The folder dialog (or a dropped folder's token), then the same checks as a typed path. */
-  pickFolder(dropToken?: string): Promise<AddProjectNotice | undefined>;
+  pickFolder(dropToken?: string): Promise<AddProjectResult>;
   /** The last step of every option: registers an existing folder (`addProjectFromPath`). */
-  addFolder(path: string): Promise<AddProjectNotice | undefined>;
+  addFolder(path: string): Promise<AddProjectResult>;
   projectsRoot(): Promise<ProjectsRoot>;
   /** Saves a typed root, or goes back to the default (`null`). */
   setProjectsRoot(path: string | null): Promise<ProjectsRoot>;
@@ -61,8 +61,8 @@ export const THIS_COMPUTER = "this-computer";
 export const thisComputer: AddProjectTarget = {
   id: THIS_COMPUTER,
   label: () => i18n.t("project.target.thisComputer"),
-  pickFolder: (dropToken) => addProject(dropToken),
-  addFolder: (path) => addProjectFromPath(path),
+  pickFolder: (dropToken) => addProjectResult(dropToken),
+  addFolder: (path) => addPathResult(path),
   projectsRoot: () => daemon.request("projects_root_get", {}),
   setProjectsRoot: (path) => daemon.request("projects_root_set", { path }),
   pickProjectsRoot: () => daemon.request("projects_root_pick", {}),
@@ -111,6 +111,6 @@ export const addProjectTargets = new AddProjectTargets();
  * dropped folder) on this computer, through its target.
  */
 export async function addProjectFromWindow(dropToken?: string): Promise<void> {
-  const notice = await thisComputer.pickFolder(dropToken);
+  const { notice } = await thisComputer.pickFolder(dropToken);
   if (notice) ui.notice = notice;
 }

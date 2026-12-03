@@ -30,7 +30,7 @@
   }
 
   async function pickProject() {
-    const notice = await thisComputer.pickFolder();
+    const { notice } = await thisComputer.pickFolder();
     warning = notice?.level === "info" ? notice.message : "";
     error = notice?.level === "error" ? notice.message : "";
   }
