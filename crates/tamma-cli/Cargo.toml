@@ -21,6 +21,7 @@ tamma-core.workspace = true
 tamma-mcp.workspace = true
 tamma-store.workspace = true
 tammad.workspace = true
+tamma-workflows.workspace = true
 clap.workspace = true
 crossterm.workspace = true
 futures-util.workspace = true
@@ -33,7 +34,6 @@ zeroize.workspace = true
 
 [dev-dependencies]
 portable-pty.workspace = true
-tamma-workflows.workspace = true
 tamma-brain-client = { workspace = true, features = ["mock"] }
 tamma-connectors = { workspace = true, features = ["test-fixtures"] }
 tamma-providers.workspace = true

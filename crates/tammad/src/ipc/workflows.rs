@@ -235,6 +235,13 @@ pub(crate) async fn dispatch(
             return tool_call(&wf, threads.as_deref(), desktop, &principal, &method, raw)
                 .map_err(rpc_error);
         }
+        if method == "task.respond" {
+            // Without Desktop's session (the benchmark kit) only some kinds may be answered:
+            // decided inside the answer's transaction, never by an earlier read.
+            return wf
+                .task_respond_from(raw, &principal, desktop)
+                .map_err(rpc_error);
+        }
         if method == "governance.dial.request" {
             return wf
                 .governance_dial_request(raw, &principal, desktop_connected)

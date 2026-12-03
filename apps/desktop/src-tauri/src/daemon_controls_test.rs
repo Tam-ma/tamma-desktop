@@ -108,6 +108,7 @@ async fn composer_reaches_model_and_running_driver_receives_answers_and_input() 
         approval_tool: Some("Bash".into()),
         wait_for_steer: true,
         text_after: " done".into(),
+        ..Default::default()
     });
     let chat = invoke(
         &client,
@@ -150,6 +151,7 @@ async fn composer_reaches_model_and_running_driver_receives_answers_and_input() 
         approval_tool: None,
         wait_for_steer: true,
         text_after: "unreachable".into(),
+        ..Default::default()
     });
     let chat = invoke(
         &client,
@@ -198,6 +200,7 @@ async fn composer_reaches_model_and_running_driver_receives_answers_and_input() 
         approval_tool: Some("Bash".into()),
         wait_for_steer: true,
         text_after: "done".into(),
+        ..Default::default()
     });
     let child = client
         .call(

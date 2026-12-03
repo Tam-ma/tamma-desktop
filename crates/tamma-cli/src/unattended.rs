@@ -5,8 +5,16 @@
 //!
 //! The steps reuse Desktop's own daemon calls: `brain.auth.set_session` (seat sign-in, as
 //! `tamma ai login --token-stdin`), `decision.key.set` / `decision.key.verify` (the key in the
-//! OS keychain) and `config.set_local decisions.consent`. Secrets come from a file, stdin or
-//! (the key) `TAMMA_JEV_KEY`, never argv, and are never printed.
+//! OS keychain) and `config.set_local decisions.consent`; and, in the shape Desktop sends
+//! them, `governance.dial.set` (automation level), `provider.roles.set` (the suggested
+//! rankings), `governance.tutorial.complete`, `brain.configure` (Tamma AI on or off) and
+//! `brain.workflow_consent`. Secrets come from a file, stdin or (the key) `TAMMA_JEV_KEY`,
+//! never argv, and are never printed.
+//!
+//! `tamma unattended approvals` answers what waits for a person (tool approvals via
+//! `provider.turn.approval.respond`, workflow gates such as push, PR and merge via
+//! `task.respond`, of the kinds in `tamma_workflows::tasks::ANSWERABLE_WITHOUT_DESKTOP`) in a
+//! folder of unattended origin, also after runs have started.
 
 use std::io::Read as _;
 use std::path::Path;
@@ -14,7 +22,7 @@ use std::path::Path;
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
-use crate::cli::UnattendedAction;
+use crate::cli::{AllowDeny, OnOff, UnattendedAction, UnattendedApprovalsAction};
 use crate::commands::{Ctx, Outcome};
 use crate::exit::{CliError, Exit};
 
@@ -42,6 +50,20 @@ pub fn init(explicit: Option<&Path>) -> Result<Outcome, CliError> {
 pub fn check(explicit: Option<&Path>) -> Result<(), CliError> {
     let home = explicit.ok_or_else(|| refused(tamma_core::unattended::Refusal::DefaultHome))?;
     tamma_core::unattended::check(home).map_err(refused)
+}
+
+/// Refuses unless `explicit` began as an unattended data folder (setup open, or sealed once
+/// runs started): answering approvals stays open after sealing. The daemon decides again.
+pub fn check_origin(explicit: Option<&Path>) -> Result<(), CliError> {
+    use tamma_core::unattended::{is_default_home, origin, Refusal};
+    let home = explicit.ok_or_else(|| refused(Refusal::DefaultHome))?;
+    if is_default_home(home) {
+        return Err(refused(Refusal::DefaultHome));
+    }
+    if !origin(home) {
+        return Err(refused(Refusal::NotMarked));
+    }
+    Ok(())
 }
 
 pub async fn run(ctx: &Ctx, action: &UnattendedAction) -> Result<Outcome, CliError> {
@@ -104,7 +126,321 @@ pub async fn run(ctx: &Ctx, action: &UnattendedAction) -> Result<Outcome, CliErr
                 "Fast-decisions consent given".into(),
             ))
         }
+        UnattendedAction::AutomationLevel { level } => {
+            let level = automation_level(*level)?;
+            let mut s = ctx.session().await?;
+            let v = s
+                .client
+                .call(
+                    "governance.dial.set",
+                    json!({"value": level, "surface": "cli"}),
+                )
+                .await
+                .map_err(|e| classify(e.into()))?;
+            Ok(Outcome::ok(
+                "unattended.automation_level",
+                json!({"value": v["value"]}),
+                format!("automation level set to {level}"),
+            ))
+        }
+        UnattendedAction::Ranking { .. } => ranking(ctx).await,
+        UnattendedAction::Tutorial { level, .. } => tutorial(ctx, *level).await,
+        UnattendedAction::BrainConfigure { tamma_ai } => {
+            let on = *tamma_ai == OnOff::On;
+            let mut s = ctx.session().await?;
+            crate::ops::require(&s, "brain", "`tamma unattended brain-configure`")?;
+            let v = s
+                .client
+                .call("brain.configure", json!({"tamma_ai_enabled": on}))
+                .await
+                .map_err(|e| classify(e.into()))?;
+            Ok(Outcome::ok(
+                "unattended.brain_configure",
+                json!({"tamma_ai_enabled": v["tamma_ai_enabled"], "mode": v["mode"]}),
+                format!("Tamma AI {}", if on { "on" } else { "off" }),
+            ))
+        }
+        UnattendedAction::WorkflowConsent => {
+            let mut s = ctx.session().await?;
+            crate::ops::require(&s, "brain", "`tamma unattended workflow-consent`")?;
+            s.client
+                .call("brain.workflow_consent", json!({}))
+                .await
+                .map_err(|e| classify(e.into()))?;
+            Ok(Outcome::ok(
+                "unattended.workflow_consent",
+                json!({"accepted": true}),
+                "Tamma AI workflow consent given".into(),
+            ))
+        }
+        UnattendedAction::Approvals { action } => approvals(ctx, action).await,
     }
+}
+
+/// An automation level the app allows (the dial's range).
+fn automation_level(level: u32) -> Result<u8, CliError> {
+    use tamma_workflows::governance::{DIAL_MAX, DIAL_MIN};
+    u8::try_from(level)
+        .ok()
+        .filter(|l| (DIAL_MIN..=DIAL_MAX).contains(l))
+        .ok_or_else(|| {
+            CliError::usage(format!(
+                "the automation level must be {DIAL_MIN}-{DIAL_MAX}"
+            ))
+        })
+}
+
+/// Saves, for every kind of work without a ranking, the order Desktop's "Use the suggested
+/// order" saves: the order already shown for it, else the suggested one.
+async fn ranking(ctx: &Ctx) -> Result<Outcome, CliError> {
+    let mut s = ctx.session().await?;
+    crate::ops::require(&s, "providers", "`tamma unattended ranking`")?;
+    let view = s
+        .client
+        .call("provider.roles.get", json!({}))
+        .await
+        .map_err(|e| classify(e.into()))?;
+    let entries = |v: &Value| -> Vec<Value> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| {
+                let id = e["instance_id"].as_str()?;
+                Some(json!({"instance_id": id, "model": e["model"].as_str().unwrap_or("")}))
+            })
+            .collect()
+    };
+    let suggested = entries(&view["suggested"]);
+    let roles: Vec<Value> = view["roles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["saved"] != true)
+        .filter_map(|r| {
+            let shown = entries(&r["entries"]);
+            let list = if shown.is_empty() {
+                suggested.clone()
+            } else {
+                shown
+            };
+            let role = r["id"].as_str()?;
+            (!list.is_empty()).then(|| json!({"role": role, "entries": list}))
+        })
+        .collect();
+    let saved: Vec<Value> = roles.iter().map(|r| r["role"].clone()).collect();
+    if roles.is_empty() {
+        if view["needs_ranking"] == true {
+            return Err(CliError::new(
+                Exit::Config,
+                "there is nothing to rank yet: sign in to an AI provider account first",
+            ));
+        }
+        return Ok(Outcome::ok(
+            "unattended.ranking",
+            json!({"saved": saved}),
+            "every kind of work already has a ranking".into(),
+        ));
+    }
+    let mut params = json!({"roles": roles});
+    if let Some(rev) = view["revision"].as_u64() {
+        params["expected_revision"] = json!(rev);
+    }
+    s.client
+        .call("provider.roles.set", params)
+        .await
+        .map_err(|e| classify(e.into()))?;
+    let n = saved.len();
+    Ok(Outcome::ok(
+        "unattended.ranking",
+        json!({"saved": saved}),
+        format!("saved the suggested order for {n} kind(s) of work"),
+    ))
+}
+
+/// Finishes the automation tutorial with every statement ticked, at `level` (default: the
+/// current automation level, so an earlier `automation-level` is kept).
+async fn tutorial(ctx: &Ctx, level: Option<u32>) -> Result<Outcome, CliError> {
+    use tamma_workflows::tutorial::{STATEMENTS, TUTORIAL_VERSION};
+    let level = level.map(automation_level).transpose()?;
+    let mut s = ctx.session().await?;
+    let level = match level {
+        Some(l) => l,
+        None => {
+            let dial = s
+                .client
+                .call("governance.dial.get", json!({}))
+                .await
+                .map_err(|e| classify(e.into()))?;
+            let current = dial["value"].as_u64().and_then(|v| u32::try_from(v).ok());
+            automation_level(current.unwrap_or(u32::MAX))
+                .map_err(|_| CliError::internal("the daemon sent no automation level"))?
+        }
+    };
+    let at = tamma_core::now_rfc3339();
+    let ticks: Vec<Value> = STATEMENTS
+        .iter()
+        .map(|(screen, statement)| json!({"screen": screen, "statement": statement, "at": at}))
+        .collect();
+    let v = s
+        .client
+        .call(
+            "governance.tutorial.complete",
+            json!({"version": TUTORIAL_VERSION, "level": level, "ticks": ticks}),
+        )
+        .await
+        .map_err(|e| classify(e.into()))?;
+    Ok(Outcome::ok(
+        "unattended.tutorial",
+        json!({"completed": v["status"]["completed"], "value": v["value"]}),
+        format!("automation tutorial finished (level {level})"),
+    ))
+}
+
+/// One thing waiting for a person: a workflow gate (`task`) or a tool approval (`tool`).
+async fn pending(s: &mut crate::session::Session) -> Result<Vec<Value>, CliError> {
+    let mut out = Vec::new();
+    for t in crate::ops::task_rows(s, "pending")
+        .await
+        .map_err(answer_refused)?
+    {
+        // Only what the daemon lets this client answer (the same list): never an
+        // automation-level request (setup) or a peer message, which stay Desktop's.
+        let kind = t["kind"].as_str().unwrap_or_default();
+        if !tamma_workflows::tasks::ANSWERABLE_WITHOUT_DESKTOP.contains(&kind) {
+            continue;
+        }
+        out.push(json!({
+            "id": t["task_id"],
+            "type": "task",
+            "kind": t["kind"],
+            "action": t["action_key"],
+            "title": t["title"],
+            "revision": t["revision"],
+        }));
+    }
+    if crate::ops::features(s).iter().any(|f| f == "providers") {
+        let turns = s
+            .client
+            .call("provider.turn.list", json!({}))
+            .await
+            .map_err(|e| answer_refused(e.into()))?;
+        for turn in turns["turns"].as_array().into_iter().flatten() {
+            let Some(turn_id) = turn["turn_id"].as_str() else {
+                continue;
+            };
+            if turn["pending_approvals"].as_u64().unwrap_or(0) == 0 {
+                continue;
+            }
+            // Only what is waiting, never the event page (`after_seq` past the end).
+            let v = s
+                .client
+                .call(
+                    "provider.turn.events",
+                    json!({"turn_id": turn_id, "after_seq": u64::MAX, "limit": 1}),
+                )
+                .await
+                .map_err(|e| answer_refused(e.into()))?;
+            for p in v["pending_approvals"].as_array().into_iter().flatten() {
+                let Some(request_id) = p["request"]["request_id"].as_str() else {
+                    continue;
+                };
+                // The tool's input is untrusted and may hold anything: never shown.
+                out.push(json!({
+                    "id": format!("{turn_id}:{request_id}"),
+                    "type": "tool",
+                    "turn_id": turn_id,
+                    "request_id": request_id,
+                    "tool": p["request"]["tool_name"],
+                    "expires_at_ms": p["expires_at_ms"],
+                }));
+            }
+        }
+    }
+    Ok(out)
+}
+
+async fn approvals(ctx: &Ctx, action: &UnattendedApprovalsAction) -> Result<Outcome, CliError> {
+    let mut s = ctx.session().await?;
+    let waiting = pending(&mut s).await?;
+    match action {
+        UnattendedApprovalsAction::List => {
+            let human = crate::ops::table_of(
+                &waiting,
+                &[
+                    ("ID", &["id"]),
+                    ("TYPE", &["type"]),
+                    ("WHAT", &["tool", "action", "kind"]),
+                    ("TITLE", &["title"]),
+                ],
+                "nothing is waiting for an answer",
+            );
+            Ok(Outcome::ok(
+                "unattended.approvals.list",
+                json!({"approvals": waiting}),
+                human,
+            ))
+        }
+        UnattendedApprovalsAction::Answer {
+            id,
+            decision,
+            reason,
+        } => {
+            let Some(item) = waiting.iter().find(|w| w["id"] == id.as_str()) else {
+                return Err(CliError::new(
+                    Exit::NotFound,
+                    "nothing waiting has that id (it may have been answered or timed out); see                      `tamma unattended approvals list`",
+                ));
+            };
+            let allow = *decision == AllowDeny::Allow;
+            let reason = reason.as_deref().map(str::trim).filter(|r| !r.is_empty());
+            if item["type"] == "tool" {
+                let mut params = json!({
+                    "turn_id": item["turn_id"],
+                    "request_id": item["request_id"],
+                    "decision": if allow { "allow_once" } else { "deny" },
+                });
+                if let Some(r) = reason {
+                    params["reason"] = json!(r);
+                }
+                s.client
+                    .call("provider.turn.approval.respond", params)
+                    .await
+                    .map_err(|e| answer_refused(e.into()))?;
+            } else {
+                let mut params = json!({
+                    "task_id": item["id"],
+                    "expected_revision": item["revision"],
+                    "command_id": tamma_core::CommandId::generate().to_string(),
+                    "response": if allow { "accept" } else { "reject" },
+                    "wait": false,
+                });
+                if let Some(r) = reason {
+                    params["feedback"] = json!(r);
+                }
+                s.client
+                    .call("task.respond", params)
+                    .await
+                    .map_err(|e| answer_refused(e.into()))?;
+            }
+            let word = if allow { "allowed" } else { "denied" };
+            Ok(Outcome::ok(
+                "unattended.approvals.answer",
+                json!({"id": item["id"], "type": item["type"], "decision": word}),
+                format!("{word} {}", crate::ops::cell(item, &["id"])),
+            ))
+        }
+    }
+}
+
+/// Like [`classify`], for answering approvals: the daemon decided at start whether this
+/// folder is of unattended origin.
+fn answer_refused(e: CliError) -> CliError {
+    let mut e = classify(e);
+    if e.daemon_code.as_deref() == Some(tammad::CODE_USER_SESSION_REQUIRED) {
+        e.message = "the running daemon does not take answers from this client: the folder was                      not an unattended data folder when it started, or Tamma Desktop has opened                      it"
+        .into();
+    }
+    e
 }
 
 async fn signin(ctx: &Ctx, token: Zeroizing<String>) -> Result<Outcome, CliError> {
@@ -243,7 +579,14 @@ pub fn refuse_argv_secret(action: &UnattendedAction) -> Result<(), CliError> {
     match action {
         UnattendedAction::Signin { argv_secret, .. }
         | UnattendedAction::DecisionsKey { argv_secret, .. } => no_argv_secret(argv_secret),
-        UnattendedAction::Init | UnattendedAction::DecisionsConsent => Ok(()),
+        UnattendedAction::Init
+        | UnattendedAction::DecisionsConsent
+        | UnattendedAction::AutomationLevel { .. }
+        | UnattendedAction::Ranking { .. }
+        | UnattendedAction::Tutorial { .. }
+        | UnattendedAction::BrainConfigure { .. }
+        | UnattendedAction::WorkflowConsent
+        | UnattendedAction::Approvals { .. } => Ok(()),
     }
 }
 
@@ -318,6 +661,15 @@ mod tests {
         assert!(plain_token("test-jev-key"));
         assert!(!plain_token("test jev key"));
         assert!(!plain_token("test\njev"));
+    }
+
+    #[test]
+    fn automation_levels_are_the_dials_range() {
+        assert_eq!(automation_level(0).unwrap(), 0);
+        assert_eq!(automation_level(100).unwrap(), 100);
+        for bad in [101, 255, 256, u32::MAX] {
+            assert_eq!(automation_level(bad).unwrap_err().exit, Exit::Usage);
+        }
     }
 
     #[test]

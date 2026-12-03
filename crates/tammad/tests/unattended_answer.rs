@@ -1,23 +1,48 @@
-//! #207: in a benchmark data folder (unattended origin: a kit's marker or seal, decided once at
-//! daemon start) a plain local client may answer a Tamma AI question (`brain.run.respond`)
-//! without Tamma Desktop. Agent processes never may, Desktop folders still need Desktop's
-//! session, and a seal file written after start opens nothing.
+//! #207 / #216: in a benchmark data folder (unattended origin: a kit's marker or seal, decided
+//! once at daemon start) a plain local client may answer a Tamma AI question
+//! (`brain.run.respond`), a tool approval (`provider.turn.approval.respond`) or a workflow gate
+//! (`task.respond`) without Tamma Desktop. Agent processes never may, Desktop folders still
+//! need Desktop's session, and a seal file written after start opens nothing.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
 
 use serde_json::{json, Value};
-use tamma_core::StateRoot;
+use tamma_core::{CommandId, StateRoot};
 use tammad::{Client, CODE_AGENT_FORBIDDEN, CODE_USER_SESSION_REQUIRED};
 
 fn answer() -> Value {
     json!({"run_id": "run-1", "wait_id": "wait-1", "choice": "approve"})
 }
 
+/// A tool approval and a workflow gate that do not exist: the gate decides before the method
+/// finds that out.
+fn other_answers() -> [(&'static str, Value); 2] {
+    [
+        (
+            "provider.turn.approval.respond",
+            json!({"turn_id": "turn-missing", "request_id": "req-1", "decision": "allow_once"}),
+        ),
+        (
+            "task.respond",
+            json!({
+                "task_id": "task-missing",
+                "expected_revision": 1,
+                "command_id": CommandId::generate().to_string(),
+                "response": "accept",
+            }),
+        ),
+    ]
+}
+
 /// The gate's code for a refused answer, or `None` when the gate let the call through (it
 /// may still fail later, e.g. Tamma AI is off in a fresh folder).
 async fn gate(client: &mut Client) -> Option<String> {
-    match client.call("brain.run.respond", answer()).await {
+    gate_on(client, "brain.run.respond", answer()).await
+}
+
+async fn gate_on(client: &mut Client, method: &str, params: Value) -> Option<String> {
+    match client.call(method, params).await {
         Ok(_) => None,
         Err(e) => e
             .rpc()
@@ -51,10 +76,55 @@ async fn a_plain_client_answers_in_a_sealed_benchmark_folder_but_an_agent_never(
         .unwrap();
     let mut kit = plain(&daemon).await;
     assert_eq!(gate(&mut kit).await, None);
+    for (method, params) in other_answers() {
+        assert_eq!(gate_on(&mut kit, method, params).await, None, "{method}");
+    }
+    // Setup itself is closed once sealed.
+    assert_eq!(
+        gate_on(&mut kit, "governance.dial.set", json!({"value": 90}))
+            .await
+            .as_deref(),
+        Some(CODE_USER_SESSION_REQUIRED)
+    );
+    // An automation-level request is setup, not an approval: only Desktop answers it.
+    kit.call(
+        "governance.dial.request",
+        json!({"value": 100, "surface": "cli", "command_id": CommandId::generate().to_string()}),
+    )
+    .await
+    .unwrap();
+    let inbox = kit
+        .call("task.inbox", json!({"state": "pending"}))
+        .await
+        .unwrap();
+    let card = inbox["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["kind"] == "governance_change")
+        .expect("the request opens a card")
+        .clone();
+    let respond = json!({
+        "task_id": card["task_id"],
+        "expected_revision": card["revision"],
+        "command_id": CommandId::generate().to_string(),
+        "response": "accept",
+    });
+    assert_eq!(
+        gate_on(&mut kit, "task.respond", respond).await.as_deref(),
+        Some(CODE_USER_SESSION_REQUIRED)
+    );
 
     // An agent process (this test process plays one) is refused all the same.
     let _agent = daemon.agent_pids().register(std::process::id());
     assert_eq!(gate(&mut kit).await.as_deref(), Some(CODE_AGENT_FORBIDDEN));
+    for (method, params) in other_answers() {
+        assert_eq!(
+            gate_on(&mut kit, method, params).await.as_deref(),
+            Some(CODE_AGENT_FORBIDDEN),
+            "{method}"
+        );
+    }
     daemon.shutdown().await;
 }
 
@@ -73,6 +143,13 @@ async fn a_desktop_folder_needs_desktop_even_with_a_seal_written_later() {
         gate(&mut client).await.as_deref(),
         Some(CODE_USER_SESSION_REQUIRED)
     );
+    for (method, params) in other_answers() {
+        assert_eq!(
+            gate_on(&mut client, method, params).await.as_deref(),
+            Some(CODE_USER_SESSION_REQUIRED),
+            "{method}"
+        );
+    }
     daemon.shutdown().await;
 
     // An ordinary folder, and a seal forged after the daemon started: still refused. The
@@ -92,5 +169,12 @@ async fn a_desktop_folder_needs_desktop_even_with_a_seal_written_later() {
         gate(&mut client).await.as_deref(),
         Some(CODE_USER_SESSION_REQUIRED)
     );
+    for (method, params) in other_answers() {
+        assert_eq!(
+            gate_on(&mut client, method, params).await.as_deref(),
+            Some(CODE_USER_SESSION_REQUIRED),
+            "{method}"
+        );
+    }
     daemon.shutdown().await;
 }
