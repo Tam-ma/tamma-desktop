@@ -70,6 +70,9 @@ pub enum DebugRoute {
     Builtin,
 }
 
+/// The label triage puts on a bug whose cause it could not tell (`triage.cause_unknown`).
+pub const CAUSE_UNKNOWN_LABEL: &str = "tamma:cause-unknown";
+
 /// The route for a work run: requirements (or triage) that marked the cause unknown, or named
 /// `desktop-debug` next, go to debugging; other code tasks to test-first coding.
 pub fn route_for(params: &Value, enabled: bool) -> DebugRoute {
@@ -80,7 +83,10 @@ pub fn route_for(params: &Value, enabled: bool) -> DebugRoute {
     let unknown = gate["cause_unknown"] == true
         || gate["next_workflow_id"] == debug::WORKFLOW_ID
         || params["triage"]["cause_unknown"] == true
-        || params["input"]["cause_unknown"] == true;
+        || params["input"]["cause_unknown"] == true
+        || labels_of(params)
+            .iter()
+            .any(|l| l.trim().eq_ignore_ascii_case(CAUSE_UNKNOWN_LABEL));
     if unknown {
         return DebugRoute::Debug;
     }
@@ -102,6 +108,18 @@ pub fn labels_of(params: &Value) -> Vec<String> {
         .filter_map(Value::as_str)
         .map(str::to_owned)
         .collect()
+}
+
+/// A `desktop-coding` child spawned on Tamma AI: where it runs here, and the step it starts
+/// at (the brief stays in memory).
+#[derive(Debug, Clone)]
+pub struct DevChild {
+    pub start: DevStart,
+    pub remote_run_id: String,
+    pub token: String,
+    pub stage_id: String,
+    pub step_seq: u32,
+    pub brief: String,
 }
 
 /// What a new run starts with.
@@ -382,16 +400,82 @@ impl Workflows {
         }
     }
 
+    /// Whether debug and coding runs can run here (enabled, with an agent for their turns).
+    pub fn devruns_ready(&self) -> bool {
+        self.devruns_enabled()
+    }
+
+    /// A debug or coding run's status and outcome code; `None` when the id names no such run.
+    pub fn devrun_status(&self, run_id: &str) -> Result<Option<(String, Option<String>)>> {
+        if !super::is_run_id(run_id) {
+            return Ok(None);
+        }
+        self.read(|c| {
+            let row = store::load(c, run_id)?;
+            Ok(Some((row.status, row.outcome_code)))
+        })
+    }
+
+    /// Stops a debug or coding run that Tamma (not a person) started for a work run.
+    pub fn devrun_stop(&self, run_id: &str) -> Result<()> {
+        self.devrun_cancel_run(run_id, "tamma", false, false)
+    }
+
     /// Whether implement stages hand changes to debug and coding runs.
     pub(crate) fn devruns_enabled(&self) -> bool {
         self.cfg.devruns.enabled && self.cfg.ports.dev_agent.is_some()
     }
 
-    /// Records a new run and drives it (in the background with a kicker). Returns its id.
+    /// Records a new run (or returns the one this attempt already started). The caller records
+    /// the id, then drives it with [`Workflows::devrun_kick`].
     pub fn devrun_start(&self, start: &DevStart) -> Result<String> {
+        self.devrun_start_with(start, self.dev_backend_for_new(start.kind))
+    }
+
+    /// A `desktop-coding` child that an issue cycle on Tamma AI spawned: Desktop drives it
+    /// here, through the Tamma AI backend, like a coding run of its own (the values the flow
+    /// trusts are measured here), from the step the spawn carried to its end. Returns how it
+    /// ended and its final token (the parent's completion proof). A child never waits for a
+    /// person: the cell escalates instead.
+    pub fn devrun_run_child(&self, child: DevChild) -> Result<(String, String)> {
+        let backend = self.dev_backend(child.start.kind, "brain")?;
+        let mut start = child.start;
+        start.work_stage = format!("child/{}", child.remote_run_id);
+        let id = self.devrun_start_with(&start, backend)?;
+        let now_ms = self.now_ms();
+        let fresh = self.tx(|tx| {
+            let mut r = store::load(tx, &id)?;
+            if r.phase != phase::START {
+                return Ok(false);
+            }
+            r.phase = phase::STEP.into();
+            r.stage.clone_from(&child.stage_id);
+            r.step_seq = child.step_seq;
+            r.waiting_for = "step".into();
+            r.bookmark_token = Some(child.token.clone());
+            r.remote_run_id = Some(child.remote_run_id.clone());
+            r.updated_at_ms = now_ms;
+            store::save(tx, &r)?;
+            Ok(true)
+        })?;
+        if fresh {
+            lock(&self.dev_briefs).insert(id.clone(), child.brief);
+        }
+        self.devrun_drive(&id)?;
+        let row = self.read(|c| store::load(c, &id))?;
+        if row.status == status::ACTIVE {
+            return Err(WorkflowError::coded(
+                tamma_core::ErrorCode::Conflict,
+                "DEVRUN.CHILD.STOPPED",
+                "The coding step stopped before it ended. Tamma tries again.",
+            ));
+        }
+        Ok((row.status, row.bookmark_token.unwrap_or_default()))
+    }
+
+    fn devrun_start_with(&self, start: &DevStart, backend: Arc<dyn DevBackend>) -> Result<String> {
         let kind = start.kind;
         let run_id = format!("{}{}", kind.prefix(), new_id());
-        let backend = self.dev_backend_for_new(kind);
         let thread_id = start
             .thread_id
             .clone()
@@ -475,6 +559,11 @@ impl Workflows {
     }
 
     /// Drives a run in the background (inline when the host has no kicker).
+    pub fn devrun_kick(&self, run_id: &str) {
+        self.kick_devrun(run_id);
+    }
+
+    /// Drives a run in the background (inline when the host has no kicker).
     pub(crate) fn kick_devrun(&self, run_id: &str) {
         if self.has_kicker() {
             self.kick(run_id);
@@ -502,6 +591,9 @@ impl Workflows {
                 continue;
             }
             driving.remove(run_id);
+            if !matches!(result.as_deref(), Ok(status::ACTIVE)) {
+                lock(&self.dev_briefs).remove(run_id);
+            }
             // A cancel that came while this driver ran: its waiter wakes now that it stopped.
             let wake = lock(&self.devrun_wake_on_exit).remove(run_id);
             self.drive_done.notify_all();
@@ -791,7 +883,14 @@ impl Workflows {
             let saved = facts.clone();
             self.tx(|tx| store::save_facts(tx, &row.run_id, &saved))?;
         }
-        let brief = facts.brief.clone();
+        let brief = if row.engine == "local" {
+            facts.brief.clone()
+        } else {
+            lock(&self.dev_briefs)
+                .get(&row.run_id)
+                .cloned()
+                .unwrap_or_else(|| stages::default_brief(kind, &stage, &data.labels))
+        };
         let Some((role, action)) = stages::prompt_cell(kind, &stage, &brief, facts.is_bug) else {
             return Err(WorkflowError::internal(format!(
                 "no {} stage {stage}",
@@ -1239,10 +1338,21 @@ impl Workflows {
             match advance.decision {
                 DevDecision::Execute { stage_id, step_seq, brief, round } => {
                     let moved = stage_id != row.stage || step_seq != row.step_seq;
-                    data.facts.brief = brief;
+                    if row.engine == "local" {
+                        data.facts.brief = brief;
+                        row.round = round;
+                    } else {
+                        // A server brief stays in memory; the round is counted here.
+                        data.facts.brief.clear();
+                        lock(&self.dev_briefs).insert(row.run_id.clone(), brief);
+                        if stage_id == debug::HYPOTHESIZE
+                            && matches!(row.stage.as_str(), debug::EXPERIMENT | debug::ROOT_CAUSE_REVIEW)
+                        {
+                            row.round += 1;
+                        }
+                    }
                     row.stage = stage_id;
                     row.step_seq = step_seq;
-                    row.round = round;
                     row.phase = phase::STEP.into();
                     row.waiting_for = "step".into();
                     row.wait = None;

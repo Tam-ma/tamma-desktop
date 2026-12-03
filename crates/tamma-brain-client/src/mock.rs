@@ -113,6 +113,8 @@ struct RunState {
     events: Vec<Value>,
     /// Parent only: the human scenario its children run.
     child_human: u8,
+    /// `coding-child.v1`: the fan-out is one `desktop-coding` child with these labels.
+    coding_child: Option<Vec<String>>,
 }
 
 impl RunState {
@@ -144,6 +146,9 @@ struct State {
     req_runs: HashMap<String, ReqRun>,
     /// `run_context` of every v2 start, by run id.
     run_contexts: HashMap<String, Value>,
+    /// The policy behind `desktop-debug` and `desktop-coding` (see [`DevPolicy`]).
+    dev_policy: Option<Arc<dyn DevPolicy>>,
+    dev_runs: HashMap<String, DevRun>,
 }
 
 /// The GitHub App routes' state (see [`MockBrain::github_ticket`] and friends).
@@ -646,6 +651,16 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
         "/v1/workflows/respond" if req_run_of(&st, &body).is_some() => {
             requirements_respond(ctx, &mut st, &body)
         }
+        "/v1/workflows/next-step" if dev_run_of(&st, &body).is_some() => {
+            dev_next(ctx, &mut st, &body)
+        }
+        "/v1/workflows/respond" if dev_run_of(&st, &body).is_some() => {
+            dev_respond(ctx, &mut st, &body)
+        }
+        "/v1/workflows/cancel" if dev_run_of(&st, &body).is_some() => {
+            let id = dev_run_of(&st, &body).unwrap_or_default();
+            dev_cancel(&mut st, &id)
+        }
         "/v1/workflows/next-step" => next_step(ctx, &mut st, &body),
         "/v1/workflows/respond" => respond(ctx, &mut st, &body),
         "/v1/workflows/active" => requirements_active(&st, &body),
@@ -930,6 +945,9 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
     if workflow == REQUIREMENTS_WORKFLOW {
         return requirements_start(ctx, st, body, v2_body);
     }
+    if crate::devruns::is_dev_workflow(workflow) {
+        return dev_start(ctx, st, body, workflow, v2_body);
+    }
     let asked_v2 = asked_v2 || v2_body;
     let protocol_v2 = asked_v2 && !st.v1_only;
     st.next_run += 1;
@@ -939,7 +957,17 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
         "await-human-child-expire.v1" => 2,
         _ => 0,
     };
-    let full = matches!(workflow, "feature.v1" | "parallel-feature") || child_human != 0;
+    let coding_child = (workflow == "coding-child.v1").then(|| {
+        body["issue"]["labels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l.as_str().map(str::to_owned))
+            .collect::<Vec<_>>()
+    });
+    let full = matches!(workflow, "feature.v1" | "parallel-feature")
+        || child_human != 0
+        || coding_child.is_some();
     let mut steps = st.playbooks.get(workflow).cloned().unwrap_or_default();
     let first = steps.pop_front();
     let last_verify = first.as_ref().filter(|s| s.stage_id == "verify").cloned();
@@ -964,6 +992,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
                 _ => 0,
             },
             child_human,
+            coding_child: coding_child.clone(),
             ..Default::default()
         },
     );
@@ -974,7 +1003,14 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
         st.run_contexts.insert(run_id.clone(), c.clone());
     }
     let token = mint(st, &run_id);
-    let calls = if full {
+    let calls = if coding_child.is_some() {
+        vec![ExactCall::ProviderTurn {
+            role: Role::Planner,
+            tier: ModelTier::Balanced,
+            allowed_tools: vec!["read".into()],
+            max_turns: 3,
+        }]
+    } else if full {
         vec![
             ExactCall::ProviderTurn {
                 role: Role::Planner,
@@ -1103,6 +1139,9 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
             assumed: None,
             next_workflow_id: None,
             stage_id: None,
+            fix: None,
+            regression_test: None,
+            coding: None,
         });
         (
             200,
@@ -1217,6 +1256,51 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
         }
         return complete(st, &run_id);
     }
+    let coding_child = st.runs.get(&run_id).and_then(|r| r.coding_child.clone());
+    if let (0, Some(labels)) = (phase, coding_child) {
+        // The issue cycle's implement stage: one `desktop-coding` child for the code task.
+        let Some((child_id, decision)) = dev_new(
+            st,
+            crate::devruns::DESKTOP_CODING_WORKFLOW_ID,
+            &labels,
+            Value::Null,
+            "",
+            Some(run_id.clone()),
+        ) else {
+            return err(500, ErrorCode::Internal, "no dev policy");
+        };
+        let Some(c) = st.dev_runs.get_mut(&child_id) else {
+            return err(500, ErrorCode::Internal, "child");
+        };
+        let wire = dev_wire(ctx, c, &child_id, decision);
+        let child_token = dev_mint(c, &child_id);
+        let Ok(child_directive) = serde_json::from_value::<StepDirective>(wire["body"].clone())
+        else {
+            return err(500, ErrorCode::Internal, "child directive");
+        };
+        if let Some(r) = st.runs.get_mut(&run_id) {
+            r.children.push(child_id.clone());
+            r.phase = 1;
+        }
+        let token = mint(st, &run_id);
+        let d = Decision::SpawnSubWorkflows(SpawnSubWorkflows {
+            step_seq: 2,
+            stage_id: "fan-in".into(),
+            await_all: true,
+            children: vec![SubWorkflowSpawn {
+                child_run_id: child_id,
+                child_run_token: child_token,
+                workflow_id: crate::devruns::DESKTOP_CODING_WORKFLOW_ID.into(),
+                role: Role::Implementer,
+                depth: 1,
+                directive: child_directive,
+            }],
+        });
+        return (
+            200,
+            json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
+        );
+    }
     match phase {
         0 => {
             let mut children = Vec::new();
@@ -1308,10 +1392,13 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                     .all(|s: &ChildRunSummary| {
                         s.outcome == ChildOutcome::Completed
                             && expected.contains(&s.child_run_id)
-                            && st
+                            && (st
                                 .runs
                                 .get(&s.child_run_id)
                                 .is_some_and(|c| c.token == s.completion_proof && c.phase > 0)
+                                || st.dev_runs.get(&s.child_run_id).is_some_and(|c| {
+                                    c.token == s.completion_proof && c.finished == Some("completed")
+                                }))
                     });
             if !ok {
                 return err(400, ErrorCode::BadRequest, "invalid completion proof");
@@ -1446,6 +1533,8 @@ struct ReqRun {
     /// `(wait_id, stage_id, questions)` of the open wait.
     waiting: Option<(String, String, Vec<Value>)>,
     document: Option<Value>,
+    /// `assess` reported a bug whose cause is unknown: `complete` names `desktop-debug`.
+    cause_unknown: bool,
     finished: bool,
     started_at_ms: u64,
     updated_at_ms: u64,
@@ -1587,6 +1676,9 @@ fn requirements_next(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
         return err(409, ErrorCode::StaleStep, "stale step");
     }
     let rq = req.receipt.requirements.clone().unwrap_or_default();
+    if r.stage == "assess" && rq.cause_unknown == Some(true) {
+        r.cause_unknown = true;
+    }
     match r.stage.as_str() {
         "assess" => match rq.verdict {
             Some(crate::protocol::RequirementsVerdict::Proceed) => {
@@ -1682,8 +1774,18 @@ fn requirements_respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value)
                     .clone()
                     .and_then(|d| serde_json::from_value(d).ok()),
                 assumed: Some(r.assumed),
-                next_workflow_id: Some("desktop-issue-cycle".into()),
+                next_workflow_id: Some(
+                    if r.cause_unknown {
+                        "desktop-debug"
+                    } else {
+                        "desktop-issue-cycle"
+                    }
+                    .into(),
+                ),
                 stage_id: Some("approve".into()),
+                fix: None,
+                regression_test: None,
+                coding: None,
             });
             req_ok(token, json!(d))
         }
@@ -1740,6 +1842,8 @@ fn requirements_active(st: &State, body: &Value) -> (u16, Value) {
                    "started_at_ms": r.started_at_ms, "updated_at_ms": r.updated_at_ms})
         })
         .collect();
+    let mut runs = runs;
+    runs.extend(dev_active(st, body));
     (
         200,
         json!({"protocol_version": PROTOCOL_VERSION_V2, "runs": runs}),
@@ -1769,4 +1873,376 @@ fn requirements_cancel(st: &mut State, body: &Value) -> (u16, Value) {
         token,
         json!({"kind": "halt", "body": {"code": "cancelled", "message": "Cancelled by the seat."}}),
     )
+}
+
+// ---------------------------------------------------------------------------------------------
+// `desktop-debug` and `desktop-coding`
+
+/// The server policy behind the mock's `desktop-debug` and `desktop-coding` runs. Tests plug
+/// in a port of `DesktopDebugPolicy` / `DesktopCodingPolicy`; the mock keeps the state on its
+/// side (the client only ever sees opaque tokens) and wraps each decision in the wire shape.
+///
+/// A decision is `{"kind": "execute", "stage_id", "step_seq", "brief"}`, or a wire
+/// `await_human` / `complete` / `escalate` / `halt` decision (`{"kind", "body"}`).
+pub trait DevPolicy: Send + Sync + std::fmt::Debug {
+    /// A new run: its state and first decision.
+    fn start(&self, workflow_id: &str, labels: &[String], now_ms: u64) -> (String, Value);
+    /// A stage's receipt (the wire JSON). `None`: a stale delivery (`409 stale_step`).
+    fn next_step(
+        &self,
+        workflow_id: &str,
+        state: &str,
+        step_seq: u32,
+        stage_id: &str,
+        receipt: &Value,
+        now_ms: u64,
+    ) -> Option<(String, Value)>;
+    /// An answer to the open wait.
+    fn respond(
+        &self,
+        workflow_id: &str,
+        state: &str,
+        wait_id: &str,
+        choice: &str,
+        answer: Option<&str>,
+        now_ms: u64,
+    ) -> (String, Value);
+    /// The run's stage and round, for `/workflows/active`: `{"stage_id", "round"}`.
+    fn active(&self, workflow_id: &str, state: &str) -> Value;
+}
+
+/// One debug or coding run the mock holds.
+#[derive(Debug, Default)]
+struct DevRun {
+    workflow: String,
+    state: String,
+    token: String,
+    counter: u32,
+    context: Value,
+    client_request_id: String,
+    parent: Option<String>,
+    steps: u32,
+    /// The decision the run last answered with (its open wait for `/active`).
+    last: Value,
+    /// `completed`, `escalated` or `halted` once it ended.
+    finished: Option<&'static str>,
+    started_at_ms: u64,
+    updated_at_ms: u64,
+}
+
+impl MockBrain {
+    /// Plugs in the policy behind `desktop-debug` and `desktop-coding` runs.
+    pub fn set_dev_policy(&self, policy: Arc<dyn DevPolicy>) {
+        if let Ok(mut st) = self.state.lock() {
+            st.dev_policy = Some(policy);
+        }
+    }
+
+    /// The debug and coding runs so far: `(run id, workflow id, parent run id, outcome)`.
+    pub fn dev_runs(&self) -> Vec<(String, String, Option<String>, Option<String>)> {
+        let st = match self.state.lock() {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let mut out: Vec<_> = st
+            .dev_runs
+            .iter()
+            .map(|(id, r)| {
+                (
+                    id.clone(),
+                    r.workflow.clone(),
+                    r.parent.clone(),
+                    r.finished.map(str::to_owned),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    }
+}
+
+fn dev_run_of(st: &State, body: &Value) -> Option<String> {
+    let token = body["run_token"].as_str()?;
+    st.dev_runs
+        .iter()
+        .find(|(_, r)| r.token == token)
+        .map(|(id, _)| id.clone())
+}
+
+fn dev_mint(r: &mut DevRun, run_id: &str) -> String {
+    r.counter += 1;
+    r.token = format!("dtok.{run_id}.{}", r.counter);
+    r.updated_at_ms = now_ms();
+    r.token.clone()
+}
+
+/// The wire decision for a policy decision; records how the run ended.
+fn dev_wire(ctx: &Ctx, r: &mut DevRun, run_id: &str, d: Value) -> Value {
+    r.last = d.clone();
+    match d["kind"].as_str() {
+        Some("execute") => {
+            r.steps += 1;
+            let seq = d["step_seq"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(1);
+            let stage = d["stage_id"].as_str().unwrap_or_default();
+            let mut dir = directive(&ctx.marker, seq, stage, Role::Implementer, vec![]);
+            dir.compiled_brief = format!(
+                "{}\n(brief {})",
+                d["brief"].as_str().unwrap_or_default(),
+                ctx.marker
+            );
+            json!({"kind": "execute", "body": dir})
+        }
+        Some("complete") => {
+            r.finished = Some("completed");
+            let mut body = d["body"].clone();
+            body["run_id"] = json!(run_id);
+            body["steps_executed"] = json!(r.steps);
+            body["receipt_chain_hash"] = json!("c".repeat(64));
+            if let Some(p) = &r.parent {
+                body["parent_run_id"] = json!(p);
+            }
+            json!({"kind": "complete", "body": body})
+        }
+        Some("escalate") => {
+            r.finished = Some("escalated");
+            d
+        }
+        Some("halt") => {
+            r.finished = Some("halted");
+            d
+        }
+        _ => d,
+    }
+}
+
+/// Starts a debug or coding run under `parent` (a child of an issue cycle) or as a root.
+fn dev_new(
+    st: &mut State,
+    workflow: &str,
+    labels: &[String],
+    context: Value,
+    client_request_id: &str,
+    parent: Option<String>,
+) -> Option<(String, Value)> {
+    let policy = st.dev_policy.clone()?;
+    st.next_run += 1;
+    let run_id = match &parent {
+        Some(p) => format!("{p}-coding-{}", st.next_run),
+        None => format!("drun-{}", st.next_run),
+    };
+    let (state, decision) = policy.start(workflow, labels, now_ms());
+    st.dev_runs.insert(
+        run_id.clone(),
+        DevRun {
+            workflow: workflow.to_owned(),
+            state,
+            context,
+            client_request_id: client_request_id.to_owned(),
+            parent,
+            started_at_ms: now_ms(),
+            ..Default::default()
+        },
+    );
+    Some((run_id, decision))
+}
+
+fn dev_start(ctx: &Ctx, st: &mut State, body: &Value, workflow: &str, v2: bool) -> (u16, Value) {
+    let Some(context) = body.get("run_context").filter(|_| v2).cloned() else {
+        return err(
+            400,
+            ErrorCode::BadRequest,
+            "desktop-debug and desktop-coding need v2 and a run_context",
+        );
+    };
+    let issue = &body["issue"];
+    let title_ok = matches!(
+        issue["title"].as_str(),
+        Some(crate::devruns::DEBUG_REQUEST_TITLE | crate::devruns::CODING_REQUEST_TITLE)
+    );
+    if !title_ok || issue["summary"].as_str().is_some_and(|s| !s.is_empty()) {
+        return err(400, ErrorCode::BadRequest, "the issue carries text");
+    }
+    let client_request_id = body["client_request_id"].as_str().unwrap_or_default();
+    if let Some((id, r)) = st
+        .dev_runs
+        .iter_mut()
+        .find(|(_, r)| !client_request_id.is_empty() && r.client_request_id == client_request_id)
+    {
+        let (id, token) = (id.clone(), r.token.clone());
+        let dir = r.last.clone();
+        return (
+            200,
+            json!({"protocol_version": PROTOCOL_VERSION_V2, "run_id": id, "pack_version": "core@2026.11",
+                   "workflow_version": "1", "run_token": token, "directive": dev_directive(ctx, &dir)}),
+        );
+    }
+    let labels: Vec<String> = issue["labels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| l.as_str().map(str::to_owned))
+        .collect();
+    let Some((run_id, decision)) = dev_new(
+        st,
+        workflow,
+        &labels,
+        context.clone(),
+        client_request_id,
+        None,
+    ) else {
+        return err(404, ErrorCode::NotFound, "workflow");
+    };
+    st.run_contexts.insert(run_id.clone(), context);
+    let Some(r) = st.dev_runs.get_mut(&run_id) else {
+        return err(500, ErrorCode::Internal, "run");
+    };
+    let wire = dev_wire(ctx, r, &run_id, decision);
+    let token = dev_mint(r, &run_id);
+    (
+        200,
+        json!({"protocol_version": PROTOCOL_VERSION_V2, "run_id": run_id, "pack_version": "core@2026.11",
+               "workflow_version": "1", "run_token": token, "directive": wire["body"]}),
+    )
+}
+
+/// The execute directive a recorded decision stands for (an idempotent start replays it).
+fn dev_directive(ctx: &Ctx, d: &Value) -> Value {
+    let mut r = DevRun::default();
+    dev_wire(ctx, &mut r, "", d.clone())["body"].clone()
+}
+
+fn dev_answer(r: &mut DevRun, run_id: &str, wire: Value) -> (u16, Value) {
+    let token = dev_mint(r, run_id);
+    (
+        200,
+        json!({"protocol_version": PROTOCOL_VERSION_V2, "run_token": token, "decision": wire}),
+    )
+}
+
+fn dev_next(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
+    let req: NextStepRequest = match serde_json::from_value(body.clone()) {
+        Ok(r) => r,
+        Err(_) => return err(400, ErrorCode::BadRequest, "next-step"),
+    };
+    st.receipts.push(body["receipt"].clone());
+    let (Some(run_id), Some(policy)) = (dev_run_of(st, body), st.dev_policy.clone()) else {
+        return err(401, ErrorCode::InvalidRunToken, "invalid run token");
+    };
+    let Some(r) = st.dev_runs.get_mut(&run_id) else {
+        return err(401, ErrorCode::InvalidRunToken, "invalid run token");
+    };
+    if r.finished.is_some() {
+        return err(409, ErrorCode::InstanceFinished, "run finished");
+    }
+    // The cells refuse a receipt part outside their closed shapes (400).
+    let closed = req
+        .receipt
+        .debug
+        .as_ref()
+        .is_none_or(crate::devruns::DebugReceipt::is_closed)
+        && req
+            .receipt
+            .coding
+            .as_ref()
+            .is_none_or(crate::devruns::CodingReceipt::is_closed);
+    if !closed {
+        return err(
+            400,
+            ErrorCode::BadRequest,
+            "receipt outside the cell's limits",
+        );
+    }
+    let Some((state, decision)) = policy.next_step(
+        &r.workflow,
+        &r.state,
+        req.step_seq,
+        &req.stage_id,
+        &body["receipt"],
+        now_ms(),
+    ) else {
+        return err(409, ErrorCode::StaleStep, "stale step");
+    };
+    r.state = state;
+    let wire = dev_wire(ctx, r, &run_id, decision);
+    dev_answer(r, &run_id, wire)
+}
+
+fn dev_respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
+    let req: RespondRequest = match serde_json::from_value(body.clone()) {
+        Ok(r) => r,
+        Err(_) => return err(400, ErrorCode::BadRequest, "respond"),
+    };
+    let (Some(run_id), Some(policy)) = (dev_run_of(st, body), st.dev_policy.clone()) else {
+        return err(401, ErrorCode::InvalidRunToken, "invalid run token");
+    };
+    let Some(r) = st.dev_runs.get_mut(&run_id) else {
+        return err(401, ErrorCode::InvalidRunToken, "invalid run token");
+    };
+    if r.finished.is_some() {
+        return err(409, ErrorCode::InstanceFinished, "run finished");
+    }
+    let (state, decision) = policy.respond(
+        &r.workflow,
+        &r.state,
+        req.wait_id.as_deref().unwrap_or_default(),
+        req.choice.as_deref().unwrap_or_default(),
+        req.answer.as_deref(),
+        now_ms(),
+    );
+    r.state = state;
+    let wire = dev_wire(ctx, r, &run_id, decision);
+    dev_answer(r, &run_id, wire)
+}
+
+fn dev_cancel(st: &mut State, run_id: &str) -> (u16, Value) {
+    let Some(r) = st.dev_runs.get_mut(run_id) else {
+        return err(401, ErrorCode::InvalidRunToken, "invalid run token");
+    };
+    if r.parent.is_some() {
+        return err(409, ErrorCode::NotARoot, "not a root run");
+    }
+    if r.finished.is_some() {
+        return err(409, ErrorCode::InstanceFinished, "run finished");
+    }
+    r.finished = Some("halted");
+    let wire =
+        json!({"kind": "halt", "body": {"code": "cancelled", "message": "Cancelled by the seat."}});
+    r.last = wire.clone();
+    dev_answer(r, run_id, wire)
+}
+
+/// The open debug and coding roots for `/workflows/active`.
+fn dev_active(st: &State, body: &Value) -> Vec<Value> {
+    let keys = ["device_id", "thread_id", "project_id"];
+    let mut runs: Vec<(&String, &DevRun)> = st
+        .dev_runs
+        .iter()
+        .filter(|(_, r)| {
+            r.finished.is_none()
+                && r.parent.is_none()
+                && keys.iter().all(|k| {
+                    body.get(*k)
+                        .is_none_or(|v| v.is_null() || r.context[*k] == *v)
+                })
+        })
+        .collect();
+    runs.sort_by(|a, b| a.0.cmp(b.0));
+    runs.into_iter()
+        .map(|(id, r)| {
+            let at = st
+                .dev_policy
+                .as_ref()
+                .map(|p| p.active(&r.workflow, &r.state))
+                .unwrap_or_default();
+            let wait = (r.last["kind"] == "await_human").then(|| r.last["body"].clone());
+            json!({"run_id": id, "workflow_id": r.workflow, "workflow_version": "1",
+                   "stage_id": at["stage_id"], "stage_label": at["stage_id"],
+                   "waiting_for": if wait.is_some() { "human" } else { "step" },
+                   "wait": wait, "round": at["round"].as_u64().unwrap_or(0), "run_context": r.context,
+                   "started_at_ms": r.started_at_ms, "updated_at_ms": r.updated_at_ms})
+        })
+        .collect()
 }

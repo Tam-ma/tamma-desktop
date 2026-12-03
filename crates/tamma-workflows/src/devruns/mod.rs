@@ -33,7 +33,9 @@ pub mod trusted;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use driver::{labels_of, route_for, DebugRoute, DevRunsConfig, DevStart};
+pub use driver::{
+    labels_of, route_for, DebugRoute, DevChild, DevRunsConfig, DevStart, CAUSE_UNKNOWN_LABEL,
+};
 pub use receipt::{DocKind, DocSummary, StepReceipt};
 pub use store::DevRunRow;
 

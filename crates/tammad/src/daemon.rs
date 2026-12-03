@@ -535,6 +535,18 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
             service: service.clone(),
             runtime: tokio::runtime::Handle::current(),
         }));
+        // Debugging and test-first coding run on Tamma AI the same way (`desktop-debug`,
+        // `desktop-coding`); a run keeps the engine it started on.
+        for kind in [
+            tamma_workflows::devruns::Kind::Debug,
+            tamma_workflows::devruns::Kind::Coding,
+        ] {
+            wf.set_dev_brain(Arc::new(crate::brain_devruns::BrainDev {
+                kind,
+                service: service.clone(),
+                runtime: tokio::runtime::Handle::current(),
+            }));
+        }
     }
     if let (Some(wf), Some(saqr_host)) = (&server_state.workflows, &server_state.saqr) {
         wf.set_peer_transport(Arc::new(crate::ipc::SaqrPeerTransport::new(

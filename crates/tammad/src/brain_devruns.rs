@@ -1,0 +1,309 @@
+//! Debugging (`desktop-debug`) and test-first coding (`desktop-coding`) on Tamma AI: the server
+//! holds each flow's policy, every stage runs on this computer (see
+//! `tamma_workflows::devruns`). This backend turns the runtime's calls into Brain calls. Only
+//! closed values, opaque ids, counts and document digests cross: the request, the bug report,
+//! the hypotheses, the evidence and the code stay here. The step brief a directive carries is
+//! kept in memory by the runtime and never stored.
+
+use std::future::Future;
+use std::sync::Arc;
+
+use tamma_brain_client::devruns::{DESKTOP_CODING_WORKFLOW_ID, DESKTOP_DEBUG_WORKFLOW_ID};
+use tamma_brain_client::protocol::{
+    ActiveRunsRequest, Decision, ErrorCode, NextStepRequest, NextStepResponse, RunContext as Wire,
+    RunOrigin, StepReceipt as WireReceipt,
+};
+use tamma_brain_client::{BrainClientError, BrainService};
+use tamma_workflows::devruns::{
+    DevAdvance, DevBackend, DevDecision, Kind, StartSpec, StepReceipt,
+};
+use tamma_workflows::requirements::{ActiveRun, RunContext};
+use tamma_workflows::{Result, WorkflowError};
+
+use crate::brain_requirements::{active, remote_error, wait};
+
+/// `desktop-debug` or `desktop-coding` through the signed-in seat.
+pub(crate) struct BrainDev {
+    pub kind: Kind,
+    pub service: Arc<BrainService>,
+    pub runtime: tokio::runtime::Handle,
+}
+
+impl std::fmt::Debug for BrainDev {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrainDev").field("kind", &self.kind).finish()
+    }
+}
+
+impl BrainDev {
+    /// Runs one Brain call from the runtime's (synchronous) threads; inside a runtime context
+    /// it runs on a scoped thread of its own so it never re-enters that runtime.
+    fn block<F>(&self, f: F) -> F::Output
+    where
+        F: Future + Send,
+        F::Output: Send,
+    {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::scope(|s| {
+                let runtime = self.runtime.clone();
+                s.spawn(move || runtime.block_on(f))
+                    .join()
+                    .unwrap_or_else(|p| std::panic::resume_unwind(p))
+            })
+        } else {
+            self.runtime.block_on(f)
+        }
+    }
+
+    fn wire_context(&self, ctx: &RunContext) -> Result<Wire> {
+        let origin = match ctx.origin.as_str() {
+            "chat" => RunOrigin::Chat,
+            "issue" => RunOrigin::Issue,
+            "connector" => RunOrigin::Connector,
+            _ => return Err(WorkflowError::invalid("unknown run origin")),
+        };
+        Ok(Wire {
+            device_id: self.service.device().device_id().to_owned(),
+            thread_id: ctx.thread_id.clone(),
+            project_id: ctx.project_id.clone(),
+            request_id: ctx.request_id.clone(),
+            origin,
+        })
+    }
+}
+
+/// A stage's receipt on the wire. The runtime's receipt already has the cells' shape (closed
+/// values, hashes, Desktop's own counts); the Brain client refuses anything outside it.
+pub(crate) fn wire_receipt(r: &StepReceipt) -> Result<WireReceipt> {
+    serde_json::to_value(r)
+        .and_then(serde_json::from_value)
+        .map_err(|_| WorkflowError::internal("the step's receipt does not fit the cell"))
+}
+
+/// The server's decision in the runtime's terms. A directive's brief goes to the runtime,
+/// which keeps it in memory only.
+pub(crate) fn decision(d: Decision) -> DevDecision {
+    match d {
+        Decision::Execute(step) => DevDecision::Execute {
+            stage_id: step.stage_id.clone(),
+            step_seq: step.step_seq,
+            brief: step.compiled_brief.clone(),
+            round: 0,
+        },
+        Decision::AwaitHuman(a) => DevDecision::Await(wait(&a)),
+        Decision::Complete(s) => DevDecision::Complete {
+            body: serde_json::to_value(&s).unwrap_or_default(),
+        },
+        Decision::Escalate(e) => DevDecision::Escalate {
+            stage_id: e.stage_id,
+            reason_code: e.reason_code,
+            message: e.message,
+        },
+        Decision::Halt(h) => DevDecision::Halt {
+            code: h.code.as_str().to_owned(),
+            message: h.message,
+        },
+        Decision::SpawnSubWorkflows(_) => DevDecision::Halt {
+            code: "unsupported_decision".into(),
+            message: "Tamma AI asked for sub-workflows in a debug or coding run.".into(),
+        },
+    }
+}
+
+fn advance(r: NextStepResponse) -> DevAdvance {
+    DevAdvance {
+        token: r.run_token,
+        decision: decision(r.decision),
+        remote_run_id: None,
+        stale: false,
+    }
+}
+
+impl DevBackend for BrainDev {
+    fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    fn workflow_id(&self) -> &'static str {
+        match self.kind {
+            Kind::Debug => DESKTOP_DEBUG_WORKFLOW_ID,
+            Kind::Coding => DESKTOP_CODING_WORKFLOW_ID,
+        }
+    }
+
+    fn engine(&self) -> &'static str {
+        "brain"
+    }
+
+    fn available(&self) -> bool {
+        self.service.devruns_available()
+    }
+
+    fn start(&self, run_id: &str, ctx: &RunContext, spec: &StartSpec, _: i64) -> Result<DevAdvance> {
+        let ctx = self.wire_context(ctx)?;
+        let started = self
+            .block(
+                self.service
+                    .devrun_start(self.workflow_id(), ctx, &spec.labels, run_id),
+            )
+            .map_err(remote_error)?;
+        Ok(DevAdvance {
+            token: started.run_token,
+            decision: decision(Decision::Execute(started.directive)),
+            remote_run_id: Some(started.run_id),
+            stale: false,
+        })
+    }
+
+    fn next_step(
+        &self,
+        token: &str,
+        step_seq: u32,
+        stage_id: &str,
+        receipt: &StepReceipt,
+        _: i64,
+    ) -> Result<DevAdvance> {
+        let req = NextStepRequest {
+            run_token: token.to_owned(),
+            step_seq,
+            stage_id: stage_id.to_owned(),
+            receipt: wire_receipt(receipt)?,
+        };
+        self.block(self.service.devrun_next_step(&req))
+            .map(advance)
+            .map_err(remote_error)
+    }
+
+    fn respond(
+        &self,
+        token: &str,
+        wait_id: &str,
+        choice: &str,
+        answer: Option<&str>,
+        _: i64,
+    ) -> Result<DevAdvance> {
+        self.block(self.service.devrun_respond(
+            token,
+            wait_id,
+            choice,
+            answer,
+            answer.is_some(),
+        ))
+        .map(advance)
+        .map_err(remote_error)
+    }
+
+    fn cancel(&self, token: &str) -> Result<DevAdvance> {
+        match self.block(self.service.devrun_cancel(token)) {
+            Ok(r) => Ok(advance(r)),
+            // Already finished on the server, or a child its root ends: nothing to end here.
+            Err(e)
+                if matches!(
+                    e.code(),
+                    Some(ErrorCode::InstanceFinished | ErrorCode::NotARoot)
+                ) =>
+            {
+                Ok(DevAdvance {
+                    token: token.to_owned(),
+                    decision: DevDecision::Halt {
+                        code: "cancelled".into(),
+                        message: "The run had already finished on Tamma AI.".into(),
+                    },
+                    remote_run_id: None,
+                    stale: false,
+                })
+            }
+            Err(e) => Err(remote_error(e)),
+        }
+    }
+
+    fn active(&self, thread_id: Option<&str>) -> Result<Option<Vec<ActiveRun>>> {
+        let req = ActiveRunsRequest {
+            device_id: Some(self.service.device().device_id().to_owned()),
+            thread_id: thread_id.map(str::to_owned),
+            project_id: None,
+        };
+        match self.block(self.service.devrun_active(&req)) {
+            Ok(r) => Ok(Some(
+                r.runs
+                    .iter()
+                    .filter(|r| r.workflow_id == self.workflow_id())
+                    .map(active)
+                    .collect(),
+            )),
+            Err(
+                BrainClientError::NotSignedIn
+                | BrainClientError::TammaAiDisabled
+                | BrainClientError::ConsentRequired
+                | BrainClientError::DeviceNotRegistered,
+            ) => Ok(None),
+            Err(e) => Err(remote_error(e)),
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tamma_workflows::devruns::receipt::{
+        CodingCheck, CodingReceipt, DebugReceipt, DocKind, DocSummary, HypothesisRef, Status,
+    };
+
+    #[test]
+    fn the_runtimes_receipts_fit_the_cells_shape() {
+        let mut r = StepReceipt::with_status(Status::Succeeded);
+        r.documents.push(DocSummary::of(DocKind::TestReport, "2 failed"));
+        r.tests_passed = Some(false);
+        r.debug = Some(DebugReceipt {
+            hypotheses: Some(vec![HypothesisRef {
+                id: "h1".into(),
+                rank: 1,
+            }]),
+            evidence: Some("enough".into()),
+            ..DebugReceipt::default()
+        });
+        r.coding = Some(CodingReceipt {
+            tests_written: Some(2),
+            tests_failed: Some(2),
+            checks: Some(vec![CodingCheck {
+                id: "acceptance".into(),
+                status: "done".into(),
+                evidence: format!("sha256:{}", "a".repeat(64)),
+            }]),
+            ..CodingReceipt::default()
+        });
+        let wire = wire_receipt(&r).unwrap();
+        assert!(wire.debug.as_ref().unwrap().is_closed());
+        assert!(wire.coding.as_ref().unwrap().is_closed());
+        let v = serde_json::to_value(&wire).unwrap();
+        assert_eq!(v["documents"][0]["kind"], "test_report");
+        assert!(v["documents"][0].get("summary").is_none());
+        assert_eq!(v["coding"]["tests_failed"], 2);
+    }
+
+    #[test]
+    fn decisions_map_to_the_runtime_and_keep_the_brief_for_memory_only() {
+        let d: Decision = serde_json::from_value(json!({"kind": "await_human", "body": {
+            "wait_id": "w1", "step_seq": 4, "stage_id": "green", "kind": "escalation",
+            "reason_code": "needs_debug", "question": "Q",
+            "options": [{"id": "retry", "label": "Retry"}, {"id": "abort", "label": "Abort"}],
+            "expires_at_ms": 9}}))
+        .unwrap();
+        let DevDecision::Await(w) = decision(d) else {
+            panic!("await")
+        };
+        assert_eq!(w.reason_code.as_deref(), Some("needs_debug"));
+        assert_eq!(w.options.len(), 2);
+        let d: Decision = serde_json::from_value(json!({"kind": "complete", "body": {
+            "run_id": "r", "steps_executed": 9, "receipt_chain_hash": "c", "stage_id": "complete",
+            "document": {"kind": "other", "sha256": "a".repeat(64), "byte_len": 3},
+            "fix": {"kind": "patch", "sha256": "b".repeat(64), "byte_len": 4}}}))
+        .unwrap();
+        let DevDecision::Complete { body } = decision(d) else {
+            panic!("complete")
+        };
+        assert_eq!(body["fix"]["byte_len"], 4);
+    }
+}

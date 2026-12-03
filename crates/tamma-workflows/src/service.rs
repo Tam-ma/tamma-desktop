@@ -271,6 +271,9 @@ pub struct Workflows {
     /// Cancelled debug and coding runs whose waiter wakes once the run's driver stops: the
     /// driver's run id → (the work run, the coding run) to wake. Changed only under `driving`.
     pub(crate) devrun_wake_on_exit: Mutex<HashMap<String, WakeTargets>>,
+    /// The step briefs of debug and coding runs on Tamma AI, by run id: RAM only (a server
+    /// directive's brief is never stored); after a restart the local policy's brief stands in.
+    pub(crate) dev_briefs: Mutex<HashMap<String, String>>,
     pub(crate) project_folder: Mutex<Option<ProjectFolder>>,
     /// The folder of a project that is still registered (no fallback to past runs).
     pub(crate) registered_project: Mutex<Option<ProjectFolder>>,
@@ -319,6 +322,7 @@ impl Workflows {
             driving: Mutex::new(HashMap::new()),
             drive_done: Condvar::new(),
             devrun_wake_on_exit: Mutex::new(HashMap::new()),
+            dev_briefs: Mutex::new(HashMap::new()),
             project_config: Mutex::new(None),
             role_prompts: Mutex::new(None),
             project_folder: Mutex::new(None),
