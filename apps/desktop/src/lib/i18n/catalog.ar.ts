@@ -1180,6 +1180,10 @@ export const ar: Record<MessageKey, string> = {
   "decision.clarifyPlaceholder": "إجابتك",
   "decision.clarifySubmit": "أرسل الإجابات",
   "decision.clarifyReply": "رد بكلماتك",
+  "decision.testCommandAsk": "هل يشغّل Tamma هذا الأمر لفحص العمل؟ أكّده أو عدّله.",
+  "decision.testCommandNone": "لم يجد Tamma أمر اختبار في ملفات هذا المشروع. اكتب الأمر الذي يشغّل اختباراته، أو ارفض.",
+  "decision.testCommandPlaceholder": "مثال: npm test",
+  "decision.testCommandConfirm": "أكّد",
   "review.reviewerFallback": "المراجع",
 
   "stamp.done": "تمّ",

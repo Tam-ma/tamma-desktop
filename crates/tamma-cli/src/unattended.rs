@@ -16,9 +16,10 @@
 //! `tamma unattended approvals` answers what waits for a person (tool approvals via
 //! `provider.turn.approval.respond`, workflow gates such as push, PR and merge via
 //! `task.respond`, of the kinds in `tamma_workflows::tasks::ANSWERABLE_WITHOUT_DESKTOP`) in a
-//! folder of unattended origin, also after runs have started. So do `approve-start` (Tamma's
-//! proposal to start a run, `orc.approve_start`) and `test-command` (a project's test command,
-//! `config.set_local project.test_command` in Tamma's own settings for that folder).
+//! folder of unattended origin, also after runs have started, including the project's test
+//! command question (`test_command`): the kit's simulated person answers it like any other
+//! card, and no kit can set a test command itself. So does `approve-start` (Tamma's proposal
+//! to start a run, `orc.approve_start`).
 
 use std::io::Read as _;
 use std::path::Path;
@@ -256,36 +257,7 @@ pub async fn run(ctx: &Ctx, action: &UnattendedAction) -> Result<Outcome, CliErr
                 format!("started {}", crate::ops::cell(&v, &["workflow_id"])),
             ))
         }
-        UnattendedAction::TestCommand { repo, command } => test_command(ctx, repo, command).await,
     }
-}
-
-/// Confirms `command` as the test command of the project in `repo` (Tamma's own settings for
-/// that folder, as confirming it in Tamma Desktop does; never the repository's files).
-async fn test_command(ctx: &Ctx, repo: &Path, command: &[String]) -> Result<Outcome, CliError> {
-    if command.is_empty() || command.len() > 64 || command.iter().any(|a| a.is_empty()) {
-        return Err(CliError::usage(
-            "give the test command after `--`, e.g. `-- npm test` (at most 64 non-empty parts)",
-        ));
-    }
-    let repo = std::fs::canonicalize(repo)
-        .ok()
-        .filter(|p| p.is_dir())
-        .ok_or_else(|| CliError::usage("--repo must be an existing project folder"))?;
-    let mut s = ctx.session().await?;
-    s.client
-        .call(
-            "config.set_local",
-            json!({"repo_path": repo, "scope": "runtime", "path": "project.test_command",
-                "value": command}),
-        )
-        .await
-        .map_err(|e| answer_refused(e.into()))?;
-    Ok(Outcome::ok(
-        "unattended.test_command",
-        json!({"test_command": command}),
-        format!("test command confirmed: {}", command.join(" ")),
-    ))
 }
 
 /// An automation level the app allows (the dial's range).
@@ -420,14 +392,28 @@ async fn pending(s: &mut crate::session::Session) -> Result<Vec<Value>, CliError
         if !tamma_workflows::tasks::ANSWERABLE_WITHOUT_DESKTOP.contains(&kind) {
             continue;
         }
-        out.push(json!({
+        let mut row = json!({
             "id": t["task_id"],
             "type": "task",
             "kind": t["kind"],
             "action": t["action_key"],
             "title": t["title"],
             "revision": t["revision"],
-        }));
+        });
+        // A test command card: the commands found in the project, as text to answer with
+        // (`answer <id> allow -m "<command>"`). Shown on this computer only.
+        if kind == tamma_workflows::test_command::KIND {
+            let suggested: Vec<String> = t["subject"]["candidates"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| serde_json::from_value::<Vec<String>>(c.clone()).ok())
+                .map(shell_words::join)
+                .collect();
+            row["suggestion"] = json!(suggested.first());
+            row["suggested"] = json!(suggested);
+        }
+        out.push(row);
     }
     if crate::ops::features(s).iter().any(|f| f == "providers") {
         let turns = s
@@ -482,6 +468,7 @@ async fn approvals(ctx: &Ctx, action: &UnattendedApprovalsAction) -> Result<Outc
                     ("TYPE", &["type"]),
                     ("WHAT", &["tool", "action", "kind"]),
                     ("TITLE", &["title"]),
+                    ("SUGGESTED", &["suggestion"]),
                 ],
                 "nothing is waiting for an answer",
             );
@@ -702,8 +689,7 @@ pub fn refuse_argv_secret(action: &UnattendedAction) -> Result<(), CliError> {
         | UnattendedAction::WorkflowConsent
         | UnattendedAction::JevReasoning { .. }
         | UnattendedAction::Approvals { .. }
-        | UnattendedAction::ApproveStart { .. }
-        | UnattendedAction::TestCommand { .. } => Ok(()),
+        | UnattendedAction::ApproveStart { .. } => Ok(()),
     }
 }
 

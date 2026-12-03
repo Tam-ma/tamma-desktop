@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 mod common;
 
-use common::{client, Home};
+use common::{client, confirm_test_command, Home};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, sync::Arc};
 use tamma_decide::{
@@ -349,9 +349,9 @@ async fn exhausted_diff_review_retry_archives_the_worktree_once() {
     let daemon = tammad::start(cfg).await.unwrap();
     let mut c = client(&daemon).await;
     call(&mut c, "governance.dial.set", json!({"value":100})).await;
+    confirm_test_command(&mut c, &repo, &["make", "test"]).await;
     let mut params = request("adl.issue-to-pr");
     params["repo_path"] = json!(repo);
-    params["test_command"] = json!(["make", "test"]);
     let wf = call(&mut c, "workflow.start", params).await;
     assert_eq!(wf["status"], "failed", "{wf}");
     assert_eq!(wf["escalation"]["stage_id"], "diff_review");

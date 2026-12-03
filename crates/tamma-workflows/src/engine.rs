@@ -987,6 +987,10 @@ struct StartParams {
     /// Gather requirements before the run plans (chat, issue and connector work).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     requirements: Option<crate::requirements::RequirementsGate>,
+    /// `false`: nobody can answer a card for this run (unattended). Without a confirmed test
+    /// command it then ends not done instead of waiting on the person's card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    person: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1272,6 +1276,7 @@ impl Workflows {
                 "brief": p.brief, "title": p.title, "input": p.input,
                 "started_by": principal, "confirmed_commands": confirmed, "captures_chat_inputs": true,
                 "requirements": requirements_run.as_ref().map(|run_id| json!({"state": "gathering", "run_id": run_id})),
+                "person": p.person,
             });
             let initial_status = if requirements_run.is_some() { "waiting" } else { "running" };
             tx.execute(
@@ -1376,7 +1381,17 @@ impl Workflows {
             let mut stmt = c.prepare("SELECT bookmark_id FROM bookmarks WHERE workflow_id = ?1 AND closed_at IS NULL ORDER BY opened_at")?;
             let open: Vec<String> = stmt.query_map([&wf.workflow_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
             let mut stmt = c.prepare("SELECT task_id FROM tasks WHERE workflow_id = ?1 AND state = 'pending' ORDER BY created_at")?;
-            let tasks: Vec<String> = stmt.query_map([&wf.workflow_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            let mut tasks: Vec<String> = stmt.query_map([&wf.workflow_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            // Waiting on the project's test command card (the project's, not the run's own).
+            if let Some(card) = wf.outputs.get("test_command_wait").and_then(Value::as_str) {
+                let pending: bool = c
+                    .query_row("SELECT state = 'pending' FROM tasks WHERE task_id = ?1", [card], |r| r.get(0))
+                    .optional()?
+                    .unwrap_or(false);
+                if pending && !tasks.iter().any(|t| t == card) {
+                    tasks.push(card.to_owned());
+                }
+            }
             let mut v = serde_json::to_value(&wf)?;
             v["completion_check"] = v["outputs"]["completion_check"].clone();
             v["review_history"] = crate::review_history::read(c, &wf)?;
@@ -3767,6 +3782,17 @@ impl Workflows {
         let id = match wf.outputs.get(playbook).and_then(|v| v["run_id"].as_str()) {
             Some(id) => id.to_owned(),
             None => {
+                // A Tamma AI playbook in a project folder is checked by its test command too:
+                // the person confirms it before anything starts.
+                let reloaded;
+                let wf = match self.test_command_gate(wf)? {
+                    crate::test_command::Stage::Ready => wf,
+                    crate::test_command::Stage::Updated => {
+                        reloaded = self.read(|c| load_workflow(c, &wf.workflow_id))?;
+                        &reloaded
+                    }
+                    crate::test_command::Stage::Stop(step) => return Ok(step),
+                };
                 let id = cloud.start(wf, playbook)?;
                 self.save_stage_state(&wf.workflow_id, playbook, &json!({"run_id":id}))?;
                 id
@@ -4458,6 +4484,12 @@ impl Workflows {
         plan_stage: &str,
         test_spec_stage: &str,
     ) -> Result<Step> {
+        // The test command stage: a run needs a confirmed test command before it implements.
+        match self.test_command_gate(wf)? {
+            crate::test_command::Stage::Ready => {}
+            crate::test_command::Stage::Updated => return Ok(Step::RevisitImplementation),
+            crate::test_command::Stage::Stop(step) => return Ok(step),
+        }
         if let Some(step) = self.action_gate(
             wf,
             stage_id,

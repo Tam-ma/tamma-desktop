@@ -288,6 +288,8 @@ pub struct Workflows {
     /// Projects and threads for the hand-off tools (installed by the host).
     pub(crate) project_host: Mutex<Option<Arc<dyn crate::handoff::ProjectHost>>>,
     pub(crate) project_config: Mutex<Option<ProjectConfig>>,
+    /// Records the person's answer to the test command question (installed by the host).
+    pub(crate) test_command_store: Mutex<Option<crate::test_command::TestCommandStore>>,
     /// Resolves a stage's SaaS role+action prompt (installed by the host).
     pub(crate) role_prompts: Mutex<Option<crate::role_prompts::RolePromptSource>>,
     kicker: Mutex<Option<Kicker>>,
@@ -341,6 +343,7 @@ impl Workflows {
             dev_briefs: Mutex::new(HashMap::new()),
             live_children: Mutex::new(HashMap::new()),
             project_config: Mutex::new(None),
+            test_command_store: Mutex::new(None),
             role_prompts: Mutex::new(None),
             project_folder: Mutex::new(None),
             registered_project: Mutex::new(None),
