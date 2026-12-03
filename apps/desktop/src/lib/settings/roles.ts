@@ -28,11 +28,27 @@ export interface RoleRow {
   olderOrders: string[];
 }
 
+/**
+ * What Tamma suggests for one role, from the signed-in accounts and the models they list
+ * (`suggested_by_role`). `specific` is false when nothing in its rule table fits: the entries
+ * are then the signed-in order ("no specific suggestion").
+ */
+export interface RoleSuggestion {
+  entries: SettingsEntry[];
+  specific: boolean;
+  /** The model family, e.g. "Opus 5.5". */
+  label: string | null;
+  /** One line on why, e.g. "Close behind Fable 5.2 at half the price". */
+  reason: string | null;
+}
+
 export interface RolesView {
   revision: number;
   roles: RoleRow[];
-  /** The order suggested for roles without one: the Chat account first, then the others. */
+  /** The signed-in order on each account's default model (the Chat account first). */
   suggested: SettingsEntry[];
+  /** What is suggested for each role; a role without one falls back to `suggested`. */
+  suggestedByRole: Partial<Record<WorkRoleId, RoleSuggestion>>;
   /** Some role has no ranking yet: ask before the first run. */
   needsRanking: boolean;
   /** Kinds of work Tamma set up from the person's existing choices when it was upgraded, until they save. */
@@ -62,10 +78,19 @@ export function parseRolesView(raw: unknown): RolesView {
     byId.set(r["id"], { id: r["id"], saved: r["saved"] === true, entries: entries(r["entries"]), rules, olderOrders: strings(r["older_orders"]) });
   }
   const roles = WORK_ROLE_IDS.flatMap((id) => byId.get(id) ?? []);
+  const byRole = obj(o["suggested_by_role"]);
+  const suggestedByRole: Partial<Record<WorkRoleId, RoleSuggestion>> = {};
+  for (const id of WORK_ROLE_IDS) {
+    if (!(id in byRole)) continue;
+    const r = obj(byRole[id]);
+    const text = (v: unknown) => (typeof v === "string" && v.trim() ? v : null);
+    suggestedByRole[id] = { entries: entries(r["entries"]), specific: r["specific"] === true, label: text(r["label"]), reason: text(r["reason"]) };
+  }
   return {
     revision: typeof o["revision"] === "number" ? o["revision"] : 0,
     roles,
     suggested: entries(o["suggested"]),
+    suggestedByRole,
     needsRanking: o["needs_ranking"] === true || roles.some((r) => !r.saved),
     setupNotice: arr(o["setup_notice"]).filter(isWorkRole),
     unusedProjectOrders: strings(o["setup_unused_projects"]),
@@ -126,9 +151,14 @@ export function deniedByRules(
   return rules.allow.length > 0 && !rules.allow.some(matches);
 }
 
+/** What is suggested for a role: its own suggestion, else the signed-in order. */
+export function suggestionFor(view: Pick<RolesView, "suggested" | "suggestedByRole">, role: WorkRoleId): RoleSuggestion {
+  return view.suggestedByRole[role] ?? { entries: [...view.suggested], specific: false, label: null, reason: null };
+}
+
 /**
  * What a role will use: what is saved for it (even when only some of its steps had an order),
- * else the suggested order.
+ * else what is suggested for it.
  */
 export function effectiveEntries(row: RoleRow, suggested: readonly SettingsEntry[]): SettingsEntry[] {
   return row.entries.length ? [...row.entries] : [...suggested];
@@ -136,14 +166,20 @@ export function effectiveEntries(row: RoleRow, suggested: readonly SettingsEntry
 
 /**
  * The `roles_set` payload that saves every role without a ranking: the order already shown
- * for it (an older order of one of its steps), else the suggested order.
+ * for it (an older order of one of its steps), else its suggestion. A role with a saved
+ * ranking is never in it.
  */
 export function suggestedRankings(view: RolesView): { role: WorkRoleId; entries: SettingsEntry[] }[] {
   return view.roles.flatMap((r) => {
     if (r.saved) return [];
-    const entries = effectiveEntries(r, view.suggested);
+    const entries = effectiveEntries(r, suggestionFor(view, r.id).entries);
     return entries.length ? [{ role: r.id, entries }] : [];
   });
+}
+
+/** Whether some role without a ranking has something to suggest. */
+export function hasSuggestions(view: RolesView): boolean {
+  return suggestedRankings(view).length > 0;
 }
 
 const sameRules = (a: RoleRules | null, b: RoleRules | null | undefined): boolean =>

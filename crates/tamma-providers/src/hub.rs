@@ -2347,6 +2347,26 @@ impl ProviderHub {
         self.clock.now_ms()
     }
 
+    /// API list prices (USD per million tokens) of the models an account lists and of its
+    /// default model, keyed by the model id as the account names it. Resolved through the same
+    /// price table and aliases as every turn's equivalent cost; a model without a price is
+    /// absent (never guessed).
+    fn model_prices(&self, inst: &ProviderInstance) -> serde_json::Map<String, Value> {
+        inst.models
+            .iter()
+            .chain(&inst.custom_models)
+            .chain(inst.default_model.as_ref())
+            .filter(|m| !m.trim().is_empty())
+            .filter_map(|m| {
+                let p = self.pricing.resolve(m)?;
+                Some((
+                    m.clone(),
+                    json!({"model": p.model, "input": p.prices.input, "output": p.prices.output}),
+                ))
+            })
+            .collect()
+    }
+
     /// Redacted instance view returned over RPC.
     fn instance_view(&self, inst: &ProviderInstance) -> Value {
         let credential = match &inst.credential {
@@ -2372,6 +2392,7 @@ impl ProviderHub {
             "models": inst.models,
             "custom_models": inst.custom_models,
             "default_model": inst.default_model,
+            "model_prices": self.model_prices(inst),
             "discovered_at_ms": inst.discovered_at_ms,
             "catalog_builtin": inst.catalog_builtin,
             "discovery_error": inst.discovery_error,
@@ -4325,8 +4346,23 @@ impl ProviderHub {
 
     /// Signed-in subscription accounts in the suggested order: the project's Chat account
     /// first, then the order saved for other roles, then Claude / Codex / Gemini in the order
-    /// added (#119). Probes sign-in status without holding the hub lock.
+    /// added (#119). Each on its default model.
     fn signed_in_entries(&self, request: &RoutingRequest) -> Vec<crate::chains::ChainEntry> {
+        self.signed_in_accounts(request)
+            .into_iter()
+            .map(|inst| crate::chains::ChainEntry {
+                instance_id: inst.instance_id.to_string(),
+                model: String::new(),
+                tier: None,
+                allow_roles: vec![],
+                deny_roles: vec![],
+            })
+            .collect()
+    }
+
+    /// The signed-in subscription accounts of [`Self::signed_in_entries`], in that order.
+    /// Probes sign-in status without holding the hub lock.
+    fn signed_in_accounts(&self, request: &RoutingRequest) -> Vec<ProviderInstance> {
         let accounts: Vec<_> = {
             let inner = self.lock();
             let preferred = inner.state.default_preference(request);
@@ -4367,26 +4403,38 @@ impl ProviderHub {
                         return None;
                     }
                 }
-                Some(crate::chains::ChainEntry {
-                    instance_id: inst.instance_id.to_string(),
-                    model: String::new(),
-                    tier: None,
-                    allow_roles: vec![],
-                    deny_roles: vec![],
-                })
+                Some(inst)
             })
             .collect()
     }
 
     /// `provider.roles.get`: each kind of work with its saved ranking (or none), its allow /
-    /// deny rules, and the suggested order for roles that have none.
+    /// deny rules, and what is suggested for it (`suggested_by_role`, from the signed-in
+    /// accounts and the models they list; see [`crate::suggestions`]). `suggested` is the
+    /// signed-in order on each account's default model: what a role the rule table does not
+    /// match falls back to, kept for older readers.
     pub fn roles(&self, spec: RolesGetSpec) -> Value {
         use crate::roles::WORK_ROLES;
         let base = RoutingRequest {
             project: spec.project_id.clone(),
             ..RoutingRequest::default()
         };
-        let suggested = self.signed_in_entries(&base);
+        let accounts = self.signed_in_accounts(&base);
+        let suggested: Vec<crate::chains::ChainEntry> = accounts
+            .iter()
+            .map(|inst| crate::chains::ChainEntry {
+                instance_id: inst.instance_id.to_string(),
+                model: String::new(),
+                tier: None,
+                allow_roles: vec![],
+                deny_roles: vec![],
+            })
+            .collect();
+        let by_role = crate::suggestions::suggest(
+            crate::suggestions::SuggestionTable::shipped(),
+            &accounts,
+            &self.pricing,
+        );
         let inner = self.lock();
         let chains = &inner.state.chains;
         // Only a ranking saved for the role itself counts: a chain without a role would still
@@ -4429,10 +4477,34 @@ impl ProviderHub {
             })
             .collect();
         let needs_ranking = roles.iter().any(|r| r["saved"] == false);
+        let fallback: Vec<Value> = suggested.iter().map(entry_view).collect();
+        let suggested_by_role: serde_json::Map<String, Value> = WORK_ROLES
+            .iter()
+            .map(|work| {
+                let s = by_role.get(work.id).cloned().unwrap_or_default();
+                let specific = s.family.is_some();
+                let entries = if s.entries.is_empty() {
+                    fallback.clone()
+                } else {
+                    s.entries.iter().map(|e| json!(e)).collect()
+                };
+                (
+                    work.id.to_owned(),
+                    json!({
+                        "entries": entries,
+                        "specific": specific,
+                        "family": s.family,
+                        "label": s.label,
+                        "reason": s.reason,
+                    }),
+                )
+            })
+            .collect();
         json!({
             "revision": chains.revision,
             "roles": roles,
-            "suggested": suggested.iter().map(entry_view).collect::<Vec<_>>(),
+            "suggested": fallback,
+            "suggested_by_role": suggested_by_role,
             "needs_ranking": needs_ranking,
             // Set up from the person's existing choices on upgrade: say so until they save.
             "setup_notice": chains.roles_setup_notice,
