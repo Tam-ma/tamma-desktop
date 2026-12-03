@@ -211,13 +211,9 @@ async fn listen(host: Arc<SaqrHost>, svc: Arc<Saqr>, lan: &Lan) -> Result<(), Er
                 ip.is_ipv4() == addr.is_ipv4() && !ip.is_loopback() && !ip.is_unspecified()
             })
             .collect();
-        // Advertise a local-network address: those are the peers the gateway serves.
-        let ip = candidates
-            .iter()
-            .find(|ip| lan_peers::allowed(**ip))
-            .or_else(|| candidates.first())
-            .copied()
-            .ok_or("no LAN address")?;
+        // Advertise a local-network address: those are the peers the gateway serves. Never a
+        // public one, which the gateway itself would refuse.
+        let ip = lan_peers::pick_advertised(&candidates).ok_or("no LAN address")?;
         addr.set_ip(ip);
     }
     let _mdns = announce(addr, &svc.host_id()?)
