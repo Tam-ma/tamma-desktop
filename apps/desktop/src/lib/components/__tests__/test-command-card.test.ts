@@ -115,7 +115,8 @@ describe("A test command card", () => {
   it("sends nothing when Enter is pressed while it loads", async () => {
     const { decision } = arrived();
     const answer = vi.spyOn(daemon, "answerDecision");
-    render(DecisionCard, { props: { decision: { ...decision, testCommandCandidates: undefined } } });
+    expect(decision.testCommandCandidates).toBeUndefined();
+    render(DecisionCard, { props: { decision } });
     await fireEvent.submit(screen.getByTestId("test-command-form"));
     expect(answer).not.toHaveBeenCalled();
   });
