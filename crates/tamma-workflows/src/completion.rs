@@ -636,7 +636,7 @@ fn resolve_executable(program: &str) -> Option<PathBuf> {
     if p.components().count() > 1 {
         return p.is_file().then(|| p.to_path_buf());
     }
-    let path_var = std::env::var_os("PATH")?;
+    let path_var = tamma_core::tool_path::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(program);
         if candidate.is_file() {

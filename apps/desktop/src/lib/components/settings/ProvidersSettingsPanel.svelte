@@ -22,6 +22,7 @@
   import ProviderInstanceCard from "./providers/ProviderInstanceCard.svelte";
   import { existingSignIns } from "./providers/existingSignIns.svelte";
   import { t } from "../../i18n/i18n.svelte";
+  import { refreshTools, TOOLS_REFRESHED_EVENT } from "./providers/toolRefresh";
   import type { AccountHome } from "../../ipc/daemon-ops";
   import { getDriverMeta, type ProviderDriverKind, FEATURED_DRIVERS } from "./providers/providerDriverMeta";
   import {
@@ -177,6 +178,19 @@
       loading = false;
     }
   }
+
+  /** "Check again": read the tool PATH now (a tool installed or moved since), then check each. */
+  async function checkAgain(): Promise<void> {
+    await refreshTools(true);
+    await refreshAll();
+  }
+
+  // The window came back to the front (at most once a minute): check each tool again.
+  $effect(() => {
+    const onRefreshed = () => void refreshAll();
+    window.addEventListener(TOOLS_REFRESHED_EVENT, onRefreshed);
+    return () => window.removeEventListener(TOOLS_REFRESHED_EVENT, onRefreshed);
+  });
 
   const catalogEvent = $derived(daemon.state.dcb.slice().reverse().find(e => e.type === "PROVIDER.ACCOUNT.MODELS_REFRESHED")?.event_id);
   $effect(() => {
@@ -335,9 +349,9 @@
         class="btn btn-sm"
         disabled={loading}
         data-testid="providers-refresh-btn"
-        onclick={() => void refreshAll()}
+        onclick={() => void checkAgain()}
       >
-        <Icon name="refresh" size={13} />{loading ? "Checking…" : "Refresh"}
+        <Icon name="refresh" size={13} />{loading ? "Checking…" : t("provider.tool.checkAgain")}
       </button>
       <button
         type="button"

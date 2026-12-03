@@ -160,6 +160,11 @@ fn main() -> ExitCode {
             return ExitCode::from(EXIT_USAGE);
         }
     };
+    // Before any thread starts (it sets this process's own PATH): on a Mac started from the
+    // Dock, find the person's tools as their terminal does.
+    let tool_path = (!matches!(args.command.as_str(), "status" | "stop"))
+        .then(|| tammad::tool_path::init(root.path()))
+        .flatten();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -178,6 +183,12 @@ fn main() -> ExitCode {
             if let Err(e) = logging::init(&root, args.log_stderr) {
                 eprintln!("warning: logging disabled: {e}");
             }
+            tammad::tool_path::log_state(
+                tool_path
+                    .map(|c| c.refresh(tamma_core::tool_path::CACHE_AGE))
+                    .as_ref(),
+            );
+            tammad::tool_path::start_watching();
             // `--experimental` is accepted harmlessly for backwards compatibility
             // with launch scripts (Fast decisions is controlled in Settings).
             let _ = &args.experimental;

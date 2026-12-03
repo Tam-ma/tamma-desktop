@@ -1085,7 +1085,7 @@ impl ProcessRunner {
             "GOPATH",
             "GOCACHE",
         ] {
-            if let Some(value) = std::env::var_os(key) {
+            if let Some(value) = tamma_core::tool_path::var_os(key) {
                 cmd.env(key, value);
             }
         }
