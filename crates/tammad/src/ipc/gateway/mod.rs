@@ -528,7 +528,12 @@ mod tests {
             let _ = accept_peers(listener, allow, move |mut stream| {
                 count.fetch_add(1, Ordering::SeqCst);
                 async move {
+                    // Read the whole request first: on Windows, closing a socket with unread
+                    // input sends a reset, which can discard the reply before the client reads it.
+                    let mut request = vec![0u8; UPGRADE.len()];
+                    let _ = stream.read_exact(&mut request).await;
                     stream.write_all(b"served").await?;
+                    let _ = stream.shutdown().await;
                     Ok::<(), Error>(())
                 }
             })
