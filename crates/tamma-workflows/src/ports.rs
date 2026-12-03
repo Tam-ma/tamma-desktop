@@ -170,6 +170,11 @@ pub struct AgentRequest {
 /// prompts' shared rules name it).
 pub const REPAIR_HEADING: &str = "Previous attempt failed validation";
 
+/// Prefix of the review note that repeats a producer's question to the person.
+pub const PERSON_ASKED: &str = "You asked the person: ";
+/// Prefix of the review note that carries the person's answer to that question.
+pub const PERSON_ANSWERED: &str = "The person answered: ";
+
 /// Key of a producer's stop reply: `{"needsPerson": "<question or what is missing>"}`.
 pub const NEEDS_PERSON: &str = "needsPerson";
 
@@ -247,7 +252,12 @@ impl AgentRequest {
         if let Some(prev) = &self.previous {
             out.push_str(&format!("Previous output: {prev}\n"));
         }
-        if self.document_type == DocumentTypeKey::Plan && !self.review_notes.is_empty() {
+        // Review issues need a response; a question and its answer do not.
+        let review_issues = self
+            .review_notes
+            .iter()
+            .any(|n| !n.starts_with(PERSON_ASKED) && !n.starts_with(PERSON_ANSWERED));
+        if self.document_type == DocumentTypeKey::Plan && review_issues {
             out.push_str(
                 "In addressedComments give each issueId and a response explaining what changed.\n",
             );

@@ -230,9 +230,125 @@ fn a_stop_reply_becomes_a_question_for_the_person() {
         calls[1].review_notes,
         vec![
             "You asked the person: Is this a bug or a feature request?".to_owned(),
-            "A bug: it used to work.".to_owned()
+            "The person answered: A bug: it used to work.".to_owned()
         ]
     );
+}
+
+fn needs_person(q: &str) -> Value {
+    json!({ "needsPerson": q })
+}
+
+fn answer(wf: &tamma_workflows::Workflows, id: &str, question: &str, reply: &str) -> Value {
+    let task = pending_task(wf, id);
+    assert_eq!(task["reason"], "NeedsPerson", "{task}");
+    assert!(
+        task["summary"].as_str().unwrap().contains(question),
+        "{task}"
+    );
+    respond(wf, &task, "request_revision", json!({ "feedback": reply }))
+}
+
+fn calls_of(h: &Harness, doc: K) -> Vec<tamma_workflows::ports::AgentRequest> {
+    h.agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.document_type == doc)
+        .collect()
+}
+
+#[test]
+fn two_questions_in_one_stage_keep_both_answers() {
+    let h = Harness::new();
+    let wf = h.open();
+    h.agent
+        .push_body(K::TriageDecision, needs_person("Which product area?"));
+    h.agent
+        .push_body(K::TriageDecision, needs_person("How urgent is it?"));
+    let s = start(&wf, "adl.triage");
+    let id = s["workflow_id"].as_str().unwrap();
+    let r = answer(&wf, id, "Which product area?", "Billing.");
+    assert_eq!(r["workflow"]["status"], "waiting", "{r}");
+    let r = answer(&wf, id, "How urgent is it?", "Customers are blocked.");
+    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    let calls = calls_of(&h, K::TriageDecision);
+    assert_eq!(calls.len(), 3);
+    assert_eq!(
+        calls[2].review_notes,
+        [
+            "You asked the person: Which product area?",
+            "The person answered: Billing.",
+            "You asked the person: How urgent is it?",
+            "The person answered: Customers are blocked.",
+        ]
+    );
+}
+
+#[test]
+fn a_question_during_a_review_revision_keeps_the_reviewers_notes() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    h.agent.push_body(
+        K::Plan,
+        tamma_workflows::documents::examples::valid_example(K::Plan),
+    );
+    h.agent
+        .push_body(K::Plan, needs_person("Which datastore holds the limits?"));
+    h.agent.push(K::Review, Scripted::Review {
+        verdict: "request_changes".into(),
+        issues: vec![json!({"id": "i-1", "severity": "major", "category": "correctness", "description": "Missing rollback task.", "proposedAction": "Add a rollback task."})],
+    });
+    let s = start(&wf, "adl.plan");
+    let id = s["workflow_id"].as_str().unwrap();
+    let r = answer(&wf, id, "Which datastore holds the limits?", "Redis.");
+    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    let plans = calls_of(&h, K::Plan);
+    assert_eq!(plans.len(), 3);
+    let reviewer_notes = plans[1].review_notes.clone();
+    assert!(
+        reviewer_notes
+            .iter()
+            .any(|n| n.contains("Missing rollback task.")),
+        "{reviewer_notes:?}"
+    );
+    let mut expected = reviewer_notes;
+    expected.push("You asked the person: Which datastore holds the limits?".into());
+    expected.push("The person answered: Redis.".into());
+    assert_eq!(plans[2].review_notes, expected);
+    // The review issue still needs its response in the revised plan.
+    assert!(plans[2].render_prompt().contains("In addressedComments"));
+}
+
+#[test]
+fn questions_do_not_spend_the_review_budget() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    h.agent
+        .push_body(K::Plan, needs_person("Per user or per key?"));
+    h.agent.push_body(K::Plan, needs_person("What limit?"));
+    for _ in 0..2 {
+        h.agent.push(K::Review, Scripted::Review {
+            verdict: "request_changes".into(),
+            issues: vec![json!({"id": "i-1", "severity": "major", "category": "correctness", "description": "Missing rollback task.", "proposedAction": "Add a rollback task."})],
+        });
+    }
+    let s = start(&wf, "adl.plan");
+    let id = s["workflow_id"].as_str().unwrap();
+    answer(&wf, id, "Per user or per key?", "Per key.");
+    let r = answer(&wf, id, "What limit?", "100 a minute.");
+    // Both review revisions (the default budget of 2) still run, then the plan is approved.
+    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    assert_eq!(calls_of(&h, K::Plan).len(), 5, "2 questions + 3 drafts");
+    // A question first draft: no addressedComments request without review issues.
+    assert!(!calls_of(&h, K::Plan)[2]
+        .render_prompt()
+        .contains("In addressedComments"));
+    // Every turn kept its own id.
+    no_duplicate_turns(&h);
 }
 
 #[test]

@@ -349,35 +349,63 @@ pub fn render_sent(template: &str, sent: &Map<String, Value>) -> Result<String, 
     for name in super::placeholders(template)? {
         let value = match sent.get(&name) {
             Some(Value::String(s)) => neutralise_block_closers(s),
+            Some(Value::Null) | None => String::new(),
             Some(other) => neutralise_block_closers(&other.to_string()),
-            None => String::new(),
         };
         vars.insert(name, Value::String(value));
     }
     super::render(template, &vars)
 }
 
-/// `[/name]` (a block closer: letters, digits, `_` or `-` between `[/` and `]`) becomes
-/// `[\/name]`; every other character is kept.
+/// A block closer — `[`, `/`, a name (letters, digits, `_` or `-`) and `]`, with optional
+/// spaces or tabs around the `/` and the name, as in `[/name]`, `[ /name]`, `[/ name]` or
+/// `[/name ]` — gets a `\` before its `/`, so `[/name]` becomes `[\/name]`. Every other
+/// character is kept: `[/]`, `[/a b]` and `a[/b` are not closers.
 pub fn neutralise_block_closers(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
-    let mut rest = value;
-    while let Some(at) = rest.find("[/") {
-        out.push_str(&rest[..at]);
-        let after = &rest[at + 2..];
-        let name_len = after
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
-            .count();
-        if name_len > 0 && after.as_bytes().get(name_len) == Some(&b']') {
-            out.push_str("[\\/");
-        } else {
-            out.push_str("[/");
+    let mut last = 0;
+    for (at, _) in value.match_indices('[') {
+        if at < last {
+            continue;
         }
-        rest = after;
+        if let Some((slash, end)) = block_closer_at(value.as_bytes(), at) {
+            out.push_str(&value[last..slash]);
+            out.push('\\');
+            out.push_str(&value[slash..end]);
+            last = end;
+        }
     }
-    out.push_str(rest);
+    out.push_str(&value[last..]);
     out
+}
+
+/// For a block closer starting at the `[` at `at`: the index of its `/` and the index just
+/// past its `]`.
+fn block_closer_at(b: &[u8], at: usize) -> Option<(usize, usize)> {
+    let blank = |i: usize| {
+        let mut i = i;
+        while matches!(b.get(i), Some(b' ' | b'\t')) {
+            i += 1;
+        }
+        i
+    };
+    let slash = blank(at + 1);
+    if b.get(slash) != Some(&b'/') {
+        return None;
+    }
+    let name = blank(slash + 1);
+    let mut name_end = name;
+    while b
+        .get(name_end)
+        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'-')
+    {
+        name_end += 1;
+    }
+    if name_end == name {
+        return None;
+    }
+    let close = blank(name_end);
+    (b.get(close) == Some(&b']')).then_some((slash, close + 1))
 }
 
 /// The text a Desktop turn receives: the role's `_system` prompt, then the action template,

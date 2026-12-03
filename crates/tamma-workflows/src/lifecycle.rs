@@ -164,6 +164,14 @@ struct RunContext {
     /// The person's code-review verdict (`{verdict, feedback, by}`), already decided.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     user_verdict: Option<Value>,
+    /// Rounds started by answering a producer's question ([`LifecycleOutcome::NeedsPerson`]).
+    /// They advance `round` (so turn ids stay unique) but do not spend the review budget.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    needs_person_rounds: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone)]
@@ -1204,7 +1212,10 @@ impl Workflows {
                         DocumentState::Validated,
                         json!({"review_id": env.document_id, "round": run.round + 1}),
                     )?;
-                    if run.round >= self.cfg.limits.max_rounds {
+                    // Rounds spent on a producer's questions are not review revisions.
+                    let review_rounds =
+                        run.round.saturating_sub(run.context.needs_person_rounds);
+                    if review_rounds >= self.cfg.limits.max_rounds {
                         return self.escalate(
                             tx,
                             ctx,
@@ -1674,16 +1685,24 @@ impl Workflows {
                     run.round += 1;
                     run.repair_attempt = 0;
                     run.context.violations.clear();
-                    run.context.notes = Vec::new();
-                    // The answer to a stop reply goes back with the question it answers.
                     if bm.request["outcome"] == LifecycleOutcome::NeedsPerson.as_str() {
+                        // The answer to a stop reply goes back with the question it answers,
+                        // after the notes the step already had (earlier answers, or the
+                        // reviewer's requested changes in a revision round).
+                        run.context.needs_person_rounds += 1;
                         if let Some(question) = bm.request["evidence"]["question"].as_str() {
                             run.context
                                 .notes
-                                .push(format!("You asked the person: {question}"));
+                                .push(format!("{}{question}", crate::ports::PERSON_ASKED));
                         }
+                        run.context.notes.extend(
+                            feedback
+                                .iter()
+                                .map(|a| format!("{}{a}", crate::ports::PERSON_ANSWERED)),
+                        );
+                    } else {
+                        run.context.notes = feedback.clone().into_iter().collect();
                     }
-                    run.context.notes.extend(feedback.clone());
                     run.phase = Phase::Produce;
                 }
                 (_, "reject") => {

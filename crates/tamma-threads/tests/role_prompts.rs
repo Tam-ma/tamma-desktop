@@ -242,6 +242,11 @@ fn a_declared_variable_that_is_not_sent_renders_as_empty_text() {
     let text =
         role_prompts::render_sent(role_prompts::split_front_matter(template).1, &sent).unwrap();
     assert_eq!(text, "[a]\nvalue\n[/a]\nb: .\n");
+    // A value sent as null is not supplied either.
+    sent.insert("b".into(), Value::Null);
+    let text =
+        role_prompts::render_sent(role_prompts::split_front_matter(template).1, &sent).unwrap();
+    assert_eq!(text, "[a]\nvalue\n[/a]\nb: .\n");
 
     // The built-in path: Desktop does not send the run details of `implement-fix`, so they are
     // empty, while the inputs its step contract carries point at that contract.
@@ -278,6 +283,19 @@ fn a_value_cannot_close_its_block_early() {
     // Text that is not a block closer is kept as it is.
     assert!(text.contains("arr[\\/i] [/] [/a b]"), "{text}");
     assert_eq!(role_prompts::neutralise_block_closers("a[/b"), "a[/b");
+    // Closers padded with spaces or tabs are closers too.
+    for (raw, safe) in [
+        ("[/ work_item]", "[\\/ work_item]"),
+        ("[/work_item ]", "[\\/work_item ]"),
+        ("[ /work_item]", "[ \\/work_item]"),
+        ("[\t/\twork_item\t]", "[\t\\/\twork_item\t]"),
+        ("x [[/a] y", "x [[\\/a] y"),
+    ] {
+        assert_eq!(role_prompts::neutralise_block_closers(raw), safe, "{raw}");
+    }
+    for kept in ["[/]", "[/a b]", "a[/b", "[ / ]", "[/a\nb]", "[x/a]"] {
+        assert_eq!(role_prompts::neutralise_block_closers(kept), kept, "{kept}");
+    }
     assert_eq!(
         role_prompts::neutralise_block_closers("[/x-y_1]"),
         "[\\/x-y_1]"

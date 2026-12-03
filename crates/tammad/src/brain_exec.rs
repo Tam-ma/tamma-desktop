@@ -852,18 +852,37 @@ fn check_command(root: &Path, check: &str) -> Option<(&'static str, Vec<String>)
 ///   cells before the audit, which a stored run can still produce).
 ///
 /// `needs-discussion` is the reviewer's stop rule (a person has to decide): never an approval.
-/// `None` when the reply names no decision.
+/// Every slot present is read: an unrecognised value, or slots that disagree, give `None`
+/// (the reply names no clear decision), so only a reply whose every decision approves
+/// approves.
 fn review_approved(doc: &Value) -> Option<bool> {
-    let raw = doc["verdict"]
-        .as_str()
-        .or_else(|| doc["decision"].as_str())
-        .or_else(|| doc["summary"]["decision"].as_str())
-        .or_else(|| doc["verdict"]["decision"].as_str())?;
-    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
-        "approve" => Some(true),
-        "request_changes" | "reject" | "needs_discussion" => Some(false),
-        _ => None,
+    let verdict = &doc["verdict"];
+    // `verdict` is a slot of its own unless it is the pre-audit object holding `decision`.
+    let slots = [
+        (!verdict.is_object()).then_some(verdict),
+        Some(&doc["decision"]),
+        Some(&doc["summary"]["decision"]),
+        Some(&verdict["decision"]),
+    ];
+    let mut decision = None;
+    for slot in slots.into_iter().flatten().filter(|v| !v.is_null()) {
+        let approved = match slot
+            .as_str()?
+            .trim()
+            .to_ascii_lowercase()
+            .replace('-', "_")
+            .as_str()
+        {
+            "approve" => true,
+            "request_changes" | "reject" | "needs_discussion" => false,
+            _ => return None,
+        };
+        if decision.is_some_and(|d| d != approved) {
+            return None;
+        }
+        decision = Some(approved);
     }
+    decision
 }
 
 /// Severities that block delivery whatever the decision says.
@@ -880,8 +899,15 @@ fn reviewer_verdict_details(bytes: &[u8]) -> Option<(bool, usize)> {
             .as_str()
             .is_some_and(|s| set.contains(&s.to_ascii_lowercase().as_str()))
     };
-    if issues.is_some_and(|list| list.iter().any(|i| severity_in(i, BLOCKING_SEVERITIES))) {
-        return Some((false, issues.map_or(0, Vec::len)));
+    // The pre-audit shape lists blocking findings in `verdict.blockingIssues`: each one is
+    // an open comment, and any one blocks approval.
+    let blocking_listed = doc["verdict"]["blockingIssues"]
+        .as_array()
+        .map_or(0, Vec::len);
+    if blocking_listed > 0
+        || issues.is_some_and(|list| list.iter().any(|i| severity_in(i, BLOCKING_SEVERITIES)))
+    {
+        return Some((false, issues.map_or(0, Vec::len) + blocking_listed));
     }
     let approved = review_approved(&doc)?;
     // A nit on a review that approved is accepted as optional polish, as in a local run's
@@ -1208,6 +1234,63 @@ mod tests {
         );
         // Still fail-closed on an unknown decision.
         assert_eq!(details(r#"{"decision":"maybe","issues":[]}"#), None);
+        assert_eq!(details(r#"{"decision":3,"issues":[]}"#), None);
+    }
+
+    #[test]
+    fn a_review_approves_only_when_every_decision_it_states_approves() {
+        let details = |json: &str| reviewer_verdict_details(json.as_bytes());
+        // The step sends both the compiled brief and the appended contract, so a reply can
+        // carry several decision slots. Disagreement or an unknown value is no decision.
+        for conflicting in [
+            r#"{"verdict":"approve","decision":"request-changes","issues":[]}"#,
+            r#"{"verdict":"approve","summary":{"decision":"REQUEST_CHANGES"},"issues":[]}"#,
+            r#"{"decision":"approve","summary":{"decision":"REQUEST_CHANGES"},"issues":[]}"#,
+            r#"{"verdict":"approve","decision":"needs-discussion","issues":[]}"#,
+            r#"{"verdict":"approve","decision":"maybe","issues":[]}"#,
+            r#"{"decision":"approve","verdict":{"decision":"NEEDS_DISCUSSION"},"issues":[]}"#,
+            r#"{"verdict":"approve","summary":{"decision":7},"issues":[]}"#,
+        ] {
+            assert_eq!(details(conflicting), None, "{conflicting}");
+        }
+        // Every stated decision agrees: read as stated.
+        assert_eq!(
+            details(
+                r#"{"verdict":"approve","decision":"approve","summary":{"decision":"APPROVE","text":"t"},"issues":[]}"#
+            ),
+            Some((true, 0))
+        );
+        assert_eq!(
+            details(r#"{"verdict":"request_changes","decision":"request-changes","issues":[]}"#),
+            Some((false, 0))
+        );
+        // A plain-text summary is not a decision slot.
+        assert_eq!(
+            details(r#"{"verdict":"approve","summary":"Looks good.","issues":[]}"#),
+            Some((true, 0))
+        );
+    }
+
+    #[test]
+    fn pre_audit_blocking_issues_block_and_count_as_open_comments() {
+        let details = |json: &str| reviewer_verdict_details(json.as_bytes());
+        assert_eq!(
+            details(
+                r#"{"issues":[],"verdict":{"decision":"APPROVE","blockingIssues":["Missing auth check"]}}"#
+            ),
+            Some((false, 1))
+        );
+        assert_eq!(
+            details(
+                r#"{"issues":[{"severity":"minor"}],"verdict":{"decision":"REQUEST_CHANGES","blockingIssues":["a","b"]}}"#
+            ),
+            Some((false, 3))
+        );
+        // An empty list blocks nothing.
+        assert_eq!(
+            details(r#"{"issues":[],"verdict":{"decision":"APPROVE","blockingIssues":[]}}"#),
+            Some((true, 0))
+        );
     }
 
     #[test]
