@@ -220,6 +220,29 @@ pub struct ChainConfig {
     /// the person saves their roles.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roles_setup_unused_projects: Vec<String>,
+    /// For each work role with a saved ranking, the accounts (fold keys) it has been offered:
+    /// a signed-in account is appended to a role once, and one the person took out is never
+    /// added again ([`crate::roles::offer_accounts`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub role_offers: BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// `role_offers` was seeded from the rankings saved before it existed (once).
+    #[serde(default)]
+    pub role_offers_seeded: bool,
+    /// Recent appends (newest last, a few kept) for the app's one-time notice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles_appended: Vec<RolesAppended>,
+}
+
+/// An account appended as the last fallback of some roles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RolesAppended {
+    pub instance_id: String,
+    /// The account's name as the app shows it.
+    pub account: String,
+    /// Work role ids it was appended to.
+    pub work_roles: Vec<String>,
+    /// The chains revision the append produced.
+    pub revision: u64,
 }
 
 /// The switching settings people choose under "When one runs out". They apply to every chain

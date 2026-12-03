@@ -1192,6 +1192,9 @@ export const en = {
   "roles.suggestedUsed": "Suggestion for {role} placed in its list. Save to keep it.",
   "roles.noSpecificSuggestion": "no specific suggestion",
   "roles.useAllSuggestions": "Use all suggestions",
+  "roles.appendedOne": "Added {account} as the last fallback in 1 role.",
+  "roles.appendedMany": "Added {account} as the last fallback in {count} roles.",
+  "roles.openRoles": "Open Roles",
   // The automation tutorial. English for now in every language.
   "view.tutorial.title": "Automation tutorial",
   "view.tutorial.subtitle": "What Tamma can do by itself, and how you stay in control.",

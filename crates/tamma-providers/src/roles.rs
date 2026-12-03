@@ -312,6 +312,182 @@ pub fn ranking_chains(
         .collect()
 }
 
+/// The global ranking chains of one kind of work (one per routing role that has one), primary
+/// step first. Empty when the kind of work has no saved ranking.
+fn role_chain_ids(chains: &ChainConfig, work: &WorkRole) -> Vec<String> {
+    let of = |routing: &str| {
+        chains
+            .chains
+            .values()
+            .filter(|c| {
+                c.scope.project.is_none()
+                    && c.scope.task_type.is_none()
+                    && c.scope.phase.is_none()
+                    && c.scope
+                        .role
+                        .as_deref()
+                        .is_some_and(|r| canonical_role(r) == routing)
+            })
+            .min_by(|a, b| a.id.cmp(&b.id))
+            .map(|c| c.id.clone())
+    };
+    match of(work.routing_roles[0]) {
+        None => Vec::new(),
+        Some(primary) => std::iter::once(primary)
+            .chain(work.routing_roles[1..].iter().filter_map(|r| of(r)))
+            .collect(),
+    }
+}
+
+/// Once, when this version first opens someone's rankings: every saved kind of work counts as
+/// already offered each account that appears in any of them. An account in no role yet (the
+/// one-time backfill) and any account added from now on are then appended by
+/// [`offer_accounts`]. Returns whether anything changed.
+pub fn seed_role_offers(chains: &mut ChainConfig) -> bool {
+    if chains.role_offers_seeded {
+        return false;
+    }
+    chains.role_offers_seeded = true;
+    let in_any: std::collections::BTreeSet<String> = WORK_ROLES
+        .iter()
+        .flat_map(|w| role_chain_ids(chains, w))
+        .filter_map(|id| chains.chains.get(&id))
+        .flat_map(|c| c.entries.iter().map(|e| e.instance_id.to_ascii_lowercase()))
+        .collect();
+    for work in WORK_ROLES {
+        if !role_chain_ids(chains, work).is_empty() {
+            chains
+                .role_offers
+                .entry(work.id.to_owned())
+                .or_default()
+                .extend(in_any.iter().cloned());
+        }
+    }
+    true
+}
+
+/// The model a newly offered account joins a role on: the model this role already uses with
+/// the account's vendor (when the account lists it), else the account's default model. `None`
+/// when it has neither (an API-key account without a default model).
+fn offered_model(
+    chain: &ProviderChain,
+    known: &[ProviderInstance],
+    inst: &ProviderInstance,
+) -> Option<String> {
+    let vendor = inst.driver.vendor();
+    let lists = |m: &str| {
+        inst.catalog_builtin || inst.models.is_empty() || inst.models.iter().any(|x| x == m)
+    };
+    let subscription = inst.billing == crate::ids::Billing::Subscription;
+    let same_vendor = chain.entries.iter().find_map(|e| {
+        known
+            .iter()
+            .find(|k| k.instance_id.as_str().eq_ignore_ascii_case(&e.instance_id))
+            .filter(|k| k.driver.vendor() == vendor)
+            .map(|_| e.model.clone())
+    });
+    match same_vendor {
+        Some(m) if m.is_empty() && subscription => Some(m),
+        Some(m) if !m.is_empty() && lists(&m) => Some(m),
+        _ if subscription => Some(String::new()),
+        _ => inst.default_model.clone().filter(|m| !m.trim().is_empty()),
+    }
+}
+
+/// Appends each signed-in account to the END of every saved kind of work that was never
+/// offered it, on [`offered_model`]. A role whose allow / deny rules exclude it is skipped; the
+/// reviewer never gets the developer's first account and model. Either way the role now
+/// counts as offered the account, so one the person takes out is never added again.
+///
+/// A role seen for the first time (saved some other way) counts as offered every account that
+/// exists now. Nothing else in a ranking changes. Returns what was appended (also kept in
+/// `chains.roles_appended` for the app's notice); the revision is bumped when anything was.
+pub fn offer_accounts(
+    chains: &mut ChainConfig,
+    known: &[ProviderInstance],
+    signed_in: &[ProviderInstance],
+    label: impl Fn(&ProviderInstance) -> String,
+) -> Vec<crate::chains::RolesAppended> {
+    let mut appended = Vec::new();
+    for inst in signed_in {
+        let key = inst.instance_id.fold_key();
+        let mut roles = Vec::new();
+        for work in WORK_ROLES {
+            let ids = role_chain_ids(chains, work);
+            let Some(primary) = ids.first().and_then(|id| chains.chains.get(id)).cloned() else {
+                continue;
+            };
+            let offered = chains
+                .role_offers
+                .entry(work.id.to_owned())
+                .or_insert_with(|| known.iter().map(|k| k.instance_id.fold_key()).collect());
+            if !offered.insert(key.clone()) {
+                continue;
+            }
+            if primary.entries.iter().any(|e| {
+                e.instance_id
+                    .eq_ignore_ascii_case(inst.instance_id.as_str())
+            }) {
+                continue;
+            }
+            let Some(model) = offered_model(&primary, known, inst) else {
+                continue;
+            };
+            if primary
+                .policy
+                .role_models
+                .as_ref()
+                .is_some_and(|rules| !rules.permits(inst, &model))
+            {
+                continue;
+            }
+            if work.id == "reviewer" {
+                let developer = work_role("developer")
+                    .and_then(|w| role_chain_ids(chains, w).into_iter().next())
+                    .and_then(|id| chains.chains.get(&id))
+                    .and_then(|c| c.entries.first());
+                if developer.is_some_and(|d| {
+                    d.instance_id
+                        .eq_ignore_ascii_case(inst.instance_id.as_str())
+                        && d.model == model
+                }) {
+                    continue;
+                }
+            }
+            for id in &ids {
+                if let Some(chain) = chains.chains.get_mut(id) {
+                    chain.entries.push(ChainEntry {
+                        instance_id: inst.instance_id.to_string(),
+                        model: model.clone(),
+                        tier: None,
+                        allow_roles: Vec::new(),
+                        deny_roles: Vec::new(),
+                    });
+                }
+            }
+            roles.push(work.id.to_owned());
+        }
+        if !roles.is_empty() {
+            appended.push(crate::chains::RolesAppended {
+                instance_id: inst.instance_id.to_string(),
+                account: label(inst),
+                work_roles: roles,
+                revision: 0,
+            });
+        }
+    }
+    if !appended.is_empty() {
+        chains.revision += 1;
+        for a in &mut appended {
+            a.revision = chains.revision;
+        }
+        chains.roles_appended.extend(appended.iter().cloned());
+        let excess = chains.roles_appended.len().saturating_sub(8);
+        chains.roles_appended.drain(..excess);
+    }
+    appended
+}
+
 /// How independent a reviewer is from the work's author. The wire names match the Tamma AI
 /// decision service (`cross_provider_unavailable` there means the run fell back past
 /// [`ReviewerIndependence::CrossProvider`]).

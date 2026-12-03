@@ -21,6 +21,13 @@ export type ResolvedTheme = "dark" | "light" | "high-contrast";
 export type UsageTab = "usage" | "limits";
 export type UsageRange = "24h" | "7d" | "30d" | "90d";
 /** A Settings section: the two-level map's ids, plus the older ids that still resolve to a page. */
+/** A short message in the corner, optionally with one action (e.g. "Open Roles"). */
+export interface Notice {
+  level: "info" | "error";
+  message: string;
+  action?: { label: string; run: () => void };
+}
+
 export type SettingsSection = SettingsSectionId | LegacySettingsSection;
 
 export const LAYOUT_STORAGE_KEY = "tamma.desktop.layout.v1";
@@ -160,7 +167,9 @@ export class UiStore {
   pairingLaunch = $state<{ sessionId: string | null; nonce: number } | null>(null);
   private pairingNonce = 0;
   pendingNewWorkflow = $state<PendingRoute | null>(null);
-  notice = $state<{ level: "info" | "error"; message: string } | null>(null);
+  notice = $state<Notice | null>(null);
+  /** Bumped when saved role rankings changed outside the Roles page (it reloads). */
+  rolesRevision = $state(0);
 
   /** Selected sub-thread tabs (primary + 2-up split partner). */
   dockTab = $state<string | null>(null);
