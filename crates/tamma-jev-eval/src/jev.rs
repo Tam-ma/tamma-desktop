@@ -51,13 +51,34 @@ pub struct JevReply {
 }
 
 impl JevReply {
-    /// Every answer as it came back, the companion included: option ids and numbers only.
+    /// Every answer as it came back, the companion included, for the records file. The reply
+    /// may not have passed the checks, so only the asked questions are kept, and any choice or
+    /// probability key that is not an asked option id (or Score level) becomes [`UNKNOWN`]
+    /// (its probabilities summed): option ids and numbers only, never a server string.
     pub fn raw_answers(&self, asked: &Asked) -> BTreeMap<String, Answer> {
-        let mut all = self.answers(asked);
+        let options: Vec<String> = asked.options.iter().map(|o| o.id.clone()).collect();
+        let levels: Vec<String> = (0..asked.options.len()).map(|n| n.to_string()).collect();
+        let known = |kind: Kind| {
+            if kind == Kind::Score {
+                &levels
+            } else {
+                &options
+            }
+        };
+        let questions = std::iter::once((asked.question.as_str(), known(asked.kind))).chain(
+            asked
+                .extra
+                .iter()
+                .map(|e| (e.question.as_str(), known(e.kind))),
+        );
+        let all = self.answers(asked);
+        let mut kept: BTreeMap<String, Answer> = questions
+            .filter_map(|(name, ids)| Some((name.to_owned(), sanitized(all.get(name)?, ids))))
+            .collect();
         if let Some(noul) = self.none_fits {
-            all.insert(NONE_FITS_QUESTION.into(), Answer::Noul { noul });
+            kept.insert(NONE_FITS_QUESTION.into(), Answer::Noul { noul });
         }
-        all
+        kept
     }
 
     /// Every answer to the point's own questions, the companion excluded.
@@ -65,6 +86,47 @@ impl JevReply {
         let mut all = self.extra.clone();
         all.insert(asked.question.clone(), self.answer.clone());
         all
+    }
+}
+
+/// Stands in, in recorded answers, for a choice or probability key that was not asked.
+pub const UNKNOWN: &str = "<unknown>";
+
+fn sanitized(answer: &Answer, ids: &[String]) -> Answer {
+    let key = |k: &String| {
+        if ids.contains(k) {
+            k.clone()
+        } else {
+            UNKNOWN.to_owned()
+        }
+    };
+    let distribution = |p: &BTreeMap<String, f64>| {
+        let mut out = BTreeMap::new();
+        for (k, v) in p {
+            *out.entry(key(k)).or_insert(0.0) += v;
+        }
+        out
+    };
+    match answer {
+        Answer::Noul { noul } => Answer::Noul { noul: *noul },
+        Answer::Choice {
+            choice,
+            confidence,
+            probabilities,
+        } => Answer::Choice {
+            choice: key(choice),
+            confidence: *confidence,
+            probabilities: distribution(probabilities),
+        },
+        Answer::Score {
+            score,
+            confidence,
+            probabilities,
+        } => Answer::Score {
+            score: *score,
+            confidence: *confidence,
+            probabilities: distribution(probabilities),
+        },
     }
 }
 

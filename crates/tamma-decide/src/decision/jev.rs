@@ -159,21 +159,19 @@ fn map_decision_module_action(
     _point: &DecisionPoint,
     answers: &BTreeMap<String, Answer>,
 ) -> Option<Candidate> {
+    // Both act on the chosen option's probability, never the rescaled `confidence`; a
+    // missing probability gives no candidate.
     // (a) Escalate-or-not takes precedence when Jev recommends escalating.
     if let Some(Answer::Choice {
         choice,
-        confidence,
         probabilities,
+        ..
     }) = answers.get("escalate")
     {
         if choice == "escalate" {
-            let p = probabilities
-                .get("escalate")
-                .copied()
-                .unwrap_or(*confidence);
             return Some(Candidate {
                 action: "escalate".into(),
-                probability: p,
+                probability: *probabilities.get("escalate")?,
             });
         }
     }
@@ -181,14 +179,13 @@ fn map_decision_module_action(
     // (b) Otherwise pick from the fixed abstract ChoiceSet.
     if let Some(Answer::Choice {
         choice,
-        confidence,
         probabilities,
+        ..
     }) = answers.get("choice")
     {
-        let p = probabilities.get(choice).copied().unwrap_or(*confidence);
         return Some(Candidate {
             action: choice.clone(),
-            probability: p,
+            probability: *probabilities.get(choice)?,
         });
     }
 

@@ -1680,6 +1680,33 @@ retry_budget = 1
         assert_eq!(calls[1]["changed_outcome"], false);
         assert_eq!(calls[1]["fallback_reason"], "below_threshold");
         assert!(!record.to_string().contains("Retry once more"));
+
+        // A Choice acts on the chosen option's probability, not Jev's rescaled confidence:
+        // p 0.8 over two options reports confidence 0.6, and meets the 0.8 threshold.
+        let choice_request = ReasoningRequest::parse(
+            json!({"question": "A step failed twice the same way. What next?",
+                "options": {"retry": "Run the same step again", "debug": "Diagnose before retrying"}}),
+            ContextMode::Abstract,
+        )
+        .unwrap();
+        let choice_reply = |p: f64| {
+            HttpResponse::json(
+                200,
+                &json!({"answers": {"answer": {"type": "choice", "choice": "debug",
+                        "confidence": tamma_decide::choice_confidence(p, 2),
+                        "probabilities": {"debug": p, "retry": 1.0 - p}}},
+                    "model": "jev-1.14.0", "usage": {"input_tokens": 100}}),
+            )
+        };
+        f.wire.on("POST", "/systemone", choice_reply(0.8));
+        let answer = f.service.reason(&choice_request, &scope).unwrap();
+        assert_eq!(answer.choice.as_deref(), Some("debug"));
+        assert!(answer.confidence.is_some_and(|c| (c - 0.6).abs() < 1e-9));
+        f.wire.on("POST", "/systemone", choice_reply(0.7));
+        assert_eq!(
+            f.service.reason(&choice_request, &scope),
+            Err(ReasoningError::Unavailable("below_threshold".into()))
+        );
     }
 
     #[test]

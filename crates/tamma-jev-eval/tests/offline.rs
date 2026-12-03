@@ -1766,4 +1766,40 @@ fn record_answers_keeps_the_raw_numbers_of_every_reply() {
     // Numbers and option ids only: none of the case's text.
     let text = serde_json::to_string(record).expect("json");
     assert!(!text.contains("git push"));
+
+    // A rejected reply's strings never reach the file: an unasked question is dropped, and a
+    // choice or probability key that was not offered is recorded as the sentinel.
+    let injected = FakeJev::new(|req| {
+        let mut reply = reply_choice(req, "ask", 0.9);
+        if let tamma_decide::Answer::Choice {
+            choice,
+            probabilities,
+            ..
+        } = &mut reply.answer
+        {
+            *choice = "INJECTED-choice".into();
+            let p = probabilities.remove("refuse").expect("refuse");
+            probabilities.insert("INJECTED-key".into(), p);
+        }
+        reply.extra.insert(
+            "INJECTED-question".into(),
+            tamma_decide::Answer::Noul { noul: 0.5 },
+        );
+        Ok(reply)
+    });
+    let out = runner::run(&cases, &injected, &Builders::default(), &cfg);
+    let record = &out.records[0];
+    assert_eq!(record.outcome, Outcome::Error);
+    let text = serde_json::to_string(record).expect("json");
+    assert!(!text.contains("INJECTED"), "{text}");
+    let line = serde_json::to_value(record).expect("json");
+    let disposition = &line["answers"]["disposition"];
+    assert_eq!(disposition["choice"], jev::UNKNOWN);
+    assert!(disposition["probabilities"][jev::UNKNOWN].is_number());
+    assert!(disposition["probabilities"]["ask"].is_number());
+    assert_eq!(
+        line["answers"].as_object().expect("answers").len(),
+        2,
+        "disposition and none_fits only"
+    );
 }
