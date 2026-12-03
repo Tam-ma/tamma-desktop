@@ -1,0 +1,463 @@
+//! The requirements stage on Tamma AI (`desktop-requirements`): the server holds the policy,
+//! every stage runs on this computer. This backend turns the workflow runtime's requirements
+//! calls into Brain calls. Only opaque ids, question fingerprints, choices and the document's
+//! digest cross: the request, the answers and the document stay here (see
+//! `tamma_workflows::requirements`).
+
+use std::future::Future;
+use std::sync::Arc;
+
+use tamma_brain_client::protocol::{
+    ActiveRun as WireActiveRun, ActiveRunsRequest, ActiveWait, AwaitHumanDirective, Decision,
+    DocumentKind, DocumentSummary, ErrorCode, NextStepRequest, NextStepResponse,
+    ReceiptStatus as WireStatus, RequirementsReceipt, RequirementsVerdict,
+    RunContext as WireContext, RunOrigin, StepReceipt, WaitQuestion,
+};
+use tamma_brain_client::requirements::DESKTOP_REQUIREMENTS_WORKFLOW_ID;
+use tamma_brain_client::{BrainClientError, BrainService};
+use tamma_workflows::requirements::{
+    ActiveRun, Advance, DocRef, ReceiptStatus, ReqDecision, ReqQuestion, ReqReceipt, ReqWait,
+    RequirementsBackend, RunContext, Verdict, WaitChoice,
+};
+use tamma_workflows::{Result, WorkflowError};
+
+/// A Brain failure in the runtime's terms: its stable code and a fixed message. The server's
+/// own text never reaches the run, the thread or the logs (it could hold anything, an email
+/// included).
+fn remote_error(e: BrainClientError) -> WorkflowError {
+    let code = e.stable_code().replacen("BRAIN.", "TAMMA_AI.", 1);
+    let message = match e {
+        BrainClientError::NotSignedIn => "Sign in to Tamma AI to continue.",
+        BrainClientError::TammaAiDisabled => "Tamma AI is off. Turn it on to continue.",
+        BrainClientError::ConsentRequired => "Accept the Tamma AI notice to continue.",
+        BrainClientError::DeviceNotRegistered => {
+            "Register this computer with Tamma AI to continue."
+        }
+        _ => "Tamma AI could not take this step. Tamma tries again.",
+    };
+    WorkflowError::coded(tamma_core::ErrorCode::InvalidRequest, &code, message)
+}
+
+/// `desktop-requirements` through the signed-in seat.
+pub(crate) struct BrainRequirements {
+    pub service: Arc<BrainService>,
+    pub runtime: tokio::runtime::Handle,
+}
+
+impl std::fmt::Debug for BrainRequirements {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BrainRequirements")
+    }
+}
+
+impl BrainRequirements {
+    /// Runs one Brain call to completion from the workflow runtime's (synchronous) threads.
+    /// The runtime calls its backends only from blocking threads (`spawn_blocking`, the
+    /// kicker, recovery), never from an async task; inside a runtime context the call still
+    /// runs on a scoped thread of its own so it never re-enters that runtime.
+    fn block<F>(&self, f: F) -> F::Output
+    where
+        F: Future + Send,
+        F::Output: Send,
+    {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::scope(|s| {
+                let runtime = self.runtime.clone();
+                s.spawn(move || runtime.block_on(f))
+                    .join()
+                    .unwrap_or_else(|p| std::panic::resume_unwind(p))
+            })
+        } else {
+            self.runtime.block_on(f)
+        }
+    }
+
+    fn device_id(&self) -> String {
+        self.service.device().device_id().to_owned()
+    }
+
+    fn wire_context(&self, ctx: &RunContext) -> Result<WireContext> {
+        let origin = match ctx.origin.as_str() {
+            "chat" => RunOrigin::Chat,
+            "issue" => RunOrigin::Issue,
+            "connector" => RunOrigin::Connector,
+            _ => return Err(WorkflowError::invalid("unknown requirements origin")),
+        };
+        Ok(WireContext {
+            device_id: self.device_id(),
+            thread_id: ctx.thread_id.clone(),
+            project_id: ctx.project_id.clone(),
+            request_id: ctx.request_id.clone(),
+            origin,
+        })
+    }
+}
+
+/// The context a server run starts with, for the work it hands off to (`desktop-issue-cycle`).
+pub(crate) fn handoff_context(service: &BrainService, ctx: &RunContext) -> Option<WireContext> {
+    let origin = match ctx.origin.as_str() {
+        "chat" => RunOrigin::Chat,
+        "issue" => RunOrigin::Issue,
+        "connector" => RunOrigin::Connector,
+        _ => return None,
+    };
+    Some(WireContext {
+        device_id: service.device().device_id().to_owned(),
+        thread_id: ctx.thread_id.clone(),
+        project_id: ctx.project_id.clone(),
+        request_id: ctx.request_id.clone(),
+        origin,
+    })
+}
+
+/// A stage's receipt on the wire: the fixed fields only (the questions are fingerprints by now).
+pub(crate) fn wire_receipt(r: &ReqReceipt) -> StepReceipt {
+    StepReceipt {
+        status: match r.status {
+            ReceiptStatus::Succeeded => WireStatus::Succeeded,
+            ReceiptStatus::Failed => WireStatus::Failed,
+            ReceiptStatus::NeedsRevision => WireStatus::NeedsRevision,
+            ReceiptStatus::Blocked => WireStatus::Blocked,
+        },
+        documents: r
+            .document
+            .iter()
+            .map(|d| DocumentSummary {
+                kind: DocumentKind::Other,
+                sha256: d.sha256.clone(),
+                byte_len: d.byte_len,
+                summary: String::new(),
+            })
+            .collect(),
+        tests_passed: None,
+        lint_passed: None,
+        review_approved: None,
+        changed: None,
+        notes: None,
+        child_summaries: Vec::new(),
+        triage: None,
+        action_outcome: None,
+        action_key: None,
+        requirements: Some(RequirementsReceipt {
+            verdict: r.verdict.map(|v| match v {
+                Verdict::Proceed => RequirementsVerdict::Proceed,
+                Verdict::Clarify => RequirementsVerdict::Clarify,
+                Verdict::Escalate => RequirementsVerdict::Escalate,
+            }),
+            questions: (!r.questions.is_empty()).then(|| {
+                r.questions
+                    .iter()
+                    .map(|q| WaitQuestion {
+                        id: (!q.id.is_empty()).then(|| q.id.clone()),
+                        text: q.text.clone(),
+                        options: q.options.clone(),
+                    })
+                    .collect()
+            }),
+            new_questions: r.new_questions,
+            cause_unknown: r.cause_unknown,
+        }),
+    }
+}
+
+fn questions(list: &[WaitQuestion]) -> Vec<ReqQuestion> {
+    list.iter()
+        .map(|q| ReqQuestion {
+            id: q.id.clone().unwrap_or_default(),
+            text: q.text.clone(),
+            options: q.options.clone(),
+        })
+        .collect()
+}
+
+fn kind_str<T: serde::Serialize>(kind: &T) -> String {
+    serde_json::to_value(kind)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "question".into())
+}
+
+fn wait(a: &AwaitHumanDirective) -> ReqWait {
+    ReqWait {
+        wait_id: a.wait_id.clone(),
+        stage_id: a.stage_id.clone(),
+        kind: kind_str(&a.kind),
+        reason_code: a.reason_code.clone(),
+        question: a.question.clone(),
+        options: a
+            .options
+            .iter()
+            .map(|o| WaitChoice::new(&o.id, &o.label))
+            .collect(),
+        questions: questions(&a.questions),
+        expires_at_ms: i64::try_from(a.expires_at_ms).ok(),
+    }
+}
+
+fn active_wait(a: &ActiveWait) -> ReqWait {
+    ReqWait {
+        wait_id: a.wait_id.clone(),
+        stage_id: a.stage_id.clone(),
+        kind: kind_str(&a.kind),
+        reason_code: a.reason_code.clone(),
+        question: a.question.clone(),
+        options: a
+            .options
+            .iter()
+            .map(|o| WaitChoice::new(&o.id, &o.label))
+            .collect(),
+        questions: questions(&a.questions),
+        expires_at_ms: a.expires_at_ms.and_then(|v| i64::try_from(v).ok()),
+    }
+}
+
+/// The server's decision in the runtime's terms.
+pub(crate) fn decision(d: Decision) -> ReqDecision {
+    match d {
+        Decision::Execute(step) => ReqDecision::Execute {
+            stage_id: step.stage_id.clone(),
+            step_seq: step.step_seq,
+        },
+        Decision::AwaitHuman(a) => ReqDecision::Await(wait(&a)),
+        Decision::Complete(s) => ReqDecision::Complete {
+            document: s.document.map(|d| DocRef {
+                sha256: d.sha256,
+                byte_len: d.byte_len,
+            }),
+            assumed: s.assumed.unwrap_or(false),
+            next_workflow_id: s.next_workflow_id,
+        },
+        Decision::Escalate(e) => ReqDecision::Escalate {
+            stage_id: e.stage_id,
+            reason_code: e.reason_code,
+            message: e.message,
+        },
+        Decision::Halt(h) => ReqDecision::Halt {
+            code: h.code.as_str().to_owned(),
+            message: h.message,
+        },
+        Decision::SpawnSubWorkflows(_) => ReqDecision::Halt {
+            code: "unsupported_decision".into(),
+            message: "Tamma AI asked for sub-workflows in the requirements stage.".into(),
+        },
+    }
+}
+
+fn advance(r: NextStepResponse) -> Advance {
+    Advance {
+        token: r.run_token,
+        decision: decision(r.decision),
+        remote_run_id: None,
+    }
+}
+
+fn active(r: &WireActiveRun) -> ActiveRun {
+    ActiveRun {
+        remote_run_id: r.run_id.clone(),
+        workflow_id: r.workflow_id.clone(),
+        stage_id: r.stage_id.clone(),
+        stage_label: r.stage_label.clone(),
+        waiting_for: kind_str(&r.waiting_for),
+        wait: r.wait.as_ref().map(active_wait),
+        round: r.round,
+        thread_id: r.run_context.as_ref().map(|c| c.thread_id.clone()),
+        updated_at_ms: i64::try_from(r.updated_at_ms).unwrap_or(i64::MAX),
+    }
+}
+
+impl RequirementsBackend for BrainRequirements {
+    fn workflow_id(&self) -> &'static str {
+        DESKTOP_REQUIREMENTS_WORKFLOW_ID
+    }
+
+    fn engine(&self) -> &'static str {
+        "brain"
+    }
+
+    fn available(&self) -> bool {
+        self.service.requirements_available()
+    }
+
+    fn start(&self, run_id: &str, ctx: &RunContext, _max_rounds: u32, _: i64) -> Result<Advance> {
+        // The round cap of a server run is the server workflow's own setting.
+        let ctx = self.wire_context(ctx)?;
+        let started = self
+            .block(self.service.requirements_start(ctx, run_id))
+            .map_err(remote_error)?;
+        Ok(Advance {
+            token: started.run_token,
+            decision: ReqDecision::Execute {
+                stage_id: started.directive.stage_id.clone(),
+                step_seq: started.directive.step_seq,
+            },
+            remote_run_id: Some(started.run_id),
+        })
+    }
+
+    fn next_step(
+        &self,
+        token: &str,
+        step_seq: u32,
+        stage_id: &str,
+        receipt: &ReqReceipt,
+        _: i64,
+    ) -> Result<Advance> {
+        let req = NextStepRequest {
+            run_token: token.to_owned(),
+            step_seq,
+            stage_id: stage_id.to_owned(),
+            receipt: wire_receipt(receipt),
+        };
+        self.block(self.service.requirements_next_step(&req))
+            .map(advance)
+            .map_err(remote_error)
+    }
+
+    fn respond(&self, token: &str, wait_id: &str, choice: &str, _: i64) -> Result<Advance> {
+        self.block(self.service.requirements_respond(token, wait_id, choice))
+            .map(advance)
+            .map_err(remote_error)
+    }
+
+    fn cancel(&self, token: &str) -> Result<Advance> {
+        match self.block(self.service.requirements_cancel(token)) {
+            Ok(r) => Ok(advance(r)),
+            // Already finished on the server: nothing left to end there.
+            // Already finished on the server, or a child run its root ends: nothing left to
+            // end from here.
+            Err(e)
+                if matches!(
+                    e.code(),
+                    Some(ErrorCode::InstanceFinished | ErrorCode::NotARoot)
+                ) =>
+            {
+                Ok(Advance {
+                    token: token.to_owned(),
+                    decision: ReqDecision::Halt {
+                        code: "cancelled".into(),
+                        message: "The run had already finished on Tamma AI.".into(),
+                    },
+                    remote_run_id: None,
+                })
+            }
+            Err(e) => Err(remote_error(e)),
+        }
+    }
+
+    fn active(&self, thread_id: Option<&str>) -> Result<Option<Vec<ActiveRun>>> {
+        let req = ActiveRunsRequest {
+            device_id: Some(self.device_id()),
+            thread_id: thread_id.map(str::to_owned),
+            project_id: None,
+        };
+        match self.block(self.service.requirements_active(&req)) {
+            Ok(r) => Ok(Some(
+                r.runs
+                    .iter()
+                    .filter(|r| r.workflow_id == DESKTOP_REQUIREMENTS_WORKFLOW_ID)
+                    .map(active)
+                    .collect(),
+            )),
+            // Signed out or Tamma AI off: nothing to reconcile with now.
+            Err(
+                BrainClientError::NotSignedIn
+                | BrainClientError::TammaAiDisabled
+                | BrainClientError::ConsentRequired
+                | BrainClientError::DeviceNotRegistered,
+            ) => Ok(None),
+            Err(e) => Err(remote_error(e)),
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_server_error_keeps_its_code_and_never_its_text() {
+        for e in [
+            BrainClientError::Api {
+                status: 409,
+                code: Some(ErrorCode::Conflict),
+                message: "run of sam@example.com is busy".into(),
+                retry_after_ms: None,
+            },
+            BrainClientError::Transport("sam@example.com refused".into()),
+        ] {
+            let code = e.stable_code();
+            let w = remote_error(e);
+            assert!(!w.to_string().contains("sam@example.com"), "{w}");
+            assert!(!format!("{w:?}").contains("sam@example.com"), "{w:?}");
+            assert_eq!(
+                w.stable_code(),
+                Some(code.replacen("BRAIN.", "TAMMA_AI.", 1).as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn a_receipt_carries_only_the_fixed_fields() {
+        let r = ReqReceipt {
+            status: ReceiptStatus::Succeeded,
+            verdict: Some(Verdict::Clarify),
+            questions: vec![ReqQuestion {
+                id: "r1q1".into(),
+                text: "q-0123".into(),
+                options: vec!["option 1".into()],
+            }],
+            new_questions: None,
+            cause_unknown: Some(true),
+            document: Some(DocRef {
+                sha256: "a".repeat(64),
+                byte_len: 9,
+            }),
+        };
+        let v = serde_json::to_value(wire_receipt(&r)).unwrap();
+        assert_eq!(
+            v,
+            json!({"status": "succeeded",
+                "documents": [{"kind": "other", "sha256": "a".repeat(64), "byte_len": 9}],
+                "requirements": {"verdict": "clarify", "cause_unknown": true,
+                    "questions": [{"id": "r1q1", "text": "q-0123", "options": ["option 1"]}]}})
+        );
+    }
+
+    #[test]
+    fn decisions_map_to_the_runtime() {
+        let d: Decision = serde_json::from_value(json!({"kind": "await_human", "body": {
+            "wait_id": "w1", "step_seq": 3, "stage_id": "ask", "kind": "question",
+            "question": "Q", "options": [{"id": "answer", "label": "Answer"}],
+            "expires_at_ms": 9, "questions": [{"id": "r1q1", "text": "q-1", "options": []}]}}))
+        .unwrap();
+        let ReqDecision::Await(w) = decision(d) else {
+            panic!("await")
+        };
+        assert_eq!(w.kind, "question");
+        assert_eq!(w.questions[0].id, "r1q1");
+        assert_eq!(w.expires_at_ms, Some(9));
+        let d: Decision = serde_json::from_value(json!({"kind": "complete", "body": {
+            "run_id": "run-1", "steps_executed": 5, "receipt_chain_hash": "c",
+            "document": {"kind": "other", "sha256": "b", "byte_len": 2}, "assumed": true,
+            "next_workflow_id": "desktop-issue-cycle", "stage_id": "approve"}}))
+        .unwrap();
+        assert_eq!(
+            decision(d),
+            ReqDecision::Complete {
+                document: Some(DocRef {
+                    sha256: "b".into(),
+                    byte_len: 2
+                }),
+                assumed: true,
+                next_workflow_id: Some("desktop-issue-cycle".into()),
+            }
+        );
+        let d: Decision = serde_json::from_value(
+            json!({"kind": "halt", "body": {"code": "cancelled", "message": "m"}}),
+        )
+        .unwrap();
+        assert!(matches!(decision(d), ReqDecision::Halt { code, .. } if code == "cancelled"));
+    }
+}

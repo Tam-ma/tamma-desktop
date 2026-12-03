@@ -822,7 +822,7 @@ impl BrainService {
     /// `brain.run.start`. Free mode fails here with `ENTITLEMENT.TAMMA_AI_REQUIRED` before any
     /// request is built (zero network I/O).
     pub async fn run_start(&self, p: RunStartParams) -> BrainResult<Value> {
-        self.run_with_executor(p, self.executor(), self.standalone_finished.clone())
+        self.run_with_executor(p, self.executor(), self.standalone_finished.clone(), None)
             .await
     }
 
@@ -831,7 +831,18 @@ impl BrainService {
         p: RunStartParams,
         exec: Arc<dyn ExactCallExecutor>,
     ) -> BrainResult<Value> {
-        self.run_with_executor(p, exec, None).await
+        self.run_with_executor(p, exec, None, None).await
+    }
+
+    /// Starts the workflow a finished `desktop-requirements` run named next
+    /// (`desktop-issue-cycle`) with the same run context, on protocol v2.
+    pub async fn run_in_context(
+        &self,
+        p: RunStartParams,
+        context: crate::protocol::RunContext,
+        exec: Arc<dyn ExactCallExecutor>,
+    ) -> BrainResult<Value> {
+        self.run_with_executor(p, exec, None, Some(context)).await
     }
 
     /// Fails exactly as `brain.run.start` would before contacting Tamma AI: free mode, signed
@@ -855,6 +866,7 @@ impl BrainService {
         p: RunStartParams,
         exec: Arc<dyn ExactCallExecutor>,
         observer: Option<LocalRunObserver>,
+        context: Option<crate::protocol::RunContext>,
     ) -> BrainResult<Value> {
         self.check_can_run()?;
         let workflow_id = p.workflow_id.trim().to_owned();
@@ -879,6 +891,10 @@ impl BrainService {
             workflow_id,
             issue,
             client_request_id: p.client_request_id,
+            protocol_version: context
+                .as_ref()
+                .map(|_| crate::protocol::PROTOCOL_VERSION_V2.to_owned()),
+            run_context: context,
         };
         crate::client::validate_start(&req)?;
         let cancel = self.shutdown.child_token();

@@ -240,6 +240,7 @@ pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
         triage: None,
         action_outcome: None,
         action_key: None,
+        requirements: None,
     }
 }
 
@@ -873,6 +874,7 @@ impl RemoteRunDriver {
             triage: None,
             action_outcome: None,
             action_key: None,
+            requirements: None,
         })
     }
 
@@ -1264,6 +1266,7 @@ mod tests {
                 ],
                 action_key: Some("merge".into()),
                 expires_at_ms: 1,
+                questions: Vec::new(),
             },
         );
         assert_eq!(pending.question, "Merge?");

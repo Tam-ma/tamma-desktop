@@ -213,6 +213,29 @@ pub(crate) fn by_remote(
         .optional()?)
 }
 
+/// The server confirmed the end of a run cancelled here: its token is no longer needed (a
+/// newer token, saved by a step that answered after the cancel, stays).
+pub(crate) fn forget_token(conn: &Connection, run_id: &str, token: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE requirements_runs SET bookmark_token = NULL
+         WHERE run_id = ?1 AND bookmark_token = ?2 AND status <> 'active'",
+        rusqlite::params![run_id, token],
+    )?;
+    Ok(())
+}
+
+/// Runs cancelled here whose server run is not confirmed ended yet.
+pub(crate) fn cancel_pending(conn: &Connection) -> Result<Vec<RequirementsRunRow>> {
+    let mut stmt = conn.prepare(&format!(
+        "{SELECT} WHERE status = 'cancelled' AND bookmark_token IS NOT NULL
+         ORDER BY updated_at_ms LIMIT 50"
+    ))?;
+    let rows = stmt
+        .query_map([], row)?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 pub(crate) fn list(
     conn: &Connection,
     project_id: Option<&str>,

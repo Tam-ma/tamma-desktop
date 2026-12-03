@@ -165,6 +165,14 @@ impl DaemonExecutor {
         let d = ctx.directive;
         let mut input = Zeroizing::new(String::with_capacity(d.compiled_brief.len() + 256));
         input.push_str(&d.compiled_brief);
+        // The request and its approved requirements never went to the server: the step reads
+        // them here.
+        if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
+            if let Ok(Some(brief)) = w.requirements_brief(wf) {
+                input.push_str("\n\n");
+                input.push_str(&brief);
+            }
+        }
         if !d.acceptance_checks.is_empty() {
             input.push_str("\n\nAcceptance checks:\n");
             for c in &d.acceptance_checks {
@@ -961,7 +969,9 @@ pub(crate) struct ChatPlanner {
     pub agent_pids: tamma_core::agent_pids::AgentPidRegistry,
 }
 
-fn workflow_error(e: tamma_brain_client::BrainClientError) -> tamma_workflows::WorkflowError {
+pub(crate) fn workflow_error(
+    e: tamma_brain_client::BrainClientError,
+) -> tamma_workflows::WorkflowError {
     workflow_error_with_message(&e.stable_code(), &e.to_string())
 }
 
@@ -1007,14 +1017,37 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
         playbook: &str,
     ) -> tamma_workflows::Result<String> {
         let request = workflow.params["brief"].as_str().unwrap_or_default();
-        // Scrub the whole request before cutting it, so a key or a home folder that straddles
-        // the 256-character title cut is still removed (each field is scrubbed again on the wire).
-        let (title, summary) = tamma_brain_client::scrub::split_request(request);
+        let workflows = self.workflows.upgrade();
+        // Work whose requirements were settled keeps the request and the document here: each
+        // step this computer runs reads them locally (`DaemonExecutor`), the server gets a fixed
+        // title. Settled on Tamma AI, the work starts the workflow the server named next
+        // (`desktop-issue-cycle`), with the same run context.
+        let settled = match &workflows {
+            Some(w) => w.requirements_brief(workflow)?.is_some(),
+            None => false,
+        };
+        let handoff = match &workflows {
+            Some(w) => w.requirements_handoff(workflow)?,
+            None => None,
+        };
+        let (title, summary) = if settled {
+            (
+                tamma_brain_client::requirements::REQUEST_TITLE.to_owned(),
+                String::new(),
+            )
+        } else {
+            // Scrub the whole request before cutting it, so a key or a home folder that
+            // straddles the 256-character title cut is still removed (each field is scrubbed
+            // again on the wire).
+            tamma_brain_client::scrub::split_request(request)
+        };
         let params = tamma_brain_client::RunStartParams {
-            workflow_id: playbook.to_owned(),
+            workflow_id: handoff
+                .as_ref()
+                .map_or_else(|| playbook.to_owned(), |h| h.next_workflow_id.clone()),
             issue: tamma_brain_client::service::IssueParams {
                 title,
-                summary: Some(summary),
+                summary: (!summary.is_empty()).then_some(summary),
                 labels: None,
                 language: None,
             },
@@ -1029,10 +1062,18 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
             Some(workflow.clone()),
             self.agent_pids.clone(),
         ));
-        let run = self
-            .runtime
-            .block_on(self.service.run_from_chat(params, exec))
-            .map_err(workflow_error)?;
+        let context = handoff
+            .as_ref()
+            .and_then(|h| crate::brain_requirements::handoff_context(&self.service, &h.context));
+        let run = match context {
+            Some(ctx) => self
+                .runtime
+                .block_on(self.service.run_in_context(params, ctx, exec)),
+            None => self
+                .runtime
+                .block_on(self.service.run_from_chat(params, exec)),
+        }
+        .map_err(workflow_error)?;
         run["run_id"]
             .as_str()
             .map(str::to_owned)

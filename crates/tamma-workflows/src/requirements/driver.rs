@@ -136,7 +136,8 @@ enum WorkAfter {
     Cancel(String, &'static str),
     /// A run cancelled here while its start was in flight: end it on the server too
     /// (`engine`, `token`).
-    CancelRemote(String, String),
+    /// End the server's run of a run cancelled here: (run id, engine, the newest token).
+    CancelRemote(String, String, String),
 }
 
 /// One answer to a wait (see [`Workflows::requirements_answer`]).
@@ -293,16 +294,34 @@ fn view(conn: &Connection, row: &RequirementsRunRow) -> Result<Value> {
     Ok(v)
 }
 
-/// The approved document of a work run whose requirements were accepted.
+/// The approved document of a work run whose requirements were accepted; `None` when the
+/// work's requirements were not accepted. Accepted work without its document fails here
+/// rather than planning (or reaching Tamma AI) without it.
 pub(crate) fn approved_document(conn: &Connection, wf: &WorkflowRow) -> Result<Option<String>> {
     let gate = &wf.params["requirements"];
     if gate["state"] != "accepted" {
         return Ok(None);
     }
-    let Some(run_id) = gate["run_id"].as_str() else {
-        return Ok(None);
-    };
-    Ok(store::data(conn, run_id).ok().and_then(|d| d.document))
+    gate["run_id"]
+        .as_str()
+        .and_then(|run_id| store::data(conn, run_id).ok())
+        .and_then(|d| d.document)
+        .map(Some)
+        .ok_or_else(|| {
+            WorkflowError::invalid(
+                "The approved requirements document is missing on this computer. Start the request again.",
+            )
+        })
+}
+
+/// What the work run of an accepted server requirements run starts next on the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequirementsHandoff {
+    /// The workflow the server named (`desktop-issue-cycle`).
+    pub next_workflow_id: String,
+    /// The same opaque context the requirements run started with (`device_id` is filled in
+    /// by the backend).
+    pub context: RunContext,
 }
 
 impl Workflows {
@@ -310,6 +329,43 @@ impl Workflows {
     /// [`RequirementsBackend::available`], new runs use the local engine.
     pub fn set_requirements_brain(&self, backend: Arc<dyn RequirementsBackend>) {
         *lock(&self.requirements_brain) = Some(backend);
+    }
+
+    /// The server workflow (and its context) a work run starts once its requirements were
+    /// accepted on the server; `None` for local runs, ungated work, or no named next workflow.
+    pub fn requirements_handoff(&self, work: &WorkflowRow) -> Result<Option<RequirementsHandoff>> {
+        let gate = &work.params["requirements"];
+        if gate["state"] != "accepted" || gate["engine"] == "local" {
+            return Ok(None);
+        }
+        let (Some(run_id), Some(next)) =
+            (gate["run_id"].as_str(), gate["next_workflow_id"].as_str())
+        else {
+            return Ok(None);
+        };
+        self.read(|c| {
+            let row = store::load(c, run_id)?;
+            Ok(Some(RequirementsHandoff {
+                next_workflow_id: next.to_owned(),
+                context: wire_context(c, &row)?,
+            }))
+        })
+    }
+
+    /// The request and its approved requirements, for the steps of a work run that this
+    /// computer runs for the server (the server never sees either). `None` when the work's
+    /// requirements were not accepted.
+    pub fn requirements_brief(&self, work: &WorkflowRow) -> Result<Option<String>> {
+        let Some(doc) = self.read(|c| approved_document(c, work))? else {
+            return Ok(None);
+        };
+        let request = work.params["input"]["original_request"]
+            .as_str()
+            .or_else(|| work.params["brief"].as_str())
+            .unwrap_or_default();
+        Ok(Some(format!(
+            "Request:\n{request}\n\nApproved requirements (the person approved this document; build to it, and the final review checks the result against it):\n{doc}"
+        )))
     }
 
     /// Whether chat, issue and connector work starts gather requirements first.
@@ -649,18 +705,31 @@ impl Workflows {
         let after = self.tx(|tx| {
             let mut row = store::load(tx, run_id)?;
             if row.status != status::ACTIVE {
-                // Cancelled while the start was in flight: keep the server's token and end the
-                // server's run too.
-                if row.status == status::CANCELLED
-                    && row.bookmark_token.is_none()
-                    && !advance.decision.is_terminal()
-                {
-                    row.bookmark_token = Some(advance.token.clone());
-                    row.remote_run_id.clone_from(&advance.remote_run_id);
-                    store::save(tx, &row)?;
-                    return Ok(WorkAfter::CancelRemote(row.engine.clone(), advance.token.clone()));
+                if row.status != status::CANCELLED {
+                    return Ok(WorkAfter::Nothing);
                 }
-                return Ok(WorkAfter::Nothing);
+                if advance.decision.is_terminal() {
+                    // The server's run ended too: nothing left to end there.
+                    row.bookmark_token = None;
+                    store::save(tx, &row)?;
+                    return Ok(WorkAfter::Nothing);
+                }
+                // Cancelled while a start or a step was in flight: the server moved on to a
+                // new token (a cancel sent with the old one fails there). Keep the newest token
+                // and end the server's run with it.
+                if row.bookmark_token.as_deref() == Some(advance.token.as_str()) {
+                    return Ok(WorkAfter::Nothing);
+                }
+                row.bookmark_token = Some(advance.token.clone());
+                if advance.remote_run_id.is_some() {
+                    row.remote_run_id.clone_from(&advance.remote_run_id);
+                }
+                store::save(tx, &row)?;
+                return Ok(WorkAfter::CancelRemote(
+                    row.run_id.clone(),
+                    row.engine.clone(),
+                    advance.token.clone(),
+                ));
             }
             let mut data = store::data(tx, run_id)?;
             let sent: Option<ReqReceipt> = row
@@ -721,7 +790,10 @@ impl Workflows {
                     let wait_id = w.wait_id.clone();
                     let kind = w.kind.clone();
                     row.wait = Some(w);
-                    let automated = row.stage == APPROVE
+                    // A server run's wait is answered by the person only: automation approves
+                    // local runs, never a Tamma AI wait.
+                    let automated = row.engine == "local"
+                        && row.stage == APPROVE
                         && crate::policy::decide(tx, &DocumentTypeKey::AcceptanceCriteria.action_key())?.automated;
                     if fresh {
                         event(tx, "REQUIREMENTS.RUN.WAITING", &row, json!({"waitId": wait_id, "kind": kind, "questions": questions, "automated": automated}))?;
@@ -824,15 +896,23 @@ impl Workflows {
                     tracing::warn!(workflow_id = %work, error = %e, "released work failed to drive");
                 }
             }
-            WorkAfter::CancelRemote(engine, token) => {
+            WorkAfter::CancelRemote(run_id, engine, token) => {
+                // A cancelled run keeps its token until the server confirms the end, so a
+                // cancel that did not reach the server is sent again on the next resume.
                 match self
                     .requirements_backend(&engine)
                     .and_then(|b| b.cancel(&token))
                 {
-                    Ok(_) => {}
-                    Err(e) => {
-                        tracing::warn!(error = %e, "could not end a cancelled run on the server")
+                    Ok(_) => {
+                        if let Err(e) = self.tx(|tx| store::forget_token(tx, &run_id, &token)) {
+                            tracing::warn!(run_id = %run_id, error = %e, "could not record the server's end");
+                        }
                     }
+                    Err(e) => tracing::warn!(
+                        run_id = %run_id,
+                        code = e.stable_code().unwrap_or("unknown"),
+                        "could not end a cancelled run on the server; trying again on resume"
+                    ),
                 }
             }
             WorkAfter::Cancel(work, reason) => {
@@ -1064,27 +1144,19 @@ impl Workflows {
     }
 
     fn requirements_cancel_run(&self, run_id: &str, by: &str, with_reason: bool) -> Result<()> {
-        let row = self.read(|c| store::load(c, run_id))?;
-        if row.status != status::ACTIVE {
-            return Ok(());
-        }
-        // The server ends its run too (`halt: cancelled`); offline, it expires on its own.
-        if let Some(token) = row.bookmark_token.as_deref() {
-            match self.requirements_backend(&row.engine) {
-                Ok(b) => {
-                    if let Err(e) = b.cancel(token) {
-                        tracing::warn!(run_id, error = %e, "server cancel failed; cancelled here");
-                    }
-                }
-                Err(e) => tracing::warn!(run_id, error = %e, "cancelled here only"),
-            }
-        }
         let now_ms = self.now_ms();
+        let mut remote = None;
         let after = self.tx(|tx| {
             let mut row = store::load(tx, run_id)?;
             if row.status != status::ACTIVE {
                 return Ok(WorkAfter::Nothing);
             }
+            // The server ends its run too (`halt: cancelled`), after this commits; the token
+            // stays until it confirms (see `WorkAfter::CancelRemote`).
+            remote = row
+                .bookmark_token
+                .clone()
+                .map(|t| WorkAfter::CancelRemote(row.run_id.clone(), row.engine.clone(), t));
             row.status = status::CANCELLED.into();
             row.phase = phase::DONE.into();
             row.waiting_for = "none".into();
@@ -1105,6 +1177,9 @@ impl Workflows {
                 None => WorkAfter::Nothing,
             })
         })?;
+        if let Some(remote) = remote {
+            self.requirements_after(remote);
+        }
         self.requirements_after(after);
         Ok(())
     }
@@ -1137,6 +1212,13 @@ impl Workflows {
         })?;
         let on_brain: Vec<&RequirementsRunRow> =
             open.iter().filter(|r| r.engine != "local").collect();
+        // Cancels that did not reach the server yet (offline, or a token the server had
+        // already moved past): send them again, even when nothing here is open any more.
+        for r in self.read(store::cancel_pending)? {
+            if let Some(token) = r.bookmark_token.clone() {
+                self.requirements_after(WorkAfter::CancelRemote(r.run_id, r.engine, token));
+            }
+        }
         let mut ended = Vec::new();
         if !on_brain.is_empty() {
             let wire_thread = p.thread_id.as_ref().and_then(|_| {
@@ -1149,11 +1231,14 @@ impl Workflows {
                             .all(|r| r.wire_thread_id == on_brain[0].wire_thread_id)
                     })
             });
-            let server = self
-                .requirements_backend("brain")
+            let backend = self.requirements_backend("brain");
+            let server = backend
+                .as_ref()
+                .map_err(Clone::clone)
                 .and_then(|b| b.active(wire_thread.as_deref()));
             match server {
                 Ok(Some(active)) => {
+                    let mut missing = Vec::new();
                     for row in on_brain {
                         let found = row
                             .remote_run_id
@@ -1162,12 +1247,24 @@ impl Workflows {
                         match found {
                             Some(a) => self.requirements_reconcile(row, a)?,
                             None if row.remote_run_id.is_some() && row.phase == phase::HUMAN => {
-                                ended.push((
-                                    row.run_id.clone(),
-                                    row.wait.as_ref().map(|w| w.wait_id.clone()),
-                                ));
+                                missing.push(row);
                             }
                             None => {}
+                        }
+                    }
+                    // A device-wide list is bounded, so a run missing from it may only have
+                    // been left out: ask for its own thread before ending anything.
+                    for row in missing {
+                        let gone = wire_thread.is_some()
+                            || matches!(
+                                backend.as_ref().map(|b| b.active(Some(&row.wire_thread_id))),
+                                Ok(Ok(Some(list))) if !list.iter().any(|a| Some(a.remote_run_id.as_str()) == row.remote_run_id.as_deref())
+                            );
+                        if gone {
+                            ended.push((
+                                row.run_id.clone(),
+                                row.wait.as_ref().map(|w| w.wait_id.clone()),
+                            ));
                         }
                     }
                     // Runs ended here whose server run is still open (a cancel that did not
@@ -1176,13 +1273,18 @@ impl Workflows {
                         let stale = self.read(|c| store::by_remote(c, &a.remote_run_id))?;
                         if let Some(r) = stale.filter(|r| r.status != status::ACTIVE) {
                             if let Some(token) = r.bookmark_token.clone() {
-                                self.requirements_after(WorkAfter::CancelRemote(r.engine, token));
+                                self.requirements_after(WorkAfter::CancelRemote(
+                                    r.run_id, r.engine, token,
+                                ));
                             }
                         }
                     }
                 }
                 Ok(None) => {}
-                Err(e) => tracing::warn!(error = %e, "could not list the server's open runs"),
+                Err(e) => tracing::warn!(
+                    code = e.stable_code().unwrap_or("unknown"),
+                    "could not list the server's open runs"
+                ),
             }
         }
         let mut gone = Vec::new();
@@ -1219,16 +1321,14 @@ impl Workflows {
             {
                 return Ok(());
             }
-            let data = store::data(tx, &row.run_id)?;
             let held = r.wait.as_ref().map(|w| w.wait_id.clone());
             match (a.waiting_for.as_str(), &a.wait) {
                 ("human", Some(w))
                     if r.phase == phase::HUMAN && held.as_deref() == Some(w.wait_id.as_str()) =>
                 {
-                    let mut w = w.clone();
-                    overlay_local_wording(&mut w.questions, &data.questions);
+                    // The same wait: the copy kept from its directive is complete (choices,
+                    // expiry, this computer's wording); the server's summary may not be.
                     r.stage = a.stage_id.clone();
-                    r.wait = Some(w);
                     r.round = a.round;
                 }
                 ("step", _) if r.phase == phase::STEP && r.stage == a.stage_id => {

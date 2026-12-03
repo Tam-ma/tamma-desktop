@@ -32,6 +32,7 @@ pub mod mock;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock_auth;
 pub mod protocol;
+pub mod requirements;
 pub mod scrub;
 pub mod service;
 pub mod store;
