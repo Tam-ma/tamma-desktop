@@ -304,3 +304,86 @@ fn each_account_carries_its_models_prices_from_the_price_table_never_guessed() {
     // No price: absent.
     assert!(prices.get("my-own-model").is_none(), "{prices}");
 }
+
+fn add_with_default(
+    factory: &ScriptedFactory,
+    hub: &Arc<ProviderHub>,
+    id: &str,
+    driver: &str,
+    models: &[&str],
+    default: &str,
+) {
+    factory
+        .account(id)
+        .set_models(Ok(models.iter().map(|m| (*m).to_owned()).collect()));
+    hub.register(spec(json!({
+        "instance_id": id, "driver": driver, "account": id, "account_home": "isolated",
+        "billing": "subscription", "models": models
+    })))
+    .unwrap();
+    hub.models_refresh(id).unwrap();
+    hub.update(spec(json!({"instance_id": id, "default_model": default})))
+        .unwrap();
+}
+
+/// Nothing fits the developer, so it falls back to the first signed-in account on its
+/// default model; the reviewer is still checked against that developer.
+#[test]
+fn the_reviewer_differs_from_a_developer_that_fell_back_to_the_signed_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub) = open(dir.path());
+    add_with_default(
+        &factory,
+        &hub,
+        "claude",
+        "claude",
+        &["fable", "sonnet"],
+        "fable",
+    );
+    add(&factory, &hub, "codex", "codex", &["gpt-6.2-astra"]);
+    let v = view(&hub);
+    assert_eq!(
+        v["suggested_by_role"]["developer"]["specific"], false,
+        "{v}"
+    );
+    assert_eq!(first(&v, "developer"), ("claude".into(), String::new()));
+    assert_eq!(
+        first(&v, "reviewer"),
+        ("codex".into(), "gpt-6.2-astra".into()),
+        "{v}"
+    );
+    // The developer's own account and model (Claude on its default, Fable) never reviews.
+    assert!(!entries(&v, "reviewer").contains(&("claude".into(), "fable".into())));
+}
+
+/// A saved developer ranking is the developer the reviewer is suggested against.
+#[test]
+fn the_reviewer_suggestion_avoids_the_saved_developer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub) = open(dir.path());
+    add(&factory, &hub, "claude", "claude", &["opus", "fable"]);
+    add(
+        &factory,
+        &hub,
+        "codex",
+        "codex",
+        &["gpt-6.2-astra", "gpt-6.2-sol"],
+    );
+    let before = view(&hub);
+    assert_eq!(
+        first(&before, "reviewer"),
+        ("codex".into(), "gpt-6.2-astra".into())
+    );
+    hub.set_roles(spec(json!({"roles": [{"role": "developer", "entries": [
+        {"instance_id": "codex", "model": "gpt-6.2-astra"}
+    ]}]})))
+    .unwrap();
+    let v = view(&hub);
+    let reviewer = entries(&v, "reviewer");
+    assert!(
+        !reviewer.contains(&("codex".into(), "gpt-6.2-astra".into())),
+        "{reviewer:?}"
+    );
+    // Another vendor than the saved developer first.
+    assert_eq!(reviewer[0].0, "claude", "{reviewer:?}");
+}

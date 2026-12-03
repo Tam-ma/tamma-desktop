@@ -4430,10 +4430,32 @@ impl ProviderHub {
                 deny_roles: vec![],
             })
             .collect();
+        // The reviewer is suggested against the developer the person saved, when they did.
+        let saved_developer: Option<(ProviderInstance, String)> = {
+            let inner = self.lock();
+            inner
+                .state
+                .chains
+                .resolve_role_ranking(&RoutingRequest {
+                    role: WORK_ROLES
+                        .iter()
+                        .find(|w| w.id == "developer")
+                        .map(|w| w.routing_roles[0].to_owned()),
+                    ..base.clone()
+                })
+                .and_then(|c| c.entries.first())
+                .and_then(|e| {
+                    let account = inner.state.registry.get(&e.instance_id)?;
+                    Some((account.clone(), e.model.clone()))
+                })
+        };
         let by_role = crate::suggestions::suggest(
             crate::suggestions::SuggestionTable::shipped(),
             &accounts,
             &self.pricing,
+            saved_developer
+                .as_ref()
+                .map(|(account, model)| crate::suggestions::Developer { account, model }),
         );
         let inner = self.lock();
         let chains = &inner.state.chains;

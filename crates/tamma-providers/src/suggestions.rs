@@ -17,7 +17,10 @@
 //!   families (best fit first), then every other listed model, cheapest first.
 //! - The reviewer is ordered by the review-identity rule ([`crate::roles`]) against the
 //!   developer's first entry: a different vendor first, else a different model on another
-//!   account. The developer's own account and model is never suggested to review.
+//!   account. The developer's own account and model is never suggested to review. The
+//!   developer is the saved one when the person saved a developer ranking, else the suggested
+//!   one, else the signed-in fallback's first account on its default model. When nothing in
+//!   the table fits the reviewer, the signed-in accounts are ordered the same way.
 //! - A role nothing in the table matches gets no specific suggestion (empty `entries`); the
 //!   caller falls back to the signed-in order.
 //!
@@ -220,10 +223,6 @@ impl Candidate<'_> {
         }
     }
 
-    fn same_account(&self, other: &Candidate<'_>) -> bool {
-        self.account.instance_id.fold_key() == other.account.instance_id.fold_key()
-    }
-
     /// Cheaper first; an unknown price after every known one.
     fn price_key(&self) -> u64 {
         self.output
@@ -259,17 +258,59 @@ fn candidates<'a>(accounts: &'a [ProviderInstance], pricing: &Pricing) -> Vec<Ca
     out
 }
 
+/// The developer the reviewer is checked against: an account and the model it runs (empty:
+/// the account's default).
+#[derive(Debug, Clone, Copy)]
+pub struct Developer<'a> {
+    pub account: &'a ProviderInstance,
+    pub model: &'a str,
+}
+
+/// `model` as the price table names it (aliases resolved), the account's default for an
+/// empty model, else its normalized id: two spellings of one model compare equal.
+fn canonical(pricing: &Pricing, account: &ProviderInstance, model: &str) -> String {
+    let model = if model.trim().is_empty() {
+        account.default_model.as_deref().unwrap_or_default()
+    } else {
+        model
+    };
+    if model.trim().is_empty() {
+        return String::new();
+    }
+    pricing
+        .resolve(model)
+        .map_or_else(|| normalize_model(model), |p| p.model.to_ascii_lowercase())
+}
+
+/// Whether `account` on `model` is the developer's own account and model.
+fn is_developer(
+    pricing: &Pricing,
+    dev: &Developer<'_>,
+    account: &ProviderInstance,
+    model: &str,
+) -> bool {
+    account.instance_id.fold_key() == dev.account.instance_id.fold_key()
+        && canonical(pricing, account, model) == canonical(pricing, dev.account, dev.model)
+}
+
 /// Suggested rankings for every work role from `accounts` (signed in, in their preferred
-/// order). Roles the table does not match get an empty suggestion.
+/// order). Roles the table does not match get an empty suggestion, except the reviewer, which
+/// then gets the signed-in accounts ordered against the developer.
+///
+/// `saved_developer`: the first entry of the person's saved developer ranking, when there is
+/// one; the reviewer is checked against it instead of the suggested developer.
 pub fn suggest(
     table: &SuggestionTable,
     accounts: &[ProviderInstance],
     pricing: &Pricing,
+    saved_developer: Option<Developer<'_>>,
 ) -> BTreeMap<String, Suggestion> {
     let cands = candidates(accounts, pricing);
     // Roles placed on each account so far (by its signed-in rank).
     let mut load: HashMap<usize, usize> = HashMap::new();
-    let mut developer: Option<usize> = None;
+    // The suggested developer: its pick, else the signed-in fallback's first account on its
+    // default model (what the caller shows when nothing in the table fits).
+    let mut developer: Option<Developer<'_>> = None;
     let mut out = BTreeMap::new();
     let roles = ROLE_ORDER
         .iter()
@@ -286,21 +327,26 @@ pub fn suggest(
             continue;
         };
         let (mut order, any) = rank_role(table, rule, &cands, &load);
-        if role == "reviewer" {
-            if let Some(dev) = developer.map(|d| &cands[d]) {
-                // Never the developer's own account and model.
-                order.retain(|&i| {
-                    !(cands[i].same_account(dev) && cands[i].resolved == dev.resolved)
-                });
-                let author = [Author {
-                    account: dev.account,
-                    model: dev.model.clone(),
-                }];
-                order.sort_by_key(|&i| {
-                    let c = &cands[i];
-                    (class_of(c.account, &c.model, &author), c.same_account(dev))
-                });
-            }
+        let reviewer_of = (role == "reviewer")
+            .then(|| saved_developer.or(developer))
+            .flatten();
+        if let Some(dev) = &reviewer_of {
+            // Never the developer's own account and model.
+            order.retain(|&i| !is_developer(pricing, dev, cands[i].account, &cands[i].model));
+            let author = [Author {
+                account: dev.account,
+                model: dev.model.to_owned(),
+            }];
+            let same_account = |a: &ProviderInstance| {
+                a.instance_id.fold_key() == dev.account.instance_id.fold_key()
+            };
+            order.sort_by_key(|&i| {
+                let c = &cands[i];
+                (
+                    class_of(c.account, &c.model, &author),
+                    same_account(c.account),
+                )
+            });
         }
         let first = order.first().copied();
         let pick = first.and_then(|i| fit(table, rule, &cands[i]));
@@ -308,8 +354,24 @@ pub fn suggest(
             if pick.is_some() {
                 *load.entry(cands[i].rank).or_default() += 1;
                 if role == "developer" {
-                    developer = Some(i);
+                    developer = Some(Developer {
+                        account: cands[i].account,
+                        model: &cands[i].model,
+                    });
                 }
+            }
+        }
+        if role == "developer" && pick.is_none() {
+            developer = accounts
+                .first()
+                .map(|account| Developer { account, model: "" });
+        }
+        if order.is_empty() || !any {
+            if let Some(dev) = &reviewer_of {
+                // Nothing listed fits: the signed-in accounts on their defaults, ordered
+                // against the developer, never its own account and model while another exists.
+                out.insert(role.to_owned(), reviewer_fallback(pricing, accounts, dev));
+                continue;
             }
         }
         let suggestion = match pick {
@@ -336,6 +398,45 @@ pub fn suggest(
         out.insert(role.to_owned(), suggestion);
     }
     out
+}
+
+/// The reviewer's suggestion when no listed model is left: every signed-in account on its
+/// default model, a different vendor than the developer first, then another account of the
+/// developer's vendor. The developer's own account and model only when nothing else is
+/// signed in.
+fn reviewer_fallback(
+    pricing: &Pricing,
+    accounts: &[ProviderInstance],
+    dev: &Developer<'_>,
+) -> Suggestion {
+    let author = [Author {
+        account: dev.account,
+        model: dev.model.to_owned(),
+    }];
+    let mut order: Vec<(usize, &ProviderInstance)> = accounts.iter().enumerate().collect();
+    if order
+        .iter()
+        .any(|(_, a)| !is_developer(pricing, dev, a, ""))
+    {
+        order.retain(|(_, a)| !is_developer(pricing, dev, a, ""));
+    }
+    order.sort_by_key(|&(rank, a)| {
+        (
+            class_of(a, "", &author),
+            a.instance_id.fold_key() == dev.account.instance_id.fold_key(),
+            rank,
+        )
+    });
+    Suggestion {
+        entries: order
+            .into_iter()
+            .map(|(_, a)| SuggestedEntry {
+                instance_id: a.instance_id.to_string(),
+                model: String::new(),
+            })
+            .collect(),
+        ..Suggestion::default()
+    }
 }
 
 /// The role's family (its position in the role's list) that `c` belongs to.
@@ -442,6 +543,89 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn account(id: &str, driver: &str, models: &[&str], default: Option<&str>) -> ProviderInstance {
+        let mut reg = crate::registry::Registry::default();
+        let mut inst = reg
+            .create(
+                crate::registry::InstanceSpec {
+                    instance_id: id.into(),
+                    driver: driver.into(),
+                    ..crate::registry::InstanceSpec::default()
+                },
+                0,
+            )
+            .unwrap()
+            .clone();
+        inst.models = models.iter().map(|m| (*m).to_owned()).collect();
+        inst.default_model = default.map(str::to_owned);
+        inst
+    }
+
+    fn pairs(s: &Suggestion) -> Vec<(&str, &str)> {
+        s.entries
+            .iter()
+            .map(|e| (e.instance_id.as_str(), e.model.as_str()))
+            .collect()
+    }
+
+    /// The developer takes the only listed model, so none is left for the reviewer: the
+    /// signed-in accounts follow, another vendor first, never the developer's own.
+    #[test]
+    fn a_reviewer_with_no_listed_model_left_falls_back_to_another_vendor_first() {
+        let accounts = [
+            account("claude", "claude", &["opus"], Some("opus")),
+            account("codex", "codex", &[], None),
+        ];
+        let out = suggest(
+            SuggestionTable::shipped(),
+            &accounts,
+            &Pricing::shipped(),
+            None,
+        );
+        assert_eq!(pairs(&out["developer"]), [("claude", "opus")]);
+        assert_eq!(pairs(&out["reviewer"]), [("codex", "")]);
+        assert_eq!(out["reviewer"].family, None);
+    }
+
+    /// With only the developer's account signed in, its default is all there is.
+    #[test]
+    fn a_lone_account_still_gets_a_reviewer_fallback() {
+        let accounts = [account("claude", "claude", &["opus"], Some("opus"))];
+        let out = suggest(
+            SuggestionTable::shipped(),
+            &accounts,
+            &Pricing::shipped(),
+            None,
+        );
+        assert_eq!(pairs(&out["reviewer"]), [("claude", "")]);
+    }
+
+    /// An alias of the saved developer's model is the same model: it never reviews.
+    #[test]
+    fn the_saved_developer_is_compared_after_aliases() {
+        let accounts = [
+            account("claude", "claude", &["claude-opus-5-5", "fable"], None),
+            account("claude-2", "claude", &["opus"], None),
+        ];
+        let saved = Developer {
+            account: &accounts[0],
+            model: "opus",
+        };
+        let out = suggest(
+            SuggestionTable::shipped(),
+            &accounts,
+            &Pricing::shipped(),
+            Some(saved),
+        );
+        let reviewer = pairs(&out["reviewer"]);
+        assert!(
+            !reviewer.contains(&("claude", "claude-opus-5-5")),
+            "{reviewer:?}"
+        );
+        // A different model before the same model on another account.
+        assert_eq!(reviewer[0], ("claude", "fable"), "{reviewer:?}");
     }
 
     #[test]
