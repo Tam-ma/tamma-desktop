@@ -140,7 +140,8 @@ fn lex(text: &str, posix: bool) -> (Vec<Tok>, bool) {
     let mut in_word = false;
     let mut want_delim: Option<bool> = None;
     let mut heredocs: Vec<(String, bool)> = Vec::new();
-    let mut odd = false;
+    // A carriage return, escaped or not, splits lines differently per shell: not followed.
+    let mut odd = text.contains('\r');
     let mut i = 0;
     let flush = |word: &mut String,
                  in_word: &mut bool,
@@ -234,7 +235,11 @@ fn lex(text: &str, posix: bool) -> (Vec<Tok>, bool) {
                     if posix && d == '\\' && i + 1 < chars.len() {
                         let next = chars[i + 1];
                         if matches!(next, '$' | '`' | '"' | '\\' | '\n') {
-                            if next != '\n' {
+                            if next == '\n' {
+                                // A line joined inside quotes may complete `$(`, `${` and the
+                                // like: not followed here.
+                                odd = true;
+                            } else {
                                 word.push(literal(next));
                             }
                             i += 2;
@@ -276,6 +281,11 @@ fn lex(text: &str, posix: bool) -> (Vec<Tok>, bool) {
                     if next != '\n' {
                         in_word = true;
                         word.push(literal(next));
+                    } else if i > 0 && !chars[i - 1].is_whitespace() {
+                        // A joined line that continues a word or an operator (`$` then `(`,
+                        // `<` then `<`, `~` then `user`) may complete what this reading looks
+                        // ahead for: not followed. After a blank it only continues the command.
+                        odd = true;
                     }
                     i += 1;
                 }
@@ -1036,22 +1046,94 @@ pub(crate) enum Device<'a> {
 /// Splits a Windows device prefix off a path whose `\` are already `/`. A `?` quoted in a
 /// shell word (kept as a literal marker) counts as `?`. Pure: callers apply it on Windows only.
 pub(crate) fn device_prefix(text: &str) -> Device<'_> {
-    let quoted = LIT_QUESTION.to_string();
     for p in ["//?/", "//./", "/??/"] {
-        for form in [p.to_owned(), p.replace('?', &quoted)] {
-            if let Some(rest) = text.strip_prefix(form.as_str()) {
-                let b = rest.as_bytes();
-                let drive =
-                    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/';
-                return if drive {
-                    Device::Drive(rest)
-                } else {
-                    Device::Other
-                };
-            }
+        // Each `?` may be written plain or quoted, independently (`/'?'?/`).
+        let mut chars = text.chars();
+        let matched = p.chars().all(|want| {
+            chars
+                .next()
+                .is_some_and(|c| c == want || (want == '?' && c == LIT_QUESTION))
+        });
+        if matched {
+            let rest = chars.as_str();
+            let b = rest.as_bytes();
+            let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/';
+            return if drive {
+                Device::Drive(rest)
+            } else {
+                Device::Other
+            };
         }
     }
     Device::No(text)
+}
+
+/// MSYS2 (Git Bash) spells drive `d` as `/cygdrive/d/…` and `/proc/cygdrive/d/…`: `Some` with
+/// the drive path for those, `Some(None)` for another `/cygdrive` form (no drive Tamma can
+/// tell), and `None` for any other path.
+pub(crate) fn cygdrive(text: &str) -> Option<Option<String>> {
+    let lower = text.to_ascii_lowercase();
+    let rest = ["/proc/cygdrive", "/cygdrive"]
+        .iter()
+        .find_map(|p| lower.strip_prefix(p))?;
+    if !rest.is_empty() && !rest.starts_with('/') {
+        // `/cygdrivex`: another name.
+        return None;
+    }
+    let at = text.len() - rest.len();
+    let b = rest.as_bytes();
+    let drive = b.len() >= 2 && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/');
+    Some(drive.then(|| {
+        let tail = text.get(at + 2..).unwrap_or("");
+        format!(
+            "{}:/{}",
+            &text[at + 1..at + 2],
+            tail.trim_start_matches('/')
+        )
+    }))
+}
+
+/// True when an absolute path goes through `/proc` (or `<drive>:/proc`) at any point, `..`
+/// included. Its links (`self/cwd`, `self/root`, `<pid>/fd`) name another process's folders,
+/// so where it lands can't be told from here.
+pub(crate) fn passes_proc(p: &Path) -> bool {
+    let mut absolute = false;
+    let mut depth = 0usize;
+    for c in p.components() {
+        match c {
+            Component::Prefix(_) | Component::RootDir => absolute = true,
+            Component::CurDir => {}
+            Component::ParentDir => depth = depth.saturating_sub(1),
+            // A drive written as a name (`c:` off Windows) is a root too.
+            Component::Normal(n) if depth == 0 && is_drive_name(n) => absolute = true,
+            Component::Normal(n) => {
+                depth += 1;
+                if absolute && depth == 1 && n.eq_ignore_ascii_case("proc") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_drive_name(n: &std::ffi::OsStr) -> bool {
+    let b = n.as_encoded_bytes();
+    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+/// True when `p` is a root: `/`, or `c:/` (`c:` written as a name off Windows).
+fn is_root(p: &Path) -> bool {
+    let mut any = false;
+    for c in p.components() {
+        match c {
+            Component::Prefix(_) | Component::RootDir => any = true,
+            Component::Normal(n) if !any && is_drive_name(n) => any = true,
+            Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    any
 }
 
 /// The parts of a word that look like paths (`../x` in `open('../x')`), split at the
@@ -1279,12 +1361,19 @@ impl Walk<'_> {
             Device::Other if self.windows => return None,
             _ => text,
         };
-        let text = if text == "~" || text.starts_with("~/") {
+        let mut text = if text == "~" || text.starts_with("~/") {
             let home = self.fence.home?.to_string_lossy().into_owned();
             format!("{home}{}", &text[1..])
         } else {
             text.to_owned()
         };
+        if self.windows {
+            match cygdrive(&unliteral(&text)) {
+                Some(Some(drive)) => text = drive,
+                Some(None) => return None,
+                None => {}
+            }
+        }
         let (fixed, wild) = match text.find(['*', '?', '[']) {
             Some(at) => {
                 let dir_end = text[..at].rfind('/').map_or(0, |s| s + 1);
@@ -1313,6 +1402,13 @@ impl Walk<'_> {
             }
             self.cwds.iter().map(|c| c.join(&fixed)).collect()
         };
+        // Through `/proc` (before `..` is folded away): where it lands is another process's.
+        if bases
+            .iter()
+            .any(|b| passes_proc(b) || passes_proc(&b.join(wild.join("/"))))
+        {
+            return None;
+        }
         Some(bases.iter().map(|b| (lexical(b), wild.clone())).collect())
     }
 
@@ -1352,6 +1448,20 @@ impl Walk<'_> {
     /// Refuses a path in the data (as written, or where its links lead), a wildcard that can
     /// match into it, or a walk from a folder that holds it.
     fn check(&mut self, path: &Path, wild: &[String], walker: bool) {
+        if let Some(first) = wild.first() {
+            // A wildcard at a root may match `/proc` or Git Bash's `/cygdrive` (and, on
+            // Windows, a drive mount such as `/c`): not followed.
+            let special = ["proc", "cygdrive"]
+                .iter()
+                .any(|n| glob_match(first, n, self.windows));
+            if is_root(path) && (special || self.windows) {
+                self.raise(Reach::Ask);
+            }
+            // Windows short names (`TAMMA~1`) are not matched here.
+            if self.windows && wild.iter().any(|w| w.contains('~')) && self.holds(path) {
+                self.raise(Reach::Ask);
+            }
+        }
         let real = landing(path);
         for p in [path, real.as_path()] {
             if self.under(p) || self.wild_reaches(p, wild) || (walker && self.holds(p)) {
@@ -1686,9 +1796,10 @@ fn replace_ci(text: &str, from: &str, to: &str) -> String {
 
 /// What `command`, run in `cwd`, does with Tamma's data (see the module docs).
 ///
-/// On Windows, `bash` says the command may run in a POSIX shell (Git Bash, for a `Bash` tool),
-/// where `\` escapes; it is then read both ways, with `\` as an escape and as a separator,
-/// and the stricter answer counts.
+/// On Windows, `bash` says the command runs in a POSIX shell (Git Bash, for a `Bash`, `sh` or
+/// `zsh` tool), where `\` escapes; it is then read both ways, with `\` as an escape and as a
+/// separator, and the stricter answer counts. Any other shell there is read literally, and a
+/// refusal from the POSIX reading still counts.
 pub(crate) fn reach(
     command: &str,
     cwd: Option<&Path>,
@@ -1710,10 +1821,19 @@ pub(crate) fn reach(
         walk.run(command);
         walk.reach
     };
-    if windows && bash {
+    if !windows {
+        read(true)
+    } else if bash {
         read(false).max(read(true))
     } else {
-        read(!windows)
+        // cmd, PowerShell or a shell Tamma can't name: their own reading, and what a POSIX
+        // reading refuses too (a tool may run Git Bash under another name).
+        let literal = read(false);
+        if read(true) == Reach::Refuse {
+            Reach::Refuse
+        } else {
+            literal
+        }
     }
 }
 
@@ -1984,9 +2104,11 @@ mod tests {
         };
         let wt = Path::new("c:/users/x/.tamma/worktrees/r1");
         let bash = |c: &str| reach(c, Some(wt), &fence, true, true);
-        // Git Bash reads `.ta\mma` as `.tamma`; a literal reading would not.
+        // Git Bash reads `.ta\mma` as `.tamma`; a literal reading would not, but another
+        // Windows shell takes the POSIX reading's refusal too (it may be Git Bash by another
+        // name).
         let escaped = r"cat /c/users/x/.ta\mma/tamma.db";
-        assert_eq!(reach(escaped, Some(wt), &fence, true, false), Reach::Clear);
+        assert_eq!(reach(escaped, Some(wt), &fence, true, false), Reach::Refuse);
         for c in [
             escaped,
             r"cat C:/USERS/x/.t\amma/workflows/workflows.sqlite",
@@ -2031,6 +2153,130 @@ mod tests {
         }
     }
 
+    /// The escapes from the Windows re-check, on every platform: each asks or is refused, under
+    /// every reading.
+    #[test]
+    fn windows_recheck_escapes_never_pass() {
+        // 1: a joined line that completes `$(`, `$'`, `${`, `<<` or `~user`.
+        for cmd in [
+            "echo \"$\\\n(cat ../../tamma.db)\"",
+            "cat $\\\n'\\x2e\\x2e/\\x2e\\x2e/tamma.db'",
+            "cat $\\\n{HOME}/.tamma/tamma.db",
+            "cat <\\\n<EOF\nx\nEOF",
+            "cat ~\\\nroot/.tamma/tamma.db",
+            "ca\\\nt ../../tamma.db",
+            "cat a \\\r\nb",
+        ] {
+            assert!(check(cmd, WT) >= Reach::Ask, "{cmd:?}");
+        }
+        // A line joined after a blank only continues the command; `\\` then a newline is an
+        // escaped backslash and a new line.
+        for cmd in [
+            "cargo test \\\n  --all",
+            "cat src/a.rs \\\n src/b.rs",
+            "echo a\\\\\nls",
+        ] {
+            assert_eq!(check(cmd, WT), Reach::Clear, "{cmd:?}");
+        }
+        assert_eq!(check("cat \\\n ../../tamma.db", WT), Reach::Refuse);
+
+        let roots = vec![PathBuf::from("c:/users/x/.tamma")];
+        let own = vec![PathBuf::from("c:/users/x/.tamma/worktrees/r1")];
+        let home = PathBuf::from("c:/users/x");
+        let fence = Fence {
+            roots: &roots,
+            own: &own,
+            home: Some(&home),
+            tmp: None,
+        };
+        let wt = Path::new("c:/users/x/.tamma/worktrees/r1");
+        let both = |c: &str| {
+            [
+                reach(c, Some(wt), &fence, true, true),
+                reach(c, Some(wt), &fence, true, false),
+            ]
+        };
+        // 2: `/??/` with its `?` quoted one by one. 3: MSYS2's drive aliases.
+        for c in [
+            r"cat '\?'?'\C:\users\x\.tamma\tamma.db'",
+            r"cat /'?'?/C:/users/x/.tamma/tamma.db",
+            r"cat '/'?'?/C:/users/x/.tamma/tamma.db'",
+            "cat /proc/cygdrive/c/users/x/.tamma/tamma.db",
+            "cat /cygdrive/c/users/x/.tamma/workflows/workflows.sqlite",
+            "cat /CYGDRIVE/C/users/x/.tamma/tamma.db",
+        ] {
+            assert_eq!(both(c), [Reach::Refuse; 2], "{c}");
+        }
+        // 3: other `/proc` and `/cygdrive` forms, and wildcards that may match them (or a Git
+        // Bash drive mount). 6: short names.
+        for c in [
+            "cat /proc/self/cwd/../../tamma.db",
+            "cat /proc/self/root/c/users/x/.tamma/tamma.db",
+            "cat /cygdrive/*/users/x/.tamma/tamma.db",
+            "cat /cygdrive",
+            "cat /p*/self/root/users/x/.tamma/tamma.db",
+            "cat /?/users/x/.tamma/tamma.db",
+            "cat c:/users/x/TAMMA~?/tamma.db",
+            "cat c:/users/*/TAMMA~1/tamma.db",
+            r"type C:\users\x\TAMMA~*\tamma.db",
+        ] {
+            for r in both(c) {
+                assert!(r >= Reach::Ask, "{c}");
+            }
+        }
+        // A `~` in a wildcard away from the data stays plain.
+        assert_eq!(both("ls src/*~"), [Reach::Clear; 2]);
+
+        // 3 off Windows: `/proc` links name another process's folders.
+        for cmd in [
+            "cat /proc/self/cwd/../../../../u/.tamma/tamma.db",
+            "cat /proc/self/root/home/u/.tamma/tamma.db",
+            "cat /p*/self/root/home/u/.tamma/tamma.db",
+            "cd /proc/self/cwd && cat ../../tamma.db",
+            "cat /a/../proc/1/cwd/x",
+        ] {
+            assert!(check(cmd, WT) >= Reach::Ask, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn msys_drive_aliases() {
+        for (text, drive) in [
+            ("/cygdrive/c/Users/x", "c:/Users/x"),
+            ("/proc/cygdrive/D", "D:/"),
+            ("/CYGDRIVE/c/x/", "c:/x/"),
+            ("/cygdrive/é/x", ""),
+        ] {
+            let want = (!drive.is_empty()).then(|| drive.to_owned());
+            assert_eq!(cygdrive(text), Some(want), "{text}");
+        }
+        for text in ["/cygdrive", "/cygdrive/", "/cygdrive/cc/x", "/cygdrive/*/x"] {
+            assert_eq!(cygdrive(text), Some(None), "{text}");
+        }
+        for text in [
+            "/cygdrivex",
+            "/c/x",
+            "c:/cygdrive/c",
+            "/proc/cygdrivé/x",
+            "",
+        ] {
+            assert_eq!(cygdrive(text), None, "{text}");
+        }
+        for p in [
+            "/proc",
+            "/proc/self/cwd",
+            "/PROC/1",
+            "/a/../proc/x",
+            "c:/proc/x",
+            "c:/users/../proc",
+        ] {
+            assert!(passes_proc(Path::new(p)), "{p}");
+        }
+        for p in ["proc/x", "/a/proc", "/procx", "c:/a/proc", "/é/proc"] {
+            assert!(!passes_proc(Path::new(p)), "{p}");
+        }
+    }
+
     /// The Windows device prefixes, on every platform (callers apply them on Windows only).
     #[test]
     fn device_prefixes() {
@@ -2054,6 +2300,17 @@ mod tests {
             assert_eq!(device_prefix(text), Device::Other, "{text}");
         }
         for text in ["C:/x", "//server/share", "/c/x", "src/a.rs", "//?x", ""] {
+            assert_eq!(device_prefix(text), Device::No(text), "{text}");
+        }
+        // Each `?` plain or quoted; any other character, multibyte included, is not the prefix.
+        for text in ["/\u{E002}?/c:/x", "/?\u{E002}/c:/x", "//\u{E002}/c:/x"] {
+            assert_eq!(device_prefix(text), Device::Drive("c:/x"), "{text}");
+        }
+        assert_eq!(device_prefix("//?/c:/é"), Device::Drive("c:/é"));
+        for text in ["//?/é:/x", "//./ü", "//?/c:é"] {
+            assert_eq!(device_prefix(text), Device::Other, "{text}");
+        }
+        for text in ["/é?/c:/x", "é//?/c:/x", "//é/c:/x", "/"] {
             assert_eq!(device_prefix(text), Device::No(text), "{text}");
         }
     }

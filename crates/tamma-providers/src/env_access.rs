@@ -234,6 +234,11 @@ fn push_words(text: &str, out: &mut Vec<String>) {
             )
     });
     for word in words.filter(|w| !w.is_empty()) {
+        // `//?/c:/x`: the drive path behind a device prefix, before `:` splits it (no such
+        // word names a path off Windows, so it is pushed everywhere).
+        if let Device::Drive(rest) = shell_reach::device_prefix(word) {
+            out.push(rest.to_owned());
+        }
         let parts: Vec<&str> = word.split(':').collect();
         out.extend(
             parts
@@ -277,6 +282,13 @@ fn word_path(word: &str, home: Option<&Path>) -> Option<PathBuf> {
         Device::Other if cfg!(windows) => return None,
         _ => word,
     };
+    // Git Bash's `/cygdrive/c/x` and `/proc/cygdrive/c/x` are `c:/x`.
+    let mapped = match shell_reach::cygdrive(word) {
+        Some(Some(drive)) if cfg!(windows) => Some(drive),
+        Some(None) if cfg!(windows) => return None,
+        _ => None,
+    };
+    let word = mapped.as_deref().unwrap_or(word);
     let spelling = HOME_SPELLINGS
         .iter()
         .find(|s| word == **s || word.strip_prefix(**s).is_some_and(|r| r.starts_with('/')));
@@ -381,8 +393,7 @@ pub(crate) fn state_root_reach(
             tmp: tmp.as_deref(),
         };
         let cwd = place.cwd.or(place.project);
-        // Claude's and OpenCode's `Bash` run Git Bash on Windows.
-        let bash = req.tool_name.eq_ignore_ascii_case("bash");
+        let bash = posix_shell_tool(&req.tool_name);
         reach = shell_reach::reach(&command, cwd, &fence, cfg!(windows), bash);
         if reach == Reach::Refuse {
             return reach;
@@ -434,6 +445,8 @@ pub(crate) fn state_root_reach(
             forms.unwrap_or_default()
         })
         .collect();
+    // A path through `/proc` lands in another process's folders: a person decides.
+    let through_proc = std::cell::Cell::new(false);
     let refused = forms.iter().any(|raw| {
         // A wildcard part with `..` in it may climb anywhere.
         let wild = &raw[literal_part(raw).len()..];
@@ -457,6 +470,9 @@ pub(crate) fn state_root_reach(
                 }
             }
         };
+        if shell_reach::passes_proc(&p) || shell_reach::passes_proc(&p.join(wild)) {
+            through_proc.set(true);
+        }
         let targets = [fold(&lexical(&p)), fold(&landing(&p))];
         if targets.iter().any(|t| labels.contains(t)) {
             return true;
@@ -475,11 +491,20 @@ pub(crate) fn state_root_reach(
     });
     if refused {
         Reach::Refuse
-    } else if unresolved {
+    } else if unresolved || through_proc.get() {
         reach.max(Reach::Ask)
     } else {
         reach
     }
+}
+
+/// A shell tool that runs a POSIX shell on Windows (Git Bash): Claude's and OpenCode's `Bash`,
+/// and `sh` or `zsh`. Any other shell tool there is read as cmd or PowerShell, and still takes
+/// a POSIX reading's refusal.
+fn posix_shell_tool(name: &str) -> bool {
+    ["bash", "sh", "zsh"]
+        .iter()
+        .any(|n| name.eq_ignore_ascii_case(n))
 }
 
 /// The temporary folder a shell command sees: `TMPDIR` (`TEMP` or `TMP` on Windows), which the
@@ -508,6 +533,12 @@ fn tool_path(raw: &str, windows: bool, base: Option<&Path>) -> Option<Vec<String
         Device::Drive(rest) => s = rest.to_owned(),
         Device::Other => return None,
         Device::No(_) => {}
+    }
+    // Git Bash's `/cygdrive/c/x` and `/proc/cygdrive/c/x` are `c:/x`.
+    match shell_reach::cygdrive(&s) {
+        Some(Some(drive)) => s = drive,
+        Some(None) => return None,
+        None => {}
     }
     let b = s.as_bytes();
     if drive_path(&s) || (b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':') {
@@ -1146,6 +1177,31 @@ mod tests {
         }
         assert_eq!(tool_path(r"\home\x", true, None), None);
         assert_eq!(tool_path(r"\\?\x", false, None), one(r"\\?\x"));
+    }
+
+    /// A device-prefixed path is split at its drive's `:` like any word; its drive path is
+    /// kept whole too, so the text check sees `c:/…` (a heredoc body or comment included).
+    #[test]
+    fn device_prefixed_words_keep_their_drive_path() {
+        let words = command_words("cat <<x\ntype //?/C:/USERS/x/.tamma/tamma.db\nx");
+        assert!(
+            words.iter().any(|w| w == "c:/users/x/.tamma/tamma.db"),
+            "{words:?}"
+        );
+        let roots = [PathBuf::from("c:/users/x/.tamma")];
+        assert!(names_state_root(&words, &roots, &[], None));
+        let plain = command_words("type //?/c:/users/x/src/a.rs");
+        assert!(!names_state_root(&plain, &roots, &[], None));
+    }
+
+    #[test]
+    fn posix_shell_tools() {
+        for name in ["Bash", "bash", "sh", "ZSH"] {
+            assert!(posix_shell_tool(name), "{name}");
+        }
+        for name in ["shell", "execute", "powershell", "cmd", "Run sh on the box"] {
+            assert!(!posix_shell_tool(name), "{name}");
+        }
     }
 
     /// `std::fs::canonicalize` spells a Windows folder `\\?\C:\…`. A read root or state root

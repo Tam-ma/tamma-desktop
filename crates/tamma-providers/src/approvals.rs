@@ -2166,13 +2166,21 @@ mod tests {
     #[test]
     fn unquoted_backslash_paths_are_not_reads() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
+        let root = &tamma_core::paths::canonicalize(dir.path()).unwrap();
         let policy = ReadPolicy::default();
+        std::fs::create_dir_all(root.join("src/x")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "").unwrap();
+        // The same reads, written so a POSIX shell reads them as paths, are in scope.
+        for cmd in ["ls src/x", "cat src/a.rs"] {
+            assert!(policy.allows_shell(root, root, cmd, true), "{cmd}");
+        }
         for cmd in [
             r"cat \\?\C:\Users\x\.tamma\workflows\runs\r1\evidence\checks.txt",
             r"cat C:\Users\x\src\a.rs",
             r"ls src\x",
+            r"cat src\a.rs",
         ] {
+            assert!(command_list(cmd, true).is_none(), "{cmd}");
             assert!(!policy.allows_shell(root, root, cmd, true), "{cmd}");
         }
     }
