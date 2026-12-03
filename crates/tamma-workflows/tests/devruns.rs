@@ -848,3 +848,128 @@ fn requirements_that_mark_the_cause_unknown_start_a_debug_run() {
     assert_eq!(runs[0]["kind"], "debug");
     assert_eq!(runs[0]["work_workflow_id"], work);
 }
+
+fn start_spec(f: &Fx, kind: Kind, test_command: Option<Vec<String>>) -> DevStart {
+    DevStart {
+        kind,
+        project_id: "proj".into(),
+        thread_id: None,
+        work_workflow_id: "wf-none".into(),
+        work_stage: "implement/devrun".into(),
+        parent_run_id: None,
+        request: "Greet the admin.".into(),
+        labels: vec!["tamma:feature".into()],
+        worktree: f.repo.clone(),
+        origin: "chat".into(),
+        request_id: None,
+        test_command,
+        lint_command: None,
+        base_oid: None,
+    }
+}
+
+#[test]
+fn a_stage_attempt_starts_one_run_and_a_hand_off_only_while_its_run_waits() {
+    let f = fx();
+    let wf = f.open();
+    // A retry of the same attempt (say after a crash before the work run recorded the id)
+    // reuses the run instead of starting a second one in the same checkout.
+    let spec = start_spec(&f, Kind::Coding, Some(vec!["cargo".into(), "test".into()]));
+    let first = wf.devrun_start(&spec).unwrap();
+    let again = wf.devrun_start(&spec).unwrap();
+    assert_eq!(first, again);
+    assert_eq!(devruns(&wf).len(), 1);
+    // A hand-off for a coding run that is not waiting for one does not start.
+    let handoff = DevStart {
+        kind: Kind::Debug,
+        parent_run_id: Some(first.clone()),
+        request_id: Some("w-1".into()),
+        ..spec.clone()
+    };
+    let err = wf.devrun_start(&handoff).unwrap_err();
+    assert_eq!(err.stable_code(), Some("DEVRUN.HANDOFF.STALE"));
+    assert_eq!(devruns(&wf).len(), 1);
+}
+
+#[test]
+fn cancelling_stops_the_running_turn_and_records_nothing_after_it() {
+    let f = fx();
+    let wf = Arc::new(f.open());
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design notes.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    f.agent.hold(coding::DESIGN);
+    let id = wf
+        .devrun_start(&start_spec(
+            &f,
+            Kind::Coding,
+            Some(vec!["cargo".into(), "test".into()]),
+        ))
+        .unwrap();
+    let driver = {
+        let (wf, id) = (wf.clone(), id.clone());
+        std::thread::spawn(move || wf.devrun_drive(&id))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !f.agent.holding() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the turn never started"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    wf.devruns_cancel(json!({"run_id": id}), "local:test")
+        .unwrap();
+    // The turn is told to stop at once.
+    assert_eq!(f.agent.cancelled(), [("wf-none".to_owned(), Kind::Coding)]);
+    f.agent.release();
+    assert_eq!(driver.join().unwrap().unwrap(), "cancelled");
+    // The reply that came after the cancel is not measured or kept.
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "cancelled");
+    assert!(r["documents"].as_array().unwrap().is_empty(), "{r}");
+    assert!(f.runner.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_debug_fix_without_a_test_command_is_blocked_not_taken_on_the_models_word() {
+    let f = fx();
+    let wf = f.open();
+    script_debug_hunt(&f.agent, "Root cause: greet upper-cases its output.");
+    let mut spec = start_spec(&f, Kind::Debug, None);
+    spec.labels = vec!["bug".into()];
+    let id = wf.devrun_start(&spec).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    // The fix's reply claims nothing it can prove: no test ran here, so it escalates.
+    assert_eq!(r["status"], "escalated", "{r}");
+    assert_eq!(r["outcome_code"], "blocked", "{r}");
+    assert!(f.agent.calls().iter().all(|c| c.stage != debug::VERIFY));
+}
+
+#[test]
+fn a_stale_receipt_is_marked_and_the_step_is_not_run_again() {
+    use tamma_workflows::devruns::{DevBackend, LocalBackend, StepReceipt};
+    let b = LocalBackend {
+        kind: Kind::Coding,
+        wait_secs: 60,
+    };
+    let ctx = tamma_workflows::requirements::RunContext {
+        device_id: "d-1".into(),
+        thread_id: "t-1".into(),
+        project_id: None,
+        request_id: None,
+        origin: "chat".into(),
+    };
+    let started = b.start("cod-1", &ctx, &Default::default(), 0).unwrap();
+    assert!(!started.stale);
+    let receipt: StepReceipt = serde_json::from_value(json!({"status": "succeeded"})).unwrap();
+    // A receipt for a step the run is not at.
+    let stale = b
+        .next_step(&started.token, 7, coding::DESIGN, &receipt, 0)
+        .unwrap();
+    assert!(stale.stale);
+    assert_eq!(stale.token, started.token);
+}

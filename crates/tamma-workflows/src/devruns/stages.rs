@@ -57,6 +57,8 @@ pub struct DevReply {
 /// Runs a stage turn.
 pub trait DevAgent: Send + Sync + std::fmt::Debug {
     fn turn(&self, turn: &DevTurn) -> Result<DevReply, PortError>;
+    /// Stops the running turns of a work run's debug or coding runs (a cancelled run).
+    fn cancel_turns(&self, _workflow_id: &str, _kind: Kind) {}
 }
 
 /// No agent is bound: debug and coding runs do not start (the implement stage keeps its
@@ -85,11 +87,37 @@ pub struct ScriptedTurn {
 pub struct ScriptedDevAgent {
     queues: Mutex<BTreeMap<(String, String), VecDeque<ScriptedTurn>>>,
     calls: Mutex<Vec<DevTurn>>,
+    cancelled: Mutex<Vec<(String, Kind)>>,
+    /// Stages whose next turn waits for `release`, and whether one is waiting now.
+    held: Mutex<(Vec<String>, bool, bool)>,
+    released: std::sync::Condvar,
 }
 
 impl ScriptedDevAgent {
     pub fn new() -> Arc<Self> {
         Arc::new(ScriptedDevAgent::default())
+    }
+
+    /// The next turn of `stage` waits until [`ScriptedDevAgent::release`] (to test what
+    /// happens while a turn runs).
+    pub fn hold(&self, stage: &str) {
+        lock(&self.held).0.push(stage.to_owned());
+    }
+
+    /// Whether a held turn is waiting now.
+    pub fn holding(&self) -> bool {
+        lock(&self.held).1
+    }
+
+    /// Lets held turns go on.
+    pub fn release(&self) {
+        lock(&self.held).2 = true;
+        self.released.notify_all();
+    }
+
+    /// The turns stopped so far: (workflow id, kind).
+    pub fn cancelled(&self) -> Vec<(String, Kind)> {
+        lock(&self.cancelled).clone()
     }
 
     pub fn on(&self, kind: Kind, stage: &str, reply: Value) {
@@ -115,8 +143,26 @@ impl ScriptedDevAgent {
 }
 
 impl DevAgent for ScriptedDevAgent {
+    fn cancel_turns(&self, workflow_id: &str, kind: Kind) {
+        lock(&self.cancelled).push((workflow_id.to_owned(), kind));
+    }
+
     fn turn(&self, turn: &DevTurn) -> Result<DevReply, PortError> {
         lock(&self.calls).push(turn.clone());
+        {
+            let mut held = lock(&self.held);
+            if let Some(i) = held.0.iter().position(|s| *s == turn.stage) {
+                held.0.remove(i);
+                held.1 = true;
+                while !held.2 {
+                    held = self
+                        .released
+                        .wait(held)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                held.1 = false;
+            }
+        }
         let next = lock(&self.queues)
             .get_mut(&(turn.kind.as_str().to_owned(), turn.stage.clone()))
             .and_then(VecDeque::pop_front)
@@ -347,8 +393,6 @@ pub struct Parsed {
     pub facts: Facts,
     /// Intake questions in this computer's wording (the driver fingerprints them).
     pub questions: Vec<WireQuestion>,
-    /// What the model said about the tests (used only when the project has no test command).
-    pub claimed_tests_passed: Option<bool>,
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -402,7 +446,6 @@ pub fn read_reply(kind: Kind, stage: &str, round: u32, raw: &str, facts: &Facts)
     if let Some(b) = v["review_approved"].as_bool() {
         r.review_approved = Some(b);
     }
-    out.claimed_tests_passed = v["tests_passed"].as_bool();
     match kind {
         Kind::Debug => read_debug(stage, round, &v, &mut r, &mut out),
         Kind::Coding => read_coding(stage, &v, &mut r, &mut out),

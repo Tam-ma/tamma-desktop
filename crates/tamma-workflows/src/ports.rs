@@ -523,6 +523,11 @@ impl crate::requirements::stages::RequirementsModel for HubRequirements {
 /// routed by the stage (`implementer` for stages that edit), under the work run's approval
 /// policy. The prompt and the reply stay on this computer.
 impl crate::devruns::stages::DevAgent for HubAgent {
+    fn cancel_turns(&self, workflow_id: &str, kind: crate::devruns::Kind) {
+        self.turns
+            .cancel_sub_thread(workflow_id, &format!("{workflow_id}:{}", kind.as_str()));
+    }
+
     fn turn(
         &self,
         turn: &crate::devruns::stages::DevTurn,

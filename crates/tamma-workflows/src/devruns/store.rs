@@ -190,6 +190,26 @@ pub(crate) fn open_for_work(conn: &Connection, work_id: &str) -> Result<Vec<DevR
     Ok(rows)
 }
 
+/// The run a work run's stage started for one attempt (`work_stage` names the stage and the
+/// attempt), if it started one: a retry after a crash reuses it instead of starting another.
+pub(crate) fn for_work_stage(
+    conn: &Connection,
+    work_id: &str,
+    work_stage: &str,
+) -> Result<Option<DevRunRow>> {
+    use rusqlite::OptionalExtension;
+    Ok(conn
+        .query_row(
+            &format!(
+                "{SELECT} WHERE work_workflow_id = ?1 AND work_stage = ?2 AND parent_run_id IS NULL
+                 ORDER BY started_at_ms DESC, run_id DESC LIMIT 1"
+            ),
+            [work_id, work_stage],
+            row,
+        )
+        .optional()?)
+}
+
 /// The debug hand-offs of a coding run, newest first.
 pub(crate) fn children(conn: &Connection, parent: &str) -> Result<Vec<DevRunRow>> {
     let mut stmt = conn.prepare(&format!(
@@ -395,6 +415,9 @@ pub struct Facts {
     // --- coding ---
     #[serde(default)]
     pub baseline: Option<RunCounts>,
+    /// The failing tests the run before red names (local: test names from the project).
+    #[serde(default)]
+    pub baseline_failing: Option<Vec<String>>,
     #[serde(default)]
     pub baseline_step: u32,
     #[serde(default)]

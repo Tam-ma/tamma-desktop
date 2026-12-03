@@ -4340,7 +4340,8 @@ impl Workflows {
                     project_id: wf.project_id.clone(),
                     thread_id: None,
                     work_workflow_id: wf.workflow_id.clone(),
-                    work_stage: stage_id.to_owned(),
+                    // The stage and the attempt: a retry reuses the run this names.
+                    work_stage: format!("{stage_id}/{key}"),
                     parent_run_id: None,
                     request,
                     labels,

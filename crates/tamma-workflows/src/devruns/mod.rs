@@ -167,6 +167,9 @@ pub struct DevAdvance {
     pub decision: DevDecision,
     /// The server's run id (`start` only).
     pub remote_run_id: Option<String>,
+    /// The receipt or answer reached a run that had already moved on: the decision is the
+    /// run's current one, and the delivery was not accepted.
+    pub stale: bool,
 }
 
 /// What a run starts with (closed values only; the task's text stays here).
@@ -238,7 +241,12 @@ impl LocalBackend {
             decision: state.decision(),
             token: serde_json::to_string(state)?,
             remote_run_id: None,
+            stale: false,
         })
+    }
+
+    fn stale(advance: Result<DevAdvance>) -> Result<DevAdvance> {
+        advance.map(|a| DevAdvance { stale: true, ..a })
     }
 
     fn advance_coding(state: &coding::State) -> Result<DevAdvance> {
@@ -246,6 +254,7 @@ impl LocalBackend {
             decision: state.decision(),
             token: serde_json::to_string(state)?,
             remote_run_id: None,
+            stale: false,
         })
     }
 }
@@ -285,14 +294,14 @@ impl DevBackend for LocalBackend {
                 let s: debug::State = serde_json::from_str(token).map_err(|_| unreadable())?;
                 // A stale delivery (the step already advanced) replays the current state.
                 if s.stage != stage_id || s.steps + 1 != step_seq || s.pending.is_some() {
-                    return Self::advance_debug(&s);
+                    return Self::stale(Self::advance_debug(&s));
                 }
                 Self::advance_debug(&s.advance(Some(receipt), now_ms))
             }
             Kind::Coding => {
                 let s: coding::State = serde_json::from_str(token).map_err(|_| unreadable())?;
                 if s.stage != stage_id || s.steps + 1 != step_seq || s.pending.is_some() {
-                    return Self::advance_coding(&s);
+                    return Self::stale(Self::advance_coding(&s));
                 }
                 let valid = coding::receipt_valid(receipt);
                 Self::advance_coding(&s.advance(valid.then_some(receipt), now_ms))

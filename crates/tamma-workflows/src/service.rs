@@ -255,6 +255,9 @@ pub trait CloudPlanner: Send + Sync {
     }
 }
 
+/// What a cancelled debug or coding run wakes: (the work run, the coding run of a hand-off).
+pub(crate) type WakeTargets = (Option<String>, Option<String>);
+
 /// The workflow runtime.
 pub struct Workflows {
     conn: Mutex<Connection>,
@@ -265,6 +268,9 @@ pub struct Workflows {
     pub(crate) driving: Mutex<HashMap<String, bool>>,
     /// Signalled whenever a driver releases its claim (synchronous callers wait on it).
     pub(crate) drive_done: Condvar,
+    /// Cancelled debug and coding runs whose waiter wakes once the run's driver stops: the
+    /// driver's run id → (the work run, the coding run) to wake. Changed only under `driving`.
+    pub(crate) devrun_wake_on_exit: Mutex<HashMap<String, WakeTargets>>,
     pub(crate) project_folder: Mutex<Option<ProjectFolder>>,
     /// The folder of a project that is still registered (no fallback to past runs).
     pub(crate) registered_project: Mutex<Option<ProjectFolder>>,
@@ -312,6 +318,7 @@ impl Workflows {
             cfg,
             driving: Mutex::new(HashMap::new()),
             drive_done: Condvar::new(),
+            devrun_wake_on_exit: Mutex::new(HashMap::new()),
             project_config: Mutex::new(None),
             role_prompts: Mutex::new(None),
             project_folder: Mutex::new(None),

@@ -34,6 +34,8 @@ const MAX_ANSWER_CHARS: usize = 8_000;
 const MAX_OUTPUT: usize = 8 * 1024;
 /// Who answers a coding run's `needs_debug` wait: Desktop, from the debug run it started.
 pub(crate) const HANDOFF: &str = "debug_handoff";
+/// A hand-off whose coding run no longer waits for it.
+const HANDOFF_STALE: &str = "DEVRUN.HANDOFF.STALE";
 
 /// How debug and coding runs behave (Tamma-owned runtime config, never repository files).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -405,6 +407,37 @@ impl Workflows {
         };
         let worktree = start.worktree.to_string_lossy().into_owned();
         self.tx(|tx| {
+            // One run per attempt: the work run's stage reuses the run it started (a crash
+            // between starting it and recording it starts no second one), and a hand-off
+            // starts only while its coding run still waits for it, once.
+            match start.parent_run_id.as_deref() {
+                Some(parent) => {
+                    let p = store::load(tx, parent)?;
+                    let waiting = p.status == status::ACTIVE
+                        && p.phase == phase::HUMAN
+                        && p.wait.as_ref().map(|w| w.wait_id.as_str()) == start.request_id.as_deref();
+                    if !waiting {
+                        return Err(WorkflowError::coded(
+                            tamma_core::ErrorCode::Conflict,
+                            HANDOFF_STALE,
+                            "The coding run no longer waits for this debug run.",
+                        ));
+                    }
+                    if let Some(child) = store::children(tx, parent)?
+                        .into_iter()
+                        .find(|c| c.request_id == start.request_id)
+                    {
+                        return Ok(child.run_id);
+                    }
+                }
+                None => {
+                    if let Some(existing) =
+                        store::for_work_stage(tx, &start.work_workflow_id, &start.work_stage)?
+                    {
+                        return Ok(existing.run_id);
+                    }
+                }
+            }
             let salt = salt(tx)?;
             store::insert(
                 tx,
@@ -436,9 +469,9 @@ impl Workflows {
                 (Kind::Debug, false) => "The cause of this bug is not known yet. Tamma is debugging it step by step: evidence, reproduction, hypotheses, then the fix.",
                 (Kind::Coding, _) => "Tamma is writing this change test-first: design notes, failing tests, the change, then checks.",
             };
-            thread_note(tx, &row, note, &now)
-        })?;
-        Ok(run_id)
+            thread_note(tx, &row, note, &now)?;
+            Ok(run_id.clone())
+        })
     }
 
     /// Drives a run in the background (inline when the host has no kicker).
@@ -469,7 +502,13 @@ impl Workflows {
                 continue;
             }
             driving.remove(run_id);
+            // A cancel that came while this driver ran: its waiter wakes now that it stopped.
+            let wake = lock(&self.devrun_wake_on_exit).remove(run_id);
             self.drive_done.notify_all();
+            drop(driving);
+            if let Some((work, parent)) = wake {
+                self.devrun_after(After::Wake { work, parent });
+            }
             return result;
         }
     }
@@ -548,6 +587,24 @@ impl Workflows {
                 _ => return Ok(row.status),
             };
             match call {
+                // A receipt the backend did not take, answered with the very step it was for:
+                // the step is not run again; the receipt stays and is sent on the next drive.
+                Ok(advance)
+                    if advance.stale
+                        && row.phase == phase::STEP
+                        && matches!(&advance.decision, DevDecision::Execute { stage_id, step_seq, .. }
+                            if *stage_id == row.stage && *step_seq == row.step_seq) =>
+                {
+                    self.devrun_error(
+                        &row,
+                        &WorkflowError::coded(
+                            tamma_core::ErrorCode::Conflict,
+                            "DEVRUN.STALE_DELIVERY",
+                            "The step's result was not taken. Tamma sends it again.",
+                        ),
+                    )?;
+                    return Ok(row.status);
+                }
                 Ok(advance) => self.devrun_apply(run_id, advance)?,
                 Err(e) => {
                     self.devrun_error(&row, &e)?;
@@ -614,7 +671,12 @@ impl Workflows {
                 lint_command: data.facts.lint_command.clone(),
                 base_oid: data.facts.base_oid.clone(),
             };
-            let child_id = self.devrun_start(&start)?;
+            let child_id = match self.devrun_start(&start) {
+                Ok(id) => id,
+                // The coding run moved on meanwhile (cancelled or answered): look again.
+                Err(e) if e.stable_code() == Some(HANDOFF_STALE) => return Ok(true),
+                Err(e) => return Err(e),
+            };
             self.tx(|tx| {
                 let r = store::load(tx, &row.run_id)?;
                 event(
@@ -719,6 +781,9 @@ impl Workflows {
                     .map(trusted::parse_counts)
                     .unwrap_or_default(),
             );
+            facts.baseline_failing = before
+                .as_ref()
+                .map(|o| trusted::failing_tests(o).into_iter().collect());
             facts.dirty_before = git
                 .as_ref()
                 .map(|g| trusted::dirty_files(g, &root))
@@ -837,7 +902,12 @@ impl Workflows {
         let agent = self.cfg.ports.dev_agent.clone().ok_or_else(|| {
             WorkflowError::invalid("No agent can run debugging and coding steps.")
         })?;
-        let reply = match agent.turn(&turn) {
+        let reply = agent.turn(&turn);
+        // Cancelled during the turn: nothing is measured or recorded.
+        if self.read(|c| store::load(c, &row.run_id))?.status != status::ACTIVE {
+            return Ok(None);
+        }
+        let reply = match reply {
             Ok(reply) => reply,
             // No account now: the step waits and runs again on the next drive.
             Err(e) if e.retryable => {
@@ -878,7 +948,6 @@ impl Workflows {
                 &mut facts,
                 &mut receipt,
                 &mut parsed.documents,
-                parsed.claimed_tests_passed,
             ),
         }
         let now_ms = self.now_ms();
@@ -964,32 +1033,61 @@ impl Workflows {
                     .filter(|p| trusted::is_test_path(p))
                     .cloned()
                     .collect();
+                let only_tests_changed = !changed.is_empty() && tests.len() == changed.len();
                 facts.red_files = if tests.is_empty() { changed } else { tests };
                 let base = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
-                let added: u32 = facts
-                    .red_files
-                    .iter()
-                    .map(|p| {
-                        let now = std::fs::read_to_string(root.join(p))
-                            .map(|t| trusted::test_markers(&t))
-                            .unwrap_or(0);
-                        let before = git
-                            .and_then(|g| {
-                                g.cmd(root)
-                                    .args(["show", &format!("{base}:{p}")])
-                                    .run()
-                                    .ok()
-                            })
-                            .map(|o| trusted::test_markers(&String::from_utf8_lossy(&o.stdout)))
-                            .unwrap_or(0);
-                        now.saturating_sub(before)
-                    })
-                    .sum();
-                let rc = trusted::red_counts(
-                    &facts.baseline.clone().unwrap_or_default(),
-                    &counts,
-                    added,
-                );
+                // The test markers and the lines red added to the files it changed.
+                let mut added = 0u32;
+                let mut added_text = String::new();
+                let mut marked_files: Vec<&String> = Vec::new();
+                for p in &facts.red_files {
+                    let now = std::fs::read_to_string(root.join(p)).unwrap_or_default();
+                    let before = git
+                        .and_then(|g| {
+                            g.cmd(root)
+                                .args(["show", &format!("{base}:{p}")])
+                                .run()
+                                .ok()
+                        })
+                        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                        .unwrap_or_default();
+                    let markers =
+                        trusted::test_markers(&now).saturating_sub(trusted::test_markers(&before));
+                    if markers > 0 {
+                        marked_files.push(p);
+                    }
+                    added = added.saturating_add(markers);
+                    let old: std::collections::HashSet<&str> = before.lines().collect();
+                    for line in now.lines().filter(|l| !old.contains(l)) {
+                        added_text.push_str(line);
+                        added_text.push('\n');
+                    }
+                }
+                let output = after
+                    .as_ref()
+                    .map(|o| o.output_tail.as_str())
+                    .unwrap_or_default();
+                let output_names_red_file =
+                    marked_files.iter().any(|p| output.contains(p.as_str()));
+                let after_failing = after
+                    .as_ref()
+                    .map(trusted::failing_tests)
+                    .unwrap_or_default();
+                let baseline_failing: Option<std::collections::BTreeSet<String>> = facts
+                    .baseline_failing
+                    .clone()
+                    .map(|v| v.into_iter().collect());
+                let baseline = facts.baseline.clone().unwrap_or_default();
+                let rc = trusted::red_counts(&trusted::RedInput {
+                    baseline: &baseline,
+                    after: &counts,
+                    baseline_failing: baseline_failing.as_ref(),
+                    after_failing: &after_failing,
+                    added_markers: added,
+                    added_text: &added_text,
+                    only_tests_changed,
+                    output_names_red_file,
+                });
                 let c = receipt.coding.get_or_insert_with(Default::default);
                 c.tests_written = rc.tests_written;
                 c.tests_failed = rc.tests_failed;
@@ -1059,17 +1157,17 @@ impl Workflows {
         facts: &mut Facts,
         receipt: &mut StepReceipt,
         docs: &mut Vec<(DocKind, String)>,
-        claimed: Option<bool>,
     ) {
         if !matches!(stage, debug::FIX | debug::VERIFY) {
             return;
         }
+        // Only Desktop's own test run counts: the model's claim never does. With no test
+        // command to run there is no evidence, and the step is blocked.
         let run = self.run_tests(root, facts.test_command.as_ref());
-        let passed = match &run {
-            Some(o) => Some(o.passed()),
-            None => claimed,
-        };
-        receipt.tests_passed = passed;
+        receipt.tests_passed = run.as_ref().map(crate::ports::CommandOutcome::passed);
+        if run.is_none() {
+            receipt.status = Status::Blocked;
+        }
         if let Some(o) = &run {
             facts.last_test_output = Some(tail(&o.output_tail));
         }
@@ -1434,11 +1532,17 @@ impl Workflows {
         wake: bool,
     ) -> Result<()> {
         let now_ms = self.now_ms();
-        let (remote, wake_after, children) = self.tx(|tx| {
+        let (remote, wake_after, children, turns) = self.tx(|tx| {
             let mut row = store::load(tx, run_id)?;
             if row.status != status::ACTIVE {
-                return Ok((None, After::Nothing, Vec::new()));
+                return Ok((None, After::Nothing, Vec::new(), None));
             }
+            let turns = (
+                row.work_workflow_id
+                    .clone()
+                    .unwrap_or_else(|| row.run_id.clone()),
+                kind_of(&row),
+            );
             let remote = row
                 .bookmark_token
                 .clone()
@@ -1478,15 +1582,36 @@ impl Workflows {
             } else {
                 After::Nothing
             };
-            Ok((remote, wake_after, children))
+            Ok((remote, wake_after, children, Some(turns)))
         })?;
-        for child in children {
-            self.devrun_cancel_run(&child, by, false, false)?;
+        // Stop the run's turn now; a test command it started ends at its time limit.
+        if let (Some((workflow, kind)), Some(agent)) = (turns, self.cfg.ports.dev_agent.as_ref()) {
+            agent.cancel_turns(&workflow, kind);
+        }
+        for child in &children {
+            self.devrun_cancel_run(child, by, false, false)?;
         }
         if let Some(remote) = remote {
             self.devrun_after(remote);
         }
-        self.devrun_after(wake_after);
+        // The waiter wakes only once nothing of the run is still working in the worktree: when
+        // a driver is still on the run or its hand-off, that driver wakes it as it stops.
+        if let After::Wake { work, parent } = wake_after {
+            let deferred = {
+                let driving = lock(&self.driving);
+                let busy = std::iter::once(run_id)
+                    .chain(children.iter().map(String::as_str))
+                    .find(|id| driving.contains_key(*id));
+                if let Some(id) = busy {
+                    lock(&self.devrun_wake_on_exit)
+                        .insert(id.to_owned(), (work.clone(), parent.clone()));
+                }
+                busy.is_some()
+            };
+            if !deferred {
+                self.devrun_after(After::Wake { work, parent });
+            }
+        }
         Ok(())
     }
 

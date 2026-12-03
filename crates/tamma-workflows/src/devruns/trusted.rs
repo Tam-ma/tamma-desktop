@@ -3,7 +3,7 @@
 //! and the linter pass, which files red wrote and their hash, and the signs that a fix masks
 //! the symptom.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use super::store::RunCounts;
@@ -166,10 +166,81 @@ fn number_in_parens(line: &str) -> Option<u32> {
     line[open + 1..close].trim().parse().ok()
 }
 
+/// The failing tests a run names (cargo/libtest, go, pytest, jest, vitest, dotnet). Empty when
+/// it names none; compare the size with the run's failed count to know the list is complete.
+pub fn failing_tests(outcome: &CommandOutcome) -> BTreeSet<String> {
+    let text = &outcome.output_tail;
+    let mut names = BTreeSet::new();
+    let lines: Vec<&str> = text.lines().collect();
+    // cargo: the last "failures:" block lists the failing tests, one per line.
+    if let Some(at) = lines.iter().rposition(|l| l.trim() == "failures:") {
+        for l in &lines[at + 1..] {
+            let t = l.trim();
+            if t.starts_with("test result:") {
+                break;
+            }
+            if !t.is_empty() && !t.contains(char::is_whitespace) && !t.starts_with("----") {
+                names.insert(t.to_owned());
+            }
+        }
+    }
+    for l in &lines {
+        let t = l.trim();
+        let name = if let Some(rest) = t.strip_prefix("test ") {
+            rest.strip_suffix(" ... FAILED").map(str::trim)
+        } else if let Some(rest) = t.strip_prefix("--- FAIL: ") {
+            rest.rsplit_once(" (")
+                .map(|(n, _)| n.trim())
+                .or(Some(rest.trim()))
+        } else if let Some(rest) = t
+            .strip_prefix("FAILED ")
+            .or_else(|| t.strip_prefix("ERROR "))
+        {
+            // pytest short summary: "FAILED tests/test_a.py::test_add - assert 1 == 2"
+            Some(rest.split(" - ").next().unwrap_or(rest).trim()).filter(|n| n.contains("::"))
+        } else if let Some(rest) = t.strip_prefix("● ") {
+            // jest: "● Suite › name"
+            Some(rest.trim()).filter(|n| !n.starts_with("Test suite failed"))
+        } else if let Some(rest) = t.strip_prefix("FAIL ") {
+            // vitest: "FAIL  src/a.test.ts > suite > name"
+            Some(rest.trim()).filter(|n| n.contains(" > "))
+        } else {
+            // dotnet: "Failed Name.Space.Test [12 ms]"
+            t.strip_prefix("Failed ")
+                .map(|rest| rest.rsplit_once(" [").map_or(rest, |(n, _)| n).trim())
+        };
+        if let Some(n) = name.filter(|n| !n.is_empty()) {
+            names.insert(n.to_owned());
+        }
+    }
+    names
+}
+
+/// Whether a failing test's name points into the text red added: its last segment (the test
+/// function or case title) appears there.
+pub fn named_in(name: &str, added: &str) -> bool {
+    let leaf = [" › ", " > ", "::"]
+        .iter()
+        .fold(name, |n, sep| n.rsplit(sep).next().unwrap_or(n));
+    let leaf = leaf.split('[').next().unwrap_or(leaf).trim();
+    let mut candidates = vec![leaf.to_owned()];
+    for sep in ['/', '.'] {
+        if let Some((_, tail)) = leaf.rsplit_once(sep) {
+            candidates.push(tail.to_owned());
+        }
+    }
+    let spaced: Vec<String> = candidates.iter().map(|c| c.replace('_', " ")).collect();
+    candidates.extend(spaced);
+    candidates
+        .iter()
+        .any(|c| c.chars().count() >= 3 && added.contains(c.as_str()))
+}
+
 /// What red's test run shows against the run before it: how many tests red added and how many
 /// of them fail, and why (`assertion`, `missing_code` when they do not build, `test_error`
-/// when the output cannot be read). Counts come from the runner; when the tests do not build,
-/// from the test markers red added to the files on disk.
+/// otherwise: the output cannot be read, or a failure cannot be tied to the tests red wrote).
+/// Counts come from the runner; when the tests do not build, from the test markers red added
+/// to the files on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RedCounts {
     pub tests_written: Option<u32>,
@@ -177,20 +248,81 @@ pub struct RedCounts {
     pub fail_reason: &'static str,
 }
 
-pub fn red_counts(baseline: &RunCounts, after: &RunCounts, added_markers: u32) -> RedCounts {
+/// What red is judged on, all measured here.
+#[derive(Debug, Clone, Copy)]
+pub struct RedInput<'a> {
+    pub baseline: &'a RunCounts,
+    pub after: &'a RunCounts,
+    /// The failing tests each run names.
+    pub baseline_failing: Option<&'a BTreeSet<String>>,
+    pub after_failing: &'a BTreeSet<String>,
+    /// Test markers red added, and the lines it added, in the files it changed.
+    pub added_markers: u32,
+    pub added_text: &'a str,
+    /// Red changed test files only (production code is as it was).
+    pub only_tests_changed: bool,
+    /// The failed build names a file red changed.
+    pub output_names_red_file: bool,
+}
+
+/// A failing list the run's own count shows is complete.
+fn complete(names: Option<&BTreeSet<String>>, failed: Option<u32>) -> Option<&BTreeSet<String>> {
+    static EMPTY: BTreeSet<String> = BTreeSet::new();
+    match (names, failed) {
+        (_, Some(0)) => Some(&EMPTY),
+        (Some(n), Some(f)) if u32::try_from(n.len()).ok() == Some(f) => Some(n),
+        _ => None,
+    }
+}
+
+pub fn red_counts(inp: &RedInput) -> RedCounts {
+    let (baseline, after) = (inp.baseline, inp.after);
     if let (Some(total), Some(failed)) = (after.total, after.failed) {
         let written = total.saturating_sub(baseline.total.unwrap_or(0));
         let failing = failed.saturating_sub(baseline.failed.unwrap_or(0));
+        let named = (
+            complete(inp.baseline_failing, baseline.failed),
+            complete(Some(inp.after_failing), after.failed),
+        );
+        if let (Some(before), Some(now)) = named {
+            // Compared by name: a test that fails now and did not before must be one red
+            // wrote; an existing test red broke is the wrong reason.
+            let new: Vec<&String> = now.difference(before).collect();
+            let ours = new.iter().filter(|n| named_in(n, inp.added_text)).count();
+            let reason = if ours == new.len() {
+                "assertion"
+            } else {
+                "test_error"
+            };
+            let ours = u32::try_from(ours).unwrap_or(u32::MAX);
+            return RedCounts {
+                tests_written: Some(written),
+                tests_failed: Some(ours.min(written)),
+                fail_reason: reason,
+            };
+        }
+        // No complete names: the counts alone can only be trusted when red left the
+        // production code as it was.
         return RedCounts {
             tests_written: Some(written),
             tests_failed: Some(failing.min(written)),
-            fail_reason: "assertion",
+            fail_reason: if failing == 0 || inp.only_tests_changed {
+                "assertion"
+            } else {
+                "test_error"
+            },
         };
     }
-    if after.compile_error && added_markers > 0 {
+    // The tests do not build: missing code only when the build was fine before red and the
+    // failure is red's (it changed only tests, or the build names a file it changed).
+    if after.compile_error
+        && inp.added_markers > 0
+        && !baseline.compile_error
+        && (inp.only_tests_changed || inp.output_names_red_file)
+    {
         return RedCounts {
-            tests_written: Some(added_markers),
-            tests_failed: Some(added_markers),
+            tests_written: Some(inp.added_markers),
+            tests_failed: Some(inp.added_markers),
             fail_reason: "missing_code",
         };
     }
@@ -325,17 +457,72 @@ pub fn is_test_path(path: &str) -> bool {
         || p.rsplit('/').next().is_some_and(|f| f.starts_with("test_"))
 }
 
+fn is_assertion(t: &str) -> bool {
+    t.starts_with("assert")
+        || t.contains("expect(")
+        || t.contains("assert_eq!")
+        || t.contains("assert!(")
+        || t.contains("Assert.")
+        || t.contains("self.assert")
+        || t.contains("require.")
+}
+
+/// An assertion that cannot fail.
+fn is_trivial_assertion(t: &str) -> bool {
+    let t: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+    t == "assertTrue"
+        || t == "assertTrue;"
+        || [
+            "assert!(true)",
+            "assert(true)",
+            "assertTrue(true)",
+            "expect(true)",
+            "Assert.True(true)",
+            "self.assertTrue(True)",
+        ]
+        .iter()
+        .any(|p| t.contains(p))
+}
+
+/// A skip marker in test syntax (an added `.skip(` elsewhere is ordinary code).
+fn is_skip(t: &str) -> bool {
+    (t.starts_with("#[") && t.contains("ignore"))
+        || t.starts_with("it.skip(")
+        || t.starts_with("test.skip(")
+        || t.starts_with("describe.skip(")
+        || t.starts_with("xit(")
+        || t.starts_with("xtest(")
+        || t.starts_with("xdescribe(")
+        || t.contains("@pytest.mark.skip")
+        || t.contains("@unittest.skip")
+        || t.contains("pytest.skip(")
+        || t.contains("t.Skip(")
+        || t.contains("t.SkipNow(")
+        || t.starts_with("@Disabled")
+        || t.starts_with("@Ignore")
+        || t.contains("[Fact(Skip")
+        || t.contains("[Theory(Skip")
+}
+
 /// The ways a diff hides the symptom instead of removing the cause, read from the diff itself
-/// (`skipped_test`, `weakened_test`, `catch_all`). A deleted test file or a removed assertion
-/// weakens the tests; an added skip marker skips one; an empty catch swallows the failure.
+/// (`skipped_test`, `weakened_test`, `catch_all`). A deleted test file weakens the tests, and
+/// so does a removed assertion that is neither moved (added back elsewhere) nor replaced by
+/// another real assertion in the same file; an added skip marker skips a test (an attribute
+/// split over lines included); an empty catch swallows the failure.
 pub fn masking_in_diff(diff: &str) -> Vec<String> {
     let mut found: Vec<&str> = Vec::new();
     let mut file = String::new();
     let mut deleting_file = false;
+    let mut in_attribute = false;
+    // Removed and added assertions, by file, whitespace collapsed.
+    let mut removed: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut added: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let norm = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
     for line in diff.lines() {
         if let Some(rest) = line.strip_prefix("diff --git a/") {
             file = rest.split(" b/").next().unwrap_or_default().to_owned();
             deleting_file = false;
+            in_attribute = false;
             continue;
         }
         if line.starts_with("deleted file mode") {
@@ -348,19 +535,19 @@ pub fn masking_in_diff(diff: &str) -> Vec<String> {
         if line.starts_with("+++") || line.starts_with("---") {
             continue;
         }
-        let test_file = is_test_path(&file);
-        if let Some(added) = line.strip_prefix('+') {
-            let t = added.trim();
-            let skip = t.starts_with("#[ignore")
-                || t.contains(".skip(")
-                || t.starts_with("xit(")
-                || t.starts_with("xdescribe(")
-                || t.contains("@pytest.mark.skip")
-                || t.contains("@unittest.skip")
-                || t.contains("t.Skip(")
-                || t.starts_with("@Disabled")
-                || t.contains("[Fact(Skip");
-            if skip {
+        if let Some(text) = line.strip_prefix('+') {
+            let t = text.trim();
+            if in_attribute {
+                if t.contains("ignore") {
+                    found.push("skipped_test");
+                }
+                if t.contains(']') {
+                    in_attribute = false;
+                }
+            } else if t.starts_with("#[") && !t.contains(']') {
+                in_attribute = true;
+            }
+            if is_skip(t) {
                 found.push("skipped_test");
             }
             let swallow = t.contains("catch (_) {}")
@@ -373,19 +560,39 @@ pub fn masking_in_diff(diff: &str) -> Vec<String> {
             if swallow {
                 found.push("catch_all");
             }
-        } else if let Some(removed) = line.strip_prefix('-') {
-            if test_file && !deleting_file {
-                let t = removed.trim();
-                let assertion = t.starts_with("assert")
-                    || t.contains("expect(")
-                    || t.contains("assert_eq!")
-                    || t.contains("assert!(")
-                    || t.contains("Assert.")
-                    || t.contains("self.assert");
-                if assertion {
-                    found.push("weakened_test");
-                }
+            if is_assertion(t) {
+                added.entry(file.clone()).or_default().push(norm(t));
             }
+        } else if let Some(text) = line.strip_prefix('-') {
+            let t = text.trim();
+            if !deleting_file && is_assertion(t) && is_test_path(&file) {
+                removed.entry(file.clone()).or_default().push(norm(t));
+            }
+        }
+    }
+    // A removed assertion added back anywhere is a move; what is left must be replaced by as
+    // many real assertions added in the same file.
+    let mut spare: Vec<(&String, &String)> = added
+        .iter()
+        .flat_map(|(f, lines)| lines.iter().map(move |l| (f, l)))
+        .collect();
+    let mut left: BTreeMap<&String, usize> = BTreeMap::new();
+    for (f, lines) in &removed {
+        for l in lines {
+            if let Some(i) = spare.iter().position(|(_, a)| *a == l) {
+                spare.swap_remove(i);
+            } else {
+                *left.entry(f).or_default() += 1;
+            }
+        }
+    }
+    for (f, n) in left {
+        let replacements = spare
+            .iter()
+            .filter(|(sf, l)| *sf == f && !is_trivial_assertion(l))
+            .count();
+        if replacements < n {
+            found.push("weakened_test");
         }
     }
     found.sort_unstable();
@@ -426,40 +633,151 @@ mod tests {
         assert_eq!((none.total, none.failed), (None, None));
     }
 
+    fn input<'a>(
+        baseline: &'a RunCounts,
+        after: &'a RunCounts,
+        before_failing: Option<&'a BTreeSet<String>>,
+        after_failing: &'a BTreeSet<String>,
+    ) -> RedInput<'a> {
+        RedInput {
+            baseline,
+            after,
+            baseline_failing: before_failing,
+            after_failing,
+            added_markers: 0,
+            added_text: "",
+            only_tests_changed: true,
+            output_names_red_file: false,
+        }
+    }
+
+    fn counts(total: Option<u32>, failed: Option<u32>, compile_error: bool) -> RunCounts {
+        RunCounts {
+            passed: failed == Some(0),
+            total,
+            failed,
+            compile_error,
+        }
+    }
+
+    fn names(list: &[&str]) -> BTreeSet<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
     #[test]
     fn red_counts_come_from_the_run_not_the_model() {
-        let base = RunCounts {
-            passed: true,
-            total: Some(10),
-            failed: Some(0),
-            compile_error: false,
-        };
-        let after = RunCounts {
-            passed: false,
-            total: Some(13),
-            failed: Some(3),
-            compile_error: false,
-        };
+        let base = counts(Some(10), Some(0), false);
+        let after = counts(Some(13), Some(3), false);
+        let failing = names(&["tests::adds", "tests::subtracts", "tests::rejects_empty"]);
+        let mut inp = input(&base, &after, None, &failing);
+        inp.added_text = "fn adds() {}\nfn subtracts() {}\nfn rejects_empty() {}";
         assert_eq!(
-            red_counts(&base, &after, 0),
+            red_counts(&inp),
             RedCounts {
                 tests_written: Some(3),
                 tests_failed: Some(3),
                 fail_reason: "assertion"
             }
         );
-        let broken = RunCounts {
-            passed: false,
-            total: None,
-            failed: None,
-            compile_error: true,
+        // Without names, the counts count only when red left the production code alone.
+        let unnamed = BTreeSet::new();
+        let inp = input(&base, &after, None, &unnamed);
+        assert_eq!(red_counts(&inp).fail_reason, "assertion");
+        let inp = RedInput {
+            only_tests_changed: false,
+            ..input(&base, &after, None, &unnamed)
         };
-        assert_eq!(red_counts(&base, &broken, 2).fail_reason, "missing_code");
-        let unreadable = RunCounts {
-            passed: false,
-            ..RunCounts::default()
+        assert_eq!(red_counts(&inp).fail_reason, "test_error");
+
+        let broken = counts(None, None, true);
+        let inp = RedInput {
+            added_markers: 2,
+            ..input(&base, &broken, None, &unnamed)
         };
-        assert_eq!(red_counts(&base, &unreadable, 2).fail_reason, "test_error");
+        assert_eq!(red_counts(&inp).fail_reason, "missing_code");
+        let unreadable = counts(None, None, false);
+        let inp = RedInput {
+            added_markers: 2,
+            ..input(&base, &unreadable, None, &unnamed)
+        };
+        assert_eq!(red_counts(&inp).fail_reason, "test_error");
+    }
+
+    #[test]
+    fn an_existing_test_red_broke_does_not_count_as_a_new_failing_test() {
+        // Red adds one test that passes and breaks an existing one: the counts alone would
+        // read as one new failing test.
+        let base = counts(Some(10), Some(0), false);
+        let after = counts(Some(11), Some(1), false);
+        let failing = names(&["tests::existing_total"]);
+        let inp = RedInput {
+            added_text: "#[test]\nfn new_rounding() {}",
+            ..input(&base, &after, None, &failing)
+        };
+        let rc = red_counts(&inp);
+        assert_eq!(rc.fail_reason, "test_error");
+        assert_eq!(rc.tests_failed, Some(0));
+        // A test that already failed before red is not red's either way.
+        let base = counts(Some(10), Some(1), false);
+        let after = counts(Some(11), Some(2), false);
+        let before = names(&["tests::flaky"]);
+        let failing = names(&["tests::flaky", "tests::new_rounding"]);
+        let inp = RedInput {
+            added_text: "#[test]\nfn new_rounding() {}",
+            ..input(&base, &after, Some(&before), &failing)
+        };
+        assert_eq!(red_counts(&inp).fail_reason, "assertion");
+        assert_eq!(red_counts(&inp).tests_failed, Some(1));
+    }
+
+    #[test]
+    fn a_build_failure_is_missing_code_only_when_it_is_reds() {
+        let base = counts(Some(10), Some(0), false);
+        let broken = counts(None, None, true);
+        let unnamed = BTreeSet::new();
+        // Red changed production code and the build does not name its files.
+        let inp = RedInput {
+            added_markers: 2,
+            only_tests_changed: false,
+            ..input(&base, &broken, None, &unnamed)
+        };
+        assert_eq!(red_counts(&inp).fail_reason, "test_error");
+        let inp = RedInput {
+            output_names_red_file: true,
+            ..inp
+        };
+        assert_eq!(red_counts(&inp).fail_reason, "missing_code");
+        // The build was already broken before red.
+        let base_broken = counts(None, None, true);
+        let inp = RedInput {
+            added_markers: 2,
+            ..input(&base_broken, &broken, None, &unnamed)
+        };
+        assert_eq!(red_counts(&inp).fail_reason, "test_error");
+    }
+
+    #[test]
+    fn failing_tests_are_named_from_the_output() {
+        let cargo = failing_tests(&out(101, "test tests::a ... ok\ntest tests::b ... FAILED\n\nfailures:\n\n---- tests::b stdout ----\nboom\n\nfailures:\n    tests::b\n    tests::c\n\ntest result: FAILED. 1 passed; 2 failed"));
+        assert_eq!(cargo, names(&["tests::b", "tests::c"]));
+        let go = failing_tests(&out(
+            1,
+            "--- FAIL: TestRound (0.00s)\n--- PASS: TestAdd (0.00s)",
+        ));
+        assert_eq!(go, names(&["TestRound"]));
+        let pytest = failing_tests(&out(1, "FAILED tests/test_a.py::test_add - assert 1 == 2"));
+        assert_eq!(pytest, names(&["tests/test_a.py::test_add"]));
+        let jest = failing_tests(&out(1, "  ● totals › rounds half up\n"));
+        assert_eq!(jest, names(&["totals › rounds half up"]));
+        assert!(named_in(
+            "totals › rounds half up",
+            "it('rounds half up', () => {"
+        ));
+        assert!(named_in(
+            "tests/test_a.py::test_add[1-2]",
+            "def test_add(a, b):"
+        ));
+        assert!(!named_in("tests::existing_total", "fn new_rounding() {}"));
     }
 
     #[test]
@@ -471,6 +789,26 @@ mod tests {
         );
         let clean = "diff --git a/src/lib.rs b/src/lib.rs\n+    let x = parse(input)?;\n-    let x = parse(input).unwrap();\n";
         assert!(masking_in_diff(clean).is_empty());
+    }
+
+    #[test]
+    fn ordinary_code_and_moved_assertions_are_not_masking() {
+        // An iterator's `.skip(` is not a skipped test; a moved or rewritten assertion still
+        // checks the behaviour.
+        let diff = "diff --git a/src/lib.rs b/src/lib.rs\n+    let rest = items.iter().skip(1);\ndiff --git a/tests/a_test.rs b/tests/a_test.rs\n-    assert_eq!(total, 3);\n-    assert!(ok);\n+    assert_eq!(3, total);\ndiff --git a/tests/b_test.rs b/tests/b_test.rs\n+    assert!(ok);\n";
+        assert!(
+            masking_in_diff(diff).is_empty(),
+            "{:?}",
+            masking_in_diff(diff)
+        );
+        // An assertion swapped for one that cannot fail weakens the test.
+        let trivial = "diff --git a/tests/a_test.rs b/tests/a_test.rs\n-    assert_eq!(total, 3);\n+    assert!(true);\n";
+        assert_eq!(masking_in_diff(trivial), ["weakened_test"]);
+        // A skip in an attribute split over lines.
+        let split = "diff --git a/tests/a_test.rs b/tests/a_test.rs\n+    #[cfg_attr(\n+        not(feature = \"slow\"),\n+        ignore\n+    )]\n";
+        assert_eq!(masking_in_diff(split), ["skipped_test"]);
+        let js = "diff --git a/src/a.test.ts b/src/a.test.ts\n+  it.skip('rounds', () => {\n";
+        assert_eq!(masking_in_diff(js), ["skipped_test"]);
     }
 
     #[test]
