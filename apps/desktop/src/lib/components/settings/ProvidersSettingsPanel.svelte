@@ -15,6 +15,8 @@
   import { arr, obj } from "../../ipc/daemon-ops";
   import { selectTransport } from "../../ipc/select";
   import { daemon } from "../../stores/daemon.svelte";
+  import { ui } from "../../stores/ui.svelte";
+  import { ROLES_PAGE } from "../../settings/rolesPrompt.svelte";
   import Icon from "../primitives/Icon.svelte";
   import AddProviderInstanceDialog from "./providers/AddProviderInstanceDialog.svelte";
   import ProviderInstanceCard from "./providers/ProviderInstanceCard.svelte";
@@ -318,6 +320,16 @@
       {#if checkedLabel}
         <span class="text-2xs text-faint" data-testid="providers-checked-at">{checkedLabel}</span>
       {/if}
+      <!-- Which account does which work lives in Agents → Roles; the accounts themselves stay here. -->
+      <button
+        type="button"
+        class="btn btn-sm btn-ghost"
+        title={t("roles.openFromProvidersHint")}
+        data-testid="providers-open-roles"
+        onclick={() => ui.showSettings("agents", ROLES_PAGE)}
+      >
+        {t("roles.openFromProviders")}<Icon name="arrowRight" size={13} class="rtl:-scale-x-100" />
+      </button>
       <button
         type="button"
         class="btn btn-sm"

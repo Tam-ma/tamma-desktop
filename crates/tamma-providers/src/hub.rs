@@ -4812,7 +4812,7 @@ impl ProviderHub {
             .estimated_input_tokens
             .unwrap_or((spec.input.len() as u64 / 4).max(1));
         // No ranking is saved for this kind of work: never pick an account on the person's
-        // behalf. The caller asks (Settings → Providers → Roles).
+        // behalf. The caller asks (Settings → Agents → Roles).
         if !spec.strict_pin {
             if let Some(e) = self.ranking_error(&req) {
                 return Err(e);

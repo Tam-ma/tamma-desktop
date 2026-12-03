@@ -21,11 +21,12 @@ use crate::registry::{ProviderInstance, Registry};
 
 /// Stable code (in `data.code`) when work needs a role that has no saved ranking. Nothing is
 /// ever routed to an account the person did not put in order: the caller asks instead (the
-/// app opens Settings → Providers → Roles; the command line says where to choose).
+/// app opens Settings → Agents → Roles; the command line says where to choose).
 pub const NEEDS_RANKING: &str = "ROLES.NEEDS_RANKING";
 
 /// What a person reads when a role has no ranking yet.
-pub const NEEDS_RANKING_MESSAGE: &str = "Choose which accounts do each kind of work first: in Tamma, open Settings → Providers → Roles.";
+pub const NEEDS_RANKING_MESSAGE: &str =
+    "Choose which accounts do each kind of work first: in Tamma, open Settings → Agents → Roles.";
 
 /// The [`NEEDS_RANKING`] error for these work roles (ids from [`WORK_ROLES`]).
 pub fn needs_ranking(project_id: Option<&str>, roles: &[&str]) -> crate::HubError {

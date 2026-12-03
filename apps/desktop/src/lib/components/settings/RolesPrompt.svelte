@@ -1,6 +1,6 @@
 <!--
   The first-run question: some kind of work has no accounts in order yet. Shows the suggested
-  order (the Chat account first) and lets the person accept it, choose in Settings → Providers → Roles, or
+  order (the Chat account first) and lets the person accept it, choose in Settings → Agents → Roles, or
   wait. Never routes anything silently.
 -->
 <script lang="ts">

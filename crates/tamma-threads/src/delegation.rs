@@ -2,7 +2,7 @@
 //! provider switches.
 //!
 //! * **Roles, never accounts.** A delegated child names a role; its turns follow that role's
-//!   ranking (Settings → Providers → Roles). A `target_instance_id` / `target_model` sent by an older
+//!   ranking (Settings → Agents → Roles). A `target_instance_id` / `target_model` sent by an older
 //!   caller is accepted and ignored, with a one-time notice.
 //!
 //! * **Local only (ADR-D7).** Every child turn launches through this daemon's provider hub;
@@ -1017,7 +1017,7 @@ impl Threads {
             return Err(ThreadsError::conflict(
                 codes::ADMISSION_DENIED,
                 format!(
-                    "`{}` is not in the ranking for this kind of work (Settings → Providers → Roles)",
+                    "`{}` is not in the ranking for this kind of work (Settings → Agents → Roles)",
                     p.instance_id
                 ),
             ));
@@ -1058,7 +1058,7 @@ fn pin_notice_once() -> Option<&'static str> {
         return None;
     }
     tracing::info!("a delegation named an account; it follows the role's ranking instead");
-    Some("The account chosen for this work was not used. Work now follows each role's ranking in Settings → Providers → Roles.")
+    Some("The account chosen for this work was not used. Work now follows each role's ranking in Settings → Agents → Roles.")
 }
 
 fn record_fork(

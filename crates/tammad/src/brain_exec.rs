@@ -668,7 +668,7 @@ Return a JSON object with:
 
 impl ExactCallExecutor for DaemonExecutor {
     // Every Tamma AI step names a role, never an account. Each role turn routes locally
-    // through that role's ranking on this computer (Settings → Providers → Roles).
+    // through that role's ranking on this computer (Settings → Agents → Roles).
     fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
         if ctx.cancel.is_cancelled() {
             return CallOutcome::failed("cancelled");

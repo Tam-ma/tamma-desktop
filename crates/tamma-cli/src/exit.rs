@@ -214,7 +214,7 @@ fn needs_ranking_message(data: Option<&serde_json::Value>) -> String {
         .and_then(|d| d.get("project_id"))
         .and_then(serde_json::Value::as_str);
     let mut message = String::from(
-        "No accounts are chosen for this work yet. Open Tamma → Settings → Providers → Roles \
+        "No accounts are chosen for this work yet. Open Tamma → Settings → Agents → Roles \
          and choose which accounts do each kind of work",
     );
     if !roles.is_empty() {
@@ -322,7 +322,7 @@ mod tests {
         let err: CliError = ClientError::Rpc(rpc).into();
         assert_eq!(err.daemon_code.as_deref(), Some("ROLES.NEEDS_RANKING"));
         assert!(
-            err.message.contains("Settings → Providers → Roles"),
+            err.message.contains("Settings → Agents → Roles"),
             "{}",
             err.message
         );

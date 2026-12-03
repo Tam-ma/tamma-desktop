@@ -154,10 +154,60 @@ export function choiceFor(entry: SettingsEntry, choices: readonly ModelChoice[])
   return choices.find((c) => c.instance_id === entry.instance_id && c.model === entry.model);
 }
 
+/** The signed-in accounts, once each, in the order they are listed. */
+export function accountChoices(choices: readonly ModelChoice[]): { instance_id: string; label: string }[] {
+  const seen = new Map<string, string>();
+  for (const c of choices) if (!seen.has(c.instance_id)) seen.set(c.instance_id, accountName(c, choices));
+  return [...seen].map(([instance_id, label]) => ({ instance_id, label }));
+}
+
+/**
+ * The models an entry on `instanceId` can switch to: the account's own models, plus the one it
+ * names now if the account no longer lists it. The account's default model (`""`) is left out
+ * here (see [`defaultModelOffered`]). Models another entry of the same list
+ * already uses on that account are left out too, so a list never holds the same entry twice.
+ */
+export function modelOptions(
+  instanceId: string,
+  choices: readonly ModelChoice[],
+  list: readonly SettingsEntry[] = [],
+  keep?: string,
+): string[] {
+  const taken = new Set(list.filter((e) => e.instance_id === instanceId && e.model !== keep).map((e) => e.model));
+  const models = choices.filter((c) => c.instance_id === instanceId && c.model !== "").map((c) => c.model);
+  if (keep && !models.includes(keep)) models.unshift(keep);
+  return [...new Set(models)].filter((m) => !taken.has(m));
+}
+
+/**
+ * Whether the picker offers the account's default model (`""`) for the entry using `keep`: only
+ * an account that has one (a subscription; Tamma refuses an empty model for the others), and
+ * only when no other entry of the list already uses it.
+ */
+export function defaultModelOffered(
+  instanceId: string,
+  choices: readonly ModelChoice[],
+  list: readonly SettingsEntry[] = [],
+  keep?: string,
+): boolean {
+  if (keep === "") return true;
+  const hasDefault = choices.some((c) => c.instance_id === instanceId && c.model === "");
+  return hasDefault && !list.some((e) => e.instance_id === instanceId && e.model === "");
+}
+
+/** Changes the model of the entry at `index` in place: same position, same account. `""` is the account's default model. */
+export function setEntryModel(list: readonly SettingsEntry[], index: number, model: string): SettingsEntry[] {
+  return list.map((e, i) => (i === index ? { instance_id: e.instance_id, model } : e));
+}
+
+/** "Claude Code (work)"; an entry whose account is gone shows its id. */
+export function accountName(entry: Pick<SettingsEntry, "instance_id">, choices: readonly ModelChoice[]): string {
+  return choices.find((c) => c.instance_id === entry.instance_id)?.accountLabel ?? entry.instance_id;
+}
+
 /** "Claude Code (work) · sonnet"; an entry whose account is gone shows its id. */
 export function entryLabel(entry: SettingsEntry, choices: readonly ModelChoice[], defaultModel: string): string {
-  const account = choices.find((c) => c.instance_id === entry.instance_id)?.accountLabel ?? entry.instance_id;
-  return `${account} · ${entry.model || defaultModel}`;
+  return `${accountName(entry, choices)} · ${entry.model || defaultModel}`;
 }
 
 /**

@@ -1,10 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
+import { modelChoices } from "../config/settings-routing";
 import {
+  accountChoices,
   changedRoles,
+  defaultModelOffered,
   deniedByRules,
   effectiveEntries,
+  modelOptions,
   parseRolesView,
   reorderByKey,
+  setEntryModel,
   suggestedRankings,
   WORK_ROLE_IDS,
 } from "./roles";
@@ -96,6 +101,43 @@ describe("roles", () => {
   });
 });
 
+describe("an entry's model", () => {
+  const choices = modelChoices({
+    accounts: [
+      { instance_id: "claude-1", driver: "claudeAgent", vendor: "anthropic", account: "work", billing: "subscription", models: ["sonnet", "opus"] },
+      { instance_id: "codex-1", driver: "codex", vendor: "openai", account: "home", models: ["gpt-5"] },
+    ],
+  });
+
+  it("changes in place, keeping the position and the account; an empty model is the account's default", () => {
+    const list = [codex, claude, { instance_id: "codex-1", model: "" }];
+    expect(setEntryModel(list, 1, "opus")).toEqual([codex, { instance_id: "claude-1", model: "opus" }, list[2]]);
+    expect(setEntryModel(list, 1, "")).toEqual([codex, { instance_id: "claude-1", model: "" }, list[2]]);
+    expect(list[1]).toEqual(claude);
+  });
+
+  it("offers the account's own models that the list does not already use, keeping the current one", () => {
+    const list = [claude, { instance_id: "claude-1", model: "opus" }];
+    expect(modelOptions("claude-1", choices, list, "sonnet")).toEqual(["sonnet"]);
+    expect(modelOptions("claude-1", choices, [], undefined)).toEqual(["sonnet", "opus"]);
+    expect(modelOptions("claude-1", choices, [{ instance_id: "claude-1", model: "retired" }], "retired")).toEqual(["retired", "sonnet", "opus"]);
+    expect(modelOptions("claude-1", choices)).not.toContain("");
+  });
+
+  it("offers the default model only on an account that has one, once per list", () => {
+    const list = [claude];
+    expect(defaultModelOffered("claude-1", choices, list)).toBe(true);
+    expect(defaultModelOffered("claude-1", choices, [{ instance_id: "claude-1", model: "" }])).toBe(false);
+    expect(defaultModelOffered("claude-1", choices, [{ instance_id: "claude-1", model: "" }], "")).toBe(true);
+    // An API-key account has no default model to fall back to.
+    expect(defaultModelOffered("codex-1", choices, [])).toBe(false);
+    expect(accountChoices(choices)).toEqual([
+      { instance_id: "claude-1", label: "Claude (work)" },
+      { instance_id: "codex-1", label: "Codex (home)" },
+    ]);
+  });
+});
+
 describe("the first-run question", () => {
   const ui = () => ({ showSettings: vi.fn(), notice: null });
 
@@ -129,7 +171,7 @@ describe("the first-run question", () => {
     await vi.waitFor(() => expect(prompt.open).toBe(true));
     prompt.chooseInSettings();
     await expect(answer).resolves.toBe(false);
-    expect(nav.showSettings).toHaveBeenCalledWith("providers", ROLES_PAGE);
+    expect(nav.showSettings).toHaveBeenCalledWith("agents", ROLES_PAGE);
     expect(call).toHaveBeenCalledTimes(1);
   });
 });

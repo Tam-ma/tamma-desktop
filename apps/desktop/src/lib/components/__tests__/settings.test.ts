@@ -51,8 +51,6 @@ describe("Settings: one home, two levels", () => {
     await userEvent.keyboard("{ArrowDown}");
     expect(within(hub).getByTestId("settings-page-providers-accounts")).toHaveFocus();
     await userEvent.keyboard("{ArrowDown}");
-    expect(within(hub).getByTestId("settings-page-providers-work-roles")).toHaveFocus();
-    await userEvent.keyboard("{ArrowDown}");
     expect(within(hub).getByTestId("settings-page-providers-fallback")).toHaveFocus();
     await userEvent.keyboard("{Enter}");
     at("providers", "fallback");
@@ -131,7 +129,59 @@ describe("Settings: one home, two levels", () => {
     expect(first("shortcuts")).toContain("keybindings/main");
     expect(first("toml")).toContain("advanced/file");
     expect(first("sign in")).toContain("providers/accounts");
+    expect(first("roles")).toEqual(["agents/roles"]);
     expect(first("version")).toEqual(expect.arrayContaining(["updates/main", "about/main"]));
+  });
+
+  it("search finds Roles under Agents, by its name, what it does and each role's name", async () => {
+    const first = (q: string) => searchSettings(q).map((h) => `${h.section}/${h.page}`);
+    for (const q of ["roles", "routing", "ranking", "orch", "orchestrator", "chat", "Orchestrator", "ux designer"]) {
+      expect(first(q), q).toContain("agents/roles");
+      expect(first(q), q).not.toContain("providers/work-roles");
+    }
+    expect(searchSettings("roles").find((h) => h.page === "roles")).toMatchObject({ section: "agents", sectionLabel: "Agents", pageLabel: "Roles" });
+
+    await renderShell();
+    ui.openSettings();
+    const hub = await screen.findByTestId("settings-hub");
+    await userEvent.type(within(hub).getByTestId("settings-search"), "orchestrator");
+    const hit = within(hub).getByTestId("settings-hit-agents-roles");
+    expect(hit).toHaveTextContent("Roles");
+    expect(hit).toHaveTextContent("Agents");
+    await userEvent.click(hit);
+    at("agents", "roles");
+    const crumbs = within(screen.getByRole("navigation", { name: "Breadcrumb" }));
+    expect(crumbs.getByText("Agents")).toBeInTheDocument();
+    expect(crumbs.getByText("Roles")).toBeInTheDocument();
+    expect(within(hub).getByTestId("settings-page-agents-roles")).toHaveAttribute("aria-current", "page");
+    expect(within(hub).queryByTestId("settings-page-providers-work-roles")).toBeNull();
+  });
+
+  it("the old Providers → Roles deep link redirects to Agents → Roles", async () => {
+    expect(resolveSettingsTarget("providers", "work-roles")).toEqual({ section: "agents", page: "roles" });
+    expect(resolveSettingsTarget("agents", "roles")).toEqual({ section: "agents", page: "roles" });
+
+    await renderShell();
+    ui.showSettings("providers", "work-roles");
+    await screen.findByTestId("settings-hub");
+    at("agents", "roles");
+    expect(await screen.findByTestId("settings-roles")).toBeInTheDocument();
+
+    // The toggle launcher treats the redirected page as the one already showing.
+    ui.openSettings("providers", "work-roles");
+    await waitFor(() => expect(screen.queryByTestId("settings-hub")).toBeNull());
+  });
+
+  it("Providers keeps the accounts and links to Roles under Agents", async () => {
+    await renderShell();
+    ui.showSettings("providers", "accounts");
+    const hub = await screen.findByTestId("settings-hub");
+    expect(within(hub).queryByTestId("settings-page-providers-work-roles")).toBeNull();
+    const link = await within(hub).findByTestId("providers-open-roles");
+    expect(link).toHaveTextContent("Roles");
+    await userEvent.click(link);
+    at("agents", "roles");
+    expect(await screen.findByTestId("settings-roles")).toBeInTheDocument();
   });
 
   it("older section ids and the former standalone views land on the right page", async () => {
