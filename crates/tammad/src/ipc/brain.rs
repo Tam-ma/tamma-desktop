@@ -156,6 +156,12 @@ pub(crate) async fn dispatch(
                     .recorded_brain_completion(id)
                     .map_err(|e| RpcError::new(e.code, e.message))?
                 {
+                    // The server said completed, Tamma's own check did not pass: the run is
+                    // reported as not done, never as completed.
+                    if run["status"] == "completed" && check["verdict"] != "all_done" {
+                        run["server_status"] = json!("completed");
+                        run["status"] = json!("not_done");
+                    }
                     run["completion_check"] = check;
                 }
             }

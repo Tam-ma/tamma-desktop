@@ -162,8 +162,12 @@ fn full_adl_cycle_in_an_isolated_worktree() {
     );
     assert_eq!(implement["fix_attempt"], 1);
     for call in h.runner.calls() {
-        assert_eq!(call.0, wt.worktree_path, "tests run inside the worktree");
         assert_eq!(call.1, ["cargo", "test"]);
+        // Tamma's own checks before and after merge run in a clean checkout of the commit.
+        if call.0.to_string_lossy().contains("tamma-verify-") {
+            continue;
+        }
+        assert_eq!(call.0, wt.worktree_path, "tests run inside the worktree");
     }
     // The diff review targets the exact sealed head.
     let review = wf
