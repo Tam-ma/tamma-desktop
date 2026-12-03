@@ -79,6 +79,11 @@ export interface ConnectionState {
   error: string | null;
   /** The transport's error code when `connect()` itself failed. */
   errorCode?: string | null;
+  /**
+   * For `START.FOLDER_ACCESS` only: the folder the OS refused, for the Start
+   * step's message. Kept out of the projected state, events and announcements.
+   */
+  errorFolder?: string | null;
 }
 
 /**
@@ -130,6 +135,7 @@ export class DaemonStore {
     capabilities: [],
     error: null,
     errorCode: null,
+    errorFolder: null,
   });
   retry = $state<RetryState | null>(null);
 
@@ -203,6 +209,7 @@ export class DaemonStore {
         this.connection.native = info.native;
         this.connection.platform = info.platform ?? null;
         this.connection.note = info.note;
+        this.connection.errorFolder = info.daemonStatus?.connected ? null : (info.daemonStatus?.errorFolder ?? null);
         // Lifecycle events emitted during connect precede our subscription.
         if (info.daemonStatus) this.state.lifecycle = info.daemonStatus.lifecycle;
         this.state.live = info.daemonStatus?.connected
@@ -240,6 +247,7 @@ export class DaemonStore {
     this.stop();
     this.connection.error = null;
     this.connection.errorCode = null;
+    this.connection.errorFolder = null;
     await this.start(transport);
   }
 

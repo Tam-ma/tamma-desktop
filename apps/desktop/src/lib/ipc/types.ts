@@ -91,6 +91,8 @@ export interface DaemonStatus {
   reason: string | null;
   /** Stable `START.*` code whenever `reason` is set (see `welcome/start-error.ts`). */
   errorCode?: string | null;
+  /** For `START.FOLDER_ACCESS` only: the configured folder macOS refused. Shown on screen, nowhere else. */
+  errorFolder?: string | null;
   lifecycle: LifecycleState;
   daemon: DaemonInfo | null;
 }

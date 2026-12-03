@@ -41,7 +41,9 @@
 
   const daemonState = $derived(daemonItem(daemon.connection, daemon.state.live));
   const startCode = $derived(startErrorCode(daemon.connection, daemon.state.live));
-  const startCopy = $derived(startCode ? startErrorCopy(startCode) : null);
+  /** The refused folder, for the folder-access message only. */
+  const startFolder = $derived(startCode === "START.FOLDER_ACCESS" ? (daemon.connection.errorFolder ?? null) : null);
+  const startCopy = $derived(startCode ? startErrorCopy(startCode, startFolder) : null);
   const retry = $derived(daemon.retry);
   const retrying = $derived(retry?.phase === "running");
   const repos = $derived(repoItems(daemon.state.projects, worktrees, repoError).filter((r) => !ignored.includes(r.id)));
@@ -165,7 +167,7 @@
             <!-- The code and the catalogue's reason, never the raw message (#241). -->
             <p class="text-[13px]" data-testid="welcome-start-reason" data-code={startCode}>
               <code class="rounded-control bg-surface-2 px-1.5 py-0.5 font-mono text-2xs" aria-label="{i18n.t('welcome.errorCode')} {startCode}" data-testid="welcome-start-code">{startCode}</code>
-              <span class="ms-1.5">{i18n.t(startCopy.reason)}</span>
+              <span class="ms-1.5">{i18n.t(startCopy.reason, startFolder ? { folder: startFolder } : {})}</span>
             </p>
             <p class="text-xs text-muted" data-testid="welcome-start-next">{i18n.t("welcome.nextStep", { step: i18n.t(startCopy.next) })}</p>
           {/if}

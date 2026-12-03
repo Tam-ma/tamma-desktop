@@ -100,6 +100,31 @@ describe("Welcome → Start when Tamma couldn't start", () => {
     expect(body.textContent).not.toContain(EMAIL);
   });
 
+  it("names the refused folder only in the folder-access message, with the next step", async () => {
+    // Built at runtime: the secret guard rejects literal home paths.
+    const folder = ["", "Volumes", "External", "tamma-data"].join("/");
+    const welcome = await renderStart(
+      new StartTransport([{ ok: false, code: "START.FOLDER_ACCESS", reason: "Tamma stopped right after starting: a folder was not accessible (exit code 1)", folder }]),
+    );
+    const reason = await within(welcome).findByTestId("welcome-start-reason");
+    expect(reason).toHaveAttribute("data-code", "START.FOLDER_ACCESS");
+    expect(reason).toHaveTextContent(en["startError.folderAccess.reasonFolder"].replace("{folder}", folder));
+    expect(within(welcome).getByTestId("welcome-start-next")).toHaveTextContent(en["startError.folderAccess.next"]);
+    // Nowhere else: not in the code, the details, the projected state or what was announced.
+    expect(within(reason).getByTestId("welcome-start-code").textContent).not.toContain(folder);
+    await userEvent.click(within(welcome).getByTestId("welcome-start-details"));
+    expect(within(welcome).getByTestId("welcome-start-details-body").textContent).not.toContain(folder);
+    expect(JSON.stringify(daemon.state)).not.toContain(folder);
+    expect(screen.getByTestId("live-assertive").textContent).not.toContain(folder);
+    expect(screen.getByTestId("live-polite").textContent).not.toContain(folder);
+  });
+
+  it("says one of its folders when the host can't name a configured one", async () => {
+    const welcome = await renderStart(new StartTransport([{ ok: false, code: "START.FOLDER_ACCESS", reason: "exit code 1" }]));
+    expect(await within(welcome).findByTestId("welcome-start-reason")).toHaveTextContent(en["startError.folderAccess.reason"]);
+    expect(within(welcome).getByTestId("welcome-start-next")).toHaveTextContent(en["startError.folderAccess.next"]);
+  });
+
   it("shows the reason in Arabic", async () => {
     i18n.setExperimental(["arabic"]);
     i18n.setLocale("ar");

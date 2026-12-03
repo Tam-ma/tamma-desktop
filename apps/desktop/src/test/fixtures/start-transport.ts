@@ -9,7 +9,7 @@ import type { ConnectionInfo, EventSink, Transport, Unsubscribe } from "../../li
 import { TransportError } from "../../lib/ipc/transport";
 import type { CommandArgs, CommandName, CommandResult, DaemonInfo } from "../../lib/ipc/types";
 
-export type StartOutcome = { ok: true } | { ok: false; code: string; reason: string };
+export type StartOutcome = { ok: true } | { ok: false; code: string; reason: string; folder?: string };
 
 const DAEMON: DaemonInfo = {
   name: "tammad",
@@ -66,7 +66,7 @@ export class StartTransport implements Transport {
           server: { protocol: { major: 1, minor: 0 }, contracts: { major: CONTRACTS_VERSION.major, minor: CONTRACTS_VERSION.minor } },
         },
       },
-      daemonStatus: { connected: false, endpoint: "(test)", endpointPresent: false, reason: outcome.reason, errorCode: outcome.code, lifecycle: "detached", daemon: null },
+      daemonStatus: { connected: false, endpoint: "(test)", endpointPresent: false, reason: outcome.reason, errorCode: outcome.code, errorFolder: outcome.folder ?? null, lifecycle: "detached", daemon: null },
       note: outcome.reason,
     };
   }

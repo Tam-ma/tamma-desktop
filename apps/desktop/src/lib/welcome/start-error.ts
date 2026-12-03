@@ -20,6 +20,7 @@ export const START_ERROR_CODES = [
   "START.CONNECT_FAILED",
   "START.CONNECTION_LOST",
   "START.RESTART_FAILED",
+  "START.FOLDER_ACCESS",
   "START.STOPPING",
   "START.DESKTOP_ONLY",
   "START.UNKNOWN",
@@ -36,6 +37,7 @@ const SLUGS: Record<StartErrorCode, string> = {
   "START.CONNECT_FAILED": "connectFailed",
   "START.CONNECTION_LOST": "connectionLost",
   "START.RESTART_FAILED": "restartFailed",
+  "START.FOLDER_ACCESS": "folderAccess",
   "START.STOPPING": "stopping",
   "START.DESKTOP_ONLY": "desktopOnly",
   "START.UNKNOWN": "unknown",
@@ -61,10 +63,14 @@ export function startErrorCode(conn: Pick<ConnectionState, "phase" | "native" | 
   return live.state === "draining" ? "START.STOPPING" : "START.UNKNOWN";
 }
 
-/** Catalogue keys for the one-line reason and the next step. */
-export function startErrorCopy(code: StartErrorCode): { reason: MessageKey; next: MessageKey } {
+/**
+ * Catalogue keys for the one-line reason and the next step. A refused folder
+ * is named (`{folder}`) only when the host said which configured folder it was.
+ */
+export function startErrorCopy(code: StartErrorCode, folder?: string | null): { reason: MessageKey; next: MessageKey } {
   const slug = SLUGS[code];
-  return { reason: `startError.${slug}.reason` as MessageKey, next: `startError.${slug}.next` as MessageKey };
+  const reason = code === "START.FOLDER_ACCESS" && folder ? "startError.folderAccess.reasonFolder" : `startError.${slug}.reason`;
+  return { reason: reason as MessageKey, next: `startError.${slug}.next` as MessageKey };
 }
 
 /**

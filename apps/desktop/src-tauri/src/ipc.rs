@@ -280,6 +280,9 @@ pub struct DaemonStatus {
     pub reason: Option<String>,
     /// Stable start-failure code (`START.*`) whenever `reason` is set.
     pub error_code: Option<&'static str>,
+    /// For `START.FOLDER_ACCESS` only: the configured folder macOS refused,
+    /// shown in the Start step's message and nowhere else.
+    pub error_folder: Option<String>,
     pub lifecycle: LifecycleState,
     /// Negotiated daemon identity; `None` unless `connected`.
     pub daemon: Option<DaemonInfo>,
@@ -341,6 +344,7 @@ pub async fn daemon_status<R: Runtime>(
         endpoint_present: status.endpoint_present,
         reason: status.reason,
         error_code: status.error_code,
+        error_folder: status.error_folder,
         lifecycle: state.lifecycle(),
         daemon: status.daemon,
     })
