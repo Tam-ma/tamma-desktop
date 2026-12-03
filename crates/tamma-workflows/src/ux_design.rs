@@ -217,9 +217,16 @@ fn manifest_ui_and_backend(root: &Path) -> (bool, bool) {
                     | "next"
                     | "nuxt"
                     | "@sveltejs/kit"
+                    | "hono"
+                    | "elysia"
+                    | "@trpc/server"
+                    | "@hapi/hapi"
+                    | "restify"
             );
         }
     }
+    // A command-line package with no interface framework is server-side work too.
+    backend |= !ui && (manifest["bin"].is_string() || manifest["bin"].is_object());
     (ui, backend)
 }
 
@@ -237,13 +244,31 @@ fn project_has_ui(root: &Path) -> bool {
     !paths.is_empty()
 }
 
-/// Server-side markers: a backend manifest or folder, or a server framework in `package.json`.
+/// Server-side markers: a backend manifest or folder, a .NET project or solution, or a server
+/// framework or command-line `bin` in `package.json`. An empty or README-only folder has none.
 fn has_backend_markers(root: &Path) -> bool {
+    let dotnet = || {
+        std::fs::read_dir(root).is_ok_and(|entries| {
+            entries.filter_map(std::result::Result::ok).any(|entry| {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                name.ends_with(".csproj") || name.ends_with(".sln")
+            })
+        })
+    };
     [
         "Cargo.toml",
         "go.mod",
         "pyproject.toml",
         "requirements.txt",
+        "setup.py",
+        "Pipfile",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "Gemfile",
+        "composer.json",
+        "mix.exs",
+        "CMakeLists.txt",
         "crates",
         "src-tauri",
         "server",
@@ -256,6 +281,7 @@ fn has_backend_markers(root: &Path) -> bool {
     .iter()
     .any(|path| root.join(path).exists())
         || manifest_ui_and_backend(root).1
+        || dotnet()
 }
 
 fn ui_only_project(root: &Path) -> bool {
@@ -314,6 +340,13 @@ pub(crate) fn ensure_stage(
     if graph.iter().any(|stage| stage.id() == STAGE_ID) {
         return DesignStep::Unchanged;
     }
+    // A flow with no implementation (triage, planning) never designs, so it records nothing.
+    let Some(index) = graph
+        .iter()
+        .position(|stage| matches!(stage, StageDef::Implement { .. }) || stage.id() == "test_spec")
+    else {
+        return DesignStep::Unchanged;
+    };
     let planned = plan.is_some_and(plan_touches_frontend) || repo_path.is_some_and(ui_only_project);
     if !planned && !request_mentions_ui(request) {
         return DesignStep::Unchanged;
@@ -323,12 +356,6 @@ pub(crate) fn ensure_stage(
     if !planned && repo_path.is_some_and(backend_only_project) {
         return DesignStep::NotApplicable;
     }
-    let Some(index) = graph
-        .iter()
-        .position(|stage| matches!(stage, StageDef::Implement { .. }) || stage.id() == "test_spec")
-    else {
-        return DesignStep::Unchanged;
-    };
     graph.insert(index, stage());
     for next in graph.iter_mut().skip(index + 1) {
         if let StageDef::Lifecycle { spec, .. } = next {
@@ -1426,6 +1453,63 @@ mod project_detection_tests {
             DesignStep::Inserted
         );
         assert!(has_step(&g));
+    }
+
+    #[test]
+    fn flows_without_implementation_record_no_design_step() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("Cargo.toml"), "[package]").unwrap();
+        for id in ["adl.triage", "adl.plan"] {
+            let mut g = crate::engine::definition(id).unwrap().stages;
+            assert_eq!(
+                ensure_stage(
+                    &mut g,
+                    None,
+                    "Triage the dashboard summary",
+                    Some(root.path())
+                ),
+                DesignStep::Unchanged,
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_backend_manifests_and_node_services_are_backend_only() {
+        let ask = "Print a dashboard summary of unpaid invoices";
+        let skipped = |setup: &dyn Fn(&Path)| {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join("README.md"), "hello").unwrap();
+            setup(root.path());
+            let mut g = crate::engine::definition("adl.issue-to-pr").unwrap().stages;
+            ensure_stage(&mut g, None, ask, Some(root.path())) == DesignStep::NotApplicable
+        };
+        // Empty and README-only projects stay designable.
+        assert!(!skipped(&|_| {}));
+        for file in [
+            "pom.xml",
+            "build.gradle.kts",
+            "Gemfile",
+            "mix.exs",
+            "Api.csproj",
+        ] {
+            assert!(
+                skipped(&|root| std::fs::write(root.join(file), "x").unwrap()),
+                "{file}"
+            );
+        }
+        assert!(skipped(&|root| manifest(root, json!({"hono": "4.0.0"}))));
+        assert!(skipped(&|root| {
+            std::fs::write(root.join("package.json"), r#"{"bin": {"tool": "cli.js"}}"#).unwrap();
+        }));
+        // A `bin` beside an interface framework is not a backend-only project.
+        assert!(!skipped(&|root| {
+            std::fs::write(
+                root.join("package.json"),
+                r#"{"bin": "cli.js", "dependencies": {"react": "19.0.0"}}"#,
+            )
+            .unwrap();
+        }));
     }
 }
 
