@@ -5405,6 +5405,7 @@ dependencies = [
  "hex",
  "if-addrs",
  "keyring",
+ "libc",
  "mdns-sd",
  "notify",
  "serde",
