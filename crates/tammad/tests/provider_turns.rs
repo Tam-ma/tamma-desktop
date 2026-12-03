@@ -720,11 +720,11 @@ async fn plan_review_prefers_another_account_and_never_blocks_with_one() {
         factory
             .account("b")
             .next_turn(serde_json::from_value(json!({"output":answer.to_string()})).unwrap());
-        let resumed = client
+        client
             .call("workflow.resume", json!({"workflow_id":run["workflow_id"]}))
             .await
             .unwrap();
-        assert_eq!(resumed["status"], "completed", "{resumed}");
+        common::assert_run_ended(&mut client, &run["workflow_id"]).await;
         assert_eq!(factory.account("a").requests().len(), 3);
         assert_eq!(factory.account("b").requests().len(), 2);
         daemon.shutdown().await;

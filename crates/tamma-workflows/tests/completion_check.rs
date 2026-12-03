@@ -252,14 +252,40 @@ fn start_local_adl(wf: &Workflows, repo: &Path, project_id: &str, brief: &str) -
     .unwrap()
 }
 
+/// A run that went through all its stages ends `completed` only when its completion check
+/// verified it all done; otherwise it is held as not done, waiting for the person.
+fn assert_ended(s: &Value) {
+    if s["completion_check"]["verdict"] == "all_done" {
+        assert_eq!(s["status"], "completed", "{s}");
+    } else {
+        assert_eq!(s["status"], "escalated", "{s}");
+        assert_eq!(s["escalation"]["code"], "not_done", "{s}");
+        assert!(
+            s["escalation"]["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("Not done: ")),
+            "{s}"
+        );
+    }
+}
+
 #[test]
 fn all_preconditions_and_tamma_check_passing_produces_all_done_and_abstract_audit() {
     let (h, repo) = Harness::new().with_git();
     let wf = open_with_local_forge(&h, None, Some(CompletionChat::all_done()));
     wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
-    h.implementer
-        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    // The brief asks for a regression test: the change adds one, counted from its diff.
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[
+            ("src/lib.rs", "pub fn ok() {}\n"),
+            (
+                "tests/pagination.rs",
+                "#[test]\nfn pagination_regression() {\n    assert_eq!(1 + 1, 2);\n}\n",
+            ),
+        ],
+    );
     // Red fails, Green passes, post-merge base test passes.
     h.runner.outcomes(&[false, true, true]);
 
@@ -270,7 +296,7 @@ fn all_preconditions_and_tamma_check_passing_produces_all_done_and_abstract_audi
         &format!("Fix pagination and add regression test ({SECRET_CANARY})."),
     );
 
-    assert_eq!(status["status"], "completed", "{status}");
+    assert_ended(&status);
     let check = &status["completion_check"];
     assert_eq!(check["verdict"], "all_done", "{check}");
     assert_eq!(check["missing_items"], json!([]));
@@ -321,7 +347,7 @@ fn partially_delivered_ask_with_all_preconditions_passing_gives_no_stamp_and_lis
 
     let status = start_local_adl(&wf, &repo, "shop", "Fix pageCount and keep the RangeError.");
 
-    assert_eq!(status["status"], "completed", "{status}");
+    assert_ended(&status);
     let check = &status["completion_check"];
     assert_eq!(check["verdict"], "not_finished", "{check}");
     let failed_ids: Vec<&str> = check["checks"]
@@ -349,7 +375,7 @@ fn base_branch_test_failure_after_merge_blocks_done_with_rerun_tests_button() {
     h.runner.outcomes(&[false, true, false]);
 
     let status = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
-    assert_eq!(status["status"], "completed", "{status}");
+    assert_ended(&status);
     let check = &status["completion_check"];
     assert_eq!(check["verdict"], "not_finished", "{check}");
     assert_eq!(check["next_step"]["action"], "rerun_tests");
@@ -389,7 +415,7 @@ fn unaddressed_review_comment_blocks_done_with_singular_button_label() {
     );
 
     let status = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
-    assert_eq!(status["status"], "completed", "{status}");
+    assert_ended(&status);
     let check = &status["completion_check"];
     assert_eq!(check["verdict"], "not_finished", "{check}");
     assert_eq!(check["summary"], "1 review comment still needs a response.");
@@ -413,7 +439,7 @@ fn unfinished_plan_task_and_mismatched_landing_goal_each_block_done() {
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
     h.runner.outcomes(&[false, true, true]);
     let status = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
-    assert_eq!(status["status"], "completed", "{status}");
+    assert_ended(&status);
     assert!(status["completion_check"]["checks"]
         .as_array()
         .unwrap()
@@ -434,7 +460,7 @@ fn unfinished_plan_task_and_mismatched_landing_goal_each_block_done() {
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
     h2.runner.outcomes(&[false, true, true]);
     let status2 = start_local_adl(&wf2, &repo2, "shop", "Open a PR for pageCount.");
-    assert_eq!(status2["status"], "completed", "{status2}");
+    assert_ended(&status2);
     assert!(status2["completion_check"]["checks"]
         .as_array()
         .unwrap()
@@ -455,7 +481,7 @@ fn jev_only_sees_abstract_inputs_and_can_only_tighten_completion() {
     h.runner.outcomes(&[false, true, true]);
 
     let status = start_local_adl(&wf, &repo, "shop", &format!("Fix bug ({SECRET_CANARY})"));
-    assert_eq!(status["status"], "completed", "{status}");
+    assert_ended(&status);
     assert_eq!(status["completion_check"]["verdict"], "not_finished");
     let seen = jev.seen();
     assert!(!seen.is_empty(), "Jev should have evaluated completion");
@@ -476,7 +502,7 @@ fn jev_only_sees_abstract_inputs_and_can_only_tighten_completion() {
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
     h2.runner.outcomes(&[false, true, false]);
     let status2 = start_local_adl(&wf2, &repo2, "shop", "Fix bug");
-    assert_eq!(status2["status"], "completed", "{status2}");
+    assert_ended(&status2);
     assert_eq!(status2["completion_check"]["verdict"], "not_finished");
 }
 
@@ -546,7 +572,7 @@ fn malformed_and_failing_chat_replies_fail_closed_without_stamp() {
             .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
         h.runner.outcomes(&[false, true, true]);
         let status = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
-        assert_eq!(status["status"], "completed", "{status}");
+        assert_ended(&status);
         assert_eq!(status["completion_check"]["verdict"], "not_finished");
         assert!(status["completion_check"]["checks"]
             .as_array()
@@ -572,7 +598,7 @@ fn read_only_plan_workflow_completes_and_earns_all_done_via_tamma() {
             "local:test",
         )
         .unwrap();
-    assert_eq!(status["status"], "completed", "{status}");
+    assert_ended(&status);
     let check = &status["completion_check"];
     assert_eq!(check["verdict"], "all_done", "{check}");
     assert_eq!(check["summary"], "Plan accepted");
@@ -596,7 +622,7 @@ fn dirty_main_checkout_does_not_block_local_post_merge_verification() {
     std::fs::write(repo.join("UNTRACKED_SCRATCH.txt"), "local notes\n").unwrap();
 
     let status = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
-    assert_eq!(status["status"], "completed", "{status}");
+    assert_ended(&status);
     assert_eq!(
         status["completion_check"]["verdict"], "all_done",
         "{status}"
@@ -711,7 +737,7 @@ fn pr_mode_verifies_landed_merge_commit_and_fails_closed_when_unresolvable() {
     // Red fails, Green passes on PR head, post-merge verification on merge_sha FAILS.
     h.runner.outcomes(&[false, true, false]);
     let s1 = start_local_adl(&wf, &repo, "shop", "Merge a PR for pageCount.");
-    assert_eq!(s1["status"], "completed", "{s1}");
+    assert_ended(&s1);
     assert_eq!(s1["completion_check"]["verdict"], "not_finished", "{s1}");
     assert_eq!(s1["completion_check"]["next_step"]["action"], "rerun_tests");
     assert!(s1["completion_check"]["checks"]
@@ -746,7 +772,7 @@ fn pr_mode_verifies_landed_merge_commit_and_fails_closed_when_unresolvable() {
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
     h2.runner.outcomes(&[false, true, true]);
     let s2 = start_local_adl(&wf2, &repo2, "shop", "Merge a PR for pageCount.");
-    assert_eq!(s2["status"], "completed", "{s2}");
+    assert_ended(&s2);
     assert_eq!(s2["completion_check"]["verdict"], "not_finished", "{s2}");
     assert!(s2["completion_check"]["checks"]
         .as_array()
@@ -950,7 +976,8 @@ fn steer_deduplication_and_undelivered_mid_task_steer_block_stamp() {
         .unwrap();
     loop {
         let st = wf.workflow_status(json!({"workflow_id": wf_id})).unwrap();
-        if st["status"] == "completed" {
+        if st["status"] == "completed" || st["escalation"]["code"] == "not_done" {
+            assert_ended(&st);
             assert_eq!(st["completion_check"]["verdict"], "not_finished", "{st}");
             assert_eq!(
                 st["completion_check"]["missing_items"],
@@ -1005,7 +1032,7 @@ fn cached_base_test_results_skip_redundant_rerun_until_forced() {
     // 4. Forced retest (pass) — ONLY consumed when `force_retest: true`.
     h.runner.outcomes(&[false, true, true, true]);
     let s1 = start_local_adl(&wf, &repo, "shop", "Fix pageCount and keep the RangeError.");
-    assert_eq!(s1["status"], "completed", "{s1}");
+    assert_ended(&s1);
     assert_eq!(s1["completion_check"]["verdict"], "not_finished", "{s1}");
     let wf_id = s1["workflow_id"].as_str().unwrap().to_owned();
     let calls_after_first = h.runner.calls().len();
@@ -1015,7 +1042,7 @@ fn cached_base_test_results_skip_redundant_rerun_until_forced() {
     let s2 = wf
         .workflow_resume(json!({"workflow_id": wf_id}), "local:test")
         .unwrap();
-    assert_eq!(s2["status"], "completed", "{s2}");
+    assert_ended(&s2);
     assert_eq!(
         h.runner.calls().len(),
         calls_after_first,
@@ -1029,7 +1056,7 @@ fn cached_base_test_results_skip_redundant_rerun_until_forced() {
             "local:test",
         )
         .unwrap();
-    assert_eq!(s3["status"], "completed", "{s3}");
+    assert_ended(&s3);
     assert_eq!(
         h.runner.calls().len(),
         calls_after_first + 1,
@@ -1043,7 +1070,7 @@ fn cached_base_test_results_skip_redundant_rerun_until_forced() {
     let s4 = wf
         .workflow_resume(json!({"workflow_id": wf_id}), "local:test")
         .unwrap();
-    assert_eq!(s4["status"], "completed", "{s4}");
+    assert_ended(&s4);
     assert_eq!(
         h.runner.calls().len(),
         calls_after_first + 2,
@@ -1090,7 +1117,7 @@ fn drive_loop_persists_test_cache_when_sources_change_mid_completion() {
     h.runner.outcomes(&[false, true, true]);
 
     let status = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
-    assert_eq!(status["status"], "completed", "{status}");
+    assert_ended(&status);
     assert_eq!(
         status["completion_check"]["verdict"], "all_done",
         "{status}"
@@ -1226,7 +1253,7 @@ fn pr_mode_without_merge_sha_reads_remote_tracking_ref_not_fetch_head() {
     h.runner.outcomes(&[false, true, true]);
 
     let status = start_local_adl(&wf, &repo, "shop", "Merge PR #9.");
-    assert_eq!(status["status"], "completed", "{status}");
+    assert_ended(&status);
     assert_eq!(
         status["completion_check"]["verdict"], "all_done",
         "{status}"
@@ -1250,7 +1277,7 @@ fn visual_verify_blocking_finding_prevents_stamp_in_completion_check() {
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
     h.runner.outcomes(&[false, true, true, true]);
     let s = start_local_adl(&wf, &repo, "shop", "Update the header parser.");
-    assert_eq!(s["status"], "completed", "{s}");
+    assert_ended(&s);
     assert_eq!(s["completion_check"]["verdict"], "all_done", "{s}");
     let wf_id = s["workflow_id"].as_str().unwrap().to_owned();
 
@@ -1411,7 +1438,7 @@ fn approved_reviews_with_nits_and_an_approved_local_merge_reach_all_done() {
         st = common::status(&wf, &id);
     }
     assert!(merge_approved, "the person approved the merge at dial 75");
-    assert_eq!(st["status"], "completed", "{st}");
+    assert_ended(&st);
     assert_eq!(st["outputs"]["merge"]["mode"], "local", "{st}");
     assert_eq!(st["outputs"]["merge"]["merged"], true, "{st}");
     assert_eq!(
@@ -1487,7 +1514,7 @@ fn an_approved_reviews_minor_issue_still_blocks_beside_an_accepted_nit() {
     );
 
     let st = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
-    assert_eq!(st["status"], "completed", "{st}");
+    assert_ended(&st);
     let check = &st["completion_check"];
     assert_eq!(check["verdict"], "not_finished", "{check}");
     assert_eq!(check["summary"], "1 review comment still needs a response.");
@@ -1507,10 +1534,27 @@ fn an_approved_reviews_minor_issue_still_blocks_beside_an_accepted_nit() {
         .collect();
     assert_eq!(
         reasons.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["ask_completed", "review", "tasks", "tests_on_base"],
+        [
+            "acceptance",
+            "ask_completed",
+            "review",
+            "run_command",
+            "tasks",
+            "test_count",
+            "tests_kept",
+            "tests_on_base"
+        ],
         "{check}"
     );
-    for id in ["tasks", "ask_completed", "tests_on_base"] {
+    for id in [
+        "tasks",
+        "ask_completed",
+        "tests_on_base",
+        "tests_kept",
+        "test_count",
+        "acceptance",
+        "run_command",
+    ] {
         assert_eq!(reasons[id], "Skipped until earlier checks pass.", "{check}");
     }
 }
@@ -1613,7 +1657,7 @@ fn run_with_escalated_nit(answer: Option<&'static str>) -> Value {
         },
     );
     let st = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
-    assert_eq!(st["status"], "completed", "{st}");
+    assert_ended(&st);
     let fixes = st["outputs"]["implement"]["fixes"].as_array().unwrap();
     assert_eq!(fixes.len(), 1, "P5 sent the approved review back: {st}");
     assert_eq!(st["outputs"]["merge"]["merged"], true, "{st}");

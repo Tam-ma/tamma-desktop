@@ -10,6 +10,12 @@ import { PROVIDERS_STORAGE_KEY, providerSettingsStore } from "./providerStore.sv
 import { loadInheritedFolders, markInheritedFolderSeen } from "./inheritedFolders";
 import { existingSignIns } from "./existingSignIns.svelte";
 
+const tauri = vi.hoisted(() => ({
+  isTauri: vi.fn(() => false),
+  invoke: vi.fn(async (_cmd: string): Promise<string | null> => null),
+}));
+vi.mock("@tauri-apps/api/core", () => tauri);
+
 vi.mock("./inheritedFolders", () => ({
   loadInheritedFolders: vi.fn(async () => []),
   markInheritedFolderSeen: vi.fn(),
@@ -97,6 +103,7 @@ describe("ProvidersSettingsPanel", () => {
             auth_method: driver === "claudeAgent" ? "claude-subscription" : null,
             auth_email: driver === "claudeAgent" ? "dev@example.com" : null,
             auth_detail: installed ? "Detected" : "CLI not found on PATH",
+            ...(installed ? {} : { searched: ["/usr/bin", "/opt/homebrew/bin", "/home/dev/.local/bin"] }),
             login_command: driver === "claudeAgent" ? ["claude", "auth", "login"] : [driver, "login"],
             checked_at_ms: Date.now(),
           };
@@ -703,6 +710,72 @@ describe("ProvidersSettingsPanel", () => {
       "claude-work",
       "claude-personal",
     ]);
+  });
+
+  it("says where it looked for a tool it didn't find, and lets the person choose the file", async () => {
+    tauri.invoke.mockImplementation(async (cmd: string) =>
+      cmd === "pick_tool_binary" ? "/home/dev/.local/bin/gemini" : null,
+    );
+    daemonInstances = [
+      {
+        instance_id: "gemini-main",
+        driver: "gemini",
+        display_name: "Gemini",
+        enabled: true,
+        accent_color: null,
+        config: {},
+        models: [],
+        state: "active",
+        config_generation: 1,
+      },
+    ];
+    render(ProvidersSettingsPanel);
+    await screen.findByTestId("provider-editor-gemini-main");
+    expect(await screen.findByTestId("provider-binary-not-found")).toHaveTextContent("Not found: gemini");
+    const searched = screen.getByTestId("provider-binary-searched");
+    expect(searched).toHaveTextContent("Tamma looked in:");
+    for (const dir of ["/usr/bin", "/opt/homebrew/bin", "/home/dev/.local/bin"]) {
+      expect(within(searched).getByText(dir)).toBeInTheDocument();
+    }
+    await userEvent.click(within(searched).getByRole("button", { name: "Choose the file…" }));
+    expect(tauri.invoke).toHaveBeenCalledWith("pick_tool_binary");
+    await waitFor(() =>
+      expect(daemonCalls).toContainEqual(
+        expect.objectContaining({
+          op: "provider_account_update",
+          instance_id: "gemini-main",
+          binary: "/home/dev/.local/bin/gemini",
+        }),
+      ),
+    );
+  });
+
+  it("reads the tool PATH again on Check again, before checking each tool", async () => {
+    daemonInstances = [
+      {
+        instance_id: "codex-main",
+        driver: "codex",
+        display_name: "Codex Main",
+        enabled: true,
+        accent_color: null,
+        config: {},
+        models: ["gpt-5.4"],
+        state: "active",
+        config_generation: 1,
+      },
+    ];
+    render(ProvidersSettingsPanel);
+    await screen.findByTestId("provider-editor-codex-main");
+    expect(screen.queryByTestId("provider-binary-searched")).toBeNull();
+    await waitFor(() => expect(screen.getByTestId("providers-refresh-btn")).toHaveTextContent("Check again"));
+    daemonCalls.length = 0;
+    await userEvent.click(screen.getByTestId("providers-refresh-btn"));
+    await waitFor(() =>
+      expect(daemonCalls.some((c) => c["op"] === "provider_detect")).toBe(true),
+    );
+    const refresh = daemonCalls.findIndex((c) => c["op"] === "provider_tools_refresh");
+    expect(daemonCalls[refresh]).toEqual({ op: "provider_tools_refresh", force: true });
+    expect(refresh).toBeLessThan(daemonCalls.findIndex((c) => c["op"] === "provider_detect"));
   });
 
   it("toggles enabled, updates binary path, launches sign-in terminal, and removes an instance", async () => {

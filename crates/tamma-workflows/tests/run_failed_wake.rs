@@ -228,7 +228,7 @@ fn a_capped_wake_cannot_start_another_run() {
     // An earlier, uncapped wake may start a run (here it fails again, past the cap).
     h.chat.push(start_call(false));
     let out = wf.orc_wake("proj", &rows[1].0).unwrap();
-    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    common::assert_ended(&out["tool_results"][0]);
     assert_eq!(runs(&h).len(), 4);
     // The turn runs in its own checkout and is told so: a cd into the person's folder from
     // the prompt would ask for approval at every read.
@@ -272,7 +272,7 @@ fn a_finished_run_starts_the_failure_count_again() {
             orc,
         )
         .unwrap();
-    assert_eq!(done["status"], "completed", "{done}");
+    common::assert_ended(&done);
     failing_run(&wf, &repo, orc, json!({}));
     let rows = triggers(&h);
     assert_eq!(rows.len(), 3);
@@ -328,7 +328,7 @@ fn a_restarted_run_keeps_the_persons_request() {
         output_tokens: 1,
     });
     let out = wf.orc_wake("proj", &wake).unwrap();
-    assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    common::assert_ended(&out["tool_results"][0]);
     let (id, _, params) = runs(&h).last().cloned().unwrap();
     assert_eq!(params["input"]["original_request"], request);
     wf.drive(&id).unwrap();

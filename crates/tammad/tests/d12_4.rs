@@ -43,7 +43,7 @@ async fn plan(jev: Arc<common::ScriptedJev>) -> usize {
         )
         .await
         .unwrap();
-    assert_eq!(run["status"], "completed", "{run}");
+    common::assert_ended(&run);
     daemon.shutdown().await;
     agent
         .calls()

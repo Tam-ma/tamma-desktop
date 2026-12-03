@@ -971,6 +971,20 @@ mod tests {
             Some(&json!({"events": [{"type": "WORKFLOW.START.COMPLETED"}]}))
         )
         .is_none());
+        // A program's path chosen by hand ("Choose the file…" in Settings) is the person's
+        // alone: an account update with its own `binary` (#253), however it is shaped.
+        for params in [
+            json!({"instance_id": "claude", "config": {"binary": "/home/dev/.local/bin/claude"}}),
+            json!({"instance_id": "claude", "config": {"binary": ""}}),
+        ] {
+            assert!(
+                required_action("provider.account.update", Some(&params)).is_some(),
+                "{params}"
+            );
+            assert!(!unattended_setup("provider.account.update", Some(&params)));
+        }
+        // Reading the tool PATH again changes nothing an agent could use.
+        assert!(required_action("provider.tools.refresh", Some(&json!({"force": true}))).is_none());
         // Detection is open unless it names its own program.
         for (params, locked) in [
             (json!({"instance_id": "w"}), false),
@@ -1556,6 +1570,68 @@ mod tests {
         }
         // Reading what is waiting stays open.
         assert!(required_action("brain.run.pending", None).is_none());
+    }
+
+    /// A program's path chosen by hand in Settings counts as the account's own program
+    /// (#253): only the person sets it. An agent never may, even holding a Desktop session; a
+    /// plain client may not, in an unattended folder or after it is sealed.
+    #[tokio::test]
+    async fn a_hand_set_tool_path_is_the_persons_alone() {
+        let dir = tempfile::Builder::new().prefix("gs").tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+        let store = tamma_store::Store::open(&root, Default::default()).unwrap();
+        let mut state = ServerState::new(
+            store,
+            root,
+            tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::from_secs(5),
+        );
+        let me = std::process::id();
+        let peer = |user_session| Peer {
+            principal: tamma_core::PrincipalId::local_user("test"),
+            pid: Some(me),
+            consent_surface: false,
+            user_session,
+        };
+        let code = |e: RpcError| e.data.and_then(|d| d["code"].as_str().map(str::to_owned));
+        let set =
+            json!({"instance_id": "claude", "config": {"binary": "/home/dev/.local/bin/claude"}});
+        let call = |s: UserSessionKind| {
+            let peer = peer(s);
+            let state = &state;
+            let set = &set;
+            async move { enforce_if_required(state, &peer, "provider.account.update", Some(set)).await }
+        };
+        // The person, from Tamma Desktop.
+        call(UserSessionKind::DesktopCapability).await.unwrap();
+        // A plain client: never, unattended or not.
+        for unattended in [false, true] {
+            state.unattended = unattended;
+            state.unattended_origin = unattended;
+            let err = enforce_if_required(
+                &state,
+                &peer(UserSessionKind::None),
+                "provider.account.update",
+                Some(&set),
+            )
+            .await
+            .expect_err("a plain client");
+            assert_eq!(code(err).as_deref(), Some(CODE_USER_SESSION_REQUIRED));
+        }
+        // An agent: never, even with a Desktop session; and the folder is sealed from then on.
+        let _guard = state.agent_pids.register(me);
+        for session in [UserSessionKind::None, UserSessionKind::DesktopCapability] {
+            let err = enforce_if_required(
+                &state,
+                &peer(session),
+                "provider.account.update",
+                Some(&set),
+            )
+            .await
+            .expect_err("an agent must not set a tool's path");
+            assert_eq!(code(err).as_deref(), Some(CODE_AGENT_FORBIDDEN));
+        }
+        assert!(!unattended_open(&state));
     }
 
     /// #247: in a folder of unattended origin a plain client (never an agent) may approve

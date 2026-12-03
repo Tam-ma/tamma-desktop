@@ -953,6 +953,13 @@ impl Workflows {
                     )?;
                     if moved == 1 {
                         crate::engine::emit_resumed_event(tx, &wf, principal)?;
+                        // "Check again" on a run held as not done: its issue intake follows the
+                        // run again, as `workflow.resume` does.
+                        if bm.subject_id == crate::done_gates::NOT_DONE
+                            && p.response == TaskResponse::RequestRevision
+                        {
+                            crate::intake::follow_resumed_run(tx, &task.workflow_id, &now)?;
+                        }
                     }
                 }
             }

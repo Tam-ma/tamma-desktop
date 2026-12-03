@@ -7,9 +7,10 @@
 //!
 //! * Unix: the parent pid changes once the parent exits (the daemon is re-parented to `init`,
 //!   `launchd` or a subreaper).
-//! * Windows: the parent pid from a process snapshot, checked by its creation time (a recycled
-//!   pid is not the app) and its handle's signaled state (an exited app another program still
-//!   holds a handle to is gone too).
+//! * Windows: the parent pid from a process snapshot, opened once and held by handle. A real
+//!   parent was created before its child (so a recycled pid is never taken for the app), and the
+//!   held handle pins that one process: it is signaled once the app exits, even if the pid is
+//!   reused or another program still holds a handle to the app.
 //!
 //! The app also passes its own pid ([`DESKTOP_PID_ENV`]): if the daemon's parent is already
 //! someone else when it first looks, the app exited while the daemon was starting.
@@ -49,13 +50,28 @@ pub fn parent_alive() -> Option<bool> {
 pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The process that launched this daemon, as recorded at startup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ParentProbe {
     pid: u32,
-    /// Windows: the parent's creation time, so a recycled pid reads as gone.
+    /// Windows: the parent held open by handle, so a recycled pid can never read as the app.
     #[cfg(windows)]
-    created: u64,
+    watch: std::sync::Arc<crate::ipc::win_peer::ProcessWatch>,
 }
+
+impl PartialEq for ParentProbe {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(windows)]
+        {
+            self.pid == other.pid && self.watch.created() == other.watch.created()
+        }
+        #[cfg(not(windows))]
+        {
+            self.pid == other.pid
+        }
+    }
+}
+
+impl Eq for ParentProbe {}
 
 impl ParentProbe {
     /// Records the current parent. `None` when the parent is already gone: it is `init` (or, on
@@ -76,17 +92,27 @@ impl ParentProbe {
             if expected.is_some_and(|e| e != pid) {
                 return None;
             }
-            let created = process_creation_time(pid)?;
-            // A real parent cannot have been created after its child.
+            // A real parent cannot have been created after its child: a later process with
+            // that pid is someone else, and the app is gone.
             let mine = process_creation_time(me)?;
-            let probe = ParentProbe { pid, created };
-            (created <= mine && probe.alive()).then_some(probe)
+            Self::watching(pid).filter(|probe| probe.watch.created() <= mine)
         }
         #[cfg(not(any(unix, windows)))]
         {
             let _ = expected;
             None
         }
+    }
+
+    /// `pid`, held open by handle from now on. `None` when it cannot be opened or has exited.
+    #[cfg(windows)]
+    fn watching(pid: u32) -> Option<Self> {
+        let watch = crate::ipc::win_peer::ProcessWatch::open(pid)?;
+        let probe = ParentProbe {
+            pid,
+            watch: std::sync::Arc::new(watch),
+        };
+        probe.alive().then_some(probe)
     }
 
     /// The pid passed in [`DESKTOP_PID_ENV`], if any.
@@ -107,7 +133,7 @@ impl ParentProbe {
         }
         #[cfg(windows)]
         {
-            crate::ipc::win_peer::process_running(self.pid, self.created)
+            self.watch.running()
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -213,6 +239,61 @@ mod tests {
         watch(None, token.clone(), FAST, &seen).await;
         assert!(token.is_cancelled());
         assert_eq!(seen.load(Ordering::SeqCst), GONE);
+    }
+
+    /// A short-lived stand-in for the app: a process that does not start children of its own.
+    #[cfg(windows)]
+    fn stand_in_app() -> std::process::Child {
+        use std::process::Stdio;
+        std::process::Command::new("ping")
+            .args(["-n", "120", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    /// Windows: the probe holds the app by handle. Once that process exits it reads as gone for
+    /// good, even after every other handle to it is closed and its pid is free to be reused, and
+    /// a fresh look at the same pid is never taken for the app it recorded.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_parent_reads_as_gone_once_it_exits_even_if_its_pid_is_reused() {
+        let mut app = stand_in_app();
+        let pid = app.id();
+        let probe = ParentProbe::watching(pid).expect("a running process");
+        assert!(probe.alive());
+        app.kill().unwrap();
+        app.wait().unwrap();
+        // Close the test's own handle too: only the probe's keeps the process object.
+        drop(app);
+        assert!(!probe.alive());
+        // Whatever now has (or will have) that pid is not the recorded app.
+        assert!(ParentProbe::watching(pid).is_none_or(|other| other != probe));
+        assert!(!probe.alive(), "an exited app never comes back");
+    }
+
+    /// Windows: the watch drains the daemon once a real parent process exits.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_watch_drains_once_a_real_parent_exits() {
+        static SEEN: AtomicU8 = AtomicU8::new(NOT_WATCHING);
+        let mut app = stand_in_app();
+        let probe = ParentProbe::watching(app.id()).expect("a running process");
+        let token = CancellationToken::new();
+        let task = tokio::spawn(watch(Some(probe), token.clone(), FAST, &SEEN));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!task.is_finished(), "a live parent never triggers a drain");
+        assert_eq!(SEEN.load(Ordering::SeqCst), ALIVE);
+        app.kill().unwrap();
+        app.wait().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the watch notices the exit")
+            .unwrap();
+        assert!(token.is_cancelled());
+        assert_eq!(SEEN.load(Ordering::SeqCst), GONE);
     }
 
     #[tokio::test]

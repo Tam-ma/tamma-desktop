@@ -109,7 +109,10 @@ fn route_acceptance_emits_abstract_decision_audit_and_preserves_behaviour() {
 
     // Human resolution completes the workflow and records a `user` audit event.
     let done = respond(&wf, &task, "accept", json!({}));
-    assert_eq!(done["workflow"]["status"], "completed", "{done}");
+    common::assert_ended(&common::status(
+        &wf,
+        done["workflow"]["workflow_id"].as_str().unwrap(),
+    ));
 
     let all_audits = h.events_of(DECISION_MADE_EVENT);
     let human_audit = all_audits

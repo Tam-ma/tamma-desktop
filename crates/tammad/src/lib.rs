@@ -22,6 +22,7 @@ pub mod lock;
 pub mod logging;
 pub mod parent_watch;
 pub mod telemetry;
+pub mod tool_path;
 #[cfg(windows)]
 pub mod win_short_path;
 mod workflow_forge;

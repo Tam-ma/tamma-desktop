@@ -212,7 +212,7 @@ impl Workspace {
         let mut cmd = shell(command);
         cmd.current_dir(&rec.worktree_path)
             .env_clear()
-            .envs(setup_env(pass, |k| std::env::var_os(k)))
+            .envs(setup_env(pass, tamma_core::tool_path::var_os))
             .env("TAMMA_PROJECT_ROOT", project_root)
             .env("TAMMA_WORKTREE_PATH", &rec.worktree_path)
             .env("TAMMA_PORT_BASE", port_base(&rec.worktree_id).to_string())

@@ -2591,7 +2591,7 @@ pub fn start_preview_command_with_timeout(
         "TMPDIR",
         "NODE_ENV",
     ] {
-        if let Some(val) = std::env::var_os(key) {
+        if let Some(val) = tamma_core::tool_path::var_os(key) {
             cmd.env(key, val);
         }
     }

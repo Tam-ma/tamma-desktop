@@ -121,7 +121,10 @@ fn ui_work_produces_grounded_artifact_for_tester_and_developer() {
         .all(|call| call.document_type != K::UxSpec));
 
     let finished = respond(&wf, &approval, "accept", json!({}));
-    assert_eq!(finished["workflow"]["status"], "completed", "{finished}");
+    common::assert_ended(&common::status(
+        &wf,
+        finished["workflow"]["workflow_id"].as_str().unwrap(),
+    ));
     let run = status(&wf, run["workflow_id"].as_str().unwrap());
     let artifact = &run["outputs"]["ux_design"];
     assert_eq!(artifact["brief"], brief);
@@ -242,7 +245,10 @@ fn only_the_implement_turn_runs_the_projects_own_checks() {
     let run = start(&wf, &repo, "Design a settings screen");
     let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
     let finished = respond(&wf, &approval, "accept", json!({}));
-    assert_eq!(finished["workflow"]["status"], "completed", "{finished}");
+    common::assert_ended(&common::status(
+        &wf,
+        finished["workflow"]["workflow_id"].as_str().unwrap(),
+    ));
 
     let npm_test: tamma_providers::driver::ApprovalRequest = serde_json::from_value(
         json!({"request_id": "r", "tool_name": "Bash", "input": {"command": "npm test 2>&1 | tail -5"}}),
@@ -298,7 +304,7 @@ fn non_ui_work_does_not_get_a_design_step() {
     wf.governance_dial_set(json!({"value": 99}), "local:test")
         .unwrap();
     let run = start(&wf, &repo, "Fix database pagination");
-    assert_eq!(run["status"], "completed", "{run}");
+    common::assert_ended(&run);
     assert!(!run["stages"]
         .as_array()
         .unwrap()
@@ -332,7 +338,7 @@ fn ui_wording_on_a_backend_only_project_skips_the_design_step() {
     wf.governance_dial_set(json!({"value": 99}), "local:test")
         .unwrap();
     let run = start(&wf, &repo, "Print a dashboard summary of unpaid invoices");
-    assert_eq!(run["status"], "completed", "{run}");
+    common::assert_ended(&run);
     assert!(!run["stages"]
         .as_array()
         .unwrap()
@@ -446,7 +452,10 @@ fn one_valid_repair_can_complete_the_design_step() {
     let run = start(&wf, &repo, "Design a settings page");
     let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
     let finished = respond(&wf, &approval, "accept", json!({}));
-    assert_eq!(finished["workflow"]["status"], "completed", "{finished}");
+    common::assert_ended(&common::status(
+        &wf,
+        finished["workflow"]["workflow_id"].as_str().unwrap(),
+    ));
     assert_eq!(
         h.agent
             .calls()
@@ -558,7 +567,10 @@ fn schema_and_design_violations_are_combined_on_the_first_attempt() {
     let run = start(&wf, &repo, "Design a settings page");
     let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
     let finished = respond(&wf, &approval, "accept", json!({}));
-    assert_eq!(finished["workflow"]["status"], "completed", "{finished}");
+    common::assert_ended(&common::status(
+        &wf,
+        finished["workflow"]["workflow_id"].as_str().unwrap(),
+    ));
     let calls: Vec<_> = h
         .agent
         .calls()
@@ -602,7 +614,10 @@ fn placeholder_checks_components_states_and_avoid_items_are_rejected() {
     let run = start(&wf, &repo, "Design a settings page");
     let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
     let finished = respond(&wf, &approval, "accept", json!({}));
-    assert_eq!(finished["workflow"]["status"], "completed", "{finished}");
+    common::assert_ended(&common::status(
+        &wf,
+        finished["workflow"]["workflow_id"].as_str().unwrap(),
+    ));
     let calls: Vec<_> = h
         .agent
         .calls()
@@ -1022,7 +1037,7 @@ fn design_snapshot_has_no_link_back_to_the_live_repo() {
     h.agent.push_body(K::UxSpec, design_brief());
     let run = start(&wf, &repo, "Design a settings page");
     let run = status(&wf, run["workflow_id"].as_str().unwrap());
-    assert_eq!(run["status"], "completed", "{run}");
+    common::assert_ended(&run);
     assert_eq!(designer.calls(), 1);
     assert_eq!(leftover_snapshots(&h), Vec::<String>::new());
 }
@@ -1278,7 +1293,7 @@ fn resume_after_a_caught_change_runs_the_design_turn_again() {
         wf.workflow_resume(json!({"workflow_id": id}), "local:test")
             .unwrap();
         let run = status(&wf, &id);
-        assert_eq!(run["status"], "completed", "{name}: {run}");
+        common::assert_ended(&run);
         assert_eq!(designer.calls(), 2, "{name}: the agent ran again");
         assert_eq!(
             run["outputs"]["ux_design"]["brief"],
@@ -1306,7 +1321,7 @@ fn leftover_snapshots_never_block_the_next_design_turn_and_startup_removes_them(
     h.agent.push_body(K::UxSpec, design_brief());
     let run = start(&wf, &repo, "Design a settings page");
     let run = status(&wf, run["workflow_id"].as_str().unwrap());
-    assert_eq!(run["status"], "completed", "{run}");
+    common::assert_ended(&run);
     assert_eq!(designer.calls(), 1);
     let mut left = leftover_snapshots(&h);
     left.sort();
@@ -1347,7 +1362,7 @@ fn a_ui_project_without_a_design_system_yet_can_still_be_designed() {
     h.agent.push_body(K::UxSpec, brief.clone());
     let run = start(&wf, &repo, "Add a preferences screen");
     let run = status(&wf, run["workflow_id"].as_str().unwrap());
-    assert_eq!(run["status"], "completed", "{run}");
+    common::assert_ended(&run);
     assert_eq!(run["outputs"]["ux_design"]["brief"], brief);
 }
 
