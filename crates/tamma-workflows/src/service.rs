@@ -13,6 +13,9 @@ use tamma_core::{ErrorCode, RequestDigest};
 use tamma_providers::clock::{Clock, SystemClock};
 
 use crate::error::{Result, WorkflowError};
+
+/// One per Tamma AI run: the engine it started on (see [`Workflows::record_tamma_ai_engine`]).
+pub const TAMMA_AI_RUN_ENGINE: &str = "TAMMA_AI.RUN.ENGINE";
 use crate::events::{self, EventSink};
 use crate::ports::{
     Agent, ChatModel, CommandRunner, Forge, Implementer, LocalChat, NoForge, ProcessRunner,
@@ -598,6 +601,57 @@ impl Workflows {
                 |r| r.get(0),
             )?;
             Ok(usize::try_from(n).unwrap_or(0))
+        })
+    }
+
+    /// Records `TAMMA_AI.RUN.ENGINE` once for a Tamma AI run: `{runId, workflowId, engine,
+    /// requested}`, where `engine` (`lite` or `full`) is the engine the run started on and
+    /// `requested` the one the seat's tier and choice asked for. Ids and engine names only: no
+    /// paths, emails or tokens. A second call for the same run (a replayed start) records
+    /// nothing.
+    pub fn record_tamma_ai_engine(
+        &self,
+        run_id: &str,
+        workflow_id: &str,
+        engine: &str,
+        requested: &str,
+    ) -> Result<bool> {
+        let id_like = |v: &str| {
+            !v.is_empty()
+                && v.len() <= 128
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+        };
+        let engine_like = |v: &str| matches!(v, "lite" | "full");
+        if !id_like(run_id)
+            || !id_like(workflow_id)
+            || !engine_like(engine)
+            || !engine_like(requested)
+        {
+            return Err(WorkflowError::invalid("not a Tamma AI run engine record"));
+        }
+        self.tx(|tx| {
+            let seen: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM outbox WHERE event_type = ?1
+                    AND json_extract(payload, '$.runId') = ?2)",
+                params![TAMMA_AI_RUN_ENGINE, run_id],
+                |r| r.get(0),
+            )?;
+            if seen {
+                return Ok(false);
+            }
+            events::ev(
+                TAMMA_AI_RUN_ENGINE,
+                serde_json::json!({
+                    "runId": run_id,
+                    "workflowId": workflow_id,
+                    "engine": engine,
+                    "requested": requested,
+                }),
+            )
+            .tag("runId", run_id)
+            .emit(tx)?;
+            Ok(true)
         })
     }
 

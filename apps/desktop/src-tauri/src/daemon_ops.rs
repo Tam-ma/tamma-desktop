@@ -1086,6 +1086,9 @@ pub enum DaemonOp {
     BrainConfigure {
         #[serde(default)]
         tamma_ai_enabled: Option<bool>,
+        /// A paid seat's Tamma AI engine: `full` or `lite`.
+        #[serde(default)]
+        engine: Option<String>,
     },
     BrainDeviceRegister {
         #[serde(default)]
@@ -1174,6 +1177,46 @@ pub enum DaemonOp {
         route: String,
     },
     RequirementsCancel {
+        run_id: String,
+    },
+    // -- Debugging and test-first coding (`desktop-debug`, `desktop-coding`) --------------
+    // The hunt and the coding run in the thread. Answer text goes to tammad only.
+    /// Debug and coding runs across projects (or one project or thread).
+    DevrunsList {
+        #[serde(default)]
+        project_id: Option<String>,
+        #[serde(default)]
+        thread_id: Option<String>,
+        #[serde(default)]
+        open_only: Option<bool>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    /// One run with its hypotheses, experiments, questions, documents and hand-offs.
+    DevrunsGet {
+        run_id: String,
+    },
+    /// At startup and when a thread opens: picks open runs up at the step they were at.
+    DevrunsResume {
+        #[serde(default)]
+        project_id: Option<String>,
+        #[serde(default)]
+        thread_id: Option<String>,
+    },
+    /// The person's answer at a wait: `answer`, `proceed`, `more_info`, `no_repro`,
+    /// `escalate` or `abort` (a coding run's `retry` comes only from its finished debug run).
+    DevrunsRespond {
+        run_id: String,
+        wait_id: String,
+        choice: String,
+        #[serde(default)]
+        answers: Vec<RequirementsAnswerInput>,
+        #[serde(default)]
+        note: Option<BrainAnswerInput>,
+        #[serde(default)]
+        command_id: Option<String>,
+    },
+    DevrunsCancel {
         run_id: String,
     },
     // -- Wave 16B one-click browser sign-in --------------------------------------
@@ -3555,8 +3598,18 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         }
         DaemonOp::BrainWorkflowConsent {} => "brain.workflow_consent",
         DaemonOp::BrainStatus {} => "brain.status",
-        DaemonOp::BrainConfigure { tamma_ai_enabled } => {
+        DaemonOp::BrainConfigure {
+            tamma_ai_enabled,
+            engine,
+        } => {
             put(&mut m, "tamma_ai_enabled", *tamma_ai_enabled);
+            match engine.as_deref() {
+                None => {}
+                Some(e @ ("full" | "lite")) => {
+                    m.insert("engine".into(), json!(e));
+                }
+                Some(_) => return Err(bad("engine must be full or lite")),
+            }
             "brain.configure"
         }
         DaemonOp::BrainDeviceRegister { label } => {
@@ -3770,6 +3823,76 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::RequirementsCancel { run_id } => {
             m.insert("run_id".into(), json!(id("run_id", run_id)?));
             "requirements.cancel"
+        }
+        DaemonOp::DevrunsList {
+            project_id,
+            thread_id,
+            open_only,
+            limit,
+        } => {
+            put(&mut m, "project_id", opt_id("project_id", project_id)?);
+            put(&mut m, "thread_id", opt_id("thread_id", thread_id)?);
+            put(&mut m, "open_only", *open_only);
+            put(&mut m, "limit", limit.map(|l| l.clamp(1, 200)));
+            "devruns.list"
+        }
+        DaemonOp::DevrunsGet { run_id } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            "devruns.get"
+        }
+        DaemonOp::DevrunsResume {
+            project_id,
+            thread_id,
+        } => {
+            put(&mut m, "project_id", opt_id("project_id", project_id)?);
+            put(&mut m, "thread_id", opt_id("thread_id", thread_id)?);
+            "devruns.resume"
+        }
+        DaemonOp::DevrunsRespond {
+            run_id,
+            wait_id,
+            choice,
+            answers,
+            note,
+            command_id,
+        } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            m.insert("wait_id".into(), json!(id("wait_id", wait_id)?));
+            let choice = id("choice", choice)?;
+            if !matches!(
+                choice.as_str(),
+                "answer" | "proceed" | "more_info" | "no_repro" | "escalate" | "abort"
+            ) {
+                return Err(bad(
+                    "choice must be answer, proceed, more_info, no_repro, escalate or abort",
+                ));
+            }
+            m.insert("choice".into(), json!(choice));
+            if answers.len() > MAX_REQUIREMENTS_ANSWERS {
+                return Err(bad(format!(
+                    "at most {MAX_REQUIREMENTS_ANSWERS} answers at a time"
+                )));
+            }
+            let mut list = Vec::new();
+            for a in answers {
+                if let Some(text) = requirements_text("answer", &a.answer)? {
+                    list.push(
+                        json!({"question_id": id("question_id", &a.question_id)?, "answer": text}),
+                    );
+                }
+            }
+            if !list.is_empty() {
+                m.insert("answers".into(), Value::Array(list));
+            }
+            if let Some(n) = note.as_ref() {
+                put(&mut m, "note", requirements_text("note", n)?);
+            }
+            put(&mut m, "command_id", opt_id("command_id", command_id)?);
+            "devruns.respond"
+        }
+        DaemonOp::DevrunsCancel { run_id } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            "devruns.cancel"
         }
         DaemonOp::SaqrStatus {} => "saqr.status",
         DaemonOp::SaqrHostBundle {} => "saqr.host.bundle",
@@ -4246,6 +4369,58 @@ mod tests {
     }
 
     #[test]
+    fn devrun_answers_reach_tammad_as_typed_and_bad_shapes_are_refused() {
+        let respond = op(
+            json!({"op": "devruns_respond", "run_id": "dbg-1", "wait_id": "w1",
+            "choice": "answer", "note": "  NOTE-CANARY  ", "command_id": "c-1",
+            "answers": [{"question_id": "s1q1", "answer": "ANSWER-CANARY"},
+                        {"question_id": "s1q2", "answer": "   "}]}),
+        )
+        .unwrap();
+        assert!(!format!("{respond:?}").contains("CANARY"));
+        let (method, params) = plan(&respond).unwrap();
+        assert_eq!(method, "devruns.respond");
+        assert_eq!(
+            params["answers"],
+            json!([{"question_id": "s1q1", "answer": "ANSWER-CANARY"}])
+        );
+        assert_eq!(params["note"], "NOTE-CANARY");
+        assert_eq!(params["command_id"], "c-1");
+        for choice in ["proceed", "more_info", "no_repro", "escalate", "abort"] {
+            let ok = op(
+                json!({"op": "devruns_respond", "run_id": "r", "wait_id": "w", "choice": choice}),
+            )
+            .unwrap();
+            assert!(plan(&ok).is_ok(), "{choice}");
+        }
+        // A coding run's `retry` comes only from its debug run, never from the WebView.
+        for choice in ["retry", "expired", "approve", "delete"] {
+            let bad = op(
+                json!({"op": "devruns_respond", "run_id": "r", "wait_id": "w", "choice": choice}),
+            )
+            .unwrap();
+            assert!(plan(&bad).is_err(), "{choice}");
+        }
+        let long = op(
+            json!({"op": "devruns_respond", "run_id": "r", "wait_id": "w",
+            "choice": "more_info", "note": "x".repeat(8_001)}),
+        )
+        .unwrap();
+        assert!(plan(&long).is_err());
+        let bad_id = op(json!({"op": "devruns_get", "run_id": "  "})).unwrap();
+        assert!(plan(&bad_id).is_err());
+        // Nobody but the person answers from here.
+        assert!(op(
+            json!({"op": "devruns_respond", "run_id": "r", "wait_id": "w",
+            "choice": "answer", "answered_by": "automation"})
+        )
+        .is_err());
+        let (_, params) =
+            plan(&op(json!({"op": "devruns_list", "limit": 100_000})).unwrap()).unwrap();
+        assert_eq!(params["limit"], 200);
+    }
+
+    #[test]
     fn every_op_maps_to_one_fixed_method() {
         let cases = [
             (json!({"op":"governance_dial_get"}), "governance.dial.get"),
@@ -4270,6 +4445,23 @@ mod tests {
             (
                 json!({"op":"requirements_cancel","run_id":"req-1"}),
                 "requirements.cancel",
+            ),
+            (
+                json!({"op":"devruns_list","open_only":false,"limit":50}),
+                "devruns.list",
+            ),
+            (json!({"op":"devruns_get","run_id":"dbg-1"}), "devruns.get"),
+            (
+                json!({"op":"devruns_resume","project_id":"p1","thread_id":"orc:p1"}),
+                "devruns.resume",
+            ),
+            (
+                json!({"op":"devruns_respond","run_id":"dbg-1","wait_id":"w1","choice":"no_repro"}),
+                "devruns.respond",
+            ),
+            (
+                json!({"op":"devruns_cancel","run_id":"dbg-1"}),
+                "devruns.cancel",
             ),
             (
                 json!({"op":"governance_environments_list"}),
@@ -4711,6 +4903,10 @@ mod tests {
                 "brain.configure",
             ),
             (
+                json!({"op": "brain_configure", "engine": "lite"}),
+                "brain.configure",
+            ),
+            (
                 json!({"op": "brain_device_register", "label": "Laptop"}),
                 "brain.device.register",
             ),
@@ -4772,6 +4968,11 @@ mod tests {
         .unwrap();
         assert!(plan(&long).is_err());
         assert!(op(json!({"op": "brain_configure", "seat_jwt": "x"})).is_err());
+        let fast = op(json!({"op": "brain_configure", "engine": "fast"})).unwrap();
+        assert!(plan(&fast).is_err());
+        let (_, params) =
+            plan(&op(json!({"op": "brain_configure", "engine": "full"})).unwrap()).unwrap();
+        assert_eq!(params, json!({"engine": "full"}));
         assert!(op(
             json!({"op": "brain_run_start", "workflow_id": "w", "title": "t", "definition": {}})
         )

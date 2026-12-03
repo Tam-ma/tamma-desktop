@@ -614,7 +614,33 @@ impl RemoteRunDriver {
     /// `POST /v1/workflows/start` and the root metadata row. The returned directive is the
     /// caller's to hand straight to [`RemoteRunDriver::drive`].
     pub async fn start(&self, req: &StartRunRequest) -> BrainResult<(StartRunResponse, bool)> {
-        let resp = self.with_retries(|| self.brain.start_run(req)).await?;
+        self.start_routed(req)
+            .await
+            .map(|(resp, inserted, _)| (resp, inserted))
+    }
+
+    /// [`Self::start`], also naming the route the start took (decided once, so every retry
+    /// goes to the same path and carries the same signed choice).
+    pub async fn start_routed(
+        &self,
+        req: &StartRunRequest,
+    ) -> BrainResult<(StartRunResponse, bool, crate::engine::Route)> {
+        let route = self.brain.route().await?;
+        self.start_on(route, req)
+            .await
+            .map(|(resp, inserted)| (resp, inserted, route))
+    }
+
+    /// [`Self::start`] on `route` whatever the seat's choice (a hand-off from a full-Brain
+    /// run stays on the full Brain).
+    pub async fn start_on(
+        &self,
+        route: crate::engine::Route,
+        req: &StartRunRequest,
+    ) -> BrainResult<(StartRunResponse, bool)> {
+        let resp = self
+            .with_retries(|| self.brain.start_run_on(route, req))
+            .await?;
         let inserted = self.store.insert_run(&NewRun {
             run_id: &resp.run_id,
             parent_run_id: None,

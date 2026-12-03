@@ -8,7 +8,7 @@
  * when the person clicks to link).
  */
 import type { MessageKey } from "../i18n/catalog.en";
-import type { BrainStatus } from "./tamma-ai";
+import type { BrainEngine, BrainStatus } from "./tamma-ai";
 
 export type AccountPhase =
   /** Status not read yet, or this Tamma has no Tamma AI support. */
@@ -47,6 +47,8 @@ export interface AccountState {
   /** The stable code behind `linkError`, for support (a fixed code, never free text). */
   linkErrorCode: string | null;
   githubBlocker: GithubBlocker | null;
+  /** The engine new runs use, once this computer is linked and Tamma AI is on (else null). */
+  engine: BrainEngine | null;
   /** One click can fix what blocks GitHub updates (turn on, accept the notice, link). */
   githubFixable: boolean;
 }
@@ -134,6 +136,7 @@ export function deriveAccount(status: BrainStatus | null, failure: LinkFailure |
       linkError: null,
       linkErrorCode: null,
       githubBlocker: "unknown",
+      engine: null,
       githubFixable: false,
     };
   }
@@ -147,6 +150,8 @@ export function deriveAccount(status: BrainStatus | null, failure: LinkFailure |
   const entitled = signedIn && status.entitled;
   const notice = status.workflowConsent;
   const ready = linked && tammaAiOn && notice;
+  // GitHub updates are the full Brain's: a paid seat that chose Lite needs that registration too.
+  const githubLinked = linked && (status.fullRegistered || status.seatTier === "free");
   // Shown until the computer is ready, even when the step that failed wasn't registration.
   const code = signedIn && !ready ? failedCode : null;
   const failed = code !== null && !linked;
@@ -167,7 +172,7 @@ export function deriveAccount(status: BrainStatus | null, failure: LinkFailure |
       ? "signedOut"
       : !entitled
         ? "notEntitled"
-        : !linked
+        : !githubLinked
           ? failed
             ? "linkFailed"
             : "notLinked"
@@ -186,6 +191,7 @@ export function deriveAccount(status: BrainStatus | null, failure: LinkFailure |
     linkError: code ? linkErrorKey(code) : null,
     linkErrorCode: code,
     githubBlocker,
+    engine: phase === "ready" ? status.engine : null,
     githubFixable: githubBlocker === "notLinked" || githubBlocker === "linkFailed" || githubBlocker === "off" || githubBlocker === "notice",
   };
 }

@@ -160,19 +160,10 @@ pub fn expand_home_path(raw: &str, home: Option<&Path>) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
+/// The Windows extensions Tamma can start, in `PATHEXT` order (the daemon's rule: never a
+/// `.ps1` or `.js`).
 pub fn windows_pathext(env: &[(String, String)]) -> Vec<String> {
-    let raw = env_lookup(env, "PATHEXT").unwrap_or(".COM;.EXE;.BAT;.CMD");
-    let mut exts: Vec<String> = raw
-        .split(';')
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| s.starts_with('.') && s.len() > 1)
-        .collect();
-    for fallback in [".exe", ".cmd", ".bat", ".com"] {
-        if !exts.iter().any(|e| e == fallback) {
-            exts.push(fallback.to_owned());
-        }
-    }
-    exts
+    tamma_core::tool_path::launchable_pathext(env_lookup(env, "PATHEXT"))
 }
 
 pub fn candidate_filenames(name: &str, pathext: &[String], is_windows: bool) -> Vec<String> {
@@ -191,52 +182,11 @@ pub fn candidate_filenames(name: &str, pathext: &[String], is_windows: bool) -> 
     out
 }
 
+/// The same fixed install folders the daemon searches (`%USERPROFILE%\.local\bin`,
+/// `%LOCALAPPDATA%\agy\bin`, npm, WinGet, Scoop, … on Windows; Homebrew, `~/.local/bin`, …
+/// elsewhere).
 fn extra_search_dirs(env: &[(String, String)], is_windows: bool) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(prefix) = env_lookup(env, "NPM_CONFIG_PREFIX") {
-        let prefix = PathBuf::from(prefix);
-        dirs.push(if is_windows {
-            prefix
-        } else {
-            prefix.join("bin")
-        });
-    }
-    if let Some(home) = home_from_env(env, is_windows) {
-        dirs.push(home.join(".opencode").join("bin"));
-    }
-    if is_windows {
-        if let Some(app_data) = env_lookup(env, "APPDATA") {
-            dirs.push(PathBuf::from(app_data).join("npm"));
-        }
-        if let Some(local_app_data) = env_lookup(env, "LOCALAPPDATA") {
-            let base = PathBuf::from(local_app_data);
-            dirs.push(
-                base.join("Programs")
-                    .join("OpenAI")
-                    .join("Codex")
-                    .join("bin"),
-            );
-            dirs.push(base.join("Programs"));
-            dirs.push(base.join("Programs").join("nodejs"));
-            dirs.push(base.join("pnpm"));
-            dirs.push(base.join("Volta").join("bin"));
-        }
-        if let Some(home) = home_from_env(env, true) {
-            dirs.push(home.join(".local").join("bin"));
-            dirs.push(home.join(".bun").join("bin"));
-            dirs.push(home.join("scoop").join("shims"));
-            dirs.push(home.join(".cargo").join("bin"));
-        }
-    } else {
-        // The same fixed folders the daemon searches (`known_tool_dirs` adds the npm prefix
-        // and `~/.opencode/bin` itself).
-        dirs.clear();
-        dirs.extend(tamma_core::tool_path::known_tool_dirs(
-            home_from_env(env, false).as_deref(),
-            env_lookup(env, "NPM_CONFIG_PREFIX"),
-        ));
-    }
-    dirs
+    tamma_core::tool_path::install_dirs(&|k| env_lookup(env, k).map(str::to_owned), is_windows)
 }
 
 fn is_executable_file(path: &Path, is_windows: bool, pathext: &[String]) -> bool {

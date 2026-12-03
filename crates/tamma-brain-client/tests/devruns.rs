@@ -191,6 +191,7 @@ async fn paid(dir: &std::path::Path, mock: &MockBrain, exec: Arc<Exec>) -> Arc<B
     svc.configure(ConfigureParams {
         tamma_ai_enabled: Some(true),
         brain_url: Some(mock.url()),
+        engine: None,
     })
     .unwrap();
     svc.accept_workflow_consent().unwrap();

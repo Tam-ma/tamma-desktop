@@ -21,7 +21,8 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::auth_flow::SeatAuth;
-use crate::device::{now_ms, AuthorizeClaim, DeviceIdentity};
+use crate::device::{now_ms, unverified_seat_tier, AuthorizeClaim, DeviceIdentity};
+use crate::engine::{Engine, Route};
 use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::{
     limits, paths, ActiveRunsRequest, ActiveRunsResponse, ApiErrorBody, CancelRunRequest,
@@ -233,11 +234,31 @@ impl RemoteWorkflowBrain {
         Ok(resp.status().is_success())
     }
 
-    /// `POST /v1/devices/register` with a proof signed by this device's key (possession).
-    /// `authorizer` is an optional `x-tamma-dpop-authorizer` proof from an already-registered
-    /// device of the same seat.
+    /// Where this seat's registration and run starts go: its tier (read from the bearer, as
+    /// the edge router reads it, else the stored one) and the stored paid-seat choice.
+    pub async fn route(&self) -> BrainResult<Route> {
+        let settings = self.store.settings()?;
+        let bearer = self.bearer().await?;
+        let tier = unverified_seat_tier(bearer.as_str()).unwrap_or(settings.seat_tier);
+        Ok(Route::for_seat(tier, settings.engine))
+    }
+
+    /// `POST /v1/devices/register` (or `/v1/lite/devices/register`, see [`Self::route`]) with
+    /// a proof signed by this device's key (possession). `authorizer` is an optional
+    /// `x-tamma-dpop-authorizer` proof from an already-registered device of the same seat.
     pub async fn register_device(
         &self,
+        label: Option<String>,
+        authorizer: Option<String>,
+    ) -> BrainResult<RegisterDeviceResponse> {
+        let route = self.route().await?;
+        self.register_device_on(route, label, authorizer).await
+    }
+
+    /// Registration on `route`'s path (the body is the same on both).
+    pub async fn register_device_on(
+        &self,
+        route: Route,
         label: Option<String>,
         authorizer: Option<String>,
     ) -> BrainResult<RegisterDeviceResponse> {
@@ -246,7 +267,44 @@ impl RemoteWorkflowBrain {
             public_key: self.device.public_key_b64(),
             label,
         };
-        self.post(paths::REGISTER_DEVICE, &req, authorizer).await
+        self.post(route.register_path(), &req, authorizer).await
+    }
+
+    /// Registers this device on `route`'s path and records it. A paid seat that chose Lite is
+    /// registered with the full Brain too when it isn't yet (best effort): GitHub updates and
+    /// the runs only the full Brain serves (`desktop-requirements`) keep working.
+    pub async fn register_and_record(
+        &self,
+        route: Route,
+        label: Option<String>,
+    ) -> BrainResult<RegisterDeviceResponse> {
+        let resp = self.register_device_on(route, label.clone(), None).await?;
+        self.check_ack(&resp)?;
+        self.store.set_registered_for(route)?;
+        if route.is_chosen_lite() && !self.store.settings()?.registered_on(Engine::Full) {
+            match self.register_device_on(Route::Full, label, None).await {
+                Ok(full) if self.check_ack(&full).is_ok() => {
+                    self.store.set_registered_for(Route::Full)?;
+                }
+                Ok(_) => tracing::warn!("full-brain registration acknowledged another device key"),
+                Err(e) => tracing::info!(
+                    code = %e.stable_code(),
+                    "full-brain registration of a seat that chose lite failed"
+                ),
+            }
+        }
+        Ok(resp)
+    }
+
+    fn check_ack(&self, resp: &RegisterDeviceResponse) -> BrainResult<()> {
+        if resp.device_id != self.device.device_id()
+            || resp.key_thumbprint != self.device.thumbprint()
+        {
+            return Err(BrainClientError::Protocol(
+                "registration acknowledged a different device key".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Builds an authorizer proof approving `new_device_id` with `new_thumbprint` (sent by the
@@ -279,11 +337,24 @@ impl RemoteWorkflowBrain {
         self.post(paths::REVOKE_DEVICE, &req, None).await
     }
 
-    /// `POST /v1/workflows/start` (server-side playbooks only).
+    /// `POST /v1/workflows/start` (or `/v1/lite/workflows/start`, see [`Self::route`]),
+    /// server-side playbooks only.
+    pub async fn start_run(&self, req: &StartRunRequest) -> BrainResult<StartRunResponse> {
+        let route = self.route().await?;
+        self.start_run_on(route, req).await
+    }
+
+    /// A start on `route`'s path. Every later call of the run uses the ordinary paths: the
+    /// edge router keeps it on the engine that sealed its token.
     ///
     /// For `desktop-triage`, issue titles, bodies and human labels are stripped before
     /// serialization so only closed `tamma:` eligibility labels reach the cell.
-    pub async fn start_run(&self, req: &StartRunRequest) -> BrainResult<StartRunResponse> {
+    pub async fn start_run_on(
+        &self,
+        route: Route,
+        req: &StartRunRequest,
+    ) -> BrainResult<StartRunResponse> {
+        let path = route.start_path();
         if req.workflow_id == crate::triage::DESKTOP_TRIAGE_WORKFLOW_ID {
             let safe = StartRunRequest {
                 workflow_id: req.workflow_id.clone(),
@@ -293,10 +364,10 @@ impl RemoteWorkflowBrain {
                 run_context: req.run_context.clone(),
             };
             validate_start(&safe)?;
-            return self.post(paths::START, &safe, None).await;
+            return self.post(path, &safe, None).await;
         }
         validate_start(req)?;
-        self.post(paths::START, req, None).await
+        self.post(path, req, None).await
     }
 
     /// `POST /v1/workflows/next-step`.
@@ -382,6 +453,15 @@ impl RemoteWorkflowBrain {
                 // The seat may have expired server-side: refresh once and retry with a fresh
                 // proof. A failed refresh reports the original rejection.
                 match auth.after_unauthorized(bearer.as_str()).await {
+                    // The refreshed seat moved between free and paid: the edge router would
+                    // send this start or registration to the other engine than the one the
+                    // path was chosen for. The caller picks the path again.
+                    Ok(Some(fresh))
+                        if is_routed(path)
+                            && free_seat(fresh.as_str()) != free_seat(bearer.as_str()) =>
+                    {
+                        Err(e)
+                    }
                     Ok(Some(fresh)) => {
                         self.post_once(path, &payload, &fresh, authorizer.as_deref())
                             .await
@@ -429,8 +509,9 @@ impl RemoteWorkflowBrain {
             v.set_sensitive(true);
             req = req.header(DPOP_AUTHORIZER_HEADER, v);
         }
-        if path == paths::START {
-            // Ask for protocol v2 in the header only: a v1-only server ignores it.
+        if path == paths::START || path == paths::LITE_START {
+            // Ask for protocol v2 in the header only: a v1-only server ignores it (Lite serves
+            // v2 only).
             req = req.header(PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2);
         }
         let resp = req
@@ -556,6 +637,22 @@ impl RemoteWorkflowBrain {
         }
         Err(api_error(status.as_u16(), &bytes))
     }
+}
+
+/// The paths whose engine the seat's tier picks (see [`Route`]).
+fn is_routed(path: &str) -> bool {
+    [
+        paths::START,
+        paths::LITE_START,
+        paths::REGISTER_DEVICE,
+        paths::LITE_REGISTER_DEVICE,
+    ]
+    .contains(&path)
+}
+
+/// Whether `bearer` is a free seat, as the edge router reads it (`None` when it can't tell).
+fn free_seat(bearer: &str) -> Option<bool> {
+    unverified_seat_tier(bearer).map(|t| t == crate::protocol::SeatTier::Free)
 }
 
 pub(crate) fn transport_reason(e: &reqwest::Error) -> String {
