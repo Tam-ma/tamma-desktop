@@ -856,6 +856,17 @@ fn planner(fx: &Fx, t: &tamma_threads::Threads) -> String {
     child
 }
 
+/// How far ahead a test's limit resets. The account counts as back only if its limit was seen
+/// before the reset, and the turn that sees it may take a while on a busy machine.
+const RESET_AHEAD_MS: i64 = 2_000;
+
+/// Sleeps until `at_ms` has passed.
+fn wait_past(at_ms: i64) {
+    while now_ms() <= at_ms {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// Queues work that the only account cannot take: it is out until `resets`.
 fn out_until(fx: &Fx, t: &tamma_threads::Threads, child: &str, resets: i64) {
     fx.factory
@@ -881,7 +892,7 @@ fn work_waits_for_the_only_account_and_resumes_when_its_limit_resets() {
     let fx = Fx::new();
     let t = fx.threads();
     let child = planner(&fx, &t);
-    let resets = now_ms() + 1_500;
+    let resets = now_ms() + RESET_AHEAD_MS;
     out_until(&fx, &t, &child, resets);
     assert_eq!(fx.count("THREAD.ATTEMPT.SUSPENDED"), 1);
 
@@ -892,7 +903,7 @@ fn work_waits_for_the_only_account_and_resumes_when_its_limit_resets() {
     assert_eq!(suspended[0]["nextEligibleAtMs"], resets);
 
     // After the reset the thread resumes by itself and the queued work runs.
-    std::thread::sleep(std::time::Duration::from_millis(1_600));
+    wait_past(resets);
     assert_eq!(limits_tick(&fx, &t), vec![child.clone()]);
     ok(&t, "thread.drive", json!({"thread_id": child}));
     let g = get(&t, &child);
@@ -930,13 +941,14 @@ fn only_waits_on_limits_resume_by_themselves() {
     let fx = Fx::new();
     let t = fx.threads();
     let child = planner(&fx, &t);
-    out_until(&fx, &t, &child, now_ms() + 300);
+    let resets = now_ms() + RESET_AHEAD_MS;
+    out_until(&fx, &t, &child, resets);
     ok(
         &t,
         "thread.cancel",
         json!({"thread_id": child, "reason": "not needed"}),
     );
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    wait_past(resets);
     assert!(limits_tick(&fx, &t).is_empty());
     assert_eq!(fx.factory.account("claude-work").counters().turns, turns);
 }
@@ -946,13 +958,14 @@ fn a_rule_tightened_while_waiting_keeps_the_work_parked_and_says_why_once() {
     let fx = Fx::new();
     let t = fx.threads();
     let child = planner(&fx, &t);
-    out_until(&fx, &t, &child, now_ms() + 300);
+    let resets = now_ms() + RESET_AHEAD_MS;
+    out_until(&fx, &t, &child, resets);
     ok(
         &t,
         "config.set_local",
         json!({"scope": "runtime", "path": "governance.denied_actions", "value": ["agent-action:delegate.planner"]}),
     );
-    std::thread::sleep(std::time::Duration::from_millis(400));
+    wait_past(resets);
     assert!(limits_tick(&fx, &t).is_empty());
     assert!(limits_tick(&fx, &t).is_empty());
     let blocked = fx.events_of("THREAD.RESUME.BLOCKED");
