@@ -59,13 +59,13 @@ describe("Add project: a typed or pasted folder path", () => {
     expect(submit()).toHaveAccessibleName(en["project.path.add"]);
     expect(submit()).toBeDisabled();
 
-    await userEvent.type(field(), "/Users/me/shop-utils");
+    await userEvent.type(field(), "/home/dev/shop-utils");
     await userEvent.click(submit());
 
-    expect(call).toHaveBeenCalledWith({ op: "project_add", path: "/Users/me/shop-utils" });
+    expect(call).toHaveBeenCalledWith({ op: "project_add", path: "/home/dev/shop-utils" });
     await waitFor(() => expect(daemon.state.activeProjectId).toBe("p-shop-utils"));
     const project = daemon.state.projects.find((p) => p.id === "p-shop-utils");
-    expect(project).toMatchObject({ registered: true, repoPath: "/Users/me/shop-utils" });
+    expect(project).toMatchObject({ registered: true, repoPath: "/home/dev/shop-utils" });
     expect(field()).toHaveValue("");
     expect(screen.queryByRole("alert")).toBeNull();
   });
@@ -82,11 +82,11 @@ describe("Add project: a typed or pasted folder path", () => {
     const call = fakeDaemon();
     render(AddProjectPrompt);
     await userEvent.click(field());
-    await userEvent.paste('  "/Users/me/my app"  ');
+    await userEvent.paste('  "/home/dev/my app"  ');
     await userEvent.click(submit());
 
     // The shell trims the quotes and whitespace (see `typed_folder` in daemon_ops.rs).
-    expect(call).toHaveBeenCalledWith({ op: "project_add", path: '  "/Users/me/my app"  ' });
+    expect(call).toHaveBeenCalledWith({ op: "project_add", path: '  "/home/dev/my app"  ' });
     await waitFor(() => expect(daemon.state.activeProjectId).toBe("p-my app"));
     expect(screen.queryByRole("alert")).toBeNull();
   });
@@ -119,7 +119,7 @@ describe("Add project: a typed or pasted folder path", () => {
   it("an invalid path shows the same error the dialog's folder would", async () => {
     fakeDaemon();
     render(AddProjectPrompt);
-    await userEvent.type(field(), "/Users/me/missing");
+    await userEvent.type(field(), "/home/dev/missing");
     await userEvent.click(submit());
     expect(await screen.findByRole("alert")).toHaveTextContent("path does not exist");
     expect(daemon.state.projects.filter((p) => !p.scratch)).toEqual([]);
