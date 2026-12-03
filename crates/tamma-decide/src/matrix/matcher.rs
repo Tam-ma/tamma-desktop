@@ -127,6 +127,9 @@ const MAX_SYMLINK_WALK_ENTRIES: usize = 512;
 // M5: High entry cap so the 150ms time cap is what binds on real `node_modules` trees.
 const MAX_TREE_WALK_ENTRIES: usize = 500_000;
 const MAX_WALK_DURATION: std::time::Duration = std::time::Duration::from_millis(150);
+/// The most a test may give the walks (`MatchContext::with_walk_budget`).
+#[cfg(any(test, feature = "test-fixtures"))]
+const MAX_TEST_WALK_DURATION: std::time::Duration = std::time::Duration::from_secs(600);
 // L4: Hard caps on git config parsing (per file / total remotes + url rules) and packed-refs.
 const MAX_GIT_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_GIT_CONFIG_ENTRIES: usize = 10_000;
@@ -166,6 +169,8 @@ pub struct MatchContext {
     /// Entry cap for the recursive tree walk (defaults to `MAX_TREE_WALK_ENTRIES`).
     tree_walk_entry_cap: usize,
     /// How long one classification's walks may take together (defaults to `MAX_WALK_DURATION`).
+    /// Test builds only: a shipped build always uses `MAX_WALK_DURATION`.
+    #[cfg(any(test, feature = "test-fixtures"))]
     walk_budget: std::time::Duration,
 }
 
@@ -188,6 +193,7 @@ impl Default for MatchContext {
             home_tainted: false,
             eval_state: Arc::new(Mutex::new(PathEvalState::default())),
             tree_walk_entry_cap: MAX_TREE_WALK_ENTRIES,
+            #[cfg(any(test, feature = "test-fixtures"))]
             walk_budget: MAX_WALK_DURATION,
         }
     }
@@ -236,16 +242,27 @@ impl MatchContext {
     }
 
     /// Tests that check what a walk finds, not how fast it is, give it more time than the
-    /// 150 ms a classification gets, so a slow test machine does not change the answer.
+    /// 150 ms a classification gets, so a slow test machine does not change the answer. Not in
+    /// shipped builds (the `test-fixtures` feature), where the deadline is always 150 ms.
+    #[cfg(any(test, feature = "test-fixtures"))]
     #[doc(hidden)]
     pub fn with_walk_budget(mut self, budget: std::time::Duration) -> Self {
-        self.walk_budget = budget;
+        self.walk_budget = budget.min(MAX_TEST_WALK_DURATION);
         self
     }
 
     /// The deadline for walks that start now.
+    #[cfg(any(test, feature = "test-fixtures"))]
     fn walk_deadline_from_now(&self) -> std::time::Instant {
-        std::time::Instant::now() + self.walk_budget
+        let now = std::time::Instant::now();
+        now.checked_add(self.walk_budget)
+            .unwrap_or_else(|| now + MAX_WALK_DURATION)
+    }
+
+    /// The deadline for walks that start now.
+    #[cfg(not(any(test, feature = "test-fixtures")))]
+    fn walk_deadline_from_now(&self) -> std::time::Instant {
+        std::time::Instant::now() + MAX_WALK_DURATION
     }
 
     /// Returns a fresh working clone with canonicalized existing roots and a clean per-call cache/budget.
