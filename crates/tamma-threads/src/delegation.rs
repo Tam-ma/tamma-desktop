@@ -429,25 +429,16 @@ impl Threads {
         let resolved = self.resolve_for(parent.repo_path.as_deref())?;
         let (role, autonomy) = self.admit_child(&resolved, &parent, &p.role, p.autonomy)?;
         let role_def = resolved.role(&role).cloned().unwrap_or_else(|| json!({}));
-        // Thread turns carry no tool restriction, so a role marked read-only can still write.
-        // With no explicit choice, every child that can have its own checkout gets one; only
-        // `scratch` (no folder at all) is kept from the role. Without a possible checkout the
-        // child shares its parent's.
+        parent_checkout_ready(&parent)?;
+        // Thread turns carry no tool restriction, so a role marked read-only can still write:
+        // with no explicit choice every child gets its own checkout (only `scratch`, no folder
+        // at all, is kept from the role). Nothing shares the project's orch worktree.
         let role_mode = role_def["default_workspace_mode"].as_str();
-        let isolation = match (p.isolation.clone(), role_mode) {
-            (Some(explicit), _) => explicit,
+        let isolation = match (p.isolation.as_deref(), role_mode) {
+            (Some("shared"), _) if parent.workspace_mode == "orch" => "worktree".to_owned(),
+            (Some(explicit), _) => explicit.to_owned(),
             (None, Some("scratch")) => "scratch".to_owned(),
-            (None, _)
-                if parent
-                    .worktree_path
-                    .as_deref()
-                    .or(parent.repo_path.as_deref())
-                    .is_some_and(|r| self.can_check_out(r)) =>
-            {
-                "worktree".to_owned()
-            }
-            // No checkout can be made (no commit yet, no Git): never a doomed worktree.
-            (None, _) => "shared".to_owned(),
+            (None, _) => "worktree".to_owned(),
         };
         if !matches!(isolation.as_str(), "worktree" | "shared" | "scratch") {
             return Err(ThreadsError::invalid(
@@ -466,11 +457,16 @@ impl Threads {
         } else {
             isolation
         };
-        if isolation == "worktree" && self.cfg.workspace.is_none() {
-            return Err(ThreadsError::conflict(
-                codes::WORKSPACE,
-                "worktree isolation is not available",
-            ));
+        // A child that cannot have its checkout is refused, never sent to the project folder.
+        if isolation == "worktree" {
+            if let Some(why) = parent
+                .worktree_path
+                .as_deref()
+                .or(parent.repo_path.as_deref())
+                .and_then(|r| self.checkout_blocker(r))
+            {
+                return Err(ThreadsError::conflict(codes::WORKSPACE, why));
+            }
         }
         let mut keys = vec![
             "effect:model.turn.run".to_owned(),
@@ -586,18 +582,25 @@ impl Threads {
         })
     }
 
-    /// Whether a managed worktree can be made from `path`: the workspace service runs, the
-    /// folder is inside a Git checkout, and it has a commit to check out.
-    pub(crate) fn can_check_out(&self, path: &str) -> bool {
+    /// Why no managed worktree can be made from `path`, or `None` when one can.
+    pub(crate) fn checkout_blocker(&self, path: &str) -> Option<&'static str> {
         let path = std::path::Path::new(path);
-        self.cfg.workspace.as_ref().is_some_and(|ws| {
-            ws.git()
-                .cmd(path)
-                .args(["rev-parse", "--is-inside-work-tree"])
-                .run_allow_fail()
-                .is_ok_and(|o| o.success() && o.text() == "true")
-                && ws.git().resolve_commit(path, "HEAD").is_ok()
-        })
+        let Some(ws) = &self.cfg.workspace else {
+            return Some("worktrees are unavailable: Git was not found on this computer");
+        };
+        let in_git = ws
+            .git()
+            .cmd(path)
+            .args(["rev-parse", "--is-inside-work-tree"])
+            .run_allow_fail()
+            .is_ok_and(|o| o.success() && o.text() == "true");
+        if !in_git {
+            return Some("the project folder is not a Git repository; set the project's thread mode to local to work in it directly");
+        }
+        if ws.git().resolve_commit(path, "HEAD").is_err() {
+            return Some("the repository has no commit yet: make a first commit, then try again");
+        }
+        None
     }
 
     /// Creates (or re-attempts) a thread's managed worktree after its row committed.
@@ -634,28 +637,20 @@ impl Threads {
             .run()
             .ok()
             .map(|o| o.text());
-        // A child stacked on the project's orch worktree holds it while its base is taken, so
-        // the base is the refreshed remote default and does not move mid-create.
-        let orch = self
-            .read(|c| crate::tree::orch_of(c, &row, Some(repo.as_str())))
-            .ok()
-            .flatten();
-        let _orch = orch.as_ref().map(|(project, root)| {
-            tamma_workflows::orc::workdir::acquire(
-                Some(ws.as_ref()),
-                project,
-                std::path::Path::new(root),
-            )
-        });
+        // The setup command comes from the project folder's config, whatever the base checkout.
+        let setup_root = row.repo_path.clone().unwrap_or_else(|| repo.clone());
         let result = match existing {
             Some(rec) => Ok(rec),
-            None => ws.create(&tamma_git::CreateRequest {
-                repo_path: repo.into(),
-                workflow_id: row.thread_id.clone(),
-                base_ref: row.base_ref.clone().unwrap_or_else(|| "HEAD".into()),
-                mode: tamma_git::CheckoutMode::Branch,
-                start_from_origin: starts_from_origin(&row),
-            }),
+            None => ws.create_with_setup_root(
+                &tamma_git::CreateRequest {
+                    repo_path: repo.into(),
+                    workflow_id: row.thread_id.clone(),
+                    base_ref: row.base_ref.clone().unwrap_or_else(|| "HEAD".into()),
+                    mode: tamma_git::CheckoutMode::Branch,
+                    start_from_origin: starts_from_origin(&row),
+                },
+                std::path::Path::new(&setup_root),
+            ),
         };
         let _ = self.tx(|tx| {
             let mut row = load_thread(tx, thread_id)?;
@@ -713,6 +708,15 @@ impl Threads {
         for t in &pending {
             self.checkout(t);
         }
+        // A project thread whose orch worktree was never attached (a crash, or Git failed) is
+        // marked failed; it is attached again on its next use.
+        self.tx(|tx| {
+            tx.execute(
+                "UPDATE threads SET workspace_state = 'failed' WHERE workspace_mode = 'orch' AND worktree_path IS NULL AND workspace_state != 'failed'",
+                [],
+            )?;
+            Ok(())
+        })?;
         Ok(pending.len())
     }
 
@@ -750,19 +754,20 @@ impl Threads {
             p.role.as_deref().unwrap_or("reviewer"),
             None,
         )?;
-        // Members share the parent's own managed worktree; when the parent works in the
-        // project folder, each member gets its own checkout instead (their turns can write).
+        // Members share the parent's own managed worktree. When the parent works in the
+        // project folder or the project's orch worktree, each member gets its own checkout
+        // (their turns can write); when none can be made, the panel is refused.
+        parent_checkout_ready(&parent)?;
         let member_mode = match (&parent.repo_path, parent.workspace_mode.as_str()) {
             (None, _) => "scratch",
-            (Some(_), _) if parent.worktree_path.is_some() => "shared",
-            (Some(_), "worktree") => {
-                return Err(ThreadsError::conflict(
-                    codes::WORKSPACE,
-                    "the parent's checkout is not ready yet",
-                ))
+            (Some(_), mode) if mode != "orch" && parent.worktree_path.is_some() => "shared",
+            (Some(repo), _) => {
+                let base = parent.worktree_path.as_deref().unwrap_or(repo);
+                if let Some(why) = self.checkout_blocker(base) {
+                    return Err(ThreadsError::conflict(codes::WORKSPACE, why));
+                }
+                "worktree"
             }
-            (Some(repo), _) if self.can_check_out(repo) => "worktree",
-            (Some(_), _) => "shared",
         };
         let mut keys = vec![
             "effect:model.turn.run".to_owned(),
@@ -1279,6 +1284,20 @@ fn needs_ranking(routing_role: &str, project_id: &str) -> ThreadsError {
         &[tamma_providers::roles::work_role_id(Some(routing_role))],
     )
     .into()
+}
+
+/// A child or panel never starts while its parent's own checkout is still missing: it would
+/// otherwise land in the project folder.
+fn parent_checkout_ready(parent: &ThreadRow) -> Result<()> {
+    if matches!(parent.workspace_mode.as_str(), "worktree" | "orch")
+        && parent.worktree_path.is_none()
+    {
+        return Err(ThreadsError::conflict(
+            codes::WORKSPACE,
+            "the parent's checkout is not ready yet; try again in a moment",
+        ));
+    }
+    Ok(())
 }
 
 /// Only a root thread with no requested base starts from the fetched remote default. A

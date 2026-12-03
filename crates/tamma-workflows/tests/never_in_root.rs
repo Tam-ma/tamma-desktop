@@ -123,25 +123,27 @@ fn the_orch_worktree_moves_to_the_remote_default_only_while_clean() {
     let held = tamma_workflows::orc::workdir::acquire(Some(ws), "proj", &repo);
     assert_eq!(head(&path), landed);
 
-    // Another commit lands while a turn runs: a second turn does not move the checkout.
+    // One turn at a time: a second turn waits for the first, then starts from the commit that
+    // landed meanwhile.
     std::fs::write(repo.join("later.txt"), "later\n").unwrap();
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "--no-verify", "-m", "later"]);
     git(&repo, &["push", "-q", "origin", "main"]);
     let later = head(&repo);
-    let second = tamma_workflows::orc::workdir::acquire(Some(ws), "proj", &repo);
-    assert_eq!(second.path, held.path);
-    assert_eq!(head(&path), landed);
-    drop(second);
-    assert_eq!(head(&path), landed, "one turn still holds it");
-    drop(held);
-    // Released: the next turn moves it.
-    drop(tamma_workflows::orc::workdir::acquire(
-        Some(ws),
-        "proj",
-        &repo,
-    ));
-    assert_eq!(head(&path), later);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let second = tamma_workflows::orc::workdir::acquire(Some(ws), "proj", &repo);
+            tx.send((second.path.clone(), head(&path))).unwrap();
+        });
+        let waited = rx.recv_timeout(std::time::Duration::from_millis(500));
+        assert!(waited.is_err(), "the second turn waits: {waited:?}");
+        assert_eq!(head(&path), landed, "not moved under the running turn");
+        drop(held);
+        let (second, at) = rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+        assert_eq!(second.as_deref(), Some(path.as_path()));
+        assert_eq!(at, later);
+    });
 
     // A turn committed in it: it is left as it is from then on.
     std::fs::write(path.join("orch.txt"), "orch\n").unwrap();
@@ -165,4 +167,44 @@ fn the_orch_worktree_moves_to_the_remote_default_only_while_clean() {
         .find(|r| r.worktree_path == path)
         .unwrap();
     assert!(rec.note.is_some(), "{rec:?}");
+}
+
+#[test]
+fn a_turn_in_another_repositorys_orch_worktree_does_not_block_a_refresh() {
+    let with_origin = || {
+        let (h, repo) = Harness::new().with_git();
+        git(
+            &h.base,
+            &["init", "-q", "--bare", "-b", "main", "origin.git"],
+        );
+        let origin = h.base.join("origin.git");
+        git(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        git(&repo, &["push", "-q", "origin", "main"]);
+        (h, repo)
+    };
+    // The same project id in two workspaces (two daemons' state, or two test harnesses).
+    let (a, repo_a) = with_origin();
+    let (b, repo_b) = with_origin();
+    let ws_a = a.workspace.as_ref().unwrap();
+    let ws_b = b.workspace.as_ref().unwrap();
+    let first = tamma_workflows::orc::workdir::acquire(Some(ws_b), "shared-id", &repo_b);
+    let path_b = first.path.clone().unwrap();
+    drop(first);
+    let busy = tamma_workflows::orc::workdir::acquire(Some(ws_a), "shared-id", &repo_a);
+    assert!(busy.path.is_some());
+
+    std::fs::write(repo_b.join("new.txt"), "new\n").unwrap();
+    git(&repo_b, &["add", "-A"]);
+    git(&repo_b, &["commit", "-q", "--no-verify", "-m", "new"]);
+    git(&repo_b, &["push", "-q", "origin", "main"]);
+    let landed = git(&repo_b, &["rev-parse", "HEAD"]);
+    drop(tamma_workflows::orc::workdir::acquire(
+        Some(ws_b),
+        "shared-id",
+        &repo_b,
+    ));
+    assert_eq!(git(&path_b, &["rev-parse", "HEAD"]), landed);
 }

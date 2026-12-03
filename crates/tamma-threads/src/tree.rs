@@ -670,29 +670,32 @@ impl Threads {
         }
         let id = Uuid::now_v7().to_string();
         let task = p.task.clone().unwrap_or_else(|| title.clone());
+        // No explicit choice: the project's thread mode decides. `worktree` (the default) gives
+        // the thread its own managed checkout, from the fetched remote default when no base was
+        // asked for; `local` works in the project folder. The project's own thread (`orch`)
+        // works in the project's orch worktree. A thread that cannot have its checkout is
+        // refused, never sent to the project folder.
+        let local = repo
+            .as_deref()
+            .is_some_and(|r| self.thread_mode_is_local(std::path::Path::new(r)));
         let ws_mode = match (p.workspace_mode.as_deref(), &repo) {
-            (Some("worktree"), Some(_)) if self.cfg.workspace.is_some() => "worktree",
-            (Some("worktree"), _) => {
+            (Some("worktree"), None) => {
                 return Err(ThreadsError::invalid(
                     "a worktree needs a project folder and the workspace service",
                 ))
             }
-            // No explicit choice: the project's thread mode decides. `worktree` (the default)
-            // gives the thread its own managed checkout, from the fetched remote default when
-            // no base was asked for; `local` works in the project folder.
-            (None, Some(r))
-                if !self.thread_mode_is_local(std::path::Path::new(r)) && self.can_check_out(r) =>
-            {
-                "worktree"
+            (None | Some("orch"), Some(_)) if local => "shared",
+            (None | Some("worktree") | Some("orch"), Some(r)) => {
+                if let Some(why) = self.checkout_blocker(r) {
+                    return Err(ThreadsError::conflict(codes::WORKSPACE, why));
+                }
+                if p.workspace_mode.as_deref() == Some("orch") {
+                    "orch"
+                } else {
+                    "worktree"
+                }
             }
-            // The project's own thread works in the project's orch worktree (one per project,
-            // refreshed from origin when idle), never in a checkout of its own.
-            (Some("orch"), Some(r))
-                if !self.thread_mode_is_local(std::path::Path::new(r)) && self.can_check_out(r) =>
-            {
-                "orch"
-            }
-            (None | Some("shared" | "orch"), Some(_)) => "shared",
+            (Some("shared"), Some(_)) => "shared",
             (None | Some("orch"), None) => "scratch",
             _ => {
                 return Err(ThreadsError::invalid(
@@ -700,7 +703,7 @@ impl Threads {
                 ))
             }
         };
-        let ws_state = if ws_mode == "worktree" {
+        let ws_state = if matches!(ws_mode, "worktree" | "orch") {
             "pending"
         } else {
             "ready"
@@ -760,9 +763,15 @@ impl Threads {
     }
 
     /// Points the project's own thread at the project's orch worktree (made when missing).
-    fn attach_orch(&self, thread_id: &str) -> Result<()> {
+    /// Attached once: a replay or a later call does nothing (and fetches nothing) while the
+    /// thread already has its path. A failure marks it failed; its next use tries again.
+    pub(crate) fn attach_orch(&self, thread_id: &str) -> Result<()> {
         let row = self.read(|c| load_thread(c, thread_id))?;
-        let Some(repo) = row.repo_path.as_deref() else {
+        let (Some(repo), "orch", None) = (
+            row.repo_path.as_deref(),
+            row.workspace_mode.as_str(),
+            &row.worktree_path,
+        ) else {
             return Ok(());
         };
         let held = tamma_workflows::orc::workdir::acquire(
@@ -770,13 +779,16 @@ impl Threads {
             &row.project_id,
             std::path::Path::new(repo),
         );
-        let Some(path) = held.path.as_ref().map(|p| p.to_string_lossy().into_owned()) else {
-            return Ok(());
-        };
+        let path = held.path.as_ref().map(|p| p.to_string_lossy().into_owned());
         self.tx(|tx| {
             tx.execute(
-                "UPDATE threads SET worktree_path = ?2, updated_at = ?3 WHERE thread_id = ?1",
-                params![thread_id, path, now()],
+                "UPDATE threads SET worktree_path = ?2, workspace_state = ?3, updated_at = ?4 WHERE thread_id = ?1",
+                params![
+                    thread_id,
+                    path,
+                    if path.is_some() { "ready" } else { "failed" },
+                    now()
+                ],
             )?;
             Ok(())
         })
@@ -1564,6 +1576,7 @@ impl Threads {
     /// Runs the thread's queued turns until the queue drains, it blocks or it is fenced.
     /// Concurrent drives of one thread coalesce (the second returns immediately).
     pub fn drive(&self, thread_id: &str) -> Result<()> {
+        self.attach_orch(thread_id)?;
         {
             let mut d = self.driving.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(rerun) = d.get_mut(thread_id) {
@@ -1683,6 +1696,10 @@ impl Threads {
         self.tx(|tx| {
             let mut row = load_thread(tx, thread_id)?;
             if is_terminal(&row.work_state) || row.cancel_fenced || row.workspace_state == "pending" {
+                return Ok(None);
+            }
+            // The project thread waits for its orch worktree; it never runs without it.
+            if row.workspace_mode == "orch" && row.worktree_path.is_none() {
                 return Ok(None);
             }
             if matches!(row.work_state.as_str(), "waiting_for_approval" | "waiting_for_children") {
@@ -2214,6 +2231,17 @@ impl Threads {
         let Some(parent) = child.parent_thread_id.clone() else {
             return Err(ThreadsError::invalid("merge_back needs a child thread"));
         };
+        // The project thread works in a detached orch checkout: there is no branch to merge into.
+        if self.read(|c| load_thread(c, &parent))?.workspace_mode == "orch" {
+            let branch = child.branch.as_deref().unwrap_or_default();
+            return Err(ThreadsError::conflict(
+                codes::WORKSPACE,
+                format!(
+                    "the project thread has no branch; the child's work is on {}",
+                    branch.strip_prefix("refs/heads/").unwrap_or(branch)
+                ),
+            ));
+        }
         if child.work_state != "completed" {
             return Err(ThreadsError::conflict(
                 codes::NOT_MERGEABLE,

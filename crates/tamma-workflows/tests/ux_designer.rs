@@ -1533,6 +1533,25 @@ fn programs_planted_in_live_git_settings_never_run_during_the_check() {
         "a planted program ran: {:?}",
         std::fs::read_to_string(&marker)
     );
+
+    // Cancelling the failed run keeps its checkout and runs no Git at all: not even the check
+    // for whether its branch was pushed.
+    h.faults.arm("cancel.remote_check", 1);
+    let id = run["workflow_id"].as_str().unwrap();
+    wf.workflow_cancel(json!({"workflow_id": id}), "local:test")
+        .unwrap();
+    assert_eq!(
+        h.faults.remaining("cancel.remote_check"),
+        1,
+        "the remote check ran"
+    );
+    let run = status(&wf, id);
+    assert!(
+        run.to_string()
+            .contains("the project's Git settings were changed"),
+        "{run}"
+    );
+    assert!(!marker.exists(), "a planted program ran on cancel");
 }
 
 #[test]

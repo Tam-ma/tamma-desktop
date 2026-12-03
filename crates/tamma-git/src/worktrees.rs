@@ -100,6 +100,17 @@ impl Workspace {
         self.start_setup(rec, &project_root)
     }
 
+    /// [`Self::create`], with the setup plan resolved from `setup_root` (the project folder)
+    /// rather than from the checkout it was made from (another worktree, for stacked work).
+    pub fn create_with_setup_root(
+        &self,
+        req: &CreateRequest,
+        setup_root: &Path,
+    ) -> Result<WorktreeRecord> {
+        let (rec, _) = self.create_checkout(req)?;
+        self.start_setup(rec, setup_root)
+    }
+
     fn create_checkout(&self, req: &CreateRequest) -> Result<(WorktreeRecord, PathBuf)> {
         validate_workflow_id(&req.workflow_id)?;
         let repo = RepoIdentity::discover(&self.git, &req.repo_path)?;

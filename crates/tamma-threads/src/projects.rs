@@ -113,7 +113,14 @@ impl Threads {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or(id);
-        self.thread_create(json!({"project_id":id,"repo_path":path,"title":title,"workspace_mode":"orch","command_id":format!("project-root-{id}")}), principal)?;
+        // A project that cannot have its orch worktree yet (no commit, say) gets no project
+        // thread for now; nothing is recorded, so the next call tries again.
+        match self.thread_create(json!({"project_id":id,"repo_path":path,"title":title,"workspace_mode":"orch","command_id":format!("project-root-{id}")}), principal) {
+            Err(e) if e.stable_code() == Some(crate::error::codes::WORKSPACE) => {}
+            other => {
+                other?;
+            }
+        }
         Ok(Some((name, path)))
     }
 
