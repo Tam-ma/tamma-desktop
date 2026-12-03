@@ -1449,6 +1449,67 @@ fn single_name(_meta: &std::fs::Metadata) -> bool {
     true
 }
 
+/// The display options a plain `git status`, `diff`, `log` or `show` may carry.
+const PLAIN_GIT_FLAGS: &[&str] = &[
+    "--short",
+    "--stat",
+    "--oneline",
+    "--name-only",
+    "--porcelain",
+    "--cached",
+    "--staged",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--",
+];
+
+/// `git diff`, `log` or `show` with no revision but `HEAD`: display options, and paths inside
+/// the root that cannot be read as a revision (no `^`, `~`, `:`, `@`, `{` or `..`).
+fn plain_git(sub: &str, args: &[&str], root: &Path, cwd: &Path) -> bool {
+    match args {
+        ["HEAD"] => true,
+        ["-n", n] => sub == "log" && n.parse::<u32>().is_ok(),
+        _ => args.iter().all(|a| {
+            PLAIN_GIT_FLAGS.contains(a)
+                || (!a.starts_with('-')
+                    && !a.contains(['^', '~', ':', '@', '{'])
+                    && !a.contains("..")
+                    && contained(root, cwd, a))
+        }),
+    }
+}
+
+/// True when git, run in `root`, starts no external diff or text conversion program: no
+/// `GIT_EXTERNAL_DIFF`, and no `diff.external`, `diff.<driver>.command` or
+/// `diff.<driver>.textconv` in any config it reads there. False when git cannot tell.
+fn no_diff_programs(root: &Path) -> bool {
+    if std::env::var_os("GIT_EXTERNAL_DIFF").is_some() {
+        return false;
+    }
+    let env: Vec<(String, String)> = std::env::vars().collect();
+    let args = ["config", "--includes", "--get-regexp", r"^diff\."].map(String::from);
+    let mut cmd = crate::detect::build_command_no_window("git", &args, &env);
+    cmd.current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let Ok(out) = cmd.output() else {
+        return false;
+    };
+    match out.status.code() {
+        // No diff setting at all.
+        Some(1) => true,
+        Some(0) => String::from_utf8_lossy(&out.stdout).lines().all(|line| {
+            let key = line
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            key != "diff.external" && !key.ends_with(".command") && !key.ends_with(".textconv")
+        }),
+        _ => false,
+    }
+}
+
 /// What a read-only command may name besides paths inside the turn's root.
 struct Readable<'a> {
     /// Canonical read roots.
@@ -1579,7 +1640,16 @@ fn read_command(words: &[&str], root: &Path, cwd: &Path, extra: &Readable<'_>) -
             (paths, &[])
         }
         "git" => match args {
-            // Only the run's own commits: a reviewer reads the change against its base.
+            // Everyday reads of the worktree, as before: no revision but `HEAD`, paths inside
+            // the root. They run only while git here starts no external diff or text
+            // conversion program.
+            [sub @ ("show" | "log" | "diff"), rest @ ..] if plain_git(sub, rest, root, cwd) => {
+                let off = ["--no-ext-diff", "--no-textconv"]
+                    .iter()
+                    .all(|f| rest.contains(f));
+                return off || no_diff_programs(root);
+            }
+            // The run's own commits: a reviewer reads the change against its base.
             [sub @ ("show" | "log" | "diff"), rest @ ..] => {
                 return extra.git_read(sub, rest, root, cwd);
             }
@@ -1834,7 +1904,7 @@ mod tests {
             "cat a.txt | head -50",
             "grep -r foo src | wc -l",
             "ls -la 2>&1",
-            "git diff --no-ext-diff --no-textconv --stat | head",
+            "git log --oneline | head",
             "rg x 2>/dev/null | sort | uniq -c",
         ] {
             let req = ApprovalRequest {
@@ -1864,18 +1934,8 @@ mod tests {
         };
         for (command, expected) in [
             // The first list is the original positive regression case from main.
-            (
-                "git status && git diff --no-ext-diff --no-textconv; git status --short",
-                true,
-            ),
-            (
-                "git status; git diff --no-ext-diff --no-textconv --stat | head",
-                true,
-            ),
-            // git diff, log and show run no external diff or text conversion program, and a
-            // log walks only the run's range.
-            ("git status && git diff; git log --oneline", false),
-            ("git status; git log --oneline | head", false),
+            ("git status && git diff; git log --oneline", true),
+            ("git status; git log --oneline | head", true),
             ("ls 2>&1&&grep 'x;y && z' .||rg \"x||y\" | wc -l", true),
             ("cd src && ls", true),
             ("cd src && cat data | head", true),
@@ -1918,8 +1978,7 @@ mod tests {
         let root = dir.path();
         let policy = ReadPolicy::default();
         for (cmd, expected) in [
-            ("git status --short | head", true),
-            ("git log --oneline | head", false),
+            ("git log --oneline | head", true),
             ("ls 2>/dev/null", false),
             ("ls >/dev/null", false),
             ("ls | sort", false),
@@ -1976,12 +2035,12 @@ mod tests {
                     "ls | awk '{print $1}'",
                     "ls | sed -n '1p'",
                     "cat 'sample file' | jq '.name'",
-                    "git status && git diff --no-ext-diff --no-textconv; git status --short",
+                    "git status && git diff; git log --oneline",
                     "ls; ls",
                     "ls && ls",
                     "ls | head -50 || ls",
                     "ls || ls",
-                    "git show --no-ext-diff --no-textconv HEAD",
+                    "git show HEAD",
                     "cargo test",
                     "cargo test | head",
                     "cargo test 2>&1",
@@ -2053,14 +2112,16 @@ mod tests {
                     "rg --pre cmd data .",
                     "git diff --output file",
                     "git diff --no-ext-diff --no-textconv --output=file",
-                    "git diff",
-                    "git show HEAD",
-                    "git log --oneline",
                     "git log --no-ext-diff --no-textconv -n 5",
                     "git -c diff.external=sh diff --no-ext-diff --no-textconv",
                     "git --git-dir=.git diff --no-ext-diff --no-textconv",
                     "git --work-tree=/ diff --no-ext-diff --no-textconv",
                     "GIT_EXTERNAL_DIFF=sh git diff --no-ext-diff --no-textconv",
+                    "git show other^!",
+                    "git diff HEAD..other",
+                    "git show HEAD~1",
+                    "git show HEAD:src/lib.rs",
+                    "git show @",
                     "git status\nls",
                     "env ls",
                     "git -C / status",
@@ -2490,17 +2551,9 @@ mod tests {
             "cat -n README.md; cat -n src/lint.mjs; npm run test 2>&1 | tail -30; npm run lint 2>&1 | tail -10",
             "npm run lint 2>&1 | tail -3",
             "npm test 2>&1 | tail -8 && npm run lint 2>&1 | tail -2",
-            "npm test; npm run lint 2>&1 | tail -1; git status --short; git diff --no-ext-diff --no-textconv --stat",
+            "npm test; npm run lint 2>&1 | tail -1; git status --short; git diff --stat",
             "cd src || npm test",
         ];
-        // The benchmark's plain `git diff --stat` runs no longer by itself: git diff, log and
-        // show run without external diff and text conversion programs. It asks a person.
-        let plain = shell(
-            "npm test; npm run lint 2>&1 | tail -1; git status --short; git diff --stat",
-            None,
-        );
-        assert!(!policy.allows(Some(&worktree), &plain));
-        assert!(!policy.refused(Some(&worktree), &plain));
         for command in automatic {
             let req = shell(command, None);
             assert!(policy.allows(Some(&worktree), &req), "{command}");
@@ -2657,7 +2710,7 @@ mod tests {
             "cat -n test/duration.test.js; cat -n scripts/lint.mjs; cat -n README.md; npm run test 2>&1 | tail -30; npm run lint 2>&1 | tail -5",
             // 4. and 5. Implement: tests, lint and status, filtered with a quoted pattern.
             r#"npm test 2>&1 | grep -E "^(✔|✖|ℹ (pass|fail|tests))"; npm run lint 2>&1 | tail -2; git status --short"#,
-            r#"npm test 2>&1 | grep -E "^ℹ (tests|pass|fail)"; npm run lint 2>&1 | tail -1; git diff --no-ext-diff --no-textconv --stat; git status --short"#,
+            r#"npm test 2>&1 | grep -E "^ℹ (tests|pass|fail)"; npm run lint 2>&1 | tail -1; git diff --stat; git status --short"#,
             "npm test 2>&1 | grep -vc 'ok' | head -n 5",
         ];
         let reads = [
@@ -2665,7 +2718,7 @@ mod tests {
             r#"grep -E '^(a|b)$' README.md"#,
             "cat -n README.md | grep -E \"^ +1\"",
             "ls -la",
-            "git diff --no-ext-diff --no-textconv",
+            "git diff",
             "rg --files",
         ];
         for policy in [&orchestrator, &implement] {

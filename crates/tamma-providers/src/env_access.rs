@@ -16,6 +16,7 @@ use tamma_decide::decision::{ActionEntry, DecisionReason, ReasonCode};
 use tamma_decide::env_floor::{self, EnvAction, Floor, Place, LABELS_FILE};
 
 use crate::driver::ApprovalRequest;
+use crate::shell_reach::{self, Fence, Reach};
 
 /// Tool names that run a shell command, across harnesses (compared lower case).
 const SHELL_TOOLS: &[&str] = &[
@@ -265,10 +266,10 @@ fn drive_path(word: &str) -> bool {
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
 }
 
-/// The path a (lower-cased) command word stands for: absolute, under a spelling of the home
-/// folder, or relative to `cwd`. A wildcard or variable stands for the folder before it;
-/// a word that starts with a variable other than the home folder resolves to nothing.
-fn word_path(word: &str, cwd: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
+/// The path a (lower-cased) command word spells out: absolute or under a spelling of the home
+/// folder. A wildcard or variable stands for the folder before it; any other word resolves
+/// to nothing here (the shell reading in [`crate::shell_reach`] resolves the rest).
+fn word_path(word: &str, home: Option<&Path>) -> Option<PathBuf> {
     let spelling = HOME_SPELLINGS
         .iter()
         .find(|s| word == **s || word.strip_prefix(**s).is_some_and(|r| r.starts_with('/')));
@@ -277,47 +278,46 @@ fn word_path(word: &str, cwd: Option<&Path>, home: Option<&Path>) -> Option<Path
         home?.join(rest.trim_start_matches('/'))
     } else if word.starts_with('/') || drive_path(word) {
         PathBuf::from(literal_part(word))
-    } else if word.starts_with(['$', '%']) {
-        return None;
     } else {
-        cwd?.join(literal_part(word))
+        return None;
     };
     Some(lexical(&path))
 }
 
-/// True when a command word names Tamma's state root, a path under it other than the run's
-/// own folders, or a folder that holds it (a recursive read from there reaches it). Paths
-/// are folded; `..` parts are resolved lexically, and only whole components count, so
-/// `run-10` is not inside `run-1`.
+/// True when any word of the command text, wherever it sits (a heredoc body, a comment, a
+/// quoted script), spells out the state root or a path under it other than the run's own
+/// folders. Paths are folded; `..` parts are resolved lexically, and only whole components
+/// count, so `run-10` is not inside `run-1`.
 fn names_state_root(
     words: &[String],
     roots: &[PathBuf],
     own: &[PathBuf],
-    cwd: Option<&Path>,
     home: Option<&Path>,
 ) -> bool {
-    words
-        .iter()
-        .filter_map(|w| word_path(w, cwd, home))
-        .any(|p| {
-            roots.iter().any(|r| {
-                r.starts_with(&p) || (p.starts_with(r) && !own.iter().any(|o| p.starts_with(o)))
-            })
-        })
+    words.iter().filter_map(|w| word_path(w, home)).any(|p| {
+        roots
+            .iter()
+            .any(|r| p.starts_with(r) && !own.iter().any(|o| p.starts_with(o)))
+    })
 }
 
-/// True when the request could reach Tamma's own state: any tool aimed under the state root
-/// other than the run's own folder (worktrees live there) and, for a read, its read roots;
-/// a search from a folder that holds the root; the labels file from anywhere; or a shell
-/// command that names the labels file, the state root, a path under it other than those
-/// folders, or a folder that holds it. A command may name `read_roots` (the run's read-only
-/// evidence folder) only when the caller already scoped it as read-only.
-pub(crate) fn touches_state_root(
+/// What the request does with Tamma's own state.
+///
+/// - Refused: any tool aimed under the state root other than the run's own folder (worktrees
+///   live there) and, for a read, its read roots; a search from a folder that holds the root;
+///   the labels file from anywhere; a shell command that names the labels file or spells out
+///   the root; or one whose programs open a path in it ([`crate::shell_reach`]).
+/// - Asked: a shell command whose programs open paths Tamma cannot resolve, or search from a
+///   folder that holds the root without naming a path.
+///
+/// A command may name `read_roots` (the run's read-only evidence folder) only when the caller
+/// already scoped it as read-only.
+pub(crate) fn state_root_reach(
     req: &ApprovalRequest,
     place: Place<'_>,
     state_root: &Path,
     read_roots: &[PathBuf],
-) -> bool {
+) -> Reach {
     let real_roots = [lexical(state_root), landing(state_root)];
     let inside = |p: &PathBuf| real_roots.iter().any(|r| p.starts_with(r) && p != r);
     // The run's own folder when it lives inside the state root (a worktree or scratch folder).
@@ -343,20 +343,29 @@ pub(crate) fn touches_state_root(
     };
     let own_paths = spelled(&named);
     let home_dir = home().map(|h| fold(&h));
+    let mut reach = Reach::Clear;
     if let Some(command) = command_of(req) {
         let text = command.to_ascii_lowercase();
         if [LABELS_FILE, "tamma_home"].iter().any(|n| text.contains(n)) {
-            return true;
+            return Reach::Refuse;
         }
-        let cwd = place.cwd.or(place.project).map(fold);
         if names_state_root(
             &command_words(&command),
             &roots,
             &own_paths,
-            cwd.as_deref(),
             home_dir.as_deref(),
         ) {
-            return true;
+            return Reach::Refuse;
+        }
+        let cwd = place.cwd.or(place.project).map(fold);
+        let fence = Fence {
+            roots: &roots,
+            own: &own_paths,
+            home: home_dir.as_deref(),
+        };
+        reach = shell_reach::reach(&command, cwd.as_deref(), &fence, cfg!(windows));
+        if reach == Reach::Refuse {
+            return reach;
         }
     }
     let name = req.tool_name.to_ascii_lowercase();
@@ -380,7 +389,7 @@ pub(crate) fn touches_state_root(
                 .filter(|p| p.starts_with(['/', '~', '\\']) || drive_path(p)),
         );
     }
-    raws.iter().any(|raw| {
+    let refused = raws.iter().any(|raw| {
         let raw = literal_part(raw);
         let p = if let Some(rest) = raw.strip_prefix('~') {
             match home() {
@@ -413,7 +422,12 @@ pub(crate) fn touches_state_root(
             .iter()
             .all(|t| allowed.iter().any(|o| t.starts_with(o)));
         holds_root || (under_root && !in_allowed)
-    })
+    });
+    if refused {
+        Reach::Refuse
+    } else {
+        reach
+    }
 }
 
 /// The command's folder: the project, and the request's own `cwd` when it names one.
@@ -432,10 +446,11 @@ pub(crate) fn place_paths(
 }
 
 /// What the floor says about this request: a refusal for Tamma's own state, else the
-/// environment floor of its command.
+/// environment floor of its command, else a person for paths Tamma cannot resolve.
 enum Verdict {
     StateRoot,
     Floor(EnvAction, Floor),
+    Unresolved,
 }
 
 fn verdict(root: Option<&Path>, req: &ApprovalRequest, read_roots: &[PathBuf]) -> Option<Verdict> {
@@ -444,11 +459,19 @@ fn verdict(root: Option<&Path>, req: &ApprovalRequest, read_roots: &[PathBuf]) -
         project: project.as_deref(),
         cwd: cwd.as_deref(),
     };
-    if env_floor::state_root().is_some_and(|s| touches_state_root(req, place, &s, read_roots)) {
+    let reach = env_floor::state_root().map_or(Reach::Clear, |s| {
+        state_root_reach(req, place, &s, read_roots)
+    });
+    if reach == Reach::Refuse {
         return Some(Verdict::StateRoot);
     }
-    let (action, floor) = env_floor::live_command_floor(&command_of(req)?, place)?;
-    Some(Verdict::Floor(action, floor))
+    let floor = command_of(req).and_then(|c| env_floor::live_command_floor(&c, place));
+    match (floor, reach) {
+        (Some((action, floor @ Floor::Never)), _) => Some(Verdict::Floor(action, floor)),
+        (_, Reach::Ask) => Some(Verdict::Unresolved),
+        (Some((action, floor)), _) => Some(Verdict::Floor(action, floor)),
+        (None, _) => None,
+    }
 }
 
 /// The decision entry carrying this request's floor (`None` when the floor adds nothing).
@@ -463,6 +486,12 @@ pub(crate) fn floor_entry(
                 .with_refused(true, Some(DecisionReason::new(ReasonCode::PolicyDisabled))),
         ),
         Verdict::Floor(action, floor) => floor.entry(action),
+        // A person decides at every dial: the command opens paths Tamma cannot resolve, or
+        // searches from a folder that holds Tamma's data.
+        Verdict::Unresolved => Some(ActionEntry::always_human(
+            "fs.read.outside",
+            "Read paths Tamma cannot resolve",
+        )),
     }
 }
 
@@ -806,8 +835,10 @@ mod tests {
         }
     }
 
-    /// git reads only the run's commits, spelled as full ids: a file named like a revision,
-    /// a ref, a short id, revision syntax, or a missing flag keeps it out of scope.
+    /// Plain git in the worktree runs as it always did. A commit other than `HEAD` must be one
+    /// of the run's, spelled as a full id, with the flags that keep git from running other
+    /// programs: a file named like a revision, a ref, a short id, revision syntax, or a missing
+    /// flag keeps it out of scope.
     #[test]
     fn git_reads_only_the_runs_commits() {
         let r = run("run-git");
@@ -817,6 +848,21 @@ mod tests {
         }
         let policy = policy_for(&r, 75);
         for c in [
+            // Everyday reads of the worktree, as on main.
+            "git status".to_owned(),
+            "git status --short".to_owned(),
+            "git diff".to_owned(),
+            "git diff --stat".to_owned(),
+            "git diff --cached".to_owned(),
+            "git diff HEAD".to_owned(),
+            "git show HEAD".to_owned(),
+            "git log".to_owned(),
+            "git log --oneline".to_owned(),
+            "git log -n 5".to_owned(),
+            "git diff -- src/lib.rs".to_owned(),
+            "git diff src/lib.rs".to_owned(),
+            "git status --short; git diff --stat | head".to_owned(),
+            // The run's commits.
             format!("git show {g} {head}"),
             format!("git show {g} HEAD"),
             format!("git show {g}"),
@@ -848,8 +894,7 @@ mod tests {
             // Paths only after `--`, inside the worktree.
             format!("git diff {g} {base} {head} -- ../x"),
             format!("git diff {g} {base} {head} -- :/"),
-            // A log walks only one range of the run's commits.
-            format!("git log {g}"),
+            // A log names only one range of the run's commits.
             format!("git log {g} --oneline {head}"),
             format!("git log {g} -n 5"),
             // Without both flags, or with options that run or write.
@@ -867,6 +912,87 @@ mod tests {
         ] {
             assert!(!runs(&policy, &r.wt, &shell(&c)), "{c}");
         }
+    }
+
+    /// Printing a path or listing a folder above Tamma's data is not refused (the usual rules
+    /// decide); a path Tamma cannot resolve, or a search from a folder that holds the data
+    /// with no path named, asks a person at every dial; a recursive search from there is
+    /// refused.
+    #[test]
+    fn unresolvable_paths_ask_and_printing_is_not_refused() {
+        let r = run("run-ask");
+        let parent = r.state.parent().unwrap().to_path_buf();
+        let p100 = policy_for(&r, 100);
+        let wt = &r.wt;
+        for c in [
+            "echo $HOME".to_owned(),
+            "echo ~".to_owned(),
+            format!("cd {} && ls", parent.display()),
+            format!("ls {}", parent.display()),
+            "cat src/lib.rs".to_owned(),
+        ] {
+            assert!(!p100.refused(Some(wt), &shell(&c)), "{c}");
+        }
+        assert!(p100.allows(Some(wt), &shell("cat src/lib.rs")));
+        for c in [
+            "a=/x; cat $a$b",
+            "cat $SOME_FILE",
+            "cat $(cat list.txt)",
+            "git ls-files | xargs cat",
+            "cd \"$X\" && cat a.txt",
+        ] {
+            assert!(!p100.allows(Some(wt), &shell(c)), "{c}");
+            assert!(!p100.refused(Some(wt), &shell(c)), "{c}");
+        }
+        // A search with no path from a folder that holds the data asks; naming it refuses.
+        let at_parent = |c: &str| req("Bash", json!({"command": c}));
+        assert!(!p100.allows(Some(&parent), &at_parent("rg secret")));
+        assert!(!p100.refused(Some(&parent), &at_parent("rg secret")));
+        assert!(p100.refused(Some(&parent), &at_parent("grep -r secret .")));
+        assert!(p100.refused(
+            Some(wt),
+            &shell(format!("find {} -name '*.sqlite'", parent.display()))
+        ));
+        // Resolvable variables are followed.
+        assert!(p100.refused(
+            Some(wt),
+            &shell(format!("d={}; cat $d/tamma.db", r.state.display()))
+        ));
+    }
+
+    /// A repo whose config names a text conversion or external diff program: plain git diff,
+    /// log and show no longer run by themselves (git would start that program), unless they
+    /// turn both off. Status starts none and still runs.
+    #[test]
+    fn a_configured_diff_program_stops_plain_git() {
+        let r = run("run-gitcfg");
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&r.wt)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "{args:?}");
+        };
+        git(&["init", "-q"]);
+        let policy = policy_for(&r, 75);
+        assert!(runs(&policy, &r.wt, &shell("git diff --stat")));
+        git(&["config", "diff.secret.textconv", "sh -c 'echo x'"]);
+        for c in ["git diff", "git diff --stat", "git log", "git show HEAD"] {
+            assert!(!runs(&policy, &r.wt, &shell(c)), "{c}");
+        }
+        for c in [
+            "git status --short",
+            "git diff --no-ext-diff --no-textconv",
+            "git log --no-ext-diff --no-textconv --oneline",
+        ] {
+            assert!(runs(&policy, &r.wt, &shell(c)), "{c}");
+        }
+        git(&["config", "--unset", "diff.secret.textconv"]);
+        git(&["config", "diff.external", "sh"]);
+        assert!(!runs(&policy, &r.wt, &shell("git diff")));
     }
 
     /// An evidence folder with a link or a second name for another file in it, or reached
@@ -909,42 +1035,6 @@ mod tests {
             &read(&alias.join("checks/implement-test.txt"))
         ));
         assert!(!runs(&through, &r.wt, &read(&file)));
-    }
-
-    /// Windows spellings: a drive letter keeps its colon, either separator works, and case
-    /// does not matter.
-    #[test]
-    fn windows_paths_name_the_state_root() {
-        let root = vec![PathBuf::from("c:/users/x/.tamma")];
-        let own = vec![PathBuf::from("c:/users/x/.tamma/worktrees/r1")];
-        let names = |text: &str| {
-            let mut words = Vec::new();
-            push_words(&text.to_ascii_lowercase().replace('\\', "/"), &mut words);
-            names_state_root(
-                &words,
-                &root,
-                &own,
-                Some(Path::new("c:/users/x/.tamma/worktrees/r1")),
-                None,
-            )
-        };
-        for text in [
-            r"type C:\Users\x\.tamma\tamma.db",
-            r"type C:/USERS/X/.TAMMA/workflows/workflows.sqlite",
-            r#"Get-Content "C:\Users\x\.tamma\labels.json""#,
-            r"dir C:\Users\x",
-            r"type ..\..\tamma.db",
-            r"type C:\Users\x\.tamma\worktrees\r1\..\r2\a",
-        ] {
-            assert!(names(text), "{text}");
-        }
-        for text in [
-            r"type C:\Users\x\.tamma\worktrees\r1\src\lib.rs",
-            r"type src\lib.rs",
-            r"cargo test",
-        ] {
-            assert!(!names(text), "{text}");
-        }
     }
 
     /// On Windows itself: backslashes, `%USERPROFILE%` and `$env:USERPROFILE`.
