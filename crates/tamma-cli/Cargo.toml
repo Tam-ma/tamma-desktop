@@ -32,6 +32,10 @@ serde_json.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
 
+# Embeds the app icon on Windows (build-support/windows_resources.rs); a no-op elsewhere.
+[build-dependencies]
+embed-resource.workspace = true
+
 [dev-dependencies]
 portable-pty.workspace = true
 tamma-brain-client = { workspace = true, features = ["mock"] }

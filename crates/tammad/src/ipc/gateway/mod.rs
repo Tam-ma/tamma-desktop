@@ -1,4 +1,6 @@
 //! Opt-in remote transports. Each socket owns its Noise session and accepts four binary operations.
+//! The LAN listener runs only while `remote.lan.enabled` is on, and serves only local-network peers.
+mod lan_peers;
 mod peer_relay;
 mod relay;
 
@@ -8,7 +10,12 @@ use super::{router::ServerState, rpc::RpcError, saqr::SaqrHost};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 use tamma_saqr::{
     codes,
     routes::RouteKind,
@@ -214,11 +221,16 @@ async fn listen(host: Arc<SaqrHost>, svc: Arc<Saqr>, lan: &Lan) -> Result<(), Er
     let listener = TcpListener::bind(SocketAddr::new(lan.bind, lan.port)).await?;
     let mut addr = listener.local_addr()?;
     if addr.ip().is_unspecified() {
-        let ip = if_addrs::get_if_addrs()?
+        let candidates: Vec<IpAddr> = if_addrs::get_if_addrs()?
             .into_iter()
             .map(|i| i.ip())
-            .find(|ip| ip.is_ipv4() == addr.is_ipv4() && !ip.is_loopback() && !ip.is_unspecified())
-            .ok_or("no LAN address")?;
+            .filter(|ip| {
+                ip.is_ipv4() == addr.is_ipv4() && !ip.is_loopback() && !ip.is_unspecified()
+            })
+            .collect();
+        // Advertise a local-network address: those are the peers the gateway serves. Never a
+        // public one, which the gateway itself would refuse.
+        let ip = lan_peers::pick_advertised(&candidates).ok_or("no LAN address")?;
         addr.set_ip(ip);
     }
     let _mdns = announce(addr, &svc.host_id()?)
@@ -226,11 +238,36 @@ async fn listen(host: Arc<SaqrHost>, svc: Arc<Saqr>, lan: &Lan) -> Result<(), Er
         .ok();
     svc.gateway_route(RouteKind::Lan, Some(&format!("ws://{addr}/saqr")))?;
     let _published = Published(svc.clone(), RouteKind::Lan);
+    accept_peers(listener, lan_peers::allowed, |stream| {
+        serve(stream, host.clone(), svc.clone())
+    })
+    .await
+}
+
+/// Accepts connections until the listener fails. A peer `allow` refuses is closed before any
+/// read or handshake; at most 64 peers are served at once.
+async fn accept_peers<F, Fut>(
+    listener: TcpListener,
+    allow: fn(IpAddr) -> bool,
+    mut serve: F,
+) -> Result<(), Error>
+where
+    F: FnMut(TcpStream) -> Fut,
+    Fut: Future<Output = Result<(), Error>> + Send + 'static,
+{
     let mut peers = JoinSet::new();
     loop {
         tokio::select! {
-            conn=listener.accept()=>{let (stream,_)=conn?; if peers.len()<64 {peers.spawn(serve(stream,host.clone(),svc.clone()));}}
-            _=peers.join_next(),if !peers.is_empty()=>{}
+            conn = listener.accept() => {
+                let (stream, peer) = conn?;
+                if !allow(peer.ip()) {
+                    drop(stream);
+                    lan_peers::note_refused();
+                } else if peers.len() < 64 {
+                    peers.spawn(serve(stream));
+                }
+            }
+            _ = peers.join_next(), if !peers.is_empty() => {}
         }
     }
 }
@@ -484,5 +521,81 @@ impl Channel {
             };
         }
         result[key].as_str().and_then(b64url_decode).ok_or_else(bad)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{accept_peers, lan_peers, Error};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::time::Duration;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+
+    const UPGRADE: &[u8] = b"GET /saqr HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+
+    /// Starts the real accept loop on loopback with `allow` and a handler that only counts.
+    async fn gateway(
+        allow: fn(std::net::IpAddr) -> bool,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = Arc::new(AtomicUsize::new(0));
+        let count = served.clone();
+        let task = tokio::spawn(async move {
+            let _ = accept_peers(listener, allow, move |mut stream| {
+                count.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    // Read the whole request first: on Windows, closing a socket with unread
+                    // input sends a reset, which can discard the reply before the client reads it.
+                    let mut request = vec![0u8; UPGRADE.len()];
+                    let _ = stream.read_exact(&mut request).await;
+                    stream.write_all(b"served").await?;
+                    let _ = stream.shutdown().await;
+                    Ok::<(), Error>(())
+                }
+            })
+            .await;
+        });
+        (addr, served, task)
+    }
+
+    async fn first_read(addr: std::net::SocketAddr) -> Vec<u8> {
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let _ = client.write_all(UPGRADE).await;
+        let mut buf = [0u8; 16];
+        match tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf))
+            .await
+            .expect("the gateway neither served nor closed the socket")
+        {
+            Ok(n) => buf[..n].to_vec(),
+            Err(_) => Vec::new(), // reset: closed
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_peer_is_closed_before_the_handshake() {
+        let (addr, served, task) = gateway(|_| false).await;
+        assert!(first_read(addr).await.is_empty(), "socket closed unread");
+        assert!(first_read(addr).await.is_empty(), "listener keeps refusing");
+        assert_eq!(served.load(Ordering::SeqCst), 0, "no handler ran");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_loopback_peer_is_served_by_the_real_filter() {
+        let (addr, served, task) = gateway(lan_peers::allowed).await;
+        assert_eq!(first_read(addr).await, b"served");
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+        task.abort();
     }
 }
