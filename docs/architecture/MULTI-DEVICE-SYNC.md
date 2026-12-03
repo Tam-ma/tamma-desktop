@@ -1,6 +1,6 @@
 # Multi-device sync: your other computers as remotes
 
-**Status:** Proposed design, revised after the owner's answers on #284. No code yet. Phase 1 starts only after this doc is reviewed and merged.
+**Status:** Proposed design, revised after the owner's answers on #284, including adding projects on other computers. No code yet. Phase 1 starts only after this doc is reviewed and merged.
 **Not on the v0.1.26 release path.**
 
 One person uses Tamma Desktop on several computers: Mac and Windows now, phones later. On any of them they should be able to:
@@ -15,7 +15,7 @@ The model is T3 Code's environments. Its docs were read for reference only (`rem
 ## 1. Summary
 
 1. **A project lives on the computer where it was added.** All its work runs there: agents, worktrees, tools, approvals and secrets. That computer is the project's **home**.
-2. **Every other paired computer is a full remote client for it.** From a remote you can open the home's threads, chat, start work, answer cards, approve, and see diffs and files. Each command runs on the home and records which computer sent it.
+2. **Every other paired computer is a full remote client for it.** From a remote, or a phone, you can open the home's threads, chat, start work, answer cards, approve, see diffs and files, and add a new project on that computer. Each command runs on the home and records which computer sent it.
 3. **Remotes don't copy data.** Each Desktop's `tammad` holds one live connection per paired computer, plus a short-lived cache for offline display. The home is always the source of truth. Brain runs keep the existing rule: the server wins.
 4. **Three transports:**
    - **LAN:** pairing by code, approved on both screens, no seat needed.
@@ -68,6 +68,7 @@ Gaps:
 - Pairing needs the same signed-in account and a pasted link. There is no Tailscale route.
 - The relay isn't behind the gateway and doesn't know seats.
 - There is no remote file read, only `diff.read`.
+- Adding a project (#287) runs in the Desktop shell, so another computer can't ask for it.
 - The seat (`brain/session.dat`), `device.key` and the Saqr root key (`saqr.key`) are 0600 files, not keychain items.
 - Log redaction (`crates/tamma-core/src/redact.rs`) removes tokens, but not emails or paths.
 - `devruns_resume` never calls `/workflows/active`.
@@ -139,7 +140,7 @@ T3 makes every RPC declare its required scope. We do the same with a closed tabl
 | Class | Allowed for | Examples |
 |---|---|---|
 | `read` | Full and read-only remotes | `project.list` (new: id, name, repo identity hash; no path), `thread.list` / `get` / `read` / `messages`, `workflow.list` / `read` / `status`, `inbox.list`, `task.inbox`, `document.list` / `get`, `diff.read`, `worktree.list` / `diff`, `remote.file.read` / `remote.file.tree` (new, §6.3), `quota.read`, `provider.usage.totals`, `events.resume`, `command.status`, `requirements.list`, `devruns.list` |
-| `operate` | Full remotes only | `orc.chat` / `prompt` / `steer` / `stop`, `thread.send` / `steer` / `interrupt` / `delegate` / `respond`, `task.respond`, `provider.turn.approval.respond`, `workflow.start` / `cancel` / `resume`, `requirements.respond` / `cancel`, `devruns.respond` / `cancel`, `worktree.create` / `checkpoint` / `restore` / `integrate`, `peer.*`, `handoff.receive` (Phase 5) |
+| `operate` | Full remotes only | `orc.chat` / `prompt` / `steer` / `stop`, `thread.send` / `steer` / `interrupt` / `delegate` / `respond`, `task.respond`, `provider.turn.approval.respond`, `workflow.start` / `cancel` / `resume`, `requirements.respond` / `cancel`, `devruns.respond` / `cancel`, `worktree.create` / `checkpoint` / `restore` / `integrate`, `peer.*`, the add-project methods (§6.5, §12.3), `handoff.receive` (Phase 6) |
 | `local_only` | Never remote | See §9.4 |
 
 - **Full** is the default for a paired computer.
@@ -172,6 +173,94 @@ T3 makes every RPC declare its required scope. We do the same with a closed tabl
 - The UI shows "Sends when Mac Studio is back".
 - When the home applies a queued answer, the normal revision and wait checks run. A stale one fails safely with a conflict, and the sender is told.
 - Read methods are never queued.
+
+### 6.5 Adding a project on another computer
+
+From any paired computer with Full access, or from a paired phone, you can add a new project on another computer. The project's home is then that computer, and all its work runs there. This follows T3 Code's add-to-machine flow (`AddProjectToMachineDialog`, `useAddProjectTargets`). T3 offers it only for cloning an existing project. We offer every add option.
+
+**The dialog**
+
+Add project gets a **Computer** selector. It defaults to this computer and lists:
+
+- this computer;
+- every connected paired computer that gives this one Full access and allows adding projects.
+
+The options are the same as the local ones from #287, but each runs on the chosen computer:
+
+| Option | Runs on the target | What the remote sends |
+|---|---|---|
+| Local folder | Browse the target's allowed folders (below), pick one, add it | `{root_id, rel_path}` |
+| New project | `<projects root>/<name>`, then `git init` | `{name}` |
+| From GitHub or GitLab | The target's own connectors list repositories. The target clones with its own git credentials. | `{account_id, repo_id}` |
+| Git URL | Clone into the target's projects root | `{url, name?}` |
+| Start without a project | A scratch thread on the target | `{}` |
+
+**Where the steps run**
+
+- #287 runs these steps in the Desktop shell (`apps/desktop/src-tauri/src/project_create.rs`). For a remote target, the target's `tammad` must run them instead.
+- So this phase moves into a crate that both the shell and `tammad` use:
+  - the name, URL and root rules;
+  - the git hardening (no hooks, protocol allowlist, no prompts, cleaned environment);
+  - `git init`, clone, progress and cancel.
+- The projects-root setting moves into `tammad`'s config, and the shell reads it from there.
+- #287's `AddProjectTarget` seam gets a second implementation, "a paired computer", which calls the remote methods in §12.3.
+- The native folder dialog stays local-only.
+
+**Remote folder browsing**
+
+There is no general remote file system access. A remote can browse only **browse roots**:
+
+1. the target's projects root;
+2. folders listed on the target under **Settings → Devices → Folders other computers can browse**. Each is added on the target itself, with its native folder dialog. The list is empty by default.
+
+Nothing else is browsable: no home folder, no drive list, and no existing project folders (they are already projects).
+
+Request and response:
+
+```jsonc
+// project.browse
+{ "root_id": "r-…", "rel_path": "clients/acme"?, "cursor": "…"? }
+// → { "root_id": "r-…", "rel_path": "clients/acme",
+//     "entries": [ { "name": "api", "is_git_repo": true, "is_project": false, "has_children": true } ],
+//     "next_cursor": "…" | null }
+```
+
+Limits:
+
+- **Folders only.** No files, sizes, dates or contents.
+- **One level per request,** at most 200 entries per page, sorted by name.
+- **Paths:**
+  - `rel_path` is relative to a `root_id`, at most 8 levels deep and 1,024 bytes.
+  - It is refused if it has an empty part, `.`, `..`, a leading `/` or `\`, a drive letter, a NUL, or a control character.
+  - No absolute path from a remote is ever accepted.
+- **The resolved folder must stay inside the root.** It is checked after resolving symlinks. Symlinked folders that point outside the root are left out of listings.
+- **Left out of listings:** dot-folders, `TAMMA_HOME`, OS folders, and anything `tamma-sensitive-paths` classes as secret.
+- **Display paths:** roots are shown as `display_path` with the home folder written as `~`. Entry names are plain names.
+- **Rate:** at most 10 browse requests per second per remote device.
+- **Logging:** browse requests and results are never logged or put in events. Only the method name and `root_id` appear in the `REMOTE.COMMAND.ACCEPTED` record.
+
+**Clones**
+
+- They use the target's own git credential helper or ssh agent, and the target's own connectors.
+- No token, key or credential crosses machines.
+- The repository list comes from the target's `connector.account.resources`, reduced to `{repo_id, full_name, private, updated_at_ms}`.
+- Progress events (`project.clone.progress`: request id, phase and percentage only) are forwarded to the computer or phone that asked.
+- Limits: one clone at a time per remote device, two at once on a target from remotes. Either side can cancel.
+- If git can't sign in on the target, the clone fails with `PROJECT.CLONE_AUTH`. The remote shows "Sign in with git on Mac Studio".
+
+**What the target shows**
+
+- A notification: "Windows PC added project api here".
+- The project row records `added_from_device_id`, and the `PROJECT.ADDED` event carries `device_id`.
+- A setting, **Let other computers add projects here**, is on by default. When it is off, every add method answers `REMOTE.ADD_PROJECT_OFF`.
+- Read-only computers can't add projects.
+
+**Phones**
+
+- The phone apps get **Add project on <computer>**, from the project list of each paired computer.
+- A phone is paired directly with each computer. It calls the same Saqr remote methods (§12.3) over its existing session, all live-only.
+- The phone allowlist (`allowlist.rs`) gains these methods. Phones keep every other restriction.
+- Phones can't use "Local folder" outside the browse roots either.
 
 ## 7. Transports and pairing
 
@@ -299,7 +388,11 @@ These methods are `local_only`, whatever the device's setting:
   - secret files (§6.3).
 - **Settings:** `config.*` writes, `provider.roles.set`, `provider.routing.*` writes, `provider.budget.set`, `governance.*` writes, and the autonomy dial.
 - **Devices:** pairing, approving or revoking other devices, and `remote.config.set`.
-- **Projects:** `project.add` and `project.remove` (see question 1), and paths outside project roots and worktrees.
+- **Projects:**
+  - `project.remove` (see question 1);
+  - browsing outside browse roots (§6.5);
+  - any file listing for adding a project: browsing shows folders only;
+  - paths outside project roots and worktrees.
 - **Maintenance:** backups, restore, daemon update and restart.
 
 ### 9.5 How secrets stay on the home
@@ -378,7 +471,7 @@ New gateway routes are `POST` with JSON, except the relay WebSocket. They carry 
 
 ### 12.1 TammaBrain gateway
 
-**Address book** (Phase 3)
+**Address book** (Phase 4)
 
 ```jsonc
 // POST /v1/devices/list            (any device of the seat)
@@ -404,7 +497,7 @@ New gateway routes are `POST` with JSON, except the relay WebSocket. They carry 
 // The label is 1–64 characters, emails refused, last writer wins. "sync" is accepted only from the device itself.
 ```
 
-**Cross-network pairing** (Phase 3)
+**Cross-network pairing** (Phase 4)
 
 ```jsonc
 // POST /v1/pairing/codes           (the home)
@@ -425,7 +518,7 @@ New gateway routes are `POST` with JSON, except the relay WebSocket. They carry 
 // POST /v1/pairing/cancel { "pairing_id": "…" } → 200 { "cancelled": true }
 ```
 
-**Relay** (Phase 3)
+**Relay** (Phase 4)
 
 ```text
 GET wss://brain.tamma.dev/v1/relay/hosts/{relay_handle}/connect?role=host|device|pairing&…
@@ -438,7 +531,7 @@ GET wss://brain.tamma.dev/v1/relay/hosts/{relay_handle}/connect?role=host|device
 - Frames, envelopes, holding (24 h), dedupe and rate limits stay as they are today.
 - On `/v1/devices/revoke`, the router sends `device_revoked` to the seat's open host sockets.
 
-**Brain attribution** (Phase 2)
+**Brain attribution** (Phase 3)
 
 ```jsonc
 // POST /v1/workflows/respond and /v1/workflows/cancel   (existing; one optional field)
@@ -448,7 +541,7 @@ GET wss://brain.tamma.dev/v1/relay/hosts/{relay_handle}/connect?role=host|device
 { "device_id": "dev-…", "on_device_id": "dev-…"? }
 ```
 
-**Hand-off** (Phase 5)
+**Hand-off** (Phase 6)
 
 ```jsonc
 // POST /v1/workflows/active          (existing; each run gains)
@@ -476,12 +569,12 @@ GET wss://brain.tamma.dev/v1/relay/hosts/{relay_handle}/connect?role=host|device
 The gateway owns tokens. The cell owns attribution and who a run belongs to.
 
 ```jsonc
-// Phase 2: every signed call (start, next-step, respond, cancel, events) may carry in "caller":
+// Phase 3: every signed call (start, next-step, respond, cancel, events) may carry in "caller":
 { "caller": { …, "device_id": "dev-…", "on_device_id": "dev-…"? } }
 // Stored on the run's events; returned in events as device_id / on_device_id.
 // respond on a wait already answered → 409 "wait_answered" (a 409 today; this gives it a code).
 
-// Phase 5: instance state gains owner_device_id (initially run_context.device_id) and owner_epoch (1).
+// Phase 6: instance state gains owner_device_id (initially run_context.device_id) and owner_epoch (1).
 // POST /internal/brain/v1/workflows/reassign
 { "caller": { "pool": "desktop", "tenant_id": "…" },
   "run_id": "…", "transfer_id": "…",
@@ -506,7 +599,7 @@ The gateway owns tokens. The cell owns attribution and who a run belongs to.
 | `computers.revoke` / `computers.forget` | `{device_id}` → `{revoked:true}` / `{forgotten:true}` |
 | `computers.label.set` | `{device_id?, label}` → `{label}` |
 | `events.subscribe` | Gains `computer_id`. Pages are tagged with it. |
-| `handoff.offer` / `.status` / `.cancel` (Phase 5) | `{thread_id, to_device_id}` → `{handoff_id, state}` |
+| `handoff.offer` / `.status` / `.cancel` (Phase 6) | `{thread_id, to_device_id}` → `{handoff_id, state}` |
 
 **Saqr remote surface** (computer → computer): the remote-class table in §6.1, plus:
 
@@ -517,7 +610,44 @@ The gateway owns tokens. The cell owns attribution and who a run belongs to.
 | `project.list {}` → `{projects:[{project_id, name, repo_identity}]}` | read | live |
 | `peer.unpair {}` → `{ok}` | operate (any paired computer) | live |
 | Every `operate` method | operate | live, or queued and held for up to 24 h |
-| `handoff.receive {bundle}` → `{ack}` | operate | live (Phase 5) |
+| `handoff.receive {bundle}` → `{ack}` | operate | live (Phase 6) |
+
+**Add a project on another computer** (Phase 2). Computers call these as `computer_id`-targeted IPC. Phones call them directly over their Saqr session. All are `operate`, live-only, never held, and refused for read-only computers and when the target has **Let other computers add projects here** off (`REMOTE.ADD_PROJECT_OFF`).
+
+```jsonc
+// project.add.options {}
+// → { "allowed": true,
+//     "projects_root": { "root_id": "r-root", "display_path": "~/Projects" },
+//     "roots": [ { "root_id": "r-…", "label": "Work", "display_path": "~/Work" } ],   // browse roots
+//     "accounts": [ { "account_id": "…", "provider": "github" | "gitlab", "label": "…" } ],
+//     "git_available": true }
+
+// project.browse { root_id, rel_path?, cursor? }             → see §6.5 (folders only, ≤ 200 per page)
+
+// project.add_folder { root_id, rel_path, name? }            → { "project_id": "…", "name": "api" }
+// project.new.preview { name }                               → { "display_path": "~/Projects/api" }
+// project.new { name, request_id }                           → { "project_id": "…" }
+
+// project.repos.list { account_id, query?, cursor? }
+// → { "repos": [ { "repo_id": "…", "full_name": "org/api", "private": true, "updated_at_ms": 0 } ],
+//     "next_cursor": "…" | null }                            // ≤ 50 per page, from the target's connector
+
+// project.clone { request_id, source: { "kind": "account", "account_id": "…", "repo_id": "…" }
+//                                   | { "kind": "url", "url": "https://…" }, name? }
+// → { "request_id": "…", "display_path": "~/Projects/api" }  // then events on the sender's subscription:
+//   project.clone.progress { request_id, phase: "counting"|"receiving"|"resolving"|"checkout", percent }
+//   project.clone.done     { request_id, project_id }
+//   project.clone.failed   { request_id, code }
+// project.clone.cancel { request_id }                        → { "cancelled": true }
+```
+
+`request_id` is a UUIDv7. A repeat with the same id returns the first result.
+
+Errors (stable codes, never git output):
+
+- `PROJECT.NAME_INVALID`, `PROJECT.EXISTS`, `PROJECT.URL_INVALID`, `PROJECT.PATH_OUTSIDE_ROOT`;
+- `PROJECT.CLONE_AUTH`, `PROJECT.CLONE_FAILED`, `PROJECT.CLONE_BUSY`;
+- `REMOTE.ADD_PROJECT_OFF`, `REMOTE.READ_ONLY`.
 
 ## 13. Phases
 
@@ -529,20 +659,21 @@ One PR per step, each with tests. Each phase is usable on its own.
 |---|---|---|
 | P-a. `saqr.key` into the keychain | **Yes** | It guards every remote session, and Phase 1 widens what a session can do. |
 | P-b. Email, home-path and pairing-code scrubbing in logs, plus the event-payload check | **Yes** | Phase 1 adds remote commands, labels and codes that pass through the logs. |
-| P-c. `session.dat` and `device.key` into the keychain | No. It must land before Phase 3. | Phase 1 and 2 don't need a seat. The gateway relay and address book do. |
+| P-c. `session.dat` and `device.key` into the keychain | No. It must land before Phase 4. | Phases 1 to 3 don't need a seat. The gateway relay and address book do. |
 
 **Phases:**
 
 | Phase | What the person gets | Desktop | Gateway | Cells |
 |---|---|---|---|---|
 | **1. Pair on LAN and work remotely** | Pair two computers on the same network with a code, approved on both screens. Each sees the other's projects in the sidebar, opens their threads and chats in them. Commands run on the home and record the sending computer. Revoke and read-only. | Yes | – | – |
-| **2. Full remote use** | Start work, answer cards, approve, see diffs and files, follow and answer Brain runs on the home. Queued commands for a sleeping home (local outbox, 24 h). | Yes | `on_device_id` | `device_id`, `on_device_id` on events |
-| **3. Away from home** | Address book, pairing across networks, encrypted relay through the gateway, revoke from anywhere | Yes | Yes | – |
-| **4. Tailscale** | Tailnet routes, learned routes, background route upgrade | Yes | – | – |
-| **5. Hand-off** | Move a thread to another computer that has the project (git remote required) | Yes | Yes | Yes |
-| **6. Phones** | The phone apps use the same remote classes and connection model | Yes (+ iOS/Android) | – | – |
+| **2. Add projects on other computers** | From any paired computer or a phone, add a project on another computer: browse its allowed folders, create a new project, or clone from GitHub/GitLab or a Git URL. The project lives and runs there. | Yes (+ iOS/Android screen) | – | – |
+| **3. Full remote use** | Start work, answer cards, approve, see diffs and files, follow and answer Brain runs on the home. Queued commands for a sleeping home (local outbox, 24 h). | Yes | `on_device_id` | `device_id`, `on_device_id` on events |
+| **4. Away from home** | Address book, pairing across networks, encrypted relay through the gateway, revoke from anywhere | Yes | Yes | – |
+| **5. Tailscale** | Tailnet routes, learned routes, background route upgrade | Yes | – | – |
+| **6. Hand-off** | Move a thread to another computer that has the project (git remote required) | Yes | Yes | Yes |
+| **7. Phones** | The phone apps use the same remote classes and connection model for everything else | Yes (+ iOS/Android) | – | – |
 
-Phases 3 and 4 are independent and can swap order.
+Phases 4 and 5 are independent and can swap order.
 
 **Phase 1 steps** (after P-a and P-b):
 
@@ -576,6 +707,30 @@ Phases 3 and 4 are independent and can swap order.
    - Tests: revoke closes live sessions at once; read-only refuses operate methods on the next command.
 7. Also in Phase 1: `devruns_resume` calls `/workflows/active`. That is a gap found while writing this doc.
 
+**Phase 2 steps** (after #287 merges):
+
+1. **Shared project-create crate.**
+   - Move #287's rules, git hardening, `git init`, clone, progress and cancel out of `project_create.rs` into a crate used by both the shell and `tammad`.
+   - Move the projects root into `tammad`'s config.
+   - Tests: #287's tests move with the code and pass unchanged; the shell still works.
+2. **Browse roots and `project.browse`.**
+   - The target's setting and list of browsable folders.
+   - Listing that is folder-only, paged and confined to the root.
+   - Tests: `..`, absolute paths, drive letters and symlinks out of the root are refused; dot-folders, `TAMMA_HOME` and secret paths are left out; paging; the rate limit.
+3. **Remote add methods.**
+   - `project.add.options`, `project.add_folder`, `project.new`, `project.repos.list`, `project.clone`, `project.clone.cancel`, as `operate`.
+   - Clone progress forwarded to the sender.
+   - `added_from_device_id` and the target notification.
+   - **Let other computers add projects here.**
+   - Tests: an end-to-end add of each kind from one daemon to another; the setting turned off; read-only refused; the clone limits; no URL or path in logs or events.
+4. **Desktop dialog.**
+   - The Computer selector and the paired-computer `AddProjectTarget`.
+   - Tests: Vitest for each option against a remote target, and for errors shown in English and Arabic.
+5. **Phone screens.**
+   - "Add project on <computer>" in the iOS and Android apps, one PR each.
+   - Phone allowlist entries.
+   - Tests: the apps' existing transport fakes, plus a Rust test that a phone session can add a project and still can't reach anything else.
+
 ## 14. Rules check
 
 | Rule | Where it holds |
@@ -605,6 +760,6 @@ Phases 3 and 4 are independent and can swap order.
 
 ## 16. Open product questions
 
-1. **Adding and removing projects from a remote.** Can a remote add a project to another computer by choosing a folder there, or remove one? Proposed: no in v1. A project is added at the computer where it will live.
+1. **Removing a project from a remote.** Adding is allowed (§6.5). Should a remote also be able to remove a project from its home? This removes it from Tamma, not from the disk. Proposed: no in v1.
 2. **Changing the home's settings from a remote.** Settings stay per computer in v1. Should a remote at least be able to change a project's settings on its home (test and lint commands, roles), or none at all? Proposed: none in v1.
 3. **Secret prompts.** When a run on the home needs a credential, should the person be able to type it on a remote, sealed end to end to the home and stored only in the home's keychain? Proposed: no in v1. Show "Needs you on Mac Studio".
