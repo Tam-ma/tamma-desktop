@@ -145,12 +145,28 @@ fn skipped_is_recorded() {
 
 #[test]
 fn failing_script_is_failed_and_the_worktree_is_kept() {
+    // `create` returns the record as it is once the setup started, and a script that exits at
+    // once may already be recorded as failed by then. On Unix the script waits for the test's
+    // go-ahead, so the record returned is always the one from before it fails.
+    let command = if cfg!(unix) {
+        "while [ ! -e .go-ahead ]; do sleep 0.05; done; exit 3"
+    } else {
+        "exit 3"
+    };
     let fx = fx(SetupPlan::Run {
-        command: "exit 3".into(),
+        command: command.into(),
         env: vec![],
     });
     let rec = fx.create("wf-fail");
-    assert_eq!(rec.setup, Some(SetupStatus::Started));
+    if cfg!(unix) {
+        assert_eq!(rec.setup, Some(SetupStatus::Started));
+        std::fs::write(rec.worktree_path.join(".go-ahead"), "").unwrap();
+    } else {
+        assert!(matches!(
+            rec.setup,
+            Some(SetupStatus::Started | SetupStatus::Failed)
+        ));
+    }
     wait_for("failed status", || {
         fx.ws.get(&rec.worktree_id).unwrap().setup == Some(SetupStatus::Failed)
     });
