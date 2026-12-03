@@ -18,7 +18,9 @@ use tamma_workflows::requirements::stages::{RequirementsModel, RequirementsTurn}
 use tammad::{Client, RunningDaemon};
 
 const MARKER: &str = "SENTINEL-requirements-brain";
-const SEAT: &str = "h.e30.s";
+/// A paid seat (`{"seat_tier":"pro"}`): requirements run only on the full Brain, which a free
+/// seat never reaches.
+const SEAT: &str = "h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s";
 const REQUEST: &str = "ZEBRA-REQUEST: export invoices from src/billing/export_service.rs";
 
 /// The local model for every stage; it keeps the prompts it was given.

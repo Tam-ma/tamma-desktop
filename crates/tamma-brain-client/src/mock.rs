@@ -586,7 +586,12 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
     st.request_bodies.push(body.clone());
     st.request_paths.push(req.path.clone());
     let proof = req.headers.get(DPOP_HEADER).cloned().unwrap_or_default();
-    let register_key = if req.path == "/v1/devices/register" {
+    // The explicit-Lite paths are served like the ordinary ones here; the proof still has to
+    // name the path it was sent to (the choice is signed).
+    let register_key = if matches!(
+        req.path.as_str(),
+        "/v1/devices/register" | "/v1/lite/devices/register"
+    ) {
         let raw = body["public_key"]
             .as_str()
             .and_then(b64d)
@@ -603,7 +608,7 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
         Err(e) => return e,
     };
     match req.path.as_str() {
-        "/v1/devices/register" => {
+        "/v1/devices/register" | "/v1/lite/devices/register" => {
             let Some(k) = register_key else {
                 return err(400, ErrorCode::BadRequest, "public_key");
             };
@@ -633,7 +638,7 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
             }
             (200, json!({"revoked": revoked}))
         }
-        "/v1/workflows/start" => {
+        "/v1/workflows/start" | "/v1/lite/workflows/start" => {
             let asked_v2 = req
                 .headers
                 .get(PROTOCOL_VERSION_HEADER)

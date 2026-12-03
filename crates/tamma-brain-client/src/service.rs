@@ -26,6 +26,7 @@ use crate::driver::{
     is_wire_id, ExactCallExecutor, HumanAnswer, HumanWaits, RemoteRunDriver, RetryPolicy,
     RunOutcome, DEFAULT_EVENT_POLL,
 };
+use crate::engine::{token_engine, Engine, Route};
 use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::{
     limits, AnsweredBy, AutonomyLevel, ErrorCode, EvaluateKind, EvaluateRequest, IssueContext,
@@ -97,7 +98,26 @@ pub struct ConfigureParams {
     pub tamma_ai_enabled: Option<bool>,
     #[serde(default)]
     pub brain_url: Option<String>,
+    /// A paid seat's engine (`full` or `lite`). A free seat always uses Lite.
+    #[serde(default)]
+    pub engine: Option<Engine>,
 }
+
+/// The engine one Tamma AI run started on: ids and the engine only (no paths, emails or
+/// tokens).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineUse {
+    /// The server's run id.
+    pub run_id: String,
+    pub workflow_id: String,
+    /// The engine that sealed the run's token (the route's when the token is opaque).
+    pub engine: Engine,
+    /// The engine the route asked for (the seat's tier and choice).
+    pub requested: Engine,
+}
+
+/// Told once a run has started on an engine (the daemon records `TAMMA_AI.RUN.ENGINE`).
+pub type EngineObserver = Arc<dyn Fn(&EngineUse) + Send + Sync>;
 
 /// `brain.auth.set_session`. The bearer is wiped from memory on drop and redacted in `Debug`.
 #[derive(Deserialize)]
@@ -255,6 +275,7 @@ type LocalRunObserver = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 pub struct BrainService {
     standalone_finished: Option<LocalRunObserver>,
+    engine_observer: Option<EngineObserver>,
     cfg: BrainConfig,
     store: Arc<BrainStore>,
     device: DeviceSlot,
@@ -310,6 +331,7 @@ impl BrainService {
         let http = build_http(&cfg.http)?;
         Ok(BrainService {
             standalone_finished: None,
+            engine_observer: None,
             cfg,
             store,
             device,
@@ -323,6 +345,31 @@ impl BrainService {
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             login: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// Registers the callback told, once per started run, which engine it runs on.
+    pub fn with_engine_observer(mut self, observer: EngineObserver) -> Self {
+        self.engine_observer = Some(observer);
+        self
+    }
+
+    /// Tells the engine observer which engine a run started on.
+    pub(crate) fn report_engine(
+        &self,
+        workflow_id: &str,
+        route: Route,
+        run_id: &str,
+        run_token: &str,
+    ) {
+        let Some(observer) = &self.engine_observer else {
+            return;
+        };
+        observer(&EngineUse {
+            run_id: run_id.to_owned(),
+            workflow_id: workflow_id.to_owned(),
+            engine: token_engine(run_token).unwrap_or(route.engine()),
+            requested: route.engine(),
+        });
     }
 
     /// Registers a callback invoked when a standalone `brain.run.start` finishes so the daemon
@@ -464,6 +511,7 @@ impl BrainService {
         let signed_in = session.is_some();
         drop(session);
         let device = self.device.current();
+        let route = s.route();
         Ok(json!({
             "mode": if s.tamma_ai_enabled { MODE_PAID } else { MODE_FREE },
             "tamma_ai_enabled": s.tamma_ai_enabled,
@@ -472,10 +520,15 @@ impl BrainService {
             "brain_url_source": source,
             "device_id": device.device_id(),
             "key_thumbprint": device.thumbprint(),
-            "device_registered": s.device_registered,
+            "device_registered": s.registered_for(route),
             "signed_in": signed_in,
             "email": email,
             "seat_tier": s.seat_tier,
+            // The engine new runs use, the paid-seat choice, and whether the choice applies
+            // (a free seat always uses Lite).
+            "engine": route.engine(),
+            "engine_choice": s.engine,
+            "engine_choosable": s.seat_tier != SeatTier::Free,
             "tamma_ai_entitled": entitled,
             "seat_expires_at_ms": expires,
             "seat_refreshable": refreshable,
@@ -503,6 +556,10 @@ impl BrainService {
                 self.store.gh_reset()?;
             }
         }
+        if let Some(engine) = p.engine {
+            // Live runs stay on the engine that sealed their tokens; new ones use this.
+            self.store.set_engine(engine)?;
+        }
         if let Some(enabled) = p.tamma_ai_enabled {
             let was = self.store.settings()?.tamma_ai_enabled;
             self.store.set_enabled(enabled)?;
@@ -515,6 +572,28 @@ impl BrainService {
             }
         }
         self.status()
+    }
+
+    /// `brain.configure`, then, when the engine was set and this device is not registered for
+    /// the route it now takes, registers it there (best effort, as sign-in does: a failure is
+    /// reported as `auto_register_error`). Only with Tamma AI on, signed in and the notice
+    /// accepted, so nothing is sent otherwise.
+    pub async fn configure_and_register(&self, p: ConfigureParams) -> BrainResult<Value> {
+        let engine_set = p.engine.is_some();
+        let mut out = self.configure(p)?;
+        let s = self.store.settings()?;
+        if engine_set
+            && s.tamma_ai_enabled
+            && self.signed_in()
+            && self.store.workflow_consent()?
+            && !s.registered_for(s.route())
+        {
+            match self.register_device(RegisterParams::default()).await {
+                Ok(_) => out = self.status()?,
+                Err(e) => out["auto_register_error"] = json!(e.stable_code()),
+            }
+        }
+        Ok(out)
     }
 
     fn require_enabled(&self) -> BrainResult<()> {
@@ -772,25 +851,28 @@ impl BrainService {
         Ok(v)
     }
 
-    /// `brain.device.register` (`POST /v1/devices/register`).
+    /// `brain.device.register` (`POST /v1/devices/register`, or `/v1/lite/devices/register`
+    /// for a paid seat that chose Lite).
     pub async fn register_device(&self, p: RegisterParams) -> BrainResult<Value> {
         self.require_enabled()?;
         let label = valid_label(p.label)?;
         let client = self.client()?;
         let device_id = client.device().device_id().to_owned();
         let thumbprint = client.device().thumbprint();
-        let resp = client.register_device(label, None).await?;
+        let route = client.route().await?;
+        let resp = client.register_device_on(route, label, None).await?;
         if resp.device_id != device_id || resp.key_thumbprint != thumbprint {
             return Err(BrainClientError::Protocol(
                 "registration acknowledged a different device key".into(),
             ));
         }
-        self.store.set_device_registered(true)?;
+        self.store.set_registered_for(route)?;
         Ok(json!({
             "device_id": resp.device_id,
             "key_thumbprint": resp.key_thumbprint,
             "registered_at_ms": resp.registered_at_ms,
             "device_registered": true,
+            "engine": route.engine(),
         }))
     }
 
@@ -848,11 +930,25 @@ impl BrainService {
     /// Fails exactly as `brain.run.start` would before contacting Tamma AI: free mode, signed
     /// out, this device not registered, or the notice not accepted (zero network I/O).
     pub fn check_can_run(&self) -> BrainResult<()> {
+        self.check_ready(|s| s.registered_for(s.route()))
+    }
+
+    /// [`Self::check_can_run`] for the later calls of a full-Brain run (`desktop-requirements`
+    /// only runs there): what counts is the ordinary registration, also after the seat chose
+    /// Lite for new runs.
+    pub(crate) fn check_can_continue_on_full(&self) -> BrainResult<()> {
+        self.check_ready(|s| s.device_registered)
+    }
+
+    fn check_ready(
+        &self,
+        registered: impl Fn(&crate::store::BrainSettings) -> bool,
+    ) -> BrainResult<()> {
         self.require_enabled()?;
         if !self.signed_in() {
             return Err(BrainClientError::NotSignedIn);
         }
-        if !self.store.settings()?.device_registered {
+        if !registered(&self.store.settings()?) {
             return Err(BrainClientError::DeviceNotRegistered);
         }
         if !self.store.workflow_consent()? {
@@ -902,7 +998,7 @@ impl BrainService {
             .with_retry(self.cfg.retry)
             .with_human_waits(self.waits.clone())
             .with_event_poll(self.cfg.event_poll);
-        let (started, inserted) = driver.start(&req).await?;
+        let (started, inserted, route) = driver.start_routed(&req).await?;
         if !inserted {
             // Server replay of client_request_id. Never reset the local receipt or
             // execute the first directive again after a restart or a concurrent retry.
@@ -911,6 +1007,7 @@ impl BrainService {
             });
         }
         let run_id = started.run_id.clone();
+        self.report_engine(&req.workflow_id, route, &run_id, &started.run_token);
         let (pack_version, workflow_version) = (
             started.pack_version.clone(),
             started.workflow_version.clone(),

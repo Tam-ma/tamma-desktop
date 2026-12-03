@@ -12,6 +12,7 @@
 //! * [`protocol`] — exact v1 wire DTOs.
 //! * [`device`] — Ed25519 device identity, DPoP proofs and the `0600` seat session file.
 //! * [`auth_flow`] — one-click browser sign-in (RFC 8628 device flow) and silent seat refresh.
+//! * [`engine`] — which engine (full Brain or Lite) a seat's runs use, and its paths.
 //! * [`client`] — pooled HTTP/2 client with TLS enforcement and typed errors.
 //! * [`store`] — `brain.sqlite` holding opaque run metadata only.
 //! * [`scrub`]: credentials and home folders removed from a typed request before it is sent.
@@ -24,6 +25,7 @@ pub mod auth_flow;
 pub mod client;
 pub mod device;
 pub mod driver;
+pub mod engine;
 pub mod error;
 pub mod github;
 pub mod github_app;
@@ -48,6 +50,7 @@ pub use driver::{
     build_receipt, derive_action_outcome, Artifact, CallOutcome, CallStatus, ExactCallExecutor,
     HumanAnswer, HumanWaits, PendingHuman, RemoteRunDriver, RetryPolicy, RunOutcome, StepContext,
 };
+pub use engine::{token_engine, Engine, Route};
 pub use error::{BrainClientError, BrainResult, ENTITLEMENT_REQUIRED};
 pub use github_app::{GithubApp, GithubAppConfig, GithubHost, LocalRepo};
 pub use service::{

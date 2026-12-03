@@ -4,6 +4,7 @@
 //! digest: never the request text, the answers or the document (the start's issue title is
 //! the fixed [`REQUEST_TITLE`]).
 
+use crate::engine::Engine;
 use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::{
     ActiveRunsRequest, ActiveRunsResponse, CancelRunRequest, IssueContext, NextStepRequest,
@@ -37,9 +38,15 @@ pub fn start_request(context: RunContext, client_request_id: &str) -> StartRunRe
 
 impl BrainService {
     /// Whether a requirements run can start on the server now (Tamma AI on, signed in, this
-    /// device registered, the notice accepted). No network I/O.
+    /// device registered, the notice accepted) on the full Brain: Lite does not serve
+    /// `desktop-requirements`, so a free seat, or a paid one that chose Lite, gathers
+    /// requirements on this computer. No network I/O.
     pub fn requirements_available(&self) -> bool {
         self.check_can_run().is_ok()
+            && self
+                .store()
+                .settings()
+                .is_ok_and(|s| s.route().engine() == Engine::Full)
     }
 
     /// `POST /v1/workflows/start` for `desktop-requirements`. `client_request_id` makes a
@@ -55,9 +62,24 @@ impl BrainService {
                 "the run context has an empty or overlong id".into(),
             ));
         }
-        self.client()?
-            .start_run(&start_request(context, client_request_id))
-            .await
+        let client = self.client()?;
+        let route = client.route().await?;
+        if route.engine() != Engine::Full {
+            return Err(BrainClientError::Invalid(
+                "Tamma AI Lite does not gather requirements; they are gathered on this computer"
+                    .into(),
+            ));
+        }
+        let started = client
+            .start_run_on(route, &start_request(context, client_request_id))
+            .await?;
+        self.report_engine(
+            DESKTOP_REQUIREMENTS_WORKFLOW_ID,
+            route,
+            &started.run_id,
+            &started.run_token,
+        );
+        Ok(started)
     }
 
     /// `POST /v1/workflows/next-step` with a stage's receipt.
@@ -65,7 +87,7 @@ impl BrainService {
         &self,
         req: &NextStepRequest,
     ) -> BrainResult<NextStepResponse> {
-        self.check_can_run()?;
+        self.check_can_continue_on_full()?;
         self.client()?.next_step(req).await
     }
 
@@ -85,7 +107,7 @@ impl BrainService {
             resume_state: None,
             client_request_id: Some(format!("{wait_id}:{choice}")),
         };
-        self.check_can_run()?;
+        self.check_can_continue_on_full()?;
         self.client()?.respond(&req).await
     }
 
@@ -105,7 +127,7 @@ impl BrainService {
         &self,
         req: &ActiveRunsRequest,
     ) -> BrainResult<ActiveRunsResponse> {
-        self.check_can_run()?;
+        self.check_can_continue_on_full()?;
         self.client()?.active_runs(req).await
     }
 }

@@ -62,6 +62,7 @@ async fn rig(opts: MockAuthOptions, paid: bool) -> Rig {
     svc.configure(ConfigureParams {
         tamma_ai_enabled: Some(paid),
         brain_url: Some(brain.url()),
+        engine: None,
     })
     .unwrap();
     Rig {
@@ -563,6 +564,7 @@ async fn re_registration_after_rotation_still_requires_workflow_consent() {
     svc.configure(ConfigureParams {
         tamma_ai_enabled: Some(true),
         brain_url: Some(brain.url()),
+        engine: None,
     })
     .unwrap();
 

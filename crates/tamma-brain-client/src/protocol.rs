@@ -35,6 +35,10 @@ pub mod paths {
     pub const REGISTER_DEVICE: &str = "/v1/devices/register";
     pub const REVOKE_DEVICE: &str = "/v1/devices/revoke";
     pub const START: &str = "/v1/workflows/start";
+    /// A paid seat's explicit choice of Tamma AI Lite (any tier; never falls back).
+    pub const LITE_START: &str = "/v1/lite/workflows/start";
+    /// Registers this device on Lite's own registry (before the first explicit-Lite start).
+    pub const LITE_REGISTER_DEVICE: &str = "/v1/lite/devices/register";
     pub const NEXT_STEP: &str = "/v1/workflows/next-step";
     pub const EVALUATE: &str = "/v1/workflows/evaluate";
     pub const RESPOND: &str = "/v1/workflows/respond";

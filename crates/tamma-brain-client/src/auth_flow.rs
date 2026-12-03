@@ -961,12 +961,21 @@ impl LoginFlow {
                 Some(seat_value),
                 self.store.clone(),
             );
-            match brain.register_device(self.label.clone(), None).await {
-                Ok(r)
+            // The seat's tier and engine choice pick the path (`/v1/lite/devices/register`
+            // for a paid seat that chose Lite).
+            let registered = match brain.route().await {
+                Ok(route) => brain
+                    .register_device_on(route, self.label.clone(), None)
+                    .await
+                    .map(|r| (r, route)),
+                Err(e) => Err(e),
+            };
+            match registered {
+                Ok((r, route))
                     if r.device_id == device.device_id()
                         && r.key_thumbprint == device.thumbprint() =>
                 {
-                    self.store.set_device_registered(true)?;
+                    self.store.set_registered_for(route)?;
                     done.device_registered = true;
                 }
                 Err(BrainClientError::ConsentRequired) => {}
