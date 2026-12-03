@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-label-window-buttons"
+description = "Enables the label_window_buttons command without any pre-configured scope."
+commands.allow = ["label_window_buttons"]
+
+[[permission]]
+identifier = "deny-label-window-buttons"
+description = "Denies the label_window_buttons command without any pre-configured scope."
+commands.deny = ["label_window_buttons"]

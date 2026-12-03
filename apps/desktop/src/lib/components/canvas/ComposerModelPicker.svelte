@@ -152,7 +152,7 @@
   </Popover.Trigger>
   <Popover.Portal>
     <Popover.Content side="top" align="start" sideOffset={8} class="z-50 w-80 pop-surface p-1 text-xs" data-testid="model-picker">
-      <input
+      <input data-testid="model-picker-search"
         bind:this={search}
         type="text"
         role="combobox"

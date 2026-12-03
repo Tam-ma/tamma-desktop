@@ -76,7 +76,7 @@
         {#if linkError}<p class="mt-2 text-xs text-danger" role="alert">{linkError}</p>{/if}
         <div class="mt-5 flex justify-end gap-2">
           <AlertDialog.Cancel class="btn">{i18n.t("common.cancel")}</AlertDialog.Cancel>
-          <button type="button" class="btn btn-primary" onclick={() => void confirmOpenLink()}>{i18n.t("lawh.linkOpen")}</button>
+          <button data-testid="link-confirm-open" type="button" class="btn btn-primary" onclick={() => void confirmOpenLink()}>{i18n.t("lawh.linkOpen")}</button>
         </div>
       </AlertDialog.Content>
     </AlertDialog.Portal>

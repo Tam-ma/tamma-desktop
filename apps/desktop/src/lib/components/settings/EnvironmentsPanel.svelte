@@ -105,6 +105,7 @@
                 <select
                   class="field max-w-[9rem] text-xs"
                   aria-label={i18n.t("environments.envFor", { name: t.name })}
+                  data-testid="environments-env-{t.name}"
                   value={t.environment}
                   disabled={saving}
                   onchange={(e) => edit(t, { environment: (e.currentTarget as HTMLSelectElement).value as Environment })}
@@ -114,11 +115,11 @@
                   {/each}
                 </select>
                 <label class="flex items-center gap-1.5 text-xs">
-                  <input type="checkbox" checked={t.read_only_role} disabled={saving} onchange={(e) => edit(t, { read_only_role: (e.currentTarget as HTMLInputElement).checked })} />
+                  <input type="checkbox" checked={t.read_only_role} disabled={saving} data-testid="environments-read-only-{t.name}" onchange={(e) => edit(t, { read_only_role: (e.currentTarget as HTMLInputElement).checked })} />
                   {i18n.t("environments.readOnlyRole")}
                 </label>
                 <label class="flex items-center gap-1.5 text-xs">
-                  <input type="checkbox" checked={t.redacting} disabled={saving} onchange={(e) => edit(t, { redacting: (e.currentTarget as HTMLInputElement).checked })} />
+                  <input type="checkbox" checked={t.redacting} disabled={saving} data-testid="environments-redacting-{t.name}" onchange={(e) => edit(t, { redacting: (e.currentTarget as HTMLInputElement).checked })} />
                   {i18n.t("environments.redacting")}
                 </label>
               </li>
@@ -127,7 +128,7 @@
           {#if kind === "db"}
             <form class="mt-2 flex gap-2" onsubmit={(e) => { e.preventDefault(); add(); }}>
               <input class="field flex-1 text-xs" dir="ltr" maxlength="256" placeholder={i18n.t("environments.dbPlaceholder")} aria-label={i18n.t("environments.addDb")} bind:value={newDb} data-testid="environments-db-name" />
-              <button type="submit" class="btn btn-sm" disabled={!newDb.trim() || saving}>{i18n.t("environments.addDb")}</button>
+              <button type="submit" class="btn btn-sm" disabled={!newDb.trim() || saving} data-testid="environments-db-add">{i18n.t("environments.addDb")}</button>
             </form>
           {/if}
         </section>

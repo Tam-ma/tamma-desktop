@@ -23,9 +23,9 @@ const tauriWindow = vi.hoisted(() => ({
   isMaximized: vi.fn(async () => false),
   isFullscreen: vi.fn(async () => false),
 }));
-const tauriCore = vi.hoisted(() => ({ isTauri: vi.fn(() => false) }));
+const tauriCore = vi.hoisted(() => ({ isTauri: vi.fn(() => false), invoke: vi.fn(async () => undefined) }));
 vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => tauriWindow }));
-vi.mock("@tauri-apps/api/core", async (original) => ({ ...(await original<typeof import("@tauri-apps/api/core")>()), isTauri: tauriCore.isTauri }));
+vi.mock("@tauri-apps/api/core", async (original) => ({ ...(await original<typeof import("@tauri-apps/api/core")>()), isTauri: tauriCore.isTauri, invoke: tauriCore.invoke }));
 
 function fakeWindow(platform: ChromePlatform, initial: { maximized?: boolean; fullscreen?: boolean } = {}) {
   const state = { maximized: initial.maximized ?? false, fullscreen: initial.fullscreen ?? false };
@@ -290,6 +290,17 @@ describe("native window controller", () => {
     expect(tauriWindow.minimize).toHaveBeenCalledTimes(1);
     expect(tauriWindow.toggleMaximize).toHaveBeenCalledTimes(1);
     expect(tauriWindow.destroy).not.toHaveBeenCalled();
+  });
+
+  it("names the native traffic lights on macOS only", async () => {
+    tauriCore.isTauri.mockReturnValue(true);
+    const labels = { close: "Close", minimize: "Minimize", zoom: "Zoom" };
+    const mac = nativeWindowController("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)");
+    expect(mac.platform).toBe("macos");
+    await mac.labelButtons?.(labels);
+    expect(tauriCore.invoke).toHaveBeenCalledWith("label_window_buttons", { labels });
+    // Windows / Linux draw their own named buttons; nothing to send.
+    expect(nativeWindowController("Mozilla/5.0 (Windows NT 10.0; Win64; x64)").labelButtons).toBeUndefined();
   });
 
   it("maps the user agent to a title-bar treatment", () => {

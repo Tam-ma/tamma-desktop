@@ -14,6 +14,7 @@
   import { ui } from "../../stores/ui.svelte";
   import { tammaAi } from "../../brain/brain.svelte";
   import { isCrossCompanyRecovery } from "../../usage/handoff";
+  import { connectionTitle } from "../../welcome/start-error";
   import AutonomyDial from "../canvas/AutonomyDial.svelte";
   import Icon from "../primitives/Icon.svelte";
 
@@ -102,7 +103,7 @@
 </script>
 
 <footer class="flex h-7 shrink-0 items-center gap-0.5 border-t border-line bg-chrome px-2 text-xs text-muted" aria-label={i18n.t("status.region")} data-testid="status-bar" data-focus-region="status" tabindex="-1">
-  <span class="flex items-center gap-1.5 px-1.5 {health === 'ok' ? 'text-muted' : health === 'offline' ? 'text-danger' : 'text-warn'}" data-testid="status-health" title={daemon.connection.note}>
+  <span class="flex items-center gap-1.5 px-1.5 {health === 'ok' ? 'text-muted' : health === 'offline' ? 'text-danger' : 'text-warn'}" data-testid="status-health" title={connectionTitle(daemon.connection, daemon.state.live)}>
     <span class="size-1.5 rounded-full {health === 'ok' ? 'bg-ok' : 'bg-current'}" aria-hidden="true"></span>
     {i18n.t(`status.health.${health}`)}
   </span>
@@ -110,7 +111,7 @@
     {latency === null ? i18n.t("status.latencyNa") : i18n.t("status.latency", { ms: latency })}
   </span>
   {#if latency !== null && latency > 50}
-    <button type="button" class="btn btn-sm btn-ghost !h-5" onclick={() => (ui.notice = { level: "info", message: i18n.t("status.diagnose", { ms: latency ?? 0 }) })}>{i18n.t("status.diagnoseAction")}</button>
+    <button type="button" class="btn btn-sm btn-ghost !h-5" onclick={() => (ui.notice = { level: "info", message: i18n.t("status.diagnose", { ms: latency ?? 0 }) })} data-testid="status-diagnose">{i18n.t("status.diagnoseAction")}</button>
   {/if}
 
   <span class="mx-1.5 h-3.5 w-px bg-line" aria-hidden="true"></span>
@@ -155,11 +156,11 @@
   </button>
 
   {#if daemon.approvals.length}
-    <button type="button" class="btn btn-sm text-warn" onclick={openApproval}>Waiting on you ({daemon.approvals.length})</button>
+    <button type="button" class="btn btn-sm text-warn" onclick={openApproval} data-testid="status-approvals">Waiting on you ({daemon.approvals.length})</button>
   {/if}
   <span class="ms-auto text-faint">{i18n.t("welcome.step.repos")} · {i18n.t("welcome.discovered", { count: daemon.registeredProjectCount })}</span>
   {#if daemon.connection.native}
-    <button type="button" class="flex h-6 items-center gap-1 rounded-control px-2 transition-colors hover:bg-hover hover:text-fg" onclick={() => void requestQuit()}>{i18n.t("app.quit")}</button>
+    <button type="button" class="flex h-6 items-center gap-1 rounded-control px-2 transition-colors hover:bg-hover hover:text-fg" onclick={() => void requestQuit()} data-testid="status-quit">{i18n.t("app.quit")}</button>
   {/if}
   <button type="button" class="flex h-6 items-center gap-1 rounded-control px-2 transition-colors hover:bg-hover hover:text-fg" aria-label={i18n.t("history.title")} onclick={() => { ui.rememberFocus(); reversible.historyOpen = true; }} data-testid="history-button">
     <Icon name="rotateCcw" size={13} /><span class="font-mono tabular-nums">{reversible.history.length}</span>
@@ -179,6 +180,6 @@
       <p class="font-medium">{i18n.t("policy.toastTitle", { old: toast.change.old ?? "—", new: toast.change.new, surface: toast.change.surface })}</p>
       <p class="mt-0.5 text-muted">{i18n.t("policy.toastBody", { list: toast.workflows.join(", ") })}</p>
     </div>
-    <button type="button" class="-m-1 flex size-6 shrink-0 items-center justify-center rounded text-muted hover:bg-surface-2" aria-label={i18n.t("common.dismiss")} onclick={() => (ui.policyToast = null)}><Icon name="x" size={13} /></button>
+    <button type="button" class="-m-1 flex size-6 shrink-0 items-center justify-center rounded text-muted hover:bg-surface-2" aria-label={i18n.t("common.dismiss")} onclick={() => (ui.policyToast = null)} data-testid="policy-toast-dismiss"><Icon name="x" size={13} /></button>
   </div>
 {/if}

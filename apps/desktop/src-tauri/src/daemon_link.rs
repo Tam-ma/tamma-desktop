@@ -38,6 +38,194 @@ pub const HYDRATE_CAP: u64 = 5_000;
 // Wire shapes for the UI
 // ---------------------------------------------------------------------------
 
+/// Stable codes for why Tamma could not start or stay connected. The UI shows
+/// the code with its own catalog text, never the raw message (which can carry
+/// paths or tool output).
+pub mod start_code {
+    /// `TAMMA_HOME` is set but is not an absolute path.
+    pub const BAD_HOME: &str = "START.BAD_HOME";
+    /// The bundled service binary is not in the installation.
+    pub const MISSING_PART: &str = "START.MISSING_PART";
+    /// The operating system refused to launch the service.
+    pub const LAUNCH_FAILED: &str = "START.LAUNCH_FAILED";
+    /// The service was launched but never answered in time.
+    pub const TIMEOUT: &str = "START.TIMEOUT";
+    /// Nothing is running and starting one automatically is turned off.
+    pub const NOT_RUNNING: &str = "START.NOT_RUNNING";
+    /// The service answered but refused this app's connection.
+    pub const REFUSED: &str = "START.REFUSED";
+    /// Any other failure to connect.
+    pub const CONNECT_FAILED: &str = "START.CONNECT_FAILED";
+    /// A working connection ended.
+    pub const CONNECTION_LOST: &str = "START.CONNECTION_LOST";
+    /// A restart stopped the service but could not bring it back.
+    pub const RESTART_FAILED: &str = "START.RESTART_FAILED";
+    /// The service exited at once because the OS refused it a folder
+    /// (macOS privacy permission, EPERM / EACCES).
+    pub const FOLDER_ACCESS: &str = "START.FOLDER_ACCESS";
+    /// The service exited at once for a reason Tamma can't name.
+    pub const UNKNOWN: &str = "START.UNKNOWN";
+}
+
+/// How much of the service's stderr is kept while it starts (the tail).
+const STDERR_TAIL_BYTES: usize = 8 * 1024;
+
+/// The last [`STDERR_TAIL_BYTES`] the service wrote to stderr. Only read to
+/// classify an early exit: never shown, logged or sent to the UI.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StderrTail(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl StderrTail {
+    /// Drain `pipe` on its own thread for the life of the process, keeping
+    /// only the tail, so the service never blocks on a full pipe.
+    fn drain(pipe: impl std::io::Read + Send + 'static) -> Self {
+        let tail = StderrTail::default();
+        let buf = tail.0.clone();
+        let mut pipe = pipe;
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let Ok(mut b) = buf.lock() else { break };
+                b.extend_from_slice(&chunk[..n]);
+                if b.len() > STDERR_TAIL_BYTES {
+                    let cut = b.len() - STDERR_TAIL_BYTES;
+                    b.drain(..cut);
+                }
+            }
+        });
+        tail
+    }
+
+    fn text(&self) -> String {
+        self.0
+            .lock()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default()
+    }
+}
+
+/// The service exited before it accepted a connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EarlyExit {
+    /// Exit code, `None` when a signal ended it.
+    pub status: Option<i32>,
+    pub stderr: String,
+}
+
+/// Whether `child` has already exited; waits briefly for its stderr to drain.
+fn early_exit(child: &mut std::process::Child, tail: &StderrTail) -> Option<EarlyExit> {
+    let status = child.try_wait().ok().flatten()?;
+    // The pipe closes with the process; give the reader a moment to finish.
+    std::thread::sleep(Duration::from_millis(50));
+    Some(EarlyExit {
+        status: status.code(),
+        stderr: tail.text(),
+    })
+}
+
+/// A classified early exit: the code, a detail that never carries stderr or
+/// the folder, and the configured folder the OS refused (for the on-screen
+/// message only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EarlyExitFailure {
+    pub code: &'static str,
+    pub detail: String,
+    pub folder: Option<PathBuf>,
+}
+
+/// Classify an early exit. A refused folder is named only when it is the data
+/// folder Tamma configured (`root`) and the service's message mentions it;
+/// stderr text itself never leaves this function.
+pub(crate) fn classify_early_exit(exit: &EarlyExit, root: &std::path::Path) -> EarlyExitFailure {
+    let lower = exit.stderr.to_ascii_lowercase();
+    let refused = [
+        "operation not permitted",
+        "permission denied",
+        "eperm",
+        "eacces",
+        "(os error 1)",
+        "(os error 13)",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    let status = exit
+        .status
+        .map_or_else(|| "a signal".to_owned(), |c| format!("exit code {c}"));
+    if refused {
+        let root_text = root.display().to_string();
+        let folder =
+            (!root_text.is_empty() && exit.stderr.contains(&root_text)).then(|| root.to_path_buf());
+        return EarlyExitFailure {
+            code: start_code::FOLDER_ACCESS,
+            detail: format!(
+                "Tamma stopped right after starting: a folder was not accessible ({status})"
+            ),
+            folder,
+        };
+    }
+    EarlyExitFailure {
+        code: start_code::UNKNOWN,
+        detail: format!("Tamma stopped right after starting ({status})"),
+        folder: None,
+    }
+}
+
+/// Why `spawn_tammad` could not launch the service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SpawnError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl std::fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// Classify a failed connect attempt, given whether this app owns a service
+/// that is still starting: launched by this attempt, or by an earlier one and
+/// still alive (a Retry after a timeout must say "timed out" again, not "not
+/// running").
+pub(crate) fn connect_failure_code(
+    spawn: Option<&SpawnError>,
+    spawned_now: bool,
+    owned_child_alive: bool,
+    error: &ClientError,
+) -> &'static str {
+    start_failure_code(spawn, spawned_now || owned_child_alive, error)
+}
+
+/// Classify a failed connect attempt. `spawn` is the launch failure, if any;
+/// `spawned` is true when an owned service is starting.
+pub(crate) fn start_failure_code(
+    spawn: Option<&SpawnError>,
+    spawned: bool,
+    error: &ClientError,
+) -> &'static str {
+    if let Some(se) = spawn {
+        return se.code;
+    }
+    match error {
+        ClientError::Rpc(_) | ClientError::Endpoint(_) => start_code::REFUSED,
+        ClientError::Io(io)
+            if !spawned
+                && matches!(
+                    io.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+        {
+            start_code::NOT_RUNNING
+        }
+        _ if spawned => start_code::TIMEOUT,
+        ClientError::Timeout => start_code::TIMEOUT,
+        _ => start_code::CONNECT_FAILED,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonInfo {
@@ -78,6 +266,9 @@ pub enum BridgeEvent {
         daemon: Option<DaemonInfo>,
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        /// A [`start_code`] when the connection ended or never started.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<&'static str>,
     },
     /// Committed DCB events in seq order. `reset` replaces the UI's live
     /// projection (first hydration page, or after a daemon snapshot).
@@ -164,6 +355,11 @@ struct Inner {
     endpoint: Option<Endpoint>,
     endpoint_display: Option<String>,
     last_error: Option<String>,
+    /// The [`start_code`] for `last_error`.
+    last_error_code: Option<&'static str>,
+    /// For `START.FOLDER_ACCESS` only: the configured folder that was refused,
+    /// for the on-screen message. Never in events, logs or `last_error`.
+    last_error_folder: Option<String>,
     exiting: bool,
     restarting: bool,
     child: Option<std::process::Child>,
@@ -179,6 +375,10 @@ pub struct LinkStatus {
     pub endpoint: String,
     pub endpoint_present: bool,
     pub reason: Option<String>,
+    /// A [`start_code`] whenever `reason` is set.
+    pub error_code: Option<&'static str>,
+    /// The refused folder, for `START.FOLDER_ACCESS` only.
+    pub error_folder: Option<String>,
     pub daemon: Option<DaemonInfo>,
 }
 
@@ -244,13 +444,23 @@ pub(crate) fn find_tammad_binary() -> Option<PathBuf> {
 fn spawn_tammad(
     root: &std::path::Path,
     secret: &UserSessionSecret,
-) -> Result<std::process::Child, String> {
-    let bin = find_tammad_binary().ok_or_else(|| {
-        "A part of Tamma is missing from this installation. Reinstalling should fix it".to_owned()
+) -> Result<(std::process::Child, StderrTail), SpawnError> {
+    let bin = find_tammad_binary().ok_or_else(|| SpawnError {
+        code: start_code::MISSING_PART,
+        message: "A part of Tamma is missing from this installation. Reinstalling should fix it"
+            .to_owned(),
     })?;
+    spawn_tammad_bin(&bin, root, secret)
+}
+
+fn spawn_tammad_bin(
+    bin: &std::path::Path,
+    root: &std::path::Path,
+    secret: &UserSessionSecret,
+) -> Result<(std::process::Child, StderrTail), SpawnError> {
     let _ = std::fs::create_dir_all(root);
 
-    let mut cmd = std::process::Command::new(&bin);
+    let mut cmd = std::process::Command::new(bin);
     cmd.arg("run")
         .arg("--desktop-child")
         .arg("--user-session-stdin")
@@ -263,7 +473,8 @@ fn spawn_tammad(
     crate::account_env::scrub(&mut cmd);
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        // Kept (bounded) so an immediate exit can be explained; see `classify_early_exit`.
+        .stderr(std::process::Stdio::piped());
 
     #[cfg(windows)]
     {
@@ -273,16 +484,23 @@ fn spawn_tammad(
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to start {}: {e}", bin.display()))?;
+    // The message never names the binary's path: it is shown as a detail.
+    let mut child = cmd.spawn().map_err(|e| SpawnError {
+        code: start_code::LAUNCH_FAILED,
+        message: format!("failed to start the Tamma service: {e}"),
+    })?;
     if let Some(mut stdin) = child.stdin.take() {
         use std::io::Write as _;
         let _ = stdin.write_all(secret.as_str().as_bytes());
         let _ = stdin.write_all(b"\n");
         let _ = stdin.flush();
     }
-    Ok(child)
+    let tail = child
+        .stderr
+        .take()
+        .map(StderrTail::drain)
+        .unwrap_or_default();
+    Ok((child, tail))
 }
 
 fn autospawn_allowed() -> bool {
@@ -343,6 +561,17 @@ impl DaemonLink {
             } else {
                 g.last_error.clone()
             },
+            error_code: if live.is_some() || g.last_error.is_none() {
+                None
+            } else {
+                Some(g.last_error_code.unwrap_or(start_code::CONNECT_FAILED))
+            },
+            error_folder: if live.is_some() || g.last_error_code != Some(start_code::FOLDER_ACCESS)
+            {
+                None
+            } else {
+                g.last_error_folder.clone()
+            },
             daemon: live.and_then(|c| info_for(c, g.endpoint.as_ref())),
         }
     }
@@ -390,6 +619,8 @@ impl DaemonLink {
         let Some(root) = ipc::tamma_home(env.as_deref(), home.as_deref()) else {
             let mut g = self.inner.lock().await;
             g.last_error = Some("TAMMA_HOME is not an absolute path".into());
+            g.last_error_code = Some(start_code::BAD_HOME);
+            g.last_error_folder = None;
             drop(g);
             return self.status().await;
         };
@@ -400,7 +631,9 @@ impl DaemonLink {
             existing_secret.as_ref().map(UserSessionSecret::as_str),
         )
         .await;
-        let mut spawn_err: Option<String> = None;
+        let mut spawn_err: Option<SpawnError> = None;
+        let mut spawned = false;
+        let mut exited: Option<EarlyExit> = None;
 
         let mut g = self.inner.lock().await;
         if let Some(child) = &mut g.child {
@@ -412,7 +645,8 @@ impl DaemonLink {
         if attempt.is_err() && g.child.is_none() && autospawn_allowed() {
             let secret = UserSessionSecret::generate();
             match spawn_tammad(&root, &secret) {
-                Ok(child) => {
+                Ok((child, tail)) => {
+                    spawned = true;
                     g.child = Some(child);
                     g.user_session_secret = Some(secret.clone());
                     let deadline = tokio::time::Instant::now() + AUTOSPAWN_WAIT;
@@ -422,6 +656,13 @@ impl DaemonLink {
                             Self::try_dial_once(&root, CONNECT_TIMEOUT, Some(secret.as_str()))
                                 .await;
                         if attempt.is_ok() {
+                            break;
+                        }
+                        // Exited before it could answer: stop waiting and say why.
+                        if let Some(exit) = g.child.as_mut().and_then(|c| early_exit(c, &tail)) {
+                            exited = Some(exit);
+                            g.child = None;
+                            g.user_session_secret = None;
                             break;
                         }
                     }
@@ -448,6 +689,8 @@ impl DaemonLink {
                 g.client = Some(client.clone());
                 g.notes = Some(notes);
                 g.last_error = None;
+                g.last_error_code = None;
+                g.last_error_folder = None;
                 let info = info_for(&client, g.endpoint.as_ref());
                 drop(g);
                 self.spawn_watchdog(app.clone(), client);
@@ -457,6 +700,7 @@ impl DaemonLink {
                         state: ConnectionState::Connected,
                         daemon: info,
                         reason: None,
+                        code: None,
                     },
                 );
             }
@@ -473,11 +717,28 @@ impl DaemonLink {
                 }
                 let missing = matches!(&e, ClientError::Io(io)
                     if matches!(io.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused));
-                g.last_error = Some(match spawn_err {
-                    Some(se) => format!("Tamma isn't running ({se})"),
-                    None if missing => "Tamma isn't running".into(),
-                    None => format!("Tamma could not connect ({e})"),
-                });
+                if let Some(exit) = &exited {
+                    let failure = classify_early_exit(exit, &root);
+                    g.last_error_code = Some(failure.code);
+                    g.last_error = Some(failure.detail);
+                    g.last_error_folder = failure
+                        .folder
+                        .map(|f| ipc::redact_home(&f, home.as_deref()));
+                } else {
+                    let child_alive = g.child.is_some();
+                    g.last_error_code = Some(connect_failure_code(
+                        spawn_err.as_ref(),
+                        spawned,
+                        child_alive,
+                        &e,
+                    ));
+                    g.last_error_folder = None;
+                    g.last_error = Some(match spawn_err {
+                        Some(se) => format!("Tamma isn't running ({se})"),
+                        None if missing => "Tamma isn't running".into(),
+                        None => format!("Tamma could not connect ({e})"),
+                    });
+                }
                 drop(g);
             }
         }
@@ -678,23 +939,32 @@ impl DaemonLink {
         }
 
         let secret = UserSessionSecret::generate();
-        let child = match spawn_tammad(&root, &secret) {
+        let (child, tail) = match spawn_tammad(&root, &secret) {
             Ok(c) => c,
             Err(e) => {
                 g.restarting = false;
                 g.last_error = Some(format!("Tamma could not restart ({e})"));
-                return Err(err("DAEMON.RESTART_FAILED", e));
+                g.last_error_code = Some(start_code::RESTART_FAILED);
+                g.last_error_folder = None;
+                return Err(err("DAEMON.RESTART_FAILED", e.message));
             }
         };
         g.child = Some(child);
         g.user_session_secret = Some(secret.clone());
 
         let mut attempt = Err((None, ClientError::Closed));
+        let mut exited: Option<EarlyExit> = None;
         let deadline = tokio::time::Instant::now() + AUTOSPAWN_WAIT;
         while tokio::time::Instant::now() < deadline {
             tokio::time::sleep(AUTOSPAWN_POLL).await;
             attempt = Self::try_dial_once(&root, CONNECT_TIMEOUT, Some(secret.as_str())).await;
             if attempt.is_ok() {
+                break;
+            }
+            if let Some(exit) = g.child.as_mut().and_then(|c| early_exit(c, &tail)) {
+                exited = Some(exit);
+                g.child = None;
+                g.user_session_secret = None;
                 break;
             }
         }
@@ -715,6 +985,8 @@ impl DaemonLink {
                 g.client = Some(client.clone());
                 g.notes = None;
                 g.last_error = None;
+                g.last_error_code = None;
+                g.last_error_folder = None;
                 g.restarting = false;
                 let info = info_for(&client, g.endpoint.as_ref()).ok_or_else(|| {
                     err("DAEMON.RESTART_FAILED", "Tamma did not finish connecting")
@@ -731,6 +1003,7 @@ impl DaemonLink {
                         state: ConnectionState::Connected,
                         daemon: Some(info.clone()),
                         reason: None,
+                        code: None,
                     },
                 );
                 Ok(RestartOutcome::Restarted { daemon: info })
@@ -739,6 +1012,18 @@ impl DaemonLink {
                 g.restarting = false;
                 let msg = format!("Tamma could not reconnect after restart ({e})");
                 g.last_error = Some(msg.clone());
+                g.last_error_code = Some(start_code::RESTART_FAILED);
+                g.last_error_folder = None;
+                // A refused folder is the more useful explanation than "didn't come back".
+                if let Some(failure) = exited.as_ref().map(|x| classify_early_exit(x, &root)) {
+                    if failure.code == start_code::FOLDER_ACCESS {
+                        g.last_error = Some(failure.detail);
+                        g.last_error_code = Some(failure.code);
+                        g.last_error_folder = failure
+                            .folder
+                            .map(|f| ipc::redact_home(&f, home.as_deref()));
+                    }
+                }
                 Err(err("DAEMON.RESTART_FAILED", msg))
             }
         }
@@ -757,6 +1042,8 @@ impl DaemonLink {
                     g.client = None;
                     g.notes = None;
                     g.last_error = Some("Tamma closed the connection".into());
+                    g.last_error_code = Some(start_code::CONNECTION_LOST);
+                    g.last_error_folder = None;
                 }
                 r
             };
@@ -772,6 +1059,7 @@ impl DaemonLink {
                     state: ConnectionState::Disconnected,
                     daemon: None,
                     reason: Some("Tamma closed the connection".into()),
+                    code: Some(start_code::CONNECTION_LOST),
                 },
             );
         });
@@ -846,6 +1134,7 @@ fn disconnected_event(e: &ClientError) -> BridgeEvent {
         state: ConnectionState::Disconnected,
         daemon: None,
         reason: Some(e.to_string()),
+        code: Some(start_code::CONNECTION_LOST),
     }
 }
 
@@ -948,6 +1237,7 @@ async fn forward<R: Runtime>(
                         state: ConnectionState::Disconnected,
                         daemon: None,
                         reason: Some(message),
+                        code: Some(start_code::CONNECTION_LOST),
                     },
                 );
             }
@@ -1154,9 +1444,152 @@ mod tests {
             state: ConnectionState::Draining,
             daemon: None,
             reason: None,
+            code: None,
         })
         .unwrap();
         assert_eq!(v, json!({"kind": "tammad.connection", "state": "draining"}));
+        let v = serde_json::to_value(disconnected_event(&ClientError::Closed)).unwrap();
+        assert_eq!(v["code"], "START.CONNECTION_LOST");
+    }
+
+    /// A fake `tammad` that is refused its data folder and exits before writing anything.
+    #[cfg(unix)]
+    #[test]
+    fn early_exit_on_refused_folder_maps_to_folder_access() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "tamma-early-exit-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("data");
+        let bin = dir.join("tammad");
+        // argv: run --desktop-child --user-session-stdin --home <root> …
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\necho \"Error: cannot open store at $5: Operation not permitted (os error 1)\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // A freshly written script can briefly be "text file busy" while other tests fork.
+        let mut spawned = None;
+        for _ in 0..20 {
+            match spawn_tammad_bin(&bin, &root, &UserSessionSecret::generate()) {
+                Ok(c) => {
+                    spawned = Some(c);
+                    break;
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
+        let (mut child, tail) = spawned.expect("fake service starts");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let exit = loop {
+            if let Some(exit) = early_exit(&mut child, &tail) {
+                break exit;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fake service never exited"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(exit.status, Some(1));
+
+        let failure = classify_early_exit(&exit, &root);
+        assert_eq!(failure.code, start_code::FOLDER_ACCESS);
+        assert_eq!(failure.folder.as_deref(), Some(root.as_path()));
+        // The detail (shown under Details, kept in status) carries neither stderr nor the folder.
+        assert!(!failure.detail.contains(&root.display().to_string()));
+        assert!(!failure.detail.contains("Operation not permitted"));
+        assert!(failure.detail.contains("exit code 1"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn early_exits_name_only_the_configured_folder() {
+        let root = std::path::Path::new("/Volumes/External/tamma-data");
+        let other = EarlyExit {
+            status: Some(1),
+            stderr: "open /Volumes/Elsewhere/repo: Permission denied (os error 13)".into(),
+        };
+        let failure = classify_early_exit(&other, root);
+        assert_eq!(failure.code, start_code::FOLDER_ACCESS);
+        assert_eq!(failure.folder, None, "a path from stderr is never shown");
+
+        let crash = EarlyExit {
+            status: None,
+            stderr: "thread 'main' panicked at store.rs".into(),
+        };
+        let failure = classify_early_exit(&crash, root);
+        assert_eq!(failure.code, start_code::UNKNOWN);
+        assert_eq!(failure.folder, None);
+        assert!(!failure.detail.contains("panicked"));
+    }
+
+    #[test]
+    fn stderr_tail_keeps_only_the_last_bytes() {
+        let data = vec![b'a'; STDERR_TAIL_BYTES * 3]
+            .into_iter()
+            .chain(b"END".iter().copied())
+            .collect::<Vec<u8>>();
+        let tail = StderrTail::drain(std::io::Cursor::new(data));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !tail.text().ends_with("END") {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(tail.text().len(), STDERR_TAIL_BYTES);
+    }
+
+    #[test]
+    fn retry_while_owned_child_still_starts_is_a_timeout() {
+        let refused =
+            || ClientError::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        // Retry after an autospawn timeout: nothing new launched, the earlier child is alive.
+        assert_eq!(
+            connect_failure_code(None, false, true, &refused()),
+            start_code::TIMEOUT
+        );
+        // No owned child and nothing launched (autospawn off): not running.
+        assert_eq!(
+            connect_failure_code(None, false, false, &refused()),
+            start_code::NOT_RUNNING
+        );
+    }
+
+    #[test]
+    fn start_failures_map_to_stable_codes() {
+        let io = |kind| ClientError::Io(std::io::Error::from(kind));
+        let launch = SpawnError {
+            code: start_code::LAUNCH_FAILED,
+            message: "failed".into(),
+        };
+        assert_eq!(
+            start_failure_code(Some(&launch), false, &io(std::io::ErrorKind::NotFound)),
+            start_code::LAUNCH_FAILED
+        );
+        assert_eq!(
+            start_failure_code(None, false, &io(std::io::ErrorKind::ConnectionRefused)),
+            start_code::NOT_RUNNING
+        );
+        assert_eq!(
+            start_failure_code(None, true, &io(std::io::ErrorKind::NotFound)),
+            start_code::TIMEOUT
+        );
+        assert_eq!(
+            start_failure_code(None, false, &ClientError::Timeout),
+            start_code::TIMEOUT
+        );
+        assert_eq!(
+            start_failure_code(None, true, &ClientError::Endpoint("bad".into())),
+            start_code::REFUSED
+        );
+        assert_eq!(
+            start_failure_code(None, false, &ClientError::Closed),
+            start_code::CONNECT_FAILED
+        );
     }
 
     #[cfg(unix)]

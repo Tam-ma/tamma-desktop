@@ -47,7 +47,7 @@
 <div class="mx-auto max-w-2xl p-5" data-testid="keybindings-editor">
   <div class="mb-3 flex items-center gap-2">
     <p class="flex-1 text-xs text-muted">Shortcuts are stored on this device. ⌘ means Ctrl on Windows and Linux.</p>
-    <button type="button" class="btn btn-sm btn-ghost" onclick={() => { ui.resetBindings(); message = { level: "info", text: "All shortcuts reset to defaults." }; }}>Reset all</button>
+    <button type="button" class="btn btn-sm btn-ghost" onclick={() => { ui.resetBindings(); message = { level: "info", text: "All shortcuts reset to defaults." }; }} data-testid="bindings-reset-all">Reset all</button>
   </div>
   {#if message}
     <p class="mb-3 rounded-md border px-3 py-2 text-xs {message.level === 'error' ? 'border-danger/50 text-danger' : 'border-line text-muted'}" role={message.level === "error" ? "alert" : "status"} data-testid="keybinding-message">{message.text}</p>
@@ -73,8 +73,8 @@
             {/if}
           </td>
           <td class="py-2 text-right whitespace-nowrap">
-            <button type="button" class="btn btn-sm btn-ghost" aria-label="Change shortcut for {row.title}" onclick={() => { recording = row.action; message = null; }}>Change</button>
-            <button type="button" class="btn btn-sm btn-ghost" disabled={!row.custom} aria-label="Reset shortcut for {row.title}" onclick={() => ui.resetBindings(row.action)}>Reset</button>
+            <button type="button" class="btn btn-sm btn-ghost" aria-label="Change shortcut for {row.title}" data-testid="binding-change-{row.action}" onclick={() => { recording = row.action; message = null; }}>Change</button>
+            <button type="button" class="btn btn-sm btn-ghost" disabled={!row.custom} aria-label="Reset shortcut for {row.title}" data-testid="binding-reset-{row.action}" onclick={() => ui.resetBindings(row.action)}>Reset</button>
           </td>
         </tr>
       {/each}

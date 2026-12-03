@@ -96,7 +96,7 @@ pub struct CommandError {
 }
 
 impl CommandError {
-    fn new(code: &str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &str, message: impl Into<String>) -> Self {
         Self {
             code: code.to_owned(),
             message: message.into(),
@@ -278,6 +278,11 @@ pub struct DaemonStatus {
     pub endpoint: String,
     pub endpoint_present: bool,
     pub reason: Option<String>,
+    /// Stable start-failure code (`START.*`) whenever `reason` is set.
+    pub error_code: Option<&'static str>,
+    /// For `START.FOLDER_ACCESS` only: the configured folder macOS refused,
+    /// shown in the Start step's message and nowhere else.
+    pub error_folder: Option<String>,
     pub lifecycle: LifecycleState,
     /// Negotiated daemon identity; `None` unless `connected`.
     pub daemon: Option<DaemonInfo>,
@@ -338,6 +343,8 @@ pub async fn daemon_status<R: Runtime>(
         endpoint: status.endpoint,
         endpoint_present: status.endpoint_present,
         reason: status.reason,
+        error_code: status.error_code,
+        error_folder: status.error_folder,
         lifecycle: state.lifecycle(),
         daemon: status.daemon,
     })

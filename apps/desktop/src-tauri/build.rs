@@ -31,6 +31,7 @@ fn main() {
             "cli_install",
             "detect_provider",
             "detect_providers",
+            "label_window_buttons",
         ]),
     ))
     .expect("failed to run tauri-build");

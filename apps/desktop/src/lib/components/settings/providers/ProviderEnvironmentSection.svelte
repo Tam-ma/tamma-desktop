@@ -143,7 +143,7 @@
       <button type="submit" class="btn btn-sm !h-8 text-xs" disabled={daemonOffline || busy !== null || !(drafts[name] ?? "").trim()}
         data-testid="account-env-save-{name}">{busy === name ? t("accountEnv.saving") : t("accountEnv.save")}</button>
       {#if saved}
-        <button type="button" class="btn btn-sm btn-ghost !h-8 text-xs" disabled={busy !== null}
+        <button data-testid="account-env-cancel-{name}" type="button" class="btn btn-sm btn-ghost !h-8 text-xs" disabled={busy !== null}
           onclick={() => { const { [name]: _r, ...rest } = replacing; replacing = rest; const { [name]: _d, ...drest } = drafts; drafts = drest; }}>{t("accountEnv.cancel")}</button>
       {/if}
     </form>

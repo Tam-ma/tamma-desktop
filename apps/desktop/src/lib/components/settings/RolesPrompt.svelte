@@ -67,9 +67,9 @@
       {#if rolesPrompt.error}<p class="mt-3 text-xs text-danger" role="alert">{rolesPrompt.error}</p>{/if}
       <div class="mt-6 flex flex-wrap justify-end gap-2">
         <AlertDialog.Cancel class="btn">{i18n.t("roles.prompt.later")}</AlertDialog.Cancel>
-        <button type="button" class="btn" onclick={() => rolesPrompt.chooseInSettings()}>{i18n.t("roles.prompt.choose")}</button>
+        <button data-testid="roles-prompt-choose" type="button" class="btn" onclick={() => rolesPrompt.chooseInSettings()}>{i18n.t("roles.prompt.choose")}</button>
         {#if pending.length}
-          <button type="button" class="btn btn-primary" disabled={rolesPrompt.busy} onclick={() => void rolesPrompt.useSuggested()}>{i18n.t("roles.prompt.use")}</button>
+          <button data-testid="roles-prompt-use-suggested" type="button" class="btn btn-primary" disabled={rolesPrompt.busy} onclick={() => void rolesPrompt.useSuggested()}>{i18n.t("roles.prompt.use")}</button>
         {/if}
       </div>
     </AlertDialog.Content>

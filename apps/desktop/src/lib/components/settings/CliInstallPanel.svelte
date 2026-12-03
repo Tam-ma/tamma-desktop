@@ -109,6 +109,7 @@
                 type="radio"
                 name="cli-install-target"
                 value={opt.id}
+                data-testid="cli-install-target-{opt.id}"
                 checked={selectedTarget === opt.id}
                 onchange={() => (selectedTarget = opt.id)}
                 class="mt-0.5"
@@ -155,6 +156,7 @@
               type="button"
               class="btn btn-sm btn-primary"
               disabled={installing}
+              data-testid="cli-install-confirm-button"
               onclick={() => void confirmInstall()}
             >
               {installing ? "Installing…" : "Confirm install"}
@@ -163,6 +165,7 @@
               type="button"
               class="btn btn-sm btn-ghost"
               disabled={installing}
+              data-testid="cli-install-cancel"
               onclick={() => (confirming = false)}
             >
               Cancel
@@ -175,6 +178,7 @@
             type="button"
             class="btn btn-sm btn-primary"
             disabled={!status.bundledAvailable || installing}
+            data-testid="cli-install-button"
             onclick={() => (confirming = true)}
           >
             {status.installed ? "Reinstall command-line tool" : "Install command-line tool"}

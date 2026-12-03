@@ -130,7 +130,7 @@
                 <Command.GroupHeading class="px-2.5 pt-2.5 pb-1 text-xs font-medium text-faint">{group}</Command.GroupHeading>
                 <Command.GroupItems>
                   {#each items.filter((i) => i.group === group) as item (item.id)}
-                    <Command.Item value={`${group} ${item.label}`} keywords={item.keywords?.split(" ") ?? []} onSelect={() => run(item)} class="flex h-8 cursor-default items-center rounded-control px-2.5 text-[13px] data-selected:bg-active">
+                    <Command.Item data-testid="palette-item-{item.id}" value={`${group} ${item.label}`} keywords={item.keywords?.split(" ") ?? []} onSelect={() => run(item)} class="flex h-8 cursor-default items-center rounded-control px-2.5 text-[13px] data-selected:bg-active">
                       <span>{item.label}</span>
                       {#if item.hint}<span class="ms-auto ps-3 font-mono text-2xs text-faint">{item.hint}</span>{/if}
                     </Command.Item>

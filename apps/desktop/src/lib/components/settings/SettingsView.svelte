@@ -280,7 +280,7 @@
         <div class="mx-auto flex max-w-[44rem] flex-col gap-4 px-6 pb-6">
           <div class="rounded-card bg-surface-2 px-4 py-3 text-xs leading-relaxed text-muted">
             Tamma AI is an optional online service that plans how work gets split up. The work itself still runs on this computer through your own accounts, set up under
-            <button type="button" class="font-medium text-accent underline underline-offset-2" onclick={() => go({ section: "providers", page: "accounts" })}>Providers</button>.
+            <button type="button" class="font-medium text-accent underline underline-offset-2" onclick={() => go({ section: "providers", page: "accounts" })} data-testid="tamma-ai-providers-link">Providers</button>.
           </div>
           <TammaAiPanel />
           <GithubAppPanel />
@@ -292,7 +292,7 @@
           </dl>
           <!-- For support only: the version of the part of Tamma that runs the work. -->
           <details class="px-1 text-xs text-muted" data-testid="about-details">
-            <summary class="cursor-pointer select-none">Details</summary>
+            <summary class="cursor-pointer select-none" aria-label="Details" data-testid="about-details-toggle">Details</summary>
             <p class="mt-1.5 font-mono">app {version} · core {daemon.state.live?.daemon?.version ?? "not running"}</p>
           </details>
           <LegalLinks links={["privacy", "terms"]} place="about" class="px-1" />

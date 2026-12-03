@@ -288,14 +288,14 @@
                     {#if st.sync.length === 0}
                       <span>{i18n.t("connectors.neverSynced")}</span>
                       {#if a.kind !== "linear"}
-                        <input class="field !h-7 !w-56" aria-label={i18n.t("connectors.resource")} placeholder={resourceHint(a)} bind:value={initialResources[a.id]} />
+                        <input class="field !h-7 !w-56" aria-label={i18n.t("connectors.resource")} data-testid="connector-resource-{a.id}" placeholder={resourceHint(a)} bind:value={initialResources[a.id]} />
                       {/if}
-                      <button type="button" class="btn btn-sm btn-ghost" disabled={syncing !== null || (a.kind !== "linear" && !initialResources[a.id]?.trim())} onclick={() => void syncNow(a.kind === "linear" ? "linear" : (initialResources[a.id] ?? "").trim(), a)}>{syncing === a.id ? i18n.t("connectors.syncing") : i18n.t("connectors.syncNow")}</button>
+                      <button type="button" class="btn btn-sm btn-ghost" data-testid="connector-sync-first-{a.id}" disabled={syncing !== null || (a.kind !== "linear" && !initialResources[a.id]?.trim())} onclick={() => void syncNow(a.kind === "linear" ? "linear" : (initialResources[a.id] ?? "").trim(), a)}>{syncing === a.id ? i18n.t("connectors.syncing") : i18n.t("connectors.syncNow")}</button>
                     {/if}
                     {#each st.sync as c (c.resource)}
                       <span class="flex items-center gap-1 rounded-md bg-surface-2 px-2 py-0.5 {c.stale ? 'text-warn' : ''}">
                         <span class="font-mono">{c.resource}</span>· {c.syncedAt ? i18n.t("connectors.syncedAt", { time: i18n.time(c.syncedAt) }) : i18n.t("connectors.neverSynced")}
-                        <button type="button" class="btn btn-sm btn-ghost !h-5" disabled={syncing !== null} onclick={() => void syncNow(c.resource, a)}>{syncing === a.id ? i18n.t("connectors.syncing") : i18n.t("connectors.syncNow")}</button>
+                        <button type="button" class="btn btn-sm btn-ghost !h-5" disabled={syncing !== null} onclick={() => void syncNow(c.resource, a)} data-testid="connector-sync-{a.id}-{c.resource}">{syncing === a.id ? i18n.t("connectors.syncing") : i18n.t("connectors.syncNow")}</button>
                       </span>
                     {/each}
                     {#if st.budget}<span>{i18n.t("connectors.budget", { remaining: st.budget.remaining, limit: st.budget.limit })}</span>{/if}
@@ -304,13 +304,13 @@
                 {/if}
                 {#if disconnectErrors[a.id]}<p class="text-2xs text-danger" role="alert">{disconnectErrors[a.id]}</p>{/if}
                 <div class="flex flex-wrap items-center gap-2 pt-0.5">
-                  <button type="button" class="btn btn-sm" disabled={probing === a.id} onclick={() => void loadStatus(a.id, true)}>{probing === a.id ? i18n.t("connectors.probing") : i18n.t("connectors.probe")}</button>
-                  <button type="button" class="btn btn-sm btn-ghost" onclick={() => openConnect(catalogIdForAccount(a), a)}>{i18n.t("connectors.reconnectAction")}</button>
+                  <button type="button" class="btn btn-sm" disabled={probing === a.id} onclick={() => void loadStatus(a.id, true)} data-testid="connector-probe-{a.id}">{probing === a.id ? i18n.t("connectors.probing") : i18n.t("connectors.probe")}</button>
+                  <button type="button" class="btn btn-sm btn-ghost" onclick={() => openConnect(catalogIdForAccount(a), a)} data-testid="connector-reconnect-{a.id}">{i18n.t("connectors.reconnectAction")}</button>
                   {#if confirmDisconnect === a.id}
-                    <button type="button" class="btn btn-sm border-danger/50 text-danger" disabled={disconnecting === a.id} onclick={() => void disconnectAccount(a)}>{i18n.t("connectors.confirmDisconnect")}</button>
-                    <button type="button" class="btn btn-sm btn-ghost" disabled={disconnecting === a.id} onclick={() => (confirmDisconnect = null)}>{i18n.t("common.cancel")}</button>
+                    <button type="button" class="btn btn-sm border-danger/50 text-danger" disabled={disconnecting === a.id} onclick={() => void disconnectAccount(a)} data-testid="connector-disconnect-confirm-{a.id}">{i18n.t("connectors.confirmDisconnect")}</button>
+                    <button type="button" class="btn btn-sm btn-ghost" disabled={disconnecting === a.id} onclick={() => (confirmDisconnect = null)} data-testid="connector-disconnect-cancel-{a.id}">{i18n.t("common.cancel")}</button>
                   {:else}
-                    <button type="button" class="btn btn-sm btn-ghost text-muted hover:text-danger" onclick={() => (confirmDisconnect = a.id)}>{i18n.t("connectors.disconnect")}</button>
+                    <button type="button" class="btn btn-sm btn-ghost text-muted hover:text-danger" onclick={() => (confirmDisconnect = a.id)} data-testid="connector-disconnect-{a.id}">{i18n.t("connectors.disconnect")}</button>
                   {/if}
                 </div>
               </li>
@@ -324,8 +324,8 @@
           {#if accountPages > 1}
             <nav class="flex items-center justify-end gap-2 text-xs text-muted" aria-label={i18n.t("connectors.accounts.title")} data-testid="connectors-pager">
               <span class="tabular-nums" aria-live="polite">{accountPageIndex * ACCOUNTS_PER_PAGE + 1}–{Math.min((accountPageIndex + 1) * ACCOUNTS_PER_PAGE, accounts.length)} / {accounts.length}</span>
-              <button type="button" class="icon-btn" aria-label={i18n.t("common.previous")} disabled={accountPageIndex === 0} onclick={() => (accountPage = accountPageIndex - 1)}><Icon name="chevronRight" size={14} class="rotate-180 rtl:rotate-0" /></button>
-              <button type="button" class="icon-btn" aria-label={i18n.t("common.next")} disabled={accountPageIndex >= accountPages - 1} onclick={() => (accountPage = accountPageIndex + 1)}><Icon name="chevronRight" size={14} class="rtl:rotate-0" /></button>
+              <button type="button" class="icon-btn" aria-label={i18n.t("common.previous")} disabled={accountPageIndex === 0} onclick={() => (accountPage = accountPageIndex - 1)} data-testid="connector-accounts-previous"><Icon name="chevronRight" size={14} class="rotate-180 rtl:rotate-0" /></button>
+              <button type="button" class="icon-btn" aria-label={i18n.t("common.next")} disabled={accountPageIndex >= accountPages - 1} onclick={() => (accountPage = accountPageIndex + 1)} data-testid="connector-accounts-next"><Icon name="chevronRight" size={14} class="rtl:rotate-0" /></button>
             </nav>
           {/if}
         {/if}
@@ -347,7 +347,7 @@
                 </div>
                 <p class="leading-relaxed text-muted">{item.description}</p>
               </div>
-              <button type="button" class="btn btn-sm self-start" onclick={() => openConnect(item.id)}>
+              <button type="button" class="btn btn-sm self-start" onclick={() => openConnect(item.id)} data-testid="connector-connect-{item.id}">
                 {i18n.t("connectors.connect")}
               </button>
             </article>
@@ -388,7 +388,7 @@
                 {#if confirmMerge === st.id}
                   <span class="text-warn">{i18n.t("connectors.stack.confirm", { count: st.legs.filter((l) => l.mergeState !== "merged").length })}</span>
                   <button type="button" class="btn btn-sm btn-primary" disabled={merging === st.id} onclick={() => void merge(st)} data-testid="stack-merge-confirm">{i18n.t("connectors.stack.confirmAction")}</button>
-                  <button type="button" class="btn btn-sm" onclick={() => (confirmMerge = null)}>{i18n.t("common.cancel")}</button>
+                  <button type="button" class="btn btn-sm" onclick={() => (confirmMerge = null)} data-testid="stack-merge-cancel">{i18n.t("common.cancel")}</button>
                 {:else}
                   <button type="button" class="btn btn-sm" onclick={() => (confirmMerge = st.id)} data-testid="stack-merge">{stackResumable(st) ? i18n.t("connectors.stack.resume") : i18n.t("connectors.stack.merge")}</button>
                   {#if stackResumable(st)}<span class="text-2xs text-muted">{i18n.t("connectors.stack.resumeNote")}</span>{/if}
@@ -444,10 +444,10 @@
             </button>
           {/each}
         </div>
-        <button type="button" class="btn btn-sm btn-ghost self-start" onclick={() => dispatch({ type: "back" })}>{i18n.t("common.back")}</button>
+        <button type="button" class="btn btn-sm btn-ghost self-start" onclick={() => dispatch({ type: "back" })} data-testid="publish-back-choose">{i18n.t("common.back")}</button>
       {:else if (flow.step === "preview" || flow.step === "publishing") && selectedDoc && flow.destination}
         {#if flow.destination === "linear"}
-          <label class="flex items-center gap-2 text-xs"><span class="text-muted">{i18n.t("connectors.publish.linearProject")}</span><input class="field !h-7 !w-56 font-mono" bind:value={linearProject} /></label>
+          <label class="flex items-center gap-2 text-xs"><span class="text-muted">{i18n.t("connectors.publish.linearProject")}</span><input class="field !h-7 !w-56 font-mono" bind:value={linearProject} data-testid="publish-linear-project" /></label>
         {/if}
         <div class="rounded-lg border border-line bg-bg font-mono text-2xs leading-5" data-testid="publish-preview" dir="ltr">
           {#each preview as line, i (i)}
@@ -461,7 +461,7 @@
           {i18n.t("connectors.publish.confirm", { destination: i18n.t(`connectors.dest.${flow.destination}`) })}
         </label>
         <div class="flex gap-2">
-          <button type="button" class="btn btn-sm btn-ghost" onclick={() => dispatch({ type: "back" })}>{i18n.t("common.back")}</button>
+          <button type="button" class="btn btn-sm btn-ghost" onclick={() => dispatch({ type: "back" })} data-testid="publish-back">{i18n.t("common.back")}</button>
           <button type="button" class="btn btn-sm btn-primary" disabled={!flow.confirmed || flow.step === "publishing" || (selectedDoc !== null && containsSecrets(selectedDoc))} onclick={() => void publish()} data-testid="publish-go">
             <Icon name="upload" size={13} />{flow.step === "publishing" ? i18n.t("connectors.publish.publishing") : i18n.t("connectors.publish.go")}
           </button>
@@ -471,13 +471,13 @@
           <p class="flex items-center gap-1.5 font-semibold text-ok"><Icon name="checkCircle" size={14} />{i18n.t("connectors.publish.receipt")}</p>
           <p>{i18n.t("connectors.publish.receiptBody", { destination: i18n.t(`connectors.dest.${flow.receipt.destination}`), status: flow.receipt.status, reference: flow.receipt.reference, time: i18n.time(flow.receipt.at) })}</p>
           <div class="mt-1 flex gap-2">
-            {#if flow.receipt.destination === "reading_room"}<button type="button" class="btn btn-sm" onclick={() => ui.openView("inbox")}>{i18n.t("connectors.publish.openReadingRoom")}</button>{/if}
-            <button type="button" class="btn btn-sm btn-ghost" onclick={() => dispatch({ type: "reset" })}>{i18n.t("connectors.publish.another")}</button>
+            {#if flow.receipt.destination === "reading_room"}<button type="button" class="btn btn-sm" onclick={() => ui.openView("inbox")} data-testid="publish-open-reading">{i18n.t("connectors.publish.openReadingRoom")}</button>{/if}
+            <button type="button" class="btn btn-sm btn-ghost" onclick={() => dispatch({ type: "reset" })} data-testid="publish-another">{i18n.t("connectors.publish.another")}</button>
           </div>
         </div>
       {:else if flow.step === "error"}
         <p class="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-danger" role="alert" data-testid="publish-error">{flow.error}</p>
-        <button type="button" class="btn btn-sm self-start" onclick={() => dispatch({ type: "back" })}>{i18n.t("connectors.publish.recover")}</button>
+        <button type="button" class="btn btn-sm self-start" onclick={() => dispatch({ type: "back" })} data-testid="publish-recover">{i18n.t("connectors.publish.recover")}</button>
       {/if}
     </section>
   {/if}

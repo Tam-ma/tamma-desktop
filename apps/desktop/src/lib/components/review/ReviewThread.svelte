@@ -46,8 +46,9 @@
 </script>
 
 {#if latest}
+  {@const summaryText = `Review · ${kind === "plan" ? "Plan" : "Changes"} · ${verdict(latest.verdict)} · ${count} ${count === 1 ? "comment" : "comments"}${documentId ? " · View thread" : ""}`}
   <details open={expanded} class="card my-1 p-3 text-xs">
-    <summary class="cursor-pointer font-semibold">Review · {kind === "plan" ? "Plan" : "Changes"} · {verdict(latest.verdict)} · {count} {count === 1 ? "comment" : "comments"}{documentId ? " · View thread" : ""}</summary>
+    <summary class="cursor-pointer font-semibold" aria-label={summaryText} data-testid="review-thread-toggle">{summaryText}</summary>
     {#each rounds as round, n (round.document_id)}
       <section class="mt-3 border-t border-line pt-2" aria-label={'Review round ' + (n + 1)}>
         {#each round.reviewers.length ? round.reviewers : [{provider: null, account: null, ...round}] as reviewer, reviewerIndex (reviewerIndex)}
@@ -77,7 +78,7 @@
     {/each}
   </details>
 {:else if failed}
-  <p class="text-xs">Couldn’t load the review. <button class="btn" onclick={() => retry++}>Try again</button></p>
+  <p class="text-xs">Couldn’t load the review. <button data-testid="review-thread-retry" class="btn" onclick={() => retry++}>Try again</button></p>
 {:else if expanded}
   <p class="px-2 py-1 text-xs text-muted">Waiting for the review.</p>
 {/if}

@@ -157,7 +157,7 @@
     </div>
     {#if fullText}
       <details class="mt-1.5 text-2xs text-muted" data-testid="approval-raw-details">
-        <summary class="cursor-pointer select-none hover:text-fg">{i18n.t("approval.details")}</summary>
+        <summary class="cursor-pointer select-none hover:text-fg" aria-label={i18n.t("approval.details")} data-testid="approval-raw-details-toggle">{i18n.t("approval.details")}</summary>
         <pre class="mt-1 max-h-48 overflow-auto rounded-md border border-line bg-bg px-2.5 py-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-fg select-text" data-testid="approval-raw-json">{fullText}</pre>
       </details>
     {/if}
@@ -175,10 +175,10 @@
     </p>
   {/if}
   <div class="mt-2 flex flex-wrap items-center gap-2">
-    <button type="button" class="btn btn-sm btn-primary" disabled={sending !== null || (remaining !== null && remaining <= 0)} onclick={() => void respond("allow_once")}>
+    <button data-testid="approval-approve" type="button" class="btn btn-sm btn-primary" disabled={sending !== null || (remaining !== null && remaining <= 0)} onclick={() => void respond("allow_once")}>
       {sending === "allow_once" ? i18n.t("approval.sending") : i18n.t("approval.allowOnce")}
     </button>
-    <button type="button" class="btn btn-sm" disabled={sending !== null || (remaining !== null && remaining <= 0)} onclick={() => void respond("deny")}>
+    <button data-testid="approval-deny" type="button" class="btn btn-sm" disabled={sending !== null || (remaining !== null && remaining <= 0)} onclick={() => void respond("deny")}>
       {sending === "deny" ? i18n.t("approval.sending") : i18n.t("approval.deny")}
     </button>
     <span class="ml-auto text-2xs text-faint" data-testid="approval-expiry">

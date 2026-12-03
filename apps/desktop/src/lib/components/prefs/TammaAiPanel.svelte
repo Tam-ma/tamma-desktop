@@ -74,7 +74,7 @@
     </dl>
     <!-- Technical identifiers: useful for support and self-hosting, out of the way otherwise. -->
     <details class="text-xs" data-testid="tamma-ai-advanced">
-      <summary class="cursor-pointer select-none text-muted">{i18n.t("tammaAi.advanced")}</summary>
+      <summary class="cursor-pointer select-none text-muted" aria-label={i18n.t("tammaAi.advanced")} data-testid="tamma-ai-advanced-toggle">{i18n.t("tammaAi.advanced")}</summary>
       <dl class="mt-2 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5">
         <dt class="text-muted">{i18n.t("tammaAi.url")}</dt>
         <dd class="truncate font-mono" dir="ltr" title={st.brainUrl}>{st.brainUrl}</dd>
@@ -110,7 +110,7 @@
           {#if verificationPage}
             <div class="flex flex-wrap items-center gap-2">
               <p class="min-w-0 select-text break-words text-xs text-muted">{i18n.t("tammaAi.signIn.fallback", { page: verificationPage })}</p>
-              <button type="button" class="btn btn-sm" onclick={copyVerificationPage}>{i18n.t("tammaAi.signIn.copyAddress")}</button>
+              <button type="button" class="btn btn-sm" onclick={copyVerificationPage} data-testid="tamma-ai-copy-address">{i18n.t("tammaAi.signIn.copyAddress")}</button>
             </div>
           {:else}
             <p class="text-xs text-muted">{i18n.t("tammaAi.signIn.code")}</p>

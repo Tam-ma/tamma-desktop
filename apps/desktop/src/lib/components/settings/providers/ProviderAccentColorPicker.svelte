@@ -69,7 +69,7 @@
       <p class="mb-2 text-2xs font-medium text-muted">Accent color</p>
       <div class="grid grid-cols-8 gap-1.5">
         {#each ACCENT_COLOR_PRESETS as preset (preset)}
-          <button
+          <button data-testid="provider-accent-{preset}"
             type="button"
             class="size-5 rounded-full border transition-transform hover:scale-110 {normalized === preset ? 'ring-2 ring-fg ring-offset-1 ring-offset-pop' : 'border-black/20'}"
             style="background-color: {preset};"
@@ -85,7 +85,7 @@
           commitHex();
         }}
       >
-        <input
+        <input data-testid="provider-accent-hex"
           type="text"
           class="field !h-7 flex-1 font-mono text-xs"
           placeholder="#2563eb"
@@ -93,11 +93,11 @@
           spellcheck="false"
           bind:value={hexDraft}
         />
-        <button type="submit" class="btn btn-sm !h-7" disabled={!normalizeAccentColor(hexDraft)}>Set</button>
+        <button data-testid="provider-accent-hex-apply" type="submit" class="btn btn-sm !h-7" disabled={!normalizeAccentColor(hexDraft)}>Set</button>
       </form>
       {#if normalized}
         <div class="mt-2 border-t border-line pt-2">
-          <button
+          <button data-testid="provider-accent-clear"
             type="button"
             class="btn btn-sm btn-ghost w-full justify-start text-xs text-muted"
             onclick={() => selectColor("")}

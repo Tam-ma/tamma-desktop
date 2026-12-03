@@ -93,7 +93,7 @@
   {#if show === undefined}<h2 class="text-base font-semibold">Projects &amp; Worktrees</h2>{/if}
   {#if show !== "worktrees"}
     {#if show === undefined}<h3 class="text-[13px] font-semibold">Projects</h3>{/if}
-    <button type="button" class="btn self-start" disabled={!daemon.isLive} onclick={() => void pickProject()}>{i18n.t("project.add")}</button>
+    <button type="button" class="btn self-start" disabled={!daemon.isLive} onclick={() => void pickProject()} data-testid="projects-add">{i18n.t("project.add")}</button>
     {#if warning}<p role="status" class="text-[13px]">{warning}</p>{/if}
     {#if error}<p role="alert" class="text-danger">{error}</p>{/if}
     <ul class="card max-h-[32rem] divide-y divide-line overflow-y-auto text-[13px]" aria-label="Projects" data-testid="projects-list">
@@ -101,9 +101,9 @@
         <li class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-2.5">
           {#if editing === project.id}
             <form class="flex gap-2" onsubmit={(e) => {e.preventDefault(); void change({op:"project_rename",project_id:project.id,name});}}>
-              <input class="field" aria-label="Project name" maxlength="200" bind:value={name}/>
-              <button class="btn" disabled={!name.trim()}>Save</button>
-              <button type="button" onclick={() => editing=null}>Cancel</button>
+              <input class="field" aria-label="Project name" maxlength="200" bind:value={name} data-testid="project-rename-input-{project.id}"/>
+              <button class="btn" disabled={!name.trim()} data-testid="project-rename-save-{project.id}">Save</button>
+              <button type="button" onclick={() => editing=null} data-testid="project-rename-cancel-{project.id}">Cancel</button>
             </form>
           {:else}
             <span class="min-w-0 flex-1 truncate font-medium">{project.name}</span>
@@ -117,8 +117,8 @@
               </select>
             {/if}
             {#if project.registered}
-              <button onclick={() => { editing=project.id; name=project.name; }}>Rename</button>
-              <button onclick={() => void change({op:"project_remove",project_id:project.id})}>Remove</button>
+              <button onclick={() => { editing=project.id; name=project.name; }} data-testid="project-rename-{project.id}">Rename</button>
+              <button onclick={() => void change({op:"project_remove",project_id:project.id})} data-testid="project-remove-{project.id}">Remove</button>
             {/if}
           {/if}
           {#if project.branch}<span class="shrink-0 truncate font-mono text-xs text-faint">{project.branch}</span>{/if}
@@ -137,12 +137,12 @@
               {:else}<span class="flex-1"></span>{/if}
               {#if h?.workflowId}
                 {@const wfId = h.workflowId}
-                <button type="button" class="text-xs" onclick={() => (showing = showing === wfId ? null : wfId)}>{i18n.t(showing === wfId ? "hygiene.hideChanges" : "hygiene.showChanges")}</button>
+                <button type="button" class="text-xs" onclick={() => (showing = showing === wfId ? null : wfId)} data-testid="repo-hygiene-changes-{project.id}">{i18n.t(showing === wfId ? "hygiene.hideChanges" : "hygiene.showChanges")}</button>
               {/if}
               {#if h && h.secretToReplace > 0}
-                <button type="button" class="text-xs" disabled={!daemon.isLive} onclick={() => void markReplaced(project.id)}>{i18n.t("hygiene.replaced")}</button>
+                <button type="button" class="text-xs" disabled={!daemon.isLive} onclick={() => void markReplaced(project.id)} data-testid="repo-hygiene-replaced-{project.id}">{i18n.t("hygiene.replaced")}</button>
               {/if}
-              <button type="button" class="text-xs" disabled={!daemon.isLive} onclick={() => void checkNow(project.id)}>{i18n.t("hygiene.run")}</button>
+              <button type="button" class="text-xs" disabled={!daemon.isLive} onclick={() => void checkNow(project.id)} data-testid="repo-hygiene-run-{project.id}">{i18n.t("hygiene.run")}</button>
             </div>
             {#if h && (h.trackedSecret > 0 || h.secretToReplace > 0)}<p class="basis-full text-xs text-muted" data-testid="repo-hygiene-warning">{i18n.t("hygiene.secretTrackedWarning")}</p>{/if}
             {#if h?.workflowId && showing === h.workflowId}<div class="basis-full"><RepoHygieneChanges workflowId={h.workflowId} /></div>{/if}

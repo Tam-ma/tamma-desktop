@@ -46,7 +46,7 @@
       <!-- No quiet read to check with: Try again asks in the safest way the account allows. -->
       <TryAgainButton {id} label={account.label} disabled={disabled || account.checkEnabled === false} />
     {:else}
-      <button type="button" class="btn btn-sm" disabled={disabled || account?.checkEnabled === false || usage.checking[id]} onclick={() => void usage.checkAccount(id)}>
+      <button data-testid="account-check-{id}" type="button" class="btn btn-sm" disabled={disabled || account?.checkEnabled === false || usage.checking[id]} onclick={() => void usage.checkAccount(id)}>
         {i18n.t(usage.checking[id] ? "limits.checking" : "limits.check")}
       </button>
     {/if}

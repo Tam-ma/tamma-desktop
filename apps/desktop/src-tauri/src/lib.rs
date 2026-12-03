@@ -20,6 +20,7 @@ mod notifications;
 pub mod providers;
 pub mod shell;
 mod updates;
+pub mod window_buttons;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -63,6 +64,7 @@ pub fn run() {
             cli_install::cli_install,
             providers::detect_provider,
             providers::detect_providers,
+            window_buttons::label_window_buttons,
         ])
         .setup(|app| shell::setup(app))
         .on_window_event(shell::on_window_event)

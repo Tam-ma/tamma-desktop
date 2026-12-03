@@ -286,7 +286,7 @@
     <code class="truncate font-mono text-faint">{commandText || loginCommandDisplay}</code>
     <div class="ms-auto flex items-center gap-1.5">
       {#if phase === "running"}
-        <button
+        <button data-testid="provider-auth-send-enter"
           type="button"
           class="btn btn-sm !h-6 text-2xs"
           title="Send Enter"
@@ -294,7 +294,7 @@
         >
           Enter
         </button>
-        <button
+        <button data-testid="provider-auth-send-ctrl-c"
           type="button"
           class="btn btn-sm !h-6 text-2xs"
           title="Send Ctrl+C"
@@ -303,7 +303,7 @@
           Ctrl+C
         </button>
       {/if}
-      <button type="button" class="btn btn-sm btn-ghost !h-6 text-2xs" onclick={() => void cancelTerminal()}>
+      <button data-testid="provider-auth-cancel" type="button" class="btn btn-sm btn-ghost !h-6 text-2xs" onclick={() => void cancelTerminal()}>
         {phase === "running" ? "Cancel" : "Close"}
       </button>
     </div>
@@ -360,7 +360,7 @@
         bind:value={inputText}
         data-testid="provider-auth-terminal-input"
       />
-      <button type="submit" class="btn btn-sm !h-7">Send</button>
+      <button data-testid="provider-auth-input-send" type="submit" class="btn btn-sm !h-7">Send</button>
     </form>
   {:else if phase === "exited"}
     <p class="text-xs {exitCode === 0 ? 'text-ok' : 'text-warn'}" role="status">

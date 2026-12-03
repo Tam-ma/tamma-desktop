@@ -354,7 +354,7 @@
                   </p>
                 </div>
                 {#if !ghConfirmOpen}
-                  <button
+                  <button data-testid="connector-gh-cli"
                     type="button"
                     class="btn btn-sm btn-primary shrink-0"
                     disabled={busy}
@@ -372,7 +372,7 @@
                     Tamma will read your current GitHub CLI token once and save it in a local file in Tamma’s credential folder. Tamma restricts file access to the owner using Windows access controls or macOS and Linux file permissions. It is never shown or logged.
                   </p>
                   <div class="mt-2.5 flex items-center gap-2">
-                    <button
+                    <button data-testid="connector-gh-cli-confirm"
                       type="button"
                       class="btn btn-sm btn-primary"
                       disabled={busy}
@@ -380,7 +380,7 @@
                     >
                       {busy ? "Connecting…" : "Allow & connect"}
                     </button>
-                    <button
+                    <button data-testid="connector-gh-cli-cancel"
                       type="button"
                       class="btn btn-sm btn-ghost"
                       disabled={busy}
@@ -398,7 +398,7 @@
             {#if item.hostEditable}
               <label class="flex flex-col gap-1">
                 <span class="font-medium">{item.hostLabel ?? "Server URL"}</span>
-                <input
+                <input data-testid="connector-host-input"
                   type="text"
                   class="field h-8 font-mono text-xs"
                   placeholder={item.hostPlaceholder}
@@ -412,7 +412,7 @@
             {#if item.needsUsername}
               <label class="flex flex-col gap-1">
                 <span class="font-medium">Email</span>
-                <input
+                <input data-testid="connector-username-input"
                   type="email"
                   class="field h-8 text-xs"
                   placeholder="you@company.com"
@@ -427,7 +427,7 @@
               <div class="flex items-center justify-between gap-2">
                 <label for="connector-secret-input" class="font-medium">{item.tokenLabel}</label>
                 {#if item.tokenUrl && item.tokenLinkLabel}
-                  <button
+                  <button data-testid="connector-token-page"
                     type="button"
                     class="inline-flex items-center gap-1 font-normal text-accent underline underline-offset-2"
                     onclick={() => void openTokenPage()}
@@ -437,7 +437,7 @@
                   </button>
                 {/if}
               </div>
-              <input
+              <input data-testid="connector-secret-input"
                 id="connector-secret-input"
                 type="password"
                 class="field h-8 font-mono text-xs"
@@ -466,8 +466,8 @@
             {/if}
 
             <div class="flex items-center justify-end gap-2 pt-1">
-              <button type="button" class="btn btn-sm btn-ghost" disabled={busy} onclick={close}>Cancel</button>
-              <button type="submit" class="btn btn-sm btn-primary" disabled={busy}>
+              <button data-testid="connector-dialog-cancel" type="button" class="btn btn-sm btn-ghost" disabled={busy} onclick={close}>Cancel</button>
+              <button data-testid="connector-dialog-submit" type="submit" class="btn btn-sm btn-primary" disabled={busy}>
                 {busy ? "Testing connection…" : "Connect account"}
               </button>
             </div>
@@ -502,7 +502,7 @@
                   {#each resources as r (r.id)}
                     <li>
                       <label class="flex cursor-pointer items-start gap-2 rounded px-1.5 py-1 hover:bg-hover">
-                        <input
+                        <input data-testid="connector-resource-{r.id}"
                           type="checkbox"
                           class="mt-0.5"
                           checked={selectedResources.includes(r.id)}
@@ -521,7 +521,7 @@
               {#if item.kind !== "linear"}
                 <label class="flex flex-col gap-1">
                   <span class="text-2xs text-muted">Or enter a {item.kind === "jira" ? "Jira project key" : "repository"} manually</span>
-                  <input
+                  <input data-testid="connector-custom-resource"
                     type="text"
                     class="field h-8 font-mono text-xs"
                     placeholder={item.manualResourceHint}
@@ -541,8 +541,8 @@
             {/if}
 
             <div class="flex items-center justify-end gap-2 pt-1">
-              <button type="button" class="btn btn-sm btn-ghost" disabled={syncing} onclick={close}>Done</button>
-              <button
+              <button data-testid="connector-sync-cancel" type="button" class="btn btn-sm btn-ghost" disabled={syncing} onclick={close}>Done</button>
+              <button data-testid="connector-sync-start"
                 type="button"
                 class="btn btn-sm btn-primary"
                 disabled={syncing || (selectedResources.length === 0 && !customResource.trim())}

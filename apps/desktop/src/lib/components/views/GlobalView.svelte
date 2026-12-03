@@ -56,7 +56,7 @@
         <h1 class="text-lg leading-tight font-semibold">{meta.title}</h1>
         <p class="mt-0.5 truncate text-xs text-muted">{meta.subtitle}</p>
       </div>
-      <button type="button" class="btn btn-sm btn-ghost" onclick={() => ui.closeView()} aria-label="Back to chat (Esc)">
+      <button type="button" class="btn btn-sm btn-ghost" onclick={() => ui.closeView()} aria-label="Back to chat (Esc)" data-testid="back-to-chat">
         <Icon name="arrowLeft" size={14} class="rtl:-scale-x-100" />Back to chat <span class="kbd">Esc</span>
       </button>
     </div>
@@ -76,7 +76,7 @@
       {:else if view === "connectors"}
         <div class="mx-auto flex max-w-md flex-col items-center gap-3 p-8 text-center text-xs text-muted">
           <p>{i18n.t("connectors.emptyBody")}</p>
-          <button type="button" class="btn btn-sm btn-primary" onclick={() => ui.showSettings("connectors")}>
+          <button type="button" class="btn btn-sm btn-primary" onclick={() => ui.showSettings("connectors")} data-testid="open-connectors-settings">
             Open Connectors in Settings
           </button>
         </div>

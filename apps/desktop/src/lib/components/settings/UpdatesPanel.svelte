@@ -21,16 +21,16 @@
   </div>
   <div class="flex items-center gap-2">
     {#if updates.phase === "idle" || updates.phase === "current"}
-      <button class="btn" onclick={() => updates.check()}>{i18n.t("updates.check")}</button>
+      <button class="btn" onclick={() => updates.check()} data-testid="updates-check">{i18n.t("updates.check")}</button>
     {:else if updates.phase === "available"}
-      <button class="btn" onclick={() => updates.download()}>{i18n.t(updates.release?.manual ? "updates.link" : "updates.download")}</button>
+      <button class="btn" onclick={() => updates.download()} data-testid="updates-download">{i18n.t(updates.release?.manual ? "updates.link" : "updates.download")}</button>
     {:else if updates.phase === "downloading"}
       <progress aria-label={i18n.t("updates.downloading")} max="100" value={updates.percent ?? undefined}></progress>
       {updates.percent === null ? "" : `${updates.percent}%`}
     {:else if updates.phase === "ready"}
-      <button class="btn" onclick={() => updates.install()}>{i18n.t("updates.restart")}</button>
+      <button class="btn" onclick={() => updates.install()} data-testid="updates-install">{i18n.t("updates.restart")}</button>
     {:else if updates.phase === "error"}
-      <button class="btn" onclick={() => updates.retry()}>{i18n.t("updates.retry")}</button>
+      <button class="btn" onclick={() => updates.retry()} data-testid="updates-retry">{i18n.t("updates.retry")}</button>
     {/if}
   </div>
 </section>
