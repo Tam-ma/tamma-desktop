@@ -211,6 +211,12 @@
       "locked": false
     },
     {
+      "about": "Make a folder a Git repository when the person asks.",
+      "id": "git.init",
+      "level": 25,
+      "locked": false
+    },
+    {
       "about": "Cancel one of the project's watchers or wake-ups.",
       "id": "watch.cancel",
       "level": 25,

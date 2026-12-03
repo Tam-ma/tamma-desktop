@@ -20,6 +20,8 @@ const TYPED_PATH_ERRORS: Record<string, MessageKey> = {
 /** What registering a folder did: `added` once Tamma knows the project; `notice` to show. */
 export interface AddProjectResult {
   added: boolean;
+  /** The project's id, once added. */
+  projectId?: string;
   notice?: AddProjectNotice;
 }
 
@@ -30,19 +32,23 @@ async function register(op: Extract<DaemonOp, { op: "project_add" }>): Promise<A
     // Null: the person closed the folder dialog.
     if (!result || typeof result !== "object") return { added: false };
     let added = false;
+    let projectId: string | undefined;
     if ("project_id" in result && typeof result.project_id === "string") {
       // The reply can arrive before the registration event.
       const project = ensureProject(daemon.state, result.project_id,
         "name" in result && typeof result.name === "string" ? result.name : result.project_id);
       project.registered = true;
       if ("path" in result && typeof result.path === "string") project.repoPath = result.path;
+      if ("git" in result && typeof result.git === "boolean") project.git = result.git;
       daemon.selectProject(project.id);
       added = true;
+      projectId = project.id;
     }
+    const id = projectId === undefined ? {} : { projectId };
     if ("git_identity_warning" in result && typeof result.git_identity_warning === "string") {
-      return { added, notice: { level: "info", message: result.git_identity_warning } };
+      return { added, ...id, notice: { level: "info", message: result.git_identity_warning } };
     }
-    return { added };
+    return { added, ...id };
   } catch (error) {
     const code = error && typeof error === "object" && "code" in error ? String(error.code) : "";
     const key = TYPED_PATH_ERRORS[code];

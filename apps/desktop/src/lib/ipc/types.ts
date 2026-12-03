@@ -156,6 +156,8 @@ export interface Project {
   repoPath?: string;
   /** Project-less scratch workspace (promotable later, D5-2). */
   scratch: boolean;
+  /** Whether the project's folder has Git (unknown until Tamma says). */
+  git?: boolean;
   branch: string | null;
   pr: PrPill | null;
   status: ProjectStatus;

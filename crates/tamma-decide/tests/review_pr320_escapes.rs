@@ -466,6 +466,24 @@ fn l14_shell_controlling_names_are_not_local() {
     );
 }
 
+/// #319's `git.init` through the built-in map: a plain `git init` in a run folder with no
+/// `.git` follows the dial; in a checkout, with a folder operand or a template it asks.
+#[test]
+fn git_init_only_in_a_fresh_run_folder() {
+    let run = Run::new();
+    asks(
+        &run,
+        &run.ctx(),
+        &["git init", "git init sub", "git init --template=/opt/t"],
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let fresh = std::fs::canonicalize(tmp.path()).unwrap();
+    let ctx = MatchContext::for_run(&fresh).with_cwd(&fresh);
+    let cls = run.bash_in(&ctx, "git init");
+    assert_eq!((cls.action_id.as_str(), cls.level), ("git.init", 25));
+    assert!(run.bash_in(&ctx, "git init --bare").level > 75);
+}
+
 #[test]
 fn harness_is_sane() {
     let run = Run::new();

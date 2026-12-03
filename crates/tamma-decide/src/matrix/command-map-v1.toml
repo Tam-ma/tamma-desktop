@@ -755,6 +755,19 @@ guards = ["requires_same_repo"]
 examples = { match = ["git config get user.name"] }
 
 [[form]]
+id = "git.init"
+command = "git"
+subcommand = ["init"]
+action_id = "git.init"
+verb = ["write"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-q", "--quiet"], arity = "flag" },
+]
+examples = { match = ["git init", "git init -q"], not_match = ["git init sub", "git init --bare", "git init --template=/opt/t", "git init --separate-git-dir=/opt/g"] }
+
+[[form]]
 id = "git.fetch"
 command = "git"
 subcommand = ["fetch"]

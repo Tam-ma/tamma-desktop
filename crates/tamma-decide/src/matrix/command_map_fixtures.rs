@@ -1161,6 +1161,17 @@ pub fn everyday_fixture_spec() -> CommandMapSpec {
         forms.push(f);
     }
 
+    // --- Git init (git.init = 25) ---
+    // Only a plain `git init` in the current folder: no directory operand, and no `--template`,
+    // `--separate-git-dir`, `--bare`, `--shared` or `-c` (a template can install hooks), so any
+    // of those stays >= 85. The matrix's `when` keeps it to the run's own folder.
+    {
+        let mut f = base_form("git.init", "git", &["init"], "git.init");
+        f.options = vec![flag(&["-q", "--quiet"])];
+        f.double_dash = DoubleDashPolicy::Forbidden;
+        forms.push(f);
+    }
+
     // --- Git stash (git.stash = 25) ---
     // Note: `-u` / `--include-untracked` / `-a` / `--all` are intentionally omitted so
     // stashing untracked secret files stays >= 85 (round-9 H10).

@@ -1056,6 +1056,20 @@ where    = ["in"]
 carved_from = ["tool:git_operations.write"]
 
 [[action]]
+id       = "git.init"
+level    = 25
+about    = "Make a folder a Git repository when the person asks."
+examples = ["git init", "project_create with git", "Make this a Git repo"]
+command_map = true
+when     = { "path.scope" = "run" }
+traits   = { group = "source-control-write", scope = "project", undo = "easy", affects = "user", cost = "none", flags = ["mutating"] }
+app      = "git"
+verb     = ["write"]
+where    = ["in"]
+aliases  = ["tool:git.init"]
+note     = "New. Tamma never makes a repository on its own; this is the person's request (the project_create `git` option, New project's checkbox, Make this a Git repo). In a shell, only a plain `git init` in the run's own folder (no template, separate git dir or bare repository) is this action, through the command map."
+
+[[action]]
 id       = "watch.cancel"
 level    = 25
 about    = "Cancel one of the project's watchers or wake-ups."
