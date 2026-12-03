@@ -927,6 +927,8 @@ impl Workflows {
             r.pending_choice = Some(choice.into());
             r.choice_at_ms = Some(now_ms);
             r.answered_by = Some(HANDOFF.into());
+            // No computer answered this round; an earlier person's device is stale.
+            r.answered_on_device_id = None;
             r.updated_at_ms = now_ms;
             store::save(tx, &r)?;
             event(tx, "DEVRUN.RUN.ANSWERED", &r, json!({"waitId": wait.wait_id, "choice": choice, "answeredBy": HANDOFF, "debugRunId": child.run_id}))
@@ -1704,6 +1706,7 @@ impl Workflows {
         }
         let choice = p.choice.trim().to_ascii_lowercase();
         let now_ms = self.now_ms();
+        let on_device = self.device_of(principal);
         let response = self.tx(|tx| {
             let mut row = store::load(tx, &p.run_id)?;
             let Some(wait) = row.wait.clone().filter(|w| w.wait_id == p.wait_id && row.status == status::ACTIVE) else {
@@ -1754,9 +1757,10 @@ impl Workflows {
             row.choice_at_ms = Some(now_ms);
             row.choice_command_id.clone_from(&p.command_id);
             row.answered_by = Some("person".into());
+            row.answered_on_device_id.clone_from(&on_device);
             row.updated_at_ms = now_ms;
             store::save(tx, &row)?;
-            event(tx, "DEVRUN.RUN.ANSWERED", &row, json!({"waitId": p.wait_id, "choice": choice, "answeredBy": "person", "answers": count}))?;
+            event(tx, "DEVRUN.RUN.ANSWERED", &row, json!({"waitId": p.wait_id, "choice": choice, "answeredBy": "person", "answeredOnDeviceId": on_device, "answers": count}))?;
             let response = json!({"run_id": p.run_id, "replayed": false});
             if let Some(cid) = &p.command_id {
                 let (digest, _) = receipt_lookup(tx, "devruns.respond", cid, &normalized)?;

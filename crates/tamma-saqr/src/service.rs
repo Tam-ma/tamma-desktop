@@ -257,6 +257,9 @@ pub struct PeerRelayTarget {
     pub device_id: String,
 }
 
+/// Reads this computer's own device id (see [`Saqr::set_local_device`]).
+pub type LocalDevice = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
 /// The Saqr host runtime.
 pub struct Saqr {
     cfg: SaqrConfig,
@@ -267,6 +270,8 @@ pub struct Saqr {
     sink: EventSink,
     executor: RwLock<Option<Arc<dyn CommandExecutor>>>,
     owner_subject: RwLock<Option<String>>,
+    /// This computer's own device id (`dev-…`), read live; never a paired device's id.
+    local_device: RwLock<Option<LocalDevice>>,
     /// Commands executing right now, by `(device_id, command_id)`. A duplicate that arrives
     /// meanwhile waits for the first to finish instead of running twice.
     in_flight: Mutex<HashMap<(String, String), Arc<InFlight>>>,
@@ -555,6 +560,7 @@ impl Saqr {
             sink,
             executor: RwLock::new(None),
             owner_subject: RwLock::new(None),
+            local_device: RwLock::new(None),
             in_flight: Mutex::new(HashMap::new()),
         };
         saqr.expire_pending()?;
@@ -563,6 +569,20 @@ impl Saqr {
     }
 
     /// Sets the signed-in user's non-secret account subject digest for same-user peer verification.
+    /// Reads this computer's own device id. A device asking to pair under that id is refused,
+    /// so a remote's actions can never pass for this computer's own.
+    pub fn set_local_device(&self, read: LocalDevice) {
+        if let Ok(mut slot) = self.local_device.write() {
+            *slot = Some(read);
+        }
+    }
+
+    fn is_local_device(&self, device_id: &str) -> bool {
+        let read = self.local_device.read().ok().and_then(|r| r.clone());
+        read.and_then(|read| read())
+            .is_some_and(|own| own == device_id)
+    }
+
     pub fn set_owner_subject(&self, subject: Option<String>) {
         if let Ok(mut slot) = self.owner_subject.write() {
             *slot = subject.filter(|s| !s.trim().is_empty());
@@ -1400,6 +1420,11 @@ impl Saqr {
             || !is_handle(invitation, 22, 128)
         {
             return Err(bad_params("pairing request fields are malformed"));
+        }
+        if self.is_local_device(device_id) {
+            return Err(bad_params(
+                "a device can't pair under this computer's own id",
+            ));
         }
         let label = clean_label(str_param(&v, "label")?)?;
         let platform = clean_platform(str_param(&v, "platform")?)?;
