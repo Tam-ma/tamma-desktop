@@ -1086,6 +1086,9 @@ pub enum DaemonOp {
     BrainConfigure {
         #[serde(default)]
         tamma_ai_enabled: Option<bool>,
+        /// A paid seat's Tamma AI engine: `full` or `lite`.
+        #[serde(default)]
+        engine: Option<String>,
     },
     BrainDeviceRegister {
         #[serde(default)]
@@ -3595,8 +3598,18 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         }
         DaemonOp::BrainWorkflowConsent {} => "brain.workflow_consent",
         DaemonOp::BrainStatus {} => "brain.status",
-        DaemonOp::BrainConfigure { tamma_ai_enabled } => {
+        DaemonOp::BrainConfigure {
+            tamma_ai_enabled,
+            engine,
+        } => {
             put(&mut m, "tamma_ai_enabled", *tamma_ai_enabled);
+            match engine.as_deref() {
+                None => {}
+                Some(e @ ("full" | "lite")) => {
+                    m.insert("engine".into(), json!(e));
+                }
+                Some(_) => return Err(bad("engine must be full or lite")),
+            }
             "brain.configure"
         }
         DaemonOp::BrainDeviceRegister { label } => {
@@ -4890,6 +4903,10 @@ mod tests {
                 "brain.configure",
             ),
             (
+                json!({"op": "brain_configure", "engine": "lite"}),
+                "brain.configure",
+            ),
+            (
                 json!({"op": "brain_device_register", "label": "Laptop"}),
                 "brain.device.register",
             ),
@@ -4951,6 +4968,11 @@ mod tests {
         .unwrap();
         assert!(plan(&long).is_err());
         assert!(op(json!({"op": "brain_configure", "seat_jwt": "x"})).is_err());
+        let fast = op(json!({"op": "brain_configure", "engine": "fast"})).unwrap();
+        assert!(plan(&fast).is_err());
+        let (_, params) =
+            plan(&op(json!({"op": "brain_configure", "engine": "full"})).unwrap()).unwrap();
+        assert_eq!(params, json!({"engine": "full"}));
         assert!(op(
             json!({"op": "brain_run_start", "workflow_id": "w", "title": "t", "definition": {}})
         )

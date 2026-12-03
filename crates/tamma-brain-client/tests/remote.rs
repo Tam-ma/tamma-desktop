@@ -88,6 +88,7 @@ async fn paid(
     svc.configure(ConfigureParams {
         tamma_ai_enabled: Some(true),
         brain_url: Some(mock.url()),
+        engine: None,
     })
     .unwrap();
     svc.accept_workflow_consent().unwrap();
@@ -110,6 +111,7 @@ async fn free_mode_makes_zero_network_requests() {
     svc.configure(ConfigureParams {
         tamma_ai_enabled: None,
         brain_url: Some(mock.url()),
+        engine: None,
     })
     .unwrap();
     svc.set_session(
@@ -400,6 +402,7 @@ async fn cancellation_and_status_lookups() {
         .configure(ConfigureParams {
             tamma_ai_enabled: Some(false),
             brain_url: None,
+            engine: None,
         })
         .unwrap();
     assert_eq!(st["mode"], "free_basic_local");
@@ -442,6 +445,7 @@ fn urls_are_validated_on_configure() {
             .configure(ConfigureParams {
                 tamma_ai_enabled: None,
                 brain_url: Some(bad.into()),
+                engine: None,
             })
             .unwrap_err();
         assert_eq!(e.stable_code(), "BRAIN.INVALID_URL", "{bad}");
@@ -450,6 +454,7 @@ fn urls_are_validated_on_configure() {
         .configure(ConfigureParams {
             tamma_ai_enabled: None,
             brain_url: Some("http://[::1]:8443".into()),
+            engine: None,
         })
         .unwrap();
     assert_eq!(st["brain_url"], "http://[::1]:8443");
@@ -473,6 +478,7 @@ async fn repointing_the_brain_url_signs_out_and_never_forwards_the_session() {
     svc.configure(ConfigureParams {
         tamma_ai_enabled: None,
         brain_url: Some(other.url()),
+        engine: None,
     })
     .unwrap();
     let st = svc.status().unwrap();
@@ -497,6 +503,7 @@ async fn repointing_the_brain_url_signs_out_and_never_forwards_the_session() {
     svc.configure(ConfigureParams {
         tamma_ai_enabled: None,
         brain_url: Some(trusted.url()),
+        engine: None,
     })
     .unwrap();
     assert_eq!(svc.status().unwrap()["signed_in"], false);
@@ -524,6 +531,7 @@ async fn chat_consent_is_persistent_and_precedes_the_first_workflow_request() {
     service
         .configure(ConfigureParams {
             brain_url: Some(mock.url()),
+            engine: None,
             tamma_ai_enabled: Some(true),
         })
         .unwrap();
@@ -1212,6 +1220,7 @@ async fn desktop_triage_run_strips_issue_text_and_unknown_labels_on_the_wire() {
     svc.configure(ConfigureParams {
         tamma_ai_enabled: Some(true),
         brain_url: Some(mock.url()),
+        engine: None,
     })
     .unwrap();
     svc.accept_workflow_consent().unwrap();
@@ -1730,6 +1739,7 @@ async fn delivery_receipts_carry_each_action_outcome() {
     svc.configure(ConfigureParams {
         tamma_ai_enabled: Some(true),
         brain_url: Some(mock.url()),
+        engine: None,
     })
     .unwrap();
     svc.accept_workflow_consent().unwrap();
@@ -1834,6 +1844,7 @@ async fn v2_requests_and_events_never_carry_paths_names_or_emails() {
     svc.configure(ConfigureParams {
         tamma_ai_enabled: Some(true),
         brain_url: Some(mock.url()),
+        engine: None,
     })
     .unwrap();
     svc.accept_workflow_consent().unwrap();

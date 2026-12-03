@@ -23,7 +23,9 @@ use tamma_workflows::requirements::RunContext;
 use tammad::{Client, RunningDaemon};
 
 const MARKER: &str = "SENTINEL-devruns-brain";
-const SEAT: &str = "h.e30.s";
+/// A paid seat: debug and coding runs and `desktop-requirements` are full-Brain workflows (a
+/// free seat runs on Lite, which serves only the reference pack).
+const SEAT: &str = "h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s";
 const REQUEST: &str = "ZEBRA-REQUEST: the CSV export crashes after deploying to Workers";
 
 /// The server's debug and coding policies: the local engine's, behind the mock.
