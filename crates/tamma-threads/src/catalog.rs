@@ -291,9 +291,9 @@ fn write_local(repo: &Path, doc: &Value) -> Result<()> {
 }
 
 /// A layer-four edit: `Some(value)` sets, `None` removes.
-struct Edit {
-    path: String,
-    value: Option<Value>,
+pub(crate) struct Edit {
+    pub(crate) path: String,
+    pub(crate) value: Option<Value>,
 }
 
 impl Threads {
@@ -600,7 +600,7 @@ impl Threads {
     }
 
     /// Validates the full candidate, then writes layer four and activates a new generation.
-    fn apply(
+    pub(crate) fn apply(
         &self,
         repo: Option<&Path>,
         scope: Option<&str>,

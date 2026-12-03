@@ -702,6 +702,8 @@ mod tests {
             "thread.respond",
             "config.set_local",
             "config.reset_section",
+            "config.prompt_set",
+            "config.prompt_reset",
             "decision.key.set",
             "decision.key.clear",
             "decision.key.verify",
@@ -770,6 +772,16 @@ mod tests {
             ),
             Some("change whether fast decisions may act")
         );
+        // Reading the prompt library is open; changing it is not.
+        assert_eq!(
+            required_action("config.prompt_set", None),
+            Some("change agent prompts")
+        );
+        assert_eq!(
+            required_action("config.prompt_reset", None),
+            Some("change agent prompts")
+        );
+        assert_eq!(required_action("config.prompts", None), None);
 
         assert!(required_action(
             "command.submit",

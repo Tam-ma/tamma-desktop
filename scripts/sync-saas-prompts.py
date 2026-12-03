@@ -44,7 +44,8 @@ SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 FORBIDDEN = [
     (re.compile(r"/Users/[A-Za-z0-9._-]+/"), "personal macOS path"),
     (re.compile(r"/home/[A-Za-z0-9._-]+/"), "personal Linux path"),
-    (re.compile(r"C:\\\\Users\\\\[A-Za-z0-9._-]+", re.I), "personal Windows path"),
+    # One or two backslashes: a real path (`C:\Users\name`) or an escaped one in code or JSON.
+    (re.compile(r"C:\\{1,2}Users\\{1,2}[A-Za-z0-9._-]+", re.I), "personal Windows path"),
     (re.compile(r"sk" r"-ant-|sk" r"-proj-|sk_live_"), "API key prefix"),
     (re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_"), "GitHub token"),
     (re.compile(r"lin" r"_api_"), "Linear API key"),
@@ -162,14 +163,26 @@ def git(*args: str, cwd: Path | None = None) -> str:
     ).stdout.strip()
 
 
+def pick_ref(ls_remote: str, ref: str) -> str:
+    """The commit `git ls-remote` lists for exactly `refs/heads/<ref>` (else exactly `<ref>`)."""
+    rows = []
+    for line in ls_remote.splitlines():
+        sha, sep, full_ref = line.partition("\t")
+        if sep:
+            rows.append((sha.strip(), full_ref.strip()))
+    for wanted in (f"refs/heads/{ref}", ref):
+        for sha, full_ref in rows:
+            if full_ref == wanted:
+                if not SHA_RE.match(sha):
+                    raise SyncError(f"`{full_ref}` in {REPOSITORY} resolved to a malformed commit `{sha}`")
+                return sha
+    raise SyncError(f"cannot resolve `{ref}` in {REPOSITORY}")
+
+
 def resolve_commit(ref: str) -> str:
     if SHA_RE.match(ref):
         return ref
-    out = git("ls-remote", f"https://github.com/{REPOSITORY}.git", ref)
-    line = next((l for l in out.splitlines() if l.endswith(f"refs/heads/{ref}") or l.endswith(ref)), "")
-    if not line:
-        raise SyncError(f"cannot resolve `{ref}` in {REPOSITORY}")
-    return line.split()[0]
+    return pick_ref(git("ls-remote", f"https://github.com/{REPOSITORY}.git", ref), ref)
 
 
 def fetch_upstream(commit: str, into: Path) -> Path:

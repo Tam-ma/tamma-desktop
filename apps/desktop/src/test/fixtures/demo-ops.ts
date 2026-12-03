@@ -74,6 +74,8 @@ export class DemoOps {
   private localConfig = new Map<string, unknown>();
   /** Settings → Agents → Prompts: your own prompt edits (user layer), by `role/action`. */
   private promptEdits = new Map<string, string>();
+  /** Per-project prompt edits Tamma keeps in its own settings, by `repo\0role/action`. */
+  private projectPromptEdits = new Map<string, string>();
   private decisionKeyPresent = false;
   private decisionKeyLast4: string | null = null;
   private rankings: { role: string; entries: import("../../lib/ipc/daemon-ops").SettingsEntry[] }[] = [];
@@ -366,18 +368,24 @@ export class DemoOps {
       case "config_provenance":
         return demoProvenance(op.path);
       case "config_prompts":
-        return { repository: "Tam-ma/tamma", commit: DEMO_PROMPT_COMMIT, prompts: DEMO_PROMPTS.map((p) => this.promptEntry(p)), stages: [] };
+        return { repository: "Tam-ma/tamma", commit: DEMO_PROMPT_COMMIT, prompts: DEMO_PROMPTS.map((p) => this.promptEntry(p, op.repo_path)), stages: [] };
       case "config_prompt_set": {
         const p = DEMO_PROMPTS.find((x) => x.role === op.role && x.action === op.action);
         if (!p) throw new Error(`unknown prompt ${op.role}/${op.action}`);
-        this.promptEdits.set(`${op.role}/${op.action}`, op.body);
-        return this.promptEntry(p);
+        if (op.scope === "project") {
+          if (!op.repo_path) throw new Error("scope `project` needs repo_path");
+          this.projectPromptEdits.set(`${op.repo_path}\0${op.role}/${op.action}`, op.body);
+        } else this.promptEdits.set(`${op.role}/${op.action}`, op.body);
+        return this.promptEntry(p, op.repo_path);
       }
       case "config_prompt_reset": {
         const p = DEMO_PROMPTS.find((x) => x.role === op.role && x.action === op.action);
         if (!p) throw new Error(`unknown prompt ${op.role}/${op.action}`);
-        this.promptEdits.delete(`${op.role}/${op.action}`);
-        return this.promptEntry(p);
+        if (op.scope === "project") {
+          if (!op.repo_path) throw new Error("scope `project` needs repo_path");
+          this.projectPromptEdits.delete(`${op.repo_path}\0${op.role}/${op.action}`);
+        } else this.promptEdits.delete(`${op.role}/${op.action}`);
+        return this.promptEntry(p, op.repo_path);
       }
       case "config_set_local": {
         this.localConfig.set(op.path, op.value);
@@ -536,18 +544,19 @@ export class DemoOps {
     }
   }
 
-  private promptEntry(p: DemoPrompt): Record<string, unknown> {
+  private promptEntry(p: DemoPrompt, repo?: string): Record<string, unknown> {
     const key = `${p.role}/${p.action}`;
     const edit = this.promptEdits.get(key);
+    const projectEdit = repo ? this.projectPromptEdits.get(`${repo}\0${key}`) : undefined;
     return {
       role: p.role,
       action: p.action,
       key: `roles/${key}`,
-      source: edit !== undefined ? "user" : "builtin",
-      layer: edit !== undefined ? "global" : "builtin",
-      body: edit ?? p.body,
+      source: projectEdit !== undefined ? "project" : edit !== undefined ? "user" : "builtin",
+      body: projectEdit ?? edit ?? p.body,
       builtin_body: p.body,
       user_override: edit !== undefined,
+      project_override: projectEdit !== undefined,
       front_matter: { variables: ["role"], maxTokens: 8192, version: 1 },
       stages: p.stages,
     };

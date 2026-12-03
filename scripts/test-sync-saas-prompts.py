@@ -100,6 +100,36 @@ class SyncTest(unittest.TestCase):
         self.assertTrue(any("personal macOS path" in h for h in hits))
         self.assertTrue(any("GitHub token" in h for h in hits))
 
+    def test_windows_home_paths_are_refused(self):
+        # Built from pieces so the repository's own no-secret guard does not match this file.
+        bs = "\\"
+        drive = "C" + ":"
+        for path in (
+            drive + bs + "Users" + bs + "alice" + bs + "notes.txt",  # C:\Users\alice
+            drive + bs * 2 + "Users" + bs * 2 + "alice",  # escaped, as in JSON or code
+            drive.lower() + bs + "users" + bs + "Bob",
+        ):
+            hits = sync["scan"]({"roles/developer/x.md": (ACTION + "see " + path + "\n").encode()})
+            self.assertTrue(any("personal Windows path" in h for h in hits), path)
+        clean = sync["scan"]({"roles/developer/x.md": (ACTION + "see " + drive + bs + "Program Files\n").encode()})
+        self.assertFalse(any("Windows" in h for h in clean))
+
+    def test_branch_names_resolve_by_exact_ref_only(self):
+        good = "b" * 40
+        listing = "\n".join([
+            "a" * 40 + "\trefs/heads/backup-main",
+            good + "\trefs/heads/main",
+            "c" * 40 + "\trefs/tags/main",
+        ])
+        self.assertEqual(sync["pick_ref"](listing, "main"), good)
+        self.assertEqual(sync["pick_ref"](listing, "refs/tags/main"), "c" * 40)
+        with self.assertRaises(sync["SyncError"]):
+            sync["pick_ref"]("a" * 40 + "\trefs/heads/backup-main", "main")
+        with self.assertRaises(sync["SyncError"]):
+            sync["pick_ref"]("not-a-sha\trefs/heads/main", "main")
+        with self.assertRaises(sync["SyncError"]):
+            sync["pick_ref"]("", "main")
+
     def test_layout_is_checked(self):
         (self.src / "developer/_system.md").unlink()
         with self.assertRaises(sync["SyncError"]):

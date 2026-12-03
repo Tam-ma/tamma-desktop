@@ -1,8 +1,9 @@
 <!--
   Settings → Agents → Prompts: the prompt each kind of work starts from, by
-  role and action, with where it comes from. Edit writes your own copy on this
-  computer; Reset removes it. A project's own file (in its .tamma folder)
-  outranks both and is edited in the repository.
+  role and action, with where it comes from. With no project picked, Edit
+  writes your own copy on this computer and Reset removes it. With a project
+  picked, both act on that project's edit, which Tamma keeps in its own
+  settings (never in the repository) and which outranks yours.
 -->
 <script lang="ts">
   import { untrack } from "svelte";
@@ -15,12 +16,12 @@
     humanize,
     parseEntry,
     parseLibrary,
-    projectFile,
     replaceEntry,
     roles,
     stageEntries,
     type PromptEntry,
   } from "../../settings/prompts";
+  import type { PromptScope } from "../../ipc/daemon-ops";
 
   const STEPS = "steps";
 
@@ -36,6 +37,10 @@
   let busy = $state(false);
 
   const projects = $derived(daemon.activeProjects.filter((p) => !!p.repoPath));
+  const projectName = $derived(projects.find((p) => p.repoPath === repoPath)?.name ?? repoPath);
+  /** Edits and resets act on the picked project's edit, or on yours. */
+  const scope = $derived<PromptScope>(repoPath ? "project" : "user");
+  const hasOverride = (p: PromptEntry) => (scope === "project" ? p.projectOverride : p.userOverride);
   const shown = $derived(view === STEPS ? stageEntries(prompts) : prompts.filter((p) => p.role === view));
 
   const ROLE_KEYS: Record<string, MessageKey> = {
@@ -92,7 +97,7 @@
     error = null;
     status = null;
     try {
-      const where = repoPath ? { repo_path: repoPath } : {};
+      const where = repoPath ? { repo_path: repoPath, scope } : {};
       const raw =
         op === "config_prompt_set"
           ? await daemon.call({ op, role: p.role, action: p.action, body: draft, ...where })
@@ -100,7 +105,13 @@
       const next = parseEntry(raw);
       if (next) prompts = replaceEntry(prompts, next);
       editing = null;
-      status = i18n.t(op === "config_prompt_set" ? "prompts.saved" : "prompts.resetDone", { name: `${roleName(p.role)} · ${p.action}` });
+      const name = `${roleName(p.role)} · ${p.action}`;
+      status =
+        op === "config_prompt_reset"
+          ? i18n.t("prompts.resetDone", { name })
+          : scope === "project"
+            ? i18n.t("prompts.savedProject", { name, project: projectName })
+            : i18n.t("prompts.saved", { name });
     } catch (e) {
       fail(e);
     } finally {
@@ -132,6 +143,9 @@
       </select>
     </label>
   </div>
+  {#if repoPath}
+    <p class="px-1 text-2xs text-muted" data-testid="prompts-scope">{i18n.t("prompts.projectScope", { project: projectName })}</p>
+  {/if}
 
   {#if loading}
     <p class="px-1 text-xs text-muted" role="status">{i18n.t("prompts.loading")}</p>
@@ -153,13 +167,13 @@
                 class="rounded-full px-2 py-0.5 text-2xs font-medium {p.source === 'builtin' ? 'bg-surface-2 text-muted' : 'bg-accent/15 text-accent'}"
                 data-testid="prompt-source">{i18n.t(SOURCE_KEY[p.source])}</span>
               <button type="button" class="btn btn-sm" disabled={busy} onclick={() => startEdit(p)} data-testid="prompt-edit">{i18n.t("prompts.edit")}</button>
-              {#if p.userOverride}
+              {#if hasOverride(p)}
                 <button type="button" class="btn btn-sm" disabled={busy} onclick={() => void apply(p, "config_prompt_reset")} data-testid="prompt-reset">{i18n.t("prompts.reset")}</button>
               {/if}
             </div>
           </div>
           {#if p.source === "project"}
-            <p class="text-2xs text-muted">{i18n.t("prompts.projectWins")} <code class="font-mono" dir="ltr">{projectFile(p)}</code></p>
+            <p class="text-2xs text-muted">{i18n.t("prompts.projectWins")}</p>
           {/if}
           {#if editing === id(p)}
             <textarea

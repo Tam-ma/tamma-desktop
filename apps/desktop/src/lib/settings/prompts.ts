@@ -1,9 +1,10 @@
 /**
  * Settings → Agents → Prompts: the role+action prompt library (copied from
  * Tamma's online service and pinned to one version), resolved through the
- * config layers. `config.prompts` lists every entry with the layer that
- * answered: built in, the person's own edit (user layer) or a file in the
- * project's `.tamma` folder.
+ * layers Tamma owns. `config.prompts` lists every entry with the layer that
+ * answered: built in, the person's own edit on this computer, or an edit for
+ * one project that Tamma keeps in its own settings. Files a repository
+ * commits are never used for these prompts.
  */
 import type { MessageKey } from "../i18n/catalog.en";
 
@@ -21,10 +22,12 @@ export interface PromptEntry {
   action: string;
   key: string;
   source: PromptSource;
-  layer: string;
   body: string;
   builtinBody: string;
+  /** You edited it on this computer. */
   userOverride: boolean;
+  /** It has an edit for the chosen project (kept by Tamma, not in the repository). */
+  projectOverride: boolean;
   frontMatter: PromptFrontMatter;
   /** Workflow stages that use this prompt (`plan`, `implement`, …). */
   stages: string[];
@@ -52,10 +55,10 @@ interface RawEntry {
   action?: unknown;
   key?: unknown;
   source?: unknown;
-  layer?: unknown;
   body?: unknown;
   builtin_body?: unknown;
   user_override?: unknown;
+  project_override?: unknown;
   front_matter?: RawFrontMatter;
   stages?: unknown;
 }
@@ -73,10 +76,10 @@ export function parseEntry(raw: unknown): PromptEntry | null {
     action,
     key: str(r.key) || `roles/${role}/${action}`,
     source,
-    layer: str(r.layer),
     body: str(r.body),
     builtinBody: str(r.builtin_body),
     userOverride: r.user_override === true,
+    projectOverride: r.project_override === true,
     frontMatter: {
       variables: strs(fm.variables),
       ...(typeof fm.enableTools === "boolean" ? { enableTools: fm.enableTools } : {}),
@@ -132,9 +135,4 @@ export function roles(list: readonly PromptEntry[]): string[] {
 export function humanize(name: string): string {
   const words = name.replace(/^_+/, "").replace(/[_-]+/g, " ").trim();
   return words ? words[0]!.toUpperCase() + words.slice(1) : name;
-}
-
-/** The repository file a project override lives in. */
-export function projectFile(p: Pick<PromptEntry, "role" | "action">): string {
-  return `.tamma/templates/prompts/roles/${p.role}/${p.action}.md`;
 }

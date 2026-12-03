@@ -463,9 +463,13 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         let prompts = threads.clone();
         wf.set_role_prompts(Arc::new(move |repo, role, action| {
             prompts.role_prompt(repo, role, action).map_err(|e| {
+                let code = e
+                    .stable_code()
+                    .unwrap_or(tamma_threads::error::codes::PROMPT_NOT_FOUND)
+                    .to_owned();
                 tamma_workflows::WorkflowError::coded(
                     tamma_core::ErrorCode::Internal,
-                    tamma_threads::error::codes::PROMPT_NOT_FOUND,
+                    &code,
                     e.message,
                 )
             })

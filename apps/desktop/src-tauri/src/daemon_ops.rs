@@ -819,20 +819,25 @@ pub enum DaemonOp {
         #[serde(default)]
         repo_path: Option<String>,
     },
-    /// Writes a role+action prompt override to the user layer.
+    /// Writes a role+action prompt override: `scope` `user` (default, this computer) or
+    /// `project` (with `repo_path`; kept in Tamma's own state, never in the repository).
     ConfigPromptSet {
         role: String,
         action: String,
         body: String,
         #[serde(default)]
         repo_path: Option<String>,
+        #[serde(default)]
+        scope: Option<String>,
     },
-    /// Removes the user-layer override of a role+action prompt.
+    /// Removes the role+action prompt override at `scope` (same meaning as for set).
     ConfigPromptReset {
         role: String,
         action: String,
         #[serde(default)]
         repo_path: Option<String>,
+        #[serde(default)]
+        scope: Option<String>,
     },
     ConfigSetLocal {
         path: String,
@@ -1525,6 +1530,20 @@ fn abs_path(field: &str, v: &str) -> Result<String, CommandError> {
         )));
     }
     Ok(p)
+}
+
+/// Where a prompt edit is kept: `user` (this computer) or `project` (needs a project).
+fn prompt_scope(
+    scope: &Option<String>,
+    repo_path: &Option<String>,
+) -> Result<Option<&'static str>, CommandError> {
+    match scope.as_deref().map(str::trim) {
+        None => Ok(None),
+        Some("user") => Ok(Some("user")),
+        Some("project") if repo_path.is_some() => Ok(Some("project")),
+        Some("project") => Err(bad("scope `project` needs repo_path")),
+        Some(_) => Err(bad("scope must be `user` or `project`")),
+    }
 }
 
 /// A SaaS prompt role or action name (`senior_developer`, `code-review`, `_system`).
@@ -2778,21 +2797,33 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             action,
             body,
             repo_path,
+            scope,
         } => {
             m.insert("role".into(), json!(prompt_name("role", role)?));
             m.insert("action".into(), json!(prompt_name("action", action)?));
             m.insert("body".into(), json!(text("body", body, MAX_CONFIG)?));
             put(&mut m, "repo_path", opt_path("repo_path", repo_path)?);
+            put(
+                &mut m,
+                "scope",
+                prompt_scope(scope, repo_path)?.map(str::to_owned),
+            );
             "config.prompt_set"
         }
         DaemonOp::ConfigPromptReset {
             role,
             action,
             repo_path,
+            scope,
         } => {
             m.insert("role".into(), json!(prompt_name("role", role)?));
             m.insert("action".into(), json!(prompt_name("action", action)?));
             put(&mut m, "repo_path", opt_path("repo_path", repo_path)?);
+            put(
+                &mut m,
+                "scope",
+                prompt_scope(scope, repo_path)?.map(str::to_owned),
+            );
             "config.prompt_reset"
         }
         DaemonOp::ConfigSetLocal {
@@ -4504,10 +4535,23 @@ mod tests {
             json!({"op": "config_prompt_set", "role": "tester", "action": "a/b", "body": "b"}),
             json!({"op": "config_prompt_reset", "role": "tester", "action": ""}),
             json!({"op": "config_prompt_set", "role": "tester", "action": "write-tests", "body": "a\u{0}b"}),
+            json!({"op": "config_prompt_set", "role": "tester", "action": "write-tests", "body": "b", "scope": "repo", "repo_path": "/work/app"}),
+            json!({"op": "config_prompt_set", "role": "tester", "action": "write-tests", "body": "b", "scope": "project"}),
+            json!({"op": "config_prompt_reset", "role": "tester", "action": "write-tests", "scope": "project"}),
         ] {
             let o = op(bad_prompt.clone()).unwrap();
             assert!(plan(&o).is_err(), "{bad_prompt}");
         }
+        let project = op(json!({"op": "config_prompt_reset", "role": "tester", "action": "write-tests", "scope": "project", "repo_path": "/work/app"})).unwrap();
+        let (method, params) = plan(&project).unwrap();
+        assert_eq!(method, "config.prompt_reset");
+        assert_eq!(params["scope"], json!("project"));
+        assert_eq!(params["repo_path"], json!("/work/app"));
+        let user = op(json!({"op": "config_prompt_set", "role": "tester", "action": "write-tests", "body": "b"})).unwrap();
+        assert!(
+            plan(&user).unwrap().1.get("scope").is_none(),
+            "user scope is the default"
+        );
     }
 
     #[test]

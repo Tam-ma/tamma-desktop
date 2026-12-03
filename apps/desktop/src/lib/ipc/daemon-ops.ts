@@ -185,10 +185,12 @@ export type DaemonOp =
   | { op: "config_layers"; repo_path?: string }
   | { op: "config_validate"; content: string; json?: boolean; repo_path?: string }
   | { op: "config_provenance"; path: string; repo_path?: string }
-  // Settings → Agents → Prompts: role+action prompts, their source, edit (your layer) and reset.
+  // Settings → Agents → Prompts: role+action prompts, their source, edit and reset. `scope`
+  // "user" (default) is your edit on this computer; "project" (with repo_path) is an edit for
+  // that project kept in Tamma's own settings, never in the repository.
   | { op: "config_prompts"; repo_path?: string }
-  | { op: "config_prompt_set"; role: string; action: string; body: string; repo_path?: string }
-  | { op: "config_prompt_reset"; role: string; action: string; repo_path?: string }
+  | { op: "config_prompt_set"; role: string; action: string; body: string; repo_path?: string; scope?: PromptScope }
+  | { op: "config_prompt_reset"; role: string; action: string; repo_path?: string; scope?: PromptScope }
   | { op: "config_set_local"; path: string; value: boolean | number | string | import("../config/studio").StudioConfig | DecisionPointPolicyWire; repo_path?: string; scope?: string; expected_generation?: number }
   | { op: "import_legacy"; archive_path: string; dry_run?: boolean }
   | { op: "import_status"; import_id?: string }
@@ -285,6 +287,9 @@ export type DaemonOp =
 export type ProviderCredentialWire = { source: "inline"; value: string } | { source: "env"; var: string };
 
 export type ApprovalDecisionWire = "allow_once" | "deny";
+
+/** Where a prompt edit is kept: your edit on this computer, or one project's (in Tamma's settings). */
+export type PromptScope = "user" | "project";
 
 export type ComputerUseAction = "inspect" | "capture" | "press" | "set_value" | "pointer" | "key" | "scroll";
 

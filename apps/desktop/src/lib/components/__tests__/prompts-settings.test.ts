@@ -1,7 +1,8 @@
 /**
  * Settings → Agents → Prompts: every workflow step's role+action prompt with
- * where it comes from (built in, your edit, this project), edit (writes your
- * layer) and reset (removes your edit).
+ * where it comes from (built in, your edit, this project), edit and reset.
+ * With no project picked they act on your edit; with one picked, on that
+ * project's edit, which Tamma keeps in its own settings (never the repository).
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -91,6 +92,34 @@ describe("Settings → Agents → Prompts", () => {
     expect(within(row(panel, "developer/implement-fix")).queryByTestId("prompt-reset")).toBeNull();
   });
 
+  it("with a project picked, edits and resets that project's edit kept by Tamma", async () => {
+    const panel = await openPrompts();
+    const project = daemon.activeProjects[0];
+    if (!project) throw new Error("no demo project");
+    project.repoPath = "/work/demo-repo";
+    const select = within(panel).getByTestId("prompts-project") as HTMLSelectElement;
+    await waitFor(() => expect([...select.options].map((o) => o.value)).toContain("/work/demo-repo"));
+    await fireEvent.change(select, { target: { value: "/work/demo-repo" } });
+    await waitFor(() => expect(within(panel).getByTestId("prompts-scope")).toHaveTextContent(`Edits and resets apply to ${project.name} only.`));
+    const call = vi.spyOn(daemon, "call");
+
+    let r = row(panel, "tester/write-tests");
+    await fireEvent.click(within(r).getByTestId("prompt-edit"));
+    await fireEvent.input(within(r).getByTestId("prompt-editor"), { target: { value: "Project tests for {{role}}." } });
+    await fireEvent.click(within(r).getByTestId("prompt-save"));
+    expect(call).toHaveBeenCalledWith({ op: "config_prompt_set", role: "tester", action: "write-tests", body: "Project tests for {{role}}.", repo_path: "/work/demo-repo", scope: "project" });
+    await waitFor(() => expect(row(panel, "tester/write-tests")).toHaveAttribute("data-source", "project"));
+    r = row(panel, "tester/write-tests");
+    expect(within(r).getByTestId("prompt-source")).toHaveTextContent("This project");
+    expect(r).toHaveTextContent("This project has its own edit, kept by Tamma (not in the repository).");
+    expect(r).not.toHaveTextContent(".tamma");
+
+    await fireEvent.click(within(r).getByTestId("prompt-reset"));
+    expect(call).toHaveBeenCalledWith({ op: "config_prompt_reset", role: "tester", action: "write-tests", repo_path: "/work/demo-repo", scope: "project" });
+    await waitFor(() => expect(row(panel, "tester/write-tests")).toHaveAttribute("data-source", "builtin"));
+    expect(within(row(panel, "tester/write-tests")).queryByTestId("prompt-reset")).toBeNull();
+  });
+
   it("shows a role's other prompts, including its system prompt", async () => {
     const panel = await openPrompts();
     await fireEvent.change(within(panel).getByTestId("prompts-view"), { target: { value: "developer" } });
@@ -103,13 +132,14 @@ describe("prompt library helpers", () => {
     const lib = parseLibrary({
       commit: "abc",
       prompts: [
-        { role: "tester", action: "write-tests", source: "project", layer: "repo", body: "b", builtin_body: "a", user_override: false, front_matter: { variables: ["role"], maxTokens: 8192 }, stages: ["test"] },
+        { role: "tester", action: "write-tests", source: "project", body: "b", builtin_body: "a", user_override: false, project_override: true, front_matter: { variables: ["role"], maxTokens: 8192 }, stages: ["test"] },
         { role: "architect", action: "plan-system-design", source: "builtin", body: "a", stages: ["plan"] },
         { role: "x", action: "y", source: "elsewhere" },
       ],
     });
     expect(lib.prompts).toHaveLength(2);
-    expect(lib.prompts[0]).toMatchObject({ source: "project", frontMatter: { maxTokens: 8192 } });
+    expect(lib.prompts[0]).toMatchObject({ source: "project", projectOverride: true, userOverride: false, frontMatter: { maxTokens: 8192 } });
+    expect(lib.prompts[1]).toMatchObject({ projectOverride: false });
     expect(stageEntries(lib.prompts).map((p) => p.action)).toEqual(["plan-system-design", "write-tests"]);
     expect(humanize("senior_developer")).toBe("Senior developer");
     expect(humanize("_system")).toBe("System");
