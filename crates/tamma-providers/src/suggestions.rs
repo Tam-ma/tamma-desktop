@@ -335,7 +335,7 @@ pub fn suggest(
             order.retain(|&i| !is_developer(pricing, dev, cands[i].account, &cands[i].model));
             let author = [Author {
                 account: dev.account,
-                model: dev.model.to_owned(),
+                model: canonical(pricing, dev.account, dev.model),
             }];
             let same_account = |a: &ProviderInstance| {
                 a.instance_id.fold_key() == dev.account.instance_id.fold_key()
@@ -343,7 +343,7 @@ pub fn suggest(
             order.sort_by_key(|&i| {
                 let c = &cands[i];
                 (
-                    class_of(c.account, &c.model, &author),
+                    class_of(c.account, &c.resolved, &author),
                     same_account(c.account),
                 )
             });
@@ -411,7 +411,7 @@ fn reviewer_fallback(
 ) -> Suggestion {
     let author = [Author {
         account: dev.account,
-        model: dev.model.to_owned(),
+        model: canonical(pricing, dev.account, dev.model),
     }];
     let mut order: Vec<(usize, &ProviderInstance)> = accounts.iter().enumerate().collect();
     if order
@@ -422,7 +422,7 @@ fn reviewer_fallback(
     }
     order.sort_by_key(|&(rank, a)| {
         (
-            class_of(a, "", &author),
+            class_of(a, &canonical(pricing, a, ""), &author),
             a.instance_id.fold_key() == dev.account.instance_id.fold_key(),
             rank,
         )
@@ -600,6 +600,50 @@ mod tests {
             None,
         );
         assert_eq!(pairs(&out["reviewer"]), [("claude", "")]);
+    }
+
+    /// A developer on its default model is compared as that model: a different model on its
+    /// account goes before the same model on another account, in the list and the fallback.
+    #[test]
+    fn a_developer_on_its_default_model_is_compared_as_that_model() {
+        let accounts = [
+            account("claude-1", "claude", &["opus", "fable"], Some("opus")),
+            account("claude-2", "claude", &["opus"], None),
+        ];
+        let saved = Developer {
+            account: &accounts[0],
+            model: "",
+        };
+        let out = suggest(
+            SuggestionTable::shipped(),
+            &accounts,
+            &Pricing::shipped(),
+            Some(saved),
+        );
+        let reviewer = pairs(&out["reviewer"]);
+        assert_eq!(reviewer[0], ("claude-1", "fable"), "{reviewer:?}");
+        assert!(out["reviewer"].family.is_some());
+
+        let defaults = [
+            account("claude-1", "claude", &[], Some("opus")),
+            account("claude-2", "claude", &[], Some("opus")),
+            account("claude-3", "claude", &[], Some("fable")),
+        ];
+        let saved = Developer {
+            account: &defaults[0],
+            model: "",
+        };
+        let out = suggest(
+            SuggestionTable::shipped(),
+            &defaults,
+            &Pricing::shipped(),
+            Some(saved),
+        );
+        assert_eq!(
+            pairs(&out["reviewer"]),
+            [("claude-3", ""), ("claude-2", "")],
+            "a different default before the same one"
+        );
     }
 
     /// An alias of the saved developer's model is the same model: it never reviews.
