@@ -371,14 +371,6 @@ pub struct RequirementsSource {
     pub origin: String,
 }
 
-/// The thread, request and origin a work run's requirements ran with.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RequirementsSource {
-    pub thread_id: String,
-    pub request_id: String,
-    pub origin: String,
-}
-
 /// What the work run of an accepted server requirements run starts next on the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequirementsHandoff {
