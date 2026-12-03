@@ -37,6 +37,7 @@
   }
 
   function open(run: RequirementsRun): void {
+    requirements.focusRun = run.runId;
     daemon.selectProject(run.projectId);
     ui.closeView();
   }

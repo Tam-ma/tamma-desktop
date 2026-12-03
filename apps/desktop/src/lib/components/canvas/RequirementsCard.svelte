@@ -24,6 +24,11 @@
   const approving = $derived(wait !== null && wait.kind === "plan_decision");
   const offers = $derived(new Set(wait?.options.map((o) => o.id) ?? []));
   const held = $derived(detail?.heldMessages ?? []);
+  const active = $derived(run.status === "active");
+  // The document on screen is the one this approval is about (a change rewrites it).
+  const documentReady = $derived(approving && wait !== null && detail?.wait?.waitId === wait.waitId && !!detail.document);
+  let section = $state<HTMLElement | null>(null);
+  let routing = $state<string | null>(null);
 
   let answers = $state<Record<string, string>>({});
   let note = $state("");
@@ -31,10 +36,10 @@
   let changing = $state(false);
   let sending = $state<string | null>(null);
 
-  // A new wait starts with empty answers.
+  // A new wait (or another run) starts with empty answers.
   let lastWait = "";
   $effect(() => {
-    const id = wait?.waitId ?? "";
+    const id = `${run.runId}:${wait?.waitId ?? ""}`;
     if (id !== lastWait) {
       lastWait = id;
       answers = {};
@@ -44,11 +49,36 @@
     }
   });
 
+  // Read the run's questions and document once per wait (and again when it moves on).
+  let loaded = "";
   $effect(() => {
-    if (!detail) void requirements.load(run.runId);
+    const key = `${run.runId}:${run.wait?.waitId ?? ""}:${run.status}:${run.heldCount}`;
+    if (key !== loaded) {
+      loaded = key;
+      void requirements.load(run.runId);
+    }
   });
 
+  // Opened from the sidebar: bring this card into view.
+  $effect(() => {
+    if (requirements.focusRun === run.runId && section) {
+      section.scrollIntoView?.({ block: "nearest" });
+      requirements.focusRun = null;
+    }
+  });
+
+  async function route(messageId: string, to: "answer" | "new_request"): Promise<void> {
+    if (routing) return;
+    routing = messageId;
+    try {
+      await requirements.route(run.runId, messageId, to);
+    } finally {
+      routing = null;
+    }
+  }
+
   const status = $derived.by(() => {
+    if (!active) return i18n.t(`requirements.status.ended.${run.status === "completed" || run.status === "cancelled" || run.status === "escalated" ? run.status : "halted"}` as MessageKey);
     if (run.waitingForYou && run.stage === "ask") return i18n.t("requirements.status.ask", { round: Math.max(1, run.round) });
     if (run.waitingForYou && run.stage === "approve") return i18n.t("requirements.status.approve");
     return i18n.t("requirements.status.working", { stage: i18n.t(`requirements.stage.${run.stage}` as MessageKey) });
@@ -70,11 +100,13 @@
   const canAnswer = $derived(Object.values(answers).some((a) => a.trim().length > 0) || note.trim().length > 0);
 </script>
 
-<section class="my-1.5 rounded-lg border border-accent/40 bg-surface-2 px-3 py-2 text-xs" aria-labelledby="{uid}-status" data-testid="requirements-card" data-run={run.runId}>
+<section bind:this={section} class="my-1.5 rounded-lg border border-accent/40 bg-surface-2 px-3 py-2 text-xs" aria-labelledby="{uid}-status" data-testid="requirements-card" data-run={run.runId}>
   <div class="flex min-w-0 items-center gap-2">
     <Icon name="tasks" size={13} class="shrink-0 text-accent" />
     <p id="{uid}-status" class="min-w-0 flex-1 font-medium" role="status" data-testid="requirements-status">{status}</p>
-    <button type="button" class="btn btn-sm" aria-label={i18n.t("requirements.cancelLabel")} disabled={sending !== null} onclick={() => void requirements.cancel(run.runId)} data-testid="requirements-cancel">{i18n.t("requirements.cancel")}</button>
+    {#if active}
+      <button type="button" class="btn btn-sm" aria-label={i18n.t("requirements.cancelLabel")} disabled={sending !== null} onclick={() => void requirements.cancel(run.runId)} data-testid="requirements-cancel">{i18n.t("requirements.cancel")}</button>
+    {/if}
   </div>
   {#if run.lastError}
     <p class="mt-1 text-2xs text-faint" data-testid="requirements-retrying">{i18n.t("requirements.status.error", { message: run.lastError })}</p>
@@ -126,7 +158,9 @@
     {#if detail?.assumptionReason}
       <p class="mt-1 text-2xs text-warn" data-testid="requirements-assumed">{i18n.t("requirements.assumed")}</p>
     {/if}
-    {#if detail?.document}
+    {#if !documentReady}
+      <p class="mt-1.5 text-2xs text-faint" role="status" data-testid="requirements-document-loading">{i18n.t("requirements.document.loading")}</p>
+    {:else if detail?.document}
       <pre class="mt-1.5 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-control bg-surface px-2 py-1.5 font-sans text-xs text-fg select-text" data-testid="requirements-document">{detail.document}</pre>
     {/if}
     {#if changing}
@@ -134,22 +168,24 @@
       <textarea id="{uid}-change" class="field mt-1 min-h-10 w-full text-xs" maxlength={MAX_REQUIREMENTS_ANSWER} bind:value={change} disabled={sending !== null} data-testid="requirements-change-text"></textarea>
     {/if}
     <div class="mt-2 flex flex-wrap items-center gap-2">
-      <button type="button" class="btn btn-sm btn-primary" disabled={sending !== null} onclick={() => void send("approve")} data-testid="requirements-approve">{sending === "approve" ? i18n.t("requirements.sending") : i18n.t("requirements.approve")}</button>
+      <button type="button" class="btn btn-sm btn-primary" disabled={sending !== null || !documentReady} onclick={() => void send("approve")} data-testid="requirements-approve">{sending === "approve" ? i18n.t("requirements.sending") : i18n.t("requirements.approve")}</button>
       {#if changing}
         <button type="button" class="btn btn-sm" disabled={sending !== null || change.trim().length === 0} onclick={() => void send("change")} data-testid="requirements-send-change">{i18n.t("requirements.sendChange")}</button>
       {:else}
-        <button type="button" class="btn btn-sm" disabled={sending !== null} onclick={() => (changing = true)} data-testid="requirements-change">{i18n.t("requirements.change")}</button>
+        <button type="button" class="btn btn-sm" disabled={sending !== null || !documentReady} onclick={() => (changing = true)} data-testid="requirements-change">{i18n.t("requirements.change")}</button>
       {/if}
     </div>
   {/if}
 
   {#each held as m (m.messageId)}
     <div class="mt-2 rounded-control border border-line px-2 py-1.5" role="group" aria-labelledby="{uid}-route-{m.messageId}" data-testid="requirements-route" data-message={m.messageId}>
-      <p id="{uid}-route-{m.messageId}" class="font-medium">{i18n.t("requirements.route.title")}</p>
+      <p id="{uid}-route-{m.messageId}" class="font-medium">{i18n.t(active ? "requirements.route.title" : "requirements.route.endedTitle")}</p>
       <p class="mt-1 line-clamp-3 whitespace-pre-wrap break-words text-muted select-text">{m.text}</p>
       <div class="mt-1.5 flex flex-wrap gap-2">
-        <button type="button" class="btn btn-sm btn-primary" aria-label={i18n.t("requirements.route.answerLabel", { message: m.text.slice(0, 80) })} onclick={() => void requirements.route(run.runId, m.messageId, "answer")} data-testid="requirements-route-answer">{i18n.t("requirements.route.answer")}</button>
-        <button type="button" class="btn btn-sm" aria-label={i18n.t("requirements.route.newRequestLabel", { message: m.text.slice(0, 80) })} onclick={() => void requirements.route(run.runId, m.messageId, "new_request")} data-testid="requirements-route-new">{i18n.t("requirements.route.newRequest")}</button>
+        {#if active}
+          <button type="button" class="btn btn-sm btn-primary" aria-label={i18n.t("requirements.route.answerLabel", { message: m.text.slice(0, 80) })} disabled={routing !== null} onclick={() => void route(m.messageId, "answer")} data-testid="requirements-route-answer">{i18n.t("requirements.route.answer")}</button>
+        {/if}
+        <button type="button" class="btn btn-sm" aria-label={i18n.t("requirements.route.newRequestLabel", { message: m.text.slice(0, 80) })} disabled={routing !== null} onclick={() => void route(m.messageId, "new_request")} data-testid="requirements-route-new">{routing === m.messageId ? i18n.t("requirements.sending") : i18n.t("requirements.route.newRequest")}</button>
       </div>
     </div>
   {/each}

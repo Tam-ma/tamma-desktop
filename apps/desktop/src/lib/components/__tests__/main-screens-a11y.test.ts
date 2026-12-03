@@ -18,6 +18,7 @@ import { en } from "../../i18n/catalog.en";
 import { i18n } from "../../i18n/i18n.svelte";
 import type { ChromePlatform, WindowController } from "../../shell/window-chrome.svelte";
 import { SETTINGS_SECTIONS } from "../../settings/pages";
+import { requirements } from "../../requirements/requirements.svelte";
 import { daemon } from "../../stores/daemon.svelte";
 import { ui } from "../../stores/ui.svelte";
 import { WELCOME_STEPS } from "../../welcome/discovery";
@@ -80,6 +81,8 @@ describe("main screens: every interactive control is named and tagged", () => {
     ui.closeView();
     i18n.setLocale("en");
     daemon.retry = null;
+    // Each render talks to a fresh demo daemon.
+    requirements.reset();
   });
   afterEach(() => cleanup());
 
@@ -265,6 +268,11 @@ describe("main screens: every interactive control is named and tagged", () => {
       expect(within(card).getByTestId("requirements-approve")).toHaveAccessibleName(catalog["requirements.approve"]);
       expect(within(card).getByTestId("requirements-change")).toHaveAccessibleName(catalog["requirements.change"]);
       expect(report(`requirements document (${locale})`, card)).toEqual([]);
+      // The change form, opened.
+      await user.click(within(card).getByTestId("requirements-change"));
+      expect(within(card).getByTestId("requirements-change-text")).toHaveAccessibleName(catalog["requirements.changeLabel"]);
+      expect(within(card).getByTestId("requirements-send-change")).toHaveAccessibleName(catalog["requirements.sendChange"]);
+      expect(report(`requirements change (${locale})`, card)).toEqual([]);
     } finally {
       i18n.setLocale("en");
       i18n.setExperimental([]);

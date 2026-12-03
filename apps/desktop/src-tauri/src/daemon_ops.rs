@@ -4074,7 +4074,9 @@ pub async fn daemon_call(
                 code: "DAEMON.NOT_CONNECTED".into(),
                 message: "Tamma isn't connected".into(),
             })?;
-            let result = if method == "orc.chat" {
+            // A chat turn (and a held message routed as a new request, which runs one) can
+            // take minutes.
+            let result = if method == "orc.chat" || method == "requirements.route" {
                 client
                     .call_with_timeout(method, params, std::time::Duration::from_secs(3600))
                     .await

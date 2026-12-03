@@ -69,8 +69,16 @@
 
   // Requirements runs survive a restart in tammad: on connecting, pick every open run up where
   // it stopped (tammad reconciles with Tamma AI) so the sidebar lists them.
+  // A restart of tammad (a new pid or store) is a new instance: resume again.
+  const daemonInstance = $derived.by(() => {
+    if (daemon.connection.phase !== "connected") return "";
+    const live = daemon.state.live;
+    if (live && live.state !== "connected") return "";
+    return `${live?.daemon?.storeId ?? "local"}:${live?.daemon?.pid ?? ""}`;
+  });
   $effect(() => {
-    if (daemon.connection.phase === "connected") untrack(() => void requirements.connected());
+    const instance = daemonInstance;
+    if (instance) untrack(() => void requirements.connected(instance));
   });
 
   // After an upgrade set up new kinds of work from the person's choices, say so once.

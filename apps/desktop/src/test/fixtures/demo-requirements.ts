@@ -90,6 +90,7 @@ export class DemoRequirements {
       ...this.run,
       name: "Gathering requirements",
       waiting_for_you: this.run.status === "active" && human,
+      held_count: this.held.length,
       title: "Export invoices",
       work_definition_id: "adl.plan",
     };
@@ -107,7 +108,8 @@ export class DemoRequirements {
     switch (op.op) {
       case "requirements_list":
       case "requirements_resume": {
-        const runs = (op.op === "requirements_list" && op.open_only === false) || this.open() ? [this.view()] : [];
+        const listed = (op.op === "requirements_list" && op.open_only === false) || this.open() || this.held.length > 0;
+        const runs = listed ? [this.view()] : [];
         return { runs: op.project_id && op.project_id !== this.run.project_id ? [] : runs };
       }
       case "requirements_get":

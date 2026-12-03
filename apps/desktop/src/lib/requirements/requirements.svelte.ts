@@ -17,6 +17,17 @@ export const MAX_REQUIREMENTS_ANSWER = 8000;
 
 const ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
+/** Keeps the first item per key (ids and suggestions arrive from a model; repeats would break keyed lists). */
+function uniqueBy<T>(items: T[], key: (item: T) => string): T[] {
+  const seen = new Set<string>();
+  return items.filter((item) => {
+    const k = key(item);
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+
 export type RequirementsStage = "assess" | "ask" | "incorporate" | "write" | "approve";
 const STAGES = new Set<string>(["assess", "ask", "incorporate", "write", "approve"]);
 
@@ -51,6 +62,8 @@ export interface RequirementsRun {
   title: string | null;
   origin: string;
   lastError: string | null;
+  /** Chat messages held for the person to route; an ended run stays listed while any remain. */
+  heldCount: number;
   startedAtMs: number;
   updatedAtMs: number;
 }
@@ -78,27 +91,28 @@ function normalizeWait(v: unknown): RequirementsWait | null {
     stageId: s(o["stage_id"]),
     kind: s(o["kind"]) === "plan_decision" ? "plan_decision" : "question",
     question: s(o["question"]).slice(0, 1000),
-    options: arr(o["options"])
-      .map((x) => ({ id: s(obj(x)["id"]), label: s(obj(x)["label"]).slice(0, 128) }))
-      .filter((x) => ID_RE.test(x.id))
-      .slice(0, 8),
+    options: uniqueBy(
+      arr(o["options"])
+        .map((x) => ({ id: s(obj(x)["id"]), label: s(obj(x)["label"]).slice(0, 128) }))
+        .filter((x) => ID_RE.test(x.id)),
+      (x) => x.id,
+    ).slice(0, 8),
     questions: normalizeQuestions(o["questions"]),
     expiresAtMs: nOrNull(o["expires_at_ms"]),
   };
 }
 
 function normalizeQuestions(v: unknown): RequirementsQuestion[] {
-  return arr(v)
+  const questions = arr(v)
     .map((x) => {
       const q = obj(x);
-      return {
-        id: s(q["id"]),
-        text: s(q["text"]).slice(0, 1000),
-        options: arr(q["options"]).map((o) => s(o).slice(0, 256)).filter((o) => o.length > 0).slice(0, 8),
-      };
+      const options = arr(q["options"])
+        .map((o) => s(o).trim().slice(0, 256))
+        .filter((o) => o.length > 0);
+      return { id: s(q["id"]), text: s(q["text"]).slice(0, 1000), options: uniqueBy(options, (o) => o).slice(0, 8) };
     })
-    .filter((q) => ID_RE.test(q.id) && q.text.length > 0)
-    .slice(0, 8);
+    .filter((q) => ID_RE.test(q.id) && q.text.length > 0);
+  return uniqueBy(questions, (q) => q.id).slice(0, 8);
 }
 
 export function normalizeRun(v: unknown): RequirementsRun | null {
@@ -121,6 +135,7 @@ export function normalizeRun(v: unknown): RequirementsRun | null {
     title: title ? title.slice(0, 200) : null,
     origin: s(o["origin"], "chat"),
     lastError: sOrNull(o["last_error"]),
+    heldCount: n(o["held_count"]),
     startedAtMs: n(o["started_at_ms"]),
     updatedAtMs: n(o["updated_at_ms"]),
   };
@@ -150,9 +165,12 @@ export function normalizeDetail(v: unknown): RequirementsDetail | null {
     }),
     document: sOrNull(o["document"]),
     assumptionReason: sOrNull(o["assumption_reason"]),
-    heldMessages: arr(o["held_messages"])
-      .map((m) => ({ messageId: s(obj(m)["message_id"]), text: s(obj(m)["text"]).slice(0, MAX_REQUIREMENTS_ANSWER) }))
-      .filter((m) => ID_RE.test(m.messageId)),
+    heldMessages: uniqueBy(
+      arr(o["held_messages"])
+        .map((m) => ({ messageId: s(obj(m)["message_id"]), text: s(obj(m)["text"]).slice(0, MAX_REQUIREMENTS_ANSWER) }))
+        .filter((m) => ID_RE.test(m.messageId)),
+      (m) => m.messageId,
+    ),
   };
 }
 
@@ -165,34 +183,47 @@ class RequirementsStore {
   details = $state<Record<string, RequirementsDetail>>({});
   /** The last refusal, in plain words. */
   error = $state<string | null>(null);
+  /** The run the person opened from the sidebar (its card is brought into view). */
+  focusRun = $state<string | null>(null);
+  /** The tammad instance runs were last resumed on; empty until connected. */
+  instance = $state("");
   private resumed = new Set<string>();
+  /** Newest list and detail reads: an older answer never overwrites a newer one. */
+  private listSeq = 0;
+  private detailSeq = new Map<string, number>();
 
   private async call(op: DaemonOp): Promise<unknown> {
     return daemon.request("daemon_call", { op });
   }
 
-  /** The open run of a project's thread, if any. */
-  forProject(projectId: string | null): RequirementsRun | null {
-    if (!projectId) return null;
-    return this.runs.find((r) => r.projectId === projectId && r.threadId === `orc:${projectId}`) ?? null;
+  /** The runs a project's thread shows: open ones, and ended ones still holding a message. */
+  inProject(projectId: string | null): RequirementsRun[] {
+    if (!projectId) return [];
+    return this.runs.filter((r) => r.projectId === projectId && r.threadId === `orc:${projectId}` && (r.status === "active" || r.heldCount > 0));
   }
 
   /** Reloads the open runs and the details already shown. */
   async refresh(): Promise<void> {
+    const seq = ++this.listSeq;
+    let runs: RequirementsRun[];
     try {
-      this.runs = normalizeRuns(await this.call({ op: "requirements_list", open_only: true }));
+      runs = normalizeRuns(await this.call({ op: "requirements_list", open_only: true }));
     } catch {
       return;
     }
+    if (seq !== this.listSeq) return;
+    this.runs = runs;
     const shown = new Set([...Object.keys(this.details), ...this.runs.map((r) => r.runId)]);
     await Promise.all([...shown].map((id) => this.load(id)));
   }
 
   /** Loads one run's questions, answers and document. */
   async load(runId: string): Promise<RequirementsDetail | null> {
+    const seq = (this.detailSeq.get(runId) ?? 0) + 1;
+    this.detailSeq.set(runId, seq);
     try {
       const detail = normalizeDetail(await this.call({ op: "requirements_get", run_id: runId }));
-      if (detail) this.details = { ...this.details, [runId]: detail };
+      if (detail && this.detailSeq.get(runId) === seq) this.details = { ...this.details, [runId]: detail };
       return detail;
     } catch {
       return null;
@@ -218,8 +249,13 @@ class RequirementsStore {
     await this.refresh();
   }
 
-  /** On every (re)connection to tammad: threads resume again, then every open run is picked up. */
-  async connected(): Promise<void> {
+  /**
+   * On connecting to a tammad instance (`instance` names it; a restart of tammad is a new one):
+   * every open run is picked up, and each thread resumes again when shown.
+   */
+  async connected(instance: string): Promise<void> {
+    if (instance === this.instance) return;
+    this.instance = instance;
     this.resumed.clear();
     await this.resume();
   }
@@ -288,7 +324,11 @@ class RequirementsStore {
     this.runs = [];
     this.details = {};
     this.error = null;
+    this.focusRun = null;
+    this.instance = "";
     this.resumed.clear();
+    this.listSeq = 0;
+    this.detailSeq.clear();
   }
 }
 

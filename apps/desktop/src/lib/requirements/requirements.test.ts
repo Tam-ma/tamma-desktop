@@ -4,6 +4,7 @@ import type { StoredEvent } from "../ipc/types";
 import { applyStoredEvents } from "../stores/projection";
 import { daemon } from "../stores/daemon.svelte";
 import { initialDaemonState, type Effect } from "../stores/reducer";
+import { en } from "../i18n/catalog.en";
 import { normalizeDetail, normalizeRun, normalizeRuns, requirements } from "./requirements.svelte";
 
 const waiting = {
@@ -43,6 +44,19 @@ describe("requirements payloads", () => {
     expect(run.wait?.waitId).toBe("w-ask-2");
     expect(run.wait?.options.map((o) => o.id)).toEqual(["answer", "proceed"]);
     expect(run.wait?.questions).toEqual([{ id: "q-1", text: "Who can export?", options: ["Admins", "Everyone"] }]);
+  });
+
+  it("drops repeated question ids, suggestions and held messages (keyed lists need unique keys)", () => {
+    const d = normalizeDetail({
+      ...waiting,
+      wait: { ...waiting.wait, questions: [
+        { id: "q-1", text: "Who?", options: ["Admins", " Admins ", "Everyone", "Admins"] },
+        { id: "q-1", text: "Again?" },
+      ] },
+      held_messages: [{ message_id: "m-1", text: "a" }, { message_id: "m-1", text: "b" }],
+    })!;
+    expect(d.wait?.questions).toEqual([{ id: "q-1", text: "Who?", options: ["Admins", "Everyone"] }]);
+    expect(d.heldMessages).toEqual([{ messageId: "m-1", text: "a" }]);
   });
 
   it("refuses rows without ids and falls back on unknown stages", () => {
@@ -92,16 +106,44 @@ describe("requirements store", () => {
     return sent;
   }
 
-  it("resumes a thread once, and again after a reconnection", async () => {
+  it("resumes each thread once per tammad instance, and again after tammad restarts", async () => {
     const sent = fake();
+    await requirements.connected("store-1:100");
     await requirements.resume("shop");
     await requirements.resume("shop");
-    expect(sent.filter((o) => o.op === "requirements_resume")).toEqual([{ op: "requirements_resume", project_id: "shop", thread_id: "orc:shop" }]);
-    expect(requirements.forProject("shop")?.runId).toBe("req-1");
-    expect(requirements.forProject("other")).toBeNull();
-    await requirements.connected();
+    await requirements.connected("store-1:100");
+    const resumes = () => sent.filter((o) => o.op === "requirements_resume");
+    expect(resumes()).toEqual([{ op: "requirements_resume" }, { op: "requirements_resume", project_id: "shop", thread_id: "orc:shop" }]);
+    expect(requirements.inProject("shop").map((r) => r.runId)).toEqual(["req-1"]);
+    expect(requirements.inProject("other")).toEqual([]);
+    // A restarted tammad (new pid) is a new instance.
+    await requirements.connected("store-1:200");
     await requirements.resume("shop");
-    expect(sent.filter((o) => o.op === "requirements_resume")).toHaveLength(3);
+    expect(resumes()).toHaveLength(4);
+  });
+
+  it("an older list answer never overwrites a newer one", async () => {
+    const replies: ((v: unknown) => void)[] = [];
+    vi.spyOn(daemon, "request").mockImplementation((async (_c: string, args: { op: DaemonOp }) => {
+      if (args.op.op === "requirements_list") return new Promise((resolve) => replies.push(resolve));
+      return { ...waiting, questions: [], answers: [], held_messages: [] };
+    }) as never);
+    const older = requirements.refresh();
+    const newer = requirements.refresh();
+    replies[1]!({ runs: [] });
+    await newer;
+    replies[0]!({ runs: [waiting] });
+    await older;
+    expect(requirements.runs).toEqual([]);
+  });
+
+  it("keeps an ended run that still holds a message, and lists only open ones in the sidebar sense", async () => {
+    vi.spyOn(daemon, "request").mockImplementation((async (_c: string, args: { op: DaemonOp }) => {
+      if (args.op.op === "requirements_list") return { runs: [{ ...waiting, status: "completed", waiting_for_you: false, wait: null, held_count: 1 }, { ...waiting, run_id: "req-9", status: "cancelled", held_count: 0 }] };
+      return { ...waiting, questions: [], answers: [], held_messages: [] };
+    }) as never);
+    await requirements.refresh();
+    expect(requirements.inProject("shop").map((r) => r.runId)).toEqual(["req-1"]);
   });
 
   it("sends trimmed answers with a command id, and nothing empty", async () => {
@@ -141,18 +183,16 @@ describe("requirements projection", () => {
     applyStoredEvents(
       s,
       [
-        ev("REQUIREMENTS.RUN.WAITING", { projectId: "shop", runId: "req-1", waitId: "w-1", kind: "question", questions: 2 }, "1"),
-        ev("ORC.MESSAGE.SUBMITTED", { projectId: "shop", author: "you", requirementsRunId: "req-1" }, "2"),
-        ev("ORC.MESSAGE.SUBMITTED", { projectId: "shop", author: "you", text: "A new request" }, "3"),
+        ev("REQUIREMENTS.RUN.STARTED", { projectId: "shop", runId: "req-1" }, "1"),
+        ev("REQUIREMENTS.RUN.WAITING", { projectId: "shop", runId: "req-1", waitId: "w-1", kind: "question", questions: 2 }, "2"),
+        ev("ORC.MESSAGE.SUBMITTED", { projectId: "shop", author: "you", requirementsRunId: "req-1" }, "3"),
+        ev("ORC.MESSAGE.SUBMITTED", { projectId: "shop", author: "you", text: "A new request" }, "4"),
       ],
       false,
       fx,
     );
-    expect(fx.filter((e) => e.type === "requirements.refresh")).toEqual([
-      { type: "requirements.refresh", projectId: "shop" },
-      { type: "requirements.refresh", projectId: "shop" },
-    ]);
+    expect(fx.filter((e) => e.type === "requirements.refresh")).toHaveLength(3);
     const texts = (s.threads["shop"] ?? []).map((m) => (m.kind === "message" ? m.text : m.kind));
-    expect(texts).toEqual(["Answer sent to Tamma's questions", "A new request"]);
+    expect(texts).toEqual([en["requirements.thread.sentAnswer"], "A new request"]);
   });
 });

@@ -14,11 +14,12 @@
   const stream = $derived(projectId ? daemon.chatStreams[projectId] : null);
   const streamItems = $derived(projectId && stream ? streamToOrcItems(projectId, stream) : []);
   const items = $derived(streamItems.length ? [...daemon.activeThread, ...streamItems] : daemon.activeThread);
-  const gathering = $derived(requirements.forProject(projectId));
+  const gathering = $derived(requirements.inProject(projectId));
 
-  // Opening a thread picks up its requirements run where it stopped (once per thread).
+  // Opening a thread picks up its requirements runs where they stopped (once per thread and
+  // tammad instance).
   $effect(() => {
-    if (projectId && daemon.connection.phase === "connected") void requirements.resume(projectId);
+    if (projectId && requirements.instance) void requirements.resume(projectId);
   });
 </script>
 
@@ -46,7 +47,9 @@
     </VirtualStream>
   {/if}
   <div class="thread-col max-h-[45%] shrink-0 overflow-auto">
-    {#if gathering}<RequirementsCard run={gathering} />{/if}
+    {#each gathering as run (run.runId)}
+      <RequirementsCard {run} />
+    {/each}
     <Approvals projectId={daemon.chatProjectId} />
   </div>
   <Composer />

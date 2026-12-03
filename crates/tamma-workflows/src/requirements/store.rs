@@ -259,6 +259,27 @@ pub(crate) fn list(
     Ok(rows)
 }
 
+/// Ended runs that still hold a chat message the person has not said where to send.
+pub(crate) fn ended_with_held(
+    conn: &Connection,
+    project_id: Option<&str>,
+    limit: usize,
+) -> Result<Vec<RequirementsRunRow>> {
+    let mut stmt = conn.prepare(&format!(
+        "{SELECT} WHERE (?1 IS NULL OR project_id = ?1) AND status <> 'active'
+           AND run_id IN (SELECT run_id FROM requirements_data
+                          WHERE held_message IS NOT NULL AND held_message <> '[]')
+         ORDER BY updated_at_ms DESC, run_id LIMIT ?2"
+    ))?;
+    let rows = stmt
+        .query_map(
+            params![project_id, i64::try_from(limit).unwrap_or(200)],
+            row,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 /// A new run row plus its local data row.
 #[derive(Debug)]
 pub(crate) struct NewRun<'a> {

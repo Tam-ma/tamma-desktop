@@ -283,6 +283,11 @@ fn view(conn: &Connection, row: &RequirementsRunRow) -> Result<Value> {
         }
     });
     v["waiting_for_you"] = json!(row.status == status::ACTIVE && human);
+    v["held_count"] = json!(store::data(conn, &row.run_id)
+        .ok()
+        .and_then(|d| d.held_message)
+        .and_then(|m| m.as_array().map(Vec::len))
+        .unwrap_or(0));
     v["name"] = json!("Gathering requirements");
     if let Some(work) = row.work_workflow_id.as_deref() {
         if let Ok(wf) = load_workflow(conn, work) {
@@ -935,12 +940,13 @@ impl Workflows {
         let p: ListParams = parse(raw)?;
         let limit = p.limit.unwrap_or(50).clamp(1, 200);
         self.read(|c| {
-            let rows = store::list(
-                c,
-                p.project_id.as_deref(),
-                p.open_only.unwrap_or(true),
-                limit,
-            )?;
+            let open_only = p.open_only.unwrap_or(true);
+            let mut rows = store::list(c, p.project_id.as_deref(), open_only, limit)?;
+            // A run that ended while a chat message was held stays listed until the person
+            // says where the message goes: it is never dropped.
+            if open_only {
+                rows.extend(store::ended_with_held(c, p.project_id.as_deref(), limit)?);
+            }
             let runs = rows
                 .iter()
                 .filter(|r| p.thread_id.as_deref().is_none_or(|t| t == r.thread_id))
