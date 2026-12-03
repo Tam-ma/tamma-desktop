@@ -4238,7 +4238,7 @@ impl Workflows {
             .as_str()
             .filter(|f| !f.trim().is_empty())
         {
-            review["personFeedback"] = json!(feedback);
+            review[crate::ports::PERSON_FEEDBACK] = json!(crate::ports::person_feedback(feedback));
         }
         Ok(None)
     }
