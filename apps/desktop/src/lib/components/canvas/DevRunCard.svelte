@@ -13,6 +13,7 @@
     CODING_STAGES,
     DEBUG_STAGES,
     MAX_DEVRUN_ANSWER,
+    NO_DOCUMENTS,
     devruns,
     keyDocuments,
     type DevChoice,
@@ -29,7 +30,7 @@
   const wait = $derived(active && run.waitingForYou ? run.wait : null);
   const offers = $derived(new Set(wait?.options ?? []));
   const stages = $derived<readonly string[]>(run.kind === "debug" ? DEBUG_STAGES : CODING_STAGES);
-  const docs = $derived(detail ? keyDocuments(detail) : { rootCause: null, fix: null, regression: null });
+  const docs = $derived(detail ? keyDocuments(detail) : NO_DOCUMENTS);
   const approval = $derived(run.outcomeCode === "action_needs_approval" || run.outcomeCode === "action_denied" ? run.outcomeCode : null);
   const handoffs = $derived(detail?.children ?? []);
   let section = $state<HTMLElement | null>(null);
@@ -37,6 +38,20 @@
   let answers = $state<Record<string, string>>({});
   let note = $state("");
   let sending = $state<string | null>(null);
+  /** The wait's time ran out (a local run): tammad answers it; the card reads where it went. */
+  let expired = $state(false);
+
+  $effect(() => {
+    const at = wait?.expiresAtMs ?? null;
+    expired = at !== null && at <= Date.now();
+    if (at === null || expired) return;
+    const t = setTimeout(() => {
+      expired = true;
+      void devruns.refresh();
+    }, Math.min(at - Date.now(), 2_147_000_000));
+    return () => clearTimeout(t);
+  });
+  const locked = $derived(sending !== null || expired);
 
   // A new wait (or another run) starts with empty answers.
   let lastWait = "";
@@ -201,13 +216,26 @@
       <ul class="mt-1 space-y-px text-2xs">
         {#each handoffs as child (child.runId)}
           <li data-testid="devrun-handoff-run" data-run={child.runId}>
-            <button type="button" class="text-start text-accent underline-offset-2 hover:underline" aria-label={i18n.t("devruns.handoff.openLabel")} onclick={() => (devruns.focusRun = child.runId)} data-testid="devrun-handoff-open">
+            <button type="button" class="text-start text-accent underline-offset-2 hover:underline" aria-label={i18n.t("devruns.handoff.openLabel")} onclick={() => devruns.reveal(child)} data-testid="devrun-handoff-open">
               {child.status === "active" ? i18n.t("devruns.status.working", { name: i18n.t("devruns.name.debug"), stage: i18n.t(`devruns.stage.debug.${child.stage}` as MessageKey) }) : i18n.t(`devruns.status.debug.${["completed", "cancelled", "escalated"].includes(child.status) ? child.status : "halted"}` as MessageKey)}
             </button>
           </li>
         {/each}
       </ul>
     </div>
+  {/if}
+
+  {#if docs.evidence}
+    <details class="mt-2" data-testid="devrun-evidence">
+      <summary class="cursor-pointer font-medium" aria-label={i18n.t("devruns.evidence")} data-testid="devrun-evidence-toggle">{i18n.t("devruns.evidence")}</summary>
+      <pre class="mt-1 max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-control bg-surface px-2 py-1.5 font-sans text-xs text-fg select-text">{docs.evidence.body}</pre>
+    </details>
+  {/if}
+  {#if docs.regression}
+    <details class="mt-1.5" data-testid="devrun-reproduction">
+      <summary class="cursor-pointer font-medium" aria-label={i18n.t("devruns.reproduction")} data-testid="devrun-reproduction-toggle">{i18n.t("devruns.reproduction")}</summary>
+      <pre class="mt-1 max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-control bg-surface px-2 py-1.5 font-mono text-2xs text-fg select-text">{docs.regression.body}</pre>
+    </details>
   {/if}
 
   {#if detail && detail.hypotheses.length}
@@ -233,6 +261,7 @@
         <li class="text-2xs" data-testid="devrun-experiment" data-result={e.result}>
           <p class="whitespace-pre-wrap break-words select-text">{i18n.t("devruns.prediction", { text: e.prediction })}</p>
           <p class="text-muted">{i18n.t("devruns.result", { result: hypothesisStatus(e.result) })}</p>
+          {#if e.evidence}<p class="whitespace-pre-wrap break-words text-muted select-text">{i18n.t("devruns.observed", { text: e.evidence })}</p>{/if}
         </li>
       {/each}
     </ol>
@@ -252,6 +281,9 @@
   {/if}
 
   {#if wait}
+    {#if expired}
+      <p class="mt-2 text-2xs text-warn" role="status" data-testid="devrun-expired">{i18n.t("devruns.expired")}</p>
+    {/if}
     {#if wait.questions.length}
       <h3 class="mt-2 font-medium">{i18n.t("devruns.questions.title")}</h3>
       <ol class="mt-1.5 space-y-2">
@@ -272,7 +304,7 @@
               maxlength={MAX_DEVRUN_ANSWER}
               value={answers[q.id] ?? ""}
               oninput={(e) => (answers = { ...answers, [q.id]: (e.currentTarget as HTMLTextAreaElement).value })}
-              disabled={sending !== null}
+              disabled={locked}
               data-testid="devrun-answer"
             ></textarea>
           </li>
@@ -280,13 +312,13 @@
       </ol>
     {/if}
     <label class="mt-2 block text-2xs text-muted" for="{uid}-note">{i18n.t(wait.questions.length ? "devruns.note" : "devruns.moreInfo")}</label>
-    <textarea id="{uid}-note" class="field mt-1 min-h-10 w-full text-xs" maxlength={MAX_DEVRUN_ANSWER} bind:value={note} disabled={sending !== null} data-testid="devrun-note"></textarea>
+    <textarea id="{uid}-note" class="field mt-1 min-h-10 w-full text-xs" maxlength={MAX_DEVRUN_ANSWER} bind:value={note} disabled={locked} data-testid="devrun-note"></textarea>
     <div class="mt-2 flex flex-wrap items-center gap-2">
       {#if offers.has("answer") || wait.questions.length}
-        <button type="button" class="btn btn-sm btn-primary" disabled={sending !== null || !canAnswer} onclick={() => void send("answer")} data-testid="devrun-send">{sending === "answer" ? i18n.t("devruns.sending") : i18n.t("devruns.send")}</button>
+        <button type="button" class="btn btn-sm btn-primary" disabled={locked || !canAnswer} onclick={() => void send("answer")} data-testid="devrun-send">{sending === "answer" ? i18n.t("devruns.sending") : i18n.t("devruns.send")}</button>
       {/if}
       {#each extraChoices as choice (choice)}
-        <button type="button" class="btn btn-sm" disabled={sending !== null || (choice === "more_info" && note.trim().length === 0)} onclick={() => void send(choice)} data-testid="devrun-choice" data-choice={choice}>{sending === choice ? i18n.t("devruns.sending") : i18n.t(CHOICE_KEYS[choice])}</button>
+        <button type="button" class="btn btn-sm" disabled={locked || (choice === "more_info" && note.trim().length === 0)} onclick={() => void send(choice)} data-testid="devrun-choice" data-choice={choice}>{sending === choice ? i18n.t("devruns.sending") : i18n.t(CHOICE_KEYS[choice])}</button>
       {/each}
     </div>
   {/if}

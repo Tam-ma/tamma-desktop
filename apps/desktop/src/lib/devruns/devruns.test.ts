@@ -114,6 +114,7 @@ describe("devruns payloads", () => {
     expect(detail.documents).toHaveLength(4);
     expect(detail.children.map((c) => c.runId)).toEqual(["cod-1"]);
     const docs = keyDocuments(detail);
+    expect(docs.evidence).toBeNull();
     expect(docs.rootCause?.body).toBe("Root cause: dates");
     expect(docs.fix?.body).toBe("diff");
     expect(docs.regression?.body).toBe("1 failed");
@@ -161,6 +162,39 @@ describe("devruns store", () => {
       { op: "devruns_resume", project_id: "shop", thread_id: "orc:shop" },
       { op: "devruns_resume" },
     ]);
+  });
+
+  it("never lets many ended runs push an open run out of the list", async () => {
+    vi.useFakeTimers({ now: NOW, toFake: ["Date"] });
+    const waiting = { ...hunt, run_id: "dbg-old", updated_at_ms: NOW - 10 * ENDED_SHOWN_MS };
+    const ended = Array.from({ length: 50 }, (_, i) => ({ ...coding, run_id: `cod-${i}` }));
+    vi.spyOn(daemon, "request").mockImplementation((async (_c: string, args: { op: DaemonOp }) => {
+      if (args.op.op !== "devruns_list") return {};
+      return { runs: args.op.open_only ? [waiting] : ended };
+    }) as never);
+    await devruns.refresh();
+    expect(devruns.ongoing().map((r) => r.runId)).toEqual(["dbg-old"]);
+    expect(devruns.runs).toHaveLength(51);
+  });
+
+  it("reads the runs again on a reconnect to the same tammad", async () => {
+    const sent = fake([hunt]);
+    await devruns.connected("store:1");
+    const lists = sent.filter((o) => o.op === "devruns_list").length;
+    await devruns.connected("store:1");
+    expect(sent.filter((o) => o.op === "devruns_list").length).toBeGreaterThan(lists);
+  });
+
+  it("opens a hand-off's debug run in the thread, even one dismissed or ended long ago", async () => {
+    vi.useFakeTimers({ now: NOW, toFake: ["Date"] });
+    fake([]);
+    const old = normalizeRun({ ...hunt, run_id: "dbg-h", status: "completed", wait: null, updated_at_ms: NOW - 10 * ENDED_SHOWN_MS })!;
+    devruns.dismiss("dbg-h");
+    devruns.reveal(old);
+    expect(devruns.inProject("shop", NOW).map((r) => r.runId)).toEqual(["dbg-h"]);
+    expect(devruns.focusRun).toBe("dbg-h");
+    await devruns.refresh();
+    expect(devruns.inProject("shop", NOW).map((r) => r.runId)).toEqual(["dbg-h"]);
   });
 
   it("keeps a refusal in plain words", async () => {

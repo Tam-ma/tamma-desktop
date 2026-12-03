@@ -98,7 +98,9 @@
           <button
             type="button"
             class="nav-row !h-auto items-start py-1.5"
-            aria-label={i18n.t("requirements.openLabel", { name: run.name, project: projectName(run.projectId), stage: run.stage })}
+            aria-label={run.title
+              ? i18n.t("requirements.openLabelTitled", { name: run.name, title: run.title, project: projectName(run.projectId), stage: run.stage })
+              : i18n.t("requirements.openLabel", { name: run.name, project: projectName(run.projectId), stage: run.stage })}
             onclick={() => run.open()}
             data-testid="nav-ongoing-row"
             data-run={run.runId}

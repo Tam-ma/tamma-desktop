@@ -1652,6 +1652,11 @@ export const en = {
   "devruns.choice.no_repro": "Go on without a reproduction",
   "devruns.choice.escalate": "Hand it to a person",
   "devruns.choice.abort": "Stop the run",
+  "requirements.openLabelTitled": "Open {name} ({title}) in {project}: {stage}",
+  "devruns.evidence": "Evidence",
+  "devruns.reproduction": "Reproduction",
+  "devruns.observed": "Observed: {text}",
+  "devruns.expired": "This question timed out. Tamma is moving on.",
   "worktrees.loading": "Loading worktrees…",
   "worktrees.unavailable": "Worktrees are unavailable.",
 } as const;

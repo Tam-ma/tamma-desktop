@@ -1653,6 +1653,11 @@ export const ar: Record<MessageKey, string> = {
   "devruns.choice.no_repro": "المتابعة دون إعادة إنتاج",
   "devruns.choice.escalate": "إحالته إلى شخص",
   "devruns.choice.abort": "إيقاف التشغيل",
+  "requirements.openLabelTitled": "افتح {name} ({title}) في {project}: {stage}",
+  "devruns.evidence": "الأدلة",
+  "devruns.reproduction": "إعادة الإنتاج",
+  "devruns.observed": "المُلاحَظ: {text}",
+  "devruns.expired": "انتهت مهلة هذا السؤال. يتابع Tamma.",
   "worktrees.loading": "جارٍ تحميل أشجار العمل…",
   "worktrees.unavailable": "أشجار العمل غير متاحة.",
 };

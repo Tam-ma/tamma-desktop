@@ -136,4 +136,23 @@ describe("DevRunCard", () => {
     expect(screen.getByTestId("devrun-approval")).toHaveTextContent(en["devruns.approval.deniedTitle"]);
     expect(screen.getByTestId("devrun-status")).toHaveTextContent(en["devruns.status.coding.escalated"]);
   });
+
+  it("locks an expired wait and reads where the run went", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const at = Date.now() + 60_000;
+    const run = debugRun("dbg-a", "w-1", {});
+    (run.wait as Record<string, unknown>)["expires_at_ms"] = at;
+    const sent = serve(() => ({ ...run, hypotheses: [], experiments: [{ hypothesis_id: "h1", round: 1, prediction: "p", result: "ruled_out", evidence: "OBSERVED-CANARY" }], questions: [], documents: [{ stage: "gather", step_seq: 2, kind: "summary", sha256: sha("e"), body: "EVIDENCE-BODY" }], children: [] }));
+    render(DevRunCard, { props: { run: normalizeRun(run)! } });
+    await vi.waitFor(() => expect(screen.getByTestId("devrun-evidence")).toHaveTextContent("EVIDENCE-BODY"));
+    expect(screen.getByTestId("devrun-experiment")).toHaveTextContent("OBSERVED-CANARY");
+    expect(screen.queryByTestId("devrun-expired")).toBeNull();
+    const lists = sent.filter((o) => o.op === "devruns_list").length;
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(screen.getByTestId("devrun-expired")).toHaveTextContent(en["devruns.expired"]);
+    expect(screen.getByTestId("devrun-answer")).toBeDisabled();
+    expect(screen.getAllByTestId("devrun-choice").every((b) => (b as HTMLButtonElement).disabled)).toBe(true);
+    expect(sent.filter((o) => o.op === "devruns_list").length).toBeGreaterThan(lists);
+    vi.useRealTimers();
+  });
 });

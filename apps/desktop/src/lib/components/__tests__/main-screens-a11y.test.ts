@@ -257,8 +257,9 @@ describe("main screens: every interactive control is named and tagged", () => {
       const row = within(list)
         .getAllByTestId("nav-ongoing-row")
         .find((r) => r.dataset["run"] === "req-demo-1")!;
-      const name = catalog["requirements.openLabel"]
+      const name = catalog["requirements.openLabelTitled"]
         .replace("{name}", catalog["requirements.name"])
+        .replace("{title}", "Export invoices")
         .replace("{project}", "TammaDesktop")
         .replace("{stage}", catalog["requirements.waitingForYou"]);
       expect(row).toHaveAccessibleName(name);
@@ -301,6 +302,7 @@ describe("main screens: every interactive control is named and tagged", () => {
       expect(within(hunt).getByTestId("devrun-status")).toHaveTextContent(catalog["devruns.status.no_root_cause"]);
       expect(within(hunt).getByTestId("devrun-cancel")).toHaveAccessibleName(catalog["devruns.cancelLabel"].replace("{name}", debugName));
       expect(within(hunt).getAllByTestId("devrun-experiment").length).toBe(2);
+      expect(within(hunt).getByTestId("devrun-reproduction-toggle")).toHaveAccessibleName(catalog["devruns.reproduction"]);
       expect(within(hunt).getByTestId("devrun-note")).toHaveAccessibleName(catalog["devruns.moreInfo"]);
       const choices = within(hunt).getAllByTestId("devrun-choice");
       expect(choices.map((c) => c.dataset["choice"])).toEqual(["more_info", "escalate"]);
@@ -320,7 +322,11 @@ describe("main screens: every interactive control is named and tagged", () => {
         .getAllByTestId("nav-ongoing-row")
         .find((r) => r.dataset["run"] === "dbg-demo-1")!;
       expect(row).toHaveAccessibleName(
-        catalog["requirements.openLabel"].replace("{name}", debugName).replace("{project}", "TammaDesktop").replace("{stage}", catalog["requirements.waitingForYou"]),
+        catalog["requirements.openLabelTitled"]
+          .replace("{name}", debugName)
+          .replace("{title}", "Fix crash on CSV export")
+          .replace("{project}", "TammaDesktop")
+          .replace("{stage}", catalog["requirements.waitingForYou"]),
       );
       expect(report(`ongoing workflows with debugging (${locale})`, list)).toEqual([]);
 

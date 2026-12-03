@@ -370,13 +370,25 @@ export function normalizeDetail(v: unknown): DevDetail | null {
   };
 }
 
-/** The root-cause document (debug), the fix and the regression test: the latest of each. */
-export function keyDocuments(detail: DevDetail): { rootCause: DevDocument | null; fix: DevDocument | null; regression: DevDocument | null } {
+export interface KeyDocuments {
+  /** What the hunt gathered (the gather stage's document). */
+  evidence: DevDocument | null;
+  /** The reproduction (the reproduce stage's report). */
+  regression: DevDocument | null;
+  rootCause: DevDocument | null;
+  fix: DevDocument | null;
+}
+
+export const NO_DOCUMENTS: KeyDocuments = { evidence: null, regression: null, rootCause: null, fix: null };
+
+/** The evidence, the reproduction, the root-cause document and the fix: the latest of each. */
+export function keyDocuments(detail: DevDetail): KeyDocuments {
   const last = (pred: (d: DevDocument) => boolean) => [...detail.documents].reverse().find(pred) ?? null;
   return {
+    evidence: last((d) => d.stage === "gather"),
+    regression: last((d) => d.stage === "reproduce"),
     rootCause: last((d) => d.stage === "root_cause"),
     fix: last((d) => d.stage === "fix" && d.kind === "patch"),
-    regression: last((d) => d.stage === "reproduce" && d.kind === "test_report"),
   };
 }
 
@@ -391,6 +403,8 @@ class DevRunsStore {
   focusRun = $state<string | null>(null);
   /** Ended runs the person closed in the thread. */
   dismissed = $state<string[]>([]);
+  /** Runs the person opened from a hand-off: shown in the thread however long ago they ended. */
+  revealed = $state<string[]>([]);
   /** The tammad instance runs were last resumed on; empty until connected. */
   instance = $state("");
   private resumed = new Set<string>();
@@ -409,7 +423,7 @@ class DevRunsStore {
         r.projectId === projectId &&
         r.threadId === `orc:${projectId}` &&
         !this.dismissed.includes(r.runId) &&
-        (r.status === "active" || now - r.updatedAtMs < ENDED_SHOWN_MS),
+        (r.status === "active" || this.revealed.includes(r.runId) || now - r.updatedAtMs < ENDED_SHOWN_MS),
     );
   }
 
@@ -418,18 +432,32 @@ class DevRunsStore {
     return this.runs.filter((r) => r.status === "active");
   }
 
-  /** Reloads the runs and the details already shown. */
+  /**
+   * Reloads the runs and the details already shown. Open runs are read on their own, so many
+   * recently ended runs never push an open one out of the list.
+   */
   async refresh(): Promise<void> {
     const seq = ++this.listSeq;
-    let runs: DevRun[];
+    let open: DevRun[];
+    let recent: DevRun[];
     try {
-      runs = normalizeRuns(await this.call({ op: "devruns_list", open_only: false, limit: 50 }));
+      [open, recent] = await Promise.all([
+        this.call({ op: "devruns_list", open_only: true, limit: 200 }).then(normalizeRuns),
+        this.call({ op: "devruns_list", open_only: false, limit: 50 }).then(normalizeRuns),
+      ]);
     } catch {
       return;
     }
     if (seq !== this.listSeq) return;
     const now = Date.now();
-    this.runs = runs.filter((r) => r.status === "active" || now - r.updatedAtMs < ENDED_SHOWN_MS);
+    const kept = new Map<string, DevRun>();
+    for (const r of [...open, ...recent]) {
+      const shown = r.status === "active" || this.revealed.includes(r.runId) || now - r.updatedAtMs < ENDED_SHOWN_MS;
+      if (shown && !kept.has(r.runId)) kept.set(r.runId, r);
+    }
+    // A revealed run older than the recent list keeps the copy the thread already has.
+    for (const r of this.runs) if (this.revealed.includes(r.runId) && !kept.has(r.runId)) kept.set(r.runId, r);
+    this.runs = [...kept.values()];
     const shown = new Set([...Object.keys(this.details), ...this.runs.map((r) => r.runId)]);
     await Promise.all([...shown].map((id) => this.load(id)));
   }
@@ -466,9 +494,16 @@ class DevRunsStore {
     await this.refresh();
   }
 
-  /** On connecting to a tammad instance (a restart of tammad is a new one): resume again. */
+  /**
+   * On connecting to a tammad instance (a restart of tammad is a new one): resume again. A
+   * reconnect to the same instance reads the runs again (a read that failed is not left empty).
+   */
   async connected(instance: string): Promise<void> {
-    if (instance === this.instance) return;
+    if (instance === this.instance) {
+      if (!this.resumed.has("*")) await this.resume();
+      else await this.refresh();
+      return;
+    }
     this.instance = instance;
     this.resumed.clear();
     await this.resume();
@@ -501,6 +536,8 @@ class DevRunsStore {
       return true;
     } catch (e) {
       this.error = toTransportError(e).message;
+      // The run may have moved on (an expired wait, an answer from elsewhere): show where it is.
+      await this.refresh();
       return false;
     }
   }
@@ -518,8 +555,17 @@ class DevRunsStore {
     }
   }
 
+  /** Shows a run's card in its thread again (a debug hand-off opened from its coding run). */
+  reveal(run: DevRun): void {
+    this.dismissed = this.dismissed.filter((id) => id !== run.runId);
+    if (!this.revealed.includes(run.runId)) this.revealed = [...this.revealed, run.runId];
+    if (!this.runs.some((r) => r.runId === run.runId)) this.runs = [...this.runs, run];
+    this.focusRun = run.runId;
+  }
+
   /** Closes an ended run's card in the thread. */
   dismiss(runId: string): void {
+    this.revealed = this.revealed.filter((id) => id !== runId);
     if (!this.dismissed.includes(runId)) this.dismissed = [...this.dismissed, runId];
   }
 
@@ -530,6 +576,7 @@ class DevRunsStore {
     this.error = null;
     this.focusRun = null;
     this.dismissed = [];
+    this.revealed = [];
     this.instance = "";
     this.resumed.clear();
     this.listSeq = 0;
