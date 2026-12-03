@@ -10,6 +10,7 @@ use crate::documents::DocumentTypeKey;
 use crate::documents::{ReferenceSets, ValidationReport, Violation};
 use crate::engine::StageDef;
 use crate::lifecycle::StageSpec;
+use crate::ux_markup::{collapse_whitespace, CitedMarkup};
 
 pub(crate) const STAGE_ID: &str = "ux_design";
 pub(crate) const ROLE: &str = "ux_designer";
@@ -735,263 +736,6 @@ fn project_components(files: &[EvidenceFile]) -> BTreeSet<String> {
         .collect()
 }
 
-fn file_extension(path: &str) -> String {
-    Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-}
-
-fn markup_file(path: &str) -> bool {
-    matches!(file_extension(path).as_str(), "html" | "htm" | "xhtml")
-}
-
-fn style_file(path: &str) -> bool {
-    matches!(file_extension(path).as_str(), "css" | "scss" | "less")
-}
-
-/// One CSS rule: its selectors (comma-separated, whitespace collapsed) and its
-/// `property: value` declarations (values whitespace-collapsed).
-struct CssRule {
-    selectors: Vec<String>,
-    declarations: Vec<(String, String)>,
-}
-
-fn collapse_whitespace(raw: &str) -> String {
-    raw.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// A small brace-matching CSS reader: enough to see which selectors a stylesheet declares and
-/// which properties each rule sets. At-rule preludes (`@media …`) are not selectors, and the
-/// steps of `@keyframes` (`from`, `50%`) are not either. Anything it cannot read yields nothing.
-fn css_rules(content: &str, line_comments: bool) -> Vec<CssRule> {
-    static BLOCK_COMMENT: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?s)/\*.*?\*/").expect("CSS comment regex compiles"));
-    static LINE_COMMENT: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?m)^\s*//.*$").expect("line comment regex compiles"));
-    enum Block {
-        Rule(usize),
-        At,
-        Keyframes,
-        Frame,
-    }
-    let mut text = BLOCK_COMMENT.replace_all(content, " ").into_owned();
-    if line_comments {
-        text = LINE_COMMENT.replace_all(&text, " ").into_owned();
-    }
-    let mut rules: Vec<CssRule> = Vec::new();
-    let mut stack: Vec<Block> = Vec::new();
-    let mut buffer = String::new();
-    let declare = |rules: &mut Vec<CssRule>, stack: &[Block], buffer: &str| {
-        let Some(Block::Rule(index)) = stack.last() else {
-            return;
-        };
-        let Some((property, value)) = buffer.split_once(':') else {
-            return;
-        };
-        let property = property.trim();
-        let value = collapse_whitespace(value);
-        if property.is_empty()
-            || value.is_empty()
-            || !property
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
-        {
-            return;
-        }
-        rules[*index]
-            .declarations
-            .push((property.to_ascii_lowercase(), value));
-    };
-    for ch in text.chars() {
-        match ch {
-            '{' => {
-                let prelude = collapse_whitespace(&buffer);
-                buffer.clear();
-                let block = if let Some(at) = prelude.strip_prefix('@') {
-                    if at.to_ascii_lowercase().contains("keyframes") {
-                        Block::Keyframes
-                    } else {
-                        Block::At
-                    }
-                } else if matches!(stack.last(), Some(Block::Keyframes)) {
-                    Block::Frame
-                } else {
-                    rules.push(CssRule {
-                        selectors: prelude
-                            .split(',')
-                            .map(collapse_whitespace)
-                            .filter(|s| !s.is_empty())
-                            .collect(),
-                        declarations: Vec::new(),
-                    });
-                    Block::Rule(rules.len() - 1)
-                };
-                stack.push(block);
-            }
-            ';' => {
-                declare(&mut rules, &stack, &buffer);
-                buffer.clear();
-            }
-            '}' => {
-                declare(&mut rules, &stack, &buffer);
-                buffer.clear();
-                stack.pop();
-            }
-            _ => buffer.push(ch),
-        }
-    }
-    rules
-}
-
-/// The stylesheet text of a cited file: the whole file for a style file, and the `<style>`
-/// blocks of a markup file.
-fn stylesheets(file: &EvidenceFile) -> Vec<Vec<CssRule>> {
-    static STYLE_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?is)<style\b[^>]*>(.*?)</style\s*>").expect("style block regex compiles")
-    });
-    if style_file(&file.relative) {
-        let line_comments = file_extension(&file.relative) != "css";
-        vec![css_rules(&file.content, line_comments)]
-    } else if markup_file(&file.relative) {
-        STYLE_BLOCK
-            .captures_iter(&file.content)
-            .filter_map(|captures| captures.get(1))
-            .map(|block| css_rules(block.as_str(), false))
-            .collect()
-    } else {
-        Vec::new()
-    }
-}
-
-/// Names a project without component files gives its interface parts: the CSS classes, ids
-/// and element names its markup and stylesheets use.
-#[derive(Default)]
-struct MarkupNames {
-    classes: BTreeSet<String>,
-    ids: BTreeSet<String>,
-    /// Lowercase: HTML element names are case-insensitive.
-    elements: BTreeSet<String>,
-}
-
-impl MarkupNames {
-    fn add_selector(&mut self, selector: &str) {
-        static CLASS: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"\.(-?[_A-Za-z][_A-Za-z0-9-]*)").expect("class selector regex compiles")
-        });
-        static ID: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"#(-?[_A-Za-z][_A-Za-z0-9-]*)").expect("id selector regex compiles")
-        });
-        static ELEMENT: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"(?:^|[\s>+~(])([A-Za-z][A-Za-z0-9-]*)")
-                .expect("type selector regex compiles")
-        });
-        static ATTRIBUTE_SELECTOR: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"\[[^\]]*\]").expect("attribute selector regex compiles"));
-        // Attribute selectors (`[type=text]`) name no class, id or element.
-        let selector = ATTRIBUTE_SELECTOR.replace_all(selector, " ");
-        for captures in CLASS.captures_iter(&selector) {
-            self.classes.insert(captures[1].to_owned());
-        }
-        for captures in ID.captures_iter(&selector) {
-            self.ids.insert(captures[1].to_owned());
-        }
-        for captures in ELEMENT.captures_iter(&selector) {
-            self.elements.insert(captures[1].to_ascii_lowercase());
-        }
-    }
-
-    fn add_markup(&mut self, content: &str) {
-        static TAG: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"<([A-Za-z][A-Za-z0-9-]*)").expect("element tag regex compiles")
-        });
-        static ATTRIBUTE: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r#"(?i)\s(class|id)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#)
-                .expect("class and id attribute regex compiles")
-        });
-        for captures in TAG.captures_iter(content) {
-            self.elements.insert(captures[1].to_ascii_lowercase());
-        }
-        for captures in ATTRIBUTE.captures_iter(content) {
-            let value = (2..=4)
-                .find_map(|group| captures.get(group))
-                .map(|m| m.as_str())
-                .unwrap_or_default();
-            let set = if captures[1].eq_ignore_ascii_case("class") {
-                &mut self.classes
-            } else {
-                &mut self.ids
-            };
-            for name in value.split_whitespace() {
-                set.insert(name.to_owned());
-            }
-        }
-    }
-
-    fn from_files(files: &[EvidenceFile]) -> Self {
-        let mut names = Self::default();
-        for file in files {
-            if markup_file(&file.relative) {
-                names.add_markup(&file.content);
-            }
-            for rule in stylesheets(file).iter().flatten() {
-                for selector in &rule.selectors {
-                    names.add_selector(selector);
-                }
-            }
-        }
-        names
-    }
-
-    /// `card`, `.card` (class only), `#rows` (id only) or `del` (any of the three).
-    fn contains(&self, name: &str) -> bool {
-        if let Some(class) = name.strip_prefix('.') {
-            return self.classes.contains(class);
-        }
-        if let Some(id) = name.strip_prefix('#') {
-            return self.ids.contains(id);
-        }
-        self.classes.contains(name)
-            || self.ids.contains(name)
-            || self.elements.contains(&name.to_ascii_lowercase())
-    }
-
-    /// Up to `max` names to suggest, classes and ids before element names.
-    fn examples(&self, max: usize) -> Vec<String> {
-        self.classes
-            .iter()
-            .chain(self.ids.iter())
-            .chain(self.elements.iter())
-            .filter(|name| suggestable(name))
-            .take(max)
-            .cloned()
-            .collect()
-    }
-}
-
-/// Selector and property pairs from cited stylesheets, as token names a brief may use for a
-/// project without CSS custom properties: `body background`, `body/background` and
-/// `body { background }` all name the `background` declared on `body`.
-fn rule_tokens(files: &[EvidenceFile]) -> TokenMap {
-    let mut out: TokenMap = BTreeMap::new();
-    for rule in files.iter().flat_map(stylesheets).flatten() {
-        for selector in &rule.selectors {
-            for (property, value) in &rule.declarations {
-                for name in [
-                    format!("{selector} {property}"),
-                    format!("{selector}/{property}"),
-                    format!("{selector} / {property}"),
-                    format!("{selector} {{ {property} }}"),
-                ] {
-                    out.entry(name).or_default().insert(value.clone());
-                }
-            }
-        }
-    }
-    out
-}
-
 /// Only names made of identifier characters are echoed back into a repair note.
 fn suggestable(name: &str) -> bool {
     !name.is_empty()
@@ -1170,11 +914,21 @@ fn validate_grounding(body: &Value, root: &Path, out: &mut Vec<Violation>) {
     let available = discover_project_evidence(&root);
     let project_tokens = design_tokens(&available);
     let project_components = project_components(&available);
-    let mut cited_tokens = design_tokens(&cited);
-    for (name, values) in rule_tokens(&cited) {
-        cited_tokens.entry(name).or_default().extend(values);
-    }
-    let cited_markup = MarkupNames::from_files(&cited);
+    let cited_tokens = design_tokens(&cited);
+    // Only a plain HTML/CSS project, with no component files or no design tokens, is grounded
+    // by the class, id and element names and selector/property pairs its cited files declare.
+    // A project that has components or tokens must reuse those.
+    let plain_components = project_components.is_empty();
+    let plain_tokens = project_tokens.is_empty();
+    let cited_markup = if plain_components || plain_tokens {
+        CitedMarkup::from_files(
+            cited
+                .iter()
+                .map(|file| (file.relative.as_str(), file.content.as_str())),
+        )
+    } else {
+        CitedMarkup::default()
+    };
     let tokens = body["designSystem"]["tokens"]
         .as_array()
         .cloned()
@@ -1194,11 +948,20 @@ fn validate_grounding(body: &Value, root: &Path, out: &mut Vec<Violation>) {
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        match cited_tokens.get(&name) {
+        let declared = cited_tokens.get(&name).cloned().or_else(|| {
+            plain_tokens
+                .then(|| cited_markup.declared_values(&name))
+                .flatten()
+        });
+        match declared {
             None => out.push(violation(
                 "UX_DESIGN.TOKEN_NOT_GROUNDED",
                 format!("/designSystem/tokens/{index}/name"),
-                "Every token name must be declared in the cited project files: a CSS custom property (`--name`), a theme or token config key, or a selector and property from a cited stylesheet such as `body background`. Leave designSystem.tokens empty when the project declares none.",
+                if plain_tokens {
+                    "Every token name must be declared in the cited project files. This project declares no CSS custom properties or theme tokens: name a selector and property from a cited stylesheet, such as `body background`, or leave designSystem.tokens empty."
+                } else {
+                    "Every token name must be declared in the cited project files: a CSS custom property (`--name`) or a theme or token config key."
+                },
             )),
             Some(values) if !values.contains(&value) => out.push(violation(
                 "UX_DESIGN.TOKEN_VALUE_MISMATCH",
@@ -1235,7 +998,7 @@ fn validate_grounding(body: &Value, root: &Path, out: &mut Vec<Violation>) {
             });
         // A project without component files names its parts by class, id or element; the
         // name must be one a cited markup or style file actually uses.
-        let from_markup = !name.is_empty() && cited_markup.contains(name);
+        let from_markup = plain_components && !name.is_empty() && cited_markup.has_component(name);
         if from_component_file || from_markup {
             grounded_names.insert(name);
         } else {
@@ -1277,7 +1040,7 @@ fn validate_grounding(body: &Value, root: &Path, out: &mut Vec<Violation>) {
 
 fn component_not_grounded_message(
     project_components: &BTreeSet<String>,
-    cited_markup: &MarkupNames,
+    cited_markup: &CitedMarkup,
 ) -> String {
     let list = |names: Vec<String>| {
         names
@@ -1287,7 +1050,7 @@ fn component_not_grounded_message(
             .join(", ")
     };
     if project_components.is_empty() {
-        let examples = cited_markup.examples(MAX_SUGGESTED_NAMES);
+        let examples = cited_markup.examples(MAX_SUGGESTED_NAMES, suggestable);
         if examples.is_empty() {
             return NO_COMPONENT_FILES.into();
         }
@@ -1296,17 +1059,19 @@ fn component_not_grounded_message(
             list(examples)
         );
     }
-    let mut examples: Vec<String> = project_components
+    let examples: Vec<String> = project_components
         .iter()
         .filter(|name| suggestable(name))
         .take(MAX_SUGGESTED_NAMES)
         .cloned()
         .collect();
-    examples.extend(cited_markup.examples(MAX_SUGGESTED_NAMES.saturating_sub(examples.len())));
-    format!(
-        "Every existing component must be a component file you cite, or a CSS class, id or element name in a cited markup or style file. Accepted names include: {}. Mark anything else new:true with a reason on the screen that uses it.",
-        list(examples)
-    )
+    let rule = "Every existing component must be named after a component file you cite.";
+    let new = "Mark anything else new:true with a reason on the screen that uses it.";
+    if examples.is_empty() {
+        format!("{rule} {new}")
+    } else {
+        format!("{rule} Accepted names include: {}. {new}", list(examples))
+    }
 }
 
 fn meaningful(text: &str, minimum: usize) -> bool {
@@ -2307,5 +2072,126 @@ mod vanilla_markup_tests {
         // An empty list in a project with components is still reported.
         body["designSystem"]["components"] = json!([]);
         assert!(codes(root.path(), &body).contains(&"UX_DESIGN.COMPONENTS_NOT_REUSED".into()));
+    }
+
+    #[test]
+    fn component_and_token_projects_cannot_ground_by_selectors() {
+        let (root, mut body) = grounding_tests::fixture();
+        std::fs::write(root.path().join("src/base.css"), "body { margin: 0; }\n").unwrap();
+        body["designSystem"]["sourceFiles"] = json!(["src/base.css", "src/theme.css"]);
+        body["designSystem"]["components"] = json!(["body"]);
+        body["designSystem"]["tokens"] = json!([{"name": "body margin", "value": "0"}]);
+        body["screens"] = json!([{"components": ["body"]}]);
+        let out = messages(root.path(), &body);
+        let found: Vec<&str> = out.iter().map(|v| v.code.as_str()).collect();
+        assert!(
+            found.contains(&"UX_DESIGN.COMPONENT_NOT_GROUNDED"),
+            "{out:?}"
+        );
+        assert!(
+            found.contains(&"UX_DESIGN.SCREEN_COMPONENT_NOT_GROUNDED"),
+            "{out:?}"
+        );
+        assert!(found.contains(&"UX_DESIGN.TOKEN_NOT_GROUNDED"), "{out:?}");
+        for violation in &out {
+            assert!(!violation.message.contains("CSS class"), "{violation:?}");
+            assert!(
+                !violation.message.contains("body background"),
+                "{violation:?}"
+            );
+        }
+
+        // Components only: selector tokens still work, class names still do not.
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("Card.svelte"),
+            "<div class=\"card\"></div>",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("base.css"),
+            "body { margin: 0; } .card { padding: 0; }",
+        )
+        .unwrap();
+        let body = json!({"designSystem": {
+            "sourceFiles": ["Card.svelte", "base.css"],
+            "tokens": [{"name": "body margin", "value": "0"}],
+            "components": ["Card", "card"]
+        }});
+        assert_eq!(
+            codes(root.path(), &body),
+            vec!["UX_DESIGN.COMPONENT_NOT_GROUNDED".to_owned()]
+        );
+
+        // Tokens only: class names still work, selector tokens do not.
+        let root = vanilla();
+        std::fs::write(
+            root.path().join("public/vars.css"),
+            ":root { --ink: #222; }",
+        )
+        .unwrap();
+        let mut body = retry_brief();
+        body["designSystem"]["tokens"] = json!([{"name": "body color", "value": "#222"}]);
+        assert_eq!(
+            codes(root.path(), &body),
+            vec!["UX_DESIGN.TOKEN_NOT_GROUNDED".to_owned()]
+        );
+        body["designSystem"]["sourceFiles"] = json!(["public/styles.css", "public/vars.css"]);
+        body["designSystem"]["tokens"] = json!([{"name": "--ink", "value": "#222"}]);
+        assert_eq!(codes(root.path(), &body), Vec::<String>::new());
+    }
+
+    #[test]
+    fn markup_noise_grounds_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("index.html"),
+            "<!-- <div class=\"ghost\"></div> --><script>el.className = 'scripted';</script><p title=\"tooltip\">plain words</p><section id=\"main area\"></section>",
+        )
+        .unwrap();
+        for name in [
+            "ghost", "scripted", "tooltip", "plain", "words", "main", "head", "script",
+        ] {
+            let body = json!({"designSystem": {
+                "sourceFiles": ["index.html"],
+                "tokens": [],
+                "components": [name]
+            }});
+            assert_eq!(
+                codes(root.path(), &body),
+                vec!["UX_DESIGN.COMPONENT_NOT_GROUNDED".to_owned()],
+                "{name}"
+            );
+        }
+        let body = json!({"designSystem": {
+            "sourceFiles": ["index.html"],
+            "tokens": [],
+            "components": ["#main area", "p", "section"]
+        }});
+        assert_eq!(codes(root.path(), &body), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_large_cited_stylesheet_is_checked_quickly() {
+        let root = tempfile::tempdir().unwrap();
+        let selectors: Vec<String> = (0..12_000).map(|n| format!(".c{n}")).collect();
+        let declarations: Vec<String> = (0..12_000).map(|n| format!("p{n}:v")).collect();
+        let rule = format!("{}{{{}}}", selectors.join(","), declarations.join(";"));
+        let css = rule.repeat(4);
+        assert!(css.len() < MAX_CITED_FILE_BYTES);
+        std::fs::write(root.path().join("big.css"), &css).unwrap();
+        let body = json!({"designSystem": {
+            "sourceFiles": ["big.css"],
+            "tokens": [
+                {"name": ".c0 p0", "value": "v"},
+                {"name": ".c11999 p11999", "value": "v"}
+            ],
+            "components": ["c1"]
+        }});
+        let started = std::time::Instant::now();
+        let failures = codes(root.path(), &body);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        // The second token is past the per-file selector cap, so it is not grounded.
+        assert_eq!(failures, vec!["UX_DESIGN.TOKEN_NOT_GROUNDED".to_owned()]);
     }
 }
