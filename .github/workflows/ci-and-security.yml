@@ -227,6 +227,17 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
+      # Issue #316: the Linux sandbox's escape tests must run, not skip. First as the
+      # runner comes (Landlock + seccomp only), then with bubblewrap and unprivileged user
+      # namespaces turned on, where both levels must pass.
+      - name: Linux sandbox escape tests (both levels)
+        if: steps.check.outputs.has_cargo == 'true'
+        run: |
+          TAMMA_SANDBOX_REQUIRE=reduced cargo test -p tamma-sandbox --test linux_escapes
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          TAMMA_SANDBOX_REQUIRE=full,reduced cargo test -p tamma-sandbox --test linux_escapes
 
   connectors-windows:
     name: Connector HTTPS (Windows)

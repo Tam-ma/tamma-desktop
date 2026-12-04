@@ -16,6 +16,7 @@ members = [
     "crates/tamma-pty",
     "crates/tamma-saqr",
     "crates/tamma-saqr-ffi",
+    "crates/tamma-sandbox",
     "crates/tamma-sensitive-paths",
     "crates/tamma-store",
     "crates/tamma-threads",

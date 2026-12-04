@@ -1,0 +1,34 @@
+[package]
+name = "tamma-sandbox"
+description = "OS sandbox for agent shell commands: the policy, the per-platform backends and the checks that the sandbox really applied."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tamma-sandbox-exec"
+path = "src/bin/tamma-sandbox-exec.rs"
+
+[dependencies]
+getrandom = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tamma-sensitive-paths = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+command-fds = "0.3"
+landlock = "0.4"
+libc = "0.2"
+nix = { version = "0.29", default-features = false, features = ["fs", "ptrace", "process", "signal", "user"] }
+seccompiler = "0.5"
+tempfile = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
