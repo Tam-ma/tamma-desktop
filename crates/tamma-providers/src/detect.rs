@@ -56,7 +56,149 @@ pub struct DriverDetection {
     /// Where the program was looked for, when it wasn't found.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub searched: Vec<String>,
+    /// The tool wasn't found, but its desktop app is installed (Antigravity's app ships no
+    /// command-line tool): the person installs the tool itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub app_installed: bool,
+    /// The program is another app's private copy ([`tamma_core::tool_path::other_apps_copy`]),
+    /// chosen by hand: it may disappear when that app updates.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub other_app_copy: bool,
     pub checked_at_ms: i64,
+}
+
+/// The operating system a lookup is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostOs {
+    Windows,
+    MacOs,
+    Linux,
+}
+
+impl HostOs {
+    pub fn current() -> HostOs {
+        if cfg!(windows) {
+            HostOs::Windows
+        } else if cfg!(target_os = "macos") {
+            HostOs::MacOs
+        } else {
+            HostOs::Linux
+        }
+    }
+}
+
+/// A provider's desktop app, which can be installed without the command-line tool Tamma runs.
+/// Only where its program is installed: never its data or sign-in folders.
+struct DesktopApp {
+    /// Names Windows lists it under ("Apps"), optionally followed by a version.
+    windows_names: &'static [&'static str],
+    /// Its program under `%LOCALAPPDATA%\Programs` (per-user installers).
+    windows_programs: &'static [&'static str],
+    /// Its bundle in `/Applications` or `~/Applications`.
+    macos_bundles: &'static [&'static str],
+    /// Its program on Linux.
+    linux_programs: &'static [&'static str],
+}
+
+/// Google Antigravity's desktop app (2.x, Electron) and its IDE (2.x "Antigravity IDE", 1.x
+/// "Antigravity"). Neither ships the `agy` command-line tool (checked in their official builds;
+/// the IDE's `antigravity-ide` command opens the editor). Sources: the getting-started docs
+/// (<https://antigravity.google/docs/getting-started>), the winget manifests
+/// `Google.Antigravity` (per-user NSIS) and `Google.AntigravityIDE` (per-user Inno), and the
+/// Homebrew casks `antigravity` and `antigravity-ide`. The Windows folders are those
+/// installers' per-user defaults; the "Apps" list finds an install elsewhere.
+const ANTIGRAVITY_APP: DesktopApp = DesktopApp {
+    windows_names: &["Antigravity", "Antigravity IDE"],
+    windows_programs: &[
+        r"Antigravity\Antigravity.exe",
+        r"Antigravity IDE\Antigravity IDE.exe",
+    ],
+    macos_bundles: &["Antigravity.app", "Antigravity IDE.app"],
+    linux_programs: &[
+        "/usr/share/antigravity/antigravity",
+        "/usr/share/antigravity-ide/antigravity-ide",
+    ],
+};
+
+fn desktop_app(driver: &DriverKind) -> Option<&'static DesktopApp> {
+    match driver {
+        DriverKind::Antigravity => Some(&ANTIGRAVITY_APP),
+        _ => None,
+    }
+}
+
+/// Whether `driver` has a desktop app that can be installed without its command-line tool.
+pub fn has_desktop_app(driver: &DriverKind) -> bool {
+    desktop_app(driver).is_some()
+}
+
+/// Where `driver`'s desktop app is installed, when it is: its program under
+/// `%LOCALAPPDATA%\Programs` or a folder Windows lists it under (`apps`), its bundle on macOS,
+/// or its program on Linux. Only whether the program or bundle is there is checked: nothing is
+/// read from it, and no data or sign-in folder is looked at.
+pub fn installed_desktop_app(
+    driver: &DriverKind,
+    env: &[(String, String)],
+    os: HostOs,
+    apps: &[tamma_core::tool_path::InstalledApp],
+) -> Option<PathBuf> {
+    let app = desktop_app(driver)?;
+    match os {
+        HostOs::Windows => {
+            let programs = env_lookup(env, "LOCALAPPDATA")
+                .map(|local| Path::new(local).join("Programs"))
+                .filter(|p| p.is_absolute());
+            programs
+                .into_iter()
+                .flat_map(|root| {
+                    app.windows_programs
+                        .iter()
+                        .map(move |rel| rel.split('\\').fold(root.clone(), |p, c| p.join(c)))
+                })
+                .find(|p| p.is_file())
+                .or_else(|| {
+                    app.windows_names.iter().find_map(|name| {
+                        tamma_core::tool_path::installed_app_folders(apps, name)
+                            .into_iter()
+                            .next()
+                    })
+                })
+        }
+        HostOs::MacOs => {
+            let home = env_lookup(env, "HOME").map(PathBuf::from);
+            [
+                Some(PathBuf::from("/Applications")),
+                home.map(|h| h.join("Applications")),
+            ]
+            .into_iter()
+            .flatten()
+            .flat_map(|root| app.macos_bundles.iter().map(move |b| root.join(b)))
+            .find(|p| p.is_dir())
+        }
+        HostOs::Linux => app
+            .linux_programs
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file()),
+    }
+}
+
+/// [`installed_desktop_app`] for this computer: on Windows with the list of installed programs
+/// the daemon reads ([`tamma_core::tool_path::app_registry`]), read only for a tool that has a
+/// desktop app.
+fn installed_desktop_app_here(driver: &DriverKind, env: &[(String, String)]) -> Option<PathBuf> {
+    if !has_desktop_app(driver) {
+        return None;
+    }
+    let os = HostOs::current();
+    let apps = if os == HostOs::Windows {
+        tamma_core::tool_path::app_registry()
+            .map(|r| r.installed())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    installed_desktop_app(driver, env, os, &apps)
 }
 
 /// Captured output from a bounded probe command.
@@ -537,6 +679,16 @@ pub fn run_probe_command(
     if cfg!(windows) {
         probe_env.insert(tamma_core::tool_path::NO_CWD_EXE_SEARCH.into(), "1".into());
     }
+    // A program in a Node version manager's folder runs with the Node beside it.
+    for (key, value) in probe_env.iter_mut() {
+        if key.eq_ignore_ascii_case("PATH") {
+            *value = tamma_core::tool_path::with_own_node_first(
+                value,
+                Path::new(program),
+                &tamma_core::tool_path::excluded_roots(),
+            );
+        }
+    }
     let env_vec: Vec<(String, String)> = probe_env.into_iter().collect();
 
     let mut cmd = build_command_no_window(program, args, &env_vec);
@@ -791,6 +943,8 @@ pub fn detect_account(
                 }
             })
             .flatten();
+        // Its desktop app may be installed without it (Antigravity's app has no `agy`).
+        let app_installed = !path_override && installed_desktop_app_here(driver, env).is_some();
         let detail = if binary_name.is_empty() {
             "No CLI binary configured for this driver.".to_owned()
         } else if let Some(script) = script {
@@ -804,6 +958,10 @@ pub fn detect_account(
             format!(
                 "`{binary_name}` is at {}, in a folder other accounts on this computer can change, so Tamma doesn't run it from there. Choose the file to use it anyway, or install it in a folder only you can change.",
                 open.display()
+            )
+        } else if app_installed {
+            format!(
+                "The desktop app is installed, but not its command-line tool `{binary_name}`, which Tamma runs. Install the command-line tool, then check again."
             )
         } else {
             format!("`{binary_name}` was not found in any of the folders Tamma looked in.")
@@ -822,11 +980,17 @@ pub fn detect_account(
             login_command,
             login_flow: None,
             searched: searched.iter().map(|d| d.display().to_string()).collect(),
+            app_installed,
+            other_app_copy: false,
             checked_at_ms: now_ms,
         };
     };
 
     log_lookup(&binary_name, &driver_wire, Some(&resolved), &[]);
+    // Chosen by hand from another app's private folder: it may disappear when that app updates.
+    let other_app_copy = tamma_core::tool_path::other_apps_copy(&resolved)
+        || std::fs::canonicalize(&resolved)
+            .is_ok_and(|real| tamma_core::tool_path::other_apps_copy(&real));
     let resolved_str = resolved.to_string_lossy().into_owned();
     let version_out = run_probe_command(
         &resolved_str,
@@ -851,7 +1015,9 @@ pub fn detect_account(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
             false,
             None,
-            Some(format!("`{binary_name}` was not found on PATH.")),
+            Some(format!(
+                "`{binary_name}` was found but could not be started: it is no longer there."
+            )),
         ),
         Err(e) => (
             true,
@@ -875,6 +1041,8 @@ pub fn detect_account(
             login_command,
             login_flow: None,
             searched: Vec::new(),
+            app_installed: false,
+            other_app_copy,
             checked_at_ms: now_ms,
         };
     }
@@ -909,6 +1077,8 @@ pub fn detect_account(
             login_command: None,
             login_flow: Some("code".to_owned()),
             searched: Vec::new(),
+            app_installed: false,
+            other_app_copy,
             checked_at_ms: now_ms,
         };
     }
@@ -970,6 +1140,8 @@ pub fn detect_account(
         login_command,
         login_flow: None,
         searched: Vec::new(),
+        app_installed: false,
+        other_app_copy,
         checked_at_ms: now_ms,
     }
 }
@@ -1602,5 +1774,303 @@ example   small-model  16K      4K       no        no";
         assert!(result.binary_path.is_none());
         assert!(result.version.is_none());
         assert_eq!(result.auth_state, AuthState::Unknown);
+    }
+
+    /// Every program name Tamma looks for: each built-in provider's candidates and each
+    /// reviewed ACP recipe's program.
+    fn every_provider_program() -> Vec<String> {
+        let mut names: Vec<String> = [
+            DriverKind::ClaudeAgent,
+            DriverKind::Codex,
+            DriverKind::Gemini,
+            DriverKind::Cursor,
+            DriverKind::OpenCode,
+            DriverKind::Pi,
+            DriverKind::Antigravity,
+        ]
+        .iter()
+        .flat_map(driver_binary_candidates)
+        .map(|n| (*n).to_owned())
+        .collect();
+        for agent in crate::acp_catalog::bundled() {
+            if let Some(bin) = &agent.binary {
+                // A recipe may name `agent.exe`: the name is what is looked up.
+                let lower = bin.to_ascii_lowercase();
+                let stem = [".exe", ".cmd", ".bat", ".com"]
+                    .iter()
+                    .find_map(|e| lower.strip_suffix(e).map(|_| &bin[..bin.len() - e.len()]))
+                    .unwrap_or(bin);
+                if !names.iter().any(|n| n == stem) {
+                    names.push(stem.to_owned());
+                }
+            }
+        }
+        assert!(names.len() > 10, "{names:?}");
+        names
+    }
+
+    /// A Windows environment as a GUI app gets it, under `root`: only the system folder on
+    /// `PATH`.
+    fn windows_env(root: &Path) -> Vec<(String, String)> {
+        vec![
+            (
+                "USERPROFILE".into(),
+                root.join("home").display().to_string(),
+            ),
+            ("APPDATA".into(), root.join("roaming").display().to_string()),
+            (
+                "LOCALAPPDATA".into(),
+                root.join("local").display().to_string(),
+            ),
+            ("PATHEXT".into(), ".COM;.EXE;.BAT;.CMD;.VBS;.JS;.PS1".into()),
+            ("PATH".into(), root.join("system32").display().to_string()),
+        ]
+    }
+
+    /// Where each kind of install puts a provider's program on Windows, relative to the
+    /// environment from [`windows_env`], and whether it is an npm-style shim (`name`,
+    /// `name.cmd`, `name.ps1`) or a program (`name.exe`).
+    fn windows_locations() -> Vec<(&'static str, &'static str, bool)> {
+        vec![
+            ("native installer", r"home\.local\bin", false),
+            ("agy installer", r"local\agy\bin", false),
+            ("npm global", r"roaming\npm", true),
+            ("WinGet links", r"local\Microsoft\WinGet\Links", false),
+            ("Scoop shims", r"home\scoop\shims", false),
+            ("pnpm", r"local\pnpm", true),
+            ("pnpm 11", r"local\pnpm\bin", true),
+            ("Bun", r"home\.bun\bin", false),
+            ("Volta", r"local\Volta\bin", false),
+            ("nvm-windows", r"roaming\nvm\v22.11.0", true),
+            ("fnm (default alias)", r"roaming\fnm\aliases\default", true),
+            (
+                "fnm (newest version)",
+                r"local\fnm\node-versions\v22.11.0\installation",
+                true,
+            ),
+            ("mise shims", r"local\mise\shims", false),
+            ("per-user Node", r"local\Programs\nodejs", true),
+            ("Codex installer", r"local\Programs\OpenAI\Codex\bin", false),
+            ("OpenCode installer", r"home\.opencode\bin", false),
+            ("Cargo", r"home\.cargo\bin", false),
+        ]
+    }
+
+    /// Each provider's program is found in each Windows install location on its own, with a
+    /// stale `PATH` (only the system folder): the native installer, npm (the `.cmd`, never the
+    /// extensionless shim or the `.ps1`), WinGet, Scoop, pnpm, Bun, Volta, nvm-windows, fnm,
+    /// mise and the vendors' own installers.
+    #[test]
+    fn windows_every_provider_is_found_in_every_install_location() {
+        let names = every_provider_program();
+        for (what, rel, npm_style) in windows_locations() {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let env = windows_env(&root);
+            let dir = rel.split('\\').fold(root.clone(), |p, part| p.join(part));
+            std::fs::create_dir_all(&dir).unwrap();
+            for name in &names {
+                let want = if npm_style {
+                    std::fs::write(dir.join(name), "#!/bin/sh\n").unwrap();
+                    std::fs::write(dir.join(format!("{name}.ps1")), "#!/usr/bin/env pwsh\n")
+                        .unwrap();
+                    dir.join(format!("{name}.cmd"))
+                } else {
+                    dir.join(format!("{name}.exe"))
+                };
+                std::fs::write(&want, b"MZ").unwrap();
+                assert_eq!(
+                    resolve_executable_in_env(name, &env, true),
+                    Some(want),
+                    "{name} in {what}"
+                );
+            }
+        }
+    }
+
+    /// The owner's machine: Claude Code installed with npm under fnm. The only `PATH` entry
+    /// with it is the shell's `fnm_multishells\<id>` folder, which a GUI app never has (and
+    /// which is skipped even when inherited); fnm's default alias is what is found.
+    #[test]
+    fn windows_claude_under_fnm_is_found_and_the_shells_folder_is_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let fnm = root.join("roaming").join("fnm");
+        let version = fnm
+            .join("node-versions")
+            .join("v22.11.0")
+            .join("installation");
+        let alias = fnm.join("aliases").join("default");
+        let multishell = root
+            .join("local")
+            .join("fnm_multishells")
+            .join("120312_1796352851489");
+        for dir in [&version, &alias, &multishell] {
+            std::fs::create_dir_all(dir).unwrap();
+            for file in ["claude", "claude.cmd", "claude.ps1", "node.exe"] {
+                std::fs::write(dir.join(file), b"x").unwrap();
+            }
+        }
+        let mut env = windows_env(&root);
+        // Started from a shell that ran `fnm env`: its folder is first on the inherited PATH.
+        env.retain(|(k, _)| k != "PATH");
+        env.push((
+            "PATH".into(),
+            format!(
+                "{};{}",
+                multishell.display(),
+                root.join("system32").display()
+            ),
+        ));
+        assert!(!search_dirs(&env, true).contains(&multishell));
+        assert_eq!(
+            resolve_executable_in_env("claude", &env, true),
+            Some(alias.join("claude.cmd"))
+        );
+        // No default alias: the newest installed version.
+        std::fs::remove_dir_all(&alias).unwrap();
+        std::fs::create_dir_all(
+            fnm.join("node-versions")
+                .join("v20.1.0")
+                .join("installation"),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_executable_in_env("claude", &env, true),
+            Some(version.join("claude.cmd"))
+        );
+        // `%FNM_DIR%` moves fnm's folder.
+        let moved = root.join("fnm-elsewhere");
+        let moved_alias = moved.join("aliases").join("default");
+        std::fs::create_dir_all(&moved_alias).unwrap();
+        std::fs::write(moved_alias.join("claude.cmd"), b"x").unwrap();
+        env.push(("FNM_DIR".into(), moved.display().to_string()));
+        assert_eq!(
+            resolve_executable_in_env("claude", &env, true),
+            Some(moved_alias.join("claude.cmd"))
+        );
+    }
+
+    /// Another app's private copy of a tool (T3 Code's `~\.t3\tools\…\versions\<hash>\agy.exe`)
+    /// is never found by name, even on `PATH`; the person may still choose it by hand.
+    #[test]
+    fn windows_another_apps_copy_of_agy_is_never_found_automatically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let copy = root
+            .join("home")
+            .join(".t3")
+            .join("tools")
+            .join("antigravity-acp")
+            .join("win32-x64")
+            .join("versions")
+            .join("ab".repeat(32));
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::write(copy.join("agy.exe"), b"MZ").unwrap();
+        let mut env = windows_env(&root);
+        env.retain(|(k, _)| k != "PATH");
+        env.push(("PATH".into(), copy.display().to_string()));
+        assert_eq!(resolve_executable_in_env("agy", &env, true), None);
+        assert!(!search_dirs(&env, true).contains(&copy));
+        // Chosen by hand: found, and named as another app's copy.
+        let chosen = copy.join("agy.exe");
+        assert_eq!(
+            resolve_executable_in_env(&chosen.display().to_string(), &env, true),
+            Some(chosen.clone())
+        );
+        assert!(tamma_core::tool_path::other_apps_copy(&chosen));
+    }
+
+    /// Antigravity's desktop app (or IDE) installed without `agy`: found by its program in
+    /// `%LOCALAPPDATA%\Programs`, or by the folder Windows lists it under in "Apps" (with a
+    /// version after the name, as its installer writes it). Nothing else is looked at.
+    #[test]
+    fn windows_antigravity_app_without_its_cli_is_told_apart() {
+        use tamma_core::tool_path::InstalledApp;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let env = windows_env(&root);
+        let app = |apps: &[InstalledApp]| {
+            installed_desktop_app(&DriverKind::Antigravity, &env, HostOs::Windows, apps)
+        };
+        assert_eq!(app(&[]), None);
+        // Other tools have no desktop app to look for.
+        assert!(!has_desktop_app(&DriverKind::ClaudeAgent));
+        assert_eq!(
+            installed_desktop_app(&DriverKind::ClaudeAgent, &env, HostOs::Windows, &[]),
+            None
+        );
+
+        // Listed in "Apps", installed somewhere else.
+        let elsewhere = root.join("D-drive").join("Antigravity");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let listed = |name: &str, folder: &Path| InstalledApp {
+            name: name.to_owned(),
+            folder: folder.to_path_buf(),
+        };
+        assert_eq!(
+            app(&[listed("Antigravity 2.37.0", &elsewhere)]),
+            Some(elsewhere.clone())
+        );
+        assert_eq!(
+            app(&[listed("Antigravity IDE", &elsewhere)]),
+            Some(elsewhere.clone())
+        );
+        // Another program whose name only starts the same way, or a folder that's gone.
+        assert_eq!(app(&[listed("Antigravity Helper", &elsewhere)]), None);
+        assert_eq!(app(&[listed("Antigravityx 2.0", &elsewhere)]), None);
+        assert_eq!(
+            app(&[listed("Antigravity 2.37.0", &root.join("removed"))]),
+            None
+        );
+
+        // The per-user installer's default folder.
+        let programs = root.join("local").join("Programs").join("Antigravity");
+        std::fs::create_dir_all(&programs).unwrap();
+        std::fs::write(programs.join("Antigravity.exe"), b"MZ").unwrap();
+        assert_eq!(app(&[]), Some(programs.join("Antigravity.exe")));
+        // Its CLI is still not found there: the app ships none.
+        assert_eq!(resolve_executable_in_env("agy", &env, true), None);
+    }
+
+    /// The bundle in `~/Applications` on macOS.
+    #[test]
+    fn antigravity_app_bundle_is_found_on_macos() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let bundle = home.join("Applications").join("Antigravity IDE.app");
+        std::fs::create_dir_all(&bundle).unwrap();
+        let env = vec![("HOME".to_owned(), home.display().to_string())];
+        let found = installed_desktop_app(&DriverKind::Antigravity, &env, HostOs::MacOs, &[]);
+        // `/Applications` comes first and may hold a real one on a developer's Mac.
+        assert!(found.is_some_and(|p| p == bundle || p.starts_with("/Applications")));
+    }
+
+    /// Detection on Windows: the app is installed but `agy` isn't, so the result says so (not
+    /// "not found"), with every folder looked in.
+    #[cfg(windows)]
+    #[test]
+    fn windows_detection_says_the_antigravity_app_is_installed_without_agy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let env = windows_env(&root);
+        let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+        let before = detect_driver(&DriverKind::Antigravity, None, &env, None, 0, &pids);
+        assert!(!before.installed && !before.app_installed);
+        assert!(before
+            .auth_detail
+            .contains("not found in any of the folders"));
+        let programs = root.join("local").join("Programs").join("Antigravity");
+        std::fs::create_dir_all(&programs).unwrap();
+        std::fs::write(programs.join("Antigravity.exe"), b"MZ").unwrap();
+        let after = detect_driver(&DriverKind::Antigravity, None, &env, None, 0, &pids);
+        assert!(!after.installed);
+        assert!(after.app_installed);
+        assert!(
+            after.auth_detail.contains("desktop app is installed"),
+            "{}",
+            after.auth_detail
+        );
+        assert!(!after.searched.is_empty());
     }
 }

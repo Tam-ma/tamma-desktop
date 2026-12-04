@@ -7372,6 +7372,20 @@ impl ProviderHub {
         let previous_binary = old.config.get("binary").cloned();
         let changing_folder = spec.account_home.is_some();
         let ambient = self.ambient_vars();
+        // A program chosen by hand passes the same checks as one found by name: an absolute
+        // path to a program Tamma can start (on Windows `.exe`, `.cmd`, `.bat` or `.com`).
+        if let Some(path) = spec.binary.as_deref().map(str::trim) {
+            let is_path = path.contains(['/', '\\']) || path.starts_with('~');
+            if is_path
+                && crate::detect::resolve_executable_in_env(path, &ambient, cfg!(windows)).is_none()
+            {
+                return Err(HubError::invalid(if cfg!(windows) {
+                    "Choose a program Tamma can start: an .exe, .cmd or .bat file."
+                } else {
+                    "Choose a program Tamma can start: a file that can be run."
+                }));
+            }
+        }
         let folders = crate::account_folder::AccountFolders {
             layout: &self.layout,
             ambient: &ambient,
@@ -7712,7 +7726,9 @@ impl ProviderHub {
                 })
                 .ok_or_else(|| {
                     let name = candidates.first().copied().unwrap_or("CLI");
-                    HubError::not_found(format!("`{name}` was not found on PATH"))
+                    HubError::not_found(format!(
+                        "`{name}` was not found in any of the folders Tamma looked in"
+                    ))
                 })?
         };
         // A separate account on agy 1.5.22+ never signs in from a terminal (that would use this

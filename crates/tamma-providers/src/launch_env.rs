@@ -407,6 +407,19 @@ impl LaunchEnv {
                 vars.insert(ku, v);
             }
         }
+        // A program npm installed in a Node version manager's folder runs with that Node.
+        let program = instance
+            .config
+            .get("binary")
+            .and_then(serde_json::Value::as_str);
+        if let (Some(program), Some(path)) = (program, vars.get("PATH")) {
+            let path = tamma_core::tool_path::with_own_node_first(
+                path,
+                std::path::Path::new(program),
+                &tamma_core::tool_path::excluded_roots(),
+            );
+            vars.insert("PATH".into(), path);
+        }
         if instance.account_home == crate::registry::AccountHome::Isolated {
             let p = |path: &std::path::Path| path.to_string_lossy().into_owned();
             // OpenCode stores its authentication under XDG_DATA_HOME.

@@ -82,8 +82,34 @@ impl ToolPath {
 
 /// The fixed folders tools are installed in on macOS and Linux, in the order they are searched.
 /// Only these, built from the home folder (and `NPM_CONFIG_PREFIX`, the person's npm global
-/// folder): never a folder from a project. Includes nvm's default Node (`~/.nvm/alias/default`).
+/// folder): never a folder from a project. Includes nvm's default Node (`~/.nvm/alias/default`)
+/// and the other Node version managers' folders ([`known_tool_dirs_with`], with no variables).
 pub fn known_tool_dirs(home: Option<&Path>, npm_prefix: Option<&str>) -> Vec<PathBuf> {
+    known_tool_dirs_with(home, npm_prefix, &|_| None)
+}
+
+/// [`known_tool_dirs`], with the version managers' own folder variables looked up by `var`
+/// (`FNM_DIR`, `XDG_DATA_HOME`, `ASDF_DATA_DIR`, `MISE_DATA_DIR`). After the fixed folders:
+///
+/// - nvm: `~/.nvm/versions/node/<default>/bin` ([`nvm_default_bin`]);
+/// - fnm: `aliases/default/bin` in its folder, else the newest `node-versions/*/installation/bin`
+///   ([`fnm_node_dir`]). Its folder is `$FNM_DIR`, else `$XDG_DATA_HOME/fnm`,
+///   `~/.local/share/fnm`, `~/Library/Application Support/fnm` (macOS) and `~/.fnm`. Never a
+///   `fnm_multishells` folder ([`usable_entry`]);
+/// - asdf: `$ASDF_DATA_DIR/shims`, else `~/.asdf/shims`;
+/// - mise: `$MISE_DATA_DIR/shims`, else `$XDG_DATA_HOME/mise/shims`, else
+///   `~/.local/share/mise/shims`.
+pub fn known_tool_dirs_with(
+    home: Option<&Path>,
+    npm_prefix: Option<&str>,
+    var: &dyn Fn(&str) -> Option<String>,
+) -> Vec<PathBuf> {
+    let var = |k: &str| {
+        var(k)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty() && Path::new(v).is_absolute())
+            .map(PathBuf::from)
+    };
     let mut dirs = Vec::new();
     if let Some(prefix) = npm_prefix.map(str::trim).filter(|p| !p.is_empty()) {
         dirs.push(PathBuf::from(prefix).join("bin"));
@@ -113,12 +139,92 @@ pub fn known_tool_dirs(home: Option<&Path>, npm_prefix: Option<&str>) -> Vec<Pat
             dirs.push(node);
         }
     }
+    let xdg_data = var("XDG_DATA_HOME");
+    let mut fnm_bases: Vec<PathBuf> = var("FNM_DIR").into_iter().collect();
+    fnm_bases.extend(xdg_data.as_ref().map(|d| d.join("fnm")));
+    if let Some(home) = home {
+        fnm_bases.push(home.join(".local/share/fnm"));
+        if cfg!(target_os = "macos") {
+            fnm_bases.push(home.join("Library/Application Support/fnm"));
+        }
+        fnm_bases.push(home.join(".fnm"));
+    }
+    for base in fnm_bases {
+        if let Some(dir) = fnm_node_dir(&base, false) {
+            push_once(&mut dirs, dir);
+        }
+    }
+    if let Some(asdf) = var("ASDF_DATA_DIR").or_else(|| home.map(|h| h.join(".asdf"))) {
+        dirs.push(asdf.join("shims"));
+    }
+    let mise = var("MISE_DATA_DIR")
+        .or_else(|| xdg_data.map(|d| d.join("mise")))
+        .or_else(|| home.map(|h| h.join(".local/share/mise")));
+    if let Some(mise) = mise {
+        dirs.push(mise.join("shims"));
+    }
     dirs
 }
 
+fn push_once(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
+    if !dirs.contains(&dir) {
+        dirs.push(dir);
+    }
+}
+
+/// The folder fnm's Node keeps its programs in, for fnm's folder `base`: its default alias
+/// (`aliases/default`), else the newest installed version (`node-versions/<v>/installation`).
+/// On Windows npm puts global programs (`claude.cmd`) beside `node.exe` at that root; elsewhere
+/// in its `bin`. `None` when fnm has no Node there.
+///
+/// Never a `fnm_multishells` folder: `fnm env` makes one per shell, it is deleted later, and
+/// a GUI app or service never has it.
+pub fn fnm_node_dir(base: &Path, windows: bool) -> Option<PathBuf> {
+    let programs = |root: PathBuf| if windows { root } else { root.join("bin") };
+    let alias = programs(base.join("aliases").join("default"));
+    if alias.is_dir() {
+        return Some(alias);
+    }
+    let versions = base.join("node-versions");
+    let newest = newest_version_in(&versions)?;
+    let dir = programs(versions.join(newest).join("installation"));
+    dir.is_dir().then_some(dir)
+}
+
+/// nvm-windows' Node in its folder `nvm_home` (`%NVM_HOME%`, `v22.1.0` folders): the version
+/// `%NVM_SYMLINK%` points at (`nvm use`), else the newest one. The version's own folder, so it
+/// is found even when the link is in a folder others can change (`C:\nvm4w\nodejs`).
+pub fn nvm_windows_dir(nvm_home: &Path, symlink: Option<&Path>) -> Option<PathBuf> {
+    let current = symlink
+        .and_then(|s| std::fs::read_link(s).ok())
+        .and_then(|target| target.file_name().map(|n| n.to_os_string()))
+        .filter(|name| name.to_str().and_then(parse_version).is_some())
+        .map(|name| nvm_home.join(name))
+        .filter(|dir| dir.is_dir());
+    current.or_else(|| {
+        let newest = newest_version_in(nvm_home)?;
+        Some(nvm_home.join(newest))
+    })
+}
+
+/// The folder in `dir` named for the highest version (`v22.11.0`, `22.1`): versions compare as
+/// numbers, so `v10` is newer than `v9`. Only folders.
+pub fn newest_version_in(dir: &Path) -> Option<String> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| {
+            let e = e.ok()?;
+            let name = e.file_name().into_string().ok()?;
+            let version = parse_version(&name)?;
+            e.path().is_dir().then_some((version, name))
+        })
+        .max()
+        .map(|(_, name)| name)
+}
+
 /// The folders that make a Windows install-folder list ([`windows_tool_dirs`]), from the
-/// environment: `%USERPROFILE%`, `%APPDATA%`, `%LOCALAPPDATA%`, the npm prefix and nvm-windows'
-/// `%NVM_SYMLINK%`.
+/// environment: `%USERPROFILE%`, `%APPDATA%`, `%LOCALAPPDATA%`, the npm prefix, nvm-windows'
+/// `%NVM_SYMLINK%` and `%NVM_HOME%`, fnm's `%FNM_DIR%` and mise's `%MISE_DATA_DIR%`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WindowsFolders {
     pub user_profile: Option<PathBuf>,
@@ -126,7 +232,14 @@ pub struct WindowsFolders {
     pub local_app_data: Option<PathBuf>,
     pub npm_prefix: Option<PathBuf>,
     pub nvm_symlink: Option<PathBuf>,
+    pub nvm_home: Option<PathBuf>,
+    pub fnm_dir: Option<PathBuf>,
+    pub mise_data_dir: Option<PathBuf>,
 }
+
+/// The variables [`WindowsFolders`] reads that an installer sets in the registry: read there too,
+/// so a version manager installed since Tamma started is found ([`Resolver::known_dirs`]).
+pub const WINDOWS_MANAGER_VARS: [&str; 4] = ["NVM_SYMLINK", "NVM_HOME", "FNM_DIR", "MISE_DATA_DIR"];
 
 impl WindowsFolders {
     /// From variables looked up by name (empty values are unset).
@@ -143,6 +256,20 @@ impl WindowsFolders {
             local_app_data: get("LOCALAPPDATA"),
             npm_prefix: get("NPM_CONFIG_PREFIX"),
             nvm_symlink: get("NVM_SYMLINK"),
+            nvm_home: get("NVM_HOME"),
+            fnm_dir: get("FNM_DIR"),
+            mise_data_dir: get("MISE_DATA_DIR"),
+        }
+    }
+
+    /// Sets the variable `name` (one of [`WINDOWS_MANAGER_VARS`]) to `value`.
+    fn set_manager_var(&mut self, name: &str, value: PathBuf) {
+        match name {
+            "NVM_SYMLINK" => self.nvm_symlink = Some(value),
+            "NVM_HOME" => self.nvm_home = Some(value),
+            "FNM_DIR" => self.fnm_dir = Some(value),
+            "MISE_DATA_DIR" => self.mise_data_dir = Some(value),
+            _ => {}
         }
     }
 }
@@ -160,6 +287,12 @@ impl WindowsFolders {
 /// - `%USERPROFILE%\scoop\shims`: Scoop.
 /// - `%LOCALAPPDATA%\pnpm` (and its `bin`, pnpm 11), `%USERPROFILE%\.bun\bin`,
 ///   `%LOCALAPPDATA%\Volta\bin` and `%NVM_SYMLINK%` (nvm-windows' active Node).
+/// - Node version managers' own folders, where npm puts global programs (`claude.cmd`) beside
+///   that version's `node.exe`: nvm-windows' version in `%NVM_HOME%` (default
+///   `%APPDATA%\nvm`, [`nvm_windows_dir`]); fnm's default alias, else its newest version, in
+///   `%FNM_DIR%`, `%APPDATA%\fnm`, `%LOCALAPPDATA%\fnm` or `%USERPROFILE%\.fnm`
+///   ([`fnm_node_dir`]; never `fnm_multishells`); mise's shims (`%MISE_DATA_DIR%\shims`, default
+///   `%LOCALAPPDATA%\mise\shims`).
 /// - Per-user installs under `%LOCALAPPDATA%\Programs`: Node, and Codex's installer
 ///   (`OpenAI\Codex\bin\codex.exe`).
 /// - `%USERPROFILE%\.opencode\bin`, `%USERPROFILE%\.cargo\bin`.
@@ -199,6 +332,29 @@ pub fn windows_tool_dirs(folders: &WindowsFolders) -> Vec<PathBuf> {
     if let Some(nvm) = &folders.nvm_symlink {
         dirs.push(nvm.clone());
     }
+    let nvm_home =
+        (folders.nvm_home.clone()).or_else(|| folders.app_data.as_ref().map(|d| d.join("nvm")));
+    if let Some(dir) = nvm_home
+        .as_deref()
+        .and_then(|h| nvm_windows_dir(h, folders.nvm_symlink.as_deref()))
+    {
+        push_once(&mut dirs, dir);
+    }
+    let fnm_bases = [
+        folders.fnm_dir.clone(),
+        folders.app_data.as_ref().map(|d| d.join("fnm")),
+        local.map(|d| d.join("fnm")),
+        home.map(|h| h.join(".fnm")),
+    ];
+    for base in fnm_bases.into_iter().flatten() {
+        if let Some(dir) = fnm_node_dir(&base, true) {
+            push_once(&mut dirs, dir);
+        }
+    }
+    let mise = (folders.mise_data_dir.clone()).or_else(|| local.map(|d| d.join("mise")));
+    if let Some(mise) = mise {
+        dirs.push(mise.join("shims"));
+    }
     if let Some(local) = local {
         let programs = local.join("Programs");
         dirs.push(programs.join("nodejs"));
@@ -232,9 +388,10 @@ pub fn install_dirs(var: &dyn Fn(&str) -> Option<String>, is_windows: bool) -> V
             }
         }));
     }
-    known_tool_dirs(
+    known_tool_dirs_with(
         home.as_deref().map(Path::new),
         get("NPM_CONFIG_PREFIX").as_deref(),
+        &get,
     )
 }
 
@@ -329,6 +486,65 @@ impl EnvRegistry for MemoryRegistry {
             .get(&(scope, name.to_ascii_lowercase()))
             .cloned()
     }
+}
+
+/// One installed program as Windows lists it under "Apps" (the `Uninstall` keys in `HKCU` and
+/// `HKLM`, and `WOW6432Node`): its name and install folder. Nothing else is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledApp {
+    /// `DisplayName`, such as `Antigravity 2.37.0`.
+    pub name: String,
+    /// `InstallLocation`, else the folder of `DisplayIcon`'s program.
+    pub folder: PathBuf,
+}
+
+/// The programs Windows lists as installed. The daemon reads the real registry, read-only;
+/// tests use [`MemoryApps`]. Used only to tell "the app is installed but its command-line tool
+/// isn't" from "nothing is installed".
+pub trait AppRegistry: Send + Sync + std::fmt::Debug {
+    fn installed(&self) -> Vec<InstalledApp>;
+}
+
+/// Installed programs held in memory, for tests.
+#[derive(Debug, Default)]
+pub struct MemoryApps(pub Vec<InstalledApp>);
+
+impl AppRegistry for MemoryApps {
+    fn installed(&self) -> Vec<InstalledApp> {
+        self.0.clone()
+    }
+}
+
+static APPS: std::sync::OnceLock<Arc<dyn AppRegistry>> = std::sync::OnceLock::new();
+
+/// Makes `apps` this process's list of installed programs (the daemon on Windows, once at
+/// start). Later calls are ignored.
+pub fn install_app_registry(apps: Arc<dyn AppRegistry>) {
+    let _ = APPS.set(apps);
+}
+
+/// This process's list of installed programs, when one was installed.
+pub fn app_registry() -> Option<&'static Arc<dyn AppRegistry>> {
+    APPS.get()
+}
+
+/// The install folders of the programs in `apps` named `name` (case ignored), or `name`
+/// followed by a version (`Antigravity 2.37.0`, as electron-builder names it), that exist.
+pub fn installed_app_folders(apps: &[InstalledApp], name: &str) -> Vec<PathBuf> {
+    apps.iter()
+        .filter(|app| {
+            let display = app.name.trim();
+            display.eq_ignore_ascii_case(name)
+                || display
+                    .get(..name.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(name))
+                    && display[name.len()..]
+                        .strip_prefix(' ')
+                        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+        })
+        .map(|app| app.folder.clone())
+        .filter(|folder| folder.is_absolute() && folder.is_dir())
+        .collect()
 }
 
 /// Expands each `%NAME%` that `lookup` knows, as `ExpandEnvironmentStrings` does; an unknown
@@ -504,10 +720,12 @@ fn read_alias(nvm: &Path, name: &str) -> Option<String> {
 
 /// Whether a `PATH` entry may be searched for tools: absolute, not under any of `excluded`
 /// (Tamma's data folder with its worktrees), no `node_modules` folder (a project's own
-/// programs), and not a folder anyone can write to (such as `/tmp`).
+/// programs), not a folder that belongs to one shell or another app ([`not_the_persons`]), and
+/// not a folder anyone can write to (such as `/tmp`).
 pub fn usable_entry(entry: &Path, excluded: &[PathBuf]) -> bool {
     if !entry.is_absolute()
         || in_node_modules(entry)
+        || not_the_persons(entry)
         || entry
             .components()
             .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
@@ -515,9 +733,50 @@ pub fn usable_entry(entry: &Path, excluded: &[PathBuf]) -> bool {
         return false;
     }
     let facts = folder_facts(entry);
-    !facts.real.as_deref().is_some_and(in_node_modules)
+    !facts
+        .real
+        .as_deref()
+        .is_some_and(|r| in_node_modules(r) || not_the_persons(r))
         && !inside_any_with(entry, facts.real.as_deref(), excluded)
         && !facts.writable_by_others
+}
+
+/// Folders a tool is never looked for in, even when they are on the `PATH` Tamma inherited:
+///
+/// - fnm's `fnm_multishells\<id>`: a link `fnm env` makes for one shell. A GUI app or service
+///   never has it, fnm deletes it later, and a stale one could be replaced;
+/// - another app's private copies of tools: anything in a `.t3` folder (T3 Code's
+///   `~/.t3/tools/…`), and any `tools\…\versions\<hash>` folder an app manages for itself.
+///   They change and are removed when that app updates, and they aren't the person's install.
+///
+/// The person may still choose such a program by hand ([`other_apps_copy`] names it).
+pub fn not_the_persons(path: &Path) -> bool {
+    temporary_shell_folder(path) || other_apps_copy(path)
+}
+
+fn component_names(path: &Path) -> impl Iterator<Item = &str> {
+    path.components().filter_map(|c| match c {
+        Component::Normal(n) => n.to_str(),
+        _ => None,
+    })
+}
+
+/// Whether `path` is in fnm's per-shell folder (`fnm_multishells`, case ignored).
+fn temporary_shell_folder(path: &Path) -> bool {
+    component_names(path).any(|n| n.eq_ignore_ascii_case("fnm_multishells"))
+}
+
+/// Whether `path` is in another app's private tool folder: a `.t3` folder, or a
+/// `tools\…\versions\<hash>` folder (a hash: 32 or more hexadecimal characters).
+pub fn other_apps_copy(path: &Path) -> bool {
+    let names: Vec<&str> = component_names(path).collect();
+    let hash = |n: &str| n.len() >= 32 && n.bytes().all(|b| b.is_ascii_hexdigit());
+    names.iter().any(|n| n.eq_ignore_ascii_case(".t3"))
+        || names.iter().enumerate().any(|(i, n)| {
+            n.eq_ignore_ascii_case("versions")
+                && names.get(i + 1).is_some_and(|next| hash(next))
+                && names[..i].iter().any(|t| t.eq_ignore_ascii_case("tools"))
+        })
 }
 
 /// How long what [`folder_facts`] found about a folder is reused. Every lookup and every
@@ -600,9 +859,12 @@ fn inside_any_with(path: &Path, real: Option<&Path>, roots: &[PathBuf]) -> bool 
 }
 
 /// A program found by name may be run: neither it nor where its link points is inside the
-/// folders no tool comes from (Tamma's data folder, with its worktrees).
+/// folders no tool comes from (Tamma's data folder, with its worktrees), and its link doesn't
+/// point into a folder that isn't the person's ([`not_the_persons`]).
 pub fn usable_program(path: &Path) -> bool {
     !inside_any(path, &excluded_roots())
+        && !not_the_persons(path)
+        && !std::fs::canonicalize(path).is_ok_and(|real| not_the_persons(&real))
 }
 
 /// The folders no tool comes from, for this process (empty when no cache was installed).
@@ -690,6 +952,26 @@ fn anyone_can_write(dir: &Path) -> bool {
 #[cfg(not(any(unix, windows)))]
 fn anyone_can_write(_dir: &Path) -> bool {
     false
+}
+
+/// `path` with the folder of `program` first when that folder has its own Node (`node.exe` on
+/// Windows, `node` elsewhere): a program npm installed in a Node version manager's folder (or
+/// beside a per-user Node) then runs with that Node, never with one found elsewhere on `PATH`.
+/// Unchanged when the folder has no Node or may not be searched ([`usable_entry`]).
+pub fn with_own_node_first(path: &str, program: &Path, excluded: &[PathBuf]) -> String {
+    let Some(dir) = program.parent().filter(|d| d.is_absolute()) else {
+        return path.to_owned();
+    };
+    let node = if cfg!(windows) { "node.exe" } else { "node" };
+    if !dir.join(node).is_file() || !usable_entry(dir, excluded) {
+        return path.to_owned();
+    }
+    let mut entries = vec![dir.to_path_buf()];
+    entries.extend(split(path).into_iter().filter(|p| p != dir));
+    std::env::join_paths(entries)
+        .ok()
+        .and_then(|s| s.into_string().ok())
+        .unwrap_or_else(|| path.to_owned())
 }
 
 /// Splits a `PATH` value into its entries (empty ones dropped).
@@ -991,7 +1273,14 @@ pub struct Resolver {
     /// Windows: the folders the install-folder list is built from ([`windows_tool_dirs`]); in
     /// place of `home` and `npm_prefix`.
     pub windows: Option<WindowsFolders>,
+    /// macOS and Linux: the version managers' folder variables ([`UNIX_MANAGER_VARS`]) Tamma
+    /// was started with, for [`known_tool_dirs_with`].
+    pub manager_vars: Vec<(&'static str, String)>,
 }
+
+/// The variables that move a Node version manager's folder on macOS and Linux.
+pub const UNIX_MANAGER_VARS: [&str; 4] =
+    ["FNM_DIR", "XDG_DATA_HOME", "ASDF_DATA_DIR", "MISE_DATA_DIR"];
 
 impl Resolver {
     /// For this process on macOS (the login shell) and Windows (`registry`: the environment
@@ -1014,6 +1303,7 @@ impl Resolver {
                 timeout: LOGIN_SHELL_TIMEOUT,
                 registry: Some(registry),
                 windows: Some(WindowsFolders::from_lookup(var)),
+                manager_vars: Vec::new(),
             });
         }
         if !cfg!(target_os = "macos") {
@@ -1034,6 +1324,10 @@ impl Resolver {
             timeout: LOGIN_SHELL_TIMEOUT,
             registry: None,
             windows: None,
+            manager_vars: UNIX_MANAGER_VARS
+                .into_iter()
+                .filter_map(|k| Some((k, var(k)?)))
+                .collect(),
         })
     }
 
@@ -1046,34 +1340,43 @@ impl Resolver {
         }
     }
 
-    /// The known install folders: the Windows ones when [`Self::windows`] is set (with
-    /// `%NVM_SYMLINK%` read from the registry, so an nvm-windows installed since counts), else
-    /// those for this home.
+    /// The known install folders: the Windows ones when [`Self::windows`] is set (with the
+    /// version managers' variables, [`WINDOWS_MANAGER_VARS`], read from the registry, so an
+    /// nvm-windows or fnm installed since counts), else those for this home.
     pub fn known_dirs(&self) -> Vec<PathBuf> {
         if let Some(folders) = &self.windows {
             let mut folders = folders.clone();
             if let Some(reg) = &self.registry {
-                // Only the registry's: this process's is already in `folders`.
-                let set = [EnvScope::User, EnvScope::System]
-                    .into_iter()
-                    .find_map(|scope| reg.get(scope, "NVM_SYMLINK"))
-                    .map(|v| {
-                        if v.expand {
-                            expand_env_strings(&v.value, &process_var)
-                        } else {
-                            v.value
-                        }
-                    });
-                if let Some(nvm) = set
-                    .map(|v| v.trim().trim_matches('"').to_owned())
-                    .filter(|v| !v.is_empty())
-                {
-                    folders.nvm_symlink = Some(PathBuf::from(nvm));
+                for name in WINDOWS_MANAGER_VARS {
+                    // Only the registry's: this process's is already in `folders`.
+                    let set = [EnvScope::User, EnvScope::System]
+                        .into_iter()
+                        .find_map(|scope| reg.get(scope, name))
+                        .filter(|v| !v.value.contains('\0'))
+                        .map(|v| {
+                            if v.expand {
+                                expand_env_strings(&v.value, &process_var)
+                            } else {
+                                v.value
+                            }
+                        });
+                    if let Some(value) = set
+                        .map(|v| v.trim().trim_matches('"').to_owned())
+                        .filter(|v| !v.is_empty())
+                    {
+                        folders.set_manager_var(name, PathBuf::from(value));
+                    }
                 }
             }
             return windows_tool_dirs(&folders);
         }
-        known_tool_dirs(self.home.as_deref(), self.npm_prefix.as_deref())
+        let var = |k: &str| {
+            self.manager_vars
+                .iter()
+                .find(|(name, _)| *name == k)
+                .map(|(_, v)| v.clone())
+        };
+        known_tool_dirs_with(self.home.as_deref(), self.npm_prefix.as_deref(), &var)
     }
 
     /// Reads the person's own `PATH`: the registry's when there is one, else the login
@@ -1682,6 +1985,7 @@ mod tests {
             timeout: Duration::from_secs(5),
             registry: None,
             windows: None,
+            manager_vars: vec![],
         }
     }
 
@@ -1949,6 +2253,7 @@ mod windows_tests {
             local_app_data: Some(root.join("local")),
             npm_prefix: Some(root.join("npm-prefix")),
             nvm_symlink: Some(root.join("nvm4w").join("nodejs")),
+            ..WindowsFolders::default()
         }
     }
 
@@ -1963,6 +2268,7 @@ mod windows_tests {
             timeout: Duration::from_secs(1),
             registry: Some(registry),
             windows: Some(folders(root)),
+            manager_vars: vec![],
         }
     }
 
@@ -1983,6 +2289,7 @@ mod windows_tests {
             home.join(r".bun\bin"),
             local.join(r"Volta\bin"),
             root.join(r"nvm4w\nodejs"),
+            local.join(r"mise\shims"),
             local.join(r"Programs\nodejs"),
             local.join(r"Programs\OpenAI\Codex\bin"),
             local.join("Programs"),
@@ -2137,5 +2444,321 @@ mod windows_tests {
             sanitize(r".;bin;C:\Tools\bin;C:\Users\dev\app\node_modules\.bin;C:\Other"),
             r"C:\Tools\bin;C:\Other"
         );
+    }
+}
+
+/// Node version managers' folders and the folders that are never searched. These build paths
+/// and read only temporary folders, so they run on every system.
+#[cfg(test)]
+mod manager_tests {
+    use super::*;
+
+    fn dir(path: &Path) -> PathBuf {
+        std::fs::create_dir_all(path).unwrap();
+        path.to_path_buf()
+    }
+
+    fn file(path: &Path) -> PathBuf {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"x").unwrap();
+        path.to_path_buf()
+    }
+
+    #[test]
+    fn versions_compare_as_numbers_and_only_folders_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["v9.11.2", "v10.0.0", "v22.1.0", "v22.11.0", "lts", "system"] {
+            dir(&tmp.path().join(name));
+        }
+        file(&tmp.path().join("v99.0.0"));
+        assert_eq!(newest_version_in(tmp.path()).as_deref(), Some("v22.11.0"));
+        assert_eq!(newest_version_in(&tmp.path().join("missing")), None);
+    }
+
+    #[test]
+    fn fnm_takes_the_default_alias_then_the_newest_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("fnm");
+        let versions = base.join("node-versions");
+        // Windows: the programs sit at the version's root, beside node.exe.
+        dir(&versions.join("v20.1.0").join("installation"));
+        dir(&versions.join("v22.11.0").join("installation"));
+        assert_eq!(
+            fnm_node_dir(&base, true),
+            Some(versions.join("v22.11.0").join("installation"))
+        );
+        // Elsewhere: in its `bin`, which must exist.
+        assert_eq!(fnm_node_dir(&base, false), None);
+        dir(&versions.join("v22.11.0").join("installation").join("bin"));
+        assert_eq!(
+            fnm_node_dir(&base, false),
+            Some(versions.join("v22.11.0").join("installation").join("bin"))
+        );
+        // The default alias wins over a newer version.
+        let alias = dir(&base.join("aliases").join("default"));
+        assert_eq!(fnm_node_dir(&base, true), Some(alias.clone()));
+        dir(&alias.join("bin"));
+        assert_eq!(fnm_node_dir(&base, false), Some(alias.join("bin")));
+        assert_eq!(fnm_node_dir(&tmp.path().join("no-fnm"), true), None);
+    }
+
+    #[test]
+    fn nvm_windows_takes_the_newest_version_in_its_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("nvm");
+        dir(&home.join("v18.20.0"));
+        dir(&home.join("v22.11.0"));
+        assert_eq!(nvm_windows_dir(&home, None), Some(home.join("v22.11.0")));
+        // A link that isn't there (or isn't a link) doesn't change it.
+        let missing = tmp.path().join("nodejs");
+        assert_eq!(
+            nvm_windows_dir(&home, Some(&missing)),
+            Some(home.join("v22.11.0"))
+        );
+    }
+
+    /// `nvm use 18` points `%NVM_SYMLINK%` at `v18…`: that version's folder is used.
+    #[cfg(unix)]
+    #[test]
+    fn nvm_windows_follows_the_link_to_the_version_in_use() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("nvm");
+        let v18 = dir(&home.join("v18.20.0"));
+        dir(&home.join("v22.11.0"));
+        let link = tmp.path().join("nodejs");
+        std::os::unix::fs::symlink(&v18, &link).unwrap();
+        assert_eq!(nvm_windows_dir(&home, Some(&link)), Some(v18));
+    }
+
+    #[test]
+    fn windows_version_manager_folders_come_after_nvm_symlink_in_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let (home, roaming, local) = (root.join("home"), root.join("roaming"), root.join("local"));
+        let folders = WindowsFolders {
+            user_profile: Some(home.clone()),
+            app_data: Some(roaming.clone()),
+            local_app_data: Some(local.clone()),
+            nvm_symlink: Some(root.join("nvm4w").join("nodejs")),
+            ..WindowsFolders::default()
+        };
+        // nvm-windows' default home, and fnm in both default folders.
+        let nvm = dir(&roaming.join("nvm").join("v22.11.0"));
+        let fnm_roaming = dir(&roaming.join(r"fnm").join("aliases").join("default"));
+        let fnm_local = dir(&local
+            .join("fnm")
+            .join("node-versions")
+            .join("v20.1.0")
+            .join("installation"));
+        let dirs = windows_tool_dirs(&folders);
+        let at = |p: &Path| dirs.iter().position(|d| d == p).unwrap();
+        let symlink = at(&root.join("nvm4w").join("nodejs"));
+        assert_eq!(at(&nvm), symlink + 1);
+        assert_eq!(at(&fnm_roaming), symlink + 2);
+        assert_eq!(at(&fnm_local), symlink + 3);
+        assert_eq!(at(&local.join("mise").join("shims")), symlink + 4);
+        assert!(at(&local.join("Volta").join("bin")) < symlink);
+
+        // `%FNM_DIR%` and `%NVM_HOME%` move them, and come first.
+        let fnm_dir = root.join("custom-fnm");
+        let fnm_custom = dir(&fnm_dir.join("aliases").join("default"));
+        let nvm_home = root.join("custom-nvm");
+        let nvm_custom = dir(&nvm_home.join("v23.0.0"));
+        let moved = windows_tool_dirs(&WindowsFolders {
+            fnm_dir: Some(fnm_dir),
+            nvm_home: Some(nvm_home),
+            mise_data_dir: Some(root.join("mise-data")),
+            ..folders
+        });
+        let at = |p: &Path| moved.iter().position(|d| d == p);
+        assert_eq!(at(&nvm_custom), Some(symlink + 1));
+        assert_eq!(at(&fnm_custom), Some(symlink + 2));
+        assert_eq!(at(&nvm), None);
+        assert!(at(&root.join("mise-data").join("shims")).is_some());
+    }
+
+    #[test]
+    fn unix_version_manager_folders_are_searched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let fnm = dir(&home.join(".local/share/fnm/aliases/default").join("bin"));
+        let none = known_tool_dirs_with(Some(&home), None, &|_| None);
+        assert!(none.contains(&fnm), "{none:?}");
+        assert!(none.contains(&home.join(".asdf/shims")));
+        assert!(none.contains(&home.join(".local/share/mise/shims")));
+        assert!(none.contains(&home.join(".volta/bin")));
+
+        // `$FNM_DIR`, `$ASDF_DATA_DIR` and `$MISE_DATA_DIR` move them; a relative value is
+        // ignored.
+        let custom = tmp.path().join("fnm-dir");
+        let custom_bin = dir(&custom.join("node-versions/v22.11.0/installation/bin"));
+        let vars = |k: &str| match k {
+            "FNM_DIR" => Some(custom.display().to_string()),
+            "ASDF_DATA_DIR" => Some(tmp.path().join("asdf").display().to_string()),
+            "MISE_DATA_DIR" => Some("relative/mise".to_owned()),
+            _ => None,
+        };
+        let dirs = known_tool_dirs_with(Some(&home), None, &vars);
+        let at = |p: &Path| dirs.iter().position(|d| d == p);
+        assert!(at(&custom_bin).unwrap() < at(&fnm).unwrap());
+        assert!(at(&tmp.path().join("asdf/shims")).is_some());
+        assert_eq!(at(&home.join(".asdf/shims")), None);
+        assert!(at(&home.join(".local/share/mise/shims")).is_some());
+        assert!(!dirs.iter().any(|d| d.starts_with("relative")));
+    }
+
+    /// nvm on macOS and Linux: the version `~/.nvm/alias/default` names, else the newest.
+    #[test]
+    fn unix_nvm_takes_the_default_alias_then_the_newest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let versions = home.join(".nvm/versions/node");
+        let v20 = dir(&versions.join("v20.1.0/bin"));
+        let v22 = dir(&versions.join("v22.11.0/bin"));
+        assert_eq!(nvm_default_bin(home), Some(v22));
+        file(&home.join(".nvm/alias/default"));
+        std::fs::write(home.join(".nvm/alias/default"), "20\n").unwrap();
+        assert_eq!(nvm_default_bin(home), Some(v20.clone()));
+        assert!(known_tool_dirs(Some(home), None).contains(&v20));
+    }
+
+    #[test]
+    fn folders_of_one_shell_or_another_app_are_never_searched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let hash = "0f".repeat(32);
+        let never = [
+            root.join("local")
+                .join("fnm_multishells")
+                .join("120312_1796352851489"),
+            root.join("state")
+                .join("FNM_MULTISHELLS")
+                .join("1_2")
+                .join("bin"),
+            root.join(".t3").join("tools").join("antigravity-acp"),
+            root.join("app")
+                .join("tools")
+                .join("agy")
+                .join("win32-x64")
+                .join("versions")
+                .join(&hash),
+        ];
+        for d in &never {
+            dir(d);
+            assert!(not_the_persons(d), "{}", d.display());
+            assert!(!usable_entry(d, &[]), "{}", d.display());
+        }
+        assert!(other_apps_copy(&never[2]));
+        assert!(other_apps_copy(&never[3]));
+        assert!(!other_apps_copy(&never[0]));
+        // Ordinary install folders are kept: `versions` without a hash or a `tools` folder.
+        for ok in [
+            root.join("fnm")
+                .join("node-versions")
+                .join("v22.11.0")
+                .join("installation"),
+            root.join("tools").join("versions").join("v22"),
+            root.join("versions").join(&hash),
+            root.join("t3").join("bin"),
+        ] {
+            dir(&ok);
+            assert!(!not_the_persons(&ok), "{}", ok.display());
+            assert!(usable_entry(&ok, &[]), "{}", ok.display());
+        }
+        // A stale per-shell folder on the inherited PATH is dropped from the merge.
+        let fnm = dir(&root.join("fnm").join("aliases").join("default"));
+        let inherited = std::env::join_paths([&never[0], &fnm])
+            .unwrap()
+            .into_string()
+            .unwrap();
+        assert_eq!(merge(None, Some(&inherited), &[], &[]), vec![fnm]);
+    }
+
+    /// A link in an ordinary folder that points into another app's copy isn't run either.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_into_another_apps_copy_is_not_a_usable_program() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let copy = file(&root.join(".t3/tools/antigravity-acp/agy"));
+        let bin = dir(&root.join("bin"));
+        std::os::unix::fs::symlink(&copy, bin.join("agy")).unwrap();
+        assert!(!usable_program(&bin.join("agy")));
+        assert!(usable_program(&file(&bin.join("claude"))));
+    }
+
+    #[test]
+    fn a_program_beside_its_own_node_runs_with_that_node() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let node = if cfg!(windows) { "node.exe" } else { "node" };
+        let version = dir(&root.join("fnm").join("aliases").join("default"));
+        let other = dir(&root.join("other"));
+        let path = std::env::join_paths([&other, &version])
+            .unwrap()
+            .into_string()
+            .unwrap();
+        let program = version.join("claude.cmd");
+        // No Node beside it: unchanged.
+        assert_eq!(with_own_node_first(&path, &program, &[]), path);
+        file(&version.join(node));
+        let first = std::env::join_paths([&version, &other])
+            .unwrap()
+            .into_string()
+            .unwrap();
+        assert_eq!(with_own_node_first(&path, &program, &[]), first);
+        // Never a folder that may not be searched, nor a relative program.
+        let multishell = dir(&root.join("fnm_multishells").join("1"));
+        file(&multishell.join(node));
+        assert_eq!(
+            with_own_node_first(&path, &multishell.join("claude.cmd"), &[]),
+            path
+        );
+        assert_eq!(
+            with_own_node_first(&path, Path::new("claude.cmd"), &[]),
+            path
+        );
+    }
+
+    /// The app (or the daemon) was started before fnm or nvm-windows was installed: their
+    /// folders are read from the registry, never from this process alone.
+    #[test]
+    fn windows_version_manager_variables_come_from_the_registry_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let fnm = dir(&root.join("custom-fnm").join("aliases").join("default"));
+        let nvm = dir(&root.join("custom-nvm").join("v22.11.0"));
+        let registry = Arc::new(MemoryRegistry::default());
+        let resolver = Resolver {
+            inherited: None,
+            home: None,
+            shell: None,
+            npm_prefix: None,
+            excluded: vec![],
+            shell_env: vec![],
+            timeout: Duration::from_secs(1),
+            registry: Some(registry.clone()),
+            windows: Some(WindowsFolders {
+                user_profile: Some(root.join("home")),
+                ..WindowsFolders::default()
+            }),
+            manager_vars: vec![],
+        };
+        assert!(!resolver.known_dirs().contains(&fnm));
+        registry.set(
+            EnvScope::User,
+            "FNM_DIR",
+            &root.join("custom-fnm").display().to_string(),
+            false,
+        );
+        registry.set(
+            EnvScope::User,
+            "NVM_HOME",
+            &root.join("custom-nvm").display().to_string(),
+            false,
+        );
+        let dirs = resolver.known_dirs();
+        assert!(dirs.contains(&fnm), "{dirs:?}");
+        assert!(dirs.contains(&nvm), "{dirs:?}");
     }
 }

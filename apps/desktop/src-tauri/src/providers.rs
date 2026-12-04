@@ -607,7 +607,9 @@ pub fn detect_driver_in_env(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
                 false,
                 None,
-                Some(format!("`{binary_name}` was not found on PATH.")),
+                Some(format!(
+                    "`{binary_name}` was found but could not be started: it is no longer there."
+                )),
             ),
             Err(e) => (
                 true,

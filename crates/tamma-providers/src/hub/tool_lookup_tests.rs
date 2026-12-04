@@ -119,3 +119,36 @@ fn a_tool_not_found_says_where_tamma_looked() {
         .unwrap()
         .contains("not found"));
 }
+
+/// "Choose the file…" saves only a program Tamma could also have found: absolute, and one it
+/// can start. The choice is kept in Tamma's own account list, never in a project.
+#[test]
+fn a_chosen_file_is_checked_like_one_found_by_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let hub = hub_with_home(&home, "/usr/bin:/bin");
+    hub.register(
+        serde_json::from_value(json!({"instance_id": "claude", "driver": "claude"})).unwrap(),
+    )
+    .unwrap();
+    let update = |binary: &str| {
+        hub.update(
+            serde_json::from_value(json!({"instance_id": "claude", "binary": binary})).unwrap(),
+        )
+    };
+    let not_runnable = home.join("notes.txt");
+    std::fs::write(&not_runnable, "not a program").unwrap();
+    for bad in [
+        not_runnable.display().to_string(),
+        home.join("missing/claude").display().to_string(),
+        "bin/claude".to_owned(),
+    ] {
+        assert!(update(&bad).is_err(), "{bad}");
+    }
+    // A program elsewhere, and a name to look up, are kept.
+    let chosen = fake_claude(&home.join("odd place"));
+    update(&chosen.display().to_string()).unwrap();
+    update("claude").unwrap();
+    // An empty value clears the choice.
+    update("").unwrap();
+}
