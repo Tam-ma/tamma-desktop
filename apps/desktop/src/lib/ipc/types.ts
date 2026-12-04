@@ -535,6 +535,16 @@ export interface DecisionOption {
   recommended?: boolean;
 }
 
+/** One command a project's git hook would run, as the hooks question lists it (local only). */
+export interface HookCommand {
+  /** The git hook, e.g. `pre-commit`. */
+  hook: string;
+  /** The command as written. */
+  command: string;
+  /** Its level from the command map. */
+  level: number;
+}
+
 export interface LawhDecision {
   id: string;
   projectId: string;
@@ -585,10 +595,16 @@ export interface LawhDecision {
   repoHygiene?: boolean;
   /** An agent's commit or push that waits for the person (after the staged-secret check). */
   commitPush?: boolean;
-  /** That question is whether to run commit hooks the agent changed. */
+  /** That question is whether to run the project's git hooks. */
   commitPushHooks?: boolean;
-  /** The changed hook files, by name: read from the task inbox, never carried in events. */
+  /** The hook files the agent changed, by name: read from the task inbox, never carried in events. */
   hookFiles?: string[];
+  /** What the hooks would run, command by command, with each one's level: read from the task inbox only. */
+  hookCommands?: HookCommand[];
+  /** How many parts of the hook setup Tamma couldn't read (each asks at 85). */
+  hookOpaque?: number;
+  /** The level the hooks question asks at: the highest of the commands. */
+  hookLevel?: number;
   /** Document body rendered directly inside the decision view. */
   documentBody?: Record<string, unknown> | null;
   /** Map of internal plan step IDs to their human-readable titles. */

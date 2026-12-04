@@ -121,6 +121,43 @@ pub(crate) fn decide(conn: &Connection, action_key: &str) -> Result<ResolvedThre
     decide_with_resolver(conn, action_key, &ShippedLevels)
 }
 
+/// [`decide`] with `action_key` at `level` instead of its shipped level (an action whose level
+/// is worked out from what it would do). Every other rule is the action's own: the person's
+/// level or switch for it or its group, a locked action, the tutorial.
+pub(crate) fn decide_at_level(
+    conn: &Connection,
+    action_key: &str,
+    level: u8,
+) -> Result<ResolvedThreshold> {
+    let Some(id) = tamma_decide::matrix::shipped_matrix()
+        .canonical_action_id(action_key)
+        .map(str::to_owned)
+    else {
+        return decide(conn, action_key);
+    };
+    decide_with_resolver(conn, action_key, &AtLevel { id, level })
+}
+
+/// One action at a given level; every other action at its shipped level.
+#[derive(Debug)]
+struct AtLevel {
+    id: String,
+    level: u8,
+}
+
+impl LevelResolver for AtLevel {
+    fn effective_level(
+        &self,
+        matrix: &tamma_decide::matrix::ActionMatrix,
+        action_id: &str,
+    ) -> Option<(u8, tamma_decide::matrix::LevelSource)> {
+        if action_id == self.id {
+            return Some((self.level, tamma_decide::matrix::LevelSource::Shipped));
+        }
+        ShippedLevels.effective_level(matrix, action_id)
+    }
+}
+
 /// Like [`decide`], routing through a pluggable v2 [`LevelResolver`] while enforcing the
 /// tutorial gate on both the policy dial and the level resolver.
 pub fn decide_with_resolver(

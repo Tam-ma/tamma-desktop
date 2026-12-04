@@ -16,10 +16,12 @@
 //!   staged (path, mode, blob) triples, and for a push the remote, its URL, the destination,
 //!   whether it is the default branch, the tip and the commits it would send. Anything else
 //!   is a new question; the old answer is void (and its card is closed).
-//! * `commit` takes the lock and works the plan out again: a different plan asks again. The
-//!   project's hooks run as they would for the person, unless the agent changed the hook
-//!   setup in its run ([`tamma_git::hook_setup`]): then running them is its own question
-//!   (`effect:repo.commit.hooks_changed`), and a no commits with no hook run. Every commit in
+//! * `commit` takes the lock and works the plan out again: a different plan asks again. When
+//!   hooks would run ([`tamma_git::hook_setup`]), what they run is read into commands and
+//!   classified through the command map ([`crate::hook_commands`]); running them is its own
+//!   question (`effect:repo.commit.hooks_changed`) at the highest of those levels (85 for
+//!   anything that can't be read), and a no commits with no hook run. The check runs again at
+//!   every step, so a setup that changed after an answer is asked about again. Every commit in
 //!   `before..after` is checked after; a secret (or a commit of another shape) is taken back.
 //!   A restart mid-commit finishes or takes back what it finds.
 //! * `push` takes the lock, asks the remote again, checks the range again and pushes only
@@ -30,8 +32,9 @@
 //!
 //! Privacy: the commit message lives only in the local `git_commit_push_runs` row until the
 //! run ends. Run outputs, events, task text, receipts and tool answers carry enums and counts.
-//! The names of changed hook files are on the person's card only (the task's subject, which
-//! events don't carry). A failed commit's or push's own output goes to the agent that asked,
+//! The names of changed hook files, and the commands the hooks run, are on the person's card
+//! only (the task's subject, which events don't carry); `REPO.COMMIT_PUSH.HOOKS_CHECKED`
+//! carries counts and closed codes. A failed commit's or push's own output goes to the agent that asked,
 //! in its tool answer, and nowhere else.
 
 use std::collections::{BTreeSet, HashMap};
@@ -44,6 +47,7 @@ use serde_json::{json, Value};
 use crate::engine::{StageDef, Step, WorkflowDefinition, WorkflowRow};
 use crate::error::{Result, WorkflowError};
 use crate::events::ev;
+use crate::hook_commands::{HookInput, HookOp, HookReport};
 use crate::repo_hygiene::LocalOp;
 use crate::Workflows;
 use tamma_git::hook_setup::{HookBaseline, HookVerdict};
@@ -66,8 +70,11 @@ pub const COMMIT_KEY: &str = "effect:repo.commit";
 pub const PUSH_KEY: &str = "effect:repo.push";
 /// `push` onto the remote's default branch (`git.push.default`, level 97).
 pub const PUSH_DEFAULT_KEY: &str = "effect:repo.push.default";
-/// Running hooks the agent changed in its run (`repo.commit.hooks_changed`, level 85).
+/// Running the project's git hooks (`repo.commit.hooks_changed`), asked at the level of what
+/// they run ([`crate::hook_commands`]).
 pub const HOOKS_KEY: &str = "effect:repo.commit.hooks_changed";
+/// What a hook check found: counts and closed codes only.
+pub const HOOKS_EVENT: &str = "REPO.COMMIT_PUSH.HOOKS_CHECKED";
 
 /// Longest commit message accepted (bytes).
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
@@ -345,6 +352,23 @@ fn sha(parts: &[&str]) -> String {
         h.update([0]);
     }
     hex::encode(h.finalize())
+}
+
+/// What the hooks for `op` in `co` would run (`None`: the hooks folder can't be found).
+fn hook_report(co: &Checkout, op: HookOp, staged: &[String]) -> Option<HookReport> {
+    let dir = tamma_git::hook_setup::hooks_dir(&co.git, &co.repo).ok()?;
+    let git_dirs = tamma_git::hook_setup::git_dirs(&co.git, &co.repo).ok()?;
+    Some(crate::hook_commands::resolve(&HookInput {
+        top: &co.repo,
+        hooks_dir: &dir,
+        git_dirs: &git_dirs,
+        op,
+        staged,
+        home: std::env::var_os("HOME").map(PathBuf::from),
+        xdg_config: std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
+        // Until the agent sandbox (#316) is verified, nothing runs in one.
+        sandbox_verified: false,
+    }))
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -694,8 +718,17 @@ impl Workflows {
         self.cp_emit(wf, "approve", "waiting-approval")
     }
 
-    /// Whether the project's hooks run for this commit or push (see the module docs).
-    fn cp_hooks(&self, wf: &WorkflowRow, co: &Checkout, row: &RunRow) -> Result<HookChoice> {
+    /// Whether the project's hooks run for this commit or push (see the module docs): what
+    /// they would run is read ([`crate::hook_commands`]) and the question asks at its level.
+    fn cp_hooks(
+        &self,
+        wf: &WorkflowRow,
+        co: &Checkout,
+        row: &RunRow,
+        op: HookOp,
+        staged: &[String],
+    ) -> Result<HookChoice> {
+        // The setup check: whether hooks run at all, and which setup files the agent changed.
         let verdict = tamma_git::hook_setup::verify(
             &co.git,
             &co.repo,
@@ -706,39 +739,97 @@ impl Workflows {
             files: vec!["hooks".into()],
             digest: "unverifiable".into(),
         });
-        let (files, digest) = match verdict {
+        let (changed, setup_digest) = match verdict {
             // Nothing would run: keep it so even if a hook appears meanwhile.
             HookVerdict::NoHooks => return Ok(HookChoice::Off),
-            HookVerdict::Unchanged => return Ok(HookChoice::Run),
+            HookVerdict::Unchanged => (Vec::new(), "unchanged".to_owned()),
             HookVerdict::Changed { files, digest } => (files, digest),
         };
-        let policy = self.read(|c| crate::policy::decide(c, HOOKS_KEY))?;
+        // Read every time: a setup that changed since the last check is checked again.
+        let report = match hook_report(co, op, staged) {
+            Some(r) => r,
+            None => crate::hook_commands::HookReport {
+                hooks: vec!["hooks".into()],
+                opaque: vec![crate::hook_commands::OpaqueStep {
+                    hook: "hooks".into(),
+                    via: Vec::new(),
+                    code: crate::hook_commands::Opaque::Unreadable,
+                }],
+                ..Default::default()
+            },
+        };
+        if !report.any() {
+            // None of this step's hooks is there.
+            return Ok(HookChoice::Off);
+        }
+        let level = report.level();
+        let policy = self.read(|c| crate::policy::decide_at_level(c, HOOKS_KEY, level))?;
         if policy.decision == crate::governance::Decision::Denied {
             return Ok(HookChoice::Off);
         }
-        let n = files.len();
-        let summary = format!(
-            "The agent changed {} its commit hooks use in this run. Approve to run the hooks for this commit; decline to commit without running any hook. The staged-secret check runs either way.",
-            plural(n, "file", "files")
+        let summary = report.summary();
+        self.cp_hooks_checked(wf, op, &summary)?;
+        let n = report.commands.len();
+        let opaque = report.opaque.len();
+        let mut text = format!(
+            "The project's {} would run {}",
+            match op {
+                HookOp::Commit => "commit hooks",
+                HookOp::Push => "push hooks",
+            },
+            plural(n, "command", "commands"),
         );
-        // The names go on the card only: the event leaves `hook_files` out.
+        if opaque > 0 {
+            text.push_str(&format!(
+                ", and {} Tamma can't read",
+                plural(opaque, "part", "parts")
+            ));
+        }
+        text.push_str(&format!(
+            " (level {level}). Approve to run them; decline to {} without running any hook. The staged-secret check runs either way.",
+            match op {
+                HookOp::Commit => "commit",
+                HookOp::Push => "push",
+            }
+        ));
+        if !changed.is_empty() {
+            text.push_str(&format!(
+                " The agent changed {} the hooks use in this run.",
+                plural(changed.len(), "file", "files")
+            ));
+        }
+        // The commands and names go on the card only: events get counts and codes.
         let subject = json!({
             "kind": DEFINITION_ID,
             "id": "hooks",
             "action_key": HOOKS_KEY,
             "workflow_id": wf.workflow_id,
-            "files": n,
-            "hook_files": files,
+            "op": op,
+            "files": changed.len(),
+            "hook_files": changed,
+            "hook_level": level,
+            "hook_action": report.top_action(),
+            "hook_commands": report.card(),
             "trigger": trigger_of(wf),
         });
-        let gate = self.action_gate_at_revision(
+        let revision = sha(&[
+            match op {
+                HookOp::Commit => "commit",
+                HookOp::Push => "push",
+            },
+            &setup_digest,
+            &report.digest,
+            &level.to_string(),
+        ]);
+        let gate = self.action_gate_at_level(
             wf,
             "approve.hooks",
             HOOKS_KEY,
-            "Run the commit hooks the agent changed?",
-            &summary,
+            level,
+            "Run the project's git hooks?",
+            &text,
             subject,
-            &digest,
+            &revision,
         )?;
         Ok(match gate {
             None => HookChoice::Run,
@@ -749,6 +840,31 @@ impl Workflows {
                 HookChoice::Stop(Step::Waiting { bookmark_id, kind })
             }
             Some(step) => HookChoice::Stop(step),
+        })
+    }
+
+    /// `REPO.COMMIT_PUSH.HOOKS_CHECKED`: what the hook check found, as counts and closed codes.
+    fn cp_hooks_checked(&self, wf: &WorkflowRow, op: HookOp, summary: &Value) -> Result<()> {
+        self.tx(|tx| {
+            ev(
+                HOOKS_EVENT,
+                json!({
+                    "projectId": wf.project_id,
+                    "workflowId": wf.workflow_id,
+                    "workflow_id": wf.workflow_id,
+                    "op": op,
+                    "trigger": trigger_of(wf),
+                    "hooks": summary["hooks"],
+                    "commands": summary["commands"],
+                    "opaque": summary["opaque"],
+                    "opaque_codes": summary["opaque_codes"],
+                    "raised_by": summary["raised_by"],
+                    "level": summary["level"],
+                }),
+            )
+            .tag("projectId", &wf.project_id)
+            .tag("workflowId", &wf.workflow_id)
+            .emit(tx)
         })
     }
 
@@ -875,7 +991,8 @@ impl Workflows {
                 Some(step) => return Ok(step),
             }
         }
-        let hooks_run = match self.cp_hooks(wf, &co, &row)? {
+        let staged_paths: Vec<String> = staged.entries.iter().map(|e| e.path.clone()).collect();
+        let hooks_run = match self.cp_hooks(wf, &co, &row, HookOp::Commit, &staged_paths)? {
             HookChoice::Stop(step) => return Ok(step),
             HookChoice::Run => true,
             HookChoice::Off => false,
@@ -1066,7 +1183,7 @@ impl Workflows {
                 Some(step) => return Ok(step),
             }
         }
-        let hooks_run = match self.cp_hooks(wf, &co, &row)? {
+        let hooks_run = match self.cp_hooks(wf, &co, &row, HookOp::Push, &[])? {
             HookChoice::Stop(step) => return Ok(step),
             HookChoice::Run => true,
             HookChoice::Off => false,

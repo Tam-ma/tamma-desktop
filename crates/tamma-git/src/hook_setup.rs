@@ -99,6 +99,27 @@ pub fn hooks_dir(git: &Git, checkout: &Path) -> Result<PathBuf> {
     Ok(std::fs::canonicalize(&dir).unwrap_or(dir))
 }
 
+/// The repository's git folders for `checkout` (its own and the common one, absolute): the
+/// places besides the checkout that hook programs may live in.
+pub fn git_dirs(git: &Git, checkout: &Path) -> Result<Vec<PathBuf>> {
+    let out = git
+        .cmd(checkout)
+        .args(["rev-parse", "--absolute-git-dir", "--git-common-dir"])
+        .run()?;
+    let mut dirs = Vec::new();
+    for line in out.text().lines().filter(|l| !l.is_empty()) {
+        let raw = PathBuf::from(line);
+        let dir = if raw.is_absolute() {
+            raw
+        } else {
+            checkout.join(raw)
+        };
+        dirs.push(std::fs::canonicalize(&dir).unwrap_or(dir));
+    }
+    dirs.dedup();
+    Ok(dirs)
+}
+
 /// The hook programs in `dir`: every entry but `*.sample`, by name, with a digest of its
 /// content and whether it may be run. A missing folder has none.
 fn hook_files(dir: &Path) -> BTreeMap<String, String> {

@@ -3048,8 +3048,8 @@ note     = "A tracked secret stays in history: the check asks the person to repl
 [[action]]
 id       = "repo.commit.hooks_changed"
 level    = 85
-about    = "Run the project's commit hooks for an agent's commit after the agent changed them (or what they run) in its run."
-examples = ["an agent edited .husky/pre-commit, then asked to commit"]
+about    = "Run the project's git hooks for an agent's commit or push. Asked at the level of what the hooks run."
+examples = ["a pre-commit hook that runs lint-staged, then eslint"]
 match    = []
 judged   = true                 # picked by the git-commit-push workflow
 traits   = { group = "source-control-write", scope = "project", undo = "hard", affects = "user", cost = "none", flags = ["mutating"] }
@@ -3057,7 +3057,7 @@ app      = "git"
 verb     = ["execute"]
 where    = ["in"]
 aliases  = ["effect:repo.commit.hooks_changed"]
-note     = "Hooks the agent didn't change run as the person's own commit would. A no here still commits, with no hook run; the staged-secret check runs either way."
+note     = "85 is the fallback. The workflow reads the hooks into the commands they run, classifies each through the command map, and asks at the highest level (85 for anything it can't read). A no still commits (or pushes), with no hook run; the staged-secret check runs either way."
 
 [[action]]
 id       = "deploy.staging"

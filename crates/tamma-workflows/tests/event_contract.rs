@@ -484,7 +484,16 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
         .unwrap();
     assert_eq!(checked["outcome"], "fixed", "{checked}");
 
-    // An agent's commit: the staged file's name and the message never reach an event.
+    // An agent's commit: the staged file's name and the message never reach an event. Its
+    // hook only echoes, so it runs at any dial (`REPO.COMMIT_PUSH.HOOKS_CHECKED`: counts only).
+    let hook = repo.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\necho CANARY_HYG_7Q hook\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     std::fs::write(repo.join("CANARY_HYG_7Q.txt"), "x").unwrap();
     common::git(repo, &["add", "CANARY_HYG_7Q.txt"]);
     let committed = wf
@@ -660,6 +669,31 @@ fn every_emitted_event_appends_to_a_real_store() {
             r["trackedSecret"].as_u64()
         ),
         (Some(1), Some(1), Some(0), Some(0))
+    );
+    let k = first("REPO.COMMIT_PUSH.HOOKS_CHECKED");
+    let keys: BTreeSet<_> = k.as_object().unwrap().keys().cloned().collect();
+    assert_eq!(
+        keys,
+        [
+            "commands",
+            "hooks",
+            "level",
+            "op",
+            "opaque",
+            "opaque_codes",
+            "projectId",
+            "raised_by",
+            "trigger",
+            "workflowId",
+            "workflow_id"
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    );
+    assert_eq!(
+        (k["hooks"].as_u64(), k["level"].as_u64()),
+        (Some(1), Some(1))
     );
     let c = first("REPO.COMMIT_PUSH.RECORDED");
     assert!(c["projectId"].is_string() && c["workflowId"].is_string());

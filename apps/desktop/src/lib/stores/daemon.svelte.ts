@@ -1285,6 +1285,21 @@ export class DaemonStore {
       commitPush && Array.isArray(subject["hook_files"])
         ? (subject["hook_files"] as unknown[]).filter((f): f is string => typeof f === "string")
         : undefined;
+    const hookFound =
+      commitPush && subject["hook_commands"] && typeof subject["hook_commands"] === "object"
+        ? (subject["hook_commands"] as Record<string, unknown>)
+        : undefined;
+    const hookCommands = hookFound && Array.isArray(hookFound["commands"])
+      ? (hookFound["commands"] as unknown[]).flatMap((c) => {
+          if (!c || typeof c !== "object") return [];
+          const r = c as Record<string, unknown>;
+          return typeof r["command"] === "string" && typeof r["level"] === "number"
+            ? [{ hook: typeof r["hook"] === "string" ? r["hook"] : "", command: r["command"], level: r["level"] }]
+            : [];
+        })
+      : undefined;
+    const hookOpaque = hookFound && Array.isArray(hookFound["opaque"]) ? hookFound["opaque"].length : undefined;
+    const hookLevel = commitPush && typeof subject["hook_level"] === "number" ? subject["hook_level"] : undefined;
     return {
       id,
       projectId: sOrNull(o["project_id"]) ?? existing?.projectId ?? "default",
@@ -1317,6 +1332,9 @@ export class DaemonStore {
       ...(commitPush || existing?.commitPush ? { commitPush: true } : {}),
       ...((commitPush && subject["id"] === "hooks") || existing?.commitPushHooks ? { commitPushHooks: true } : {}),
       ...(hookFiles ? { hookFiles } : existing?.hookFiles ? { hookFiles: existing.hookFiles } : {}),
+      ...(hookCommands ? { hookCommands } : existing?.hookCommands ? { hookCommands: existing.hookCommands } : {}),
+      ...(hookOpaque !== undefined ? { hookOpaque } : existing?.hookOpaque !== undefined ? { hookOpaque: existing.hookOpaque } : {}),
+      ...(hookLevel !== undefined ? { hookLevel } : existing?.hookLevel !== undefined ? { hookLevel: existing.hookLevel } : {}),
     };
   }
 

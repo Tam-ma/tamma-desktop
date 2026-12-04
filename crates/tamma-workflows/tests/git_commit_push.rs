@@ -404,8 +404,16 @@ fn a_secret_a_commit_hook_stages_is_taken_back() {
     git(&repo, &["add", "notes.txt"]);
     let before = head(&repo);
     let out = start(&wf, &repo, "agent-commit", false);
-    assert_eq!(out["outcome"], "blocked-secret", "{out}");
     let run = id(&out);
+    // Writing a secret-named file is above every dial value: the hooks question asks.
+    assert_eq!(out["outcome"], "waiting-approval", "{out}");
+    let task = common::pending_task(&wf, &run);
+    assert_eq!(task["action_key"], "effect:repo.commit.hooks_changed");
+    common::respond(&wf, &task, "accept", json!({}));
+    let out = wf
+        .git_commit_push_status(json!({"workflow_id": run}))
+        .unwrap();
+    assert_eq!(out["outcome"], "blocked-secret", "{out}");
     assert_eq!(
         outcomes(&wf, &run)[..4],
         ["staged", "clean", "approved", "failed"]
@@ -606,8 +614,8 @@ fn a_target_change_after_the_ok_asks_again_with_the_new_key() {
     let remote = with_remote(&h.base, &repo);
     let wf = h.open();
     dial(&wf, 75);
-    // A hook with nothing to compare against: running it asks at 85.
-    hook(&repo, "pre-commit", "exit 0");
+    // A hook that runs a tool from the project: running it asks at 85.
+    hook(&repo, "pre-commit", "eslint .");
     std::fs::write(repo.join("notes.txt"), "x").unwrap();
     git(&repo, &["add", "notes.txt"]);
     let out = start(&wf, &repo, "agent-commit", true);
@@ -681,17 +689,14 @@ fn a_push_where_the_default_branch_is_unknown_asks_at_97() {
     );
 }
 
-/// H3 (owner's rule): hooks the agent didn't change run as the person's own commit would.
+/// Owner's rule: decide by what the hooks run. Hooks whose commands are all below the dial run
+/// without a question.
 #[cfg(unix)]
 #[test]
-fn unchanged_hooks_run() {
+fn hooks_below_the_dial_run() {
     let (h, repo) = Harness::new().with_git();
-    let ran = h.base.join("hook-ran");
-    hook(
-        &repo,
-        "pre-commit",
-        &format!("touch '{}'", ran.to_string_lossy()),
-    );
+    let ran = repo.join("hook-ran");
+    hook(&repo, "pre-commit", "echo checked > hook-ran");
     let base = baseline(&repo);
     let wf = h.open();
     dial(&wf, 75);
@@ -1091,4 +1096,121 @@ fn a_detached_head_fails_and_the_message_is_not_kept() {
     let out = start(&wf, &repo, "agent-commit", false);
     assert_eq!(out["outcome"], "failed", "{out}");
     assert_eq!(head(&repo), before);
+}
+
+/// Owner's rule: decide by what the hooks run. A hook whose script calls curl asks at curl's
+/// level; the card lists the commands; events carry counts and closed codes only.
+#[cfg(unix)]
+#[test]
+fn hook_commands_go_on_the_card_and_events_carry_counts_only() {
+    let (h, repo) = Harness::new().with_git();
+    hook(&repo, "pre-commit", "npm run hookcheck");
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"scripts":{"hookcheck":"curl -s https://hooks.example/x"}}"#,
+    )
+    .unwrap();
+    let base = baseline(&repo);
+    let wf = h.open();
+    dial(&wf, 75);
+    std::fs::write(repo.join("notes.txt"), "x").unwrap();
+    git(&repo, &["add", "notes.txt"]);
+    let out = start_with(
+        &wf,
+        &repo,
+        "agent-commit",
+        false,
+        json!({"hook_baseline": base}),
+    );
+    let run = id(&out);
+    assert_eq!(out["outcome"], "waiting-approval", "{out}");
+    let task = common::pending_task(&wf, &run);
+    assert_eq!(task["action_key"], "effect:repo.commit.hooks_changed");
+    assert_eq!(task["subject"]["hook_level"], 85);
+    let listed: Vec<&str> = task["subject"]["hook_commands"]["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["command"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        listed,
+        ["npm run hookcheck", "curl -s https://hooks.example/x"]
+    );
+
+    let checked = h.events_of("REPO.COMMIT_PUSH.HOOKS_CHECKED");
+    let e = checked.last().unwrap();
+    assert_eq!(e["hooks"], 1);
+    assert_eq!(e["commands"], 2);
+    assert_eq!(e["opaque"], 0);
+    assert_eq!(e["level"], 85);
+    let all = serde_json::to_string(
+        &*h.events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.payload.clone())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    for needle in [
+        "pre-commit",
+        "hookcheck",
+        "hooks.example",
+        "curl",
+        "package.json",
+        ".git/hooks",
+        &*repo.to_string_lossy(),
+    ] {
+        assert!(!all.contains(needle), "{needle} in events: {all}");
+    }
+    assert_private(&h, &wf, &run, &repo);
+}
+
+/// The hook setup changes while its question waits: the answer covered the old hooks, so the
+/// new ones are checked again before anything runs.
+#[cfg(unix)]
+#[test]
+fn a_hook_setup_that_changes_is_checked_again() {
+    let (h, repo) = Harness::new().with_git();
+    let ran = repo.join("hook-ran");
+    hook(&repo, "pre-commit", "eslint .");
+    let wf = h.open();
+    dial(&wf, 75);
+    std::fs::write(repo.join("notes.txt"), "x").unwrap();
+    git(&repo, &["add", "notes.txt"]);
+    let out = start(&wf, &repo, "agent-commit", false);
+    let run = id(&out);
+    let first = common::pending_task(&wf, &run);
+    assert_eq!(first["action_key"], "effect:repo.commit.hooks_changed");
+    // Meanwhile the hook becomes something else at the same level.
+    hook(
+        &repo,
+        "pre-commit",
+        "prettier --check . && echo checked > hook-ran",
+    );
+    common::respond(&wf, &first, "accept", json!({}));
+    let second = common::pending_task(&wf, &run);
+    assert_ne!(second["task_id"], first["task_id"], "asked again");
+    assert_eq!(second["action_key"], "effect:repo.commit.hooks_changed");
+    assert!(!ran.exists(), "nothing ran on the old answer");
+    assert_eq!(pending(&wf, &run).len(), 1);
+}
+
+/// At a dial at or above the hooks' level they run without a question, like any action.
+#[cfg(unix)]
+#[test]
+fn hooks_at_or_below_the_dial_run_without_asking() {
+    let (h, repo) = Harness::new().with_git();
+    hook(
+        &repo,
+        "pre-commit",
+        "eslint --version >/dev/null 2>&1 || true",
+    );
+    let wf = h.open();
+    dial(&wf, 85);
+    std::fs::write(repo.join("notes.txt"), "x").unwrap();
+    git(&repo, &["add", "notes.txt"]);
+    let out = start(&wf, &repo, "agent-commit", false);
+    assert_eq!(out["outcome"], "committed", "{out}");
 }

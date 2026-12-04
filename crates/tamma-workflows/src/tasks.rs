@@ -507,10 +507,11 @@ pub(crate) fn create_task(
 /// inbox).
 fn event_subject(subject: &Value) -> Value {
     if subject["kind"] == crate::git_commit_push::DEFINITION_ID {
-        // The names of changed hook files are on the card only.
+        // The names of changed hook files, and the commands the hooks run, are on the card only.
         let mut out = subject.clone();
         if let Some(o) = out.as_object_mut() {
             o.remove("hook_files");
+            o.remove("hook_commands");
         }
         return out;
     }
