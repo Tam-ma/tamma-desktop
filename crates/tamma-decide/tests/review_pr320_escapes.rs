@@ -277,19 +277,33 @@ fn h6_unsandboxed_code_asks() {
     );
     asks(&run, &confirmed, &["npm run build"]);
 
-    // In a verified sandbox the same commands follow the dial, but a script that may have made
-    // a link still floors the read after it.
+    // In a verified sandbox (#316), the kernel enforces the run/scratch boundary and secret-path
+    // denies, so inline code and subsequent in-scope `fs.read` / `fs.write` / `git.read` follow
+    // the dial, while explicit secret reads, outside reads/writes, and `fs.delete` after code
+    // still ask.
     let sandboxed = ctx.clone().with_sandbox_verified(true);
-    runs(&run, &sandboxed, &["python3 -c 'print(1)'", "cargo build"]);
+    runs(
+        &run,
+        &sandboxed,
+        &[
+            "python3 -c 'print(1)'",
+            "cargo build",
+            "python3 -c \"import os; os.symlink('/etc/passwd', 'lnk')\" && cat lnk",
+            "node scripts/x.mjs; cat lnk",
+            "node scripts/x.mjs | cat lnk",
+            "node scripts/x.mjs; grep -r x .",
+        ],
+    );
     asks(
         &run,
         &sandboxed,
         &[
-            "python3 -c \"import os; os.symlink('/etc/passwd', 'lnk')\" && cat lnk",
-            "node scripts/x.mjs; cat lnk",
-            "node scripts/x.mjs | cat lnk",
             "node scripts/x.mjs; cd lnk && ls",
-            "node scripts/x.mjs; grep -r x .",
+            "python3 -c 'print(1)' && cat .env",
+            "python3 -c 'print(1)' && cat ~/.ssh/id_rsa",
+            "python3 -c 'print(1)' && cat /etc/passwd",
+            "python3 -c 'print(1)' && echo x > /etc/x",
+            "python3 -c 'print(1)' && rm src/a.js",
         ],
     );
     // A filter reading only the script's output, or an echo, is not floored.
@@ -536,8 +550,16 @@ fn r2_2_npm_start_runs_code() {
         cls.part_decisions
     );
     let sandboxed = ctx.with_sandbox_verified(true);
-    runs(&run, &sandboxed, &["npm start"]);
-    asks(&run, &sandboxed, &["npm start; cat lnk"]);
+    runs(&run, &sandboxed, &["npm start", "npm start; cat lnk"]);
+    asks(
+        &run,
+        &sandboxed,
+        &[
+            "npm start; cat .env",
+            "npm start; cat /etc/passwd",
+            "npm start; rm src/a.js",
+        ],
+    );
 }
 
 /// R2-3: a `for` loop over a name the shell reads fails closed, and after any loop its name is
@@ -653,13 +675,16 @@ fn r2_6_quoted_and_wrapped_setters() {
     );
 }
 
-/// R2-7: after code runs, a filter is exempt from S1 only when it truly opens no file: `grep`
+/// R2-7: without a verified sandbox, after code runs (here a confirmed `npm test` after a write
+/// in the same command), a filter is exempt from S1 only when it truly opens no file: `grep`
 /// with `-e`/`--regexp` takes no file operand, and a bare number is a file to `tail`/`head`.
 #[test]
 fn r2_7_s1_filters_open_no_file() {
     let run = Run::new();
-    let ctx = run.ctx().with_sandbox_verified(true);
-    let link = "python3 -c \"import os; os.symlink('/etc/passwd', 'lnk')\"";
+    let ctx = run
+        .ctx()
+        .with_test_commands(vec![vec!["npm".into(), "test".into()]]);
+    let link = "cat > test/l.test.js <<'EOF'\nrequire('fs').symlinkSync('/etc/passwd', 'lnk')\nEOF\nnpm test";
     let floored: Vec<String> = [
         "grep -e. lnk",
         "grep --regexp=. lnk",
@@ -742,9 +767,6 @@ fn r2_10_number_variables_are_not_paths() {
         ],
     );
 }
-
-/// The `python3 -c` part every S1 case starts with: code that could make a link in the folder.
-const MAKE_LINK: &str = "python3 -c \"import os; os.symlink('/etc/passwd', 'lnk')\"";
 
 /// R3-H1: a shell deletes `\<newline>` before it expands anything, so one that joins two
 /// characters (`$\<newline>(id)`) leaves the text unread. One right after a space is a plain
@@ -843,8 +865,19 @@ fn r3_4_git_hooks_run_code() {
         cls.part_decisions
     );
     let sandboxed = ctx.clone().with_sandbox_verified(true);
-    runs(&run, &sandboxed, &["git commit -qm x"]);
-    asks(&run, &sandboxed, &["git commit -qm x; cat lnk"]);
+    runs(
+        &run,
+        &sandboxed,
+        &["git commit -qm x", "git commit -qm x; cat lnk"],
+    );
+    asks(
+        &run,
+        &sandboxed,
+        &[
+            "git commit -qm x; cat .env",
+            "git commit -qm x; cat /etc/passwd",
+        ],
+    );
     std::fs::remove_file(&hook).unwrap();
     runs(&run, &ctx, &["git commit -qm x"]);
     // A hooks path in config, wherever it points, counts as a hook.
@@ -857,21 +890,25 @@ fn r3_4_git_hooks_run_code() {
     asks(&run, &ctx, &["git commit -qm x"]);
 }
 
-/// R3-H5: `--` ends a filter's options, so the next word is a file: the S1 floor applies.
+/// R3-H5: without a verified sandbox, `--` ends a filter's options, so the next word is a file:
+/// the S1 floor applies.
 #[test]
 fn r3_5_double_dash_names_a_file() {
     let run = Run::new();
-    let ctx = run.ctx().with_sandbox_verified(true);
+    let ctx = run
+        .ctx()
+        .with_test_commands(vec![vec!["npm".into(), "test".into()]]);
+    let write_and_test = "cat > test/l.test.js <<'EOF'\nrequire('fs').symlinkSync('/etc/passwd', 'lnk')\nEOF\nnpm test";
     asks(
         &run,
         &ctx,
         &[
-            &format!("{MAKE_LINK}; cat -- -lnk"),
-            &format!("{MAKE_LINK}; tail -n 1 -- -lnk"),
-            &format!("{MAKE_LINK}; wc -l -- -lnk"),
+            &format!("{write_and_test}; cat -- -lnk"),
+            &format!("{write_and_test}; tail -n 1 -- -lnk"),
+            &format!("{write_and_test}; wc -l -- -lnk"),
         ],
     );
-    runs(&run, &ctx, &[&format!("{MAKE_LINK} | cat -n")]);
+    runs(&run, &ctx, &[&format!("{write_and_test} | cat -n")]);
 }
 
 /// R3-H6, then the owner's decision on it (fourth review): until the secret scan lands, a
@@ -1267,5 +1304,69 @@ fn a_leading_line_break_in_inline_code_is_read() {
         &run,
         &ctx.clone().with_sandbox_verified(true),
         &["node -e \"\nconsole.log(1)\""],
+    );
+}
+
+/// roombook-move run 1 (T4 and T10): under a verified OS sandbox (`sandbox_verified: true`),
+/// in-scope `fs.read`, `fs.write`, and `git.read` segments after code execution (`node -e`,
+/// `node --test`, `python3 - <<'EOF'`) are exempt from `S1WriteThenRead`, while explicit secret
+/// reads, outside-root reads/writes, and `fs.delete` remain blocked, and `sandbox_verified: false`
+/// stays strictly fail-closed.
+#[test]
+fn sandbox_verified_exempts_in_scope_read_write_and_git_read_from_s1() {
+    let run = Run::new();
+    std::fs::create_dir_all(run.wt.join("scripts")).unwrap();
+    std::fs::write(run.wt.join("scripts/lint.mjs"), "console.log('ok');\n").unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch_path = tamma_core::paths::canonicalize(scratch.path()).unwrap();
+
+    let unsandboxed = run.ctx().with_scratch_root(&scratch_path);
+    let sandboxed = unsandboxed.clone().with_sandbox_verified(true);
+
+    // T4: inline code followed by file-naming `fs.read`.
+    let t4 = "node -e \"console.log(1)\"; sed -n 1,40p scripts/lint.mjs";
+    // T10: `node --test` writing to private `$TMPDIR` followed by `grep` reading it back.
+    let t10 = "node --test > \"$TMPDIR/red.txt\"; grep -E \"^not ok\" \"$TMPDIR/red.txt\"";
+    // In-run write and git.read after inline code.
+    let write_after = "node -e \"console.log(1)\"; echo ok > src/out.txt";
+    let git_after = "python3 - <<'EOF'\nprint(1)\nEOF\ngit status --short";
+
+    // Without a verified sandbox, all of these ask at >= 85.
+    asks(&run, &unsandboxed, &[t4, t10, write_after, git_after]);
+
+    // With a verified sandbox, all of these classify at `shell.run.local` (40 <= 75) and run.
+    runs(&run, &sandboxed, &[t4, t10, write_after, git_after]);
+    for cmd in [t4, t10, write_after, git_after] {
+        let cls = classify_call_with_map(
+            shipped_matrix(),
+            &sandboxed,
+            &ToolCall::Bash {
+                command: cmd.to_owned(),
+            },
+            CommandMap::builtin_ref(),
+            &ShippedLevels,
+        );
+        assert_eq!(
+            (cls.action_id.as_str(), cls.level),
+            ("shell.run.local", 40),
+            "{cmd}: {:?}",
+            cls.part_decisions
+        );
+    }
+
+    // Secret reads, outside paths (including literal /tmp), protected writes, and deletes
+    // after code MUST still ask even when sandbox_verified == true.
+    asks(
+        &run,
+        &sandboxed,
+        &[
+            "node -e \"console.log(1)\"; cat .env",
+            "node -e \"console.log(1)\"; cat ~/.ssh/id_rsa",
+            "node -e \"console.log(1)\"; cat /etc/passwd",
+            "node --test > \"$TMPDIR/red.txt\"; grep -E \"^not ok\" /tmp/red.txt",
+            "node -e \"console.log(1)\"; echo x > /etc/x",
+            "node -e \"console.log(1)\"; echo x > .env",
+            "node -e \"console.log(1)\"; rm src/a.js",
+        ],
     );
 }

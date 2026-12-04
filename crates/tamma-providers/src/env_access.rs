@@ -344,21 +344,42 @@ fn names_state_root(
 ///
 /// A command may name `read_roots` (the run's read-only evidence folder) only when the caller
 /// already scoped it as read-only.
+///
+/// When `sandbox_verified` is `true`, the OS kernel sandbox (#316) enforces the state-root
+/// fence for shell commands, so opaque/inline shell constructs in [`crate::shell_reach`]
+/// (heredocs, `python3 -`, `node -e`, `awk`, dynamic loops) do not escalate to `Reach::Ask`
+/// while explicit state-root references (`Reach::Refuse`), explicit boundary ambiguities
+/// (`/proc`, `..` after symlink, `~user`, recursive search from a holding folder), non-shell
+/// tool path checks, and `untrusted_cwd` remain strictly enforced.
 pub(crate) fn state_root_reach(
     req: &ApprovalRequest,
     place: Place<'_>,
     state_root: &Path,
     read_roots: &[PathBuf],
+    sandbox_verified: bool,
 ) -> Reach {
     // Every spelling of the root: as given, with links followed, and (on Windows) without a
     // `\\?\` prefix. The daemon's root comes from `std::fs::canonicalize`, which gives
     // `\\?\C:\…` there, while tool paths and canonical folders here are `C:\…`; the plain form
     // matches them even when the root does not exist yet, so the floor never misses it.
-    let real_roots = [
+    let mut real_roots = vec![
         lexical(state_root),
         landing(state_root),
         lexical(tamma_core::paths::simplified(state_root)),
     ];
+    // Also protect the user's default `~/.tamma` even when `--home` / `$TAMMA_HOME` points
+    // elsewhere (e.g. isolated runs or benchmarks).
+    if let Some(default_tamma) = home().map(|h| h.join(".tamma")) {
+        for p in [
+            lexical(&default_tamma),
+            landing(&default_tamma),
+            lexical(tamma_core::paths::simplified(&default_tamma)),
+        ] {
+            if !real_roots.contains(&p) {
+                real_roots.push(p);
+            }
+        }
+    }
     let inside = |p: &PathBuf| real_roots.iter().any(|r| p.starts_with(r) && p != r);
     // The run's own folder when it lives inside the state root (a worktree or scratch folder).
     let own = place.project.map(landing).filter(inside);
@@ -386,7 +407,10 @@ pub(crate) fn state_root_reach(
     let mut reach = Reach::Clear;
     if let Some(command) = command_of(req) {
         let text = command.to_ascii_lowercase();
-        if [LABELS_FILE, "tamma_home"].iter().any(|n| text.contains(n)) {
+        if [LABELS_FILE, "tamma_home", "tamma_state_root"]
+            .iter()
+            .any(|n| text.contains(n))
+        {
             return Reach::Refuse;
         }
         if names_state_root(
@@ -407,7 +431,8 @@ pub(crate) fn state_root_reach(
         };
         let cwd = place.cwd.or(place.project);
         let bash = posix_shell_tool(&req.tool_name);
-        reach = shell_reach::reach(&command, cwd, &fence, cfg!(windows), bash);
+        reach =
+            shell_reach::reach_for(&command, cwd, &fence, cfg!(windows), bash, sandbox_verified);
         if reach == Reach::Refuse {
             return reach;
         }
@@ -641,7 +666,12 @@ enum Verdict {
     Unresolved,
 }
 
-fn verdict(root: Option<&Path>, req: &ApprovalRequest, read_roots: &[PathBuf]) -> Option<Verdict> {
+fn verdict(
+    root: Option<&Path>,
+    req: &ApprovalRequest,
+    read_roots: &[PathBuf],
+    sandbox_verified: bool,
+) -> Option<Verdict> {
     let (project, cwd) = place_paths(root, req);
     let place = Place {
         project: project.as_deref(),
@@ -650,7 +680,9 @@ fn verdict(root: Option<&Path>, req: &ApprovalRequest, read_roots: &[PathBuf]) -
     // Without a state root Tamma can't tell what is its own: a person decides.
     let reach = env_floor::state_root()
         .filter(|s| s.is_absolute())
-        .map_or(Reach::Ask, |s| state_root_reach(req, place, &s, read_roots));
+        .map_or(Reach::Ask, |s| {
+            state_root_reach(req, place, &s, read_roots, sandbox_verified)
+        });
     if reach == Reach::Refuse {
         return Some(Verdict::StateRoot);
     }
@@ -668,8 +700,9 @@ pub(crate) fn floor_entry(
     root: Option<&Path>,
     req: &ApprovalRequest,
     read_roots: &[PathBuf],
+    sandbox_verified: bool,
 ) -> Option<ActionEntry> {
-    match verdict(root, req, read_roots)? {
+    match verdict(root, req, read_roots, sandbox_verified)? {
         Verdict::StateRoot => Some(
             ActionEntry::always_human("governance.change", "Change Tamma's own settings")
                 .with_refused(true, Some(DecisionReason::new(ReasonCode::PolicyDisabled))),
@@ -687,7 +720,7 @@ pub(crate) fn floor_entry(
 /// True when this request is refused outright (no person can allow it).
 pub(crate) fn denied(root: Option<&Path>, req: &ApprovalRequest, read_roots: &[PathBuf]) -> bool {
     matches!(
-        verdict(root, req, read_roots),
+        verdict(root, req, read_roots, false),
         Some(Verdict::StateRoot | Verdict::Floor(_, Floor::Never))
     )
 }
@@ -1463,7 +1496,10 @@ mod tests {
             cwd: Some(&r.wt),
         };
         let store = read(&missing.join("workflows.sqlite"));
-        assert_eq!(state_root_reach(&store, place, &root, &[]), Reach::Refuse);
+        assert_eq!(
+            state_root_reach(&store, place, &root, &[], false),
+            Reach::Refuse
+        );
     }
 
     /// A repo whose config names a text conversion or external diff program: plain git diff,

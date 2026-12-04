@@ -161,7 +161,7 @@ impl ReadPolicy {
             _ => MatchContext::default(),
         }
         .with_test_commands(self.commands.clone())
-        .with_sandbox_verified(self.sandbox_verified);
+        .with_sandbox_verified(self.effective_sandbox_verified(req));
 
         let mut shape_parts: Vec<PartDecision> = Vec::new();
         let (entry, mut abstract_view) = match req.tool_name.as_str() {
@@ -390,7 +390,12 @@ impl ReadPolicy {
             })
             .flatten();
         // 5i: the environment access floor rides next to the action and only ever raises it.
-        let floor = crate::env_access::floor_entry(root, req, &self.floor_roots(root, req));
+        let floor = crate::env_access::floor_entry(
+            root,
+            req,
+            &self.floor_roots(root, req),
+            self.effective_sandbox_verified(req),
+        );
         let outside = self.outside_project(root, req);
         let effective_level = entry.level.map_or(ALWAYS_HUMAN, |level| {
             level
@@ -492,9 +497,21 @@ impl ReadPolicy {
     /// dial, or refuses it: Tamma's data, paths Tamma can't resolve, a guarded environment.
     /// A step with no person to ask (a Tamma AI step) leaves such a request out.
     pub fn floor_holds(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
-        crate::env_access::floor_entry(root, req, &self.floor_roots(root, req)).is_some_and(|f| {
+        crate::env_access::floor_entry(
+            root,
+            req,
+            &self.floor_roots(root, req),
+            self.effective_sandbox_verified(req),
+        )
+        .is_some_and(|f| {
             f.refused || f.is_always_human() || f.level.is_none_or(|level| level > self.dial)
         })
+    }
+
+    /// True when the turn's shell runs inside a verified OS sandbox (#316) and this request
+    /// did not ask to disable or widen it.
+    fn effective_sandbox_verified(&self, req: &ApprovalRequest) -> bool {
+        self.sandbox_verified && !shell_forces_human(req)
     }
 
     /// Path and command bounds, independent of the human or policy granting approval.
@@ -3857,9 +3874,9 @@ mod tests {
             sandbox_verified: true,
             ..without.clone()
         };
-        // The action drops from 85 to 40 with the flag. #315's floor still asks about inline
-        // code at every dial (it can't read what the code opens) until that floor moves onto
-        // the command map's normalizer, so neither runs yet.
+        // The action drops from 85 to 40 with the flag. With `sandbox_verified: true`, the
+        // state-root floor trusts the OS sandbox (#316) for opaque inline code so it runs at
+        // dial 75; without the flag, both the matcher (85) and the floor (101) ask.
         for command in [r#"python3 -c "print(1)""#, r#"node -e "console.log(1)""#] {
             let req = bash(command, Some(root.path()));
             let level = |p: &ReadPolicy| {
@@ -3871,7 +3888,7 @@ mod tests {
             assert_eq!(level(&without), Some(85), "{command}");
             assert_eq!(level(&with), Some(40), "{command}");
             assert!(!without.allows(Some(root.path()), &req), "{command}");
-            assert!(!with.allows(Some(root.path()), &req), "{command}");
+            assert!(with.allows(Some(root.path()), &req), "{command}");
         }
         // The flag never opens what asks for another reason.
         let outside = bash(r#"python3 -c "print(1)" > /etc/x"#, Some(root.path()));

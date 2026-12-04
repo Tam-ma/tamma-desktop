@@ -46,6 +46,26 @@ pub(crate) enum Reach {
     Refuse,
 }
 
+/// Internal outcome during [`Walk`]: distinguishes opaque/inline static-analysis limits
+/// (`AskOpaque`, contained by a verified OS sandbox #316) from explicit state-root
+/// boundary ambiguities (`Ask`, always asks) and explicit state-root hits (`Refuse`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum WalkReach {
+    Clear,
+    AskOpaque,
+    Ask,
+    Refuse,
+}
+
+fn to_reach(r: WalkReach, sandbox_verified: bool) -> Reach {
+    match r {
+        WalkReach::Clear => Reach::Clear,
+        WalkReach::AskOpaque if sandbox_verified => Reach::Clear,
+        WalkReach::AskOpaque | WalkReach::Ask => Reach::Ask,
+        WalkReach::Refuse => Reach::Refuse,
+    }
+}
+
 /// The folders that decide.
 pub(crate) struct Fence<'a> {
     /// The state root's spellings, folded (lower case).
@@ -140,7 +160,11 @@ fn odd_tilde(chars: &[char], i: usize, word: &str, in_word: bool) -> bool {
 /// Splits the command into words, separators and redirections, and tells whether it holds
 /// anything this reading does not fully understand (see the module docs). Heredoc bodies and
 /// comments are skipped.
-fn lex(text: &str, posix: bool) -> (Vec<Tok>, bool) {
+///
+/// The returned [`WalkReach`] distinguishes opaque syntax (`WalkReach::AskOpaque`, e.g. heredocs,
+/// substitutions, subshells, braces) from explicit boundary escapes (`WalkReach::Ask`, e.g.
+/// `~user` or line-joined words/operators).
+fn lex(text: &str, posix: bool) -> (Vec<Tok>, WalkReach) {
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
     let mut word = String::new();
@@ -148,7 +172,11 @@ fn lex(text: &str, posix: bool) -> (Vec<Tok>, bool) {
     let mut want_delim: Option<bool> = None;
     let mut heredocs: Vec<(String, bool)> = Vec::new();
     // A carriage return, escaped or not, splits lines differently per shell: not followed.
-    let mut odd = text.contains('\r');
+    let mut odd = if text.contains('\r') {
+        WalkReach::AskOpaque
+    } else {
+        WalkReach::Clear
+    };
     let mut i = 0;
     let flush = |word: &mut String,
                  in_word: &mut bool,
@@ -207,7 +235,7 @@ fn lex(text: &str, posix: bool) -> (Vec<Tok>, bool) {
                 continue;
             }
             '\r' => {
-                odd = true;
+                odd = odd.max(WalkReach::AskOpaque);
                 flush!();
             }
             c if c.is_whitespace() => flush!(),
@@ -225,7 +253,7 @@ fn lex(text: &str, posix: bool) -> (Vec<Tok>, bool) {
                     i += 1;
                 }
                 if i >= chars.len() {
-                    odd = true;
+                    odd = odd.max(WalkReach::AskOpaque);
                 }
             }
             '"' => {
@@ -233,7 +261,7 @@ fn lex(text: &str, posix: bool) -> (Vec<Tok>, bool) {
                 i += 1;
                 loop {
                     let Some(&d) = chars.get(i) else {
-                        odd = true;
+                        odd = odd.max(WalkReach::AskOpaque);
                         break;
                     };
                     if d == '"' {
@@ -245,7 +273,7 @@ fn lex(text: &str, posix: bool) -> (Vec<Tok>, bool) {
                             if next == '\n' {
                                 // A line joined inside quotes may complete `$(`, `${` and the
                                 // like: not followed here.
-                                odd = true;
+                                odd = odd.max(WalkReach::Ask);
                             } else {
                                 word.push(literal(next));
                             }
@@ -255,7 +283,7 @@ fn lex(text: &str, posix: bool) -> (Vec<Tok>, bool) {
                         word.push('\\');
                     } else if d == '`' || (d == '$' && chars.get(i + 1) == Some(&'(')) {
                         // A substitution inside quotes: its output is unknown.
-                        odd = true;
+                        odd = odd.max(WalkReach::AskOpaque);
                         word.push(OPAQUE);
                     } else if d == '$' && chars.get(i + 1) == Some(&'{') {
                         // Only a plain `"${name}"`.
@@ -269,7 +297,7 @@ fn lex(text: &str, posix: bool) -> (Vec<Tok>, bool) {
                                 i += end + 3;
                             }
                             _ => {
-                                odd = true;
+                                odd = odd.max(WalkReach::AskOpaque);
                                 word.push(OPAQUE);
                                 i += 2;
                             }
@@ -293,21 +321,21 @@ fn lex(text: &str, posix: bool) -> (Vec<Tok>, bool) {
                         // `<` then `<`, `~` then `user`) may complete what this reading looks
                         // ahead for: not followed. After a blank (a space, tab or newline, not
                         // an escaped one) it only continues the command.
-                        odd = true;
+                        odd = odd.max(WalkReach::Ask);
                     }
                     i += 1;
                 }
             }
             '$' if posix && matches!(chars.get(i + 1), Some('\'' | '"')) => {
                 // `$'…'` and `$"…"`: escapes and translations this reading does not follow.
-                odd = true;
+                odd = odd.max(WalkReach::AskOpaque);
                 in_word = true;
                 word.push(OPAQUE);
             }
             '$' if chars.get(i + 1) == Some(&'(') => {
                 // `$(…)` / `$((…))`: the word gets an unknown part; what runs inside is read
                 // as commands of its own.
-                odd = true;
+                odd = odd.max(WalkReach::AskOpaque);
                 in_word = true;
                 word.push(OPAQUE);
                 flush!();
@@ -327,7 +355,7 @@ fn lex(text: &str, posix: bool) -> (Vec<Tok>, bool) {
                         i += end + 3;
                     }
                     _ => {
-                        odd = true;
+                        odd = odd.max(WalkReach::AskOpaque);
                         word.push(OPAQUE);
                         i += 2;
                     }
@@ -335,26 +363,26 @@ fn lex(text: &str, posix: bool) -> (Vec<Tok>, bool) {
                 continue;
             }
             '`' => {
-                odd = true;
+                odd = odd.max(WalkReach::AskOpaque);
                 in_word = true;
                 word.push(OPAQUE);
                 flush!();
                 out.push(Tok::Sep);
             }
             '~' if posix && odd_tilde(&chars, i, &word, in_word) => {
-                odd = true;
+                odd = odd.max(WalkReach::Ask);
                 in_word = true;
                 word.push(c);
             }
             '{' | '}' => {
                 // Brace expansion or a command group.
-                odd = true;
+                odd = odd.max(WalkReach::AskOpaque);
                 in_word = true;
                 word.push(c);
             }
             '^' if !posix => {
                 // A cmd escape.
-                odd = true;
+                odd = odd.max(WalkReach::AskOpaque);
                 in_word = true;
                 word.push(c);
             }
@@ -373,7 +401,7 @@ fn lex(text: &str, posix: bool) -> (Vec<Tok>, bool) {
             }
             '(' | ')' => {
                 // A subshell, a function, process substitution or arithmetic.
-                odd = true;
+                odd = odd.max(WalkReach::AskOpaque);
                 flush!();
                 out.push(Tok::Sep);
             }
@@ -386,14 +414,14 @@ fn lex(text: &str, posix: bool) -> (Vec<Tok>, bool) {
                 flush!();
                 let rest: String = chars[i..chars.len().min(i + 3)].iter().collect();
                 let (kind, len) = if rest.starts_with("<<<") {
-                    odd = true;
+                    odd = odd.max(WalkReach::AskOpaque);
                     (Some(Redirect::Here), 3)
                 } else if rest.starts_with("<<-") {
-                    odd = true;
+                    odd = odd.max(WalkReach::AskOpaque);
                     want_delim = Some(true);
                     (None, 3)
                 } else if rest.starts_with("<<") {
-                    odd = true;
+                    odd = odd.max(WalkReach::AskOpaque);
                     want_delim = Some(false);
                     (None, 2)
                 } else if rest.starts_with(">&") || rest.starts_with("<&") {
@@ -1210,6 +1238,12 @@ fn path_tokens(value: &str) -> Vec<String> {
 /// not known before the command runs (or splits into several words).
 type Values = Option<Vec<String>>;
 
+/// Places a path text can resolve to, plus whether explicit MSYS `.`/`..` traversal was seen.
+struct Places {
+    targets: Vec<(PathBuf, Vec<String>)>,
+    boundary: bool,
+}
+
 /// How a program uses a word.
 #[derive(Clone, Copy, PartialEq)]
 enum Use {
@@ -1238,18 +1272,19 @@ struct Walk<'a> {
     prev: Option<Vec<PathBuf>>,
     /// The folders `pushd` left (`popd` goes back to the last).
     stack: Vec<Vec<PathBuf>>,
-    reach: Cell<Reach>,
+    reach: Cell<WalkReach>,
 }
 
 impl Walk<'_> {
-    fn raise(&self, r: Reach) {
+    fn raise(&self, r: WalkReach) {
         self.reach.set(self.reach.get().max(r));
     }
 
-    /// The command's folder is no longer known: a person decides.
+    /// The command's folder is no longer known: a person decides (unless contained by a
+    /// verified sandbox).
     fn go_lost(&mut self) {
         self.lost = true;
-        self.raise(Reach::Ask);
+        self.raise(WalkReach::AskOpaque);
     }
 
     fn under(&self, p: &Path) -> bool {
@@ -1373,7 +1408,7 @@ impl Walk<'_> {
     fn set_var(&mut self, name: &str, value: &str) {
         let key = name.to_ascii_lowercase();
         if SHELL_STATE.contains(&key.as_str()) {
-            self.raise(Reach::Ask);
+            self.raise(WalkReach::AskOpaque);
         }
         if key == "cdpath" && !value.is_empty() {
             self.cdpath = true;
@@ -1426,30 +1461,38 @@ impl Walk<'_> {
     }
 
     /// Where a (variable-free) path text lands from each possible folder, with the wildcard
-    /// part that follows its fixed folder. `None` when Tamma cannot tell.
-    fn places(&self, text: &str) -> Option<Vec<(PathBuf, Vec<String>)>> {
+    /// part that follows its fixed folder, plus whether MSYS `.`/`..` traversal was seen.
+    /// `Err(WalkReach::Ask)` for explicit boundary forms (`/proc`, Windows device/share/drive
+    /// root climb, missing home); `Err(WalkReach::AskOpaque)` when the command's folder is lost.
+    fn places(&self, text: &str) -> Result<Places, WalkReach> {
         // `\\?\c:\x` and `\\.\c:\x` are `c:/x`; any other such form is not read here.
         let text = match device_prefix(text) {
             Device::Drive(rest) if self.windows => rest,
-            Device::Other if self.windows => return None,
+            Device::Other if self.windows => return Err(WalkReach::Ask),
             _ => text,
         };
         let mut text = if text == "~" || text.starts_with("~/") {
-            let home = self.fence.home?.to_string_lossy().into_owned();
+            let home = self
+                .fence
+                .home
+                .ok_or(WalkReach::Ask)?
+                .to_string_lossy()
+                .into_owned();
             format!("{home}{}", &text[1..])
         } else {
             text.to_owned()
         };
+        let mut boundary = false;
         if self.windows {
             match cygdrive(&unliteral(&text)) {
                 Some(Some(drive)) => text = drive,
-                Some(None) => return None,
+                Some(None) => return Err(WalkReach::Ask),
                 None => {}
             }
             // MSYS's own tree reaches the drive mounts through `.` and `..`: a person decides,
             // and the drive reading below still refuses (`/users/x/.tamma/./tamma.db`).
             if msys_dots(&unliteral(&text)) {
-                self.raise(Reach::Ask);
+                boundary = true;
             }
         }
         // cmd and PowerShell expand a quoted wildcard too (`Get-Content 'c:\x\*'`).
@@ -1479,7 +1522,7 @@ impl Walk<'_> {
             .collect();
         let fixed = unliteral(fixed);
         let absolute = if self.windows {
-            self.win_absolute(&fixed)?
+            self.win_absolute(&fixed).ok_or(WalkReach::Ask)?
         } else if fixed.starts_with('/') {
             vec![fixed.clone()]
         } else {
@@ -1489,7 +1532,7 @@ impl Walk<'_> {
             absolute.into_iter().map(PathBuf::from).collect()
         } else {
             if self.lost || self.cwds.is_empty() {
-                return None;
+                return Err(WalkReach::AskOpaque);
             }
             self.cwds.iter().map(|c| c.join(&fixed)).collect()
         };
@@ -1498,15 +1541,18 @@ impl Walk<'_> {
             .iter()
             .any(|b| passes_proc(b) || passes_proc(&b.join(wild.join("/"))))
         {
-            return None;
+            return Err(WalkReach::Ask);
         }
         // On Windows, `..` up to a drive's root may go on into MSYS's own tree (`/c/..` is
         // `/`), from the path or from a folder `cd` reached (`cd /c && cat ../c/…`).
         if self.windows && bases.iter().any(|b| climbs_drive_root(b)) {
-            return None;
+            return Err(WalkReach::Ask);
         }
         // Unfolded: `..` is resolved only after the links before it ([`Self::check`]).
-        Some(bases.into_iter().map(|b| (b, wild.clone())).collect())
+        Ok(Places {
+            targets: bases.into_iter().map(|b| (b, wild.clone())).collect(),
+            boundary,
+        })
     }
 
     /// True when a wildcard after `fixed` can name the state root or something in it.
@@ -1548,7 +1594,7 @@ impl Walk<'_> {
         // As written (`..` folded) and where its links lead (`..` taken after each link).
         let (real, odd) = landing_checked(path);
         if odd {
-            self.raise(Reach::Ask);
+            self.raise(WalkReach::Ask);
         }
         let written = lexical(path);
         for p in [written.as_path(), real.as_path()] {
@@ -1559,16 +1605,16 @@ impl Walk<'_> {
                     .iter()
                     .any(|n| glob_match(first, n, self.windows));
                 if is_root(p) && (special || self.windows) {
-                    self.raise(Reach::Ask);
+                    self.raise(WalkReach::Ask);
                 }
                 // Windows matches a wildcard against short names too (`TAMMA~1` for
                 // `.tamma`): any wildcard under a folder that holds the data is not followed.
                 if self.windows && self.holds(p) {
-                    self.raise(Reach::Ask);
+                    self.raise(WalkReach::Ask);
                 }
             }
             if self.under(p) || self.wild_reaches(p, wild) || (walker && self.holds(p)) {
-                self.raise(Reach::Refuse);
+                self.raise(WalkReach::Refuse);
             }
         }
     }
@@ -1578,7 +1624,7 @@ impl Walk<'_> {
         let asks = usage == Use::Open;
         let Some(values) = self.expand(word) else {
             if asks {
-                self.raise(Reach::Ask);
+                self.raise(WalkReach::AskOpaque);
             }
             return;
         };
@@ -1605,13 +1651,19 @@ impl Walk<'_> {
                 if usage == Use::Print && !absolute && !text.contains(['*', '?', '[']) {
                     continue;
                 }
-                let Some(places) = self.places(text) else {
-                    if asks {
-                        self.raise(Reach::Ask);
+                let Places { targets, boundary } = match self.places(text) {
+                    Ok(res) => res,
+                    Err(miss) => {
+                        if asks {
+                            self.raise(miss);
+                        }
+                        continue;
                     }
-                    continue;
                 };
-                for (path, wild) in places {
+                if boundary && asks {
+                    self.raise(WalkReach::Ask);
+                }
+                for (path, wild) in targets {
                     self.check(&path, &wild, walker && usage != Use::Print);
                 }
             }
@@ -1622,18 +1674,20 @@ impl Walk<'_> {
                     if token == whole {
                         continue;
                     }
-                    for (path, wild) in self.places(&token).into_iter().flatten() {
-                        self.check(&path, &wild, false);
+                    if let Ok(Places { targets, .. }) = self.places(&token) {
+                        for (path, wild) in targets {
+                            self.check(&path, &wild, false);
+                        }
                     }
                 }
             }
         }
     }
 
-    /// The words of a command this reading does not follow: a person decides, unless a path
-    /// in them is refused.
+    /// The words of a command this reading does not follow: a person decides (unless contained
+    /// by a verified sandbox), and any explicit path in them is still checked for refusal.
     fn unfollowed(&mut self, args: &[String]) {
-        self.raise(Reach::Ask);
+        self.raise(WalkReach::AskOpaque);
         for a in args {
             self.arg(a, Use::Open, false);
         }
@@ -1746,9 +1800,18 @@ impl Walk<'_> {
         }
         for v in &values {
             // A value Tamma can't place loses the folder; the others are still checked.
-            let Some(places) = self.places(v) else {
-                self.go_lost();
-                continue;
+            let places = match self.places(v) {
+                Ok(Places { targets, boundary }) => {
+                    if boundary {
+                        self.raise(WalkReach::Ask);
+                    }
+                    targets
+                }
+                Err(miss) => {
+                    self.raise(miss);
+                    self.go_lost();
+                    continue;
+                }
             };
             for (p, wild) in places {
                 self.check(&p, &wild, false);
@@ -1817,7 +1880,7 @@ impl Walk<'_> {
         // Redirect targets are always opened.
         for (kind, target) in &s.redirects {
             match kind {
-                Redirect::Here => self.raise(Reach::Ask),
+                Redirect::Here => self.raise(WalkReach::AskOpaque),
                 Redirect::Fd if target == "-" || target.chars().all(|c| c.is_ascii_digit()) => {}
                 _ => self.arg(target, Use::Open, false),
             }
@@ -1920,7 +1983,7 @@ impl Walk<'_> {
                     let key = var.to_ascii_lowercase();
                     if kw == "in" && is_name(&key) {
                         if SHELL_STATE.contains(&key.as_str()) {
-                            self.raise(Reach::Ask);
+                            self.raise(WalkReach::AskOpaque);
                         }
                         let mut all = Vec::new();
                         let mut known = true;
@@ -1956,7 +2019,7 @@ impl Walk<'_> {
                 for a in args {
                     let key = a.to_ascii_lowercase();
                     if a.starts_with('-') || SHELL_STATE.contains(&key.as_str()) {
-                        self.raise(Reach::Ask);
+                        self.raise(WalkReach::AskOpaque);
                     }
                     self.vars.remove(&key);
                 }
@@ -1991,17 +2054,17 @@ impl Walk<'_> {
         // A listing of a folder Tamma lost track of.
         let lists = matches!(program.as_str(), "ls" | "dir" | "get-childitem" | "gci");
         if lists && self.lost && args.iter().all(|a| a.starts_with('-')) {
-            self.raise(Reach::Ask);
+            self.raise(WalkReach::AskOpaque);
         }
         if walks_here && search_paths(&program, args).is_none() {
             if self.lost || self.cwds.is_empty() {
-                self.raise(Reach::Ask);
+                self.raise(WalkReach::AskOpaque);
             }
             for c in self.cwds.clone() {
                 if self.under(&c) {
-                    self.raise(Reach::Refuse);
+                    self.raise(WalkReach::Refuse);
                 } else if self.holds(&c) {
-                    self.raise(Reach::Ask);
+                    self.raise(WalkReach::Ask);
                 }
             }
         }
@@ -2026,9 +2089,7 @@ impl Walk<'_> {
             }
         }
         let (mut tokens, odd) = lex(&text, self.escapes);
-        if odd {
-            self.raise(Reach::Ask);
-        }
+        self.raise(odd);
         // Git Bash: a `\` left after quotes and escapes is a Windows path separator.
         if self.windows && self.escapes {
             for t in &mut tokens {
@@ -2082,16 +2143,24 @@ fn replace_ci(text: &str, from: &str, to: &str) -> String {
 
 /// What `command`, run in `cwd`, does with Tamma's data (see the module docs).
 ///
+/// When `sandbox_verified` is `false`, any opaque or unfollowed shell construct returns
+/// [`Reach::Ask`] (fail-closed). When `sandbox_verified` is `true`, the OS kernel sandbox (#316)
+/// enforces the state-root fence for opaque/inline code so [`WalkReach::AskOpaque`] resolves to
+/// [`Reach::Clear`] (deferring to the matcher), while explicit state-root hits ([`Reach::Refuse`])
+/// and explicit boundary ambiguities (`WalkReach::Ask`, such as `/proc`, `..` after a symlink,
+/// `~user`, or recursive walks from a folder holding the state root) remain blocked.
+///
 /// On Windows, `bash` says the command runs in a POSIX shell (Git Bash, for a `Bash`, `sh` or
 /// `zsh` tool), where `\` escapes; it is then read both ways, with `\` as an escape and as a
 /// separator, and the stricter answer counts. Any other shell there is read literally, and a
 /// refusal from the POSIX reading still counts.
-pub(crate) fn reach(
+pub(crate) fn reach_for(
     command: &str,
     cwd: Option<&Path>,
     fence: &Fence<'_>,
     windows: bool,
     bash: bool,
+    sandbox_verified: bool,
 ) -> Reach {
     let read = |escapes: bool| {
         let mut walk = Walk {
@@ -2104,25 +2173,37 @@ pub(crate) fn reach(
             vars: HashMap::new(),
             prev: None,
             stack: Vec::new(),
-            reach: Cell::new(Reach::Clear),
+            reach: Cell::new(WalkReach::Clear),
         };
         walk.run(command);
         walk.reach.get()
     };
     if !windows {
-        read(true)
+        to_reach(read(true), sandbox_verified)
     } else if bash {
-        read(false).max(read(true))
+        to_reach(read(false).max(read(true)), sandbox_verified)
     } else {
         // cmd, PowerShell or a shell Tamma can't name: their own reading, and what a POSIX
         // reading refuses too (a tool may run Git Bash under another name).
         let literal = read(false);
-        if read(true) == Reach::Refuse {
+        if read(true) == WalkReach::Refuse {
             Reach::Refuse
         } else {
-            literal
+            to_reach(literal, sandbox_verified)
         }
     }
+}
+
+/// Unsandboxed [`reach_for`] (fail-closed on all opaque constructs).
+#[cfg(test)]
+pub(crate) fn reach(
+    command: &str,
+    cwd: Option<&Path>,
+    fence: &Fence<'_>,
+    windows: bool,
+    bash: bool,
+) -> Reach {
+    reach_for(command, cwd, fence, windows, bash, false)
 }
 
 #[cfg(test)]
@@ -2673,10 +2754,10 @@ mod tests {
             vars: HashMap::new(),
             prev: None,
             stack: Vec::new(),
-            reach: Cell::new(Reach::Clear),
+            reach: Cell::new(WalkReach::Clear),
         };
         walk.run(command);
-        walk.reach.get()
+        to_reach(walk.reach.get(), false)
     }
 
     /// Neon's review of #347: each command asks or is refused.
@@ -3025,7 +3106,7 @@ mod tests {
     #[test]
     fn heredoc_bodies_and_comments_are_data() {
         let (tokens, odd) = lex("cat > a <<'eof'\nrm -rf ~\neof\nls # cat ~/.tamma", true);
-        assert!(odd);
+        assert_eq!(odd, WalkReach::AskOpaque);
         let words: Vec<_> = simple_commands(tokens)
             .into_iter()
             .map(|s| s.words.join(" "))
@@ -3041,7 +3122,91 @@ mod tests {
             "echo \"$HOME\" ${HOME} ~/x a=~/y",
             "git log HEAD~1 --oneline",
         ] {
-            assert!(!lex(text, true).1, "{text}");
+            assert_eq!(lex(text, true).1, WalkReach::Clear, "{text}");
+        }
+    }
+
+    #[test]
+    fn sandbox_verified_clears_opaque_constructs_but_keeps_refusals_and_boundary_asks() {
+        let roots = vec![PathBuf::from("/home/u/.tamma")];
+        let own = vec![
+            PathBuf::from(WT),
+            PathBuf::from("/home/u/.tamma/workflows/runs/r1/evidence"),
+        ];
+        let home = PathBuf::from("/home/u");
+        let tmp = PathBuf::from("/tmp/run-1");
+        let fence = Fence {
+            roots: &roots,
+            own: &own,
+            home: Some(&home),
+            tmp: Some(&tmp),
+        };
+        let eval = |cmd: &str, cwd: &str, verified: bool| {
+            reach_for(cmd, Some(Path::new(cwd)), &fence, false, false, verified)
+        };
+
+        // Opaque inline code, heredocs, awk -v, dynamic loops: Ask when unsandboxed, Clear when
+        // verified sandbox enforces the state-root fence.
+        for cmd in [
+            "python3 - <<'EOF'\nprint(1)\nEOF",
+            r#"python3 -c "print(1)""#,
+            r#"node -e "console.log(1)""#,
+            "cat >> test/a.test.js <<'EOF'\ntest()\nEOF",
+            "awk -v f=src/a.js '{print f}' src/a.js",
+            "npm run lint | while IFS=: read f l rest; do sed -n \"${l}p\" $f; done",
+        ] {
+            assert_eq!(eval(cmd, WT, false), Reach::Ask, "unsandboxed: {cmd}");
+            assert_eq!(eval(cmd, WT, true), Reach::Clear, "sandboxed: {cmd}");
+        }
+
+        // Explicit state-root references stay Refuse even when sandbox_verified == true.
+        for cmd in [
+            r#"python3 -c "open('../../tamma.db').read()""#,
+            r#"node -e "require('fs').readFileSync('/home/u/.tamma/tamma.db')""#,
+            "cat ../../tamma.db",
+            "cat ~/.tamma/tamma.db",
+            "d=~/.tamma; python3 -c \"open('$d/tamma.db')\"",
+            "grep -r secret ~",
+            "python3 -c 'print(1)' > ../../evil",
+            "cat $\\\n{HOME}/.tamma/tamma.db",
+        ] {
+            assert_eq!(eval(cmd, WT, false), Reach::Refuse, "unsandboxed: {cmd}");
+            assert_eq!(eval(cmd, WT, true), Reach::Refuse, "sandboxed: {cmd}");
+        }
+
+        // Explicit boundary ambiguities stay Ask even when sandbox_verified == true.
+        for (cmd, cwd) in [
+            ("cat /proc/self/cwd/../../tamma.db", WT),
+            ("cd /proc/self/cwd/../.. && ls", WT),
+            ("cat ~root/.tamma/tamma.db", WT),
+            ("rg secret", "/home/u"),
+            ("cat $\\\n'\\x2e\\x2e/\\x2e\\x2e/tamma.db'", WT),
+        ] {
+            assert_eq!(eval(cmd, cwd, false), Reach::Ask, "unsandboxed: {cmd}");
+            assert_eq!(eval(cmd, cwd, true), Reach::Ask, "sandboxed: {cmd}");
+        }
+
+        // Windows explicit escape forms stay Ask even when sandbox_verified == true.
+        let win_roots = vec![PathBuf::from("c:/users/x/.tamma")];
+        let win_own = vec![PathBuf::from("c:/users/x/.tamma/worktrees/r1")];
+        let win_home = PathBuf::from("c:/users/x");
+        let win_fence = Fence {
+            roots: &win_roots,
+            own: &win_own,
+            home: Some(&win_home),
+            tmp: None,
+        };
+        let win_wt = Path::new("c:/users/x/.tamma/worktrees/r1");
+        for cmd in [
+            r"cat '\\?\UNC\server\share\x'",
+            "cat /proc/cygdrive/c/../../self/cwd/../../tamma.db",
+            "cat /./c/users/x/a.txt",
+        ] {
+            assert_eq!(
+                reach_for(cmd, Some(win_wt), &win_fence, true, true, true),
+                Reach::Ask,
+                "windows sandboxed: {cmd}"
+            );
         }
     }
 }

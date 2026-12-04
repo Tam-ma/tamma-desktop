@@ -6284,11 +6284,16 @@ fn classify_bash_depth(
             seg_in_run_only &= seg_cls.scope == ActionScope::Run
                 && !seg_cls.elevated
                 && S1_IN_RUN_ACTIONS.contains(&seg_cls.action_id.as_str());
-            seg_exempt_from_s1 &= seg_cls.scope == ActionScope::Run
-                && !seg_cls.elevated
-                && (S1_EXEMPT_AFTER.contains(&seg_cls.action_id.as_str())
-                    || current_ctx.sandbox_verified
-                        && UNSANDBOXED_CODE.contains(&seg_cls.action_id.as_str()));
+            let sandbox_exempt_s1 = current_ctx.sandbox_verified
+                && (seg_cls.scope == ActionScope::Run
+                    && (UNSANDBOXED_CODE.contains(&seg_cls.action_id.as_str())
+                        || seg_cls.action_id == "fs.write")
+                    || seg_cls.scope == ActionScope::Project
+                        && matches!(seg_cls.action_id.as_str(), "fs.read" | "git.read"));
+            seg_exempt_from_s1 &= !seg_cls.elevated
+                && ((seg_cls.scope == ActionScope::Run
+                    && S1_EXEMPT_AFTER.contains(&seg_cls.action_id.as_str()))
+                    || sandbox_exempt_s1);
             consider(seg_cls);
         }
         total_unknown = total_unknown.saturating_add(seg_max_unknown);
@@ -6622,8 +6627,12 @@ fn segment_reads_no_files(matrix: &ActionMatrix, seg_clean: &str) -> bool {
 }
 
 /// Parts that already run any code in the run folder: a state change before them cannot make
-/// them reach further, so S1 does not floor them. The confirmed test command always; an agent's
-/// own script only inside a verified sandbox (see [`UNSANDBOXED_CODE`]).
+/// them reach further, so S1 does not floor them. The confirmed test command always; inside a
+/// verified OS sandbox (#316), an agent's own script (`UNSANDBOXED_CODE`) and in-scope
+/// `fs.read` / `fs.write` / `git.read` parts are also exempt because the kernel prevents
+/// symlink escapes outside the run / scratch roots and blocks secret-path access (explicit
+/// secret/outside targets still classify as `fs.read.secrets` / `fs.read.outside` /
+/// `fs.write.outside` and remain rejected).
 const S1_EXEMPT_AFTER: &[&str] = &["test.run"];
 
 /// Whether a segment can create a link (`ln`, `cp -s`, `cp -l`), which a later read could follow
