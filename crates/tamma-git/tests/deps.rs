@@ -1999,6 +1999,11 @@ fn source_install_verification_catches_missing_or_mismatched_npm_and_pnpm_packag
     )
     .unwrap();
     std::fs::write(
+        pnpm_file_repo.join("packages/file-lib/index.js"),
+        "module.exports = 'trusted-local';\n",
+    )
+    .unwrap();
+    std::fs::write(
         pnpm_file_repo.join("packages/opt-root/package.json"),
         r#"{"name":"opt-lib","version":"0.1.0"}"#,
     )
@@ -2009,9 +2014,10 @@ fn source_install_verification_catches_missing_or_mismatched_npm_and_pnpm_packag
     )
     .unwrap();
     std::fs::write(pnpm_file_repo.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    // Realistic pnpm v9 lockfile with `packages:` and `snapshots:` listing `file-lib@file:packages/file-lib`.
     std::fs::write(
         pnpm_file_repo.join("pnpm-lock.yaml"),
-        "lockfileVersion: '9.0'\nimporters:\n  '.':\n    dependencies:\n      file-lib:\n        specifier: file:packages/file-lib\n        version: file:packages/file-lib\n    optionalDependencies:\n      opt-lib:\n        specifier: link:packages/opt-root\n        version: link:packages/opt-root\n  'packages/sub':\n    dependencies:\n      opt-lib:\n        specifier: link:../opt-other\n        version: link:../opt-other\n",
+        "lockfileVersion: '9.0'\nimporters:\n  '.':\n    dependencies:\n      file-lib:\n        specifier: file:packages/file-lib\n        version: file:packages/file-lib\n    optionalDependencies:\n      opt-lib:\n        specifier: link:packages/opt-root\n        version: link:packages/opt-root\n  'packages/sub':\n    dependencies:\n      opt-lib:\n        specifier: link:../opt-other\n        version: link:../opt-other\npackages:\n  file-lib@file:packages/file-lib:\n    resolution: {directory: packages/file-lib, type: directory}\nsnapshots:\n  file-lib@file:packages/file-lib: {}\n",
     )
     .unwrap();
     commit_all(&pnpm_file_repo, "init");
@@ -2038,12 +2044,17 @@ fn source_install_verification_catches_missing_or_mismatched_npm_and_pnpm_packag
         r#"{"name":"file-lib","version":"0.2.0"}"#,
     )
     .unwrap();
+    std::fs::write(
+        file_store.join("index.js"),
+        "module.exports = 'trusted-local';\n",
+    )
+    .unwrap();
     std::os::unix::fs::symlink(
         ".pnpm/file+packages+file-lib/node_modules/file-lib",
         pnpm_file_repo.join("node_modules/file-lib"),
     )
     .unwrap();
-    // Valid copied `file:` install + legitimately absent optional `opt-lib` -> Matched!
+    // Valid copied `file:` install matching `packages:` entry + legitimately absent optional `opt-lib` -> Matched!
     assert!(matches!(
         evaluate_match(
             ws.git(),
@@ -2054,6 +2065,32 @@ fn source_install_verification_catches_missing_or_mismatched_npm_and_pnpm_packag
         ),
         MatchEvaluation::Matched(_)
     ));
+
+    // Copy from a different directory with the SAME `(name, version)` in `package.json` but
+    // DIFFERENT file contents (`index.js`) MUST be rejected!
+    std::fs::write(
+        file_store.join("index.js"),
+        "module.exports = 'spoofed-other-dir';\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &pnpm_file_repo,
+            &pnpm_file_wt.worktree_path,
+            Some(&pnpm_file_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
+    std::fs::write(
+        file_store.join("index.js"),
+        "module.exports = 'trusted-local';\n",
+    )
+    .unwrap();
 
     // Tampered version inside `.pnpm/` for `file:` install -> InstallLockfileMismatch!
     std::fs::write(
