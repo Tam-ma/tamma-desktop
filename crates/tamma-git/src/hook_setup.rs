@@ -90,7 +90,7 @@ pub fn hooks_dir(git: &Git, checkout: &Path) -> Result<PathBuf> {
     let dir = if raw.is_absolute() {
         raw
     } else {
-        std::fs::canonicalize(checkout)?.join(raw)
+        tamma_core::paths::canonicalize(checkout)?.join(raw)
     };
     Ok(dir)
 }
@@ -160,7 +160,7 @@ fn hook_files(checkout: &Path, dir: &Path) -> BTreeMap<String, String> {
     }
     let mut out = BTreeMap::new();
     let mut budget = MAX_HOOK_ENTRIES;
-    walk(dir, "", 0, &mut budget, &mut out);
+    walk(&path, "", 0, &mut budget, &mut out);
     out
 }
 
@@ -319,7 +319,7 @@ fn list(git: &Git, checkout: &Path, args: &[&str]) -> Result<Vec<String>> {
 /// What [`verify`] compares later: the hook programs in `checkout`'s hooks folder now, and
 /// the commit it is at. Taken when an agent's checkout is made.
 pub fn baseline(git: &Git, checkout: &Path) -> Result<HookBaseline> {
-    let checkout = &std::fs::canonicalize(checkout)?;
+    let checkout = &tamma_core::paths::canonicalize(checkout)?;
     let dir = hooks_dir(git, checkout)?;
     Ok(HookBaseline {
         base: crate::hygiene::head_commit(git, checkout)?,
@@ -375,7 +375,7 @@ pub fn check(
     baseline: Option<&HookBaseline>,
     original: Option<&Path>,
 ) -> Result<HookCheck> {
-    let top = std::fs::canonicalize(checkout)?;
+    let top = tamma_core::paths::canonicalize(checkout)?;
     let dir = hooks_dir(git, &top)?;
     let dir_text = dir.to_string_lossy().into_owned();
     let now = hook_files(&top, &dir);
@@ -460,7 +460,7 @@ pub fn check(
     let recorded = baseline.filter(|b| b.hooks_dir.as_deref() == Some(dir_text.as_str()));
     let original_hooks = match (recorded, original) {
         (None, Some(o)) => {
-            let o = std::fs::canonicalize(o)?;
+            let o = tamma_core::paths::canonicalize(o)?;
             let other = hooks_dir(git, &o)?;
             (other != dir).then(|| hook_files(&o, &other))
         }
@@ -499,6 +499,24 @@ pub fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_a_plain_hook_in_a_git_checkout(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let git = Git::system()?;
+        git.cmd(dir.path())
+            .args(["init", "-q", "--template="])
+            .run()?;
+        let hooks = dir.path().join(".git").join("hooks");
+        std::fs::create_dir_all(&hooks)?;
+        std::fs::write(hooks.join("pre-commit"), b"#!/bin/sh\nexit 0\n")?;
+
+        let recorded = baseline(&git, dir.path())?;
+        assert!(recorded.hooks.contains_key("pre-commit"));
+        assert!(check(&git, dir.path(), Some(&recorded), None)?.present);
+        Ok(())
+    }
 
     #[test]
     fn setup_paths() {
