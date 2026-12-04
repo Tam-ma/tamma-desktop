@@ -265,7 +265,9 @@
       <p>{i18n.t("commitPush.hooksNote")}</p>
       {#if decision.hookFiles?.length}
         <ul class="mt-1 list-disc ps-4" data-testid="commit-push-hook-files">
-          {#each decision.hookFiles as file (file)}<li><code dir="ltr">{file}</code></li>{/each}
+          {#each decision.hookFiles as file (file)}
+            <li><code dir="ltr">{file}</code></li>
+          {/each}
         </ul>
       {/if}
     </div>

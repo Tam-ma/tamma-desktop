@@ -944,7 +944,7 @@ impl Workflows {
             .as_ref()
             .ok()
             .map(|r| r.check(CheckOutcome::SecretStaged).0);
-        let secret = report.as_ref().map_or(true, |r| r.counts.secret > 0);
+        let secret = report.as_ref().is_none_or(|r| r.counts.secret > 0);
         let shape = !strict || one;
         let same = match (&expect, &recorded) {
             (Some(fp), Ok(r)) => r.fingerprint() == *fp,

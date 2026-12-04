@@ -227,7 +227,7 @@ fn commit_records_the_index_and_can_be_taken_back() {
     );
     assert_eq!(
         commits_between(&fx.git, &fx.repo, Some(&before), &new).unwrap(),
-        [new.clone()]
+        std::slice::from_ref(&new)
     );
     assert_eq!(
         first_parent(&fx.git, &fx.repo, &new).unwrap(),

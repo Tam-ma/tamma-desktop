@@ -787,7 +787,7 @@ impl PushTarget {
     pub fn is_default(&self) -> bool {
         self.default_branch
             .as_deref()
-            .map_or(true, |d| d == self.branch)
+            .is_none_or(|d| d == self.branch)
     }
 
     /// What an approval of this push covers besides the commits: the remote, its URL, the
