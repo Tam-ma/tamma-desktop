@@ -15,7 +15,36 @@ pub struct Home {
     pub root: StateRoot,
 }
 
+impl Drop for Home {
+    /// The fake programs' folder beside this one (`fake_provider::tools_dir`) goes too.
+    fn drop(&mut self) {
+        let mut name = self
+            .dir
+            .path()
+            .file_name()
+            .unwrap_or_default()
+            .to_os_string();
+        name.push("-tools");
+        let _ = std::fs::remove_dir_all(self.dir.path().with_file_name(name));
+    }
+}
+
 impl Home {
+    /// A folder for fake programs beside this Tamma folder, never inside it (Tamma doesn't run
+    /// programs from its own folder). Removed with this `Home`.
+    pub fn tools(&self) -> std::path::PathBuf {
+        let mut name = self
+            .dir
+            .path()
+            .file_name()
+            .unwrap_or_default()
+            .to_os_string();
+        name.push("-tools");
+        let tools = self.dir.path().with_file_name(name);
+        std::fs::create_dir_all(&tools).unwrap();
+        tools
+    }
+
     pub fn new() -> Self {
         let dir = tempfile::Builder::new().prefix("td").tempdir().unwrap();
         let root = StateRoot::open(dir.path()).unwrap();

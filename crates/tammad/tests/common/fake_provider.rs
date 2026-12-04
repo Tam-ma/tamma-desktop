@@ -100,10 +100,22 @@ pub fn calls(dir: &Path) -> Vec<Value> {
         .collect()
 }
 
+/// Where the fake programs go: beside the test's Tamma folder `dir`, never inside it (Tamma
+/// doesn't run programs from its own folder). A `home` file there names `dir`, where the
+/// programs read their rules and log their calls. Removed with the test's `Home`.
+pub fn tools_dir(dir: &Path) -> PathBuf {
+    let mut name = dir.file_name().unwrap_or_default().to_os_string();
+    name.push("-tools");
+    let tools = dir.with_file_name(name);
+    std::fs::create_dir_all(&tools).unwrap();
+    std::fs::write(tools.join("home"), dir.display().to_string()).unwrap();
+    tools
+}
+
 #[cfg(unix)]
 fn executable(dir: &Path, id: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
-    let binary = dir.join(id);
+    let binary = tools_dir(dir).join(id);
     std::fs::write(&binary, include_str!("fake_provider.py")).unwrap();
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
     binary
@@ -112,6 +124,7 @@ fn executable(dir: &Path, id: &str) -> PathBuf {
 #[cfg(windows)]
 fn executable(dir: &Path, id: &str) -> PathBuf {
     // Use an executable so Windows preserves provider arguments without cmd.exe parsing.
+    let dir = &tools_dir(dir);
     let binary = dir.join(id).with_extension("exe");
     let launcher = dir.join("launcher.exe");
     if !launcher.exists() {
