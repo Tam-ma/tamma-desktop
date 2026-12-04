@@ -19,6 +19,8 @@
 //! | `task.inbox` / `respond` | D4-5 revisioned Task View (first completion wins) |
 //! | `schedule.create` / `list` / `pause` / `resume` / `run_now` / `history` / `trigger` | D4-6 schedule ledger |
 //! | `repo.hygiene.status` / `run` / `proposal` / `keep` / `replaced` | The `repo-hygiene` check; only `proposal` names files, and only on this computer |
+//! | `repo.commit_push.status` | One `git-commit-push` run: enums and counts only |
+//! | `orc.tool.git.commit` / `orc.tool.git.push` | An agent's commit and push through `git-commit-push` (agent token only; the person approves) |
 //! | `requirements.list` / `get` / `resume` / `respond` / `route` / `cancel` | The requirements stage in front of work: ongoing runs, answers, restart, cancel (only the person answers) |
 //! | `devruns.list` / `get` / `resume` / `respond` / `cancel` | Debugging and test-first coding runs behind implement stages: the hunt or the change, the waits, restart, cancel (only the person answers) |
 
@@ -41,6 +43,7 @@ pub(crate) const PREFIXES: &[&str] = &[
     "task.",
     "schedule.",
     "repo.hygiene.",
+    "repo.commit_push.",
     "requirements.",
     "devruns.",
 ];
@@ -114,6 +117,7 @@ pub(super) fn call(
         "repo.hygiene.proposal" => wf.repo_hygiene_proposal(raw),
         "repo.hygiene.keep" => wf.repo_hygiene_keep(raw),
         "repo.hygiene.replaced" => wf.repo_hygiene_replaced(raw, principal),
+        "repo.commit_push.status" => wf.git_commit_push_status(raw),
         "requirements.list" => wf.requirements_list(raw),
         "requirements.get" => wf.requirements_get(raw),
         "requirements.resume" => wf.requirements_resume(raw),
@@ -206,6 +210,94 @@ fn tool_caller(
     })
 }
 
+/// `orc.tool.git.commit` / `orc.tool.git.push`: an agent commits (and pushes) its own checkout
+/// through the `git-commit-push` workflow. Only an agent's token may call them, the checkout
+/// is the token's thread's, and the approval is the person's (`task.respond` needs Tamma
+/// Desktop's session), so an agent never answers its own question. The answer has enums only,
+/// plus the output of a commit or push that failed (a hook said no), as a developer would see
+/// it in their terminal: it goes to this agent and nowhere else.
+fn git_tool_call(
+    wf: &Workflows,
+    threads: Option<&tamma_threads::Threads>,
+    method: &str,
+    raw: &Value,
+) -> Result<Value, WorkflowError> {
+    let refused = |m: &str| WorkflowError::new(ErrorCode::InvalidRequest, m.to_owned());
+    let token = raw["agent_token"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| refused("Only an agent commits through this tool, with its token."))?;
+    let threads = threads.ok_or_else(|| refused("agent threads are unavailable"))?;
+    let (thread_id, project) = threads
+        .agent_identity(token)
+        .map_err(|_| refused("invalid or expired agent token"))?;
+    let project_id = project.ok_or_else(|| refused("this agent is not working in a project"))?;
+    if raw["project_id"]
+        .as_str()
+        .is_some_and(|claimed| claimed != project_id)
+    {
+        return Err(refused("agents can only use tools for their own project"));
+    }
+    let checkout = threads
+        .agent_checkout(token)
+        .map_err(|_| refused("invalid or expired agent token"))?
+        .ok_or_else(|| refused("This agent is not working in a repository."))?;
+    let push_only = method == "orc.tool.git.push";
+    let started = wf.git_commit_push_start(
+        serde_json::json!({
+            "project_id": project_id,
+            "repo_path": checkout.path.to_string_lossy(),
+            "original_path": checkout.original.as_ref().map(|o| o.to_string_lossy().into_owned()),
+            "hook_baseline": checkout.hook_baseline,
+            "trigger": if push_only { "agent-push" } else { "agent-commit" },
+            "source": "agent-tool",
+            "message": raw["message"],
+            "push": push_only || raw["push"].as_bool() == Some(true),
+            "wait": true,
+        }),
+        &format!("agent:{thread_id}"),
+    )?;
+    let outcome = started["outcome"].as_str().unwrap_or("failed");
+    let note = match outcome {
+        "committed" => "Committed.",
+        "pushed" => "Pushed.",
+        "nothing-to-commit" => "Nothing is staged. Stage your changes with `git add`, then try again.",
+        "blocked-secret" => "Stopped: a file whose name marks it as a secret is staged or in the commits to push, so nothing was committed or pushed. Unstage it, add it to .gitignore, and try again. Tamma never opens it.",
+        "waiting-approval" => "Waiting for the person's OK in Tamma Desktop. Check later with tamma_workflow_status; you cannot answer it yourself.",
+        "declined" => "The person said no. Nothing was committed or pushed.",
+        "running" => "Still running. Check later with tamma_workflow_status.",
+        _ => "It did not go through. Nothing secret was sent.",
+    };
+    let workflow_id = started["workflow_id"].as_str().unwrap_or_default();
+    let output = wf.git_commit_push_take_output(workflow_id);
+    let note = match (&output, outcome, started["reason"].as_str()) {
+        (Some(_), "failed", _) => "The commit or push failed; its output is below. Fix what it reports, stage the fix, and try again.",
+        (None, "failed", Some("unsafe-config")) => "Stopped: this checkout's git folder, or its own git settings, now name a program for git to run (an SSH command, credential helper, signing program, filter, include, hooks path, or another git folder) that wasn't there when your checkout was made. Nothing was committed or pushed. Undo that change, or ask the person.",
+        (None, "failed", Some("changed")) => "Stopped: the branch changed while the commit was being made (a hook or another command moved it), so the commit was taken back or left alone. Nothing was pushed.",
+        (None, "failed", Some("detached")) => "HEAD is not on a branch. Check out a branch, then try again.",
+        _ => note,
+    };
+    let mut answer = serde_json::json!({
+        "tool": method.strip_prefix("orc.tool.").unwrap_or(method),
+        "status": match outcome {
+            "waiting-approval" => "needs_you",
+            "declined" | "blocked-secret" => "denied",
+            "failed" => "failed",
+            _ => "completed",
+        },
+        "workflow_id": started["workflow_id"],
+        "outcome": outcome,
+        "push": started["push"],
+        "steps": started["steps"],
+        "reason": started["reason"],
+        "note": note,
+    });
+    if let Some(output) = output {
+        answer["output"] = Value::String(output);
+    }
+    Ok(answer)
+}
+
 /// `orc.tool.<name>`: one built-in tool call through the project's governance gate.
 fn tool_call(
     wf: &Workflows,
@@ -215,6 +307,9 @@ fn tool_call(
     method: &str,
     raw: Value,
 ) -> Result<Value, WorkflowError> {
+    if matches!(method, "orc.tool.git.commit" | "orc.tool.git.push") {
+        return git_tool_call(wf, threads, method, &raw);
+    }
     let name = method.strip_prefix("orc.tool.").unwrap_or(method);
     let caller = tool_caller(threads, desktop, principal, &raw)?;
     let mut args = raw;
@@ -283,6 +378,10 @@ pub(crate) async fn dispatch(
             return wf
                 .task_respond_from(raw, &principal, desktop)
                 .map_err(rpc_error);
+        }
+        if method == "task.inbox" && desktop {
+            // Only Tamma Desktop on this computer sees the names on a hooks question.
+            return wf.task_inbox_local(raw).map_err(rpc_error);
         }
         if method == "governance.dial.request" {
             return wf

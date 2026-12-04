@@ -2220,6 +2220,14 @@ impl Workflows {
                 approval_policy.declared_checks = false;
             }
             approval_policy.project_checks = pin;
+            if let Some(orig) = ws
+                .worktree_containing(path)
+                .and_then(|rec| self.original_checkout_for(ws, &rec))
+            {
+                if !approval_policy.read_roots.contains(&orig) {
+                    approval_policy.read_roots.push(orig);
+                }
+            }
         }
         // Real per-turn private temp folder (`0700`), cleaned up when the turn ends.
         struct FallbackTurnTemp {

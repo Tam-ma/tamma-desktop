@@ -189,6 +189,8 @@ impl Faults {
 pub struct WorkflowsConfig {
     /// `TAMMA_HOME/workflows`.
     pub dir: PathBuf,
+    /// `TAMMA_HOME` when opened from a daemon state root.
+    pub state_root: Option<PathBuf>,
     pub ports: Ports,
     pub clock: Arc<dyn Clock>,
     pub faults: Arc<Faults>,
@@ -208,6 +210,7 @@ impl WorkflowsConfig {
     pub fn new(dir: PathBuf, agent_pids: tamma_core::agent_pids::AgentPidRegistry) -> Self {
         WorkflowsConfig {
             dir,
+            state_root: None,
             ports: Ports::with_agent_pids(agent_pids),
             clock: Arc::new(SystemClock),
             faults: Faults::new(),
@@ -223,7 +226,9 @@ impl WorkflowsConfig {
         root: &tamma_core::StateRoot,
         agent_pids: tamma_core::agent_pids::AgentPidRegistry,
     ) -> Self {
-        Self::new(root.path().join("workflows"), agent_pids)
+        let mut cfg = Self::new(root.path().join("workflows"), agent_pids);
+        cfg.state_root = Some(root.path().to_path_buf());
+        cfg
     }
 }
 

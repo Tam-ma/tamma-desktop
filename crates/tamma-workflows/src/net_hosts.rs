@@ -24,7 +24,7 @@ use crate::error::{Result, WorkflowError};
 use crate::events::ev;
 use crate::service::Workflows;
 
-/// Schema 14.
+/// Schema 15.
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS approved_hosts (
     id INTEGER PRIMARY KEY,

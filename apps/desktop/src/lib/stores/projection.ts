@@ -72,6 +72,7 @@ import {
   recordDeviceSessionStarted,
   recordPolicyChange,
   recordRepoHygiene,
+  recordCommitPush,
   recordRemoteRouteSelected,
   type DaemonState,
   type Effect,
@@ -86,6 +87,7 @@ export const PROJECTED_TYPES = [
   "PROJECT.COMPLETION.FLAGGED",
   "PROJECT.JEV_REASONING.CHANGED",
   "REPO.HYGIENE.RECORDED",
+  "REPO.COMMIT_PUSH.RECORDED",
   "ORC.MESSAGE.SUBMITTED",
   "ORC.MESSAGE.APPENDED",
   "ORC.PEER.APPROVAL_REQUIRED",
@@ -937,6 +939,11 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (id) recordRepoHygiene(state, id, p);
       return;
     }
+    case "REPO.COMMIT_PUSH.RECORDED": {
+      const id = str(p, "projectId");
+      if (id) recordCommitPush(state, id, p);
+      return;
+    }
     case "PROJECT.COMPLETION.FLAGGED": {
       const id = str(p, "projectId");
       const completed = bool(p, "completed");
@@ -1414,6 +1421,18 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         ...(docBody ? { documentBody: docBody } : {}),
         ...(stepTitles ? { stepTitles } : {}),
         ...(subject && str(subject, "kind") === "repo-hygiene" ? { repoHygiene: true } : existing?.repoHygiene ? { repoHygiene: true } : {}),
+        ...(subject && str(subject, "kind") === "git-commit-push" ? { commitPush: true } : existing?.commitPush ? { commitPush: true } : {}),
+        ...(subject && str(subject, "kind") === "git-commit-push" && str(subject, "id") === "hooks"
+          ? { commitPushHooks: true }
+          : existing?.commitPushHooks
+            ? { commitPushHooks: true }
+            : {}),
+        ...(subject && str(subject, "kind") === "git-commit-push" && subject["commit"] === false
+          ? { commitPushOnly: true }
+          : existing?.commitPushOnly
+            ? { commitPushOnly: true }
+            : {}),
+        ...(existing?.hookFiles ? { hookFiles: existing.hookFiles } : {}),
         ...(p["escalated"] === true || taskKind === "escalation" || existing?.escalated ? { escalated: true } : {}),
         ...(taskKind === "clarification" && clarificationQuestions(subject).length
           ? { questions: clarificationQuestions(subject) }
@@ -2178,6 +2197,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
 export function applyStoredEvents(state: DaemonState, events: readonly StoredEvent[], reset: boolean, effects: Effect[]): void {
   if (reset) resetLiveProjection(state);
   const testCommandCards = new Set<string>();
+  const hookCards = new Set<string>();
   for (const ev of events) {
     if (typeof ev?.seq !== "string" || typeof ev.type !== "string") continue;
     if (!seqGreater(ev.seq, state.lastSeq)) continue;
@@ -2187,6 +2207,14 @@ export function applyStoredEvents(state: DaemonState, events: readonly StoredEve
     if (ev.type === "LAWH.DECISION.PUBLISHED" && ev.payload && typeof ev.payload === "object" && (ev.payload as Payload)["taskKind"] === "test_command") {
       const id = str(ev.payload as Payload, "decisionId");
       if (id) testCommandCards.add(id);
+    }
+    // A hooks question for an agent's commit names the changed files from the task inbox only.
+    if (ev.type === "LAWH.DECISION.PUBLISHED" && ev.payload && typeof ev.payload === "object") {
+      const sub = (ev.payload as Payload)["subject"];
+      if (sub && typeof sub === "object" && (sub as Payload)["kind"] === "git-commit-push" && (sub as Payload)["id"] === "hooks") {
+        const id = str(ev.payload as Payload, "decisionId");
+        if (id) hookCards.add(id);
+      }
     }
     if (!reset && ev.type === "PROVIDER_FAILOVER.ROLES.ACCOUNT_APPENDED" && !effects.some((e) => e.type === "roles.appended")) {
       effects.push({ type: "roles.appended" });
@@ -2206,6 +2234,10 @@ export function applyStoredEvents(state: DaemonState, events: readonly StoredEve
   for (const id of testCommandCards) {
     const d = decision(state, id);
     if (d && d.status === "pending" && d.lawhStatus !== "withdrawn" && d.testCommandCandidates === undefined && d.workflowId) waiting.add(d.workflowId);
+  }
+  for (const id of hookCards) {
+    const d = decision(state, id);
+    if (d && d.status === "pending" && d.hookFiles === undefined && d.workflowId) waiting.add(d.workflowId);
   }
   if (waiting.size) effects.push({ type: "tasks.refresh", workflowIds: [...waiting] });
   if (state.dcb.length > MAX_DCB_LOG) state.dcb.splice(0, state.dcb.length - MAX_DCB_LOG);

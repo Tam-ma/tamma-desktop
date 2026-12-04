@@ -260,18 +260,28 @@ Return a JSON object with:
 - "issues": array of every unaddressed issue or comment (empty array [] only when there are none), each with {"id": string, "severity": "blocking" | "major" | "minor", "description": string}."#,
             );
         }
-        // The run's own records, private temp folder, and commits, from the run as stored now
-        // (not the row this executor started with).
-        let (evidence, revisions, scratch_dir) =
+        // The run's own records, private temp folder, commits, and (when running in a managed
+        // worktree) the project's original checkout, from the run as stored now (not the row this
+        // executor started with): what the step may read besides the worktree.
+        let in_worktree = self.worktree.get().is_some();
+        let (evidence, original_checkout, revisions, scratch_dir) =
             match (self.workflows.upgrade(), self.workflow.as_ref()) {
                 (Some(w), Some(wf)) => (
                     w.run_evidence(&wf.workflow_id),
+                    in_worktree
+                        .then(|| w.run_original_checkout(&wf.workflow_id))
+                        .flatten(),
                     w.run_revisions(&wf.workflow_id),
                     w.run_scratch_dir(&wf.workflow_id),
                 ),
-                _ => (None, Vec::new(), None),
+                _ => (None, None, Vec::new(), None),
             };
-        let mut access = read_access(evidence, revisions, delivery.change.as_ref());
+        let mut access = read_access(
+            evidence,
+            original_checkout,
+            revisions,
+            delivery.change.as_ref(),
+        );
         access.scratch_dir = scratch_dir;
         if let Some(note) = tamma_workflows::evidence::note(&access) {
             input.push_str("\n\n");
@@ -1593,23 +1603,41 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
 }
 
 /// The bounds every tool call of a Tamma AI step keeps, as a local turn does: in scope (the
-/// worktree, the run's evidence folder and commits, the confirmed commands), and nothing the
-/// environment floor refuses (Tamma's own data, the labels, a server it must not reach) or
-/// puts before a person (paths Tamma can't resolve): the step has no one to ask.
+/// worktree, the run's evidence folder, original checkout and commits, the confirmed commands),
+/// concrete action classification never hits an always-human / secret / refused / out-of-scope
+/// rule (so direct `.env` reads fail closed as `fs.read.secrets` (101) before consulting the
+/// generic `tool:file_read` gate), and nothing the environment floor refuses (Tamma's own data,
+/// the labels, a server it must not reach) or puts before a person (paths Tamma can't resolve):
+/// the step has no one to ask.
 fn within_bounds(
     policy: &tamma_providers::approvals::ReadPolicy,
     scope: Option<&std::path::Path>,
     request: &ApprovalRequest,
 ) -> bool {
-    policy.in_scope(scope, request)
-        && !policy.refused(scope, request)
-        && !policy.floor_holds(scope, request)
+    if !policy.in_scope(scope, request)
+        || policy.refused(scope, request)
+        || policy.floor_holds(scope, request)
+    {
+        return false;
+    }
+    let decision = policy.classify_decision("", "", scope, request);
+    let ok = decision.action.all_entries().all(|entry| {
+        !(entry.refused
+            || entry.force_human
+            || entry.out_of_scope
+            || entry.level.is_none()
+            || entry.is_always_human()
+            || entry.action_id == "fs.read.secrets")
+    });
+    ok
 }
 
-/// What a Tamma AI step may read besides its worktree: the run's evidence folder and the
-/// run's commits, with the change's base and head.
+/// What a Tamma AI step may read besides its worktree: the run's evidence folder, the
+/// project's original checkout (when running in a worktree), and the run's commits, with the
+/// change's base and head.
 fn read_access(
     evidence: Option<std::path::PathBuf>,
+    original_checkout: Option<std::path::PathBuf>,
     mut revisions: Vec<String>,
     change: Option<&Value>,
 ) -> tamma_providers::approvals::ReadPolicy {
@@ -1620,8 +1648,15 @@ fn read_access(
             }
         }
     }
+    let mut read_roots: Vec<std::path::PathBuf> = evidence.iter().cloned().collect();
+    if let Some(orig) = original_checkout {
+        if !read_roots.contains(&orig) {
+            read_roots.push(orig);
+        }
+    }
     tamma_providers::approvals::ReadPolicy {
-        read_roots: evidence.into_iter().collect(),
+        evidence_dir: evidence,
+        read_roots,
         revisions,
         ..Default::default()
     }
@@ -1687,7 +1722,7 @@ mod tests {
         );
         let g = "--no-ext-diff --no-textconv";
         let change = serde_json::json!({"base_oid": b, "head": h});
-        let policy = super::read_access(Some(evidence.clone()), Vec::new(), Some(&change));
+        let policy = super::read_access(Some(evidence.clone()), None, Vec::new(), Some(&change));
         let req = |tool: &str, input: Value| ApprovalRequest {
             request_id: "r".into(),
             tool_name: tool.into(),
@@ -1759,12 +1794,89 @@ mod tests {
         assert!(!policy.refused(Some(above), &search));
         assert!(!super::within_bounds(&policy, Some(above), &search));
         // Without a run there is nothing to read beyond the worktree.
-        let bare = super::read_access(None, Vec::new(), None);
+        let bare = super::read_access(None, None, Vec::new(), None);
         assert!(!super::within_bounds(
             &bare,
             Some(&wt),
             &req("Read", serde_json::json!({"file_path": path(&evidence)}))
         ));
+    }
+
+    /// Cloud AI (`brain_exec`) enforces concrete `fs.read.secrets` (101) classification in
+    /// `within_bounds` before consulting the generic `tool:file_read` gate, blocking direct
+    /// `.env` reads, `cat .env`, and `Grep`/`Glob` over secret-bearing dirs in both the worktree
+    /// and the original checkout while still allowing ordinary non-secret reads there.
+    #[test]
+    fn tamma_ai_within_bounds_blocks_secret_reads_before_generic_file_read_gate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let wt = base.join("wt");
+        let orig = base.join("orig");
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+        std::fs::create_dir_all(orig.join("src")).unwrap();
+        std::fs::write(wt.join("src/a.rs"), "pub fn wt() {}\n").unwrap();
+        std::fs::write(wt.join(".env"), "SECRET=wt-secret\n").unwrap();
+        std::fs::write(orig.join("src/a.rs"), "pub fn orig() {}\n").unwrap();
+        std::fs::write(orig.join(".env"), "SECRET=orig-secret\n").unwrap();
+
+        let policy = super::read_access(None, Some(orig.clone()), Vec::new(), None);
+        let req = |tool: &str, input: Value| ApprovalRequest {
+            request_id: "r".into(),
+            tool_name: tool.into(),
+            input,
+            tool_use_id: None,
+            suggestions: None,
+        };
+        let ok = |r: &ApprovalRequest| super::within_bounds(&policy, Some(&wt), r);
+
+        // Ordinary reads in worktree and original checkout pass.
+        assert!(ok(&req(
+            "Read",
+            serde_json::json!({"file_path": wt.join("src/a.rs").to_string_lossy()})
+        )));
+        assert!(ok(&req(
+            "Read",
+            serde_json::json!({"file_path": orig.join("src/a.rs").to_string_lossy()})
+        )));
+        assert!(ok(&req(
+            "Grep",
+            serde_json::json!({"pattern": "orig", "path": orig.join("src").to_string_lossy()})
+        )));
+
+        // Direct `.env` reads, shell reads, and searches reaching `.env` are blocked.
+        for blocked in [
+            req(
+                "Read",
+                serde_json::json!({"file_path": wt.join(".env").to_string_lossy()}),
+            ),
+            req("Read", serde_json::json!({"file_path": ".env"})),
+            req(
+                "Read",
+                serde_json::json!({"file_path": orig.join(".env").to_string_lossy()}),
+            ),
+            req(
+                "Bash",
+                serde_json::json!({"command": format!("cat '{}'", orig.join(".env").display())}),
+            ),
+            req(
+                "Grep",
+                serde_json::json!({"pattern": "SECRET", "path": orig.to_string_lossy()}),
+            ),
+            req(
+                "Glob",
+                serde_json::json!({"pattern": "**/*", "path": orig.to_string_lossy()}),
+            ),
+            req(
+                "Write",
+                serde_json::json!({"file_path": orig.join("src/a.rs").to_string_lossy(), "content": "x"}),
+            ),
+        ] {
+            assert!(
+                !ok(&blocked),
+                "within_bounds must block secret/outside request: {:?}",
+                blocked.input
+            );
+        }
     }
 
     #[test]
@@ -2149,7 +2261,7 @@ mod tests {
             std::fs::create_dir_all(dir).unwrap();
             std::fs::write(dir.join("checks.txt"), "ok\n").unwrap();
         }
-        let access = super::read_access(Some(evidence.clone()), Vec::new(), None);
+        let access = super::read_access(Some(evidence.clone()), None, Vec::new(), None);
         let edit_shell_policy = tamma_providers::approvals::ReadPolicy {
             worktree_edits: true,
             commands: Vec::new(), // no confirmed argv at all
@@ -2255,5 +2367,29 @@ mod tests {
                 assert!(!note.contains(banned), "banned `{banned}` in:\n{note}");
             }
         }
+    }
+
+    #[test]
+    fn read_access_does_not_misidentify_checkout_ending_in_runs_evidence() {
+        let spoofed_checkout = std::path::PathBuf::from("/home/dev/work/runs/wf-42/evidence");
+        let access_no_ev = super::read_access(None, Some(spoofed_checkout.clone()), vec![], None);
+        assert_eq!(access_no_ev.evidence_dir, None);
+        assert_eq!(access_no_ev.read_roots, vec![spoofed_checkout.clone()]);
+        assert!(tamma_workflows::evidence::note(&access_no_ev).is_none());
+
+        let real_ev = std::path::PathBuf::from("/home/dev/.tamma/workflows/runs/wf-42/evidence");
+        let access_with_ev = super::read_access(
+            Some(real_ev.clone()),
+            Some(spoofed_checkout.clone()),
+            vec![],
+            None,
+        );
+        assert_eq!(
+            access_with_ev.evidence_dir.as_deref(),
+            Some(real_ev.as_path())
+        );
+        let note = tamma_workflows::evidence::note(&access_with_ev).expect("evidence note");
+        assert!(note.contains(&real_ev.display().to_string()));
+        assert!(!note.contains(&spoofed_checkout.display().to_string()));
     }
 }
