@@ -1016,11 +1016,11 @@ impl Workspace {
             // A setup still running in the checkout would keep writing into it.
             self.stop_setup(&rec.worktree_id);
             // Unlink read-only dependency symlinks cleanly before Git removes the worktree so
-            // the original checkout's dependencies are never touched.
+            // the original checkout's dependencies are never touched. Abort if cleanup fails.
             if let Some(deps) = &rec.deps {
                 if deps.mode == crate::deps::DepsMode::Linked {
                     for rel in &deps.dep_entries {
-                        let _ = crate::deps::remove_worktree_dep_entry(&rec.worktree_path, rel);
+                        crate::deps::remove_worktree_dep_entry(&rec.worktree_path, rel)?;
                     }
                 }
             }

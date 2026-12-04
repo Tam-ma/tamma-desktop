@@ -19,7 +19,17 @@ const SCRIPTS: [&str; 3] = ["test", "lint", "build"];
 /// The Cargo subcommands that count as the project's own checks.
 const CARGO_CHECKS: [&str; 4] = ["test", "build", "check", "clippy"];
 /// Root files that change how npm, pnpm or yarn run a script.
-const NODE_FILES: [&str; 4] = [".npmrc", ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs"];
+const NODE_FILES: [&str; 9] = [
+    ".npmrc",
+    ".yarnrc",
+    ".yarnrc.yml",
+    ".pnpmfile.cjs",
+    ".pnpmfile.mjs",
+    "pnpmfile.js",
+    "pnpmfile.cjs",
+    "pnpmfile.mjs",
+    "pnpm-workspace.yaml",
+];
 /// `package.json` fields besides the scripts that change what a script runs.
 const PACKAGE_FIELDS: [&str; 2] = ["packageManager", "config"];
 /// Directories never walked or pinned (build output, installed packages, Git's own data).

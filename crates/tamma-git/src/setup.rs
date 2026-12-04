@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::deps::{
-    self, DepsHooks, DepsInstallPlan, DepsMode, DepsOutcome, DepsRecheck, DepsRecord, Ecosystem,
-    MatchEvaluation, NoMatchReason,
+    self, DepsHooks, DepsInstallPlan, DepsInstallRun, DepsMode, DepsOutcome, DepsRecheck,
+    DepsRecord, Ecosystem, MatchEvaluation, NoMatchReason,
 };
 use crate::error::Result;
 use crate::registry::WorktreeRecord;
@@ -104,10 +104,17 @@ impl Workspace {
         });
     }
 
-    /// Configures worktree dependency provisioning hooks (runtime probe, CoW/link backend, and
-    /// automation dial lookup). Defaults to the real system implementations with deferred installs.
+    /// Configures worktree dependency provisioning hooks (runtime probe, CoW/link backend,
+    /// policy decision resolver, and verified OS sandbox flag). Defaults to the real system
+    /// implementations with deferred installs and `sandbox_write_confined = false`.
     pub fn set_deps_hooks(&self, hooks: DepsHooks) {
         *self.deps_hooks.lock().unwrap_or_else(|p| p.into_inner()) = hooks;
+    }
+
+    /// True when the configured dependency hooks certify that child processes run inside a
+    /// verified OS write sandbox preventing writes to the original checkout.
+    pub fn deps_sandbox_write_confined(&self) -> bool {
+        self.deps_hooks_snapshot().sandbox_write_confined
     }
 
     fn deps_hooks_snapshot(&self) -> DepsHooks {
@@ -235,8 +242,12 @@ impl Workspace {
 
     fn provision_deps(&self, rec: &WorktreeRecord, project_root: &Path) {
         let hooks = self.deps_hooks_snapshot();
-        let (runtime_probe, share_backend, dial_lookup) =
-            (hooks.runtime_probe, hooks.share_backend, hooks.dial_lookup);
+        let (runtime_probe, share_backend, policy_allows, sandbox_write_confined) = (
+            hooks.runtime_probe,
+            hooks.share_backend,
+            hooks.policy_allows,
+            hooks.sandbox_write_confined,
+        );
         let canonical_project = tamma_core::paths::canonicalize(project_root)
             .unwrap_or_else(|_| project_root.to_path_buf());
         let eval = deps::evaluate_match(
@@ -248,28 +259,33 @@ impl Workspace {
         );
         match eval {
             MatchEvaluation::Matched(plan) => {
-                let record =
-                    match deps::execute_share(&plan, &rec.worktree_path, share_backend.as_ref()) {
-                        Ok(r) => r,
-                        Err(_) => {
-                            let _ = append_log(
-                                &self.setup_log_path(&rec.worktree_id),
-                                "[tamma] dependency share failed\n",
-                                true,
-                            );
-                            DepsRecord {
-                                mode: DepsMode::None,
-                                ecosystem: plan.ecosystem,
-                                outcome: DepsOutcome::Failed,
-                                action_id: Some(deps::DepsAction::Share.action_id().to_owned()),
-                                action_level: Some(deps::DepsAction::Share.level()),
-                                lockfile_rel: Some(plan.lockfile_rel),
-                                lockfile_sha256: Some(plan.lockfile_sha256),
-                                project_root: Some(canonical_project),
-                                ..DepsRecord::default()
-                            }
+                let record = match deps::execute_share(
+                    &plan,
+                    &rec.worktree_path,
+                    share_backend.as_ref(),
+                    sandbox_write_confined,
+                ) {
+                    Ok(r) => r,
+                    Err(_) => {
+                        let _ = append_log(
+                            &self.setup_log_path(&rec.worktree_id),
+                            "[tamma] dependency share failed\n",
+                            true,
+                        );
+                        DepsRecord {
+                            mode: DepsMode::None,
+                            ecosystem: plan.ecosystem,
+                            outcome: DepsOutcome::Failed,
+                            action_id: Some(deps::DepsAction::Share.action_id().to_owned()),
+                            action_level: Some(deps::DepsAction::Share.level()),
+                            lockfile_rel: Some(plan.lockfile_rel),
+                            lockfile_sha256: Some(plan.lockfile_sha256),
+                            inputs_sha256: Some(plan.inputs_sha256),
+                            project_root: Some(canonical_project),
+                            ..DepsRecord::default()
                         }
-                    };
+                    }
+                };
                 let _ = self.set_deps_record(&rec.worktree_id, record);
             }
             MatchEvaluation::NoMatch {
@@ -293,25 +309,34 @@ impl Workspace {
                     target_os,
                     target_arch,
                 ) else {
-                    let _ =
-                        self.set_deps_record(&rec.worktree_id, DepsRecord::not_needed(ecosystem));
+                    let record = if ecosystem.needs_worktree_deps() {
+                        // Fail closed when a supported ecosystem has unreadable/symlinked inputs.
+                        DepsRecord {
+                            mode: DepsMode::None,
+                            ecosystem,
+                            outcome: DepsOutcome::Failed,
+                            project_root: Some(canonical_project),
+                            ..DepsRecord::default()
+                        }
+                    } else {
+                        DepsRecord::not_needed(ecosystem)
+                    };
+                    let _ = self.set_deps_record(&rec.worktree_id, record);
                     return;
                 };
-                let record =
-                    self.apply_install_plan(rec, &canonical_project, &plan, dial_lookup.as_deref());
+                let record = self.apply_install_plan(
+                    rec,
+                    &canonical_project,
+                    &plan,
+                    policy_allows.as_deref(),
+                );
                 let _ = self.set_deps_record(&rec.worktree_id, record);
             }
         }
     }
 
-    fn apply_install_plan(
-        &self,
-        rec: &WorktreeRecord,
-        project_root: &Path,
-        plan: &DepsInstallPlan,
-        dial_lookup: Option<&(dyn Fn() -> u8 + Send + Sync)>,
-    ) -> DepsRecord {
-        let mut record = DepsRecord {
+    fn pending_record_from_plan(project_root: &Path, plan: &DepsInstallPlan) -> DepsRecord {
+        DepsRecord {
             mode: DepsMode::None,
             ecosystem: plan.ecosystem,
             outcome: DepsOutcome::Pending,
@@ -321,13 +346,27 @@ impl Workspace {
             project_config_escalation: plan.project_config_escalation,
             lockfile_rel: Some(plan.lockfile_rel.clone()),
             lockfile_sha256: Some(plan.lockfile_sha256.clone()),
+            inputs_sha256: Some(plan.inputs_sha256.clone()),
+            plan_digest: Some(plan.plan_digest.clone()),
+            planned_argv: plan.argv.clone(),
             dep_entries: Vec::new(),
             project_root: Some(project_root.to_path_buf()),
             linked_targets: Vec::new(),
+            dep_bin_pins: std::collections::BTreeMap::new(),
             pending_reason: Some("awaiting_approval".into()),
-        };
+        }
+    }
 
-        let auto_allowed = dial_lookup.is_some_and(|dial| dial() >= plan.action.level());
+    fn apply_install_plan(
+        &self,
+        rec: &WorktreeRecord,
+        project_root: &Path,
+        plan: &DepsInstallPlan,
+        policy_allows: Option<&(dyn Fn(&str) -> bool + Send + Sync)>,
+    ) -> DepsRecord {
+        let mut record = Self::pending_record_from_plan(project_root, plan);
+
+        let auto_allowed = policy_allows.is_some_and(|allows| allows(plan.action.action_id()));
         if !auto_allowed {
             return record;
         }
@@ -369,9 +408,9 @@ impl Workspace {
         record
     }
 
-    /// Re-checks the worktree's lockfile hash at the start of a step. If the lockfile changed
-    /// while dependencies are cloned or linked (or installed), drops the old link/clone and
-    /// switches the worktree to the install path.
+    /// Re-checks the worktree's lockfile, manifest, and ecosystem config/hook hashes at the start
+    /// of a step. If any input changed while dependencies are cloned, linked, or pending, drops
+    /// the old link/clone cleanly (failing closed on cleanup error) and switches to the install path.
     pub fn recheck_deps(&self, worktree_id: &str) -> Result<DepsRecheck> {
         let rec = self.get(worktree_id)?;
         let prev = rec.deps.clone();
@@ -380,37 +419,73 @@ impl Workspace {
             .lockfile_rel
             .as_deref()
             .and_then(|rel| deps::sha256_file(&rec.worktree_path, rel));
+        let current_inputs_sha = if det.ecosystem.needs_worktree_deps() {
+            deps::compute_inputs_sha256(
+                &rec.worktree_path,
+                det.ecosystem,
+                det.lockfile_rel.as_deref(),
+            )
+        } else {
+            None
+        };
 
         let prev_ecosystem = prev.as_ref().map_or(Ecosystem::None, |d| d.ecosystem);
         let prev_lock_rel = prev.as_ref().and_then(|d| d.lockfile_rel.as_deref());
         let prev_lock_sha = prev.as_ref().and_then(|d| d.lockfile_sha256.as_deref());
+        let prev_inputs_sha = prev.as_ref().and_then(|d| d.inputs_sha256.as_deref());
         let prev_mode = prev.as_ref().map_or(DepsMode::None, |d| d.mode);
 
-        let unchanged = prev_ecosystem == det.ecosystem
+        // Fail closed when a supported ecosystem has an unreadable or symlinked watched input file.
+        let inputs_unreadable = det.ecosystem.needs_worktree_deps() && current_inputs_sha.is_none();
+
+        let unchanged = !inputs_unreadable
+            && prev_ecosystem == det.ecosystem
             && prev_lock_rel == det.lockfile_rel.as_deref()
-            && prev_lock_sha == current_sha.as_deref();
+            && prev_lock_sha == current_sha.as_deref()
+            && (!det.ecosystem.needs_worktree_deps()
+                || (prev_inputs_sha.is_some() && prev_inputs_sha == current_inputs_sha.as_deref()));
         if unchanged {
             return Ok(DepsRecheck::Unchanged(prev));
         }
 
-        // Stop any in-flight install for the stale lockfile.
+        // Stop any in-flight install for the stale inputs.
         if let Some(mut child) = self.running_deps_installs().remove(worktree_id) {
             kill_tree(&mut child);
             self.notify_deps_done();
         }
 
-        // If deps were cloned or linked, drop the link/clone cleanly without touching the project checkout.
+        // If deps were cloned or linked, drop the link/clone cleanly without touching the project
+        // checkout. Fail closed and abort if cleanup fails (e.g. an escaping symlink ancestor).
         if matches!(prev_mode, DepsMode::Cloned | DepsMode::Linked) {
             if let Some(d) = &prev {
                 for rel in &d.dep_entries {
-                    let _ = deps::remove_worktree_dep_entry(&rec.worktree_path, rel);
+                    if let Err(e) = deps::remove_worktree_dep_entry(&rec.worktree_path, rel) {
+                        let failed = DepsRecord {
+                            mode: prev_mode,
+                            ecosystem: det.ecosystem,
+                            outcome: DepsOutcome::Failed,
+                            lockfile_rel: det.lockfile_rel.clone(),
+                            lockfile_sha256: current_sha.clone(),
+                            inputs_sha256: current_inputs_sha.clone(),
+                            dep_entries: d.dep_entries.clone(),
+                            project_root: d.project_root.clone(),
+                            linked_targets: d.linked_targets.clone(),
+                            ..DepsRecord::default()
+                        };
+                        let _ = self.set_deps_record(worktree_id, failed);
+                        self.emit_deps_event(worktree_id);
+                        return Err(crate::GitError::Io(e));
+                    }
                 }
             }
         }
 
         let hooks = self.deps_hooks_snapshot();
-        let (runtime_probe, _share_backend, dial_lookup) =
-            (hooks.runtime_probe, hooks.share_backend, hooks.dial_lookup);
+        let (runtime_probe, _share_backend, policy_allows) = (
+            hooks.runtime_probe,
+            hooks.share_backend,
+            hooks.policy_allows,
+        );
         let project_root = prev
             .as_ref()
             .and_then(|d| d.project_root.clone())
@@ -427,6 +502,9 @@ impl Workspace {
             });
         }
 
+        let lockfile_changed = prev_ecosystem != det.ecosystem
+            || prev_lock_rel != det.lockfile_rel.as_deref()
+            || prev_lock_sha != current_sha.as_deref();
         let rt = runtime_probe.current_runtime(det.ecosystem);
         let target_os = rt.as_ref().map_or(std::env::consts::OS, |r| r.os.as_str());
         let target_arch = rt
@@ -436,21 +514,30 @@ impl Workspace {
             &self.git,
             &rec.worktree_path,
             Some(&rec.resolved_base_oid),
-            true,
+            lockfile_changed,
             target_os,
             target_arch,
         ) else {
-            let record = DepsRecord::not_needed(det.ecosystem);
-            self.set_deps_record(worktree_id, record.clone())?;
+            let failed = DepsRecord {
+                mode: DepsMode::None,
+                ecosystem: det.ecosystem,
+                outcome: DepsOutcome::Failed,
+                lockfile_rel: det.lockfile_rel,
+                lockfile_sha256: current_sha,
+                inputs_sha256: current_inputs_sha,
+                project_root: Some(project_root),
+                ..DepsRecord::default()
+            };
+            self.set_deps_record(worktree_id, failed.clone())?;
             self.emit_deps_event(worktree_id);
             return Ok(DepsRecheck::Changed {
                 dropped_previous: prev_mode,
-                record,
+                record: failed,
                 plan: None,
             });
         };
 
-        let record = self.apply_install_plan(&rec, &project_root, &plan, dial_lookup.as_deref());
+        let record = self.apply_install_plan(&rec, &project_root, &plan, policy_allows.as_deref());
         self.set_deps_record(worktree_id, record.clone())?;
         self.emit_deps_event(worktree_id);
         Ok(DepsRecheck::Changed {
@@ -460,41 +547,70 @@ impl Workspace {
         })
     }
 
-    /// Runs the planned dependency install synchronously (used once a pending install is approved).
-    /// Resolves the package manager ONLY from trusted locations and runs with an allowlisted env.
-    pub fn run_deps_install(&self, worktree_id: &str) -> Result<DepsRecord> {
+    /// Runs the planned dependency install synchronously ONLY when the live worktree inputs still
+    /// produce the exact `expected_plan_digest` (or the stored `DepsRecord::plan_digest` when
+    /// `expected_plan_digest` is `None`). If any manifest, lockfile, or package-manager config
+    /// changed after approval, refuses to run and returns [`DepsInstallRun::PlanChanged`] with the
+    /// newly planned pending record so the caller re-evaluates policy / re-asks the user.
+    pub fn run_deps_install_for_plan(
+        &self,
+        worktree_id: &str,
+        expected_plan_digest: Option<&str>,
+    ) -> Result<DepsInstallRun> {
         let rec = self.get(worktree_id)?;
+        let stored_deps = rec.deps.clone();
+        let expected = expected_plan_digest
+            .map(str::to_owned)
+            .or_else(|| stored_deps.as_ref().and_then(|d| d.plan_digest.clone()));
         let runtime_probe = self.deps_hooks_snapshot().runtime_probe;
         let det = deps::detect_ecosystem(&rec.worktree_path);
         if !det.ecosystem.needs_worktree_deps() {
             let record = DepsRecord::not_needed(det.ecosystem);
             self.set_deps_record(worktree_id, record.clone())?;
             self.emit_deps_event(worktree_id);
-            return Ok(record);
+            return Ok(DepsInstallRun::Completed(record));
         }
         let rt = runtime_probe.current_runtime(det.ecosystem);
         let target_os = rt.as_ref().map_or(std::env::consts::OS, |r| r.os.as_str());
         let target_arch = rt
             .as_ref()
             .map_or(std::env::consts::ARCH, |r| r.arch.as_str());
-        let project_root = rec
-            .deps
+        let project_root = stored_deps
             .as_ref()
             .and_then(|d| d.project_root.clone())
             .unwrap_or_else(|| rec.worktree_path.clone());
+        let mid_run_change = stored_deps.as_ref().and_then(|d| d.action_id.as_deref())
+            == Some(deps::DepsAction::Change.action_id());
         let Some(plan) = deps::plan_install(
             &self.git,
             &rec.worktree_path,
             Some(&rec.resolved_base_oid),
-            false,
+            mid_run_change,
             target_os,
             target_arch,
         ) else {
-            let record = DepsRecord::not_needed(det.ecosystem);
-            self.set_deps_record(worktree_id, record.clone())?;
+            let failed = DepsRecord {
+                mode: DepsMode::None,
+                ecosystem: det.ecosystem,
+                outcome: DepsOutcome::Failed,
+                lockfile_rel: det.lockfile_rel,
+                project_root: Some(project_root),
+                ..DepsRecord::default()
+            };
+            self.set_deps_record(worktree_id, failed.clone())?;
             self.emit_deps_event(worktree_id);
-            return Ok(record);
+            return Ok(DepsInstallRun::Completed(failed));
         };
+
+        // Never execute a plan whose digest differs from the approved/recorded plan snapshot!
+        if let Some(expected_digest) = expected.as_deref() {
+            if plan.plan_digest != expected_digest {
+                let updated = Self::pending_record_from_plan(&project_root, &plan);
+                self.set_deps_record(worktree_id, updated.clone())?;
+                self.emit_deps_event(worktree_id);
+                return Ok(DepsInstallRun::PlanChanged(updated));
+            }
+        }
 
         let mut record = DepsRecord {
             mode: DepsMode::None,
@@ -506,9 +622,13 @@ impl Workspace {
             project_config_escalation: plan.project_config_escalation,
             lockfile_rel: Some(plan.lockfile_rel.clone()),
             lockfile_sha256: Some(plan.lockfile_sha256.clone()),
+            inputs_sha256: Some(plan.inputs_sha256.clone()),
+            plan_digest: Some(plan.plan_digest.clone()),
+            planned_argv: plan.argv.clone(),
             dep_entries: Vec::new(),
             project_root: Some(project_root.clone()),
             linked_targets: Vec::new(),
+            dep_bin_pins: std::collections::BTreeMap::new(),
             pending_reason: None,
         };
 
@@ -532,6 +652,7 @@ impl Workspace {
                 if ok {
                     record.mode = plan.mode_after_install;
                     record.outcome = DepsOutcome::Ready;
+                    record.dep_bin_pins = deps::compute_dep_bin_pins(&rec.worktree_path);
                 }
             }
             Err(_) => {
@@ -545,7 +666,14 @@ impl Workspace {
         self.set_deps_record(worktree_id, record.clone())?;
         self.emit_deps_event(worktree_id);
         self.notify_deps_done();
-        Ok(record)
+        Ok(DepsInstallRun::Completed(record))
+    }
+
+    /// Runs the planned dependency install synchronously, verifying against the stored plan digest.
+    pub fn run_deps_install(&self, worktree_id: &str) -> Result<DepsRecord> {
+        match self.run_deps_install_for_plan(worktree_id, None)? {
+            DepsInstallRun::Completed(r) | DepsInstallRun::PlanChanged(r) => Ok(r),
+        }
     }
 
     /// Marks a pending dependency install as skipped (e.g., declined by the user).
@@ -870,6 +998,7 @@ fn watch_deps_install(ws: Weak<Workspace>, id: String, mode_after_install: DepsM
         if outcome.ok() {
             deps.mode = mode_after_install;
             deps.outcome = DepsOutcome::Ready;
+            deps.dep_bin_pins = deps::compute_dep_bin_pins(&rec.worktree_path);
         } else {
             deps.outcome = DepsOutcome::Failed;
         }

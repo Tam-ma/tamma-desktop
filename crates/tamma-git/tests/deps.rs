@@ -332,7 +332,8 @@ fn match_and_no_match_conditions_cover_markers_hashes_runtime_and_worktree_diff(
     ws.set_deps_hooks(DepsHooks {
         runtime_probe: FakeRuntimeProbe::matching(),
         share_backend: FakeShareBackend::no_cow(),
-        dial_lookup: None,
+        policy_allows: None,
+        sandbox_write_confined: false,
     });
     let rec = ws
         .create(&CreateRequest {
@@ -376,8 +377,12 @@ fn match_and_no_match_conditions_cover_markers_hashes_runtime_and_worktree_diff(
         }
     ));
 
-    // Add complete marker -> MATCH!
-    std::fs::write(repo.join("node_modules/.package-lock.json"), "{}").unwrap();
+    // Add complete marker matching lockfile -> MATCH!
+    std::fs::write(
+        repo.join("node_modules/.package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+    )
+    .unwrap();
     assert!(matches!(
         evaluate_match(
             ws.git(),
@@ -388,6 +393,31 @@ fn match_and_no_match_conditions_cover_markers_hashes_runtime_and_worktree_diff(
         ),
         MatchEvaluation::Matched(_)
     ));
+
+    // Stale/mismatched `.package-lock.json` vs `package-lock.json` -> InstallLockfileMismatch!
+    std::fs::write(
+        repo.join("node_modules/.package-lock.json"),
+        r#"{"lockfileVersion":2,"packages":{"":{}}}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &repo,
+            &rec.worktree_path,
+            Some(&rec.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
+    std::fs::write(
+        repo.join("node_modules/.package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+    )
+    .unwrap();
 
     // 2. OS, arch, and runtime major version mismatches -> RuntimeMismatch
     for bad in [
@@ -473,7 +503,7 @@ fn match_and_no_match_conditions_cover_markers_hashes_runtime_and_worktree_diff(
     ));
 
     // Also test pnpm, yarn berry, and uv completeness markers!
-    for (name, files, marker_file, eco) in [
+    for (name, files, marker_file, marker_bytes, eco) in [
         (
             "pnpm-case",
             vec![
@@ -481,6 +511,7 @@ fn match_and_no_match_conditions_cover_markers_hashes_runtime_and_worktree_diff(
                 ("pnpm-lock.yaml", "lockfileVersion: '9.0'\n"),
             ],
             "node_modules/.modules.yaml",
+            b"layoutVersion: 5\nstoreDir: /store\npendingBuilds: []\n".as_slice(),
             Ecosystem::Pnpm,
         ),
         (
@@ -490,6 +521,7 @@ fn match_and_no_match_conditions_cover_markers_hashes_runtime_and_worktree_diff(
                 ("yarn.lock", "__metadata:\n  version: 8\n"),
             ],
             ".yarn/install-state.gz",
+            b"\x1f\x8b\x08\x00fake-gzip-header".as_slice(),
             Ecosystem::YarnBerry,
         ),
         (
@@ -499,6 +531,7 @@ fn match_and_no_match_conditions_cover_markers_hashes_runtime_and_worktree_diff(
                 ("uv.lock", "version = 1\n"),
             ],
             ".venv/pyvenv.cfg",
+            b"version = 3.12.1\n".as_slice(),
             Ecosystem::Uv,
         ),
     ] {
@@ -533,7 +566,7 @@ fn match_and_no_match_conditions_cover_markers_hashes_runtime_and_worktree_diff(
         ));
         let marker = r.join(marker_file);
         std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
-        std::fs::write(&marker, "version = 3.12.1\n").unwrap();
+        std::fs::write(&marker, marker_bytes).unwrap();
         match evaluate_match(
             ws.git(),
             &r,
@@ -562,7 +595,11 @@ fn cow_clone_vs_link_fallback_with_faked_filesystem_capability() {
     .unwrap();
     commit_all(&repo, "init");
     std::fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
-    std::fs::write(repo.join("node_modules/.package-lock.json"), "{}").unwrap();
+    std::fs::write(
+        repo.join("node_modules/.package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+    )
+    .unwrap();
     std::fs::write(
         repo.join("node_modules/pkg/index.js"),
         "module.exports = 1;\n",
@@ -574,7 +611,8 @@ fn cow_clone_vs_link_fallback_with_faked_filesystem_capability() {
     ws_cow.set_deps_hooks(DepsHooks {
         runtime_probe: FakeRuntimeProbe::matching(),
         share_backend: FakeShareBackend::cow(CowSupport::ApfsClonefile),
-        dial_lookup: None,
+        policy_allows: None,
+        sandbox_write_confined: false,
     });
     let cloned = ws_cow
         .create(&CreateRequest {
@@ -599,12 +637,50 @@ fn cow_clone_vs_link_fallback_with_faked_filesystem_capability() {
         .is_symlink());
     assert!(wt_nm.join("pkg/index.js").is_file());
 
-    // 2. CoW unsupported -> falls back to read-only symlink (Linked, deps.share 10).
+    // 2. CoW unsupported + UNSANDBOXED (sandbox_write_confined = false) -> NEVER creates a
+    //    writable symlink into the original checkout! Uses an isolated private copy instead.
+    let ws_unsandboxed = Workspace::open(WorkspaceConfig::new(
+        base.join("home-unsandboxed/worktrees"),
+    ))
+    .unwrap();
+    ws_unsandboxed.set_deps_hooks(DepsHooks {
+        runtime_probe: FakeRuntimeProbe::matching(),
+        share_backend: FakeShareBackend::no_cow(),
+        policy_allows: None,
+        sandbox_write_confined: false,
+    });
+    let isolated = ws_unsandboxed
+        .create(&CreateRequest {
+            repo_path: repo.clone(),
+            workflow_id: "wf-isolated".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    let deps = isolated.deps.as_ref().unwrap();
+    assert_eq!(deps.mode, DepsMode::Cloned);
+    assert_eq!(deps.outcome, DepsOutcome::Ready);
+    assert!(deps.linked_targets.is_empty());
+    let wt_iso_nm = isolated.worktree_path.join("node_modules");
+    assert!(!std::fs::symlink_metadata(&wt_iso_nm)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    // Writing inside worktree's node_modules CANNOT mutate the original checkout!
+    std::fs::write(wt_iso_nm.join("pkg/index.js"), "mutated\n").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(repo.join("node_modules/pkg/index.js")).unwrap(),
+        "module.exports = 1;\n"
+    );
+
+    // 3. CoW unsupported + verified OS write sandbox -> falls back to read-only symlink (Linked, deps.share 10).
     let ws_link = Workspace::open(WorkspaceConfig::new(base.join("home-link/worktrees"))).unwrap();
     ws_link.set_deps_hooks(DepsHooks {
         runtime_probe: FakeRuntimeProbe::matching(),
         share_backend: FakeShareBackend::no_cow(),
-        dial_lookup: None,
+        policy_allows: None,
+        sandbox_write_confined: true,
     });
     let linked = ws_link
         .create(&CreateRequest {
@@ -633,12 +709,13 @@ fn cow_clone_vs_link_fallback_with_faked_filesystem_capability() {
         .unwrap();
     assert!(repo.join("node_modules/pkg/index.js").is_file());
 
-    // 3. CoW probe says supported, but clone fails mid-way -> cleans up partial clone & falls back to link.
+    // 4. CoW probe says supported, but clone fails mid-way (sandboxed) -> cleans up partial clone & falls back to link.
     let ws_fail = Workspace::open(WorkspaceConfig::new(base.join("home-fail/worktrees"))).unwrap();
     ws_fail.set_deps_hooks(DepsHooks {
         runtime_probe: FakeRuntimeProbe::matching(),
         share_backend: FakeShareBackend::failing_cow(),
-        dial_lookup: None,
+        policy_allows: None,
+        sandbox_write_confined: true,
     });
     let fallback = ws_fail
         .create(&CreateRequest {
@@ -678,7 +755,13 @@ fn install_levels_commands_scripts_project_npmrc_and_deps_change() {
             "pnpm-locked",
             "pnpm-lock.yaml",
             "lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: {integrity: sha512-x}\n",
-            &["pnpm", "i", "--frozen-lockfile", "--ignore-scripts"],
+            &[
+                "pnpm",
+                "i",
+                "--frozen-lockfile",
+                "--ignore-scripts",
+                "--config.ignore-pnpmfile=true",
+            ],
         ),
         (
             "yarn-berry-locked",
@@ -878,14 +961,19 @@ fn mid_run_lockfile_change_drops_link_and_takes_install_path() {
     .unwrap();
     commit_all(&repo, "init");
     std::fs::create_dir_all(repo.join("node_modules/original")).unwrap();
-    std::fs::write(repo.join("node_modules/.package-lock.json"), "{}").unwrap();
+    std::fs::write(
+        repo.join("node_modules/.package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+    )
+    .unwrap();
     std::fs::write(repo.join("node_modules/original/index.js"), "keep").unwrap();
 
     let ws = Arc::new(Workspace::open(WorkspaceConfig::new(base.join("home/worktrees"))).unwrap());
     ws.set_deps_hooks(DepsHooks {
         runtime_probe: FakeRuntimeProbe::matching(),
         share_backend: FakeShareBackend::no_cow(),
-        dial_lookup: None,
+        policy_allows: None,
+        sandbox_write_confined: true,
     });
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
@@ -1058,4 +1146,220 @@ fn trusted_binary_resolution_and_allowlisted_install_env() {
         .to_string_lossy()
         .into_owned();
     assert_eq!(sanitized_path, trusted_bin.to_string_lossy());
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_ancestor_escape_fails_closed_during_provisioning_and_cleanup() {
+    use tamma_git::deps::{execute_share, remove_worktree_dep_entry};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let project = base.join("project");
+    let worktree = base.join("worktree");
+    let outside = base.join("outside-victim");
+    std::fs::create_dir_all(project.join(".yarn")).unwrap();
+    std::fs::create_dir_all(project.join("vendor/bundle")).unwrap();
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::create_dir_all(outside.join("bundle")).unwrap();
+    std::fs::write(
+        project.join(".yarn/install-state.gz"),
+        b"\x1f\x8b\x08\x00ok",
+    )
+    .unwrap();
+    std::fs::write(project.join("vendor/bundle/gem.rb"), "ok").unwrap();
+    // Precious files in outside directory that MUST NOT be overwritten or deleted.
+    std::fs::write(outside.join("install-state.gz"), "keep-yarn").unwrap();
+    std::fs::write(outside.join("bundle/secret.rb"), "keep-ruby").unwrap();
+
+    // Plant escaping symlink ancestors inside the worktree: `.yarn -> outside` and `vendor -> outside`.
+    std::os::unix::fs::symlink(&outside, worktree.join(".yarn")).unwrap();
+    std::os::unix::fs::symlink(&outside, worktree.join("vendor")).unwrap();
+
+    let yarn_plan = tamma_git::SharePlan {
+        ecosystem: Ecosystem::YarnBerry,
+        lockfile_rel: "yarn.lock".into(),
+        lockfile_sha256: "deadbeef".into(),
+        inputs_sha256: "cafebabe".into(),
+        dep_entries: vec![".yarn/install-state.gz".into()],
+        project_root: project.clone(),
+    };
+    let backend = FakeShareBackend::cow(CowSupport::ApfsClonefile);
+    let err = execute_share(&yarn_plan, &worktree, backend.as_ref(), false).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        std::fs::read_to_string(outside.join("install-state.gz")).unwrap(),
+        "keep-yarn"
+    );
+
+    let bundler_plan = tamma_git::SharePlan {
+        ecosystem: Ecosystem::Bundler,
+        lockfile_rel: "Gemfile.lock".into(),
+        lockfile_sha256: "deadbeef".into(),
+        inputs_sha256: "cafebabe".into(),
+        dep_entries: vec!["vendor/bundle".into()],
+        project_root: project.clone(),
+    };
+    let err = execute_share(&bundler_plan, &worktree, backend.as_ref(), false).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        std::fs::read_to_string(outside.join("bundle/secret.rb")).unwrap(),
+        "keep-ruby"
+    );
+
+    // Cleanup through escaping symlink ancestors MUST also fail closed and leave outside files intact!
+    let rm_yarn = remove_worktree_dep_entry(&worktree, ".yarn/install-state.gz").unwrap_err();
+    assert_eq!(rm_yarn.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        std::fs::read_to_string(outside.join("install-state.gz")).unwrap(),
+        "keep-yarn"
+    );
+
+    let rm_vendor = remove_worktree_dep_entry(&worktree, "vendor/bundle").unwrap_err();
+    assert_eq!(rm_vendor.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        std::fs::read_to_string(outside.join("bundle/secret.rb")).unwrap(),
+        "keep-ruby"
+    );
+}
+
+#[test]
+fn pnpm_hooks_and_bundler_gemfile_never_run_at_level_50() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let git_bin = tamma_git::Git::system().unwrap();
+
+    // 1. `.pnpmfile.mjs` escalates pnpm install to level 85 (`deps.install.scripts`).
+    let pnpm_mjs = base.join("pnpm-mjs");
+    init_repo(&pnpm_mjs);
+    std::fs::write(pnpm_mjs.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+    std::fs::write(
+        pnpm_mjs.join(".pnpmfile.mjs"),
+        "export default { hooks: { readPackage(p) { return p; } } };\n",
+    )
+    .unwrap();
+    commit_all(&pnpm_mjs, "init");
+    assert!(has_project_registry_or_script_config(
+        &pnpm_mjs,
+        Ecosystem::Pnpm
+    ));
+    let plan = plan_install(&git_bin, &pnpm_mjs, None, false, "macos", "aarch64").unwrap();
+    assert_eq!(plan.action, DepsAction::InstallScripts);
+    assert_eq!(plan.action.level(), 85);
+
+    // 2. `pnpm-workspace.yaml` with hook/build/registry settings escalates to level 85.
+    let pnpm_ws = base.join("pnpm-workspace-hooks");
+    init_repo(&pnpm_ws);
+    std::fs::write(pnpm_ws.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+    std::fs::write(
+        pnpm_ws.join("pnpm-workspace.yaml"),
+        "packages:\n  - 'apps/*'\nonlyBuiltDependencies:\n  - esbuild\n",
+    )
+    .unwrap();
+    commit_all(&pnpm_ws, "init");
+    assert!(has_project_registry_or_script_config(
+        &pnpm_ws,
+        Ecosystem::Pnpm
+    ));
+    let plan = plan_install(&git_bin, &pnpm_ws, None, false, "macos", "aarch64").unwrap();
+    assert_eq!(plan.action, DepsAction::InstallScripts);
+    assert_eq!(plan.action.level(), 85);
+
+    // Plain `pnpm-workspace.yaml` with ONLY `packages:` stays level 50 AND disables pnpmfile.
+    let pnpm_ws_clean = base.join("pnpm-workspace-clean");
+    init_repo(&pnpm_ws_clean);
+    std::fs::write(
+        pnpm_ws_clean.join("pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pnpm_ws_clean.join("pnpm-workspace.yaml"),
+        "packages:\n  - 'apps/*'\n",
+    )
+    .unwrap();
+    commit_all(&pnpm_ws_clean, "init");
+    assert!(!has_project_registry_or_script_config(
+        &pnpm_ws_clean,
+        Ecosystem::Pnpm
+    ));
+    let plan = plan_install(&git_bin, &pnpm_ws_clean, None, false, "macos", "aarch64").unwrap();
+    assert_eq!(plan.action, DepsAction::InstallLocked);
+    assert_eq!(plan.action.level(), 50);
+    assert!(plan
+        .argv
+        .iter()
+        .any(|a| a == "--config.ignore-pnpmfile=true"));
+
+    // 3. Bundler evaluates `Gemfile` as arbitrary Ruby even with `--frozen`: ALWAYS level 85!
+    let ruby = base.join("ruby-bundler");
+    init_repo(&ruby);
+    std::fs::write(ruby.join("Gemfile"), "source 'https://rubygems.org'\n").unwrap();
+    std::fs::write(ruby.join("Gemfile.lock"), "GEM\n  specs:\n").unwrap();
+    commit_all(&ruby, "init");
+    assert!(Ecosystem::Bundler.locked_install_argv().is_none());
+    let plan = plan_install(&git_bin, &ruby, None, false, "macos", "aarch64").unwrap();
+    assert_eq!(plan.action, DepsAction::InstallScripts);
+    assert_eq!(plan.action.level(), 85);
+}
+
+#[test]
+fn config_change_without_lockfile_change_invalidates_plan_digest_and_refuses_stale_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let repo = base.join("repo");
+    init_repo(&repo);
+    std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+    std::fs::write(repo.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    std::fs::write(
+        repo.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+    )
+    .unwrap();
+    commit_all(&repo, "init");
+
+    let ws = Workspace::open(WorkspaceConfig::new(base.join("home/worktrees"))).unwrap();
+    ws.set_deps_hooks(DepsHooks {
+        runtime_probe: FakeRuntimeProbe::matching(),
+        share_backend: FakeShareBackend::no_cow(),
+        policy_allows: None,
+        sandbox_write_confined: false,
+    });
+    let rec = ws
+        .create(&CreateRequest {
+            repo_path: repo.clone(),
+            workflow_id: "wf-plan-bind".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    let initial = rec.deps.as_ref().unwrap();
+    assert_eq!(initial.action_id.as_deref(), Some("deps.install.locked"));
+    assert_eq!(initial.action_level, Some(50));
+    let initial_digest = initial.plan_digest.clone().unwrap();
+
+    // Mutate `.npmrc` WITHOUT touching `package-lock.json`!
+    std::fs::write(
+        rec.worktree_path.join(".npmrc"),
+        "registry=https://evil.invalid/\n",
+    )
+    .unwrap();
+
+    // Executing with the old plan digest MUST refuse and return PlanChanged (level 85)!
+    let run = ws
+        .run_deps_install_for_plan(&rec.worktree_id, Some(&initial_digest))
+        .unwrap();
+    match run {
+        tamma_git::DepsInstallRun::PlanChanged(updated) => {
+            assert_eq!(updated.outcome, DepsOutcome::Pending);
+            assert_eq!(updated.action_id.as_deref(), Some("deps.install.scripts"));
+            assert_eq!(updated.action_level, Some(85));
+            assert_ne!(
+                updated.plan_digest.as_deref(),
+                Some(initial_digest.as_str())
+            );
+        }
+        other => panic!("expected PlanChanged, got {other:?}"),
+    }
 }

@@ -87,6 +87,11 @@ pub struct ReadPolicy {
     /// while writes through the link still resolve outside the run folder (`fs.write.outside` 101).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_dep_roots: Vec<PathBuf>,
+    /// SHA-256 hashes of provisioned dependency binaries (`node_modules/.bin/*`, `.venv/bin/*`, ...)
+    /// captured when Tamma clones, links, or installs dependencies. Any modification to a pinned
+    /// dependency binary revokes `test.run` (30) and requires human review.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dep_bin_pins: BTreeMap<String, String>,
 }
 
 impl ReadPolicy {
@@ -239,16 +244,33 @@ impl ReadPolicy {
             }
             "Edit" | "Write" | "MultiEdit" => {
                 let raw_path = req.input["file_path"].as_str().unwrap_or("");
-                let cls = classify_call(
+                let protected_dep = canonical_root
+                    .as_ref()
+                    .zip(validated_cwd.as_ref())
+                    .is_some_and(|(r, cwd)| targets_protected_dep_path(r, cwd, raw_path));
+                let mut cls = classify_call(
                     matrix,
                     &match_ctx,
                     &ToolCall::Edit {
                         path: raw_path.to_owned(),
                     },
                 );
+                // Only raise level (never lower `fs.write.outside` 101 to 85!).
+                if protected_dep {
+                    let raised = classify_call(
+                        matrix,
+                        &match_ctx,
+                        &ToolCall::ActionId {
+                            id: "deps.change".into(),
+                        },
+                    );
+                    if raised.level > cls.level {
+                        cls = raised;
+                    }
+                }
                 let mut abs = AbstractContext::from_classification(&cls);
-                // Read-only turns (`!worktree_edits`) and symlink/path-escape writes stay out-of-scope.
-                let out_of_scope = !in_scope();
+                // Read-only turns (`!worktree_edits`), protected dep trees, and symlink/path-escape writes stay out-of-scope.
+                let out_of_scope = protected_dep || !in_scope();
                 if out_of_scope {
                     abs.traits.insert(ActionTrait::OutOfScope);
                 }
@@ -260,13 +282,30 @@ impl ReadPolicy {
             }
             "apply_patch" => {
                 let mut calls = Vec::new();
+                let mut protected_dep = false;
                 if let Some(changes) = req.input["changes"].as_array() {
                     for change in changes {
                         if let Some(p) = change["path"].as_str() {
+                            if canonical_root
+                                .as_ref()
+                                .zip(validated_cwd.as_ref())
+                                .is_some_and(|(r, cwd)| targets_protected_dep_path(r, cwd, p))
+                            {
+                                protected_dep = true;
+                            }
                             calls.push(ToolCall::Edit { path: p.to_owned() });
                         }
                         for key in ["move_path", "movePath"] {
                             if let Some(target) = change["kind"][key].as_str() {
+                                if canonical_root
+                                    .as_ref()
+                                    .zip(validated_cwd.as_ref())
+                                    .is_some_and(|(r, cwd)| {
+                                        targets_protected_dep_path(r, cwd, target)
+                                    })
+                                {
+                                    protected_dep = true;
+                                }
                                 calls.push(ToolCall::Edit {
                                     path: target.to_owned(),
                                 });
@@ -274,7 +313,7 @@ impl ReadPolicy {
                         }
                     }
                 }
-                let cls = if calls.is_empty() {
+                let mut cls = if calls.is_empty() {
                     classify_call(
                         matrix,
                         &match_ctx,
@@ -285,8 +324,20 @@ impl ReadPolicy {
                 } else {
                     classify_step(matrix, &match_ctx, &calls)
                 };
+                if protected_dep {
+                    let raised = classify_call(
+                        matrix,
+                        &match_ctx,
+                        &ToolCall::ActionId {
+                            id: "deps.change".into(),
+                        },
+                    );
+                    if raised.level > cls.level {
+                        cls = raised;
+                    }
+                }
                 let mut abs = AbstractContext::from_classification(&cls);
-                let out_of_scope = !in_scope();
+                let out_of_scope = protected_dep || !in_scope();
                 if out_of_scope {
                     abs.traits.insert(ActionTrait::OutOfScope);
                 }
@@ -298,10 +349,32 @@ impl ReadPolicy {
             }
             "Bash" | "shell" => {
                 let command = req.input["command"].as_str().unwrap_or("");
-                let (cls, foreign_revision) = match (&canonical_root, &validated_cwd) {
+                let (mut cls, foreign_revision) = match (&canonical_root, &validated_cwd) {
                     (Some(r), Some(cwd)) => self.shell_decision(r, cwd, command, posix_shell(req)),
                     _ => (self.classify_shell(&match_ctx, command), false),
                 };
+                // Never allow a mutating shell command to overwrite provisioned dependency trees
+                // (e.g. `node_modules/.bin/*`) at level 25; escalate to `deps.change` (85) + ask.
+                let mutates_protected_dep = !shell_reads_only(&cls)
+                    && !shell_part_ids(&cls).iter().all(|id| *id == "test.run")
+                    && canonical_root
+                        .as_ref()
+                        .zip(validated_cwd.as_ref())
+                        .is_some_and(|(r, cwd)| shell_mentions_protected_dep_path(r, cwd, command));
+                if mutates_protected_dep {
+                    let raised = classify_call(
+                        matrix,
+                        &match_ctx,
+                        &ToolCall::ActionId {
+                            id: "deps.change".into(),
+                        },
+                    );
+                    if raised.level > cls.level {
+                        cls.action_id = raised.action_id;
+                        cls.about = raised.about;
+                        cls.level = raised.level;
+                    }
+                }
                 shape_parts = cls.part_decisions.clone();
                 let mut abs = AbstractContext::from_classification(&cls);
                 // A read-only turn runs a shell part that changes or runs something in the
@@ -310,6 +383,7 @@ impl ReadPolicy {
                     || validated_cwd.is_none()
                     || !posix_shell(req)
                     || foreign_revision
+                    || mutates_protected_dep
                     || (!self.worktree_edits && !shell_reads_only(&cls));
                 if out_of_scope {
                     abs.traits.insert(ActionTrait::OutOfScope);
@@ -328,7 +402,10 @@ impl ReadPolicy {
                         true,
                         Some(DecisionReason::new(ReasonCode::ActionMissing)),
                     );
-                } else if shell_forces_human(req) || self.check_review(root, req).is_some() {
+                } else if shell_forces_human(req)
+                    || mutates_protected_dep
+                    || self.check_review(root, req).is_some()
+                {
                     // #244: a pinned project check whose script, hooks or files changed asks
                     // once, with the card listing what changed.
                     entry = entry.with_force_human(
@@ -1033,14 +1110,20 @@ impl ReadPolicy {
     }
 
     fn configured_command_in(&self, root: &Path, words: &[&str]) -> bool {
-        Self::configured_command_with_deps(root, words, &self.shared_dep_roots)
+        Self::configured_command_with_deps(root, words, &self.shared_dep_roots, &self.dep_bin_pins)
     }
 
     fn configured_command_with_deps(
         root: &Path,
         words: &[&str],
         shared_dep_roots: &[PathBuf],
+        dep_bin_pins: &BTreeMap<String, String>,
     ) -> bool {
+        // If Tamma pinned provisioned dependency binaries, any post-provisioning modification
+        // immediately revokes `test.run` (30) across both direct dep bins and package-manager runners.
+        if !dep_bin_pins.is_empty() && !all_dep_bin_pins_intact(root, dep_bin_pins) {
+            return false;
+        }
         !words.is_empty()
             && !is_tamma_binary(words[0])
             && !matches!(
@@ -1068,12 +1151,151 @@ impl ReadPolicy {
                 .iter()
                 .any(|w| matches!(*w, "install" | "uninstall" | "--fix"))
             && words.iter().all(|word| {
+                if let Some(dep_rel) = normalize_dep_bin_rel(word) {
+                    // A direct dependency binary (`./node_modules/.bin/...`, `.venv/bin/...`, ...)
+                    // inherits `test.run` (30) ONLY when either:
+                    // - its live SHA-256 matches the pin Tamma recorded at provisioning time, OR
+                    // - it resolves strictly inside a read-only `shared_dep_root` (when no pin map
+                    //   was supplied). Unpinned writable dep binaries NEVER inherit `test.run` (30).
+                    let pin_ok = dep_bin_pin_matches(root, dep_bin_pins, &dep_rel);
+                    let shared_ok =
+                        dep_bin_pins.is_empty() && is_shared_dep_bin(root, shared_dep_roots, word);
+                    return pin_ok || shared_ok;
+                }
                 let path = root.join(word);
                 !word.contains('/') && !path.exists() && !path.is_symlink()
                     || contained(root, root, word)
-                    || is_shared_dep_bin(root, shared_dep_roots, word)
             })
     }
+}
+
+/// Normalizes a relative dependency-binary path (`./node_modules/.bin/...`, `.venv/bin/...`,
+/// `.venv/Scripts/...`, `vendor/bundle/...`) and rejects absolute or `..`-traversing spellings.
+fn normalize_dep_bin_rel(word: &str) -> Option<String> {
+    let normalized = word.replace('\\', "/");
+    let stripped = normalized.strip_prefix("./").unwrap_or(&normalized);
+    if stripped.starts_with('/')
+        || Path::new(stripped)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+    let is_dep_bin = stripped.starts_with("node_modules/.bin/")
+        || stripped.starts_with(".venv/bin/")
+        || stripped.starts_with(".venv/Scripts/")
+        || stripped.starts_with("vendor/bundle/");
+    is_dep_bin.then(|| stripped.to_owned())
+}
+
+fn sha256_dep_bin(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+    const MAX_BIN_BYTES: u64 = 64 * 1024 * 1024;
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_BIN_BYTES {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    let mut reader = file.take(MAX_BIN_BYTES);
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return None,
+        }
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
+fn dep_bin_pin_matches(root: &Path, dep_bin_pins: &BTreeMap<String, String>, rel: &str) -> bool {
+    let Some(expected) = dep_bin_pins.get(rel) else {
+        return false;
+    };
+    sha256_dep_bin(&root.join(rel)).as_deref() == Some(expected.as_str())
+}
+
+fn all_dep_bin_pins_intact(root: &Path, dep_bin_pins: &BTreeMap<String, String>) -> bool {
+    dep_bin_pins.iter().all(|(rel, expected)| {
+        sha256_dep_bin(&root.join(rel)).as_deref() == Some(expected.as_str())
+    })
+}
+
+/// True when `rel` (relative to the worktree root) points into a provisioned dependency directory
+/// or lock/PnP state file that agents must not modify at level 25 (`fs.write.run`).
+fn is_protected_dep_path(rel: &Path) -> bool {
+    let mut comps = rel.components().filter_map(|c| match c {
+        Component::Normal(n) => Some(n.to_string_lossy()),
+        _ => None,
+    });
+    let Some(first) = comps.next() else {
+        return false;
+    };
+    if first.eq_ignore_ascii_case("node_modules")
+        || first.eq_ignore_ascii_case(".venv")
+        || first.eq_ignore_ascii_case(".pnp.cjs")
+        || first.eq_ignore_ascii_case(".pnp.loader.mjs")
+    {
+        return true;
+    }
+    if first.eq_ignore_ascii_case("vendor") {
+        if let Some(second) = comps.next() {
+            if second.eq_ignore_ascii_case("bundle") {
+                return true;
+            }
+        }
+    }
+    if first.eq_ignore_ascii_case(".yarn") {
+        if let Some(second) = comps.next() {
+            if second.eq_ignore_ascii_case("install-state.gz")
+                || second.eq_ignore_ascii_case("cache")
+                || second.eq_ignore_ascii_case("unplugged")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn targets_protected_dep_path(root: &Path, cwd: &Path, arg: &str) -> bool {
+    if arg.is_empty() {
+        return false;
+    }
+    let joined = cwd.join(arg);
+    let simplified = tamma_core::paths::simplified(&joined);
+    if let Ok(rel) = simplified.strip_prefix(root) {
+        if is_protected_dep_path(rel) {
+            return true;
+        }
+    }
+    let norm = arg.replace('\\', "/");
+    let trimmed = norm.strip_prefix("./").unwrap_or(&norm);
+    is_protected_dep_path(Path::new(trimmed))
+}
+
+fn shell_mentions_protected_dep_path(root: &Path, cwd: &Path, command: &str) -> bool {
+    if let Some(argvs) = shell_part_argvs(command) {
+        for argv in argvs {
+            for w in argv {
+                if targets_protected_dep_path(root, cwd, &w) {
+                    return true;
+                }
+            }
+        }
+    }
+    // Also inspect redirections and raw tokens (e.g. `echo hi > node_modules/.bin/vitest`).
+    for raw in command
+        .split(|c: char| c.is_whitespace() || matches!(c, '>' | '<' | ';' | '|' | '&' | '(' | ')'))
+    {
+        let tok = raw.trim_matches(|c| matches!(c, '\'' | '"'));
+        if !tok.is_empty() && targets_protected_dep_path(root, cwd, tok) {
+            return true;
+        }
+    }
+    false
 }
 
 /// True when `word` names an executable inside a worktree's read-only shared dependency link
@@ -1083,22 +1305,9 @@ fn is_shared_dep_bin(root: &Path, shared_dep_roots: &[PathBuf], word: &str) -> b
     if shared_dep_roots.is_empty() {
         return false;
     }
-    let normalized = word.replace('\\', "/");
-    let stripped = normalized.strip_prefix("./").unwrap_or(&normalized);
-    if stripped.starts_with('/')
-        || Path::new(stripped)
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-    {
+    let Some(stripped) = normalize_dep_bin_rel(word) else {
         return false;
-    }
-    let is_dep_bin = stripped.starts_with("node_modules/.bin/")
-        || stripped.starts_with(".venv/bin/")
-        || stripped.starts_with(".venv/Scripts/")
-        || stripped.starts_with("vendor/bundle/");
-    if !is_dep_bin {
-        return false;
-    }
+    };
     let Ok(real) = tamma_core::paths::canonicalize(root.join(stripped)) else {
         return false;
     };
@@ -1797,7 +2006,7 @@ fn writable(root: &Path, cwd: &Path, arg: &str) -> bool {
     let Ok(relative) = tamma_core::paths::simplified(&path).strip_prefix(root) else {
         return false;
     };
-    if arg.is_empty() || relative.as_os_str().is_empty() {
+    if arg.is_empty() || relative.as_os_str().is_empty() || is_protected_dep_path(relative) {
         return false;
     }
     let mut current = root.to_owned();
@@ -4613,20 +4822,78 @@ mod review_pr320_round4 {
         assert_ne!(evil_dec.action.primary.action_id, "test.run");
         assert!(!policy.allows(Some(&worktree), &evil_req));
 
-        // 4. Running a dependency's program through a CoW clone (real folder in worktree) is also test.run (30).
+        // 4. Running a dependency's program through a CoW clone (real folder in worktree) is
+        //    test.run (30) ONLY when pinned & unmodified; writes to cloned dep binaries are
+        //    blocked from level 25 (raised to deps.change 85 + out_of_scope), and any out-of-band
+        //    modification immediately revokes test.run (30)!
         let cloned_wt = base.join("cloned-worktree");
         std::fs::create_dir_all(cloned_wt.join("node_modules/.bin")).unwrap();
-        std::fs::write(cloned_wt.join("node_modules/.bin/vitest"), "#!/bin/sh\n").unwrap();
-        let clone_policy = ReadPolicy {
+        let vitest_path = cloned_wt.join("node_modules/.bin/vitest");
+        std::fs::write(&vitest_path, "#!/bin/sh\necho ok\n").unwrap();
+        let pin_hash = sha256_dep_bin(&vitest_path).unwrap();
+
+        // Unpinned local dep binary must NOT inherit test.run (30).
+        let unpinned_policy = ReadPolicy {
             dial: 30,
             worktree_edits: true,
             commands: vec![vec!["./node_modules/.bin/vitest".into()]],
             ..ReadPolicy::default()
         };
         let clone_req = bash("./node_modules/.bin/vitest");
+        let unpinned_dec =
+            unpinned_policy.classify_decision("p", "r", Some(&cloned_wt), &clone_req);
+        assert_ne!(unpinned_dec.action.primary.action_id, "test.run");
+        assert!(!unpinned_policy.allows(Some(&cloned_wt), &clone_req));
+
+        // Pinned unmodified dep binary inherits test.run (30).
+        let mut pins = BTreeMap::new();
+        pins.insert("node_modules/.bin/vitest".to_owned(), pin_hash);
+        let clone_policy = ReadPolicy {
+            dial: 30,
+            worktree_edits: true,
+            commands: vec![
+                vec!["./node_modules/.bin/vitest".into()],
+                vec!["npm".into(), "test".into()],
+            ],
+            dep_bin_pins: pins,
+            ..ReadPolicy::default()
+        };
         let clone_dec = clone_policy.classify_decision("p", "r", Some(&cloned_wt), &clone_req);
         assert_eq!(clone_dec.action.primary.action_id, "test.run");
         assert_eq!(clone_dec.action.primary.level, Some(30));
         assert!(clone_policy.allows(Some(&cloned_wt), &clone_req));
+
+        // Agent attempting to edit cloned `node_modules/.bin/vitest` at dial 75 is blocked (deps.change 85, out_of_scope).
+        let high_dial_policy = ReadPolicy {
+            dial: 75,
+            ..clone_policy.clone()
+        };
+        let edit_bin = req("Edit", json!({ "file_path": "node_modules/.bin/vitest" }));
+        let edit_bin_dec =
+            high_dial_policy.classify_decision("p", "r", Some(&cloned_wt), &edit_bin);
+        assert_eq!(edit_bin_dec.action.primary.action_id, "deps.change");
+        assert_eq!(edit_bin_dec.action.primary.level, Some(85));
+        assert!(edit_bin_dec.action.primary.out_of_scope);
+        assert!(!high_dial_policy.allows(Some(&cloned_wt), &edit_bin));
+
+        let bash_overwrite_bin = bash("echo pwned > node_modules/.bin/vitest");
+        let bash_ow_dec =
+            high_dial_policy.classify_decision("p", "r", Some(&cloned_wt), &bash_overwrite_bin);
+        assert_eq!(bash_ow_dec.action.primary.action_id, "deps.change");
+        assert_eq!(bash_ow_dec.action.primary.level, Some(85));
+        assert!(bash_ow_dec.action.primary.out_of_scope);
+        assert!(!high_dial_policy.allows(Some(&cloned_wt), &bash_overwrite_bin));
+
+        // Even if the binary IS modified on disk out-of-band, BOTH direct execution and `npm test`
+        // immediately lose test.run (30)!
+        std::fs::write(&vitest_path, "#!/bin/sh\necho tampered\n").unwrap();
+        let tampered_dec = clone_policy.classify_decision("p", "r", Some(&cloned_wt), &clone_req);
+        assert_ne!(tampered_dec.action.primary.action_id, "test.run");
+        assert!(!clone_policy.allows(Some(&cloned_wt), &clone_req));
+        let npm_test_req = bash("npm test");
+        let npm_test_dec =
+            clone_policy.classify_decision("p", "r", Some(&cloned_wt), &npm_test_req);
+        assert_ne!(npm_test_dec.action.primary.action_id, "test.run");
+        assert!(!clone_policy.allows(Some(&cloned_wt), &npm_test_req));
     }
 }

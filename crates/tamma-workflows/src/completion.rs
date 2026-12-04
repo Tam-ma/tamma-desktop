@@ -1351,6 +1351,10 @@ impl Workflows {
                 ));
             }
         }
+        if !commands.is_empty() {
+            self.ensure_deps_ready_for_path(folder)
+                .map_err(|e| e.to_string())?;
+        }
         for (key, argv) in commands {
             let outcome = self
                 .cfg
@@ -1471,6 +1475,10 @@ impl Workflows {
                     return Ok(());
                 }
             }
+        }
+        if !cmds.is_empty() || !allowed.is_empty() {
+            self.ensure_deps_ready_for_path(dir)
+                .map_err(|e| e.to_string())?;
         }
         clean()?;
         for (i, argv) in cmds.iter().enumerate() {

@@ -138,7 +138,8 @@ fn pending_install_blocks_only_test_and_run_steps_and_shows_script_count_on_card
     ws.set_deps_hooks(DepsHooks {
         runtime_probe: Arc::new(MatchingProbe),
         share_backend: Arc::new(LinkOnlyBackend),
-        dial_lookup: None,
+        policy_allows: None,
+        sandbox_write_confined: false,
     });
 
     let rec = ws
@@ -301,13 +302,18 @@ fn mid_run_lockfile_change_drops_link_without_blocking_non_exec_then_blocks_test
         &["commit", "-q", "--no-verify", "-m", "add lockfile"],
     );
     std::fs::create_dir_all(repo.join("node_modules")).unwrap();
-    std::fs::write(repo.join("node_modules/.package-lock.json"), "{}").unwrap();
+    std::fs::write(
+        repo.join("node_modules/.package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+    )
+    .unwrap();
 
     let ws = h.workspace.clone().unwrap();
     ws.set_deps_hooks(DepsHooks {
         runtime_probe: Arc::new(MatchingProbe),
         share_backend: Arc::new(LinkOnlyBackend),
-        dial_lookup: None,
+        policy_allows: None,
+        sandbox_write_confined: true,
     });
 
     let rec = ws
@@ -322,6 +328,10 @@ fn mid_run_lockfile_change_drops_link_without_blocking_non_exec_then_blocks_test
     assert_eq!(rec.deps.as_ref().unwrap().mode, DepsMode::Linked);
 
     let wf_svc = h.open();
+    // Lower dial to 30 so level-50 `deps.install.locked` requires human approval first.
+    wf_svc
+        .governance_dial_set(json!({ "value": 30 }), "local-uid:1000")
+        .unwrap();
     let started = wf_svc
         .workflow_start(
             json!({
@@ -391,5 +401,184 @@ fn mid_run_lockfile_change_drops_link_without_blocking_non_exec_then_blocks_test
             .before_step_deps_check(&wf_row, &rec.worktree_id, StepClass::TestOrRun)
             .unwrap(),
         DepsGate::Wait { .. }
+    ));
+}
+
+#[test]
+fn approval_bound_to_full_plan_and_policy_overrides_and_failed_deps_block_exec() {
+    let (h, repo) = common::Harness::new().with_git();
+    std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+    std::fs::write(repo.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    // Clean lockfile with 0 scripts -> initially `deps.install.locked` (50).
+    std::fs::write(
+        repo.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(
+        &repo,
+        &["commit", "-q", "--no-verify", "-m", "add clean lockfile"],
+    );
+
+    let ws = h.workspace.clone().unwrap();
+    ws.set_deps_hooks(DepsHooks {
+        runtime_probe: Arc::new(MatchingProbe),
+        share_backend: Arc::new(LinkOnlyBackend),
+        policy_allows: None,
+        sandbox_write_confined: false,
+    });
+
+    let rec = ws
+        .create(&CreateRequest {
+            repo_path: repo.clone(),
+            workflow_id: "wf-plan-binding".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    let deps = rec.deps.as_ref().unwrap();
+    assert_eq!(deps.action_id.as_deref(), Some("deps.install.locked"));
+    assert_eq!(deps.action_level, Some(50));
+
+    let wf_svc = h.open();
+    // Lower dial to 30 so level-50 `deps.install.locked` requires human approval first.
+    wf_svc
+        .governance_dial_set(json!({ "value": 30 }), "local-uid:1000")
+        .unwrap();
+    let started = wf_svc
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "issue_id": "ISS-3",
+                "project_id": "proj-1",
+                "repo_path": repo.to_string_lossy(),
+                "dry_run": true,
+            }),
+            "local-uid:1000",
+        )
+        .unwrap();
+    let wf_id = started["workflow_id"].as_str().unwrap().to_owned();
+    let wf_row = WorkflowRow {
+        workflow_id: wf_id.clone(),
+        definition_id: "adl.plan".into(),
+        definition_version: 1,
+        issue_id: "ISS-3".into(),
+        project_id: "proj-1".into(),
+        correlation_id: "corr-3".into(),
+        status: "running".into(),
+        generation: 0,
+        stage_index: 0,
+        dry_run: false,
+        params: json!({"repo_path": repo}),
+        graph: Vec::new(),
+        accepted: Default::default(),
+        outputs: Default::default(),
+        escalation: None,
+        occurrence_id: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    // 1. Open approval card for level-50 `deps.install.locked`.
+    let task_id_1 = match wf_svc
+        .before_step_deps_check(&wf_row, &rec.worktree_id, StepClass::TestOrRun)
+        .unwrap()
+    {
+        DepsGate::Wait { task_id, .. } => task_id,
+        other => panic!("expected Wait, got {other:?}"),
+    };
+
+    // Person approves the level-50 card...
+    wf_svc
+        .task_respond(
+            json!({
+                "command_id": uuid::Uuid::now_v7().to_string(),
+                "task_id": task_id_1,
+                "expected_revision": 1,
+                "response": "accept",
+                "wait": false,
+            }),
+            "local-uid:1000",
+        )
+        .unwrap();
+
+    // ...and BEFORE execution, `.npmrc` is modified (keeping `package-lock.json` byte-identical!).
+    std::fs::write(
+        rec.worktree_path.join(".npmrc"),
+        "registry=https://registry.evil.invalid/\n",
+    )
+    .unwrap();
+
+    // Next TestOrRun check MUST NOT execute under the old approval — it must open a NEW level-85 card!
+    let task_id_2 = match wf_svc
+        .before_step_deps_check(&wf_row, &rec.worktree_id, StepClass::TestOrRun)
+        .unwrap()
+    {
+        DepsGate::Wait { task_id, .. } => task_id,
+        other => panic!("expected NEW Wait card after config drift, got {other:?}"),
+    };
+    assert_ne!(task_id_1, task_id_2);
+    let updated = ws.get(&rec.worktree_id).unwrap().deps.unwrap();
+    assert_eq!(updated.action_id.as_deref(), Some("deps.install.scripts"));
+    assert_eq!(updated.action_level, Some(85));
+
+    // 2. Policy resolver honors per-action overrides even when global_dial is higher than shipped level.
+    let mut custom_policy = AutonomyPolicy {
+        global_dial: 75,
+        ..AutonomyPolicy::default()
+    };
+    custom_policy
+        .action_assignments
+        .push(tamma_workflows::governance::ActionAssignment {
+            action_key: "deps.install.locked".into(),
+            enabled: Some(true),
+            min_autonomy: Some(90),
+        });
+    let resolved = resolve_threshold(
+        shipped_catalog(),
+        &custom_policy,
+        "deps.install.locked",
+        custom_policy.global_dial,
+    );
+    assert_eq!(resolved.decision, Decision::Human);
+    assert_eq!(resolved.min_autonomy, 90);
+
+    // 3. Unsandboxed execution against Linked deps MUST fail closed!
+    ws.set_deps_hooks(DepsHooks {
+        runtime_probe: Arc::new(MatchingProbe),
+        share_backend: Arc::new(LinkOnlyBackend),
+        policy_allows: None,
+        sandbox_write_confined: true,
+    });
+    std::fs::create_dir_all(repo.join("node_modules")).unwrap();
+    std::fs::write(
+        repo.join("node_modules/.package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+    )
+    .unwrap();
+    let linked_rec = ws
+        .create(&CreateRequest {
+            repo_path: repo.clone(),
+            workflow_id: "wf-unsafe-link".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    assert_eq!(linked_rec.deps.as_ref().unwrap().mode, DepsMode::Linked);
+    // Flip sandbox confinement off -> TestOrRun MUST refuse execution!
+    ws.set_deps_hooks(DepsHooks {
+        runtime_probe: Arc::new(MatchingProbe),
+        share_backend: Arc::new(LinkOnlyBackend),
+        policy_allows: None,
+        sandbox_write_confined: false,
+    });
+    assert!(matches!(
+        wf_svc
+            .before_step_deps_check(&wf_row, &linked_rec.worktree_id, StepClass::TestOrRun)
+            .unwrap(),
+        DepsGate::Failed(_)
     ));
 }

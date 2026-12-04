@@ -4198,6 +4198,11 @@ impl Workflows {
             .and_then(|(_, record)| record.deps.as_ref())
             .map(|d| d.linked_targets.clone())
             .unwrap_or_default();
+        let dep_bin_pins = checkout
+            .as_ref()
+            .and_then(|(_, record)| record.deps.as_ref())
+            .map(|d| d.dep_bin_pins.clone())
+            .unwrap_or_default();
         Ok(tamma_providers::approvals::ReadPolicy {
             own_scope: None,
             dial: self.read(crate::policy::load_policy)?.global_dial,
@@ -4219,6 +4224,7 @@ impl Workflows {
                 checkout.as_ref().map(|(_, r)| r.resolved_base_oid.as_str()),
             ),
             shared_dep_roots,
+            dep_bin_pins,
         })
     }
 
@@ -4243,8 +4249,9 @@ impl Workflows {
         };
         let git_err = |e: tamma_git::GitError| WorkflowError::conflict(e.to_string());
         if let Some(id) = wf.outputs.values().find_map(|s| s["worktree_id"].as_str()) {
-            // Re-check lockfile hash at the start of each step; non-test stages never block.
-            let _ = self.before_step_deps_check(wf, id, crate::deps::StepClass::NonExec);
+            // Re-check lockfile/config hashes at the start of each step; non-test stages never
+            // block on pending installs, but cleanup/integrity errors fail closed.
+            let _ = self.before_step_deps_check(wf, id, crate::deps::StepClass::NonExec)?;
             return ws.active_path(id).map(Some).map_err(git_err);
         }
         let Some(repo) = repo else {
@@ -5546,27 +5553,38 @@ impl Workflows {
                     format!("{bad:?} is outside the managed worktree"),
                 ));
             }
-            // Re-check lockfile hash after agent edits: if the lockfile changed while deps were
-            // cloned or linked, drop the link and take the install path before running tests.
-            let _ = ws.recheck_deps(&worktree_id);
-            if let Ok(rec) = ws.get(&worktree_id) {
-                if let Some(deps) = &rec.deps {
-                    if deps.is_pending() {
-                        if deps.pending_reason.as_deref() == Some("installing") {
-                            let _ = ws.wait_for_pending_deps_install(
-                                &worktree_id,
-                                tamma_git::setup::SETUP_TIMEOUT,
-                            );
-                        } else {
-                            return Err(WorkflowError::coded(
-                                tamma_core::ErrorCode::Conflict,
-                                "IMPLEMENT.DEPS.PENDING",
-                                "Dependencies changed and require install approval before running tests.",
-                            ));
-                        }
-                    }
+            // Re-check dependency inputs and gate immediately before running tests/linters.
+            // Propagates failures, timeouts, declines, and pending approvals (never runs tests
+            // after provisioning failed or drifted).
+            match self.before_step_deps_check(
+                wf,
+                &worktree_id,
+                crate::deps::StepClass::TestOrRun,
+            )? {
+                crate::deps::DepsGate::Proceed => {}
+                crate::deps::DepsGate::Wait { .. } => {
+                    return Err(WorkflowError::coded(
+                        tamma_core::ErrorCode::Conflict,
+                        "IMPLEMENT.DEPS.PENDING",
+                        "Dependencies changed and require install approval before running tests.",
+                    ));
+                }
+                crate::deps::DepsGate::Declined => {
+                    return Err(WorkflowError::coded(
+                        tamma_core::ErrorCode::Conflict,
+                        "IMPLEMENT.DEPS.DECLINED",
+                        "Worktree dependency install was declined before running tests.",
+                    ));
+                }
+                crate::deps::DepsGate::Failed(msg) => {
+                    return Err(WorkflowError::coded(
+                        tamma_core::ErrorCode::Conflict,
+                        "IMPLEMENT.DEPS.FAILED",
+                        msg,
+                    ));
                 }
             }
+            self.ensure_deps_ready_for_exec(&worktree_id)?;
             let outcome = self
                 .cfg
                 .ports

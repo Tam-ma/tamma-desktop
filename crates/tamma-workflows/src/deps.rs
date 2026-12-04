@@ -8,11 +8,14 @@
 //!   or `deps.install.locked` at 50 when the dial is lower), one card covers the whole install
 //!   and shows how many packages have install scripts. No paths or package names enter events.
 
+use std::path::Path;
+
 use serde_json::json;
-use tamma_git::{DepsAction, DepsOutcome, DepsRecord};
+use tamma_git::{DepsAction, DepsInstallRun, DepsMode, DepsOutcome, DepsRecord};
 
 use crate::engine::{Step, WorkflowRow};
 use crate::error::{Result, WorkflowError};
+use crate::governance::Decision;
 use crate::service::Workflows;
 use crate::tasks::{create_task, get_bookmark, open_bookmark, Gate, NewTask};
 
@@ -139,13 +142,15 @@ pub(crate) fn check_human_answer(
 }
 
 impl Workflows {
-    /// Re-checks the worktree's lockfile hash at the start of a step and gates test/run steps
-    /// when a dependency install is pending.
+    /// Re-checks the worktree's lockfile, manifest, and ecosystem config/hook hashes at the start
+    /// of a step and gates test/run steps when a dependency install is pending or failed.
     ///
-    /// - Always re-checks the lockfile SHA-256 first (dropping any cloned/linked deps and taking
-    ///   the install path if the lockfile changed mid-run).
-    /// - Never blocks [`StepClass::NonExec`] steps.
-    /// - Blocks [`StepClass::TestOrRun`] steps until a pending install finishes or is approved.
+    /// - Always re-checks all dependency inputs first (dropping any cloned/linked deps and taking
+    ///   the install path if inputs changed mid-run; failing closed if cleanup fails).
+    /// - Never blocks [`StepClass::NonExec`] steps on a pending install.
+    /// - Blocks [`StepClass::TestOrRun`] steps until a pending install finishes or is approved,
+    ///   routing automatic decisions through the full policy resolver (honoring per-action/group
+    ///   overrides and floors) and binding approvals to the full plan digest.
     pub fn before_step_deps_check(
         &self,
         wf: &WorkflowRow,
@@ -163,7 +168,7 @@ impl Workflows {
             )
         };
 
-        // 1. Always re-check the lockfile hash at the start of each step.
+        // 1. Always re-check lockfile, manifest, and config hashes at the start of each step.
         let _ = ws.recheck_deps(worktree_id).map_err(git_err)?;
 
         // 2. Non-test / non-run steps are NEVER blocked by a pending install.
@@ -171,11 +176,16 @@ impl Workflows {
             return Ok(DepsGate::Proceed);
         }
 
-        // 3. Test and run steps block while a dependency install is pending.
+        // 3. Test and run steps block while a dependency install is pending, failed, or unsafe.
         let rec = ws.get(worktree_id).map_err(git_err)?;
         let Some(mut deps) = rec.deps else {
             return Ok(DepsGate::Proceed);
         };
+        if deps.mode == DepsMode::Linked && !ws.deps_sandbox_write_confined() {
+            return Ok(DepsGate::Failed(
+                "Refusing unsandboxed execution against linked worktree dependencies.".into(),
+            ));
+        }
         match deps.outcome {
             DepsOutcome::Ready | DepsOutcome::NotNeeded | DepsOutcome::None => {
                 return Ok(DepsGate::Proceed);
@@ -194,123 +204,249 @@ impl Workflows {
             let outcome = ws
                 .wait_for_pending_deps_install(worktree_id, tamma_git::setup::SETUP_TIMEOUT)
                 .map_err(git_err)?;
-            match outcome {
-                DepsOutcome::Ready | DepsOutcome::NotNeeded | DepsOutcome::None => {
-                    return Ok(DepsGate::Proceed);
-                }
-                DepsOutcome::Skipped => return Ok(DepsGate::Declined),
-                DepsOutcome::Failed => {
-                    return Ok(DepsGate::Failed(
-                        "Worktree dependency install failed.".into(),
-                    ));
-                }
-                DepsOutcome::Pending => {
-                    deps = ws.get(worktree_id).map_err(git_err)?.deps.unwrap_or(deps);
-                }
-            }
-        }
-
-        // If the effective dial now covers this install action's level, run it directly.
-        let level = deps
-            .action_level
-            .unwrap_or_else(|| DepsAction::InstallScripts.level());
-        if self.effective_dial() >= level {
-            let done = ws.run_deps_install(worktree_id).map_err(git_err)?;
-            return match done.outcome {
+            return match outcome {
                 DepsOutcome::Ready | DepsOutcome::NotNeeded | DepsOutcome::None => {
                     Ok(DepsGate::Proceed)
                 }
                 DepsOutcome::Skipped => Ok(DepsGate::Declined),
-                _ => Ok(DepsGate::Failed(
+                DepsOutcome::Failed => Ok(DepsGate::Failed(
                     "Worktree dependency install failed.".into(),
+                )),
+                DepsOutcome::Pending => Ok(DepsGate::Failed(
+                    "Worktree dependency install timed out before completion.".into(),
                 )),
             };
         }
 
-        // Otherwise, gate on one human approval card covering the whole install.
-        let subject_rev = deps
-            .lockfile_sha256
-            .as_deref()
-            .unwrap_or("lockfile")
-            .chars()
-            .take(32)
-            .collect::<String>();
-        let now = self.now();
-        let gate_state = self.tx(|tx| {
-            let gate = Gate {
-                workflow_id: &wf.workflow_id,
-                generation: wf.generation,
-                gate: GATE,
-                subject_id: worktree_id,
-                subject_revision: &subject_rev,
-                attempt: 1,
-            };
+        // Evaluate the exact planned action through the full policy resolver (tutorial gate,
+        // global dial, per-action/group overrides, and always_escalate floors).
+        // Loop at most twice in case live files drift between approval check and execution, so
+        // an old approval can never authorize a newly mutated plan.
+        for _attempt in 0..2 {
             let action_id = deps
                 .action_id
                 .clone()
                 .unwrap_or_else(|| DepsAction::InstallScripts.action_id().to_owned());
-            let request = json!({
-                "kind": GATE,
-                "ecosystem": deps.ecosystem,
-                "action_id": action_id,
-                "action_level": level,
-                "script_packages": deps.script_packages,
-                "project_config_escalation": deps.project_config_escalation,
-            });
-            let (bm, _) = open_bookmark(tx, &gate, &request, "deps-install/v1", &now)?;
-            if let Some(resp) = &bm.response {
-                let decision = resp["decision"].as_str().unwrap_or("reject").to_owned();
-                return Ok((Some(decision), bm.bookmark_id, String::new()));
-            }
-            let (title, summary, reason) = install_card_copy(&deps);
-            let task = create_task(
-                tx,
-                &bm.bookmark_id,
-                &NewTask {
-                    kind: "action",
-                    workflow_id: wf.workflow_id.clone(),
-                    issue_id: wf.issue_id.clone(),
-                    project_id: wf.project_id.clone(),
-                    title,
-                    summary,
-                    subject: json!({
-                        "kind": GATE,
-                        "ecosystem": deps.ecosystem,
-                        "action_id": action_id,
-                        "action_level": level,
-                        "script_packages": deps.script_packages,
-                        "project_config_escalation": deps.project_config_escalation,
-                    }),
-                    action_key: action_id,
-                    reason,
-                    always_escalate: false,
-                },
-                &now,
-            )?;
-            Ok((None, bm.bookmark_id, task.task_id))
-        })?;
+            let level = deps
+                .action_level
+                .unwrap_or_else(|| DepsAction::InstallScripts.level());
+            let Some(plan_digest) = deps.plan_digest.clone() else {
+                return Ok(DepsGate::Failed(
+                    "Worktree dependency plan digest is missing; refusing to run install.".into(),
+                ));
+            };
 
-        match gate_state {
-            (Some(decision), _, _) if decision == "accept" => {
-                let done = ws.run_deps_install(worktree_id).map_err(git_err)?;
-                match done.outcome {
-                    DepsOutcome::Ready | DepsOutcome::NotNeeded | DepsOutcome::None => {
-                        Ok(DepsGate::Proceed)
+            let resolved = self.decide_action(&action_id)?;
+            match resolved.decision {
+                Decision::Automated => {
+                    match ws
+                        .run_deps_install_for_plan(worktree_id, Some(&plan_digest))
+                        .map_err(git_err)?
+                    {
+                        DepsInstallRun::Completed(done) => {
+                            return match done.outcome {
+                                DepsOutcome::Ready | DepsOutcome::NotNeeded | DepsOutcome::None => {
+                                    Ok(DepsGate::Proceed)
+                                }
+                                DepsOutcome::Skipped => Ok(DepsGate::Declined),
+                                _ => Ok(DepsGate::Failed(
+                                    "Worktree dependency install failed.".into(),
+                                )),
+                            };
+                        }
+                        DepsInstallRun::PlanChanged(updated) => {
+                            // Inputs changed before spawn: re-evaluate policy on the new plan.
+                            deps = updated;
+                            continue;
+                        }
                     }
-                    DepsOutcome::Skipped => Ok(DepsGate::Declined),
-                    _ => Ok(DepsGate::Failed(
-                        "Worktree dependency install failed.".into(),
-                    )),
+                }
+                Decision::Denied => {
+                    let _ = ws.mark_deps_skipped(worktree_id);
+                    return Ok(DepsGate::Declined);
+                }
+                Decision::Human => {}
+            }
+
+            // Gate on one human approval card bound to the exact `plan_digest` (which covers
+            // lockfile, manifest, all ecosystem configs/hooks, action, level, and argv).
+            let subject_rev: String = plan_digest.chars().take(32).collect();
+            let now = self.now();
+            let gate_state = self.tx(|tx| {
+                let gate = Gate {
+                    workflow_id: &wf.workflow_id,
+                    generation: wf.generation,
+                    gate: GATE,
+                    subject_id: worktree_id,
+                    subject_revision: &subject_rev,
+                    attempt: 1,
+                };
+                let request = json!({
+                    "kind": GATE,
+                    "ecosystem": deps.ecosystem,
+                    "action_id": action_id,
+                    "action_level": level,
+                    "plan_digest": plan_digest,
+                    "script_packages": deps.script_packages,
+                    "project_config_escalation": deps.project_config_escalation,
+                });
+                let (bm, _) = open_bookmark(tx, &gate, &request, "deps-install/v2", &now)?;
+                if let Some(resp) = &bm.response {
+                    let decision = resp["decision"].as_str().unwrap_or("reject").to_owned();
+                    return Ok((Some(decision), bm.bookmark_id, String::new()));
+                }
+                let (title, summary, reason) = install_card_copy(&deps);
+                let task = create_task(
+                    tx,
+                    &bm.bookmark_id,
+                    &NewTask {
+                        kind: "action",
+                        workflow_id: wf.workflow_id.clone(),
+                        issue_id: wf.issue_id.clone(),
+                        project_id: wf.project_id.clone(),
+                        title,
+                        summary,
+                        subject: json!({
+                            "kind": GATE,
+                            "ecosystem": deps.ecosystem,
+                            "action_id": action_id,
+                            "action_level": level,
+                            "plan_digest": plan_digest,
+                            "script_packages": deps.script_packages,
+                            "project_config_escalation": deps.project_config_escalation,
+                        }),
+                        action_key: action_id.clone(),
+                        reason,
+                        always_escalate: resolved.always_escalate,
+                    },
+                    &now,
+                )?;
+                Ok((None, bm.bookmark_id, task.task_id))
+            })?;
+
+            match gate_state {
+                (Some(decision), _, _) if decision == "accept" => {
+                    match ws
+                        .run_deps_install_for_plan(worktree_id, Some(&plan_digest))
+                        .map_err(git_err)?
+                    {
+                        DepsInstallRun::Completed(done) => {
+                            return match done.outcome {
+                                DepsOutcome::Ready | DepsOutcome::NotNeeded | DepsOutcome::None => {
+                                    Ok(DepsGate::Proceed)
+                                }
+                                DepsOutcome::Skipped => Ok(DepsGate::Declined),
+                                _ => Ok(DepsGate::Failed(
+                                    "Worktree dependency install failed.".into(),
+                                )),
+                            };
+                        }
+                        DepsInstallRun::PlanChanged(updated) => {
+                            // Live files changed after the human approved the earlier plan:
+                            // NEVER run the new plan under the old approval; open a new card.
+                            deps = updated;
+                            continue;
+                        }
+                    }
+                }
+                (Some(_), _, _) => {
+                    let _ = ws.mark_deps_skipped(worktree_id);
+                    return Ok(DepsGate::Declined);
+                }
+                (None, bookmark_id, task_id) => {
+                    return Ok(DepsGate::Wait {
+                        task_id,
+                        bookmark_id,
+                    });
                 }
             }
-            (Some(_), _, _) => {
-                let _ = ws.mark_deps_skipped(worktree_id);
-                Ok(DepsGate::Declined)
-            }
-            (None, bookmark_id, task_id) => Ok(DepsGate::Wait {
-                task_id,
-                bookmark_id,
-            }),
         }
+
+        Ok(DepsGate::Failed(
+            "Worktree dependency inputs kept changing during approval; aborting install.".into(),
+        ))
+    }
+
+    /// Fail-closed pre-execution check immediately before running tests, linters, or project
+    /// commands in `worktree_id`. Propagates recheck errors, failed/declined installs, timeouts,
+    /// pending approvals, and unsafe unsandboxed linked dependencies.
+    pub(crate) fn ensure_deps_ready_for_exec(&self, worktree_id: &str) -> Result<()> {
+        let Some(ws) = &self.cfg.ports.workspace else {
+            return Ok(());
+        };
+        let git_err = |e: tamma_git::GitError| {
+            WorkflowError::coded(
+                tamma_core::ErrorCode::Conflict,
+                "IMPLEMENT.DEPS.FAILED",
+                e.to_string(),
+            )
+        };
+        let _ = ws.recheck_deps(worktree_id).map_err(git_err)?;
+        let rec = ws.get(worktree_id).map_err(git_err)?;
+        let Some(deps) = &rec.deps else {
+            return Ok(());
+        };
+        if deps.mode == DepsMode::Linked && !ws.deps_sandbox_write_confined() {
+            return Err(WorkflowError::coded(
+                tamma_core::ErrorCode::Conflict,
+                "IMPLEMENT.DEPS.UNSAFE_LINK",
+                "Refusing unsandboxed execution against linked worktree dependencies.",
+            ));
+        }
+        match deps.outcome {
+            DepsOutcome::Ready | DepsOutcome::NotNeeded | DepsOutcome::None => Ok(()),
+            DepsOutcome::Failed => Err(WorkflowError::coded(
+                tamma_core::ErrorCode::Conflict,
+                "IMPLEMENT.DEPS.FAILED",
+                "Worktree dependency provisioning failed; refusing to run tests.",
+            )),
+            DepsOutcome::Skipped => Err(WorkflowError::coded(
+                tamma_core::ErrorCode::Conflict,
+                "IMPLEMENT.DEPS.DECLINED",
+                "Worktree dependency install was declined; refusing to run tests.",
+            )),
+            DepsOutcome::Pending => {
+                if deps.pending_reason.as_deref() == Some("installing") {
+                    let waited = ws
+                        .wait_for_pending_deps_install(worktree_id, tamma_git::setup::SETUP_TIMEOUT)
+                        .map_err(git_err)?;
+                    match waited {
+                        DepsOutcome::Ready | DepsOutcome::NotNeeded | DepsOutcome::None => Ok(()),
+                        DepsOutcome::Pending => Err(WorkflowError::coded(
+                            tamma_core::ErrorCode::Conflict,
+                            "IMPLEMENT.DEPS.TIMEOUT",
+                            "Worktree dependency install timed out; refusing to run tests.",
+                        )),
+                        DepsOutcome::Skipped => Err(WorkflowError::coded(
+                            tamma_core::ErrorCode::Conflict,
+                            "IMPLEMENT.DEPS.DECLINED",
+                            "Worktree dependency install was declined; refusing to run tests.",
+                        )),
+                        DepsOutcome::Failed => Err(WorkflowError::coded(
+                            tamma_core::ErrorCode::Conflict,
+                            "IMPLEMENT.DEPS.FAILED",
+                            "Worktree dependency install failed; refusing to run tests.",
+                        )),
+                    }
+                } else {
+                    Err(WorkflowError::coded(
+                        tamma_core::ErrorCode::Conflict,
+                        "IMPLEMENT.DEPS.PENDING",
+                        "Worktree dependencies require install approval before running tests.",
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Runs [`Self::ensure_deps_ready_for_exec`] when `dir` belongs to a managed worktree.
+    pub(crate) fn ensure_deps_ready_for_path(&self, dir: &Path) -> Result<()> {
+        let Some(ws) = &self.cfg.ports.workspace else {
+            return Ok(());
+        };
+        if let Some(wt) = ws.worktree_containing(dir) {
+            self.ensure_deps_ready_for_exec(&wt.worktree_id)?;
+        }
+        Ok(())
     }
 }

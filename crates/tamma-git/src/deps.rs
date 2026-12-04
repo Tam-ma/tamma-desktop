@@ -10,7 +10,7 @@
 //!   `outcome`, `action_id`, `action_level`, `script_packages`): never paths, filenames,
 //!   commands, hosts or package names.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
@@ -147,18 +147,31 @@ impl Ecosystem {
         }
     }
 
+    /// True when the ecosystem's manifest itself executes arbitrary project code during install
+    /// (e.g. Ruby `Gemfile`), so even a frozen install must run at level 85 (`deps.install.scripts`)
+    /// rather than level 50 (`deps.install.locked`).
+    pub const fn always_executes_project_code(self) -> bool {
+        matches!(self, Self::Bundler)
+    }
+
     /// Frozen install argv with install scripts and native builds turned off (`deps.install.locked`).
     pub fn locked_install_argv(self) -> Option<Vec<String>> {
         let args: &[&str] = match self {
             Self::Npm => &["npm", "ci", "--ignore-scripts"],
-            Self::Pnpm => &["pnpm", "i", "--frozen-lockfile", "--ignore-scripts"],
+            Self::Pnpm => &[
+                "pnpm",
+                "i",
+                "--frozen-lockfile",
+                "--ignore-scripts",
+                "--config.ignore-pnpmfile=true",
+            ],
             Self::YarnBerry => &["yarn", "install", "--immutable", "--mode=skip-build"],
             Self::YarnClassic => &["yarn", "install", "--frozen-lockfile", "--ignore-scripts"],
             Self::Bun => &["bun", "install", "--frozen-lockfile", "--ignore-scripts"],
             Self::Uv => &["uv", "sync", "--frozen", "--no-build"],
             Self::Poetry => &["poetry", "install", "--no-interaction", "--sync"],
-            Self::Bundler => &["bundle", "install", "--frozen"],
-            Self::Cargo | Self::Go | Self::None => return None,
+            // Bundler always evaluates `Gemfile` as arbitrary Ruby code; never level 50.
+            Self::Bundler | Self::Cargo | Self::Go | Self::None => return None,
         };
         Some(args.iter().map(|s| (*s).to_owned()).collect())
     }
@@ -302,6 +315,15 @@ pub struct DepsRecord {
     pub lockfile_rel: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lockfile_sha256: Option<String>,
+    /// Canonical SHA-256 over the lockfile, manifest, and all ecosystem config/hook files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs_sha256: Option<String>,
+    /// Cryptographic digest binding ecosystem, action, level, argv, and `inputs_sha256`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_digest: Option<String>,
+    /// Exact argv planned for this install (verified against live files before execution).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planned_argv: Vec<String>,
     /// Relative paths created in the worktree (`node_modules`, `.venv`, `vendor/bundle`, ...).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dep_entries: Vec<String>,
@@ -311,6 +333,10 @@ pub struct DepsRecord {
     /// Canonical targets in the project checkout when `mode == DepsMode::Linked`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_targets: Vec<PathBuf>,
+    /// SHA-256 pins of provisioned dependency binaries (`node_modules/.bin/*`, `.venv/bin/*`, ...)
+    /// captured when Tamma clones, links, or installs dependencies.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dep_bin_pins: BTreeMap<String, String>,
     /// Why a pending install is waiting (`"installing"` | `"awaiting_approval"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_reason: Option<String>,
@@ -405,26 +431,118 @@ fn read_contained_file(root: &Path, rel: &str, max_bytes: u64) -> Option<Vec<u8>
     Some(buf)
 }
 
+/// Validates that `rel` is a safe relative path (no `..`, root, prefix, or `.git`) and that
+/// every ancestor component under `canonical_root` is a real non-symlink directory staying strictly
+/// inside `canonical_root`.
+///
+/// When `create_missing_parents` is true, creates missing ancestor directories one component at a
+/// time (never following symlinks). When false, returns `Ok(None)` if any ancestor does not exist.
+fn resolve_contained_path_no_follow(
+    canonical_root: &Path,
+    rel: &str,
+    create_missing_parents: bool,
+) -> std::io::Result<Option<PathBuf>> {
+    let rel_path = Path::new(rel);
+    if rel.is_empty() || rel_path.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "unsafe dependency entry path",
+        ));
+    }
+    let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(name) => {
+                let text = name.to_string_lossy();
+                if text.eq_ignore_ascii_case(".git") {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "refusing .git path component",
+                    ));
+                }
+                parts.push(name);
+            }
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "unsafe dependency entry path",
+                ));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "empty dependency entry path",
+        ));
+    }
+
+    let mut cur = canonical_root.to_path_buf();
+    for ancestor in &parts[..parts.len() - 1] {
+        cur.push(ancestor);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "dependency ancestor is a symlink or non-directory",
+                    ));
+                }
+                let real = tamma_core::paths::canonicalize(&cur)?;
+                if real != cur || !real.starts_with(canonical_root) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "dependency ancestor escapes root",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !create_missing_parents {
+                    return Ok(None);
+                }
+                std::fs::create_dir(&cur)?;
+                let meta = std::fs::symlink_metadata(&cur)?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "created dependency ancestor is not a directory",
+                    ));
+                }
+                let real = tamma_core::paths::canonicalize(&cur)?;
+                if real != cur || !real.starts_with(canonical_root) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "created dependency ancestor escapes root",
+                    ));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    cur.push(parts[parts.len() - 1]);
+    Ok(Some(cur))
+}
+
 fn contained_regular_file(root: &Path, rel: &str) -> Option<PathBuf> {
     let canonical_root = tamma_core::paths::canonicalize(root).ok()?;
-    let candidate = root.join(rel);
+    let candidate = resolve_contained_path_no_follow(&canonical_root, rel, false).ok()??;
     let meta = std::fs::symlink_metadata(&candidate).ok()?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return None;
     }
     let real = tamma_core::paths::canonicalize(&candidate).ok()?;
-    real.starts_with(&canonical_root).then_some(real)
+    (real == candidate && real.starts_with(&canonical_root)).then_some(real)
 }
 
 fn contained_dir(root: &Path, rel: &str) -> Option<PathBuf> {
     let canonical_root = tamma_core::paths::canonicalize(root).ok()?;
-    let candidate = root.join(rel);
+    let candidate = resolve_contained_path_no_follow(&canonical_root, rel, false).ok()??;
     let meta = std::fs::symlink_metadata(&candidate).ok()?;
     if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
         return None;
     }
     let real = tamma_core::paths::canonicalize(&candidate).ok()?;
-    real.starts_with(&canonical_root).then_some(real)
+    (real == candidate && real.starts_with(&canonical_root)).then_some(real)
 }
 
 fn read_package_json(root: &Path) -> Option<serde_json::Value> {
@@ -989,6 +1107,8 @@ pub enum NoMatchReason {
     LockfileHashMismatch,
     ManifestHashMismatch,
     IncompleteInstallMarker,
+    /// Original checkout's installed dependency tree did not match its lockfile or failed integrity checks.
+    InstallLockfileMismatch,
     RuntimeMismatch,
     WorktreeDiff,
 }
@@ -999,6 +1119,7 @@ pub struct SharePlan {
     pub ecosystem: Ecosystem,
     pub lockfile_rel: String,
     pub lockfile_sha256: String,
+    pub inputs_sha256: String,
     pub dep_entries: Vec<String>,
     pub project_root: PathBuf,
 }
@@ -1088,10 +1209,13 @@ pub fn evaluate_match(
         }
     }
 
-    // Condition 2: original checkout's install is complete by its marker.
+    // Condition 2: original checkout's install is complete by its marker AND matches the lockfile.
     let Some(dep_entries) = complete_install_entries(project_root, wt.ecosystem) else {
         return no_match(NoMatchReason::IncompleteInstallMarker);
     };
+    if !verify_install_matches_lockfile(project_root, wt.ecosystem, &wt_lock_rel, &dep_entries) {
+        return no_match(NoMatchReason::InstallLockfileMismatch);
+    }
 
     // Condition 3: same OS, architecture, and runtime major version.
     let current_rt = runtime_probe.current_runtime(wt.ecosystem);
@@ -1100,15 +1224,518 @@ pub fn evaluate_match(
         return no_match(NoMatchReason::RuntimeMismatch);
     }
 
+    let Some(inputs_sha256) =
+        compute_inputs_sha256(worktree_path, wt.ecosystem, Some(&wt_lock_rel))
+    else {
+        return no_match(NoMatchReason::WorktreeDiff);
+    };
+    // Ensure config/hook inputs also match between project checkout and worktree.
+    if compute_inputs_sha256(project_root, wt.ecosystem, Some(&wt_lock_rel)).as_deref()
+        != Some(inputs_sha256.as_str())
+    {
+        return no_match(NoMatchReason::ManifestHashMismatch);
+    }
+
     let canonical_project = tamma_core::paths::canonicalize(project_root)
         .unwrap_or_else(|_| project_root.to_path_buf());
     MatchEvaluation::Matched(SharePlan {
         ecosystem: wt.ecosystem,
         lockfile_rel: wt_lock_rel,
         lockfile_sha256: wt_sha,
+        inputs_sha256,
         dep_entries,
         project_root: canonical_project,
     })
+}
+
+/// Maximum directory entries inspected when verifying a checkout's dependency tree for escaping
+/// symlinks or computing pins.
+const MAX_DEP_VERIFY_ENTRIES: usize = 200_000;
+
+/// Verifies that the original checkout's installed dependency tree actually matches the checkout's
+/// lockfile (not stale from an earlier lockfile and free of escaping symlinks).
+pub fn verify_install_matches_lockfile(
+    project_root: &Path,
+    ecosystem: Ecosystem,
+    lockfile_rel: &str,
+    dep_entries: &[String],
+) -> bool {
+    let Ok(canonical_project) = tamma_core::paths::canonicalize(project_root) else {
+        return false;
+    };
+    // Reject any escaping symlinks inside the source dependency entries before cloning or linking.
+    for rel in dep_entries {
+        let Ok(Some(entry_path)) = resolve_contained_path_no_follow(&canonical_project, rel, false)
+        else {
+            return false;
+        };
+        if !tree_has_no_escaping_symlinks(&canonical_project, &entry_path, rel) {
+            return false;
+        }
+    }
+
+    match ecosystem {
+        Ecosystem::Npm => verify_npm_install_matches_lockfile(project_root, lockfile_rel),
+        Ecosystem::Pnpm => verify_pnpm_install_matches_lockfile(project_root, lockfile_rel),
+        Ecosystem::YarnClassic => {
+            verify_yarn_classic_install_matches_lockfile(project_root, lockfile_rel)
+        }
+        Ecosystem::YarnBerry => {
+            verify_yarn_berry_install_matches_lockfile(project_root, lockfile_rel)
+        }
+        Ecosystem::Bun => verify_bun_install_matches_lockfile(project_root, lockfile_rel),
+        Ecosystem::Uv | Ecosystem::Poetry => {
+            verify_python_install_matches_lockfile(project_root, lockfile_rel)
+        }
+        Ecosystem::Bundler => verify_bundler_install_matches_lockfile(project_root, lockfile_rel),
+        Ecosystem::Cargo | Ecosystem::Go | Ecosystem::None => true,
+    }
+}
+
+fn lockfile_newer_than_marker(root: &Path, lockfile_rel: &str, marker_rel: &str) -> bool {
+    let (Some(lock_path), Some(marker_path)) = (
+        contained_regular_file(root, lockfile_rel),
+        resolve_contained_path_no_follow(
+            &tamma_core::paths::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()),
+            marker_rel,
+            false,
+        )
+        .ok()
+        .flatten(),
+    ) else {
+        return true;
+    };
+    let (Ok(lm), Ok(mm)) = (
+        std::fs::symlink_metadata(&lock_path),
+        std::fs::symlink_metadata(&marker_path),
+    ) else {
+        return true;
+    };
+    let (Ok(lt), Ok(mt)) = (lm.modified(), mm.modified()) else {
+        return false;
+    };
+    // Allow 1s filesystem mtime granularity skew only when marker wasn't explicitly older.
+    lt > mt + std::time::Duration::from_secs(1)
+}
+
+fn verify_npm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str) -> bool {
+    let Some(lock_bytes) = read_contained_file(project_root, lockfile_rel, MAX_LOCKFILE_BYTES)
+    else {
+        return false;
+    };
+    let Some(marker_bytes) = read_contained_file(
+        project_root,
+        "node_modules/.package-lock.json",
+        MAX_LOCKFILE_BYTES,
+    ) else {
+        return false;
+    };
+    let (Ok(lock), Ok(marker)) = (
+        serde_json::from_slice::<serde_json::Value>(&lock_bytes),
+        serde_json::from_slice::<serde_json::Value>(&marker_bytes),
+    ) else {
+        return false;
+    };
+    let Some(lock_obj) = lock.as_object() else {
+        return false;
+    };
+    let Some(marker_obj) = marker.as_object() else {
+        return false;
+    };
+    if let Some(lv) = lock_obj.get("lockfileVersion") {
+        if marker_obj.get("lockfileVersion") != Some(lv) {
+            return false;
+        }
+    }
+    if let Some(lock_pkgs) = lock_obj
+        .get("packages")
+        .and_then(serde_json::Value::as_object)
+    {
+        let Some(marker_pkgs) = marker_obj
+            .get("packages")
+            .and_then(serde_json::Value::as_object)
+        else {
+            return false;
+        };
+        let mut expected_count = 0usize;
+        for (pkg_key, lock_entry) in lock_pkgs {
+            if pkg_key.is_empty()
+                || lock_entry.get("link").and_then(serde_json::Value::as_bool) == Some(true)
+            {
+                continue;
+            }
+            expected_count += 1;
+            let Some(marker_entry) = marker_pkgs.get(pkg_key) else {
+                return false;
+            };
+            for field in ["version", "integrity", "resolved"] {
+                if let Some(expected_val) = lock_entry.get(field) {
+                    if marker_entry.get(field) != Some(expected_val) {
+                        return false;
+                    }
+                }
+            }
+            // If an installed package.json exists in node_modules for this entry, verify its version
+            // matches the lockfile (catches tampered node_modules even if .package-lock.json wasn't touched).
+            let installed_pkg_json = format!("{pkg_key}/package.json");
+            if let Some(installed_bytes) =
+                read_contained_file(project_root, &installed_pkg_json, MAX_CONFIG_BYTES)
+            {
+                let Ok(installed) = serde_json::from_slice::<serde_json::Value>(&installed_bytes)
+                else {
+                    return false;
+                };
+                if let Some(expected_ver) = lock_entry.get("version") {
+                    if installed.get("version") != Some(expected_ver) {
+                        return false;
+                    }
+                }
+            }
+        }
+        // Reject unexpected extra packages in hidden lockfile that differ from lockfile.
+        let marker_non_root = marker_pkgs.keys().filter(|k| !k.is_empty()).count();
+        if marker_non_root < expected_count {
+            return false;
+        }
+    }
+    !lockfile_newer_than_marker(
+        project_root,
+        lockfile_rel,
+        "node_modules/.package-lock.json",
+    )
+}
+
+fn verify_pnpm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str) -> bool {
+    let Some(lock_bytes) = read_contained_file(project_root, lockfile_rel, MAX_LOCKFILE_BYTES)
+    else {
+        return false;
+    };
+    let Some(marker_bytes) = read_contained_file(
+        project_root,
+        "node_modules/.modules.yaml",
+        MAX_LOCKFILE_BYTES,
+    ) else {
+        return false;
+    };
+    let (Ok(lock), Ok(marker)) = (
+        serde_yaml_ng::from_slice::<serde_yaml_ng::Value>(&lock_bytes),
+        serde_yaml_ng::from_slice::<serde_yaml_ng::Value>(&marker_bytes),
+    ) else {
+        return false;
+    };
+    let Some(marker_map) = marker.as_mapping() else {
+        return false;
+    };
+    if marker_map.is_empty() {
+        return false;
+    }
+    // Pending builds means install did not finish cleanly.
+    if let Some(pending) = marker
+        .get("pendingBuilds")
+        .and_then(serde_yaml_ng::Value::as_sequence)
+    {
+        if !pending.is_empty() {
+            return false;
+        }
+    }
+    // Verify packages listed in pnpm-lock.yaml are reflected when `.modules.yaml` records `hoistedDependencies`.
+    if let (Some(lock_pkgs), Some(hoisted)) = (
+        lock.get("packages")
+            .and_then(serde_yaml_ng::Value::as_mapping),
+        marker
+            .get("hoistedDependencies")
+            .and_then(serde_yaml_ng::Value::as_mapping),
+    ) {
+        if !lock_pkgs.is_empty()
+            && hoisted.is_empty()
+            && contained_dir(project_root, "node_modules/.pnpm").is_none()
+        {
+            return false;
+        }
+    }
+    !lockfile_newer_than_marker(project_root, lockfile_rel, "node_modules/.modules.yaml")
+}
+
+fn verify_yarn_classic_install_matches_lockfile(project_root: &Path, lockfile_rel: &str) -> bool {
+    let Some(lock_bytes) = read_contained_file(project_root, lockfile_rel, MAX_LOCKFILE_BYTES)
+    else {
+        return false;
+    };
+    let Some(marker_bytes) = read_contained_file(
+        project_root,
+        "node_modules/.yarn-integrity",
+        MAX_LOCKFILE_BYTES,
+    ) else {
+        return false;
+    };
+    let Ok(marker) = serde_json::from_slice::<serde_json::Value>(&marker_bytes) else {
+        return false;
+    };
+    let lock_text = String::from_utf8_lossy(&lock_bytes);
+    if let Some(entries) = marker
+        .get("lockfileEntries")
+        .and_then(serde_json::Value::as_object)
+    {
+        for resolved in entries.values().filter_map(serde_json::Value::as_str) {
+            if !resolved.is_empty() && !lock_text.contains(resolved) {
+                return false;
+            }
+        }
+    }
+    !lockfile_newer_than_marker(project_root, lockfile_rel, "node_modules/.yarn-integrity")
+}
+
+fn verify_yarn_berry_install_matches_lockfile(project_root: &Path, lockfile_rel: &str) -> bool {
+    let Some(bytes) =
+        read_contained_file(project_root, ".yarn/install-state.gz", MAX_LOCKFILE_BYTES)
+    else {
+        return false;
+    };
+    // Valid gzip header (`1f 8b`) and non-empty payload.
+    if bytes.len() < 2 || bytes[0] != 0x1f || bytes[1] != 0x8b {
+        return false;
+    }
+    !lockfile_newer_than_marker(project_root, lockfile_rel, ".yarn/install-state.gz")
+}
+
+fn verify_bun_install_matches_lockfile(project_root: &Path, lockfile_rel: &str) -> bool {
+    let Some(bun_dir) = contained_dir(project_root, "node_modules/.bun") else {
+        return false;
+    };
+    let has_entry = std::fs::read_dir(&bun_dir)
+        .ok()
+        .and_then(|mut it| it.next())
+        .is_some();
+    if !has_entry {
+        return false;
+    }
+    !lockfile_newer_than_marker(project_root, lockfile_rel, "node_modules/.bun")
+}
+
+fn verify_python_install_matches_lockfile(project_root: &Path, lockfile_rel: &str) -> bool {
+    let Some(lock_bytes) = read_contained_file(project_root, lockfile_rel, MAX_LOCKFILE_BYTES)
+    else {
+        return false;
+    };
+    let Ok(lock) = toml::from_str::<toml::Value>(&String::from_utf8_lossy(&lock_bytes)) else {
+        return false;
+    };
+    if parse_pyvenv_runtime(project_root).is_none() {
+        return false;
+    }
+    if lockfile_newer_than_marker(project_root, lockfile_rel, ".venv/pyvenv.cfg") {
+        return false;
+    }
+    let packages: Vec<(&str, &str)> = lock
+        .get("package")
+        .and_then(toml::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| {
+                    if let Some(src) = p.get("source").and_then(toml::Value::as_table) {
+                        if src.contains_key("virtual") || src.contains_key("editable") {
+                            return None;
+                        }
+                    }
+                    let name = p.get("name")?.as_str()?;
+                    let ver = p.get("version")?.as_str()?;
+                    Some((name, ver))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if packages.is_empty() {
+        return true;
+    }
+    let Some(site_packages) = find_venv_site_packages(project_root) else {
+        return false;
+    };
+    let installed = read_site_packages_versions(&site_packages);
+    for (name, ver) in packages {
+        let norm = normalize_python_dist_name(name);
+        if installed.get(&norm).map(String::as_str) != Some(ver) {
+            return false;
+        }
+    }
+    true
+}
+
+fn normalize_python_dist_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut prev_sep = false;
+    for ch in name.chars() {
+        if matches!(ch, '-' | '_' | '.') {
+            if !prev_sep {
+                out.push('-');
+                prev_sep = true;
+            }
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        }
+    }
+    out
+}
+
+fn find_venv_site_packages(project_root: &Path) -> Option<PathBuf> {
+    if let Some(win) = contained_dir(project_root, ".venv/Lib/site-packages") {
+        return Some(win);
+    }
+    let lib = contained_dir(project_root, ".venv/lib")?;
+    for entry in std::fs::read_dir(&lib).ok()?.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with("python") {
+            let rel = format!(".venv/lib/{}/site-packages", name.to_string_lossy());
+            if let Some(sp) = contained_dir(project_root, &rel) {
+                return Some(sp);
+            }
+        }
+    }
+    None
+}
+
+fn read_site_packages_versions(site_packages: &Path) -> BTreeMap<String, String> {
+    let mut versions = BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir(site_packages) else {
+        return versions;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.ends_with(".dist-info") {
+            continue;
+        }
+        let meta_rel = format!("{name_str}/METADATA");
+        let Some(bytes) = read_contained_file(site_packages, &meta_rel, MAX_CONFIG_BYTES) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let mut pkg_name = None;
+        let mut pkg_ver = None;
+        for line in text.lines() {
+            if line.is_empty() {
+                break;
+            }
+            if let Some(v) = line.strip_prefix("Name:") {
+                pkg_name = Some(normalize_python_dist_name(v.trim()));
+            } else if let Some(v) = line.strip_prefix("Version:") {
+                pkg_ver = Some(v.trim().to_owned());
+            }
+        }
+        if let (Some(n), Some(v)) = (pkg_name, pkg_ver) {
+            versions.insert(n, v);
+        }
+    }
+    versions
+}
+
+fn verify_bundler_install_matches_lockfile(project_root: &Path, lockfile_rel: &str) -> bool {
+    if read_contained_file(project_root, ".bundle/config", MAX_CONFIG_BYTES).is_none() {
+        return false;
+    }
+    let Some(vendor_dir) = contained_dir(project_root, "vendor/bundle") else {
+        return false;
+    };
+    let has_entry = std::fs::read_dir(&vendor_dir)
+        .ok()
+        .and_then(|mut it| it.next())
+        .is_some();
+    if !has_entry {
+        return false;
+    }
+    !lockfile_newer_than_marker(project_root, lockfile_rel, "vendor/bundle")
+}
+
+/// Checks that no symlink inside `entry_path` escapes `entry_root` (except `.venv/bin/python*`
+/// symlinks pointing to a trusted non-project system executable).
+fn tree_has_no_escaping_symlinks(
+    canonical_project: &Path,
+    entry_path: &Path,
+    entry_rel: &str,
+) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(entry_path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    if !meta.is_dir() {
+        return true;
+    }
+    let Ok(entry_root) = tamma_core::paths::canonicalize(entry_path) else {
+        return false;
+    };
+    let allow_venv_python_links = entry_rel == ".venv";
+    let mut stack = vec![entry_root.clone()];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(read_dir) = std::fs::read_dir(&dir) else {
+            return false;
+        };
+        for item in read_dir {
+            visited += 1;
+            if visited > MAX_DEP_VERIFY_ENTRIES {
+                return false;
+            }
+            let Ok(item) = item else { return false };
+            let path = item.path();
+            let Ok(m) = std::fs::symlink_metadata(&path) else {
+                return false;
+            };
+            if m.file_type().is_symlink() {
+                if !is_allowed_dep_symlink(
+                    canonical_project,
+                    &entry_root,
+                    &path,
+                    allow_venv_python_links,
+                ) {
+                    return false;
+                }
+            } else if m.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    true
+}
+
+fn is_allowed_dep_symlink(
+    canonical_project: &Path,
+    entry_root: &Path,
+    link_path: &Path,
+    allow_venv_python_links: bool,
+) -> bool {
+    let Ok(target) = std::fs::read_link(link_path) else {
+        return false;
+    };
+    let Ok(resolved) = tamma_core::paths::canonicalize(link_path) else {
+        // Dangling symlinks inside a dependency tree fail closed.
+        return false;
+    };
+    if resolved.starts_with(entry_root) {
+        return true;
+    }
+    // Never allow a symlink pointing elsewhere in the project checkout.
+    if resolved.starts_with(canonical_project) {
+        return false;
+    }
+    // Python `.venv/bin/python*` legitimately symlinks to the host's trusted Python binary.
+    if allow_venv_python_links {
+        let rel = link_path.strip_prefix(entry_root).ok();
+        let in_venv_bin = rel.is_some_and(|r| {
+            let s = r.to_string_lossy().replace('\\', "/");
+            (s.starts_with("bin/python") || s.starts_with("Scripts/python")) && target.is_absolute()
+        });
+        if in_venv_bin
+            && resolved.is_file()
+            && !resolved
+                .parent()
+                .is_some_and(tamma_core::tool_path::writable_by_others)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Filesystem copy-on-write clone capability.
@@ -1124,12 +1751,119 @@ pub enum CowSupport {
     Unsupported,
 }
 
-/// Pluggable filesystem backend for CoW clone vs read-only link fallback (allows tests to
-/// fake filesystem capabilities deterministically).
+/// Pluggable filesystem backend for CoW clone vs private copy / sandboxed read-only link
+/// fallback (allows tests to fake filesystem capabilities deterministically).
 pub trait ShareBackend: Send + Sync + std::fmt::Debug {
     fn probe_cow(&self, src: &Path, dst_parent: &Path) -> CowSupport;
     fn cow_clone(&self, support: CowSupport, src: &Path, dst: &Path) -> std::io::Result<()>;
     fn create_link(&self, src: &Path, dst: &Path) -> std::io::Result<()>;
+    /// Isolated private copy used when CoW clone is unavailable and OS write sandboxing is not
+    /// active, so child processes can never write back into the original checkout.
+    fn private_copy(&self, src: &Path, dst: &Path) -> std::io::Result<()> {
+        copy_tree_isolated(src, dst)
+    }
+}
+
+/// Recursively copies `src` to `dst` into an isolated private tree (regular files are copied by
+/// bytes, never hardlinked; internal relative symlinks are preserved; escaping symlinks fail
+/// closed unless they are `.venv/bin/python*` pointing to a trusted system runtime).
+pub fn copy_tree_isolated(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let src_root = tamma_core::paths::canonicalize(src)?;
+    let allow_venv_python = src_root.file_name().is_some_and(|n| n == ".venv");
+    let mut visited = 0usize;
+    copy_tree_isolated_inner(&src_root, &src_root, dst, allow_venv_python, &mut visited)
+}
+
+fn copy_tree_isolated_inner(
+    src_root: &Path,
+    src: &Path,
+    dst: &Path,
+    allow_venv_python: bool,
+    visited: &mut usize,
+) -> std::io::Result<()> {
+    *visited += 1;
+    if *visited > MAX_DEP_VERIFY_ENTRIES {
+        return Err(std::io::Error::other(
+            "dependency tree exceeds safe copy entry limit",
+        ));
+    }
+    let meta = std::fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(src)?;
+        let resolved = tamma_core::paths::canonicalize(src)?;
+        let inside_src = resolved.starts_with(src_root);
+        let allowed_python = !inside_src
+            && allow_venv_python
+            && src.strip_prefix(src_root).is_ok_and(|r| {
+                let s = r.to_string_lossy().replace('\\', "/");
+                (s.starts_with("bin/python") || s.starts_with("Scripts/python"))
+                    && target.is_absolute()
+                    && resolved.is_file()
+                    && !resolved
+                        .parent()
+                        .is_some_and(tamma_core::tool_path::writable_by_others)
+            });
+        if !inside_src && !allowed_python {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to copy escaping symlink in dependency tree",
+            ));
+        }
+        // Rewrite absolute internal symlinks into relative links so they point inside `dst`, never
+        // back to `src_root` in the original checkout.
+        let link_target = if inside_src && target.is_absolute() {
+            let rel_from_src = resolved.strip_prefix(src_root).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "symlink escape")
+            })?;
+            let depth = src
+                .parent()
+                .and_then(|p| p.strip_prefix(src_root).ok())
+                .map_or(0, |p| p.components().count());
+            let mut rel = PathBuf::new();
+            for _ in 0..depth {
+                rel.push("..");
+            }
+            rel.push(rel_from_src);
+            rel
+        } else {
+            target
+        };
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&link_target, dst)?;
+        }
+        #[cfg(windows)]
+        {
+            if resolved.is_dir() {
+                std::os::windows::fs::symlink_dir(&link_target, dst)?;
+            } else {
+                std::os::windows::fs::symlink_file(&link_target, dst)?;
+            }
+        }
+        return Ok(());
+    }
+    if meta.is_dir() {
+        std::fs::create_dir(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            copy_tree_isolated_inner(
+                src_root,
+                &entry.path(),
+                &dst.join(entry.file_name()),
+                allow_venv_python,
+                visited,
+            )?;
+        }
+        return Ok(());
+    }
+    if meta.is_file() {
+        std::fs::copy(src, dst)?;
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "unsupported special file in dependency tree",
+    ))
 }
 
 /// Real OS copy-on-write / symlink backend (zero unsafe code).
@@ -1291,34 +2025,32 @@ fn windows_same_refs_volume(src: &Path, dst_parent: &Path) -> bool {
 }
 
 /// Removes a previously created cloned or linked dependency entry inside `worktree_path`.
-/// Never follows a symlink into the original checkout.
+/// Validates every ancestor component without following symlinks and never follows a symlink
+/// into the original checkout or outside the worktree.
 pub fn remove_worktree_dep_entry(worktree_path: &Path, rel: &str) -> std::io::Result<()> {
     let canonical_wt = tamma_core::paths::canonicalize(worktree_path)?;
-    // Reject any relative path with `..` or absolute prefix.
-    let rel_path = Path::new(rel);
-    if rel_path.is_absolute()
-        || rel_path.components().any(|c| {
-            matches!(
-                c,
-                Component::ParentDir | Component::Prefix(_) | Component::RootDir
-            )
-        })
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "unsafe dependency entry path",
-        ));
-    }
-    let target = canonical_wt.join(rel_path);
+    let Some(target) = resolve_contained_path_no_follow(&canonical_wt, rel, false)? else {
+        return Ok(());
+    };
     let meta = match std::fs::symlink_metadata(&target) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
+    // Re-confirm the parent directory is still real and strictly contained inside `canonical_wt`.
+    let parent = target.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory")
+    })?;
+    let real_parent = tamma_core::paths::canonicalize(parent)?;
+    if real_parent != parent || !real_parent.starts_with(&canonical_wt) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to remove entry through escaping ancestor",
+        ));
+    }
     if meta.file_type().is_symlink() {
         #[cfg(windows)]
         {
-            // On Windows, directory symlinks are removed with remove_dir, file symlinks with remove_file.
             if std::fs::remove_dir(&target).is_err() {
                 std::fs::remove_file(&target)?;
             }
@@ -1329,51 +2061,132 @@ pub fn remove_worktree_dep_entry(worktree_path: &Path, rel: &str) -> std::io::Re
         }
     } else if meta.is_dir() {
         let real = tamma_core::paths::canonicalize(&target)?;
-        if !real.starts_with(&canonical_wt) || real == canonical_wt {
+        if real != target || !real.starts_with(&canonical_wt) || real == canonical_wt {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "refusing to delete directory outside worktree",
             ));
         }
-        std::fs::remove_dir_all(&real)?;
+        remove_dir_tree_no_follow(&canonical_wt, &real)?;
     } else {
         std::fs::remove_file(&target)?;
     }
     Ok(())
 }
 
-/// Executes [`SharePlan`]: attempts CoW clone first; if unsupported or failing, falls back to a
-/// read-only link. Logs `deps.share` at level 10 with no paths or package names.
+/// Recursively removes a real directory inside `canonical_root` without following any symlinks.
+fn remove_dir_tree_no_follow(canonical_root: &Path, dir: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "expected real directory during removal",
+        ));
+    }
+    let real = tamma_core::paths::canonicalize(dir)?;
+    if real != dir || !real.starts_with(canonical_root) || real == canonical_root {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to remove directory outside worktree",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = meta.permissions().mode();
+        if mode & 0o700 != 0o700 {
+            let _ = std::fs::set_permissions(&real, std::fs::Permissions::from_mode(mode | 0o700));
+        }
+    }
+    for entry in std::fs::read_dir(&real)? {
+        let entry = entry?;
+        let path = entry.path();
+        let m = std::fs::symlink_metadata(&path)?;
+        if m.file_type().is_symlink() {
+            #[cfg(windows)]
+            {
+                if std::fs::remove_dir(&path).is_err() {
+                    std::fs::remove_file(&path)?;
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                std::fs::remove_file(&path)?;
+            }
+        } else if m.is_dir() {
+            remove_dir_tree_no_follow(canonical_root, &path)?;
+        } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = m.permissions().mode();
+                if mode & 0o200 == 0 {
+                    let _ = std::fs::set_permissions(
+                        &path,
+                        std::fs::Permissions::from_mode(mode | 0o200),
+                    );
+                }
+            }
+            std::fs::remove_file(&path)?;
+        }
+    }
+    std::fs::remove_dir(&real)
+}
+
+/// Executes [`SharePlan`]: attempts CoW clone first; if unsupported or failing:
+/// - when `sandbox_write_confined` is true (verified OS write sandbox prevents writes to the
+///   original checkout), falls back to read-only links (`DepsMode::Linked`);
+/// - when `sandbox_write_confined` is false (unsandboxed child processes), NEVER creates writable
+///   symlinks into the original checkout and instead creates an isolated private copy
+///   (`DepsMode::Cloned`).
+///
+/// Validates all source and destination ancestors without following symlinks and aborts on any
+/// cleanup error. Logs `deps.share` at level 10 with no paths or package names.
 pub fn execute_share(
     plan: &SharePlan,
     worktree_path: &Path,
     backend: &dyn ShareBackend,
+    sandbox_write_confined: bool,
 ) -> std::io::Result<DepsRecord> {
+    let canonical_wt = tamma_core::paths::canonicalize(worktree_path)?;
+    let canonical_project = tamma_core::paths::canonicalize(&plan.project_root)?;
     let mut created: Vec<String> = Vec::new();
     let mut to_provision: Vec<(String, PathBuf, PathBuf)> = Vec::new();
     for rel in &plan.dep_entries {
-        let dst = worktree_path.join(rel);
+        // Validate destination ancestors strictly inside `canonical_wt` without following symlinks.
+        let dst = resolve_contained_path_no_follow(&canonical_wt, rel, true)?.ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid destination")
+        })?;
         // Never overwrite a file or folder already present in the worktree (e.g. git-tracked).
         if std::fs::symlink_metadata(&dst).is_ok() {
             continue;
         }
-        let src = tamma_core::paths::canonicalize(plan.project_root.join(rel))?;
-        if !src.starts_with(&plan.project_root) {
+        // Validate source ancestors strictly inside `canonical_project` without following symlinks.
+        let src =
+            resolve_contained_path_no_follow(&canonical_project, rel, false)?.ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "missing dependency source")
+            })?;
+        let src_meta = std::fs::symlink_metadata(&src)?;
+        if src_meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "dependency source is a symlink",
+            ));
+        }
+        let real_src = tamma_core::paths::canonicalize(&src)?;
+        if real_src != src || !real_src.starts_with(&canonical_project) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "dependency source escapes project root",
             ));
         }
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        to_provision.push((rel.clone(), src, dst));
+        to_provision.push((rel.clone(), real_src, dst));
     }
 
     // 1. Try copy-on-write clone for every entry.
     let mut cloned_ok = !to_provision.is_empty();
     for (rel, src, dst) in &to_provision {
-        let dst_parent = dst.parent().unwrap_or(worktree_path);
+        let dst_parent = dst.parent().unwrap_or(&canonical_wt);
         let support = backend.probe_cow(src, dst_parent);
         if support == CowSupport::Unsupported {
             cloned_ok = false;
@@ -1382,9 +2195,8 @@ pub fn execute_share(
         match backend.cow_clone(support, src, dst) {
             Ok(()) => created.push(rel.clone()),
             Err(_) => {
-                // Remove any partial file/directory left behind by the failed clone before
-                // falling back to read-only links.
-                let _ = remove_worktree_dep_entry(worktree_path, rel);
+                // Fail closed if partial clone cleanup fails.
+                remove_worktree_dep_entry(&canonical_wt, rel)?;
                 cloned_ok = false;
                 break;
             }
@@ -1392,6 +2204,7 @@ pub fn execute_share(
     }
 
     if cloned_ok {
+        let dep_bin_pins = compute_dep_bin_pins(&canonical_wt);
         tracing::info!(
             target: "tamma::deps",
             action_id = DepsAction::Share.action_id(),
@@ -1411,30 +2224,80 @@ pub fn execute_share(
             project_config_escalation: false,
             lockfile_rel: Some(plan.lockfile_rel.clone()),
             lockfile_sha256: Some(plan.lockfile_sha256.clone()),
+            inputs_sha256: Some(plan.inputs_sha256.clone()),
+            plan_digest: None,
+            planned_argv: Vec::new(),
             dep_entries: created,
-            project_root: Some(plan.project_root.clone()),
+            project_root: Some(canonical_project),
             linked_targets: Vec::new(),
+            dep_bin_pins,
             pending_reason: None,
         });
     }
 
-    // Clean up any partial clones before falling back to read-only links.
+    // Clean up any partial clones before fallback; abort on any cleanup failure.
     for rel in created.drain(..) {
-        let _ = remove_worktree_dep_entry(worktree_path, &rel);
+        remove_worktree_dep_entry(&canonical_wt, &rel)?;
     }
 
-    // 2. Fallback: read-only links pointing to the canonical targets in the project checkout.
+    // 2. Fallback when CoW clone is unavailable:
+    //    - Unsandboxed (`!sandbox_write_confined`): isolated private copy (`DepsMode::Cloned`) so
+    //      child processes can NEVER write through symlinks into the original checkout.
+    //    - Sandboxed (`sandbox_write_confined`): read-only links (`DepsMode::Linked`).
+    if !sandbox_write_confined {
+        for (rel, src, dst) in &to_provision {
+            if let Err(e) = backend.private_copy(src, dst) {
+                let _ = remove_worktree_dep_entry(&canonical_wt, rel);
+                for r in &created {
+                    remove_worktree_dep_entry(&canonical_wt, r)?;
+                }
+                return Err(e);
+            }
+            created.push(rel.clone());
+        }
+        let dep_bin_pins = compute_dep_bin_pins(&canonical_wt);
+        tracing::info!(
+            target: "tamma::deps",
+            action_id = DepsAction::Share.action_id(),
+            level = DepsAction::Share.level(),
+            deps = DepsMode::Cloned.as_str(),
+            ecosystem = plan.ecosystem.as_str(),
+            outcome = DepsOutcome::Ready.as_str(),
+            "worktree dependencies shared"
+        );
+        return Ok(DepsRecord {
+            mode: DepsMode::Cloned,
+            ecosystem: plan.ecosystem,
+            outcome: DepsOutcome::Ready,
+            action_id: Some(DepsAction::Share.action_id().to_owned()),
+            action_level: Some(DepsAction::Share.level()),
+            script_packages: 0,
+            project_config_escalation: false,
+            lockfile_rel: Some(plan.lockfile_rel.clone()),
+            lockfile_sha256: Some(plan.lockfile_sha256.clone()),
+            inputs_sha256: Some(plan.inputs_sha256.clone()),
+            plan_digest: None,
+            planned_argv: Vec::new(),
+            dep_entries: created,
+            project_root: Some(canonical_project),
+            linked_targets: Vec::new(),
+            dep_bin_pins,
+            pending_reason: None,
+        });
+    }
+
     let mut linked_targets = Vec::new();
     for (rel, src, dst) in &to_provision {
         if let Err(e) = backend.create_link(src, dst) {
             for r in &created {
-                let _ = remove_worktree_dep_entry(worktree_path, r);
+                remove_worktree_dep_entry(&canonical_wt, r)?;
             }
             return Err(e);
         }
         created.push(rel.clone());
         linked_targets.push(src.clone());
     }
+    let dep_bin_pins = compute_dep_bin_pins(&canonical_wt);
 
     tracing::info!(
         target: "tamma::deps",
@@ -1456,17 +2319,91 @@ pub fn execute_share(
         project_config_escalation: false,
         lockfile_rel: Some(plan.lockfile_rel.clone()),
         lockfile_sha256: Some(plan.lockfile_sha256.clone()),
+        inputs_sha256: Some(plan.inputs_sha256.clone()),
+        plan_digest: None,
+        planned_argv: Vec::new(),
         dep_entries: created,
-        project_root: Some(plan.project_root.clone()),
+        project_root: Some(canonical_project),
         linked_targets,
+        dep_bin_pins,
         pending_reason: None,
     })
 }
 
+/// Computes SHA-256 hashes of dependency binaries (`node_modules/.bin/*`, `.venv/bin/*`,
+/// `.venv/Scripts/*`, `vendor/bundle/bin/*`, `vendor/bundle/ruby/*/bin/*`) inside `worktree_path`.
+/// Used to detect post-provisioning tampering before allowing a dep binary under `test.run` (30).
+pub fn compute_dep_bin_pins(worktree_path: &Path) -> BTreeMap<String, String> {
+    let mut pins = BTreeMap::new();
+    let Ok(canonical_wt) = tamma_core::paths::canonicalize(worktree_path) else {
+        return pins;
+    };
+    let mut bin_dirs = vec![
+        "node_modules/.bin".to_owned(),
+        ".venv/bin".to_owned(),
+        ".venv/Scripts".to_owned(),
+        "vendor/bundle/bin".to_owned(),
+    ];
+    let ruby_dir = canonical_wt.join("vendor/bundle/ruby");
+    if let Ok(entries) = std::fs::read_dir(&ruby_dir) {
+        for e in entries.flatten() {
+            let name = e.file_name();
+            bin_dirs.push(format!("vendor/bundle/ruby/{}/bin", name.to_string_lossy()));
+        }
+    }
+    for rel_dir in bin_dirs {
+        let dir_path = canonical_wt.join(&rel_dir);
+        let Ok(entries) = std::fs::read_dir(&dir_path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.is_empty() || name_str.contains('/') || name_str.contains('\\') {
+                continue;
+            }
+            let entry_path = entry.path();
+            // Hash the target executable's actual bytes (capped at MAX_LOCKFILE_BYTES).
+            let Ok(file) = std::fs::File::open(&entry_path) else {
+                continue;
+            };
+            let Ok(meta) = file.metadata() else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > MAX_LOCKFILE_BYTES {
+                continue;
+            }
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 8192];
+            let mut reader = file.take(MAX_LOCKFILE_BYTES);
+            let mut ok = true;
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => hasher.update(&buf[..n]),
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                let rel_key = format!("{rel_dir}/{name_str}");
+                pins.insert(rel_key, hex::encode(hasher.finalize()));
+            }
+        }
+    }
+    pins
+}
+
 /// Checks whether a project-local config file (`.npmrc`, `.yarnrc`, `.yarnrc.yml`, `bunfig.toml`,
-/// `uv.toml`, `pyproject.toml`, `poetry.toml`, `.bundle/config`, `.pnpmfile.cjs`) sets a custom
-/// registry or script setting, which raises `deps.install.locked` (50) to level 85.
+/// `uv.toml`, `pyproject.toml`, `poetry.toml`, `.bundle/config`, `.pnpmfile.*`, `pnpm-workspace.yaml`,
+/// `.yarn/plugins`, `.yarn/releases`, `setup.py`, `Gemfile`, etc.) sets a custom registry, hook,
+/// plugin, or script setting, which raises `deps.install.locked` (50) to level 85.
 pub fn has_project_registry_or_script_config(worktree_path: &Path, ecosystem: Ecosystem) -> bool {
+    if ecosystem.always_executes_project_code() {
+        return true;
+    }
     match ecosystem {
         Ecosystem::Npm
         | Ecosystem::Pnpm
@@ -1477,14 +2414,13 @@ pub fn has_project_registry_or_script_config(worktree_path: &Path, ecosystem: Ec
                 return true;
             }
             if matches!(ecosystem, Ecosystem::YarnClassic | Ecosystem::YarnBerry)
-                && yarnrc_sets_registry_or_scripts(worktree_path)
+                && (yarnrc_sets_registry_or_scripts(worktree_path)
+                    || std::fs::symlink_metadata(worktree_path.join(".yarn/plugins")).is_ok()
+                    || std::fs::symlink_metadata(worktree_path.join(".yarn/releases")).is_ok())
             {
                 return true;
             }
-            if ecosystem == Ecosystem::Pnpm
-                && (contained_regular_file(worktree_path, ".pnpmfile.cjs").is_some()
-                    || contained_regular_file(worktree_path, "pnpmfile.js").is_some())
-            {
+            if ecosystem == Ecosystem::Pnpm && pnpm_config_sets_hooks_or_registry(worktree_path) {
                 return true;
             }
             if ecosystem == Ecosystem::Bun && bunfig_sets_registry_or_scripts(worktree_path) {
@@ -1492,10 +2428,100 @@ pub fn has_project_registry_or_script_config(worktree_path: &Path, ecosystem: Ec
             }
             false
         }
-        Ecosystem::Uv | Ecosystem::Poetry => python_config_sets_registry(worktree_path),
-        Ecosystem::Bundler => bundler_config_sets_registry(worktree_path),
+        Ecosystem::Uv | Ecosystem::Poetry => {
+            python_config_sets_registry_or_build(worktree_path, ecosystem)
+        }
+        Ecosystem::Bundler => true,
         Ecosystem::Cargo | Ecosystem::Go | Ecosystem::None => false,
     }
+}
+
+fn pnpm_config_sets_hooks_or_registry(root: &Path) -> bool {
+    // Any pnpmfile variant (CJS, MJS, JS) executes arbitrary project JavaScript during install.
+    for file in [
+        ".pnpmfile.cjs",
+        ".pnpmfile.mjs",
+        "pnpmfile.js",
+        "pnpmfile.cjs",
+        "pnpmfile.mjs",
+    ] {
+        if std::fs::symlink_metadata(root.join(file)).is_ok() {
+            return true;
+        }
+    }
+    // pnpm v10+ allows hooks, pnpmfile path, built-dep allowlists, configDependencies, and
+    // registry/script settings inside `pnpm-workspace.yaml`.
+    if std::fs::symlink_metadata(root.join("pnpm-workspace.yaml")).is_ok() {
+        let Some(bytes) = read_contained_file(root, "pnpm-workspace.yaml", MAX_CONFIG_BYTES) else {
+            return true; // fail closed on symlink or unreadable file
+        };
+        let Ok(val) = serde_yaml_ng::from_slice::<serde_yaml_ng::Value>(&bytes) else {
+            return true; // fail closed on unparseable YAML
+        };
+        if let Some(map) = val.as_mapping() {
+            for (k, _) in map {
+                let Some(key) = k.as_str() else {
+                    return true;
+                };
+                let lower = key.to_ascii_lowercase();
+                if lower == "registry"
+                    || lower.ends_with(":registry")
+                    || matches!(
+                        lower.as_str(),
+                        "pnpmfile"
+                            | "ignorepnpmfile"
+                            | "ignore-pnpmfile"
+                            | "hooks"
+                            | "onlybuiltdependencies"
+                            | "only-built-dependencies"
+                            | "neverbuiltdependencies"
+                            | "never-built-dependencies"
+                            | "ignoredbuiltdependencies"
+                            | "ignored-built-dependencies"
+                            | "allowbuilds"
+                            | "allow-builds"
+                            | "configdependencies"
+                            | "config-dependencies"
+                            | "patcheddependencies"
+                            | "patched-dependencies"
+                            | "npmregistryserver"
+                            | "scriptshell"
+                            | "script-shell"
+                            | "enableprepostscripts"
+                            | "enable-pre-post-scripts"
+                            | "ignorescripts"
+                            | "ignore-scripts"
+                            | "shell"
+                            | "nodeoptions"
+                            | "node-options"
+                            | "cafile"
+                            | "proxy"
+                            | "httpsproxy"
+                            | "https-proxy"
+                    )
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    // Also check `package.json` `pnpm` settings that enable builds, hooks, or configDependencies.
+    if let Some(pkg) = read_package_json(root) {
+        if let Some(pnpm) = pkg.get("pnpm").and_then(serde_json::Value::as_object) {
+            for key in [
+                "hooks",
+                "onlyBuiltDependencies",
+                "allowBuilds",
+                "configDependencies",
+                "patchedDependencies",
+            ] {
+                if pnpm.contains_key(key) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn npmrc_sets_registry_or_scripts(root: &Path) -> bool {
@@ -1627,7 +2653,16 @@ fn bunfig_sets_registry_or_scripts(root: &Path) -> bool {
     false
 }
 
-fn python_config_sets_registry(root: &Path) -> bool {
+fn python_config_sets_registry_or_build(root: &Path, ecosystem: Ecosystem) -> bool {
+    if std::fs::symlink_metadata(root.join("setup.py")).is_ok() {
+        return true;
+    }
+    if ecosystem == Ecosystem::Poetry
+        && (std::fs::symlink_metadata(root.join("build.py")).is_ok()
+            || std::fs::symlink_metadata(root.join("setup.cfg")).is_ok())
+    {
+        return true;
+    }
     for rel in ["uv.toml", "poetry.toml"] {
         if std::fs::symlink_metadata(root.join(rel)).is_ok() {
             let Some(bytes) = read_contained_file(root, rel, MAX_CONFIG_BYTES) else {
@@ -1640,6 +2675,7 @@ fn python_config_sets_registry(root: &Path) -> bool {
                 if tbl.contains_key("index-url")
                     || tbl.contains_key("extra-index-url")
                     || tbl.contains_key("index")
+                    || tbl.contains_key("find-links")
                     || tbl.contains_key("repositories")
                 {
                     return true;
@@ -1648,42 +2684,35 @@ fn python_config_sets_registry(root: &Path) -> bool {
         }
     }
     if let Some(bytes) = read_contained_file(root, "pyproject.toml", MAX_CONFIG_BYTES) {
-        if let Ok(val) = toml::from_str::<toml::Value>(&String::from_utf8_lossy(&bytes)) {
-            if let Some(uv) = val
-                .get("tool")
-                .and_then(|t| t.get("uv"))
-                .and_then(toml::Value::as_table)
+        let Ok(val) = toml::from_str::<toml::Value>(&String::from_utf8_lossy(&bytes)) else {
+            return true;
+        };
+        if let Some(uv) = val
+            .get("tool")
+            .and_then(|t| t.get("uv"))
+            .and_then(toml::Value::as_table)
+        {
+            if uv.contains_key("index-url")
+                || uv.contains_key("extra-index-url")
+                || uv.contains_key("index")
+                || uv.contains_key("find-links")
             {
-                if uv.contains_key("index-url")
-                    || uv.contains_key("extra-index-url")
-                    || uv.contains_key("index")
-                {
-                    return true;
-                }
-            }
-            if let Some(poetry) = val
-                .get("tool")
-                .and_then(|t| t.get("poetry"))
-                .and_then(toml::Value::as_table)
-            {
-                if poetry.contains_key("source") {
-                    return true;
-                }
+                return true;
             }
         }
+        if let Some(poetry) = val
+            .get("tool")
+            .and_then(|t| t.get("poetry"))
+            .and_then(toml::Value::as_table)
+        {
+            if poetry.contains_key("source") || poetry.contains_key("build") {
+                return true;
+            }
+        }
+    } else if std::fs::symlink_metadata(root.join("pyproject.toml")).is_ok() {
+        return true;
     }
     false
-}
-
-fn bundler_config_sets_registry(root: &Path) -> bool {
-    if std::fs::symlink_metadata(root.join(".bundle/config")).is_err() {
-        return false;
-    }
-    let Some(bytes) = read_contained_file(root, ".bundle/config", MAX_CONFIG_BYTES) else {
-        return true;
-    };
-    let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
-    text.contains("bundle_mirror__") || text.contains("mirror.")
 }
 
 /// Counts how many packages in the lockfile (or manifest) require install scripts or native builds.
@@ -1950,6 +2979,156 @@ fn count_bundler_git_or_native(root: &Path, lockfile_rel: &str) -> Option<usize>
     Some(count)
 }
 
+/// Computes a canonical SHA-256 over ALL files that determine how dependencies are planned or
+/// installed for `ecosystem`: the lockfile, manifest, and every ecosystem config/hook/plugin file.
+/// Returns `None` (fail closed) if a present watched file is a symlink or unreadable.
+pub fn compute_inputs_sha256(
+    worktree_path: &Path,
+    ecosystem: Ecosystem,
+    lockfile_rel: Option<&str>,
+) -> Option<String> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"tamma-deps-inputs/v1\0");
+    hasher.update(ecosystem.as_str().as_bytes());
+    hasher.update(b"\0");
+
+    let mut files: Vec<&str> = Vec::new();
+    if let Some(l) = lockfile_rel {
+        files.push(l);
+    }
+    if let Some(m) = ecosystem.manifest_file() {
+        files.push(m);
+    }
+    match ecosystem {
+        Ecosystem::Npm
+        | Ecosystem::Pnpm
+        | Ecosystem::YarnClassic
+        | Ecosystem::YarnBerry
+        | Ecosystem::Bun => {
+            files.extend_from_slice(&[
+                ".npmrc",
+                ".yarnrc",
+                ".yarnrc.yml",
+                ".pnpmfile.cjs",
+                ".pnpmfile.mjs",
+                "pnpmfile.js",
+                "pnpmfile.cjs",
+                "pnpmfile.mjs",
+                "pnpm-workspace.yaml",
+                "bunfig.toml",
+            ]);
+        }
+        Ecosystem::Uv | Ecosystem::Poetry => {
+            files.extend_from_slice(&[
+                "uv.toml",
+                "poetry.toml",
+                "setup.py",
+                "setup.cfg",
+                "build.py",
+            ]);
+        }
+        Ecosystem::Bundler => {
+            files.extend_from_slice(&[".bundle/config"]);
+        }
+        Ecosystem::Cargo | Ecosystem::Go | Ecosystem::None => {}
+    }
+    files.sort_unstable();
+    files.dedup();
+
+    for rel in files {
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        let full = worktree_path.join(rel);
+        match std::fs::symlink_metadata(&full) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                hasher.update(b"ABSENT\0");
+            }
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return None; // fail closed on symlinked or non-regular watched input
+                }
+                let max = if Some(rel) == lockfile_rel {
+                    MAX_LOCKFILE_BYTES
+                } else {
+                    MAX_CONFIG_BYTES
+                };
+                let bytes = read_contained_file(worktree_path, rel, max)?;
+                hasher.update(b"PRESENT:");
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(b":");
+                hasher.update(&bytes);
+                hasher.update(b"\0");
+            }
+            Err(_) => return None,
+        }
+    }
+
+    // For Yarn ecosystems, also bind `.yarn/plugins` and `.yarn/releases` directory presence/contents.
+    if matches!(ecosystem, Ecosystem::YarnClassic | Ecosystem::YarnBerry) {
+        for dir_rel in [".yarn/plugins", ".yarn/releases"] {
+            hasher.update(dir_rel.as_bytes());
+            hasher.update(b"\0");
+            let full = worktree_path.join(dir_rel);
+            match std::fs::symlink_metadata(&full) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    hasher.update(b"ABSENT\0");
+                }
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return None;
+                    }
+                    hasher.update(b"DIR\0");
+                    let mut names: Vec<String> = std::fs::read_dir(&full)
+                        .ok()?
+                        .flatten()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect();
+                    names.sort();
+                    for n in names {
+                        hasher.update(n.as_bytes());
+                        hasher.update(b"\0");
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    Some(hex::encode(hasher.finalize()))
+}
+
+/// Computes the cryptographic digest binding an entire [`DepsInstallPlan`] (ecosystem, action,
+/// level, exact argv, script count, config escalation, mode, and `inputs_sha256`).
+pub fn compute_plan_digest(
+    ecosystem: Ecosystem,
+    action: DepsAction,
+    argv: &[String],
+    script_packages: usize,
+    project_config_escalation: bool,
+    mode_after_install: DepsMode,
+    inputs_sha256: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"tamma-deps-plan/v1\0");
+    hasher.update(ecosystem.as_str().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(action.action_id().as_bytes());
+    hasher.update(b"\0");
+    hasher.update([action.level()]);
+    hasher.update(b"\0");
+    hasher.update((argv.len() as u64).to_le_bytes());
+    for arg in argv {
+        hasher.update(arg.as_bytes());
+        hasher.update(b"\0");
+    }
+    hasher.update((script_packages as u64).to_le_bytes());
+    hasher.update([u8::from(project_config_escalation)]);
+    hasher.update(mode_after_install.as_str().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(inputs_sha256.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
 /// Planned dependency install when a worktree cannot share the original checkout's dependencies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DepsInstallPlan {
@@ -1958,6 +3137,8 @@ pub struct DepsInstallPlan {
     pub argv: Vec<String>,
     pub lockfile_rel: String,
     pub lockfile_sha256: String,
+    pub inputs_sha256: String,
+    pub plan_digest: String,
     pub script_packages: usize,
     pub project_config_escalation: bool,
     pub mode_after_install: DepsMode,
@@ -1968,8 +3149,10 @@ pub struct DepsInstallPlan {
 /// Levels:
 /// - `deps.change` (85): the worktree added or upgraded dependencies (manifest/lockfile diff).
 /// - `deps.install.scripts` (85): lockfile marks packages needing scripts/builds, lockfile is
-///   unparseable (fail closed), or project config (`.npmrc`/`.yarnrc`/...) sets a registry/script.
-/// - `deps.install.locked` (50): frozen install with scripts off, user/default registry only.
+///   unparseable (fail closed), ecosystem executes its manifest as code (e.g. Bundler `Gemfile`),
+///   or project config (`.npmrc`/`.yarnrc`/`.pnpmfile.*`/`pnpm-workspace.yaml`/...) sets a
+///   registry, hook, or script setting.
+/// - `deps.install.locked` (50): frozen install with scripts and hooks off, user/default registry only.
 pub fn plan_install(
     git: &Git,
     worktree_path: &Path,
@@ -1984,6 +3167,7 @@ pub fn plan_install(
     }
     let lockfile_rel = det.lockfile_rel?;
     let lockfile_sha256 = sha256_file(worktree_path, &lockfile_rel)?;
+    let inputs_sha256 = compute_inputs_sha256(worktree_path, det.ecosystem, Some(&lockfile_rel))?;
 
     let changed_in_worktree = mid_run_change
         || worktree_has_manifest_or_lockfile_diff(
@@ -2006,7 +3190,8 @@ pub fn plan_install(
         None => (0, true),
     };
 
-    let needs_scripts = script_packages > 0 || parse_failed;
+    let needs_scripts =
+        script_packages > 0 || parse_failed || det.ecosystem.always_executes_project_code();
     let action = if changed_in_worktree {
         DepsAction::Change
     } else if needs_scripts || project_config_escalation {
@@ -2018,13 +3203,24 @@ pub fn plan_install(
     let argv = if needs_scripts {
         det.ecosystem.scripts_install_argv()?
     } else {
-        det.ecosystem.locked_install_argv()?
+        det.ecosystem
+            .locked_install_argv()
+            .or_else(|| det.ecosystem.scripts_install_argv())?
     };
     let mode_after_install = if needs_scripts {
         DepsMode::InstalledScripts
     } else {
         DepsMode::Installed
     };
+    let plan_digest = compute_plan_digest(
+        det.ecosystem,
+        action,
+        &argv,
+        script_packages,
+        project_config_escalation,
+        mode_after_install,
+        &inputs_sha256,
+    );
 
     Some(DepsInstallPlan {
         ecosystem: det.ecosystem,
@@ -2032,6 +3228,8 @@ pub fn plan_install(
         argv,
         lockfile_rel,
         lockfile_sha256,
+        inputs_sha256,
+        plan_digest,
         script_packages,
         project_config_escalation,
         mode_after_install,
@@ -2197,14 +3395,23 @@ pub fn build_install_env(
     env
 }
 
+/// Callback checking whether `action_id` is automatically allowed under the active policy.
+pub type DepsPolicyAllows = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// Configuration hooks for dependency provisioning on a [`crate::Workspace`].
 #[derive(Clone)]
 pub struct DepsHooks {
     pub runtime_probe: Arc<dyn RuntimeProbe>,
     pub share_backend: Arc<dyn ShareBackend>,
-    /// Returns the current automation dial (`0..=100`). When `None`, installs stay `Pending`
-    /// until explicitly triggered after approval.
-    pub dial_lookup: Option<Arc<dyn Fn() -> u8 + Send + Sync>>,
+    /// Policy resolver callback returning whether `action_id` (`deps.install.locked`,
+    /// `deps.install.scripts`, `deps.change`) is automatically allowed under the active policy
+    /// (honoring global dial, per-action overrides, per-group overrides, tutorial gate, and
+    /// always-escalate floors). When `None`, installs stay `Pending` until explicitly approved.
+    pub policy_allows: Option<DepsPolicyAllows>,
+    /// True ONLY when an OS-enforced filesystem write sandbox prevents child processes from
+    /// writing through symlinks into the original checkout. Default is `false`, so unsandboxed
+    /// runs never fall back to writable symlinks (they use CoW clone or an isolated private copy).
+    pub sandbox_write_confined: bool,
 }
 
 impl std::fmt::Debug for DepsHooks {
@@ -2212,7 +3419,8 @@ impl std::fmt::Debug for DepsHooks {
         f.debug_struct("DepsHooks")
             .field("runtime_probe", &self.runtime_probe)
             .field("share_backend", &self.share_backend)
-            .field("has_dial_lookup", &self.dial_lookup.is_some())
+            .field("has_policy_allows", &self.policy_allows.is_some())
+            .field("sandbox_write_confined", &self.sandbox_write_confined)
             .finish()
     }
 }
@@ -2222,9 +3430,20 @@ impl Default for DepsHooks {
         Self {
             runtime_probe: Arc::new(SystemRuntimeProbe),
             share_backend: Arc::new(SystemShareBackend),
-            dial_lookup: None,
+            policy_allows: None,
+            sandbox_write_confined: false,
         }
     }
+}
+
+/// Outcome of executing an approved or auto-allowed dependency install against an expected plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DepsInstallRun {
+    /// The verified plan ran to completion (check `record.outcome`: `Ready` or `Failed`).
+    Completed(DepsRecord),
+    /// Live files changed since the plan was approved/computed, so execution was refused and the
+    /// worktree record was updated to the new pending plan (caller must re-check/re-ask).
+    PlanChanged(DepsRecord),
 }
 
 /// Outcome of re-checking a worktree's lockfile at the start of a step.

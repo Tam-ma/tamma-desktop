@@ -37,9 +37,10 @@ use std::sync::{Mutex, OnceLock};
 pub use attribution::{Attribution, AttributionStatus};
 pub use checkpoint::{IncomingBoundary, IntegrationMode, Snapshot, TurnCheckpoint};
 pub use deps::{
-    CowSupport, DepsAction, DepsEventSummary, DepsHooks, DepsInstallPlan, DepsMode, DepsOutcome,
-    DepsRecheck, DepsRecord, DetectedProject, Ecosystem, MatchEvaluation, NoMatchReason,
-    RuntimeIdentity, RuntimeProbe, ShareBackend, SharePlan, SystemRuntimeProbe, SystemShareBackend,
+    CowSupport, DepsAction, DepsEventSummary, DepsHooks, DepsInstallPlan, DepsInstallRun, DepsMode,
+    DepsOutcome, DepsRecheck, DepsRecord, DetectedProject, Ecosystem, MatchEvaluation,
+    NoMatchReason, RuntimeIdentity, RuntimeProbe, ShareBackend, SharePlan, SystemRuntimeProbe,
+    SystemShareBackend,
 };
 pub use diff::{DiffCursor, DiffPage, DiffRequest, FileDiff, Hunk, RowKind};
 pub use error::{GitError, RestoreRefusal, Result};

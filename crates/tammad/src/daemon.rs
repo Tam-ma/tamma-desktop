@@ -792,13 +792,18 @@ fn install_worktree_setup(
     workflows: Option<&Arc<tamma_workflows::Workflows>>,
     store: &Store,
 ) {
-    let dial_lookup = workflows.map(|wf| {
+    let policy_allows = workflows.map(|wf| {
         let wf = Arc::downgrade(wf);
-        Arc::new(move || wf.upgrade().map_or(0, |w| w.effective_dial()))
-            as Arc<dyn Fn() -> u8 + Send + Sync>
+        Arc::new(move |action_id: &str| {
+            wf.upgrade()
+                .is_some_and(|w| w.action_auto_allowed(action_id))
+        }) as Arc<dyn Fn(&str) -> bool + Send + Sync>
     });
     ws.set_deps_hooks(tamma_git::DepsHooks {
-        dial_lookup,
+        policy_allows,
+        // Keep `sandbox_write_confined = false` until every workflow/test runner executes inside
+        // a verified OS write sandbox preventing writes through symlinks into the original checkout.
+        sandbox_write_confined: false,
         ..tamma_git::DepsHooks::default()
     });
     let threads = Arc::downgrade(threads);
