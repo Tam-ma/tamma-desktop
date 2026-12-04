@@ -1535,8 +1535,8 @@ fn headless_clean_fixture_passes_saves_artifacts_outside_repo_and_feeds_review()
         shots.len()
     );
     let artifacts_dir = wf.visual_verify_artifacts_dir(&id);
-    let canon_artifacts = std::fs::canonicalize(&artifacts_dir).unwrap();
-    let canon_repo = std::fs::canonicalize(&repo).unwrap();
+    let canon_artifacts = tamma_core::paths::canonicalize(&artifacts_dir).unwrap();
+    let canon_repo = tamma_core::paths::canonicalize(&repo).unwrap();
     assert!(
         !canon_artifacts.starts_with(&canon_repo),
         "artifacts must never live inside the project repo"

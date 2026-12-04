@@ -10,8 +10,8 @@
 //! * the checkout's git folder and common git folder are the ones recorded when the agent's
 //!   checkout was made ([`RepoState`]); without a record, the plain layout: `<checkout>/.git` a
 //!   real folder, or a linked worktree of the original checkout;
-//! * no [`guarded`] setting is in the repository's or the worktree's own settings, unless the
-//!   record holds the same values (the person's own setup, from before the agent's run).
+//! * repository and worktree transport settings match the recorded setup, and other
+//!   [`guarded`] settings use only recorded values.
 //!
 //! Anything else fails (fail closed). The git it returns starts every command with
 //! [`SAFE_OPTIONS`] and every filter driver switched off. The person's own global and system
@@ -35,6 +35,9 @@ use crate::runner::{split_nul, Git};
 /// checkout's own settings by [`guard`], and for a `git://` push URL by
 /// [`crate::hygiene::push_target`].
 pub const SAFE_OPTIONS: &[&str] = &[
+    "--no-replace-objects",
+    "-c",
+    "core.useReplaceRefs=false",
     "-c",
     "protocol.allow=never",
     "-c",
@@ -70,13 +73,33 @@ pub struct RepoState {
     pub settings: BTreeMap<String, Vec<String>>,
 }
 
-/// Whether `key` (as `git config --list` prints it) names a program git may start, or changes
-/// which repository, worktree or settings git uses.
+/// Settings where removing a value can also change which endpoint Git reaches.
+fn transport_setting(key: &str) -> bool {
+    let (section, rest) = key.split_once('.').unwrap_or_default();
+    let (name, has_sub) = rest
+        .rsplit_once('.')
+        .map_or((rest, false), |(_, name)| (name, true));
+    match section {
+        "remote" => has_sub && matches!(name, "url" | "pushurl" | "proxy"),
+        "branch" => has_sub && name == "remote",
+        "http" => matches!(name, "proxy" | "sslverify" | "extraheader"),
+        "protocol" => key == "protocol.version",
+        "ssh" => key == "ssh.variant",
+        "url" => has_sub && matches!(name, "insteadof" | "pushinsteadof"),
+        _ => false,
+    }
+}
+
+/// Whether `key` (as `git config --list` prints it) controls program execution,
+/// repository layout, or the settings and endpoints used for transport.
 pub fn guarded(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
     let section = key.split('.').next().unwrap_or_default();
     let name = key.rsplit('.').next().unwrap_or_default();
     let has_sub = key.matches('.').count() >= 2;
+    if transport_setting(&key) {
+        return true;
+    }
     match section {
         "core" => matches!(
             name,
@@ -98,8 +121,6 @@ pub fn guarded(key: &str) -> bool {
         "merge" => has_sub && name == "driver",
         "uploadpack" => name == "packobjectshook",
         "gc" => name == "recentobjectshook",
-        // Rewrites the URL git talks to (`ls-remote` and `push` could reach different places).
-        "url" => has_sub && matches!(name, "insteadof" | "pushinsteadof"),
         // Hooks named in settings (newer git): not covered by `core.hooksPath`.
         "hook" => true,
         "trailer" => has_sub && matches!(name, "command" | "cmd"),
@@ -157,8 +178,10 @@ fn own_settings(git: &Git, checkout: &Path) -> Result<BTreeMap<String, Vec<Strin
         let entry = String::from_utf8_lossy(entry);
         let (key, value) = entry.split_once('\n').unwrap_or((&entry, ""));
         if matches!(scope, b"local" | b"worktree") && guarded(key) && !harmless(key, value) {
+            // Git normalizes the section and variable, but subsection names
+            // such as remotes and HTTP URL paths can be case-sensitive.
             settings
-                .entry(key.to_ascii_lowercase())
+                .entry(key.to_owned())
                 .or_default()
                 .push(value.to_owned());
         }
@@ -257,14 +280,31 @@ pub fn guard(
             }
         }
     }
+    // Inspect metadata only. Anything other than an absent or empty regular file
+    // could change the ancestry traversed by the commit and push checks.
+    let grafts = common_dir.join("info/grafts");
+    match std::fs::symlink_metadata(grafts) {
+        Ok(meta) if meta.is_file() && meta.len() == 0 => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        _ => {
+            return Err(GitError::Conflict(
+                "git grafts could affect repository history".into(),
+            ))
+        }
+    }
     let empty = BTreeMap::new();
     let allowed = recorded.map_or(&empty, |r| &r.settings);
-    for (key, values) in own_settings(git, checkout)? {
-        if allowed.get(&key) != Some(&values) {
-            return Err(GitError::Conflict(
-                "the checkout's own git settings name a program to run".into(),
-            ));
-        }
+    let settings = own_settings(git, checkout)?;
+    if settings
+        .iter()
+        .any(|(key, values)| allowed.get(key) != Some(values))
+        || allowed
+            .keys()
+            .any(|key| transport_setting(key) && !settings.contains_key(key))
+    {
+        return Err(GitError::Conflict(
+            "the checkout's protected git settings differ from the approved setup".into(),
+        ));
     }
     let filters = filters_off(git, checkout)?;
     Ok(git.with_defaults(SAFE_OPTIONS.iter().map(|s| s.to_string()).chain(filters)))
@@ -295,6 +335,18 @@ mod tests {
             "push.gpgSign",
             "remote.origin.uploadpack",
             "remote.origin.receivepack",
+            "remote.origin.url",
+            "remote.origin.pushurl",
+            "remote.origin.proxy",
+            "branch.main.remote",
+            "http.proxy",
+            "http.https://example.invalid.proxy",
+            "http.sslVerify",
+            "http.https://example.invalid.sslVerify",
+            "http.extraHeader",
+            "http.https://example.invalid.extraHeader",
+            "protocol.version",
+            "ssh.variant",
             "core.gitProxy",
             "protocol.ext.allow",
             "protocol.allow",
@@ -315,13 +367,11 @@ mod tests {
         }
         for k in [
             "user.name",
-            "remote.origin.url",
             "remote.origin.fetch",
             "core.bare",
             "core.filemode",
             "diff.renames",
             "merge.ff",
-            "branch.main.remote",
             "gc.auto",
             "url.https://x.example/.other",
         ] {
