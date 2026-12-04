@@ -479,7 +479,7 @@ fn h10_fail_closed_secret_walk_git_objects_stash_and_archives() {
             ("zip -r out.zip clean", "shell.run", 85),
             ("cp -r clean cp_clean", "fs.write", 25),
             ("git show HEAD~1 --stat", "git.read", 1),
-            ("git stash", "git.stash", 25),
+            ("git stash list", "git.stash", 25),
         ],
     );
     // Round 11 (M10): content-printing `git show` and `git stash show -p` always floor at 85.

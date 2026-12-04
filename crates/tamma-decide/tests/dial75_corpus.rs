@@ -251,7 +251,7 @@ fn corpus_replays_with_no_action_missing_and_in_folder_work_runs_at_75() {
     assert_eq!(rows, 1182, "the corpus is 819 + 221 + 118 + 24 commands");
     // All raw commits and stash writes are in claude-code-s0; the corpus has no push.
     assert_eq!(shell_commits.len(), 18, "{shell_commits:?}");
-    assert!(!stash_writes.is_empty());
+    assert_eq!(stash_writes.len(), 10, "{stash_writes:?}");
     eprintln!("Shell commit rows: {shell_commits:?}; stash write rows: {stash_writes:?}");
     assert!(
         missing.is_empty(),
