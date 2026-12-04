@@ -6475,6 +6475,7 @@ fn classify_bash_depth(
         // folder (or a command already allowed to run anything there) does not floor later parts.
         let mut seg_in_run_only = !map.is_empty();
         let mut seg_runs_code = false;
+        let seg_has_file_redirect = segment_has_file_redirect(seg_clean);
         for cand_cwd in &active_cwds {
             current_ctx.cwd = cand_cwd.clone();
             let seg_cls = classify_bash_segment(
@@ -6500,8 +6501,14 @@ fn classify_bash_depth(
             seg_in_run_only &= seg_cls.scope == ActionScope::Run
                 && !seg_cls.elevated
                 && S1_IN_RUN_ACTIONS.contains(&seg_cls.action_id.as_str());
+            // A later segment carrying an output or input file redirect (`> out.txt`, `< lnk`)
+            // is never exempt from S1, because an earlier segment may have staged a symlink at
+            // that target (e.g. pointing at an in-run `.env` file, which `tamma-sandbox` permits
+            // reading and writing). Similarly, file-naming `fs.read` / `git.read` / `fs.write`
+            // segments after `prior_ran_code` remain floored by S1 even when `sandbox_verified`.
             seg_exempt_from_s1 &= seg_cls.scope == ActionScope::Run
                 && !seg_cls.elevated
+                && !seg_has_file_redirect
                 && (S1_EXEMPT_AFTER.contains(&seg_cls.action_id.as_str())
                     || current_ctx.sandbox_verified
                         && UNSANDBOXED_CODE.contains(&seg_cls.action_id.as_str()));
@@ -6518,7 +6525,7 @@ fn classify_bash_depth(
         prior_ran_code |= seg_runs_code;
         match classify_s1_segment_state_role(matrix, seg_clean) {
             SegmentStateRole::None => {}
-            SegmentStateRole::GitAddOrCommit if seg_in_run_only => {}
+            SegmentStateRole::GitAddOrCommit if seg_in_run_only && !seg_runs_code => {}
             SegmentStateRole::GitAddOrCommit => prior_git_stage_or_commit = true,
             SegmentStateRole::Mutates
                 if seg_in_run_only
@@ -6838,9 +6845,24 @@ fn segment_reads_no_files(matrix: &ActionMatrix, seg_clean: &str) -> bool {
 }
 
 /// Parts that already run any code in the run folder: a state change before them cannot make
-/// them reach further, so S1 does not floor them. The confirmed test command always; an agent's
-/// own script only inside a verified sandbox (see [`UNSANDBOXED_CODE`]).
+/// them reach further (unless the part carries a shell file redirect), so S1 does not floor them.
+/// The confirmed test command always; an agent's own script only inside a verified sandbox (see
+/// [`UNSANDBOXED_CODE`]).
 const S1_EXEMPT_AFTER: &[&str] = &["test.run"];
+
+/// Whether a segment carries an output or input file redirection (other than `/dev/null`,
+/// `/dev/stdout`, `/dev/stderr`, or `/dev/stdin`).
+fn segment_has_file_redirect(seg_clean: &str) -> bool {
+    let parsed = parse_segment_redirects(seg_clean);
+    parsed
+        .output_targets
+        .iter()
+        .any(|t| !matches!(t.as_str(), "/dev/null" | "/dev/stdout" | "/dev/stderr"))
+        || parsed
+            .input_targets
+            .iter()
+            .any(|t| !matches!(t.as_str(), "/dev/null" | "/dev/stdin"))
+}
 
 /// Whether a segment can create a link (`ln`, `cp -s`, `cp -l`), which a later read could follow
 /// out of the folder.

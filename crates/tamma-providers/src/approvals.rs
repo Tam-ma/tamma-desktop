@@ -210,7 +210,7 @@ impl ReadPolicy {
         }
         .with_read_roots(readable_roots.clone())
         .with_test_commands(self.commands.clone())
-        .with_sandbox_verified(self.sandbox_verified);
+        .with_sandbox_verified(self.effective_sandbox_verified(req));
 
         let mut shape_parts: Vec<PartDecision> = Vec::new();
         let (entry, mut abstract_view) = match req.tool_name.as_str() {
@@ -430,7 +430,13 @@ impl ReadPolicy {
             "Bash" | "shell" => {
                 let command = req.input["command"].as_str().unwrap_or("");
                 let (cls, foreign_revision) = match (&canonical_root, &validated_cwd) {
-                    (Some(r), Some(cwd)) => self.shell_decision(r, cwd, command, posix_shell(req)),
+                    (Some(r), Some(cwd)) => self.shell_decision(
+                        r,
+                        cwd,
+                        command,
+                        posix_shell(req),
+                        self.effective_sandbox_verified(req),
+                    ),
                     _ => (self.classify_shell(&match_ctx, command), false),
                 };
                 shape_parts = cls.part_decisions.clone();
@@ -527,7 +533,12 @@ impl ReadPolicy {
             })
             .flatten();
         // 5i: the environment access floor rides next to the action and only ever raises it.
-        let floor = crate::env_access::floor_entry(root, req, &self.floor_roots(root, req));
+        let floor = crate::env_access::floor_entry(
+            root,
+            req,
+            &self.floor_roots(root, req),
+            self.effective_sandbox_verified(req),
+        );
         let outside = self.outside_project(root, req);
         let effective_level = entry.level.map_or(ALWAYS_HUMAN, |level| {
             level
@@ -629,9 +640,21 @@ impl ReadPolicy {
     /// dial, or refuses it: Tamma's data, paths Tamma can't resolve, a guarded environment.
     /// A step with no person to ask (a Tamma AI step) leaves such a request out.
     pub fn floor_holds(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
-        crate::env_access::floor_entry(root, req, &self.floor_roots(root, req)).is_some_and(|f| {
+        crate::env_access::floor_entry(
+            root,
+            req,
+            &self.floor_roots(root, req),
+            self.effective_sandbox_verified(req),
+        )
+        .is_some_and(|f| {
             f.refused || f.is_always_human() || f.level.is_none_or(|level| level > self.dial)
         })
+    }
+
+    /// True when the turn's shell runs inside a verified OS sandbox (#316) and this request
+    /// did not ask to disable or widen it.
+    fn effective_sandbox_verified(&self, req: &ApprovalRequest) -> bool {
+        self.sandbox_verified && !shell_forces_human(req)
     }
 
     /// Path and command bounds, independent of the human or policy granting approval.
@@ -730,7 +753,13 @@ impl ReadPolicy {
                 {
                     return ScopeKind::OutOfScope;
                 }
-                let (cls, foreign_revision) = self.shell_decision(&root, &cwd, command, true);
+                let (cls, foreign_revision) = self.shell_decision(
+                    &root,
+                    &cwd,
+                    command,
+                    true,
+                    self.effective_sandbox_verified(req),
+                );
                 if foreign_revision || !shell_stays_in_folder(&cls) {
                     ScopeKind::OutOfScope
                 } else if shell_reads_only(&cls) {
@@ -803,13 +832,14 @@ impl ReadPolicy {
         cwd: &Path,
         command: &str,
         roots: &[PathBuf],
+        sandbox_verified: bool,
     ) -> MatchContext {
         let scratch = self.scratch();
         let mut ctx = MatchContext::for_run(root)
             .with_cwd(cwd)
             .with_read_roots(roots.iter().cloned())
             .with_test_commands(self.confirmed_commands(root))
-            .with_sandbox_verified(self.sandbox_verified);
+            .with_sandbox_verified(sandbox_verified);
         if let Some(s) = &scratch {
             ctx = ctx.with_scratch_root(s);
         }
@@ -954,9 +984,10 @@ impl ReadPolicy {
         cwd: &Path,
         command: &str,
         posix: bool,
+        sandbox_verified: bool,
     ) -> (Classification, bool) {
         let roots = self.readable_roots(root);
-        let ctx = self.shell_context(root, cwd, command, &roots);
+        let ctx = self.shell_context(root, cwd, command, &roots, sandbox_verified);
         let cls = self.classify_shell(&ctx, command);
         let out = ambiguous_backslash(&without_data_heredocs(command))
             || self.git_out_of_scope(root, cwd, command, &roots);
@@ -4891,9 +4922,9 @@ mod tests {
             sandbox_verified: true,
             ..without.clone()
         };
-        // The action drops from 85 to 40 with the flag. #315's floor still asks about inline
-        // code at every dial (it can't read what the code opens) until that floor moves onto
-        // the command map's normalizer, so neither runs yet.
+        // The action drops from 85 to 40 with the flag. With `sandbox_verified: true`, the
+        // state-root floor trusts the OS sandbox (#316) for opaque inline code so it runs at
+        // dial 75; without the flag, both the matcher (85) and the floor (101) ask.
         for command in [r#"python3 -c "print(1)""#, r#"node -e "console.log(1)""#] {
             let req = bash(command, Some(root.path()));
             let level = |p: &ReadPolicy| {
@@ -4905,7 +4936,7 @@ mod tests {
             assert_eq!(level(&without), Some(85), "{command}");
             assert_eq!(level(&with), Some(40), "{command}");
             assert!(!without.allows(Some(root.path()), &req), "{command}");
-            assert!(!with.allows(Some(root.path()), &req), "{command}");
+            assert!(with.allows(Some(root.path()), &req), "{command}");
         }
         // The flag never opens what asks for another reason.
         let outside = bash(r#"python3 -c "print(1)" > /etc/x"#, Some(root.path()));
