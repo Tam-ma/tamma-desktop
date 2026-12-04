@@ -507,7 +507,9 @@ fn safe_filters_named_with_env(
     };
     let line = |args: &[&str]| -> Option<Option<std::path::PathBuf>> {
         let (code, out) = safe_git_output_with_env(cwd, args, &[0, 1], raw_env)?;
-        let text = String::from_utf8_lossy(&out).trim().to_owned();
+        let text = String::from_utf8_lossy(&out)
+            .trim_end_matches(['\r', '\n'])
+            .to_owned();
         Some((code == 0 && !text.is_empty()).then(|| std::path::PathBuf::from(text)))
     };
 
@@ -716,6 +718,29 @@ fn stat_stamp(meta: &std::fs::Metadata) -> Option<String> {
     }
 }
 
+/// Streams `path` into SHA-256 while enforcing a hard `max_bytes` cap on actual bytes read
+/// (catching files that grow after `symlink_metadata`). Returns `Some((actual_bytes, hex_sha256))`
+/// or `None` on I/O error or budget overflow.
+fn hash_file_bounded(path: &Path, max_bytes: u64) -> Option<(u64, String)> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        total = total.checked_add(n as u64)?;
+        if total > max_bytes {
+            return None;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some((total, hex::encode(hasher.finalize())))
+}
+
 /// Fingerprints a single ignored entry (`path` relative to `root`, without trailing `/`).
 /// Regular files are SHA-256 hashed; symlinks record their link target; EVERY ignored directory
 /// (including `node_modules/`, `.venv/`, `target/`, etc.) is recursively walked without following
@@ -735,8 +760,8 @@ fn fingerprint_ignored_entry(root: &Path, rel: &str) -> Option<String> {
         if meta.len() > MAX_FILE_BYTES {
             return None;
         }
-        let bytes = std::fs::read(&full).ok()?;
-        return Some(format!("file:{}:{}", meta.len(), sha256(&bytes)));
+        let (actual_len, digest) = hash_file_bounded(&full, MAX_FILE_BYTES)?;
+        return Some(format!("file:{actual_len}:{digest}"));
     }
     if !meta.is_dir() {
         return None;
@@ -746,8 +771,9 @@ fn fingerprint_ignored_entry(root: &Path, rel: &str) -> Option<String> {
 
 /// Full bounded recursive fingerprint for any ignored directory (including `node_modules/`).
 /// Every entry is visited via `symlink_metadata` (never following symlinks) and sorted by relative
-/// path; every regular file is content-hashed with SHA-256 alongside `(rel, stat_stamp)`. Never
-/// silently skips files or falls back to metadata-only: exceeding [`MAX_IGNORED_DIR_ENTRIES`],
+/// path; every regular file is content-hashed with SHA-256 alongside `(rel, stat_stamp)` while
+/// enforcing both per-file and cumulative read byte caps on actual streamed bytes. Never silently
+/// skips files or falls back to metadata-only: exceeding [`MAX_IGNORED_DIR_ENTRIES`],
 /// [`MAX_IGNORED_CONTENT_FILE`], or [`MAX_IGNORED_CONTENT_BYTES`] returns `None` (fail closed).
 fn fingerprint_recursive_dir(root: &Path) -> Option<String> {
     let mut entries: Vec<(String, std::path::PathBuf, std::fs::Metadata)> = Vec::new();
@@ -783,15 +809,16 @@ fn fingerprint_recursive_dir(root: &Path) -> Option<String> {
             hasher.update(format!("{rel}\0D\0").as_bytes());
         } else if meta.is_file() {
             let stamp = stat_stamp(&meta)?;
-            let len = meta.len();
-            if len > MAX_IGNORED_CONTENT_FILE {
+            let remaining = MAX_IGNORED_CONTENT_BYTES.checked_sub(hashed_bytes)?;
+            let file_budget = MAX_IGNORED_CONTENT_FILE.min(remaining);
+            if meta.len() > file_budget {
                 return None;
             }
+            let (actual_len, digest) = hash_file_bounded(&path, file_budget)?;
             hashed_bytes = hashed_bytes
-                .checked_add(len)
+                .checked_add(actual_len)
                 .filter(|&total| total <= MAX_IGNORED_CONTENT_BYTES)?;
-            let bytes = std::fs::read(&path).ok()?;
-            hasher.update(format!("{rel}\0F:{stamp}:{}\0", sha256(&bytes)).as_bytes());
+            hasher.update(format!("{rel}\0F:{stamp}:{actual_len}:{digest}\0").as_bytes());
         } else {
             return None;
         }

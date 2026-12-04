@@ -2177,7 +2177,9 @@ fn filters_named(cwd: &Path, filters: &[String]) -> Option<bool> {
     };
     let line = |args: &[&str]| -> Option<Option<PathBuf>> {
         let (code, out) = git_output(cwd, args, &[0, 1])?;
-        let text = String::from_utf8_lossy(&out).trim().to_owned();
+        let text = String::from_utf8_lossy(&out)
+            .trim_end_matches(['\r', '\n'])
+            .to_owned();
         Some((code == 0 && !text.is_empty()).then(|| PathBuf::from(text)))
     };
     let mut files: Vec<PathBuf> = Vec::new();
@@ -2210,12 +2212,12 @@ fn filters_named(cwd: &Path, filters: &[String]) -> Option<bool> {
         }
     }
     // Resolve repo top-level once so both the index `.gitattributes` scan and the worktree walk
-    // cover ancestor entries even when `cwd` is a subdirectory.
-    let (top_code, top_out) = git_output(cwd, &["rev-parse", "--show-toplevel"], &[0, 128])?;
-    if top_code == 128 {
-        return Some(false);
-    }
-    let top_text = String::from_utf8_lossy(&top_out).trim().to_owned();
+    // cover ancestor entries even when `cwd` is a subdirectory. Fail closed (`None`) on any
+    // `rev-parse` failure when external filters are configured.
+    let (_, top_out) = git_output(cwd, &["rev-parse", "--show-toplevel"], &[0])?;
+    let top_text = String::from_utf8_lossy(&top_out)
+        .trim_end_matches(['\r', '\n'])
+        .to_owned();
     if top_text.is_empty() {
         return None;
     }
