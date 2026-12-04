@@ -46,6 +46,7 @@ pub use matcher::{
     MatchContext, PartDecision, ShellCheckResult, StrippedShellWrappers, ToolCall, ACTION_MISSING,
     SHELL_OPAQUE,
 };
+pub use normalize::assignment_is_local as is_safe_local_var_name;
 pub use risky_services::{
     classify_tcp_listener, classify_unidentified_port, classify_unix_socket, is_container_exe,
     is_relay_or_tunnel_exe, is_tamma_executable, match_control_socket, match_risky_by_exe,
@@ -53,7 +54,6 @@ pub use risky_services::{
     RiskyKind, RiskyServiceEntry, TammaEndpoints, CONTAINER_EXECUTABLES, RELAY_TUNNEL_EXECUTABLES,
     RISKY_SERVICES,
 };
-pub use normalize::assignment_is_local as is_safe_local_var_name;
 
 /// Embedded shipped v2 action matrix TOML.
 pub const ACTION_MATRIX_V2_TOML: &str = include_str!("action-matrix-v2.toml");
