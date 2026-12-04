@@ -21,29 +21,45 @@ pub struct EnvFactsContext {
     /// Whether this turn is permitted to edit files in the run folder (`false` on
     /// read-only turns such as planning, reviewing, or research).
     pub worktree_edits: bool,
-    /// Whether this turn has confirmed commands or declared pinned project checks
-    /// eligible for `test.run` (matches `ReadPolicy`'s runtime eligibility check).
+    /// Whether this turn has at least one runtime-validated confirmed command or
+    /// unchanged pinned project check eligible for `test.run`.
     pub confirmed_checks: bool,
+    /// Whether this turn has an attached checkout/worktree root. Without a checkout,
+    /// runtime marks file and shell requests out of scope so they ask the person.
+    pub has_checkout: bool,
 }
 
 impl EnvFactsContext {
-    /// Context for an editing/coding turn with confirmed project checks at `dial`.
+    /// Context for an editing/coding turn with a checkout and confirmed project checks at `dial`.
     pub const fn read_write(dial: u8, sandbox_verified: bool) -> Self {
         Self {
             dial,
             sandbox_verified,
             worktree_edits: true,
             confirmed_checks: true,
+            has_checkout: true,
         }
     }
 
-    /// Context for a read-only turn without confirmed project checks at `dial`.
+    /// Context for a read-only turn with a checkout and without confirmed project checks at `dial`.
     pub const fn read_only(dial: u8, sandbox_verified: bool) -> Self {
         Self {
             dial,
             sandbox_verified,
             worktree_edits: false,
             confirmed_checks: false,
+            has_checkout: true,
+        }
+    }
+
+    /// Context for a turn without an attached checkout/worktree root.
+    pub const fn without_checkout(dial: u8, sandbox_verified: bool) -> Self {
+        Self {
+            dial,
+            sandbox_verified,
+            worktree_edits: false,
+            confirmed_checks: false,
+            has_checkout: false,
         }
     }
 }
@@ -125,6 +141,7 @@ pub struct EnvFacts {
     pub sandbox_verified: bool,
     pub worktree_edits: bool,
     pub confirmed_checks: bool,
+    pub has_checkout: bool,
     pub entries: Vec<EnvFactEntry>,
 }
 
@@ -169,7 +186,9 @@ impl EnvFacts {
         } else {
             "no verified OS sandbox"
         };
-        let mode = if self.worktree_edits {
+        let mode = if !self.has_checkout {
+            ", no checkout"
+        } else if self.worktree_edits {
             ""
         } else {
             ", read-only turn"
@@ -228,9 +247,12 @@ where
     // (e.g. `shell.run.local`) are raised to `shell.run`'s shipped level.
     let unsandboxed_floor = matrix.action_by_id("shell.run").map(|a| a.level);
 
+    let confirmed_checks = ctx.has_checkout && ctx.confirmed_checks;
+    let worktree_edits = ctx.has_checkout && ctx.worktree_edits;
+
     let entries = ENV_FACT_SPECS
         .iter()
-        .filter(|spec| !spec.requires_confirmed_checks || ctx.confirmed_checks)
+        .filter(|spec| !spec.requires_confirmed_checks || confirmed_checks)
         .map(|spec| {
             let (mut level, enabled) = resolve(spec.action_id).unwrap_or((ALWAYS_HUMAN, false));
             if matrix
@@ -245,7 +267,7 @@ where
                 }
             }
             let disabled = !enabled;
-            let in_turn_scope = !spec.requires_write || ctx.worktree_edits;
+            let in_turn_scope = ctx.has_checkout && (!spec.requires_write || worktree_edits);
             let automated = enabled && in_turn_scope && level < ALWAYS_HUMAN && dial >= level;
             EnvFactEntry {
                 action_id: spec.action_id,
@@ -260,8 +282,9 @@ where
     EnvFacts {
         dial,
         sandbox_verified: ctx.sandbox_verified,
-        worktree_edits: ctx.worktree_edits,
-        confirmed_checks: ctx.confirmed_checks,
+        worktree_edits,
+        confirmed_checks,
+        has_checkout: ctx.has_checkout,
         entries,
     }
 }
@@ -445,12 +468,30 @@ mod tests {
                 sandbox_verified: false,
                 worktree_edits: false,
                 confirmed_checks: true,
+                has_checkout: true,
             },
             &ShippedLevels,
         );
         assert!(ro_with_checks.entry("fs.read").unwrap().automated);
         assert!(ro_with_checks.entry("test.run").unwrap().automated);
         assert!(!ro_with_checks.entry("fs.write").unwrap().automated);
+
+        let no_checkout = evaluate_env_facts(
+            matrix,
+            EnvFactsContext::without_checkout(90, true),
+            &ShippedLevels,
+        );
+        assert!(no_checkout.automated_labels().is_empty());
+        assert!(no_checkout.entry("test.run").is_none());
+        let no_checkout_note = no_checkout.render();
+        assert!(
+            no_checkout_note.contains("no checkout"),
+            "{no_checkout_note}"
+        );
+        assert!(
+            no_checkout_note.contains("Runs automatically: none."),
+            "{no_checkout_note}"
+        );
     }
 
     #[test]
@@ -503,30 +544,33 @@ mod tests {
             for sandbox_verified in [false, true] {
                 for worktree_edits in [false, true] {
                     for confirmed_checks in [false, true] {
-                        let note = environment_facts_note(
-                            matrix,
-                            EnvFactsContext {
-                                dial,
-                                sandbox_verified,
-                                worktree_edits,
-                                confirmed_checks,
-                            },
-                            &ShippedLevels,
-                        );
-                        assert!(
-                            note.lines().count() <= 4,
-                            "note too many lines at dial {dial}: {note}"
-                        );
-                        assert!(
-                            note.len() <= 500,
-                            "note too long ({} bytes) at dial {dial}: {note}",
-                            note.len()
-                        );
-                        for phrase in forbidden_phrases {
-                            assert!(
-                                !note.contains(phrase),
-                                "note at dial {dial} contained forbidden phrase `{phrase}`: {note}"
+                        for has_checkout in [false, true] {
+                            let note = environment_facts_note(
+                                matrix,
+                                EnvFactsContext {
+                                    dial,
+                                    sandbox_verified,
+                                    worktree_edits,
+                                    confirmed_checks,
+                                    has_checkout,
+                                },
+                                &ShippedLevels,
                             );
+                            assert!(
+                                note.lines().count() <= 4,
+                                "note too many lines at dial {dial}: {note}"
+                            );
+                            assert!(
+                                note.len() <= 500,
+                                "note too long ({} bytes) at dial {dial}: {note}",
+                                note.len()
+                            );
+                            for phrase in forbidden_phrases {
+                                assert!(
+                                    !note.contains(phrase),
+                                    "note at dial {dial} contained forbidden phrase `{phrase}`: {note}"
+                                );
+                            }
                         }
                     }
                 }

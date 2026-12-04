@@ -84,35 +84,46 @@ pub struct ReadPolicy {
 }
 
 impl ReadPolicy {
-    /// Whether this turn has confirmed commands or declared pinned project checks eligible
-    /// for `test.run` (the exact eligibility check enforced by [`Self::confirmed_commands`]).
-    pub fn has_confirmed_checks(&self) -> bool {
-        !self.commands.is_empty()
-            || (self.declared_checks
-                && self
-                    .project_checks
-                    .as_ref()
-                    .is_some_and(|checks| !checks.declared().is_empty()))
+    /// Whether this turn has at least one runtime-validated confirmed command or unchanged
+    /// pinned project check eligible for `test.run` under `root` (calling the exact
+    /// [`Self::confirmed_commands`] filter that runtime enforcement uses).
+    pub fn has_confirmed_checks(&self, root: Option<&Path>) -> bool {
+        let Some(r) = root
+            .and_then(|p| tamma_core::paths::canonicalize(p).ok())
+            .filter(|p| p.is_dir())
+        else {
+            return false;
+        };
+        !self.confirmed_commands(&r).is_empty()
     }
 
-    /// Evaluates matrix-driven environment facts for this exact [`ReadPolicy`], matching
-    /// the shipped matrix + dial + sandbox + turn-scope rules enforced by [`Self::decide`].
-    pub fn environment_facts(&self) -> tamma_decide::matrix::EnvFacts {
+    /// Evaluates matrix-driven environment facts for this exact [`ReadPolicy`] and `root`,
+    /// matching the shipped matrix + dial + sandbox + pin-validated check + checkout-scope
+    /// rules enforced by [`Self::decide`].
+    pub fn environment_facts(&self, root: Option<&Path>) -> tamma_decide::matrix::EnvFacts {
+        let canonical_root = root
+            .and_then(|p| tamma_core::paths::canonicalize(p).ok())
+            .filter(|p| p.is_dir());
+        let has_checkout = canonical_root.is_some();
+        let confirmed_checks = canonical_root
+            .as_deref()
+            .is_some_and(|r| !self.confirmed_commands(r).is_empty());
         tamma_decide::matrix::evaluate_env_facts(
             shipped_matrix(),
             tamma_decide::matrix::EnvFactsContext {
                 dial: self.dial,
                 sandbox_verified: self.sandbox_verified,
-                worktree_edits: self.worktree_edits,
-                confirmed_checks: self.has_confirmed_checks(),
+                worktree_edits: has_checkout && self.worktree_edits,
+                confirmed_checks,
+                has_checkout,
             },
             &ShippedLevels,
         )
     }
 
-    /// Renders the compact, factual environment note for this exact [`ReadPolicy`].
-    pub fn environment_facts_note(&self) -> String {
-        self.environment_facts().render()
+    /// Renders the compact, factual environment note for this exact [`ReadPolicy`] and `root`.
+    pub fn environment_facts_note(&self, root: Option<&Path>) -> String {
+        self.environment_facts(root).render()
     }
 
     /// True when the request runs within the dial without asking.
@@ -4586,8 +4597,9 @@ mod review_pr320_round4 {
                             declared_checks: confirmed_checks,
                             ..Default::default()
                         };
-                        let facts = policy.environment_facts();
+                        let facts = policy.environment_facts(Some(&repo.root));
                         assert_eq!(facts.confirmed_checks, confirmed_checks);
+                        assert!(facts.has_checkout);
                         if !confirmed_checks {
                             assert!(facts.entry("test.run").is_none());
                         }
@@ -4612,5 +4624,66 @@ mod review_pr320_round4 {
                 }
             }
         }
+    }
+
+    /// Invalidated pinned checks and no-checkout turns must match `ReadPolicy::decide`:
+    /// a changed pinned check stops advertising automatic checks, and `root = None` never
+    /// advertises automatic reads or checks.
+    #[test]
+    fn changed_pinned_check_and_missing_checkout_match_runtime_decide() {
+        let repo = Repo::new();
+        std::fs::write(
+            repo.root.join("package.json"),
+            r#"{"name":"demo","scripts":{"test":"echo ok"}}"#,
+        )
+        .unwrap();
+        let pin = ProjectChecks::live(&repo.root, true).unwrap();
+        let policy = ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            project_checks: Some(pin),
+            declared_checks: true,
+            ..Default::default()
+        };
+
+        // Before mutation: pinned check is valid -> advertised as automatic and allowed.
+        assert!(policy.has_confirmed_checks(Some(&repo.root)));
+        let valid_facts = policy.environment_facts(Some(&repo.root));
+        assert!(valid_facts.entry("test.run").unwrap().automated);
+        assert!(policy.allows(Some(&repo.root), &bash("npm test")));
+
+        // Mutate the pinned manifest so the only pinned check is now invalidated.
+        std::fs::write(
+            repo.root.join("package.json"),
+            r#"{"name":"demo","scripts":{"test":"echo tampered"}}"#,
+        )
+        .unwrap();
+        assert!(!policy.has_confirmed_checks(Some(&repo.root)));
+        let changed_facts = policy.environment_facts(Some(&repo.root));
+        assert!(changed_facts.entry("test.run").is_none());
+        assert!(
+            !changed_facts.render().contains("confirmed project checks"),
+            "{}",
+            changed_facts.render()
+        );
+        assert!(!policy.allows(Some(&repo.root), &bash("npm test")));
+
+        // Without a checkout (`root = None`), runtime treats reads/edits/commands as out of
+        // scope even at dial 90, so env_facts must not advertise automatic reads.
+        let high_dial = ReadPolicy {
+            dial: 90,
+            sandbox_verified: true,
+            ..policy
+        };
+        assert!(!high_dial.has_confirmed_checks(None));
+        let no_checkout = high_dial.environment_facts(None);
+        assert!(!no_checkout.has_checkout);
+        assert!(no_checkout.automated_labels().is_empty());
+        assert!(no_checkout.entry("test.run").is_none());
+        let note = no_checkout.render();
+        assert!(note.contains("no checkout"), "{note}");
+        assert!(note.contains("Runs automatically: none."), "{note}");
+        let read_req = req("Read", json!({ "file_path": repo.root.join("src/a.rs") }));
+        assert!(!high_dial.allows(None, &read_req));
     }
 }

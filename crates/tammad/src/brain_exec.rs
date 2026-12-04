@@ -276,6 +276,7 @@ Return a JSON object with:
                 let env_note = brain_env_facts_note(
                     &permissions,
                     !commands.is_empty(),
+                    !access.read_roots.is_empty(),
                     self.workflow.is_some(),
                     &autonomy_policy,
                 );
@@ -1028,11 +1029,13 @@ enum BrainAccess {
 }
 
 /// Factual environment note for a Brain turn, derived directly from [`TurnPermissions`],
-/// the turn's confirmed command bounds (`within_bounds`), and the same `resolve_threshold`
-/// policy evaluation used by `authorize_cloud_action` in the approval callback.
+/// the turn's `within_bounds` rules (run folder, external evidence folder when attached,
+/// confirmed project commands, and known in-scope read commands), and the same
+/// `resolve_threshold` policy evaluation used by `authorize_cloud_action` in the callback.
 fn brain_env_facts_note(
     permissions: &TurnPermissions,
     has_confirmed_commands: bool,
+    has_evidence_root: bool,
     has_workflow: bool,
     policy: &tamma_workflows::governance::AutonomyPolicy,
 ) -> String {
@@ -1050,33 +1053,48 @@ fn brain_env_facts_note(
         }
     };
 
-    let items = [
+    let read_label = if has_evidence_root {
+        "reading files in the run folder and the run's evidence folder"
+    } else {
+        "reading files in the run folder"
+    };
+    let outside_read_label = if has_evidence_root {
+        "reads outside the run and evidence folders"
+    } else {
+        "reads outside the run folder"
+    };
+
+    let mut items: Vec<(&'static str, BrainAccess)> = vec![
         (
-            "reading files in the run folder",
+            read_label,
             classify(permissions.has_read(), "tool:file_read"),
         ),
         (
             "editing files in the run folder",
             classify(permissions.write, "tool:file_write"),
         ),
-        (
-            "running the confirmed project checks",
-            // Matches the approval callback: shell invocations check `tool:shell_execute`
-            // and require shell permission plus confirmed project commands.
-            classify(
-                permissions.shell && has_confirmed_commands,
-                "tool:shell_execute",
-            ),
-        ),
-        // `within_bounds` denies unconfirmed commands, inline scripts, and outside reads/writes
-        // outright instead of asking.
-        (
-            "inline interpreter scripts and unconfirmed commands",
-            BrainAccess::Denied,
-        ),
-        ("reads outside the run folder", BrainAccess::Denied),
-        ("writes outside the run folder", BrainAccess::Denied),
     ];
+
+    if permissions.shell {
+        let shell_access = classify(true, "tool:shell_execute");
+        let allowed_shell_label = if has_confirmed_commands {
+            "confirmed project checks and in-scope read commands"
+        } else {
+            "in-scope read commands"
+        };
+        items.push((allowed_shell_label, shell_access));
+        // `within_bounds` admits confirmed commands and known in-scope read commands,
+        // while denying inline interpreter scripts and other mutating/unrecognized commands.
+        items.push((
+            "inline interpreter scripts and other unconfirmed commands",
+            BrainAccess::Denied,
+        ));
+    } else {
+        items.push(("shell commands and project checks", BrainAccess::Denied));
+    }
+
+    items.push((outside_read_label, BrainAccess::Denied));
+    items.push(("writes outside the run folder", BrainAccess::Denied));
 
     let mut auto = Vec::new();
     let mut asks = Vec::new();
@@ -2021,6 +2039,7 @@ mod tests {
 
     #[test]
     fn brain_env_facts_match_turn_permissions_and_hard_denials() {
+        use tamma_decide::env_floor;
         use tamma_workflows::governance::AutonomyPolicy;
 
         let policy_75 = AutonomyPolicy {
@@ -2028,68 +2047,146 @@ mod tests {
             ..AutonomyPolicy::default()
         };
 
-        // Read-only Brain planner: no write or shell tools at all.
+        // Read-only Brain planner with an attached evidence folder: no write or shell tools,
+        // while reading both the run folder and the run's evidence folder runs automatically.
         let planner_perms = TurnPermissions::for_call(
             Role::Planner,
             &["Read".into(), "Grep".into(), "Glob".into()],
         )
         .unwrap();
-        let planner_note = brain_env_facts_note(&planner_perms, false, true, &policy_75);
+        let planner_note = brain_env_facts_note(&planner_perms, false, true, true, &policy_75);
         assert!(
             planner_note.contains("Environment (dial 75, read-only scoped turn):"),
             "{planner_note}"
         );
         let (planner_auto, planner_denied) = planner_note.split_once("- Denied:").unwrap();
-        assert!(planner_auto.contains("reading files in the run folder"));
-        assert!(!planner_auto.contains("running the confirmed project checks"));
+        assert!(
+            planner_auto.contains("reading files in the run folder and the run's evidence folder")
+        );
+        assert!(!planner_auto.contains("confirmed project checks"));
         assert!(!planner_note.contains("- Asks the person:"));
         assert!(planner_denied.contains("editing files in the run folder"));
-        assert!(planner_denied.contains("running the confirmed project checks"));
-        assert!(planner_denied.contains("inline interpreter scripts and unconfirmed commands"));
+        assert!(planner_denied.contains("shell commands and project checks"));
+        assert!(planner_denied.contains("reads outside the run and evidence folders"));
 
-        // Shell-enabled Brain implementer at dial 75 with confirmed commands:
-        // callback checks `tool:shell_execute` (level 85 > 75 -> asks), while unconfirmed
-        // commands and outside reads/writes are hard-denied by `within_bounds`.
+        // Shell-enabled Brain implementer at dial 75 with confirmed commands and evidence root:
+        // callback permits reads in run+evidence folders (`tool:file_read` <= 75), writes in
+        // run folder (`tool:file_write` <= 75), and confirmed checks + in-scope read commands
+        // like `cat` via `tool:shell_execute` (level 85 > 75 -> asks), while hard-denying
+        // inline scripts, other unconfirmed commands, and reads/writes outside allowed roots.
         let impl_perms = TurnPermissions::for_call(
             Role::Implementer,
             &["Read".into(), "Edit".into(), "Bash".into()],
         )
         .unwrap();
-        let impl_75 = brain_env_facts_note(&impl_perms, true, true, &policy_75);
+        let impl_75 = brain_env_facts_note(&impl_perms, true, true, true, &policy_75);
         assert!(
             impl_75.contains("Environment (dial 75, scoped turn):"),
             "{impl_75}"
         );
         let (auto_75, rest_75) = impl_75.split_once("- Asks the person:").unwrap();
         let (asks_75, denied_75) = rest_75.split_once("- Denied:").unwrap();
-        assert!(auto_75.contains("reading files in the run folder"));
+        assert!(auto_75.contains("reading files in the run folder and the run's evidence folder"));
         assert!(auto_75.contains("editing files in the run folder"));
-        assert!(!auto_75.contains("running the confirmed project checks"));
-        assert!(asks_75.contains("running the confirmed project checks"));
-        assert!(denied_75.contains("inline interpreter scripts and unconfirmed commands"));
-        assert!(denied_75.contains("reads outside the run folder"));
+        assert!(asks_75.contains("confirmed project checks and in-scope read commands"));
+        assert!(denied_75.contains("inline interpreter scripts and other unconfirmed commands"));
+        assert!(denied_75.contains("reads outside the run and evidence folders"));
         assert!(denied_75.contains("writes outside the run folder"));
 
-        // At dial 90 (>= 85), confirmed checks run automatically, while unconfirmed commands
-        // and outside access remain hard-denied.
+        // Verify the callback's `within_bounds` actually permits external evidence reads and
+        // known in-scope read commands (`cat`) without confirmed argv, while denying inline
+        // scripts and reads outside the run+evidence folders.
+        let tmp = tempfile::tempdir().unwrap();
+        env_floor::set_state_root(&std::fs::canonicalize(tmp.path()).unwrap());
+        let state = std::fs::canonicalize(env_floor::state_root().unwrap()).unwrap();
+        let wt = state.join("worktrees/brain-env-facts");
+        let evidence = state.join("workflows/runs/brain-env-facts/evidence");
+        let other = state.join("workflows/runs/brain-env-other/evidence");
+        for dir in [&wt, &evidence, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("checks.txt"), "ok\n").unwrap();
+        }
+        let access = super::read_access(Some(evidence.clone()), Vec::new(), None);
+        let read_only_shell_policy = tamma_providers::approvals::ReadPolicy {
+            worktree_edits: true,
+            commands: Vec::new(), // no confirmed argv at all
+            ..access
+        };
+        let mk = |tool: &str, input: Value| ApprovalRequest {
+            request_id: "r".into(),
+            tool_name: tool.into(),
+            input,
+            tool_use_id: None,
+            suggestions: None,
+        };
+        assert!(super::within_bounds(
+            &read_only_shell_policy,
+            Some(&wt),
+            &mk(
+                "Read",
+                serde_json::json!({"file_path": evidence.join("checks.txt")})
+            ),
+        ));
+        assert!(super::within_bounds(
+            &read_only_shell_policy,
+            Some(&wt),
+            &mk(
+                "Bash",
+                serde_json::json!({"command": format!("cat '{}'", evidence.join("checks.txt").display())})
+            ),
+        ));
+        assert!(!super::within_bounds(
+            &read_only_shell_policy,
+            Some(&wt),
+            &mk(
+                "Bash",
+                serde_json::json!({"command": "node -e 'console.log(1)'"})
+            ),
+        ));
+        assert!(!super::within_bounds(
+            &read_only_shell_policy,
+            Some(&wt),
+            &mk(
+                "Read",
+                serde_json::json!({"file_path": other.join("checks.txt")})
+            ),
+        ));
+        // Even with no confirmed commands, a shell-enabled turn still reports in-scope read
+        // commands under asks/auto rather than denied.
+        let impl_no_confirmed = brain_env_facts_note(&impl_perms, false, true, true, &policy_75);
+        let (_, rest_nc) = impl_no_confirmed.split_once("- Asks the person:").unwrap();
+        let (asks_nc, denied_nc) = rest_nc.split_once("- Denied:").unwrap();
+        assert!(asks_nc.contains("in-scope read commands"));
+        assert!(!denied_nc.contains("in-scope read commands"));
+
+        // At dial 90 (>= 85) without an evidence root, confirmed checks and in-scope read
+        // commands run automatically, while other unconfirmed commands and outside access
+        // remain hard-denied.
         let policy_90 = AutonomyPolicy {
             global_dial: 90,
             ..AutonomyPolicy::default()
         };
-        let impl_90 = brain_env_facts_note(&impl_perms, true, true, &policy_90);
+        let impl_90 = brain_env_facts_note(&impl_perms, true, false, true, &policy_90);
         let (auto_90, denied_90) = impl_90.split_once("- Denied:").unwrap();
-        assert!(auto_90.contains("running the confirmed project checks"));
+        assert!(auto_90.contains("confirmed project checks and in-scope read commands"));
         assert!(!impl_90.contains("- Asks the person:"));
-        assert!(denied_90.contains("inline interpreter scripts and unconfirmed commands"));
+        assert!(denied_90.contains("inline interpreter scripts and other unconfirmed commands"));
+        assert!(denied_90.contains("reads outside the run folder"));
 
         // Without a workflow to ask, `authorize_cloud_action` denies non-automated actions.
-        let impl_no_wf = brain_env_facts_note(&impl_perms, true, false, &policy_75);
+        let impl_no_wf = brain_env_facts_note(&impl_perms, true, false, false, &policy_75);
         assert!(!impl_no_wf.contains("- Asks the person:"), "{impl_no_wf}");
         let (_, denied_no_wf) = impl_no_wf.split_once("- Denied:").unwrap();
-        assert!(denied_no_wf.contains("running the confirmed project checks"));
+        assert!(denied_no_wf.contains("confirmed project checks and in-scope read commands"));
 
         // Tool-neutral and compact across all variants.
-        for note in [&planner_note, &impl_75, &impl_90, &impl_no_wf] {
+        for note in [
+            &planner_note,
+            &impl_75,
+            &impl_no_confirmed,
+            &impl_90,
+            &impl_no_wf,
+        ] {
             assert!(note.lines().count() <= 4, "{note}");
             for banned in ["use Edit", "use Bash", "Bash", "Grep", "Glob"] {
                 assert!(!note.contains(banned), "banned `{banned}` in:\n{note}");

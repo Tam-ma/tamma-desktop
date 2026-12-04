@@ -5496,7 +5496,7 @@ impl Workflows {
             let mut context = asked.request.clone();
             context.extend(asked.answers.iter().cloned());
             let approval_policy = self.implement_policy(wf)?;
-            let env_facts = Some(approval_policy.environment_facts_note());
+            let env_facts = Some(approval_policy.environment_facts_note(Some(&root)));
             let mut report = self
                 .cfg
                 .ports

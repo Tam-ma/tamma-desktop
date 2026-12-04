@@ -738,6 +738,7 @@ pub fn environment_facts_with(
             sandbox_verified,
             worktree_edits,
             confirmed_checks,
+            has_checkout: true,
         },
         resolver,
     )

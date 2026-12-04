@@ -371,3 +371,42 @@ fn review_settlement_prompts_do_not_receive_environment_facts() {
         );
     }
 }
+
+#[test]
+fn no_checkout_workflow_turn_does_not_advertise_automatic_reads() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    let _ = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "issue_id": "ISSUE-NO-CHECKOUT",
+                "project_id": "proj",
+                "input": {"original_request": "Design an API without a checkout."}
+            }),
+            "local:test",
+        )
+        .unwrap();
+
+    let plan_call = h
+        .agent
+        .calls()
+        .into_iter()
+        .find(|c| c.document_type == K::Plan)
+        .expect("plan turn");
+    assert!(plan_call.cwd.is_none());
+    let prompt = plan_call.render_prompt();
+    let env_block = extract_env_block(&prompt);
+    assert_clean_env_block(env_block, &h.base);
+    assert!(
+        env_block.contains("Environment (dial 90, no verified OS sandbox, no checkout):"),
+        "{env_block}"
+    );
+    assert!(
+        env_block.contains("- Runs automatically: none."),
+        "no-checkout turn must not advertise automatic repo reads:\n{env_block}"
+    );
+    assert!(!env_block.contains("confirmed project checks"));
+}
