@@ -256,6 +256,9 @@ jobs:
       - name: Clippy & Test
         env:
           TAMMA_REQUIRE_HEADLESS_CHROME: "1"
+          # The keychain access-list tests fail, never quietly pass, without a temporary
+          # keychain (they never use the login keychain).
+          TAMMA_REQUIRE_TEMP_KEYCHAIN: "1"
         run: |
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --locked --workspace

@@ -413,22 +413,61 @@ struct TempKeychain {
     keychain: SecKeychain,
 }
 
+/// Set to `1` (macOS CI sets it) to fail, rather than not run, the tests that need a
+/// temporary keychain when this machine cannot make one.
+const REQUIRE_TEMP_KEYCHAIN_ENV: &str = "TAMMA_REQUIRE_TEMP_KEYCHAIN";
+
 impl TempKeychain {
-    fn new() -> Option<Self> {
-        let dir = tempfile::tempdir().ok()?;
+    fn new() -> Result<Self, String> {
+        let dir = tempfile::tempdir().map_err(|e| format!("no temporary folder: {e}"))?;
         let path = dir.path().join("tamma-acl-test.keychain-db");
         let password = uuid::Uuid::new_v4().simple().to_string();
-        if !security(&["create-keychain", "-p", &password, path.to_str()?]) {
-            eprintln!("skipped: no temporary keychain on this machine");
-            return None;
+        let name = path
+            .to_str()
+            .ok_or("temporary path is not UTF-8")?
+            .to_owned();
+        if !security(&["create-keychain", "-p", &password, &name]) {
+            return Err("`security create-keychain` failed".into());
         }
-        let mut keychain = SecKeychain::open(&path).ok()?;
-        keychain.unlock(Some(&password)).ok()?;
-        Some(Self {
-            _dir: dir,
-            path,
-            keychain,
-        })
+        // From here on the keychain exists: it is deleted again if it cannot be used.
+        let opened = SecKeychain::open(&path)
+            .map_err(|e| format!("the temporary keychain did not open: {e}"))
+            .and_then(|mut keychain| {
+                keychain
+                    .unlock(Some(&password))
+                    .map_err(|e| format!("the temporary keychain did not unlock: {e}"))?;
+                Ok(keychain)
+            });
+        match opened {
+            Ok(keychain) => Ok(Self {
+                _dir: dir,
+                path,
+                keychain,
+            }),
+            Err(why) => {
+                security(&["delete-keychain", &name]);
+                Err(why)
+            }
+        }
+    }
+
+    /// A temporary keychain for a test, or `None` when this machine cannot make one and
+    /// [`REQUIRE_TEMP_KEYCHAIN_ENV`] is not set (the test then says it did not run). With it
+    /// set, that is a failure.
+    fn for_test() -> Option<Self> {
+        match Self::new() {
+            Ok(kc) => Some(kc),
+            Err(why) if std::env::var(REQUIRE_TEMP_KEYCHAIN_ENV).as_deref() == Ok("1") => {
+                panic!("no temporary keychain: {why}")
+            }
+            Err(why) => {
+                eprintln!(
+                    "NOT RUN: no temporary keychain ({why}); set {REQUIRE_TEMP_KEYCHAIN_ENV}=1 \
+                     to make this a failure"
+                );
+                None
+            }
+        }
     }
 
     fn path(&self) -> &str {
@@ -491,7 +530,7 @@ fn security(args: &[&str]) -> bool {
 
 #[test]
 fn exposed_items_in_a_temporary_keychain_are_replaced_and_never_lost() {
-    let Some(kc) = TempKeychain::new() else {
+    let Some(kc) = TempKeychain::for_test() else {
         return;
     };
     // A read that would need a prompt fails instead, so the test never waits on a dialog.
