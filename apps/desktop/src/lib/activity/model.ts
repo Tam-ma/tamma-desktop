@@ -23,6 +23,11 @@ export interface ActivityDecision {
   reason: string;
   answeredBy: string;
   outcome: string;
+  /** `git · read · remote (git.fetch, 25)`; null for actions without one. */
+  shape: string | null;
+  scope: string | null;
+  cost: string | null;
+  parts: string[];
 }
 
 export interface ActivityLink {
@@ -109,6 +114,15 @@ function decision(raw: unknown): ActivityDecision | null {
     reason,
     answeredBy,
     outcome,
+    shape: bounded(value["shape"], 200),
+    scope: bounded(value["scope"], 32),
+    cost: bounded(value["cost"], 32),
+    parts: Array.isArray(value["parts"])
+      ? (value["parts"] as unknown[]).slice(0, 16).flatMap((p) => {
+          const text = bounded(p, 120);
+          return text ? [text] : [];
+        })
+      : [],
   };
 }
 

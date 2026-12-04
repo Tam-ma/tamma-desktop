@@ -42,7 +42,9 @@
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
   import { typeName } from "../../lineage/model";
+  import { missingToolFromError, type SystemToolId } from "../../tools/install-links";
   import Icon, { type IconName } from "../primitives/Icon.svelte";
+  import ToolInstallHelp from "../tools/ToolInstallHelp.svelte";
   import ConnectorConnectDialog from "./ConnectorConnectDialog.svelte";
 
   type Tab = "accounts" | "stacks" | "publish";
@@ -168,17 +170,20 @@
   // -- stacks -----------------------------------------------------------------------
   let stacks = $state<BranchStack[] | null>(null);
   let stacksError = $state<string | null>(null);
+  let stacksMissingTool = $state<SystemToolId | null>(null);
   let merging = $state<string | null>(null);
   let confirmMerge = $state<string | null>(null);
   let mergeNote = $state<string | null>(null);
 
   async function loadStacks(): Promise<void> {
     stacksError = null;
+    stacksMissingTool = null;
     try {
       stacks = normalizeStacks(await call({ op: "stack_list" }));
     } catch (e) {
       stacks = [];
       stacksError = message(e);
+      stacksMissingTool = missingToolFromError(e);
     }
   }
   async function merge(st: BranchStack): Promise<void> {
@@ -359,6 +364,7 @@
     <section aria-labelledby="conn-stacks-title" class="flex flex-col gap-2">
       <h2 id="conn-stacks-title" class="text-sm font-semibold">{i18n.t("connectors.stacks.title")}</h2>
       {#if stacksError}<p class="text-xs text-warn" role="alert">{i18n.t("connectors.loadError", { reason: stacksError })}</p>{/if}
+      {#if stacksMissingTool}<ToolInstallHelp tool={stacksMissingTool} compact />{/if}
       {#if mergeNote}<p class="text-xs text-muted" role="status" data-testid="merge-note">{mergeNote}</p>{/if}
       {#if stacks === null}
         <p class="text-xs text-muted" role="status">{i18n.t("connectors.loading")}</p>

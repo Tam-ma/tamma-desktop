@@ -696,13 +696,27 @@ pub(crate) fn api_error(status: u16, bytes: &[u8]) -> BrainClientError {
             message: clip(&body.message, 300),
             retry_after_ms: body.retry_after_ms,
         },
+        // The identity portal answers `{ "error": "<closed code>" }`: keep the code only.
         Err(_) => BrainClientError::Api {
             status,
             code: None,
-            message: format!("HTTP {status}"),
+            message: closed_error_code(bytes).unwrap_or_else(|| format!("HTTP {status}")),
             retry_after_ms: None,
         },
     }
+}
+
+/// A short snake_case `error` code from a JSON body, never free text.
+fn closed_error_code(bytes: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Body {
+        error: String,
+    }
+    let code = serde_json::from_slice::<Body>(bytes).ok()?.error;
+    (!code.is_empty()
+        && code.len() <= 64
+        && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+    .then_some(code)
 }
 
 fn clip(s: &str, max: usize) -> String {

@@ -19,8 +19,8 @@ use zeroize::Zeroize as _;
 
 use crate::auth_flow::{
     accept_start, rotatable_reason_from_error, validate_auth_url, DeviceAuthClient, DeviceSlot,
-    LoginEntry, LoginFlow, LoginSlot, LoginStatus, LoginView, SeatAuth, AUTH_URL_ENV,
-    DEFAULT_AUTH_URL,
+    IssuerLogin, IssuerStart, LoginEntry, LoginFlow, LoginSlot, LoginStatus, LoginView, SeatAuth,
+    AUTH_URL_ENV, DEFAULT_AUTH_URL,
 };
 use crate::client::{build_http, validate_brain_url, HttpSettings, RemoteWorkflowBrain};
 use crate::device::{unverified_seat_tier, DeviceIdentity, SeatSession, SessionStore};
@@ -30,6 +30,7 @@ use crate::driver::{
 };
 use crate::engine::{token_engine, Engine, Route};
 use crate::error::{BrainClientError, BrainResult};
+use crate::oidc::{IssuerClient, IssuerVault};
 use crate::protocol::{
     limits, AnsweredBy, AutonomyLevel, ErrorCode, EvaluateKind, EvaluateRequest, IssueContext,
     RunEvent, RunEventsRequest, SeatTier, StartRunRequest,
@@ -168,6 +169,30 @@ impl Drop for SetSessionParams {
     }
 }
 
+/// `brain.auth.enroll_test_seat`: an owner-made test seat's one-time enrollment code (from a
+/// file or stdin, never argv or the environment). Wiped on drop, redacted in `Debug`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollTestSeatParams {
+    pub enrollment_code: String,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+impl std::fmt::Debug for EnrollTestSeatParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnrollTestSeatParams")
+            .field("label", &self.label)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for EnrollTestSeatParams {
+    fn drop(&mut self) {
+        self.enrollment_code.zeroize();
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegisterParams {
@@ -294,6 +319,17 @@ pub struct RunListParams {
 
 type ActiveRuns = Arc<Mutex<HashMap<String, CancellationToken>>>;
 
+/// What [`BrainService::login_flow`] needs besides the service itself.
+struct LoginParts<'a> {
+    auth: DeviceAuthClient,
+    brain_origin: String,
+    brain_source: &'static str,
+    label: Option<String>,
+    view: &'a LoginView,
+    initial_retried: bool,
+    issuer: Option<IssuerLogin>,
+}
+
 type LocalRunObserver = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 pub struct BrainService {
@@ -305,6 +341,8 @@ pub struct BrainService {
     session: SessionStore,
     http: reqwest::Client,
     exec: RwLock<Arc<dyn ExactCallExecutor>>,
+    /// Holds the OpenID Connect sign-in service's refresh token (the OS keychain in tammad).
+    issuer_vault: RwLock<Arc<dyn IssuerVault>>,
     active: ActiveRuns,
     waits: HumanWaits,
     shutdown: CancellationToken,
@@ -378,6 +416,7 @@ impl BrainService {
             session,
             http,
             exec: RwLock::new(exec),
+            issuer_vault: RwLock::new(Arc::new(crate::oidc::NoVault)),
             active: Arc::new(Mutex::new(HashMap::new())),
             waits: HumanWaits::default(),
             shutdown,
@@ -481,6 +520,21 @@ impl BrainService {
         if let Ok(mut g) = self.exec.write() {
             *g = exec;
         }
+    }
+
+    /// Sets where the sign-in service's refresh token is kept (daemon wiring: the OS
+    /// keychain). Without one, nothing is kept and every sign-in is a full sign-in.
+    pub fn set_issuer_vault(&self, vault: Arc<dyn IssuerVault>) {
+        if let Ok(mut g) = self.issuer_vault.write() {
+            *g = vault;
+        }
+    }
+
+    fn issuer_vault(&self) -> Arc<dyn IssuerVault> {
+        self.issuer_vault
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| Arc::new(crate::oidc::NoVault))
     }
 
     fn executor(&self) -> Arc<dyn ExactCallExecutor> {
@@ -783,6 +837,12 @@ impl BrainService {
         let (auth_url, _) = self.auth_url()?;
         let (brain_origin, brain_source) = self.brain_url()?;
         let auth = DeviceAuthClient::new(self.http.clone(), auth_url);
+        // An OpenID Connect sign-in service named by the portal comes first.
+        if let Some(client) = self.issuer_client(&auth).await {
+            return self
+                .issuer_login_start(auth, client, brain_origin, brain_source, label)
+                .await;
+        }
         let device = self.device.current();
         let (started, restarted_reason) = match auth.start(&device, label.as_deref()).await {
             Ok(s) => (s, None),
@@ -804,37 +864,137 @@ impl BrainService {
             }
         };
         let login_id = format!("login-{}", uuid::Uuid::new_v4().simple());
-        let (device_code, mut view, interval, deadline) =
-            accept_start(started, self.cfg.http.allow_insecure_http, login_id.clone())?;
+        let (device_code, mut view, interval, deadline) = accept_start(
+            started,
+            self.cfg.http.allow_insecure_http,
+            login_id,
+            auth.base_url(),
+        )?;
         let initial_retried = restarted_reason.is_some();
         view.reason = restarted_reason;
+        let flow = self.login_flow(LoginParts {
+            auth,
+            brain_origin,
+            brain_source,
+            label,
+            view: &view,
+            initial_retried,
+            issuer: None,
+        });
+        self.tasks.spawn(flow.run(device_code, interval, deadline));
+        to_json(&view)
+    }
+
+    /// The OpenID Connect sign-in service the portal names, if any. Any failure to learn it
+    /// (an older portal, a bad answer) means today's portal sign-in.
+    async fn issuer_client(&self, auth: &DeviceAuthClient) -> Option<IssuerClient> {
+        let cfg = match auth.sign_in_config().await {
+            Ok(c) => c.oidc?,
+            Err(e) => {
+                tracing::debug!(code = %e.stable_code(), "sign-in config unavailable; using the portal sign-in");
+                return None;
+            }
+        };
+        match IssuerClient::new(self.http.clone(), &cfg, self.cfg.http.allow_insecure_http) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                tracing::warn!(code = %e.stable_code(), "ignoring an invalid sign-in service config");
+                None
+            }
+        }
+    }
+
+    /// `brain.login.start` at the sign-in service: silently with the refresh token in the
+    /// vault when there is one, otherwise with a device code shown to the person.
+    async fn issuer_login_start(
+        &self,
+        auth: DeviceAuthClient,
+        client: IssuerClient,
+        brain_origin: String,
+        brain_source: &'static str,
+        label: Option<String>,
+    ) -> BrainResult<Value> {
+        let vault = self.issuer_vault();
+        let login_id = format!("login-{}", uuid::Uuid::new_v4().simple());
+        let (start, view) = if client.stored_refresh(vault.as_ref()).is_some() {
+            // Pending with no code: the UI waits while the flow signs in, and shows the code
+            // if the service asks the person to sign in again.
+            let view = LoginView {
+                login_id,
+                status: LoginStatus::Pending,
+                user_code: None,
+                verification_uri: None,
+                verification_uri_complete: None,
+                expires_at_ms: None,
+                detail: None,
+                reason: None,
+                email: None,
+                seat_tier: None,
+                tamma_ai_enabled: None,
+                device_registered: None,
+            };
+            (IssuerStart::Silent, view)
+        } else {
+            let endpoints = client.discover().await?;
+            let started = client.device_authorize(&endpoints).await?;
+            let (device_code, view, interval, deadline_ms) = accept_start(
+                started,
+                self.cfg.http.allow_insecure_http,
+                login_id,
+                client.issuer(),
+            )?;
+            (
+                IssuerStart::Device {
+                    endpoints,
+                    device_code,
+                    interval,
+                    deadline_ms,
+                },
+                view,
+            )
+        };
+        let flow = self.login_flow(LoginParts {
+            auth,
+            brain_origin,
+            brain_source,
+            label,
+            view: &view,
+            initial_retried: false,
+            issuer: Some(IssuerLogin { client, vault }),
+        });
+        self.tasks.spawn(flow.run_issuer(start));
+        to_json(&view)
+    }
+
+    /// Makes `view` the current sign-in (cancelling an older one) and builds its flow.
+    fn login_flow(&self, p: LoginParts<'_>) -> LoginFlow {
         let cancel = self.shutdown.child_token();
         if let Ok(mut slot) = self.login.lock() {
             if let Some(old) = slot.take() {
                 old.cancel.cancel();
             }
             *slot = Some(LoginEntry {
-                view: view.clone(),
+                view: p.view.clone(),
                 cancel: cancel.clone(),
             });
         }
         let active = self.active.clone();
-        let flow = LoginFlow {
-            auth,
+        LoginFlow {
+            auth: p.auth,
             http: self.http.clone(),
             device: self.device.clone(),
             store: self.store.clone(),
             session: self.session.clone(),
             refresh_lock: self.refresh_lock.clone(),
-            brain_origin,
-            adopt_brain_url: brain_source == "config",
+            brain_origin: p.brain_origin,
+            adopt_brain_url: p.brain_source == "config",
             allow_insecure_http: self.cfg.http.allow_insecure_http,
-            label,
+            label: p.label,
             poll_unit: self.cfg.login_poll_unit,
             slot: self.login.clone(),
-            login_id,
+            login_id: p.view.login_id.clone(),
             cancel,
-            initial_retried,
+            initial_retried: p.initial_retried,
             seat_changed: self.seat_changed.clone(),
             cancel_runs: Arc::new(move || {
                 if let Ok(a) = active.lock() {
@@ -843,9 +1003,8 @@ impl BrainService {
                     }
                 }
             }),
-        };
-        self.tasks.spawn(flow.run(device_code, interval, deadline));
-        to_json(&view)
+            issuer: p.issuer,
+        }
     }
 
     fn login_entry_view(&self, login_id: Option<&str>) -> BrainResult<LoginView> {
@@ -924,6 +1083,10 @@ impl BrainService {
             }
         }
         let existed = self.session.clear()?;
+        // The sign-in service's refresh token goes too: the next sign-in is a full one.
+        if let Err(e) = self.issuer_vault().delete(crate::oidc::VAULT_KEY) {
+            tracing::warn!(code = %e.stable_code(), "sign-out could not clear the sign-in service vault");
+        }
         if existed || revoked {
             let next_device = self.device.rotate()?;
             tracing::info!(
@@ -977,6 +1140,124 @@ impl BrainService {
                 }
             }
         }
+        Ok(out)
+    }
+
+    /// `brain.auth.enroll_test_seat`: signs an owner-made test seat in on this device without a
+    /// browser. The device key never leaves this machine: the portal binds the seat to it after
+    /// a proof signed with it over the one-time code. The seat then refreshes like a browser
+    /// sign-in (with a key proof on every refresh). When Tamma AI is ON and the seat includes
+    /// it, the device is registered with the Brain, as after a browser sign-in.
+    ///
+    /// The code, seat value and refresh value are never returned, logged or written to events.
+    pub async fn enroll_test_seat(&self, mut p: EnrollTestSeatParams) -> BrainResult<Value> {
+        // Enrolling would replace the other computer's sign-in (same device id).
+        self.refuse_if_borrowed()?;
+        let code = zeroize::Zeroizing::new(std::mem::take(&mut p.enrollment_code));
+        if !crate::auth_flow::is_enrollment_code(code.trim()) {
+            return Err(BrainClientError::Invalid(
+                "the enrollment code is not valid".into(),
+            ));
+        }
+        let label = valid_label(p.label.take())?;
+        drop(p);
+        let (auth_url, _) = self.auth_url()?;
+        let (mut brain_origin, brain_source) = self.brain_url()?;
+        let auth = DeviceAuthClient::new(self.http.clone(), auth_url);
+        // A pending browser sign-in would race this one.
+        if let Ok(mut slot) = self.login.lock() {
+            if let Some(old) = slot.take() {
+                old.cancel.cancel();
+            }
+        }
+        let device = self.device.current();
+        let mut seat = match auth
+            .enroll_test_seat(code.trim(), &device, label.as_deref())
+            .await
+        {
+            // `409`: this device id was revoked or is bound to another key. The code is still
+            // unused: retry once with a fresh device identity.
+            Err(BrainClientError::Api { status: 409, .. }) => {
+                let next = self.device.rotate()?;
+                let _ = self.store.set_device_registered(false);
+                tracing::info!(
+                    old_device_id = %device.device_id(),
+                    new_device_id = %next.device_id(),
+                    "device identity rotated after an enrollment refusal; retrying once"
+                );
+                auth.enroll_test_seat(code.trim(), &next, label.as_deref())
+                    .await
+            }
+            other => other,
+        }
+        .map_err(|e| match e {
+            // The code is unknown, used, expired or replaced, or its seat was revoked.
+            BrainClientError::Api { status: 400, .. } => BrainClientError::Invalid(
+                "the enrollment code was refused (unknown, used, expired or revoked)".into(),
+            ),
+            BrainClientError::Api { status: 401, .. } => BrainClientError::Invalid(
+                "the identity portal refused this device's key proof".into(),
+            ),
+            e => e,
+        })?;
+        drop(code);
+        let seat_value = zeroize::Zeroizing::new(std::mem::take(&mut seat.seat_jwt));
+        let refresh_value = zeroize::Zeroizing::new(std::mem::take(&mut seat.refresh_token));
+        if !crate::auth_flow::valid_opaque(&seat_value)
+            || !crate::auth_flow::valid_opaque(&refresh_value)
+        {
+            return Err(BrainClientError::Protocol(
+                "test-seats/enroll: malformed sign-in values".into(),
+            ));
+        }
+        if let Some(raw) = seat.brain_url.as_deref() {
+            match validate_brain_url(raw, self.cfg.http.allow_insecure_http) {
+                Ok(n) if n != brain_origin && brain_source == "config" => {
+                    self.cancel_all();
+                    self.store.set_url(&n)?;
+                    brain_origin = n;
+                }
+                Ok(_) => {}
+                Err(_) => tracing::warn!("ignoring an invalid brain_url from the identity portal"),
+            }
+        }
+        // Another seat: its GitHub state is forgotten before the new session is saved.
+        let previous = self.session.load_any().ok().flatten();
+        if crate::github_app::seat_changed(previous.as_ref(), &brain_origin, &seat_value) {
+            self.store.gh_reset()?;
+        }
+        drop(previous);
+        {
+            let _guard = self.refresh_lock.lock().await;
+            self.session.save_session(&SeatSession {
+                brain_origin,
+                auth_origin: Some(auth.base_url().to_owned()),
+                seat_jwt: seat_value.clone(),
+                refresh_token: Some(refresh_value),
+                expires_at_ms: Some(seat.expires_at_ms),
+                seat_tier: Some(seat.seat_tier),
+                tamma_ai_enabled: Some(seat.tamma_ai_enabled),
+                email: None,
+            })?;
+        }
+        self.seat_changed();
+        self.store
+            .set_seat_tier(unverified_seat_tier(&seat_value).unwrap_or(seat.seat_tier))?;
+        self.store.set_device_registered(false)?;
+        drop(seat_value);
+        tracing::info!(
+            seat_tier = seat.seat_tier.as_str(),
+            "test seat enrolled on this device"
+        );
+        let mut out = self.status()?;
+        if seat.tamma_ai_enabled && self.store.settings()?.tamma_ai_enabled {
+            match self.register_device(RegisterParams::default()).await {
+                Ok(_) => out = self.status()?,
+                Err(BrainClientError::ConsentRequired) => {}
+                Err(e) => out["auto_register_error"] = json!(e.stable_code()),
+            }
+        }
+        out["test_seat"] = json!(true);
         Ok(out)
     }
 
