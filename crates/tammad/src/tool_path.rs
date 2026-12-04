@@ -26,6 +26,11 @@ const RESCAN: Duration = Duration::from_secs(60);
 /// gets. Called once from `main`, before any other thread starts (it sets this process's own
 /// `PATH`, for programs started without Tamma's environment). `None` on Linux.
 pub fn init(state_root: &Path) -> Option<&'static ToolPathCache> {
+    // On every system, with or without a tool `PATH` cache: no tool comes from Tamma's folder.
+    tool_path::set_excluded_roots(vec![state_root.to_path_buf()]);
+    // Short (8.3) names are expanded before a folder is checked.
+    #[cfg(windows)]
+    tool_path::install_long_path_expander(crate::win_short_path::long_path);
     #[cfg(windows)]
     let registry: Option<std::sync::Arc<dyn tamma_core::tool_path::EnvRegistry>> =
         Some(std::sync::Arc::new(crate::win_env::SystemRegistry));

@@ -104,15 +104,10 @@ pub fn known_tool_dirs_with(
     npm_prefix: Option<&str>,
     var: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<PathBuf> {
-    let var = |k: &str| {
-        var(k)
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty() && Path::new(v).is_absolute())
-            .map(PathBuf::from)
-    };
+    let var = |k: &str| local_folder(&var(k)?);
     let mut dirs = Vec::new();
-    if let Some(prefix) = npm_prefix.map(str::trim).filter(|p| !p.is_empty()) {
-        dirs.push(PathBuf::from(prefix).join("bin"));
+    if let Some(prefix) = npm_prefix.and_then(local_folder) {
+        dirs.push(prefix.join("bin"));
     }
     dirs.push(PathBuf::from("/opt/homebrew/bin"));
     dirs.push(PathBuf::from("/usr/local/bin"));
@@ -179,47 +174,80 @@ fn push_once(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
 ///
 /// Never a `fnm_multishells` folder: `fnm env` makes one per shell, it is deleted later, and
 /// a GUI app or service never has it.
+///
+/// The alias is used only when it leads into fnm's own `node-versions` folder and may be
+/// searched ([`usable_entry`]); else the versions are tried from the highest down, and the
+/// first that may be searched is used.
 pub fn fnm_node_dir(base: &Path, windows: bool) -> Option<PathBuf> {
+    if !is_local_absolute(base) {
+        return None;
+    }
     let programs = |root: PathBuf| if windows { root } else { root.join("bin") };
-    let alias = programs(base.join("aliases").join("default"));
-    if alias.is_dir() {
+    let excluded = excluded_roots();
+    let versions = base.join("node-versions");
+    let alias_root = base.join("aliases").join("default");
+    let real_versions = std::fs::canonicalize(&versions).ok()?;
+    let alias = programs(alias_root.clone());
+    if std::fs::canonicalize(&alias_root).is_ok_and(|real| real.starts_with(&real_versions))
+        && usable_entry(&alias, &excluded)
+    {
         return Some(alias);
     }
-    let versions = base.join("node-versions");
-    let newest = newest_version_in(&versions)?;
-    let dir = programs(versions.join(newest).join("installation"));
-    dir.is_dir().then_some(dir)
+    versions_newest_first(&versions)
+        .into_iter()
+        .map(|name| programs(versions.join(name).join("installation")))
+        .find(|dir| usable_entry(dir, &excluded))
 }
 
 /// nvm-windows' Node in its folder `nvm_home` (`%NVM_HOME%`, `v22.1.0` folders): the version
 /// `%NVM_SYMLINK%` points at (`nvm use`), else the newest one. The version's own folder, so it
 /// is found even when the link is in a folder others can change (`C:\nvm4w\nodejs`).
+/// Only a version folder that may be searched ([`usable_entry`]) is used.
 pub fn nvm_windows_dir(nvm_home: &Path, symlink: Option<&Path>) -> Option<PathBuf> {
+    if !is_local_absolute(nvm_home) {
+        return None;
+    }
+    let excluded = excluded_roots();
     let current = symlink
+        .filter(|s| is_local_absolute(s))
         .and_then(|s| std::fs::read_link(s).ok())
         .and_then(|target| target.file_name().map(|n| n.to_os_string()))
         .filter(|name| name.to_str().and_then(parse_version).is_some())
         .map(|name| nvm_home.join(name))
-        .filter(|dir| dir.is_dir());
+        .filter(|dir| usable_entry(dir, &excluded));
     current.or_else(|| {
-        let newest = newest_version_in(nvm_home)?;
-        Some(nvm_home.join(newest))
+        versions_newest_first(nvm_home)
+            .into_iter()
+            .map(|name| nvm_home.join(name))
+            .find(|dir| usable_entry(dir, &excluded))
     })
 }
 
 /// The folder in `dir` named for the highest version (`v22.11.0`, `22.1`): versions compare as
 /// numbers, so `v10` is newer than `v9`. Only folders.
 pub fn newest_version_in(dir: &Path) -> Option<String> {
-    std::fs::read_dir(dir)
-        .ok()?
+    versions_newest_first(dir).into_iter().next()
+}
+
+/// The folders in `dir` named for a version, highest first (at most 256 are read).
+fn versions_newest_first(dir: &Path) -> Vec<String> {
+    if !is_local_absolute(dir) {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(Vec<u64>, String)> = entries
+        .take(256)
         .filter_map(|e| {
             let e = e.ok()?;
             let name = e.file_name().into_string().ok()?;
             let version = parse_version(&name)?;
             e.path().is_dir().then_some((version, name))
         })
-        .max()
-        .map(|(_, name)| name)
+        .collect();
+    found.sort();
+    found.into_iter().rev().map(|(_, name)| name).collect()
 }
 
 /// The folders that make a Windows install-folder list ([`windows_tool_dirs`]), from the
@@ -242,14 +270,15 @@ pub struct WindowsFolders {
 pub const WINDOWS_MANAGER_VARS: [&str; 4] = ["NVM_SYMLINK", "NVM_HOME", "FNM_DIR", "MISE_DATA_DIR"];
 
 impl WindowsFolders {
-    /// From variables looked up by name (empty values are unset).
+    /// From variables looked up by name. Empty values are unset, and so is any value that isn't
+    /// a local absolute path ([`is_local_absolute`]): a relative one, or a network share, which
+    /// is never touched.
     pub fn from_lookup(var: impl Fn(&str) -> Option<String>) -> Self {
-        let get = |k: &str| {
-            var(k)
-                .map(|v| v.trim().trim_matches('"').to_owned())
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        };
+        let get = |k: &str| local_folder(&var(k)?);
+        WindowsFolders::from_paths(get)
+    }
+
+    fn from_paths(get: impl Fn(&str) -> Option<PathBuf>) -> Self {
         WindowsFolders {
             user_profile: get("USERPROFILE"),
             app_data: get("APPDATA"),
@@ -259,6 +288,21 @@ impl WindowsFolders {
             nvm_home: get("NVM_HOME"),
             fnm_dir: get("FNM_DIR"),
             mise_data_dir: get("MISE_DATA_DIR"),
+        }
+    }
+
+    /// The same folders, keeping only local absolute paths.
+    fn local_only(&self) -> Self {
+        let keep = |p: &Option<PathBuf>| p.clone().filter(|p| is_local_absolute(p));
+        WindowsFolders {
+            user_profile: keep(&self.user_profile),
+            app_data: keep(&self.app_data),
+            local_app_data: keep(&self.local_app_data),
+            npm_prefix: keep(&self.npm_prefix),
+            nvm_symlink: keep(&self.nvm_symlink),
+            nvm_home: keep(&self.nvm_home),
+            fnm_dir: keep(&self.fnm_dir),
+            mise_data_dir: keep(&self.mise_data_dir),
         }
     }
 
@@ -297,6 +341,7 @@ impl WindowsFolders {
 ///   (`OpenAI\Codex\bin\codex.exe`).
 /// - `%USERPROFILE%\.opencode\bin`, `%USERPROFILE%\.cargo\bin`.
 pub fn windows_tool_dirs(folders: &WindowsFolders) -> Vec<PathBuf> {
+    let folders = &folders.local_only();
     let mut dirs = Vec::new();
     if let Some(prefix) = &folders.npm_prefix {
         // On Windows npm puts its shims in the prefix itself, not in `bin`.
@@ -378,7 +423,10 @@ pub fn install_dirs(var: &dyn Fn(&str) -> Option<String>, is_windows: bool) -> V
     } else {
         ("HOME", "USERPROFILE")
     };
-    let home = get(first).or_else(|| get(second));
+    // Only a local absolute folder: a relative one would be searched from the working folder.
+    let home = get(first)
+        .or_else(|| get(second))
+        .filter(|h| local_folder(h).is_some());
     if is_windows {
         return windows_tool_dirs(&WindowsFolders::from_lookup(|k| {
             if k == "USERPROFILE" {
@@ -543,8 +591,24 @@ pub fn installed_app_folders(apps: &[InstalledApp], name: &str) -> Vec<PathBuf> 
                         .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
         })
         .map(|app| app.folder.clone())
-        .filter(|folder| folder.is_absolute() && folder.is_dir())
+        .filter(|folder| is_local_absolute(folder) && folder.is_dir())
         .collect()
+}
+
+/// The folder an "Apps" entry names: its `InstallLocation`, else the folder of the program its
+/// `DisplayIcon` names (`"C:\…\App.exe",0`). Only a local absolute folder
+/// ([`is_local_absolute`]); `None` otherwise (`msiexec.exe,0` names no folder).
+pub fn app_folder(location: Option<&str>, icon: Option<&str>) -> Option<PathBuf> {
+    if let Some(folder) = location.and_then(local_folder) {
+        return Some(folder);
+    }
+    let raw = icon?.trim();
+    let program = match raw.strip_prefix('"') {
+        Some(rest) => rest.split('"').next()?,
+        None => raw.rsplit_once(',').map_or(raw, |(p, _)| p),
+    };
+    let parent = Path::new(program.trim()).parent()?;
+    (!parent.as_os_str().is_empty() && is_local_absolute(parent)).then(|| parent.to_path_buf())
 }
 
 /// Expands each `%NAME%` that `lookup` knows, as `ExpandEnvironmentStrings` does; an unknown
@@ -607,6 +671,32 @@ fn scoped_var(
         .or_else(|| process_env(name))
 }
 
+/// A value from `scope` with its `%VARS%` expanded as Windows does when it builds a program's
+/// environment: a system value with the machine's variables, a user value with the person's
+/// then the machine's, then this process's (`%PATH%` is this process's).
+fn expand_registry_value(
+    reg: &dyn EnvRegistry,
+    scope: EnvScope,
+    v: RegValue,
+    process_env: &dyn Fn(&str) -> Option<String>,
+) -> String {
+    if !v.expand {
+        return v.value;
+    }
+    let scopes: &[EnvScope] = match scope {
+        EnvScope::System => &[EnvScope::System],
+        EnvScope::User => &[EnvScope::User, EnvScope::System],
+    };
+    let lookup = |name: &str| {
+        if name.eq_ignore_ascii_case("PATH") {
+            process_env(name)
+        } else {
+            scoped_var(reg, name, scopes, process_env)
+        }
+    };
+    expand_env_strings(&v.value, &lookup)
+}
+
 /// The `PATH` a program started now would get, as Windows builds it: the system `Path`, then
 /// the user's, each with its `%VARS%` expanded in Windows' stages (the system `Path` with the
 /// machine's variables, the user's with the person's then the machine's; then this process's;
@@ -615,23 +705,8 @@ pub fn registry_path(
     reg: &dyn EnvRegistry,
     process_env: &dyn Fn(&str) -> Option<String>,
 ) -> Option<String> {
-    let expand_in = |scope: EnvScope, v: RegValue| {
-        if !v.expand {
-            return v.value;
-        }
-        let scopes: &[EnvScope] = match scope {
-            EnvScope::System => &[EnvScope::System],
-            EnvScope::User => &[EnvScope::User, EnvScope::System],
-        };
-        let lookup = |name: &str| {
-            if name.eq_ignore_ascii_case("PATH") {
-                process_env(name)
-            } else {
-                scoped_var(reg, name, scopes, process_env)
-            }
-        };
-        expand_env_strings(&v.value, &lookup)
-    };
+    let expand_in =
+        |scope: EnvScope, v: RegValue| expand_registry_value(reg, scope, v, process_env);
     let parts: Vec<String> = [EnvScope::System, EnvScope::User]
         .into_iter()
         .filter_map(|scope| Some((scope, reg.get(scope, "Path")?)))
@@ -722,23 +797,139 @@ fn read_alias(nvm: &Path, name: &str) -> Option<String> {
 /// (Tamma's data folder with its worktrees), no `node_modules` folder (a project's own
 /// programs), not a folder that belongs to one shell or another app ([`not_the_persons`]), and
 /// not a folder anyone can write to (such as `/tmp`).
+///
+/// A path that isn't local ([`is_local_absolute`]: a network share or a device) is refused
+/// before anything on disk is read. The checks hold for the path as written, with Windows'
+/// short (8.3) names expanded ([`long_form`]), and with its links resolved; a folder that is
+/// gone (or can't be expanded or resolved) is dropped.
 pub fn usable_entry(entry: &Path, excluded: &[PathBuf]) -> bool {
-    if !entry.is_absolute()
-        || in_node_modules(entry)
-        || not_the_persons(entry)
-        || entry
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-    {
+    if !lexically_usable(entry) {
+        return false;
+    }
+    let Some(long) = long_form(entry) else {
+        return false;
+    };
+    if !lexically_usable(&long) {
         return false;
     }
     let facts = folder_facts(entry);
-    !facts
-        .real
-        .as_deref()
-        .is_some_and(|r| in_node_modules(r) || not_the_persons(r))
-        && !inside_any_with(entry, facts.real.as_deref(), excluded)
+    let Some(real) = facts.real.as_deref() else {
+        return false;
+    };
+    lexically_usable(real)
+        && !inside_any_with(entry, Some(real), excluded)
         && !facts.writable_by_others
+}
+
+/// The checks in [`usable_entry`] that read nothing from disk: local and absolute, no `.` or
+/// `..`, no `node_modules`, and not a folder of one shell or another app.
+pub fn lexically_usable(path: &Path) -> bool {
+    is_local_absolute(path)
+        && !path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        && !in_node_modules(path)
+        && !not_the_persons(path)
+}
+
+/// Whether `path` is absolute and on this computer. On Windows only a drive path (`C:\…`, or
+/// `\\?\C:\…`) counts: a network share (`\\host\share`, `//host/share`, `\\?\UNC\…`), a
+/// device (`\\.\…`) or a drive-relative path (`C:x`) is not, and is never opened, since
+/// opening a share sends the person's sign-in to it and may run a program from it.
+pub fn is_local_absolute(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        match path.components().next() {
+            Some(Component::Prefix(p)) => {
+                matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) && path.has_root()
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        path.is_absolute()
+    }
+}
+
+/// A folder from a variable or the registry, when it is a local absolute path (quotes and
+/// spaces around it removed); `None` for anything else.
+pub fn local_folder(raw: &str) -> Option<PathBuf> {
+    let value = raw.trim().trim_matches('"').trim();
+    let path = PathBuf::from(value);
+    (!value.is_empty() && !value.contains('\0') && is_local_absolute(&path)).then_some(path)
+}
+
+/// Whether `value` is a program name to look up (one plain name, such as `claude`), rather
+/// than a path. Anything with a folder separator, a `:` (`C:claude.exe` would be found in the
+/// working folder of drive C), a leading `~`, or that isn't a single name is a path.
+pub fn is_bare_program_name(value: &str) -> bool {
+    let mut parts = Path::new(value).components();
+    !value.is_empty()
+        && !value.contains([':', '/', '\\', '\0'])
+        && !value.starts_with('~')
+        && matches!(
+            (parts.next(), parts.next()),
+            (Some(Component::Normal(_)), None)
+        )
+}
+
+/// Expands Windows' short (8.3) names in a path (`PROGRA~1`). The daemon installs one that
+/// uses `GetLongPathNameW`; `None` when the path can't be expanded (it is gone).
+pub type LongPathExpander = fn(&Path) -> Option<PathBuf>;
+
+static LONG_PATHS: std::sync::OnceLock<LongPathExpander> = std::sync::OnceLock::new();
+
+/// Makes `expand` this process's short-name expander (once; later calls are ignored).
+pub fn install_long_path_expander(expand: LongPathExpander) {
+    let _ = LONG_PATHS.set(expand);
+}
+
+/// `path` with Windows' short (8.3) names expanded, so `FNM_MU~1` is checked as
+/// `fnm_multishells`. Elsewhere, and for a path with no `~` in a name, `path` itself (nothing
+/// is read). Without an expander installed, each name with a `~` is expanded by resolving the
+/// path up to it ([`std::fs::canonicalize`] gives long names); a name that is itself a link
+/// can't be expanded that way, and a path that can't be expanded is `None`: it is dropped
+/// rather than trusted.
+pub fn long_form(path: &Path) -> Option<PathBuf> {
+    if !cfg!(windows) || !component_names(path).any(|n| n.contains('~')) {
+        return Some(path.to_path_buf());
+    }
+    note_disk_read();
+    if let Some(expand) = LONG_PATHS.get() {
+        return expand(path);
+    }
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        out.push(part);
+        if let Component::Normal(name) = part {
+            if name.to_string_lossy().contains('~') {
+                let meta = std::fs::symlink_metadata(&out).ok()?;
+                if meta.file_type().is_symlink() {
+                    return None;
+                }
+                out = std::fs::canonicalize(&out).ok()?;
+            }
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+thread_local! {
+    static DISK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts reads from disk on this thread, for tests that check a path is refused first.
+fn note_disk_read() {
+    #[cfg(test)]
+    DISK_READS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+fn disk_reads() -> usize {
+    DISK_READS.with(std::cell::Cell::get)
 }
 
 /// Folders a tool is never looked for in, even when they are on the `PATH` Tamma inherited:
@@ -754,9 +945,11 @@ pub fn not_the_persons(path: &Path) -> bool {
     temporary_shell_folder(path) || other_apps_copy(path)
 }
 
-fn component_names(path: &Path) -> impl Iterator<Item = &str> {
+/// Each name in `path` as Windows compares it: case aside, without the dots and spaces it
+/// drops from the end of a name (`fnm_multishells.` is `fnm_multishells`).
+fn component_names(path: &Path) -> impl Iterator<Item = String> + '_ {
     path.components().filter_map(|c| match c {
-        Component::Normal(n) => n.to_str(),
+        Component::Normal(n) => Some(n.to_string_lossy().trim_end_matches(['.', ' ']).to_owned()),
         _ => None,
     })
 }
@@ -769,7 +962,7 @@ fn temporary_shell_folder(path: &Path) -> bool {
 /// Whether `path` is in another app's private tool folder: a `.t3` folder, or a
 /// `tools\…\versions\<hash>` folder (a hash: 32 or more hexadecimal characters).
 pub fn other_apps_copy(path: &Path) -> bool {
-    let names: Vec<&str> = component_names(path).collect();
+    let names: Vec<String> = component_names(path).collect();
     let hash = |n: &str| n.len() >= 32 && n.bytes().all(|b| b.is_ascii_hexdigit());
     names.iter().any(|n| n.eq_ignore_ascii_case(".t3"))
         || names.iter().enumerate().any(|(i, n)| {
@@ -808,10 +1001,15 @@ fn folder_facts(dir: &Path) -> FolderFacts {
         }
     }
     // Read without the lock: a slow folder never holds up the others.
+    note_disk_read();
     let facts = FolderFacts {
         real: std::fs::canonicalize(dir).ok(),
         writable_by_others: anyone_can_write(dir),
     };
+    // A folder that isn't there is read again next time: it may be created any moment.
+    if facts.real.is_none() {
+        return facts;
+    }
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let cache = cache.get_or_insert_with(HashMap::new);
     if cache.len() >= 4096 {
@@ -826,13 +1024,12 @@ fn folder_facts(dir: &Path) -> FolderFacts {
 
 /// Whether `path` has a `node_modules` folder in it (case ignored: Windows and macOS ignore it).
 fn in_node_modules(path: &Path) -> bool {
-    path.components().any(|c| {
-        matches!(c, Component::Normal(n) if n.to_str().is_some_and(|n| n.eq_ignore_ascii_case("node_modules")))
-    })
+    component_names(path).any(|n| n.eq_ignore_ascii_case("node_modules"))
 }
 
 /// Whether another account on this computer could add a program to `dir` (it is world-writable,
-/// or on Windows its access list lets Everyone, Users or Authenticated Users add files): such a
+/// or on Windows its access list lets Everyone, Users, Authenticated Users, INTERACTIVE, BATCH,
+/// SERVICE or ANONYMOUS LOGON add files): such a
 /// folder is never searched ([`usable_entry`]).
 pub fn writable_by_others(dir: &Path) -> bool {
     folder_facts(dir).writable_by_others
@@ -862,16 +1059,37 @@ fn inside_any_with(path: &Path, real: Option<&Path>, roots: &[PathBuf]) -> bool 
 /// folders no tool comes from (Tamma's data folder, with its worktrees), and its link doesn't
 /// point into a folder that isn't the person's ([`not_the_persons`]).
 pub fn usable_program(path: &Path) -> bool {
-    !inside_any(path, &excluded_roots())
-        && !not_the_persons(path)
-        && !std::fs::canonicalize(path).is_ok_and(|real| not_the_persons(&real))
+    if !is_local_absolute(path) || not_the_persons(path) || in_node_modules(path) {
+        return false;
+    }
+    let (Some(long), Ok(real)) = (long_form(path), std::fs::canonicalize(path)) else {
+        return false;
+    };
+    lexically_usable(&long)
+        && lexically_usable(&real)
+        && !inside_any_with(path, Some(&real), &excluded_roots())
 }
 
-/// The folders no tool comes from, for this process (empty when no cache was installed).
+static EXCLUDED: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+
+/// Makes `roots` (Tamma's data folder, with its worktrees) the folders no tool comes from in
+/// this process, on every system, whether or not a tool `PATH` cache is installed. Once; later
+/// calls are ignored.
+pub fn set_excluded_roots(roots: Vec<PathBuf>) {
+    let _ = EXCLUDED.set(roots);
+}
+
+/// The folders no tool comes from, for this process: those set with [`set_excluded_roots`],
+/// and the installed cache's.
 pub fn excluded_roots() -> Vec<PathBuf> {
-    global()
+    let mut roots = EXCLUDED.get().cloned().unwrap_or_default();
+    for root in global()
         .map(|c| c.resolver.excluded.clone())
         .unwrap_or_default()
+    {
+        push_once(&mut roots, root);
+    }
+    roots
 }
 
 /// Set in the environment of every process Tamma starts on Windows: `cmd.exe` (which runs a
@@ -899,7 +1117,8 @@ fn anyone_can_write(dir: &Path) -> bool {
     std::fs::metadata(dir).is_ok_and(|m| m.permissions().mode() & 0o002 != 0)
 }
 
-/// Whether the folder's access list lets Everyone, Users or Authenticated Users add a file to
+/// Whether the folder's access list lets a broad group (Everyone, Users, Authenticated Users,
+/// INTERACTIVE, BATCH, SERVICE, ANONYMOUS LOGON) add a file to
 /// it (or write to it, or change its access or owner): any account on this computer could put
 /// a program there. Deny entries are not subtracted, so a folder that allows such a group and
 /// denies it again is still skipped. A folder that isn't there has nothing to check; one that
@@ -915,11 +1134,21 @@ fn anyone_can_write(dir: &Path) -> bool {
     else {
         return std::fs::symlink_metadata(dir).is_ok();
     };
-    // Everyone, Users, Authenticated Users.
-    let broad: Vec<LocalBox<Sid>> = ["S-1-1-0", "S-1-5-32-545", "S-1-5-11"]
-        .iter()
-        .filter_map(|s| s.parse().ok())
-        .collect();
+    // Everyone, Users, Authenticated Users, and the logon groups any signed-in account (or a
+    // service, a batch job, or no account at all) belongs to: INTERACTIVE (`C:\Users\Public`
+    // lets it change files), BATCH, SERVICE and ANONYMOUS LOGON.
+    let broad: Vec<LocalBox<Sid>> = [
+        "S-1-1-0",
+        "S-1-5-32-545",
+        "S-1-5-11",
+        "S-1-5-4",
+        "S-1-5-3",
+        "S-1-5-6",
+        "S-1-5-7",
+    ]
+    .iter()
+    .filter_map(|s| s.parse().ok())
+    .collect();
     // `FILE_ADD_FILE` (bit 1) puts a new program in the folder.
     let write = AccessRights::Bit1
         | AccessRights::GenericWrite
@@ -959,7 +1188,7 @@ fn anyone_can_write(_dir: &Path) -> bool {
 /// beside a per-user Node) then runs with that Node, never with one found elsewhere on `PATH`.
 /// Unchanged when the folder has no Node or may not be searched ([`usable_entry`]).
 pub fn with_own_node_first(path: &str, program: &Path, excluded: &[PathBuf]) -> String {
-    let Some(dir) = program.parent().filter(|d| d.is_absolute()) else {
+    let Some(dir) = program.parent().filter(|d| is_local_absolute(d)) else {
         return path.to_owned();
     };
     let node = if cfg!(windows) { "node.exe" } else { "node" };
@@ -1003,9 +1232,8 @@ pub fn merge(
         add(p);
     }
     for p in known {
-        if p.is_dir() {
-            add(p.clone());
-        }
+        // Only folders that exist are kept ([`usable_entry`] drops one that is gone).
+        add(p.clone());
     }
     out
 }
@@ -1162,7 +1390,9 @@ pub fn login_shell_path(
 /// program blocks later reads of the login shell for this long at most.
 #[cfg(unix)]
 const LEFT_READER_LIMIT: Duration = if cfg!(test) {
-    Duration::from_secs(1)
+    // Long enough that a slow CI machine stalling for a moment cannot end a left reader
+    // before a test has checked that it is still running.
+    Duration::from_secs(2)
 } else {
     Duration::from_secs(10)
 };
@@ -1348,23 +1578,18 @@ impl Resolver {
             let mut folders = folders.clone();
             if let Some(reg) = &self.registry {
                 for name in WINDOWS_MANAGER_VARS {
-                    // Only the registry's: this process's is already in `folders`.
+                    // Only the registry's: this process's is already in `folders`. Expanded
+                    // as Windows would; a relative value or a network share is ignored, so
+                    // the default folder still applies.
                     let set = [EnvScope::User, EnvScope::System]
                         .into_iter()
-                        .find_map(|scope| reg.get(scope, name))
-                        .filter(|v| !v.value.contains('\0'))
-                        .map(|v| {
-                            if v.expand {
-                                expand_env_strings(&v.value, &process_var)
-                            } else {
-                                v.value
-                            }
+                        .find_map(|scope| Some((scope, reg.get(scope, name)?)))
+                        .filter(|(_, v)| !v.value.contains('\0'))
+                        .map(|(scope, v)| {
+                            expand_registry_value(reg.as_ref(), scope, v, &process_var)
                         });
-                    if let Some(value) = set
-                        .map(|v| v.trim().trim_matches('"').to_owned())
-                        .filter(|v| !v.is_empty())
-                    {
-                        folders.set_manager_var(name, PathBuf::from(value));
+                    if let Some(folder) = set.as_deref().and_then(local_folder) {
+                        folders.set_manager_var(name, folder);
                     }
                 }
             }
@@ -1540,7 +1765,7 @@ impl ToolPathCache {
     pub fn watched_dirs(&self) -> Vec<PathBuf> {
         let mut dirs: Vec<PathBuf> = Vec::new();
         for d in self.resolver.known_dirs() {
-            if d.is_dir() && usable_entry(&d, &self.resolver.excluded) && !dirs.contains(&d) {
+            if usable_entry(&d, &self.resolver.excluded) && d.is_dir() && !dirs.contains(&d) {
                 dirs.push(d);
             }
         }
@@ -1620,6 +1845,49 @@ pub fn apply_to_vars(vars: &mut Vec<(String, String)>) {
     }
 }
 
+/// A folder for temporary files that is never one Tamma refuses to search: the system's
+/// temporary folder, unless it sits inside another app's folder (`~/.t3/...`), a project's
+/// `node_modules` or Tamma's own folder; then `/tmp` or `/var/tmp` elsewhere than Windows.
+/// For tests that put programs in a temporary folder and look them up.
+pub fn neutral_temp_root() -> Option<PathBuf> {
+    let mut roots = vec![std::env::temp_dir()];
+    if cfg!(unix) {
+        roots.extend([PathBuf::from("/tmp"), PathBuf::from("/var/tmp")]);
+    }
+    let neutral =
+        |p: &Path| lexically_usable(p) && !p.components().any(|c| c.as_os_str() == ".tamma");
+    roots
+        .into_iter()
+        .find(|root| neutral(root) && std::fs::canonicalize(root).is_ok_and(|real| neutral(&real)))
+}
+
+/// A temporary folder for tests in [`neutral_temp_root`].
+#[cfg(test)]
+pub(crate) fn neutral_tempdir() -> tempfile::TempDir {
+    let root = neutral_temp_root().expect("a temporary folder outside other apps' folders");
+    tempfile::tempdir_in(root).expect("make a temporary folder")
+}
+
+/// Makes `link` a link to the folder `target`, as fnm's `aliases/default` is (a junction on
+/// Windows).
+#[cfg(test)]
+pub(crate) fn link_folder(target: &Path, link: &Path) -> PathBuf {
+    std::fs::create_dir_all(link.parent().expect("a parent")).expect("make the parent");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("make the link");
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("run mklink");
+        assert!(made.status.success(), "mklink /J failed: {made:?}");
+    }
+    link.to_path_buf()
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -1634,7 +1902,7 @@ mod tests {
         let turn = TURN
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // A left reader stops by itself within `LEFT_READER_LIMIT` (1 s in tests).
+        // A left reader stops by itself within `LEFT_READER_LIMIT` (2 s in tests).
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while LEFT_READERS.load(Ordering::SeqCst) > 0 {
             assert!(
@@ -1656,33 +1924,28 @@ mod tests {
 
     #[test]
     fn merge_puts_login_first_then_inherited_then_existing_known_dirs_once() {
-        let tmp = tempfile::tempdir().unwrap();
-        let known_a = tmp.path().join("known-a");
+        let tmp = neutral_tempdir();
+        let [login_node, brew, usr, bin, known_a] =
+            ["node/v22.1.0/bin", "brew/bin", "usr/bin", "bin", "known-a"].map(|d| {
+                let dir = tmp.path().join(d);
+                std::fs::create_dir_all(&dir).unwrap();
+                dir
+            });
         let missing = tmp.path().join("missing");
-        std::fs::create_dir_all(&known_a).unwrap();
+        let join = |dirs: &[&PathBuf]| std::env::join_paths(dirs).unwrap().into_string().unwrap();
         let merged = merge(
-            Some("/home/dev/.nvm/versions/node/v22.1.0/bin:/opt/homebrew/bin:/usr/bin"),
-            Some("/usr/bin:/bin:/usr/sbin:/sbin"),
-            &[known_a.clone(), missing, PathBuf::from("/opt/homebrew/bin")],
+            Some(&join(&[&login_node, &brew, &usr])),
+            Some(&join(&[&usr, &bin, &missing])),
+            &[known_a.clone(), missing.clone(), brew.clone()],
             &[],
         );
-        assert_eq!(
-            merged,
-            vec![
-                PathBuf::from("/home/dev/.nvm/versions/node/v22.1.0/bin"),
-                PathBuf::from("/opt/homebrew/bin"),
-                PathBuf::from("/usr/bin"),
-                PathBuf::from("/bin"),
-                PathBuf::from("/usr/sbin"),
-                PathBuf::from("/sbin"),
-                known_a,
-            ]
-        );
+        // A folder that isn't there is never searched.
+        assert_eq!(merged, vec![login_node, brew, usr, bin, known_a]);
     }
 
     #[test]
     fn merge_drops_relative_project_and_tamma_folders() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir();
         let open = tmp.path().join("open");
         std::fs::create_dir_all(&open).unwrap();
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
@@ -1727,7 +1990,7 @@ mod tests {
 
     #[test]
     fn nvm_default_alias_picks_the_matching_installed_node() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir();
         let home = tmp.path();
         let versions = home.join(".nvm/versions/node");
         for v in ["v20.11.0", "v22.1.0", "v22.3.0", "v25.2.1"] {
@@ -1773,7 +2036,7 @@ mod tests {
     #[test]
     fn login_shell_path_reads_only_path() {
         let _turn = one_login_shell_at_a_time();
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir();
         let shell = tmp.path().join("fake-shell");
         // A stand-in for `$SHELL -l -c <script>`: a profile that prints, then the script.
         write_exec(
@@ -1790,14 +2053,15 @@ mod tests {
     #[test]
     fn login_shell_that_hangs_is_stopped_at_the_timeout() {
         let _turn = one_login_shell_at_a_time();
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir();
         let shell = tmp.path().join("slow-shell");
         write_exec(
             &shell,
             "#!/bin/sh\n/bin/sleep 30 &\necho $! > \"$HOME/background.pid\"\n/bin/sleep 30\n",
         );
         let started = std::time::Instant::now();
-        let got = login_shell_path(&shell, tmp.path(), &[], Duration::from_millis(300));
+        // Long enough for the shell to write `background.pid` even on a slow machine.
+        let got = login_shell_path(&shell, tmp.path(), &[], Duration::from_secs(1));
         assert_eq!(got, LoginShell::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(5));
         let returned = std::time::Instant::now();
@@ -1815,10 +2079,12 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
-        // ... so the pipe closed and the reader finished at once, not at its own limit.
+        // ... so the pipe closed and the reader finished at once, not at its own limit. Timed
+        // from when the program is gone, so a slow teardown does not count against the reader.
+        let gone = std::time::Instant::now();
         while LEFT_READERS.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             assert!(
-                returned.elapsed() < LEFT_READER_LIMIT / 2,
+                gone.elapsed() < LEFT_READER_LIMIT / 2,
                 "the reader waited for its limit, not the end of the output"
             );
             std::thread::sleep(Duration::from_millis(10));
@@ -1831,7 +2097,7 @@ mod tests {
     #[test]
     fn a_program_that_left_the_shells_group_blocks_later_reads_only_for_a_while() {
         let _turn = one_login_shell_at_a_time();
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir();
         let holder_pid = tmp.path().join("holder.pid");
         /// Ends the program that left the group, however the test ends.
         struct Holder(std::path::PathBuf);
@@ -1851,20 +2117,28 @@ mod tests {
         let _holder = Holder(holder_pid.clone());
         let leaving = tmp.path().join("leaving-shell");
         // `perl -e 'setpgrp'` puts the program in a process group of its own; it inherits the
-        // shell's output, so the pipe stays open after the shell is gone.
+        // shell's output, so the pipe stays open after the shell is gone. The program writes
+        // `holder.pid` only once it has left the group, and the shell waits for that file:
+        // otherwise a slow machine can stop the group while the program is still in it, the
+        // pipe closes, and the reader ends at once instead of at its limit.
         write_exec(
             &leaving,
-            "#!/bin/sh\n/usr/bin/perl -e 'setpgrp(0, 0); exec @ARGV or die' /bin/sleep 30 &\necho $! > \"$HOME/holder.pid\"\nexec /bin/sh -c \"$3\"\n",
+            "#!/bin/sh\n/usr/bin/perl -e 'setpgrp(0, 0); my $f = \"$ENV{HOME}/holder.pid\"; open(my $o, \">\", \"$f.tmp\") or die; print $o $$; close($o); rename(\"$f.tmp\", $f) or die; exec @ARGV or die' /bin/sleep 30 &\nwhile [ ! -f \"$HOME/holder.pid\" ]; do /bin/sleep 0.01; done\nexec /bin/sh -c \"$3\"\n",
         );
-        let got = login_shell_path(&leaving, tmp.path(), &[], Duration::from_secs(5));
-        assert_eq!(got, LoginShell::Failed("the login shell printed no PATH"));
-        assert!(holder_pid.is_file(), "the program never started");
-        let left_at = std::time::Instant::now();
+        // Written first, so no file work runs while the left reader's limit is counting.
         let good = tmp.path().join("good-shell");
         write_exec(
             &good,
             "#!/bin/sh\nPATH=/home/dev/bin:/usr/bin\nexport PATH\nexec /bin/sh -c \"$3\"\n",
         );
+        // The reader is marked left at the end of `login_shell_path`, so it cannot stop before
+        // `called_at + LEFT_READER_LIMIT`. Timing from after the call returns would also count
+        // the scheduling delay between that mark and the return against the reader.
+        let called_at = std::time::Instant::now();
+        let got = login_shell_path(&leaving, tmp.path(), &[], Duration::from_secs(5));
+        assert_eq!(got, LoginShell::Failed("the login shell printed no PATH"));
+        assert!(holder_pid.is_file(), "the program never started");
+        let left_at = std::time::Instant::now();
         // While the left reader waits, a new read is refused ...
         assert_eq!(
             login_shell_path(&good, tmp.path(), &[], Duration::from_secs(5)),
@@ -1879,7 +2153,11 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(left_at.elapsed() >= LEFT_READER_LIMIT / 2);
+        let took = called_at.elapsed();
+        assert!(
+            took >= LEFT_READER_LIMIT,
+            "the left reader stopped early: {took:?}"
+        );
         assert_eq!(
             login_shell_path(&good, tmp.path(), &[], Duration::from_secs(5)),
             LoginShell::Found("/home/dev/bin:/usr/bin".into())
@@ -1913,7 +2191,7 @@ mod tests {
         );
         // A reader whose call is still waiting keeps reading to the end.
         let mut talker = std::process::Command::new("/bin/sh")
-            .args(["-c", "/bin/sleep 1; echo late"])
+            .args(["-c", "/bin/sleep 3; echo late"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .spawn()
@@ -1929,7 +2207,7 @@ mod tests {
     #[test]
     fn login_shell_failure_falls_back_cleanly() {
         let _turn = one_login_shell_at_a_time();
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir();
         let failing = tmp.path().join("failing-shell");
         write_exec(&failing, "#!/bin/sh\nexit 3\n");
         assert!(matches!(
@@ -1991,7 +2269,7 @@ mod tests {
 
     #[test]
     fn a_tool_folder_created_after_start_joins_the_path_on_refresh() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir();
         let cache = ToolPathCache::new(test_resolver(tmp.path(), None));
         let first = cache.refresh(Duration::ZERO);
         let bun = tmp.path().join(".bun/bin");
@@ -2011,23 +2289,26 @@ mod tests {
     #[test]
     fn a_changed_login_shell_path_is_picked_up_when_checked_again() {
         let _turn = one_login_shell_at_a_time();
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir();
         let shell = tmp.path().join("fake-shell");
-        let set = |dir: &str| {
+        let (old_bin, new_bin) = (tmp.path().join("old/bin"), tmp.path().join("new/bin"));
+        std::fs::create_dir_all(&old_bin).unwrap();
+        std::fs::create_dir_all(&new_bin).unwrap();
+        let set = |dir: &Path| {
             write_exec(
                 &shell,
-                &format!("#!/bin/sh\nPATH={dir}:/usr/bin\nexport PATH\nexec /bin/sh -c \"$3\"\n"),
+                &format!(
+                    "#!/bin/sh\nPATH='{}':/usr/bin\nexport PATH\nexec /bin/sh -c \"$3\"\n",
+                    dir.display()
+                ),
             )
         };
-        set("/home/dev/old/bin");
+        set(&old_bin);
         let cache = ToolPathCache::new(test_resolver(tmp.path(), Some(shell.clone())));
         let first = cache.refresh(CACHE_AGE);
         assert_eq!(first.path.login_shell.outcome(), "found");
-        assert!(first
-            .path
-            .entries
-            .contains(&PathBuf::from("/home/dev/old/bin")));
-        set("/home/dev/new/bin");
+        assert!(first.path.entries.contains(&old_bin));
+        set(&new_bin);
         // A burst of checks shares one read.
         assert!(!cache.refresh(CACHE_AGE).fresh);
         // "Check again" asks for a fresh read.
@@ -2035,27 +2316,26 @@ mod tests {
         let again = cache.refresh(Duration::ZERO);
         assert!(again.changed);
         assert_eq!(
-            again.path.entries[0],
-            PathBuf::from("/home/dev/new/bin"),
+            again.path.entries[0], new_bin,
             "the login shell's order comes first"
         );
-        assert!(!again
-            .path
-            .entries
-            .contains(&PathBuf::from("/home/dev/old/bin")));
+        assert!(!again.path.entries.contains(&old_bin));
     }
 
     #[test]
     fn quick_refresh_adds_a_new_folder_without_reading_the_shell_again() {
         let _turn = one_login_shell_at_a_time();
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir();
         let shell = tmp.path().join("counting-shell");
         let count = tmp.path().join("count");
+        let login = tmp.path().join("login/bin");
+        std::fs::create_dir_all(&login).unwrap();
         write_exec(
             &shell,
             &format!(
-                "#!/bin/sh\necho x >> '{}'\nPATH=/home/dev/login/bin:/usr/bin\nexport PATH\nexec /bin/sh -c \"$3\"\n",
-                count.display()
+                "#!/bin/sh\necho x >> '{}'\nPATH='{}':/usr/bin\nexport PATH\nexec /bin/sh -c \"$3\"\n",
+                count.display(),
+                login.display()
             ),
         );
         let cache = ToolPathCache::new(test_resolver(tmp.path(), Some(shell)));
@@ -2067,14 +2347,17 @@ mod tests {
         std::fs::create_dir_all(&local).unwrap();
         assert!(cache.quick_refresh());
         let current = cache.current().unwrap();
-        assert!(current.starts_with("/home/dev/login/bin:"), "{current}");
+        assert!(
+            current.starts_with(&format!("{}:", login.display())),
+            "{current}"
+        );
         assert!(current.contains(&*local.to_string_lossy()));
         assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 1);
     }
 
     #[test]
     fn an_nvm_alias_that_is_a_link_or_a_pipe_is_never_read() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir();
         let home = tmp.path();
         let versions = home.join(".nvm/versions/node");
         for v in ["v20.11.0", "v22.1.0"] {
@@ -2099,7 +2382,7 @@ mod tests {
 
     #[test]
     fn a_link_into_an_excluded_folder_counts_as_inside_it() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir();
         let worktree = tmp.path().join("tamma/worktrees/w1/bin");
         std::fs::create_dir_all(&worktree).unwrap();
         let link = tmp.path().join("innocent-bin");
@@ -2229,15 +2512,30 @@ mod registry_tests {
 
     #[test]
     fn windows_folders_come_from_the_environment() {
+        // A local absolute path on the system the test runs on.
+        let (home, nvm) = if cfg!(windows) {
+            (r"C:\Users\dev", r"C:\nvm4w\nodejs")
+        } else {
+            ("/home/dev", "/opt/nvm4w/nodejs")
+        };
         let folders = WindowsFolders::from_lookup(|k| match k {
-            "USERPROFILE" => Some(r"C:\Users\dev".into()),
+            "USERPROFILE" => Some(home.into()),
             "APPDATA" => Some(" ".into()),
-            "NVM_SYMLINK" => Some(r#""C:\nvm4w\nodejs""#.into()),
+            "NVM_SYMLINK" => Some(format!("\"{nvm}\"")),
+            // Relative, drive-relative and network values are unset.
+            "LOCALAPPDATA" => Some(r"AppData\Local".into()),
+            "FNM_DIR" => Some(r"C:fnm".into()),
+            "NVM_HOME" => Some(r"\\host\share\nvm".into()),
+            "MISE_DATA_DIR" => Some("relative/mise".into()),
             _ => None,
         });
-        assert_eq!(folders.user_profile, Some(PathBuf::from(r"C:\Users\dev")));
+        assert_eq!(folders.user_profile, Some(PathBuf::from(home)));
         assert_eq!(folders.app_data, None);
-        assert_eq!(folders.nvm_symlink, Some(PathBuf::from(r"C:\nvm4w\nodejs")));
+        assert_eq!(folders.nvm_symlink, Some(PathBuf::from(nvm)));
+        assert_eq!(folders.local_app_data, None);
+        assert_eq!(folders.fnm_dir, None);
+        assert_eq!(folders.nvm_home, None);
+        assert_eq!(folders.mise_data_dir, None);
         assert!(windows_tool_dirs(&WindowsFolders::default()).is_empty());
     }
 }
@@ -2274,7 +2572,7 @@ mod windows_tests {
 
     #[test]
     fn windows_every_install_location_is_searched() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir();
         let root = tmp.path().canonicalize().unwrap();
         let (home, roaming, local) = (root.join("home"), root.join("roaming"), root.join("local"));
         let want = [
@@ -2310,13 +2608,17 @@ mod windows_tests {
 
     #[test]
     fn windows_a_registry_path_changed_after_start_is_picked_up() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir();
         let root = tmp.path().canonicalize().unwrap();
         let (system, old, new) = (
             root.join("system"),
             root.join(r"old\bin"),
             root.join(r"new\bin"),
         );
+        // Only folders that are there are searched.
+        for dir in [&system, &old, &new, &root.join(r"moved\bin")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
         let reg = Arc::new(MemoryRegistry::default());
         reg.set(
             EnvScope::System,
@@ -2393,7 +2695,7 @@ mod windows_tests {
 
     #[test]
     fn windows_a_folder_any_account_can_add_files_to_is_skipped() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir();
         let root = tmp.path().canonicalize().unwrap();
         // The owner keeps full access, so the folders can be removed.
         let owner = "(A;OICI;FA;;;OW)";
@@ -2434,15 +2736,27 @@ mod windows_tests {
 
     #[test]
     fn windows_relative_project_and_tamma_entries_are_dropped() {
+        let tmp = neutral_tempdir();
+        let tools = tmp.path().join("Tools").join("bin");
+        let other = tmp.path().join("Other");
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
         let tamma = PathBuf::from(r"C:\Users\dev\.tamma");
-        let login = r".;bin;node_modules\.bin;C:\Users\dev\app\node_modules\.bin;C:\Users\dev\app\NODE_MODULES\.bin;C:\Users\dev\.tamma\worktrees\x\bin;\rooted;C:relative;C:\Users\dev\..\dev\bin;C:\Tools\bin";
-        assert_eq!(
-            merge(Some(login), None, &[], &[tamma]),
-            vec![PathBuf::from(r"C:\Tools\bin")]
+        let login = format!(
+            r".;bin;node_modules\.bin;C:\Users\dev\app\node_modules\.bin;C:\Users\dev\app\NODE_MODULES\.bin;C:\Users\dev\.tamma\worktrees\x\bin;\rooted;C:relative;C:\Users\dev\..\dev\bin;\\host\share\bin;{}",
+            tools.display()
         );
         assert_eq!(
-            sanitize(r".;bin;C:\Tools\bin;C:\Users\dev\app\node_modules\.bin;C:\Other"),
-            r"C:\Tools\bin;C:\Other"
+            merge(Some(&login), None, &[], &[tamma]),
+            vec![tools.clone()]
+        );
+        assert_eq!(
+            sanitize(&format!(
+                r".;bin;{};C:\Users\dev\app\node_modules\.bin;{}",
+                tools.display(),
+                other.display()
+            )),
+            format!("{};{}", tools.display(), other.display())
         );
     }
 }
@@ -2466,7 +2780,7 @@ mod manager_tests {
 
     #[test]
     fn versions_compare_as_numbers_and_only_folders_count() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir();
         for name in ["v9.11.2", "v10.0.0", "v22.1.0", "v22.11.0", "lts", "system"] {
             dir(&tmp.path().join(name));
         }
@@ -2477,7 +2791,7 @@ mod manager_tests {
 
     #[test]
     fn fnm_takes_the_default_alias_then_the_newest_version() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir();
         let base = tmp.path().join("fnm");
         let versions = base.join("node-versions");
         // Windows: the programs sit at the version's root, beside node.exe.
@@ -2494,17 +2808,37 @@ mod manager_tests {
             fnm_node_dir(&base, false),
             Some(versions.join("v22.11.0").join("installation").join("bin"))
         );
-        // The default alias wins over a newer version.
-        let alias = dir(&base.join("aliases").join("default"));
+        // The default alias, a link into `node-versions`, wins over a newer version.
+        let alias = link_folder(
+            &versions.join("v20.1.0").join("installation"),
+            &base.join("aliases").join("default"),
+        );
         assert_eq!(fnm_node_dir(&base, true), Some(alias.clone()));
-        dir(&alias.join("bin"));
+        dir(&versions.join("v20.1.0").join("installation").join("bin"));
         assert_eq!(fnm_node_dir(&base, false), Some(alias.join("bin")));
         assert_eq!(fnm_node_dir(&tmp.path().join("no-fnm"), true), None);
+
+        // An alias that leads out of `node-versions`, or is a plain folder, is not followed.
+        let other = tmp.path().join("other-fnm");
+        let other_versions = other.join("node-versions");
+        let newest = dir(&other_versions.join("v22.11.0").join("installation"));
+        let elsewhere = dir(&tmp.path().join("elsewhere"));
+        link_folder(&elsewhere, &other.join("aliases").join("default"));
+        assert_eq!(fnm_node_dir(&other, true), Some(newest.clone()));
+        let plain = tmp.path().join("plain-fnm");
+        let plain_newest = dir(&plain
+            .join("node-versions")
+            .join("v18.0.0")
+            .join("installation"));
+        dir(&plain.join("aliases").join("default"));
+        assert_eq!(fnm_node_dir(&plain, true), Some(plain_newest));
+        // A relative or network folder is never read.
+        assert_eq!(fnm_node_dir(Path::new("fnm"), true), None);
     }
 
     #[test]
     fn nvm_windows_takes_the_newest_version_in_its_home() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir();
         let home = tmp.path().join("nvm");
         dir(&home.join("v18.20.0"));
         dir(&home.join("v22.11.0"));
@@ -2521,7 +2855,7 @@ mod manager_tests {
     #[cfg(unix)]
     #[test]
     fn nvm_windows_follows_the_link_to_the_version_in_use() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir();
         let home = tmp.path().join("nvm");
         let v18 = dir(&home.join("v18.20.0"));
         dir(&home.join("v22.11.0"));
@@ -2532,7 +2866,7 @@ mod manager_tests {
 
     #[test]
     fn windows_version_manager_folders_come_after_nvm_symlink_in_order() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir();
         let root = tmp.path().to_path_buf();
         let (home, roaming, local) = (root.join("home"), root.join("roaming"), root.join("local"));
         let folders = WindowsFolders {
@@ -2544,7 +2878,14 @@ mod manager_tests {
         };
         // nvm-windows' default home, and fnm in both default folders.
         let nvm = dir(&roaming.join("nvm").join("v22.11.0"));
-        let fnm_roaming = dir(&roaming.join(r"fnm").join("aliases").join("default"));
+        let fnm_roaming = link_folder(
+            &dir(&roaming
+                .join("fnm")
+                .join("node-versions")
+                .join("v22.11.0")
+                .join("installation")),
+            &roaming.join("fnm").join("aliases").join("default"),
+        );
         let fnm_local = dir(&local
             .join("fnm")
             .join("node-versions")
@@ -2561,7 +2902,13 @@ mod manager_tests {
 
         // `%FNM_DIR%` and `%NVM_HOME%` move them, and come first.
         let fnm_dir = root.join("custom-fnm");
-        let fnm_custom = dir(&fnm_dir.join("aliases").join("default"));
+        let fnm_custom = link_folder(
+            &dir(&fnm_dir
+                .join("node-versions")
+                .join("v23.0.0")
+                .join("installation")),
+            &fnm_dir.join("aliases").join("default"),
+        );
         let nvm_home = root.join("custom-nvm");
         let nvm_custom = dir(&nvm_home.join("v23.0.0"));
         let moved = windows_tool_dirs(&WindowsFolders {
@@ -2579,9 +2926,15 @@ mod manager_tests {
 
     #[test]
     fn unix_version_manager_folders_are_searched() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir();
         let home = tmp.path().join("home");
-        let fnm = dir(&home.join(".local/share/fnm/aliases/default").join("bin"));
+        let fnm_base = home.join(".local/share/fnm");
+        let installation = dir(&fnm_base.join("node-versions/v22.1.0/installation/bin"));
+        let fnm = link_folder(
+            installation.parent().unwrap(),
+            &fnm_base.join("aliases/default"),
+        )
+        .join("bin");
         let none = known_tool_dirs_with(Some(&home), None, &|_| None);
         assert!(none.contains(&fnm), "{none:?}");
         assert!(none.contains(&home.join(".asdf/shims")));
@@ -2610,7 +2963,7 @@ mod manager_tests {
     /// nvm on macOS and Linux: the version `~/.nvm/alias/default` names, else the newest.
     #[test]
     fn unix_nvm_takes_the_default_alias_then_the_newest() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir();
         let home = tmp.path();
         let versions = home.join(".nvm/versions/node");
         let v20 = dir(&versions.join("v20.1.0/bin"));
@@ -2624,7 +2977,7 @@ mod manager_tests {
 
     #[test]
     fn folders_of_one_shell_or_another_app_are_never_searched() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir();
         let root = tmp.path().canonicalize().unwrap();
         let hash = "0f".repeat(32);
         let never = [
@@ -2678,7 +3031,7 @@ mod manager_tests {
     #[cfg(unix)]
     #[test]
     fn a_link_into_another_apps_copy_is_not_a_usable_program() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir();
         let root = tmp.path().canonicalize().unwrap();
         let copy = file(&root.join(".t3/tools/antigravity-acp/agy"));
         let bin = dir(&root.join("bin"));
@@ -2689,7 +3042,7 @@ mod manager_tests {
 
     #[test]
     fn a_program_beside_its_own_node_runs_with_that_node() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir();
         let root = tmp.path().canonicalize().unwrap();
         let node = if cfg!(windows) { "node.exe" } else { "node" };
         let version = dir(&root.join("fnm").join("aliases").join("default"));
@@ -2724,9 +3077,16 @@ mod manager_tests {
     /// folders are read from the registry, never from this process alone.
     #[test]
     fn windows_version_manager_variables_come_from_the_registry_too() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir();
         let root = tmp.path().to_path_buf();
-        let fnm = dir(&root.join("custom-fnm").join("aliases").join("default"));
+        let fnm = link_folder(
+            &dir(&root
+                .join("custom-fnm")
+                .join("node-versions")
+                .join("v22.11.0")
+                .join("installation")),
+            &root.join("custom-fnm").join("aliases").join("default"),
+        );
         let nvm = dir(&root.join("custom-nvm").join("v22.11.0"));
         let registry = Arc::new(MemoryRegistry::default());
         let resolver = Resolver {
@@ -2760,5 +3120,208 @@ mod manager_tests {
         let dirs = resolver.known_dirs();
         assert!(dirs.contains(&fnm), "{dirs:?}");
         assert!(dirs.contains(&nvm), "{dirs:?}");
+    }
+}
+
+/// What is refused before anything is read from disk, and what is a name rather than a path.
+#[cfg(test)]
+mod safety_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_plain_name_is_looked_up_by_name() {
+        for name in ["claude", "claude.exe", "agy", "opencode-cli"] {
+            assert!(is_bare_program_name(name), "{name}");
+        }
+        for path in [
+            "",
+            ".",
+            "..",
+            "~",
+            "~/bin/claude",
+            "C:claude.exe",
+            "C:",
+            r"bin\claude",
+            "bin/claude",
+            "/usr/bin/claude",
+            r"\\host\share\claude.exe",
+            "claude\0",
+        ] {
+            assert!(!is_bare_program_name(path), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn a_relative_folder_is_refused_without_reading_the_disk() {
+        let before = disk_reads();
+        for raw in ["bin", "./bin", "relative/mise", "C:fnm", "~/bin"] {
+            let path = Path::new(raw);
+            assert!(!usable_entry(path, &[]), "{raw}");
+            assert!(!usable_program(&path.join("claude")), "{raw}");
+            assert_eq!(fnm_node_dir(path, true), None, "{raw}");
+            assert_eq!(nvm_windows_dir(path, None), None, "{raw}");
+            assert_eq!(local_folder(raw), None, "{raw}");
+        }
+        assert_eq!(disk_reads(), before);
+    }
+
+    #[test]
+    fn trailing_dots_and_spaces_do_not_hide_a_folder_that_is_never_searched() {
+        let tmp = neutral_tempdir();
+        for name in [
+            "node_modules.",
+            "node_modules ",
+            ".t3. ",
+            "fnm_multishells..",
+        ] {
+            let path = tmp.path().join(name).join("bin");
+            assert!(!lexically_usable(&path), "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn an_uninstall_entry_gives_a_local_install_folder_or_nothing() {
+        let (folder, program) = if cfg!(windows) {
+            (
+                r"D:\Apps\Antigravity",
+                r"D:\Apps\Antigravity\Antigravity.exe",
+            )
+        } else {
+            ("/opt/antigravity", "/opt/antigravity/antigravity")
+        };
+        assert_eq!(app_folder(Some(folder), None), Some(PathBuf::from(folder)));
+        assert_eq!(
+            app_folder(Some(&format!("\"{folder}\"")), None),
+            Some(PathBuf::from(folder))
+        );
+        assert_eq!(
+            app_folder(None, Some(&format!("\"{program}\",0"))),
+            Some(PathBuf::from(folder))
+        );
+        assert_eq!(
+            app_folder(Some(" "), Some(&format!("{program},0"))),
+            Some(PathBuf::from(folder))
+        );
+        // An icon that is only a program name, a relative or a network location: nothing.
+        for icon in [
+            "msiexec.exe,0",
+            "msiexec.exe",
+            "",
+            ",0",
+            r"Apps\a.exe",
+            r"\\host\share\a.exe",
+        ] {
+            assert_eq!(app_folder(None, Some(icon)), None, "{icon:?}");
+        }
+        assert_eq!(app_folder(Some("Apps"), None), None);
+        assert_eq!(app_folder(None, None), None);
+    }
+
+    /// Tamma's own folder is never a tool's, even where no tool `PATH` cache is installed.
+    #[test]
+    fn a_program_in_tammas_folder_is_refused_without_a_cache() {
+        let tmp = neutral_tempdir();
+        let state = tmp.path().join("tamma-state");
+        let bin = state.join("worktrees").join("w1");
+        std::fs::create_dir_all(&bin).unwrap();
+        let program = bin.join("claude");
+        std::fs::write(&program, b"x").unwrap();
+        set_excluded_roots(vec![state.clone()]);
+        assert!(excluded_roots().contains(&state));
+        assert!(!usable_program(&program));
+        assert!(!usable_entry(&bin, &excluded_roots()));
+    }
+}
+
+/// Windows paths that are never read: network shares, devices, short names that can't be
+/// expanded, and folders that broad groups can change.
+#[cfg(all(test, windows))]
+mod windows_safety_tests {
+    use super::*;
+
+    #[test]
+    fn network_and_device_paths_are_refused_without_reading_the_disk() {
+        let before = disk_reads();
+        for raw in [
+            r"\\host\share",
+            r"\\host\share\bin",
+            "//host/share/bin",
+            r"\\?\UNC\host\share\bin",
+            r"\\.\C:\Tools",
+            r"\\.\pipe\bin",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\bin",
+            r"\Tools\bin",
+            r"C:Tools\bin",
+        ] {
+            let path = Path::new(raw);
+            assert!(!is_local_absolute(path), "{raw}");
+            assert!(!usable_entry(path, &[]), "{raw}");
+            assert!(!usable_program(&path.join("claude.exe")), "{raw}");
+            assert_eq!(fnm_node_dir(path, true), None, "{raw}");
+            assert_eq!(nvm_windows_dir(path, Some(path)), None, "{raw}");
+            assert_eq!(local_folder(raw), None, "{raw}");
+            assert_eq!(
+                app_folder(Some(raw), Some(&format!("{raw}\\a.exe,0"))),
+                None
+            );
+        }
+        let folders = WindowsFolders::from_lookup(|_| Some(r"\\host\share\profile".into()));
+        assert!(windows_tool_dirs(&folders).is_empty());
+        assert_eq!(disk_reads(), before);
+        assert!(is_local_absolute(Path::new(r"C:\Tools")));
+        assert!(is_local_absolute(Path::new(r"\\?\C:\Tools")));
+    }
+
+    #[test]
+    fn a_short_name_is_expanded_before_a_folder_is_checked() {
+        // Gone: it can't be expanded, so it is dropped.
+        assert_eq!(long_form(Path::new(r"C:\no-such-folder\FNM_MU~1\1")), None);
+        // No `~`: nothing to expand, nothing read.
+        let before = disk_reads();
+        assert_eq!(
+            long_form(Path::new(r"C:\Tools\bin")),
+            Some(PathBuf::from(r"C:\Tools\bin"))
+        );
+        assert_eq!(disk_reads(), before);
+        // fnm's per-shell folder named by its short name is still never searched (when the
+        // test machine's volume has short names).
+        let tmp = neutral_tempdir();
+        let shell = tmp.path().join("fnm_multishells").join("1_2");
+        std::fs::create_dir_all(&shell).unwrap();
+        // `cmd.exe` parses its own command line: passed as written.
+        use std::os::windows::process::CommandExt;
+        let out = std::process::Command::new("cmd")
+            .raw_arg(format!(
+                "/d /c for %I in (\"{}\") do @echo %~sI",
+                shell.display()
+            ))
+            .output()
+            .expect("run cmd");
+        let short = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        if short.to_string_lossy().contains("FNM_MU~") {
+            let long = long_form(&short).expect("expands");
+            assert!(temporary_shell_folder(&long), "{}", long.display());
+            assert!(!usable_entry(&short, &[]), "{}", short.display());
+        }
+    }
+
+    /// Like `C:\Users\Public`: INTERACTIVE (any signed-in account) may change files there.
+    #[test]
+    fn a_folder_any_signed_in_account_can_change_is_never_searched() {
+        for sid in ["S-1-5-4", "S-1-5-11", "S-1-5-3", "S-1-5-6", "S-1-5-7"] {
+            let tmp = neutral_tempdir();
+            let dir = tmp.path().join("shared");
+            std::fs::create_dir_all(&dir).unwrap();
+            assert!(usable_entry(&dir, &[]), "{}", dir.display());
+            let shared = tmp.path().join("public");
+            std::fs::create_dir_all(&shared).unwrap();
+            let granted = std::process::Command::new("icacls")
+                .arg(&shared)
+                .args(["/grant", &format!("*{sid}:(OI)(CI)M")])
+                .output()
+                .expect("run icacls");
+            assert!(granted.status.success(), "{granted:?}");
+            assert!(!usable_entry(&shared, &[]), "{sid}");
+        }
     }
 }

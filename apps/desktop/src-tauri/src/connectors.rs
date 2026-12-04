@@ -204,6 +204,8 @@ fn build_gh_command(gh_bin: &PathBuf, args: &[&str]) -> Command {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
+        // Programs gh starts by name (git, a browser helper) never come from the working folder.
+        cmd.env(tamma_core::tool_path::NO_CWD_EXE_SEARCH, "1");
     }
     cmd
 }

@@ -42,6 +42,7 @@ fn nothing_starts_without_a_ranking_whatever_starts_it() {
 
     // Chat starting work on its own (workflow control is automated at the shipped dial).
     h.chat.push(ChatReply {
+        model: None,
         text: "Starting a triage.".into(),
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),

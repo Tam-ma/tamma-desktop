@@ -8,7 +8,10 @@ import sys
 import time
 from pathlib import Path
 
+# The test's folder: named in `home` beside this file (which sits outside Tamma's folder).
 home = Path(__file__).parent
+if (home / "home").is_file():
+    home = Path((home / "home").read_text())
 if "--version" in sys.argv:
     print("2.1.0")
     sys.exit()

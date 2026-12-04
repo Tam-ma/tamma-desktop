@@ -33,6 +33,8 @@ pub fn run() {
     // (and deep link) to the running app and exits here, before anything starts
     // (D5-1 AC2/AC8). Another home, such as a benchmark copy's, runs on its own.
     let instance = single_instance::claim_or_exit();
+    // Before anything looks up a tool (git, gh, a provider's program).
+    providers::init_tool_lookup();
     let context = tauri::generate_context!();
     // Before any window exists: Windows reads the app ID when a window is first shown.
     taskbar_identity::set_app_user_model_id(&context.config().identifier);

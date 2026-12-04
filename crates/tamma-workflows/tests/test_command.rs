@@ -52,6 +52,7 @@ impl ChatModel for ClaimsDone {
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
         let Some((_, raw)) = req.prompt.split_once("Evidence:\n") else {
             return Ok(ChatReply {
+                model: None,
                 text: "Noted.".into(),
                 tool_calls: vec![],
                 provider_instance_id: Some("tamma-chat".into()),
@@ -67,6 +68,7 @@ impl ChatModel for ClaimsDone {
             .collect();
         let tasks = vec![true; ev["plan_tasks"].as_array().map_or(0, Vec::len)];
         Ok(ChatReply {
+            model: None,
             text: json!({"landing_goal": "local_merge", "sources": groups, "tasks": tasks})
                 .to_string(),
             tool_calls: vec![],

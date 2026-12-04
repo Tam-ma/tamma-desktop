@@ -248,7 +248,8 @@ fn changing_the_binary_retries_an_unsupported_quota_method() {
         ProviderHub::open(
             HubConfig {
                 factory: factory.clone(),
-                ..HubConfig::new(dir.path().join("providers"))
+                // Tamma's folder beside the program set by path, not around it.
+                ..HubConfig::new(dir.path().join("tamma").join("providers"))
             },
             Arc::new(|_| {}),
             tamma_core::agent_pids::AgentPidRegistry::new(),
