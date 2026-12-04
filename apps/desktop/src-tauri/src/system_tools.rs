@@ -203,13 +203,13 @@ pub fn resolve_system_tool_in_env(
             git.filter(|p| !crate::providers::is_windows_batch_shim(p))
         }
         "gh" => crate::connectors::resolve_gh_binary_in_env(env, is_windows),
-        "node" => crate::providers::resolve_executable_in_env("node", env, is_windows).or_else(
-            || {
+        "node" => {
+            crate::providers::resolve_executable_in_env("node", env, is_windows).or_else(|| {
                 is_windows
                     .then(|| resolve_windows_program_files(env, &["nodejs", "node.exe"], excluded))
                     .flatten()
-            },
-        ),
+            })
+        }
         "npm" => {
             crate::providers::resolve_executable_in_env("npm", env, is_windows).or_else(|| {
                 is_windows
@@ -302,7 +302,13 @@ pub async fn detect_system_tools(
     tokio::task::spawn_blocking(move || {
         let env = live_env();
         let excluded = excluded_roots(&env);
-        detect_system_tools_in_env(&ids, &env, &excluded, cfg!(windows), cfg!(target_os = "macos"))
+        detect_system_tools_in_env(
+            &ids,
+            &env,
+            &excluded,
+            cfg!(windows),
+            cfg!(target_os = "macos"),
+        )
     })
     .await
     .map_err(|_| CommandError::new("SYSTEM_TOOL.DETECT_FAILED", "Could not check tools"))
@@ -358,13 +364,21 @@ mod tests {
             PathBuf::from("/nix"),
             dir.path().join(".tamma"),
         ];
-        let results =
-            detect_system_tools_in_env(&["git", "node", "npm", "gh"], &env, &excluded, false, false);
+        let results = detect_system_tools_in_env(
+            &["git", "node", "npm", "gh"],
+            &env,
+            &excluded,
+            false,
+            false,
+        );
         assert_eq!(results.len(), 4);
 
         assert!(results[0].installed);
         assert_eq!(results[0].id, "git");
-        assert_eq!(results[0].binary_path, Some(bin.join("git").display().to_string()));
+        assert_eq!(
+            results[0].binary_path,
+            Some(bin.join("git").display().to_string())
+        );
         assert!(results[0].searched.is_empty());
 
         assert!(results[1].installed);
