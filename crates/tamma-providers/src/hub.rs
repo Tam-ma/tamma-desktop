@@ -2436,6 +2436,9 @@ pub struct ProviderHub {
     /// This daemon runs in a data folder of unattended origin (benchmark kits, CI): nobody is
     /// there to accept an offered switch, so every turn falls back on its own.
     unattended: std::sync::atomic::AtomicBool,
+    /// Startup-verified OS command sandbox (macOS Seatbelt when `tammad`'s self-test passed).
+    /// `None` on unsupported OSes or when verification failed (strict fail-closed).
+    sandbox: std::sync::RwLock<Option<Arc<crate::sandbox::CommandSandbox>>>,
 }
 
 impl std::fmt::Debug for ProviderHub {
@@ -2459,6 +2462,10 @@ struct Dispatch {
     started_at_ms: i64,
     /// For a review: how independent the selected reviewer is from the authors.
     reviewer_independence: Option<crate::roles::ReviewerIndependence>,
+    /// Candidate `(sandbox, run_root, scratch)` for this dispatch when the daemon holds a
+    /// verified sandbox and the selected driver supports command wrapping. Verified outside the
+    /// hub lock right before dispatch.
+    sandbox_candidate: Option<(Arc<crate::sandbox::CommandSandbox>, PathBuf, PathBuf)>,
 }
 
 impl ProviderHub {
@@ -2558,6 +2565,7 @@ impl ProviderHub {
             env_secret_cache: Mutex::new(BTreeMap::new()),
             sign_in_keychain: config.sign_in_keychain,
             unattended: std::sync::atomic::AtomicBool::new(false),
+            sandbox: std::sync::RwLock::new(None),
         };
         {
             let mut inner = hub.lock();
@@ -2666,6 +2674,19 @@ impl ProviderHub {
 
     fn now(&self) -> i64 {
         self.clock.now_ms()
+    }
+
+    /// Whether `project_id` has passed its monthly spend limit (B11): a paid action then
+    /// becomes `spend.over_limit`, which always asks.
+    pub fn project_spend_over_limit(&self, project_id: Option<&str>) -> bool {
+        let Some(project) = project_id.filter(|p| !p.is_empty()) else {
+            return false;
+        };
+        let now = self.now();
+        self.lock()
+            .state
+            .cost
+            .project_month_over_limit(project, now)
     }
 
     /// API list prices (USD per million tokens) of the models an account lists and of its
@@ -3070,6 +3091,15 @@ impl ProviderHub {
         }
         let mut registry = inner.state.registry.clone();
         let ambient = self.ambient_vars();
+        // The program set when adding an account passes the same check as one chosen later.
+        self.check_chosen_binary(
+            instance_spec
+                .config
+                .as_ref()
+                .and_then(|c| c.get("binary"))
+                .and_then(Value::as_str),
+            &ambient,
+        )?;
         let folders = crate::account_folder::AccountFolders {
             layout: &self.layout,
             ambient: &ambient,
@@ -5258,6 +5288,20 @@ impl ProviderHub {
             .store(unattended, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Attaches (or clears) the startup-verified OS command sandbox (`#316`). Only a verified
+    /// [`crate::sandbox::CommandSandbox`] enables per-turn confinement and `sandbox_verified`.
+    pub fn set_sandbox(&self, sandbox: Option<Arc<crate::sandbox::CommandSandbox>>) {
+        *self.sandbox.write().unwrap_or_else(|p| p.into_inner()) = sandbox;
+    }
+
+    /// The daemon's startup-verified OS command sandbox, if available on this host.
+    pub fn sandbox(&self) -> Option<Arc<crate::sandbox::CommandSandbox>> {
+        self.sandbox
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
     /// Whether `spec` stops and offers the next account when its account runs out.
     fn offers_switch(&self, spec: &TurnSpec) -> bool {
         spec.quota_switch == QuotaSwitch::Offer
@@ -5838,8 +5882,35 @@ impl ProviderHub {
                     }
                 };
                 ctx.cwd = cwd.clone();
+                // A4: the run's scratch folder is the agent's temporary folder, so its temp
+                // files stay in the run's data; the real `/tmp` stays outside the run.
+                let scratch_dir = spec
+                    .approval_policy
+                    .scratch_dir
+                    .as_deref()
+                    .filter(|d| {
+                        d.is_absolute()
+                            && std::fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_dir())
+                    })
+                    .map(PathBuf::from);
+                if let Some(dir) = &scratch_dir {
+                    ctx.env = ctx.env.with_scratch_dir(dir);
+                }
+                if let Some(e) = exec {
+                    e.record_xdg_config_home(ctx.env.get("XDG_CONFIG_HOME"));
+                }
                 let driver = self.factory.driver(&inst);
                 let caps = driver.capabilities(&ctx);
+                let sandbox_candidate = if caps.supports_command_sandbox {
+                    match (self.sandbox(), &cwd, &scratch_dir) {
+                        (Some(sb), Some(run_root), Some(scratch)) => {
+                            Some((sb, run_root.clone(), scratch.clone()))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 if !caps.satisfies(spec.allowed_tools.as_deref(), spec.max_turns) {
                     // Defence in depth: routing already excluded non-enforcing accounts, but
                     // capabilities can change between the gate and dispatch. Never dispatch.
@@ -5951,8 +6022,46 @@ impl ProviderHub {
                     model_explanation: explanation,
                     started_at_ms: self.now(),
                     reviewer_independence,
+                    sandbox_candidate,
                 }
             };
+
+            if let Some(e) = exec {
+                e.sandbox_controller().reset_for_attempt();
+                if let Some((sb, run_root, scratch)) = dispatch.sandbox_candidate.take() {
+                    match sb.build_policy(&run_root, &scratch) {
+                        Ok((policy, read_only)) => match sb.verify_turn(&policy) {
+                            Ok(receipt) => {
+                                tracing::debug!(
+                                    backend = receipt.backend().code(),
+                                    spawn_id = receipt.spawn_id(),
+                                    "turn sandbox verified for dispatch"
+                                );
+                                e.sandbox_controller().set_prepared(
+                                    crate::sandbox::PreparedTurnSandbox {
+                                        sandbox: sb,
+                                        policy,
+                                        read_only,
+                                        receipt,
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    code = err.code(),
+                                    "turn sandbox verification failed; staying unverified"
+                                );
+                            }
+                        },
+                        Err(err) => {
+                            tracing::warn!(
+                                code = err.code(),
+                                "turn sandbox policy rejected; staying unverified"
+                            );
+                        }
+                    }
+                }
+            }
 
             let result = crate::mcp_config::private_agent_config(
                 &dispatch.ctx.profile_root,
@@ -7383,6 +7492,33 @@ impl ProviderHub {
         }))
     }
 
+    /// The one check for a program set by path, when an account is added and when it is
+    /// edited ([`crate::detect::resolve_chosen_program`]): a local absolute path to a program
+    /// Tamma can start, outside Tamma's folder and its worktrees. A plain name (`claude`) is
+    /// looked up when it runs.
+    fn check_chosen_binary(
+        &self,
+        binary: Option<&str>,
+        ambient: &[(String, String)],
+    ) -> Result<(), HubError> {
+        let Some(path) = binary.map(str::trim).filter(|b| !b.is_empty()) else {
+            return Ok(());
+        };
+        if tamma_core::tool_path::is_bare_program_name(path) {
+            return Ok(());
+        }
+        let mut excluded = tamma_core::tool_path::excluded_roots();
+        let root = self.layout.root();
+        excluded.push(root.to_path_buf());
+        // `<Tamma's folder>/providers`: the whole of Tamma's folder (worktrees included).
+        if root.file_name().is_some_and(|n| n == "providers") {
+            excluded.extend(root.parent().map(std::path::Path::to_path_buf));
+        }
+        crate::detect::resolve_chosen_program(path, ambient, cfg!(windows), &excluded)
+            .map(|_| ())
+            .map_err(|e| HubError::invalid(e.message(cfg!(windows))))
+    }
+
     /// `provider.account.update`: edits mutable instance settings (`display_name`, `enabled`,
     /// `accent_color`, `binary`, `models`) with CAS on `expected_generation`.
     pub fn update(&self, mut spec: InstanceUpdateSpec) -> Result<Value, HubError> {
@@ -7402,6 +7538,8 @@ impl ProviderHub {
         let previous_binary = old.config.get("binary").cloned();
         let changing_folder = spec.account_home.is_some();
         let ambient = self.ambient_vars();
+        // A program chosen by hand passes the same checks as one found by name.
+        self.check_chosen_binary(spec.binary.as_deref(), &ambient)?;
         let folders = crate::account_folder::AccountFolders {
             layout: &self.layout,
             ambient: &ambient,
@@ -7742,7 +7880,9 @@ impl ProviderHub {
                 })
                 .ok_or_else(|| {
                     let name = candidates.first().copied().unwrap_or("CLI");
-                    HubError::not_found(format!("`{name}` was not found on PATH"))
+                    HubError::not_found(format!(
+                        "`{name}` was not found in any of the folders Tamma looked in"
+                    ))
                 })?
         };
         // A separate account on agy 1.5.22+ never signs in from a terminal (that would use this
@@ -8069,9 +8209,12 @@ mod account_reuse_tests {
     #[test]
     fn a_replaced_account_is_not_offered_on_the_old_ones_sign_in() {
         let dir = tempfile::tempdir().unwrap();
-        let hub = hub(dir.path());
+        let factory = crate::drivers::ScriptedFactory::new();
+        let (hub, refreshed) = hub_reporting_refreshes(dir.path(), factory.clone());
         add(&hub, "first");
+        wait_for_refresh(&refreshed, "first");
         add(&hub, "claude");
+        wait_for_refresh(&refreshed, "claude");
         hub.set_roles(
             serde_json::from_value(json!({"roles": [
                 {"role": "chat", "entries": [{"instance_id": "first", "model": ""}]}
@@ -8080,6 +8223,12 @@ mod account_reuse_tests {
         )
         .unwrap();
         let stale = hub.lock().state.registry.live("claude").unwrap().clone();
+        // The new account's own check (its background model refresh) offers it to the
+        // rankings. It is held until the old account's late sign-in and offer were checked.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        factory.account("claude").during_next_call(move || {
+            let _ = held.recv_timeout(std::time::Duration::from_secs(30));
+        });
         hub.remove("claude", None).unwrap();
         add(&hub, "claude");
         let fresh = hub.lock().state.registry.live("claude").unwrap().clone();
@@ -8097,6 +8246,14 @@ mod account_reuse_tests {
         hub.note_signed_in(&fresh, true);
         hub.offer_account("claude", stale.credential_generation, &stale.instance_nonce);
         assert_eq!(chat(&hub), ["first"]);
+        // The new account's own check lets it join (its offer follows the refresh's event).
+        release.send(()).unwrap();
+        wait_for_refresh(&refreshed, "claude");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while chat(&hub) != ["first", "claude"] {
+            assert!(std::time::Instant::now() < deadline, "{:?}", chat(&hub));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         hub.offer_account("claude", fresh.credential_generation, &fresh.instance_nonce);
         assert_eq!(chat(&hub), ["first", "claude"]);
     }
@@ -8420,6 +8577,13 @@ mod own_sign_in_tests {
         std::fs::create_dir_all(home.join(".ssh")).unwrap();
         std::fs::create_dir_all(home.join(".gemini/config")).unwrap();
         std::os::unix::fs::symlink(home.join(".ssh"), home.join(".gemini/config/skills")).unwrap();
+        // The program set when adding the account must be one Tamma can start.
+        std::fs::write(home.join("agy"), b"").unwrap();
+        std::fs::set_permissions(
+            home.join("agy"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
         let mut config = HubConfig::new(home.join(".tamma/providers"));
         config.ambient = AmbientEnv::Fixed(vec![("HOME".into(), home.display().to_string())]);
         let hub = Arc::new(

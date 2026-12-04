@@ -390,12 +390,26 @@ fn a_start_that_echoes_the_proposal_input_still_starts() {
         .unwrap();
     let proposed = &r["tool_results"][0];
     assert_eq!(proposed["status"], "approval_required", "{r}");
-    assert_eq!(
-        proposed["proposal"]["input"]["lint_command"],
-        json!(["cargo", "clippy"])
+    assert!(
+        proposed.get("proposal").is_none(),
+        "orc.chat must not return proposal bodies: {proposed}"
     );
+    let details = wf
+        .orc_start_proposal(json!({"project_id": "proj", "proposal_id": proposed["proposal_id"]}))
+        .unwrap();
+    assert_eq!(details["lint_command"], json!(["cargo", "clippy"]));
+    let stored_body: serde_json::Value = serde_json::from_str(
+        &conn
+            .query_row(
+                "SELECT body FROM orc_messages WHERE message_id = ?1",
+                [proposed["proposal_id"].as_str().unwrap()],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(
-        proposed["proposal"]["input"]["original_request"],
+        stored_body["input"]["original_request"],
         "Triage ISSUE-9 with lint"
     );
     h.chat.push(ChatReply {
@@ -444,6 +458,138 @@ fn a_start_that_echoes_the_proposal_input_still_starts() {
         !refused.to_string().contains("occ-forged"),
         "keys only, never values: {refused}"
     );
+}
+
+#[test]
+fn a_start_input_key_tamma_cannot_take_is_refused_by_name_not_dropped() {
+    let h = Harness::new();
+    let wf = h.open();
+    let start = |input: serde_json::Value| ToolCall {
+        tool: "workflow.start".into(),
+        args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-7", "input": input}),
+    };
+    h.chat.push(ChatReply {
+        text: "Starting.".into(),
+        tool_calls: vec![
+            start(
+                json!({"original_request": "x", "build_command": ["make"], "test_runner": "jest"}),
+            ),
+            start(json!("cargo test")),
+            ToolCall {
+                tool: "workflow.start".into(),
+                args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-7",
+                    "test_command": ["cargo", "test"], "input": {"test_command": ["npm", "test"]}}),
+            },
+        ],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+        model: None,
+    });
+    let r = wf
+        .orc_chat(
+            json!({"text": "Triage ISSUE-7 please", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    let results = r["tool_results"].as_array().unwrap();
+    for t in results {
+        assert_eq!(t["status"], "failed");
+    }
+    // Named back to the Orchestrator, with the keys it may use.
+    let reason = results[0]["reason"].as_str().unwrap();
+    assert!(reason.contains("input.build_command, input.test_runner"));
+    assert!(reason.contains("inside `input`: original_request, test_command, lint_command"));
+    assert_eq!(
+        results[0]["refused_args"],
+        json!(["input.build_command", "input.test_runner"])
+    );
+    // An `input` that is not an object is refused whole.
+    assert_eq!(results[1]["refused_args"], json!(["input"]));
+    // A test command given both ways, differently: neither is dropped in silence.
+    assert_eq!(results[2]["refused_args"], json!(["input.test_command"]));
+    let failed = h.events_of("ORC.TOOL.FAILED");
+    assert!(failed
+        .iter()
+        .any(|e| e["refusedArgs"] == json!(["input.build_command", "input.test_runner"])));
+    assert!(
+        !failed.iter().any(|e| e.to_string().contains("jest")),
+        "keys only, never values"
+    );
+    assert!(wf.workflow_list(json!({})).unwrap()["workflows"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn a_proposed_test_command_in_input_is_kept_as_a_suggestion_for_the_person() {
+    let h = Harness::new();
+    let wf = h.open();
+    h.chat.push(ChatReply {
+        text: "Starting with checks.".into(),
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-9", "input": {
+                "test_command": ["cargo", "test"], "lint_command": ["cargo", "clippy"]}}),
+        }],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+        model: None,
+    });
+    let r = wf
+        .orc_chat(
+            json!({"text": "Triage ISSUE-9 with checks", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    // Neither command is confirmed anywhere: the start goes to the person as a proposal that
+    // shows both, and the test command is not dropped.
+    let proposed = &r["tool_results"][0];
+    assert_eq!(proposed["status"], "approval_required");
+    assert!(
+        proposed.get("proposal").is_none(),
+        "orc.chat must not return proposal bodies: {proposed}"
+    );
+    let details = wf
+        .orc_start_proposal(json!({"project_id": "proj", "proposal_id": proposed["proposal_id"]}))
+        .unwrap();
+    assert_eq!(details["test_command"], json!(["cargo", "test"]));
+    assert_eq!(details["lint_command"], json!(["cargo", "clippy"]));
+    let prop_conn =
+        rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let stored_body: serde_json::Value = serde_json::from_str(
+        &prop_conn
+            .query_row(
+                "SELECT body FROM orc_messages WHERE message_id = ?1",
+                [proposed["proposal_id"].as_str().unwrap()],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(stored_body["input"].get("test_command").is_none());
+    // With no test command card on this host, nothing could ask the person: the approved
+    // start drops the proposed test command instead of running it (fails closed).
+    let started = wf
+        .orc_approve_start(
+            json!({"proposal_id": proposed["proposal_id"], "project_id": "proj"}),
+            "local-uid:501",
+        )
+        .unwrap();
+    let conn = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let params: String = conn
+        .query_row(
+            "SELECT params FROM workflows WHERE workflow_id = ?1",
+            [started["workflow_id"].as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let params: serde_json::Value = serde_json::from_str(&params).unwrap();
+    assert_eq!(params["test_command"], serde_json::Value::Null);
+    assert!(!params["confirmed_commands"]
+        .to_string()
+        .contains("\"test\""));
+    assert_eq!(params["lint_command"], json!(["cargo", "clippy"]));
 }
 
 #[test]

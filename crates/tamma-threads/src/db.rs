@@ -48,6 +48,15 @@ CREATE TABLE IF NOT EXISTS event_outbox (
 );
 CREATE INDEX IF NOT EXISTS outbox_pending ON event_outbox(delivered_at, id);
 
+-- The hook setup of an agent's checkout when it was made (`git-commit-push` compares against
+-- it). Local only: hook names and digests, the checkout it was made from.
+CREATE TABLE IF NOT EXISTS thread_hook_baselines (
+    thread_id TEXT PRIMARY KEY,
+    original_path TEXT,
+    baseline TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS threads (
     thread_id TEXT PRIMARY KEY,
     parent_thread_id TEXT REFERENCES threads(thread_id),

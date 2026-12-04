@@ -317,6 +317,8 @@ impl StoreExecutor {
                 .map_err(|e| failed(e.message))?;
                 if method == "task.inbox" {
                     without_local_commands(&mut out);
+                } else if method == "orc.chat" {
+                    without_local_proposals(&mut out);
                 }
                 Ok(out)
             }
@@ -358,6 +360,17 @@ fn without_local_commands(inbox: &mut Value) {
     for task in inbox["tasks"].as_array_mut().into_iter().flatten() {
         if let Some(subject) = task.get_mut("subject").and_then(Value::as_object_mut) {
             subject.remove("candidates");
+        }
+    }
+}
+
+/// A paired device's chat reply never carries a start proposal's local folder path or commands
+/// (only ids and closed codes leave this computer; full proposal details are fetched locally via
+/// `orc.start_proposal`).
+fn without_local_proposals(reply: &mut Value) {
+    for result in reply["tool_results"].as_array_mut().into_iter().flatten() {
+        if let Some(obj) = result.as_object_mut() {
+            obj.remove("proposal");
         }
     }
 }
@@ -1450,5 +1463,31 @@ mod tests {
         super::without_local_commands(&mut inbox);
         assert!(!inbox.to_string().contains("npm"), "{inbox}");
         assert_eq!(inbox["tasks"][0]["subject"]["kind"], "test_command");
+    }
+
+    #[test]
+    fn a_paired_devices_chat_reply_carries_no_start_proposal_paths_or_commands() {
+        let mut reply = serde_json::json!({
+            "reply": "Ready to start.",
+            "tool_results": [{
+                "tool": "workflow.start",
+                "status": "approval_required",
+                "proposal_id": "prop-1",
+                "flow_kind": "adl.issue-to-pr",
+                "flow_title": "Fix and merge",
+                "proposal": {
+                    "repo_path": "/home/dev/secret-project",
+                    "test_command": ["cargo", "test", "--canary"],
+                    "lint_command": ["cargo", "clippy", "--canary"]
+                }
+            }]
+        });
+        super::without_local_proposals(&mut reply);
+        let raw = reply.to_string();
+        assert!(!raw.contains("secret-project"), "{raw}");
+        assert!(!raw.contains("--canary"), "{raw}");
+        assert!(reply["tool_results"][0].get("proposal").is_none());
+        assert_eq!(reply["tool_results"][0]["proposal_id"], "prop-1");
+        assert_eq!(reply["tool_results"][0]["flow_kind"], "adl.issue-to-pr");
     }
 }

@@ -137,7 +137,10 @@ impl DaemonExecutor {
                 let projects = self.projects.as_ref()?.upgrade()?;
                 projects.sole_project_path().ok()?.map(PathBuf::from)
             })?;
-        std::fs::canonicalize(path).ok().filter(|p| p.is_dir())
+        // A plain drive path on Windows, which git and the tools a step runs understand.
+        tamma_core::paths::canonicalize(path)
+            .ok()
+            .filter(|p| p.is_dir())
     }
 
     fn commands(&self) -> Vec<Vec<String>> {
@@ -257,25 +260,58 @@ Return a JSON object with:
 - "issues": array of every unaddressed issue or comment (empty array [] only when there are none), each with {"id": string, "severity": "blocking" | "major" | "minor", "description": string}."#,
             );
         }
-        // The run's own records and its commits, from the run as stored now (not the row this
+        // The run's own records, private temp folder, commits, and (when running in a managed
+        // worktree) the project's original checkout, from the run as stored now (not the row this
         // executor started with): what the step may read besides the worktree.
-        let (evidence, revisions) = match (self.workflows.upgrade(), self.workflow.as_ref()) {
-            (Some(w), Some(wf)) => (
-                w.run_evidence(&wf.workflow_id),
-                w.run_revisions(&wf.workflow_id),
-            ),
-            _ => (None, Vec::new()),
-        };
-        let access = read_access(evidence, revisions, delivery.change.as_ref());
+        let in_worktree = self.worktree.get().is_some();
+        let (evidence, original_checkout, revisions, scratch_dir) =
+            match (self.workflows.upgrade(), self.workflow.as_ref()) {
+                (Some(w), Some(wf)) => (
+                    w.run_evidence(&wf.workflow_id),
+                    in_worktree
+                        .then(|| w.run_original_checkout(&wf.workflow_id))
+                        .flatten(),
+                    w.run_revisions(&wf.workflow_id),
+                    w.run_scratch_dir(&wf.workflow_id),
+                ),
+                _ => (None, None, Vec::new(), None),
+            };
+        let mut access = read_access(
+            evidence,
+            original_checkout,
+            revisions,
+            delivery.change.as_ref(),
+        );
+        access.scratch_dir = scratch_dir;
         if let Some(note) = tamma_workflows::evidence::note(&access) {
             input.push_str("\n\n");
             input.push_str(&note);
+        }
+        if let Some(note) = tamma_workflows::evidence::temp_dir_note(&access) {
+            input.push_str("\n\n");
+            input.push_str(&note);
+        }
+        if let Some(w) = self.workflows.upgrade() {
+            if let Ok(autonomy_policy) = w.effective_autonomy_policy() {
+                let env_note = brain_env_facts_note(
+                    &permissions,
+                    !commands.is_empty(),
+                    !access.read_roots.is_empty(),
+                    self.workflow.is_some(),
+                    &autonomy_policy,
+                );
+                input.push_str("\n\n");
+                input.push_str(&env_note);
+            }
         }
         let mut workflow_id = format!("brain-{}", ctx.run_id);
         workflow_id.truncate(128);
         let spec = TurnSpec {
             required_session: None,
-            approval_policy: Default::default(),
+            approval_policy: tamma_providers::approvals::ReadPolicy {
+                scratch_dir: access.scratch_dir.clone(),
+                ..Default::default()
+            },
             cwd: Some(cwd),
             workflow_id,
             input: input.to_string(),
@@ -931,6 +967,12 @@ struct TurnPermissions {
 }
 
 impl TurnPermissions {
+    fn has_read(&self) -> bool {
+        self.tools
+            .iter()
+            .any(|t| matches!(t.as_str(), "Read" | "Grep" | "Glob"))
+    }
+
     fn require(&mut self, action: (&'static str, &'static str)) {
         if !self.actions.contains(&action) {
             self.actions.push(action);
@@ -1000,6 +1042,126 @@ impl TurnPermissions {
             .filter(|argv| confirmed.contains(argv))
             .collect()
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BrainAccess {
+    Auto,
+    Asks,
+    Denied,
+}
+
+/// Factual environment note for a Brain turn, derived directly from [`TurnPermissions`],
+/// the turn's `within_bounds` rules (run folder, external evidence folder when attached,
+/// confirmed project commands, and known in-scope read commands), and the same
+/// `resolve_threshold` policy evaluation used by `authorize_cloud_action` in the callback.
+fn brain_env_facts_note(
+    permissions: &TurnPermissions,
+    has_confirmed_commands: bool,
+    has_evidence_root: bool,
+    has_workflow: bool,
+    policy: &tamma_workflows::governance::AutonomyPolicy,
+) -> String {
+    use tamma_workflows::governance::{resolve_threshold, shipped_catalog, Decision};
+
+    let catalog = shipped_catalog();
+    let classify = |allowed_by_turn: bool, action_key: &str| -> BrainAccess {
+        if !allowed_by_turn {
+            return BrainAccess::Denied;
+        }
+        match resolve_threshold(catalog, policy, action_key, policy.global_dial).decision {
+            Decision::Automated => BrainAccess::Auto,
+            Decision::Human if has_workflow => BrainAccess::Asks,
+            Decision::Human | Decision::Denied => BrainAccess::Denied,
+        }
+    };
+
+    let read_label = if has_evidence_root {
+        "reading files in the run folder and the run's evidence folder"
+    } else {
+        "reading files in the run folder"
+    };
+    let outside_read_label = if has_evidence_root {
+        "reads outside the run and evidence folders"
+    } else {
+        "reads outside the run folder"
+    };
+
+    let mut items: Vec<(&'static str, BrainAccess)> = vec![
+        (
+            read_label,
+            classify(permissions.has_read(), "tool:file_read"),
+        ),
+        (
+            "editing files in the run folder",
+            classify(permissions.write, "tool:file_write"),
+        ),
+    ];
+
+    if permissions.shell {
+        let shell_access = classify(true, "tool:shell_execute");
+        let (allowed_shell_label, denied_shell_label) = match (permissions.write, has_confirmed_commands) {
+            (true, true) => (
+                "confirmed project checks and known in-scope run-folder commands",
+                "inline interpreter scripts and out-of-scope or unclassified commands",
+            ),
+            (true, false) => (
+                "known in-scope run-folder commands",
+                "inline interpreter scripts and out-of-scope or unclassified commands",
+            ),
+            (false, true) => (
+                "confirmed project checks and in-scope read commands",
+                "inline interpreter scripts, worktree-mutating commands, and out-of-scope or unclassified commands",
+            ),
+            (false, false) => (
+                "in-scope read commands",
+                "inline interpreter scripts, worktree-mutating commands, and out-of-scope or unclassified commands",
+            ),
+        };
+        items.push((allowed_shell_label, shell_access));
+        // `within_bounds` admits confirmed commands and known in-scope run-folder commands
+        // (reads only on read-only turns; reads + worktree mutations on editing turns), while
+        // denying inline scripts and out-of-scope or unclassified commands.
+        items.push((denied_shell_label, BrainAccess::Denied));
+    } else {
+        items.push(("shell commands and project checks", BrainAccess::Denied));
+    }
+
+    items.push((outside_read_label, BrainAccess::Denied));
+    items.push(("writes outside the run folder", BrainAccess::Denied));
+
+    let mut auto = Vec::new();
+    let mut asks = Vec::new();
+    let mut denied = Vec::new();
+    for (label, access) in items {
+        match access {
+            BrainAccess::Auto => auto.push(label),
+            BrainAccess::Asks => asks.push(label),
+            BrainAccess::Denied => denied.push(label),
+        }
+    }
+
+    let mode = if !permissions.write && !permissions.shell {
+        "read-only scoped turn"
+    } else {
+        "scoped turn"
+    };
+    let auto_line = if auto.is_empty() {
+        "none".to_owned()
+    } else {
+        auto.join(", ")
+    };
+    let mut out = format!(
+        "Environment (dial {}, {mode}):\n- Runs automatically: {auto_line}.",
+        policy.global_dial
+    );
+    if !asks.is_empty() {
+        out.push_str(&format!("\n- Asks the person: {}.", asks.join(", ")));
+    }
+    if !denied.is_empty() {
+        out.push_str(&format!("\n- Denied: {}.", denied.join(", ")));
+    }
+    out
 }
 
 fn document_kind(role: Role) -> DocumentKind {
@@ -1435,23 +1597,41 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
 }
 
 /// The bounds every tool call of a Tamma AI step keeps, as a local turn does: in scope (the
-/// worktree, the run's evidence folder and commits, the confirmed commands), and nothing the
-/// environment floor refuses (Tamma's own data, the labels, a server it must not reach) or
-/// puts before a person (paths Tamma can't resolve): the step has no one to ask.
+/// worktree, the run's evidence folder, original checkout and commits, the confirmed commands),
+/// concrete action classification never hits an always-human / secret / refused / out-of-scope
+/// rule (so direct `.env` reads fail closed as `fs.read.secrets` (101) before consulting the
+/// generic `tool:file_read` gate), and nothing the environment floor refuses (Tamma's own data,
+/// the labels, a server it must not reach) or puts before a person (paths Tamma can't resolve):
+/// the step has no one to ask.
 fn within_bounds(
     policy: &tamma_providers::approvals::ReadPolicy,
     scope: Option<&std::path::Path>,
     request: &ApprovalRequest,
 ) -> bool {
-    policy.in_scope(scope, request)
-        && !policy.refused(scope, request)
-        && !policy.floor_holds(scope, request)
+    if !policy.in_scope(scope, request)
+        || policy.refused(scope, request)
+        || policy.floor_holds(scope, request)
+    {
+        return false;
+    }
+    let decision = policy.classify_decision("", "", scope, request);
+    let ok = decision.action.all_entries().all(|entry| {
+        !(entry.refused
+            || entry.force_human
+            || entry.out_of_scope
+            || entry.level.is_none()
+            || entry.is_always_human()
+            || entry.action_id == "fs.read.secrets")
+    });
+    ok
 }
 
-/// What a Tamma AI step may read besides its worktree: the run's evidence folder and the
-/// run's commits, with the change's base and head.
+/// What a Tamma AI step may read besides its worktree: the run's evidence folder, the
+/// project's original checkout (when running in a worktree), and the run's commits, with the
+/// change's base and head.
 fn read_access(
     evidence: Option<std::path::PathBuf>,
+    original_checkout: Option<std::path::PathBuf>,
     mut revisions: Vec<String>,
     change: Option<&Value>,
 ) -> tamma_providers::approvals::ReadPolicy {
@@ -1462,8 +1642,15 @@ fn read_access(
             }
         }
     }
+    let mut read_roots: Vec<std::path::PathBuf> = evidence.iter().cloned().collect();
+    if let Some(orig) = original_checkout {
+        if !read_roots.contains(&orig) {
+            read_roots.push(orig);
+        }
+    }
     tamma_providers::approvals::ReadPolicy {
-        read_roots: evidence.into_iter().collect(),
+        evidence_dir: evidence,
+        read_roots,
         revisions,
         ..Default::default()
     }
@@ -1529,7 +1716,7 @@ mod tests {
         );
         let g = "--no-ext-diff --no-textconv";
         let change = serde_json::json!({"base_oid": b, "head": h});
-        let policy = super::read_access(Some(evidence.clone()), Vec::new(), Some(&change));
+        let policy = super::read_access(Some(evidence.clone()), None, Vec::new(), Some(&change));
         let req = |tool: &str, input: Value| ApprovalRequest {
             request_id: "r".into(),
             tool_name: tool.into(),
@@ -1593,19 +1780,97 @@ mod tests {
         ] {
             assert!(!ok(&r), "{:?}", r.input);
         }
-        // What the floor puts before a person is out too: a step has no one to ask.
+        // What the floor puts before a person is out too: a step has no one to ask. (Since
+        // the fourth review of #320 the matcher's own decision for a walk over Tamma's data
+        // also stands: #315's read check no longer lowers it, so either layer keeps it out.)
         let above = state.parent().unwrap();
         let search = shell("rg secret".into());
-        assert!(policy.in_scope(Some(above), &search));
         assert!(!policy.refused(Some(above), &search));
         assert!(!super::within_bounds(&policy, Some(above), &search));
         // Without a run there is nothing to read beyond the worktree.
-        let bare = super::read_access(None, Vec::new(), None);
+        let bare = super::read_access(None, None, Vec::new(), None);
         assert!(!super::within_bounds(
             &bare,
             Some(&wt),
             &req("Read", serde_json::json!({"file_path": path(&evidence)}))
         ));
+    }
+
+    /// Cloud AI (`brain_exec`) enforces concrete `fs.read.secrets` (101) classification in
+    /// `within_bounds` before consulting the generic `tool:file_read` gate, blocking direct
+    /// `.env` reads, `cat .env`, and `Grep`/`Glob` over secret-bearing dirs in both the worktree
+    /// and the original checkout while still allowing ordinary non-secret reads there.
+    #[test]
+    fn tamma_ai_within_bounds_blocks_secret_reads_before_generic_file_read_gate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let wt = base.join("wt");
+        let orig = base.join("orig");
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+        std::fs::create_dir_all(orig.join("src")).unwrap();
+        std::fs::write(wt.join("src/a.rs"), "pub fn wt() {}\n").unwrap();
+        std::fs::write(wt.join(".env"), "SECRET=wt-secret\n").unwrap();
+        std::fs::write(orig.join("src/a.rs"), "pub fn orig() {}\n").unwrap();
+        std::fs::write(orig.join(".env"), "SECRET=orig-secret\n").unwrap();
+
+        let policy = super::read_access(None, Some(orig.clone()), Vec::new(), None);
+        let req = |tool: &str, input: Value| ApprovalRequest {
+            request_id: "r".into(),
+            tool_name: tool.into(),
+            input,
+            tool_use_id: None,
+            suggestions: None,
+        };
+        let ok = |r: &ApprovalRequest| super::within_bounds(&policy, Some(&wt), r);
+
+        // Ordinary reads in worktree and original checkout pass.
+        assert!(ok(&req(
+            "Read",
+            serde_json::json!({"file_path": wt.join("src/a.rs").to_string_lossy()})
+        )));
+        assert!(ok(&req(
+            "Read",
+            serde_json::json!({"file_path": orig.join("src/a.rs").to_string_lossy()})
+        )));
+        assert!(ok(&req(
+            "Grep",
+            serde_json::json!({"pattern": "orig", "path": orig.join("src").to_string_lossy()})
+        )));
+
+        // Direct `.env` reads, shell reads, and searches reaching `.env` are blocked.
+        for blocked in [
+            req(
+                "Read",
+                serde_json::json!({"file_path": wt.join(".env").to_string_lossy()}),
+            ),
+            req("Read", serde_json::json!({"file_path": ".env"})),
+            req(
+                "Read",
+                serde_json::json!({"file_path": orig.join(".env").to_string_lossy()}),
+            ),
+            req(
+                "Bash",
+                serde_json::json!({"command": format!("cat '{}'", orig.join(".env").display())}),
+            ),
+            req(
+                "Grep",
+                serde_json::json!({"pattern": "SECRET", "path": orig.to_string_lossy()}),
+            ),
+            req(
+                "Glob",
+                serde_json::json!({"pattern": "**/*", "path": orig.to_string_lossy()}),
+            ),
+            req(
+                "Write",
+                serde_json::json!({"file_path": orig.join("src/a.rs").to_string_lossy(), "content": "x"}),
+            ),
+        ] {
+            assert!(
+                !ok(&blocked),
+                "within_bounds must block secret/outside request: {:?}",
+                blocked.input
+            );
+        }
     }
 
     #[test]
@@ -1906,5 +2171,219 @@ mod tests {
         assert_eq!(outcome.status, CallStatus::Blocked);
         assert_eq!(outcome.changed, Some(false));
         assert_eq!(outcome.note.as_deref(), Some("git_action.no_workspace"));
+    }
+
+    #[test]
+    fn brain_env_facts_match_turn_permissions_and_hard_denials() {
+        use tamma_workflows::governance::AutonomyPolicy;
+
+        let policy_75 = AutonomyPolicy {
+            global_dial: 75,
+            ..AutonomyPolicy::default()
+        };
+
+        // Read-only Brain planner with an attached evidence folder: no write or shell tools,
+        // while reading both the run folder and the run's evidence folder runs automatically.
+        let planner_perms = TurnPermissions::for_call(
+            Role::Planner,
+            &["Read".into(), "Grep".into(), "Glob".into()],
+        )
+        .unwrap();
+        let planner_note = brain_env_facts_note(&planner_perms, false, true, true, &policy_75);
+        assert!(
+            planner_note.contains("Environment (dial 75, read-only scoped turn):"),
+            "{planner_note}"
+        );
+        let (planner_auto, planner_denied) = planner_note.split_once("- Denied:").unwrap();
+        assert!(
+            planner_auto.contains("reading files in the run folder and the run's evidence folder")
+        );
+        assert!(!planner_auto.contains("confirmed project checks"));
+        assert!(!planner_note.contains("- Asks the person:"));
+        assert!(planner_denied.contains("editing files in the run folder"));
+        assert!(planner_denied.contains("shell commands and project checks"));
+        assert!(planner_denied.contains("reads outside the run and evidence folders"));
+
+        // Shell-enabled Brain implementer (editing turn) at dial 75 with confirmed commands
+        // and evidence root: callback permits reads in run+evidence folders (`tool:file_read`
+        // <= 75), writes in run folder (`tool:file_write` <= 75), and confirmed checks +
+        // known in-scope run-folder commands (reads like `cat` and worktree writes like
+        // `mkdir sub`) via `tool:shell_execute` (level 85 > 75 -> asks), while hard-denying
+        // inline scripts, out-of-scope/unclassified commands, and reads/writes outside.
+        let impl_perms = TurnPermissions::for_call(
+            Role::Implementer,
+            &["Read".into(), "Edit".into(), "Bash".into()],
+        )
+        .unwrap();
+        let impl_75 = brain_env_facts_note(&impl_perms, true, true, true, &policy_75);
+        assert!(
+            impl_75.contains("Environment (dial 75, scoped turn):"),
+            "{impl_75}"
+        );
+        let (auto_75, rest_75) = impl_75.split_once("- Asks the person:").unwrap();
+        let (asks_75, denied_75) = rest_75.split_once("- Denied:").unwrap();
+        assert!(auto_75.contains("reading files in the run folder and the run's evidence folder"));
+        assert!(auto_75.contains("editing files in the run folder"));
+        assert!(asks_75.contains("confirmed project checks and known in-scope run-folder commands"));
+        assert!(denied_75
+            .contains("inline interpreter scripts and out-of-scope or unclassified commands"));
+        assert!(!denied_75.contains("worktree-mutating commands"));
+        assert!(denied_75.contains("reads outside the run and evidence folders"));
+        assert!(denied_75.contains("writes outside the run folder"));
+
+        // Read-only shell-enabled Brain turn (e.g. Tester with Read + Bash, no Edit):
+        // in-scope read commands are permitted under `tool:shell_execute`, while
+        // worktree-mutating commands like `mkdir sub` are denied by `within_bounds`.
+        let ro_shell_perms =
+            TurnPermissions::for_call(Role::Tester, &["Read".into(), "Bash".into()]).unwrap();
+        let ro_shell_75 = brain_env_facts_note(&ro_shell_perms, true, true, true, &policy_75);
+        let (_, ro_shell_rest) = ro_shell_75.split_once("- Asks the person:").unwrap();
+        let (ro_shell_asks, ro_shell_denied) = ro_shell_rest.split_once("- Denied:").unwrap();
+        assert!(ro_shell_asks.contains("confirmed project checks and in-scope read commands"));
+        assert!(ro_shell_denied.contains("worktree-mutating commands"));
+
+        // Verify the callback's `within_bounds` actually permits external evidence reads,
+        // known in-scope read commands (`cat`) without confirmed argv, and `mkdir sub` on
+        // editing turns (while denying `mkdir sub` on read-only turns, inline scripts, and
+        // reads outside the run+evidence folders).
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let wt = root.join("worktrees/brain-env-facts");
+        let evidence = root.join("workflows/runs/brain-env-facts/evidence");
+        let other = root.join("workflows/runs/brain-env-other/evidence");
+        for dir in [&wt, &evidence, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("checks.txt"), "ok\n").unwrap();
+        }
+        let access = super::read_access(Some(evidence.clone()), None, Vec::new(), None);
+        let edit_shell_policy = tamma_providers::approvals::ReadPolicy {
+            worktree_edits: true,
+            commands: Vec::new(), // no confirmed argv at all
+            ..access.clone()
+        };
+        let ro_shell_policy = tamma_providers::approvals::ReadPolicy {
+            worktree_edits: false,
+            commands: Vec::new(),
+            ..access
+        };
+        let mk = |tool: &str, input: Value| ApprovalRequest {
+            request_id: "r".into(),
+            tool_name: tool.into(),
+            input,
+            tool_use_id: None,
+            suggestions: None,
+        };
+        assert!(super::within_bounds(
+            &edit_shell_policy,
+            Some(&wt),
+            &mk(
+                "Read",
+                serde_json::json!({"file_path": evidence.join("checks.txt")})
+            ),
+        ));
+        assert!(super::within_bounds(
+            &edit_shell_policy,
+            Some(&wt),
+            &mk(
+                "Bash",
+                serde_json::json!({"command": format!("cat '{}'", evidence.join("checks.txt").display())})
+            ),
+        ));
+        // `mkdir sub` is admitted on editing turns, denied on read-only turns.
+        assert!(super::within_bounds(
+            &edit_shell_policy,
+            Some(&wt),
+            &mk("Bash", serde_json::json!({"command": "mkdir sub"})),
+        ));
+        assert!(!super::within_bounds(
+            &ro_shell_policy,
+            Some(&wt),
+            &mk("Bash", serde_json::json!({"command": "mkdir sub"})),
+        ));
+        assert!(!super::within_bounds(
+            &edit_shell_policy,
+            Some(&wt),
+            &mk(
+                "Bash",
+                serde_json::json!({"command": "node -e 'console.log(1)'"})
+            ),
+        ));
+        assert!(!super::within_bounds(
+            &edit_shell_policy,
+            Some(&wt),
+            &mk(
+                "Read",
+                serde_json::json!({"file_path": other.join("checks.txt")})
+            ),
+        ));
+
+        // Even with no confirmed commands, a shell-enabled editing turn still reports known
+        // in-scope run-folder commands under asks/auto rather than denied.
+        let impl_no_confirmed = brain_env_facts_note(&impl_perms, false, true, true, &policy_75);
+        let (_, rest_nc) = impl_no_confirmed.split_once("- Asks the person:").unwrap();
+        let (asks_nc, denied_nc) = rest_nc.split_once("- Denied:").unwrap();
+        assert!(asks_nc.contains("known in-scope run-folder commands"));
+        assert!(!denied_nc.contains("known in-scope run-folder commands"));
+
+        // At dial 90 (>= 85) without an evidence root, confirmed checks and known in-scope
+        // run-folder commands run automatically, while inline scripts and out-of-scope /
+        // unclassified commands remain hard-denied.
+        let policy_90 = AutonomyPolicy {
+            global_dial: 90,
+            ..AutonomyPolicy::default()
+        };
+        let impl_90 = brain_env_facts_note(&impl_perms, true, false, true, &policy_90);
+        let (auto_90, denied_90) = impl_90.split_once("- Denied:").unwrap();
+        assert!(auto_90.contains("confirmed project checks and known in-scope run-folder commands"));
+        assert!(!impl_90.contains("- Asks the person:"));
+        assert!(denied_90
+            .contains("inline interpreter scripts and out-of-scope or unclassified commands"));
+        assert!(denied_90.contains("reads outside the run folder"));
+
+        // Without a workflow to ask, `authorize_cloud_action` denies non-automated actions.
+        let impl_no_wf = brain_env_facts_note(&impl_perms, true, false, false, &policy_75);
+        assert!(!impl_no_wf.contains("- Asks the person:"), "{impl_no_wf}");
+        let (_, denied_no_wf) = impl_no_wf.split_once("- Denied:").unwrap();
+        assert!(denied_no_wf
+            .contains("confirmed project checks and known in-scope run-folder commands"));
+
+        // Tool-neutral and compact across all variants.
+        for note in [
+            &planner_note,
+            &impl_75,
+            &ro_shell_75,
+            &impl_no_confirmed,
+            &impl_90,
+            &impl_no_wf,
+        ] {
+            assert!(note.lines().count() <= 4, "{note}");
+            for banned in ["use Edit", "use Bash", "Bash", "Grep", "Glob"] {
+                assert!(!note.contains(banned), "banned `{banned}` in:\n{note}");
+            }
+        }
+    }
+
+    #[test]
+    fn read_access_does_not_misidentify_checkout_ending_in_runs_evidence() {
+        let spoofed_checkout = std::path::PathBuf::from("/home/dev/work/runs/wf-42/evidence");
+        let access_no_ev = super::read_access(None, Some(spoofed_checkout.clone()), vec![], None);
+        assert_eq!(access_no_ev.evidence_dir, None);
+        assert_eq!(access_no_ev.read_roots, vec![spoofed_checkout.clone()]);
+        assert!(tamma_workflows::evidence::note(&access_no_ev).is_none());
+
+        let real_ev = std::path::PathBuf::from("/home/dev/.tamma/workflows/runs/wf-42/evidence");
+        let access_with_ev = super::read_access(
+            Some(real_ev.clone()),
+            Some(spoofed_checkout.clone()),
+            vec![],
+            None,
+        );
+        assert_eq!(
+            access_with_ev.evidence_dir.as_deref(),
+            Some(real_ev.as_path())
+        );
+        let note = tamma_workflows::evidence::note(&access_with_ev).expect("evidence note");
+        assert!(note.contains(&real_ev.display().to_string()));
+        assert!(!note.contains(&spoofed_checkout.display().to_string()));
     }
 }

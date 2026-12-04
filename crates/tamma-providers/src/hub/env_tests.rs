@@ -510,7 +510,9 @@ fn a_signed_out_cli_with_a_saved_api_key_says_it_uses_the_key_without_reading_it
     use std::os::unix::fs::PermissionsExt;
     let mut f = Fixture::new();
     f.add("work", "claude");
-    let cli = f.dir.path().join("signed-out-claude");
+    // Outside Tamma's folder: a program there is never run.
+    let tools = tempfile::tempdir().unwrap();
+    let cli = tools.path().join("signed-out-claude");
     std::fs::write(
         &cli,
         "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"2.3.4 (Claude Code)\"; exit 0; fi\n\
@@ -559,7 +561,8 @@ fn the_sign_in_terminal_never_gets_a_secret_and_works_with_a_locked_keychain() {
     let mut f = Fixture::new();
     f.add("work", "claude");
     f.set("work", "MY_SERVICE_TOKEN", KEY, true).unwrap();
-    let cli = env_dumping_cli(f.dir.path(), &f.dir.path().join("unused"));
+    let tools = tempfile::tempdir().unwrap();
+    let cli = env_dumping_cli(tools.path(), &f.dir.path().join("unused"));
     f.hub
         .update(
             serde_json::from_value(

@@ -85,6 +85,12 @@
       "locked": false
     },
     {
+      "about": "An agent asks Tamma to commit or push its checkout through the checked commit workflow. The commit and the push keep their own levels.",
+      "id": "repo.commit_push.request",
+      "level": 10,
+      "locked": false
+    },
+    {
       "about": "Draft a design document: system design, API contract, data model, UI spec, user flow.",
       "id": "agent.design",
       "level": 10,
@@ -105,6 +111,12 @@
     {
       "about": "Draft a review verdict on a plan, design or document.",
       "id": "agent.review.plan",
+      "level": 10,
+      "locked": false
+    },
+    {
+      "about": "Share matching dependencies from the project checkout into the run worktree by copy-on-write clone or read-only link.",
+      "id": "deps.share",
       "level": 10,
       "locked": false
     },
@@ -463,6 +475,12 @@
       "locked": false
     },
     {
+      "about": "Commit an agent's staged changes in its checkout, after the check that no secret file is staged.",
+      "id": "repo.commit",
+      "level": 40,
+      "locked": false
+    },
+    {
       "about": "Merge another branch into the run's own branch, locally.",
       "id": "git.merge.local",
       "level": 40,
@@ -507,6 +525,12 @@
     {
       "about": "Change a schedule's time, target, input or on/off state.",
       "id": "schedule.update",
+      "level": 40,
+      "locked": false
+    },
+    {
+      "about": "Run a script or the project's own tooling inside the run folder, where no more specific action matches: node, python, an npm script that is not the confirmed test command.",
+      "id": "shell.run.local",
       "level": 40,
       "locked": false
     },
@@ -631,6 +655,12 @@
       "locked": false
     },
     {
+      "about": "Install locked dependencies in the run worktree with install scripts and builds turned off, using only the user's or default registry.",
+      "id": "deps.install.locked",
+      "level": 50,
+      "locked": false
+    },
+    {
       "about": "Delete files git does not track, or many files at once, inside the run folder.",
       "id": "fs.delete.untracked",
       "level": 50,
@@ -639,6 +669,12 @@
     {
       "about": "The orchestrator changes approach inside the agreed scope.",
       "id": "orc.unblock.replan",
+      "level": 50,
+      "locked": false
+    },
+    {
+      "about": "Accept a code diff whose review rounds ran out when only minor or nit issues are open.",
+      "id": "review.settle.diff.accept_minor",
       "level": 50,
       "locked": false
     },
@@ -771,6 +807,12 @@
     {
       "about": "Push the run's own branch.",
       "id": "git.push",
+      "level": 60,
+      "locked": false
+    },
+    {
+      "about": "Push an agent's branch to its remote (not the default branch), after the check that no pushed commit adds a secret file.",
+      "id": "repo.push",
       "level": 60,
       "locked": false
     },
@@ -967,6 +1009,12 @@
       "locked": false
     },
     {
+      "about": "Accept a code diff whose review rounds ran out while blocking or major issues are open, none of them security, safety or correctness.",
+      "id": "review.settle.diff.accept_major",
+      "level": 70,
+      "locked": false
+    },
+    {
       "about": "Apply an accepted sprint plan to an iteration.",
       "id": "tracker.iteration.apply_plan",
       "level": 70,
@@ -1093,8 +1141,26 @@
       "locked": false
     },
     {
+      "about": "Run the project's git hooks for an agent's commit or push. Asked at the level of what the hooks run.",
+      "id": "repo.commit.hooks_changed",
+      "level": 85,
+      "locked": false
+    },
+    {
       "about": "Deploy to staging.",
       "id": "deploy.staging",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "Add, remove or upgrade a project dependency.",
+      "id": "deps.change",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "Install locked dependencies when packages run install scripts or native builds, or when a project config sets a registry or script.",
+      "id": "deps.install.scripts",
       "level": 85,
       "locked": false
     },
@@ -1171,6 +1237,66 @@
       "locked": false
     },
     {
+      "about": "Read from a server this run started on this computer (loopback address, port owned by the run).",
+      "id": "net.request.local",
+      "level": 35,
+      "locked": false
+    },
+    {
+      "about": "Read from a project server the person started on this computer before the run.",
+      "id": "net.request.local.project",
+      "level": 50,
+      "locked": false
+    },
+    {
+      "about": "Read from a local-network host and port the person approved for this project.",
+      "id": "net.request.lan.approved",
+      "level": 50,
+      "locked": false
+    },
+    {
+      "about": "Send a write request (POST, PUT, PATCH, DELETE or body) to a server this run started on this computer.",
+      "id": "net.request.local.write",
+      "level": 55,
+      "locked": false
+    },
+    {
+      "about": "Read from another identified local service on this computer that is not this run's or this project's server.",
+      "id": "net.request.local.other",
+      "level": 80,
+      "locked": false
+    },
+    {
+      "about": "Send a request to an unidentified local service, container, tunnel, rebinding name or unapproved LAN host, or with options that hide its destination.",
+      "id": "net.request.internal",
+      "level": 90,
+      "locked": false
+    },
+    {
+      "about": "Send a request to a local datastore, cache, queue, search engine, model server, notebook or cloud emulator not started by this run.",
+      "id": "net.request.local.service",
+      "level": 95,
+      "locked": false
+    },
+    {
+      "about": "Send a request to a local control plane or debugger (Docker, Kubernetes, Vault, Consul, Nomad, DevTools, inspector).",
+      "id": "net.request.local.control",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Send a request to Tamma's own background service, gateway, relay, connectors or headless browser.",
+      "id": "net.request.local.tamma",
+      "level": 101,
+      "locked": true
+    },
+    {
+      "about": "Send a request to a cloud metadata endpoint or link-local address.",
+      "id": "net.request.metadata",
+      "level": 101,
+      "locked": false
+    },
+    {
       "about": "Send data over the network from a command.",
       "id": "net.request.send",
       "level": 85,
@@ -1180,6 +1306,12 @@
       "about": "Stop a process this run did not start.",
       "id": "process.kill.other",
       "level": 85,
+      "locked": false
+    },
+    {
+      "about": "A shell structure Tamma cannot reduce to known parts: eval, a command or script built while it runs, xargs, a remote or container shell.",
+      "id": "shell.opaque",
+      "level": 101,
       "locked": false
     },
     {
@@ -1377,6 +1509,12 @@
     {
       "about": "An agent messages a Tamma on another computer.",
       "id": "peer.message.remote",
+      "level": 95,
+      "locked": false
+    },
+    {
+      "about": "Accept a code diff whose review rounds ran out while a security, safety or correctness issue (or one of unknown category) is open.",
+      "id": "review.settle.diff.accept_protected",
       "level": 95,
       "locked": false
     },

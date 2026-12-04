@@ -16,15 +16,19 @@
   import RepoHygieneChanges from "./RepoHygieneChanges.svelte";
   import ProjectsRootSetting from "./ProjectsRootSetting.svelte";
   import { secretHookLine, type SecretHookStatus } from "../../stores/secret-hook";
+  import ToolInstallHelp from "../tools/ToolInstallHelp.svelte";
+  import { missingToolFromError, type SystemToolId } from "../../tools/install-links";
 
   let { show = undefined }: { show?: "projects" | "worktrees" } = $props();
 
   let editing = $state<string|null>(null);
   let name = $state("");
   let error = $state("");
+  let missingTool = $state<SystemToolId | null>(null);
   let warning = $state("");
   async function change(op: import("../../ipc/daemon-ops").DaemonOp) {
     error = "";
+    missingTool = null;
     try {
       await daemon.call(op);
       editing = null;
@@ -35,6 +39,7 @@
     const { notice } = await thisComputer.pickFolder();
     warning = notice?.level === "info" ? notice.message : "";
     error = notice?.level === "error" ? notice.message : "";
+    missingTool = notice?.level === "error" ? (notice.missingTool ?? null) : null;
   }
 
   const worktrees = $derived(show !== "projects" && daemon.connection.phase === "connected"
@@ -169,6 +174,7 @@
   async function makeGitRepo(projectId: string, projectName: string) {
     if (gitBusy[projectId]) return;
     error = "";
+    missingTool = null;
     warning = "";
     gitBusy[projectId] = true;
     try {
@@ -176,6 +182,7 @@
       warning = identity ?? i18n.t("project.git.init.done", { name: projectName });
     } catch (e) {
       error = addProjectError(e);
+      missingTool = missingToolFromError(e);
     } finally {
       delete gitBusy[projectId];
     }
@@ -233,6 +240,7 @@
     </div>
     {#if warning}<p role="status" class="text-[13px]">{warning}</p>{/if}
     {#if error}<p role="alert" class="text-danger">{error}</p>{/if}
+    {#if missingTool}<ToolInstallHelp tool={missingTool} compact />{/if}
     <ul class="card max-h-[32rem] divide-y divide-line overflow-y-auto text-[13px]" aria-label="Projects" data-testid="projects-list">
       {#each projects as project (project.id)}
         <li class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-2.5">
@@ -268,6 +276,7 @@
           {#if project.registered}
             {@const h = daemon.state.repoHygiene[project.id]}
             {@const meta = h ? HYGIENE[h.outcome] : undefined}
+            {@const cp = daemon.state.commitPush[project.id]}
             <div class="flex basis-full flex-wrap items-center gap-x-2 gap-y-0.5 text-xs" data-testid="project-jev-reasoning-row-{project.id}">
               <label class="flex items-center gap-2">
                 <input type="checkbox" role="switch" checked={jev[project.id] === true} aria-checked={jev[project.id] === true}
@@ -328,6 +337,20 @@
             </div>
             {#if h && (h.trackedSecret > 0 || h.secretToReplace > 0)}<p class="basis-full text-xs text-muted" data-testid="repo-hygiene-warning">{i18n.t("hygiene.secretTrackedWarning")}</p>{/if}
             {#if h?.workflowId && showing === h.workflowId}<div class="basis-full"><RepoHygieneChanges workflowId={h.workflowId} /></div>{/if}
+            {#if cp && (cp.outcome === "blocked-secret" || cp.outcome === "waiting-approval")}
+              {@const blocked = cp.outcome === "blocked-secret"}
+              <div class="flex basis-full items-center gap-2 text-xs" data-testid="commit-push-{project.id}" data-outcome={cp.outcome}>
+                <span class="text-muted">{i18n.t("commitPush.title")}</span>
+                <span class="chip !h-5 text-2xs {blocked ? 'text-danger' : 'text-warn'}" data-testid="commit-push-chip">{i18n.t(blocked ? "commitPush.blocked" : "commitPush.waiting")}</span>
+                {#if blocked}
+                  <span class="min-w-0 flex-1 truncate font-medium text-danger">{i18n.t("commitPush.blockedLine")}</span>
+                  <button type="button" class="text-xs" disabled={!daemon.isLive} onclick={() => void checkNow(project.id)} data-testid="commit-push-check-{project.id}">{i18n.t("commitPush.check")}</button>
+                {:else}
+                  <span class="min-w-0 flex-1 truncate text-muted">{cp.push && cp.files === 0 ? i18n.t("commitPush.waitingPushLine") : i18n.t("commitPush.waitingLine", { files: cp.files })}</span>
+                {/if}
+              </div>
+              {#if blocked}<p class="basis-full text-xs text-muted" data-testid="commit-push-warning">{i18n.t("commitPush.blockedHelp")}</p>{/if}
+            {/if}
           {/if}
         </li>
       {:else}<li class="px-4 py-3 text-muted">No registered projects.</li>{/each}
@@ -383,6 +406,12 @@
           <div class="card px-4 py-3 text-[13px] text-muted">{i18n.t("worktrees.empty")}</div>
         {/each}
       </div>
-    {:catch}<p class="text-[13px] text-muted">{i18n.t("worktrees.unavailable")}</p>{/await}
+    {:catch worktreeErr}
+      {@const wtMissing = missingToolFromError(worktreeErr)}
+      <div class="flex flex-col gap-2">
+        <p class="text-[13px] text-muted">{i18n.t("worktrees.unavailable")}</p>
+        {#if wtMissing}<ToolInstallHelp tool={wtMissing} compact />{/if}
+      </div>
+    {/await}
   {/if}
 </section>

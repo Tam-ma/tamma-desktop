@@ -33,7 +33,7 @@ pub(crate) fn at_commit(git: &tamma_git::Git, cwd: &Path, oid: &str) -> Option<P
         }
         paths.push(path.to_owned());
     }
-    ProjectChecks::from_files(paths, |path| {
+    let mut pin = ProjectChecks::from_files(paths, |path| {
         if links.contains(path) {
             return Some(format!("\0link at the base commit:{path}").into_bytes());
         }
@@ -43,7 +43,20 @@ pub(crate) fn at_commit(git: &tamma_git::Git, cwd: &Path, oid: &str) -> Option<P
             .ok()
             .filter(|out| out.success())
             .map(|out| out.stdout)
-    })
+    })?;
+    pin.base_oid = Some(oid.to_owned());
+    Some(pin)
+}
+
+/// Verifies `cwd` is clean at `base_oid` (checking for unsafe Git clean/process/smudge filters
+/// BEFORE `git status`, rejecting `assume-unchanged`/`skip-worktree` index flags, and verifying
+/// zero tracked/untracked modifications) and returns the baseline fingerprint of any pre-existing
+/// gitignored entries. Fail-closed: any error or dirty state returns `None`.
+pub(crate) fn clean_ignored_baseline(
+    cwd: &Path,
+    base_oid: &str,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    tamma_providers::project_checks::capture_clean_ignored_baseline(cwd, base_oid)
 }
 
 /// The checks pinned at the run's base commit, for its stage turns.

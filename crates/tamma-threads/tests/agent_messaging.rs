@@ -195,6 +195,29 @@ fn an_agent_token_identifies_its_thread_and_project_only() {
     h.end(join);
 }
 
+/// The hook setup of an agent's checkout is recorded when its thread is made, and comes back
+/// with the checkout (the agent's commits compare against it).
+#[test]
+fn an_agents_checkout_carries_its_hook_baseline() {
+    let h = Harness::new("human");
+    let (_, token, join) = h.agent();
+    let checkout = h.t.agent_checkout(&token).unwrap().unwrap();
+    // Its own worktree, made from the person's repository.
+    assert_ne!(
+        std::fs::canonicalize(&checkout.path).unwrap(),
+        std::fs::canonicalize(&h.fx.repo).unwrap()
+    );
+    assert_eq!(
+        std::fs::canonicalize(checkout.original.as_ref().unwrap()).unwrap(),
+        std::fs::canonicalize(&h.fx.repo).unwrap()
+    );
+    let baseline = checkout.hook_baseline.expect("recorded at creation");
+    assert!(baseline["base"].is_string(), "{baseline}");
+    assert!(baseline["hooks_dir"].is_string(), "{baseline}");
+    assert!(h.t.agent_checkout("tamma_agent_not-a-real-token").is_err());
+    h.end(join);
+}
+
 #[test]
 fn hop_depth_follows_consumed_messages() {
     let h = Harness::new("automated");

@@ -186,7 +186,7 @@ Exit codes:
   0   success
   9   refused: not an unattended data folder (or the default ~/.tamma), or setup is
       closed because an agent has run (answering approvals stays open)
-  4   bad seat token or Fast-decisions key
+  4   bad seat token, enrollment code or Fast-decisions key
   13  network error (the key could not be checked)
   14  OS keychain unavailable
   3   the project's Tamma settings have errors (jev-reasoning on)
@@ -209,6 +209,23 @@ pub enum UnattendedAction {
         /// Read the seat token from stdin.
         #[arg(long)]
         token_stdin: bool,
+        /// Refused: a secret is never accepted on the command line.
+        #[arg(hide = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        argv_secret: Vec<String>,
+    },
+    /// Sign in an owner-made test seat on this machine with its one-time enrollment code (no
+    /// browser). The device key is made here and never leaves this data folder.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    Enroll {
+        /// Read the enrollment code from this file.
+        #[arg(long, value_name = "PATH", conflicts_with = "code_stdin")]
+        code_file: Option<PathBuf>,
+        /// Read the enrollment code from stdin.
+        #[arg(long)]
+        code_stdin: bool,
+        /// A name for this device on the admin page (1-64 printable characters).
+        #[arg(long, value_name = "NAME")]
+        label: Option<String>,
         /// Refused: a secret is never accepted on the command line.
         #[arg(hide = true, trailing_var_arg = true, allow_hyphen_values = true)]
         argv_secret: Vec<String>,

@@ -248,6 +248,10 @@ pub enum DaemonOp {
         project_id: String,
         proposal_id: String,
     },
+    OrcStartProposal {
+        project_id: String,
+        proposal_id: String,
+    },
     WorkflowStatus {
         workflow_id: String,
     },
@@ -1931,6 +1935,14 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             m.insert("proposal_id".into(), json!(id("proposal_id", proposal_id)?));
             "orc.approve_start"
+        }
+        DaemonOp::OrcStartProposal {
+            project_id,
+            proposal_id,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("proposal_id".into(), json!(id("proposal_id", proposal_id)?));
+            "orc.start_proposal"
         }
         DaemonOp::OrcChat {
             project_id,
@@ -4524,6 +4536,10 @@ mod tests {
             (
                 json!({"op":"repo_hygiene_proposal","workflow_id":"wf-1"}),
                 "repo.hygiene.proposal",
+            ),
+            (
+                json!({"op":"orc_start_proposal","project_id":"p1","proposal_id":"prop-1"}),
+                "orc.start_proposal",
             ),
             (
                 json!({"op":"repo_hygiene_keep","workflow_id":"wf-1","path":"a b/.env"}),

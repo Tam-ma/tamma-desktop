@@ -29,6 +29,8 @@ pub mod tool_path;
 pub mod win_env;
 #[cfg(windows)]
 pub mod win_short_path;
+#[cfg(windows)]
+pub mod win_std_handles;
 mod workflow_forge;
 mod workflow_issues;
 
@@ -48,9 +50,24 @@ pub const BUILD_ID: Option<&str> = option_env!("TAMMA_BUILD_ID");
 /// Reads the local time zone for zone-less reset times; call before starting any thread.
 pub use tamma_providers::limits::capture_local_offset;
 
+/// If `argv[1]` selects one of Tamma's internal OS sandbox helpers (`tamma-sandbox-probe` or
+/// `tamma-sandbox-exec`), runs it immediately and returns its exit code. Call as the very first
+/// line of `main()` in both `tammad` and `tamma` before any runtime, state root, or logging starts.
+pub fn maybe_run_sandbox_subcommand() -> Option<i32> {
+    let first = std::env::args_os().nth(1)?;
+    if first == tamma_sandbox::probe::MARKER {
+        return Some(tamma_sandbox::probe::main());
+    }
+    if first == tamma_providers::sandbox::EXEC_MARKER {
+        return Some(tamma_providers::sandbox::exec_main());
+    }
+    None
+}
+
 mod decisions;
 pub use decisions::CODE_KEYCHAIN_UNAVAILABLE;
 #[cfg(target_os = "macos")]
 mod keychain_acl;
 mod os_store;
 mod provider_keychain;
+mod sign_in_keychain;

@@ -260,6 +260,30 @@
     <button type="button" class="btn btn-sm mt-2" data-testid="repo-hygiene-show" onclick={() => (showHygiene = !showHygiene)}>{i18n.t(showHygiene ? "hygiene.hideChanges" : "hygiene.showChanges")}</button>
     {#if showHygiene}<RepoHygieneChanges workflowId={decision.workflowId} />{/if}
   {/if}
+  {#if decision.commitPushHooks}
+    <div class="mt-2 text-xs text-muted" data-testid="commit-push-hooks">
+      <p>{i18n.t("commitPush.hooksNote")}</p>
+      {#if decision.hookCommands?.length}
+        <p class="mt-1">{i18n.t("commitPush.hookCommands")}</p>
+        <ul class="mt-1 list-disc ps-4" data-testid="commit-push-hook-commands">
+          {#each decision.hookCommands as cmd, i (i)}
+            <li><code dir="ltr">{cmd.command}</code> <span class="chip text-muted">{i18n.t("commitPush.hookLevel", { level: cmd.level })}</span></li>
+          {/each}
+        </ul>
+      {/if}
+      {#if decision.hookOpaque}
+        <p class="mt-1" data-testid="commit-push-hook-opaque">{i18n.t("commitPush.hookOpaque", { count: decision.hookOpaque })}</p>
+      {/if}
+      {#if decision.hookFiles?.length}
+        <p class="mt-1">{i18n.t("commitPush.hookFilesChanged")}</p>
+        <ul class="mt-1 list-disc ps-4" data-testid="commit-push-hook-files">
+          {#each decision.hookFiles as file (file)}
+            <li><code dir="ltr">{file}</code></li>
+          {/each}
+        </ul>
+      {/if}
+    </div>
+  {:else if decision.commitPush}<p class="mt-2 text-xs text-muted" data-testid="commit-push-note">{i18n.t(decision.commitPushOnly ? "commitPush.approvePushNote" : "commitPush.approveNote")}</p>{/if}
   {#if decision.documentBody || decision.documentId}
     {#if decision.workflowId && (decision.documentType === "plan" || decision.documentType === "review")}
       <ReviewThread workflowId={decision.workflowId} kind={decision.documentType === "plan" ? "plan" : "diff"} documentId={decision.documentId} />

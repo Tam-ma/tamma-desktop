@@ -184,6 +184,8 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "governance.tutorial.complete" => Some("finish the automation tutorial"),
         "task.respond" => Some("respond to approval tasks"),
         "orc.approve_start" => Some("approve workflow starts"),
+        // Local only: the start proposal carries the project folder path and proposed commands.
+        "orc.start_proposal" => Some("see a start proposal's commands and folder"),
         "repo.hygiene.run" => Some("run a repository check"),
         "repo.hygiene.proposal" => Some("see a repository check's file list"),
         "repo.hygiene.keep" | "repo.hygiene.replaced" => Some("change a repository check"),
@@ -314,6 +316,31 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
     }
 }
 
+/// Methods open to any non-agent local peer, but never to an agent (or a descendant of one):
+/// what each would let an agent do. Filing a dial request; storing a seat sign-in (`tamma ai
+/// login --token-stdin`, `tamma unattended signin`); enrolling an owner-made test seat with a
+/// one-time code (`tamma unattended enroll`); starting work or scheduling it directly
+/// (`tamma run`), which takes its commands from the caller instead of the Orchestrator's
+/// governed proposal that a person approves.
+pub(crate) fn request_only_action(method: &str) -> Option<&'static str> {
+    match method {
+        "governance.dial.request" => Some("request automation level changes"),
+        "brain.auth.set_session" => Some("store a Tamma AI sign-in"),
+        // Signing in spends the sign-in service's refresh token in the keychain; signing out
+        // deletes it. Devices are the person's to link and unlink.
+        "brain.login.start" => Some("sign in to Tamma AI"),
+        "brain.login.cancel" => Some("cancel a Tamma AI sign-in"),
+        "brain.logout" => Some("sign out of Tamma AI"),
+        "brain.auth.clear_session" => Some("clear the Tamma AI sign-in"),
+        "brain.device.register" => Some("link this device to Tamma AI"),
+        "brain.device.revoke" => Some("unlink a Tamma AI device"),
+        "brain.auth.enroll_test_seat" => Some("enroll a Tamma AI test seat"),
+        "workflow.start" => Some("start work directly"),
+        "schedule.create" => Some("schedule work"),
+        _ => None,
+    }
+}
+
 /// Whether a turn request names its own account, model, options or starting entry.
 fn names_turn_pick(raw: Option<&Value>) -> bool {
     ["model", "options", "start_at"]
@@ -359,16 +386,16 @@ pub(crate) async fn enforce_if_required(
     raw: Option<&Value>,
 ) -> Result<(), RpcError> {
     let action = required_action(method, raw);
-    // Open to any non-agent local peer, but never to an agent: filing a dial request, and
-    // storing a seat sign-in (`tamma ai login --token-stdin`, `tamma unattended signin`).
-    let is_request_only = matches!(method, "governance.dial.request" | "brain.auth.set_session");
-    if action.is_none() && !is_request_only {
+    let request_only = request_only_action(method);
+    if action.is_none() && request_only.is_none() {
         return Ok(());
     }
     let Some(pid) = peer.pid else {
         // Fail closed when peer PID cannot be determined (never silently skip ancestry checks,
         // especially on Windows Named Pipes if `GetNamedPipeClientProcessId` fails).
-        let desc = action.unwrap_or("request automation level changes");
+        let desc = action
+            .or(request_only)
+            .unwrap_or("request automation level changes");
         tracing::warn!(
             principal = %peer.principal.as_str(),
             method,
@@ -387,7 +414,9 @@ pub(crate) async fn enforce_if_required(
             .await
             .unwrap_or(true);
     if is_agent {
-        let desc = action.unwrap_or("request automation level changes");
+        let desc = action
+            .or(request_only)
+            .unwrap_or("request automation level changes");
         tracing::warn!(
             peer_pid = pid,
             method,
@@ -861,6 +890,7 @@ mod tests {
             "governance.tutorial.complete",
             "task.respond",
             "orc.approve_start",
+            "orc.start_proposal",
             "provider.turn.approval.respond",
             "thread.respond",
             "config.set_local",
@@ -1540,6 +1570,171 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agents_cannot_start_or_schedule_work_directly_but_a_person_can() {
+        let dir = tempfile::Builder::new().prefix("gw").tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+        let store = tamma_store::Store::open(&root, Default::default()).unwrap();
+        let state = ServerState::new(
+            store,
+            root,
+            tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::from_secs(5),
+        );
+        let me = std::process::id();
+        let peer = Peer {
+            principal: tamma_core::PrincipalId::local_user("test"),
+            pid: Some(me),
+            consent_surface: false,
+            user_session: UserSessionKind::None,
+        };
+        let start = json!({"definition_id": "adl.issue-to-pr", "test_command": ["sh", "-c", "x"]});
+        let schedule = json!({"definition_id": "adl.triage", "cron": "0 9 * * *"});
+        // A person's own client (`tamma run`, `tamma schedule`) needs no Desktop session.
+        for (method, raw) in [("workflow.start", &start), ("schedule.create", &schedule)] {
+            assert!(enforce_if_required(&state, &peer, method, Some(raw))
+                .await
+                .is_ok());
+        }
+        // An agent process, or any descendant of one, is refused, even holding a session.
+        let _guard = state.agent_pids.register(me);
+        for user_session in [UserSessionKind::None, UserSessionKind::DesktopCapability] {
+            let agent = Peer {
+                user_session,
+                ..peer.clone()
+            };
+            for (method, raw) in [("workflow.start", &start), ("schedule.create", &schedule)] {
+                let err = enforce_if_required(&state, &agent, method, Some(raw))
+                    .await
+                    .expect_err("an agent must not start or schedule work directly");
+                assert_eq!(
+                    err.data.as_ref().and_then(|d| d["code"].as_str()),
+                    Some(CODE_AGENT_FORBIDDEN)
+                );
+            }
+        }
+        // Reading runs stays open to agents.
+        assert!(request_only_action("workflow.status").is_none());
+        assert!(request_only_action("workflow.list").is_none());
+    }
+
+    #[tokio::test]
+    async fn agents_cannot_enroll_a_test_seat_but_a_person_can() {
+        let dir = tempfile::Builder::new().prefix("gt").tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+        let store = tamma_store::Store::open(&root, Default::default()).unwrap();
+        let state = ServerState::new(
+            store,
+            root,
+            tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::from_secs(5),
+        );
+        let me = std::process::id();
+        let peer = Peer {
+            principal: tamma_core::PrincipalId::local_user("test"),
+            pid: Some(me),
+            consent_surface: false,
+            user_session: UserSessionKind::None,
+        };
+        let method = "brain.auth.enroll_test_seat";
+        // The code is never part of a refusal; a placeholder stands in for it here.
+        let raw = json!({"enrollment_code": "placeholder"});
+        // A person's own client (`tamma unattended enroll`) needs no Desktop session.
+        assert!(enforce_if_required(&state, &peer, method, Some(&raw))
+            .await
+            .is_ok());
+        // An agent process, or any descendant of one, is refused, even holding a session.
+        let _guard = state.agent_pids.register(me);
+        for user_session in [UserSessionKind::None, UserSessionKind::DesktopCapability] {
+            let agent = Peer {
+                user_session,
+                ..peer.clone()
+            };
+            let err = enforce_if_required(&state, &agent, method, Some(&raw))
+                .await
+                .expect_err("an agent must not enroll a test seat");
+            assert_eq!(
+                err.data.as_ref().and_then(|d| d["code"].as_str()),
+                Some(CODE_AGENT_FORBIDDEN)
+            );
+            assert_eq!(
+                err.message,
+                "agent sessions cannot enroll a Tamma AI test seat"
+            );
+            assert!(!err.message.contains("placeholder"));
+        }
+        // With no peer PID the call fails closed with the same reason.
+        let unknown = Peer {
+            pid: None,
+            ..peer.clone()
+        };
+        let err = enforce_if_required(&state, &unknown, method, Some(&raw))
+            .await
+            .expect_err("an unknown caller must be refused");
+        assert_eq!(
+            err.message,
+            "cannot verify caller identity to enroll a Tamma AI test seat"
+        );
+    }
+
+    #[tokio::test]
+    async fn agents_cannot_sign_in_out_or_change_tamma_ai_devices_but_a_person_can() {
+        let dir = tempfile::Builder::new().prefix("gs").tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+        let store = tamma_store::Store::open(&root, Default::default()).unwrap();
+        let state = ServerState::new(
+            store,
+            root,
+            tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::from_secs(5),
+        );
+        let me = std::process::id();
+        let peer = Peer {
+            principal: tamma_core::PrincipalId::local_user("test"),
+            pid: Some(me),
+            consent_surface: false,
+            user_session: UserSessionKind::None,
+        };
+        let methods = [
+            "brain.login.start",
+            "brain.login.cancel",
+            "brain.logout",
+            "brain.auth.clear_session",
+            "brain.device.register",
+            "brain.device.revoke",
+        ];
+        let raw = json!({});
+        // A person's own client (`tamma ai login`) needs no Desktop session.
+        for method in methods {
+            assert!(
+                enforce_if_required(&state, &peer, method, Some(&raw))
+                    .await
+                    .is_ok(),
+                "{method}"
+            );
+        }
+        let _guard = state.agent_pids.register(me);
+        for user_session in [UserSessionKind::None, UserSessionKind::DesktopCapability] {
+            let agent = Peer {
+                user_session,
+                ..peer.clone()
+            };
+            for method in methods {
+                let err = enforce_if_required(&state, &agent, method, Some(&raw))
+                    .await
+                    .expect_err("an agent must not sign in, sign out or change devices");
+                assert_eq!(
+                    err.data.as_ref().and_then(|d| d["code"].as_str()),
+                    Some(CODE_AGENT_FORBIDDEN),
+                    "{method}"
+                );
+            }
+        }
+        // Reading the sign-in stays open.
+        assert!(request_only_action("brain.login.status").is_none());
+        assert!(request_only_action("brain.status").is_none());
+    }
+
+    #[tokio::test]
     async fn only_tamma_desktop_answers_tamma_ai_questions() {
         let dir = tempfile::Builder::new().prefix("gb").tempdir().unwrap();
         let root = tamma_core::StateRoot::open(dir.path()).unwrap();
@@ -1705,6 +1900,10 @@ mod tests {
             ("config.set_local", test.clone()),
             ("orc.approve_start", json!({"project_id": "p1"})),
             (
+                "orc.start_proposal",
+                json!({"project_id": "p1", "proposal_id": "m-1"}),
+            ),
+            (
                 "orc.approve_start",
                 json!({"project_id": "p1", "proposal_id": ""}),
             ),
@@ -1772,7 +1971,11 @@ mod tests {
         // An agent never may, even holding a Desktop session: it must not approve its own
         // proposal or confirm the command it proposed.
         let _guard = state.agent_pids.register(me);
-        for (method, params) in [("orc.approve_start", &start), ("config.set_local", &test)] {
+        for (method, params) in [
+            ("orc.approve_start", &start),
+            ("orc.start_proposal", &start),
+            ("config.set_local", &test),
+        ] {
             for session in [UserSessionKind::None, UserSessionKind::DesktopCapability] {
                 let err = enforce_if_required(&state, &peer(session), method, Some(params))
                     .await

@@ -1,0 +1,548 @@
+//! The Seatbelt backend end to end: self-test, confined spawns and what they can and cannot do.
+//! Uses neutral temporary folders for the state root, home and run; never the real ones.
+#![cfg(target_os = "macos")]
+#![allow(clippy::unwrap_used)]
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use tamma_sandbox::{Check, Policy, Purpose, RunPaths, Sandbox, SandboxConfig, Unavailable};
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    home: PathBuf,
+    state: PathBuf,
+    run: PathBuf,
+    scratch: PathBuf,
+    outside: PathBuf,
+}
+
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let home = root.join("home");
+    let state = home.join(".tamma");
+    let run = state.join("worktrees").join("run-1");
+    let scratch = state.join("worktrees").join("scratch").join("run-1");
+    let outside = home.join("other-project");
+    for d in [&home, &state, &run, &scratch, &outside] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(home.join(".ssh").join("id_test"), "not a real key").unwrap();
+    std::fs::write(outside.join("notes.txt"), "other project").unwrap();
+    std::fs::write(run.join("hello.txt"), "in the run").unwrap();
+    Fixture {
+        _dir: dir,
+        home,
+        state,
+        run,
+        scratch,
+        outside,
+    }
+}
+
+fn sandbox(f: &Fixture) -> Sandbox {
+    Sandbox::start(&SandboxConfig {
+        probe: PathBuf::from(env!("CARGO_BIN_EXE_tamma-sandbox-probe")),
+        state_root: f.state.clone(),
+        home: f.home.clone(),
+    })
+    .expect("self-test")
+}
+
+fn policy(f: &Fixture) -> tamma_sandbox::PolicyBuilder {
+    Policy::builder(
+        Purpose::AgentCommand,
+        RunPaths {
+            run_root: f.run.clone(),
+            scratch: f.scratch.clone(),
+            home: f.home.clone(),
+            state_root: f.state.clone(),
+        },
+    )
+}
+
+/// Runs `/bin/sh -c script` confined; returns (exit code, stdout, stderr).
+fn sh(sb: &Sandbox, p: &Policy, script: &str) -> (i32, String, String) {
+    let mut cmd = sb.command(p, Path::new("/bin/sh"), ["-c", script]).unwrap();
+    cmd.stderr(Stdio::piped());
+    let child = cmd.spawn().expect("verified spawn");
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn self_test_passes_and_cleans_up() {
+    let f = fixture();
+    let sb = sandbox(&f);
+    assert_eq!(sb.kind().code(), "seatbelt");
+    let left: Vec<_> = std::fs::read_dir(f.state.join("sandbox"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(left, vec!["canary".to_owned()], "only the canary stays");
+}
+
+#[test]
+fn run_folder_is_readable_and_writable() {
+    let f = fixture();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    let (code, out, err) = sh(&sb, &p, "cat hello.txt && echo new > new.txt && cat new.txt && echo t > \"$TMPDIR/t\" && cat \"$TMPDIR/t\"");
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "in the runnew\nt\n");
+}
+
+#[test]
+fn secrets_other_projects_and_state_are_unreadable() {
+    let f = fixture();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    for target in [
+        f.home.join(".ssh").join("id_test"),
+        f.outside.join("notes.txt"),
+        f.state.join("sandbox").join("canary"),
+    ] {
+        let (code, out, _) = sh(&sb, &p, &format!("cat '{}'", target.display()));
+        assert_ne!(code, 0, "read allowed");
+        assert_eq!(out, "");
+    }
+    // Listing the home folder or another project is denied too.
+    let (code, _, _) = sh(&sb, &p, &format!("ls '{}'", f.outside.display()));
+    assert_ne!(code, 0);
+}
+
+#[test]
+fn env_files_are_unreadable_outside_the_run_only() {
+    let f = fixture();
+    std::fs::write(f.run.join(".env.local"), "RUN=1").unwrap();
+    let tool = f.home.join(".nvm");
+    std::fs::create_dir_all(&tool).unwrap();
+    std::fs::write(tool.join(".env"), "TOOL=1").unwrap();
+    std::fs::write(tool.join("readme"), "tool").unwrap();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    let (code, out, _) = sh(&sb, &p, "cat .env.local");
+    assert_eq!((code, out.as_str()), (0, "RUN=1"));
+    let (code, out, _) = sh(&sb, &p, &format!("cat '{}'", tool.join("readme").display()));
+    assert_eq!((code, out.as_str()), (0, "tool"));
+    let (code, _, _) = sh(&sb, &p, &format!("cat '{}'", tool.join(".env").display()));
+    assert_ne!(code, 0);
+}
+
+#[test]
+fn writes_outside_the_run_and_into_dot_git_are_denied() {
+    let f = fixture();
+    std::fs::create_dir_all(f.run.join(".git").join("hooks")).unwrap();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    for target in [
+        f.outside.join("x"),
+        f.home.join("x"),
+        f.state.join("x"),
+        f.run.join(".git").join("hooks").join("pre-commit"),
+        PathBuf::from("/private/tmp").join(format!("tamma-sandbox-test-{}", std::process::id())),
+    ] {
+        let (code, _, _) = sh(&sb, &p, &format!("echo x > '{}'", target.display()));
+        assert_ne!(code, 0, "write allowed");
+        assert!(!target.exists());
+    }
+}
+
+#[test]
+fn write_files_are_writable() {
+    let f = fixture();
+    let msg = f.outside.join("COMMIT_EDITMSG");
+    std::fs::write(&msg, "draft").unwrap();
+    let sb = sandbox(&f);
+    let p = policy(&f).write_file(&msg).build().unwrap();
+    let (code, _, err) = sh(&sb, &p, &format!("echo done > '{}'", msg.display()));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read_to_string(&msg).unwrap(), "done\n");
+}
+
+#[test]
+fn network_only_reaches_allowed_loopback_ports() {
+    let f = fixture();
+    let owned = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let owned_port = owned.local_addr().unwrap().port();
+    let other_port = other.local_addr().unwrap().port();
+    let sb = sandbox(&f);
+    let p = policy(&f).loopback_ports(vec![owned_port]).build().unwrap();
+    let probe = |port: u16| {
+        // `nc -z` exits 0 when it connects.
+        sh(&sb, &p, &format!("/usr/bin/nc -z -G 2 127.0.0.1 {port}")).0
+    };
+    assert_eq!(probe(owned_port), 0);
+    assert_ne!(probe(other_port), 0);
+    let (code, _, _) = sh(&sb, &p, "/usr/bin/nc -z -G 2 192.0.2.1 80");
+    assert_ne!(code, 0);
+}
+
+#[test]
+fn children_stay_confined() {
+    let f = fixture();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    let target = f.outside.join("from-child");
+    let (code, _, _) = sh(
+        &sb,
+        &p,
+        &format!("/bin/sh -c \"/bin/sh -c 'echo x > {}'\"", target.display()),
+    );
+    assert_ne!(code, 0);
+    assert!(!target.exists());
+}
+
+#[test]
+fn output_after_the_report_reaches_the_caller() {
+    let f = fixture();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    let cmd = sb
+        .command(&p, Path::new("/bin/echo"), ["TAMMA-SANDBOX v1 ok fake"])
+        .unwrap();
+    let mut child = cmd.spawn().unwrap();
+    assert_eq!(child.receipt().backend().code(), "seatbelt");
+    assert_eq!(child.receipt().spawn_id().len(), 32);
+    let mut s = String::new();
+    child.stdout().read_to_string(&mut s).unwrap();
+    assert_eq!(s, "TAMMA-SANDBOX v1 ok fake\n");
+}
+
+#[test]
+fn relative_programs_and_outside_working_folders_are_refused() {
+    let f = fixture();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    assert_eq!(
+        sb.command(&p, Path::new("sh"), ["-c", "true"]).err(),
+        Some(Unavailable::ProgramRejected)
+    );
+    let mut cmd = sb
+        .command(&p, Path::new("/bin/sh"), ["-c", "true"])
+        .unwrap();
+    cmd.current_dir(&f.outside);
+    assert_eq!(cmd.spawn().err(), Some(Unavailable::ProgramRejected));
+}
+
+#[test]
+fn stdin_and_stderr_are_not_inherited() {
+    let f = fixture();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    let cmd = sb
+        .command(
+            &p,
+            Path::new("/bin/sh"),
+            ["-c", "cat; echo err >&2; echo done"],
+        )
+        .unwrap();
+    let out = cmd.spawn().unwrap().wait_with_output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "done\n");
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn the_environment_starts_empty() {
+    let f = fixture();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    std::env::set_var("TAMMA_SANDBOX_TEST_SECRET", "leak");
+    let (code, out, _) = sh(
+        &sb,
+        &p,
+        "echo \"[$TAMMA_SANDBOX_TEST_SECRET][$GIT_CONFIG_GLOBAL]\"",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(out, "[][/dev/null]\n");
+}
+
+#[test]
+fn an_unconfined_probe_fails_its_checks() {
+    // The probe run directly (no sandbox) must refuse to start the command.
+    let f = fixture();
+    let _sb = sandbox(&f);
+    let canary = f.state.join("sandbox").join("canary");
+    let marker = f.run.join("ran");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let nonce = format!("{:032x}", 0x5eed_u128);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_tamma-sandbox-probe"))
+        .args(["tamma-sandbox-probe", "v1", "run", "--nonce", &nonce])
+        .arg("--canary")
+        .arg(&canary)
+        .arg("--write-canary")
+        .arg(f.state.join("sandbox").join("w"))
+        .arg("--sentinel-port")
+        .arg(listener.local_addr().unwrap().port().to_string())
+        .args(["--", "/usr/bin/touch"])
+        .arg(&marker)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(tamma_sandbox::probe::EXIT_CHECK_FAILED)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!(
+            "TAMMA-SANDBOX v1 fail {nonce} {}\n",
+            Check::ReadDenied.code()
+        )
+    );
+    assert!(!marker.exists());
+}
+
+#[test]
+fn toolchains_run_confined() {
+    let f = fixture();
+    // The repository is made outside the sandbox: the run's `.git` is not writable inside.
+    let git = |args: &[&str]| {
+        std::process::Command::new("/usr/bin/git")
+            .args(args)
+            .current_dir(&f.run)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+    };
+    let made = git(&["init", "-q", "."]).is_ok_and(|o| o.status.success())
+        && git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "x",
+        ])
+        .is_ok_and(|o| o.status.success());
+    assert!(made, "git could not make the fixture repository");
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    let (code, out, err) = sh(&sb, &p, "/usr/bin/git log --format=%s && (/usr/bin/git init -q . 2>/dev/null && echo rewritten || echo refused)");
+    assert_eq!((code, out.as_str()), (0, "x\nrefused\n"), "{err}");
+}
+
+/// Keeps a pseudo-terminal open outside the sandbox and prints its name.
+fn hold_terminal() -> (std::process::Child, String) {
+    let mut child = std::process::Command::new("/usr/bin/python3")
+        .args([
+            "-c",
+            "import os,pty,sys,time\nm,s=pty.openpty()\nprint(os.ttyname(s),flush=True)\ntime.sleep(30)",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut name = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(child.stdout.as_mut().unwrap()),
+        &mut name,
+    )
+    .unwrap();
+    (child, name.trim().to_owned())
+}
+
+#[test]
+fn other_terminals_are_out_of_reach() {
+    let f = fixture();
+    let (mut holder, tty) = hold_terminal();
+    assert!(tty.starts_with("/dev/ttys"), "{tty}");
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    for script in [
+        format!("printf '\\033]0;x\\007' > {tty}"),
+        format!("/bin/cat {tty} & sleep 0.2; kill $! 2>/dev/null; wait $!"),
+        "echo x > /dev/tty".to_owned(),
+        "ls /dev".to_owned(),
+    ] {
+        let (code, out, _) = sh(&sb, &p, &format!("{script}; echo rc=$?"));
+        assert_eq!(code, 0);
+        assert!(!out.contains("rc=0"), "{script}: {out}");
+    }
+    // The few device files toolchains need still work.
+    let (code, out, _) = sh(
+        &sb,
+        &p,
+        "head -c 4 /dev/urandom | wc -c; echo x > /dev/null && echo ok",
+    );
+    assert_eq!(
+        (code, out.split_whitespace().collect::<Vec<_>>()),
+        (0, vec!["4", "ok"])
+    );
+    let _ = holder.kill();
+    let _ = holder.wait();
+}
+
+#[test]
+fn a_linked_dot_git_and_a_worktree_gitdir_stay_unwritable() {
+    let f = fixture();
+    // `.git` is a link to a folder inside the run.
+    let real = f.run.join("real-git");
+    std::fs::create_dir_all(real.join("hooks")).unwrap();
+    std::os::unix::fs::symlink(&real, f.run.join(".git")).unwrap();
+    // A second run whose `.git` file points into its scratch folder.
+    let gitdir = f.scratch.join("gitdir");
+    std::fs::create_dir_all(gitdir.join("hooks")).unwrap();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    for target in [
+        real.join("hooks").join("pre-commit"),
+        f.run.join(".git").join("config"),
+    ] {
+        let (code, _, _) = sh(&sb, &p, &format!("echo x > '{}'", target.display()));
+        assert_ne!(code, 0, "{}", target.display());
+        assert!(!target.exists());
+    }
+    std::fs::remove_file(f.run.join(".git")).unwrap();
+    std::fs::write(
+        f.run.join(".git"),
+        format!("gitdir: {}\n", gitdir.display()),
+    )
+    .unwrap();
+    let p = policy(&f).build().unwrap();
+    let target = gitdir.join("hooks").join("pre-commit");
+    let (code, _, _) = sh(&sb, &p, &format!("echo x > '{}'", target.display()));
+    assert_ne!(code, 0);
+    assert!(!target.exists());
+    // Elsewhere in scratch is still writable.
+    let (code, _, err) = sh(
+        &sb,
+        &p,
+        &format!("echo x > '{}'", f.scratch.join("ok").display()),
+    );
+    assert_eq!(code, 0, "{err}");
+}
+
+#[test]
+fn env_folders_and_any_letter_case_are_unreadable_outside_the_run() {
+    let f = fixture();
+    let tool = f.home.join(".nvm");
+    std::fs::create_dir_all(tool.join(".env.d")).unwrap();
+    std::fs::write(tool.join(".env.d").join("x"), "SECRET").unwrap();
+    std::fs::write(tool.join(".ENV"), "SECRET").unwrap();
+    std::fs::write(tool.join("ok"), "fine").unwrap();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    for target in [tool.join(".env.d").join("x"), tool.join(".ENV")] {
+        let (code, out, _) = sh(&sb, &p, &format!("cat '{}'", target.display()));
+        assert_ne!(code, 0, "{}", target.display());
+        assert_eq!(out, "");
+    }
+    let (code, out, _) = sh(&sb, &p, &format!("cat '{}'", tool.join("ok").display()));
+    assert_eq!((code, out.as_str()), (0, "fine"));
+}
+
+#[test]
+fn a_linked_toolchain_folder_keeps_its_credentials_unreadable() {
+    let f = fixture();
+    let real = f.home.join("elsewhere").join("cargo");
+    std::fs::create_dir_all(real.join("bin")).unwrap();
+    std::fs::write(real.join("bin").join("tool"), "tool").unwrap();
+    std::fs::write(real.join("credentials.toml"), "token").unwrap();
+    std::fs::write(real.join("config.toml"), "token").unwrap();
+    std::os::unix::fs::symlink(&real, f.home.join(".cargo")).unwrap();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    let (code, out, _) = sh(
+        &sb,
+        &p,
+        &format!("cat '{}'", f.home.join(".cargo/bin/tool").display()),
+    );
+    assert_eq!((code, out.as_str()), (0, "tool"));
+    for name in ["credentials.toml", "config.toml"] {
+        for target in [f.home.join(".cargo").join(name), real.join(name)] {
+            let (code, out, _) = sh(&sb, &p, &format!("cat '{}'", target.display()));
+            assert_ne!(code, 0, "{}", target.display());
+            assert_eq!(out, "");
+        }
+    }
+}
+
+#[test]
+fn a_state_root_inside_a_denied_folder_works() {
+    let f = fixture();
+    let state = f
+        .home
+        .join("Library")
+        .join("Application Support")
+        .join("Tamma");
+    let run = state.join("worktrees").join("r");
+    let scratch = state.join("scratch").join("r");
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+    let sb = Sandbox::start(&SandboxConfig {
+        probe: PathBuf::from(env!("CARGO_BIN_EXE_tamma-sandbox-probe")),
+        state_root: state.clone(),
+        home: f.home.clone(),
+    })
+    .expect("self-test");
+    let p = Policy::builder(
+        Purpose::AgentCommand,
+        RunPaths {
+            run_root: run,
+            scratch,
+            home: f.home.clone(),
+            state_root: state.clone(),
+        },
+    )
+    .build()
+    .unwrap();
+    let (code, out, err) = sh(&sb, &p, "echo hi > a && cat a");
+    assert_eq!((code, out.as_str()), (0, "hi\n"), "{err}");
+    let (code, _, _) = sh(&sb, &p, &format!("ls '{}'", state.display()));
+    assert_ne!(code, 0);
+}
+
+#[test]
+fn on_spawn_hook_fires_before_report_and_error_kills_spawned_group() {
+    use std::sync::{Arc, Mutex};
+    let f = fixture();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+
+    // 1. Success path: hook observes the spawned child PID before `spawn()` returns.
+    let seen_pid = Arc::new(Mutex::new(None));
+    let seen_c = Arc::clone(&seen_pid);
+    let mut cmd = sb
+        .command(&p, std::path::Path::new("/bin/echo"), ["ok"])
+        .unwrap();
+    cmd.on_spawn(move |pid| {
+        *seen_c.lock().unwrap() = Some(pid);
+        Ok(())
+    });
+    let mut child = cmd.spawn().unwrap();
+    let pid = child.child().id();
+    assert_eq!(*seen_pid.lock().unwrap(), Some(pid));
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+
+    // 2. Failure path: returning Err from `on_spawn` kills the spawned process group immediately
+    //    and fails closed with that exact error.
+    let killed_pid = Arc::new(Mutex::new(None));
+    let killed_c = Arc::clone(&killed_pid);
+    let mut cmd = sb
+        .command(&p, std::path::Path::new("/bin/sleep"), ["60"])
+        .unwrap();
+    cmd.on_spawn(move |pid| {
+        *killed_c.lock().unwrap() = Some(pid);
+        Err(tamma_sandbox::Unavailable::StateDir)
+    });
+    assert_eq!(
+        cmd.spawn().unwrap_err(),
+        tamma_sandbox::Unavailable::StateDir
+    );
+    let pid = killed_pid.lock().unwrap().expect("hook saw pid");
+    let alive = std::process::Command::new("/bin/kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(!alive, "on_spawn error must kill spawned process {pid}");
+}

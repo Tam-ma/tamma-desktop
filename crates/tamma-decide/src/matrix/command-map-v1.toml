@@ -1,0 +1,3034 @@
+# Tamma built-in command map, version 1. Source of truth for shell lowering; reviewed in PRs.
+# Compiled into the binary (include_str!) with the same trust as action-matrix-v2.toml.
+# Each [[form]] maps one exact command shape to one action of the matrix. The program is the
+# app; the subcommand with its options says what it does: `verb` at `where`, equal to the
+# action's own fields. `examples` must and must not match: checked at load (a failing example
+# drops the entry) and against the real matcher in CI. A program, or a program and subcommand,
+# no form knows is ACTION.MISSING: the fix is a new form here, never a wider fallback.
+# Schema: tamma_decide::matrix::CommandFormSpec. Unsigned maps from disk, env, the project,
+# a worktree or ~/.tamma are never loaded; a signed map (from_signed_envelope) needs a
+# production key in PROD_COMMAND_MAP_KEYS.
+
+schema_version = 1
+allow_s1_git_commit_push_chain = false
+
+[[form]]
+id = "ls.read"
+command = "ls"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-l", "-a", "-A", "-h", "-t", "-r", "-S", "-1", "-d", "-F", "-p", "-G", "-C", "-m", "-i", "-s", "-X", "-v", "-U", "-f", "-q", "--all", "--almost-all", "--human-readable", "--reverse", "--directory", "--classify", "--group-directories-first", "--no-group", "--full-time"], arity = "flag" },
+  { names = ["-R", "--recursive"], arity = "flag", adds_guards = ["reject_recursive_secret_walk"] },
+  { names = ["--color"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["ls -la", "ls src test", "ls -d src"], not_match = ["lsof -i"] }
+
+[[form]]
+id = "cat.read"
+command = "cat"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-n", "-b", "-s", "-E", "-T", "-A", "-v", "-e", "-t", "-u"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["cat package.json", "cat -n src/app.js"], not_match = ["catman x"] }
+
+[[form]]
+id = "head.read"
+command = "head"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+short_numeric_flag = true
+options = [
+  { names = ["-q", "-v", "-z"], arity = "flag" },
+  { names = ["-n", "-c"], arity = "separate_or_attached", value_kind = { kind = "positive_int" }, cluster_tail = true },
+  { names = ["--lines", "--bytes"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["head -n 20 src/app.js", "head -5 README.md"] }
+
+[[form]]
+id = "tail.read"
+command = "tail"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+short_numeric_flag = true
+options = [
+  { names = ["-q", "-v", "-z", "-r"], arity = "flag" },
+  { names = ["-n", "-c"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
+  { names = ["--lines", "--bytes"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["tail -n 30 src/app.js", "tail -20"] }
+
+[[form]]
+id = "wc.read"
+command = "wc"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-l", "-w", "-c", "-m", "-L", "--lines", "--words", "--bytes", "--chars", "--max-line-length"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["wc -l src/app.js"] }
+
+[[form]]
+id = "pwd.read"
+command = "pwd"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-L", "-P"], arity = "flag" },
+]
+examples = { match = ["pwd"] }
+
+[[form]]
+id = "stat.read"
+command = "stat"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-s", "-x", "-t"], arity = "flag" },
+  { names = ["-f", "-c"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["stat src/app.js"] }
+
+[[form]]
+id = "file.read"
+command = "file"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-b", "-i", "-I", "-z", "-s", "--brief", "--mime", "--mime-type", "--mime-encoding"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["file src/app.js"] }
+
+[[form]]
+id = "echo.read"
+command = "echo"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+options = [
+  { names = ["-n", "-e", "-E"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["echo ok", "echo -n done", "echo ----"], not_match = ["echo --help"] }
+
+[[form]]
+id = "printf.read"
+command = "printf"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["printf '%s' x"] }
+
+[[form]]
+id = "true.noop"
+command = "true"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+double_dash = "forbidden"
+examples = { match = ["true"] }
+
+[[form]]
+id = "false.noop"
+command = "false"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+double_dash = "forbidden"
+examples = { match = ["false"] }
+
+[[form]]
+id = "colon.noop"
+command = ":"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+double_dash = "forbidden"
+examples = { match = [":"] }
+
+[[form]]
+id = "sort.read"
+command = "sort"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-r", "-n", "-u", "-f", "-b", "-d", "-g", "-h", "-M", "-R", "-V", "-c", "-C", "-s", "-z", "--reverse", "--numeric-sort", "--unique", "--ignore-case", "--human-numeric-sort", "--version-sort"], arity = "flag" },
+  { names = ["-k", "-t"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
+  { names = ["--key", "--field-separator"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["sort -u names.txt", "sort -n"] }
+
+[[form]]
+id = "uniq.read"
+command = "uniq"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-c", "-d", "-D", "-u", "-i", "-z", "--count", "--repeated", "--unique", "--ignore-case"], arity = "flag" },
+  { names = ["-f", "-s", "-w"], arity = "separate_or_attached", value_kind = { kind = "int" }, cluster_tail = true },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "optional" } }] }
+examples = { match = ["uniq -c"] }
+
+[[form]]
+id = "cut.read"
+command = "cut"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-s", "-z", "--only-delimited"], arity = "flag" },
+  { names = ["-f", "-b", "-c", "-d"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
+  { names = ["--fields", "--bytes", "--characters", "--delimiter", "--output-delimiter"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["cut -d , -f 1 data.csv"] }
+
+[[form]]
+id = "tr.pipe"
+command = "tr"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-c", "-C", "-d", "-s", "-t"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "one_or_more" } }] }
+guards = ["pipe_rhs_only"]
+examples = { match = ["tr -d x"] }
+
+[[form]]
+id = "rg.pattern"
+command = "rg"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-n", "-N", "-i", "-S", "-s", "-w", "-F", "-v", "-c", "-l", "-H", "-I", "-q", "-o", "-p", "-a", "--line-number", "--no-line-number", "--ignore-case", "--smart-case", "--case-sensitive", "--word-regexp", "--fixed-strings", "--invert-match", "--count", "--files-with-matches", "--files-without-match", "--quiet", "--only-matching", "--no-heading", "--heading", "--json", "--vimgrep", "--stats", "--no-filename", "--with-filename"], arity = "flag" },
+  { names = ["--color"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-A", "-B", "-C", "-m"], arity = "separate_or_attached", value_kind = { kind = "int" }, cluster_tail = true },
+  { names = ["--after-context", "--before-context", "--context", "--max-count", "--max-depth"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+  { names = ["-t", "-T"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
+  { names = ["--type", "--type-not"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-g", "--glob", "--iglob"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "safe_pattern" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["reject_recursive_secret_walk_rg_dotfiles"]
+examples = { match = ["rg -n TODO src"], not_match = ["rg -n TODO --pre cat src"] }
+
+[[form]]
+id = "rg.expr"
+command = "rg"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+required_any_option = ["-e", "--regexp"]
+options = [
+  { names = ["-n", "-N", "-i", "-S", "-s", "-w", "-F", "-v", "-c", "-l", "-H", "-I", "-q", "-o", "-p", "-a", "--line-number", "--no-line-number", "--ignore-case", "--smart-case", "--case-sensitive", "--word-regexp", "--fixed-strings", "--invert-match", "--count", "--files-with-matches", "--files-without-match", "--quiet", "--only-matching", "--no-heading", "--heading", "--json", "--vimgrep", "--stats", "--no-filename", "--with-filename"], arity = "flag" },
+  { names = ["--color"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-A", "-B", "-C", "-m"], arity = "separate_or_attached", value_kind = { kind = "int" }, cluster_tail = true },
+  { names = ["--after-context", "--before-context", "--context", "--max-count", "--max-depth"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+  { names = ["-t", "-T"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
+  { names = ["--type", "--type-not"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-g", "--glob", "--iglob"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-e"], arity = "separate_or_attached", value_kind = { kind = "safe_pattern" }, cluster_tail = true },
+  { names = ["--regexp"], arity = "separate_or_attached", value_kind = { kind = "safe_pattern" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["reject_recursive_secret_walk_rg_dotfiles"]
+examples = { match = ["rg -n -e TODO src"] }
+
+[[form]]
+id = "rg.files"
+command = "rg"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+required_any_option = ["--files"]
+options = [
+  { names = ["-n", "-N", "-i", "-S", "-s", "-w", "-F", "-v", "-c", "-l", "-H", "-I", "-q", "-o", "-p", "-a", "--line-number", "--no-line-number", "--ignore-case", "--smart-case", "--case-sensitive", "--word-regexp", "--fixed-strings", "--invert-match", "--count", "--files-with-matches", "--files-without-match", "--quiet", "--only-matching", "--no-heading", "--heading", "--json", "--vimgrep", "--stats", "--no-filename", "--with-filename"], arity = "flag" },
+  { names = ["--color"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-A", "-B", "-C", "-m"], arity = "separate_or_attached", value_kind = { kind = "int" }, cluster_tail = true },
+  { names = ["--after-context", "--before-context", "--context", "--max-count", "--max-depth"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+  { names = ["-t", "-T"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
+  { names = ["--type", "--type-not"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-g", "--glob", "--iglob"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--files"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["reject_recursive_secret_walk_rg_dotfiles"]
+examples = { match = ["rg --files", "rg --files -g '*.js'"] }
+
+[[form]]
+id = "grep.pattern"
+command = "grep"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-n", "-H", "-h", "-i", "-w", "-x", "-v", "-c", "-l", "-L", "-q", "-o", "-E", "-F", "-G", "-P", "-s", "-I", "-a", "-b", "--line-number", "--ignore-case", "--word-regexp", "--invert-match", "--count", "--files-with-matches", "--quiet", "--only-matching", "--extended-regexp", "--fixed-strings"], arity = "flag" },
+  { names = ["-r", "--recursive"], arity = "flag", adds_guards = ["reject_recursive_secret_walk"] },
+  { names = ["-R", "--dereference-recursive"], arity = "flag", adds_guards = ["reject_recursive_secret_walk", "reject_recursive_symlink_escape"] },
+  { names = ["--color"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-A", "-B", "-C", "-m"], arity = "separate_or_attached", value_kind = { kind = "int" }, cluster_tail = true },
+  { names = ["--after-context", "--before-context", "--context", "--max-count"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+  { names = ["--include", "--exclude", "--exclude-dir"], arity = "attached_only", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "safe_pattern" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["grep -n TODO src/app.js", "grep -E 'a|b' src/app.js", "grep -n '' src/app.js", "grep -rn x --include=*.js src"] }
+
+[[form]]
+id = "grep.expr"
+command = "grep"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+required_any_option = ["-e", "--regexp"]
+options = [
+  { names = ["-n", "-H", "-h", "-i", "-w", "-x", "-v", "-c", "-l", "-L", "-q", "-o", "-E", "-F", "-G", "-P", "-s", "-I", "-a", "-b", "--line-number", "--ignore-case", "--word-regexp", "--invert-match", "--count", "--files-with-matches", "--quiet", "--only-matching", "--extended-regexp", "--fixed-strings"], arity = "flag" },
+  { names = ["-r", "--recursive"], arity = "flag", adds_guards = ["reject_recursive_secret_walk"] },
+  { names = ["-R", "--dereference-recursive"], arity = "flag", adds_guards = ["reject_recursive_secret_walk", "reject_recursive_symlink_escape"] },
+  { names = ["--color"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-A", "-B", "-C", "-m"], arity = "separate_or_attached", value_kind = { kind = "int" }, cluster_tail = true },
+  { names = ["--after-context", "--before-context", "--context", "--max-count"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+  { names = ["--include", "--exclude", "--exclude-dir"], arity = "attached_only", value_kind = { kind = "non_empty_text" } },
+  { names = ["-e"], arity = "separate_or_attached", value_kind = { kind = "safe_pattern" }, cluster_tail = true },
+  { names = ["--regexp"], arity = "separate_or_attached", value_kind = { kind = "safe_pattern" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["grep -n -e TODO src/app.js"] }
+
+[[form]]
+id = "find.read"
+command = "find"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-not", "-and", "-or", "-a", "-o", "-print", "-print0", "-empty", "-prune", "-depth", "-xdev"], arity = "flag" },
+  { names = ["-name", "-iname", "-path", "-ipath", "-size", "-mtime"], arity = "separate_or_attached", value_kind = { kind = "safe_pattern" } },
+  { names = ["-type"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["f", "d", "l", "b", "c", "p", "s"] } },
+  { names = ["-maxdepth", "-mindepth"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+  { names = ["-newer"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["reject_recursive_secret_walk"]
+examples = { match = ["find src -name '*.js'"], not_match = ["find src -delete", "find src -exec rm {} ;"] }
+
+[[form]]
+id = "git.status"
+command = "git"
+subcommand = ["status"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-s", "--short", "-b", "--branch", "--long", "--show-stash", "--ignored", "-z", "--no-renames", "--renames"], arity = "flag" },
+  { names = ["-v", "--verbose"], arity = "flag", adds_guards = ["requires_clean_index"] },
+  { names = ["-u", "--untracked-files", "--porcelain"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }], post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git status --short", "git status -s"], not_match = ["gitk status"] }
+
+[[form]]
+id = "git.diff.summary"
+command = "git"
+subcommand = ["diff"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+required_any_option = ["--stat", "--name-only", "--name-status", "--shortstat", "--numstat"]
+options = [
+  { names = ["--name-only", "--name-status", "--shortstat", "--numstat", "--cached", "--staged", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "-w", "-b", "--ignore-space-change", "--ignore-all-space", "--ignore-blank-lines", "--merge-base", "-q", "--quiet", "--exit-code"], arity = "flag" },
+  { names = ["--stat", "--color"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "rev_no_colon" }, repeat = { type = "zero_or_more" } }], post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git diff --stat"] }
+
+[[form]]
+id = "git.diff.worktree"
+command = "git"
+subcommand = ["diff"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+options = [
+  { names = ["--cached", "--staged", "--no-color", "--check", "-w", "-b", "--ignore-space-change", "--ignore-all-space", "--ignore-blank-lines", "--minimal", "--patience", "--histogram", "--no-ext-diff", "--no-textconv", "--no-renames", "-q", "--quiet", "--exit-code"], arity = "flag" },
+  { names = ["--stat", "--color", "--color-words", "--word-diff"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "existing_worktree_path" }, repeat = { type = "zero_or_more" } }], post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_same_repo", "requires_clean_index"]
+examples = { match = ["git diff src/app.js", "git diff --check"], not_match = ["git diff --ext-diff"] }
+
+[[form]]
+id = "git.log.metadata"
+command = "git"
+subcommand = ["log"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+short_numeric_flag = true
+options = [
+  { names = ["-s", "--no-patch", "-g", "--walk-reflogs", "--oneline", "--graph", "--no-decorate", "--all", "--name-only", "--name-status", "--shortstat", "--numstat", "--no-merges", "--merges", "--first-parent", "--reverse", "--follow", "--no-follow", "--no-color", "--abbrev-commit", "--no-abbrev-commit", "--tags", "--remotes", "--topo-order", "--date-order"], arity = "flag" },
+  { names = ["--pretty", "--decorate", "--stat", "--color", "--branches"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--format"], arity = "attached_only", value_kind = { kind = "non_empty_text" } },
+  { names = ["-n"], arity = "separate_or_attached", value_kind = { kind = "positive_int" }, cluster_tail = true },
+  { names = ["--max-count"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
+  { names = ["--author", "--since", "--until", "--after", "--before", "--date"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "rev_no_colon" }, repeat = { type = "zero_or_more" } }], post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git log --oneline", "git log -n 5 --stat"], not_match = ["git log -p --ext-diff"] }
+
+[[form]]
+id = "git.reflog"
+command = "git"
+subcommand = ["reflog"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+short_numeric_flag = true
+options = [
+  { names = ["-s", "--no-patch", "-g", "--walk-reflogs", "--oneline", "--graph", "--no-decorate", "--all", "--name-only", "--name-status", "--shortstat", "--numstat", "--no-merges", "--merges", "--first-parent", "--reverse", "--follow", "--no-follow", "--no-color", "--abbrev-commit", "--no-abbrev-commit", "--tags", "--remotes", "--topo-order", "--date-order"], arity = "flag" },
+  { names = ["--pretty", "--decorate", "--stat", "--color", "--branches"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--format"], arity = "attached_only", value_kind = { kind = "non_empty_text" } },
+  { names = ["-n"], arity = "separate_or_attached", value_kind = { kind = "positive_int" }, cluster_tail = true },
+  { names = ["--max-count"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
+  { names = ["--author", "--since", "--until", "--after", "--before", "--date"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "rev_head_relative" }, repeat = { type = "optional" } }], post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git reflog -n 5"] }
+
+[[form]]
+id = "git.reflog.show"
+command = "git"
+subcommand = ["reflog", "show"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+short_numeric_flag = true
+options = [
+  { names = ["-s", "--no-patch", "-g", "--walk-reflogs", "--oneline", "--graph", "--no-decorate", "--all", "--name-only", "--name-status", "--shortstat", "--numstat", "--no-merges", "--merges", "--first-parent", "--reverse", "--follow", "--no-follow", "--no-color", "--abbrev-commit", "--no-abbrev-commit", "--tags", "--remotes", "--topo-order", "--date-order"], arity = "flag" },
+  { names = ["--pretty", "--decorate", "--stat", "--color", "--branches"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--format"], arity = "attached_only", value_kind = { kind = "non_empty_text" } },
+  { names = ["-n"], arity = "separate_or_attached", value_kind = { kind = "positive_int" }, cluster_tail = true },
+  { names = ["--max-count"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
+  { names = ["--author", "--since", "--until", "--after", "--before", "--date"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "rev_head_relative" }, repeat = { type = "optional" } }], post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git reflog show -n 5"] }
+
+[[form]]
+id = "git.show.summary"
+command = "git"
+subcommand = ["show"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+required_any_option = ["--stat", "--name-only", "--name-status", "--shortstat", "--numstat", "-s", "--no-patch"]
+options = [
+  { names = ["--name-only", "--name-status", "--shortstat", "--numstat", "-s", "--no-patch", "--oneline", "--no-color", "--abbrev-commit", "--no-abbrev-commit", "--no-notes"], arity = "flag" },
+  { names = ["--stat", "--pretty", "--color"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--format"], arity = "attached_only", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "rev_head_relative" }, repeat = { type = "zero_or_more" } }], post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git show --stat HEAD"] }
+
+[[form]]
+id = "git.blame.file"
+command = "git"
+subcommand = ["blame"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-s", "-l", "-t", "-e", "-f", "-n", "-w", "-p", "--porcelain", "--line-porcelain", "--incremental", "--show-email", "--show-name", "--show-number", "--show-stats", "--root", "--color-lines", "--color-by-age"], arity = "flag" },
+  { names = ["-C", "-M", "--abbrev"], arity = "optional_attached", value_kind = { kind = "positive_int" } },
+  { names = ["-L"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--date"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "existing_worktree_path" }, repeat = { type = "exact", count = 1 } }] }
+guards = ["requires_same_repo", "requires_clean_index"]
+examples = { match = ["git blame src/app.js"] }
+
+[[form]]
+id = "git.blame.rev_dd"
+command = "git"
+subcommand = ["blame"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+double_dash = "required"
+options = [
+  { names = ["-s", "-l", "-t", "-e", "-f", "-n", "-w", "-p", "--porcelain", "--line-porcelain", "--incremental", "--show-email", "--show-name", "--show-number", "--show-stats", "--root", "--color-lines", "--color-by-age"], arity = "flag" },
+  { names = ["-C", "-M", "--abbrev"], arity = "optional_attached", value_kind = { kind = "positive_int" } },
+  { names = ["-L"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--date"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "exact", count = 1 } }] }
+guards = ["requires_same_repo", "requires_clean_index"]
+examples = { match = ["git blame -- src/app.js", "git blame -L 1,5 -- src/app.js"] }
+
+[[form]]
+id = "git.branch.list"
+command = "git"
+subcommand = ["branch"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+double_dash = "forbidden"
+options = [
+  { names = ["-l", "--list", "-a", "--all", "-r", "--remotes", "-v", "--verbose", "--show-current", "--merged", "--no-merged", "--no-color"], arity = "flag" },
+  { names = ["--color", "--sort", "--format"], arity = "attached_only", value_kind = { kind = "non_empty_text" } },
+]
+guards = ["requires_same_repo"]
+examples = { match = ["git branch -a"], not_match = ["git branch -D main"] }
+
+[[form]]
+id = "git.rev_parse"
+command = "git"
+subcommand = ["rev-parse"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+options = [
+  { names = ["--show-toplevel", "--git-dir", "--git-common-dir", "--is-inside-work-tree", "--verify", "--symbolic-full-name", "-q", "--quiet"], arity = "flag" },
+  { names = ["--short", "--abbrev-ref"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "rev_no_colon" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git rev-parse HEAD", "git rev-parse --show-toplevel"] }
+
+[[form]]
+id = "git.ls_files"
+command = "git"
+subcommand = ["ls-files"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-c", "--cached", "-o", "--others", "-i", "--ignored", "-m", "--modified", "-d", "--deleted", "--exclude-standard", "-z", "-s", "--stage", "--error-unmatch"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }], post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git ls-files", "git ls-files src"] }
+
+[[form]]
+id = "git.merge_base"
+command = "git"
+subcommand = ["merge-base"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--is-ancestor", "--fork-point", "--octopus", "--all"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "rev_no_colon" }, repeat = { type = "exact", count = 2 } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git merge-base HEAD main"] }
+
+[[form]]
+id = "git.describe"
+command = "git"
+subcommand = ["describe"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--tags", "--always", "--long", "--exact-match", "--all", "--first-parent"], arity = "flag" },
+  { names = ["--abbrev", "--dirty"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "rev_no_colon" }, repeat = { type = "optional" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git describe --tags"] }
+
+[[form]]
+id = "git.config.local_list"
+command = "git"
+subcommand = ["config"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+required_any_option = ["-l", "--list"]
+required_all_options = ["--local", "--no-includes"]
+double_dash = "forbidden"
+options = [
+  { names = ["--local", "--no-includes", "-l", "--list", "--name-only", "-z", "--null"], arity = "flag" },
+]
+guards = ["requires_same_repo"]
+examples = { match = ["git config --local --no-includes --list"], not_match = ["git config --global --list", "git config --local --list"] }
+
+[[form]]
+id = "git.config.local_list_sub"
+command = "git"
+subcommand = ["config", "list"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+required_all_options = ["--local", "--no-includes"]
+double_dash = "forbidden"
+options = [
+  { names = ["--local", "--no-includes", "--name-only", "-z", "--null"], arity = "flag" },
+]
+guards = ["requires_same_repo"]
+examples = { match = ["git config list --local --no-includes"], not_match = ["git config list --local"] }
+
+[[form]]
+id = "git.config.local_get"
+command = "git"
+subcommand = ["config"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+required_all_options = ["--local", "--no-includes"]
+double_dash = "forbidden"
+options = [
+  { names = ["--local", "--no-includes", "--get", "--get-all", "--bool", "--int"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "non_empty_text" }, repeat = { type = "exact", count = 1 } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git config --local --no-includes --get user.name"], not_match = ["git config --local --get user.name"] }
+
+[[form]]
+id = "git.config.worktree_list"
+command = "git"
+subcommand = ["config"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+required_any_option = ["-l", "--list"]
+required_all_options = ["--worktree", "--no-includes"]
+double_dash = "forbidden"
+options = [
+  { names = ["--worktree", "--no-includes", "-l", "--list", "--name-only", "-z", "--null"], arity = "flag" },
+]
+guards = ["requires_same_repo"]
+examples = { match = ["git config --worktree --no-includes --list"], not_match = ["git config --worktree --list"] }
+
+[[form]]
+id = "git.config.worktree_list_sub"
+command = "git"
+subcommand = ["config", "list"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+required_all_options = ["--worktree", "--no-includes"]
+double_dash = "forbidden"
+options = [
+  { names = ["--worktree", "--no-includes", "--name-only", "-z", "--null"], arity = "flag" },
+]
+guards = ["requires_same_repo"]
+examples = { match = ["git config list --worktree --no-includes"], not_match = ["git config list --worktree"] }
+
+[[form]]
+id = "git.config.worktree_get"
+command = "git"
+subcommand = ["config"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+required_all_options = ["--worktree", "--no-includes"]
+double_dash = "forbidden"
+options = [
+  { names = ["--worktree", "--no-includes", "--get", "--get-all", "--bool", "--int"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "non_empty_text" }, repeat = { type = "exact", count = 1 } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git config --worktree --no-includes --get core.x"], not_match = ["git config --worktree --get core.x"] }
+
+[[form]]
+id = "git.config.file_list"
+command = "git"
+subcommand = ["config"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+required_any_option = ["-f", "--file"]
+required_all_options = ["--no-includes"]
+double_dash = "forbidden"
+options = [
+  { names = ["-f", "--file"], arity = "separate_or_attached", value_kind = { kind = "git_config_file_in_project" } },
+  { names = ["-l", "--list", "--no-includes", "--name-only", "-z", "--null"], arity = "flag" },
+]
+guards = ["requires_same_repo"]
+examples = { match = ["git config -f .gitmodules --no-includes --list"], not_match = ["git config -f .gitmodules --list"] }
+
+[[form]]
+id = "git.config.file_get"
+command = "git"
+subcommand = ["config"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+required_any_option = ["-f", "--file"]
+required_all_options = ["--no-includes"]
+double_dash = "forbidden"
+options = [
+  { names = ["-f", "--file"], arity = "separate_or_attached", value_kind = { kind = "git_config_file_in_project" } },
+  { names = ["--get", "--get-all", "--no-includes"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "non_empty_text" }, repeat = { type = "exact", count = 1 } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git config -f .gitmodules --no-includes --get submodule.x.path"], not_match = ["git config -f .gitmodules --get submodule.x.path"] }
+
+[[form]]
+id = "git.config.default_safe_key"
+command = "git"
+subcommand = ["config"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--get", "--no-includes"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "safe_git_config_key" }, repeat = { type = "exact", count = 1 } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git config user.name"], not_match = ["git config user.name someone"] }
+
+[[form]]
+id = "git.config.get_safe_key"
+command = "git"
+subcommand = ["config", "get"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--no-includes"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "safe_git_config_key" }, repeat = { type = "exact", count = 1 } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git config get user.name"] }
+
+[[form]]
+id = "git.init"
+command = "git"
+subcommand = ["init"]
+action_id = "git.init"
+verb = ["write"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-q", "--quiet"], arity = "flag" },
+]
+examples = { match = ["git init", "git init -q"], not_match = ["git init sub", "git init --bare", "git init --template=/opt/t", "git init --separate-git-dir=/opt/g"] }
+
+[[form]]
+id = "git.fetch"
+command = "git"
+subcommand = ["fetch"]
+action_id = "git.fetch"
+verb = ["read"]
+where = ["remote"]
+double_dash = "forbidden"
+options = [
+  { names = ["--all", "--prune", "-p", "--tags", "--no-tags", "--quiet", "-q", "--verbose", "-v", "--dry-run", "--atomic", "--no-recurse-submodules"], arity = "flag" },
+  { names = ["--depth"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "remote_name" }, repeat = { type = "optional" } }, { kind = { kind = "branch_name" }, repeat = { type = "optional" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git fetch", "git fetch --prune origin"], not_match = ["git fetch --upload-pack=x origin"] }
+
+[[form]]
+id = "git.remote.list"
+command = "git"
+subcommand = ["remote"]
+action_id = "git.fetch"
+verb = ["read"]
+where = ["remote"]
+double_dash = "forbidden"
+options = [
+  { names = ["-v", "--verbose"], arity = "flag" },
+]
+guards = ["requires_same_repo"]
+examples = { match = ["git remote -v"], not_match = ["git remote add x y"] }
+
+[[form]]
+id = "git.ls_remote"
+command = "git"
+subcommand = ["ls-remote"]
+action_id = "git.fetch"
+verb = ["read"]
+where = ["remote"]
+double_dash = "forbidden"
+options = [
+  { names = ["--heads", "--tags", "--refs", "-q", "--quiet", "--symref", "--exit-code"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "remote_name" }, repeat = { type = "optional" } }, { kind = { kind = "branch_name" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git ls-remote --heads origin"] }
+
+[[form]]
+id = "git.switch.create"
+command = "git"
+subcommand = ["switch"]
+action_id = "git.branch.create"
+verb = ["write"]
+where = ["in"]
+required_any_option = ["-c", "-C", "--create", "--force-create"]
+double_dash = "forbidden"
+options = [
+  { names = ["-c", "-C", "--create", "--force-create", "-q", "--quiet"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "branch_name" }, repeat = { type = "exact", count = 1 } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git switch -c feature-x"], not_match = ["git switch main"] }
+
+[[form]]
+id = "git.checkout.create"
+command = "git"
+subcommand = ["checkout"]
+action_id = "git.branch.create"
+verb = ["write"]
+where = ["in"]
+required_any_option = ["-b"]
+double_dash = "forbidden"
+options = [
+  { names = ["-b", "-q", "--quiet"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "branch_name" }, repeat = { type = "exact", count = 1 } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git checkout -b feature-x"], not_match = ["git checkout main"] }
+
+[[form]]
+id = "git.branch.delete_local"
+command = "git"
+subcommand = ["branch"]
+action_id = "git.branch.delete.local"
+verb = ["delete"]
+where = ["in"]
+required_any_option = ["-d", "--delete"]
+double_dash = "forbidden"
+options = [
+  { names = ["-d", "--delete", "-q", "--quiet"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "branch_name" }, repeat = { type = "one_or_more" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git branch -d old-branch"] }
+
+[[form]]
+id = "git.branch.delete_local_unmerged"
+command = "git"
+subcommand = ["branch"]
+action_id = "git.branch.delete.local.unmerged"
+verb = ["delete"]
+where = ["in"]
+required_any_option = ["-D"]
+double_dash = "forbidden"
+options = [
+  { names = ["-D", "-q", "--quiet"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "branch_name" }, repeat = { type = "one_or_more" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git branch -D old-branch"] }
+
+[[form]]
+id = "git.stash.push"
+command = "git"
+subcommand = ["stash"]
+action_id = "git.stash"
+verb = ["write"]
+where = ["in"]
+options = [
+  { names = ["-k", "--keep-index", "-q", "--quiet", "-S", "--staged"], arity = "flag" },
+  { names = ["-m", "--message"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git stash", "git stash -q -- src"] }
+
+[[form]]
+id = "git.stash.push_sub"
+command = "git"
+subcommand = ["stash", "push"]
+action_id = "git.stash"
+verb = ["write"]
+where = ["in"]
+options = [
+  { names = ["-k", "--keep-index", "-q", "--quiet", "-S", "--staged"], arity = "flag" },
+  { names = ["-m", "--message"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git stash push -q -- src/app.js", "git stash push -m wip -- src", "git stash push -q src/app.js"], not_match = ["git stash push -q /etc/hosts"] }
+
+[[form]]
+id = "git.stash.list"
+command = "git"
+subcommand = ["stash", "list"]
+action_id = "git.stash"
+verb = ["write"]
+where = ["in"]
+short_numeric_flag = true
+double_dash = "forbidden"
+options = [
+  { names = ["--oneline", "--no-decorate", "--no-color", "--abbrev-commit", "--no-abbrev-commit", "-s", "--no-patch"], arity = "flag" },
+  { names = ["--pretty", "--decorate", "--color"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--format"], arity = "attached_only", value_kind = { kind = "non_empty_text" } },
+  { names = ["-n", "--max-count"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
+]
+guards = ["requires_same_repo"]
+examples = { match = ["git stash list"] }
+
+[[form]]
+id = "git.stash.show"
+command = "git"
+subcommand = ["stash", "show"]
+action_id = "git.stash"
+verb = ["write"]
+where = ["in"]
+required_any_option = ["--stat", "--name-only", "--name-status", "--shortstat", "--numstat"]
+double_dash = "forbidden"
+options = [
+  { names = ["--name-only", "--name-status", "--shortstat", "--numstat", "--no-color"], arity = "flag" },
+  { names = ["--stat", "--color"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "stash_ref" }, repeat = { type = "optional" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git stash show --stat"] }
+
+[[form]]
+id = "mkdir.write"
+command = "mkdir"
+action_id = "fs.write"
+verb = ["write"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-p", "--parents", "-v", "--verbose"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["mkdir -p src/lib"] }
+
+[[form]]
+id = "touch.write"
+command = "touch"
+action_id = "fs.write"
+verb = ["write"]
+where = ["in"]
+options = [
+  { names = ["-c", "--no-create"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["touch src/new.js"] }
+
+[[form]]
+id = "tee.write"
+command = "tee"
+action_id = "fs.write"
+verb = ["write"]
+where = ["in"]
+options = [
+  { names = ["-a", "--append", "-i", "--ignore-interrupts"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["tee out.txt", "tee -a build.log"], not_match = ["tee -p out.txt"] }
+
+[[form]]
+id = "cp.write"
+command = "cp"
+action_id = "fs.write"
+verb = ["write"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-p", "-P", "-f", "-n", "-v", "-i"], arity = "flag" },
+  { names = ["-r", "-R", "--recursive", "-a", "--archive"], arity = "flag", adds_guards = ["reject_recursive_symlink_escape", "reject_recursive_secret_walk"] },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_in_project" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["cp src/a.js src/b.js", "cp -r src lib"] }
+
+[[form]]
+id = "mv.write"
+command = "mv"
+action_id = "fs.write"
+verb = ["write"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-f", "-n", "-v", "-i"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_in_project_not_repo_root" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_in_project_not_repo_root" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["mv src/a.js src/b.js"] }
+
+[[form]]
+id = "git.pull"
+command = "git"
+subcommand = ["pull"]
+action_id = "git.pull"
+verb = ["read", "write"]
+where = ["remote", "in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--ff-only", "--no-ff", "--rebase", "--no-rebase", "--stat", "--no-stat", "-q", "--quiet", "-v", "--verbose"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "remote_name" }, repeat = { type = "optional" } }, { kind = { kind = "branch_name" }, repeat = { type = "optional" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git pull --ff-only", "git pull --rebase origin main"] }
+
+[[form]]
+id = "git.merge.local"
+command = "git"
+subcommand = ["merge"]
+action_id = "git.merge.local"
+verb = ["write"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--ff-only", "--no-ff", "--squash", "--no-commit", "--no-edit", "--abort", "--continue", "--stat", "-q", "--quiet"], arity = "flag" },
+  { names = ["-m"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "branch_name" }, repeat = { type = "optional" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git merge --ff-only feature-x"] }
+
+[[form]]
+id = "git.restore.file"
+command = "git"
+subcommand = ["restore"]
+action_id = "git.restore.file"
+verb = ["delete"]
+where = ["in"]
+options = [
+  { names = ["--staged", "-S", "--worktree", "-W", "-q", "--quiet"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "one_or_more" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git restore src/app.js", "git restore --staged src/app.js"] }
+
+[[form]]
+id = "git.checkout.restore_file"
+command = "git"
+subcommand = ["checkout"]
+action_id = "git.restore.file"
+verb = ["delete"]
+where = ["in"]
+double_dash = "required"
+positionals = { post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "one_or_more" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git checkout -- src/app.js"] }
+
+[[form]]
+id = "git.rebase"
+command = "git"
+subcommand = ["rebase"]
+action_id = "git.rebase"
+verb = ["write"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--abort", "--continue", "--skip", "--no-stat", "-q", "--quiet"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "branch_name" }, repeat = { type = "optional" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git rebase main", "git rebase --continue"], not_match = ["git rebase -i main"] }
+
+[[form]]
+id = "rm.tracked"
+command = "rm"
+action_id = "fs.delete"
+verb = ["delete"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-f", "-r", "-R", "-i", "-v", "-d"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_in_project_not_repo_root" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["rm src/old.js", "rm -rf build"] }
+
+[[form]]
+id = "rm.untracked"
+command = "rm"
+action_id = "fs.delete.untracked"
+verb = ["delete"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-f", "-r", "-R", "-i", "-v", "-d"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_in_project_not_repo_root" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["rm -f tmp.txt"] }
+
+[[form]]
+id = "git.rm"
+command = "git"
+subcommand = ["rm"]
+action_id = "fs.delete"
+verb = ["delete"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-f", "-r", "-n", "--dry-run", "--cached", "-q", "--quiet"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_in_project_not_repo_root" }, repeat = { type = "one_or_more" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git rm src/old.js"] }
+
+[[form]]
+id = "sleep.wait"
+command = "sleep"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+double_dash = "forbidden"
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "exact", count = 1 } }] }
+examples = { match = ["sleep 1", "sleep 0.5"], not_match = ["sleep"] }
+
+[[form]]
+id = "wait.jobs"
+command = "wait"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+double_dash = "forbidden"
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["wait", "wait 0"] }
+
+[[form]]
+id = "break.loop"
+command = "break"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+double_dash = "forbidden"
+positionals = { any = [{ kind = { kind = "int" }, repeat = { type = "optional" } }] }
+examples = { match = ["break"] }
+
+[[form]]
+id = "continue.loop"
+command = "continue"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+double_dash = "forbidden"
+positionals = { any = [{ kind = { kind = "int" }, repeat = { type = "optional" } }] }
+examples = { match = ["continue"] }
+
+[[form]]
+id = "exit.status"
+command = "exit"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+double_dash = "forbidden"
+positionals = { any = [{ kind = { kind = "int" }, repeat = { type = "optional" } }] }
+examples = { match = ["exit 1"] }
+
+[[form]]
+id = "read.line"
+command = "read"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+double_dash = "forbidden"
+options = [
+  { names = ["-r", "-s"], arity = "flag" },
+  { names = ["-t"], arity = "separate_or_attached", value_kind = { kind = "non_neg_decimal" } },
+  { names = ["-n", "-N"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+  { names = ["-d"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "local_var_name" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["read -r line", "read -r -t 5 line", "read -t 0.5 -n 10 line"], not_match = ["read PATH", "read -r IFS", "read CDPATH", "read TMPDIR", "read path", "read fpath", "read ARGC", "read PPID", "read -t 'a[$(id)]' x", "read -t PATH=0 x", "read -n 1+1 x", "read -k 1 x", "read -p prompt x"] }
+
+[[form]]
+id = "seq.numbers"
+command = "seq"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+options = [
+  { names = ["-w"], arity = "flag" },
+  { names = ["-s", "-f"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["seq 1 10"] }
+
+[[form]]
+id = "nl.read"
+command = "nl"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-b", "-n", "-s", "-v", "-i"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
+  { names = ["-w"], arity = "separate_or_attached", value_kind = { kind = "int" }, cluster_tail = true },
+]
+positionals = { any = [{ kind = { kind = "path_or_stdio" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["nl -ba src/app.js"], not_match = ["nl -ba /etc/passwd"] }
+
+[[form]]
+id = "paste.read"
+command = "paste"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-s"], arity = "flag" },
+  { names = ["-d"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
+]
+positionals = { any = [{ kind = { kind = "path_or_stdio" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["paste -sd, -", "paste a.txt b.txt"] }
+
+[[form]]
+id = "basename.name"
+command = "basename"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "non_empty_text" }, repeat = { type = "optional" } }] }
+examples = { match = ["basename src/app.js .js"] }
+
+[[form]]
+id = "dirname.name"
+command = "dirname"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "exact", count = 1 } }] }
+examples = { match = ["dirname src/app.js"] }
+
+[[form]]
+id = "xxd.read"
+command = "xxd"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-p", "-u"], arity = "flag" },
+  { names = ["-l", "-c", "-s", "-g"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "path_or_stdio" }, repeat = { type = "optional" } }] }
+examples = { match = ["xxd -p", "xxd -l 64 data.bin"], not_match = ["xxd -r data.hex out.bin"] }
+
+[[form]]
+id = "od.read"
+command = "od"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-c", "-x", "-b", "-v"], arity = "flag" },
+  { names = ["-A", "-t", "-N", "-j"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "path_or_stdio" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["od -c"] }
+
+[[form]]
+id = "shasum.read"
+command = "shasum"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+options = [
+  { names = ["-a"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+  { names = ["-b", "-t"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_or_stdio" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["shasum -a 256 package.json"], not_match = ["shasum -c sums.txt", "shasum --check sums.txt"] }
+
+[[form]]
+id = "md5.read"
+command = "md5"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-q", "-r"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_or_stdio" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["md5 -q package.json"] }
+
+[[form]]
+id = "diff.read"
+command = "diff"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-u", "-q", "-N", "-a", "-w", "-b", "-B", "-i", "-y", "--brief", "--unified", "--strip-trailing-cr"], arity = "flag" },
+  { names = ["-r", "--recursive"], arity = "flag", adds_guards = ["reject_recursive_secret_walk", "reject_recursive_symlink_escape"] },
+  { names = ["--color"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-U"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+]
+positionals = { any = [{ kind = { kind = "path_or_stdio" }, repeat = { type = "exact", count = 2 } }] }
+examples = { match = ["diff -u a.txt b.txt", "diff -r src lib"] }
+
+[[form]]
+id = "awk.read"
+command = "awk"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+options_after_positionals = false
+options = [
+  { names = ["-F"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-v"], arity = "separate_or_attached", value_kind = { kind = "awk_var_assign" } },
+]
+positionals = { any = [{ kind = { kind = "awk_program" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "awk_file_operand" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["awk '{print $1}' data.csv", "awk -F, 'NR<=2' data.csv", "awk -v x=1 '{print x}' data.csv", "awk -v f=src/app.js 'length($0)>100 {print f\":\"NR\": \"$0}' src/app.js", "awk 'length > 100 {print FILENAME\": \"FNR\": \"$0}' src/app.js", "awk '/^ERROR/{f=1} f' data.csv", "awk '{print $1}' ./foo=bar", "awk '{print $1}' ./*"], not_match = ["awk '{system(\"ls\")}'", "awk '{print > \"out\"}'", "awk '{print >> \"out\"}'", "awk '{print $1 | \"sh\"}'", "awk '{getline}' data.csv", "awk 'BEGIN { ARGV[1] = \"..\" } { print }' data.csv", "awk 'BEGIN { print ENVIRON[\"HOME\"] }' data.csv", "awk 'BEGIN { print PROCINFO[\"pid\"] }' data.csv", "awk '/[/]/ { print $1 > $1 }' data.csv", "awk -v ENVIRON=1 '{print}' data.csv", "awk -v f=/etc/passwd '{print f}' data.csv", "awk '{print}' FS=: data.csv", "awk '{print}' ARGC=0", "awk '{print}' ENVIRON=1 data.csv", "awk '{print}' awk::FS=: data.csv", "awk '{print}' ns::var=1 data.csv", "awk '{print}' *", "awk '{print}' foo*", "awk -f script.awk data.csv", "awk -i inplace '{print}' data.csv", "awk -l filefuncs '{print}' data.csv"] }
+
+[[form]]
+id = "sed.read"
+command = "sed"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+options_after_positionals = false
+options = [
+  { names = ["-n", "-E", "-r", "-s", "-u", "-z", "--quiet", "--silent"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "sed_script" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_or_stdio" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["sed -n 1,40p src/app.js", "sed -n '/^## Usage/,$p' README.md", "sed 's/a/b/g'"], not_match = ["sed -n '1w out.txt' src/app.js", "sed 's/a/b/e' src/app.js", "sed -i 's/a/b/' src/app.js"] }
+
+[[form]]
+id = "sed.read.expr"
+command = "sed"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+required_any_option = ["-e", "--expression"]
+options = [
+  { names = ["-n", "-E", "-r", "-s", "-u", "-z"], arity = "flag" },
+  { names = ["-e", "--expression"], arity = "separate_or_attached", value_kind = { kind = "sed_script" } },
+]
+positionals = { any = [{ kind = { kind = "path_or_stdio" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["sed -n -e 1,5p src/app.js"] }
+
+[[form]]
+id = "sed.inplace"
+command = "sed"
+action_id = "fs.write"
+verb = ["write"]
+where = ["in"]
+options_after_positionals = false
+required_any_option = ["-i"]
+options = [
+  { names = ["-i", "-E", "-r"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "sed_script" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_in_project" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["sed -i 's/a/b/' src/app.js"], not_match = ["sed -i 's/a/b/' /etc/hosts"] }
+
+[[form]]
+id = "sed.inplace.bsd"
+command = "sed"
+action_id = "fs.write"
+verb = ["write"]
+where = ["in"]
+options_after_positionals = false
+required_any_option = ["-i"]
+options = [
+  { names = ["-i", "-E", "-r"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "empty_text" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "sed_script" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_in_project" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["sed -i '' 's/a/b/' src/app.js"] }
+
+[[form]]
+id = "sed.inplace.expr"
+command = "sed"
+action_id = "fs.write"
+verb = ["write"]
+where = ["in"]
+required_all_options = ["-i", "-e"]
+options = [
+  { names = ["-i", "-E", "-r"], arity = "flag" },
+  { names = ["-e", "--expression"], arity = "separate_or_attached", value_kind = { kind = "sed_script" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["sed -i -e 's/a/b/' src/app.js"] }
+
+[[form]]
+id = "sed.inplace.bsd.expr"
+command = "sed"
+action_id = "fs.write"
+verb = ["write"]
+where = ["in"]
+required_all_options = ["-i", "-e"]
+options = [
+  { names = ["-i", "-E", "-r"], arity = "flag" },
+  { names = ["-e", "--expression"], arity = "separate_or_attached", value_kind = { kind = "sed_script" } },
+]
+positionals = { any = [{ kind = { kind = "empty_text" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_in_project" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["sed -i '' -e 's/a/b/' -e 's/c/d/' src/app.js"] }
+
+[[form]]
+id = "command.lookup"
+command = "command"
+action_id = "fs.read.toolchain"
+verb = ["read"]
+where = ["out"]
+required_any_option = ["-v", "-V"]
+options = [
+  { names = ["-v", "-V"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "bare_name" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["command -v wrangler", "command -V node"], not_match = ["command ls", "command -v ../bin/x"] }
+
+[[form]]
+id = "which.lookup"
+command = "which"
+action_id = "fs.read.toolchain"
+verb = ["read"]
+where = ["out"]
+options = [
+  { names = ["-a", "-s"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "bare_name" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["which node", "which -a chromium"], not_match = ["which ../bin/x"] }
+
+[[form]]
+id = "node.version"
+command = "node"
+action_id = "fs.read.toolchain"
+verb = ["read"]
+where = ["out"]
+required_any_option = ["--version", "-v"]
+double_dash = "forbidden"
+options = [
+  { names = ["--version", "-v"], arity = "flag" },
+]
+examples = { match = ["node --version"] }
+
+[[form]]
+id = "npm.version"
+command = "npm"
+action_id = "fs.read.toolchain"
+verb = ["read"]
+where = ["out"]
+required_any_option = ["--version", "-v"]
+double_dash = "forbidden"
+options = [
+  { names = ["--version", "-v"], arity = "flag" },
+]
+examples = { match = ["npm --version"] }
+
+[[form]]
+id = "python3.version"
+command = "python3"
+action_id = "fs.read.toolchain"
+verb = ["read"]
+where = ["out"]
+required_any_option = ["--version", "-V"]
+double_dash = "forbidden"
+options = [
+  { names = ["--version", "-V"], arity = "flag" },
+]
+examples = { match = ["python3 --version"] }
+
+[[form]]
+id = "wrangler.version"
+command = "wrangler"
+action_id = "fs.read.toolchain"
+verb = ["read"]
+where = ["out"]
+required_any_option = ["--version", "-v"]
+double_dash = "forbidden"
+options = [
+  { names = ["--version", "-v"], arity = "flag" },
+]
+examples = { match = ["wrangler --version"], not_match = ["wrangler deploy"] }
+
+[[form]]
+id = "npm.root"
+command = "npm"
+subcommand = ["root"]
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-g", "--global"], arity = "flag" },
+]
+examples = { match = ["npm root"] }
+
+[[form]]
+id = "npm.ls"
+command = "npm"
+subcommand = ["ls"]
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--all", "--json", "--long"], arity = "flag" },
+  { names = ["--depth"], arity = "attached_only", value_kind = { kind = "int" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "bare_name" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["npm ls", "npm ls ws"] }
+
+[[form]]
+id = "node.check"
+command = "node"
+action_id = "fs.read"
+verb = ["read"]
+where = ["in"]
+options_after_positionals = false
+required_any_option = ["--check", "-c"]
+options = [
+  { names = ["--check", "-c"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["node --check src/app.js"], not_match = ["node src/app.js --check"] }
+
+[[form]]
+id = "node.test"
+command = "node"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+required_any_option = ["--test"]
+options = [
+  { names = ["--test", "--test-only", "--experimental-test-coverage"], arity = "flag" },
+  { names = ["--test-reporter", "--test-name-pattern", "--test-concurrency", "--test-timeout"], arity = "attached_only", value_kind = { kind = "non_empty_text" } },
+  { names = ["--test-reporter-destination"], arity = "separate_or_attached", value_kind = { kind = "path_or_stdio" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["node --test test/api.test.js", "node --test --test-reporter=spec test/a.test.js"], not_match = ["node --test /opt/x.test.js"] }
+
+[[form]]
+id = "node.eval"
+command = "node"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+allow_short_clusters = true
+options_after_positionals = false
+required_any_option = ["-e", "--eval", "-p", "--print"]
+options = [
+  { names = ["-p", "--print", "--enable-source-maps"], arity = "flag" },
+  { names = ["-e"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
+  { names = ["--eval"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--input-type"], arity = "attached_only", value_kind = { kind = "literal_one_of", values = ["module", "commonjs"] } },
+]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["node -e 'console.log(1)'", "node -pe 'process.version'", "node --input-type=module -e 'await 1'"] }
+
+[[form]]
+id = "node.stdin"
+command = "node"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--input-type"], arity = "attached_only", value_kind = { kind = "literal_one_of", values = ["module", "commonjs"] } },
+  { names = ["--enable-source-maps"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "literal", value = "-" }, repeat = { type = "optional" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["node --input-type=module", "node -"] }
+
+[[form]]
+id = "node.script"
+command = "node"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+options_after_positionals = false
+double_dash = "forbidden"
+options = [
+  { names = ["--enable-source-maps", "--trace-warnings", "--no-warnings"], arity = "flag" },
+  { names = ["--input-type"], arity = "attached_only", value_kind = { kind = "literal_one_of", values = ["module", "commonjs"] } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["node src/cli.js --port 3000", "node scripts/lint.mjs"], not_match = ["node /opt/x.js", "node ../x.js"] }
+
+[[form]]
+id = "python3.stdin"
+command = "python3"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+allow_short_clusters = true
+options_after_positionals = false
+double_dash = "forbidden"
+options = [
+  { names = ["-I", "-u", "-B", "-E", "-s", "-S", "-q", "-O"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "literal", value = "-" }, repeat = { type = "optional" } }, { kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["python3 -", "python3 -I -"] }
+
+[[form]]
+id = "python3.script"
+command = "python3"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+allow_short_clusters = true
+options_after_positionals = false
+double_dash = "forbidden"
+options = [
+  { names = ["-I", "-u", "-B", "-E", "-s", "-S", "-q", "-O"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["python3 -I tools/check.py x"], not_match = ["python3 /opt/x.py"] }
+
+[[form]]
+id = "python3.eval"
+command = "python3"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+allow_short_clusters = true
+options_after_positionals = false
+required_any_option = ["-c"]
+double_dash = "forbidden"
+options = [
+  { names = ["-I", "-u", "-B", "-E", "-s", "-S", "-q", "-O"], arity = "flag" },
+  { names = ["-c"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["python3 -c 'print(1)'"] }
+
+[[form]]
+id = "perl.eval"
+command = "perl"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+allow_short_clusters = true
+options_after_positionals = false
+required_any_option = ["-e", "-E"]
+options = [
+  { names = ["-n", "-p", "-l", "-a", "-w"], arity = "flag" },
+  { names = ["-e", "-E"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
+  { names = ["-F"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "path_or_stdio" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["perl -e 'print 1'", "perl -ne 'print' a.txt"], not_match = ["perl -i -pe 's/a/b/' a.txt"] }
+
+[[form]]
+id = "npm.test"
+command = "npm"
+subcommand = ["test"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+options = [
+  { names = ["-s", "--silent", "--if-present"], arity = "flag" },
+]
+positionals = { post_dd = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["npm test", "npm test -- --test-name-pattern=x"], not_match = ["npm install"] }
+
+[[form]]
+id = "npm.run"
+command = "npm"
+subcommand = ["run"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+options = [
+  { names = ["-s", "--silent", "--if-present"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "bare_name" }, repeat = { type = "exact", count = 1 } }], post_dd = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["npm run lint", "npm run -s build -- --port 8080"], not_match = ["npm run"] }
+
+[[form]]
+id = "npm.start"
+command = "npm"
+subcommand = ["start"]
+action_id = "process.server"
+verb = ["execute"]
+where = ["in"]
+options = [
+  { names = ["-s", "--silent"], arity = "flag" },
+]
+positionals = { post_dd = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["npm start"] }
+
+[[form]]
+id = "npm.ci"
+command = "npm"
+subcommand = ["ci"]
+action_id = "deps.install"
+verb = ["read", "execute"]
+where = ["remote", "in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--silent", "--no-audit", "--no-fund", "--prefer-offline", "--ignore-scripts"], arity = "flag" },
+]
+guards = ["requires_cwd_in_run"]
+examples = { match = ["npm ci"], not_match = ["npm ci left-pad"] }
+
+[[form]]
+id = "npm.install.lockfile"
+command = "npm"
+subcommand = ["install"]
+action_id = "deps.install"
+verb = ["read", "execute"]
+where = ["remote", "in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--silent", "--no-audit", "--no-fund", "--prefer-offline", "--ignore-scripts"], arity = "flag" },
+]
+guards = ["requires_cwd_in_run"]
+examples = { match = ["npm install --no-audit"], not_match = ["npm install left-pad"] }
+
+[[form]]
+id = "curl.local"
+command = "curl"
+action_id = "net.request.local"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-q", "-s", "-S", "-i", "-I", "-f", "-v", "-N", "-g", "--disable", "--silent", "--show-error", "--include", "--head", "--fail", "--fail-with-body", "--compressed", "--globoff"], arity = "flag" },
+  { names = ["-o", "-D", "--output", "--dump-header"], arity = "separate_or_attached", value_kind = { kind = "path_or_stdio" } },
+  { names = ["-X"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["GET", "HEAD", "get", "head"] }, cluster_tail = true },
+  { names = ["--request"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["GET", "HEAD", "get", "head"] } },
+  { names = ["-m", "-A"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
+  { names = ["-w"], arity = "separate_or_attached", value_kind = { kind = "curl_write_out" }, cluster_tail = true },
+  { names = ["-H"], arity = "separate_or_attached", value_kind = { kind = "inline_data" }, cluster_tail = true },
+  { names = ["--max-time", "--connect-timeout", "--user-agent"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--write-out"], arity = "separate_or_attached", value_kind = { kind = "curl_write_out" } },
+  { names = ["--header"], arity = "separate_or_attached", value_kind = { kind = "inline_data" } },
+  { names = ["--retry"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+]
+positionals = { any = [{ kind = { kind = "loopback_http_url" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["curl -s http://127.0.0.1:8792/api/health", "curl -sI http://localhost:8792/", "curl -X GET http://127.0.0.1:8792/api/health"], not_match = ["curl -s -XPOST http://localhost:8792/api/x -d '{}'", "curl -s -d 'a=1' http://127.0.0.1:8792/", "curl -s http://192.168.1.5:8792/", "curl -w @fmt.txt http://127.0.0.1:8792/", "curl -w '%output{/tmp/pwned}' http://127.0.0.1:8792/", "curl -H @hdrs.txt http://127.0.0.1:8792/", "curl -L http://127.0.0.1:8792/"] }
+
+[[form]]
+id = "curl.local.project"
+command = "curl"
+action_id = "net.request.local.project"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-q", "-s", "-S", "-i", "-I", "-f", "-v", "-N", "-g", "--disable", "--silent", "--show-error", "--include", "--head", "--fail", "--fail-with-body", "--compressed", "--globoff"], arity = "flag" },
+  { names = ["-o", "-D", "--output", "--dump-header"], arity = "separate_or_attached", value_kind = { kind = "path_or_stdio" } },
+  { names = ["-X"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["GET", "HEAD", "get", "head"] }, cluster_tail = true },
+  { names = ["--request"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["GET", "HEAD", "get", "head"] } },
+  { names = ["-m", "-A"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
+  { names = ["-w"], arity = "separate_or_attached", value_kind = { kind = "curl_write_out" }, cluster_tail = true },
+  { names = ["-H"], arity = "separate_or_attached", value_kind = { kind = "inline_data" }, cluster_tail = true },
+  { names = ["--max-time", "--connect-timeout", "--user-agent"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--write-out"], arity = "separate_or_attached", value_kind = { kind = "curl_write_out" } },
+  { names = ["--header"], arity = "separate_or_attached", value_kind = { kind = "inline_data" } },
+  { names = ["--retry"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+]
+positionals = { any = [{ kind = { kind = "loopback_http_url" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["curl -s http://127.0.0.1:3000/api/health"], not_match = ["curl -s -X POST http://127.0.0.1:3000/", "curl -w '%output{/tmp/pwned}' http://127.0.0.1:3000/", "curl -L http://127.0.0.1:3000/"] }
+
+[[form]]
+id = "curl.local.other"
+command = "curl"
+action_id = "net.request.local.other"
+verb = ["read"]
+where = ["out"]
+allow_short_clusters = true
+options = [
+  { names = ["-q", "-s", "-S", "-i", "-I", "-f", "-v", "-N", "-g", "--disable", "--silent", "--show-error", "--include", "--head", "--fail", "--fail-with-body", "--compressed", "--globoff"], arity = "flag" },
+  { names = ["-o", "-D", "--output", "--dump-header"], arity = "separate_or_attached", value_kind = { kind = "path_or_stdio" } },
+  { names = ["-X"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["GET", "HEAD", "get", "head"] }, cluster_tail = true },
+  { names = ["--request"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["GET", "HEAD", "get", "head"] } },
+  { names = ["-m", "-A"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
+  { names = ["-w"], arity = "separate_or_attached", value_kind = { kind = "curl_write_out" }, cluster_tail = true },
+  { names = ["-H"], arity = "separate_or_attached", value_kind = { kind = "inline_data" }, cluster_tail = true },
+  { names = ["--max-time", "--connect-timeout", "--user-agent"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--write-out"], arity = "separate_or_attached", value_kind = { kind = "curl_write_out" } },
+  { names = ["--header"], arity = "separate_or_attached", value_kind = { kind = "inline_data" } },
+  { names = ["--retry"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+]
+positionals = { any = [{ kind = { kind = "loopback_http_url" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["curl -s http://127.0.0.1:4000/status"], not_match = ["curl -s -X POST http://127.0.0.1:4000/", "curl -w '%output{/tmp/pwned}' http://127.0.0.1:4000/", "curl -L http://127.0.0.1:4000/"] }
+
+[[form]]
+id = "curl.local.write"
+command = "curl"
+action_id = "net.request.local.write"
+verb = ["write"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-q", "-s", "-S", "-i", "-I", "-f", "-v", "-N", "-g", "-G", "--disable", "--silent", "--show-error", "--include", "--head", "--fail", "--fail-with-body", "--compressed", "--globoff", "--get"], arity = "flag" },
+  { names = ["-o", "-D", "--output", "--dump-header"], arity = "separate_or_attached", value_kind = { kind = "path_or_stdio" } },
+  { names = ["-X", "-m", "-A"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
+  { names = ["-w"], arity = "separate_or_attached", value_kind = { kind = "curl_write_out" }, cluster_tail = true },
+  { names = ["-H"], arity = "separate_or_attached", value_kind = { kind = "inline_data" }, cluster_tail = true },
+  { names = ["--request", "--max-time", "--connect-timeout", "--user-agent"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--write-out"], arity = "separate_or_attached", value_kind = { kind = "curl_write_out" } },
+  { names = ["--header"], arity = "separate_or_attached", value_kind = { kind = "inline_data" } },
+  { names = ["-d", "--data", "--data-ascii", "--data-binary", "--data-raw", "--json"], arity = "separate_or_attached", value_kind = { kind = "inline_data" } },
+  { names = ["--data-urlencode"], arity = "separate_or_attached", value_kind = { kind = "curl_urlencode_data" } },
+  { names = ["--retry"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+]
+positionals = { any = [{ kind = { kind = "loopback_http_url" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["curl -s -XPOST http://localhost:8792/api/x -d '{}'", "curl -X DELETE http://127.0.0.1:8792/api/items/1", "curl --json '{\"a\":1}' http://127.0.0.1:8792/api/x"], not_match = ["curl -s http://192.168.1.5:8792/", "curl -d @secrets.txt http://127.0.0.1:8792/", "curl --data-urlencode secret@.env http://127.0.0.1:8792/", "curl -w @fmt.txt http://127.0.0.1:8792/", "curl -w '%output{/tmp/pwned}' http://127.0.0.1:8792/", "curl -L http://127.0.0.1:8792/"] }
+
+[[form]]
+id = "curl.get.public"
+command = "curl"
+action_id = "web.fetch"
+verb = ["read"]
+where = ["remote"]
+allow_short_clusters = true
+options = [
+  { names = ["-q", "-s", "-S", "-i", "-I", "-f", "--disable", "--silent", "--show-error", "--include", "--head", "--fail", "--compressed"], arity = "flag" },
+  { names = ["-w", "--write-out"], arity = "separate_or_attached", value_kind = { kind = "curl_write_out" } },
+  { names = ["-m", "--max-time", "--connect-timeout"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--retry"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+]
+positionals = { any = [{ kind = { kind = "public_http_url" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["curl -s https://example.com/docs"], not_match = ["curl -s -X POST https://example.com/", "curl -s http://10.0.0.2/", "curl https://user:pw@example.com/", "curl -sL https://example.com/", "curl -s -o page.html https://example.com/", "curl -w @fmt.txt https://example.com/", "curl -w '%output{/tmp/pwned}' https://example.com/", "curl http://127.1/", "curl http://0177.0.0.1/", "curl http://169.254.43518/", "curl http://10.1/"] }
+
+[[form]]
+id = "rmdir.empty"
+command = "rmdir"
+action_id = "fs.delete.untracked"
+verb = ["delete"]
+where = ["in"]
+options = [
+  { names = ["-p", "-v", "--parents", "--verbose", "--ignore-fail-on-non-empty"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["rmdir src", "rmdir -p src/a"], not_match = ["rmdir /etc", "rmdir -rf src"] }
+
+[[form]]
+id = "mktemp.scratch"
+command = "mktemp"
+action_id = "fs.write"
+verb = ["write"]
+where = ["in"]
+allow_short_clusters = true
+double_dash = "forbidden"
+options = [
+  { names = ["-d", "-q", "-u"], arity = "flag" },
+  { names = ["-t"], arity = "separate_or_attached", value_kind = { kind = "bare_name" } },
+]
+positionals = { any = [{ kind = { kind = "bare_name" }, repeat = { type = "optional" } }] }
+examples = { match = ["mktemp -d", "mktemp -d tamma.XXXXXX"], not_match = ["mktemp -p /etc", "mktemp /etc/x.XXXX"] }
+
+[[form]]
+id = "tar.extract"
+command = "tar"
+action_id = "fs.write"
+verb = ["write"]
+where = ["in"]
+allow_short_clusters = true
+required_any_option = ["-x", "--extract"]
+options = [
+  { names = ["-x", "-z", "-j", "-v", "-o", "-m", "--extract", "--gzip", "--no-same-owner"], arity = "flag" },
+  { names = ["-f"], arity = "separate_or_attached", value_kind = { kind = "path_or_stdio" }, cluster_tail = true },
+  { names = ["--file"], arity = "separate_or_attached", value_kind = { kind = "path_or_stdio" } },
+  { names = ["-C", "--directory"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["tar -x -C build", "tar -xzf dist.tgz -C build"], not_match = ["tar -xP -C build", "tar -x -C /etc"] }
+
+[[form]]
+id = "git.add"
+command = "git"
+subcommand = ["add"]
+action_id = "git.commit"
+verb = ["write"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-A", "--all", "-u", "--update", "-N", "--intent-to-add", "-v", "--verbose", "-n", "--dry-run"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }], post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git add -A", "git add src/app.js"], not_match = ["git add -p", "git add /etc/hosts"] }
+
+[[form]]
+id = "git.commit"
+command = "git"
+subcommand = ["commit"]
+action_id = "git.commit"
+verb = ["write"]
+where = ["in"]
+allow_short_clusters = true
+required_any_option = ["-m", "--message"]
+double_dash = "forbidden"
+options = [
+  { names = ["-q", "--quiet", "-a", "--all", "-v", "--allow-empty", "-s", "--signoff", "--no-edit"], arity = "flag" },
+  { names = ["-m"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
+  { names = ["--message"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+guards = ["requires_same_repo"]
+examples = { match = ["git commit -qm 'Fix it'", "git commit -am 'Fix it'"], not_match = ["git commit --no-verify -m x", "git commit --amend -m x"] }
+
+[[form]]
+id = "git.stash.pop"
+command = "git"
+subcommand = ["stash", "pop"]
+action_id = "git.stash"
+verb = ["write"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-q", "--quiet", "--index"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "stash_ref" }, repeat = { type = "optional" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git stash pop -q"] }
+
+[[form]]
+id = "git.stash.apply"
+command = "git"
+subcommand = ["stash", "apply"]
+action_id = "git.stash"
+verb = ["write"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-q", "--quiet", "--index"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "stash_ref" }, repeat = { type = "optional" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git stash apply"] }
+
+[[form]]
+id = "git.show.blob"
+command = "git"
+subcommand = ["show"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--no-textconv"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "rev_colon_path" }, repeat = { type = "exact", count = 1 } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git show HEAD:src/app.js"], not_match = ["git show HEAD:/etc/passwd"] }
+
+[[form]]
+id = "git.checkout.restore_path"
+command = "git"
+subcommand = ["checkout"]
+action_id = "git.restore.file"
+verb = ["delete"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-q", "--quiet"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "existing_worktree_path" }, repeat = { type = "one_or_more" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git checkout src/app.js"] }
+
+[[form]]
+id = "git.archive.stdout"
+command = "git"
+subcommand = ["archive"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--format"], arity = "attached_only", value_kind = { kind = "literal_one_of", values = ["tar", "tgz", "tar.gz", "zip"] } },
+  { names = ["--prefix"], arity = "attached_only", value_kind = { kind = "bare_name" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "literal_one_of", values = ["HEAD"] }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_same_repo", "requires_clean_index"]
+examples = { match = ["git archive HEAD", "git archive HEAD src"], not_match = ["git archive -o /tmp/x.tar HEAD", "git archive --remote=x HEAD", "git archive HEAD~3"] }
+
+[[form]]
+id = "git.worktree.list"
+command = "git"
+subcommand = ["worktree", "list"]
+action_id = "git.read"
+verb = ["read"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--porcelain", "-v"], arity = "flag" },
+]
+guards = ["requires_same_repo"]
+examples = { match = ["git worktree list"] }
+
+[[form]]
+id = "git.worktree.add"
+command = "git"
+subcommand = ["worktree", "add"]
+action_id = "worktree.create"
+verb = ["write"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-q", "--quiet", "--detach", "-f", "--force"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "path_in_project" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "rev_no_colon" }, repeat = { type = "optional" } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git worktree add -q old HEAD"], not_match = ["git worktree add -q /opt/old HEAD"] }
+
+[[form]]
+id = "git.worktree.remove"
+command = "git"
+subcommand = ["worktree", "remove"]
+action_id = "worktree.remove.clean"
+verb = ["delete"]
+where = ["in"]
+double_dash = "forbidden"
+positionals = { pre_dd = [{ kind = { kind = "path_in_project" }, repeat = { type = "exact", count = 1 } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git worktree remove old"], not_match = ["git worktree remove --force old"] }
+
+[[form]]
+id = "git.worktree.remove.force"
+command = "git"
+subcommand = ["worktree", "remove"]
+action_id = "worktree.remove.dirty"
+verb = ["delete"]
+where = ["in"]
+required_any_option = ["-f", "--force"]
+double_dash = "forbidden"
+options = [
+  { names = ["-f", "--force"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "path_in_project" }, repeat = { type = "exact", count = 1 } }] }
+guards = ["requires_same_repo"]
+examples = { match = ["git worktree remove --force old"] }
+
+# --- Build, test and install tools of each ecosystem ------------------------------------------
+# Building and testing run the project's own code in the run folder: shell.run.local (40), the same
+# as an npm script. Installing or adding a dependency is deps.install / deps.add, which a network
+# install raises to shell.run (85). A subcommand, option or argument not listed here is not
+# guessed: the program's other subcommands are ACTION.MISSING, and a listed subcommand with an
+# unlisted option or an argument outside the run folder falls back and asks.
+
+[[form]]
+id = "cargo.build"
+command = "cargo"
+subcommand = ["build"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--release", "--workspace", "--all", "--all-targets", "--all-features", "--no-default-features", "--lib", "--bins", "--tests", "--examples", "--benches", "--locked", "--frozen", "--offline", "-q", "--quiet", "-v", "--verbose", "--keep-going"], arity = "flag" },
+  { names = ["-p", "--package", "--bin", "--test", "--example", "--bench", "--profile", "--target"], arity = "separate_or_attached", value_kind = { kind = "bare_name" } },
+  { names = ["-F", "--features", "--message-format", "--color"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-j", "--jobs"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
+  { names = ["--manifest-path", "--target-dir"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+guards = ["requires_cwd_in_run"]
+examples = { match = ["cargo build", "cargo build --release -p tamma-core"], not_match = ["cargo build --target-dir /opt/out"] }
+
+[[form]]
+id = "cargo.check"
+command = "cargo"
+subcommand = ["check"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--release", "--workspace", "--all", "--all-targets", "--all-features", "--no-default-features", "--lib", "--bins", "--tests", "--examples", "--benches", "--locked", "--frozen", "--offline", "-q", "--quiet", "-v", "--verbose", "--keep-going"], arity = "flag" },
+  { names = ["-p", "--package", "--bin", "--test", "--example", "--bench", "--profile", "--target"], arity = "separate_or_attached", value_kind = { kind = "bare_name" } },
+  { names = ["-F", "--features", "--message-format", "--color"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-j", "--jobs"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
+  { names = ["--manifest-path", "--target-dir"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+guards = ["requires_cwd_in_run"]
+examples = { match = ["cargo check --workspace --all-targets"] }
+
+[[form]]
+id = "cargo.test"
+command = "cargo"
+subcommand = ["test"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+options = [
+  { names = ["--release", "--workspace", "--all", "--all-targets", "--all-features", "--no-default-features", "--lib", "--bins", "--tests", "--examples", "--benches", "--locked", "--frozen", "--offline", "-q", "--quiet", "-v", "--verbose", "--keep-going"], arity = "flag" },
+  { names = ["--no-run", "--no-fail-fast", "--doc"], arity = "flag" },
+  { names = ["-p", "--package", "--bin", "--test", "--example", "--bench", "--profile", "--target"], arity = "separate_or_attached", value_kind = { kind = "bare_name" } },
+  { names = ["-F", "--features", "--message-format", "--color"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-j", "--jobs"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
+  { names = ["--manifest-path", "--target-dir"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "non_empty_text" }, repeat = { type = "optional" } }], post_dd = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["cargo test", "cargo test -p tamma-decide --test dial75_corpus", "cargo test parser -- --nocapture"], not_match = ["cargo test --manifest-path /opt/x/Cargo.toml"] }
+
+[[form]]
+id = "cargo.clippy"
+command = "cargo"
+subcommand = ["clippy"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+options = [
+  { names = ["--release", "--workspace", "--all", "--all-targets", "--all-features", "--no-default-features", "--lib", "--bins", "--tests", "--examples", "--benches", "--locked", "--frozen", "--offline", "-q", "--quiet", "-v", "--verbose", "--keep-going"], arity = "flag" },
+  { names = ["--fix", "--allow-dirty", "--no-deps"], arity = "flag" },
+  { names = ["-p", "--package", "--bin", "--test", "--example", "--bench", "--profile", "--target"], arity = "separate_or_attached", value_kind = { kind = "bare_name" } },
+  { names = ["-F", "--features", "--message-format", "--color"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-j", "--jobs"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
+  { names = ["--manifest-path", "--target-dir"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+positionals = { post_dd = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["cargo clippy --workspace --all-targets -- -D warnings"] }
+
+[[form]]
+id = "cargo.fmt"
+command = "cargo"
+subcommand = ["fmt"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+options = [
+  { names = ["--all", "--check", "-q", "--quiet", "-v", "--verbose"], arity = "flag" },
+  { names = ["-p", "--package"], arity = "separate_or_attached", value_kind = { kind = "bare_name" } },
+  { names = ["--manifest-path"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+positionals = { post_dd = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["cargo fmt --all", "cargo fmt --all -- --check"] }
+
+[[form]]
+id = "cargo.run"
+command = "cargo"
+subcommand = ["run"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+options = [
+  { names = ["--release", "--workspace", "--all", "--all-targets", "--all-features", "--no-default-features", "--lib", "--bins", "--tests", "--examples", "--benches", "--locked", "--frozen", "--offline", "-q", "--quiet", "-v", "--verbose", "--keep-going"], arity = "flag" },
+  { names = ["-p", "--package", "--bin", "--test", "--example", "--bench", "--profile", "--target"], arity = "separate_or_attached", value_kind = { kind = "bare_name" } },
+  { names = ["-F", "--features", "--message-format", "--color"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-j", "--jobs"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
+  { names = ["--manifest-path", "--target-dir"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+positionals = { post_dd = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["cargo run -p tamma-cli -- --help"] }
+
+[[form]]
+id = "cargo.fetch"
+command = "cargo"
+subcommand = ["fetch"]
+action_id = "deps.install"
+verb = ["read", "execute"]
+where = ["remote", "in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--locked", "--frozen", "-q", "--quiet"], arity = "flag" },
+  { names = ["--manifest-path"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+guards = ["requires_cwd_in_run"]
+examples = { match = ["cargo fetch --locked"] }
+
+[[form]]
+id = "cargo.add"
+command = "cargo"
+subcommand = ["add"]
+action_id = "deps.add"
+verb = ["read", "write", "execute"]
+where = ["remote", "in", "in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--dev", "--build", "--no-default-features", "-q", "--quiet"], arity = "flag" },
+  { names = ["-p", "--package"], arity = "separate_or_attached", value_kind = { kind = "bare_name" } },
+  { names = ["-F", "--features"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "one_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["cargo add serde --features derive"] }
+
+[[form]]
+id = "go.build"
+command = "go"
+subcommand = ["build"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-v", "-race", "-cover", "-short", "-x", "-a", "-trimpath", "-failfast", "-json"], arity = "flag" },
+  { names = ["-run", "-bench", "-tags", "-timeout", "-skip", "-covermode"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-count", "-p", "-parallel"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
+  { names = ["-o", "-coverprofile"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+  { names = ["-mod"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["readonly", "vendor", "mod"] } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["go build ./...", "go build -o bin/app ./cmd/app"], not_match = ["go build -o /opt/app ."] }
+
+[[form]]
+id = "go.test"
+command = "go"
+subcommand = ["test"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-v", "-race", "-cover", "-short", "-x", "-a", "-trimpath", "-failfast", "-json"], arity = "flag" },
+  { names = ["-run", "-bench", "-tags", "-timeout", "-skip", "-covermode"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-count", "-p", "-parallel"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
+  { names = ["-o", "-coverprofile"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+  { names = ["-mod"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["readonly", "vendor", "mod"] } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["go test ./...", "go test -race -count 1 -run TestSplit ./internal/split"] }
+
+[[form]]
+id = "go.vet"
+command = "go"
+subcommand = ["vet"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-v", "-race", "-cover", "-short", "-x", "-a", "-trimpath", "-failfast", "-json"], arity = "flag" },
+  { names = ["-tags"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["go vet ./..."] }
+
+[[form]]
+id = "go.run"
+command = "go"
+subcommand = ["run"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+options_after_positionals = false
+double_dash = "forbidden"
+options = [
+  { names = ["-v", "-race", "-cover", "-short", "-x", "-a", "-trimpath", "-failfast", "-json"], arity = "flag" },
+  { names = ["-tags"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["go run ./cmd/app --port 8080", "go run main.go"], not_match = ["go run /opt/x.go"] }
+
+[[form]]
+id = "go.mod.download"
+command = "go"
+subcommand = ["mod", "download"]
+action_id = "deps.install"
+verb = ["read", "execute"]
+where = ["remote", "in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-x", "-json"], arity = "flag" },
+]
+guards = ["requires_cwd_in_run"]
+examples = { match = ["go mod download"] }
+
+[[form]]
+id = "go.mod.tidy"
+command = "go"
+subcommand = ["mod", "tidy"]
+action_id = "deps.add"
+verb = ["read", "write", "execute"]
+where = ["remote", "in", "in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-v"], arity = "flag" },
+]
+guards = ["requires_cwd_in_run"]
+examples = { match = ["go mod tidy"] }
+
+[[form]]
+id = "go.get"
+command = "go"
+subcommand = ["get"]
+action_id = "deps.add"
+verb = ["read", "write", "execute"]
+where = ["remote", "in", "in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-u", "-t", "-v"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "one_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["go get github.com/google/uuid@v1.6.0"] }
+
+[[form]]
+id = "make.targets"
+command = "make"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-k", "-s", "--silent", "-B", "--no-print-directory", "--keep-going"], arity = "flag" },
+  { names = ["-j", "--jobs"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
+  { names = ["-C", "-f", "--directory", "--file"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+positionals = { any = [{ kind = { kind = "bare_name" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["make", "make test", "make -j 8 build lint", "make -C web build"], not_match = ["make -C /opt/x build", "make CC=/opt/cc build"] }
+
+[[form]]
+id = "pytest.run"
+command = "pytest"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-q", "-v", "-vv", "-x", "-s", "--lf", "--ff", "--last-failed", "--failed-first", "--no-header", "--disable-warnings", "--exitfirst", "--quiet", "--verbose", "--co", "--collect-only"], arity = "flag" },
+  { names = ["-k", "--tb", "-r", "-n"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--maxfail", "--durations"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+  { names = ["-m"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["pytest", "pytest -q tests/test_split.py", "pytest -x -k money tests"], not_match = ["pytest /opt/tests"] }
+
+[[form]]
+id = "python3.m.pytest"
+command = "python3"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+required_any_option = ["-m"]
+double_dash = "forbidden"
+options = [
+  { names = ["-m"], arity = "separate_or_attached", value_kind = { kind = "literal", value = "pytest" } },
+  { names = ["-q", "-v", "-vv", "-x", "-s", "--lf", "--ff", "--last-failed", "--failed-first", "--no-header", "--disable-warnings", "--exitfirst", "--quiet", "--verbose", "--co", "--collect-only"], arity = "flag" },
+  { names = ["-k", "--tb", "-r", "-n"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--maxfail", "--durations"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["python3 -m pytest -q tests"], not_match = ["python3 -m http.server"] }
+
+[[form]]
+id = "python.m.pytest"
+command = "python"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+required_any_option = ["-m"]
+double_dash = "forbidden"
+options = [
+  { names = ["-m"], arity = "separate_or_attached", value_kind = { kind = "literal", value = "pytest" } },
+  { names = ["-q", "-v", "-vv", "-x", "-s", "--lf", "--ff", "--last-failed", "--failed-first", "--no-header", "--disable-warnings", "--exitfirst", "--quiet", "--verbose", "--co", "--collect-only"], arity = "flag" },
+  { names = ["-k", "--tb", "-r", "-n"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--maxfail", "--durations"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["python -m pytest -q tests"], not_match = ["python -m http.server"] }
+
+[[form]]
+id = "pip.install.requirements"
+command = "pip"
+subcommand = ["install"]
+action_id = "deps.install"
+verb = ["read", "execute"]
+where = ["remote", "in"]
+required_any_option = ["-r", "--requirement"]
+double_dash = "forbidden"
+options = [
+  { names = ["-q", "--quiet", "-U", "--upgrade", "--no-deps", "--pre", "--no-cache-dir", "--disable-pip-version-check"], arity = "flag" },
+  { names = ["-r", "--requirement"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+guards = ["requires_cwd_in_run"]
+examples = { match = ["pip install -r requirements.txt"], not_match = ["pip install -r /opt/req.txt"] }
+
+[[form]]
+id = "pip.install.packages"
+command = "pip"
+subcommand = ["install"]
+action_id = "deps.add"
+verb = ["read", "write", "execute"]
+where = ["remote", "in", "in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-q", "--quiet", "-U", "--upgrade", "--no-deps", "--pre", "--no-cache-dir", "--disable-pip-version-check"], arity = "flag" },
+  { names = ["-e", "--editable"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["pip install requests==2.32.3", "pip install -e ."], not_match = ["pip install --target /opt/x requests"] }
+
+[[form]]
+id = "pip3.install.requirements"
+command = "pip3"
+subcommand = ["install"]
+action_id = "deps.install"
+verb = ["read", "execute"]
+where = ["remote", "in"]
+required_any_option = ["-r", "--requirement"]
+double_dash = "forbidden"
+options = [
+  { names = ["-q", "--quiet", "-U", "--upgrade", "--no-deps", "--pre", "--no-cache-dir", "--disable-pip-version-check"], arity = "flag" },
+  { names = ["-r", "--requirement"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+guards = ["requires_cwd_in_run"]
+examples = { match = ["pip3 install -r requirements.txt"], not_match = ["pip3 install -r /opt/req.txt"] }
+
+[[form]]
+id = "pip3.install.packages"
+command = "pip3"
+subcommand = ["install"]
+action_id = "deps.add"
+verb = ["read", "write", "execute"]
+where = ["remote", "in", "in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-q", "--quiet", "-U", "--upgrade", "--no-deps", "--pre", "--no-cache-dir", "--disable-pip-version-check"], arity = "flag" },
+  { names = ["-e", "--editable"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["pip3 install requests==2.32.3", "pip3 install -e ."], not_match = ["pip3 install --target /opt/x requests"] }
+
+[[form]]
+id = "python3.m.pip.install.requirements"
+command = "python3"
+action_id = "deps.install"
+verb = ["read", "execute"]
+where = ["remote", "in"]
+required_any_option = ["-r", "--requirement"]
+required_all_options = ["-m"]
+double_dash = "forbidden"
+options = [
+  { names = ["-m"], arity = "separate_or_attached", value_kind = { kind = "literal", value = "pip" } },
+  { names = ["-q", "--quiet", "-U", "--upgrade", "--no-deps", "--pre", "--no-cache-dir", "--disable-pip-version-check"], arity = "flag" },
+  { names = ["-r", "--requirement"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+positionals = { any = [{ kind = { kind = "literal", value = "install" }, repeat = { type = "exact", count = 1 } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["python3 -m pip install -r requirements.txt"], not_match = ["python3 install -r requirements.txt"] }
+
+[[form]]
+id = "python3.m.pip.install.packages"
+command = "python3"
+action_id = "deps.add"
+verb = ["read", "write", "execute"]
+where = ["remote", "in", "in"]
+required_any_option = ["-m"]
+double_dash = "forbidden"
+options = [
+  { names = ["-m"], arity = "separate_or_attached", value_kind = { kind = "literal", value = "pip" } },
+  { names = ["-q", "--quiet", "-U", "--upgrade", "--no-deps", "--pre", "--no-cache-dir", "--disable-pip-version-check"], arity = "flag" },
+  { names = ["-e", "--editable"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+positionals = { any = [{ kind = { kind = "literal", value = "install" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["python3 -m pip install requests"], not_match = ["python3 -m pip uninstall requests"] }
+
+[[form]]
+id = "python.m.pip.install.requirements"
+command = "python"
+action_id = "deps.install"
+verb = ["read", "execute"]
+where = ["remote", "in"]
+required_any_option = ["-r", "--requirement"]
+required_all_options = ["-m"]
+double_dash = "forbidden"
+options = [
+  { names = ["-m"], arity = "separate_or_attached", value_kind = { kind = "literal", value = "pip" } },
+  { names = ["-q", "--quiet", "-U", "--upgrade", "--no-deps", "--pre", "--no-cache-dir", "--disable-pip-version-check"], arity = "flag" },
+  { names = ["-r", "--requirement"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+positionals = { any = [{ kind = { kind = "literal", value = "install" }, repeat = { type = "exact", count = 1 } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["python -m pip install -r requirements.txt"], not_match = ["python install -r requirements.txt"] }
+
+[[form]]
+id = "python.m.pip.install.packages"
+command = "python"
+action_id = "deps.add"
+verb = ["read", "write", "execute"]
+where = ["remote", "in", "in"]
+required_any_option = ["-m"]
+double_dash = "forbidden"
+options = [
+  { names = ["-m"], arity = "separate_or_attached", value_kind = { kind = "literal", value = "pip" } },
+  { names = ["-q", "--quiet", "-U", "--upgrade", "--no-deps", "--pre", "--no-cache-dir", "--disable-pip-version-check"], arity = "flag" },
+  { names = ["-e", "--editable"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+positionals = { any = [{ kind = { kind = "literal", value = "install" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["python -m pip install requests"], not_match = ["python -m pip uninstall requests"] }
+
+[[form]]
+id = "uv.sync"
+command = "uv"
+subcommand = ["sync"]
+action_id = "deps.install"
+verb = ["read", "execute"]
+where = ["remote", "in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--frozen", "--locked", "--all-extras", "--no-dev", "-q", "--quiet", "--no-root", "--no-interaction"], arity = "flag" },
+]
+guards = ["requires_cwd_in_run"]
+examples = { match = ["uv sync"] }
+
+[[form]]
+id = "uv.add"
+command = "uv"
+subcommand = ["add"]
+action_id = "deps.add"
+verb = ["read", "write", "execute"]
+where = ["remote", "in", "in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--dev", "-q", "--quiet"], arity = "flag" },
+  { names = ["--group", "-G"], arity = "separate_or_attached", value_kind = { kind = "bare_name" } },
+]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "one_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["uv add requests"] }
+
+[[form]]
+id = "uv.run.pytest"
+command = "uv"
+subcommand = ["run", "pytest"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-q", "-v", "-vv", "-x", "--lf", "--ff", "--last-failed", "--failed-first", "--no-header", "--disable-warnings", "--exitfirst", "--quiet", "--verbose", "--co", "--collect-only"], arity = "flag" },
+  { names = ["-k", "--tb", "-r", "-n"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--maxfail", "--durations"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["uv run pytest -q tests"], not_match = ["uv run rm -rf build", "uv run -s pytest", "uv run -n env pytest"] }
+
+[[form]]
+id = "uv.run.python"
+command = "uv"
+subcommand = ["run"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+options_after_positionals = false
+double_dash = "forbidden"
+positionals = { any = [{ kind = { kind = "literal_one_of", values = ["python", "python3"] }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_in_project" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["uv run python scripts/seed.py --small"], not_match = ["uv run python /opt/x.py"] }
+
+[[form]]
+id = "poetry.install"
+command = "poetry"
+subcommand = ["install"]
+action_id = "deps.install"
+verb = ["read", "execute"]
+where = ["remote", "in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--frozen", "--locked", "--all-extras", "--no-dev", "-q", "--quiet", "--no-root", "--no-interaction"], arity = "flag" },
+]
+guards = ["requires_cwd_in_run"]
+examples = { match = ["poetry install"] }
+
+[[form]]
+id = "poetry.add"
+command = "poetry"
+subcommand = ["add"]
+action_id = "deps.add"
+verb = ["read", "write", "execute"]
+where = ["remote", "in", "in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--dev", "-q", "--quiet"], arity = "flag" },
+  { names = ["--group", "-G"], arity = "separate_or_attached", value_kind = { kind = "bare_name" } },
+]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "one_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["poetry add requests"] }
+
+[[form]]
+id = "poetry.run.pytest"
+command = "poetry"
+subcommand = ["run", "pytest"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-q", "-v", "-vv", "-x", "--lf", "--ff", "--last-failed", "--failed-first", "--no-header", "--disable-warnings", "--exitfirst", "--quiet", "--verbose", "--co", "--collect-only"], arity = "flag" },
+  { names = ["-k", "--tb", "-r", "-n"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--maxfail", "--durations"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["poetry run pytest -q tests"], not_match = ["poetry run rm -rf build", "poetry run -n env pytest"] }
+
+[[form]]
+id = "poetry.run.python"
+command = "poetry"
+subcommand = ["run"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+options_after_positionals = false
+double_dash = "forbidden"
+positionals = { any = [{ kind = { kind = "literal_one_of", values = ["python", "python3"] }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_in_project" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["poetry run python scripts/seed.py --small"], not_match = ["poetry run python /opt/x.py"] }
+
+[[form]]
+id = "uv.pip.install"
+command = "uv"
+subcommand = ["pip", "install"]
+action_id = "deps.add"
+verb = ["read", "write", "execute"]
+where = ["remote", "in", "in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-q", "--quiet", "-U", "--upgrade", "--no-deps", "--pre", "--no-cache-dir", "--disable-pip-version-check"], arity = "flag" },
+  { names = ["-r", "--requirement", "-e", "--editable"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["uv pip install -r requirements.txt", "uv pip install requests"] }
+
+[[form]]
+id = "python.script"
+command = "python"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+options_after_positionals = false
+double_dash = "forbidden"
+options = [
+  { names = ["-I", "-u", "-B", "-E", "-s", "-S", "-q", "-O"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["python tools/check.py x"], not_match = ["python /opt/x.py"] }
+
+[[form]]
+id = "python.stdin"
+command = "python"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+options_after_positionals = false
+double_dash = "forbidden"
+options = [
+  { names = ["-I", "-u", "-B", "-E", "-s", "-S", "-q", "-O"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "literal", value = "-" }, repeat = { type = "optional" } }, { kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["python -", "python -I -"] }
+
+[[form]]
+id = "python.eval"
+command = "python"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+options_after_positionals = false
+required_any_option = ["-c"]
+double_dash = "forbidden"
+options = [
+  { names = ["-I", "-u", "-B", "-E", "-s", "-S", "-q", "-O"], arity = "flag" },
+  { names = ["-c"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["python -c 'print(1)'"] }
+
+[[form]]
+id = "dotnet.build"
+command = "dotnet"
+subcommand = ["build"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--no-restore", "--no-build", "--nologo"], arity = "flag" },
+  { names = ["-c", "--configuration", "-f", "--framework", "-v", "--verbosity", "--filter"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-o", "--output"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "optional" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["dotnet build", "dotnet build src/App.csproj -c Release"], not_match = ["dotnet build /opt/x.csproj"] }
+
+[[form]]
+id = "dotnet.test"
+command = "dotnet"
+subcommand = ["test"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--no-restore", "--no-build", "--nologo"], arity = "flag" },
+  { names = ["-c", "--configuration", "-f", "--framework", "-v", "--verbosity", "--filter"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-o", "--output"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "optional" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["dotnet test --filter Category=Unit"], not_match = ["dotnet test --logger trx"] }
+
+[[form]]
+id = "dotnet.restore"
+command = "dotnet"
+subcommand = ["restore"]
+action_id = "deps.install"
+verb = ["read", "execute"]
+where = ["remote", "in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--locked-mode", "--nologo"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "optional" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["dotnet restore"] }
+
+[[form]]
+id = "gradle.tasks"
+command = "gradle"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--offline", "-q", "--quiet", "--no-daemon", "--info", "--stacktrace", "--build-cache", "--parallel"], arity = "flag" },
+  { names = ["--console"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["plain", "rich", "auto", "verbose"] } },
+  { names = ["--tests"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-x"], arity = "separate_or_attached", value_kind = { kind = "bare_name" } },
+]
+positionals = { any = [{ kind = { kind = "literal_one_of", values = ["build", "test", "check", "assemble", "clean", "classes", "testClasses", "jar", "compileJava", "compileKotlin", "lint"] }, repeat = { type = "one_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["gradle test --offline", "gradle clean build -x test"], not_match = ["gradle publish"] }
+
+[[form]]
+id = "mvn.goals"
+command = "mvn"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-q", "--quiet", "-B", "--batch-mode", "-o", "--offline", "-e", "-am", "--also-make"], arity = "flag" },
+  { names = ["-D"], arity = "attached_only", value_kind = { kind = "non_empty_text" } },
+  { names = ["-pl", "--projects", "-T"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-f", "--file"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+positionals = { any = [{ kind = { kind = "literal_one_of", values = ["clean", "validate", "compile", "test-compile", "test", "package", "verify"] }, repeat = { type = "one_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["mvn -q test", "mvn -B clean verify -DskipTests"], not_match = ["mvn install", "mvn deploy"] }
+
+[[form]]
+id = "bundle.install"
+command = "bundle"
+subcommand = ["install"]
+action_id = "deps.install"
+verb = ["read", "execute"]
+where = ["remote", "in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--quiet", "--frozen", "--local"], arity = "flag" },
+  { names = ["--jobs", "-j"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
+]
+guards = ["requires_cwd_in_run"]
+examples = { match = ["bundle install --jobs 4"] }
+
+[[form]]
+id = "bundle.exec.rake"
+command = "bundle"
+subcommand = ["exec", "rake"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-q", "--quiet", "-t", "--trace"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "bare_name" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["bundle exec rake test"], not_match = ["bundle exec rm -rf tmp"] }
+
+[[form]]
+id = "bundle.exec.rspec"
+command = "bundle"
+subcommand = ["exec", "rspec"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--fail-fast", "--only-failures"], arity = "flag" },
+  { names = ["--format", "-f", "--tag", "-t", "--seed"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["bundle exec rspec spec/models"] }
+
+[[form]]
+id = "rake.tasks"
+command = "rake"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-q", "--quiet", "-t", "--trace"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "bare_name" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["rake", "rake test"] }
+
+[[form]]
+id = "rspec.run"
+command = "rspec"
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--fail-fast", "--only-failures"], arity = "flag" },
+  { names = ["--format", "-f", "--tag", "-t", "--seed"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["rspec spec/models/user_spec.rb"], not_match = ["rspec /opt/spec"] }
+
+[[form]]
+id = "pnpm.install"
+command = "pnpm"
+subcommand = ["install"]
+action_id = "deps.install"
+verb = ["read", "execute"]
+where = ["remote", "in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--frozen-lockfile", "--prefer-offline", "--silent", "--immutable", "--ignore-scripts"], arity = "flag" },
+]
+guards = ["requires_cwd_in_run"]
+examples = { match = ["pnpm install --frozen-lockfile"], not_match = ["pnpm install left-pad"] }
+
+[[form]]
+id = "pnpm.add"
+command = "pnpm"
+subcommand = ["add"]
+action_id = "deps.add"
+verb = ["read", "write", "execute"]
+where = ["remote", "in", "in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-D", "--dev", "-E", "--exact", "--silent"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "one_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["pnpm add -D vitest"] }
+
+[[form]]
+id = "pnpm.run"
+command = "pnpm"
+subcommand = ["run"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+options = [
+  { names = ["--silent", "--if-present"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "bare_name" }, repeat = { type = "exact", count = 1 } }], post_dd = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["pnpm run lint", "pnpm run build -- --mode production"], not_match = ["pnpm run"] }
+
+[[form]]
+id = "pnpm.test"
+command = "pnpm"
+subcommand = ["test"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+options = [
+  { names = ["--silent"], arity = "flag" },
+]
+positionals = { post_dd = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["pnpm test", "pnpm test -- --run"] }
+
+[[form]]
+id = "yarn.install"
+command = "yarn"
+subcommand = ["install"]
+action_id = "deps.install"
+verb = ["read", "execute"]
+where = ["remote", "in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--frozen-lockfile", "--prefer-offline", "--silent", "--immutable", "--ignore-scripts"], arity = "flag" },
+]
+guards = ["requires_cwd_in_run"]
+examples = { match = ["yarn install --frozen-lockfile"], not_match = ["yarn install left-pad"] }
+
+[[form]]
+id = "yarn.add"
+command = "yarn"
+subcommand = ["add"]
+action_id = "deps.add"
+verb = ["read", "write", "execute"]
+where = ["remote", "in", "in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-D", "--dev", "-E", "--exact", "--silent"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "one_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["yarn add -D vitest"] }
+
+[[form]]
+id = "yarn.run"
+command = "yarn"
+subcommand = ["run"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+options = [
+  { names = ["--silent", "--if-present"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "bare_name" }, repeat = { type = "exact", count = 1 } }], post_dd = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["yarn run lint", "yarn run build -- --mode production"], not_match = ["yarn run"] }
+
+[[form]]
+id = "yarn.test"
+command = "yarn"
+subcommand = ["test"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+options = [
+  { names = ["--silent"], arity = "flag" },
+]
+positionals = { post_dd = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["yarn test", "yarn test -- --run"] }
+
+[[form]]
+id = "bun.install"
+command = "bun"
+subcommand = ["install"]
+action_id = "deps.install"
+verb = ["read", "execute"]
+where = ["remote", "in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--frozen-lockfile", "--prefer-offline", "--silent", "--immutable", "--ignore-scripts"], arity = "flag" },
+]
+guards = ["requires_cwd_in_run"]
+examples = { match = ["bun install --frozen-lockfile"], not_match = ["bun install left-pad"] }
+
+[[form]]
+id = "bun.add"
+command = "bun"
+subcommand = ["add"]
+action_id = "deps.add"
+verb = ["read", "write", "execute"]
+where = ["remote", "in", "in"]
+double_dash = "forbidden"
+options = [
+  { names = ["-D", "--dev", "-E", "--exact", "--silent"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "one_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["bun add -D vitest"] }
+
+[[form]]
+id = "bun.run"
+command = "bun"
+subcommand = ["run"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+options = [
+  { names = ["--silent", "--if-present"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "bare_name" }, repeat = { type = "exact", count = 1 } }], post_dd = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["bun run lint", "bun run build -- --mode production"], not_match = ["bun run"] }
+
+[[form]]
+id = "bun.test"
+command = "bun"
+subcommand = ["test"]
+action_id = "shell.run.local"
+verb = ["execute"]
+where = ["in"]
+double_dash = "forbidden"
+options = [
+  { names = ["--bail", "--watch", "--coverage"], arity = "flag" },
+  { names = ["-t", "--test-name-pattern", "--timeout"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_cwd_in_run"]
+examples = { match = ["bun test", "bun test test/api.test.ts"], not_match = ["bun test /opt/x.test.ts"] }
+
