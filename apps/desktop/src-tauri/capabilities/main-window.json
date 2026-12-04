@@ -51,6 +51,7 @@
     "allow-cli-install",
     "allow-detect-provider",
     "allow-detect-providers",
+    "allow-detect-system-tools",
     "allow-label-window-buttons"
   ]
 }

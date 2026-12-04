@@ -31,6 +31,9 @@ pub struct GhCliStatus {
     pub logged_in: bool,
     pub login: Option<String>,
     pub host: String,
+    /// Where `gh` was looked for, when it wasn't found.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub searched: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -207,11 +210,16 @@ fn build_gh_command(gh_bin: &PathBuf, args: &[&str]) -> Command {
 
 fn check_gh_cli_in_env(host: &str, env: &[(String, String)]) -> GhCliStatus {
     let Some(gh_bin) = resolve_gh_binary_in_env(env, cfg!(windows)) else {
+        let searched = providers::search_dirs(env, cfg!(windows))
+            .into_iter()
+            .map(|d| d.display().to_string())
+            .collect();
         return GhCliStatus {
             available: false,
             logged_in: false,
             login: None,
             host: host.to_owned(),
+            searched,
         };
     };
     let mut cmd = build_gh_command(&gh_bin, &["auth", "status", "--hostname", host]);
@@ -226,6 +234,7 @@ fn check_gh_cli_in_env(host: &str, env: &[(String, String)]) -> GhCliStatus {
                 logged_in: out.status.success() && parsed_logged_in,
                 login: if out.status.success() { login } else { None },
                 host: host.to_owned(),
+                searched: Vec::new(),
             }
         }
         Err(_) => GhCliStatus {
@@ -233,12 +242,14 @@ fn check_gh_cli_in_env(host: &str, env: &[(String, String)]) -> GhCliStatus {
             logged_in: false,
             login: None,
             host: host.to_owned(),
+            searched: Vec::new(),
         },
     }
 }
 
 fn check_gh_cli_sync(host: &str) -> GhCliStatus {
-    let env: Vec<(String, String)> = std::env::vars().collect();
+    let mut env: Vec<(String, String)> = std::env::vars().collect();
+    tamma_core::tool_path::apply_to_vars(&mut env);
     check_gh_cli_in_env(host, &env)
 }
 
@@ -248,7 +259,8 @@ pub fn read_gh_token_if_confirmed(
     confirmed: bool,
     host: &str,
 ) -> Result<ConnectorSecretInput, CommandError> {
-    let env: Vec<(String, String)> = std::env::vars().collect();
+    let mut env: Vec<(String, String)> = std::env::vars().collect();
+    tamma_core::tool_path::apply_to_vars(&mut env);
     read_gh_token_if_confirmed_in_env(confirmed, host, &env)
 }
 

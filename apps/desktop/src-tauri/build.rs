@@ -41,6 +41,7 @@ fn main() {
             "cli_install",
             "detect_provider",
             "detect_providers",
+            "detect_system_tools",
             "label_window_buttons",
         ]),
     ))

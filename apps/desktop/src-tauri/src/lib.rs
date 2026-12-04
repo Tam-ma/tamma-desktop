@@ -22,6 +22,7 @@ pub mod project_create;
 pub mod providers;
 pub mod shell;
 pub mod single_instance;
+pub mod system_tools;
 pub mod taskbar_identity;
 mod updates;
 pub mod window_buttons;
@@ -82,6 +83,7 @@ pub fn run() {
             cli_install::cli_install,
             providers::detect_provider,
             providers::detect_providers,
+            system_tools::detect_system_tools,
             window_buttons::label_window_buttons,
         ])
         .setup(|app| shell::setup(app))
