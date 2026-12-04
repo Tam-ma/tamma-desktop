@@ -159,11 +159,17 @@ fn run_temp_inside_state_root_allows_reads_and_writes_and_blocks_escapes() {
     }
 
     // Grep/Glob filter arguments targeting sensitive/secret files MUST hit fs.read.secrets (101)
-    // and never auto-allow, even when `path` is inside the run or scratch_dir.
+    // and never auto-allow, even when `path` is inside the run or scratch_dir AND even when only
+    // `.env.example` currently exists on disk.
+    std::fs::write(run.scratch.join(".env.example"), "FOO=example\n").unwrap();
     for r in [
         req(
             "Grep",
             json!({ "path": format!("{scratch}"), "pattern": "KEY", "glob": ".env" }),
+        ),
+        req(
+            "Grep",
+            json!({ "path": format!("{scratch}"), "pattern": "KEY", "glob": ".env*" }),
         ),
         req(
             "Grep",
@@ -180,6 +186,10 @@ fn run_temp_inside_state_root_allows_reads_and_writes_and_blocks_escapes() {
         req(
             "Glob",
             json!({ "path": format!("{scratch}"), "pattern": ".env" }),
+        ),
+        req(
+            "Glob",
+            json!({ "path": format!("{scratch}"), "pattern": ".env*" }),
         ),
         req(
             "Glob",

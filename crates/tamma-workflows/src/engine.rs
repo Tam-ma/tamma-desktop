@@ -1863,6 +1863,7 @@ impl Workflows {
                             json!({"reason": "run_expired", "marker_removed": true, "resumed_by": principal}),
                         )
                     })?;
+                    self.cleanup_run_temp(&p.workflow_id);
                     return self.workflow_status(json!({"workflow_id": p.workflow_id}));
                 }
                 crate::triage_markers::TriageReconcileOutcome::RemovalFailed { .. } => {
@@ -1956,6 +1957,18 @@ impl Workflows {
         let p: WorkflowRef = parse(raw)?;
         let now = self.now();
         let normalized = json!({"workflow_id": p.workflow_id, "reason": p.reason});
+        struct CancelInFlightGuard<'a> {
+            wf: &'a Workflows,
+            id: Option<String>,
+        }
+        impl Drop for CancelInFlightGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(id) = self.id.take() {
+                    lock(&self.wf.workflow_cancels_in_flight).remove(&id);
+                }
+            }
+        }
+        let mut cancel_guard = CancelInFlightGuard { wf: self, id: None };
         let mut cloud_id = None;
         // The response and whether this call performed the cancel.
         let (result, performed) = self.tx(|tx| {
@@ -1995,22 +2008,33 @@ impl Workflows {
                 let (digest, _) = receipt_lookup(tx, "workflow.cancel", cid, &normalized)?;
                 receipt_store(tx, "workflow.cancel", cid, &digest, &response)?;
             }
+            // Mark cancel teardown in-flight BEFORE releasing the SQLite commit so any concurrent
+            // cancel replay observing `status == 'cancelled'` will not delete the run's temp dir
+            // while local turns are still being stopped. `cancel_guard` cleans up if commit fails.
+            lock(&self.workflow_cancels_in_flight).insert(wf.workflow_id.clone());
+            cancel_guard.id = Some(wf.workflow_id.clone());
             Ok((response, true))
         })?;
         if !performed {
-            self.cleanup_run_temp(&p.workflow_id);
+            // Only clean up leftover temp state on an idempotent replay once no cancel teardown or
+            // workflow driver is active for this run (e.g. after a crash before cleanup finished).
+            let active = lock(&self.workflow_cancels_in_flight).contains(&p.workflow_id)
+                || lock(&self.driving).contains_key(&p.workflow_id);
+            if !active {
+                self.cleanup_run_temp(&p.workflow_id);
+            }
             return Ok(result);
         }
+        // Stop local runs working for this workflow FIRST (before any blocking cloud RPC or
+        // filesystem cleanup) so no live turn sees its temp/worktree vanish mid-execution.
+        self.requirements_cancel_for_work(&p.workflow_id);
+        self.devruns_cancel_for_work(&p.workflow_id);
+        self.cfg.ports.agent.cancel(&p.workflow_id);
         let cloud_err = if let (Some(cloud), Some(id)) = (self.cloud.get(), cloud_id) {
             cloud.cancel(&id).err()
         } else {
             None
         };
-        // The runs working for it end first, so a turn the cancel stops is never taken for an
-        // interruption and run again in the worktree the cleanup removes.
-        self.requirements_cancel_for_work(&p.workflow_id);
-        self.devruns_cancel_for_work(&p.workflow_id);
-        self.cfg.ports.agent.cancel(&p.workflow_id);
         self.cancel_cleanup(&p.workflow_id);
         if let Some(err) = cloud_err {
             return Err(err);

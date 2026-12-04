@@ -61,68 +61,27 @@ pub fn checkout_id(project: &str) -> String {
 pub struct OrcWorkdir {
     pub path: Option<PathBuf>,
     pub scratch_dir: Option<PathBuf>,
-    scratch_parent: Option<PathBuf>,
-    scratch_name: Option<String>,
+    _scratch_guard: Option<tamma_core::private_dir::PrivateDirGuard>,
     lease: Option<Arc<Lease>>,
 }
 
 impl Drop for OrcWorkdir {
     fn drop(&mut self) {
         let _ = self.scratch_dir.take();
-        if let (Some(parent), Some(name)) = (self.scratch_parent.take(), self.scratch_name.take()) {
-            if std::fs::symlink_metadata(&parent).is_ok_and(|m| m.file_type().is_dir())
-                && tamma_core::paths::canonicalize(&parent).is_ok_and(|c| c == parent)
-            {
-                let dir = parent.join(&name);
-                if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir())
-                    && tamma_core::paths::canonicalize(&dir).is_ok_and(|c| c == dir)
-                {
-                    let _ = std::fs::remove_dir_all(&dir);
-                }
-            }
-        }
+        // Drop the fd-anchored guard BEFORE releasing the orch worktree lease so the next turn
+        // never observes this turn's temp dir mid-teardown.
+        let _ = self._scratch_guard.take();
         if let Some(lease) = &self.lease {
             lease.give_back();
         }
     }
 }
 
-/// Creates a private (`0700` on Unix) per-turn temp subdir inside `parent`, verifying that
-/// neither `parent` nor the created directory is a symlink and that `0o700` permissions hold.
-fn create_turn_temp_subdir(parent: &Path) -> Option<(PathBuf, PathBuf, String)> {
-    if !std::fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_dir()) {
-        return None;
-    }
-    let canon_parent = tamma_core::paths::canonicalize(parent).ok()?;
+/// Creates a private (`0700` on Unix) per-turn temp subdir inside `parent`, anchored to `parent`'s
+/// open directory fd so `Drop` unlinks it without re-resolving ancestor paths.
+fn create_turn_temp_subdir(parent: &Path) -> Option<tamma_core::private_dir::PrivateDirGuard> {
     let name = format!("turn-{}", uuid::Uuid::now_v7());
-    let dir = canon_parent.join(&name);
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(&dir).ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).is_err() {
-            let _ = std::fs::remove_dir(&dir);
-            return None;
-        }
-        let ok_mode = std::fs::symlink_metadata(&dir)
-            .is_ok_and(|m| m.file_type().is_dir() && (m.permissions().mode() & 0o777) == 0o700);
-        if !ok_mode {
-            let _ = std::fs::remove_dir(&dir);
-            return None;
-        }
-    }
-    let canon_dir = tamma_core::paths::canonicalize(&dir).ok()?;
-    if canon_dir != dir {
-        return None;
-    }
-    Some((canon_dir, canon_parent, name))
+    tamma_core::private_dir::PrivateDirGuard::create_new(parent, &name).ok()
 }
 
 /// Waits for the project's orch worktree, then finds or makes it (refreshing it when clean)
@@ -132,8 +91,7 @@ pub fn acquire(ws: Option<&tamma_git::Workspace>, project: &str, root: &Path) ->
         return OrcWorkdir {
             path: None,
             scratch_dir: None,
-            scratch_parent: None,
-            scratch_name: None,
+            _scratch_guard: None,
             lease: None,
         };
     };
@@ -149,8 +107,7 @@ pub fn acquire(ws: Option<&tamma_git::Workspace>, project: &str, root: &Path) ->
     let mut held = OrcWorkdir {
         path: None,
         scratch_dir: None,
-        scratch_parent: None,
-        scratch_name: None,
+        _scratch_guard: None,
         lease: Some(lease),
     };
     let existing = ws.list(Some(root)).ok().and_then(|l| {
@@ -174,14 +131,13 @@ pub fn acquire(ws: Option<&tamma_git::Workspace>, project: &str, root: &Path) ->
         },
     };
     held.path = ws.active_path(&rec.worktree_id).ok();
-    if let Some((dir, parent, name)) = ws
+    if let Some(guard) = ws
         .scratch_dir(&rec.worktree_id)
         .ok()
         .and_then(|base| create_turn_temp_subdir(&base))
     {
-        held.scratch_dir = Some(dir);
-        held.scratch_parent = Some(parent);
-        held.scratch_name = Some(name);
+        held.scratch_dir = Some(guard.path().to_path_buf());
+        held._scratch_guard = Some(guard);
     }
     held
 }

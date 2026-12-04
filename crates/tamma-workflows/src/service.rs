@@ -319,6 +319,10 @@ pub struct Workflows {
     /// Debug and coding runs whose server-side cancel is being sent right now → "asked again
     /// meanwhile" (see `requirements_cancels_in_flight`).
     pub(crate) devrun_cancels_in_flight: Mutex<HashMap<String, bool>>,
+    /// Workflows currently executing `workflow.cancel` teardown (stopping local turns, cancelling
+    /// cloud runs, and removing temp/worktree state). Replayed cancels check this so they never
+    /// delete a run's temp dir while the first cancel is still stopping local turns.
+    pub(crate) workflow_cancels_in_flight: Mutex<std::collections::HashSet<String>>,
 }
 
 impl std::fmt::Debug for Workflows {
@@ -370,6 +374,7 @@ impl Workflows {
             dev_brain: Mutex::new(Vec::new()),
             local_device: Mutex::new(None),
             devrun_cancels_in_flight: Mutex::new(HashMap::new()),
+            workflow_cancels_in_flight: Mutex::new(std::collections::HashSet::new()),
         };
         svc.reconcile_terminal_temp_dirs();
         Ok(svc)

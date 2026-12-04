@@ -1,0 +1,664 @@
+//! Symlink-safe, directory-fd-anchored creation, verification, and recursive removal of private
+//! (`0700` on Unix) temporary directories.
+//!
+//! On Unix, every operation after opening the root directory is anchored to open directory file
+//! descriptors (`openat` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, `mkdirat`,
+//! `fchmod`, `fstat`, and recursive `unlinkat`). No path-based `set_permissions` or
+//! `remove_dir_all` is ever called on Unix, preventing ancestor-swap TOCTOU races and symlink
+//! traversal during both creation and teardown.
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Validates a single path component: non-empty, not `.` or `..`, and no separators or NULs.
+fn valid_segment(seg: &str) -> bool {
+    !seg.is_empty() && seg != "." && seg != ".." && !seg.contains(['/', '\\', '\0'])
+}
+
+/// Ensures `root/<segments...>` exists as a chain of real (non-symlink) directories with the final
+/// directory owned by the current user and locked to mode `0700` on Unix.
+pub fn ensure_private_dir(root: &Path, segments: &[&str]) -> io::Result<PathBuf> {
+    if segments.is_empty() || !segments.iter().all(|s| valid_segment(s)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid private directory path segments",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        unix::ensure_private_dir(root, segments)
+    }
+    #[cfg(not(unix))]
+    {
+        non_unix::ensure_private_dir(root, segments)
+    }
+}
+
+/// Recursively removes `root/<segments...>` without following symlinks at any component.
+/// Returns `Ok(())` when `root` or any intermediate/target segment does not exist.
+/// Refuses (returning `Err`) if any traversed component is a symlink or not owned by the user.
+pub fn remove_private_dir(root: &Path, segments: &[&str]) -> io::Result<()> {
+    if segments.is_empty() || !segments.iter().all(|s| valid_segment(s)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid private directory path segments",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        unix::remove_private_dir(root, segments)
+    }
+    #[cfg(not(unix))]
+    {
+        non_unix::remove_private_dir(root, segments)
+    }
+}
+
+/// Lists UTF-8 entry names directly inside `root/<segments...>` without following symlinks.
+/// Returns an empty list if the directory does not exist.
+pub fn list_real_child_names(root: &Path, segments: &[&str]) -> io::Result<Vec<String>> {
+    if !segments.iter().all(|s| valid_segment(s)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid directory path segments",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        unix::list_real_child_names(root, segments)
+    }
+    #[cfg(not(unix))]
+    {
+        non_unix::list_real_child_names(root, segments)
+    }
+}
+
+/// An RAII guard for a freshly created private (`0700` on Unix) subdirectory.
+///
+/// On Unix this holds the verified open parent directory file descriptor so `Drop` unlinks the
+/// child strictly via `openat`/`unlinkat` without re-resolving any ancestor path components.
+#[derive(Debug)]
+pub struct PrivateDirGuard {
+    path: PathBuf,
+    #[cfg(unix)]
+    parent_fd: Option<rustix::fd::OwnedFd>,
+    #[cfg(not(unix))]
+    parent_path: PathBuf,
+    name: String,
+}
+
+impl PrivateDirGuard {
+    /// Creates a brand-new private (`0700` on Unix) child directory `parent/<name>` without
+    /// following symlinks, returning a guard that removes it on drop.
+    pub fn create_new(parent: &Path, name: &str) -> io::Result<Self> {
+        if !valid_segment(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid private subdirectory name",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            unix::create_guarded_subdir(parent, name)
+        }
+        #[cfg(not(unix))]
+        {
+            non_unix::create_guarded_subdir(parent, name)
+        }
+    }
+
+    /// The canonical path of the guarded private directory.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for PrivateDirGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            if let Some(parent_fd) = self.parent_fd.take() {
+                use rustix::fd::AsFd as _;
+                let _ = unix::remove_child_dir_at(parent_fd.as_fd(), &self.name);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = non_unix::remove_private_dir(&self.parent_path, &[&self.name]);
+        }
+    }
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::PrivateDirGuard;
+    use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
+    use rustix::fs::{
+        fchmod, fstat, mkdirat, openat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags, CWD,
+    };
+    use rustix::io::Errno;
+    use rustix::process::geteuid;
+    use std::ffi::OsString;
+    use std::io;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
+
+    const MAX_REMOVE_DEPTH: usize = 128;
+
+    fn dir_open_flags() -> OFlags {
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+    }
+
+    fn map_open_err(e: Errno) -> io::Error {
+        match e {
+            Errno::LOOP | Errno::NOTDIR | Errno::ACCESS | Errno::PERM => {
+                io::Error::new(io::ErrorKind::PermissionDenied, e)
+            }
+            _ => io::Error::from(e),
+        }
+    }
+
+    fn verify_owned_dir(fd: BorrowedFd<'_>, require_0700: bool) -> io::Result<rustix::fs::Stat> {
+        let st = fstat(fd).map_err(io::Error::from)?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "private temp handle is not a directory",
+            ));
+        }
+        let euid = geteuid().as_raw();
+        if st.st_uid != euid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "private temp directory is not owned by the current user",
+            ));
+        }
+        if require_0700 && (st.st_mode & 0o777) != 0o700 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "private temp directory does not have 0700 permissions",
+            ));
+        }
+        Ok(st)
+    }
+
+    fn open_root_nofollow(root: &Path, create_missing: bool) -> io::Result<Option<OwnedFd>> {
+        match openat(CWD, root, dir_open_flags(), Mode::empty()) {
+            Ok(fd) => {
+                verify_owned_dir(fd.as_fd(), false)?;
+                Ok(Some(fd))
+            }
+            Err(Errno::NOENT) if !create_missing => Ok(None),
+            Err(Errno::NOENT) => {
+                std::fs::create_dir_all(root)?;
+                let fd =
+                    openat(CWD, root, dir_open_flags(), Mode::empty()).map_err(map_open_err)?;
+                verify_owned_dir(fd.as_fd(), false)?;
+                Ok(Some(fd))
+            }
+            Err(e) => Err(map_open_err(e)),
+        }
+    }
+
+    fn open_or_create_intermediate(parent: BorrowedFd<'_>, seg: &str) -> io::Result<OwnedFd> {
+        match openat(parent, seg, dir_open_flags(), Mode::empty()) {
+            Ok(fd) => {
+                verify_owned_dir(fd.as_fd(), false)?;
+                Ok(fd)
+            }
+            Err(Errno::NOENT) => {
+                match mkdirat(parent, seg, Mode::from_bits_truncate(0o755)) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(e) => return Err(map_open_err(e)),
+                }
+                let fd =
+                    openat(parent, seg, dir_open_flags(), Mode::empty()).map_err(map_open_err)?;
+                verify_owned_dir(fd.as_fd(), false)?;
+                Ok(fd)
+            }
+            Err(e) => Err(map_open_err(e)),
+        }
+    }
+
+    fn open_or_create_private_leaf(
+        parent: BorrowedFd<'_>,
+        seg: &str,
+        must_be_new: bool,
+    ) -> io::Result<(OwnedFd, rustix::fs::Stat)> {
+        match mkdirat(parent, seg, Mode::from_bits_truncate(0o700)) {
+            Ok(()) => {}
+            Err(Errno::EXIST) if !must_be_new => {}
+            Err(e) => return Err(map_open_err(e)),
+        }
+        let leaf = openat(parent, seg, dir_open_flags(), Mode::empty()).map_err(map_open_err)?;
+        // Verify directory + ownership BEFORE fchmod so we never chmod someone else's directory.
+        verify_owned_dir(leaf.as_fd(), false)?;
+        fchmod(leaf.as_fd(), Mode::from_bits_truncate(0o700)).map_err(map_open_err)?;
+        let st = verify_owned_dir(leaf.as_fd(), true)?;
+        Ok((leaf, st))
+    }
+
+    /// Resolves the canonical path for `root/<segments...>` and verifies that it points to the
+    /// exact same `(st_dev, st_ino)` as the already-verified open `leaf_stat`.
+    fn verified_canonical_path(
+        root: &Path,
+        segments: &[&str],
+        leaf_stat: &rustix::fs::Stat,
+    ) -> io::Result<PathBuf> {
+        let mut path = crate::paths::canonicalize(root)?;
+        for seg in segments {
+            path.push(seg);
+        }
+        let meta = std::fs::symlink_metadata(&path)?;
+        #[allow(clippy::unnecessary_cast)]
+        let same_inode =
+            meta.dev() == (leaf_stat.st_dev as u64) && meta.ino() == (leaf_stat.st_ino as u64);
+        if !meta.file_type().is_dir() || !same_inode {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "private temp directory changed during verification",
+            ));
+        }
+        Ok(path)
+    }
+
+    pub(super) fn ensure_private_dir(root: &Path, segments: &[&str]) -> io::Result<PathBuf> {
+        let Some(mut cur) = open_root_nofollow(root, true)? else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "private temp root missing",
+            ));
+        };
+        let (intermediates, last) = segments.split_at(segments.len() - 1);
+        for seg in intermediates {
+            cur = open_or_create_intermediate(cur.as_fd(), seg)?;
+        }
+        let (_leaf, leaf_stat) = open_or_create_private_leaf(cur.as_fd(), last[0], false)?;
+        verified_canonical_path(root, segments, &leaf_stat)
+    }
+
+    pub(super) fn create_guarded_subdir(parent: &Path, name: &str) -> io::Result<PrivateDirGuard> {
+        let Some(parent_fd) = open_root_nofollow(parent, false)? else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "private temp parent does not exist",
+            ));
+        };
+        let (_leaf, leaf_stat) = match open_or_create_private_leaf(parent_fd.as_fd(), name, true) {
+            Ok(res) => res,
+            Err(e) => {
+                // Best-effort cleanup if mkdirat succeeded before fchmod/fstat failed.
+                let _ = remove_child_dir_at(parent_fd.as_fd(), name);
+                return Err(e);
+            }
+        };
+        let path = match verified_canonical_path(parent, &[name], &leaf_stat) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = remove_child_dir_at(parent_fd.as_fd(), name);
+                return Err(e);
+            }
+        };
+        Ok(PrivateDirGuard {
+            path,
+            parent_fd: Some(parent_fd),
+            name: name.to_owned(),
+        })
+    }
+
+    pub(super) fn remove_private_dir(root: &Path, segments: &[&str]) -> io::Result<()> {
+        let Some(mut cur) = open_root_nofollow(root, false)? else {
+            return Ok(());
+        };
+        let (intermediates, last) = segments.split_at(segments.len() - 1);
+        for seg in intermediates {
+            cur = match openat(cur.as_fd(), *seg, dir_open_flags(), Mode::empty()) {
+                Ok(fd) => {
+                    verify_owned_dir(fd.as_fd(), false)?;
+                    fd
+                }
+                Err(Errno::NOENT) => return Ok(()),
+                Err(e) => return Err(map_open_err(e)),
+            };
+        }
+        remove_child_dir_at(cur.as_fd(), last[0])
+    }
+
+    pub(super) fn remove_child_dir_at(parent_fd: BorrowedFd<'_>, name: &str) -> io::Result<()> {
+        let child_fd = match openat(parent_fd, name, dir_open_flags(), Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(()),
+            Err(e) => return Err(map_open_err(e)),
+        };
+        let st = verify_owned_dir(child_fd.as_fd(), false)?;
+        if (st.st_mode & 0o700) != 0o700 {
+            fchmod(child_fd.as_fd(), Mode::from_bits_truncate(0o700)).map_err(map_open_err)?;
+        }
+        clear_dir_fd(child_fd.as_fd(), 0)?;
+        drop(child_fd);
+        match unlinkat(parent_fd, name, AtFlags::REMOVEDIR) {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(e) => Err(map_open_err(e)),
+        }
+    }
+
+    fn read_entry_names(dir_fd: BorrowedFd<'_>) -> io::Result<Vec<OsString>> {
+        let mut dir = Dir::read_from(dir_fd).map_err(io::Error::from)?;
+        let mut names = Vec::new();
+        for entry in &mut dir {
+            let entry = entry.map_err(io::Error::from)?;
+            let bytes = entry.file_name().to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            names.push(std::ffi::OsStr::from_bytes(bytes).to_os_string());
+        }
+        Ok(names)
+    }
+
+    fn clear_dir_fd(dir_fd: BorrowedFd<'_>, depth: usize) -> io::Result<()> {
+        if depth > MAX_REMOVE_DEPTH {
+            return Err(io::Error::other(
+                "private temp directory nesting depth exceeded",
+            ));
+        }
+        let entries = read_entry_names(dir_fd)?;
+        let euid = geteuid().as_raw();
+        for name in entries {
+            match openat(dir_fd, &name, dir_open_flags(), Mode::empty()) {
+                Ok(sub_fd) => {
+                    let st = fstat(sub_fd.as_fd()).map_err(io::Error::from)?;
+                    if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "unexpected non-directory handle during temp cleanup",
+                        ));
+                    }
+                    if st.st_uid == euid && (st.st_mode & 0o700) != 0o700 {
+                        let _ = fchmod(sub_fd.as_fd(), Mode::from_bits_truncate(0o700));
+                    }
+                    clear_dir_fd(sub_fd.as_fd(), depth + 1)?;
+                    drop(sub_fd);
+                    match unlinkat(dir_fd, &name, AtFlags::REMOVEDIR) {
+                        Ok(()) | Err(Errno::NOENT) => {}
+                        Err(e) => return Err(map_open_err(e)),
+                    }
+                }
+                Err(Errno::NOENT) => {}
+                Err(Errno::NOTDIR | Errno::LOOP) => {
+                    // Regular file, symlink, socket, fifo: unlink the entry itself (never its target).
+                    match unlinkat(dir_fd, &name, AtFlags::empty()) {
+                        Ok(()) | Err(Errno::NOENT) => {}
+                        Err(e) => return Err(map_open_err(e)),
+                    }
+                }
+                Err(Errno::ACCESS) => {
+                    // Could be an unreadable file or chmod-000 entry; try non-dir unlink first.
+                    match unlinkat(dir_fd, &name, AtFlags::empty()) {
+                        Ok(()) | Err(Errno::NOENT) => {}
+                        Err(e) => return Err(map_open_err(e)),
+                    }
+                }
+                Err(e) => return Err(map_open_err(e)),
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn list_real_child_names(root: &Path, segments: &[&str]) -> io::Result<Vec<String>> {
+        let Some(mut cur) = open_root_nofollow(root, false)? else {
+            return Ok(Vec::new());
+        };
+        for seg in segments {
+            cur = match openat(cur.as_fd(), *seg, dir_open_flags(), Mode::empty()) {
+                Ok(fd) => {
+                    verify_owned_dir(fd.as_fd(), false)?;
+                    fd
+                }
+                Err(Errno::NOENT) => return Ok(Vec::new()),
+                Err(e) => return Err(map_open_err(e)),
+            };
+        }
+        let raw = read_entry_names(cur.as_fd())?;
+        Ok(raw
+            .into_iter()
+            .filter_map(|os| os.into_string().ok())
+            .collect())
+    }
+}
+
+#[cfg(not(unix))]
+mod non_unix {
+    use super::PrivateDirGuard;
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    fn ensure_real_root(root: &Path) -> io::Result<PathBuf> {
+        match std::fs::symlink_metadata(root) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "private temp root is not a real directory",
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::create_dir_all(root)?,
+            Err(e) => return Err(e),
+        }
+        crate::paths::canonicalize(root)
+    }
+
+    fn existing_real_root(root: &Path) -> Option<PathBuf> {
+        let meta = std::fs::symlink_metadata(root).ok()?;
+        if !meta.file_type().is_dir() {
+            return None;
+        }
+        crate::paths::canonicalize(root).ok()
+    }
+
+    fn ensure_real_child(parent_canon: &Path, seg: &str, must_be_new: bool) -> io::Result<PathBuf> {
+        let dir = parent_canon.join(seg);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if !must_be_new && meta.file_type().is_dir() => {}
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "private temp path component is not a real directory",
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                std::fs::DirBuilder::new().create(&dir)?;
+            }
+            Err(e) => return Err(e),
+        }
+        let canon = crate::paths::canonicalize(&dir)?;
+        if canon != dir {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "private temp path resolved outside parent directory",
+            ));
+        }
+        Ok(canon)
+    }
+
+    fn existing_real_child(parent_canon: &Path, seg: &str) -> io::Result<Option<PathBuf>> {
+        let dir = parent_canon.join(seg);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.file_type().is_dir() => {
+                let canon = crate::paths::canonicalize(&dir)?;
+                if canon != dir {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "private temp path resolved outside parent directory",
+                    ));
+                }
+                Ok(Some(canon))
+            }
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "private temp path component is not a real directory",
+            )),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(super) fn ensure_private_dir(root: &Path, segments: &[&str]) -> io::Result<PathBuf> {
+        let mut cur = ensure_real_root(root)?;
+        for seg in segments {
+            cur = ensure_real_child(&cur, seg, false)?;
+        }
+        Ok(cur)
+    }
+
+    pub(super) fn create_guarded_subdir(parent: &Path, name: &str) -> io::Result<PrivateDirGuard> {
+        let Some(parent_canon) = existing_real_root(parent) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "private temp parent does not exist",
+            ));
+        };
+        let path = ensure_real_child(&parent_canon, name, true)?;
+        Ok(PrivateDirGuard {
+            path,
+            parent_path: parent_canon,
+            name: name.to_owned(),
+        })
+    }
+
+    pub(super) fn remove_private_dir(root: &Path, segments: &[&str]) -> io::Result<()> {
+        let Some(mut cur) = existing_real_root(root) else {
+            return Ok(());
+        };
+        for seg in segments {
+            let Some(next) = existing_real_child(&cur, seg)? else {
+                return Ok(());
+            };
+            cur = next;
+        }
+        std::fs::remove_dir_all(&cur)
+    }
+
+    pub(super) fn list_real_child_names(root: &Path, segments: &[&str]) -> io::Result<Vec<String>> {
+        let Some(mut cur) = existing_real_root(root) else {
+            return Ok(Vec::new());
+        };
+        for seg in segments {
+            let Some(next) = existing_real_child(&cur, seg)? else {
+                return Ok(Vec::new());
+            };
+            cur = next;
+        }
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(&cur)? {
+            if let Ok(entry) = entry {
+                if let Ok(name) = entry.file_name().into_string() {
+                    out.push(name);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn fd_anchored_create_verify_and_remove_reject_symlinks_and_preserve_external_targets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::paths::canonicalize(tmp.path()).unwrap().join("root");
+        let outside = crate::paths::canonicalize(tmp.path())
+            .unwrap()
+            .join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(outside.join("target")).unwrap();
+        std::fs::write(outside.join("target/precious.txt"), "keep").unwrap();
+
+        // Symlinked intermediate ancestor: both create and remove must fail closed without
+        // touching `outside/target`.
+        std::os::unix::fs::symlink(&outside, root.join("scratch")).unwrap();
+        assert!(ensure_private_dir(&root, &["scratch", "target"]).is_err());
+        assert!(remove_private_dir(&root, &["scratch", "target"]).is_err());
+        assert!(outside.join("target/precious.txt").is_file());
+        std::fs::remove_file(root.join("scratch")).unwrap();
+
+        // Real private dir: created 0700, lax permissions tightened on reuse, nested files and
+        // inner symlinks removed without touching symlink targets outside the dir.
+        let dir = ensure_private_dir(&root, &["scratch", "wt-1"]).unwrap();
+        let mode = std::fs::symlink_metadata(&dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            ensure_private_dir(&root, &["scratch", "wt-1"]).unwrap(),
+            dir
+        );
+        let mode = std::fs::symlink_metadata(&dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+
+        // Create nested read-only dir and an inner symlink pointing to `outside/target`.
+        std::fs::create_dir_all(dir.join("nested/sub")).unwrap();
+        std::fs::write(dir.join("nested/sub/a.txt"), "a").unwrap();
+        std::os::unix::fs::symlink(outside.join("target"), dir.join("nested/link_out")).unwrap();
+        std::fs::set_permissions(
+            dir.join("nested/sub"),
+            std::fs::Permissions::from_mode(0o500),
+        )
+        .unwrap();
+
+        remove_private_dir(&root, &["scratch", "wt-1"]).unwrap();
+        assert!(!dir.exists());
+        assert!(
+            outside.join("target/precious.txt").is_file(),
+            "recursive fd-anchored removal must unlink inner symlinks, never their targets"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guarded_subdir_removes_via_parent_fd_even_if_ancestor_path_is_swapped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = crate::paths::canonicalize(tmp.path()).unwrap();
+        let scratch = base.join("scratch");
+        let decoy = base.join("decoy");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::create_dir_all(&decoy).unwrap();
+
+        let guard = PrivateDirGuard::create_new(&scratch, "turn-1").unwrap();
+        let turn_path = guard.path().to_path_buf();
+        std::fs::write(turn_path.join("log.txt"), "hello").unwrap();
+
+        // Concurrently swap `scratch` for a symlink to `decoy` containing a same-named `turn-1`
+        // directory: `Drop` MUST remove the original `turn-1` via its held parent fd and MUST NOT
+        // touch `decoy/turn-1`!
+        let moved_scratch = base.join("scratch-moved");
+        std::fs::rename(&scratch, &moved_scratch).unwrap();
+        std::fs::create_dir_all(decoy.join("turn-1")).unwrap();
+        std::fs::write(decoy.join("turn-1/keep.txt"), "safe").unwrap();
+        std::os::unix::fs::symlink(&decoy, &scratch).unwrap();
+
+        drop(guard);
+
+        assert!(
+            !moved_scratch.join("turn-1").exists(),
+            "guard must remove original subdir via open parent fd"
+        );
+        assert!(
+            decoy.join("turn-1/keep.txt").is_file(),
+            "guard must never follow swapped ancestor symlink into decoy"
+        );
+    }
+}

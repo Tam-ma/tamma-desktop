@@ -107,27 +107,30 @@ impl Workspace {
         if !plain_worktree_id(worktree_id) {
             return Err(crate::GitError::InvalidId(worktree_id.to_owned()));
         }
-        let canon_root = ensure_real_root(&self.layout.root)?;
-        let canon_parent = ensure_real_child_dir(&canon_root, "scratch", false)?;
-        ensure_real_child_dir(&canon_parent, worktree_id, true)
+        tamma_core::private_dir::ensure_private_dir(&self.layout.root, &["scratch", worktree_id])
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::PermissionDenied => crate::GitError::UnsafePath(
+                    self.layout
+                        .root
+                        .join("scratch")
+                        .join(worktree_id)
+                        .display()
+                        .to_string(),
+                ),
+                _ => e.into(),
+            })
     }
 
-    /// Removes a worktree's scratch folder, if it has one. Refuses to follow symlinks at any
-    /// ancestor (`root`, `scratch`, or `scratch/<worktree_id>`).
+    /// Removes a worktree's scratch folder, if it has one. On Unix, uses directory-fd-anchored
+    /// traversal (`O_DIRECTORY | O_NOFOLLOW`) and `unlinkat`, refusing symlinks at any ancestor.
     pub fn remove_scratch(&self, worktree_id: &str) {
         if !plain_worktree_id(worktree_id) {
             return;
         }
-        let Some(canon_root) = existing_real_root(&self.layout.root) else {
-            return;
-        };
-        let Some(canon_parent) = existing_real_child_dir(&canon_root, "scratch") else {
-            return;
-        };
-        let Some(dir) = existing_real_child_dir(&canon_parent, worktree_id) else {
-            return;
-        };
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = tamma_core::private_dir::remove_private_dir(
+            &self.layout.root,
+            &["scratch", worktree_id],
+        );
     }
 
     /// The local setup log of a worktree.
@@ -386,69 +389,6 @@ fn plain_worktree_id(worktree_id: &str) -> bool {
         && worktree_id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-fn ensure_real_root(root: &Path) -> Result<PathBuf> {
-    match std::fs::symlink_metadata(root) {
-        Ok(meta) if meta.file_type().is_dir() => {}
-        Ok(_) => return Err(crate::GitError::UnsafePath(root.display().to_string())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir_all(root)?,
-        Err(e) => return Err(e.into()),
-    }
-    Ok(tamma_core::paths::canonicalize(root)?)
-}
-
-fn existing_real_root(root: &Path) -> Option<PathBuf> {
-    let meta = std::fs::symlink_metadata(root).ok()?;
-    if !meta.file_type().is_dir() {
-        return None;
-    }
-    tamma_core::paths::canonicalize(root).ok()
-}
-
-fn ensure_real_child_dir(parent_canon: &Path, child: &str, mode_700: bool) -> Result<PathBuf> {
-    let dir = parent_canon.join(child);
-    match std::fs::symlink_metadata(&dir) {
-        Ok(meta) if meta.file_type().is_dir() => {}
-        Ok(_) => return Err(crate::GitError::UnsafePath(dir.display().to_string())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            #[cfg_attr(not(unix), allow(unused_mut))]
-            let mut builder = std::fs::DirBuilder::new();
-            #[cfg(unix)]
-            if mode_700 {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            builder.create(&dir)?;
-        }
-        Err(e) => return Err(e.into()),
-    }
-    #[cfg(unix)]
-    if mode_700 {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-        let final_meta = std::fs::symlink_metadata(&dir)?;
-        if !final_meta.file_type().is_dir() || (final_meta.permissions().mode() & 0o777) != 0o700 {
-            return Err(crate::GitError::UnsafePath(dir.display().to_string()));
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = mode_700;
-    let canon = tamma_core::paths::canonicalize(&dir)?;
-    if canon != dir {
-        return Err(crate::GitError::UnsafePath(dir.display().to_string()));
-    }
-    Ok(canon)
-}
-
-fn existing_real_child_dir(parent_canon: &Path, child: &str) -> Option<PathBuf> {
-    let dir = parent_canon.join(child);
-    let meta = std::fs::symlink_metadata(&dir).ok()?;
-    if !meta.file_type().is_dir() {
-        return None;
-    }
-    let canon = tamma_core::paths::canonicalize(&dir).ok()?;
-    (canon == dir).then_some(canon)
 }
 
 fn append_log(path: &Path, text: &str, create: bool) -> std::io::Result<()> {

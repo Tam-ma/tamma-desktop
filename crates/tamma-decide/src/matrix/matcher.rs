@@ -2418,6 +2418,14 @@ fn classify_read(
             resolved.unplaceable = true;
         }
         if !resolved.unplaceable && has_glob_meta(&resolved.expanded_raw) {
+            // Classify the raw glob pattern itself BEFORE expanding against disk so explicit
+            // sensitive patterns like `.env*`, `.env?`, `.env[`, or `*.pem` keep level 101
+            // (`fs.read.secrets`) even when only `.env.example` (or no matching secret file)
+            // currently exists on disk.
+            let raw_cls = classify_read_single(matrix, ctx, alt, &resolved, resolver);
+            if best.as_ref().is_none_or(|b| raw_cls.level > b.level) {
+                best = Some(raw_cls);
+            }
             let expanded = expand_on_disk_glob(resolved, ctx);
             if ctx.is_path_budget_exceeded() {
                 return unknown_classification(1);
@@ -9318,6 +9326,7 @@ fn is_sensitive_filename(name: &str) -> bool {
         || lower.starts_with(".env?")
         || lower.starts_with(".env[")
         || lower.ends_with(".env")
+        || lower.ends_with(".env*")
         || lower == ".envrc"
         || lower.ends_with(".pem")
         || lower.ends_with(".key")

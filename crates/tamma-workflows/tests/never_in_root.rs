@@ -408,3 +408,111 @@ fn cancel_cleans_up_temp_even_when_cloud_cancel_errors() {
         "fallback runs/<id>/tmp must be removed even when cloud.cancel fails"
     );
 }
+
+#[test]
+fn concurrent_cancel_replay_waits_for_active_cancel_before_temp_removal() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    #[derive(Debug, Default)]
+    struct Gate {
+        state: Mutex<(bool, bool)>,
+        cv: Condvar,
+    }
+
+    #[derive(Debug)]
+    struct BlockingCancelCloud(Arc<Gate>);
+
+    impl tamma_workflows::service::CloudPlanner for BlockingCancelCloud {
+        fn enabled(&self) -> tamma_workflows::Result<bool> {
+            Ok(true)
+        }
+        fn validate_request(&self, _request: &str) -> tamma_workflows::Result<()> {
+            Ok(())
+        }
+        fn start(
+            &self,
+            _workflow: &tamma_workflows::engine::WorkflowRow,
+            _playbook: &str,
+        ) -> tamma_workflows::Result<String> {
+            Ok("cloud-run-blocking".into())
+        }
+        fn status(&self, _run_id: &str) -> tamma_workflows::Result<String> {
+            Ok("escalated".into())
+        }
+        fn cancel(&self, _run_id: &str) -> tamma_workflows::Result<()> {
+            let mut st = self.0.state.lock().unwrap();
+            st.0 = true;
+            self.0.cv.notify_all();
+            while !st.1 {
+                st = self.0.cv.wait(st).unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    let (h, repo) = Harness::new().with_git();
+    let wf = Arc::new(h.open());
+    let gate = Arc::new(Gate::default());
+    wf.set_cloud_planner(Arc::new(BlockingCancelCloud(gate.clone())));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let id = wf
+        .workflow_start(
+            json!({
+                "definition_id": "tamma-ai.issue-to-pr",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "brief": "Add a greeting.",
+                "title": "Add greeting",
+            }),
+            "local:test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let scratch = wf.run_scratch_dir(&id).expect("run has scratch dir");
+    std::fs::write(scratch.join("live.txt"), "still in flight").unwrap();
+
+    // Thread 1 wins the cancel and blocks inside `cloud.cancel` (after stopping local turns).
+    let wf_t1 = wf.clone();
+    let id_t1 = id.clone();
+    let t1 = std::thread::spawn(move || {
+        wf_t1
+            .workflow_cancel(
+                json!({"workflow_id": id_t1, "reason": "first"}),
+                "local:test",
+            )
+            .unwrap()
+    });
+
+    // Wait until Thread 1 has entered `cloud.cancel`.
+    {
+        let mut st = gate.state.lock().unwrap();
+        while !st.0 {
+            st = gate.cv.wait(st).unwrap();
+        }
+    }
+
+    // Concurrent replay of `workflow.cancel` (`!performed`) MUST NOT remove the temp dir while
+    // Thread 1's cancel teardown is still in flight.
+    wf.workflow_cancel(json!({"workflow_id": id, "reason": "replay"}), "local:test")
+        .unwrap();
+    assert!(
+        scratch.join("live.txt").is_file(),
+        "concurrent cancel replay must not remove temp dir while first cancel is in flight"
+    );
+
+    // Release Thread 1; once its cancel completes, the temp dir is cleaned up.
+    {
+        let mut st = gate.state.lock().unwrap();
+        st.1 = true;
+        gate.cv.notify_all();
+    }
+    t1.join().unwrap();
+    assert!(
+        !scratch.exists(),
+        "first cancel must remove temp dir once cloud.cancel finishes"
+    );
+}

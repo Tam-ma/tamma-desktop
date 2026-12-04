@@ -342,6 +342,29 @@ fn tmp_traversal_escapes_and_secrets_stay_blocked_even_when_private_tmp_mounted(
         assert_eq!((id.as_str(), level), ("fs.write.env", 85), "Edit {path}");
     }
 
+    // Explicit sensitive glob patterns (`.env*`, `**/.env*`, `*.pem`) MUST keep level 101 even
+    // when ONLY `.env.example` exists on disk (no real `.env` file).
+    std::fs::write(f.scratch.join(".env.example"), "EXAMPLE=1\n").unwrap();
+    let scratch = f.scratch.display();
+    assert_eq!(
+        classify_read(&sandboxed, &format!("{scratch}/.env.example")),
+        ("fs.read".into(), 1),
+        "literal .env.example stays ordinary read"
+    );
+    for pat in [
+        format!("{scratch}/.env*"),
+        format!("{scratch}/**/.env*"),
+        format!("{scratch}/.env?"),
+        format!("{scratch}/**/*.pem"),
+    ] {
+        let (id, level) = classify_read(&sandboxed, &pat);
+        assert_eq!(
+            (id.as_str(), level),
+            ("fs.read.secrets", 101),
+            "sensitive glob `{pat}` must stay 101 even when only .env.example exists on disk"
+        );
+    }
+
     // Symlink inside scratch_root accessed via /tmp/<name> when private_tmp_mounted=true.
     #[cfg(unix)]
     {
