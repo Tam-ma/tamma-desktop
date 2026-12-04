@@ -161,6 +161,15 @@ fn confined_commands_work_in_the_run_and_nowhere_else() {
         .lines()
         .any(|line| line == "TAMMA_SANDBOX_ENV_TEST=some value=ok"));
     assert!(!variables.contains("TAMMA_SANDBOX_CHILD_"));
+    for name in ["LOCALAPPDATA", "TEMP", "TMP"] {
+        let expected = format!("{name}={}", p.scratch().display());
+        assert!(
+            variables
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case(&expected)),
+            "missing {name} redirect"
+        );
+    }
     if let Ok(profile) = std::env::var("USERPROFILE") {
         let host_profile = format!("USERPROFILE={profile}");
         assert!(!variables

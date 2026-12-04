@@ -63,9 +63,8 @@ pub(crate) fn configure<'a>(
         .env("SystemRoot", &windows)
         .env("windir", &windows)
         .env("ComSpec", system32.join("cmd.exe"))
-        .env("PATH", &path)
-        .env(CHILD_CWD, cwd)
-        .env(format!("{CHILD_ENV_PREFIX}PATH"), path);
+        .env("PATH", path)
+        .env(CHILD_CWD, cwd);
     if let Some(drive) = windows.components().next() {
         command.env("SystemDrive", drive.as_os_str());
     }
@@ -85,21 +84,38 @@ pub(crate) fn configure<'a>(
 }
 
 /// Build the sorted, double-NUL-terminated UTF-16 block for CreateProcessW.
-fn child_environment() -> Result<Vec<u16>, OsError> {
-    let mut vars = BTreeMap::new();
-    for (key, value) in std::env::vars_os() {
-        if let Some(key) = key
-            .to_str()
-            .and_then(|key| key.strip_prefix(CHILD_ENV_PREFIX))
-        {
-            vars.insert(key.to_uppercase(), value);
-        }
-    }
+pub(crate) fn child_environment(
+    scratch: &Path,
+    env: impl IntoIterator<Item = (String, OsString)>,
+) -> Result<Vec<u16>, OsError> {
+    let mut vars: BTreeMap<_, _> = env
+        .into_iter()
+        .map(|(key, value)| (key.to_uppercase(), value))
+        .collect();
     // Use the OS's value for Winsock, so a wrong SystemRoot cannot make the loopback
     // check pass just because the network stack failed to initialize.
-    let windows = windows_dir()?.into_os_string();
-    vars.insert("SYSTEMROOT".to_owned(), windows.clone());
-    vars.insert("WINDIR".to_owned(), windows);
+    let windows = windows_dir()?;
+    let system_path = std::env::join_paths([windows.join("System32"), windows.clone()])
+        .map_err(|_| OsError::new("system_path"))?;
+    vars.entry("PATH".to_owned()).or_insert(system_path);
+    if let Some(drive) = windows.components().next() {
+        vars.insert("SYSTEMDRIVE".to_owned(), drive.as_os_str().to_os_string());
+    }
+    vars.insert("SYSTEMROOT".to_owned(), windows.as_os_str().to_os_string());
+    vars.insert("WINDIR".to_owned(), windows.into_os_string());
+    for key in ["TMP", "TEMP"] {
+        vars.entry(key.to_owned())
+            .or_insert_with(|| scratch.as_os_str().to_os_string());
+    }
+    // CreateProcessW needs LOCALAPPDATA in the explicit block to resolve the registered
+    // AppContainer profile. Windows remaps it for the probe, and the probe uses the run's
+    // scratch directory when handing the environment to the workload.
+    let local = super::ffi::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData)
+        .map_err(|err| OsError {
+            op: "child_local_app_data",
+            ..err
+        })?;
+    vars.insert("LOCALAPPDATA".to_owned(), local.into_os_string());
     let mut block = Vec::new();
     for (key, value) in vars {
         block.extend(key.encode_utf16());
@@ -365,7 +381,11 @@ fn std_handles() -> [HANDLE; 3] {
 
 /// Steps 5–7: creates the checked probe and waits for it. Returns its exit code.
 pub(crate) fn run(p: &Prepared, a: &LaunchArgs) -> Result<i32, OsError> {
-    let environment = child_environment()?;
+    let env = std::env::vars_os().filter_map(|(key, value)| {
+        let key = key.to_str()?.strip_prefix(CHILD_ENV_PREFIX)?;
+        Some((key.to_owned(), value))
+    });
+    let environment = child_environment(&a.scratch, env)?;
     let job = Job::new()?;
     let exe = plain(&p.probe_copy);
     let program = wide(exe.as_os_str());

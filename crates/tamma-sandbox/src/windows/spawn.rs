@@ -136,6 +136,11 @@ pub(crate) fn create(
     std_handles: [HANDLE; 3],
     environment: Option<&[u16]>,
 ) -> Result<OwnedHandle, OsError> {
+    let environment = match environment {
+        Some(block) if block.ends_with(&[0, 0]) => block.as_ptr().cast(),
+        Some(_) => return Err(OsError::new("environment_termination")),
+        None => std::ptr::null(),
+    };
     let mut owned: Vec<OwnedHandle> = Vec::new();
     let mut stdio: [HANDLE; 3] = [std::ptr::null_mut(); 3];
     for (slot, &h) in stdio.iter_mut().zip(std_handles.iter()) {
@@ -200,7 +205,7 @@ pub(crate) fn create(
             std::ptr::null(),
             i32::from(!inherit.is_empty()),
             flags,
-            environment.map_or(std::ptr::null(), |block| block.as_ptr().cast()),
+            environment,
             cwd.as_ptr(),
             &si.StartupInfo,
             &mut pi,

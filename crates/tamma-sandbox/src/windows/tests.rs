@@ -122,7 +122,15 @@ fn cmd_in_job(
     wait: bool,
 ) -> (Option<u32>, std::os::windows::io::OwnedHandle) {
     let program = system32().join("cmd.exe");
-    run_in_job(sid, job, cwd, &program, &["/d", "/s", "/c", line], wait)
+    run_in_job(
+        sid,
+        job,
+        cwd,
+        &program,
+        &["/d", "/s", "/c", line],
+        wait,
+        None,
+    )
 }
 
 fn run_in_job(
@@ -132,6 +140,7 @@ fn run_in_job(
     program: &Path,
     args: &[&str],
     wait: bool,
+    environment: Option<&[u16]>,
 ) -> (Option<u32>, OwnedHandle) {
     assert!(program.is_file(), "missing test executable at {program:?}");
     let args: Vec<Vec<u16>> = args.iter().map(|a| a.encode_utf16().collect()).collect();
@@ -149,7 +158,7 @@ fn run_in_job(
             log.as_raw_handle(),
             log.as_raw_handle(),
         ],
-        None,
+        environment,
     )
     .unwrap_or_else(|err| panic!("launching {program:?} in {cwd:?}: {err:?}"));
     if !wait {
@@ -172,6 +181,41 @@ fn run_in_job(
         );
     }
     (Some(code), process)
+}
+
+#[test]
+fn appcontainer_starts_with_the_explicit_child_environment() {
+    let f = fixture();
+    let Some(sid) = sid_for(&f) else { return };
+    acl::apply(&f.run, sid.psid(), &plan(&f.run, &[])).unwrap();
+    let environment = launcher::child_environment(
+        &f.scratch,
+        [("TAMMA_SANDBOX_EXPLICIT_ENV".to_owned(), "probe".into())],
+    )
+    .unwrap();
+    let job = Job::new().unwrap();
+    let (code, _) = run_in_job(
+        &sid,
+        &job,
+        &f.run,
+        &system32().join("cmd.exe"),
+        &[
+            "/d",
+            "/s",
+            "/c",
+            "if [%TAMMA_SANDBOX_EXPLICIT_ENV%]==[probe] echo explicit>explicit.txt",
+        ],
+        true,
+        Some(&environment),
+    );
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        std::fs::read_to_string(f.run.join("explicit.txt"))
+            .unwrap()
+            .trim(),
+        "explicit"
+    );
+    acl::revoke(&f.run, sid.psid()).unwrap();
 }
 
 #[test]
@@ -342,6 +386,7 @@ fn the_container_writes_only_its_run_and_cannot_touch_a_deny_zone() {
             "--nocapture",
         ],
         true,
+        None,
     );
     if code != Some(0) {
         let output = std::process::Command::new(system32().join("icacls.exe"))

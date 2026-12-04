@@ -324,7 +324,18 @@ fn start(program: &OsStr, args: &[OsString]) -> i32 {
 fn start(program: &OsStr, args: &[OsString]) -> i32 {
     // No `exec`: run the command as a child (it inherits the confinement) and pass its exit
     // code on.
-    match std::process::Command::new(program).args(args).status() {
+    let mut command = std::process::Command::new(program);
+    command.args(args);
+    #[cfg(windows)]
+    if let Some(scratch) = std::env::var_os("TMPDIR") {
+        // Windows uses and can rewrite these entries while creating the AppContainer.
+        // The policy's TMPDIR is preserved and keeps the workload's files in run scratch.
+        command
+            .env("LOCALAPPDATA", &scratch)
+            .env("TEMP", &scratch)
+            .env("TMP", &scratch);
+    }
+    match command.status() {
         Ok(s) => s.code().unwrap_or(EXIT_EXEC_FAILED),
         Err(_) => EXIT_EXEC_FAILED,
     }
