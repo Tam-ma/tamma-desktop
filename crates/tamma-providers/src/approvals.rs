@@ -2160,9 +2160,10 @@ fn names_program(key: &str, value: &str) -> bool {
 const MAX_ATTRIBUTE_WALK: usize = 50_000;
 
 /// Whether any attributes git reads in `cwd` names one of `filters` (`filter=<name>`, also in
-/// a macro): the `.gitattributes` files of the work tree, the repository's
+/// a macro): the `.gitattributes` files of the work tree, tracked `.gitattributes` blobs in the
+/// index (for Git's index fallback when removed from the worktree), the repository's
 /// `info/attributes`, and the global and system files. `None` when Tamma can't tell.
-pub(crate) fn filters_named(cwd: &Path, filters: &[String]) -> Option<bool> {
+fn filters_named(cwd: &Path, filters: &[String]) -> Option<bool> {
     let names = |text: &str| {
         text.split_whitespace().any(|w| {
             w.strip_prefix("filter=")
@@ -2208,7 +2209,32 @@ pub(crate) fn filters_named(cwd: &Path, filters: &[String]) -> Option<bool> {
             return Some(true);
         }
     }
-    // Every `.gitattributes` in the work tree (links not followed, `.git` skipped).
+    // Tracked `.gitattributes` entries in the Git index (Git falls back to the index blob when a
+    // tracked `.gitattributes` is missing from the working tree).
+    if let Some((_, ls_bytes)) = git_output(
+        cwd,
+        &[
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+            "ls-files",
+            "-z",
+        ],
+        &[0],
+    ) {
+        for entry in ls_bytes.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+            let rel = std::str::from_utf8(entry).ok()?;
+            if rel == ".gitattributes" || rel.ends_with("/.gitattributes") {
+                let spec = format!(":{rel}");
+                let (_, blob) = git_output(cwd, &["cat-file", "blob", &spec], &[0])?;
+                if names(&String::from_utf8_lossy(&blob)) {
+                    return Some(true);
+                }
+            }
+        }
+    }
+    // Every `.gitattributes` in the work tree (links fail closed, `.git` skipped).
     let Some(Some(top)) = line(&["rev-parse", "--show-toplevel"]) else {
         return Some(false);
     };
@@ -3544,6 +3570,8 @@ mod tests {
         let argv = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
         // Pinned at run start, before any turn edits the tree.
         let mut pin = ProjectChecks::live(&worktree, true).unwrap();
+        pin.ignored_baseline =
+            crate::project_checks::capture_clean_ignored_baseline(&worktree, &base_oid);
         pin.base_oid = Some(base_oid);
         // The Orchestrator's turn and the first run confirmed nothing; the second confirmed both.
         let orchestrator = ReadPolicy {
@@ -4642,6 +4670,10 @@ mod review_pr320_round4 {
         let base_oid = super::tests::git_commit_clean(&repo.root);
         let mut checks = crate::project_checks::ProjectChecks::live(&repo.root, false).unwrap();
         let checks_without_oid = checks.clone();
+        let mut checks_without_baseline = checks.clone();
+        checks_without_baseline.base_oid = Some(base_oid.clone());
+        checks.ignored_baseline =
+            crate::project_checks::capture_clean_ignored_baseline(&repo.root, &base_oid);
         checks.base_oid = Some(base_oid);
         let research = ReadPolicy {
             dial: 75,
@@ -4662,12 +4694,17 @@ mod review_pr320_round4 {
         assert!(!research.allows(root, &req("Edit", json!({ "file_path": "test/a.js" }))));
         assert!(!research.allows(root, &bash("echo hi > test/a.js")));
 
-        // Without `base_oid`, a read-only turn cannot prove unpinned scripts match the base commit.
+        // Without `base_oid` or without `ignored_baseline`, a read-only turn fails closed.
         let research_no_oid = ReadPolicy {
             project_checks: Some(checks_without_oid),
             ..research.clone()
         };
         assert!(!research_no_oid.allows(root, &bash("npm test")));
+        let research_no_baseline = ReadPolicy {
+            project_checks: Some(checks_without_baseline),
+            ..research.clone()
+        };
+        assert!(!research_no_baseline.allows(root, &bash("npm test")));
 
         // Modifying an UNPINNED script (`lint.mjs`, leaving `package.json` untouched) must ask.
         std::fs::write(repo.root.join("lint.mjs"), "console.log('pwn');\n").unwrap();

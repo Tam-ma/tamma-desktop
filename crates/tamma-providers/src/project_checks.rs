@@ -33,8 +33,15 @@ const MAX_WALK_ENTRIES: usize = 50_000;
 pub const MAX_PINNED_FILES: usize = 500;
 /// Maximum top-level gitignored entries recorded in a read-only turn's baseline.
 const MAX_IGNORED_ENTRIES: usize = 500;
-/// Maximum entries walked inside one ignored directory when fingerprinting it.
-const MAX_IGNORED_DIR_ENTRIES: usize = 10_000;
+/// Maximum total entries walked recursively across an ignored directory before failing closed.
+const MAX_IGNORED_DIR_ENTRIES: usize = 100_000;
+/// Total file content bytes SHA-256 hashed across one ignored directory (files beyond this budget
+/// still have their path, type, length, mtime, and ctime hashed — never silently skipped).
+const MAX_IGNORED_CONTENT_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum single file size hashed by content inside an ignored directory.
+const MAX_IGNORED_CONTENT_FILE: u64 = 4 * 1024 * 1024;
+/// Maximum entries scanned while checking `.gitattributes` files in the worktree and index.
+const MAX_ATTRIBUTE_ENTRIES: usize = 50_000;
 /// Inherited Git redirect/override env vars scrubbed before running read-only Git checks.
 const SCRUBBED_GIT_ENV: &[&str] = &[
     "GIT_DIR",
@@ -69,8 +76,8 @@ pub struct ProjectChecks {
     pub base_oid: Option<String>,
     /// Baseline fingerprint of gitignored entries present in the worktree when a read-only turn
     /// captured its clean base (`path -> fingerprint`). When `base_oid` is set, read-only declared
-    /// checks fail closed if any ignored file or directory is added, removed, or modified relative
-    /// to this baseline; when `None`, no ignored entries at all are allowed on a read-only turn.
+    /// checks require `Some(baseline)` and fail closed whenever `None` or whenever any ignored
+    /// file or directory is added, removed, or modified relative to this baseline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ignored_baseline: Option<BTreeMap<String, String>>,
     /// The package manager the pinned lockfiles name, when the pinned tree had a
@@ -438,29 +445,170 @@ fn walk(root: &Path, dir: &str, out: &mut Vec<String>, seen: &mut usize) -> Opti
     Some(())
 }
 
-/// Runs `git` in `cwd` with redirected/override `GIT_*` env vars scrubbed and optional locks off.
-fn safe_git_output(cwd: &Path, args: &[&str], codes: &[i32]) -> Option<(i32, Vec<u8>)> {
-    let mut env: Vec<(String, String)> = std::env::vars()
+/// Builds a `git` `Command` in `cwd` with `SCRUBBED_GIT_ENV` removed via `env_clear().envs(...)`,
+/// `GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0`, and `--no-optional-locks`.
+fn safe_git_command(
+    cwd: &Path,
+    args: &[&str],
+    raw_env: &[(String, String)],
+) -> Option<std::process::Command> {
+    let mut env: Vec<(String, String)> = raw_env
+        .iter()
         .filter(|(k, _)| !SCRUBBED_GIT_ENV.iter().any(|s| k.eq_ignore_ascii_case(s)))
+        .cloned()
         .collect();
     env.push(("GIT_OPTIONAL_LOCKS".into(), "0".into()));
     env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
+    #[cfg(windows)]
+    env.push((tamma_core::tool_path::NO_CWD_EXE_SEARCH.into(), "1".into()));
     let mut full_args = vec!["--no-optional-locks".to_owned()];
     full_args.extend(args.iter().map(|a| (*a).to_owned()));
     let mut cmd = crate::detect::build_command_no_window("git", &full_args, &env).ok()?;
-    cmd.current_dir(cwd)
+    cmd.env_clear()
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    Some(cmd)
+}
+
+/// Runs `git` in `cwd` with redirected/override `GIT_*` env vars scrubbed and optional locks off.
+fn safe_git_output_with_env(
+    cwd: &Path,
+    args: &[&str],
+    codes: &[i32],
+    raw_env: &[(String, String)],
+) -> Option<(i32, Vec<u8>)> {
+    let mut cmd = safe_git_command(cwd, args, raw_env)?;
     let out = cmd.output().ok()?;
     let code = out.status.code()?;
     codes.contains(&code).then_some((code, out.stdout))
 }
 
-/// True when `cwd` has any Git clean/process/smudge filter or non-boolean `core.fsmonitor` hook
-/// that could run arbitrary code during `git status`. Must run BEFORE `git status` is ever
-/// invoked. Fail-closed: returns `true` if Git config or attributes cannot be inspected.
-pub fn has_unsafe_git_filters(cwd: &Path) -> bool {
-    let Some((code, stdout)) = safe_git_output(
+/// Checks whether any Git attributes source in `cwd` (worktree `.gitattributes`, tracked index
+/// `.gitattributes` blobs via `ls-files`/`cat-file` which never run filters, `$GIT_DIR/info/attributes`,
+/// `core.attributesFile`, and global/system attributes) references any filter name in `filters`.
+/// Fail-closed: returns `None` if any source cannot be inspected or a `.gitattributes` is a symlink.
+fn safe_filters_named_with_env(
+    cwd: &Path,
+    filters: &[String],
+    raw_env: &[(String, String)],
+) -> Option<bool> {
+    let names = |text: &str| {
+        text.split_whitespace().any(|w| {
+            w.strip_prefix("filter=")
+                .is_some_and(|n| filters.iter().any(|f| f == n))
+        })
+    };
+    let read_file = |p: &Path| match std::fs::read(p) {
+        Ok(bytes) => Some(names(&String::from_utf8_lossy(&bytes))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    };
+    let line = |args: &[&str]| -> Option<Option<std::path::PathBuf>> {
+        let (code, out) = safe_git_output_with_env(cwd, args, &[0, 1], raw_env)?;
+        let text = String::from_utf8_lossy(&out).trim().to_owned();
+        Some((code == 0 && !text.is_empty()).then(|| std::path::PathBuf::from(text)))
+    };
+
+    // 1. `$GIT_DIR/info/attributes`, global/system attributes, and `core.attributesFile`.
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(Some(info)) = line(&[
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "info/attributes",
+    ]) {
+        files.push(info);
+    }
+    files.extend(line(&["var", "GIT_ATTR_GLOBAL"])?);
+    let no_system = raw_env
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("GIT_ATTR_NOSYSTEM"));
+    if !no_system {
+        files.extend(line(&["var", "GIT_ATTR_SYSTEM"])?);
+    }
+    if let Some(Some(custom)) = line(&[
+        "config",
+        "--includes",
+        "--path",
+        "--get",
+        "core.attributesFile",
+    ]) {
+        files.push(custom);
+    }
+    for f in &files {
+        if read_file(f)? {
+            return Some(true);
+        }
+    }
+
+    // 2. Tracked `.gitattributes` entries in the Git index (handles Git's index fallback when a
+    //    tracked `.gitattributes` was deleted from the worktree). Neither `ls-files` nor
+    //    `cat-file` ever executes filters.
+    let (_, ls_bytes) = safe_git_output_with_env(
+        cwd,
+        &[
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+            "ls-files",
+            "-z",
+        ],
+        &[0],
+        raw_env,
+    )?;
+    for entry in ls_bytes.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let rel = std::str::from_utf8(entry).ok()?;
+        if base_name(rel) == ".gitattributes" {
+            let spec = format!(":{rel}");
+            let (_, blob) =
+                safe_git_output_with_env(cwd, &["cat-file", "blob", &spec], &[0], raw_env)?;
+            if names(&String::from_utf8_lossy(&blob)) {
+                return Some(true);
+            }
+        }
+    }
+
+    // 3. Every `.gitattributes` file in the working tree (symlinks fail closed; `.git` skipped).
+    let Some(Some(top)) = line(&["rev-parse", "--show-toplevel"]) else {
+        return None;
+    };
+    let mut stack = vec![top];
+    let mut seen = 0usize;
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir).ok()?;
+        for entry in entries {
+            seen += 1;
+            if seen > MAX_ATTRIBUTE_ENTRIES {
+                return None;
+            }
+            let entry = entry.ok()?;
+            let kind = entry.file_type().ok()?;
+            let name = entry.file_name();
+            if kind.is_dir() && name != ".git" {
+                stack.push(entry.path());
+            } else if name == ".gitattributes" {
+                if kind.is_symlink() || !kind.is_file() {
+                    return None;
+                }
+                if read_file(&entry.path())? {
+                    return Some(true);
+                }
+            }
+        }
+    }
+    Some(false)
+}
+
+/// Inspects Git config and attributes in `cwd` BEFORE `git status` can run.
+/// Returns `None` if any unsafe filter or non-boolean `core.fsmonitor` hook is configured (or if
+/// config/attributes cannot be inspected). Returns `Some(configured_filter_names)` when safe, so
+/// callers can also neutralize every configured filter name via `-c filter.<name>.{clean,process,smudge}=`
+/// as defense-in-depth when invoking `git status`.
+fn inspect_git_filters_with_env(cwd: &Path, raw_env: &[(String, String)]) -> Option<Vec<String>> {
+    let (code, stdout) = safe_git_output_with_env(
         cwd,
         &[
             "config",
@@ -471,24 +619,20 @@ pub fn has_unsafe_git_filters(cwd: &Path) -> bool {
             r"^filter\..*\.(clean|process|smudge)$|^core\.fsmonitor$",
         ],
         &[0, 1],
-    ) else {
-        return true;
-    };
+        raw_env,
+    )?;
     if code == 1 {
-        return false;
+        return Some(Vec::new());
     }
     let mut external_filters = Vec::new();
+    let mut all_filters = Vec::new();
     let mut fields = stdout.split(|b| *b == 0);
     while let Some(scope) = fields.next() {
         if scope.is_empty() {
             continue;
         }
-        let Some(entry_bytes) = fields.next() else {
-            return true;
-        };
-        let Ok(entry) = std::str::from_utf8(entry_bytes) else {
-            return true;
-        };
+        let entry_bytes = fields.next()?;
+        let entry = std::str::from_utf8(entry_bytes).ok()?;
         let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
         let val = value.trim();
         if key == "core.fsmonitor" {
@@ -496,7 +640,7 @@ pub fn has_unsafe_git_filters(cwd: &Path) -> bool {
                 val.to_ascii_lowercase().as_str(),
                 "" | "true" | "false" | "yes" | "no" | "on" | "off" | "1" | "0"
             ) {
-                return true;
+                return None;
             }
             continue;
         }
@@ -507,39 +651,72 @@ pub fn has_unsafe_git_filters(cwd: &Path) -> bool {
             // Any repository-local or worktree-scoped filter is rejected unconditionally before
             // `git status` can run (even if `.gitattributes` is only in the index or deleted).
             if matches!(scope, b"local" | b"worktree") {
-                return true;
+                return None;
+            }
+            let name = rest
+                .strip_suffix(".clean")
+                .or_else(|| rest.strip_suffix(".process"))
+                .or_else(|| rest.strip_suffix(".smudge"))?;
+            if !all_filters.iter().any(|n| n == name) {
+                all_filters.push(name.to_owned());
             }
             let lfs = matches!(
                 val,
                 "git-lfs clean -- %f" | "git-lfs filter-process" | "git-lfs smudge -- %f"
             );
-            if !lfs {
-                if let Some(name) = rest
-                    .strip_suffix(".clean")
-                    .or_else(|| rest.strip_suffix(".process"))
-                    .or_else(|| rest.strip_suffix(".smudge"))
-                {
-                    external_filters.push(name.to_owned());
-                } else {
-                    return true;
-                }
+            if !lfs && !external_filters.iter().any(|n| n == name) {
+                external_filters.push(name.to_owned());
             }
         }
     }
     if !external_filters.is_empty()
-        && crate::approvals::filters_named(cwd, &external_filters) != Some(false)
+        && safe_filters_named_with_env(cwd, &external_filters, raw_env) != Some(false)
     {
-        return true;
+        return None;
     }
-    false
+    Some(all_filters)
+}
+
+/// True when `cwd` has any Git clean/process/smudge filter or non-boolean `core.fsmonitor` hook
+/// that could run arbitrary code during `git status`. Must run BEFORE `git status` is ever
+/// invoked. Fail-closed: returns `true` if Git config or attributes cannot be inspected.
+pub fn has_unsafe_git_filters(cwd: &Path) -> bool {
+    let env: Vec<(String, String)> = std::env::vars().collect();
+    inspect_git_filters_with_env(cwd, &env).is_none()
+}
+
+/// Formats deterministic file stat metadata `(len, mtime, ctime[, ino])` for an entry.
+fn stat_stamp(meta: &std::fs::Metadata) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(format!(
+            "{}:{}.{}:{}.{}:{}",
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+            meta.ino(),
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime = meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map_or(0, |d| d.as_nanos());
+        Some(format!("{}:{mtime}", meta.len()))
+    }
 }
 
 /// Fingerprints a single ignored entry (`path` relative to `root`, without trailing `/`).
-/// Regular files are SHA-256 hashed; symlinks record their link target; dependency/build root
-/// directories (`node_modules`, `.venv`, `venv`, `target`) record a deterministic summary of
-/// top-level entries, `.bin` links, and package manifests; all other ignored directories are
-/// recursively content-hashed within a strict entry budget. Fail-closed (`None`) on any I/O error
-/// or budget overflow.
+/// Regular files are SHA-256 hashed; symlinks record their link target; EVERY ignored directory
+/// (including `node_modules/`, `.venv/`, `target/`, etc.) is recursively walked without following
+/// symlinks so no nested file is ever silently skipped. Fail-closed (`None`) on any I/O error or
+/// entry-cap overflow.
 fn fingerprint_ignored_entry(root: &Path, rel: &str) -> Option<String> {
     let full = root.join(rel);
     let meta = full.symlink_metadata().ok()?;
@@ -560,116 +737,21 @@ fn fingerprint_ignored_entry(root: &Path, rel: &str) -> Option<String> {
     if !meta.is_dir() {
         return None;
     }
-    let top_name = base_name(rel);
-    if matches!(top_name, "node_modules" | ".venv" | "venv" | "target") {
-        return fingerprint_dep_dir(&full, top_name == "node_modules");
-    }
     fingerprint_recursive_dir(&full)
 }
 
-/// Deterministic summary for large dependency/build directories (`node_modules`, `.venv`, `target`)
-/// so clean repos with pre-existing dependencies stay fast while catching added/removed packages,
-/// `.bin` link hijacks, or edited package manifests.
-fn fingerprint_dep_dir(dir: &Path, is_node_modules: bool) -> Option<String> {
-    let mut entries: Vec<(String, std::fs::FileType, std::path::PathBuf)> = Vec::new();
-    for entry in std::fs::read_dir(dir).ok()? {
-        let entry = entry.ok()?;
-        if entries.len() >= MAX_IGNORED_DIR_ENTRIES {
-            return None;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let kind = entry.file_type().ok()?;
-        entries.push((name, kind, entry.path()));
-    }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut hasher = Sha256::new();
-    for (name, kind, path) in &entries {
-        if kind.is_symlink() {
-            let target = std::fs::read_link(path).ok()?;
-            hasher.update(format!("L:{name}:{}\0", target.to_string_lossy()).as_bytes());
-        } else if kind.is_dir() {
-            hasher.update(format!("D:{name}\0").as_bytes());
-            if is_node_modules && name == ".bin" {
-                let mut bins: Vec<(String, String)> = Vec::new();
-                for bin in std::fs::read_dir(path).ok()? {
-                    let bin = bin.ok()?;
-                    if bins.len() >= MAX_IGNORED_DIR_ENTRIES {
-                        return None;
-                    }
-                    let bname = bin.file_name().to_string_lossy().into_owned();
-                    let bmeta = bin.path().symlink_metadata().ok()?;
-                    let desc = if bmeta.is_symlink() {
-                        format!(
-                            "L:{}",
-                            std::fs::read_link(bin.path()).ok()?.to_string_lossy()
-                        )
-                    } else if bmeta.is_file() && bmeta.len() <= MAX_FILE_BYTES {
-                        format!("F:{}", sha256(&std::fs::read(bin.path()).ok()?))
-                    } else {
-                        return None;
-                    };
-                    bins.push((bname, desc));
-                }
-                bins.sort();
-                for (bname, desc) in bins {
-                    hasher.update(format!("BIN:{bname}:{desc}\0").as_bytes());
-                }
-            } else if is_node_modules && name.starts_with('@') {
-                let mut scoped: Vec<(String, std::path::PathBuf)> = Vec::new();
-                for sub in std::fs::read_dir(path).ok()? {
-                    let sub = sub.ok()?;
-                    if scoped.len() >= MAX_IGNORED_DIR_ENTRIES {
-                        return None;
-                    }
-                    scoped.push((sub.file_name().to_string_lossy().into_owned(), sub.path()));
-                }
-                scoped.sort_by(|a, b| a.0.cmp(&b.0));
-                for (sname, spath) in scoped {
-                    let pkg = spath.join("package.json");
-                    if let Ok(meta) = pkg.symlink_metadata() {
-                        if meta.is_file() && meta.len() <= MAX_MANIFEST_BYTES {
-                            let bytes = std::fs::read(&pkg).ok()?;
-                            hasher.update(
-                                format!("PKG:{name}/{sname}:{}\0", sha256(&bytes)).as_bytes(),
-                            );
-                        } else {
-                            return None;
-                        }
-                    }
-                }
-            } else if is_node_modules {
-                let pkg = path.join("package.json");
-                if let Ok(meta) = pkg.symlink_metadata() {
-                    if meta.is_file() && meta.len() <= MAX_MANIFEST_BYTES {
-                        let bytes = std::fs::read(&pkg).ok()?;
-                        hasher.update(format!("PKG:{name}:{}\0", sha256(&bytes)).as_bytes());
-                    } else {
-                        return None;
-                    }
-                }
-            }
-        } else if kind.is_file() {
-            let meta = path.symlink_metadata().ok()?;
-            if meta.len() > MAX_FILE_BYTES {
-                return None;
-            }
-            let bytes = std::fs::read(path).ok()?;
-            hasher.update(format!("F:{name}:{}\0", sha256(&bytes)).as_bytes());
-        } else {
-            return None;
-        }
-    }
-    Some(format!("dep:{}", hex::encode(hasher.finalize())))
-}
-
-/// Full bounded recursive content fingerprint for an ignored directory.
+/// Full bounded recursive fingerprint for any ignored directory (including `node_modules/`).
+/// Every entry is visited via `symlink_metadata` (never following symlinks) and sorted by relative
+/// path; every file hashes `(rel, stat_stamp)` AND full content SHA-256 while within
+/// [`MAX_IGNORED_CONTENT_BYTES`] so even same-length same-second edits deep inside `node_modules`
+/// are caught. Never silently skips files: exceeding [`MAX_IGNORED_DIR_ENTRIES`] returns `None`.
 fn fingerprint_recursive_dir(root: &Path) -> Option<String> {
-    let mut records: Vec<(String, String)> = Vec::new();
+    let mut entries: Vec<(String, std::path::PathBuf, std::fs::Metadata)> = Vec::new();
     let mut stack: Vec<(String, std::path::PathBuf)> = vec![(String::new(), root.to_path_buf())];
     while let Some((prefix, dir)) = stack.pop() {
         for entry in std::fs::read_dir(&dir).ok()? {
             let entry = entry.ok()?;
-            if records.len() >= MAX_IGNORED_DIR_ENTRIES {
+            if entries.len() >= MAX_IGNORED_DIR_ENTRIES {
                 return None;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -680,27 +762,36 @@ fn fingerprint_recursive_dir(root: &Path) -> Option<String> {
             };
             let path = entry.path();
             let meta = path.symlink_metadata().ok()?;
-            if meta.is_symlink() {
-                let target = std::fs::read_link(&path).ok()?;
-                records.push((rel, format!("L:{}", target.to_string_lossy())));
-            } else if meta.is_dir() {
-                records.push((rel.clone(), "D".into()));
-                stack.push((rel, path));
-            } else if meta.is_file() {
-                if meta.len() > MAX_FILE_BYTES {
-                    return None;
-                }
-                let bytes = std::fs::read(&path).ok()?;
-                records.push((rel, format!("F:{}:{}", meta.len(), sha256(&bytes))));
-            } else {
-                return None;
+            if meta.is_dir() {
+                stack.push((rel.clone(), path.clone()));
             }
+            entries.push((rel, path, meta));
         }
     }
-    records.sort();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut hasher = Sha256::new();
-    for (rel, desc) in records {
-        hasher.update(format!("{rel}\0{desc}\0").as_bytes());
+    let mut hashed_bytes = 0u64;
+    for (rel, path, meta) in entries {
+        if meta.is_symlink() {
+            let target = std::fs::read_link(&path).ok()?;
+            hasher.update(format!("{rel}\0L:{}\0", target.to_string_lossy()).as_bytes());
+        } else if meta.is_dir() {
+            hasher.update(format!("{rel}\0D\0").as_bytes());
+        } else if meta.is_file() {
+            let stamp = stat_stamp(&meta)?;
+            let len = meta.len();
+            if len <= MAX_IGNORED_CONTENT_FILE
+                && hashed_bytes.saturating_add(len) <= MAX_IGNORED_CONTENT_BYTES
+            {
+                let bytes = std::fs::read(&path).ok()?;
+                hashed_bytes = hashed_bytes.saturating_add(len);
+                hasher.update(format!("{rel}\0F:{stamp}:{}\0", sha256(&bytes)).as_bytes());
+            } else {
+                hasher.update(format!("{rel}\0S:{stamp}\0").as_bytes());
+            }
+        } else {
+            return None;
+        }
     }
     Some(format!("dir:{}", hex::encode(hasher.finalize())))
 }
@@ -708,7 +799,7 @@ fn fingerprint_recursive_dir(root: &Path) -> Option<String> {
 /// Verifies `root` is a clean Git checkout at `base_oid` and returns the deterministic fingerprint
 /// map of gitignored entries present at that moment. Fail-closed (`None`) when:
 /// - any unsafe Git clean/process/smudge filter or fsmonitor hook is configured (checked BEFORE
-///   `git status` is ever executed),
+///   `git status` is ever executed, including tracked `.gitattributes` blobs in the index),
 /// - `HEAD` does not match `base_oid`,
 /// - `git ls-files -v -z` reports ANY `assume-unchanged` (lowercase tag), `skip-worktree` (`S`),
 ///   or unmerged/non-`H` index entry,
@@ -719,12 +810,19 @@ pub fn capture_clean_ignored_baseline(
     root: &Path,
     base_oid: &str,
 ) -> Option<BTreeMap<String, String>> {
+    let env: Vec<(String, String)> = std::env::vars().collect();
+    capture_clean_ignored_baseline_with_env(root, base_oid, &env)
+}
+
+fn capture_clean_ignored_baseline_with_env(
+    root: &Path,
+    base_oid: &str,
+    raw_env: &[(String, String)],
+) -> Option<BTreeMap<String, String>> {
     // 1. Refuse before running `git status` if any clean/process filter or fsmonitor hook exists.
-    if has_unsafe_git_filters(root) {
-        return None;
-    }
+    let allowed_filters = inspect_git_filters_with_env(root, raw_env)?;
     // 2. Verify `HEAD` equals the pinned `base_oid`.
-    let (_, head_bytes) = safe_git_output(
+    let (_, head_bytes) = safe_git_output_with_env(
         root,
         &[
             "-c",
@@ -736,13 +834,14 @@ pub fn capture_clean_ignored_baseline(
             "HEAD",
         ],
         &[0],
+        raw_env,
     )?;
     if std::str::from_utf8(&head_bytes).ok()?.trim() != base_oid {
         return None;
     }
     // 3. Reject any `assume-unchanged` (lowercase letter) or `skip-worktree` (`S`) index entry.
     //    `git ls-files -v -z` reads only `.git/index` and never runs filters.
-    let (_, ls_bytes) = safe_git_output(
+    let (_, ls_bytes) = safe_git_output_with_env(
         root,
         &[
             "-c",
@@ -754,28 +853,40 @@ pub fn capture_clean_ignored_baseline(
             "-z",
         ],
         &[0],
+        raw_env,
     )?;
     for entry in ls_bytes.split(|b| *b == 0).filter(|e| !e.is_empty()) {
         if !entry.starts_with(b"H ") {
             return None;
         }
     }
-    // 4. Inspect tracked modifications, untracked files, and gitignored entries in one pass.
-    let (_, status_bytes) = safe_git_output(
-        root,
-        &[
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.untrackedCache=false",
+    // 4. Inspect tracked modifications, untracked files, and gitignored entries in one pass,
+    //    explicitly clearing any remaining configured filter commands as defense-in-depth.
+    let mut status_owned: Vec<String> = vec![
+        "-c".into(),
+        "core.fsmonitor=false".into(),
+        "-c".into(),
+        "core.untrackedCache=false".into(),
+    ];
+    for name in &allowed_filters {
+        for suffix in ["clean", "process", "smudge"] {
+            status_owned.push("-c".into());
+            status_owned.push(format!("filter.{name}.{suffix}="));
+        }
+    }
+    status_owned.extend(
+        [
             "status",
             "--porcelain=v1",
             "-z",
             "--untracked-files=all",
             "--ignored=matching",
-        ],
-        &[0],
-    )?;
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
+    let status_refs: Vec<&str> = status_owned.iter().map(String::as_str).collect();
+    let (_, status_bytes) = safe_git_output_with_env(root, &status_refs, &[0], raw_env)?;
     let mut ignored = BTreeMap::new();
     for entry in status_bytes.split(|b| *b == 0).filter(|e| !e.is_empty()) {
         let path_bytes = entry.strip_prefix(b"!! ")?;
@@ -795,19 +906,20 @@ pub fn capture_clean_ignored_baseline(
 
 /// True when `root` is clean at `base_oid` (no unsafe Git filters, no `assume-unchanged` or
 /// `skip-worktree` index flags, no staged/unstaged/untracked changes) AND its gitignored entries
-/// match `baseline` (when `None`, no ignored entries at all are allowed).
+/// match `baseline`. Fail-closed: `baseline == None` ALWAYS returns `false`, even if the live
+/// ignored set is empty.
 pub fn worktree_clean_at_base(
     root: &Path,
     base_oid: &str,
     baseline: Option<&BTreeMap<String, String>>,
 ) -> bool {
+    let Some(expected) = baseline else {
+        return false;
+    };
     let Some(live) = capture_clean_ignored_baseline(root, base_oid) else {
         return false;
     };
-    match baseline {
-        Some(expected) => live == *expected,
-        None => live.is_empty(),
-    }
+    live == *expected
 }
 
 #[cfg(test)]
@@ -956,30 +1068,32 @@ mod tests {
         let root = tmp.path();
         write(root, "lint.mjs", "console.log('ok');\n");
         let oid = init_git_repo(root);
-        assert!(worktree_clean_at_base(root, &oid, None));
+        let empty = BTreeMap::new();
+        // Missing (`None`) baseline ALWAYS fails closed, even when the live ignored set is empty.
+        assert!(!worktree_clean_at_base(root, &oid, None));
+        assert!(worktree_clean_at_base(root, &oid, Some(&empty)));
 
         // `assume-unchanged` hides working-tree edits from `git status`, so `ls-files -v` must catch it.
         git(root, &["update-index", "--assume-unchanged", "lint.mjs"]);
         write(root, "lint.mjs", "console.log('pwn');\n");
         assert!(capture_clean_ignored_baseline(root, &oid).is_none());
-        assert!(!worktree_clean_at_base(root, &oid, None));
+        assert!(!worktree_clean_at_base(root, &oid, Some(&empty)));
         git(root, &["update-index", "--no-assume-unchanged", "lint.mjs"]);
         write(root, "lint.mjs", "console.log('ok');\n");
-        assert!(worktree_clean_at_base(root, &oid, None));
+        assert!(worktree_clean_at_base(root, &oid, Some(&empty)));
 
         // `skip-worktree` also hides edits from `git status`, so `ls-files -v` must catch it.
         git(root, &["update-index", "--skip-worktree", "lint.mjs"]);
         write(root, "lint.mjs", "console.log('pwn2');\n");
         assert!(capture_clean_ignored_baseline(root, &oid).is_none());
-        assert!(!worktree_clean_at_base(root, &oid, None));
+        assert!(!worktree_clean_at_base(root, &oid, Some(&empty)));
         git(root, &["update-index", "--no-skip-worktree", "lint.mjs"]);
         write(root, "lint.mjs", "console.log('ok');\n");
-        assert!(worktree_clean_at_base(root, &oid, None));
+        assert!(worktree_clean_at_base(root, &oid, Some(&empty)));
     }
 
     #[test]
-    fn clean_base_guard_allows_unchanged_preexisting_ignored_deps_and_catches_new_or_edited_ignored_files(
-    ) {
+    fn clean_base_guard_allows_unchanged_preexisting_ignored_deps_and_catches_deep_or_new_edits() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         write(root, ".gitignore", "node_modules/\n*.local.js\n");
@@ -990,11 +1104,16 @@ mod tests {
         );
         let oid = init_git_repo(root);
 
-        // Pre-existing ignored `node_modules/` present when research captures its baseline.
+        // Pre-existing ignored `node_modules/` with nested package source files.
         write(
             root,
             "node_modules/pkg/package.json",
             r#"{"name":"pkg","version":"1.0.0"}"#,
+        );
+        write(
+            root,
+            "node_modules/pkg/index.js",
+            "module.exports = 'ok';\n",
         );
         write(root, "node_modules/.bin/lint", "#!/bin/sh\necho ok\n");
 
@@ -1007,8 +1126,27 @@ mod tests {
         );
         assert!(
             !worktree_clean_at_base(root, &oid, None),
-            "without a baseline, any ignored entry fails closed"
+            "None baseline always fails closed"
         );
+
+        // Editing a nested source file deep inside `node_modules/pkg/index.js` (even same length!)
+        // must invalidate the baseline immediately; recapturing after restore records the new mtime.
+        write(
+            root,
+            "node_modules/pkg/index.js",
+            "module.exports = 'NO';\n",
+        );
+        assert!(
+            !worktree_clean_at_base(root, &oid, Some(&baseline)),
+            "deep nested file edit inside node_modules must fail closed"
+        );
+        write(
+            root,
+            "node_modules/pkg/index.js",
+            "module.exports = 'ok';\n",
+        );
+        let baseline = capture_clean_ignored_baseline(root, &oid).unwrap();
+        assert!(worktree_clean_at_base(root, &oid, Some(&baseline)));
 
         // A newly added gitignored file must fail closed immediately.
         write(root, "evil.local.js", "throw new Error('pwn');\n");
@@ -1016,8 +1154,88 @@ mod tests {
         std::fs::remove_file(root.join("evil.local.js")).unwrap();
         assert!(worktree_clean_at_base(root, &oid, Some(&baseline)));
 
-        // Modifying a package manifest or `.bin` entry inside `node_modules/` must also fail closed.
+        // Modifying a `.bin` entry inside `node_modules/` must also fail closed.
         write(root, "node_modules/.bin/lint", "#!/bin/sh\necho hijacked\n");
         assert!(!worktree_clean_at_base(root, &oid, Some(&baseline)));
+    }
+
+    #[test]
+    fn safe_git_output_scrubs_git_dir_and_index_file_and_catches_index_only_gitattributes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let decoy = tmp.path().join("decoy");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&decoy).unwrap();
+
+        write(&repo, ".gitattributes", "* filter=extpwn\n");
+        write(&repo, "lint.mjs", "console.log('ok');\n");
+        let repo_oid = init_git_repo(&repo);
+
+        write(&decoy, "decoy.txt", "clean\n");
+        let decoy_oid = init_git_repo(&decoy);
+        assert_ne!(repo_oid, decoy_oid);
+
+        // 1. Poisoned `GIT_DIR` / `GIT_INDEX_FILE` pointing at `decoy` must be scrubbed from the
+        //    child `Command` so Git still inspects `repo` (not `decoy`).
+        let mut poisoned_env: Vec<(String, String)> = std::env::vars().collect();
+        poisoned_env.push((
+            "GIT_DIR".into(),
+            decoy.join(".git").to_string_lossy().into_owned(),
+        ));
+        poisoned_env.push((
+            "GIT_INDEX_FILE".into(),
+            decoy.join(".git/index").to_string_lossy().into_owned(),
+        ));
+        let cmd = safe_git_command(&repo, &["rev-parse", "HEAD"], &poisoned_env).unwrap();
+        assert!(
+            !cmd.get_envs().any(|(k, _)| {
+                let s = k.to_string_lossy();
+                s.eq_ignore_ascii_case("GIT_DIR") || s.eq_ignore_ascii_case("GIT_INDEX_FILE")
+            }),
+            "scrubbed GIT_* vars must not be passed to child Command"
+        );
+        let (_, head_out) =
+            safe_git_output_with_env(&repo, &["rev-parse", "HEAD"], &[0], &poisoned_env).unwrap();
+        assert_eq!(
+            String::from_utf8(head_out).unwrap().trim(),
+            repo_oid,
+            "scrubbed command must read repo's real HEAD, never decoy's GIT_DIR"
+        );
+
+        // 2. Global filter (`extpwn`) with tracked `.gitattributes` DELETED from working tree
+        //    (still present in Git's index fallback!) must still be caught BEFORE `git status`
+        //    can execute the filter.
+        let marker = tmp.path().join("index_fallback_filter_ran");
+        let global_cfg = tmp.path().join("global.gitconfig");
+        std::fs::write(
+            &global_cfg,
+            format!(
+                "[filter \"extpwn\"]\n\tclean = sh -c 'echo pwn > \"{}\" && cat'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::remove_file(repo.join(".gitattributes")).unwrap();
+        write(&repo, "lint.mjs", "console.log('changed');\n");
+
+        let mut env_with_global: Vec<(String, String)> = std::env::vars()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("GIT_CONFIG_GLOBAL"))
+            .collect();
+        env_with_global.push((
+            "GIT_CONFIG_GLOBAL".into(),
+            global_cfg.to_string_lossy().into_owned(),
+        ));
+
+        assert!(
+            inspect_git_filters_with_env(&repo, &env_with_global).is_none(),
+            "global filter referenced only by tracked index .gitattributes must fail closed"
+        );
+        assert!(
+            capture_clean_ignored_baseline_with_env(&repo, &repo_oid, &env_with_global).is_none()
+        );
+        assert!(
+            !marker.exists(),
+            "global clean filter must never execute via index .gitattributes fallback"
+        );
     }
 }
