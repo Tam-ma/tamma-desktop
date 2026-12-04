@@ -1440,6 +1440,18 @@ impl Workflows {
         })?;
 
         let repo_path = wf.params["repo_path"].as_str().map(PathBuf::from);
+        if let Some(wt_id) = wf
+            .outputs
+            .get(implement_stage)
+            .and_then(|o| o["worktree_id"].as_str())
+        {
+            if let Some(step) = self
+                .before_step_deps_check(wf, wt_id, crate::deps::StepClass::TestOrRun)?
+                .into_blocking_step()?
+            {
+                return Ok(step);
+            }
+        }
         let worktree_path = wf
             .outputs
             .get(implement_stage)
