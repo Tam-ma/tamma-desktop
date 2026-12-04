@@ -474,6 +474,18 @@ export interface WorkflowStageState {
   failure?: { code: string; message: string; details: unknown };
 }
 
+/** The latest agent commit for a project (`REPO.COMMIT_PUSH.RECORDED`): an outcome and counts, never paths or the message. */
+export interface CommitPushState {
+  /** `committed` · `pushed` · `nothing-to-commit` · `blocked-secret` · `waiting-approval` · `declined` · `failed`. */
+  outcome: string;
+  workflowId: string;
+  /** Secret files the check found by name. */
+  secret: number;
+  /** Staged files in the commit. */
+  files: number;
+  push: boolean;
+}
+
 /** The latest repository check for a project: an outcome and counts, never paths. */
 export interface RepoHygieneState {
   /** `clean` · `fixed` · `needs-you` · `secret-tracked-rotate` · `failed` · `running`. */
@@ -571,6 +583,8 @@ export interface LawhDecision {
   documentType?: string | null;
   /** A repository check's suggested fixes (Show changes loads the file list locally). */
   repoHygiene?: boolean;
+  /** An agent's commit or push that waits for the person (after the staged-secret check). */
+  commitPush?: boolean;
   /** Document body rendered directly inside the decision view. */
   documentBody?: Record<string, unknown> | null;
   /** Map of internal plan step IDs to their human-readable titles. */

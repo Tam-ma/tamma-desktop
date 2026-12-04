@@ -260,6 +260,7 @@
     <button type="button" class="btn btn-sm mt-2" data-testid="repo-hygiene-show" onclick={() => (showHygiene = !showHygiene)}>{i18n.t(showHygiene ? "hygiene.hideChanges" : "hygiene.showChanges")}</button>
     {#if showHygiene}<RepoHygieneChanges workflowId={decision.workflowId} />{/if}
   {/if}
+  {#if decision.commitPush}<p class="mt-2 text-xs text-muted" data-testid="commit-push-note">{i18n.t("commitPush.approveNote")}</p>{/if}
   {#if decision.documentBody || decision.documentId}
     {#if decision.workflowId && (decision.documentType === "plan" || decision.documentType === "review")}
       <ReviewThread workflowId={decision.workflowId} kind={decision.documentType === "plan" ? "plan" : "diff"} documentId={decision.documentId} />

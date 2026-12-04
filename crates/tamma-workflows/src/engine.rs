@@ -185,7 +185,8 @@ pub enum StageDef {
         stage_id: String,
         action_key: String,
     },
-    /// A step that runs on this computer without a model (see [`crate::repo_hygiene`]).
+    /// A step that runs on this computer without a model (see [`crate::repo_hygiene`] and
+    /// [`crate::git_commit_push`]).
     Local {
         stage_id: String,
         op: crate::repo_hygiene::LocalOp,
@@ -224,7 +225,7 @@ impl StageDef {
             StageDef::Implement { .. } => "agent-action:implement-task".into(),
             StageDef::VisualVerify { .. } => crate::visual_verify::ACTION_VISUAL_VERIFY.into(),
             StageDef::Effect { action_key, .. } => action_key.clone(),
-            StageDef::Local { .. } => "platform-task:repo.hygiene.check".into(),
+            StageDef::Local { op, .. } => op.action_key().into(),
         }
     }
 
@@ -430,6 +431,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             deliverable_stage: Some("triage".into()),
         },
         crate::repo_hygiene::definition(),
+        crate::git_commit_push::definition(),
     ]
 }
 

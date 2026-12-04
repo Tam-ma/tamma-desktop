@@ -31,6 +31,7 @@ pub mod engine;
 pub mod error;
 pub mod events;
 pub mod evidence;
+pub mod git_commit_push;
 pub mod governance;
 pub mod handoff;
 pub mod inputs;

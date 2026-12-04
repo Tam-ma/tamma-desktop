@@ -158,6 +158,24 @@ impl Threads {
         Ok((sender.thread_id.unwrap_or_default(), sender.project))
     }
 
+    /// The checkout an agent token's thread works in: its worktree, else its repository (as
+    /// its turns' working folder). `None` for a thread without one. Never returns the token.
+    pub fn agent_checkout(&self, token: &str) -> Result<Option<std::path::PathBuf>> {
+        let token = AgentToken(token.to_owned());
+        self.read(|c| {
+            let Some(id) = token.resolve(c)?.thread_id else {
+                return Ok(None);
+            };
+            let row = load_thread(c, &id)?;
+            let path = match row.workspace_mode.as_str() {
+                "worktree" | "orch" => row.worktree_path,
+                "scratch" => None,
+                _ => row.worktree_path.or(row.repo_path),
+            };
+            Ok(path.filter(|p| !p.is_empty()).map(Into::into))
+        })
+    }
+
     pub(crate) fn steer_execution(
         &self,
         thread: &str,

@@ -205,6 +205,7 @@
           {#if project.registered}
             {@const h = daemon.state.repoHygiene[project.id]}
             {@const meta = h ? HYGIENE[h.outcome] : undefined}
+            {@const cp = daemon.state.commitPush[project.id]}
             <div class="flex basis-full flex-wrap items-center gap-x-2 gap-y-0.5 text-xs" data-testid="project-jev-reasoning-row-{project.id}">
               <label class="flex items-center gap-2">
                 <input type="checkbox" role="switch" checked={jev[project.id] === true} aria-checked={jev[project.id] === true}
@@ -244,6 +245,20 @@
             </div>
             {#if h && (h.trackedSecret > 0 || h.secretToReplace > 0)}<p class="basis-full text-xs text-muted" data-testid="repo-hygiene-warning">{i18n.t("hygiene.secretTrackedWarning")}</p>{/if}
             {#if h?.workflowId && showing === h.workflowId}<div class="basis-full"><RepoHygieneChanges workflowId={h.workflowId} /></div>{/if}
+            {#if cp && (cp.outcome === "blocked-secret" || cp.outcome === "waiting-approval")}
+              {@const blocked = cp.outcome === "blocked-secret"}
+              <div class="flex basis-full items-center gap-2 text-xs" data-testid="commit-push-{project.id}" data-outcome={cp.outcome}>
+                <span class="text-muted">{i18n.t("commitPush.title")}</span>
+                <span class="chip !h-5 text-2xs {blocked ? 'text-danger' : 'text-warn'}" data-testid="commit-push-chip">{i18n.t(blocked ? "commitPush.blocked" : "commitPush.waiting")}</span>
+                {#if blocked}
+                  <span class="min-w-0 flex-1 truncate font-medium text-danger">{i18n.t("commitPush.blockedLine")}</span>
+                  <button type="button" class="text-xs" disabled={!daemon.isLive} onclick={() => void checkNow(project.id)} data-testid="commit-push-check-{project.id}">{i18n.t("commitPush.check")}</button>
+                {:else}
+                  <span class="min-w-0 flex-1 truncate text-muted">{i18n.t("commitPush.waitingLine", { files: cp.files })}</span>
+                {/if}
+              </div>
+              {#if blocked}<p class="basis-full text-xs text-muted" data-testid="commit-push-warning">{i18n.t("commitPush.blockedHelp")}</p>{/if}
+            {/if}
           {/if}
         </li>
       {:else}<li class="px-4 py-3 text-muted">No registered projects.</li>{/each}

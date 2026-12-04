@@ -435,3 +435,258 @@ async fn the_repository_check_never_lets_a_file_name_out() {
         assert!(hits.is_empty(), "{c} found in {hits:?}");
     }
 }
+
+/// Mints an agent token for `thread_id` the way a running turn does, straight into the threads
+/// database (the test has no provider turn to mint one).
+fn mint_agent_token(home: &std::path::Path, thread_id: &str, project: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let token = format!("tamma_agent_{}", "7".repeat(64));
+    let db = find_named(home, "threads.sqlite").expect("threads database");
+    let conn = rusqlite::Connection::open(db).unwrap();
+    conn.busy_timeout(Duration::from_secs(5)).unwrap();
+    conn.execute(
+        "INSERT INTO agent_tokens (token_hash, thread_id, attempt_id, project_id, hop, expires_at)
+         VALUES (?1, ?2, 'attempt-commit-test', ?3, 0, unixepoch() + 3600)",
+        rusqlite::params![
+            hex::encode(Sha256::digest(token.as_bytes())),
+            thread_id,
+            project
+        ],
+    )
+    .unwrap();
+    token
+}
+
+fn git_out(repo: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .current_dir(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// The commit message canary: it stays in the local run record and the repository only.
+const MESSAGE_CANARY: &str = "MSG_CANARY_9Z";
+
+fn assert_private(what: &str, text: &str) {
+    assert_clean(what, text);
+    assert!(
+        !text.contains(MESSAGE_CANARY),
+        "{what} leaks the message: {text}"
+    );
+}
+
+async fn wait_for_commit(c: &mut Client, workflow_id: &str, want: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let st = c
+            .call(
+                "repo.commit_push.status",
+                json!({"workflow_id": workflow_id}),
+            )
+            .await
+            .unwrap();
+        if st["outcome"] == want {
+            return st;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "commit never reached {want}: {st}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agents_commit_never_lets_a_file_name_or_its_message_out() {
+    let mock = MockBrain::start("h.e30.s", "SENTINEL-commit")
+        .await
+        .unwrap();
+    let home = Home::new();
+    let elsewhere = tempfile::Builder::new().prefix("cp").tempdir().unwrap();
+    let repo = elsewhere.path().join("shop");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    git(&repo, &["config", "core.excludesFile", "/dev/null"]);
+    std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    let mut cfg = home.config();
+    cfg.brain.url_override = Some(mock.url());
+    let d = tammad::start(cfg).await.unwrap();
+    let mut c = client(&d).await;
+    c.call("brain.configure", json!({"tamma_ai_enabled": true}))
+        .await
+        .unwrap();
+    c.call("brain.workflow_consent", json!({})).await.unwrap();
+    c.call(
+        "brain.auth.set_session",
+        json!({"seat_jwt": "h.e30.s", "auto_register_device": true}),
+    )
+    .await
+    .unwrap();
+    let added = c.call("project.add", json!({"path": repo})).await.unwrap();
+    let project = added["project_id"].as_str().unwrap().to_owned();
+    let thread = c
+        .call(
+            "thread.create",
+            json!({"title": "Agent", "project_id": project, "repo_path": repo, "workspace_mode": "shared"}),
+        )
+        .await
+        .unwrap()["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let token = mint_agent_token(home.dir.path(), &thread, &project);
+    let mut answers: Vec<(String, Value)> = Vec::new();
+
+    // Only an agent's token commits through the tool.
+    let err = c
+        .call(
+            "orc.tool.git.commit",
+            json!({"message": "x", "project_id": project}),
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{err:?}").contains("Only an agent"), "{err:?}");
+
+    // A staged secret: blocked, nothing committed, and the answer names nothing.
+    std::fs::write(repo.join("CANARY_HYG_7Q.env"), "x").unwrap();
+    std::fs::create_dir_all(repo.join("canary_dir_7Q")).unwrap();
+    std::fs::write(repo.join("canary_dir_7Q/notes.txt"), "x").unwrap();
+    git(&repo, &["add", "-A"]);
+    let head = git_out(&repo, &["rev-parse", "HEAD"]);
+    let message = format!("Add notes {MESSAGE_CANARY}");
+    let blocked = c
+        .call(
+            "orc.tool.git.commit",
+            json!({"agent_token": token, "message": message}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked["outcome"], "blocked-secret", "{blocked}");
+    assert_eq!(blocked["status"], "denied");
+    assert_eq!(git_out(&repo, &["rev-parse", "HEAD"]), head);
+    answers.push(("blocked".into(), blocked));
+
+    // Without it, the commit waits for the person when the dial is below its level (40).
+    c.call("governance.dial.set", json!({"value": 20}))
+        .await
+        .unwrap();
+    git(&repo, &["reset", "-q", "--", "CANARY_HYG_7Q.env"]);
+    let waiting = c
+        .call(
+            "orc.tool.git.commit",
+            json!({"agent_token": token, "message": message}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(waiting["outcome"], "waiting-approval", "{waiting}");
+    assert_eq!(waiting["status"], "needs_you");
+    let run = waiting["workflow_id"].as_str().unwrap().to_owned();
+    answers.push(("waiting".into(), waiting));
+    let task = open_task(&mut c, &run).await;
+    assert_eq!(task["subject"]["kind"], "git-commit-push", "{task}");
+    answers.push(("task".into(), task.clone()));
+
+    // An agent cannot answer it: answering needs Tamma Desktop's session.
+    let mut agent_side = Client::connect_and_hello(d.endpoint(), "agent-mcp")
+        .await
+        .unwrap();
+    let err = agent_side
+        .call(
+            "task.respond",
+            json!({"task_id": task["task_id"], "expected_revision": task["revision"],
+                   "command_id": "agent-self-accept", "response": "accept", "agent_token": token}),
+        )
+        .await
+        .unwrap_err();
+    let code = err
+        .rpc()
+        .and_then(|e| e.data.as_ref())
+        .map(|d| d["code"].clone());
+    assert_eq!(
+        code,
+        Some(json!("GOVERNANCE.USER_SESSION_REQUIRED")),
+        "{err:?}"
+    );
+    drop(agent_side);
+
+    c.call(
+        "task.respond",
+        json!({"task_id": task["task_id"], "expected_revision": task["revision"], "command_id": "commit-accept", "response": "accept"}),
+    )
+    .await
+    .unwrap();
+    let done = wait_for_commit(&mut c, &run, "committed").await;
+    assert_ne!(git_out(&repo, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        git_out(&repo, &["log", "-1", "--format=%s"]),
+        message,
+        "the message reaches the commit"
+    );
+    assert!(git_out(&repo, &["show", "--name-only", "--format=", "HEAD"]).contains("notes.txt"));
+    answers.push(("done".into(), done));
+
+    // A push with no remote ends quietly.
+    let pushed = c
+        .call("orc.tool.git.push", json!({"agent_token": token}))
+        .await
+        .unwrap();
+    answers.push(("push".into(), pushed));
+
+    for (name, method, params) in [
+        (
+            "workflow.status",
+            "workflow.status",
+            json!({"workflow_id": run}),
+        ),
+        ("workflow.list", "workflow.list", json!({})),
+        ("task.inbox", "task.inbox", json!({})),
+        ("orc.status", "orc.status", json!({"project_id": project})),
+    ] {
+        answers.push((name.into(), c.call(method, params).await.unwrap()));
+    }
+    for (name, answer) in &answers {
+        assert_private(name, &answer.to_string());
+    }
+    let mut events = String::new();
+    let mut after = json!("0");
+    loop {
+        let page = c
+            .call("events.replay", json!({"after_seq": after, "limit": 128}))
+            .await
+            .unwrap();
+        events.push_str(&page["events"].to_string());
+        if page["has_more"] != true {
+            break;
+        }
+        after = page["next_after_seq"].clone();
+    }
+    assert!(
+        events.contains("REPO.COMMIT_PUSH.RECORDED"),
+        "no commit event"
+    );
+    assert_private("store events", &events);
+    for body in mock.request_bodies() {
+        assert_private("Brain request", &body.to_string());
+    }
+    d.shutdown().await;
+
+    // The message lives only in the local run record; file names in no table but the lists.
+    let db = find_named(home.dir.path(), "workflows.sqlite").expect("workflows database");
+    for (table, text) in workflows_tables_text(&db) {
+        assert_clean(&format!("workflows table {table}"), &text);
+        if table != "git_commit_push_runs" {
+            assert_private(&format!("workflows table {table}"), &text);
+        }
+    }
+    for needle in CANARIES.iter().chain([&MESSAGE_CANARY]) {
+        let hits = files_containing(home.dir.path(), needle.as_bytes());
+        assert!(hits.is_empty(), "{needle} found in {hits:?}");
+    }
+}

@@ -71,6 +71,7 @@ import {
   recordDeviceSessionStarted,
   recordPolicyChange,
   recordRepoHygiene,
+  recordCommitPush,
   recordRemoteRouteSelected,
   type DaemonState,
   type Effect,
@@ -85,6 +86,7 @@ export const PROJECTED_TYPES = [
   "PROJECT.COMPLETION.FLAGGED",
   "PROJECT.JEV_REASONING.CHANGED",
   "REPO.HYGIENE.RECORDED",
+  "REPO.COMMIT_PUSH.RECORDED",
   "ORC.MESSAGE.SUBMITTED",
   "ORC.MESSAGE.APPENDED",
   "ORC.PEER.APPROVAL_REQUIRED",
@@ -785,6 +787,11 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (id) recordRepoHygiene(state, id, p);
       return;
     }
+    case "REPO.COMMIT_PUSH.RECORDED": {
+      const id = str(p, "projectId");
+      if (id) recordCommitPush(state, id, p);
+      return;
+    }
     case "PROJECT.COMPLETION.FLAGGED": {
       const id = str(p, "projectId");
       const completed = bool(p, "completed");
@@ -1267,6 +1274,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         ...(docBody ? { documentBody: docBody } : {}),
         ...(stepTitles ? { stepTitles } : {}),
         ...(subject && str(subject, "kind") === "repo-hygiene" ? { repoHygiene: true } : existing?.repoHygiene ? { repoHygiene: true } : {}),
+        ...(subject && str(subject, "kind") === "git-commit-push" ? { commitPush: true } : existing?.commitPush ? { commitPush: true } : {}),
         ...(p["escalated"] === true || taskKind === "escalation" || existing?.escalated ? { escalated: true } : {}),
         ...(taskKind === "clarification" && clarificationQuestions(subject).length
           ? { questions: clarificationQuestions(subject) }
