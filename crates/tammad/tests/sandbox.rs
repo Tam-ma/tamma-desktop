@@ -13,7 +13,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use common::*;
-use serde_json::{json, Value};
+use serde_json::json;
+#[cfg(target_os = "macos")]
+use serde_json::Value;
 use tamma_core::StateRoot;
 #[cfg(target_os = "macos")]
 use tamma_providers::approvals::ReadPolicy;
@@ -31,6 +33,7 @@ use tamma_providers::turns::ActiveTurnRegistry;
 use tamma_providers::{AmbientEnv, HubConfig, ProviderHub};
 use tammad::DaemonConfig;
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 struct SandboxFixture {
     _dir: tempfile::TempDir,
     home: PathBuf,
@@ -803,9 +806,9 @@ async fn failed_sandbox_verification_stays_fail_closed() {
     daemon.shutdown().await;
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 #[tokio::test]
-async fn non_macos_daemon_fails_closed() {
+async fn unsupported_os_daemon_fails_closed() {
     let f = SandboxFixture::new();
     let daemon = tammad::start(f.daemon_config(Some(tammad_bin())))
         .await
@@ -815,5 +818,28 @@ async fn non_macos_daemon_fails_closed() {
     let status = c.call("daemon.status", json!({})).await.unwrap();
     assert_eq!(status["sandbox_verified"], json!(false));
     assert!(status["sandbox_backend"].is_null());
+    daemon.shutdown().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_daemon_reports_verified_backend_or_fails_closed() {
+    let f = SandboxFixture::new();
+    let daemon = tammad::start(f.daemon_config(Some(tammad_bin())))
+        .await
+        .unwrap();
+    let mut c = client(&daemon).await;
+    let status = c.call("daemon.status", json!({})).await.unwrap();
+    if daemon.sandbox_verified() {
+        assert_eq!(status["sandbox_verified"], json!(true));
+        let backend = status["sandbox_backend"].as_str().unwrap_or("");
+        assert!(
+            matches!(backend, "linux_bwrap" | "linux_landlock"),
+            "unexpected Linux sandbox backend: {backend:?}"
+        );
+    } else {
+        assert_eq!(status["sandbox_verified"], json!(false));
+        assert!(status["sandbox_backend"].is_null());
+    }
     daemon.shutdown().await;
 }

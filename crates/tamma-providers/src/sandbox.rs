@@ -12,8 +12,10 @@
 //!   the per-turn `CLAUDE_CODE_SHELL_PREFIX` launcher script outside the sandbox.
 
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,11 +39,13 @@ pub const CLAUDE_SHELL_PREFIX_ENV: &str = "CLAUDE_CODE_SHELL_PREFIX";
 pub const MCP_BYPASS_TOKEN_ENV: &str = "TAMMA_SANDBOX_MCP_BYPASS_TOKEN";
 
 /// Subfolder under `<state_root>/sandbox/` holding per-turn wrapper scripts and configs.
+#[cfg(unix)]
 const LAUNCHERS_DIR: &str = "launchers";
 
 /// Environment variables forwarded (if present) from the launcher into a confined command.
 /// Credentials, `CLAUDE_CODE_SHELL_PREFIX`, `LD_*`/`DYLD_*` and Tamma session secrets are never
 /// forwarded.
+#[cfg(unix)]
 const CONFINED_ENV_ALLOWLIST: &[&str] = &[
     "USER",
     "LOGNAME",
@@ -72,7 +76,7 @@ pub struct CommandSandbox {
 
 impl CommandSandbox {
     /// Runs `tamma-sandbox`'s startup self-test on this host. Fails closed on unsupported OSes
-    /// (Linux/Windows until their backends land) or whenever the self-test fails.
+    /// (e.g. Windows until its backend lands) or whenever the self-test fails.
     pub fn start(config: SandboxConfig) -> Result<Self, Unavailable> {
         let sandbox = Sandbox::start(&config)?;
         let probe =
@@ -439,6 +443,7 @@ impl Drop for ActiveSandboxGuard {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(not(unix), allow(dead_code))]
 struct LauncherConfig {
     probe: PathBuf,
     state_root: PathBuf,

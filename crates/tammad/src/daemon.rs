@@ -838,8 +838,8 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
 }
 
 /// Runs `tamma-sandbox`'s startup self-test on this host (`Sandbox::start`). Fails closed
-/// cleanly on Linux/Windows or whenever the probe/self-test fails, leaving `sandbox_verified`
-/// false.
+/// cleanly on unsupported OSes (e.g. Windows) or whenever the probe/self-test fails, leaving
+/// `sandbox_verified` false.
 async fn open_sandbox(
     config: &DaemonConfig,
 ) -> Option<Arc<tamma_providers::sandbox::CommandSandbox>> {
