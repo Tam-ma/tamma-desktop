@@ -1607,7 +1607,7 @@ fn resolve_logical_path(raw: &str, cwd: Option<&Path>, home: Option<&Path>) -> R
     let joined = if p.is_absolute() || expanded_raw.starts_with('~') || unplaceable {
         p.to_path_buf()
     } else if let Some(base) = cwd {
-        base.join(p)
+        join_raw_preserving_parent_dirs(base, p)
     } else {
         p.to_path_buf()
     };
@@ -1634,6 +1634,23 @@ fn resolve_logical_path(raw: &str, cwd: Option<&Path>, home: Option<&Path>) -> R
         unplaceable,
         expanded_raw,
     }
+}
+
+/// Joins a relative path onto `base` for `ResolvedPath.raw_joined` without letting a Windows
+/// verbatim `\\?\` prefix on `base` collapse or turn `..` components in `rel` into literal
+/// non-`ParentDir` segments before symlink / created-link walks inspect them.
+fn join_raw_preserving_parent_dirs(base: &Path, rel: &Path) -> PathBuf {
+    if let Some(base_s) = base.to_str() {
+        if base_s.starts_with(r"\\?\") {
+            let stripped = plat_path::strip_verbatim_prefix_str(base_s);
+            let mut out = PathBuf::from(stripped.as_ref());
+            for comp in rel.components() {
+                out.push(comp.as_os_str());
+            }
+            return out;
+        }
+    }
+    base.join(rel)
 }
 
 /// Returns true if a path string contains shell glob metacharacters (`*`, `?`, `[`).
@@ -15435,25 +15452,16 @@ fn path_climbs_above_root(
     #[cfg(windows)]
     if let (Some(root_s), Some(cwd_s)) = (norm_root.to_str(), eff_cwd.to_str()) {
         if plat_path::is_windows_path(&norm_root) {
-            if plat_path::win_operand_climbs_above_root(cwd_s, raw_operand, root_s) == Some(false) {
-                return false;
-            }
-            if let Some(cr) = canon_root.as_deref().and_then(Path::to_str) {
-                if plat_path::win_operand_climbs_above_root(cwd_s, raw_operand, cr) == Some(false) {
-                    return false;
-                }
-                if let Some(cc) = ctx
-                    .cached_canonicalize(eff_cwd)
-                    .as_deref()
-                    .and_then(Path::to_str)
-                {
-                    if plat_path::win_operand_climbs_above_root(cc, raw_operand, cr) == Some(false)
-                    {
-                        return false;
-                    }
-                }
-            }
-            return true;
+            return plat_path::win_path_climbs_above_root(
+                cwd_s,
+                || {
+                    ctx.cached_canonicalize(eff_cwd)
+                        .and_then(|p| p.to_str().map(str::to_owned))
+                },
+                raw_operand,
+                root_s,
+                canon_root.as_deref().and_then(Path::to_str),
+            );
         }
     }
 
@@ -18380,6 +18388,28 @@ mod tests {
             &short_root,
             &ctx
         ));
+    }
+
+    #[test]
+    fn join_raw_preserving_parent_dirs_keeps_parent_dir_on_verbatim_bases() {
+        let long_seg = "a".repeat(270);
+        let long_base = format!(r"\\?\C:\{long_seg}\run");
+        for base in [r"\\?\C:\run", r"\\?\UNC\server\share\run", &long_base] {
+            let rel = PathBuf::from("link").join("..").join("secret.txt");
+            let joined = join_raw_preserving_parent_dirs(Path::new(base), &rel);
+            assert!(
+                joined
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir)),
+                "raw_joined must preserve Component::ParentDir for verbatim base {base}: {}",
+                joined.display()
+            );
+            assert!(
+                !joined.to_string_lossy().starts_with(r"\\?\"),
+                "raw_joined should strip verbatim prefix for comparison/walks: {}",
+                joined.display()
+            );
+        }
     }
 
     #[cfg(windows)]

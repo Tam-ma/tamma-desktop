@@ -159,7 +159,11 @@ pub fn resolve(raw: &str, base: Option<&WinPath>) -> Option<Resolved> {
     };
 
     let pieces: Vec<&str> = if verbatim {
-        rest.split('\\').collect()
+        if rest.is_empty() {
+            Vec::new()
+        } else {
+            rest.split('\\').collect()
+        }
     } else {
         rest.split(['\\', '/']).collect()
     };
@@ -501,7 +505,24 @@ mod tests {
             shown(r"\\?\UNC\host\share\x").as_deref(),
             Some(r"\\host\share\x")
         );
+        // Bare verbatim drive and UNC share roots parse with empty parts.
+        assert_eq!(
+            shown(r"\\?\UNC\host\share").as_deref(),
+            Some(r"\\host\share\")
+        );
+        assert_eq!(
+            shown(r"\\?\UNC\host\share\").as_deref(),
+            Some(r"\\host\share\")
+        );
+        assert!(full(r"\\?\UNC\HOST\Share\sub\f.txt").starts_with(&full(r"\\?\UNC\host\share")));
+        assert!(full(r"\\?\UNC\host\share").same_as(&full(r"\\host\share")));
+        assert_eq!(shown(r"\\?\C:\").as_deref(), Some(r"C:\"));
+        assert_eq!(shown(r"\\?\C:").as_deref(), Some(r"C:\"));
         for raw in [
+            r"\\?\UNC\host\share\\x",
+            r"\\?\UNC\host\share\\",
+            r"\\?\C:\\x",
+            r"\\?\C:\\",
             r"\\?\C:\run\..\Users\x\.ssh",
             r"\\?\C:\run\.\x",
             r"\\?\C:\run/x",
