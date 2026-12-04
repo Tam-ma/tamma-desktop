@@ -281,10 +281,11 @@ fn lex(text: &str, posix: bool) -> (Vec<Tok>, bool) {
                     if next != '\n' {
                         in_word = true;
                         word.push(literal(next));
-                    } else if i > 0 && !chars[i - 1].is_whitespace() {
+                    } else if i > 0 && (in_word || !matches!(chars[i - 1], ' ' | '\t' | '\n')) {
                         // A joined line that continues a word or an operator (`$` then `(`,
                         // `<` then `<`, `~` then `user`) may complete what this reading looks
-                        // ahead for: not followed. After a blank it only continues the command.
+                        // ahead for: not followed. After a blank (a space, tab or newline, not
+                        // an escaped one) it only continues the command.
                         odd = true;
                     }
                     i += 1;
@@ -1083,6 +1084,11 @@ pub(crate) fn cygdrive(text: &str) -> Option<Option<String>> {
     let at = text.len() - rest.len();
     let b = rest.as_bytes();
     let drive = b.len() >= 2 && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/');
+    // MSYS folds `..` before it looks up the mount, so `/proc/cygdrive/c/../..` is `/proc`:
+    // a `..` anywhere after the prefix is not followed.
+    if rest.split('/').any(|s| s == "..") {
+        return Some(None);
+    }
     Some(drive.then(|| {
         let tail = text.get(at + 2..).unwrap_or("");
         format!(
@@ -2239,6 +2245,41 @@ mod tests {
         }
     }
 
+    /// The second Windows re-check's findings in this PR's own code (Neon's commands).
+    #[test]
+    fn windows_recheck_two_escapes_never_pass() {
+        // L6: only a space, tab or newline that is not escaped counts as a blank before a
+        // continuation.
+        for cmd in [
+            "cat x\\ \\\n../../tamma.db",
+            "cat x\u{0b}\\\n../../tamma.db",
+            "cat x\u{0c}\\\n../../tamma.db",
+            "cat x\u{a0}\\\n../../tamma.db",
+        ] {
+            assert!(check(cmd, WT) >= Reach::Ask, "{cmd:?}");
+        }
+        assert_eq!(check("cargo test\t\\\n--all", WT), Reach::Clear);
+        // H2: `..` after `/proc/cygdrive/<d>` climbs back into `/proc` or `/`.
+        let roots = vec![PathBuf::from("c:/users/x/.tamma")];
+        let own = vec![PathBuf::from("c:/users/x/.tamma/worktrees/r1")];
+        let home = PathBuf::from("c:/users/x");
+        let fence = Fence {
+            roots: &roots,
+            own: &own,
+            home: Some(&home),
+            tmp: None,
+        };
+        let wt = Path::new("c:/users/x/.tamma/worktrees/r1");
+        for c in [
+            "cat /proc/cygdrive/c/../../self/cwd/../../tamma.db",
+            "cat /proc/cygdrive/c/../../../c/users/x/.tamma/tamma.db",
+        ] {
+            for bash in [true, false] {
+                assert!(reach(c, Some(wt), &fence, true, bash) >= Reach::Ask, "{c}");
+            }
+        }
+    }
+
     #[test]
     fn msys_drive_aliases() {
         for (text, drive) in [
@@ -2250,7 +2291,15 @@ mod tests {
             let want = (!drive.is_empty()).then(|| drive.to_owned());
             assert_eq!(cygdrive(text), Some(want), "{text}");
         }
-        for text in ["/cygdrive", "/cygdrive/", "/cygdrive/cc/x", "/cygdrive/*/x"] {
+        for text in [
+            "/cygdrive",
+            "/cygdrive/",
+            "/cygdrive/cc/x",
+            "/cygdrive/*/x",
+            "/cygdrive/c/../x",
+            "/proc/cygdrive/c/../../self/cwd",
+            "/proc/cygdrive/c/x/../../..",
+        ] {
             assert_eq!(cygdrive(text), Some(None), "{text}");
         }
         for text in [

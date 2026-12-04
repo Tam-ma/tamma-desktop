@@ -445,8 +445,9 @@ pub(crate) fn state_root_reach(
             forms.unwrap_or_default()
         })
         .collect();
-    // A path through `/proc` lands in another process's folders: a person decides.
-    let through_proc = std::cell::Cell::new(false);
+    // A path through `/proc` lands in another process's folders, and `~user` in another
+    // home: a person decides.
+    let asks = std::cell::Cell::new(false);
     let refused = forms.iter().any(|raw| {
         // A wildcard part with `..` in it may climb anywhere.
         let wild = &raw[literal_part(raw).len()..];
@@ -454,11 +455,15 @@ pub(crate) fn state_root_reach(
             return true;
         }
         let raw = literal_part(raw);
-        let p = if let Some(rest) = raw.strip_prefix('~') {
+        let p = if raw == "~" || raw.starts_with("~/") || raw.starts_with("~\\") {
             match home() {
-                Some(h) => h.join(rest.trim_start_matches(['/', '\\'])),
+                Some(h) => h.join(raw[1..].trim_start_matches(['/', '\\'])),
                 None => return true,
             }
+        } else if raw.starts_with('~') {
+            // `~user`, `~+`, `~-`: another folder Tamma can't tell.
+            asks.set(true);
+            return false;
         } else {
             let p = Path::new(raw);
             if p.is_absolute() {
@@ -471,7 +476,7 @@ pub(crate) fn state_root_reach(
             }
         };
         if shell_reach::passes_proc(&p) || shell_reach::passes_proc(&p.join(wild)) {
-            through_proc.set(true);
+            asks.set(true);
         }
         let targets = [fold(&lexical(&p)), fold(&landing(&p))];
         if targets.iter().any(|t| labels.contains(t)) {
@@ -491,7 +496,7 @@ pub(crate) fn state_root_reach(
     });
     if refused {
         Reach::Refuse
-    } else if unresolved || through_proc.get() {
+    } else if unresolved || asks.get() {
         reach.max(Reach::Ask)
     } else {
         reach
@@ -1091,6 +1096,10 @@ mod tests {
             Some(wt),
             &shell(format!("d={}; cat $d/tamma.db", r.state.display()))
         ));
+        // A tool path is expanded only from `~`, `~/` or `~\`; `~user` is another home.
+        let other_home = read(Path::new("~user/.tamma/tamma.db"));
+        assert!(!p100.allows(Some(wt), &other_home));
+        assert!(!p100.refused(Some(wt), &other_home));
     }
 
     /// A Grep or Glob with no folder searches where it runs: from a folder that holds Tamma's
@@ -1176,6 +1185,13 @@ mod tests {
             assert_eq!(tool_path(odd, true, Some(base)), None, "{odd}");
         }
         assert_eq!(tool_path(r"\home\x", true, None), None);
+        // MSYS folds `..` before the mount: `/proc/cygdrive/c/../..` is `/proc`.
+        for climbs in [
+            "/proc/cygdrive/c/../../self/cwd/../../tamma.db",
+            "/cygdrive/c/../c/users/x/.tamma/tamma.db",
+        ] {
+            assert_eq!(tool_path(climbs, true, Some(base)), None, "{climbs}");
+        }
         assert_eq!(tool_path(r"\\?\x", false, None), one(r"\\?\x"));
     }
 
