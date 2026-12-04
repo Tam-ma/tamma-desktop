@@ -9,6 +9,8 @@ pub mod command_map_fixtures;
 mod matcher;
 mod normalize;
 
+pub use normalize::{DataHeredocs, PlainStage};
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;
 use std::sync::LazyLock;
@@ -30,8 +32,8 @@ pub use command_map::{
 pub use matcher::{
     check_shell_command, classify_call, classify_call_with, classify_call_with_map, classify_step,
     classify_step_with, classify_step_with_map, git_index_may_hold_secrets, shell_part_argvs,
-    Classification, FactSet, MatchContext, PartDecision, ShellCheckResult, ToolCall,
-    ACTION_MISSING, SHELL_OPAQUE,
+    shell_plain_list, shell_without_data_heredocs, Classification, FactSet, MatchContext,
+    PartDecision, ShellCheckResult, ToolCall, ACTION_MISSING, SHELL_OPAQUE,
 };
 
 /// Embedded shipped v2 action matrix TOML.

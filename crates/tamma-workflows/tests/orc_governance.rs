@@ -390,12 +390,26 @@ fn a_start_that_echoes_the_proposal_input_still_starts() {
         .unwrap();
     let proposed = &r["tool_results"][0];
     assert_eq!(proposed["status"], "approval_required", "{r}");
-    assert_eq!(
-        proposed["proposal"]["input"]["lint_command"],
-        json!(["cargo", "clippy"])
+    assert!(
+        proposed.get("proposal").is_none(),
+        "orc.chat must not return proposal bodies: {proposed}"
     );
+    let details = wf
+        .orc_start_proposal(json!({"project_id": "proj", "proposal_id": proposed["proposal_id"]}))
+        .unwrap();
+    assert_eq!(details["lint_command"], json!(["cargo", "clippy"]));
+    let stored_body: serde_json::Value = serde_json::from_str(
+        &conn
+            .query_row(
+                "SELECT body FROM orc_messages WHERE message_id = ?1",
+                [proposed["proposal_id"].as_str().unwrap()],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(
-        proposed["proposal"]["input"]["original_request"],
+        stored_body["input"]["original_request"],
         "Triage ISSUE-9 with lint"
     );
     h.chat.push(ChatReply {
@@ -532,15 +546,28 @@ fn a_proposed_test_command_in_input_is_kept_as_a_suggestion_for_the_person() {
     // shows both, and the test command is not dropped.
     let proposed = &r["tool_results"][0];
     assert_eq!(proposed["status"], "approval_required");
-    assert_eq!(
-        proposed["proposal"]["test_command"],
-        json!(["cargo", "test"])
+    assert!(
+        proposed.get("proposal").is_none(),
+        "orc.chat must not return proposal bodies: {proposed}"
     );
-    assert_eq!(
-        proposed["proposal"]["input"]["lint_command"],
-        json!(["cargo", "clippy"])
-    );
-    assert!(proposed["proposal"]["input"].get("test_command").is_none());
+    let details = wf
+        .orc_start_proposal(json!({"project_id": "proj", "proposal_id": proposed["proposal_id"]}))
+        .unwrap();
+    assert_eq!(details["test_command"], json!(["cargo", "test"]));
+    assert_eq!(details["lint_command"], json!(["cargo", "clippy"]));
+    let prop_conn =
+        rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let stored_body: serde_json::Value = serde_json::from_str(
+        &prop_conn
+            .query_row(
+                "SELECT body FROM orc_messages WHERE message_id = ?1",
+                [proposed["proposal_id"].as_str().unwrap()],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(stored_body["input"].get("test_command").is_none());
     // With no test command card on this host, nothing could ask the person: the approved
     // start drops the proposed test command instead of running it (fails closed).
     let started = wf
