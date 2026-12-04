@@ -5,6 +5,7 @@
 //! | `brain.status` | Mode (`free_basic_local` / `paid_tamma_ai`), URL, device id + thumbprint, sign-in |
 //! | `brain.configure` | `{ tamma_ai_enabled?, brain_url? }` (https, or loopback http for dev) |
 //! | `brain.auth.set_session` / `clear_session` | Store / remove the seat bearer (`0600` file; never echoed) |
+//! | `brain.auth.enroll_test_seat` | `{ enrollment_code, label? }` — sign an owner-made test seat in on this device with its one-time code (no browser; never echoed) |
 //! | `brain.login.start` | `{ label? }` — browser sign-in (RFC 8628 device flow at the identity portal) |
 //! | `brain.login.status` / `cancel` | `{ login_id? }` — pending / completed / denied / expired / failed / cancelled |
 //! | `brain.logout` | Revoke the refresh value at the portal (best effort) and remove the session |
@@ -27,7 +28,7 @@
 //! store or logs.
 //!
 //! With `TAMMA_BORROWED_SEAT=1` in tammad's environment (an app using a copy of another
-//! computer's sign-in), `brain.login.start`, `brain.logout`, `brain.device.revoke` and
+//! computer's sign-in), `brain.login.start`, `brain.auth.enroll_test_seat`, `brain.logout`, `brain.device.revoke` and
 //! `brain.github.disconnect` fail with `BRAIN.BORROWED_SEAT` before any network I/O or local
 //! change; `brain.status` reports `borrowed_seat: true`.
 
@@ -101,6 +102,7 @@ pub(crate) async fn dispatch(
         }
         "brain.configure" => brain.configure_and_register(params(raw)?).await,
         "brain.auth.set_session" => brain.set_session(params(raw)?).await,
+        "brain.auth.enroll_test_seat" => brain.enroll_test_seat(params(raw)?).await,
         "brain.auth.clear_session" => {
             params::<Empty>(raw)?;
             brain.clear_session()
