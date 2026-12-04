@@ -94,9 +94,23 @@ fn validate_url(raw: &str, extra_origins: &[&str]) -> Result<Url, ExternalError>
             "desktop.tamma.dev"
                 | "tamma.dev"
                 | "github.com"
+                | "cli.github.com"
                 | "claude.ai"
+                | "code.claude.com"
+                | "docs.cursor.com"
                 | "opencode.ai"
+                | "antigravity.google"
                 | "console.typesafe.ai"
+                | "git-scm.com"
+                | "nodejs.org"
+                | "docs.npmjs.com"
+                | "pnpm.io"
+                | "yarnpkg.com"
+                | "bun.sh"
+                | "www.rust-lang.org"
+                | "www.python.org"
+                | "docs.astral.sh"
+                | "www.chromium.org"
         );
     if !allowed && !configured(&url) {
         return Err(ExternalError::OriginNotAllowed);
@@ -164,9 +178,23 @@ mod tests {
             "https://desktop.tamma.dev/device?user_code=AB-CD",
             "https://tamma.dev",
             "https://github.com/login/device",
+            "https://cli.github.com/",
             "https://claude.ai",
+            "https://code.claude.com/docs/en/setup",
+            "https://docs.cursor.com/cli/overview",
             "https://opencode.ai",
+            "https://antigravity.google/docs/getting-started",
             "https://console.typesafe.ai/settings/keys",
+            "https://git-scm.com/downloads/mac",
+            "https://nodejs.org/en/download",
+            "https://docs.npmjs.com/downloading-and-installing-node-js-and-npm",
+            "https://pnpm.io/installation",
+            "https://yarnpkg.com/getting-started/install",
+            "https://bun.sh/docs/installation",
+            "https://www.rust-lang.org/tools/install",
+            "https://www.python.org/downloads/",
+            "https://docs.astral.sh/uv/getting-started/installation/",
+            "https://www.chromium.org/getting-involved/download-chromium/",
             "http://127.0.0.1:3000/app",
             "http://localhost:5173",
             "https://portal.example:8443/device",
@@ -175,6 +203,9 @@ mod tests {
         }
         for url in [
             "http://github.com",
+            "http://git-scm.com/downloads",
+            "https://git-scm.com.evil.com/downloads",
+            "https://nodejs.org:8443/en/download",
             "file:///etc/passwd",
             "javascript:alert(1)",
             "data:text/plain,test",

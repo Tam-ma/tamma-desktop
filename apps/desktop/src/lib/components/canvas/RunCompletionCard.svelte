@@ -21,10 +21,12 @@
   import { rolesPrompt } from "../../stores/rolesPrompt.svelte";
   import { ui } from "../../stores/ui.svelte";
   import { isCompletionAllDone, localizedNextStepLabel, notFinishedReason } from "../../workflows/completion";
+  import { missingToolFromMessage } from "../../tools/install-links";
   import Icon from "../primitives/Icon.svelte";
   import MergeCommand from "./MergeCommand.svelte";
   import TamStamp from "../primitives/TamStamp.svelte";
   import RunCostLine from "./RunCostLine.svelte";
+  import ToolInstallHelp from "../tools/ToolInstallHelp.svelte";
 
   let {
     completion,
@@ -41,6 +43,7 @@
     !allDone && completion.verdict === "ready_to_merge" ? (completion.readyToMerge ?? null) : null,
   );
   const reason = $derived(notFinishedReason(completion));
+  const missingTool = $derived(!allDone && !ready ? missingToolFromMessage(reason) : null);
   const askedLine = $derived(
     completion.askedItems.map((entry) => `${entry.text} ${entry.done ? "✓" : "○"}`).join(" · "),
   );
@@ -124,6 +127,9 @@
         <p class="{compact ? 'text-xs' : 'text-[13px]'} font-semibold text-fg" data-testid="completion-not-finished">
           {i18n.t("completion.notFinished", { reason })}
         </p>
+        {#if missingTool}
+          <ToolInstallHelp tool={missingTool} compact />
+        {/if}
         {#if completion.summary && completion.summary !== reason}
           <p class="text-muted" data-testid="completion-summary">{completion.summary}</p>
         {/if}

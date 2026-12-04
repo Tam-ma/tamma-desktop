@@ -16,6 +16,9 @@
   import Icon from "../../primitives/Icon.svelte";
   import AddProviderInstanceWizardSteps from "./AddProviderInstanceWizardSteps.svelte";
   import ToolNotFound from "./ToolNotFound.svelte";
+  import ToolInstallHelp from "../../tools/ToolInstallHelp.svelte";
+  import { SYSTEM_TOOL_INSTALLS, type SystemToolId } from "../../../tools/install-links";
+  import type { SystemToolDetection } from "../../../ipc/types";
   import { invoke } from "@tauri-apps/api/core";
   import {
     accountFolderErrorMessage,
@@ -91,6 +94,7 @@
   let probingAll = $state(false);
   let probingBinary = $state(false);
   let probeResult = $state<ProviderDetection | null>(null);
+  let missingPrereq = $state<SystemToolDetection | null>(null);
   let accountHome = $state<AccountHome>("system");
   // Set once the person picks a sign-in themselves; until then the first unused one is chosen.
   let folderPicked = $state(false);
@@ -178,6 +182,7 @@
     showMore = MORE_DRIVERS.some((d) => d.driverKind === selectedDriver);
     drafts = {};
     probeResult = null;
+    missingPrereq = null;
     creating = false;
     error = null;
     createdInstance = null;
@@ -221,6 +226,36 @@
       probingBinary = false;
     }
   }
+
+  const requiredPrereq = $derived.by<SystemToolId | null>(() => {
+    const hint = (selectedMeta.installHint ?? "").trim().toLowerCase();
+    if (hint.startsWith("npm ") || hint.startsWith("npx ")) return "node";
+    if (hint.startsWith("uv ") || hint.startsWith("uvx ")) return "uv";
+    return null;
+  });
+
+  $effect(() => {
+    const prereq = requiredPrereq;
+    const missingCli = open && step === 1 && !!activeDetection && !activeDetection.installed;
+    if (!missingCli || !prereq) {
+      missingPrereq = null;
+      return;
+    }
+    let cancelled = false;
+    const tools = prereq === "node" ? ["node", "npm"] : [prereq];
+    void daemon
+      .request("detect_system_tools", { tools })
+      .then((results) => {
+        if (cancelled || !Array.isArray(results)) return;
+        missingPrereq = results.find((r) => !r.installed) ?? null;
+      })
+      .catch(() => {
+        if (!cancelled) missingPrereq = null;
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
 
   /** "Choose the file…": the person picks the program; it is checked like a typed path. */
   async function chooseBinaryFile(): Promise<void> {
@@ -544,6 +579,13 @@
                   Install <code class="font-mono text-fg">{selectedMeta.defaultBinary}</code> or enter its full path below. You can still finish adding this instance now.
                   {/if}
                 </p>
+                {#if missingPrereq && Object.hasOwn(SYSTEM_TOOL_INSTALLS, missingPrereq.id)}
+                  {@const prereqId = missingPrereq.id as SystemToolId}
+                  <p class="text-xs text-warn" data-testid="wizard-missing-prereq">
+                    {i18n.t("tool.install.nodeNeededForHint", { tool: SYSTEM_TOOL_INSTALLS[prereqId].label })}
+                  </p>
+                  <ToolInstallHelp tool={prereqId} searched={missingPrereq.searched} compact />
+                {/if}
               {/if}
 
               <label class="mt-1 flex flex-col gap-1 text-xs">
