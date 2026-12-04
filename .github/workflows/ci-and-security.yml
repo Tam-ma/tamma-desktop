@@ -307,61 +307,6 @@ jobs:
         if: success() || failure()
         run: cargo test --locked --workspace --doc
 
-  # TEMPORARY (draft #344 only): where the Windows hangs wait. Starts each hung test, then
-  # prints every thread's stack of it and its child processes with the SDK's console debugger.
-  windows-hang-probe:
-    name: Windows hang probe (temporary)
-    needs: changes
-    runs-on: windows-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Build the hung tests
-        shell: bash
-        run: |
-          cargo test --locked -p tammad --test brain --no-run --message-format=json > brain.json
-          cargo test --locked -p tamma-cli --test ai --test d1 --no-run --message-format=json > cli.json
-          cargo build --locked -p tamma-cli -p tammad
-      - name: Stacks after 60 seconds
-        shell: pwsh
-        run: |
-          $cdb = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe"
-          if (-not (Test-Path $cdb)) { Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits" -Recurse -Filter cdb.exe | Select-Object -First 3 | ForEach-Object { $_.FullName }; throw "no cdb" }
-          function Exe($file, $name) {
-            Get-Content $file | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } |
-              Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable -and $_.target.name -eq $name } |
-              Select-Object -First 1 -ExpandProperty executable
-          }
-          function Dump($procId) {
-            Write-Host "===== stacks of pid $procId ($((Get-Process -Id $procId -ErrorAction SilentlyContinue).ProcessName)) ====="
-            & $cdb -pv -p $procId -c ".lines -e; ~*kn 60; qd" 2>&1 | Where-Object { $_ -notmatch '^(ModLoad|\*\*\*)' } | Select-Object -Last 400
-          }
-          function Tree($procId) {
-            $procId
-            Get-CimInstance Win32_Process -Filter "ParentProcessId=$procId" | ForEach-Object { Tree $_.ProcessId }
-          }
-          $cases = @(
-            @('brain.json', 'brain', 'brain_ipc_free_then_paid_full_run'),
-            @('brain.json', 'brain', 'browser_sign_in_over_ipc_registers_refreshes_and_signs_out'),
-            @('cli.json', 'ai', 'tamma_ai_free_and_paid_flows'),
-            @('cli.json', 'd1', 'concurrent_cold_bootstrap_converges_on_one_daemon')
-          )
-          foreach ($c in $cases) {
-            $exe = Exe $c[0] $c[1]
-            Write-Host "########## $($c[2]) ($exe)"
-            $out = "$env:RUNNER_TEMP\$($c[2]).out"
-            $p = Start-Process -FilePath $exe -ArgumentList "$($c[2]) --exact --nocapture --test-threads=1" -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError "$out.err"
-            Start-Sleep -Seconds 60
-            if ($p.HasExited) { Write-Host "exited with $($p.ExitCode)"; Get-Content $out, "$out.err"; continue }
-            foreach ($id in (Tree $p.Id)) { Get-CimInstance Win32_Process -Filter "ProcessId=$id" | ForEach-Object { Write-Host "process ${id}: $($_.CommandLine)" } }
-            foreach ($id in (Tree $p.Id)) { Dump $id }
-            Write-Host "----- output so far"
-            Get-Content $out, "$out.err" -ErrorAction SilentlyContinue | Select-Object -Last 80
-            foreach ($id in (Tree $p.Id)) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
-          }
-
   # apps/desktop/src-tauri is its own Cargo project (not a workspace member).
   # Two static jobs (not a matrix) so the Windows check is always created and
   # reports as skipped when it doesn't run.
