@@ -4789,6 +4789,27 @@ pub fn shell_part_argvs(command: &str) -> Option<Vec<Vec<String>>> {
     )
 }
 
+/// The shell text the readers outside the matcher see (#315's floor, the governance check,
+/// #315's backslash check): the command with each heredoc that is only data taken out, so a
+/// body written to a file is never read as commands. A heredoc a program reads (`python3 -`,
+/// `bash`, `cat <<EOF | sh`) stays. `None` when the part-by-part pass does not read the
+/// command: the caller reads it as written, failing closed.
+pub fn shell_without_data_heredocs(command: &str) -> Option<super::DataHeredocs> {
+    if command.len() > MAX_BASH_SCRIPT_BYTES {
+        return None;
+    }
+    super::normalize::without_data_heredocs(command)
+}
+
+/// The command as a plain list of simple commands (`;`, `&&`, `||`, `|`), as the part-by-part
+/// pass lexes it. `None` for anything more: line breaks, comments, groups, heredocs, `&`.
+pub fn shell_plain_list(command: &str) -> Option<Vec<super::PlainStage>> {
+    if command.len() > MAX_BASH_SCRIPT_BYTES {
+        return None;
+    }
+    super::normalize::plain_list(command)
+}
+
 /// Actions that run code the agent chose in the run folder. Without a verified sandbox they are
 /// raised to `shell.run` (H6); remove an id here to let it follow the dial again.
 const UNSANDBOXED_CODE: &[&str] = &["shell.run.local", "process.server"];

@@ -49,10 +49,13 @@ enum Tok {
     Close,
     /// A redirection operator as written (`>`, `>>`, `2>&1`, `<`, `&>`, `2>`).
     Redir(String),
-    /// A heredoc: whether its delimiter was quoted, and its body.
+    /// A heredoc: whether its delimiter was quoted, and its body. `op` is where its `<<WORD`
+    /// is written and `span` where its body and end line are, as byte ranges of the text.
     Heredoc {
         quoted: bool,
         body: String,
+        op: (usize, usize),
+        span: (usize, usize),
     },
     /// A here-string (`<<<`) and its word.
     HereString(String),
@@ -331,6 +334,11 @@ fn continuations_ok(src: &str) -> bool {
 
 /// Splits a script into tokens, reading heredoc bodies after the line that names them.
 fn lex(src: &str) -> Option<Vec<Tok>> {
+    lex_with(src, true)
+}
+
+/// [`lex`], refusing a comment unless `comments` is set.
+fn lex_with(src: &str, comments: bool) -> Option<Vec<Tok>> {
     if !continuations_ok(src) {
         return None;
     }
@@ -354,6 +362,9 @@ fn lex(src: &str) -> Option<Vec<Tok>> {
                 at_word_start = true;
             }
             b'#' if at_word_start => {
+                if !comments {
+                    return None;
+                }
                 while i < b.len() && b[i] != b'\n' {
                     i += 1;
                 }
@@ -364,8 +375,12 @@ fn lex(src: &str) -> Option<Vec<Tok>> {
                 at_word_start = true;
                 for (idx, delim, strip) in std::mem::take(&mut pending) {
                     let (body, next) = read_heredoc(src, i, &delim, strip)?;
-                    if let Tok::Heredoc { body: slot, .. } = &mut toks[idx] {
+                    if let Tok::Heredoc {
+                        body: slot, span, ..
+                    } = &mut toks[idx]
+                    {
                         *slot = body;
+                        *span = (i, next);
                     }
                     i = next;
                 }
@@ -422,6 +437,7 @@ fn lex(src: &str) -> Option<Vec<Tok>> {
                     toks.push(Tok::HereString(w));
                     i = next;
                 } else if b[i..].starts_with(b"<<") {
+                    let op_start = i;
                     i += 2;
                     let strip = b.get(i) == Some(&b'-');
                     if strip {
@@ -436,6 +452,8 @@ fn lex(src: &str) -> Option<Vec<Tok>> {
                     toks.push(Tok::Heredoc {
                         quoted,
                         body: String::new(),
+                        op: (op_start, next),
+                        span: (next, next),
                     });
                     i = next;
                 } else {
@@ -986,7 +1004,7 @@ impl State {
             }
             Some("pwd") if toks.len() == 1 => self.cwd.clone(),
             Some("cat") if words.len() == 1 && toks.len() == 2 => match toks[1] {
-                Tok::Heredoc { quoted, body } => {
+                Tok::Heredoc { quoted, body, .. } => {
                     let plain = *quoted || !body.contains(['$', '`', '\\']);
                     plain.then(|| body.trim_end_matches('\n').to_owned())
                 }
@@ -1330,7 +1348,7 @@ impl State {
                     }
                     redirs.push((r.clone(), target));
                 }
-                Tok::Heredoc { quoted, body } => heredocs.push((*quoted, body.clone())),
+                Tok::Heredoc { quoted, body, .. } => heredocs.push((*quoted, body.clone())),
                 // Every here-string counts: each is expanded, even when a later one wins.
                 Tok::HereString(w) => here_strings.push(w.clone()),
                 _ => return None,
@@ -1758,6 +1776,191 @@ fn literal_c_script(args: &[&str]) -> Option<String> {
     None
 }
 
+/// Whether a token ends a simple command.
+fn ends_command(t: &Tok) -> bool {
+    matches!(t, Tok::Op(_) | Tok::Newline | Tok::Open | Tok::Close)
+}
+
+/// Whether the heredoc at `toks[h]` is only data (#353): the shell hands its body to `cat` or
+/// `tee`, which write it to their redirect targets or the terminal, and nothing runs it.
+///
+/// - The command is `cat` alone, or `tee` with `-a`/`--append` and plain file names: no
+///   assignment, wrapper, keyword or other program. `python3 -`, `node`, `bash`, `sh -s` and
+///   the like read a heredoc as code.
+/// - Its output is not piped: `cat <<EOF | sh` runs the body.
+/// - It is the command's only heredoc, with no here-string.
+/// - The body expands nothing: its delimiter is quoted, or it has no `$`, backquote or `\`.
+fn data_heredoc(toks: &[Tok], h: usize) -> bool {
+    let Some(Tok::Heredoc { quoted, body, .. }) = toks.get(h) else {
+        return false;
+    };
+    if !*quoted && body.contains(['$', '`', '\\']) {
+        return false;
+    }
+    let start = toks[..h]
+        .iter()
+        .rposition(ends_command)
+        .map_or(0, |p| p + 1);
+    let end = toks[h..]
+        .iter()
+        .position(ends_command)
+        .map_or(toks.len(), |p| h + p);
+    if matches!(toks.get(end), Some(Tok::Op("|"))) {
+        return false;
+    }
+    let mut words = Vec::new();
+    let mut heredocs = 0;
+    let mut k = start;
+    while k < end {
+        match &toks[k] {
+            Tok::Word(w) => words.push(w.as_str()),
+            Tok::Heredoc { .. } => heredocs += 1,
+            // A redirection's target is the next word, unless it duplicates or closes a
+            // descriptor (`2>&1`, `>&-`), as [`State::simple`] reads it.
+            Tok::Redir(r) => {
+                if !r.ends_with(|c: char| c.is_ascii_digit() || c == '-') {
+                    k += 1;
+                }
+            }
+            _ => return false,
+        }
+        k += 1;
+    }
+    if heredocs != 1 {
+        return false;
+    }
+    let Some(words) = words
+        .iter()
+        .map(|w| literal(w))
+        .collect::<Option<Vec<String>>>()
+    else {
+        return false;
+    };
+    match words.split_first() {
+        Some((program, rest)) if program == "cat" => rest.is_empty(),
+        Some((program, rest)) if program == "tee" => rest
+            .iter()
+            .all(|w| matches!(w.as_str(), "-a" | "--append") || !w.starts_with('-')),
+        _ => false,
+    }
+}
+
+/// A script with its data heredocs ([`data_heredoc`]) taken out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataHeredocs {
+    /// The script without each data heredoc's `<<WORD` and its body with the end line.
+    pub text: String,
+    /// The bodies taken out, in order.
+    pub bodies: Vec<String>,
+}
+
+/// The script with each heredoc that is only data ([`data_heredoc`]) taken out: its `<<WORD`
+/// and its body with the end line. The other shell readers (#315's floor, the governance check,
+/// #315's backslash check) read this text, so a body that is written to a file is never read
+/// as commands, while a heredoc a program runs stays where they see it. `None` when this pass
+/// does not read the script: the caller then reads the text as written, failing closed.
+pub(crate) fn without_data_heredocs(command: &str) -> Option<DataHeredocs> {
+    let toks = lex(command)?;
+    well_formed(&toks)?;
+    flatten_toks(&toks, None, None)?;
+    let mut cuts: Vec<(usize, usize, bool)> = Vec::new();
+    let mut bodies = Vec::new();
+    for (h, t) in toks.iter().enumerate() {
+        if let Tok::Heredoc { op, span, body, .. } = t {
+            if data_heredoc(&toks, h) {
+                cuts.push((op.0, op.1, true));
+                cuts.push((span.0, span.1, false));
+                bodies.push(body.clone());
+            }
+        }
+    }
+    cuts.sort_unstable();
+    let mut out = String::with_capacity(command.len());
+    let mut at = 0;
+    for (from, to, op) in cuts {
+        if from < at || to < from {
+            return None;
+        }
+        out.push_str(command.get(at..from)?);
+        if op {
+            out.push(' ');
+        }
+        at = to;
+    }
+    out.push_str(command.get(at..)?);
+    Some(DataHeredocs { text: out, bodies })
+}
+
+/// One simple command of a plain list ([`plain_list`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlainStage {
+    /// The operator before it: `""` for the first, then `;`, `&&`, `||` or `|`.
+    pub sep: &'static str,
+    /// Its words as written, quotes kept.
+    pub words: Vec<String>,
+    /// Its redirections, after every word: the operator as written and its target word.
+    pub redirs: Vec<(String, Option<String>)>,
+}
+
+/// The script as a plain list of simple commands joined by `;`, `&&`, `||` and `|`, with each
+/// command's redirections after its words. `None` for anything else: a line break, a comment,
+/// a group, subshell or other compound command, a heredoc or here-string, `&`, a redirection
+/// before a word, or a list the shell refuses.
+pub(crate) fn plain_list(command: &str) -> Option<Vec<PlainStage>> {
+    const KEYWORDS: &[&str] = &[
+        "!", "{", "}", "[[", "]]", "if", "then", "else", "elif", "fi", "for", "select", "while",
+        "until", "do", "done", "case", "esac", "in", "function", "time", "coproc",
+    ];
+    let toks = lex_with(command, false)?;
+    well_formed(&toks)?;
+    let empty = |sep| PlainStage {
+        sep,
+        words: Vec::new(),
+        redirs: Vec::new(),
+    };
+    let mut out = Vec::new();
+    let mut cur = empty("");
+    let mut k = 0;
+    while k < toks.len() {
+        match &toks[k] {
+            Tok::Word(w) if cur.redirs.is_empty() => cur.words.push(w.clone()),
+            Tok::Redir(r) => {
+                let target = if r.ends_with(|c: char| c.is_ascii_digit() || c == '-') {
+                    None
+                } else {
+                    k += 1;
+                    match toks.get(k) {
+                        Some(Tok::Word(t)) => Some(t.clone()),
+                        _ => return None,
+                    }
+                };
+                cur.redirs.push((r.clone(), target));
+            }
+            Tok::Op(op @ (";" | "&&" | "||" | "|")) => {
+                if cur
+                    .words
+                    .first()
+                    .is_none_or(|w| KEYWORDS.contains(&w.as_str()))
+                {
+                    return None;
+                }
+                out.push(std::mem::replace(&mut cur, empty(op)));
+            }
+            _ => return None,
+        }
+        k += 1;
+    }
+    if cur
+        .words
+        .first()
+        .is_none_or(|w| KEYWORDS.contains(&w.as_str()))
+    {
+        return None;
+    }
+    out.push(cur);
+    Some(out)
+}
+
 /// Whether every operator in `toks` has a command where the shell needs one: none first, none
 /// right after another, and none of `&&`, `||`, `|` last.
 fn well_formed(toks: &[Tok]) -> Option<()> {
@@ -1845,6 +2048,125 @@ mod tests {
             f("cat >> a <<'EOF'\nx\nEOF\ncat > b <<'EOF'\ny\nEOF\necho ok").unwrap(),
             "cat >>a ; cat >b ; echo ok"
         );
+    }
+
+    fn data(s: &str) -> Option<(String, usize)> {
+        without_data_heredocs(s).map(|d| (d.text, d.bodies.len()))
+    }
+
+    /// #353: a body `cat` or `tee` writes is data, taken out for the other readers with its
+    /// `<<WORD`; the target and every other command stay.
+    #[test]
+    fn data_heredocs_are_taken_out_for_the_other_readers() {
+        assert_eq!(
+            data("cat >> t.js <<'EOF2'\n// never eval \"$x\"\nEOF2\nnpm test").unwrap(),
+            ("cat >> t.js  \nnpm test".to_owned(), 1)
+        );
+        assert_eq!(
+            data("cat <<'EOF' > a.txt\nx\nEOF").unwrap(),
+            ("cat   > a.txt\n".to_owned(), 1)
+        );
+        assert_eq!(
+            data("tee -a log.txt <<-EOF >/dev/null\n\tplain\n\tEOF\nls").unwrap(),
+            ("tee -a log.txt   >/dev/null\nls".to_owned(), 1)
+        );
+        assert_eq!(
+            data("cat > a <<'A'; cat > b <<'B'\nx\nA\ny\nB\necho ok").unwrap(),
+            ("cat > a  ; cat > b  \necho ok".to_owned(), 2)
+        );
+        let d = without_data_heredocs("cat > a <<'EOF'\nrm -rf ~\nEOF").unwrap();
+        assert_eq!(d.bodies, vec!["rm -rf ~\n".to_owned()]);
+    }
+
+    /// A heredoc a program reads, or one the shell expands, stays where the readers see it.
+    #[test]
+    fn code_heredocs_stay() {
+        for cmd in [
+            "python3 - <<'EOF'\nimport os\nEOF",
+            "node <<'EOF'\nconsole.log(1)\nEOF",
+            "bash <<'EOF'\nls\nEOF",
+            "sh -s <<'EOF'\nls\nEOF",
+            "cat <<'EOF' | sh\nls\nEOF",
+            "cat <<'EOF' | tee a\nls\nEOF",
+            "sudo cat > a <<'EOF'\nx\nEOF",
+            "X=1 cat > a <<'EOF'\nx\nEOF",
+            "cat - > a <<'EOF'\nx\nEOF",
+            "tee --output-error=exit a <<'EOF'\nx\nEOF",
+            "tee \"$F\" <<'EOF'\nx\nEOF",
+            "cat > a <<EOF\n$(id)\nEOF",
+            "cat > a <<EOF\n$HOME\nEOF",
+            "cat > a <<EOF\na\\nb\nEOF",
+            "cat > a <<'A' <<'B'\nx\nA\ny\nB",
+            "cat > a <<'EOF' <<< 'x'\ny\nEOF",
+            "if true; then cat > a <<'EOF'\nx\nEOF\nfi",
+            "git commit -F - <<'EOF'\nmsg\nEOF",
+        ] {
+            let (text, n) = data(cmd).unwrap_or_else(|| panic!("unread: {cmd}"));
+            assert_eq!((text.as_str(), n), (cmd, 0), "{cmd}");
+        }
+    }
+
+    /// What this pass does not read is not cut: the caller reads it as written.
+    #[test]
+    fn unread_heredocs_are_left_to_the_caller() {
+        for cmd in [
+            "cat > t.js <<'EOF'\neval \"$x\"\n",
+            "cat > t.js <<'EOF'\nx\nEOF2",
+            "case x in a) cat > f <<'EOF'\nx\nEOF\n;; esac",
+            "f() { cat > a <<'EOF'\nx\nEOF\n}",
+            "cat > a <<'EOF'\r\nx\r\nEOF",
+            "cat > a <<$(x)\nx\n$(x)",
+            "| cat > a <<'EOF'\nx\nEOF",
+        ] {
+            assert!(data(cmd).is_none(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn plain_lists_are_words_operators_and_trailing_redirections() {
+        let list = plain_list("cat a | grep -n 'x y' && ls; wc -l b 2>/dev/null || true").unwrap();
+        let shape: Vec<(&str, Vec<&str>, usize)> = list
+            .iter()
+            .map(|s| {
+                (
+                    s.sep,
+                    s.words.iter().map(String::as_str).collect(),
+                    s.redirs.len(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                ("", vec!["cat", "a"], 0),
+                ("|", vec!["grep", "-n", "'x y'"], 0),
+                ("&&", vec!["ls"], 0),
+                (";", vec!["wc", "-l", "b"], 1),
+                ("||", vec!["true"], 0),
+            ]
+        );
+        assert_eq!(
+            list[3].redirs,
+            vec![("2>".to_owned(), Some("/dev/null".to_owned()))]
+        );
+        for cmd in [
+            "cat a # c",
+            "cat a\nls",
+            "(cat a)",
+            "{ cat a; }",
+            "! cat a",
+            "time cat a",
+            "cat <<'EOF'\nx\nEOF",
+            "cat <<< x",
+            "cat a &",
+            "> f cat a",
+            "cat a > f b",
+            "cat a |",
+            "; cat a",
+            "cat a;",
+        ] {
+            assert!(plain_list(cmd).is_none(), "{cmd}");
+        }
     }
 
     #[test]
