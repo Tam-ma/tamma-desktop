@@ -1184,6 +1184,7 @@
                     "enum": [
                       "correctness",
                       "security",
+                      "safety",
                       "performance",
                       "maintainability",
                       "style",

@@ -598,7 +598,7 @@ fn replay_of_a_plan_loop_that_ran_out_of_rounds() {
     assert_eq!(task["reason"], "RoundsExhausted");
     let e = &settled(&h)[0];
     assert_eq!(
-        (&e["decision"], &e["by"], &e["open_count"]),
+        (&e["decision"], &e["decided_by"], &e["open_count"]),
         (&json!("person"), &json!("orchestrator"), &json!(2))
     );
 
@@ -933,8 +933,27 @@ fn settled(h: &Harness) -> Vec<Value> {
     h.events_of("DOCUMENT.REVIEW.SETTLED")
 }
 
-/// This run's rounds: the open issues are correctness majors, so the Orchestrator may not
-/// accept; it grants the one extra revision, and the next review approves. Nobody is asked.
+fn set_dial(wf: &tamma_workflows::Workflows, value: u8) {
+    wf.governance_dial_set(json!({"value": value}), "local:test")
+        .unwrap();
+}
+
+/// Accepts every pending acceptance task of the stages before the plan (a low dial asks
+/// for them), and returns the first other pending task.
+fn past_early_gates(wf: &tamma_workflows::Workflows, id: &str) -> Value {
+    for _ in 0..8 {
+        let task = pending_task(wf, id);
+        if task["kind"] != "acceptance" {
+            return task;
+        }
+        respond(wf, &task, "accept", json!({}));
+    }
+    panic!("the run never got past its early gates");
+}
+
+/// This run's rounds: the Orchestrator grants the one extra revision. Revise is
+/// `review.settle.revise` (30), within the default dial (75): nobody is asked, and the next
+/// review approves.
 #[test]
 fn settle_grants_one_more_revision_and_the_plan_converges() {
     let h = Harness::new();
@@ -957,8 +976,7 @@ fn settle_grants_one_more_revision_and_the_plan_converges() {
     let turns = settle_turns(&h);
     assert_eq!(turns.len(), 1);
     let prompt = &turns[0].prompt;
-    // Accept is not offered with correctness majors open; the request and rounds go along.
-    assert!(!prompt.contains("\"accept\""), "{prompt}");
+    assert!(prompt.contains("\"accept\""), "{prompt}");
     assert!(prompt.contains("\"revise\""), "{prompt}");
     assert!(prompt.contains(REQUEST), "{prompt}");
     assert!(
@@ -971,7 +989,7 @@ fn settle_grants_one_more_revision_and_the_plan_converges() {
     assert_eq!(events.len(), 1);
     let e = &events[0];
     assert_eq!(
-        (&e["decision"], &e["mode"], &e["by"]),
+        (&e["decision"], &e["mode"], &e["decided_by"]),
         (
             &json!("revise"),
             &json!("orchestrator"),
@@ -979,9 +997,20 @@ fn settle_grants_one_more_revision_and_the_plan_converges() {
         )
     );
     assert_eq!(
-        (&e["accept_allowed"], &e["revise_allowed"]),
-        (&json!(false), &json!(true))
+        (
+            &e["action"],
+            &e["action_level"],
+            &e["dial"],
+            &e["needs_person"]
+        ),
+        (
+            &json!("review.settle.revise"),
+            &json!(30),
+            &json!(75),
+            &json!(false)
+        )
     );
+    assert_eq!(e["risk"], "protected");
     assert_eq!(
         (&e["open_count"], &e["protected_count"]),
         (&json!(2), &json!(2))
@@ -990,11 +1019,10 @@ fn settle_grants_one_more_revision_and_the_plan_converges() {
         e["open_issues"][0]["id"],
         "move-ignore-all-selected-bookings"
     );
-    // Ids, counts, the decision and the mode: no plan text and no reason.
+    // Ids, counts, the decision and who decided: no plan text and no reason.
     let wire = e.to_string();
     assert!(!wire.contains("elapsed time"), "{wire}");
     assert!(!wire.contains("two small fixes"), "{wire}");
-    // The revision answers the open issues.
     let fourth = calls_of(&h, K::Plan)[3].render_prompt();
     assert!(
         fourth.contains("move-overnight-conflict-across-clock-change [major]"),
@@ -1002,10 +1030,11 @@ fn settle_grants_one_more_revision_and_the_plan_converges() {
     );
 }
 
-/// The store's fourth round raised one more correctness major. The extra round is spent and
-/// accept is not allowed, so the plan goes to the person without another turn.
+/// The store's fourth round raised one more correctness major. The extra round is spent;
+/// the Orchestrator accepts, which is `review.settle.accept_protected` (90): above the
+/// default dial, so the acceptance gate asks the person. Their accept completes it.
 #[test]
-fn after_the_extra_round_an_open_correctness_major_goes_to_the_person() {
+fn accepting_with_a_protected_issue_open_asks_the_person_at_the_default_dial() {
     let h = Harness::new();
     let wf = h.open();
     push_reviews(&h, roombook_rounds());
@@ -1021,46 +1050,76 @@ fn after_the_extra_round_an_open_correctness_major_goes_to_the_person() {
         ),
     );
     settle_reply(&h, "revise", "Converging; one more round.");
+    settle_reply(&h, "accept", "One small page fix; good enough.");
     let s = start_from_chat(&wf);
     let id = s["workflow_id"].as_str().unwrap();
-    let task = pending_task(&wf, id);
-    assert_eq!(task["reason"], "RoundsExhausted");
-    assert_eq!(
-        settle_turns(&h).len(),
-        1,
-        "no turn when nothing but the person is allowed"
+    let turns = settle_turns(&h);
+    assert_eq!(turns.len(), 2);
+    assert!(
+        !turns[1].prompt.contains("\"revise\""),
+        "the extra round is spent"
     );
     let events = settled(&h);
     assert_eq!(events.len(), 2);
     assert_eq!(
-        (&events[1]["decision"], &events[1]["by"]),
-        (&json!("person"), &json!("rule"))
+        (
+            &events[1]["decision"],
+            &events[1]["action"],
+            &events[1]["action_level"],
+            &events[1]["needs_person"]
+        ),
+        (
+            &json!("accept"),
+            &json!("review.settle.accept_protected"),
+            &json!(90),
+            &json!(true)
+        )
     );
-    assert_eq!(
-        (&events[1]["accept_allowed"], &events[1]["revise_allowed"]),
-        (&json!(false), &json!(false))
+    let task = pending_task(&wf, id);
+    assert_eq!(task["kind"], "acceptance", "{task}");
+    assert!(
+        task["reason"]
+            .as_str()
+            .unwrap()
+            .contains("review.settle.accept_protected"),
+        "{task}"
     );
-    assert_eq!(events[1]["extra_rounds_used"], 1);
-
-    // The person's revision starts a new budget, extra round included.
-    h.agent.push(K::Review, review("approve", vec![]));
-    let r = respond(
-        &wf,
-        &task,
-        "request_revision",
-        json!({"feedback": "Go on."}),
-    );
+    let r = respond(&wf, &task, "accept", json!({}));
     common::assert_ended(&status(&wf, r["workflow"]["workflow_id"].as_str().unwrap()));
 }
 
-/// Majors outside security, safety and correctness may be accepted: the plan goes on to
-/// its acceptance gate and the issues stay on the stored review as follow-ups.
+/// At a dial of 90 or more the same accept goes ahead without the person.
 #[test]
-fn settle_accepts_when_only_unprotected_majors_remain() {
+fn a_high_dial_lets_the_settler_accept_with_a_protected_issue_open() {
     let h = Harness::new();
     let wf = h.open();
-    push_reviews(
+    set_dial(&wf, 95);
+    push_reviews(&h, roombook_rounds());
+    settle_reply(
         &h,
+        "accept",
+        "Both issues are edge cases the tests will catch.",
+    );
+    let s = start_from_chat(&wf);
+    common::assert_ended(&s);
+    let e = &settled(&h)[0];
+    assert_eq!(
+        (&e["action"], &e["needs_person"], &e["dial"]),
+        (
+            &json!("review.settle.accept_protected"),
+            &json!(false),
+            &json!(95)
+        )
+    );
+    assert_eq!(calls_of(&h, K::Plan).len(), 3, "no extra revision");
+}
+
+/// Majors outside the protected categories: `review.settle.accept_major` (60). Within the
+/// default dial it goes ahead, and the issues stay on the stored review as follow-ups. At a
+/// dial of 50 the acceptance gate asks the person.
+#[test]
+fn accepting_with_unprotected_majors_open_follows_the_dial() {
+    let rounds = || {
         (0..3)
             .map(|n| {
                 vec![issue_of(
@@ -1070,17 +1129,24 @@ fn settle_accepts_when_only_unprotected_majors_remain() {
                     "The spec page is not updated.",
                 )]
             })
-            .collect(),
-    );
+            .collect::<Vec<_>>()
+    };
+    let h = Harness::new();
+    let wf = h.open();
+    push_reviews(&h, rounds());
     settle_reply(&h, "accept", "Only documentation follow-ups remain.");
     let s = start_from_chat(&wf);
     common::assert_ended(&s);
     assert_eq!(calls_of(&h, K::Plan).len(), 3, "no extra revision");
-    assert!(settle_turns(&h)[0].prompt.contains("\"accept\""));
     let e = &settled(&h)[0];
     assert_eq!(
-        (&e["decision"], &e["accept_allowed"]),
-        (&json!("accept"), &json!(true))
+        (&e["decision"], &e["action"], &e["risk"], &e["needs_person"]),
+        (
+            &json!("accept"),
+            &json!("review.settle.accept_major"),
+            &json!("major"),
+            &json!(false)
+        )
     );
     let id = s["workflow_id"].as_str().unwrap();
     let last = reviews_of(&wf, id).pop().unwrap();
@@ -1089,6 +1155,81 @@ fn settle_accepts_when_only_unprotected_majors_remain() {
         "the review itself is kept as written"
     );
     assert_eq!(last["issues"][0]["id"], "DOCS_2");
+
+    let h = Harness::new();
+    let wf = h.open();
+    set_dial(&wf, 50);
+    push_reviews(&h, rounds());
+    settle_reply(&h, "accept", "Only documentation follow-ups remain.");
+    let s = start_from_chat(&wf);
+    let task = pending_task(&wf, s["workflow_id"].as_str().unwrap());
+    assert_eq!(task["kind"], "acceptance", "{task}");
+    assert_eq!(settled(&h)[0]["needs_person"], true);
+}
+
+/// A `safety` issue (the review contract's new category) is protected.
+#[test]
+fn a_safety_issue_is_protected() {
+    let h = Harness::new();
+    let wf = h.open();
+    push_reviews(
+        &h,
+        (0..3)
+            .map(|n| {
+                vec![issue_of(
+                    &format!("SAFE_{n}"),
+                    "major",
+                    "safety",
+                    "A failed move can leave two meetings in one room.",
+                )]
+            })
+            .collect(),
+    );
+    settle_reply(&h, "accept", "Good enough.");
+    let s = start_from_chat(&wf);
+    let e = &settled(&h)[0];
+    assert_eq!(
+        (&e["risk"], &e["action"], &e["needs_person"]),
+        (
+            &json!("protected"),
+            &json!("review.settle.accept_protected"),
+            &json!(true)
+        )
+    );
+    let task = pending_task(&wf, s["workflow_id"].as_str().unwrap());
+    assert_eq!(task["kind"], "acceptance");
+}
+
+/// Revise above the dial: the escalation card asks the person to allow the extra round.
+#[test]
+fn a_revise_above_the_dial_asks_the_person_first() {
+    let h = Harness::new();
+    let wf = h.open();
+    set_dial(&wf, 20);
+    push_reviews(&h, roombook_rounds());
+    settle_reply(&h, "revise", "Converging; one more round.");
+    let s = start_from_chat(&wf);
+    let task = past_early_gates(&wf, s["workflow_id"].as_str().unwrap());
+    assert_eq!(task["reason"], "RoundsExhausted", "{task}");
+    let summary = task["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("the Orchestrator chose one more revision round"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("Your automation level asks you first"),
+        "{summary}"
+    );
+    let e = &settled(&h)[0];
+    assert_eq!(
+        (&e["decision"], &e["needs_person"], &e["action_level"]),
+        (&json!("revise"), &json!(true), &json!(30))
+    );
+    assert_eq!(
+        calls_of(&h, K::Plan).len(),
+        3,
+        "no revision without the person"
+    );
 }
 
 /// The Orchestrator may hand it to the person; its reason is on the escalation card.
@@ -1107,38 +1248,25 @@ fn settle_hands_the_plan_to_the_person_with_its_reason() {
     assert_eq!(task["reason"], "RoundsExhausted");
     let summary = task["summary"].as_str().unwrap();
     assert!(
+        summary.contains("the Orchestrator handed it to you"),
+        "{summary}"
+    );
+    assert!(
         summary.contains("disagree on the clock-change rule"),
         "{summary}"
     );
     assert_eq!(calls_of(&h, K::Plan).len(), 3);
     let e = &settled(&h)[0];
     assert_eq!(
-        (&e["decision"], &e["by"]),
-        (&json!("person"), &json!("orchestrator"))
+        (&e["decision"], &e["decided_by"], &e["action"]),
+        (&json!("person"), &json!("orchestrator"), &Value::Null)
     );
 }
 
-/// Accept with a correctness major open is refused: the person decides.
+/// Code decided: a revise once the extra round is spent, or an unreadable answer, goes to
+/// the person by rule, with the rule's message on the card instead of the model's words.
 #[test]
-fn an_accept_with_a_protected_blocker_open_is_refused() {
-    let h = Harness::new();
-    let wf = h.open();
-    push_reviews(&h, roombook_rounds());
-    settle_reply(&h, "accept", "Good enough.");
-    let s = start_from_chat(&wf);
-    let task = pending_task(&wf, s["workflow_id"].as_str().unwrap());
-    assert_eq!(task["reason"], "RoundsExhausted");
-    let e = &settled(&h)[0];
-    assert_eq!(
-        (&e["decision"], &e["accept_refused"], &e["accept_allowed"]),
-        (&json!("person"), &json!(true), &json!(false))
-    );
-}
-
-/// After the extra round only accept or the person remain: another "revise" is not allowed,
-/// and an unreadable answer is the person's too.
-#[test]
-fn the_extra_round_is_granted_once_and_unreadable_answers_go_to_the_person() {
+fn refused_and_unreadable_answers_go_to_the_person_by_rule() {
     let h = Harness::new();
     let wf = h.open();
     push_reviews(
@@ -1155,22 +1283,26 @@ fn the_extra_round_is_granted_once_and_unreadable_answers_go_to_the_person() {
             .collect(),
     );
     settle_reply(&h, "revise", "One more round.");
-    settle_reply(&h, "revise", "And another.");
+    settle_reply(&h, "revise", "Looks complete and ready to ship.");
     let s = start_from_chat(&wf);
     let task = pending_task(&wf, s["workflow_id"].as_str().unwrap());
     assert_eq!(task["reason"], "RoundsExhausted");
-    assert_eq!(calls_of(&h, K::Plan).len(), 4, "exactly one extra revision");
-    let turns = settle_turns(&h);
-    assert_eq!(turns.len(), 2);
+    let summary = task["summary"].as_str().unwrap();
     assert!(
-        !turns[1].prompt.contains("\"revise\""),
-        "{}",
-        turns[1].prompt
+        summary.contains("No more revision rounds are allowed."),
+        "{summary}"
     );
+    assert!(!summary.contains("ready to ship"), "{summary}");
+    assert!(!summary.contains("handed it to you"), "{summary}");
+    assert_eq!(calls_of(&h, K::Plan).len(), 4, "exactly one extra revision");
     let events = settled(&h);
     assert_eq!(
-        (&events[1]["decision"], &events[1]["invalid_answer"]),
-        (&json!("person"), &json!(true))
+        (
+            &events[1]["decision"],
+            &events[1]["decided_by"],
+            &events[1]["invalid_answer"]
+        ),
+        (&json!("person"), &json!("rule"), &json!(true))
     );
 
     // No scripted answer at all: the reply is not a decision.
@@ -1180,7 +1312,11 @@ fn the_extra_round_is_granted_once_and_unreadable_answers_go_to_the_person() {
     let s = start_from_chat(&wf);
     let task = pending_task(&wf, s["workflow_id"].as_str().unwrap());
     assert_eq!(task["reason"], "RoundsExhausted");
-    assert_eq!(settled(&h)[0]["invalid_answer"], true);
+    assert!(task["summary"]
+        .as_str()
+        .unwrap()
+        .contains("The settle answer could not be read."));
+    assert_eq!(settled(&h)[0]["decided_by"], "rule");
 }
 
 /// CI check: every built-in stage with a review cap says who settles it when its rounds run
@@ -1194,13 +1330,13 @@ fn every_stage_with_a_review_cap_declares_its_settler() {
             if let StageDef::Lifecycle { spec, .. } = stage {
                 if spec.reviewers > 0 {
                     capped += 1;
-                    assert!(
-                        spec.settle.is_some(),
-                        "{} stage {} has a review cap but no settle declaration",
-                        def.id,
-                        spec.stage_id
-                    );
                 }
+                assert!(
+                    spec.settle_declared(),
+                    "{} stage {} has a review cap but no settle declaration",
+                    def.id,
+                    spec.stage_id
+                );
             }
         }
     }
