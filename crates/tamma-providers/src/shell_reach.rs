@@ -29,7 +29,7 @@
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
-use crate::env_access::landing;
+use crate::env_access::{landing, landing_checked};
 
 /// What a command does with Tamma's data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1123,6 +1123,26 @@ pub(crate) fn passes_proc(p: &Path) -> bool {
     false
 }
 
+/// On Windows, a `/`-rooted path that is not a drive path (`c:/x`, Git Bash's `/c/x`) is in
+/// MSYS's own tree, where `.` and `..` reach its mounts (`/./c`, `/tmp/../cygdrive/c`). True
+/// for such a path with a `.` or `..` part: not followed.
+pub(crate) fn msys_dots(text: &str) -> bool {
+    text.starts_with('/')
+        && !text.starts_with("//")
+        && text.split('/').any(|s| s == "." || s == "..")
+}
+
+/// On Windows, a `/`-rooted folder in MSYS's own tree (`/`, `/tmp`), not a drive (`/c/x`) or a
+/// `/cygdrive` path: what is relative to it can't be told from here.
+fn msys_folder(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix('/') else {
+        return false;
+    };
+    let r = rest.as_bytes();
+    let drive = !r.is_empty() && r[0].is_ascii_alphabetic() && (r.len() == 1 || r[1] == b'/');
+    !text.starts_with("//") && !drive && cygdrive(text).is_none()
+}
+
 fn is_drive_name(n: &std::ffi::OsStr) -> bool {
     let b = n.as_encoded_bytes();
     b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
@@ -1186,6 +1206,12 @@ struct Walk<'a> {
 impl Walk<'_> {
     fn raise(&mut self, r: Reach) {
         self.reach = self.reach.max(r);
+    }
+
+    /// The command's folder is no longer known: a person decides.
+    fn go_lost(&mut self) {
+        self.lost = true;
+        self.raise(Reach::Ask);
     }
 
     fn under(&self, p: &Path) -> bool {
@@ -1379,6 +1405,9 @@ impl Walk<'_> {
                 Some(None) => return None,
                 None => {}
             }
+            if msys_dots(&unliteral(&text)) {
+                return None;
+            }
         }
         let (fixed, wild) = match text.find(['*', '?', '[']) {
             Some(at) => {
@@ -1415,7 +1444,8 @@ impl Walk<'_> {
         {
             return None;
         }
-        Some(bases.iter().map(|b| (lexical(b), wild.clone())).collect())
+        // Unfolded: `..` is resolved only after the links before it ([`Self::check`]).
+        Some(bases.into_iter().map(|b| (b, wild.clone())).collect())
     }
 
     /// True when a wildcard after `fixed` can name the state root or something in it.
@@ -1454,22 +1484,28 @@ impl Walk<'_> {
     /// Refuses a path in the data (as written, or where its links lead), a wildcard that can
     /// match into it, or a walk from a folder that holds it.
     fn check(&mut self, path: &Path, wild: &[String], walker: bool) {
-        if let Some(first) = wild.first() {
-            // A wildcard at a root may match `/proc` or Git Bash's `/cygdrive` (and, on
-            // Windows, a drive mount such as `/c`): not followed.
-            let special = ["proc", "cygdrive"]
-                .iter()
-                .any(|n| glob_match(first, n, self.windows));
-            if is_root(path) && (special || self.windows) {
-                self.raise(Reach::Ask);
-            }
-            // Windows short names (`TAMMA~1`) are not matched here.
-            if self.windows && wild.iter().any(|w| w.contains('~')) && self.holds(path) {
-                self.raise(Reach::Ask);
-            }
+        // As written (`..` folded) and where its links lead (`..` taken after each link).
+        let (real, odd) = landing_checked(path);
+        if odd {
+            self.raise(Reach::Ask);
         }
-        let real = landing(path);
-        for p in [path, real.as_path()] {
+        let written = lexical(path);
+        for p in [written.as_path(), real.as_path()] {
+            if let Some(first) = wild.first() {
+                // A wildcard at a root may match `/proc` or Git Bash's `/cygdrive` (and, on
+                // Windows, a drive mount such as `/c`): not followed.
+                let special = ["proc", "cygdrive"]
+                    .iter()
+                    .any(|n| glob_match(first, n, self.windows));
+                if is_root(p) && (special || self.windows) {
+                    self.raise(Reach::Ask);
+                }
+                // Windows matches a wildcard against short names too (`TAMMA~1` for
+                // `.tamma`): any wildcard under a folder that holds the data is not followed.
+                if self.windows && self.holds(p) {
+                    self.raise(Reach::Ask);
+                }
+            }
             if self.under(p) || self.wild_reaches(p, wild) || (walker && self.holds(p)) {
                 self.raise(Reach::Refuse);
             }
@@ -1660,7 +1696,7 @@ impl Walk<'_> {
                 let target = args.iter().find(|a| !a.starts_with('-'));
                 let Some(target) = target else {
                     if args.iter().any(|a| a == "-") {
-                        self.lost = true;
+                        self.go_lost();
                     } else if let Some(h) = self.fence.home {
                         self.cwds.push(h.to_path_buf());
                     }
@@ -1670,9 +1706,15 @@ impl Walk<'_> {
                     && !drive_path(target);
                 if self.cdpath && bare {
                     // `CDPATH` may send a bare name anywhere.
-                    self.lost = true;
+                    self.go_lost();
                 }
-                match self.expand(target).map(|v| {
+                let values = self.expand(target);
+                // On Windows, `/` and `/tmp` are MSYS's own folders: what is relative to
+                // them (`c/…`, `../c/…`) can't be told from here.
+                if self.windows && values.iter().flatten().any(|v| msys_folder(&unliteral(v))) {
+                    self.go_lost();
+                }
+                match values.map(|v| {
                     v.iter()
                         .filter_map(|t| self.places(t))
                         .flatten()
@@ -1682,23 +1724,43 @@ impl Walk<'_> {
                         for (p, wild) in places {
                             self.check(&p, &wild, false);
                             if wild.is_empty() {
+                                let p = lexical(&p);
                                 let real = landing(&p);
                                 if real != p {
                                     self.cwds.push(real);
                                 }
                                 self.cwds.push(p);
                             } else {
-                                self.lost = true;
+                                self.go_lost();
                             }
                         }
                     }
-                    _ => self.lost = true,
+                    _ => self.go_lost(),
                 }
                 return;
             }
             "popd" => {
-                self.lost = true;
+                self.go_lost();
                 return;
+            }
+            // A link made here may be followed by a later path in the same command before
+            // anything can check it: not followed.
+            "ln" | "link" | "mklink" | "junction" => return self.unfollowed(args),
+            "cp" | "gcp"
+                if args.iter().any(|a| {
+                    matches!(a.as_str(), "--link" | "--symbolic-link")
+                        || (a.starts_with('-') && !a.starts_with("--") && a.contains(['l', 's']))
+                }) =>
+            {
+                return self.unfollowed(args);
+            }
+            "new-item" | "ni"
+                if args.iter().any(|a| {
+                    let a = a.to_ascii_lowercase();
+                    a.contains("link") || a.contains("junction")
+                }) =>
+            {
+                return self.unfollowed(args);
             }
             "unset" => {
                 for a in args {
@@ -1736,6 +1798,11 @@ impl Walk<'_> {
             "grep" | "egrep" | "fgrep" | "zgrep" | "ls" | "dir" | "get-childitem" | "gci" => walker,
             _ => false,
         };
+        // A listing of a folder Tamma lost track of.
+        let lists = matches!(program.as_str(), "ls" | "dir" | "get-childitem" | "gci");
+        if lists && self.lost && args.iter().all(|a| a.starts_with('-')) {
+            self.raise(Reach::Ask);
+        }
         if walks_here && search_paths(&program, args).is_none() {
             if self.lost || self.cwds.is_empty() {
                 self.raise(Reach::Ask);
@@ -2280,6 +2347,88 @@ mod tests {
         }
     }
 
+    /// The second Windows re-check's findings that main already had (Neon's commands): each
+    /// asks or is refused.
+    #[test]
+    fn path_aliases_never_pass() {
+        // M5: a `cd` Tamma can't follow, then a listing.
+        for cmd in [
+            "cd /proc/self/cwd/../.. && ls",
+            "cd /proc/self/root/home/u/.tamma && ls",
+            "cd \"$X\" && ls",
+            "cd - && ls",
+        ] {
+            assert!(check(cmd, WT) >= Reach::Ask, "{cmd}");
+        }
+        // H1: a link made in the same command, then a path through it.
+        for cmd in [
+            "ln -s ../../.. src/l && cat src/l/x/../tamma.db",
+            "cp -s ../.. src/l && cat src/l/../x",
+            "New-Item -ItemType SymbolicLink -Path l -Target .. ; cat l/../x",
+        ] {
+            assert!(check(cmd, WT) >= Reach::Ask, "{cmd}");
+        }
+        for cmd in ["cd src && ls", "cp a.txt b.txt", "cp -r src out", "ls -la"] {
+            assert_eq!(check(cmd, WT), Reach::Clear, "{cmd}");
+        }
+
+        let roots = vec![PathBuf::from("c:/users/x/.tamma")];
+        let own = vec![PathBuf::from("c:/users/x/.tamma/worktrees/r1")];
+        let home = PathBuf::from("c:/users/x");
+        let fence = Fence {
+            roots: &roots,
+            own: &own,
+            home: Some(&home),
+            tmp: None,
+        };
+        let wt = Path::new("c:/users/x/.tamma/worktrees/r1");
+        let both = |c: &str| {
+            [
+                reach(c, Some(wt), &fence, true, true),
+                reach(c, Some(wt), &fence, true, false),
+            ]
+        };
+        for c in [
+            // H3: MSYS's own tree reaches its drive mounts through `.`, `..` and `cd /`.
+            "cat /./c/users/x/.tamma/tamma.db",
+            "cat /tmp/../c/users/x/.tamma/tamma.db",
+            "cat /./cygdrive/c/users/x/.tamma/tamma.db",
+            "cat /tmp/../cygdrive/c/users/x/.tamma/tamma.db",
+            "cd / && cat c/users/x/.tamma/tamma.db",
+            "cd / && cat cygdrive/c/users/x/.tamma/tamma.db",
+            "cd /tmp && cat ../c/users/x/.tamma/tamma.db",
+            // H4: Windows matches wildcards against short names (`TAMMA~1`) too.
+            r"Get-Content C:\users\x\TAMMA*\tamma.db",
+            r"Get-Content C:\users\x\T*\tamma.db",
+            r"Get-Content C:\users\x\???????\tamma.db",
+        ] {
+            for r in both(c) {
+                assert!(r >= Reach::Ask, "{c}");
+            }
+        }
+        // Drive paths and wildcards away from the data stay plain.
+        for c in [
+            "cat /c/users/x/.tamma/worktrees/r1/src/a.rs",
+            "cd /c/users/x/.tamma/worktrees/r1 && cat src/a.rs",
+            "ls src/*.rs",
+        ] {
+            assert_eq!(both(c), [Reach::Clear; 2], "{c}");
+        }
+    }
+
+    /// Linux's `/dev/fd` is a link to `/proc/self/fd`: a path through it lands in another
+    /// process's folders.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dev_fd_goes_through_proc() {
+        for cmd in [
+            "cat /dev/fd/../cwd/../../tamma.db",
+            "cat /dev/fd/../root/home/u/.tamma/tamma.db",
+        ] {
+            assert!(check(cmd, WT) >= Reach::Ask, "{cmd}");
+        }
+    }
+
     #[test]
     fn msys_drive_aliases() {
         for (text, drive) in [
@@ -2323,6 +2472,18 @@ mod tests {
         }
         for p in ["proc/x", "/a/proc", "/procx", "c:/a/proc", "/é/proc"] {
             assert!(!passes_proc(Path::new(p)), "{p}");
+        }
+        for text in ["/./c/x", "/tmp/../c", "/c/x/..", "/."] {
+            assert!(msys_dots(text), "{text}");
+        }
+        for text in ["/c/x", "c:/x/../y", "//./c:/x", "src/../x", "/a.b/c"] {
+            assert!(!msys_dots(text), "{text}");
+        }
+        for text in ["/", "/tmp", "/usr/bin", "/ab"] {
+            assert!(msys_folder(text), "{text}");
+        }
+        for text in ["/c", "/c/x", "/cygdrive/c", "//server", "c:/x", "src"] {
+            assert!(!msys_folder(text), "{text}");
         }
     }
 

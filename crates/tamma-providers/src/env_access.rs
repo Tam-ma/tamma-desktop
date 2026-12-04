@@ -161,24 +161,37 @@ fn lexical(p: &Path) -> PathBuf {
 /// Where `p` really lands: symlinks followed as far as the path exists. Each part is
 /// resolved in order, so `..` after a symlink leaves the symlink's target, not its folder.
 pub(crate) fn landing(p: &Path) -> PathBuf {
+    landing_checked(p).0
+}
+
+/// [`landing`], and whether the way there can't be trusted: a step that resolves through
+/// `/proc` (its links name another process's folders, and `/dev/fd` is one on Linux), or a
+/// `..` right after a link (a person decides rather than this reading modelling it).
+pub(crate) fn landing_checked(p: &Path) -> (PathBuf, bool) {
     let mut cur = PathBuf::new();
+    // For each part still on the path: was it a link?
+    let mut links: Vec<bool> = Vec::new();
+    let mut odd = false;
     for c in p.components() {
         match c {
             Component::Prefix(_) | Component::RootDir => cur.push(c),
             Component::CurDir => {}
             // `cur` is already resolved where it exists, so its parent is the real one.
             Component::ParentDir => {
+                odd |= links.pop() == Some(true);
                 cur.pop();
             }
             Component::Normal(name) => {
                 cur.push(name);
+                links.push(std::fs::symlink_metadata(&cur).is_ok_and(|m| m.is_symlink()));
                 if let Ok(real) = tamma_core::paths::canonicalize(&cur) {
                     cur = real;
                 }
+                odd |= shell_reach::passes_proc(&cur);
             }
         }
     }
-    cur
+    (cur, odd)
 }
 
 pub(crate) fn home() -> Option<PathBuf> {
@@ -475,10 +488,11 @@ pub(crate) fn state_root_reach(
                 }
             }
         };
-        if shell_reach::passes_proc(&p) || shell_reach::passes_proc(&p.join(wild)) {
+        let (real, odd) = landing_checked(&p);
+        if odd || shell_reach::passes_proc(&p) || shell_reach::passes_proc(&p.join(wild)) {
             asks.set(true);
         }
-        let targets = [fold(&lexical(&p)), fold(&landing(&p))];
+        let targets = [fold(&lexical(&p)), fold(&real)];
         if targets.iter().any(|t| labels.contains(t)) {
             return true;
         }
@@ -544,6 +558,9 @@ fn tool_path(raw: &str, windows: bool, base: Option<&Path>) -> Option<Vec<String
         Some(Some(drive)) => s = drive,
         Some(None) => return None,
         None => {}
+    }
+    if shell_reach::msys_dots(&s) {
+        return None;
     }
     let b = s.as_bytes();
     if drive_path(&s) || (b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':') {
@@ -1185,6 +1202,10 @@ mod tests {
             assert_eq!(tool_path(odd, true, Some(base)), None, "{odd}");
         }
         assert_eq!(tool_path(r"\home\x", true, None), None);
+        // MSYS's own tree reaches its mounts through `.` and `..`.
+        for odd in ["/./c/users/x", "/tmp/../cygdrive/c/x", r"\tmp\..\c\x"] {
+            assert_eq!(tool_path(odd, true, Some(base)), None, "{odd}");
+        }
         // MSYS folds `..` before the mount: `/proc/cygdrive/c/../..` is `/proc`.
         for climbs in [
             "/proc/cygdrive/c/../../self/cwd/../../tamma.db",
@@ -1193,6 +1214,35 @@ mod tests {
             assert_eq!(tool_path(climbs, true, Some(base)), None, "{climbs}");
         }
         assert_eq!(tool_path(r"\\?\x", false, None), one(r"\\?\x"));
+    }
+
+    /// A link in the worktree, then `..`: the path is taken after the link, and a person
+    /// decides (Neon's `cat src/sub/link/../../tamma.db`, shell and tools).
+    #[cfg(unix)]
+    #[test]
+    fn dot_dot_after_a_link_is_not_folded_first() {
+        let r = run("run-link-dots");
+        let sub = r.wt.join("src/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::os::unix::fs::symlink("../..", sub.join("link")).unwrap();
+        let p100 = policy_for(&r, 100);
+        for q in [
+            shell("cat src/sub/link/../../tamma.db"),
+            read(&r.wt.join("src/sub/link/../../tamma.db")),
+        ] {
+            assert!(!p100.allows(Some(&r.wt), &q), "{:?}", q.input);
+        }
+        assert!(p100.refused(Some(&r.wt), &shell("cat src/sub/link/../../tamma.db")));
+    }
+
+    /// Linux's `/dev/fd` is a link to `/proc/self/fd`: a tool path through it asks.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_tool_path_through_dev_fd_asks() {
+        let r = run("run-dev-fd");
+        let p100 = policy_for(&r, 100);
+        let q = read(Path::new("/dev/fd/../cwd/../../tamma.db"));
+        assert!(!p100.allows(Some(&r.wt), &q));
     }
 
     /// A device-prefixed path is split at its drive's `:` like any word; its drive path is
