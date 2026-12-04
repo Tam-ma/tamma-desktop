@@ -293,10 +293,19 @@ jobs:
       # Every target that does not build on Windows, in one pass.
       - name: Build all tests
         run: cargo check --locked --workspace --all-targets --keep-going
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      # One process per test with a time limit (see .config/nextest.toml): a test that hangs
+      # fails by itself and the rest of the suite still runs.
       - name: Test
         env:
           TAMMA_REQUIRE_HEADLESS_CHROME: "1"
-        run: cargo test --locked --workspace --no-fail-fast
+        run: cargo nextest run --locked --workspace --profile ci
+      # nextest does not run doc tests.
+      - name: Doc tests
+        if: success() || failure()
+        run: cargo test --locked --workspace --doc
 
   # apps/desktop/src-tauri is its own Cargo project (not a workspace member).
   # Two static jobs (not a matrix) so the Windows check is always created and
