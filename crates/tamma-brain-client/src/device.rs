@@ -713,16 +713,26 @@ pub fn unverified_seat_tier(bearer: &str) -> Option<crate::protocol::SeatTier> {
     crate::protocol::SeatTier::parse(v.get("seat_tier")?.as_str()?)
 }
 
-/// Reads the **unverified** `tamma_ai_enabled` claim from a compact JWT, for display and
-/// local gating only (the Brain verifies the real entitlement on every request).
+/// Reads the **unverified** `tamma_ai_enabled` claim from a compact 3-segment JWT, for display
+/// and local gating only (the Brain verifies the real entitlement on every request).
+///
+/// Returns `Some(false)` (fail closed) if the `tamma_ai_enabled` key is present with a
+/// non-boolean value, and `None` when the token is not a 3-segment JWT or omits the claim.
 pub fn unverified_tamma_ai_enabled(bearer: &str) -> Option<bool> {
-    let payload = bearer.split('.').nth(1)?;
-    if payload.len() > MAX_BEARER_CHARS {
+    let mut parts = bearer.split('.');
+    let (Some(header), Some(payload), Some(sig), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    if header.is_empty() || payload.is_empty() || sig.is_empty() || payload.len() > MAX_BEARER_CHARS
+    {
         return None;
     }
     let bytes = Zeroizing::new(b64d(payload)?);
     let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    v.get("tamma_ai_enabled")?.as_bool()
+    v.get("tamma_ai_enabled")
+        .map(|val| val.as_bool().unwrap_or(false))
 }
 
 /// Validates a display-only account email string (non-empty, bounded, no control/whitespace).
@@ -1124,7 +1134,7 @@ mod tests {
     }
 
     #[test]
-    fn unverified_tamma_ai_enabled_reads_boolean_claim_only() {
+    fn unverified_tamma_ai_enabled_reads_boolean_claim_and_fails_closed() {
         let jwt = |body: &str| ["h.", &b64e(body.as_bytes()), ".s"].concat();
         assert_eq!(
             unverified_tamma_ai_enabled(&jwt(r#"{"seat_tier":"free","tamma_ai_enabled":true}"#)),
@@ -1138,10 +1148,30 @@ mod tests {
             unverified_tamma_ai_enabled(&jwt(r#"{"seat_tier":"free"}"#)),
             None
         );
-        assert_eq!(
-            unverified_tamma_ai_enabled(&jwt(r#"{"tamma_ai_enabled":"true"}"#)),
-            None
-        );
-        assert_eq!(unverified_tamma_ai_enabled("not-a-jwt"), None);
+        // Non-boolean claim values fail closed instead of falling back to `seat_tier != Free`.
+        for non_bool in [
+            r#"{"seat_tier":"pro","tamma_ai_enabled":"true"}"#,
+            r#"{"seat_tier":"pro","tamma_ai_enabled":1}"#,
+            r#"{"seat_tier":"pro","tamma_ai_enabled":null}"#,
+            r#"{"seat_tier":"pro","tamma_ai_enabled":{}}"#,
+        ] {
+            assert_eq!(
+                unverified_tamma_ai_enabled(&jwt(non_bool)),
+                Some(false),
+                "{non_bool}"
+            );
+        }
+        // Only exact 3-segment JWTs with non-empty parts are accepted.
+        let payload = b64e(br#"{"seat_tier":"free","tamma_ai_enabled":true}"#);
+        for malformed in [
+            "not-a-jwt".to_owned(),
+            format!("h.{payload}"),
+            format!("h.{payload}.s.extra"),
+            format!(".{payload}.s"),
+            format!("h.{payload}."),
+            "h..s".to_owned(),
+        ] {
+            assert_eq!(unverified_tamma_ai_enabled(&malformed), None, "{malformed}");
+        }
     }
 }

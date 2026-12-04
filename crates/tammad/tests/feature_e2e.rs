@@ -409,7 +409,9 @@ async fn pipeline(command: &'static str, card: bool) {
 async fn cloud_issue_to_pr_merges_verified_change_without_uploading_content() {
     use tamma_brain_client::mock::MockBrain;
     const MARKER: &str = "PRIVATE-BRIEF-CODE-OUTPUT";
-    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    let mock = MockBrain::start("h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", MARKER)
+        .await
+        .unwrap();
     // Successful path through the reference issue-to-pr directives, including the v1.0
     // diff and PR requests which follow the reviewer in the same step.
     let stages = serde_json::from_str(include_str!("fixtures/issue-to-pr.json")).unwrap();
@@ -446,7 +448,7 @@ async fn cloud_issue_to_pr_merges_verified_change_without_uploading_content() {
     call(
         &mut c,
         "brain.auth.set_session",
-        json!({"seat_jwt":"h.e30.s","auto_register_device":true}),
+        json!({"seat_jwt":"h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s","auto_register_device":true}),
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
@@ -505,7 +507,9 @@ async fn cloud_issue_to_pr_merges_verified_change_without_uploading_content() {
 async fn cloud_delivery_runs_the_done_checks_first_and_delivers_nothing_when_they_fail() {
     use tamma_brain_client::mock::MockBrain;
     const MARKER: &str = "CLOUD-PREMERGE-MARKER";
-    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    let mock = MockBrain::start("h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", MARKER)
+        .await
+        .unwrap();
     let stages = serde_json::from_str(include_str!("fixtures/issue-to-pr.json")).unwrap();
     mock.set_playbook("issue-to-pr", stages, MARKER);
     let home = Home::new();
@@ -548,7 +552,7 @@ async fn cloud_delivery_runs_the_done_checks_first_and_delivers_nothing_when_the
     call(
         &mut c,
         "brain.auth.set_session",
-        json!({"seat_jwt":"h.e30.s","auto_register_device":true}),
+        json!({"seat_jwt":"h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s","auto_register_device":true}),
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
@@ -607,7 +611,9 @@ async fn cloud_delivery_runs_the_done_checks_first_and_delivers_nothing_when_the
 async fn cloud_run_approved_with(issue: Value) -> (Value, Vec<Value>) {
     use tamma_brain_client::mock::MockBrain;
     const MARKER: &str = "CLOUD-REVIEW-ISSUES-MARKER";
-    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    let mock = MockBrain::start("h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", MARKER)
+        .await
+        .unwrap();
     let stages = serde_json::from_str(include_str!("fixtures/issue-to-pr.json")).unwrap();
     mock.set_playbook("issue-to-pr", stages, MARKER);
     let home = Home::new();
@@ -642,7 +648,7 @@ async fn cloud_run_approved_with(issue: Value) -> (Value, Vec<Value>) {
     call(
         &mut c,
         "brain.auth.set_session",
-        json!({"seat_jwt":"h.e30.s","auto_register_device":true}),
+        json!({"seat_jwt":"h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s","auto_register_device":true}),
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
@@ -832,7 +838,9 @@ fn attach_origin_and_push_base_commit(
 async fn cloud_sync_moves_head_reruns_verify_and_reports_changed_bool() {
     use tamma_brain_client::mock::MockBrain;
     const MARKER: &str = "SYNC-MOVED-MARKER";
-    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    let mock = MockBrain::start("h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", MARKER)
+        .await
+        .unwrap();
     mock.set_playbook("issue-to-pr", sync_playbook(false), MARKER);
     let home = Home::new();
     let verify = "const fs = require('fs');
@@ -863,7 +871,7 @@ async fn cloud_sync_moves_head_reruns_verify_and_reports_changed_bool() {
     call(
         &mut c,
         "brain.auth.set_session",
-        json!({"seat_jwt":"h.e30.s","auto_register_device":true}),
+        json!({"seat_jwt":"h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s","auto_register_device":true}),
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
@@ -935,7 +943,9 @@ async fn cloud_sync_moves_head_reruns_verify_and_reports_changed_bool() {
 async fn cloud_sync_already_up_to_date_sends_changed_false_and_continues() {
     use tamma_brain_client::mock::MockBrain;
     const MARKER: &str = "SYNC-UPTODATE-MARKER";
-    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    let mock = MockBrain::start("h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", MARKER)
+        .await
+        .unwrap();
     mock.set_playbook("issue-to-pr", sync_playbook(true), MARKER);
     let home = Home::new();
     let verify = "const fs = require('fs');
@@ -965,7 +975,7 @@ async fn cloud_sync_already_up_to_date_sends_changed_false_and_continues() {
     call(
         &mut c,
         "brain.auth.set_session",
-        json!({"seat_jwt":"h.e30.s","auto_register_device":true}),
+        json!({"seat_jwt":"h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s","auto_register_device":true}),
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
@@ -1017,7 +1027,9 @@ async fn cloud_sync_already_up_to_date_sends_changed_false_and_continues() {
 async fn cloud_sync_conflict_aborts_merge_leaves_worktree_clean_and_reports_blocked() {
     use tamma_brain_client::mock::MockBrain;
     const MARKER: &str = "SYNC-CONFLICT-BRANCH";
-    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    let mock = MockBrain::start("h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", MARKER)
+        .await
+        .unwrap();
     mock.set_playbook("issue-to-pr", sync_playbook(false), MARKER);
     let home = Home::new();
     let verify = "const fs = require('fs');
@@ -1048,7 +1060,7 @@ async fn cloud_sync_conflict_aborts_merge_leaves_worktree_clean_and_reports_bloc
     call(
         &mut c,
         "brain.auth.set_session",
-        json!({"seat_jwt":"h.e30.s","auto_register_device":true}),
+        json!({"seat_jwt":"h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s","auto_register_device":true}),
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
@@ -1135,7 +1147,9 @@ async fn cloud_sync_then_repair_review_diff_covers_only_run_changes() {
     use tamma_brain_client::mock::MockBrain;
     const MARKER: &str = "SYNC-REPAIR-MARKER";
     const UPSTREAM_MARKER: &str = "UPSTREAM-ONLY-DIFF-LINE";
-    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    let mock = MockBrain::start("h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", MARKER)
+        .await
+        .unwrap();
     mock.set_playbook("issue-to-pr", sync_playbook(false), MARKER);
     let home = Home::new();
     // Passes before sync (when upstream-only.txt is absent), fails after sync until repair updates
@@ -1170,7 +1184,7 @@ async fn cloud_sync_then_repair_review_diff_covers_only_run_changes() {
     call(
         &mut c,
         "brain.auth.set_session",
-        json!({"seat_jwt":"h.e30.s","auto_register_device":true}),
+        json!({"seat_jwt":"h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s","auto_register_device":true}),
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
@@ -1273,7 +1287,7 @@ async fn cloud_run_guarded(
     call(
         &mut c,
         "brain.auth.set_session",
-        json!({"seat_jwt":"h.e30.s","auto_register_device":true}),
+        json!({"seat_jwt":"h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s","auto_register_device":true}),
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
@@ -1313,7 +1327,9 @@ async fn cloud_commit_never_commits_a_secret_and_brain_reads_blocked_secret() {
     use tamma_brain_client::mock::MockBrain;
     const MARKER: &str = "GUARDED-COMMIT-MARKER";
     const CANARY: &str = "canary-name-secret.env";
-    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    let mock = MockBrain::start("h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", MARKER)
+        .await
+        .unwrap();
     mock.set_playbook("issue-to-pr", sync_playbook(true), MARKER);
     let home = Home::new();
     let verify = "require('node:assert/strict').ok(true);";
@@ -1359,7 +1375,9 @@ async fn cloud_sync_never_merges_a_secret_from_the_base_and_brain_reads_blocked_
     use tamma_brain_client::mock::MockBrain;
     const MARKER: &str = "GUARDED-SYNC-MARKER";
     const CANARY: &str = ".env.production";
-    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    let mock = MockBrain::start("h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", MARKER)
+        .await
+        .unwrap();
     mock.set_playbook("issue-to-pr", sync_playbook(true), MARKER);
     let home = Home::new();
     let verify = "require('node:assert/strict').ok(true);";

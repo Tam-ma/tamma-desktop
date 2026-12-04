@@ -674,23 +674,6 @@ impl BrainService {
         Ok(json!({"accepted": true}))
     }
 
-    /// `brain.workflow_consent`, then, when Tamma AI is on, signed in, entitled and this device
-    /// is not registered for the route it now takes, registers it there (best effort, as sign-in
-    /// and [`Self::configure_and_register`] do: a failure is reported as `auto_register_error`
-    /// without failing consent).
-    pub async fn accept_workflow_consent_and_register(&self) -> BrainResult<Value> {
-        let mut out = self.accept_workflow_consent()?;
-        let s = self.store.settings()?;
-        if s.tamma_ai_enabled && self.signed_in() && self.entitled() && Self::needs_registration(&s)
-        {
-            match self.register_device(RegisterParams::default()).await {
-                Ok(_) => out["device_registered"] = json!(true),
-                Err(e) => out["auto_register_error"] = json!(e.stable_code()),
-            }
-        }
-        Ok(out)
-    }
-
     pub fn planning_enabled(&self) -> BrainResult<bool> {
         Ok(self.store.settings()?.tamma_ai_enabled)
     }
@@ -791,17 +774,16 @@ impl BrainService {
         self.status()
     }
 
-    /// `brain.configure`, then, when the engine was set or Tamma AI was just turned on and this
+    /// `brain.configure`, then, when the engine was set or Tamma AI was requested on and this
     /// device is not registered for the route it now takes, registers it there (best effort, as
     /// sign-in does: a failure is reported as `auto_register_error`). Only with Tamma AI on,
     /// signed in, entitled and the notice accepted, so nothing is sent otherwise.
     pub async fn configure_and_register(&self, p: ConfigureParams) -> BrainResult<Value> {
-        let was_enabled = self.store.settings()?.tamma_ai_enabled;
         let engine_set = p.engine.is_some();
+        let enable_requested = p.tamma_ai_enabled == Some(true);
         let mut out = self.configure(p)?;
         let s = self.store.settings()?;
-        let enabled_just_turned_on = !was_enabled && s.tamma_ai_enabled;
-        if (engine_set || enabled_just_turned_on)
+        if (engine_set || enable_requested)
             && s.tamma_ai_enabled
             && self.signed_in()
             && self.entitled()
@@ -1177,7 +1159,7 @@ impl BrainService {
         let auto = p.auto_register_device.unwrap_or(false);
         drop(p);
         let mut out = self.status()?;
-        if auto && self.store.settings()?.tamma_ai_enabled {
+        if auto && self.store.settings()?.tamma_ai_enabled && self.entitled() {
             match self.register_device(RegisterParams::default()).await {
                 Ok(_) => out = self.status()?,
                 Err(BrainClientError::ConsentRequired) => {}
@@ -1296,7 +1278,10 @@ impl BrainService {
             "test seat enrolled on this device"
         );
         let mut out = self.status()?;
-        if seat.tamma_ai_enabled && self.store.settings()?.tamma_ai_enabled {
+        if seat.tamma_ai_enabled
+            && self.store.settings()?.tamma_ai_enabled
+            && self.store.workflow_consent()?
+        {
             match self.register_device(RegisterParams::default()).await {
                 Ok(_) => out = self.status()?,
                 Err(BrainClientError::ConsentRequired) => {}
@@ -1324,6 +1309,9 @@ impl BrainService {
     /// for a paid seat that chose Lite).
     pub async fn register_device(&self, p: RegisterParams) -> BrainResult<Value> {
         self.require_enabled()?;
+        if !self.store.workflow_consent()? {
+            return Err(BrainClientError::ConsentRequired);
+        }
         let label = valid_label(p.label)?;
         let client = self.client()?;
         let route = client.route().await?;

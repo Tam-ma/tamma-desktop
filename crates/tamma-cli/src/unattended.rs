@@ -186,6 +186,7 @@ pub async fn run(ctx: &Ctx, action: &UnattendedAction) -> Result<Outcome, CliErr
             let mut data = json!({
                 "tamma_ai_enabled": v["tamma_ai_enabled"],
                 "mode": v["mode"],
+                "device_registered": v["device_registered"],
             });
             let mut human = format!("Tamma AI {}", if on { "on" } else { "off" });
             if let Some(code) = v["auto_register_error"].as_str() {
@@ -228,19 +229,36 @@ pub async fn run(ctx: &Ctx, action: &UnattendedAction) -> Result<Outcome, CliErr
         UnattendedAction::WorkflowConsent => {
             let mut s = ctx.session().await?;
             crate::ops::require(&s, "brain", "`tamma unattended workflow-consent`")?;
-            let v = s
-                .client
+            s.client
                 .call("brain.workflow_consent", json!({}))
                 .await
                 .map_err(|e| classify(e.into()))?;
             let mut data = json!({"accepted": true});
             let mut human = String::from("Tamma AI workflow consent given");
-            if let Some(reg) = v["device_registered"].as_bool() {
-                data["device_registered"] = json!(reg);
-            }
-            if let Some(code) = v["auto_register_error"].as_str() {
-                data["auto_register_error"] = json!(code);
-                human.push_str(&format!("; registering this device failed ({code})"));
+            let status = s
+                .client
+                .call("brain.status", json!({}))
+                .await
+                .map_err(|e| classify(e.into()))?;
+            let needs_full = status["seat_tier"].as_str().is_some_and(|t| t != "free")
+                && status["engine"] == json!("lite")
+                && status["full_registered"] != json!(true);
+            if status["tamma_ai_enabled"] == json!(true)
+                && status["signed_in"] == json!(true)
+                && status["tamma_ai_entitled"] == json!(true)
+                && (status["device_registered"] != json!(true) || needs_full)
+            {
+                match s.client.call("brain.device.register", json!({})).await {
+                    Ok(_) => data["device_registered"] = json!(true),
+                    Err(e) => {
+                        let e = classify(e.into());
+                        let code = e
+                            .daemon_code
+                            .unwrap_or_else(|| "BRAIN.UNAVAILABLE".to_owned());
+                        data["auto_register_error"] = json!(code);
+                        human.push_str(&format!("; registering this device failed ({code})"));
+                    }
+                }
             }
             Ok(Outcome::ok("unattended.workflow_consent", data, human))
         }

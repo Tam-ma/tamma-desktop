@@ -98,7 +98,7 @@ pub(crate) async fn dispatch(
         }
         "brain.workflow_consent" => {
             params::<Empty>(raw)?;
-            brain.accept_workflow_consent_and_register().await
+            brain.accept_workflow_consent()
         }
         "brain.configure" => brain.configure_and_register(params(raw)?).await,
         "brain.auth.set_session" => brain.set_session(params(raw)?).await,

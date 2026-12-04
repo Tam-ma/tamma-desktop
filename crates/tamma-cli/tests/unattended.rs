@@ -1673,7 +1673,7 @@ async fn a_free_test_seat_auto_registers_on_lite_regardless_of_unattended_step_o
             assert_eq!(v["device_registered"], false, "{v}");
             assert_eq!(brain.request_count(), 0);
 
-            expect(
+            let cfg_out = expect(
                 &run(
                     cmd(
                         &fake_home,
@@ -1685,6 +1685,7 @@ async fn a_free_test_seat_auto_registers_on_lite_regardless_of_unattended_step_o
                 .await,
                 0,
             );
+            assert_eq!(cfg_out["device_registered"], false, "{cfg_out}");
             assert_eq!(brain.request_count(), 0, "consent not yet accepted");
 
             expect(
@@ -1700,7 +1701,7 @@ async fn a_free_test_seat_auto_registers_on_lite_regardless_of_unattended_step_o
             assert_eq!(consent["accepted"], true, "{consent}");
             assert_eq!(consent["device_registered"], true, "{consent}");
         } else {
-            expect(
+            let cfg_out = expect(
                 &run(
                     cmd(
                         &fake_home,
@@ -1712,6 +1713,7 @@ async fn a_free_test_seat_auto_registers_on_lite_regardless_of_unattended_step_o
                 .await,
                 0,
             );
+            assert_eq!(cfg_out["device_registered"], false, "{cfg_out}");
             expect(
                 &run(cmd(&fake_home, Some(&home), &["workflow-consent"]), None).await,
                 0,
@@ -1754,4 +1756,62 @@ async fn a_free_test_seat_auto_registers_on_lite_regardless_of_unattended_step_o
 
         daemon.shutdown().await;
     }
+
+    // Unreachable Brain during `tamma unattended workflow-consent`: consent still persists and
+    // returns `accepted: true` with `auto_register_error` (never fails consent).
+    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+    let tmp = tempfile::Builder::new().prefix("tu").tempdir().unwrap();
+    let fake_home = tmp.path().join("u");
+    std::fs::create_dir(&fake_home).unwrap();
+    let home = tmp.path().join("h");
+    expect(&run(cmd(&fake_home, Some(&home), &["init"]), None).await, 0);
+    let auth = MockAuthServer::start(
+        SeatLedger::default(),
+        MockAuthOptions {
+            seat_tier: SeatTier::Free,
+            tamma_ai_enabled: true,
+            brain_url: Some(format!("http://127.0.0.1:{dead_port}")),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let (mut cfg, _) = scripted_config(&home);
+    cfg.brain.auth_url_override = Some(auth.url());
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut kit = tammad::Client::connect_and_hello(daemon.endpoint(), "kit")
+        .await
+        .unwrap();
+    let code = auth.issue_enrollment_code();
+    expect(
+        &run(
+            cmd(&fake_home, Some(&home), &["enroll", "--code-stdin"]),
+            Some(format!("{code}\n")),
+        )
+        .await,
+        0,
+    );
+    expect(
+        &run(
+            cmd(
+                &fake_home,
+                Some(&home),
+                &["brain-configure", "--tamma-ai", "on"],
+            ),
+            None,
+        )
+        .await,
+        0,
+    );
+    let consent = expect(
+        &run(cmd(&fake_home, Some(&home), &["workflow-consent"]), None).await,
+        0,
+    );
+    assert_eq!(consent["accepted"], true, "{consent}");
+    assert!(consent["auto_register_error"].is_string(), "{consent}");
+    let st = kit.call("brain.status", json!({})).await.unwrap();
+    assert_eq!(st["workflow_consent"], true, "{st}");
+    daemon.shutdown().await;
 }
