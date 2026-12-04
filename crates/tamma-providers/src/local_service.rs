@@ -1092,12 +1092,76 @@ mod tests {
         let via_cd = classify_shell_with_probe(
             &probe,
             "cd nested && curl -s --unix-socket escape/../daemon.sock http://localhost/ping",
-            match_ctx_root,
+            match_ctx_root.clone(),
             &svc_ctx_root,
         );
         assert_eq!(
             (via_cd.action_id.as_str(), via_cd.level),
             ("net.request.local.tamma", 101)
+        );
+
+        // 3. `cd -P <symlink>/.. && curl --unix-socket daemon.sock` invalidates `eff_ctx.cwd`
+        //    and fails closed to locked `net.request.local.tamma` (101) instead of trusting a
+        //    logically collapsed `cwd`!
+        symlink(&state_sub, wt.join("sym_to_state")).unwrap();
+        let via_cd_physical = classify_shell_with_probe(
+            &probe,
+            "cd -P sym_to_state/.. && curl -s --unix-socket daemon.sock http://localhost/ping",
+            match_ctx_root.clone(),
+            &svc_ctx_root,
+        );
+        assert_eq!(
+            (via_cd_physical.action_id.as_str(), via_cd_physical.level),
+            ("net.request.local.tamma", 101),
+            "cd -P <symlink>/.. must invalidate cwd and fail closed at 101 for relative unix sockets"
+        );
+
+        // 4. Even without `-P`, `cd <symlink>/..` traverses a symlink with `..` -> invalidates
+        //    `eff_ctx.cwd` and fails closed at 101!
+        let via_cd_sym_dotdot = classify_shell_with_probe(
+            &probe,
+            "cd sym_to_state/.. && curl -s --unix-socket daemon.sock http://localhost/ping",
+            match_ctx_root,
+            &svc_ctx_root,
+        );
+        assert_eq!(
+            (
+                via_cd_sym_dotdot.action_id.as_str(),
+                via_cd_sym_dotdot.level
+            ),
+            ("net.request.local.tamma", 101),
+            "cd <symlink>/.. must invalidate cwd and fail closed at 101 for relative unix sockets"
+        );
+
+        // 5. Provider path (`ReadPolicy::classify_decision`) passes raw uncanonicalized `run_root`
+        //    and `scratch_dir` spellings into `MatchContext`, so a symlinked `run_root` alias under
+        //    `state_root` is NOT carved out!
+        let wt_alias = state_root.join("worktrees").join("wt-alias");
+        symlink(&wt, &wt_alias).unwrap();
+        std::fs::write(wt.join("src.txt"), "hello\n").unwrap();
+        let policy = crate::approvals::ReadPolicy {
+            dial: 100,
+            worktree_edits: true,
+            tamma_endpoints: tamma,
+            ..Default::default()
+        };
+        let edit_req = crate::driver::ApprovalRequest {
+            request_id: "req-alias".into(),
+            tool_name: "Edit".into(),
+            input: serde_json::json!({
+                "file_path": wt.join("src.txt").to_string_lossy()
+            }),
+            tool_use_id: None,
+            suggestions: None,
+        };
+        let decision = policy.classify_decision("p", "r", Some(&wt_alias), &edit_req);
+        assert_eq!(
+            (
+                decision.action.primary.action_id.as_str(),
+                decision.action.primary.level
+            ),
+            ("fs.write.agent_permissions", Some(101)),
+            "ReadPolicy::classify_decision must preserve raw symlinked run_root spelling so state_root carve-out rejects it"
         );
     }
 }

@@ -139,6 +139,8 @@ const MAX_PACKED_REFS_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_PATH_COMPONENTS: usize = 128;
 
+const UNKNOWN_OUTSIDE_CWD: &str = "/__tamma_outside_unknown__";
+
 fn canonicalize_if_exists(path: PathBuf) -> PathBuf {
     std::fs::canonicalize(&path).unwrap_or(path)
 }
@@ -183,6 +185,10 @@ pub struct MatchContext {
     created_links: Vec<PathBuf>,
     /// Set when an earlier segment in the same compound command assigned to `PWD`, `OLDPWD`, or `CDPATH`.
     pwd_tainted: bool,
+    /// Set when an earlier `cd`/`pushd`/`popd` segment could not be resolved identically to the
+    /// shell (e.g. `cd -P`, `cd sym/..`, `popd`, `cd -`, or escaped target), so relative Unix
+    /// socket paths fail closed at level 101 instead of relying on a mismatched `cwd`.
+    cwd_untrusted: bool,
     /// Set when an earlier segment in the same compound command assigned to `HOME`.
     home_tainted: bool,
     /// Per-classification path-expansion budget and `canonicalize`/`symlink_metadata` cache.
@@ -226,6 +232,7 @@ impl Default for MatchContext {
             log_fallbacks: true,
             created_links: Vec::new(),
             pwd_tainted: false,
+            cwd_untrusted: false,
             home_tainted: false,
             eval_state: Arc::new(Mutex::new(PathEvalState::default())),
             raw_run_root: None,
@@ -2228,17 +2235,52 @@ fn is_hardlinked_or_special_file(path: &Path) -> bool {
     }
 }
 
+/// Returns `true` when `read_root` (a canonicalized read root matched by `lexically_in_read_root`)
+/// is permitted under `ctx.state_root`:
+/// - Read roots outside `state_root` (such as an original project checkout) are permitted as long
+///   as their raw spelling is also outside `state_root`.
+/// - Read roots inside `state_root` (by either raw or canonical spelling) are permitted ONLY when
+///   BOTH their raw pre-canonicalization spelling (`ctx.raw_read_roots`) and canonical path pass
+///   `is_managed_evidence_read_root_under_state_root` (`<state_root>/workflows/runs/<id>/evidence`).
+fn read_root_permitted_under_state_root(read_root: &Path, ctx: &MatchContext) -> bool {
+    let Some(ref sr) = ctx.state_root else {
+        return true;
+    };
+    let norm_sr = normalize_path(tamma_core::paths::simplified(sr));
+    let norm_rr = normalize_path(tamma_core::paths::simplified(read_root));
+    let raw_entry = ctx
+        .raw_read_roots
+        .iter()
+        .zip(ctx.read_roots.iter())
+        .find(|(_, canon_r)| normalize_path(tamma_core::paths::simplified(canon_r)) == norm_rr)
+        .map(|(raw_r, _)| raw_r.as_path());
+    let in_state = norm_rr.starts_with(&norm_sr)
+        || raw_entry.is_some_and(|raw_r| {
+            normalize_path(tamma_core::paths::simplified(raw_r)).starts_with(&norm_sr)
+        });
+    if !in_state {
+        return true;
+    }
+    raw_entry.is_some_and(|raw_r| {
+        super::risky_services::is_managed_evidence_read_root_under_state_root(raw_r, sr)
+    }) && super::risky_services::is_managed_evidence_read_root_under_state_root(&norm_rr, sr)
+}
+
 /// Returns the matching read root when `resolved` sits inside one of `ctx.read_roots` without
 /// escaping it via a symlink, traversing a command-created link, or naming a hard-linked /
 /// non-regular file.
 ///
-/// Read roots that are relative, hold or equal `run_root`, or hold or equal `state_root` are
+/// Read roots that are relative, hold or equal `run_root`, hold or equal `state_root`, or sit
+/// inside `state_root` without matching a validated non-symlink managed evidence folder are
 /// ignored (fail closed).
 fn read_root_for_path(resolved: &ResolvedPath, ctx: &MatchContext) -> Option<PathBuf> {
     if path_traverses_created_link(&resolved.raw_joined, &resolved.path, &ctx.created_links) {
         return None;
     }
     let rr = lexically_in_read_root(resolved, ctx)?;
+    if !read_root_permitted_under_state_root(&rr, ctx) {
+        return None;
+    }
     if escapes_root_via_symlink(&resolved.raw_joined, &resolved.path, &rr, ctx) {
         return None;
     }
@@ -2709,9 +2751,14 @@ fn path_is_inside_state_root(
     let Some(ref sr) = ctx.state_root else {
         return false;
     };
-    let norm_sr = normalize_path(sr);
-    let in_state = resolved.path.starts_with(&norm_sr)
-        || canon_resolved.is_some_and(|cr| cr.path.starts_with(&norm_sr));
+    let norm_sr = normalize_path(tamma_core::paths::simplified(sr));
+    let norm_res = normalize_path(tamma_core::paths::simplified(&resolved.path));
+    let norm_canon =
+        canon_resolved.map(|cr| normalize_path(tamma_core::paths::simplified(&cr.path)));
+    let in_state = norm_res.starts_with(&norm_sr)
+        || norm_canon
+            .as_ref()
+            .is_some_and(|cr| cr.starts_with(&norm_sr));
     if !in_state {
         return false;
     }
@@ -2730,9 +2777,11 @@ fn path_is_inside_state_root(
             && super::risky_services::is_managed_scratch_root_under_state_root(sc, sr)
     });
     for allowed in [managed_run, managed_scratch].into_iter().flatten() {
-        let norm_allowed = normalize_path(allowed);
-        if resolved.path.starts_with(&norm_allowed)
-            && canon_resolved.is_none_or(|cr| cr.path.starts_with(&norm_allowed))
+        let norm_allowed = normalize_path(tamma_core::paths::simplified(allowed));
+        if norm_res.starts_with(&norm_allowed)
+            && norm_canon
+                .as_ref()
+                .is_none_or(|cr| cr.starts_with(&norm_allowed))
             && !escapes_root_via_symlink(&resolved.raw_joined, &resolved.path, &norm_allowed, ctx)
         {
             return false;
@@ -6652,14 +6701,20 @@ fn classify_bash_depth(
                 ));
             }
             let mut new_cwds = Vec::new();
+            if probe_first.cwd_untrusted {
+                current_ctx.cwd_untrusted = true;
+            }
             new_cwds.push(probe_first.cwd.clone());
             for old_cwd in active_cwds.iter().skip(1) {
                 let mut probe = current_ctx.clone();
                 probe.cwd = old_cwd.clone();
-                if try_apply_dir_change(seg_clean, &mut probe).is_some()
-                    && !new_cwds.contains(&probe.cwd)
-                {
-                    new_cwds.push(probe.cwd);
+                if try_apply_dir_change(seg_clean, &mut probe).is_some() {
+                    if probe.cwd_untrusted {
+                        current_ctx.cwd_untrusted = true;
+                    }
+                    if !new_cwds.contains(&probe.cwd) {
+                        new_cwds.push(probe.cwd);
+                    }
                 }
             }
             // Classify any redirections attached directly to the `cd` segment under each old cwd.
@@ -7689,7 +7744,8 @@ fn try_apply_dir_change(
         return None;
     }
     let pin_outside = |ctx: &mut MatchContext| {
-        ctx.cwd = Some(PathBuf::from("/__tamma_outside_unknown__"));
+        ctx.cwd = Some(PathBuf::from(UNKNOWN_OUTSIDE_CWD));
+        ctx.cwd_untrusted = true;
     };
     let finish = |env_assignments| DirChangeResult {
         env_assignments,
@@ -7702,6 +7758,7 @@ fn try_apply_dir_change(
     }
     let mut j = i + 1;
     let mut after_dd = false;
+    let mut physical_mode = false;
     let mut positional: Vec<&str> = Vec::new();
     while j < tokens.len() {
         let tok = tokens[j].as_str();
@@ -7712,7 +7769,12 @@ fn try_apply_dir_change(
         }
         // Bare `-` means `$OLDPWD`, not a flag.
         if !after_dd && tok.starts_with('-') && tok.len() > 1 {
-            if matches!(tok, "-L" | "-P" | "-e" | "-@" | "-n" | "-LP" | "-PL") {
+            if matches!(tok, "-P" | "-LP" | "-PL") {
+                physical_mode = true;
+                j += 1;
+                continue;
+            }
+            if matches!(tok, "-L" | "-e" | "-@" | "-n") {
                 j += 1;
                 continue;
             }
@@ -7722,7 +7784,7 @@ fn try_apply_dir_change(
         positional.push(tok);
         j += 1;
     }
-    if positional.len() > 1 {
+    if physical_mode || positional.len() > 1 {
         pin_outside(current_ctx);
         return Some(finish(stripped_envs));
     }
@@ -7769,13 +7831,45 @@ fn try_apply_dir_change(
         }
         return Some(finish(stripped_envs));
     }
+    let target_has_parent_dir = Path::new(target)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir));
+    let traverses_symlink_with_parent = target_has_parent_dir && {
+        let base = if Path::new(target).is_absolute() || target.starts_with('~') {
+            Path::new("/")
+        } else {
+            cwd.unwrap_or(Path::new("/"))
+        };
+        let rel = resolved.raw_joined.strip_prefix(base).ok().or_else(|| {
+            current_ctx
+                .cached_canonicalize(base)
+                .and_then(|cb| resolved.raw_joined.strip_prefix(&cb).ok())
+        });
+        rel.is_some_and(|r| {
+            let mut probe = base.to_path_buf();
+            let mut saw_symlink = false;
+            for comp in r.components() {
+                match comp {
+                    Component::Normal(_) => {
+                        probe.push(comp.as_os_str());
+                        if current_ctx.cached_is_symlink(&probe) {
+                            saw_symlink = true;
+                        }
+                    }
+                    Component::ParentDir if saw_symlink => return true,
+                    other => probe.push(other.as_os_str()),
+                }
+            }
+            false
+        })
+    };
     let escaped_via_symlink = infer_path_scope(resolved, current_ctx) == Some("outside")
         && current_ctx
             .project_root
             .as_deref()
             .or(current_ctx.run_root.as_deref())
             .is_some_and(|root| resolved.path.starts_with(normalize_path(root)));
-    if resolved.unplaceable || escaped_via_symlink {
+    if resolved.unplaceable || escaped_via_symlink || traverses_symlink_with_parent {
         pin_outside(current_ctx);
     } else {
         current_ctx.cwd = Some(resolved.path.clone());
@@ -11413,23 +11507,13 @@ impl MatcherFormHost<'_> {
                 }
             });
             let in_managed_evidence_read_root = matched_read_root.as_ref().is_some_and(|rr| {
-                self.eff_ctx.state_root.as_deref().is_some_and(|sr| {
-                    let raw_ok = self
-                        .eff_ctx
-                        .raw_read_roots
-                        .iter()
-                        .zip(self.eff_ctx.read_roots.iter())
-                        .any(|(raw_r, canon_r)| {
-                            normalize_path(canon_r) == *rr
-                                && super::risky_services::is_managed_evidence_read_root_under_state_root(
-                                    raw_r, sr,
-                                )
-                        });
-                    raw_ok
-                        && super::risky_services::is_managed_evidence_read_root_under_state_root(
-                            rr, sr,
-                        )
-                        && canon_rp.as_ref().is_none_or(|cr| cr.path.starts_with(rr))
+                self.eff_ctx.state_root.as_deref().is_some_and(|_| {
+                    let norm_rr = normalize_path(tamma_core::paths::simplified(rr));
+                    read_root_permitted_under_state_root(rr, self.eff_ctx)
+                        && canon_rp.as_ref().is_none_or(|cr| {
+                            normalize_path(tamma_core::paths::simplified(&cr.path))
+                                .starts_with(&norm_rr)
+                        })
                 })
             });
             if !in_managed_evidence_read_root
@@ -11926,7 +12010,7 @@ fn classify_bash_segment(
                 ports: Vec::new(),
                 state_root: eff_ctx.state_root.clone(),
             };
-            let (svc, kind) = super::risky_services::classify_unix_socket(
+            let (mut svc, mut kind) = super::risky_services::classify_unix_socket(
                 &sock.path,
                 sock.is_abstract,
                 eff_ctx.cwd.as_deref(),
@@ -11942,6 +12026,28 @@ fn classify_bash_segment(
                 &tamma,
                 false,
             );
+            // If an earlier `cd -P` / `cd <symlink>/..` / `popd` invalidated `eff_ctx.cwd`,
+            // a relative Unix socket path cannot be resolved reliably against the shell's real
+            // working directory — fail closed at level 101 (`Tamma` when `state_root` is set,
+            // `Control` otherwise).
+            let is_relative_sock = !sock.is_abstract
+                && !sock.path.is_empty()
+                && !Path::new(&sock.path).is_absolute()
+                && !sock.path.starts_with("~/");
+            let cwd_invalid = eff_ctx.cwd_untrusted
+                || eff_ctx.cwd.as_deref() == Some(Path::new(UNKNOWN_OUTSIDE_CWD));
+            if cwd_invalid && is_relative_sock {
+                let floor_svc = if eff_ctx.state_root.is_some() {
+                    super::risky_services::LocalServiceClass::Tamma
+                } else {
+                    super::risky_services::LocalServiceClass::Control
+                };
+                if floor_svc.strictness_rank() > svc.strictness_rank() {
+                    svc = floor_svc;
+                    kind = (floor_svc == super::risky_services::LocalServiceClass::Tamma)
+                        .then_some("tamma");
+                }
+            }
             let combined = facts
                 .get("local.service")
                 .and_then(super::risky_services::LocalServiceClass::from_fact_str)

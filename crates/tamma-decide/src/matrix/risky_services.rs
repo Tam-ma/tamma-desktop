@@ -935,6 +935,7 @@ pub fn classify_unidentified_port(
 }
 
 fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let path = tamma_core::paths::simplified(path);
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
@@ -952,10 +953,11 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
 
 /// Canonicalizes the longest existing ancestor of `path` and re-appends the remaining suffix,
 /// so non-existent paths under platform symlinks/mounts (e.g. macOS `/var -> /private/var` or
-/// `/home -> /System/Volumes/Data/home`) compare consistently with `walk_kernel_path`.
+/// `/home -> /System/Volumes/Data/home`) and Windows verbatim `\\?\` drive prefixes compare
+/// consistently with `walk_kernel_path` and `normalize_lexical_path`.
 fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
     let norm = normalize_lexical_path(path);
-    if let Ok(canon) = std::fs::canonicalize(&norm) {
+    if let Ok(canon) = tamma_core::paths::canonicalize(&norm) {
         return canon;
     }
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
@@ -964,7 +966,7 @@ fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
         if let Some(name) = cur.file_name() {
             tail.push(name.to_os_string());
         }
-        if let Ok(mut canon) = std::fs::canonicalize(parent) {
+        if let Ok(mut canon) = tamma_core::paths::canonicalize(parent) {
             for seg in tail.into_iter().rev() {
                 canon.push(seg);
             }
@@ -1027,7 +1029,7 @@ fn is_strict_managed_subdir_under_state_root(
         if !meta.is_dir() {
             return false;
         }
-        let Ok(canon_cand) = std::fs::canonicalize(candidate) else {
+        let Ok(canon_cand) = tamma_core::paths::canonicalize(candidate) else {
             return false;
         };
         if canon_cand != canon_sr.join(rel) {
@@ -1042,23 +1044,12 @@ fn is_plain_managed_segment(seg: &std::ffi::OsStr) -> bool {
         .is_some_and(|s| !s.is_empty() && !s.starts_with('.'))
 }
 
-fn looks_like_repo_parent_dir(candidate: &Path, first_id: &str) -> bool {
+fn has_nested_git_checkout_child(candidate: &Path) -> bool {
     // A real worktree always owns its own `.git` entry; if `.git` is present directly under
-    // `candidate`, treat it as a worktree, not a repo parent container.
+    // `candidate`, treat it as a worktree, not a container holding nested checkouts.
     if std::fs::symlink_metadata(candidate.join(".git")).is_ok() {
         return false;
     }
-    // Production `tamma-git::repo_lock::repo_id_for` names repo parent directories with a 16-char
-    // lowercase SHA-256 hex prefix (`<state_root>/worktrees/<16-hex-repo_id>/<workflow_id>`).
-    if first_id.len() == 16
-        && first_id
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return true;
-    }
-    // Any directory on disk whose direct child directories contain `.git` is a repo parent
-    // container holding nested worktree checkouts, not a single per-run worktree.
     if let Ok(entries) = std::fs::read_dir(candidate) {
         for entry in entries.flatten() {
             let child = entry.path();
@@ -1072,16 +1063,33 @@ fn looks_like_repo_parent_dir(candidate: &Path, first_id: &str) -> bool {
     false
 }
 
+fn looks_like_repo_parent_dir(candidate: &Path, first_id: &str) -> bool {
+    if std::fs::symlink_metadata(candidate.join(".git")).is_ok() {
+        return false;
+    }
+    // Production `tamma-git::repo_lock::repo_id_for` names repo parent directories with a 16-char
+    // lowercase SHA-256 hex prefix (`<state_root>/worktrees/<16-hex-repo_id>/<workflow_id>`).
+    if first_id.len() == 16
+        && first_id
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return true;
+    }
+    has_nested_git_checkout_child(candidate)
+}
+
 /// Returns `true` only when `run_root` is a non-symlink-aliased per-run managed worktree folder
 /// strictly inside `state_root`:
 /// - `<state_root>/worktrees/<id>` (single-segment test/managed layout, excluding reserved dirs
 ///   and repo parent containers), or
-/// - `<state_root>/worktrees/<repo_id>/<workflow_id>` (production `tamma-git` layout).
+/// - `<state_root>/worktrees/<repo_id>/<workflow_id>` (production `tamma-git` layout, excluding
+///   nested checkout containers).
 ///
 /// Rejects `state_root` itself, `<state_root>/worktrees`, `<state_root>/worktrees/scratch`,
 /// `<state_root>/worktrees/setup-logs`, `<state_root>/worktrees/registry.json`, dot-prefixed
-/// entries (`.tmp`), production `<repo_id>` parent dirs, regular files, and any other subdirectory
-/// of `state_root` (such as `workflows`, `accounts`, `config`).
+/// entries (`.tmp`), production `<repo_id>` parent dirs, nested checkout containers, regular
+/// files, and any other subdirectory of `state_root` (such as `workflows`, `accounts`, `config`).
 pub(crate) fn is_managed_run_root_under_state_root(run_root: &Path, state_root: &Path) -> bool {
     is_strict_managed_subdir_under_state_root(run_root, state_root, |segs| {
         if segs.first().and_then(|s| s.to_str()) != Some("worktrees") {
@@ -1097,7 +1105,7 @@ pub(crate) fn is_managed_run_root_under_state_root(run_root: &Path, state_root: 
         }
         match segs.len() {
             2 => !looks_like_repo_parent_dir(run_root, first_id),
-            3 => is_plain_managed_segment(segs[2]),
+            3 => is_plain_managed_segment(segs[2]) && !has_nested_git_checkout_child(run_root),
             _ => false,
         }
     })
@@ -1166,6 +1174,7 @@ fn walk_kernel_path(
     if depth > MAX_UNIX_SOCKET_SYMLINK_DEPTH {
         return Err(());
     }
+    let path = tamma_core::paths::simplified(path);
     let mut cur = PathBuf::new();
     for comp in path.components() {
         match comp {
@@ -1175,7 +1184,7 @@ fn walk_kernel_path(
             Component::ParentDir => {
                 if !cur.pop() {
                     cur.push(comp.as_os_str());
-                } else if let Ok(canon) = std::fs::canonicalize(&cur) {
+                } else if let Ok(canon) = tamma_core::paths::canonicalize(&cur) {
                     cur = canon;
                 }
             }
@@ -1210,7 +1219,7 @@ fn walk_kernel_path(
                         cur = resolved;
                     }
                     Ok(_) => {
-                        if let Ok(canon) = std::fs::canonicalize(&cur) {
+                        if let Ok(canon) = tamma_core::paths::canonicalize(&cur) {
                             cur = canon;
                         }
                     }
@@ -1332,7 +1341,7 @@ pub fn classify_unix_socket(
 
     // Check control sockets on lexical, kernel-resolved, and every intermediate symlink target
     // (catches symlinks, `<symlink>/../docker.sock` traversals, and loops through control sockets).
-    let canon_home = home_dir.and_then(|h| std::fs::canonicalize(h).ok());
+    let canon_home = home_dir.and_then(|h| tamma_core::paths::canonicalize(h).ok());
     let check_control = |p: &Path| {
         match_control_socket(p, home_dir).or_else(|| {
             canon_home
@@ -1352,14 +1361,14 @@ pub fn classify_unix_socket(
         return (LocalServiceClass::Control, Some(entry.id));
     }
 
-    // Fail closed when symlink resolution aborted (loop, depth limit, or read_link I/O error):
-    // if `state_root` is configured, we cannot prove the unresolved chain doesn't land inside
-    // `state_root`, so lock at `Tamma` (101) instead of downgrading to `Unidentified` (90).
+    // Fail closed at level 101 whenever symlink resolution aborted (loop, depth limit, or
+    // read_link I/O error): lock at `Tamma` (101) when `state_root` is configured, or `Control`
+    // (101) otherwise — never downgrade unresolved symlink chains to `Unidentified` (90).
     if resolved.resolution_failed {
         if tamma.state_root.is_some() {
             return (LocalServiceClass::Tamma, Some("tamma"));
         }
-        return (LocalServiceClass::Unidentified, None);
+        return (LocalServiceClass::Control, None);
     }
 
     // Run-owned socket strictly inside run folder or scratch folder, with no symlink escape.
@@ -1964,6 +1973,47 @@ mod tests {
             (LocalServiceClass::Control, Some("docker")),
         );
 
+        //    (e) Loop or depth-limit chain with NO `state_root` configured still fails closed
+        //        at `Control` (101), NEVER downgrading to `Unidentified` (90)!
+        symlink(
+            external_wt.join("ext_loop_b"),
+            external_wt.join("ext_loop_a"),
+        )
+        .unwrap();
+        symlink(
+            external_wt.join("ext_loop_a"),
+            external_wt.join("ext_loop_b"),
+        )
+        .unwrap();
+        assert_eq!(
+            classify_unix_socket(
+                "ext_loop_a",
+                false,
+                Some(&external_wt),
+                Some(&external_wt),
+                None,
+                None,
+                &TammaEndpoints::default(),
+                true,
+            ),
+            (LocalServiceClass::Control, None),
+            "unresolved symlink loop without state_root must fail closed at Control (101)"
+        );
+        assert_eq!(
+            classify_unix_socket(
+                "chain/hop_0",
+                false,
+                Some(&external_wt),
+                Some(&external_wt),
+                None,
+                None,
+                &TammaEndpoints::default(),
+                true,
+            ),
+            (LocalServiceClass::Control, None),
+            "depth-limit symlink chain without state_root must fail closed at Control (101)"
+        );
+
         // 5. Symlink + `..` targeting docker.sock -> Control (101), not Run or Tamma.
         symlink(&docker_sub, managed_wt.join("to_docker_sub")).unwrap();
         assert_eq!(
@@ -2042,6 +2092,17 @@ mod tests {
         //    - `state_root/workflows`
         //    - symlinked `state_root/worktrees/evil_link -> state_root/workflows`
         //    - symlinked `state_root/worktrees/alias_wt -> state_root/worktrees/wt-1`
+        //    - nested checkout container under 3-component `worktrees/<repo>/<container>`
+        //      (no `.git` of its own, contains `<child>/.git`)
+        let nested_container = worktrees_dir.join("repo-2").join("container");
+        let nested_child_checkout = nested_container.join("child-wt");
+        std::fs::create_dir_all(&nested_child_checkout).unwrap();
+        std::fs::write(
+            nested_child_checkout.join(".git"),
+            b"gitdir: /tmp/repo/.git\n",
+        )
+        .unwrap();
+
         let evil_link = worktrees_dir.join("evil_link");
         symlink(&workflows_dir, &evil_link).unwrap();
         let alias_wt = worktrees_dir.join("alias_wt");
@@ -2053,6 +2114,7 @@ mod tests {
             setup_logs_dir.as_path(),
             hex_repo_dir.as_path(),
             repo_parent_with_git_child.as_path(),
+            nested_container.as_path(),
             regular_file_in_worktrees.as_path(),
             workflows_dir.as_path(),
             evil_link.as_path(),

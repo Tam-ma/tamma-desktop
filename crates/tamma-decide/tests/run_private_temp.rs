@@ -482,4 +482,93 @@ fn state_root_carveout_accepts_managed_worktree_only() {
             "scratch_root containing .. must never carve out state_root"
         );
     }
+
+    // Direct `ToolCall::Read` and shell reads on a valid managed evidence folder
+    // `<state_root>/workflows/runs/<id>/evidence` succeed (`fs.read` 1), while writes, deletes,
+    // and Unix sockets targeting evidence stay locked at 101, and aliased / `..` / non-evidence
+    // `read_roots` under `state_root` fail closed (`fs.read.outside` 90).
+    let evidence_dir = workflows_dir.join("runs").join("run-1").join("evidence");
+    std::fs::create_dir_all(&evidence_dir).unwrap();
+    let ev_file = evidence_dir.join("checks.txt");
+    std::fs::write(&ev_file, "ok\n").unwrap();
+    let ev_ctx = MatchContext::for_run(&f.wt)
+        .with_state_root(&f.state_root)
+        .with_read_roots([evidence_dir.clone()])
+        .with_log_fallbacks(false);
+    assert_eq!(
+        classify_read(&ev_ctx, ev_file.to_str().unwrap()),
+        ("fs.read".into(), 1),
+        "direct ToolCall::Read on valid managed evidence folder should be fs.read (1)"
+    );
+    assert_eq!(
+        classify_bash(&ev_ctx, &format!("cat {}", ev_file.display())),
+        ("fs.read".into(), 1),
+        "shell read on valid managed evidence folder should be fs.read (1)"
+    );
+    assert_eq!(
+        classify_edit(&ev_ctx, ev_file.to_str().unwrap()),
+        ("fs.write.agent_permissions".into(), 101),
+        "writes into evidence folder must stay locked at 101"
+    );
+    assert_eq!(
+        classify_bash(&ev_ctx, &format!("rm {}", ev_file.display())),
+        ("fs.write.agent_permissions".into(), 101),
+        "deletes inside evidence folder must stay locked at 101"
+    );
+    assert_eq!(
+        classify_bash(
+            &ev_ctx,
+            &format!(
+                "curl -s --unix-socket {}/app.sock http://localhost/ping",
+                evidence_dir.display()
+            )
+        ),
+        ("net.request.local.tamma".into(), 101),
+        "unix socket inside evidence folder must stay locked Tamma (101)"
+    );
+
+    // Non-evidence read_root under `state_root` and `..` evidence spelling must NOT get `fs.read` (1).
+    let bad_workflows_rr = MatchContext::for_run(&f.wt)
+        .with_state_root(&f.state_root)
+        .with_read_roots([workflows_dir.clone()])
+        .with_log_fallbacks(false);
+    assert_eq!(
+        classify_read(
+            &bad_workflows_rr,
+            workflows_dir.join("workflows.sqlite").to_str().unwrap()
+        ),
+        ("fs.read.outside".into(), 90),
+        "non-evidence read_root under state_root must not lower ToolCall::Read to fs.read"
+    );
+
+    let dotdot_ev = workflows_dir
+        .join("runs")
+        .join("run-1")
+        .join("evidence")
+        .join("..")
+        .join("evidence");
+    let dotdot_ev_ctx = MatchContext::for_run(&f.wt)
+        .with_state_root(&f.state_root)
+        .with_read_roots([dotdot_ev])
+        .with_log_fallbacks(false);
+    assert_eq!(
+        classify_read(&dotdot_ev_ctx, ev_file.to_str().unwrap()),
+        ("fs.read.outside".into(), 90),
+        "read_root containing .. under state_root must not lower ToolCall::Read to fs.read"
+    );
+
+    #[cfg(unix)]
+    {
+        let ev_alias = workflows_dir.join("runs").join("run-1").join("ev-alias");
+        std::os::unix::fs::symlink(&evidence_dir, &ev_alias).unwrap();
+        let alias_ev_ctx = MatchContext::for_run(&f.wt)
+            .with_state_root(&f.state_root)
+            .with_read_roots([ev_alias])
+            .with_log_fallbacks(false);
+        assert_eq!(
+            classify_read(&alias_ev_ctx, ev_file.to_str().unwrap()),
+            ("fs.read.outside".into(), 90),
+            "symlinked evidence read_root alias must not lower ToolCall::Read to fs.read"
+        );
+    }
 }
