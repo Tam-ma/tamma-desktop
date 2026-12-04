@@ -3098,16 +3098,16 @@ note     = "A tracked secret stays in history: the check asks the person to repl
 [[action]]
 id       = "repo.commit.hooks_changed"
 level    = 85
-about    = "Run the project's commit or push hooks for an agent's commit or push. Hooks run code from the project outside a sandbox."
-examples = ["an agent asks to commit in a repo with a .husky/pre-commit hook"]
+about    = "Run the project's git hooks for an agent's commit or push. Asked at the level of what the hooks run."
+examples = ["a pre-commit hook that runs lint-staged, then eslint"]
 match    = []
 judged   = true                 # picked by the git-commit-push workflow
 traits   = { group = "source-control-write", scope = "project", undo = "hard", affects = "user", cost = "none", flags = ["mutating"] }
 app      = "git"
-verb     = ["write", "execute"]
-where    = ["in", "any"]
+verb     = ["execute"]
+where    = ["in"]
 aliases  = ["effect:repo.commit.hooks_changed"]
-note     = "Fixed at 85, so the default dial asks, while Tamma has no sandbox for hooks; whether the agent changed them only shapes the card. A no still commits (or pushes) with no hook run; the staged-secret check runs either way."
+note     = "The workflow classifies the commands the hooks run and asks at the highest level. Uninspectable files, unsupported runners or configs, and inspection limits always require approval. A no still commits (or pushes), with no hook run; the staged-secret check runs either way."
 
 [[action]]
 id       = "deploy.staging"

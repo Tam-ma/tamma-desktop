@@ -2922,7 +2922,7 @@ fn is_safe_read_ifs_prefix(
 
 /// Short allowlist of display/locale/logging environment variables that cannot redirect execution,
 /// config loading, or target paths. Any env prefix NOT on this allowlist floors at >= 85.
-fn is_harmless_env_var(name: &str) -> bool {
+pub fn is_harmless_env_var(name: &str) -> bool {
     name.starts_with("LC_")
         || matches!(
             name,
@@ -4577,6 +4577,8 @@ fn is_shell_loop_header(segment: &str) -> bool {
 /// Parsed single command segment with redirections separated cleanly from argv.
 struct ParsedSegment {
     argv: Vec<String>,
+    /// Per word of `argv`: whether it used dynamic shell syntax.
+    argv_dynamic: Vec<bool>,
     argv_starts_with_var: Vec<bool>,
     argv_starts_with_glob: Vec<bool>,
     output_targets: Vec<String>,
@@ -4940,6 +4942,7 @@ fn parse_segment_redirects(segment: &str) -> ParsedSegment {
 
     ParsedSegment {
         argv,
+        argv_dynamic,
         argv_starts_with_var,
         argv_starts_with_glob,
         output_targets,
@@ -5227,6 +5230,65 @@ pub fn shell_net_parts(command: &str, ctx: &MatchContext) -> Vec<crate::netscan:
             Some(crate::netscan::NetPart::of(&scan, verdict))
         })
         .collect()
+}
+
+/// One command of a flattened shell script (see [`shell_parts`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellPart {
+    /// The operator joining it to the part before (`;`, `&&`, `||`, `|`; empty for the first).
+    pub sep: &'static str,
+    /// The command as the flattening pass wrote it (redirects kept).
+    pub text: String,
+    /// Its words, redirects left out.
+    pub argv: Vec<String>,
+    /// Per word: whether it used `$…`, `$(…)` or backquotes.
+    pub dynamic: Vec<bool>,
+    /// Whether it reads or writes a file through a redirect (`/dev/null` and fd copies aside).
+    pub redirects: bool,
+}
+
+/// The commands a shell script runs, flattened as the matcher reads them before classifying
+/// (wrappers like `bash -c '…'` opened, loops and branches unrolled, heredoc bodies dropped).
+/// `cwd` is where the script starts. `None` when the text cannot be read part by part (it is
+/// then `unknown` to the matcher too).
+pub fn shell_parts(command: &str, cwd: Option<&Path>) -> Option<Vec<ShellPart>> {
+    if command.len() > MAX_BASH_SCRIPT_BYTES {
+        return None;
+    }
+    let super::normalize::Split::Parts(flat) = super::normalize::split(command, None, cwd) else {
+        return None;
+    };
+    Some(
+        flat.parts
+            .into_iter()
+            .map(|p| {
+                let seg = parse_segment_redirects(&p.text);
+                ShellPart {
+                    sep: p.sep,
+                    redirects: !seg.output_targets.is_empty()
+                        || !seg.input_targets.is_empty()
+                        || seg.here_string.is_some(),
+                    dynamic: seg.argv_dynamic,
+                    argv: seg.argv,
+                    text: p.text,
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Joins [`ShellPart`]s back into one command line, as the matcher's flattening pass does.
+pub fn join_shell_parts<'a>(parts: impl IntoIterator<Item = (&'static str, &'a str)>) -> String {
+    let mut out = String::new();
+    for (i, (sep, text)) in parts.into_iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+            out.push_str(if sep.is_empty() { ";" } else { sep });
+            out.push(' ');
+        }
+        out.push_str(text);
+    }
+    out
 }
 
 /// The shell text the readers outside the matcher see (#315's floor, the governance check,
