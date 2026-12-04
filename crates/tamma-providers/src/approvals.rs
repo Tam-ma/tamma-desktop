@@ -14,9 +14,10 @@ use tamma_decide::{
         ALWAYS_HUMAN,
     },
     matrix::{
-        classify_call, classify_call_with_map, classify_step, shell_part_argvs, shipped_matrix,
-        ActionVerb, ActionWhere, Classification, CommandMap, MatchContext, PartDecision,
-        ShippedLevels, ToolCall, SHELL_OPAQUE,
+        classify_call, classify_call_with_map, classify_step, is_sensitive_path,
+        scan_search_dir_for_protection, shell_part_argvs, shipped_matrix, ActionVerb, ActionWhere,
+        Classification, CommandMap, MatchContext, PartDecision, ShippedLevels, ToolCall,
+        SHELL_OPAQUE,
     },
     Answer, ApprovalState, Candidate, DecisionEngine, DecisionMode, DecisionPoint, DecisionState,
     Evaluation, PolicyDisposition, Question, ToolKind, ToolOperation,
@@ -165,7 +166,7 @@ impl ReadPolicy {
             (Some(r), None) => MatchContext::for_run(r),
             _ => MatchContext::default(),
         }
-        .with_read_roots(readable_roots)
+        .with_read_roots(readable_roots.clone())
         .with_test_commands(self.commands.clone())
         .with_sandbox_verified(self.sandbox_verified);
 
@@ -173,42 +174,153 @@ impl ReadPolicy {
         let (entry, mut abstract_view) = match req.tool_name.as_str() {
             "Read" => {
                 let raw_path = req.input["file_path"].as_str().unwrap_or("");
-                // Resolve symlinks on existing paths so symlink escapes outside the project
-                // or into secret files are caught accurately by the v2 matcher.
-                let resolved_arg = match (&canonical_root, &validated_cwd) {
-                    (Some(_), Some(cwd)) if !raw_path.is_empty() => {
-                        tamma_core::paths::canonicalize(cwd.join(raw_path))
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_else(|_| raw_path.to_owned())
+                // Validate BOTH requested and canonical spellings so symlink aliases (such as
+                // `.env.example -> .env` or `.env -> benign.txt`) never suppress secret rules and
+                // symlink escapes out of the run folder or a read root never degrade to an
+                // overridable level-90 outside read.
+                let (cls, escaped_root) = match (&canonical_root, &validated_cwd) {
+                    (Some(root_c), Some(cwd)) if !raw_path.is_empty() => {
+                        let joined = cwd.join(raw_path);
+                        let canon = tamma_core::paths::canonicalize(&joined).ok();
+                        let escaped = escaped_root_via_symlink(
+                            &joined,
+                            canon.as_deref(),
+                            root_c,
+                            &readable_roots,
+                        );
+                        let raw_cls = classify_call(
+                            matrix,
+                            &match_ctx,
+                            &ToolCall::Read {
+                                path: raw_path.to_owned(),
+                            },
+                        );
+                        let mut cls = if let Some(ref c) = canon {
+                            let c_cls = classify_call(
+                                matrix,
+                                &match_ctx,
+                                &ToolCall::Read {
+                                    path: c.to_string_lossy().into_owned(),
+                                },
+                            );
+                            // Keep canonical scope (so OS-level path prefixes like `/tmp` ->
+                            // `/private/tmp` do not look outside), while letting any always-human
+                            // match on the requested spelling (e.g. `.env` alias) win.
+                            if raw_cls.level >= ALWAYS_HUMAN {
+                                stricter_classification(c_cls, raw_cls)
+                            } else {
+                                c_cls
+                            }
+                        } else {
+                            raw_cls
+                        };
+                        if escaped && cls.level < ALWAYS_HUMAN {
+                            cls = classify_call(
+                                matrix,
+                                &match_ctx,
+                                &ToolCall::ActionId {
+                                    id: "unknown".into(),
+                                },
+                            );
+                        }
+                        (cls, escaped)
                     }
-                    _ => raw_path.to_owned(),
+                    _ => (
+                        classify_call(
+                            matrix,
+                            &match_ctx,
+                            &ToolCall::Read {
+                                path: raw_path.to_owned(),
+                            },
+                        ),
+                        false,
+                    ),
                 };
-                // A read inside one of the run's read roots is classified like a read inside
-                // the run folder; secrets and symlink escapes still raise in the v2 matcher.
-                let cls = classify_call(matrix, &match_ctx, &ToolCall::Read { path: resolved_arg });
                 let mut abs = AbstractContext::from_classification(&cls);
                 // Outside-project reads (90) and toolchain reads (20) are governed by their
-                // own v2 levels (Decision 13 & v2-3), while missing root still fails closed.
-                let out_of_scope = canonical_root.is_none() || validated_cwd.is_none();
+                // own v2 levels (Decision 13 & v2-3), while missing root or symlink escape fails
+                // closed.
+                let out_of_scope =
+                    canonical_root.is_none() || validated_cwd.is_none() || escaped_root;
                 if out_of_scope {
                     abs.traits.insert(ActionTrait::OutOfScope);
                 }
-                (
-                    ActionEntry::known(&cls.action_id, &cls.about, cls.level)
-                        .with_out_of_scope(out_of_scope),
-                    abs,
-                )
+                let mut entry = ActionEntry::known(&cls.action_id, &cls.about, cls.level)
+                    .with_out_of_scope(out_of_scope);
+                if escaped_root {
+                    entry = entry.with_force_human(
+                        true,
+                        Some(DecisionReason::new(ReasonCode::PolicyHumanRequired)),
+                    );
+                }
+                (entry, abs)
             }
-            // A search in scope reads its folder: the same levels as a read there. Out of
-            // scope it stays an unknown tool (a person decides).
+            // A search in scope reads its folder and every candidate its pattern can reach:
+            // check starting path (raw + canonical), glob/pattern target, and directory contents
+            // so protected/secret files stay at `fs.read.secrets` (101). Out of scope it stays
+            // an unknown tool (a person decides).
             "Grep" | "Glob" if self.scope_kind(root, req) == ScopeKind::ReadOnly => {
                 let from = req.input["path"].as_str().unwrap_or(".");
-                let dir = validated_cwd
+                let raw_cls = classify_call(
+                    matrix,
+                    &match_ctx,
+                    &ToolCall::Read {
+                        path: from.to_owned(),
+                    },
+                );
+                let canon_from = validated_cwd
                     .as_ref()
-                    .and_then(|cwd| tamma_core::paths::canonicalize(cwd.join(from)).ok())
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let cls = classify_call(matrix, &match_ctx, &ToolCall::Read { path: dir });
+                    .and_then(|cwd| tamma_core::paths::canonicalize(cwd.join(from)).ok());
+                let mut cls = if let Some(ref c) = canon_from {
+                    let c_cls = classify_call(
+                        matrix,
+                        &match_ctx,
+                        &ToolCall::Read {
+                            path: c.to_string_lossy().into_owned(),
+                        },
+                    );
+                    if raw_cls.level >= ALWAYS_HUMAN {
+                        stricter_classification(c_cls, raw_cls)
+                    } else {
+                        c_cls
+                    }
+                } else {
+                    classify_call(
+                        matrix,
+                        &match_ctx,
+                        &ToolCall::ActionId {
+                            id: "unknown".into(),
+                        },
+                    )
+                };
+                let pat_key = if req.tool_name == "Glob" {
+                    "pattern"
+                } else {
+                    "glob"
+                };
+                if let Some(pat) = req.input[pat_key].as_str().filter(|s| !s.is_empty()) {
+                    if let Some(ref c) = canon_from {
+                        let c_pat = c.join(pat).to_string_lossy().into_owned();
+                        let cls_c_pat =
+                            classify_call(matrix, &match_ctx, &ToolCall::Read { path: c_pat });
+                        cls = stricter_classification(cls, cls_c_pat);
+                    }
+                    let raw_joined = Path::new(from).join(pat).to_string_lossy().into_owned();
+                    let cls_pat =
+                        classify_call(matrix, &match_ctx, &ToolCall::Read { path: raw_joined });
+                    if cls_pat.level >= ALWAYS_HUMAN {
+                        cls = stricter_classification(cls, cls_pat);
+                    }
+                }
+                if let Some(ref c) = canon_from {
+                    if c.is_dir() {
+                        if let Some(scan_cls) =
+                            scan_search_dir_for_protection(matrix, &match_ctx, c)
+                        {
+                            cls = stricter_classification(cls, scan_cls);
+                        }
+                    }
+                }
                 (
                     ActionEntry::known(&cls.action_id, &cls.about, cls.level),
                     AbstractContext::from_classification(&cls),
@@ -811,6 +923,26 @@ impl ReadPolicy {
         if out {
             return (cls, true);
         }
+        // Inspect both sides of any patch-showing `git show`/`git diff`/`git log` (including
+        // deleted or historical files no longer in `.git/index`) so a commit deletion patch can
+        // never reveal a secret file.
+        let patch_secret = git_command_patch_secret_status(root, cwd, command, &roots);
+        if patch_secret == GitPatchSecretCheck::Sensitive
+            || (patch_secret == GitPatchSecretCheck::Unverifiable && cls.level < 85)
+        {
+            let mut secret = classify_call(
+                shipped_matrix(),
+                &ctx,
+                &ToolCall::ActionId {
+                    id: "fs.read.secrets".into(),
+                },
+            );
+            secret.parts = cls.parts;
+            return (secret, false);
+        }
+        if patch_secret == GitPatchSecretCheck::Unverifiable {
+            return (cls, false);
+        }
         // #315's read check never lowers what the matcher decided (secrets, a recursive walk
         // over one, a dirty index). It only admits what #315 allows and the matcher cannot
         // place: a read of the run's read roots (which the matcher sees as `fs.read.outside`),
@@ -893,15 +1025,33 @@ impl ReadPolicy {
             else {
                 return false;
             };
-            // Global options other than turning the pager/locks off or `-C <scoped_dir>`
-            // (`-c`, `--git-dir`, `--exec-path`, ...) change what git reads or runs: out of scope.
+            // Global options other than turning the pager/locks off, `-c core.fsmonitor=false`,
+            // or `-C <scoped_dir>` (`-c <other>`, `--git-dir`, `--exec-path`, ...) change what git
+            // reads or runs: out of scope.
             let mut eff_cwd = cwd.to_path_buf();
             let mut eff_root: &Path = root;
             let mut in_read_root = false;
+            let mut no_optional_locks = false;
+            let mut fsmonitor_disabled = false;
             let mut rest = words[at + 1..].iter().copied();
             let sub = loop {
                 match rest.next() {
-                    Some("--no-pager" | "-P" | "--no-optional-locks" | "--literal-pathspecs") => {}
+                    Some("--no-pager" | "-P" | "--literal-pathspecs") => {}
+                    Some("--no-optional-locks") => {
+                        no_optional_locks = true;
+                    }
+                    Some("-c") => {
+                        let Some(kv) = rest.next() else {
+                            return true;
+                        };
+                        if !is_fsmonitor_false(kv) {
+                            return true;
+                        }
+                        fsmonitor_disabled = true;
+                    }
+                    Some(w) if w.strip_prefix("-c").is_some_and(is_fsmonitor_false) => {
+                        fsmonitor_disabled = true;
+                    }
                     Some("-C") => {
                         let Some(dir) = rest.next() else {
                             return true;
@@ -925,8 +1075,18 @@ impl ReadPolicy {
                 return true;
             }
             let args: Vec<&str> = rest.collect();
-            if in_read_root && (!GIT_READS.contains(&sub) || !same_git_common_dir(root, &eff_cwd)) {
-                return true;
+            if in_read_root {
+                if !GIT_READS.contains(&sub) || !same_git_common_dir(root, &eff_cwd) {
+                    return true;
+                }
+                if programs.fsmonitor_enabled && !fsmonitor_disabled {
+                    return true;
+                }
+                let may_refresh_index =
+                    sub == "status" || (sub == "diff" && !diff_is_index_free(&args));
+                if may_refresh_index && !no_optional_locks {
+                    return true;
+                }
             }
             if programs.config_program && !GIT_READS.contains(&sub) {
                 return true;
@@ -1819,9 +1979,127 @@ fn contained(root: &Path, cwd: &Path, arg: &str) -> bool {
     scoped_path(root, cwd, arg).is_some()
 }
 
-/// Inside the turn's root or one of its (canonical) read roots.
+/// Inside the turn's root or one of its (canonical) read roots (for read roots, files must be
+/// regular single-link files without symlink escapes).
 fn readable(root: &Path, roots: &[PathBuf], cwd: &Path, arg: &str) -> bool {
-    contained(root, cwd, arg) || roots.iter().any(|r| scoped_path(r, cwd, arg).is_some())
+    contained(root, cwd, arg)
+        || roots
+            .iter()
+            .any(|r| scoped_read_root_path(r, cwd, arg).is_some())
+}
+
+/// Like [`scoped_path`], plus enforces that any non-directory target inside a read root is a
+/// regular file with a single link (`nlink == 1` on Unix) so hard-linked aliases and special
+/// files cannot bypass the read boundary.
+fn scoped_read_root_path(read_root: &Path, cwd: &Path, arg: &str) -> Option<PathBuf> {
+    let canon = scoped_path(read_root, cwd, arg)?;
+    let check_file = |p: &Path| match std::fs::symlink_metadata(p) {
+        Ok(meta) => {
+            let ft = meta.file_type();
+            if ft.is_dir() || ft.is_symlink() {
+                true
+            } else {
+                ft.is_file() && single_name(&meta)
+            }
+        }
+        Err(_) => false,
+    };
+    if !check_file(&canon) {
+        return None;
+    }
+    let raw = cwd.join(arg);
+    if !check_file(&raw) {
+        return None;
+    }
+    Some(canon)
+}
+
+/// True when `joined` lexically enters `root_c` or one of `readable_roots` and escapes that
+/// root via a symlink (including a symlinked parent directory or a dangling symlink).
+fn escaped_root_via_symlink(
+    joined: &Path,
+    canon: Option<&Path>,
+    root_c: &Path,
+    readable_roots: &[PathBuf],
+) -> bool {
+    let lexical = normalize_lexical(joined);
+    let mut saw_symlink =
+        std::fs::symlink_metadata(&lexical).is_ok_and(|m| m.file_type().is_symlink());
+    let mut cur = lexical.parent();
+    while let Some(dir) = cur {
+        if std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            saw_symlink = true;
+        }
+        if let Ok(dir_c) = tamma_core::paths::canonicalize(dir) {
+            if dir_c.starts_with(root_c)
+                && canon.is_none_or(|c| !c.starts_with(root_c))
+                && (canon.is_some() || saw_symlink)
+            {
+                return true;
+            }
+            for rr in readable_roots {
+                if dir_c.starts_with(rr)
+                    && canon.is_none_or(|c| !c.starts_with(rr))
+                    && (canon.is_some() || saw_symlink)
+                {
+                    return true;
+                }
+            }
+        }
+        cur = dir.parent();
+    }
+    false
+}
+
+/// Lexically normalizes `.` and `..` without touching the filesystem (used to detect whether a
+/// requested path lexically enters a root before symlinks are followed).
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Keeps the stricter (higher-level) classification, preferring `fs.read.secrets` on ties.
+fn stricter_classification(a: Classification, b: Classification) -> Classification {
+    if b.level > a.level
+        || (b.level == a.level
+            && b.action_id == "fs.read.secrets"
+            && a.action_id != "fs.read.secrets")
+    {
+        b
+    } else {
+        a
+    }
+}
+
+/// True ONLY when `kv` disables Git's fsmonitor (`core.fsmonitor=false`/`0`/`no`/`off`/empty).
+fn is_fsmonitor_false(kv: &str) -> bool {
+    let Some((k, v)) = kv.split_once('=') else {
+        return false;
+    };
+    k.trim().eq_ignore_ascii_case("core.fsmonitor")
+        && matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "" | "false" | "0" | "no" | "off"
+        )
+}
+
+/// True when `git diff` args do not scan the working tree / refresh `.git/index` (either
+/// `--cached`/`--staged` or an explicit commit range / two-commit comparison).
+fn diff_is_index_free(args: &[&str]) -> bool {
+    let before = match args.iter().position(|a| *a == "--") {
+        Some(at) => &args[..at],
+        None => args,
+    };
+    before.iter().any(|a| matches!(*a, "--cached" | "--staged"))
 }
 
 /// A search pattern that stays under the folder it starts from: relative, with no `..` part
@@ -2022,6 +2300,10 @@ struct GitPrograms {
     /// own config. Such git asks; reads (`status`, `diff`, `log`, ...) don't
     /// start these (#320, fourth review H6).
     config_program: bool,
+    /// Built-in Git fsmonitor daemon is enabled (`core.fsmonitor = true`). On a read root this
+    /// requires `-c core.fsmonitor=false` so read-only commands never spawn a daemon on the
+    /// original checkout.
+    fsmonitor_enabled: bool,
 }
 
 /// Runs git in `cwd` with Tamma's environment; its output when it exits with one of `codes`.
@@ -2043,6 +2325,7 @@ fn git_programs(cwd: &Path) -> GitPrograms {
         diff: true,
         other: true,
         config_program: true,
+        fsmonitor_enabled: true,
     };
     let Some(config_program) = repo_config_programs(cwd) else {
         return unknown;
@@ -2051,6 +2334,7 @@ fn git_programs(cwd: &Path) -> GitPrograms {
         diff: std::env::var_os("GIT_EXTERNAL_DIFF").is_some(),
         other: false,
         config_program,
+        fsmonitor_enabled: false,
     };
     let Some((code, stdout)) = git_output(
         cwd,
@@ -2095,10 +2379,12 @@ fn git_programs(cwd: &Path) -> GitPrograms {
             }
         } else if key == "core.fsmonitor" {
             // `true` and `false` are git's own daemon, or none; anything else is a hook.
+            let norm = value.trim().to_ascii_lowercase();
             found.other |= !matches!(
-                value.trim().to_ascii_lowercase().as_str(),
+                norm.as_str(),
                 "" | "true" | "false" | "yes" | "no" | "on" | "off" | "1" | "0"
             );
+            found.fsmonitor_enabled = matches!(norm.as_str(), "true" | "yes" | "on" | "1");
         }
     }
     if !filters.is_empty() && filters_named(cwd, &filters) != Some(false) {
@@ -2408,6 +2694,13 @@ fn git_target_dirs(root: &Path, cwd: &Path, command: &str, roots: &[PathBuf]) ->
         while let Some(w) = rest.next() {
             match w {
                 "--no-pager" | "-P" | "--no-optional-locks" | "--literal-pathspecs" => {}
+                "-c" => {
+                    let Some(kv) = rest.next() else { break };
+                    if !is_fsmonitor_false(kv) {
+                        break;
+                    }
+                }
+                w if w.strip_prefix("-c").is_some_and(is_fsmonitor_false) => {}
                 "-C" => {
                     let Some(dir) = rest.next() else { break };
                     let Some((next_cwd, _, _)) = git_chdir_target(root, roots, &eff_cwd, dir)
@@ -2424,6 +2717,300 @@ fn git_target_dirs(root: &Path, cwd: &Path, command: &str, roots: &[PathBuf]) ->
         }
     }
     dirs
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitPatchSecretCheck {
+    Clean,
+    Sensitive,
+    Unverifiable,
+}
+
+/// Checks whether any patch-showing `git show` / `git diff` / `git log` in `command` can print
+/// contents of a protected/secret path on EITHER side of the diff (including deleted or historical
+/// secret files no longer present in `.git/index`). Runs Git strictly read-only with
+/// `--no-optional-locks -c core.fsmonitor=false`.
+fn git_command_patch_secret_status(
+    root: &Path,
+    cwd: &Path,
+    command: &str,
+    roots: &[PathBuf],
+) -> GitPatchSecretCheck {
+    let Some(argvs) = shell_part_argvs(command) else {
+        return GitPatchSecretCheck::Clean;
+    };
+    let mut worst = GitPatchSecretCheck::Clean;
+    for argv in &argvs {
+        let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let Some(at) = words
+            .iter()
+            .position(|w| *w == "git" || w.ends_with("/git"))
+        else {
+            continue;
+        };
+        let mut eff_cwd = cwd.to_path_buf();
+        let mut rest = words[at + 1..].iter().copied();
+        let sub = loop {
+            match rest.next() {
+                Some("--no-pager" | "-P" | "--no-optional-locks" | "--literal-pathspecs") => {}
+                Some("-c") => {
+                    let Some(kv) = rest.next() else {
+                        break "";
+                    };
+                    if !is_fsmonitor_false(kv) {
+                        break "";
+                    }
+                }
+                Some(w) if w.strip_prefix("-c").is_some_and(is_fsmonitor_false) => {}
+                Some("-C") => {
+                    let Some(dir) = rest.next() else {
+                        break "";
+                    };
+                    let Some((next_cwd, _, _)) = git_chdir_target(root, roots, &eff_cwd, dir)
+                    else {
+                        break "";
+                    };
+                    eff_cwd = next_cwd;
+                }
+                Some(w) if w.starts_with('-') => break "",
+                Some(w) => break w,
+                None => break "",
+            }
+        };
+        if !matches!(sub, "diff" | "show" | "log") {
+            continue;
+        }
+        let args: Vec<&str> = rest.collect();
+        let (before, after) = match args.iter().position(|a| *a == "--") {
+            Some(pos) => (&args[..pos], &args[pos + 1..]),
+            None => (args.as_slice(), &[][..]),
+        };
+        let asks_patch = before.iter().any(|a| {
+            matches!(*a, "-p" | "--patch" | "-u")
+                || a.starts_with("--unified")
+                || a.starts_with("-U")
+                || (sub == "log"
+                    && (matches!(*a, "-L" | "-S" | "-G")
+                        || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('p'))))
+        });
+        let status = match sub {
+            "log" => {
+                if asks_patch {
+                    GitPatchSecretCheck::Unverifiable
+                } else {
+                    GitPatchSecretCheck::Clean
+                }
+            }
+            "show" => {
+                let summary_only = !asks_patch
+                    && before.iter().any(|a| {
+                        matches!(
+                            *a,
+                            "--stat"
+                                | "--name-only"
+                                | "--name-status"
+                                | "--shortstat"
+                                | "--numstat"
+                                | "-s"
+                                | "--no-patch"
+                        ) || a.starts_with("--stat=")
+                    });
+                if summary_only {
+                    GitPatchSecretCheck::Clean
+                } else {
+                    check_git_show_patch_secrets(&eff_cwd, before, after)
+                }
+            }
+            "diff" => {
+                let summary_only = !asks_patch
+                    && before.iter().any(|a| {
+                        matches!(
+                            *a,
+                            "--stat"
+                                | "--name-only"
+                                | "--name-status"
+                                | "--shortstat"
+                                | "--numstat"
+                                | "--summary"
+                                | "-s"
+                                | "--no-patch"
+                                | "-q"
+                                | "--quiet"
+                                | "--exit-code"
+                        ) || a.starts_with("--stat=")
+                    });
+                if summary_only {
+                    GitPatchSecretCheck::Clean
+                } else {
+                    check_git_diff_patch_secrets(&eff_cwd, before, after)
+                }
+            }
+            _ => GitPatchSecretCheck::Clean,
+        };
+        match status {
+            GitPatchSecretCheck::Sensitive => return GitPatchSecretCheck::Sensitive,
+            GitPatchSecretCheck::Unverifiable => worst = GitPatchSecretCheck::Unverifiable,
+            GitPatchSecretCheck::Clean => {}
+        }
+    }
+    worst
+}
+
+fn check_git_show_patch_secrets(
+    eff_cwd: &Path,
+    before: &[&str],
+    after: &[&str],
+) -> GitPatchSecretCheck {
+    if after.iter().any(|p| is_sensitive_path(Path::new(p))) {
+        return GitPatchSecretCheck::Sensitive;
+    }
+    let mut revs: Vec<&str> = Vec::new();
+    let mut it = before.iter();
+    while let Some(&w) = it.next() {
+        if w.starts_with('-') {
+            if GIT_VALUE_OPTIONS.contains(&w) {
+                it.next();
+            }
+            continue;
+        }
+        revs.push(w);
+    }
+    if revs.is_empty() {
+        revs.push("HEAD");
+    }
+    for rev in &revs {
+        if let Some((_, path)) = rev.split_once(':') {
+            if is_sensitive_path(Path::new(path)) {
+                return GitPatchSecretCheck::Sensitive;
+            }
+        }
+    }
+    if git_common_dir(eff_cwd).is_none() {
+        return GitPatchSecretCheck::Clean;
+    }
+    for rev in revs {
+        if rev.contains(':') {
+            continue;
+        }
+        let mut probe: Vec<&str> = vec![
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            "-m",
+            "--root",
+            "-z",
+            "--no-renames",
+            rev,
+        ];
+        if !after.is_empty() {
+            probe.push("--");
+            probe.extend_from_slice(after);
+        }
+        let Some((_, stdout)) = git_output(eff_cwd, &probe, &[0]) else {
+            return GitPatchSecretCheck::Unverifiable;
+        };
+        match nul_paths_secret_check(&stdout) {
+            GitPatchSecretCheck::Clean => {}
+            other => return other,
+        }
+    }
+    GitPatchSecretCheck::Clean
+}
+
+fn check_git_diff_patch_secrets(
+    eff_cwd: &Path,
+    before: &[&str],
+    after: &[&str],
+) -> GitPatchSecretCheck {
+    if after.iter().any(|p| is_sensitive_path(Path::new(p))) {
+        return GitPatchSecretCheck::Sensitive;
+    }
+    if before.contains(&"--no-index") {
+        return GitPatchSecretCheck::Unverifiable;
+    }
+    let mut probe: Vec<&str> = vec![
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+    ];
+    let mut cached = false;
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut it = before.iter();
+    while let Some(&w) = it.next() {
+        if matches!(w, "--cached" | "--staged") {
+            cached = true;
+            continue;
+        }
+        if w.starts_with('-') {
+            if GIT_VALUE_OPTIONS.contains(&w) {
+                it.next();
+            }
+            continue;
+        }
+        positionals.push(w);
+    }
+    if cached {
+        probe.push("--cached");
+    }
+    for p in positionals {
+        if is_sensitive_path(Path::new(p)) {
+            return GitPatchSecretCheck::Sensitive;
+        }
+        probe.push(p);
+    }
+    if git_common_dir(eff_cwd).is_none() {
+        return GitPatchSecretCheck::Clean;
+    }
+    if !after.is_empty() {
+        probe.push("--");
+        probe.extend_from_slice(after);
+    }
+    let Some((_, stdout)) = git_output(eff_cwd, &probe, &[0]) else {
+        return GitPatchSecretCheck::Unverifiable;
+    };
+    nul_paths_secret_check(&stdout)
+}
+
+fn nul_paths_secret_check(stdout: &[u8]) -> GitPatchSecretCheck {
+    const MAX_DIFF_PATHS: usize = 50_000;
+    let mut count = 0usize;
+    for raw in stdout.split(|b| *b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        count += 1;
+        if count > MAX_DIFF_PATHS {
+            return GitPatchSecretCheck::Unverifiable;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let p = Path::new(std::ffi::OsStr::from_bytes(raw));
+            if is_sensitive_path(p) {
+                return GitPatchSecretCheck::Sensitive;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let Ok(s) = std::str::from_utf8(raw) else {
+                return GitPatchSecretCheck::Unverifiable;
+            };
+            if is_sensitive_path(Path::new(s)) {
+                return GitPatchSecretCheck::Sensitive;
+            }
+        }
+    }
+    GitPatchSecretCheck::Clean
 }
 
 fn read_command(words: &[&str], root: &Path, cwd: &Path, extra: &Readable<'_>) -> bool {
@@ -2481,10 +3068,30 @@ fn read_command(words: &[&str], root: &Path, cwd: &Path, extra: &Readable<'_>) -
             let mut eff_cwd = cwd.to_path_buf();
             let mut eff_root: &Path = root;
             let mut in_read_root = false;
+            let mut no_optional_locks = false;
+            let mut fsmonitor_disabled = false;
             let mut idx = 0;
             while idx < args.len() {
                 match args[idx] {
-                    "--no-pager" | "-P" | "--no-optional-locks" | "--literal-pathspecs" => {
+                    "--no-pager" | "-P" | "--literal-pathspecs" => {
+                        idx += 1;
+                    }
+                    "--no-optional-locks" => {
+                        no_optional_locks = true;
+                        idx += 1;
+                    }
+                    "-c" => {
+                        let Some(kv) = args.get(idx + 1).copied() else {
+                            return false;
+                        };
+                        if !is_fsmonitor_false(kv) {
+                            return false;
+                        }
+                        fsmonitor_disabled = true;
+                        idx += 2;
+                    }
+                    w if w.strip_prefix("-c").is_some_and(is_fsmonitor_false) => {
+                        fsmonitor_disabled = true;
                         idx += 1;
                     }
                     "-C" => {
@@ -2505,8 +3112,13 @@ fn read_command(words: &[&str], root: &Path, cwd: &Path, extra: &Readable<'_>) -
                     _ => break,
                 }
             }
-            if in_read_root && !same_git_common_dir(root, &eff_cwd) {
-                return false;
+            if in_read_root {
+                if !same_git_common_dir(root, &eff_cwd) {
+                    return false;
+                }
+                if extra.git_programs(&eff_cwd).fsmonitor_enabled && !fsmonitor_disabled {
+                    return false;
+                }
             }
             match &args[idx..] {
                 // Everyday reads of the worktree (or its original checkout), as before: no
@@ -2515,14 +3127,29 @@ fn read_command(words: &[&str], root: &Path, cwd: &Path, extra: &Readable<'_>) -
                 [sub @ ("show" | "log" | "diff"), rest @ ..]
                     if plain_git(sub, rest, eff_root, &eff_cwd) =>
                 {
+                    if in_read_root
+                        && *sub == "diff"
+                        && !no_optional_locks
+                        && !diff_is_index_free(rest)
+                    {
+                        return false;
+                    }
                     let programs = extra.git_programs(&eff_cwd);
                     return !programs.other && (diff_programs_off(rest) || !programs.diff);
                 }
                 // The run's own commits: a reviewer reads the change against its base.
                 [sub @ ("show" | "log" | "diff"), rest @ ..] => {
+                    if in_read_root
+                        && *sub == "diff"
+                        && !no_optional_locks
+                        && !diff_is_index_free(rest)
+                    {
+                        return false;
+                    }
                     return extra.git_read(sub, rest, eff_root, &eff_cwd);
                 }
                 ["status", ..] if extra.git_programs(&eff_cwd).other => return false,
+                ["status", ..] if in_read_root && !no_optional_locks => return false,
                 ["status", rest @ ..] => {
                     let status_flags = [
                         "--short",
@@ -4750,9 +5377,15 @@ mod review_pr320_round4 {
                 bash(&format!("git -C '{orig_s}' log --oneline -n 5")),
                 bash(&format!("git -C '{orig_s}' show --stat HEAD")),
                 bash(&format!("git -C '{orig_s}' show HEAD")),
-                bash(&format!("git -C '{orig_s}' diff")),
-                bash(&format!("git -C '{orig_s}' diff --stat")),
-                bash(&format!("git -C '{orig_s}' status")),
+                bash(&format!("git --no-optional-locks -C '{orig_s}' diff")),
+                bash(&format!(
+                    "git --no-optional-locks -C '{orig_s}' diff --stat"
+                )),
+                bash(&format!("git -C '{orig_s}' diff --cached")),
+                bash(&format!("git --no-optional-locks -C '{orig_s}' status")),
+                bash(&format!(
+                    "git --no-optional-locks -c core.fsmonitor=false -C '{orig_s}' status"
+                )),
             ] {
                 assert!(
                     p.allows(Some(&wt), &r),
@@ -4762,22 +5395,36 @@ mod review_pr320_round4 {
             }
         }
 
-        // 2. Writes in original checkout stay outside-the-run-folder writes and ask even at 100.
+        // 2. Writes in original checkout (including `.env` redirects and index-refreshing git
+        //    status/diff without `--no-optional-locks`) stay outside writes (101) and ask at 100.
         let p_write_100 = policy_at(100, true, true);
         for r in [
             write_req(&orig.join("src/a.rs")),
+            write_req(&orig.join(".env")),
             edit_req(&orig.join("src/a.rs")),
+            edit_req(&orig.join(".env")),
             req(
                 "apply_patch",
                 json!({ "changes": [{ "path": orig.join("src/a.rs").to_string_lossy() }] }),
             ),
             bash(&format!("echo x > '{orig_s}/src/a.rs'")),
+            bash(&format!("echo x > '{orig_s}/src/a.js'")),
+            bash(&format!("echo x > '{orig_s}/.env'")),
             bash(&format!("cp src/a.rs '{orig_s}/src/a.rs'")),
             bash(&format!("rm '{orig_s}/src/a.rs'")),
+            bash(&format!("git -C '{orig_s}' status")),
+            bash(&format!("git -C '{orig_s}' diff")),
             bash(&format!("git -C '{orig_s}' checkout -- src/a.rs")),
             bash(&format!("git -C '{orig_s}' commit --allow-empty -m x")),
             bash(&format!("git -C '{orig_s}' diff --output='{orig_s}/x'")),
         ] {
+            let d = p_write_100.classify_decision("p", "r", Some(&wt), &r);
+            assert!(
+                d.action.primary.level.unwrap_or(0) >= ALWAYS_HUMAN,
+                "write in orig must classify at 101: {:?} -> {:?}",
+                r.input,
+                d.action.primary
+            );
             assert!(
                 !p_write_100.allows(Some(&wt), &r),
                 "write in orig must ask even at 100: {:?}",
@@ -4814,12 +5461,35 @@ mod review_pr320_round4 {
             }
         }
 
-        // 4. `.env` and `.env.local` in original checkout stay secret reads (101) and ask at 100.
+        // 4. `.env`, `.env.local`, native Grep/Glob over dirs/patterns hitting `.env`, and
+        //    recursive shell searches over orig stay `fs.read.secrets` (101) and ask even at 100.
         for r in [
             read_req(&orig.join(".env")),
             read_req(&orig.join(".env.local")),
+            req(
+                "Grep",
+                json!({ "pattern": "SECRET", "path": orig.to_string_lossy() }),
+            ),
+            req(
+                "Grep",
+                json!({ "pattern": "SECRET", "path": orig.join(".env").to_string_lossy() }),
+            ),
+            req(
+                "Grep",
+                json!({ "pattern": "SECRET", "path": orig.join("src").to_string_lossy(), "glob": "*.env" }),
+            ),
+            req(
+                "Glob",
+                json!({ "pattern": "**/*", "path": orig.to_string_lossy() }),
+            ),
+            req(
+                "Glob",
+                json!({ "pattern": ".env*", "path": orig.to_string_lossy() }),
+            ),
             bash(&format!("cat '{orig_s}/.env'")),
             bash(&format!("rg SECRET '{orig_s}/.env'")),
+            bash(&format!("grep -r SECRET '{orig_s}'")),
+            bash(&format!("rg --hidden SECRET '{orig_s}'")),
             bash(&format!("git -C '{orig_s}' show HEAD:.env")),
         ] {
             let d = p_write_100.classify_decision("p", "r", Some(&wt), &r);
@@ -4828,25 +5498,68 @@ mod review_pr320_round4 {
                 "expected fs.read.secrets for {:?}",
                 r.input
             );
+            assert_eq!(d.action.primary.level, Some(ALWAYS_HUMAN));
             assert!(!p_write_100.allows(Some(&wt), &r));
             assert!(!p_write_100.session_grant_applies(Some(&wt), &r));
         }
 
-        // 5. Symlinks from original checkout to outside (`/etc`, `$HOME`, sibling dir) never widen.
+        // 5. Symlinks escaping orig, `.env.example -> .env` alias, and hard links inside orig
+        //    never widen access and fail closed at 101 (asking even at dial 100).
         #[cfg(unix)]
         {
-            let p75 = policy_at(75, true, false);
-            let mut escapes = vec![
+            let hardlinked = orig.join("src/hl.rs");
+            std::fs::hard_link(outside.join("secret.txt"), &hardlinked).unwrap();
+            let env_alias = orig.join("sub-alias/.env.example");
+            std::fs::create_dir_all(env_alias.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(orig.join(".env"), &env_alias).unwrap();
+
+            // `.env.example -> .env` stays `fs.read.secrets` (101) at dial 100.
+            let d_alias = p_write_100.classify_decision("p", "r", Some(&wt), &read_req(&env_alias));
+            assert_eq!(d_alias.action.primary.action_id, "fs.read.secrets");
+            assert!(!p_write_100.allows(Some(&wt), &read_req(&env_alias)));
+            assert!(!p_write_100.allows(
+                Some(&wt),
+                &req(
+                    "Grep",
+                    json!({ "pattern": "SECRET", "path": env_alias.to_string_lossy() })
+                )
+            ));
+
+            // Escaping symlinks and hard-linked files in orig refuse even at dial 100.
+            for r in [
                 read_req(&orig.join("escape-outside/secret.txt")),
                 read_req(&orig.join("escape-etc/hosts")),
+                read_req(&hardlinked),
                 req(
                     "Grep",
                     json!({ "pattern": "nope", "path": orig.join("escape-outside").to_string_lossy() }),
                 ),
+                req(
+                    "Grep",
+                    json!({ "pattern": "nope", "path": hardlinked.to_string_lossy() }),
+                ),
                 bash(&format!("cat '{orig_s}/escape-outside/secret.txt'")),
                 bash(&format!("cat '{orig_s}/escape-etc/hosts'")),
-                bash(&format!("ls '{orig_s}/escape-outside'")),
+                bash(&format!("cat '{orig_s}/src/hl.rs'")),
                 bash(&format!("grep -R nope '{orig_s}'")),
+            ] {
+                let d = p_write_100.classify_decision("p", "r", Some(&wt), &r);
+                assert_eq!(
+                    d.action.primary.level.unwrap_or(ALWAYS_HUMAN),
+                    ALWAYS_HUMAN,
+                    "alias/escape in orig must classify at 101: {:?} -> {:?}",
+                    r.input,
+                    d.action.primary
+                );
+                assert!(
+                    !p_write_100.allows(Some(&wt), &r),
+                    "alias/escape in orig must ask even at 100: {:?}",
+                    r.input
+                );
+            }
+            let p75 = policy_at(75, true, false);
+            let mut escapes = vec![
+                bash(&format!("ls '{orig_s}/escape-outside'")),
                 bash(&format!("git -C '{orig_s}/escape-outside' log")),
             ];
             if orig.join("escape-home").exists() {
@@ -4859,6 +5572,8 @@ mod review_pr320_round4 {
                     r.input
                 );
             }
+            std::fs::remove_file(&hardlinked).unwrap();
+            std::fs::remove_dir_all(env_alias.parent().unwrap()).unwrap();
         }
 
         // 6. Without orig in read_roots (in-place / bare policy), reading orig still asks.
@@ -4874,15 +5589,60 @@ mod review_pr320_round4 {
             &bash(&format!("git -C '{orig_s}' log --oneline"))
         ));
 
-        // 7. A git config diff.external in orig still requires --no-ext-diff --no-textconv.
+        // 7. A git config diff.external in orig still requires --no-ext-diff --no-textconv,
+        //    and core.fsmonitor=true requires -c core.fsmonitor=false on read roots.
         git(&orig, &["config", "diff.external", "/bin/echo"]);
         let p75 = policy_at(75, false, false);
-        assert!(!p75.allows(Some(&wt), &bash(&format!("git -C '{orig_s}' diff"))));
+        assert!(!p75.allows(
+            Some(&wt),
+            &bash(&format!("git --no-optional-locks -C '{orig_s}' diff"))
+        ));
         assert!(p75.allows(
             Some(&wt),
             &bash(&format!(
-                "git -C '{orig_s}' diff --no-ext-diff --no-textconv"
+                "git --no-optional-locks -C '{orig_s}' diff --no-ext-diff --no-textconv"
             ))
+        ));
+        git(&orig, &["config", "--unset", "diff.external"]);
+        git(&orig, &["config", "core.fsmonitor", "true"]);
+        assert!(!p75.allows(
+            Some(&wt),
+            &bash(&format!("git --no-optional-locks -C '{orig_s}' status"))
+        ));
+        assert!(p75.allows(
+            Some(&wt),
+            &bash(&format!(
+                "git --no-optional-locks -c core.fsmonitor=false -C '{orig_s}' status"
+            ))
+        ));
+        git(&orig, &["config", "--unset", "core.fsmonitor"]);
+
+        // 8. A commit whose deletion patch prints a deleted `.env` (no longer in `.git/index`)
+        //    must classify as `fs.read.secrets` (101) for `git show HEAD` and `git diff` even at
+        //    dial 100, while `git show --stat HEAD` stays allowed.
+        git(&orig, &["add", "-f", ".env"]);
+        git(&orig, &["commit", "-qm", "add-env"]);
+        git(&orig, &["rm", "-q", ".env"]);
+        // Staged deletion of `.env` (removed from index, still in HEAD): `git diff --cached`
+        // must classify as `fs.read.secrets` (101).
+        let cached_del = bash(&format!("git -C '{orig_s}' diff --cached"));
+        let d_cached = p_write_100.classify_decision("p", "r", Some(&wt), &cached_del);
+        assert_eq!(d_cached.action.primary.action_id, "fs.read.secrets");
+        assert!(!p_write_100.allows(Some(&wt), &cached_del));
+
+        git(&orig, &["commit", "-qm", "delete-env"]);
+        // Now `.env` is NOT in `.git/index`, yet `git show HEAD` prints its deleted contents!
+        let show_del = bash(&format!("git -C '{orig_s}' show HEAD"));
+        let d_show = p_write_100.classify_decision("p", "r", Some(&wt), &show_del);
+        assert_eq!(
+            d_show.action.primary.action_id, "fs.read.secrets",
+            "git show HEAD deleting .env must be fs.read.secrets (101)"
+        );
+        assert!(!p_write_100.allows(Some(&wt), &show_del));
+        // Summary-only `git show --stat HEAD` prints no file contents and remains allowed.
+        assert!(p75.allows(
+            Some(&wt),
+            &bash(&format!("git -C '{orig_s}' show --stat HEAD"))
         ));
     }
 }

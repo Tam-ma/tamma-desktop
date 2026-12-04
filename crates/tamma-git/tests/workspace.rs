@@ -1213,3 +1213,68 @@ fn original_checkout_resolves_for_active_worktrees_and_fails_closed() {
         Some(canonical_repo)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn original_checkout_rejects_post_registration_symlink_and_directory_swap() {
+    use std::os::unix::fs::symlink;
+
+    // 1. Replacing the recorded common dir (`.git`) with a symlink to another repo's `.git`
+    //    must fail closed before querying Git.
+    let fx = Fx::new();
+    let ws = fx.workspace();
+    let state_root = fx.base.join("home");
+    let rec = fx.create(&ws, "pin-common-symlink", "main");
+    let canonical_repo = tamma_core::paths::canonicalize(&fx.repo).unwrap();
+    assert_eq!(
+        ws.original_checkout(&rec.worktree_id, Some(&state_root)),
+        Some(canonical_repo.clone())
+    );
+
+    let other = fx.base.join("other-repo");
+    std::fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "-q", "-b", "main"]);
+    git(&other, &["config", "user.name", "Tamma Test"]);
+    git(&other, &["config", "user.email", "test@tamma.local"]);
+    write(&other, "secret.txt", "other\n");
+    commit_all(&other, "other-init");
+
+    let moved_git = fx.base.join("moved-git");
+    std::fs::rename(fx.repo.join(".git"), &moved_git).unwrap();
+    symlink(other.join(".git"), fx.repo.join(".git")).unwrap();
+    assert_eq!(
+        ws.original_checkout(&rec.worktree_id, Some(&state_root)),
+        None,
+        "replacing common_dir with a symlink to another repo must fail closed"
+    );
+    std::fs::remove_file(fx.repo.join(".git")).unwrap();
+    std::fs::rename(&moved_git, fx.repo.join(".git")).unwrap();
+    assert_eq!(
+        ws.original_checkout(&rec.worktree_id, Some(&state_root)),
+        Some(canonical_repo)
+    );
+
+    // 2. Replacing the original checkout directory with a symlink to another repo must fail closed.
+    let moved_repo = fx.base.join("moved-repo");
+    std::fs::rename(&fx.repo, &moved_repo).unwrap();
+    symlink(&other, &fx.repo).unwrap();
+    assert_eq!(
+        ws.original_checkout(&rec.worktree_id, Some(&state_root)),
+        None,
+        "replacing original checkout with a symlink must fail closed"
+    );
+    std::fs::remove_file(&fx.repo).unwrap();
+
+    // 3. Creating a brand-new repo at the exact same path fails closed via dev/ino pin mismatch.
+    std::fs::create_dir_all(&fx.repo).unwrap();
+    git(&fx.repo, &["init", "-q", "-b", "main"]);
+    git(&fx.repo, &["config", "user.name", "Tamma Test"]);
+    git(&fx.repo, &["config", "user.email", "test@tamma.local"]);
+    write(&fx.repo, "impostor.txt", "impostor\n");
+    commit_all(&fx.repo, "impostor");
+    assert_eq!(
+        ws.original_checkout(&rec.worktree_id, Some(&state_root)),
+        None,
+        "swapping original checkout for a new directory at the same path must fail closed"
+    );
+}

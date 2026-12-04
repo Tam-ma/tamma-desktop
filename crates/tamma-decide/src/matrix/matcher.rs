@@ -1984,16 +1984,11 @@ fn infer_path_scope(resolved: &ResolvedPath, ctx: &MatchContext) -> Option<&'sta
     None
 }
 
-/// Returns the matching read root when `resolved` sits inside one of `ctx.read_roots` without
-/// escaping it via a symlink or traversing a command-created link.
-///
-/// Read roots that are relative, hold or equal `run_root`, or hold or equal `state_root` are
-/// ignored (fail closed).
-fn read_root_for_path(resolved: &ResolvedPath, ctx: &MatchContext) -> Option<PathBuf> {
-    if ctx.read_roots.is_empty()
-        || resolved.unplaceable
-        || path_traverses_created_link(&resolved.raw_joined, &resolved.path, &ctx.created_links)
-    {
+/// Returns the matching read root when `resolved` lexically sits inside one of `ctx.read_roots`
+/// (ignoring relative roots, roots overlapping `run_root`, or roots holding `state_root`),
+/// WITHOUT checking whether a symlink inside the read root escapes it.
+fn lexically_in_read_root(resolved: &ResolvedPath, ctx: &MatchContext) -> Option<PathBuf> {
+    if ctx.read_roots.is_empty() || resolved.unplaceable {
         return None;
     }
     let run_root = ctx.run_root.as_deref().map(normalize_path);
@@ -2012,13 +2007,60 @@ fn read_root_for_path(resolved: &ResolvedPath, ctx: &MatchContext) -> Option<Pat
         if state_root.as_deref().is_some_and(|sr| sr.starts_with(&rr)) {
             continue;
         }
-        if resolved.path.starts_with(&rr)
-            && !escapes_root_via_symlink(&resolved.raw_joined, &resolved.path, &rr, ctx)
-        {
+        if resolved.path.starts_with(&rr) {
             return Some(rr);
         }
     }
     None
+}
+
+/// True when `path` exists as a non-directory, non-symlink entry that is either not a regular
+/// file (FIFO, device, socket) or has more than one hard link (`nlink > 1` on Unix).
+fn is_hardlinked_or_special_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    let ft = meta.file_type();
+    if ft.is_dir() || ft.is_symlink() {
+        return false;
+    }
+    if !ft.is_file() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.nlink() > 1
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Returns the matching read root when `resolved` sits inside one of `ctx.read_roots` without
+/// escaping it via a symlink, traversing a command-created link, or naming a hard-linked /
+/// non-regular file.
+///
+/// Read roots that are relative, hold or equal `run_root`, or hold or equal `state_root` are
+/// ignored (fail closed).
+fn read_root_for_path(resolved: &ResolvedPath, ctx: &MatchContext) -> Option<PathBuf> {
+    if path_traverses_created_link(&resolved.raw_joined, &resolved.path, &ctx.created_links) {
+        return None;
+    }
+    let rr = lexically_in_read_root(resolved, ctx)?;
+    if escapes_root_via_symlink(&resolved.raw_joined, &resolved.path, &rr, ctx) {
+        return None;
+    }
+    if is_hardlinked_or_special_file(&resolved.raw_joined) {
+        return None;
+    }
+    if let Some(canon) = canonicalize_with_suffix(&resolved.raw_joined, ctx) {
+        if !normalize_path(&canon).starts_with(&rr) || is_hardlinked_or_special_file(&canon) {
+            return None;
+        }
+    }
+    Some(rr)
 }
 
 fn is_in_read_root(resolved: &ResolvedPath, ctx: &MatchContext) -> bool {
@@ -2287,21 +2329,24 @@ fn classify_read_single(
             }
         });
 
-    let is_env_example = is_env_example_file(raw_path)
-        || is_env_example_file(&resolved.path.to_string_lossy())
-        || canon_resolved
-            .as_ref()
-            .is_some_and(|(cs, _)| is_env_example_file(cs));
+    let raw_is_env_example = is_env_example_file(raw_path);
+    let resolved_is_env_example = is_env_example_file(&resolved.path.to_string_lossy());
+    let canon_is_env_example = canon_resolved
+        .as_ref()
+        .is_some_and(|(cs, _)| is_env_example_file(cs));
 
     // H16: Unified shared sensitive-file list used identically by direct reads (`cat`, `Read`,
     // `git show <rev>:path`), recursive search/archive walks, and index checks.
-    if !is_env_example
-        && (is_sensitive_file_path(&resolved.path)
-            || is_sensitive_file_path(Path::new(raw_path))
-            || canon_resolved
-                .as_ref()
-                .is_some_and(|(_, cr)| is_sensitive_file_path(&cr.path)))
-    {
+    // Never let a `.env.example` alias exempt a canonical `.env` (or sensitive) target: each
+    // spelling must independently pass, and when canonicalization followed a symlink both
+    // requested and canonical targets must be checked on their own names.
+    let raw_sensitive = !raw_is_env_example && is_sensitive_file_path(Path::new(raw_path));
+    let resolved_sensitive = !resolved_is_env_example && is_sensitive_file_path(&resolved.path);
+    let canon_sensitive = canon_resolved
+        .as_ref()
+        .is_some_and(|(_, cr)| !canon_is_env_example && is_sensitive_file_path(&cr.path));
+
+    if raw_sensitive || resolved_sensitive || canon_sensitive {
         if let Some(act) = matrix.action_by_id("fs.read.secrets") {
             return build_classification(
                 matrix,
@@ -2316,6 +2361,28 @@ fn classify_read_single(
         }
     }
 
+    // Any path inside a read root that escapes that read root via a symlink, traverses a
+    // command-created link, or names a hard-linked (`nlink > 1`) / non-regular file fails closed
+    // at level 101 so it never degrades to an overridable level-90 outside read.
+    if let Some(rr) = lexically_in_read_root(resolved, ctx) {
+        let escaped = escapes_root_via_symlink(&resolved.raw_joined, &resolved.path, &rr, ctx)
+            || path_traverses_created_link(
+                &resolved.raw_joined,
+                &resolved.path,
+                &ctx.created_links,
+            )
+            || canon_resolved
+                .as_ref()
+                .is_some_and(|(_, cr)| !cr.path.starts_with(&rr));
+        let bad_file = is_hardlinked_or_special_file(&resolved.raw_joined)
+            || canon_resolved
+                .as_ref()
+                .is_some_and(|(_, cr)| is_hardlinked_or_special_file(&cr.raw_joined));
+        if escaped || bad_file {
+            return unknown_classification(1);
+        }
+    }
+
     let mut unknown_facts = BTreeSet::new();
     let mut candidates = Vec::new();
     for action in &matrix.actions {
@@ -2323,19 +2390,24 @@ fn classify_read_single(
             let Some(inner) = rule.strip_prefix("Read(").and_then(|s| s.strip_suffix(')')) else {
                 continue;
             };
-            // §6 & §15 note 3: `.env.example`, `.env.sample`, `.env.template` are ordinary reads.
-            if action.id == "fs.read.secrets" && is_env_example && inner.contains(".env") {
-                continue;
-            }
-            let rule_matched = path_rule_matches(inner, raw_path, resolved, ctx)
-                || canon_resolved
-                    .as_ref()
-                    .is_some_and(|(cs, cr)| path_rule_matches(inner, cs, cr, ctx))
-                || action.level >= PROTECTED_FOLD_LEVEL
-                    && (protected_rule_matches_folded(inner, raw_path, resolved, ctx)
-                        || canon_resolved.as_ref().is_some_and(|(cs, cr)| {
-                            protected_rule_matches_folded(inner, cs, cr, ctx)
-                        }));
+            // §6 & §15 note 3: `.env.example`, `.env.sample`, `.env.template` are ordinary reads,
+            // but ONLY when that spelling is not aliasing a canonical `.env` target.
+            let skip_raw_env = action.id == "fs.read.secrets"
+                && (raw_is_env_example || resolved_is_env_example)
+                && inner.contains(".env");
+            let skip_canon_env =
+                action.id == "fs.read.secrets" && canon_is_env_example && inner.contains(".env");
+            let raw_matched = !skip_raw_env
+                && (path_rule_matches(inner, raw_path, resolved, ctx)
+                    || (action.level >= PROTECTED_FOLD_LEVEL
+                        && protected_rule_matches_folded(inner, raw_path, resolved, ctx)));
+            let canon_matched = !skip_canon_env
+                && canon_resolved.as_ref().is_some_and(|(cs, cr)| {
+                    path_rule_matches(inner, cs, cr, ctx)
+                        || (action.level >= PROTECTED_FOLD_LEVEL
+                            && protected_rule_matches_folded(inner, cs, cr, ctx))
+                });
+            let rule_matched = raw_matched || canon_matched;
             if rule_matched && evaluate_when(matrix, action, &facts, &mut unknown_facts) {
                 let level = matrix
                     .effective_level_with(&action.id, resolver)
@@ -2450,11 +2522,6 @@ fn classify_edit_single(
     let mut facts = ctx.facts.clone();
     if !facts.contains_key("path.scope") {
         if let Some(scope) = infer_path_scope(resolved, ctx) {
-            let scope = if scope == "outside" && is_in_read_root(resolved, ctx) {
-                "project"
-            } else {
-                scope
-            };
             facts.set("path.scope", scope);
         }
     }
@@ -2481,6 +2548,29 @@ fn classify_edit_single(
     // `command-map.signed.json`) is unconditionally locked at `fs.write.agent_permissions` (101).
     if path_is_inside_state_root(resolved, canon_resolved.as_ref().map(|(_, cr)| cr), ctx) {
         if let Some(act) = matrix.action_by_id("fs.write.agent_permissions") {
+            return build_classification(
+                matrix,
+                act,
+                resolver,
+                MatchedBy::Rule,
+                0,
+                1,
+                false,
+                false,
+            );
+        }
+        return unknown_classification(1);
+    }
+
+    // Any write/edit destination inside a read root (lexically or via canonical target) is
+    // unconditionally locked at `fs.write.outside` (101) BEFORE matching write rules so a write
+    // to `<orig>/.env` can never match `fs.write.env` (85).
+    if lexically_in_read_root(resolved, ctx).is_some()
+        || canon_resolved
+            .as_ref()
+            .is_some_and(|(_, cr)| lexically_in_read_root(cr, ctx).is_some())
+    {
+        if let Some(act) = matrix.action_by_id("fs.write.outside") {
             return build_classification(
                 matrix,
                 act,
@@ -7493,6 +7583,7 @@ struct PeeledGit {
     git_dir_outside: bool,
     explicit_dir_outside: bool,
     explicit_dir_in_read_root: bool,
+    no_optional_locks: bool,
     inline_scripts: Vec<String>,
     dangerous_config: bool,
     hook_config: bool,
@@ -7627,6 +7718,7 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
     let mut git_dir_outside = false;
     let mut explicit_dir_outside = false;
     let mut explicit_dir_in_read_root = false;
+    let mut no_optional_locks = false;
     let mut inline_scripts = Vec::new();
     let mut worktree_overrides = Vec::new();
     let mut dangerous_config = false;
@@ -7839,6 +7931,11 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
             i += 1;
             continue;
         }
+        if arg == "--no-optional-locks" {
+            no_optional_locks = true;
+            i += 1;
+            continue;
+        }
         if arg.starts_with("--super-prefix=")
             || matches!(
                 arg,
@@ -7851,7 +7948,6 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
                     | "--glob-pathspecs"
                     | "--noglob-pathspecs"
                     | "--icase-pathspecs"
-                    | "--no-optional-locks"
                     | "--html-path"
                     | "--man-path"
                     | "--info-path"
@@ -7883,9 +7979,23 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
         git_dir_outside,
         explicit_dir_outside,
         explicit_dir_in_read_root,
+        no_optional_locks,
         inline_scripts,
         dangerous_config,
         hook_config,
+    }
+}
+
+/// Returns true when a read-only git subcommand may take an optional lock and rewrite `.git/index`
+/// (stat-cache refresh) unless `--no-optional-locks` is passed.
+fn git_subcommand_may_refresh_index(argv: &[String]) -> bool {
+    match argv.get(1).map(String::as_str) {
+        Some("status") => true,
+        Some("diff") => !argv[2..]
+            .iter()
+            .take_while(|a| a.as_str() != "--")
+            .any(|a| matches!(a.as_str(), "--cached" | "--staged" | "--no-index")),
+        _ => false,
     }
 }
 
@@ -9365,6 +9475,68 @@ fn is_sensitive_filename(name: &str) -> bool {
         )
 }
 
+/// Shared H16 sensitive-path predicate exposed for provider/git diff checks.
+pub fn is_sensitive_path(path: &Path) -> bool {
+    is_sensitive_file_path(path)
+}
+
+/// Scans a searched directory (used by native `Grep` / `Glob` tools) for reachable sensitive
+/// files, hard-linked / non-regular files in read roots, and escaping symlinks.
+///
+/// Returns `Some(Classification)` when the search must escalate (101 for protected/sensitive hits,
+/// budget exhaustion, or symlink escapes out of a read root; 90 for non-secret symlink escapes out
+/// of the run root), or `None` when the directory is clean.
+pub fn scan_search_dir_for_protection(
+    matrix: &ActionMatrix,
+    ctx: &MatchContext,
+    dir: &Path,
+) -> Option<Classification> {
+    let dir_key = ctx
+        .cached_canonicalize(dir)
+        .unwrap_or_else(|| normalize_path(dir));
+    let in_rr = read_root_for_dir(dir, ctx).is_some() || read_root_for_dir(&dir_key, ctx).is_some();
+    match walk_single_root_for_sensitive_files(
+        matrix,
+        ctx,
+        dir,
+        dir_key,
+        true,
+        false,
+        &ShippedLevels,
+    ) {
+        TreeWalkOutcome::SensitiveFound => {
+            if let Some(act) = matrix.action_by_id("fs.read.secrets") {
+                return Some(build_classification(
+                    matrix,
+                    act,
+                    &ShippedLevels,
+                    MatchedBy::Rule,
+                    0,
+                    1,
+                    false,
+                    false,
+                ));
+            }
+            return Some(unknown_classification(1));
+        }
+        TreeWalkOutcome::OverBudget => {
+            return Some(unknown_classification(1));
+        }
+        TreeWalkOutcome::Clean => {}
+    }
+    let op = dir.to_string_lossy().into_owned();
+    if let Some(cls) = walk_for_escaping_symlinks(matrix, ctx, &[op], false, &ShippedLevels) {
+        if cls.level >= ALWAYS_HUMAN {
+            return Some(cls);
+        }
+        if in_rr {
+            return Some(unknown_classification(1));
+        }
+        return Some(cls);
+    }
+    None
+}
+
 /// Shared H16 sensitive-path predicate used uniformly by direct reads (`classify_read_single`),
 /// recursive search/archive walks, `git show <rev>:path`, and git-index checks.
 fn is_sensitive_file_path(path: &Path) -> bool {
@@ -9459,9 +9631,14 @@ fn walk_single_root_for_sensitive_files(
     skip_dotfiles: bool,
     resolver: &dyn LevelResolver,
 ) -> TreeWalkOutcome {
+    let read_root_norm = read_root_for_dir(root_raw, ctx)
+        .or_else(|| read_root_for_dir(&root_key, ctx))
+        .map(|p| normalize_path(&p));
+    let in_read_root = read_root_norm.is_some();
     if skip_dotfiles {
-        // Check ancestor directories up to `run_root` for `.rgignore`, `.ignore`, or a `.gitignore`
-        // (and `.git/info/exclude`) with `!` negations that can un-ignore hidden files like `!.env`.
+        // Check ancestor directories up to `run_root` (or the enclosing read root) for
+        // `.rgignore`, `.ignore`, or a `.gitignore` (and `.git/info/exclude`) with `!` negations
+        // that can un-ignore hidden files like `!.env`.
         let mut cur = Some(root_raw);
         let run_root_norm = ctx.run_root.as_deref().map(normalize_path);
         while let Some(dir) = cur {
@@ -9480,9 +9657,9 @@ fn walk_single_root_for_sensitive_files(
                     resolver,
                 );
             }
-            if run_root_norm
-                .as_deref()
-                .is_some_and(|rr| normalize_path(dir) == rr)
+            let dir_norm = normalize_path(dir);
+            if run_root_norm.as_deref() == Some(dir_norm.as_path())
+                || read_root_norm.as_deref() == Some(dir_norm.as_path())
             {
                 break;
             }
@@ -9569,6 +9746,16 @@ fn walk_single_root_for_sensitive_files(
                     queue.push_back(ep);
                 }
                 continue;
+            }
+            if in_read_root
+                && !ft.is_symlink()
+                && !ep
+                    .components()
+                    .any(|c| matches!(c, Component::Normal(s) if s == ".git"))
+                && is_hardlinked_or_special_file(&ep)
+            {
+                outcome = TreeWalkOutcome::SensitiveFound;
+                break 'bfs;
             }
             if ft.is_symlink() {
                 // Check if the symlink points to a sensitive file (e.g., `n.txt -> .env` or `~/.ssh/id_rsa`).
@@ -10005,9 +10192,9 @@ fn walk_recursive_search_targets(
             }
             // M7: Walk every root whose scope isn't `outside` (covers `run`, `project`, and
             // `read_roots` so recursive searches of a read root still catch secrets there).
-            if !matches!(infer_path_scope(&r, ctx), Some("run" | "project"))
-                && !is_in_read_root(&r, ctx)
-            {
+            let in_run_or_project = matches!(infer_path_scope(&r, ctx), Some("run" | "project"));
+            let in_rr = !in_run_or_project && is_in_read_root(&r, ctx);
+            if !in_run_or_project && !in_rr {
                 continue;
             }
             let Ok(meta) = std::fs::metadata(&r.raw_joined) else {
@@ -10032,9 +10219,10 @@ fn walk_recursive_search_targets(
                 resolver,
             ) {
                 TreeWalkOutcome::SensitiveFound => {
-                    if is_search_cmd {
-                        // M6: Reachable sensitive file in a recursive search -> 85 (asks by default,
-                        // overridable by dial; direct `cat .env` stays 101).
+                    if is_search_cmd && !in_rr {
+                        // M6: Reachable sensitive file in a recursive search inside the run
+                        // folder -> 85 (asks by default, overridable by dial; direct `cat .env`
+                        // and any sensitive hit inside a read root stay 101).
                         saw_search_sensitive = true;
                     } else if let Some(act) = matrix.action_by_id("fs.read.secrets") {
                         return Some(build_classification(
@@ -10050,6 +10238,9 @@ fn walk_recursive_search_targets(
                     }
                 }
                 TreeWalkOutcome::OverBudget => {
+                    if in_rr {
+                        return Some(unknown_classification(1));
+                    }
                     saw_over_budget = true;
                 }
                 TreeWalkOutcome::Clean => {}
@@ -11303,7 +11494,9 @@ fn classify_bash_segment(
             || !pg.inline_scripts.is_empty()
             || pg.git_dir_outside
             || pg.explicit_dir_outside
-            || (pg.explicit_dir_in_read_root && !is_git_readonly_subcommand(argv))
+            || (pg.explicit_dir_in_read_root
+                && (!is_git_readonly_subcommand(argv)
+                    || (!pg.no_optional_locks && git_subcommand_may_refresh_index(argv))))
     });
     let opt_inject = !is_confirmed_project_command
         && args_may_inject_option(
@@ -11850,6 +12043,9 @@ fn classify_bash_segment(
                         || matches!(infer_path_scope(r, ctx), Some("outside") | Some("project"))
                 })
         });
+        let git_read_root_index_write = pg.explicit_dir_in_read_root
+            && !pg.no_optional_locks
+            && git_subcommand_may_refresh_index(argv);
         let git_cwd_outside = eff_ctx.cwd.as_deref().is_some_and(|c| {
             let cwd_res = ResolvedPath {
                 path: normalize_path(c),
@@ -11861,6 +12057,7 @@ fn classify_bash_segment(
                 && !pg.git_dir_outside
                 && !pg.explicit_dir_outside
                 && !git_env_dir_outside
+                && !git_read_root_index_write
                 && is_git_readonly_subcommand(argv)
                 && is_in_read_root(&cwd_res, eff_ctx);
             !allowed_read_root_chdir
@@ -11869,7 +12066,9 @@ fn classify_bash_segment(
                     Some("outside") | Some("project")
                 )
         });
-        let git_read_root_write = pg.explicit_dir_in_read_root && !is_git_readonly_subcommand(argv);
+        let git_read_root_write = (pg.explicit_dir_in_read_root
+            && !is_git_readonly_subcommand(argv))
+            || git_read_root_index_write;
         if (pg.git_dir_outside
             || pg.explicit_dir_outside
             || git_read_root_write
@@ -11877,7 +12076,9 @@ fn classify_bash_segment(
             || git_env_dir_outside)
             && argv.len() >= 2
         {
-            let target_action_id = if is_git_readonly_subcommand(argv) {
+            let target_action_id = if git_read_root_index_write {
+                "fs.write.outside"
+            } else if is_git_readonly_subcommand(argv) {
                 "fs.read.outside"
             } else if matches!(argv.get(1).map(String::as_str), Some("clean" | "rm")) {
                 "fs.delete.outside"

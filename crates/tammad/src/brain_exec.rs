@@ -1446,17 +1446,33 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
 }
 
 /// The bounds every tool call of a Tamma AI step keeps, as a local turn does: in scope (the
-/// worktree, the run's evidence folder and commits, the confirmed commands), and nothing the
-/// environment floor refuses (Tamma's own data, the labels, a server it must not reach) or
-/// puts before a person (paths Tamma can't resolve): the step has no one to ask.
+/// worktree, the run's evidence folder, original checkout and commits, the confirmed commands),
+/// concrete action classification never hits an always-human / secret / refused / out-of-scope
+/// rule (so direct `.env` reads fail closed as `fs.read.secrets` (101) before consulting the
+/// generic `tool:file_read` gate), and nothing the environment floor refuses (Tamma's own data,
+/// the labels, a server it must not reach) or puts before a person (paths Tamma can't resolve):
+/// the step has no one to ask.
 fn within_bounds(
     policy: &tamma_providers::approvals::ReadPolicy,
     scope: Option<&std::path::Path>,
     request: &ApprovalRequest,
 ) -> bool {
-    policy.in_scope(scope, request)
-        && !policy.refused(scope, request)
-        && !policy.floor_holds(scope, request)
+    if !policy.in_scope(scope, request)
+        || policy.refused(scope, request)
+        || policy.floor_holds(scope, request)
+    {
+        return false;
+    }
+    let decision = policy.classify_decision("", "", scope, request);
+    let ok = decision.action.all_entries().all(|entry| {
+        !(entry.refused
+            || entry.force_human
+            || entry.out_of_scope
+            || entry.level.is_none()
+            || entry.is_always_human()
+            || entry.action_id == "fs.read.secrets")
+    });
+    ok
 }
 
 /// What a Tamma AI step may read besides its worktree: the run's evidence folder, the
@@ -1626,6 +1642,83 @@ mod tests {
             Some(&wt),
             &req("Read", serde_json::json!({"file_path": path(&evidence)}))
         ));
+    }
+
+    /// Cloud AI (`brain_exec`) enforces concrete `fs.read.secrets` (101) classification in
+    /// `within_bounds` before consulting the generic `tool:file_read` gate, blocking direct
+    /// `.env` reads, `cat .env`, and `Grep`/`Glob` over secret-bearing dirs in both the worktree
+    /// and the original checkout while still allowing ordinary non-secret reads there.
+    #[test]
+    fn tamma_ai_within_bounds_blocks_secret_reads_before_generic_file_read_gate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let wt = base.join("wt");
+        let orig = base.join("orig");
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+        std::fs::create_dir_all(orig.join("src")).unwrap();
+        std::fs::write(wt.join("src/a.rs"), "pub fn wt() {}\n").unwrap();
+        std::fs::write(wt.join(".env"), "SECRET=wt-secret\n").unwrap();
+        std::fs::write(orig.join("src/a.rs"), "pub fn orig() {}\n").unwrap();
+        std::fs::write(orig.join(".env"), "SECRET=orig-secret\n").unwrap();
+
+        let policy = super::read_access(None, Some(orig.clone()), Vec::new(), None);
+        let req = |tool: &str, input: Value| ApprovalRequest {
+            request_id: "r".into(),
+            tool_name: tool.into(),
+            input,
+            tool_use_id: None,
+            suggestions: None,
+        };
+        let ok = |r: &ApprovalRequest| super::within_bounds(&policy, Some(&wt), r);
+
+        // Ordinary reads in worktree and original checkout pass.
+        assert!(ok(&req(
+            "Read",
+            serde_json::json!({"file_path": wt.join("src/a.rs").to_string_lossy()})
+        )));
+        assert!(ok(&req(
+            "Read",
+            serde_json::json!({"file_path": orig.join("src/a.rs").to_string_lossy()})
+        )));
+        assert!(ok(&req(
+            "Grep",
+            serde_json::json!({"pattern": "orig", "path": orig.join("src").to_string_lossy()})
+        )));
+
+        // Direct `.env` reads, shell reads, and searches reaching `.env` are blocked.
+        for blocked in [
+            req(
+                "Read",
+                serde_json::json!({"file_path": wt.join(".env").to_string_lossy()}),
+            ),
+            req("Read", serde_json::json!({"file_path": ".env"})),
+            req(
+                "Read",
+                serde_json::json!({"file_path": orig.join(".env").to_string_lossy()}),
+            ),
+            req(
+                "Bash",
+                serde_json::json!({"command": format!("cat '{}'", orig.join(".env").display())}),
+            ),
+            req(
+                "Grep",
+                serde_json::json!({"pattern": "SECRET", "path": orig.to_string_lossy()}),
+            ),
+            req(
+                "Glob",
+                serde_json::json!({"pattern": "**/*", "path": orig.to_string_lossy()}),
+            ),
+            req(
+                "Write",
+                serde_json::json!({"file_path": orig.join("src/a.rs").to_string_lossy(), "content": "x"}),
+            ),
+        ] {
+            assert!(
+                !ok(&blocked),
+                "within_bounds must block secret/outside request: {:?}",
+                blocked.input
+            );
+        }
     }
 
     #[test]

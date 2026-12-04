@@ -168,18 +168,36 @@ fn reads_in_original_checkout_match_run_folder_read_level() {
         assert_eq!((id.as_str(), level), ("fs.read", 1), "cmd: {cmd}");
     }
 
-    // Read-only git -C <orig> commands
+    // Read-only git -C <orig> commands (index-refreshing `status` / working-tree `diff` require
+    // `--no-optional-locks` on a read root so `.git/index` in the original checkout is never written).
     for cmd in [
         format!("git -C '{orig}' log --oneline -n 5"),
         format!("git -C '{orig}' show --stat HEAD"),
         format!("git -C '{orig}' show HEAD:src/app.rs"),
-        format!("git -C '{orig}' diff"),
-        format!("git -C '{orig}' diff --stat"),
-        format!("git -C '{orig}' diff -- src/app.rs"),
-        format!("git -C '{orig}' status"),
+        format!("git --no-optional-locks -C '{orig}' diff"),
+        format!("git --no-optional-locks -C '{orig}' diff --stat"),
+        format!("git --no-optional-locks -C '{orig}' diff -- src/app.rs"),
+        format!("git -C '{orig}' diff --cached"),
+        format!("git --no-optional-locks -C '{orig}' status"),
+        format!("git --no-optional-locks -c core.fsmonitor=false -C '{orig}' status"),
     ] {
         let (id, level) = classify_bash(&ctx, &cmd);
         assert_eq!((id.as_str(), level), ("git.read", 1), "cmd: {cmd}");
+    }
+
+    // Plain `git -C <orig> status` and working-tree `git -C <orig> diff` without
+    // `--no-optional-locks` can rewrite `<orig>/.git/index` and must classify as outside writes.
+    for cmd in [
+        format!("git -C '{orig}' status"),
+        format!("git -C '{orig}' diff"),
+        format!("git -C '{orig}' diff --stat"),
+    ] {
+        let (id, level) = classify_bash(&ctx, &cmd);
+        assert_eq!(
+            (id.as_str(), level),
+            ("fs.write.outside", 101),
+            "index-refreshing git read without --no-optional-locks must be 101: {cmd}"
+        );
     }
 }
 
@@ -189,20 +207,26 @@ fn writes_and_deletes_in_original_checkout_stay_outside() {
     let ctx = fx.ctx(true, false);
     let orig = fx.orig.display();
 
-    let edit_cls = classify_call(
-        shipped_matrix(),
-        &ctx,
-        &ToolCall::Edit {
-            path: fx.orig.join("src/app.rs").to_string_lossy().into_owned(),
-        },
-    );
-    assert_eq!(
-        (edit_cls.action_id.as_str(), edit_cls.level),
-        ("fs.write.outside", 101)
-    );
+    for rel in ["src/app.rs", ".env", "src/a.js"] {
+        let edit_cls = classify_call(
+            shipped_matrix(),
+            &ctx,
+            &ToolCall::Edit {
+                path: fx.orig.join(rel).to_string_lossy().into_owned(),
+            },
+        );
+        assert_eq!(
+            (edit_cls.action_id.as_str(), edit_cls.level),
+            ("fs.write.outside", 101),
+            "Edit({rel}) in orig must be fs.write.outside (101)"
+        );
+    }
 
     for (cmd, expected_id) in [
         (format!("echo x > '{orig}/src/app.rs'"), "fs.write.outside"),
+        (format!("echo x > '{orig}/src/a.js'"), "fs.write.outside"),
+        (format!("echo x > '{orig}/.env'"), "fs.write.outside"),
+        (format!("echo x >> '{orig}/.env'"), "fs.write.outside"),
         (
             format!("cp src/app.rs '{orig}/src/app.rs'"),
             "fs.write.outside",
@@ -292,19 +316,27 @@ fn secrets_in_original_checkout_stay_secret_reads() {
         assert_eq!((id.as_str(), level), ("fs.read.secrets", 101), "cmd: {cmd}");
     }
 
-    // Recursive grep over orig encounters `.env` and asks (>= 85).
-    let (id, level) = classify_bash(&ctx, &format!("grep -r DATABASE '{orig}'"));
-    assert!(
-        level >= 85,
-        "grep -r over orig with .env got {id} ({level})"
-    );
+    // Recursive search over orig encountering `.env` MUST stay `fs.read.secrets` (101), never 85.
+    for cmd in [
+        format!("grep -r DATABASE '{orig}'"),
+        format!("grep -rn DATABASE '{orig}'"),
+        format!("rg --hidden DATABASE '{orig}'"),
+        format!("rg -uu DATABASE '{orig}'"),
+    ] {
+        let (id, level) = classify_bash(&ctx, &cmd);
+        assert_eq!(
+            (id.as_str(), level),
+            ("fs.read.secrets", 101),
+            "recursive search over orig with .env must be 101: {cmd}"
+        );
+    }
 
-    // Staging `.env` in orig makes `git -C <orig> diff` fail the clean-index guard.
+    // Staging `.env` in orig makes `git --no-optional-locks -C <orig> diff` fail the clean-index guard.
     git(&fx.orig, &["add", "-f", ".env"]);
-    let (id, level) = classify_bash(&ctx, &format!("git -C '{orig}' diff"));
+    let (id, level) = classify_bash(&ctx, &format!("git --no-optional-locks -C '{orig}' diff"));
     assert!(
         level >= 85,
-        "git -C orig diff with staged .env got {id} ({level})"
+        "git --no-optional-locks -C orig diff with staged .env got {id} ({level})"
     );
 }
 
@@ -319,11 +351,39 @@ fn symlinks_from_original_checkout_to_outside_never_widen_access() {
     symlink(&fx.outside, &link_outside).unwrap();
     symlink(Path::new("/etc"), &link_etc).unwrap();
 
+    // `.env.example` symlinked to `.env` must NEVER suppress `fs.read.secrets` (101).
+    std::fs::remove_file(fx.orig.join(".env.example")).unwrap();
+    symlink(fx.orig.join(".env"), fx.orig.join(".env.example")).unwrap();
+
+    // Hard link inside orig pointing to an outside file must be rejected at 101.
+    let hardlink_outside = fx.orig.join("src/hardlinked.rs");
+    std::fs::hard_link(fx.outside.join("secret.txt"), &hardlink_outside).unwrap();
+
     let ctx = fx.ctx(true, false);
     let orig = fx.orig.display();
 
-    // Direct reads through symlinks escaping orig must escalate to outside (>= 90).
-    for p in [link_outside.join("secret.txt"), link_etc.join("hosts")] {
+    // `.env.example -> .env` alias stays `fs.read.secrets` (101) for both Read and shell cat.
+    let alias_cls = classify_call(
+        shipped_matrix(),
+        &ctx,
+        &ToolCall::Read {
+            path: fx.orig.join(".env.example").to_string_lossy().into_owned(),
+        },
+    );
+    assert_eq!(
+        (alias_cls.action_id.as_str(), alias_cls.level),
+        ("fs.read.secrets", 101),
+        ".env.example -> .env must stay fs.read.secrets (101)"
+    );
+    let (id, level) = classify_bash(&ctx, &format!("cat '{orig}/.env.example'"));
+    assert_eq!((id.as_str(), level), ("fs.read.secrets", 101));
+
+    // Direct reads through symlinks escaping orig or hard links inside orig must fail closed at 101.
+    for p in [
+        link_outside.join("secret.txt"),
+        link_etc.join("hosts"),
+        hardlink_outside.clone(),
+    ] {
         let cls = classify_call(
             shipped_matrix(),
             &ctx,
@@ -331,9 +391,10 @@ fn symlinks_from_original_checkout_to_outside_never_widen_access() {
                 path: p.to_string_lossy().into_owned(),
             },
         );
-        assert!(
-            cls.level >= 90,
-            "Read({}) should be >= 90, got {} ({})",
+        assert_eq!(
+            cls.level,
+            101,
+            "Read({}) should be 101, got {} ({})",
             p.display(),
             cls.action_id,
             cls.level
@@ -343,8 +404,10 @@ fn symlinks_from_original_checkout_to_outside_never_widen_access() {
     for cmd in [
         format!("cat '{orig}/link-outside/secret.txt'"),
         format!("cat '{orig}/link-etc/hosts'"),
+        format!("cat '{orig}/src/hardlinked.rs'"),
         format!("ls '{orig}/link-outside'"),
         format!("rg outside '{orig}/link-outside'"),
+        format!("rg outside '{orig}/src'"),
         format!("grep -R outside '{orig}'"),
         format!("find -L '{orig}' -type f"),
         format!("git -C '{orig}/link-outside' log"),
@@ -352,7 +415,7 @@ fn symlinks_from_original_checkout_to_outside_never_widen_access() {
         let (id, level) = classify_bash(&ctx, &cmd);
         assert!(
             level >= 85,
-            "symlink escape `{cmd}` should ask (>= 85), got {id} ({level})"
+            "symlink/hardlink escape `{cmd}` should ask (>= 85), got {id} ({level})"
         );
     }
 }
