@@ -4725,13 +4725,13 @@ mod heredoc_data_353 {
     fn a_command_after_a_quoted_delimiter_is_read() {
         let repo = Repo::new();
         for cmd in [
-            "cat > a.txt <<'EO\"F'\nEO\"F\nsh -c 'echo after-heredoc'\nEOF",
-            "cat > a.txt <<\"EO'F\"\nEO'F\nsh -c 'echo after-heredoc'\nEOF",
-            "cat > a.txt <<'EO\\F'\nEO\\F\nsh -c 'echo after-heredoc'\nEOF",
-            "cat > a.txt <<\\\\EOF\n\\EOF\nsh -c 'echo after-heredoc'\nEOF",
-            "cat > a.txt <<'EOF'; sh -c 'echo after-heredoc'\nx\nEOF",
-            "cat > a.txt <<'EOF'\nx\nEOF\nsh -c 'echo after-heredoc'",
-            "cat > a.txt <<-'EOF'\n\tx\n\tEOF\nsh -c 'echo after-heredoc'",
+            "cat > a.txt <<'EO\"F'\nEO\"F\nsh ./after.sh\nEOF",
+            "cat > a.txt <<\"EO'F\"\nEO'F\nsh ./after.sh\nEOF",
+            "cat > a.txt <<'EO\\F'\nEO\\F\nsh ./after.sh\nEOF",
+            "cat > a.txt <<\\\\EOF\n\\EOF\nsh ./after.sh\nEOF",
+            "cat > a.txt <<'EOF'; sh ./after.sh\nx\nEOF",
+            "cat > a.txt <<'EOF'\nx\nEOF\nsh ./after.sh",
+            "cat > a.txt <<-'EOF'\n\tx\n\tEOF\nsh ./after.sh",
         ] {
             let programs = part_programs(&repo, cmd);
             assert!(programs.iter().any(|p| p == "sh"), "{cmd}: {programs:?}");
