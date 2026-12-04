@@ -26,9 +26,17 @@ const RESCAN: Duration = Duration::from_secs(60);
 /// gets. Called once from `main`, before any other thread starts (it sets this process's own
 /// `PATH`, for programs started without Tamma's environment). `None` on Linux.
 pub fn init(state_root: &Path) -> Option<&'static ToolPathCache> {
+    // On every system, with or without a tool `PATH` cache: no tool comes from Tamma's folder.
+    tool_path::set_excluded_roots(vec![state_root.to_path_buf()]);
+    // Short (8.3) names are expanded before a folder is checked.
+    #[cfg(windows)]
+    tool_path::install_long_path_expander(crate::win_short_path::long_path);
     #[cfg(windows)]
     let registry: Option<std::sync::Arc<dyn tamma_core::tool_path::EnvRegistry>> =
         Some(std::sync::Arc::new(crate::win_env::SystemRegistry));
+    // Read-only, to tell a desktop app installed without its command-line tool.
+    #[cfg(windows)]
+    tool_path::install_app_registry(std::sync::Arc::new(crate::win_env::SystemApps));
     #[cfg(not(windows))]
     let registry = None;
     let resolver = Resolver::from_process(&[state_root.to_path_buf()], registry)?;
@@ -40,12 +48,26 @@ pub fn init(state_root: &Path) -> Option<&'static ToolPathCache> {
     Some(tool_path::install(cache))
 }
 
-/// The variables a tool lookup uses: the latest `PATH`, the home folder and the npm prefix.
+/// The variables a tool lookup uses: the latest `PATH`, the home and app-data folders, the
+/// npm prefix and the version managers' folders.
 fn lookup_env() -> Vec<(String, String)> {
-    let mut vars: Vec<(String, String)> = ["HOME", "USERPROFILE", "NPM_CONFIG_PREFIX", "PATHEXT"]
-        .into_iter()
-        .filter_map(|k| Some((k.to_owned(), std::env::var(k).ok()?)))
-        .collect();
+    let mut vars: Vec<(String, String)> = [
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "NPM_CONFIG_PREFIX",
+        "PATHEXT",
+        "FNM_DIR",
+        "NVM_HOME",
+        "NVM_SYMLINK",
+        "XDG_DATA_HOME",
+        "ASDF_DATA_DIR",
+        "MISE_DATA_DIR",
+    ]
+    .into_iter()
+    .filter_map(|k| Some((k.to_owned(), std::env::var(k).ok()?)))
+    .collect();
     if let Some(path) = tool_path::var_os("PATH").and_then(|p| p.into_string().ok()) {
         vars.push(("PATH".to_owned(), path));
     }
@@ -207,6 +229,7 @@ mod tests {
             timeout: Duration::from_secs(3),
             registry: None,
             windows: None,
+            manager_vars: vec![],
         })));
         cache.refresh(Duration::ZERO);
         let lookup = |cache: &ToolPathCache| {
@@ -254,6 +277,7 @@ mod windows_tests {
                 user_profile: Some(root.join("home")),
                 ..WindowsFolders::default()
             }),
+            manager_vars: vec![],
         })))
     }
 

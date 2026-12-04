@@ -1,10 +1,34 @@
 import { i18n } from "../i18n/i18n.svelte";
 import type { MessageKey } from "../i18n/catalog.en";
 import type { DaemonOp } from "../ipc/daemon-ops";
+import { openExternal } from "../shell/open-external";
 import { daemon } from "../stores/daemon.svelte";
 import { ensureProject } from "../stores/projection";
+import {
+  missingToolFromError,
+  resolveToolOs,
+  systemToolInstallFor,
+  type SystemToolId,
+} from "../tools/install-links";
 
-export type AddProjectNotice = { level: "info" | "error"; message: string };
+export type AddProjectNotice = {
+  level: "info" | "error";
+  message: string;
+  missingTool?: SystemToolId;
+  action?: { label: string; run: () => void };
+};
+
+/** Builds an install-docs notice action for a missing tool, opened only when the person clicks it. */
+export function missingToolNoticeAction(tool: SystemToolId): { label: string; run: () => void } | undefined {
+  const info = systemToolInstallFor(tool, resolveToolOs(daemon.connection.platform));
+  if (!info) return undefined;
+  return {
+    label: i18n.t("tool.install.docs", { tool: info.spec.label }),
+    run: () => {
+      void openExternal(info.entry.docsUrl).catch(() => {});
+    },
+  };
+}
 
 /** Refusals of a folder (the shell's checks of a typed path, then Tamma's), in the UI's language. */
 const TYPED_PATH_ERRORS: Record<string, MessageKey> = {
@@ -15,6 +39,7 @@ const TYPED_PATH_ERRORS: Record<string, MessageKey> = {
   "PROJECT.NOT_REPO_ROOT": "project.add.notRepoRoot",
   "PROJECT.FOLDER_REFUSED": "project.add.folderRefused",
   "PROJECT.GIT_UNREADABLE": "project.add.gitUnreadable",
+  "GIT.NOT_FOUND": "project.git.error.notFound",
 };
 
 /** What registering a folder did: `added` once Tamma knows the project; `notice` to show. */
@@ -52,8 +77,14 @@ async function register(op: Extract<DaemonOp, { op: "project_add" }>): Promise<A
   } catch (error) {
     const code = error && typeof error === "object" && "code" in error ? String(error.code) : "";
     const key = TYPED_PATH_ERRORS[code];
-    if (key) return { added: false, notice: { level: "error", message: i18n.t(key) } };
-    return { added: false, notice: { level: "error", message: error instanceof Error ? error.message : String(error) } };
+    const missingTool = missingToolFromError(error) ?? undefined;
+    const action = missingTool ? missingToolNoticeAction(missingTool) : undefined;
+    const extra = { ...(missingTool ? { missingTool } : {}), ...(action ? { action } : {}) };
+    if (key) return { added: false, notice: { level: "error", message: i18n.t(key), ...extra } };
+    return {
+      added: false,
+      notice: { level: "error", message: error instanceof Error ? error.message : String(error), ...extra },
+    };
   }
 }
 

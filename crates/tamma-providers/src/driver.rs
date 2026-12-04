@@ -59,6 +59,9 @@ impl ErrorKind {
 pub enum ReasonCode {
     /// A separate Antigravity account whose own sign-in could not be confirmed before a prompt.
     AgySignInUnconfirmed,
+    /// On Windows, a message with a line break can't go through the tool's `.cmd` file
+    /// ([`crate::detect::MULTILINE_THROUGH_BATCH`]).
+    MultilineThroughBatchShim,
     /// A code from a newer build.
     #[serde(other)]
     Other,
@@ -68,6 +71,7 @@ impl ReasonCode {
     pub fn as_str(self) -> &'static str {
         match self {
             ReasonCode::AgySignInUnconfirmed => "agy_sign_in_unconfirmed",
+            ReasonCode::MultilineThroughBatchShim => "multiline_through_batch_shim",
             ReasonCode::Other => "other",
         }
     }
