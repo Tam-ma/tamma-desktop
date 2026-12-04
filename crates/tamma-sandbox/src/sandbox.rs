@@ -192,14 +192,16 @@ impl Sandbox {
             sentinel,
             kind: self.backend.kind(),
             report_timeout: self.report_timeout,
+            on_spawn: None,
         })
     }
 }
 
+type OnSpawnHook = Box<dyn FnOnce(u32) -> Result<(), Unavailable>>;
+
 /// A command ready to spawn confined. Starts from an empty environment: add what the command
 /// needs with [`Self::env`]; the policy's variables (`TMPDIR`, proxy, caches) are set last.
 /// stdin and stderr start as null; stdout is always piped (the probe's report comes first).
-#[derive(Debug)]
 pub struct SandboxedCommand {
     command: std::process::Command,
     env: Vec<(OsString, OsString)>,
@@ -211,9 +213,35 @@ pub struct SandboxedCommand {
     sentinel: TcpListener,
     kind: BackendKind,
     report_timeout: Duration,
+    on_spawn: Option<OnSpawnHook>,
+}
+
+impl std::fmt::Debug for SandboxedCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SandboxedCommand")
+            .field("command", &self.command)
+            .field("run_root", &self.run_root)
+            .field("scratch", &self.scratch)
+            .field("cwd", &self.cwd)
+            .field("kind", &self.kind)
+            .field("report_timeout", &self.report_timeout)
+            .field("has_on_spawn", &self.on_spawn.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl SandboxedCommand {
+    /// Registers a hook invoked immediately after the OS spawns the confined process (in its own
+    /// process group `child_pid` on Unix) and **before** waiting for the probe's report. If the
+    /// hook returns `Err(err)`, the spawned process group is killed immediately and [`Self::spawn`]
+    /// fails closed with `err`.
+    pub fn on_spawn<F>(&mut self, hook: F) -> &mut Self
+    where
+        F: FnOnce(u32) -> Result<(), Unavailable> + 'static,
+    {
+        self.on_spawn = Some(Box::new(hook));
+        self
+    }
     /// Adds a variable. Dynamic-loader variables (`DYLD_*`, `LD_*`, …) make
     /// [`Self::spawn`] fail: they would load code into the probe before its checks.
     pub fn env(&mut self, key: impl AsRef<OsStr>, val: impl AsRef<OsStr>) -> &mut Self {
@@ -273,6 +301,12 @@ impl SandboxedCommand {
             self.command.process_group(0);
         }
         let mut child = self.command.spawn().map_err(|_| Unavailable::SpawnFailed)?;
+        if let Some(hook) = self.on_spawn.take() {
+            if let Err(err) = hook(child.id()) {
+                kill(&mut child);
+                return Err(err);
+            }
+        }
         let Some(stdout) = child.stdout.take() else {
             kill(&mut child);
             return Err(Unavailable::SpawnFailed);

@@ -1605,6 +1605,7 @@ impl ProviderDriver for ClaudeDriver {
                 guard.failure_marker().to_path_buf(),
                 Some(guard.failure_marker_id()),
                 guard.seen_marker().to_path_buf(),
+                Some(guard.seen_marker_id()),
                 guard.seen_nonce().to_owned(),
             )),
             _ => None,

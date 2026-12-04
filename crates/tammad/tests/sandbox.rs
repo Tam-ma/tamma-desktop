@@ -779,6 +779,7 @@ fn launcher_failure_latches_sandbox_unverified_mid_turn() {
         guard.failure_marker().to_path_buf(),
         Some(guard.failure_marker_id()),
         guard.seen_marker().to_path_buf(),
+        Some(guard.seen_marker_id()),
         guard.seen_nonce().to_owned(),
     );
     // Before the wrapper actually executes a confined command, `is_verified()` stays `false`.
@@ -1194,6 +1195,7 @@ fn marker_replacement_and_fifo_latch_controller_unverified_without_blocking() {
             guard.failure_marker().to_path_buf(),
             Some(guard.failure_marker_id()),
             guard.seen_marker().to_path_buf(),
+            Some(guard.seen_marker_id()),
             guard.seen_nonce().to_owned(),
         );
         let ok = std::process::Command::new(guard.script_path())
@@ -1222,6 +1224,7 @@ fn marker_replacement_and_fifo_latch_controller_unverified_without_blocking() {
             guard.failure_marker().to_path_buf(),
             Some(guard.failure_marker_id()),
             guard.seen_marker().to_path_buf(),
+            Some(guard.seen_marker_id()),
             guard.seen_nonce().to_owned(),
         );
         let ok = std::process::Command::new(guard.script_path())
@@ -1246,6 +1249,38 @@ fn marker_replacement_and_fifo_latch_controller_unverified_without_blocking() {
             start.elapsed() < std::time::Duration::from_secs(1),
             "FIFO marker check must never block"
         );
+    }
+
+    // 3. Replacing `seen_marker` with a new empty `0o600` file (new inode) causes the launcher
+    //    to fail closed and prevents `ctl.is_verified()` from ever flipping to `true`.
+    {
+        let receipt = sb.verify_turn(&policy).unwrap();
+        let guard = sb.prepare_launcher(&policy, &read_only, None).unwrap();
+        let ctl = Arc::new(tamma_providers::sandbox::TurnSandboxController::new());
+        let _active = ctl.activate(
+            receipt,
+            guard.failure_marker().to_path_buf(),
+            Some(guard.failure_marker_id()),
+            guard.seen_marker().to_path_buf(),
+            Some(guard.seen_marker_id()),
+            guard.seen_nonce().to_owned(),
+        );
+        let repl = guard.seen_marker().with_extension("repl");
+        std::fs::write(&repl, b"").unwrap();
+        std::fs::set_permissions(&repl, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::rename(&repl, guard.seen_marker()).unwrap();
+
+        let out = std::process::Command::new(guard.script_path())
+            .current_dir(&f.run)
+            .arg("echo ok")
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(tamma_sandbox::probe::EXIT_CHECK_FAILED)
+        );
+        assert!(!ctl.is_verified());
+        assert!(ctl.is_latched_failed());
     }
 }
 

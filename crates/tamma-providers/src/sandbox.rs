@@ -207,13 +207,22 @@ impl CommandSandbox {
             let seen_marker = launchers_dir.join(format!("{id}.seen"));
             let pgids_dir = launchers_dir.join(format!("{id}.pgids"));
 
-            // Pre-create the failure marker as an empty owner-only file so the launcher can
-            // verify the reporting channel is open and writable before executing anything, and
-            // so the controller detects deletion/replacement/chmod tampering via `(dev, ino)`.
+            // Pre-create both the failure marker and the wrapper-seen marker as empty owner-only
+            // (`0o600`) files and capture their exact `(dev, ino)` identities so both controller
+            // and launcher verify the exact file inodes without following symlinks or blocking.
             let marker_meta = write_private_file(&failure_marker, b"", 0o600)?;
             let failure_marker_id = marker_identity(&marker_meta);
+            let seen_meta = match write_private_file(&seen_marker, b"", 0o600) {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&failure_marker);
+                    return Err(e);
+                }
+            };
+            let seen_marker_id = marker_identity(&seen_meta);
             if let Err(e) = ensure_private_dir(&pgids_dir) {
                 let _ = std::fs::remove_file(&failure_marker);
+                let _ = std::fs::remove_file(&seen_marker);
                 return Err(e);
             }
 
@@ -225,7 +234,9 @@ impl CommandSandbox {
                 scratch: policy.scratch().to_path_buf(),
                 read_only: read_only.to_vec(),
                 failure_marker: failure_marker.clone(),
+                failure_marker_id,
                 seen_marker: seen_marker.clone(),
+                seen_marker_id,
                 seen_nonce: seen_nonce.clone(),
                 pgids_dir: pgids_dir.clone(),
                 mcp_bypass,
@@ -234,6 +245,7 @@ impl CommandSandbox {
                 serde_json::to_vec(&cfg).map_err(|_| Unavailable::PolicyNotExpressible)?;
             if let Err(e) = write_private_file(&config_path, &cfg_bytes, 0o600) {
                 let _ = std::fs::remove_file(&failure_marker);
+                let _ = std::fs::remove_file(&seen_marker);
                 let _ = std::fs::remove_dir_all(&pgids_dir);
                 return Err(e);
             }
@@ -253,12 +265,15 @@ impl CommandSandbox {
                     .to_str()
                     .ok_or(Unavailable::PolicyNotExpressible)?,
             )?;
+            let fail_dev = failure_marker_id.dev;
+            let fail_ino = failure_marker_id.ino;
             let script = format!(
-                "#!/bin/sh\nexec {probe_s} {EXEC_MARKER} --config {cfg_s} --failure-marker {fail_s} -- \"$@\"\n"
+                "#!/bin/sh\nexec {probe_s} {EXEC_MARKER} --config {cfg_s} --failure-marker {fail_s} --failure-marker-dev {fail_dev} --failure-marker-ino {fail_ino} -- \"$@\"\n"
             );
             if let Err(e) = write_private_file(&script_path, script.as_bytes(), 0o700) {
                 let _ = std::fs::remove_file(&config_path);
                 let _ = std::fs::remove_file(&failure_marker);
+                let _ = std::fs::remove_file(&seen_marker);
                 let _ = std::fs::remove_dir_all(&pgids_dir);
                 return Err(e);
             }
@@ -268,6 +283,7 @@ impl CommandSandbox {
                 failure_marker,
                 failure_marker_id,
                 seen_marker,
+                seen_marker_id,
                 seen_nonce,
                 pgids_dir,
             })
@@ -305,7 +321,7 @@ impl McpBypass {
 }
 
 /// Platform-independent identity of a pre-created marker file (`(dev, ino)` on Unix).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarkerIdentity {
     #[cfg(unix)]
     dev: u64,
@@ -336,6 +352,7 @@ pub struct LauncherGuard {
     failure_marker: PathBuf,
     failure_marker_id: MarkerIdentity,
     seen_marker: PathBuf,
+    seen_marker_id: MarkerIdentity,
     seen_nonce: String,
     pgids_dir: PathBuf,
 }
@@ -355,6 +372,10 @@ impl LauncherGuard {
 
     pub fn seen_marker(&self) -> &Path {
         &self.seen_marker
+    }
+
+    pub fn seen_marker_id(&self) -> MarkerIdentity {
+        self.seen_marker_id
     }
 
     pub fn seen_nonce(&self) -> &str {
@@ -407,6 +428,7 @@ struct ControllerInner {
     failure_marker: Option<PathBuf>,
     failure_marker_id: Option<MarkerIdentity>,
     seen_marker: Option<PathBuf>,
+    seen_marker_id: Option<MarkerIdentity>,
     seen_nonce: Option<String>,
 }
 
@@ -443,6 +465,7 @@ impl TurnSandboxController {
         inner.failure_marker = None;
         inner.failure_marker_id = None;
         inner.seen_marker = None;
+        inner.seen_marker_id = None;
         inner.seen_nonce = None;
     }
 
@@ -474,21 +497,24 @@ impl TurnSandboxController {
         failure_marker: PathBuf,
         failure_marker_id: Option<MarkerIdentity>,
         seen_marker: PathBuf,
+        seen_marker_id: Option<MarkerIdentity>,
         seen_nonce: String,
     ) -> ActiveSandboxGuard {
-        let verified_id = match inspect_failure_marker(&failure_marker, failure_marker_id) {
+        let verified_fail_id = match inspect_failure_marker(&failure_marker, failure_marker_id) {
             MarkerCheck::Clean(id) => Some(id),
             MarkerCheck::Tripped(_) => None,
         };
+        let verified_seen_id = inspect_seen_marker_identity(&seen_marker, seen_marker_id);
         let mut inner = self.lock();
         inner.attempt_gen = inner.attempt_gen.wrapping_add(1);
         self.wrapper_seen.store(false, Ordering::SeqCst);
         if !self.latched_failed.load(Ordering::SeqCst) {
-            if let Some(id) = verified_id {
+            if let (Some(fail_id), Some(seen_id)) = (verified_fail_id, verified_seen_id) {
                 inner.receipt = Some(receipt);
                 inner.failure_marker = Some(failure_marker);
-                inner.failure_marker_id = Some(id);
+                inner.failure_marker_id = Some(fail_id);
                 inner.seen_marker = Some(seen_marker);
+                inner.seen_marker_id = Some(seen_id);
                 inner.seen_nonce = Some(seen_nonce);
                 self.active.store(true, Ordering::SeqCst);
             } else {
@@ -535,14 +561,20 @@ impl TurnSandboxController {
         }
     }
 
-    /// Captures `(attempt_gen, seen_marker, seen_nonce)` under the lock for a handshake poll.
-    fn snapshot_seen_poll(&self) -> Option<(u64, PathBuf, String)> {
+    /// Captures `(attempt_gen, seen_marker, seen_marker_id, seen_nonce)` under the lock for a
+    /// handshake poll.
+    fn snapshot_seen_poll(&self) -> Option<(u64, PathBuf, Option<MarkerIdentity>, String)> {
         let inner = self.lock();
         if self.latched_failed.load(Ordering::SeqCst) || !self.active.load(Ordering::SeqCst) {
             return None;
         }
         match (&inner.seen_marker, &inner.seen_nonce) {
-            (Some(p), Some(n)) if !n.is_empty() => Some((inner.attempt_gen, p.clone(), n.clone())),
+            (Some(p), Some(n)) if !n.is_empty() => Some((
+                inner.attempt_gen,
+                p.clone(),
+                inner.seen_marker_id,
+                n.clone(),
+            )),
             _ => None,
         }
     }
@@ -569,10 +601,10 @@ impl TurnSandboxController {
         if self.wrapper_seen.load(Ordering::SeqCst) {
             return true;
         }
-        let Some((captured_gen, path, nonce)) = self.snapshot_seen_poll() else {
+        let Some((captured_gen, path, expected_id, nonce)) = self.snapshot_seen_poll() else {
             return false;
         };
-        if verify_seen_marker_file(&path, &nonce) {
+        if verify_seen_marker_file(&path, expected_id, &nonce) {
             self.commit_seen_poll(captured_gen)
         } else {
             false
@@ -620,6 +652,7 @@ impl Drop for ActiveSandboxGuard {
         inner.failure_marker = None;
         inner.failure_marker_id = None;
         inner.seen_marker = None;
+        inner.seen_marker_id = None;
         inner.seen_nonce = None;
     }
 }
@@ -668,7 +701,37 @@ fn inspect_failure_marker(path: &Path, expected_id: Option<MarkerIdentity>) -> M
     })
 }
 
-fn verify_seen_marker_file(path: &Path, expected_nonce: &str) -> bool {
+/// Verifies that the pre-created `seen_marker` exists, is a regular `0o600` file owned by the
+/// current user, and matches `expected_id` when given. Returns its verified [`MarkerIdentity`].
+fn inspect_seen_marker_identity(
+    path: &Path,
+    expected_id: Option<MarkerIdentity>,
+) -> Option<MarkerIdentity> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use nix::fcntl::OFlag;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits());
+    }
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || !owned_by_current_user(&meta) || !is_exact_mode_0600(&meta) {
+        return None;
+    }
+    let id = marker_identity(&meta);
+    if expected_id.is_some_and(|expected| expected != id) {
+        return None;
+    }
+    Some(id)
+}
+
+fn verify_seen_marker_file(
+    path: &Path,
+    expected_id: Option<MarkerIdentity>,
+    expected_nonce: &str,
+) -> bool {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -686,6 +749,9 @@ fn verify_seen_marker_file(path: &Path, expected_nonce: &str) -> bool {
     if !meta.is_file() || !owned_by_current_user(&meta) || !is_exact_mode_0600(&meta) {
         return false;
     }
+    if expected_id.is_some_and(|expected| expected != marker_identity(&meta)) {
+        return false;
+    }
     let mut contents = String::new();
     if std::io::Read::take(&mut file, 256)
         .read_to_string(&mut contents)
@@ -694,6 +760,40 @@ fn verify_seen_marker_file(path: &Path, expected_nonce: &str) -> bool {
         return false;
     }
     constant_time_eq(contents.trim(), expected_nonce)
+}
+
+/// Opens the pre-created `seen_marker` with `O_WRONLY | O_NOFOLLOW | O_NONBLOCK`, verifies via
+/// `fstat` that it is the exact `0o600` regular file owned by us matching `expected_id`, and
+/// writes `nonce` in place (preserving `(dev, ino)`). If already non-empty from a prior command
+/// in this turn, leaves it intact so concurrent reads never see a truncated file.
+#[cfg(unix)]
+fn write_verified_seen_marker(
+    path: &Path,
+    expected_id: MarkerIdentity,
+    nonce: &str,
+) -> Result<(), Unavailable> {
+    use nix::fcntl::OFlag;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
+        .open(path)
+        .map_err(|_| Unavailable::StateDir)?;
+    let meta = file.metadata().map_err(|_| Unavailable::StateDir)?;
+    if !meta.is_file()
+        || !owned_by_current_user(&meta)
+        || !is_exact_mode_0600(&meta)
+        || marker_identity(&meta) != expected_id
+    {
+        return Err(Unavailable::StateDir);
+    }
+    if meta.len() == 0 {
+        file.write_all(nonce.as_bytes())
+            .map_err(|_| Unavailable::StateDir)?;
+        file.sync_all().map_err(|_| Unavailable::StateDir)?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -718,7 +818,9 @@ struct LauncherConfig {
     #[serde(default)]
     read_only: Vec<PathBuf>,
     failure_marker: PathBuf,
+    failure_marker_id: MarkerIdentity,
     seen_marker: PathBuf,
+    seen_marker_id: MarkerIdentity,
     seen_nonce: String,
     pgids_dir: PathBuf,
     #[serde(default)]
@@ -730,6 +832,7 @@ struct LauncherConfig {
 struct ActivePgidRecord {
     pgid: u32,
     uid: u32,
+    ppid: u32,
     start_token: String,
     wrapper_pid: u32,
     #[serde(default)]
@@ -737,7 +840,7 @@ struct ActivePgidRecord {
 }
 
 /// Entry point for
-/// `tammad tamma-sandbox-exec --config <file> --failure-marker <file> -- <cmd...>`.
+/// `tammad tamma-sandbox-exec --config <file> --failure-marker <file> --failure-marker-dev <dev> --failure-marker-ino <ino> -- <cmd...>`.
 pub fn exec_main() -> i32 {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     exec_main_with(&args)
@@ -747,9 +850,9 @@ pub fn exec_main() -> i32 {
 pub fn exec_main_with(args: &[OsString]) -> i32 {
     let parsed = match parse_exec_args(args) {
         Ok(p) => p,
-        Err(maybe_marker) => {
+        Err((maybe_marker, maybe_id)) => {
             if let Some(marker) = maybe_marker {
-                if let Ok(mut f) = open_failure_marker(&marker) {
+                if let Ok(mut f) = open_failure_marker(&marker, maybe_id) {
                     record_failure(&mut f, "sandbox.usage");
                 }
             }
@@ -757,9 +860,10 @@ pub fn exec_main_with(args: &[OsString]) -> i32 {
         }
     };
 
-    // Open and verify the pre-created failure marker channel BEFORE reading config or running
-    // anything so we fail closed if failure reporting is unusable.
-    let Ok(mut marker_file) = open_failure_marker(&parsed.failure_marker) else {
+    // Open and verify the pre-created failure marker channel (including exact `(dev, ino)` on
+    // Unix) BEFORE reading config or running anything so we fail closed if tampered/unusable.
+    let Ok(mut marker_file) = open_failure_marker(&parsed.failure_marker, parsed.failure_marker_id)
+    else {
         eprintln!("tamma-sandbox: failure marker channel unavailable");
         return tamma_sandbox::probe::EXIT_CHECK_FAILED;
     };
@@ -774,9 +878,13 @@ pub fn exec_main_with(args: &[OsString]) -> i32 {
         eprintln!("tamma-sandbox: launcher config invalid");
         return tamma_sandbox::probe::EXIT_CHECK_FAILED;
     };
-    if cfg.failure_marker != parsed.failure_marker {
+    if cfg.failure_marker != parsed.failure_marker
+        || parsed
+            .failure_marker_id
+            .is_some_and(|cli_id| cfg.failure_marker_id != cli_id)
+    {
         record_failure(&mut marker_file, "sandbox.config_mismatch");
-        eprintln!("tamma-sandbox: failure marker path mismatch");
+        eprintln!("tamma-sandbox: failure marker identity mismatch");
         return tamma_sandbox::probe::EXIT_CHECK_FAILED;
     }
 
@@ -802,67 +910,115 @@ pub fn exec_main_with(args: &[OsString]) -> i32 {
 struct ParsedExecArgs {
     config_path: PathBuf,
     failure_marker: PathBuf,
+    failure_marker_id: Option<MarkerIdentity>,
     cmd_args: Vec<OsString>,
 }
 
-/// Parses `tamma-sandbox-exec --config <abs> --failure-marker <abs> -- <cmd...>`.
-/// On error, returns any valid absolute `--failure-marker` path found before `--` so early usage
-/// errors can still trip the turn's failure marker.
-fn parse_exec_args(args: &[OsString]) -> Result<ParsedExecArgs, Option<PathBuf>> {
+type ParseExecErr = (Option<PathBuf>, Option<MarkerIdentity>);
+
+/// Parses `tamma-sandbox-exec --config <abs> --failure-marker <abs> [--failure-marker-dev <u64> --failure-marker-ino <u64>] -- <cmd...>`.
+/// On Unix, `--failure-marker-dev` and `--failure-marker-ino` are required so `open_failure_marker`
+/// enforces exact `(dev, ino)` identity before reading config JSON.
+fn parse_exec_args(args: &[OsString]) -> Result<ParsedExecArgs, ParseExecErr> {
     let mut it = args.iter();
     if it.next().is_none_or(|a| a != EXEC_MARKER) {
-        return Err(None);
+        return Err((None, None));
     }
     let mut config_path: Option<PathBuf> = None;
     let mut failure_marker: Option<PathBuf> = None;
+    let mut fail_dev: Option<u64> = None;
+    let mut fail_ino: Option<u64> = None;
     let mut saw_sep = false;
+
+    let current_id = |dev: Option<u64>, ino: Option<u64>| -> Option<MarkerIdentity> {
+        #[cfg(unix)]
+        {
+            Some(MarkerIdentity {
+                dev: dev?,
+                ino: ino?,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (dev, ino);
+            Some(MarkerIdentity {})
+        }
+    };
+
     while let Some(arg) = it.next() {
         if arg == "--" {
             saw_sep = true;
             break;
         } else if arg == "--config" {
             let Some(val) = it.next() else {
-                return Err(failure_marker);
+                return Err((failure_marker, current_id(fail_dev, fail_ino)));
             };
             let p = PathBuf::from(val);
             if !p.is_absolute() || config_path.is_some() {
-                return Err(failure_marker);
+                return Err((failure_marker, current_id(fail_dev, fail_ino)));
             }
             config_path = Some(p);
         } else if arg == "--failure-marker" {
             let Some(val) = it.next() else {
-                return Err(failure_marker);
+                return Err((failure_marker, current_id(fail_dev, fail_ino)));
             };
             let p = PathBuf::from(val);
             if !p.is_absolute() || failure_marker.is_some() {
-                return Err(failure_marker);
+                return Err((failure_marker, current_id(fail_dev, fail_ino)));
             }
             failure_marker = Some(p);
+        } else if arg == "--failure-marker-dev" {
+            let Some(val) = it.next().and_then(|v| v.to_str()?.parse::<u64>().ok()) else {
+                return Err((failure_marker, current_id(fail_dev, fail_ino)));
+            };
+            if fail_dev.is_some() {
+                return Err((failure_marker, current_id(fail_dev, fail_ino)));
+            }
+            fail_dev = Some(val);
+        } else if arg == "--failure-marker-ino" {
+            let Some(val) = it.next().and_then(|v| v.to_str()?.parse::<u64>().ok()) else {
+                return Err((failure_marker, current_id(fail_dev, fail_ino)));
+            };
+            if fail_ino.is_some() {
+                return Err((failure_marker, current_id(fail_dev, fail_ino)));
+            }
+            fail_ino = Some(val);
         } else {
-            return Err(failure_marker);
+            return Err((failure_marker, current_id(fail_dev, fail_ino)));
         }
     }
+    let marker_id = current_id(fail_dev, fail_ino);
     if !saw_sep {
-        return Err(failure_marker);
+        return Err((failure_marker, marker_id));
     }
     let cmd_args: Vec<OsString> = it.cloned().collect();
     if cmd_args.is_empty() {
-        return Err(failure_marker);
+        return Err((failure_marker, marker_id));
+    }
+    #[cfg(unix)]
+    if marker_id.is_none() {
+        return Err((failure_marker, None));
     }
     match (config_path, failure_marker) {
         (Some(config_path), Some(failure_marker)) => Ok(ParsedExecArgs {
             config_path,
             failure_marker,
+            failure_marker_id: marker_id,
             cmd_args,
         }),
-        (_, marker) => Err(marker),
+        (_, marker) => Err((marker, marker_id)),
     }
 }
 
 /// Opens the pre-created owner-only (`0o600`) failure marker file for writing without following
 /// symlinks or blocking on a FIFO, verifying via `fstat` that it is a regular `0o600` file owned
-/// by the current user.
-fn open_failure_marker(path: &Path) -> Result<std::fs::File, ()> {
+/// by the current user and matching `expected_id` (`(dev, ino)` on Unix).
+fn open_failure_marker(
+    path: &Path,
+    expected_id: Option<MarkerIdentity>,
+) -> Result<std::fs::File, ()> {
+    #[cfg(unix)]
+    let expected_id = expected_id.ok_or(())?;
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true);
     #[cfg(unix)]
@@ -876,6 +1032,12 @@ fn open_failure_marker(path: &Path) -> Result<std::fs::File, ()> {
     if !meta.is_file() || !owned_by_current_user(&meta) || !is_exact_mode_0600(&meta) {
         return Err(());
     }
+    #[cfg(unix)]
+    if marker_identity(&meta) != expected_id {
+        return Err(());
+    }
+    #[cfg(not(unix))]
+    let _ = expected_id;
     Ok(file)
 }
 
@@ -1027,27 +1189,27 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
         }
         let _wrapper_pgid_guard = register_active_pgid(&cfg.pgids_dir, wrapper_pgid, true)?;
 
+        // Register the confined child's PGID synchronously inside `on_spawn` immediately after the
+        // OS spawns the child and BEFORE waiting on the sandbox probe report, closing any window
+        // where teardown kills the launcher before the child PGID is on disk.
+        let child_guard_slot: Arc<Mutex<Option<ActivePgidGuard>>> = Arc::new(Mutex::new(None));
+        let child_guard_hook = Arc::clone(&child_guard_slot);
+        let pgids_dir = cfg.pgids_dir.clone();
+        cmd.on_spawn(move |child_pgid| {
+            let guard = register_active_pgid(&pgids_dir, child_pgid, false)?;
+            *child_guard_hook.lock().unwrap_or_else(|p| p.into_inner()) = Some(guard);
+            Ok(())
+        });
+
         let mut verified = cmd.spawn()?;
         let _receipt = verified.receipt();
-        let pgid = verified.child().id();
-        let _pgid_guard = match register_active_pgid(&cfg.pgids_dir, pgid, false) {
-            Ok(guard) => guard,
-            Err(e) => {
-                // Fail closed: kill the confined process group immediately if registration failed.
-                if let Ok(pgid_i32) = i32::try_from(pgid) {
-                    let _ = nix::sys::signal::killpg(
-                        nix::unistd::Pid::from_raw(pgid_i32),
-                        nix::sys::signal::Signal::SIGKILL,
-                    );
-                }
-                let _ = verified.child().kill();
-                let _ = verified.child().wait();
-                return Err(e);
-            }
-        };
-        // Only record the per-turn wrapper-seen handshake AFTER `tamma-sandbox` has confirmed
-        // confinement from inside the OS sandbox AND the child PGID is safely registered.
-        let _ = write_private_file_atomic(&cfg.seen_marker, cfg.seen_nonce.as_bytes(), 0o600);
+        let _child_pgid_guard = child_guard_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        // Record the per-turn wrapper-seen handshake into the pre-created `(dev, ino)`-verified
+        // marker AFTER `tamma-sandbox` has confirmed confinement AND the child PGID is registered.
+        write_verified_seen_marker(&cfg.seen_marker, cfg.seen_marker_id, &cfg.seen_nonce)?;
         let mut out = std::io::stdout().lock();
         let mut buf = [0u8; 4096];
         loop {
@@ -1204,6 +1366,22 @@ impl Drop for ActivePgidGuard {
 }
 
 #[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProcessIdentityLookup {
+    Found {
+        uid: u32,
+        pgid: u32,
+        ppid: u32,
+        start_token: String,
+    },
+    /// Confirmed by the OS kernel (`ESRCH` / missing `/proc/<pid>`) that no process with `pid`
+    /// currently exists.
+    NotFound,
+    /// Lookup itself failed (e.g., spawn/parse error while process still exists). Fail safe.
+    Error,
+}
+
+#[cfg(unix)]
 fn register_active_pgid(
     pgids_dir: &Path,
     pgid: u32,
@@ -1211,14 +1389,26 @@ fn register_active_pgid(
 ) -> Result<ActivePgidGuard, Unavailable> {
     let my_uid = nix::unistd::geteuid().as_raw();
     let wrapper_pid = std::process::id();
-    let (uid, current_pgid, start_token) = process_identity(pgid).ok_or(Unavailable::StateDir)?;
+    let ProcessIdentityLookup::Found {
+        uid,
+        pgid: current_pgid,
+        ppid,
+        start_token,
+    } = process_identity(pgid)
+    else {
+        return Err(Unavailable::StateDir);
+    };
     if uid != my_uid || current_pgid != pgid || start_token.is_empty() {
         return Err(Unavailable::StateDir);
     }
-    let wrapper_start_token = process_identity(wrapper_pid).map(|(_, _, tok)| tok);
+    let wrapper_start_token = match process_identity(wrapper_pid) {
+        ProcessIdentityLookup::Found { start_token, .. } => Some(start_token),
+        _ => None,
+    };
     let rec = ActivePgidRecord {
         pgid,
         uid: my_uid,
+        ppid,
         start_token,
         wrapper_pid,
         wrapper_start_token,
@@ -1236,22 +1426,48 @@ fn register_active_pgid(
 
 #[cfg(unix)]
 fn pgid_matches_record(rec: &ActivePgidRecord, my_uid: u32) -> bool {
+    pgid_matches_with_lookup(rec, my_uid, process_identity(rec.pgid))
+}
+
+#[cfg(unix)]
+fn pgid_matches_with_lookup(
+    rec: &ActivePgidRecord,
+    my_uid: u32,
+    lookup: ProcessIdentityLookup,
+) -> bool {
     if rec.uid != my_uid || rec.pgid <= 1 || rec.start_token.is_empty() {
         return false;
     }
     let Ok(pgid_i32) = i32::try_from(rec.pgid) else {
         return false;
     };
-    match process_identity(rec.pgid) {
-        Some((uid, current_pgid, current_start)) => {
-            uid == my_uid && current_pgid == rec.pgid && current_start == rec.start_token
+    match lookup {
+        ProcessIdentityLookup::Found {
+            uid,
+            pgid: current_pgid,
+            ppid: current_ppid,
+            start_token: current_start,
+        } => {
+            if uid != my_uid || current_pgid != rec.pgid || current_start != rec.start_token {
+                return false;
+            }
+            if current_ppid == rec.ppid {
+                return true;
+            }
+            // A confined child whose wrapper already exited is reparented to init (PID 1). Only
+            // allow `ppid == 1` when the original parent is confirmed absent (`NotFound`).
+            current_ppid == 1
+                && matches!(process_identity(rec.ppid), ProcessIdentityLookup::NotFound)
         }
-        None => {
-            // Leader exited; a live process group with no leader PID cannot have been recycled to
-            // a new process group. Verify the group still exists and every member is owned by us.
+        ProcessIdentityLookup::NotFound => {
+            // Leader is kernel-confirmed absent (`ESRCH`); a live process group with no leader PID
+            // cannot have been recycled to a new process group. Verify the group still exists and
+            // every member is owned by our UID.
             nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid_i32), None).is_ok()
                 && group_owned_by_uid(rec.pgid, my_uid)
         }
+        // Lookup tool failed (non-ESRCH): fail safe and NEVER signal an unverified PGID.
+        ProcessIdentityLookup::Error => false,
     }
 }
 
@@ -1359,46 +1575,105 @@ fn terminate_active_pgids_in(pgids_dir: &Path) {
     }
 }
 
-/// Returns `(uid, pgid, start_token)` for `pid`, or `None` if no such process exists.
+/// Returns kernel-sourced `(uid, pgid, ppid, start_token)` for `pid`, distinguishing confirmed
+/// absence (`NotFound` / `ESRCH`) from lookup failure (`Error`).
 #[cfg(target_os = "linux")]
-fn process_identity(pid: u32) -> Option<(u32, u32, String)> {
+fn process_identity(pid: u32) -> ProcessIdentityLookup {
     use std::os::unix::fs::MetadataExt;
-    let uid = std::fs::symlink_metadata(format!("/proc/{pid}"))
-        .ok()?
-        .uid();
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after_comm = stat.rsplit_once(')')?.1.trim();
-    let fields: Vec<&str> = after_comm.split_whitespace().collect();
-    // After `comm)`, field 0 is state, 1 is ppid, 2 is pgrp, ..., 19 is starttime.
-    let pgid = fields.get(2)?.parse::<u32>().ok()?;
-    let starttime = (*fields.get(19)?).to_owned();
-    Some((uid, pgid, starttime))
+    let uid = match std::fs::symlink_metadata(format!("/proc/{pid}")) {
+        Ok(m) => m.uid(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return ProcessIdentityLookup::NotFound;
+        }
+        Err(_) => return ProcessIdentityLookup::Error,
+    };
+    let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return ProcessIdentityLookup::NotFound;
+        }
+        Err(_) => return ProcessIdentityLookup::Error,
+    };
+    let Some((_, after_comm)) = stat.rsplit_once(')') else {
+        return ProcessIdentityLookup::Error;
+    };
+    let fields: Vec<&str> = after_comm.trim().split_whitespace().collect();
+    // After `comm)`, field 0 is state, 1 is ppid, 2 is pgrp, ..., 19 is starttime (clock ticks).
+    let (Some(ppid), Some(pgid), Some(starttime)) = (
+        fields.get(1).and_then(|s| s.parse::<u32>().ok()),
+        fields.get(2).and_then(|s| s.parse::<u32>().ok()),
+        fields.get(19).map(|s| (*s).to_owned()),
+    ) else {
+        return ProcessIdentityLookup::Error;
+    };
+    if starttime.is_empty() {
+        return ProcessIdentityLookup::Error;
+    }
+    ProcessIdentityLookup::Found {
+        uid,
+        pgid,
+        ppid,
+        start_token: starttime,
+    }
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn process_identity(pid: u32) -> Option<(u32, u32, String)> {
-    let out = std::process::Command::new("/bin/ps")
-        .args(["-o", "uid=,pgid=,lstart=", "-p", &pid.to_string()])
+fn process_identity(pid: u32) -> ProcessIdentityLookup {
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        return ProcessIdentityLookup::Error;
+    };
+    if matches!(
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid_i32), None),
+        Err(nix::errno::Errno::ESRCH)
+    ) {
+        return ProcessIdentityLookup::NotFound;
+    }
+    let Ok(out) = std::process::Command::new("/bin/ps")
+        .args(["-o", "uid=,pgid=,ppid=,lstart=", "-p", &pid.to_string()])
         .env_clear()
         .env("PATH", "/bin:/usr/bin")
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
         .output()
-        .ok()?;
+    else {
+        return ProcessIdentityLookup::Error;
+    };
+    let confirm_absent_or_err = || {
+        if matches!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid_i32), None),
+            Err(nix::errno::Errno::ESRCH)
+        ) {
+            ProcessIdentityLookup::NotFound
+        } else {
+            ProcessIdentityLookup::Error
+        }
+    };
     if !out.status.success() {
-        return None;
+        return confirm_absent_or_err();
     }
     let line = String::from_utf8_lossy(&out.stdout);
     let trimmed = line.trim();
     if trimmed.is_empty() {
-        return None;
+        return confirm_absent_or_err();
     }
     let mut parts = trimmed.split_whitespace();
-    let uid = parts.next()?.parse::<u32>().ok()?;
-    let pgid = parts.next()?.parse::<u32>().ok()?;
+    let (Some(uid), Some(pgid), Some(ppid)) = (
+        parts.next().and_then(|s| s.parse::<u32>().ok()),
+        parts.next().and_then(|s| s.parse::<u32>().ok()),
+        parts.next().and_then(|s| s.parse::<u32>().ok()),
+    ) else {
+        return ProcessIdentityLookup::Error;
+    };
     let lstart: Vec<&str> = parts.collect();
     if lstart.is_empty() {
-        return None;
+        return ProcessIdentityLookup::Error;
     }
-    Some((uid, pgid, lstart.join(" ")))
+    ProcessIdentityLookup::Found {
+        uid,
+        pgid,
+        ppid,
+        start_token: lstart.join(" "),
+    }
 }
 
 /// Returns `true` iff at least one process belongs to process group `pgid` and every member is
@@ -1417,7 +1692,12 @@ fn group_owned_by_uid(pgid: u32, expected_uid: u32) -> bool {
         else {
             continue;
         };
-        if let Some((uid, proc_pgid, _)) = process_identity(pid) {
+        if let ProcessIdentityLookup::Found {
+            uid,
+            pgid: proc_pgid,
+            ..
+        } = process_identity(pid)
+        {
             if proc_pgid == pgid {
                 if uid != expected_uid {
                     return false;
@@ -1515,6 +1795,10 @@ mod tests {
             abs,
             "--failure-marker",
             fail_abs,
+            "--failure-marker-dev",
+            "42",
+            "--failure-marker-ino",
+            "99",
             "--",
             "echo hi",
         ]
@@ -1533,11 +1817,33 @@ mod tests {
             .collect();
         assert!(parse_exec_args(&no_marker).is_err());
 
-        // Relative config path is rejected, but still surfaces failure marker.
+        // On Unix, missing --failure-marker-dev / --failure-marker-ino is rejected.
+        #[cfg(unix)]
+        {
+            let no_id: Vec<OsString> = [
+                EXEC_MARKER,
+                "--config",
+                abs,
+                "--failure-marker",
+                fail_abs,
+                "--",
+                "echo hi",
+            ]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+            assert!(parse_exec_args(&no_id).is_err());
+        }
+
+        // Relative config path is rejected, but still surfaces failure marker + identity.
         let rel: Vec<OsString> = [
             EXEC_MARKER,
             "--failure-marker",
             fail_abs,
+            "--failure-marker-dev",
+            "42",
+            "--failure-marker-ino",
+            "99",
             "--config",
             "cfg.json",
             "--",
@@ -1546,27 +1852,29 @@ mod tests {
         .into_iter()
         .map(OsString::from)
         .collect();
-        assert_eq!(
-            parse_exec_args(&rel).err(),
-            Some(Some(PathBuf::from(fail_abs)))
-        );
+        let err = parse_exec_args(&rel).err().expect("relative config error");
+        assert_eq!(err.0, Some(PathBuf::from(fail_abs)));
+        assert!(err.1.is_some());
 
-        // Missing command is rejected and still surfaces failure marker.
+        // Missing command is rejected and still surfaces failure marker + identity.
         let empty: Vec<OsString> = [
             EXEC_MARKER,
             "--config",
             abs,
             "--failure-marker",
             fail_abs,
+            "--failure-marker-dev",
+            "42",
+            "--failure-marker-ino",
+            "99",
             "--",
         ]
         .into_iter()
         .map(OsString::from)
         .collect();
-        assert_eq!(
-            parse_exec_args(&empty).err(),
-            Some(Some(PathBuf::from(fail_abs)))
-        );
+        let err = parse_exec_args(&empty).err().expect("empty cmd error");
+        assert_eq!(err.0, Some(PathBuf::from(fail_abs)));
+        assert!(err.1.is_some());
     }
 
     #[test]
@@ -1579,21 +1887,38 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
-        let missing_cfg = dir.path().join("missing.json");
+        let (dev_s, ino_s) = {
+            #[cfg(unix)]
+            {
+                let id = marker_identity(&std::fs::metadata(&marker).unwrap());
+                (id.dev.to_string(), id.ino.to_string())
+            }
+            #[cfg(not(unix))]
+            {
+                ("0".to_owned(), "0".to_owned())
+            }
+        };
+        let make_args = |cfg: &Path| -> Vec<OsString> {
+            [
+                OsString::from(EXEC_MARKER),
+                OsString::from("--config"),
+                cfg.as_os_str().to_owned(),
+                OsString::from("--failure-marker"),
+                marker.as_os_str().to_owned(),
+                OsString::from("--failure-marker-dev"),
+                OsString::from(&dev_s),
+                OsString::from("--failure-marker-ino"),
+                OsString::from(&ino_s),
+                OsString::from("--"),
+                OsString::from("echo hi"),
+            ]
+            .into_iter()
+            .collect()
+        };
 
-        let args: Vec<OsString> = [
-            OsString::from(EXEC_MARKER),
-            OsString::from("--config"),
-            missing_cfg.into_os_string(),
-            OsString::from("--failure-marker"),
-            marker.clone().into_os_string(),
-            OsString::from("--"),
-            OsString::from("echo hi"),
-        ]
-        .into_iter()
-        .collect();
+        let missing_cfg = dir.path().join("missing.json");
         assert_eq!(
-            exec_main_with(&args),
+            exec_main_with(&make_args(&missing_cfg)),
             tamma_sandbox::probe::EXIT_CHECK_FAILED
         );
         assert_eq!(
@@ -1605,19 +1930,8 @@ mod tests {
         std::fs::write(&marker, b"").unwrap();
         let bad_cfg = dir.path().join("bad.json");
         std::fs::write(&bad_cfg, b"{not json").unwrap();
-        let args_bad: Vec<OsString> = [
-            OsString::from(EXEC_MARKER),
-            OsString::from("--config"),
-            bad_cfg.into_os_string(),
-            OsString::from("--failure-marker"),
-            marker.clone().into_os_string(),
-            OsString::from("--"),
-            OsString::from("echo hi"),
-        ]
-        .into_iter()
-        .collect();
         assert_eq!(
-            exec_main_with(&args_bad),
+            exec_main_with(&make_args(&bad_cfg)),
             tamma_sandbox::probe::EXIT_CHECK_FAILED
         );
         assert_eq!(
@@ -1625,11 +1939,56 @@ mod tests {
             "sandbox.config_invalid"
         );
 
+        // Replacing the failure marker with a new empty `0o600` file (new inode) causes
+        // `open_failure_marker` to refuse before writing anything.
+        #[cfg(unix)]
+        {
+            let repl = dir.path().join("repl.failed");
+            write_private_file(&repl, b"", 0o600).unwrap();
+            std::fs::rename(&repl, &marker).unwrap();
+            assert_eq!(
+                exec_main_with(&make_args(&bad_cfg)),
+                tamma_sandbox::probe::EXIT_CHECK_FAILED
+            );
+            assert_eq!(
+                std::fs::read_to_string(&marker).unwrap(),
+                "",
+                "open_failure_marker must refuse a replaced inode without writing to it"
+            );
+        }
+
         // Missing failure marker channel fails closed before running anything.
         std::fs::remove_file(&marker).unwrap();
         assert_eq!(
-            exec_main_with(&args_bad),
+            exec_main_with(&make_args(&bad_cfg)),
             tamma_sandbox::probe::EXIT_CHECK_FAILED
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seen_marker_identity_enforced_on_writer_and_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = dir.path().join("turn.seen");
+        let meta = write_private_file(&seen, b"", 0o600).unwrap();
+        let orig_id = marker_identity(&meta);
+
+        // Writing with exact `(dev, ino)` succeeds and reader verifies exact `(dev, ino)`.
+        write_verified_seen_marker(&seen, orig_id, "nonce-abc").unwrap();
+        assert!(verify_seen_marker_file(&seen, Some(orig_id), "nonce-abc"));
+
+        // Replacing with a new `0o600` file carrying the same nonce fails `(dev, ino)` check on
+        // BOTH reader and writer.
+        let repl = dir.path().join("repl.seen");
+        write_private_file(&repl, b"nonce-abc", 0o600).unwrap();
+        std::fs::rename(&repl, &seen).unwrap();
+        assert!(
+            !verify_seen_marker_file(&seen, Some(orig_id), "nonce-abc"),
+            "reader must reject seen_marker with replaced inode"
+        );
+        assert!(
+            write_verified_seen_marker(&seen, orig_id, "nonce-abc").is_err(),
+            "writer must reject seen_marker with replaced inode"
         );
     }
 
@@ -1708,7 +2067,7 @@ mod tests {
             inner.seen_nonce = Some("nonce-1".to_owned());
             ctl.active.store(true, Ordering::SeqCst);
         }
-        let (gen1, _p, _n) = ctl.snapshot_seen_poll().expect("attempt 1 snapshot");
+        let (gen1, _p, _id, _n) = ctl.snapshot_seen_poll().expect("attempt 1 snapshot");
         assert_eq!(gen1, 1);
 
         // Concurrent reset/reactivation advances `attempt_gen` before attempt 1's I/O finishes.
@@ -1747,6 +2106,7 @@ mod tests {
         let wrong = ActivePgidRecord {
             pgid: pid,
             uid: my_uid,
+            ppid: std::process::id(),
             start_token: "Mon Jan  1 00:00:00 1970".to_owned(),
             wrapper_pid: std::process::id(),
             wrapper_start_token: None,
@@ -1767,6 +2127,7 @@ mod tests {
         let empty = ActivePgidRecord {
             pgid: pid,
             uid: my_uid,
+            ppid: std::process::id(),
             start_token: String::new(),
             wrapper_pid: std::process::id(),
             wrapper_start_token: None,
@@ -1781,6 +2142,43 @@ mod tests {
         assert!(
             child.try_wait().unwrap().is_none(),
             "child with empty start_token must NOT be killed"
+        );
+
+        // Lookup tool failure (`ProcessIdentityLookup::Error`) must fail safe and NEVER fall
+        // back to signaling by group ownership.
+        let ProcessIdentityLookup::Found {
+            ppid: real_ppid,
+            start_token: real_start,
+            ..
+        } = process_identity(pid)
+        else {
+            panic!("expected live child identity");
+        };
+        let valid_rec = ActivePgidRecord {
+            pgid: pid,
+            uid: my_uid,
+            ppid: real_ppid,
+            start_token: real_start.clone(),
+            wrapper_pid: std::process::id(),
+            wrapper_start_token: None,
+        };
+        assert!(
+            !pgid_matches_with_lookup(&valid_rec, my_uid, ProcessIdentityLookup::Error),
+            "lookup error must fail safe and never signal"
+        );
+        // Mismatched ppid while recorded parent is still alive must also fail safe.
+        assert!(
+            !pgid_matches_with_lookup(
+                &valid_rec,
+                my_uid,
+                ProcessIdentityLookup::Found {
+                    uid: my_uid,
+                    pgid: pid,
+                    ppid: 1,
+                    start_token: real_start,
+                }
+            ),
+            "unexpected reparenting while original parent is still alive must not match"
         );
 
         let _ = child.kill();
