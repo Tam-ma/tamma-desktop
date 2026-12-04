@@ -648,3 +648,153 @@ fn mounted_tmp_grep_and_glob_preserve_dotdot_symlinks_and_fail_closed_without_sc
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn mounted_tmp_never_consults_host_tmp_for_matcher_scope_or_env_floor() {
+    use std::os::unix::fs::symlink;
+
+    struct RemoveOnDrop(Vec<std::path::PathBuf>);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
+    let run = Run::new("mounted-tmp-env-floor");
+    let mounted = run.policy(true, true);
+    let pid = std::process::id();
+
+    // (1) Host `/tmp` symlinks pointing to protected/secret targets (an `id_rsa` secret file,
+    // Tamma's `state_root/tamma.db`, and Tamma's `state_root` dir) MUST NOT poison benign
+    // `Read`, `Grep`, or `Glob` requests whose real targets in `run.scratch` are clean.
+    let secret_ssh = run.outside.path().join(".ssh");
+    std::fs::create_dir_all(&secret_ssh).unwrap();
+    let fake_id_rsa = secret_ssh.join("id_rsa");
+    std::fs::write(&fake_id_rsa, "PRIVATE KEY\n").unwrap();
+
+    let host_to_secret = std::path::PathBuf::from(format!("/tmp/tamma-pr377-host-secret-{pid}"));
+    let host_to_db = std::path::PathBuf::from(format!("/tmp/tamma-pr377-host-db-{pid}"));
+    let host_to_state_dir =
+        std::path::PathBuf::from(format!("/tmp/tamma-pr377-host-statedir-{pid}"));
+    for p in [&host_to_secret, &host_to_db, &host_to_state_dir] {
+        let _ = std::fs::remove_file(p);
+    }
+    let _cleanup = RemoveOnDrop(vec![
+        host_to_secret.clone(),
+        host_to_db.clone(),
+        host_to_state_dir.clone(),
+    ]);
+    symlink(&fake_id_rsa, &host_to_secret).unwrap();
+    symlink(STATE.join("tamma.db"), &host_to_db).unwrap();
+    symlink(STATE.as_path(), &host_to_state_dir).unwrap();
+
+    let secret_name = host_to_secret.file_name().unwrap().to_string_lossy();
+    let db_name = host_to_db.file_name().unwrap().to_string_lossy();
+    let dir_name = host_to_state_dir.file_name().unwrap().to_string_lossy();
+
+    std::fs::write(run.scratch.join(secret_name.as_ref()), "clean file\n").unwrap();
+    std::fs::write(run.scratch.join(db_name.as_ref()), "clean file\n").unwrap();
+    let clean_dir = run.scratch.join(dir_name.as_ref());
+    std::fs::create_dir_all(&clean_dir).unwrap();
+    std::fs::write(clean_dir.join("note.txt"), "hello\n").unwrap();
+
+    for r in [
+        req(
+            "Read",
+            json!({ "file_path": format!("/tmp/{secret_name}") }),
+        ),
+        req("Read", json!({ "file_path": format!("/tmp/{db_name}") })),
+        req(
+            "Grep",
+            json!({ "path": format!("/tmp/{dir_name}"), "pattern": "hello" }),
+        ),
+        req(
+            "Glob",
+            json!({ "path": format!("/tmp/{dir_name}"), "pattern": "*.txt" }),
+        ),
+    ] {
+        assert!(
+            !mounted.refused(Some(&run.wt), &r),
+            "host /tmp symlink to protected/state target must NOT refuse benign scratch request: {r:?}"
+        );
+        assert!(
+            mounted.allows(Some(&run.wt), &r),
+            "host /tmp symlink to protected/state target must NOT block benign scratch request: {r:?}"
+        );
+    }
+
+    // (2) Symlinks inside `run.scratch` pointing to Tamma's protected state root MUST trigger
+    // the environment floor's hard refusal for `Read`, `Grep`, and `Glob` on `/tmp/<name>`
+    // (including `<symlink>/..` traversals).
+    let state_sub = STATE.join("sub-probe");
+    std::fs::create_dir_all(&state_sub).unwrap();
+    symlink(STATE.join("tamma.db"), run.scratch.join("to_state_db")).unwrap();
+    symlink(STATE.as_path(), run.scratch.join("to_state_dir")).unwrap();
+    symlink(&state_sub, run.scratch.join("to_state_sub")).unwrap();
+
+    for r in [
+        req("Read", json!({ "file_path": "/tmp/to_state_db" })),
+        req(
+            "Grep",
+            json!({ "path": "/tmp/to_state_dir", "pattern": "sqlite" }),
+        ),
+        req(
+            "Glob",
+            json!({ "path": "/tmp/to_state_dir", "pattern": "*" }),
+        ),
+        req(
+            "Grep",
+            json!({ "path": "/tmp/to_state_sub/..", "pattern": "sqlite" }),
+        ),
+        req(
+            "Glob",
+            json!({ "path": "/tmp/to_state_sub/..", "pattern": "*" }),
+        ),
+    ] {
+        assert!(
+            mounted.refused(Some(&run.wt), &r),
+            "scratch symlink into Tamma state root must trigger env_access hard refusal: {r:?}"
+        );
+        let dec = mounted.classify_decision("p", "r", Some(&run.wt), &r);
+        assert!(
+            dec.action.additional.iter().any(|e| e.refused),
+            "decision must carry refused env_access floor entry: {r:?} -> {:?}",
+            dec.action.additional
+        );
+        assert!(!mounted.allows(Some(&run.wt), &r));
+    }
+
+    // (3) With `scratch_dir: None` and `private_tmp_mounted: true`, even when host `/tmp/<name>`
+    // symlinks to Tamma's state root, we fail closed directly without canonicalizing host `/tmp`.
+    let mut no_scratch = run.policy(true, true);
+    no_scratch.scratch_dir = None;
+    let mut no_scratch_100 = no_scratch.clone();
+    no_scratch_100.dial = 100;
+    for r in [
+        req("Read", json!({ "file_path": format!("/tmp/{db_name}") })),
+        req(
+            "Grep",
+            json!({ "path": format!("/tmp/{dir_name}"), "pattern": "x" }),
+        ),
+        req(
+            "Glob",
+            json!({ "path": format!("/tmp/{dir_name}"), "pattern": "*" }),
+        ),
+    ] {
+        assert!(
+            !no_scratch.allows(Some(&run.wt), &r) && !no_scratch_100.allows(Some(&run.wt), &r),
+            "missing scratch must fail closed at every dial: {r:?}"
+        );
+        assert!(
+            no_scratch.floor_holds(Some(&run.wt), &r),
+            "missing scratch must hold on floor without touching host /tmp: {r:?}"
+        );
+        assert!(
+            !no_scratch.refused(Some(&run.wt), &r),
+            "missing scratch must NOT inspect host /tmp symlink: {r:?}"
+        );
+    }
+}

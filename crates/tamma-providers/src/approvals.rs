@@ -209,10 +209,6 @@ impl ReadPolicy {
                     .and_then(|s| scoped_path(r, r, s))
                     .filter(|dir| dir.is_dir()),
             });
-        let in_scope = || self.scope_kind(root, req) != ScopeKind::OutOfScope;
-        let tool_kind = ToolKind::classify(&req.tool_name);
-        let operation = classify_tool_operation(tool_kind, req);
-
         let readable_roots = canonical_root
             .as_ref()
             .map(|r| self.readable_roots(r))
@@ -223,6 +219,22 @@ impl ReadPolicy {
         };
         let eff_sandbox = self.effective_sandbox_verified(req);
         let private_tmp_active = self.private_tmp_mounted && eff_sandbox && scratch.is_some();
+        let rewritten_tmp = self.rewrite_mounted_tmp_request(
+            canonical_root.as_deref(),
+            scratch.as_deref(),
+            &readable_roots,
+            req,
+            eff_sandbox,
+        );
+        let (eff_req, translated_mounted_tmp, missing_mounted_scratch) = match &rewritten_tmp {
+            MountedTmpRequest::PassThrough(r) => (*r, false, false),
+            MountedTmpRequest::Translated(r) => (r, true, false),
+            MountedTmpRequest::MissingScratch => (req, false, true),
+        };
+        let in_scope =
+            || !missing_mounted_scratch && self.scope_kind(root, req) != ScopeKind::OutOfScope;
+        let tool_kind = ToolKind::classify(&req.tool_name);
+        let operation = classify_tool_operation(tool_kind, eff_req);
         let mut match_ctx = match (&canonical_root, &validated_cwd) {
             (Some(r), Some(cwd)) => MatchContext::for_run(r).with_cwd(cwd),
             (Some(r), None) => MatchContext::for_run(r),
@@ -239,99 +251,102 @@ impl ReadPolicy {
         let mut shape_parts: Vec<PartDecision> = Vec::new();
         let (entry, mut abstract_view) = match req.tool_name.as_str() {
             "Read" => {
-                let raw_path = req.input["file_path"].as_str().unwrap_or("");
+                let raw_path = eff_req.input["file_path"].as_str().unwrap_or("");
                 // Validate BOTH requested and canonical spellings so symlink aliases (such as
                 // `.env.example -> .env` or `.env -> benign.txt`) never suppress secret rules and
                 // symlink escapes out of the run folder, read root, or private scratch never
                 // degrade to an overridable level-90 outside read. Preserve raw `/tmp/..`
-                // traversals so canonicalize cannot hide a `..` escape above `/tmp`, and when a
-                // per-run private `/tmp` is mounted translate `/tmp/<raw_rel>` into `scratch`
-                // instead of inspecting the host's `/tmp`.
-                let is_tmp = looks_like_tmp_path(raw_path);
-                let tmp_parts = sandboxed_tmp_parts(raw_path);
-                let tmp_climbs_out = is_tmp && tmp_parts.is_none();
-                let mounted_tmp_request = eff_sandbox && self.private_tmp_mounted && is_tmp;
-                let missing_mounted_scratch = mounted_tmp_request && scratch.is_none();
-                let (cls, escaped_root) = match (&canonical_root, &validated_cwd) {
-                    // Mounted `/tmp` without a validated scratch dir: never inspect host `/tmp`;
-                    // fail closed via raw classification (`private_tmp_active == false`, so
-                    // `/tmp/...` classifies as `fs.read.outside` / `fs.read.secrets`).
-                    _ if missing_mounted_scratch => (
+                // traversals so canonicalize cannot hide a `..` escape above `/tmp`. Mounted
+                // `/tmp/...` paths were already rewritten into `scratch/<raw_rel>` on `eff_req`
+                // (or flagged `missing_mounted_scratch`), so host `/tmp` is never consulted.
+                let tmp_climbs_out = !translated_mounted_tmp
+                    && looks_like_tmp_path(raw_path)
+                    && sandboxed_tmp_parts(raw_path).is_none();
+                let (cls, escaped_root) = if missing_mounted_scratch {
+                    // Mounted `/tmp` without a validated scratch dir: fail closed directly
+                    // without passing raw `/tmp/...` to host-canonicalizing matchers.
+                    (
                         classify_call(
                             matrix,
                             &match_ctx,
-                            &ToolCall::Read {
-                                path: raw_path.to_owned(),
+                            &ToolCall::ActionId {
+                                id: "fs.read.outside".into(),
                             },
                         ),
                         false,
-                    ),
-                    (Some(root_c), Some(cwd)) if !raw_path.is_empty() && !tmp_climbs_out => {
-                        let (canon, escaped) = if let (true, Some(s), Some((_, raw_rel, _))) =
-                            (mounted_tmp_request, scratch.as_deref(), tmp_parts)
-                        {
-                            let mapped = s.join(raw_rel);
-                            let canon = tamma_core::paths::canonicalize(&mapped).ok();
-                            let escaped = escaped_scratch_via_symlink(s, raw_rel, canon.as_deref());
-                            (canon, escaped)
-                        } else {
-                            let joined = cwd.join(raw_path);
-                            let canon = tamma_core::paths::canonicalize(&joined).ok();
-                            let escaped = escaped_root_via_symlink(
-                                &joined,
-                                canon.as_deref(),
-                                root_c,
-                                &readable_roots,
-                            );
-                            (canon, escaped)
-                        };
-                        let raw_cls = classify_call(
-                            matrix,
-                            &match_ctx,
-                            &ToolCall::Read {
-                                path: raw_path.to_owned(),
-                            },
-                        );
-                        let mut cls = if let Some(ref c) = canon {
-                            let c_cls = classify_call(
+                    )
+                } else {
+                    match (&canonical_root, &validated_cwd) {
+                        (Some(root_c), Some(cwd)) if !raw_path.is_empty() && !tmp_climbs_out => {
+                            let (canon, escaped) = if let (true, Some(s)) =
+                                (translated_mounted_tmp, scratch.as_deref())
+                            {
+                                let mapped = Path::new(raw_path);
+                                let raw_rel = mapped.strip_prefix(s).unwrap_or(mapped);
+                                let canon = tamma_core::paths::canonicalize(mapped).ok();
+                                let escaped =
+                                    escaped_scratch_via_symlink(s, raw_rel, canon.as_deref());
+                                (canon, escaped)
+                            } else {
+                                let joined = cwd.join(raw_path);
+                                let canon = tamma_core::paths::canonicalize(&joined).ok();
+                                let escaped = escaped_root_via_symlink(
+                                    &joined,
+                                    canon.as_deref(),
+                                    root_c,
+                                    &readable_roots,
+                                );
+                                (canon, escaped)
+                            };
+                            let raw_cls = classify_call(
                                 matrix,
                                 &match_ctx,
                                 &ToolCall::Read {
-                                    path: c.to_string_lossy().into_owned(),
+                                    path: raw_path.to_owned(),
                                 },
                             );
-                            // Keep canonical scope (so OS-level path prefixes like `/tmp` ->
-                            // `/private/tmp` do not look outside), while letting any always-human
-                            // match on the requested spelling (e.g. `.env` alias) win.
-                            if raw_cls.level >= ALWAYS_HUMAN {
-                                stricter_classification(c_cls, raw_cls)
+                            let mut cls = if let Some(ref c) = canon {
+                                let c_cls = classify_call(
+                                    matrix,
+                                    &match_ctx,
+                                    &ToolCall::Read {
+                                        path: c.to_string_lossy().into_owned(),
+                                    },
+                                );
+                                // Keep canonical scope (so OS-level path prefixes like `/tmp` ->
+                                // `/private/tmp` do not look outside), while letting any
+                                // always-human match on the requested spelling (e.g. `.env`
+                                // alias) win.
+                                if raw_cls.level >= ALWAYS_HUMAN {
+                                    stricter_classification(c_cls, raw_cls)
+                                } else {
+                                    c_cls
+                                }
                             } else {
-                                c_cls
+                                raw_cls
+                            };
+                            if escaped && cls.level < ALWAYS_HUMAN {
+                                cls = classify_call(
+                                    matrix,
+                                    &match_ctx,
+                                    &ToolCall::ActionId {
+                                        id: "unknown".into(),
+                                    },
+                                );
                             }
-                        } else {
-                            raw_cls
-                        };
-                        if escaped && cls.level < ALWAYS_HUMAN {
-                            cls = classify_call(
+                            (cls, escaped)
+                        }
+                        _ => (
+                            classify_call(
                                 matrix,
                                 &match_ctx,
-                                &ToolCall::ActionId {
-                                    id: "unknown".into(),
+                                &ToolCall::Read {
+                                    path: raw_path.to_owned(),
                                 },
-                            );
-                        }
-                        (cls, escaped)
-                    }
-                    _ => (
-                        classify_call(
-                            matrix,
-                            &match_ctx,
-                            &ToolCall::Read {
-                                path: raw_path.to_owned(),
-                            },
+                            ),
+                            false,
                         ),
-                        false,
-                    ),
+                    }
                 };
                 let mut abs = AbstractContext::from_classification(&cls);
                 // Outside-project reads (90) and toolchain reads (20) are governed by their
@@ -358,12 +373,14 @@ impl ReadPolicy {
             // check starting path (raw + canonical), glob/pattern target, and directory contents
             // so protected/secret files stay at `fs.read.secrets` (101). Out of scope it stays
             // an unknown tool (a person decides).
-            "Grep" | "Glob" if self.scope_kind(root, req) == ScopeKind::ReadOnly => {
-                let from = req.input["path"].as_str().unwrap_or(".");
-                let is_tmp = looks_like_tmp_path(from);
-                let tmp_parts = sandboxed_tmp_parts(from);
-                let tmp_climbs_out = is_tmp && tmp_parts.is_none();
-                let mounted_tmp_request = eff_sandbox && self.private_tmp_mounted && is_tmp;
+            "Grep" | "Glob"
+                if !missing_mounted_scratch
+                    && self.scope_kind(root, req) == ScopeKind::ReadOnly =>
+            {
+                let from = eff_req.input["path"].as_str().unwrap_or(".");
+                let tmp_climbs_out = !translated_mounted_tmp
+                    && looks_like_tmp_path(from)
+                    && sandboxed_tmp_parts(from).is_none();
                 let raw_cls = classify_call(
                     matrix,
                     &match_ctx,
@@ -373,14 +390,15 @@ impl ReadPolicy {
                 );
                 let (canon_from, escaped_scratch) = if tmp_climbs_out {
                     (None, false)
-                } else if mounted_tmp_request {
-                    match (scratch.as_deref(), tmp_parts) {
-                        (Some(s), Some((_, raw_rel, _))) => {
-                            // Map `/tmp/<raw_rel>` onto `scratch` WITHOUT lexically collapsing
-                            // `..` first so a symlink followed by `..` resolves on disk and any
-                            // escape outside `scratch` fails closed.
-                            let mapped = s.join(raw_rel);
-                            let canon = tamma_core::paths::canonicalize(&mapped).ok();
+                } else if translated_mounted_tmp {
+                    match scratch.as_deref() {
+                        Some(s) => {
+                            // `from` is already `scratch/<raw_rel>` preserving `..` without
+                            // lexical collapse so a symlink followed by `..` resolves on disk
+                            // and any escape outside `scratch` fails closed.
+                            let mapped = Path::new(from);
+                            let raw_rel = mapped.strip_prefix(s).unwrap_or(mapped);
+                            let canon = tamma_core::paths::canonicalize(mapped).ok();
                             let escaped = escaped_scratch_via_symlink(s, raw_rel, canon.as_deref());
                             if escaped {
                                 (None, true)
@@ -388,9 +406,7 @@ impl ReadPolicy {
                                 (canon, false)
                             }
                         }
-                        // Mounted `/tmp` without a validated scratch dir: fail closed (never
-                        // skip the protection scan or inspect host `/tmp`).
-                        _ => (None, false),
+                        None => (None, false),
                     }
                 } else {
                     let canon = validated_cwd
@@ -426,7 +442,7 @@ impl ReadPolicy {
                 } else {
                     "glob"
                 };
-                if let Some(pat) = req.input[pat_key].as_str().filter(|s| !s.is_empty()) {
+                if let Some(pat) = eff_req.input[pat_key].as_str().filter(|s| !s.is_empty()) {
                     if let Some(ref c) = canon_from {
                         let c_pat = c.join(pat).to_string_lossy().into_owned();
                         let cls_c_pat =
@@ -461,14 +477,24 @@ impl ReadPolicy {
                 (entry, abs)
             }
             "Edit" | "Write" | "MultiEdit" => {
-                let raw_path = req.input["file_path"].as_str().unwrap_or("");
-                let cls = classify_call(
-                    matrix,
-                    &match_ctx,
-                    &ToolCall::Edit {
-                        path: raw_path.to_owned(),
-                    },
-                );
+                let cls = if missing_mounted_scratch {
+                    classify_call(
+                        matrix,
+                        &match_ctx,
+                        &ToolCall::ActionId {
+                            id: "fs.edit.outside".into(),
+                        },
+                    )
+                } else {
+                    let raw_path = eff_req.input["file_path"].as_str().unwrap_or("");
+                    classify_call(
+                        matrix,
+                        &match_ctx,
+                        &ToolCall::Edit {
+                            path: raw_path.to_owned(),
+                        },
+                    )
+                };
                 let mut abs = AbstractContext::from_classification(&cls);
                 // Read-only turns (`!worktree_edits`) and symlink/path-escape writes stay out-of-scope.
                 let out_of_scope = !in_scope();
@@ -482,31 +508,41 @@ impl ReadPolicy {
                 )
             }
             "apply_patch" => {
-                let mut calls = Vec::new();
-                if let Some(changes) = req.input["changes"].as_array() {
-                    for change in changes {
-                        if let Some(p) = change["path"].as_str() {
-                            calls.push(ToolCall::Edit { path: p.to_owned() });
-                        }
-                        for key in ["move_path", "movePath"] {
-                            if let Some(target) = change["kind"][key].as_str() {
-                                calls.push(ToolCall::Edit {
-                                    path: target.to_owned(),
-                                });
-                            }
-                        }
-                    }
-                }
-                let cls = if calls.is_empty() {
+                let cls = if missing_mounted_scratch {
                     classify_call(
                         matrix,
                         &match_ctx,
-                        &ToolCall::Edit {
-                            path: String::new(),
+                        &ToolCall::ActionId {
+                            id: "fs.edit.outside".into(),
                         },
                     )
                 } else {
-                    classify_step(matrix, &match_ctx, &calls)
+                    let mut calls = Vec::new();
+                    if let Some(changes) = eff_req.input["changes"].as_array() {
+                        for change in changes {
+                            if let Some(p) = change["path"].as_str() {
+                                calls.push(ToolCall::Edit { path: p.to_owned() });
+                            }
+                            for key in ["move_path", "movePath"] {
+                                if let Some(target) = change["kind"][key].as_str() {
+                                    calls.push(ToolCall::Edit {
+                                        path: target.to_owned(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if calls.is_empty() {
+                        classify_call(
+                            matrix,
+                            &match_ctx,
+                            &ToolCall::Edit {
+                                path: String::new(),
+                            },
+                        )
+                    } else {
+                        classify_step(matrix, &match_ctx, &calls)
+                    }
                 };
                 let mut abs = AbstractContext::from_classification(&cls);
                 let out_of_scope = !in_scope();
@@ -625,14 +661,25 @@ impl ReadPolicy {
             })
             .flatten();
         // 5i: the environment access floor rides next to the action and only ever raises it.
-        let floor = crate::env_access::floor_entry(
-            root,
-            req,
-            &self.floor_roots(root, req),
-            scratch.as_deref(),
-            self.effective_sandbox_verified(req),
-        );
-        let outside = self.outside_project(root, req);
+        // Never pass raw `/tmp/...` to `env_access` when mounted `/tmp` has no validated scratch;
+        // when translated, `eff_req` points into `scratch/<raw_rel>` so host `/tmp` is never read
+        // and any scratch symlink into Tamma's state root triggers a hard refusal.
+        let floor = if missing_mounted_scratch {
+            None
+        } else {
+            crate::env_access::floor_entry(
+                root,
+                eff_req,
+                &self.floor_roots(root, req),
+                scratch.as_deref(),
+                eff_sandbox,
+            )
+        };
+        let outside = if missing_mounted_scratch {
+            None
+        } else {
+            self.outside_project(root, eff_req)
+        };
         let effective_level = entry.level.map_or(ALWAYS_HUMAN, |level| {
             level
                 .max(floor.as_ref().and_then(|f| f.level).unwrap_or(0))
@@ -687,8 +734,34 @@ impl ReadPolicy {
 
     /// True when the environment access floor denies this request: no person may allow it.
     pub fn env_denied(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
-        let scratch = self.scratch_for(root);
-        crate::env_access::denied(root, req, &self.floor_roots(root, req), scratch.as_deref())
+        let canonical_root = root.and_then(|p| tamma_core::paths::canonicalize(p).ok());
+        let readable_roots = canonical_root
+            .as_ref()
+            .map(|r| self.readable_roots(r))
+            .unwrap_or_default();
+        let scratch = match &canonical_root {
+            Some(r) => self.validated_scratch(r),
+            None => self.scratch(),
+        };
+        let eff_sandbox = self.effective_sandbox_verified(req);
+        match self.rewrite_mounted_tmp_request(
+            canonical_root.as_deref(),
+            scratch.as_deref(),
+            &readable_roots,
+            req,
+            eff_sandbox,
+        ) {
+            MountedTmpRequest::PassThrough(r) => {
+                crate::env_access::denied(root, r, &self.floor_roots(root, req), scratch.as_deref())
+            }
+            MountedTmpRequest::Translated(r) => crate::env_access::denied(
+                root,
+                &r,
+                &self.floor_roots(root, req),
+                scratch.as_deref(),
+            ),
+            MountedTmpRequest::MissingScratch => false,
+        }
     }
 
     /// The refused entry when a project's Tamma aims a write outside its own project.
@@ -734,15 +807,40 @@ impl ReadPolicy {
     /// dial, or refuses it: Tamma's data, paths Tamma can't resolve, a guarded environment.
     /// A step with no person to ask (a Tamma AI step) leaves such a request out.
     pub fn floor_holds(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
-        let scratch = self.scratch_for(root);
-        crate::env_access::floor_entry(
-            root,
-            req,
-            &self.floor_roots(root, req),
+        let canonical_root = root.and_then(|p| tamma_core::paths::canonicalize(p).ok());
+        let readable_roots = canonical_root
+            .as_ref()
+            .map(|r| self.readable_roots(r))
+            .unwrap_or_default();
+        let scratch = match &canonical_root {
+            Some(r) => self.validated_scratch(r),
+            None => self.scratch(),
+        };
+        let eff_sandbox = self.effective_sandbox_verified(req);
+        let floor = match self.rewrite_mounted_tmp_request(
+            canonical_root.as_deref(),
             scratch.as_deref(),
-            self.effective_sandbox_verified(req),
-        )
-        .is_some_and(|f| {
+            &readable_roots,
+            req,
+            eff_sandbox,
+        ) {
+            MountedTmpRequest::PassThrough(r) => crate::env_access::floor_entry(
+                root,
+                r,
+                &self.floor_roots(root, req),
+                scratch.as_deref(),
+                eff_sandbox,
+            ),
+            MountedTmpRequest::Translated(r) => crate::env_access::floor_entry(
+                root,
+                &r,
+                &self.floor_roots(root, req),
+                scratch.as_deref(),
+                eff_sandbox,
+            ),
+            MountedTmpRequest::MissingScratch => return true,
+        };
+        floor.is_some_and(|f| {
             f.refused || f.is_always_human() || f.level.is_none_or(|level| level > self.dial)
         })
     }
@@ -954,19 +1052,131 @@ impl ReadPolicy {
         self.scratch().filter(|s| !root.starts_with(s))
     }
 
-    fn scratch_for(&self, root: Option<&Path>) -> Option<PathBuf> {
-        match root.and_then(|p| tamma_core::paths::canonicalize(p).ok()) {
-            Some(r) => self.validated_scratch(&r),
-            None => self.scratch(),
+    /// Translates non-escaping mounted `/tmp/...` paths on non-shell file/search tools onto
+    /// `validated_scratch/<raw_rel>` (preserving raw `..` components without lexical collapse) so
+    /// the matrix matcher, scope checks, and `env_access` floor all inspect `scratch` and never
+    /// canonicalize host `/tmp`. Returns [`MountedTmpRequest::MissingScratch`] when a non-escaping
+    /// mounted `/tmp` path has no validated `scratch` folder.
+    fn rewrite_mounted_tmp_request<'a>(
+        &self,
+        canonical_root: Option<&Path>,
+        scratch: Option<&Path>,
+        readable_roots: &[PathBuf],
+        req: &'a ApprovalRequest,
+        eff_sandbox: bool,
+    ) -> MountedTmpRequest<'a> {
+        if !(self.private_tmp_mounted && eff_sandbox) {
+            return MountedTmpRequest::PassThrough(req);
+        }
+        let map_path = |raw: &str| -> Option<Result<String, ()>> {
+            if targets_known_root(raw, canonical_root, scratch, readable_roots) {
+                return None;
+            }
+            let (_, raw_rel, _) = sandboxed_tmp_parts(raw)?;
+            match scratch {
+                Some(s) => Some(Ok(s.join(raw_rel).to_string_lossy().into_owned())),
+                None => Some(Err(())),
+            }
+        };
+        match req.tool_name.as_str() {
+            "Read" | "Edit" | "Write" | "MultiEdit" => {
+                let Some(raw) = req.input["file_path"].as_str() else {
+                    return MountedTmpRequest::PassThrough(req);
+                };
+                match map_path(raw) {
+                    Some(Ok(mapped)) => {
+                        let mut cloned = req.clone();
+                        if let Some(obj) = cloned.input.as_object_mut() {
+                            obj.insert("file_path".into(), serde_json::Value::String(mapped));
+                        }
+                        MountedTmpRequest::Translated(cloned)
+                    }
+                    Some(Err(())) => MountedTmpRequest::MissingScratch,
+                    None => MountedTmpRequest::PassThrough(req),
+                }
+            }
+            "Grep" | "Glob" => {
+                let mut cloned: Option<ApprovalRequest> = None;
+                for key in ["path", "glob", "pattern"] {
+                    let Some(raw) = req.input[key].as_str() else {
+                        continue;
+                    };
+                    match map_path(raw) {
+                        Some(Ok(mapped)) => {
+                            let target = cloned.get_or_insert_with(|| req.clone());
+                            if let Some(obj) = target.input.as_object_mut() {
+                                obj.insert(key.into(), serde_json::Value::String(mapped));
+                            }
+                        }
+                        Some(Err(())) => return MountedTmpRequest::MissingScratch,
+                        None => {}
+                    }
+                }
+                match cloned {
+                    Some(c) => MountedTmpRequest::Translated(c),
+                    None => MountedTmpRequest::PassThrough(req),
+                }
+            }
+            "apply_patch" => {
+                let Some(changes) = req.input["changes"].as_array() else {
+                    return MountedTmpRequest::PassThrough(req);
+                };
+                let mut cloned: Option<ApprovalRequest> = None;
+                for (idx, change) in changes.iter().enumerate() {
+                    if let Some(raw) = change["path"].as_str() {
+                        match map_path(raw) {
+                            Some(Ok(mapped)) => {
+                                let target = cloned.get_or_insert_with(|| req.clone());
+                                if let Some(entry) = target.input["changes"]
+                                    .as_array_mut()
+                                    .and_then(|arr| arr.get_mut(idx))
+                                    .and_then(serde_json::Value::as_object_mut)
+                                {
+                                    entry.insert("path".into(), serde_json::Value::String(mapped));
+                                }
+                            }
+                            Some(Err(())) => return MountedTmpRequest::MissingScratch,
+                            None => {}
+                        }
+                    }
+                    for key in ["move_path", "movePath"] {
+                        if let Some(raw) = change["kind"][key].as_str() {
+                            match map_path(raw) {
+                                Some(Ok(mapped)) => {
+                                    let target = cloned.get_or_insert_with(|| req.clone());
+                                    if let Some(kind) = target.input["changes"]
+                                        .as_array_mut()
+                                        .and_then(|arr| arr.get_mut(idx))
+                                        .and_then(|c| c.get_mut("kind"))
+                                        .and_then(serde_json::Value::as_object_mut)
+                                    {
+                                        kind.insert(key.into(), serde_json::Value::String(mapped));
+                                    }
+                                }
+                                Some(Err(())) => return MountedTmpRequest::MissingScratch,
+                                None => {}
+                            }
+                        }
+                    }
+                }
+                match cloned {
+                    Some(c) => MountedTmpRequest::Translated(c),
+                    None => MountedTmpRequest::PassThrough(req),
+                }
+            }
+            _ => MountedTmpRequest::PassThrough(req),
         }
     }
 
     fn writable_in_run(&self, root: &Path, scratch: Option<&Path>, cwd: &Path, arg: &str) -> bool {
-        writable(root, cwd, arg)
-            || scratch.is_some_and(|s| writable(s, cwd, arg))
-            || (self.sandbox_verified
-                && self.private_tmp_mounted
-                && writable_sandboxed_tmp(scratch, arg))
+        if self.sandbox_verified
+            && self.private_tmp_mounted
+            && looks_like_tmp_path(arg)
+            && !targets_known_root(arg, Some(root), scratch, &[])
+        {
+            return writable_sandboxed_tmp(scratch, arg);
+        }
+        writable(root, cwd, arg) || scratch.is_some_and(|s| writable(s, cwd, arg))
     }
 
     fn readable_in_run(
@@ -977,11 +1187,15 @@ impl ReadPolicy {
         cwd: &Path,
         arg: &str,
     ) -> bool {
+        if self.sandbox_verified
+            && self.private_tmp_mounted
+            && looks_like_tmp_path(arg)
+            && !targets_known_root(arg, Some(root), scratch, roots)
+        {
+            return readable_sandboxed_tmp(scratch, arg);
+        }
         readable(root, roots, cwd, arg)
             || scratch.is_some_and(|s| scoped_path(s, cwd, arg).is_some())
-            || (self.sandbox_verified
-                && self.private_tmp_mounted
-                && readable_sandboxed_tmp(scratch, arg))
     }
 
     /// Where a shell request runs: the run folder, its scratch folder, its read roots, the
@@ -2369,6 +2583,35 @@ fn diff_is_index_free(args: &[&str]) -> bool {
         None => args,
     };
     before.iter().any(|a| matches!(*a, "--cached" | "--staged"))
+}
+
+enum MountedTmpRequest<'a> {
+    PassThrough(&'a ApprovalRequest),
+    Translated(ApprovalRequest),
+    MissingScratch,
+}
+
+/// True when `arg` already lexically targets the run folder, its scratch folder, a read root, or
+/// Tamma's state root (e.g. on Linux where test tempdirs live under `/tmp`). Such paths name their
+/// host root directly and must not be re-mapped as mounted container `/tmp` aliases.
+fn targets_known_root(
+    arg: &str,
+    root: Option<&Path>,
+    scratch: Option<&Path>,
+    readable_roots: &[PathBuf],
+) -> bool {
+    let p = Path::new(arg);
+    if !p.is_absolute() {
+        return false;
+    }
+    let state_root = tamma_decide::env_floor::state_root();
+    root.is_some_and(|r| p.starts_with(r))
+        || scratch.is_some_and(|s| p.starts_with(s))
+        || readable_roots.iter().any(|rr| p.starts_with(rr))
+        || state_root
+            .as_deref()
+            .filter(|sr| sr.is_absolute())
+            .is_some_and(|sr| p.starts_with(sr))
 }
 
 fn looks_like_tmp_path(arg: &str) -> bool {
