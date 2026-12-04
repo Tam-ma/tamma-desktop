@@ -2209,35 +2209,49 @@ fn filters_named(cwd: &Path, filters: &[String]) -> Option<bool> {
             return Some(true);
         }
     }
-    // Tracked `.gitattributes` entries in the Git index (Git falls back to the index blob when a
-    // tracked `.gitattributes` is missing from the working tree).
-    if let Some((_, ls_bytes)) = git_output(
-        cwd,
+    // Resolve repo top-level once so both the index `.gitattributes` scan and the worktree walk
+    // cover ancestor entries even when `cwd` is a subdirectory.
+    let (top_code, top_out) = git_output(cwd, &["rev-parse", "--show-toplevel"], &[0, 128])?;
+    if top_code == 128 {
+        return Some(false);
+    }
+    let top_text = String::from_utf8_lossy(&top_out).trim().to_owned();
+    if top_text.is_empty() {
+        return None;
+    }
+    let top = PathBuf::from(top_text);
+    // Tracked `.gitattributes` entries in the Git index from repo top-level (Git falls back to
+    // the index blob when a tracked `.gitattributes` is missing from the working tree). Fail
+    // closed if `ls-files` or `cat-file` errors.
+    let (_, ls_bytes) = git_output(
+        &top,
         &[
+            "--no-optional-locks",
             "-c",
             "core.fsmonitor=false",
             "-c",
             "core.untrackedCache=false",
             "ls-files",
+            "--full-name",
             "-z",
         ],
         &[0],
-    ) {
-        for entry in ls_bytes.split(|b| *b == 0).filter(|e| !e.is_empty()) {
-            let rel = std::str::from_utf8(entry).ok()?;
-            if rel == ".gitattributes" || rel.ends_with("/.gitattributes") {
-                let spec = format!(":{rel}");
-                let (_, blob) = git_output(cwd, &["cat-file", "blob", &spec], &[0])?;
-                if names(&String::from_utf8_lossy(&blob)) {
-                    return Some(true);
-                }
+    )?;
+    for entry in ls_bytes.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let rel = std::str::from_utf8(entry).ok()?;
+        if rel == ".gitattributes" || rel.ends_with("/.gitattributes") {
+            let spec = format!(":{rel}");
+            let (_, blob) = git_output(
+                &top,
+                &["--no-optional-locks", "cat-file", "blob", &spec],
+                &[0],
+            )?;
+            if names(&String::from_utf8_lossy(&blob)) {
+                return Some(true);
             }
         }
     }
     // Every `.gitattributes` in the work tree (links fail closed, `.git` skipped).
-    let Some(Some(top)) = line(&["rev-parse", "--show-toplevel"]) else {
-        return Some(false);
-    };
     let mut stack = vec![top];
     let mut seen = 0;
     while let Some(dir) = stack.pop() {

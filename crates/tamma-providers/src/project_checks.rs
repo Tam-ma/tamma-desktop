@@ -35,11 +35,11 @@ pub const MAX_PINNED_FILES: usize = 500;
 const MAX_IGNORED_ENTRIES: usize = 500;
 /// Maximum total entries walked recursively across an ignored directory before failing closed.
 const MAX_IGNORED_DIR_ENTRIES: usize = 100_000;
-/// Total file content bytes SHA-256 hashed across one ignored directory (files beyond this budget
-/// still have their path, type, length, mtime, and ctime hashed — never silently skipped).
-const MAX_IGNORED_CONTENT_BYTES: u64 = 64 * 1024 * 1024;
-/// Maximum single file size hashed by content inside an ignored directory.
-const MAX_IGNORED_CONTENT_FILE: u64 = 4 * 1024 * 1024;
+/// Cumulative content-hash byte budget across one ignored directory. Exceeding this budget fails
+/// closed (`None`) rather than falling back to metadata-only fingerprinting.
+const MAX_IGNORED_CONTENT_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum single regular file size hashed inside an ignored directory; larger files fail closed.
+const MAX_IGNORED_CONTENT_FILE: u64 = 16 * 1024 * 1024;
 /// Maximum entries scanned while checking `.gitattributes` files in the worktree and index.
 const MAX_ATTRIBUTE_ENTRIES: usize = 50_000;
 /// Inherited Git redirect/override env vars scrubbed before running read-only Git checks.
@@ -543,17 +543,24 @@ fn safe_filters_named_with_env(
         }
     }
 
-    // 2. Tracked `.gitattributes` entries in the Git index (handles Git's index fallback when a
-    //    tracked `.gitattributes` was deleted from the worktree). Neither `ls-files` nor
-    //    `cat-file` ever executes filters.
+    // 2. Resolve repository top-level so both the index scan and worktree walk cover the entire
+    //    repository even when `cwd` is a subdirectory (preventing missed root `.gitattributes`).
+    let Some(Some(top)) = line(&["rev-parse", "--show-toplevel"]) else {
+        return None;
+    };
+
+    // 3. Tracked `.gitattributes` entries in the Git index from repo top-level (handles Git's
+    //    index fallback when a tracked `.gitattributes` was deleted from the worktree). Neither
+    //    `ls-files` nor `cat-file` ever executes filters; any error fails closed.
     let (_, ls_bytes) = safe_git_output_with_env(
-        cwd,
+        &top,
         &[
             "-c",
             "core.fsmonitor=false",
             "-c",
             "core.untrackedCache=false",
             "ls-files",
+            "--full-name",
             "-z",
         ],
         &[0],
@@ -564,17 +571,14 @@ fn safe_filters_named_with_env(
         if base_name(rel) == ".gitattributes" {
             let spec = format!(":{rel}");
             let (_, blob) =
-                safe_git_output_with_env(cwd, &["cat-file", "blob", &spec], &[0], raw_env)?;
+                safe_git_output_with_env(&top, &["cat-file", "blob", &spec], &[0], raw_env)?;
             if names(&String::from_utf8_lossy(&blob)) {
                 return Some(true);
             }
         }
     }
 
-    // 3. Every `.gitattributes` file in the working tree (symlinks fail closed; `.git` skipped).
-    let Some(Some(top)) = line(&["rev-parse", "--show-toplevel"]) else {
-        return None;
-    };
+    // 4. Every `.gitattributes` file in the working tree (symlinks fail closed; `.git` skipped).
     let mut stack = vec![top];
     let mut seen = 0usize;
     while let Some(dir) = stack.pop() {
@@ -742,9 +746,9 @@ fn fingerprint_ignored_entry(root: &Path, rel: &str) -> Option<String> {
 
 /// Full bounded recursive fingerprint for any ignored directory (including `node_modules/`).
 /// Every entry is visited via `symlink_metadata` (never following symlinks) and sorted by relative
-/// path; every file hashes `(rel, stat_stamp)` AND full content SHA-256 while within
-/// [`MAX_IGNORED_CONTENT_BYTES`] so even same-length same-second edits deep inside `node_modules`
-/// are caught. Never silently skips files: exceeding [`MAX_IGNORED_DIR_ENTRIES`] returns `None`.
+/// path; every regular file is content-hashed with SHA-256 alongside `(rel, stat_stamp)`. Never
+/// silently skips files or falls back to metadata-only: exceeding [`MAX_IGNORED_DIR_ENTRIES`],
+/// [`MAX_IGNORED_CONTENT_FILE`], or [`MAX_IGNORED_CONTENT_BYTES`] returns `None` (fail closed).
 fn fingerprint_recursive_dir(root: &Path) -> Option<String> {
     let mut entries: Vec<(String, std::path::PathBuf, std::fs::Metadata)> = Vec::new();
     let mut stack: Vec<(String, std::path::PathBuf)> = vec![(String::new(), root.to_path_buf())];
@@ -780,15 +784,14 @@ fn fingerprint_recursive_dir(root: &Path) -> Option<String> {
         } else if meta.is_file() {
             let stamp = stat_stamp(&meta)?;
             let len = meta.len();
-            if len <= MAX_IGNORED_CONTENT_FILE
-                && hashed_bytes.saturating_add(len) <= MAX_IGNORED_CONTENT_BYTES
-            {
-                let bytes = std::fs::read(&path).ok()?;
-                hashed_bytes = hashed_bytes.saturating_add(len);
-                hasher.update(format!("{rel}\0F:{stamp}:{}\0", sha256(&bytes)).as_bytes());
-            } else {
-                hasher.update(format!("{rel}\0S:{stamp}\0").as_bytes());
+            if len > MAX_IGNORED_CONTENT_FILE {
+                return None;
             }
+            hashed_bytes = hashed_bytes
+                .checked_add(len)
+                .filter(|&total| total <= MAX_IGNORED_CONTENT_BYTES)?;
+            let bytes = std::fs::read(&path).ok()?;
+            hasher.update(format!("{rel}\0F:{stamp}:{}\0", sha256(&bytes)).as_bytes());
         } else {
             return None;
         }
@@ -1157,6 +1160,18 @@ mod tests {
         // Modifying a `.bin` entry inside `node_modules/` must also fail closed.
         write(root, "node_modules/.bin/lint", "#!/bin/sh\necho hijacked\n");
         assert!(!worktree_clean_at_base(root, &oid, Some(&baseline)));
+
+        // An oversized ignored file must fail closed (`None`) rather than falling back to
+        // metadata-only fingerprinting.
+        let huge = root.join("node_modules/pkg/huge.bin");
+        let f = std::fs::File::create(&huge).unwrap();
+        f.set_len(MAX_IGNORED_CONTENT_FILE + 1).unwrap();
+        drop(f);
+        assert!(
+            capture_clean_ignored_baseline(root, &oid).is_none(),
+            "oversized ignored file must fail closed, never fall back to metadata-only"
+        );
+        assert!(!worktree_clean_at_base(root, &oid, Some(&baseline)));
     }
 
     #[test]
@@ -1169,6 +1184,7 @@ mod tests {
 
         write(&repo, ".gitattributes", "* filter=extpwn\n");
         write(&repo, "lint.mjs", "console.log('ok');\n");
+        write(&repo, "sub/dir/nested.js", "export const x = 1;\n");
         let repo_oid = init_git_repo(&repo);
 
         write(&decoy, "decoy.txt", "clean\n");
@@ -1230,8 +1246,17 @@ mod tests {
             inspect_git_filters_with_env(&repo, &env_with_global).is_none(),
             "global filter referenced only by tracked index .gitattributes must fail closed"
         );
+        // Subdirectory invocations must also resolve top-level and catch root index `.gitattributes`.
+        let subdir = repo.join("sub/dir");
+        assert!(
+            inspect_git_filters_with_env(&subdir, &env_with_global).is_none(),
+            "subdirectory call must still catch root index-only .gitattributes"
+        );
         assert!(
             capture_clean_ignored_baseline_with_env(&repo, &repo_oid, &env_with_global).is_none()
+        );
+        assert!(
+            capture_clean_ignored_baseline_with_env(&subdir, &repo_oid, &env_with_global).is_none()
         );
         assert!(
             !marker.exists(),
