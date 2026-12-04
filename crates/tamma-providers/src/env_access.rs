@@ -109,7 +109,12 @@ pub(crate) fn command_of(req: &ApprovalRequest) -> Option<String> {
         parts.push(req.input.to_string());
     }
     let mut text = parts.join("\n");
-    text.truncate(MAX_TEXT.min(text.len()));
+    // Cut on a character boundary: `truncate` panics inside a multi-byte character.
+    let mut cut = MAX_TEXT.min(text.len());
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text.truncate(cut);
     Some(text)
 }
 
@@ -220,18 +225,18 @@ const HOME_SPELLINGS: &[&str] = &[
 /// The words of a command that may name paths: its text split at shell punctuation, and (on
 /// POSIX shells, when it parses) each word as the shell sees it after quotes and escapes. A
 /// colon splits a word, except after a drive letter (`c:/users/…`), which is kept both ways.
-/// Case is preserved on Unix so case-sensitive `own` exceptions never bleed across case-distinct
-/// roots (e.g. `~/.TAMMA` vs `~/.tamma`), while Windows folds to lower case.
-fn command_words(command: &str) -> Vec<String> {
-    let text = if cfg!(windows) {
-        command
-            .to_ascii_lowercase()
-            .replace("$env:userprofile", "$userprofile")
-            .replace("$env:home", "$home")
-            .replace('\\', "/")
+fn command_words_cased(command: &str, lowercase: bool) -> Vec<String> {
+    let mut text = if lowercase {
+        command.to_ascii_lowercase()
     } else {
         command.to_owned()
     };
+    if cfg!(windows) {
+        text = text
+            .replace("$env:userprofile", "$userprofile")
+            .replace("$env:home", "$home")
+            .replace('\\', "/");
+    }
     let mut words = Vec::new();
     push_words(&text, &mut words);
     if !cfg!(windows) {
@@ -240,6 +245,11 @@ fn command_words(command: &str) -> Vec<String> {
         }
     }
     words
+}
+
+#[cfg(test)]
+fn command_words(command: &str) -> Vec<String> {
+    command_words_cased(command, true)
 }
 
 fn push_words(text: &str, out: &mut Vec<String>) {
@@ -459,7 +469,11 @@ fn state_root_reach_with_home(
                     .flat_map(|rel| {
                         active_roots.iter().map(move |r| {
                             let p = r.join(rel);
-                            if cfg!(windows) { fold(&p) } else { p }
+                            if cfg!(windows) {
+                                fold(&p)
+                            } else {
+                                p
+                            }
                         })
                     })
             })
@@ -483,7 +497,7 @@ fn state_root_reach_with_home(
             return Reach::Refuse;
         }
         if names_state_root(
-            &command_words(&command),
+            &command_words_cased(&command, cfg!(windows)),
             &roots,
             &own_paths,
             home_for_words.as_deref(),
@@ -499,8 +513,17 @@ fn state_root_reach_with_home(
         };
         let cwd = place.cwd.or(place.project);
         let bash = posix_shell_tool(&req.tool_name);
-        reach =
-            shell_reach::reach_for(&command, cwd, &fence, cfg!(windows), bash, sandbox_verified);
+        // A heredoc that is only data (`cat > f <<'EOF'`) is read by #320's normalizer and taken
+        // out, so its body is not read as commands; the write's target is still read here. Any
+        // other heredoc, and a command the normalizer can't read, stays and asks (#353), unless
+        // contained by a verified OS sandbox (#316). A shell other than a POSIX one is read as
+        // written.
+        let text = if !cfg!(windows) || bash {
+            crate::approvals::without_data_heredocs(&command)
+        } else {
+            std::borrow::Cow::Borrowed(command.as_str())
+        };
+        reach = shell_reach::reach_for(&text, cwd, &fence, cfg!(windows), bash, sandbox_verified);
         if reach == Reach::Refuse {
             return reach;
         }
@@ -2046,8 +2069,12 @@ mod tests {
     #[test]
     fn symlinked_default_home_preserves_alias_spellings_in_active_roots() {
         let dir = tempfile::tempdir().unwrap();
-        let real_home = tamma_core::paths::canonicalize(dir.path()).unwrap().join("home");
-        let real_state = tamma_core::paths::canonicalize(dir.path()).unwrap().join("storage/tamma-data");
+        let real_home = tamma_core::paths::canonicalize(dir.path())
+            .unwrap()
+            .join("home");
+        let real_state = tamma_core::paths::canonicalize(dir.path())
+            .unwrap()
+            .join("storage/tamma-data");
         let wt = real_state.join("worktrees/proj/run-1");
         let evidence = real_state.join("workflows/runs/run-1/evidence");
         std::fs::create_dir_all(&real_home).unwrap();
@@ -2072,10 +2099,22 @@ mod tests {
         let alias_ev_file = home_tamma_link.join("workflows/runs/run-1/evidence/checks/a.txt");
         for verified in [false, true] {
             for r in [
-                req("Read", json!({"file_path": alias_wt_file.to_string_lossy()})),
-                req("Write", json!({"file_path": alias_wt_file.to_string_lossy()})),
-                req("Read", json!({"file_path": alias_ev_file.to_string_lossy()})),
-                req("Read", json!({"file_path": "~/.tamma/worktrees/proj/run-1/src/a.rs"})),
+                req(
+                    "Read",
+                    json!({"file_path": alias_wt_file.to_string_lossy()}),
+                ),
+                req(
+                    "Write",
+                    json!({"file_path": alias_wt_file.to_string_lossy()}),
+                ),
+                req(
+                    "Read",
+                    json!({"file_path": alias_ev_file.to_string_lossy()}),
+                ),
+                req(
+                    "Read",
+                    json!({"file_path": "~/.tamma/worktrees/proj/run-1/src/a.rs"}),
+                ),
                 req(
                     "Bash",
                     json!({"command": format!("cat '{}'", alias_wt_file.display())}),

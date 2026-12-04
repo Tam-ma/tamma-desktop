@@ -1319,6 +1319,7 @@ fn node_check_takes_options_before_the_file_only() {
 /// - any file-naming read/write (`cat`, `sed`, `grep`, `>`) after inline interpreters or code,
 /// - any later interpreter segment carrying an output or input file redirect (`> out.txt`, `< lnk`),
 /// - any read after link/move mutations (`ln`, `mv`).
+///
 /// Meanwhile, plain non-symlink in-run writes followed by reads, redirect-free sandboxed
 /// interpreter chains, and pipe filters opening no file still run.
 #[test]

@@ -126,7 +126,6 @@ fn unsandboxed_still_asks_at_101_for_inline_heredocs_awk_and_loops() {
         r#"python3 -c "print(1)""#,
         r#"node -e "console.log(1)""#,
         "awk -v f=src/split.js 'length($0)>100 {print f\":\"NR}' src/split.js",
-        "cat >> test/split.test.js <<'EOF'\ntest('x', () => {});\nEOF",
         "npm run lint 2>&1 | while IFS=: read f l rest; do sed -n \"${l}p\" $f; done",
     ];
     for cmd in cases {
@@ -465,10 +464,15 @@ fn tabby_currency_benchmark_shapes_replay() {
     };
 
     // Commands that previously hit shell_reach 101 AND drop to auto-allow (<=75) under
-    // sandbox_verified=true: data heredoc write (#5), python3 heredoc + lint (#6), standalone
-    // python3 heredoc, pipe-filtered node --test, standalone node -e, and plain write -> read.
+    // sandbox_verified=true: python3 heredoc + lint (#6), standalone python3 heredoc,
+    // pipe-filtered node --test, and standalone node -e. (Data heredoc `cat >> ... <<'EOF'`
+    // is already allowed unsandboxed via #353 and remains allowed when sandboxed.)
+    let data_heredoc = "cat >> test/split.test.js <<'EOF'\ntest('ac19', () => {});\nEOF";
+    assert!(ed(false).allows(Some(&f.wt), &bash(data_heredoc)));
+    assert!(ed(true).allows(Some(&f.wt), &bash(data_heredoc)));
+    assert!(!has_shell_reach_101(&ed(true), data_heredoc));
+
     let now_allowed = [
-        "cat >> test/split.test.js <<'EOF'\ntest('ac19', () => {});\nEOF",
         "python3 - <<'EOF'\np='test/split.test.js'\nopen(p,'a').write('\\n')\nEOF\nnpm run lint 2>&1 | tail -3",
         "python3 - <<'EOF'\nimport re\nprint(len(re.findall('test', open('test/split.test.js').read())))\nEOF",
         "node --test --test-reporter=tap test/split.test.js 2>/dev/null | grep -cE \"^not ok\"",

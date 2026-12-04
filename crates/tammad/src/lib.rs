@@ -54,3 +54,4 @@ pub use decisions::CODE_KEYCHAIN_UNAVAILABLE;
 mod keychain_acl;
 mod os_store;
 mod provider_keychain;
+mod sign_in_keychain;

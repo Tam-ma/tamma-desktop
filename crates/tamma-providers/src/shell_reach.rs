@@ -1,8 +1,10 @@
 //! Whether a shell command reaches Tamma's own data: which paths each program of the command
 //! reads, lists, writes or searches, as far as the text tells.
 //!
-//! Until this floor moves onto the command map's normalizer (#320), the reading is strictly
-//! fail-closed. It judges only plain commands; anything else asks a person.
+//! The reading is strictly fail-closed. It judges only plain commands; anything else asks a
+//! person. A heredoc that is only data (`cat > f <<'EOF'`, `tee -a f <<'EOF'`) is read by the
+//! command map's normalizer (#320) and taken out before this reading (#353), so its body is
+//! never read as commands; the write's target is still read here. Every other heredoc asks.
 //!
 //! - **Refuse**: a path a program is given lands under the state root (outside the run's own
 //!   folders, links followed), a wildcard can match into it, or a recursive search starts
@@ -1671,10 +1673,8 @@ impl Walk<'_> {
             }
         }
         for text in texts.iter().filter(|t| !t.is_empty()) {
-            let absolute = text.starts_with('/')
-                || drive_path(text)
-                || text == "~"
-                || text.starts_with("~/");
+            let absolute =
+                text.starts_with('/') || drive_path(text) || text == "~" || text.starts_with("~/");
             // Printing a path opens nothing: only an absolute one under the root counts,
             // as it always did, and a wildcard the shell expands into it.
             if usage == Use::Print && !absolute && !text.contains(['*', '?', '[']) {

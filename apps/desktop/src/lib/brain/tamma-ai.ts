@@ -253,6 +253,7 @@ export type DenialMessageKey =
   | "tammaAi.signIn.denied.deviceKeyConflict"
   | "tammaAi.signIn.denied.deviceLimit"
   | "tammaAi.signIn.denied.accountUnavailable"
+  | "tammaAi.signIn.denied.emailInUse"
   | "tammaAi.signIn.expired";
 
 /** Maps a portal denial `reason` to a plain message key. Only explicit user denials report "declined in the browser". */
@@ -277,6 +278,8 @@ export function denialMessageKey(reason: string | null | undefined): DenialMessa
     case "plan_required":
     case "entitlement_required":
       return "tammaAi.signIn.denied.accountUnavailable";
+    case "email_in_use":
+      return "tammaAi.signIn.denied.emailInUse";
     case "expired":
     case "code_expired":
     case "expired_token":
