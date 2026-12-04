@@ -27,11 +27,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .env_remove("GIT_WORK_TREE")
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "git {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success(), "git fixture command failed");
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
@@ -91,7 +87,7 @@ impl Fx {
 /// The error is the guard's, with its counts, and says nothing about which file.
 fn assert_blocked(err: &GitError, step: &str) {
     let GitError::SecretBlocked(b) = err else {
-        panic!("expected blocked-secret, got {err}");
+        panic!("expected blocked-secret error");
     };
     assert_eq!(b.step_id, step);
     assert!(b.counts.secret >= 1);
@@ -100,7 +96,7 @@ fn assert_blocked(err: &GitError, step: &str) {
     assert_eq!(data["outcome"], "blocked-secret");
     assert_eq!(data["step_id"], step);
     let shown = format!("{err} {data}");
-    assert!(!shown.contains("canary"), "{shown}");
+    assert!(!shown.contains("canary"), "blocked-secret leaked canary");
 }
 
 #[test]
@@ -599,7 +595,10 @@ fn a_filter_planted_after_the_fork_stops_merge_back_and_sync() {
         .ws
         .merge_back(&rec.worktree_id, &fx.repo, Some("refs/heads/main"))
         .unwrap_err();
-    assert!(!matches!(err, GitError::SecretBlocked(_)), "{err}");
+    assert!(
+        !matches!(err, GitError::SecretBlocked(_)),
+        "expected repo-guard error, not SecretBlocked"
+    );
     assert_eq!(git(wt, &["rev-parse", "HEAD"]), head, "nothing committed");
     assert_eq!(git(&fx.repo, &["rev-parse", "main"]), main);
     assert!(fx.ws.sync_branch(&rec.worktree_id).is_err());

@@ -1662,7 +1662,10 @@ fn merge_back_never_commits_a_secret_and_names_no_file() {
     let data = e.data.clone().unwrap();
     assert_eq!(data["outcome"], "blocked-secret");
     assert_eq!(data["counts"]["secret"], 1);
-    assert!(!format!("{e} {data}").contains("canary"), "{e} {data}");
+    assert!(
+        !format!("{e} {data}").contains("canary"),
+        "blocked-secret leaked canary"
+    );
     assert_eq!(
         common::git(&wt, &["rev-parse", "HEAD"]),
         head,
