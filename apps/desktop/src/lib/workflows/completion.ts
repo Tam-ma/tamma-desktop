@@ -2,6 +2,7 @@
  * Pure completion-check, dock-lead, plain-error and status-capitalisation
  * helpers shared across conversation cards, dock rows, and Tamma AI runs.
  */
+import { runStatusKey } from "../brain/tamma-ai";
 import { i18n } from "../i18n/i18n.svelte";
 import type { CompletionNextStep, RunCompletionItem, SubThreadMeta, SubThreadStatus } from "../ipc/types";
 
@@ -114,9 +115,24 @@ export function dockStatusLabel(status: SubThreadStatus): string {
   }
 }
 
-/** Consistent Sentence-case label for raw daemon/thread work states (e.g. `waiting_for_children` → `Waiting for children`). */
+/** Localized labels for known work states, including legacy labels from Activity replay. */
 export function formatStatusLabel(raw: string): string {
-  const normalized = raw.trim().replace(/_/g, " ");
-  if (!normalized) return "";
-  return normalized.charAt(0).toUpperCase() + normalized.slice(1);
+  const status = raw.trim().toLowerCase().replace(/\s+/g, "_");
+  switch (status) {
+    case "dry_run_completed":
+    case "preview_completed":
+      return i18n.t("activity.request.previewDone");
+    case "state_recorded":
+      return i18n.t("activity.request.stateRecorded");
+    case "needs_you":
+      return i18n.t("tammaAi.run.status.escalated");
+    case "waiting_for_children":
+      return i18n.t("tammaAi.run.status.awaiting_children");
+    case "error":
+      return i18n.t("dock.status.error");
+  }
+  const key = runStatusKey(status);
+  if (key !== "tammaAi.run.status.unknown" || status === "unknown") return i18n.t(key);
+  const readable = raw.trim().replace(/_/g, " ");
+  return readable.charAt(0).toUpperCase() + readable.slice(1);
 }

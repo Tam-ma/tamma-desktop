@@ -623,6 +623,8 @@ export interface LawhDecision {
   stepTitles?: Record<string, string>;
   /** True when this decision card represents an escalated ("Needs you") workflow gate. */
   escalated?: boolean;
+  /** Context supplied by the task, including evidence available only through the local inbox. */
+  escalation?: import("../lawh/escalation").EscalationContext;
   /**
    * A test command card's suggested commands (found from the project's files), as typed text.
    * Undefined until loaded from the task inbox (events never carry them); `[]` when none were found.

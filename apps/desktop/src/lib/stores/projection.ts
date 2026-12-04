@@ -10,7 +10,9 @@ import { DEFAULT_CONFIG, ROLES, TASK_KINDS, validateConfig, type StudioConfig } 
 import { guidanceFor } from "../brain/tamma-ai";
 import { en, type MessageKey } from "../i18n/catalog.en";
 import { i18n } from "../i18n/i18n.svelte";
+import { formatStatusLabel } from "../workflows/completion";
 import { clarificationQuestions } from "../lawh/clarification";
+import { escalationTitle, readEscalation } from "../lawh/escalation";
 import {
   DEFAULT_AGENT_MESSAGING_SETTINGS,
   type AccountStatus,
@@ -198,8 +200,8 @@ const TOOL_ACTIVITY: Record<string, string> = {
   "schedule.list": "Tamma checked schedules",
   "governance.dial.get": "Tamma checked your autonomy settings",
   "provider.accounts": "Tamma checked your AI accounts",
-  "workflow.cancel": "Tamma stopped a run",
-  "schedule.run_now": "Tamma started a scheduled run",
+  "workflow.cancel": "Tamma stopped a request",
+  "schedule.run_now": "Tamma started a scheduled request",
 };
 
 /** Tamma's built-in tools, as "<who> <did what>". */
@@ -222,7 +224,7 @@ const WAKE_REASON: Record<string, string> = {
   wake: "Scheduled wake-up",
   file: "Watched files changed",
   alert: "Watched issues or alerts changed",
-  "run.failed": "A run stopped, so Tamma is looking at what to do next",
+  "run.failed": "Work hit an issue, so Tamma is picking the next step",
 };
 
 type Payload = Record<string, unknown>;
@@ -427,7 +429,6 @@ export function runApprovalCount(
  * does; a run waiting only on its own coding run is coding; otherwise its status.
  */
 export function runChipText(run: WorkflowRunState, approvals: number): string {
-  if (run.status === "escalated") return i18n.t("decision.needsYou");
   if (approvals > 0 && (run.status === "running" || run.status === "waiting")) {
     return approvals === 1 ? i18n.t("devruns.work.approvalOne") : i18n.t("devruns.work.approvals", { count: approvals });
   }
@@ -435,7 +436,8 @@ export function runChipText(run: WorkflowRunState, approvals: number): string {
   if (run.status === "waiting" && run.codingStalled) {
     return i18n.t(run.codingStalled.kind === "debug" ? "devruns.work.debugStalled" : "devruns.work.codingStalled");
   }
-  return run.status;
+  if (run.status === "waiting" && run.waitingForLimits) return formatStatusLabel("waiting_for_limits");
+  return formatStatusLabel(run.status);
 }
 
 /** Forgets what the run's coding run was doing (the run went on, or ended). */
@@ -660,6 +662,8 @@ export function plainDecisionTitle(
 ): string {
   const trimmed = title.trim();
   if (!trimmed) return title;
+  const escalation = escalationTitle(trimmed);
+  if (escalation !== trimmed) return escalation;
 
   const alreadyReview = /^Review\s+(\d+)\s+of\s+the\s+(change|plan)$/i.exec(trimmed);
   if (alreadyReview) {
@@ -1394,7 +1398,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const doc = p["document"] && typeof p["document"] === "object" && !Array.isArray(p["document"]) ? (p["document"] as Payload) : null;
       const docId =
         (doc ? str(doc, "id") : null) ??
-        (subject && str(subject, "kind") === "document" ? str(subject, "id") : null) ??
+        (subject ? str(subject, str(subject, "kind") === "document" ? "id" : "document_id") : null) ??
         existing?.documentId ??
         null;
       const docType = (doc ? str(doc, "type") : null) ?? existing?.documentType ?? null;
@@ -1445,6 +1449,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         ...(existing?.hookOpaque !== undefined ? { hookOpaque: existing.hookOpaque } : {}),
         ...(existing?.hookLevel !== undefined ? { hookLevel: existing.hookLevel } : {}),
         ...(p["escalated"] === true || taskKind === "escalation" || existing?.escalated ? { escalated: true } : {}),
+        ...(taskKind === "escalation" ? { escalation: readEscalation(title, subject, p["reason"], existing?.escalation) } : {}),
         ...(taskKind === "clarification" && clarificationQuestions(subject).length
           ? { questions: clarificationQuestions(subject) }
           : existing?.questions
@@ -2209,6 +2214,7 @@ export function applyStoredEvents(state: DaemonState, events: readonly StoredEve
   if (reset) resetLiveProjection(state);
   const testCommandCards = new Set<string>();
   const hookCards = new Set<string>();
+  const escalationCards = new Set<string>();
   for (const ev of events) {
     if (typeof ev?.seq !== "string" || typeof ev.type !== "string") continue;
     if (!seqGreater(ev.seq, state.lastSeq)) continue;
@@ -2219,11 +2225,13 @@ export function applyStoredEvents(state: DaemonState, events: readonly StoredEve
       const id = str(ev.payload as Payload, "decisionId");
       if (id) testCommandCards.add(id);
     }
-    // A hooks question for an agent's commit names the changed files from the task inbox only.
+    // Hook file names and detailed escalation evidence can come from the local task inbox.
     if (ev.type === "LAWH.DECISION.PUBLISHED" && ev.payload && typeof ev.payload === "object") {
+      const p = ev.payload as Payload;
+      const id = str(p, "decisionId");
+      if (id && p["taskKind"] === "escalation") escalationCards.add(id);
       const sub = (ev.payload as Payload)["subject"];
       if (sub && typeof sub === "object" && (sub as Payload)["kind"] === "git-commit-push" && (sub as Payload)["id"] === "hooks") {
-        const id = str(ev.payload as Payload, "decisionId");
         if (id) hookCards.add(id);
       }
     }
@@ -2251,6 +2259,12 @@ export function applyStoredEvents(state: DaemonState, events: readonly StoredEve
     if (d && d.status === "pending" && d.hookFiles === undefined && d.workflowId) waiting.add(d.workflowId);
   }
   if (waiting.size) effects.push({ type: "tasks.refresh", workflowIds: [...waiting] });
+  const escalated = new Set<string>();
+  for (const id of escalationCards) {
+    const d = decision(state, id);
+    if (d?.status === "pending" && d.workflowId) escalated.add(d.workflowId);
+  }
+  if (escalated.size) effects.push({ type: "tasks.refreshEscalations", workflowIds: [...escalated] });
   if (state.dcb.length > MAX_DCB_LOG) state.dcb.splice(0, state.dcb.length - MAX_DCB_LOG);
 }
 

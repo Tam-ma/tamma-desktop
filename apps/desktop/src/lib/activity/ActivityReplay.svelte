@@ -2,7 +2,8 @@
   import { untrack } from "svelte";
   import { daemon } from "../stores/daemon.svelte";
   import { i18n } from "../i18n/i18n.svelte";
-  import { normalizeReplayState, normalizeReplaySteps, type ActivityItem, type ReplayState } from "./model";
+  import { activityActionLabel, activityTitle, normalizeReplayState, normalizeReplaySteps, type ActivityItem, type ReplayState } from "./model";
+  import { formatStatusLabel } from "../workflows/completion";
   import Icon from "../components/primitives/Icon.svelte";
   import TamStamp from "../components/primitives/TamStamp.svelte";
 
@@ -17,6 +18,10 @@
   let loadGeneration = 0;
   let stateGeneration = 0;
   const current = $derived(steps[index] ?? null);
+  // The daemon's legacy replay label "Stopped" represents a cancellation event.
+  const progress = $derived(historical?.run
+    ? formatStatusLabel(historical.run.status === "Stopped" ? "cancelled" : historical.run.status)
+    : "");
   const time = (at: string) => new Date(at).toLocaleString();
 
   async function showState(seq: string): Promise<void> {
@@ -88,19 +93,19 @@
       <button type="button" class="btn btn-sm" disabled={index === 0} onclick={() => go(index - 1)} aria-label={i18n.t("activity.previous")}><Icon name="arrowLeft" size={13} class="rtl:-scale-x-100" />{i18n.t("common.previous")}</button>
       <span class="text-xs font-medium text-muted tabular-nums" data-testid="replay-position">{i18n.t("activity.stepCount", { current: index + 1, count: steps.length })}</span>
       <button type="button" class="btn btn-sm" disabled={index >= steps.length - 1} onclick={() => go(index + 1)} aria-label={i18n.t("activity.next")}>{i18n.t("common.next")}<Icon name="arrowRight" size={13} class="rtl:-scale-x-100" /></button>
-      {#if historical?.run}<span class="chip ms-auto">{historical.run.status}</span>{/if}
+      {#if historical?.run}<span class="chip ms-auto">{progress}</span>{/if}
     </div>
 
     <article class="card p-5" data-testid="replay-step">
       <div class="flex items-start gap-3">
         {#if current.doneStamp}<TamStamp size={32} animate={false} interactive={false} />{:else}<span class="grid size-9 shrink-0 place-items-center rounded-lg bg-raised"><Icon name={current.category === "error" ? "alert" : current.category === "decision" || current.category === "approval" ? "vote" : "activity"} size={17} /></span>{/if}
         <div class="min-w-0 flex-1">
-          <p class="text-sm font-semibold">{current.title}</p>
+          <p class="text-sm font-semibold">{activityTitle(current.title)}</p>
           <p class="mt-1 text-xs text-muted">{time(current.at)}{current.agentLabel ? ` · ${current.agentLabel}` : ""}</p>
           {#if current.detail}<p class="mt-3 text-[13px] leading-6 text-muted">{current.detail}</p>{/if}
           {#if current.decision}
             <dl class="mt-4 grid gap-x-5 gap-y-2 border-t border-line pt-4 text-xs sm:grid-cols-2">
-              <div><dt class="text-faint">{i18n.t("activity.action")}</dt><dd class="mt-0.5">{current.decision.action}</dd></div>
+              <div><dt class="text-faint">{i18n.t("activity.action")}</dt><dd class="mt-0.5">{activityActionLabel(current.decision.action)}</dd></div>
               <div><dt class="text-faint">{i18n.t("activity.answeredBy")}</dt><dd class="mt-0.5">{current.decision.answeredBy}</dd></div>
               <div><dt class="text-faint">{i18n.t("activity.choice")}</dt><dd class="mt-0.5">{current.decision.choice ?? current.decision.outcome}</dd></div>
               <div><dt class="text-faint">{i18n.t("activity.reason")}</dt><dd class="mt-0.5">{current.decision.reason}</dd></div>
@@ -114,7 +119,7 @@
       {#if stateLoading}
         {i18n.t("activity.loading")}
       {:else if historical?.run}
-        <span class="font-medium text-fg">{historical.run.status}</span>{historical.run.stage ? ` · ${historical.run.stage}` : ""}
+        <span class="font-medium text-fg">{progress}</span>{historical.run.stage ? ` · ${historical.run.stage}` : ""}
       {:else}
         {i18n.t("activity.replayUnavailable")}
       {/if}

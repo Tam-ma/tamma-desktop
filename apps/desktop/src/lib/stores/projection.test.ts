@@ -202,18 +202,18 @@ describe("live projection", () => {
   it("says from workflow.status whether a coding run is busy, stalled or waits for you", () => {
     expect(codingStatusLines({ status: "waiting" } as never)).toEqual([]);
     const coding = { kind: "coding", step: "red", running: true, waiting_for_person: false, pending_approvals: 0, stalled: false };
-    expect(codingStatusLines({ waiting_on: "coding", coding })).toEqual(["Coding, not waiting for you: writing failing tests"]);
+    expect(codingStatusLines({ waiting_on: "coding", coding })).toEqual(["Coding — writing failing tests"]);
     expect(codingStatusLines({ waiting_on: "person", coding: { ...coding, running: false, pending_approvals: 1 } })).toEqual(["Waiting for you: 1 tool approval"]);
     expect(codingStatusLines({ waiting_on: "person", coding: { ...coding, running: false, pending_approvals: 2 } })).toEqual(["Waiting for you: 2 tool approvals"]);
-    expect(codingStatusLines({ waiting_on: "person", coding: { ...coding, running: false, waiting_for_person: true } })).toEqual(["Waiting for you: the coding run asks you something"]);
+    expect(codingStatusLines({ waiting_on: "person", coding: { ...coding, running: false, waiting_for_person: true } })).toEqual(["Coding is waiting for your answer"]);
     expect(codingStatusLines({ waiting_on: "stalled", coding: { ...coding, running: false, stalled: true, stalled_reason: "call_failed" } })).toEqual([
-      "Stopped: a step could not start and nothing is running it. Resume the run to try again.",
+      "A step couldn’t start. Resume work to try again.",
     ]);
     // A debug hand-off says debugging.
     const debug = { ...coding, kind: "debug", step: "reproduce" };
-    expect(codingStatusLines({ waiting_on: "coding", coding: debug })).toEqual(["Debugging, not waiting for you: reproducing the bug"]);
+    expect(codingStatusLines({ waiting_on: "coding", coding: debug })).toEqual(["Debugging — reproducing the bug"]);
     expect(codingStatusLines({ waiting_on: "person", coding: { ...debug, running: false, waiting_for_person: true } })).toEqual([
-      "Waiting for you: the debugging run asks you something",
+      "Debugging is waiting for your answer",
     ]);
   });
 
@@ -238,7 +238,7 @@ describe("live projection", () => {
     dev("DEVRUN.RUN.WAITING", { stage: "green", reasonCode: "no_root_cause" });
     expect(run().codingWait).toBeUndefined();
     expect(run().codingAsks).toEqual({ kind: "coding", step: "green" });
-    expect(runChipText(run(), 0)).toBe("waiting");
+    expect(runChipText(run(), 0)).toBe("Waiting");
     expect(project().status).toBe("waiting_decision");
     dev("DEVRUN.RUN.ANSWERED", { stage: "green" });
     expect(run().codingWait).toEqual({ kind: "coding", step: "green" });
@@ -276,7 +276,7 @@ describe("live projection", () => {
     dev("DEVRUN.RUN.STALLED", { stage: "red", reasonCode: "call_failed" });
     expect(run().codingWait).toBeUndefined();
     expect(run().codingStalled).toEqual({ kind: "coding", step: "red" });
-    expect(runChipText(run(), 0)).toBe("coding stopped · resume to try again");
+    expect(runChipText(run(), 0)).toBe("Coding paused · resume to try again");
     expect(project().status).toBe("waiting_decision");
 
     // The next call that goes through steps it on: coding again.
@@ -306,7 +306,7 @@ describe("live projection", () => {
 
     work("wf-2", { waiting_on: "stalled", coding: { kind: "coding", step: "green" } });
     expect(s.workflowRuns["wf-2"]!.codingStalled).toEqual({ kind: "coding", step: "green" });
-    expect(runChipText(s.workflowRuns["wf-2"]!, 0)).toBe("coding stopped · resume to try again");
+    expect(runChipText(s.workflowRuns["wf-2"]!, 0)).toBe("Coding paused · resume to try again");
     applyStoredEvents(s, [ev("DEVRUN.RUN.STEPPED", { runId: "cod-2", kind: "coding", projectId: "shop", workId: "wf-2", parentRunId: null, stage: "green" })], false, fx);
     expect(s.workflowRuns["wf-2"]!.codingStalled).toBeUndefined();
     expect(s.workflowRuns["wf-2"]!.codingWait).toEqual({ kind: "coding", step: "green" });

@@ -204,7 +204,7 @@ export function getProviderSummary(
   if (!instance.enabled) {
     return {
       headline: "Disabled",
-      detail: "Disabled for new agent runs.",
+      detail: i18n.t("provider.disabledForNewWork"),
     };
   }
   if (!detection) {

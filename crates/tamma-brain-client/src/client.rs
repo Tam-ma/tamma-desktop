@@ -281,7 +281,11 @@ impl RemoteWorkflowBrain {
         let resp = self.register_device_on(route, label.clone(), None).await?;
         self.check_ack(&resp)?;
         self.store.set_registered_for(route)?;
-        if route.is_chosen_lite() && !self.store.settings()?.registered_on(Engine::Full) {
+        let settings = self.store.settings()?;
+        if route.is_chosen_lite()
+            && settings.tamma_ai_enabled
+            && !settings.registered_on(Engine::Full)
+        {
             match self.register_device_on(Route::Full, label, None).await {
                 Ok(full) if self.check_ack(&full).is_ok() => {
                     self.store.set_registered_for(Route::Full)?;

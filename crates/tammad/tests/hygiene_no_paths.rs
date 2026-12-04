@@ -187,7 +187,7 @@ fn assert_clean(what: &str, text: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_repository_check_never_lets_a_file_name_out() {
-    let mock = MockBrain::start("h.e30.s", "SENTINEL-hygiene")
+    let mock = MockBrain::start("h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", "SENTINEL-hygiene")
         .await
         .unwrap();
     let home = Home::new();
@@ -204,7 +204,7 @@ async fn the_repository_check_never_lets_a_file_name_out() {
     c.call("brain.workflow_consent", json!({})).await.unwrap();
     c.call(
         "brain.auth.set_session",
-        json!({"seat_jwt": "h.e30.s", "auto_register_device": true}),
+        json!({"seat_jwt": "h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", "auto_register_device": true}),
     )
     .await
     .unwrap();
@@ -502,7 +502,7 @@ async fn wait_for_commit(c: &mut Client, workflow_id: &str, want: &str) -> Value
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_agents_commit_never_lets_a_file_name_or_its_message_out() {
-    let mock = MockBrain::start("h.e30.s", "SENTINEL-commit")
+    let mock = MockBrain::start("h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", "SENTINEL-commit")
         .await
         .unwrap();
     let home = Home::new();
@@ -527,7 +527,7 @@ async fn an_agents_commit_never_lets_a_file_name_or_its_message_out() {
     c.call("brain.workflow_consent", json!({})).await.unwrap();
     c.call(
         "brain.auth.set_session",
-        json!({"seat_jwt": "h.e30.s", "auto_register_device": true}),
+        json!({"seat_jwt": "h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", "auto_register_device": true}),
     )
     .await
     .unwrap();

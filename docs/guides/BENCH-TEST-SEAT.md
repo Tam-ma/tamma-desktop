@@ -57,11 +57,17 @@ to change the seat's plan or revoke it later.
 
 ## Enroll the bench machine
 
+Both setup 2 (paid) and setup 3 (free / Tamma AI Lite) require turning Tamma AI
+on and accepting workflow consent — leaving `--tamma-ai off` disables all remote
+Brain calls, including Lite. Running `brain-configure --tamma-ai on` and
+`workflow-consent` before `unattended enroll` is the recommended order (for both
+paid and free Lite seats) so enrollment registers the device immediately.
+
 ```sh
 HOME_DIR=/path/to/bench-home        # new or empty
 tamma --home "$HOME_DIR" unattended init
-tamma --home "$HOME_DIR" unattended brain-configure --tamma-ai on   # setup 2 (paid)
-tamma --home "$HOME_DIR" unattended workflow-consent
+tamma --home "$HOME_DIR" unattended brain-configure --tamma-ai on   # required for both setup 2 (paid) and setup 3 (free / Lite)
+tamma --home "$HOME_DIR" unattended workflow-consent                # required for both setup 2 and setup 3
 # Pass the code through a file or stdin. Never as an argument or env variable.
 tamma --home "$HOME_DIR" unattended enroll --code-file enrollment-code.txt --label "bench setup 2"
 #   or: ... unattended enroll --code-stdin < enrollment-code.txt

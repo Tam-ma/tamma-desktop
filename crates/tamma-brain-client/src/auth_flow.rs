@@ -740,7 +740,7 @@ impl SeatAuth {
     /// when the stored seat is due ([`SeatSession::needs_refresh`]), re-checked under the lock.
     pub(crate) async fn refresh_ahead(&self) -> BrainResult<RefreshAhead> {
         let guard = self.lock().await;
-        if !self.store.settings()?.tamma_ai_enabled {
+        if !self.store.settings()?.tamma_ai_enabled || !self.store.workflow_consent()? {
             return Ok(RefreshAhead::Disabled);
         }
         let s = self.load()?;
@@ -1511,8 +1511,11 @@ impl LoginFlow {
             email,
             detail: None,
         };
-        // Mode invariant: the Brain is contacted only while Tamma AI is ON.
-        if seat.tamma_ai_enabled && self.store.settings()?.tamma_ai_enabled {
+        // Mode invariant: the Brain is contacted only while Tamma AI is ON and consent accepted.
+        if seat.tamma_ai_enabled
+            && self.store.settings()?.tamma_ai_enabled
+            && self.store.workflow_consent()?
+        {
             let brain = RemoteWorkflowBrain::new(
                 self.http.clone(),
                 brain_origin,

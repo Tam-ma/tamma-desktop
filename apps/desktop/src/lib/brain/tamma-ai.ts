@@ -4,6 +4,7 @@
  * content — tammad never returns either.
  */
 import { arr, b, n, nOrNull, obj, s, sOrNull } from "../ipc/daemon-ops";
+import type { MessageKey } from "../i18n/catalog.en";
 
 export type BrainMode = "free_basic_local" | "paid_tamma_ai";
 
@@ -144,16 +145,20 @@ export const MAX_RUN_LABEL_CHARS = 64;
 const TERMINAL_RUN_STATUSES = new Set(["completed", "done", "not_done", "escalated", "halted", "retired", "failed", "cancelled"]);
 const KNOWN_RUN_STATUSES = new Set([
   "running",
+  "waiting",
+  "waiting_for_limits",
   "awaiting_children",
   "awaiting_human",
   "completed",
   "done",
   // The server said completed; Tamma's own check did not pass (`brain.run.status`).
   "not_done",
+  "not_finished",
   "escalated",
   "halted",
   "retired",
   "failed",
+  "rejected",
   "cancelled",
 ]);
 
@@ -161,8 +166,8 @@ export function isTerminalRunStatus(status: string): boolean {
   return TERMINAL_RUN_STATUSES.has(status);
 }
 
-export function runStatusKey(status: string): string {
-  return KNOWN_RUN_STATUSES.has(status) ? `tammaAi.run.status.${status}` : "tammaAi.run.status.unknown";
+export function runStatusKey(status: string): MessageKey {
+  return KNOWN_RUN_STATUSES.has(status) ? `tammaAi.run.status.${status}` as MessageKey : "tammaAi.run.status.unknown";
 }
 
 export type ParsedLabels =
