@@ -27,6 +27,9 @@ pub const DPOP_HEADER: &str = "x-tamma-dpop";
 /// Header carrying a DPoP proof from an already-registered device that authorizes
 /// registering an additional device for the same seat.
 pub const DPOP_AUTHORIZER_HEADER: &str = "x-tamma-dpop-authorizer";
+/// The raw Ed25519 device public key (base64url) beside a key proof to the identity portal,
+/// which keeps only the key's thumbprint.
+pub const DEVICE_KEY_HEADER: &str = "x-tamma-device-key";
 /// Header set on responses served from the idempotency cache.
 pub const IDEMPOTENT_REPLAY_HEADER: &str = "x-tamma-idempotent-replay";
 
