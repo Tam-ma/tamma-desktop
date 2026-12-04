@@ -468,3 +468,65 @@ fn git_chdir_into_unrelated_repo_in_read_root_asks() {
         "git -C into unrelated repo should fail RequiresSameRepo, got {id} ({level})"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn recursive_search_via_symlink_alias_and_git_hardlink_stay_at_101() {
+    use std::os::unix::fs::symlink;
+
+    let fx = WorktreeFixture::new();
+    let ctx = fx.ctx(true, false);
+
+    // 1. A symlink alias pointing into the read root (both from outside and from inside the
+    //    worktree) must still run the read-root secret scan and classify as `fs.read.secrets` (101).
+    let alias_outside = fx.outside.join("alias-to-orig");
+    let alias_in_wt = fx.wt.join("alias-to-orig");
+    symlink(&fx.orig, &alias_outside).unwrap();
+    symlink(&fx.orig, &alias_in_wt).unwrap();
+
+    for cmd in [
+        format!("grep -r DATABASE '{}'", alias_outside.display()),
+        format!("rg --hidden DATABASE '{}'", alias_outside.display()),
+        format!("grep -r DATABASE '{}'", alias_in_wt.display()),
+        format!("rg --hidden DATABASE '{}'", alias_in_wt.display()),
+    ] {
+        let (id, level) = classify_bash(&ctx, &cmd);
+        assert_eq!(
+            (id.as_str(), level),
+            ("fs.read.secrets", 101),
+            "recursive search via symlink alias into read root must be 101: {cmd}"
+        );
+    }
+
+    // 2. Even when `.env`/`.env.local` are removed from `orig`, a hard link planted inside
+    //    `orig/.git/` must be caught by dotfile-traversing recursive searches and classify at 101
+    //    (never exempted as a `.git` descendant).
+    std::fs::remove_file(fx.orig.join(".env")).unwrap();
+    std::fs::remove_file(fx.orig.join(".env.local")).unwrap();
+    let git_hl = fx.orig.join(".git/hardlinked-leak");
+    std::fs::hard_link(fx.outside.join("secret.txt"), &git_hl).unwrap();
+
+    // Fresh context so tree-walk cache reflects the updated directory state.
+    let ctx_fresh = fx.ctx(true, false);
+    for cmd in [
+        format!("grep -r secret '{}'", fx.orig.display()),
+        format!("rg --hidden secret '{}'", fx.orig.display()),
+    ] {
+        let (id, level) = classify_bash(&ctx_fresh, &cmd);
+        assert_eq!(
+            (id.as_str(), level),
+            ("fs.read.secrets", 101),
+            "hard link inside orig/.git must be caught at 101: {cmd}"
+        );
+    }
+    let scan = tamma_decide::matrix::scan_search_dir_for_protection(
+        shipped_matrix(),
+        &ctx_fresh,
+        &fx.orig,
+    )
+    .expect("scan_search_dir_for_protection must catch hard link inside orig/.git");
+    assert_eq!(
+        (scan.action_id.as_str(), scan.level),
+        ("fs.read.secrets", 101)
+    );
+}

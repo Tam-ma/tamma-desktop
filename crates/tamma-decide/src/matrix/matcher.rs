@@ -9797,13 +9797,7 @@ fn walk_single_root_for_sensitive_files(
                 }
                 continue;
             }
-            if in_read_root
-                && !ft.is_symlink()
-                && !ep
-                    .components()
-                    .any(|c| matches!(c, Component::Normal(s) if s == ".git"))
-                && is_hardlinked_or_special_file(&ep)
-            {
+            if in_read_root && !ft.is_symlink() && is_hardlinked_or_special_file(&ep) {
                 outcome = TreeWalkOutcome::SensitiveFound;
                 break 'bfs;
             }
@@ -10241,28 +10235,38 @@ fn walk_recursive_search_targets(
                 }
             }
             // M7: Walk every root whose scope isn't `outside` (covers `run`, `project`, and
-            // `read_roots` so recursive searches of a read root still catch secrets there).
+            // `read_roots` — checking BOTH lexical and canonical starting paths so an alias or
+            // symlink pointing into a read root still runs the secret scan and stays at 101).
+            let canon_opt = ctx.cached_canonicalize(&r.raw_joined);
+            let canon_in_rr = canon_opt.as_deref().is_some_and(|c| {
+                let c_res = ResolvedPath {
+                    path: normalize_path(c),
+                    raw_joined: c.to_path_buf(),
+                    unplaceable: false,
+                    expanded_raw: c.to_string_lossy().into_owned(),
+                };
+                is_in_read_root(&c_res, ctx)
+            });
             let in_run_or_project = matches!(infer_path_scope(&r, ctx), Some("run" | "project"));
-            let in_rr = !in_run_or_project && is_in_read_root(&r, ctx);
+            let in_rr = is_in_read_root(&r, ctx) || canon_in_rr;
             if !in_run_or_project && !in_rr {
                 continue;
             }
-            let Ok(meta) = std::fs::metadata(&r.raw_joined) else {
+            let walk_root = canon_opt.as_deref().unwrap_or(&r.raw_joined);
+            let Ok(meta) = std::fs::metadata(walk_root) else {
                 continue;
             };
             if !meta.is_dir() {
                 continue;
             }
-            let root_key = ctx
-                .cached_canonicalize(&r.raw_joined)
-                .unwrap_or_else(|| r.path.clone());
+            let root_key = canon_opt.clone().unwrap_or_else(|| r.path.clone());
             if !seen_roots.insert(root_key.clone()) {
                 continue;
             }
             match walk_single_root_for_sensitive_files(
                 matrix,
                 ctx,
-                &r.raw_joined,
+                walk_root,
                 root_key,
                 follow_links,
                 skip_dotfiles,

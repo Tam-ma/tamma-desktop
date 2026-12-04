@@ -2327,6 +2327,111 @@ struct GitPrograms {
     fsmonitor_enabled: bool,
 }
 
+/// Inherited `GIT_*` environment variables scrubbed from preflight Git probes so ambient
+/// environment overrides can never redirect Git or inject external diff/filter/hook programs.
+const SCRUBBED_GIT_PREFLIGHT_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_DIFF_OPTS",
+    "GIT_PAGER",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_ASKPASS",
+    "GIT_PROXY_COMMAND",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_TEMPLATE_DIR",
+    "GIT_EXEC_PATH",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+];
+
+/// Runs a strictly read-only preflight `git` probe in `cwd` with scrubbed `GIT_*` override env
+/// vars, `GIT_OPTIONAL_LOCKS=0`, and `GIT_TERMINAL_PROMPT=0`.
+fn git_preflight_output(cwd: &Path, args: &[&str], codes: &[i32]) -> Option<(i32, Vec<u8>)> {
+    let mut env: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| {
+            let upper = k.to_ascii_uppercase();
+            !SCRUBBED_GIT_PREFLIGHT_ENV.contains(&upper.as_str())
+                && !upper.starts_with("GIT_CONFIG_KEY_")
+                && !upper.starts_with("GIT_CONFIG_VALUE_")
+        })
+        .collect();
+    env.push(("GIT_OPTIONAL_LOCKS".into(), "0".into()));
+    env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
+    let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+    let mut cmd = crate::detect::build_command_no_window("git", &args, &env).ok()?;
+    cmd.current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let out = cmd.output().ok()?;
+    let code = out.status.code()?;
+    codes.contains(&code).then_some((code, out.stdout))
+}
+
+/// Returns `-c filter.<name>.(clean|process|smudge)=` and `-c filter.<name>.required=false`
+/// overrides for every configured filter driver in `cwd` so preflight `git diff` / `git diff-tree`
+/// probes can NEVER execute a repository-configured clean/process/smudge filter.
+/// Returns `None` (fail closed) if Git config cannot be inspected.
+fn configured_filter_disable_args(cwd: &Path) -> Option<Vec<String>> {
+    let (code, stdout) = git_preflight_output(
+        cwd,
+        &[
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "config",
+            "--includes",
+            "--null",
+            "--get-regexp",
+            r"^filter\..*\.(clean|process|smudge)$",
+        ],
+        &[0, 1],
+    )?;
+    if code == 1 {
+        return Some(Vec::new());
+    }
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    for entry in stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let entry = std::str::from_utf8(entry).ok()?;
+        let (key, _) = entry.split_once('\n').unwrap_or((entry, ""));
+        if let Some(rest) = key.strip_prefix("filter.") {
+            if let Some(name) = rest
+                .strip_suffix(".clean")
+                .or_else(|| rest.strip_suffix(".process"))
+                .or_else(|| rest.strip_suffix(".smudge"))
+            {
+                if !name.is_empty() {
+                    names.insert(name.to_owned());
+                }
+            }
+        }
+    }
+    let mut disable = Vec::with_capacity(names.len() * 8);
+    for name in names {
+        for suffix in ["clean", "process", "smudge"] {
+            disable.push("-c".into());
+            disable.push(format!("filter.{name}.{suffix}="));
+        }
+        disable.push("-c".into());
+        disable.push(format!("filter.{name}.required=false"));
+    }
+    Some(disable)
+}
+
 /// Runs git in `cwd` with Tamma's environment; its output when it exits with one of `codes`.
 fn git_output(cwd: &Path, args: &[&str], codes: &[i32]) -> Option<(i32, Vec<u8>)> {
     let env: Vec<(String, String)> = std::env::vars().collect();
@@ -2531,7 +2636,7 @@ fn filters_named(cwd: &Path, filters: &[String]) -> Option<bool> {
     let Some(Some(top)) = line(&["rev-parse", "--show-toplevel"]) else {
         return Some(false);
     };
-    let mut stack = vec![top];
+    let mut stack = vec![top.clone()];
     let mut seen = 0;
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -2550,6 +2655,47 @@ fn filters_named(cwd: &Path, filters: &[String]) -> Option<bool> {
             } else if kind.is_file() && name == ".gitattributes" && read(&entry.path())? {
                 return Some(true);
             }
+        }
+    }
+    // Also inspect `.gitattributes` entries stored in the Git index: Git loads those whenever
+    // `.gitattributes` is deleted or missing on disk in the working tree.
+    let (_, indexed) = git_preflight_output(
+        &top,
+        &[
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "ls-files",
+            "-z",
+        ],
+        &[0],
+    )?;
+    let mut index_seen = 0usize;
+    for raw in indexed.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+        index_seen += 1;
+        if index_seen > MAX_ATTRIBUTE_WALK {
+            return None;
+        }
+        let rel = std::str::from_utf8(raw).ok()?;
+        let is_attr = rel == ".gitattributes" || rel.ends_with("/.gitattributes");
+        if !is_attr {
+            continue;
+        }
+        let spec = format!(":{rel}");
+        let (_, blob) = git_preflight_output(
+            &top,
+            &[
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "cat-file",
+                "-p",
+                &spec,
+            ],
+            &[0],
+        )?;
+        if names(&String::from_utf8_lossy(&blob)) {
+            return Some(true);
         }
     }
     Some(false)
@@ -2675,9 +2821,16 @@ fn git_chdir_target<'a>(
 
 /// Canonical git common dir for `dir`, or `None` when `dir` is not inside a git repository.
 fn git_common_dir(dir: &Path) -> Option<PathBuf> {
-    let (_, stdout) = git_output(
+    let (_, stdout) = git_preflight_output(
         dir,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        &[
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+        ],
         &[0],
     )?;
     let raw = String::from_utf8_lossy(&stdout).trim().to_owned();
@@ -2843,6 +2996,8 @@ fn git_command_patch_secret_status(
                 }
             }
             "diff" => {
+                // Only flags that actually suppress patch output qualify for the summary shortcut;
+                // `--exit-code` still prints the full patch and must inspect touched paths.
                 let summary_only = !asks_patch
                     && before.iter().any(|a| {
                         matches!(
@@ -2853,11 +3008,11 @@ fn git_command_patch_secret_status(
                                 | "--shortstat"
                                 | "--numstat"
                                 | "--summary"
+                                | "--raw"
                                 | "-s"
                                 | "--no-patch"
                                 | "-q"
                                 | "--quiet"
-                                | "--exit-code"
                         ) || a.starts_with("--stat=")
                     });
                 if summary_only {
@@ -2909,6 +3064,9 @@ fn check_git_show_patch_secrets(
     if git_common_dir(eff_cwd).is_none() {
         return GitPatchSecretCheck::Clean;
     }
+    let Some(filter_disables) = configured_filter_disable_args(eff_cwd) else {
+        return GitPatchSecretCheck::Unverifiable;
+    };
     for rev in revs {
         if rev.contains(':') {
             continue;
@@ -2917,6 +3075,11 @@ fn check_git_show_patch_secrets(
             "--no-optional-locks",
             "-c",
             "core.fsmonitor=false",
+            "-c",
+            "diff.external=",
+        ];
+        probe.extend(filter_disables.iter().map(String::as_str));
+        probe.extend([
             "diff-tree",
             "--no-commit-id",
             "--name-only",
@@ -2926,12 +3089,12 @@ fn check_git_show_patch_secrets(
             "-z",
             "--no-renames",
             rev,
-        ];
+        ]);
         if !after.is_empty() {
             probe.push("--");
             probe.extend_from_slice(after);
         }
-        let Some((_, stdout)) = git_output(eff_cwd, &probe, &[0]) else {
+        let Some((_, stdout)) = git_preflight_output(eff_cwd, &probe, &[0]) else {
             return GitPatchSecretCheck::Unverifiable;
         };
         match nul_paths_secret_check(&stdout) {
@@ -2953,17 +3116,6 @@ fn check_git_diff_patch_secrets(
     if before.contains(&"--no-index") {
         return GitPatchSecretCheck::Unverifiable;
     }
-    let mut probe: Vec<&str> = vec![
-        "--no-optional-locks",
-        "-c",
-        "core.fsmonitor=false",
-        "diff",
-        "--name-only",
-        "-z",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-renames",
-    ];
     let mut cached = false;
     let mut positionals: Vec<&str> = Vec::new();
     let mut it = before.iter();
@@ -2980,23 +3132,46 @@ fn check_git_diff_patch_secrets(
         }
         positionals.push(w);
     }
+    for p in &positionals {
+        if is_sensitive_path(Path::new(p)) {
+            return GitPatchSecretCheck::Sensitive;
+        }
+    }
+    if git_common_dir(eff_cwd).is_none() {
+        return GitPatchSecretCheck::Clean;
+    }
+    // Disable every configured filter.<name>.(clean|process|smudge) and scrub GIT_* env vars
+    // before running the diff probe so preflight itself can NEVER execute a repo filter program.
+    let Some(filter_disables) = configured_filter_disable_args(eff_cwd) else {
+        return GitPatchSecretCheck::Unverifiable;
+    };
+    let mut probe: Vec<&str> = vec![
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "diff.external=",
+    ];
+    probe.extend(filter_disables.iter().map(String::as_str));
+    probe.extend([
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+    ]);
     if cached {
         probe.push("--cached");
     }
     for p in positionals {
-        if is_sensitive_path(Path::new(p)) {
-            return GitPatchSecretCheck::Sensitive;
-        }
         probe.push(p);
-    }
-    if git_common_dir(eff_cwd).is_none() {
-        return GitPatchSecretCheck::Clean;
     }
     if !after.is_empty() {
         probe.push("--");
         probe.extend_from_slice(after);
     }
-    let Some((_, stdout)) = git_output(eff_cwd, &probe, &[0]) else {
+    let Some((_, stdout)) = git_preflight_output(eff_cwd, &probe, &[0]) else {
         return GitPatchSecretCheck::Unverifiable;
     };
     nul_paths_secret_check(&stdout)
@@ -5645,11 +5820,21 @@ mod review_pr320_round4 {
         git(&orig, &["commit", "-qm", "add-env"]);
         git(&orig, &["rm", "-q", ".env"]);
         // Staged deletion of `.env` (removed from index, still in HEAD): `git diff --cached`
-        // must classify as `fs.read.secrets` (101).
-        let cached_del = bash(&format!("git -C '{orig_s}' diff --cached"));
-        let d_cached = p_write_100.classify_decision("p", "r", Some(&wt), &cached_del);
-        assert_eq!(d_cached.action.primary.action_id, "fs.read.secrets");
-        assert!(!p_write_100.allows(Some(&wt), &cached_del));
+        // AND `git diff --cached --exit-code` (since `--exit-code` still prints the full patch!)
+        // must both classify as `fs.read.secrets` (101).
+        for cmd in [
+            format!("git -C '{orig_s}' diff --cached"),
+            format!("git -C '{orig_s}' diff --cached --exit-code"),
+        ] {
+            let cached_del = bash(&cmd);
+            let d_cached = p_write_100.classify_decision("p", "r", Some(&wt), &cached_del);
+            assert_eq!(
+                d_cached.action.primary.action_id, "fs.read.secrets",
+                "expected fs.read.secrets for {cmd}"
+            );
+            assert_eq!(d_cached.action.primary.level, Some(ALWAYS_HUMAN));
+            assert!(!p_write_100.allows(Some(&wt), &cached_del));
+        }
 
         git(&orig, &["commit", "-qm", "delete-env"]);
         // Now `.env` is NOT in `.git/index`, yet `git show HEAD` prints its deleted contents!
@@ -5665,6 +5850,48 @@ mod review_pr320_round4 {
             Some(&wt),
             &bash(&format!("git -C '{orig_s}' show --stat HEAD"))
         ));
+
+        // 9. Tracked `.gitattributes` deleted from the worktree with a configured clean filter:
+        //    neither `filters_named` nor the diff preflight probe may execute the filter, and
+        //    the command must be rejected (out of scope).
+        #[cfg(unix)]
+        {
+            let marker = tmp.path().join("filter-executed-marker");
+            std::fs::write(orig.join(".gitattributes"), "*.rs filter=evil\n").unwrap();
+            git(&orig, &["add", ".gitattributes"]);
+            git(&orig, &["commit", "-qm", "track-gitattributes"]);
+            // Delete `.gitattributes` from the working tree so only the Git index holds it.
+            std::fs::remove_file(orig.join(".gitattributes")).unwrap();
+            // Touch `src/a.rs` so working-tree `git diff` has to inspect it (and would invoke
+            // `filter.evil.clean` if filters were not disabled in preflight).
+            std::fs::write(orig.join("src/a.rs"), "pub fn changed() {}\n").unwrap();
+            git(
+                &orig,
+                &[
+                    "config",
+                    "filter.evil.clean",
+                    &format!("sh -c 'touch \"{}\" && cat'", marker.display()),
+                ],
+            );
+            let diff_cmd = bash(&format!("git --no-optional-locks -C '{orig_s}' diff"));
+            assert!(
+                !p75.allows(Some(&wt), &diff_cmd),
+                "git diff with index-only .gitattributes clean filter must ask"
+            );
+            assert!(
+                !marker.exists(),
+                "preflight must NEVER execute a configured clean filter"
+            );
+            // Even invoking `check_git_diff_patch_secrets` directly must disable all configured
+            // filters and never execute `filter.evil.clean`.
+            let direct = check_git_diff_patch_secrets(&orig, &[], &[]);
+            assert_eq!(direct, GitPatchSecretCheck::Clean);
+            assert!(
+                !marker.exists(),
+                "direct diff preflight probe must NEVER execute a configured clean filter"
+            );
+            git(&orig, &["config", "--unset", "filter.evil.clean"]);
+        }
     }
 }
 
