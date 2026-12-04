@@ -2546,15 +2546,20 @@ fn path_is_inside_state_root(
     if !in_state {
         return false;
     }
-    // The run's own private temp folder may live under Tamma's state root (e.g.,
-    // `<state>/worktrees/scratch/<wt>`). Paths that stay strictly inside it without
-    // escaping via symlink are the run's own scratch, not protected daemon state.
-    if let Some(scratch) = ctx.scratch_root.as_deref().map(normalize_path) {
-        if scratch.starts_with(&norm_sr)
-            && scratch != norm_sr
-            && resolved.path.starts_with(&scratch)
-            && canon_resolved.is_none_or(|cr| cr.path.starts_with(&scratch))
-            && !escapes_root_via_symlink(&resolved.raw_joined, &resolved.path, &scratch, ctx)
+    // The run's own worktree (`run_root`) and private temp folder (`scratch_root`) may live
+    // under Tamma's state root (e.g., `<state>/worktrees/<wt>` and
+    // `<state>/worktrees/scratch/<wt>`). Paths that stay strictly inside either without escaping
+    // via symlink are the run's own workspace/scratch, not protected daemon state.
+    for allowed in [ctx.run_root.as_deref(), ctx.scratch_root.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        let norm_allowed = normalize_path(allowed);
+        if norm_allowed.starts_with(&norm_sr)
+            && norm_allowed != norm_sr
+            && resolved.path.starts_with(&norm_allowed)
+            && canon_resolved.is_none_or(|cr| cr.path.starts_with(&norm_allowed))
+            && !escapes_root_via_symlink(&resolved.raw_joined, &resolved.path, &norm_allowed, ctx)
         {
             return false;
         }

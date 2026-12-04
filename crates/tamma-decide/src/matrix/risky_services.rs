@@ -974,12 +974,32 @@ pub fn classify_unix_socket(
     });
     let canonical = std::fs::canonicalize(&lexical).unwrap_or_else(|_| lexical.clone());
 
-    // Check Tamma IPC socket under `state_root` first (locked 101).
+    // Check Tamma IPC socket under `state_root` first (locked 101), carving out paths that stay
+    // strictly inside the run's own worktree (`run_root`) or scratch folder (`scratch_root`)
+    // when those live under `<state_root>/worktrees/...`.
     if let Some(ref sr) = tamma.state_root {
         let norm_sr = normalize_lexical_path(sr);
         let canon_sr = std::fs::canonicalize(sr).unwrap_or_else(|_| norm_sr.clone());
         if lexical.starts_with(&norm_sr) || canonical.starts_with(&canon_sr) {
-            return (LocalServiceClass::Tamma, Some("tamma"));
+            let in_run_or_scratch = [run_root, scratch_root]
+                .into_iter()
+                .flatten()
+                .any(|allowed| {
+                    let norm_a = normalize_lexical_path(allowed);
+                    let canon_a = std::fs::canonicalize(allowed).unwrap_or_else(|_| norm_a.clone());
+                    norm_a.starts_with(&norm_sr)
+                        && norm_a != norm_sr
+                        && canon_a.starts_with(&canon_sr)
+                        && canon_a != canon_sr
+                        && lexical.starts_with(&norm_a)
+                        && canonical.starts_with(&canon_a)
+                        && !lexical
+                            .symlink_metadata()
+                            .is_ok_and(|m| m.file_type().is_symlink())
+                });
+            if !in_run_or_scratch {
+                return (LocalServiceClass::Tamma, Some("tamma"));
+            }
         }
     }
 
@@ -1303,6 +1323,33 @@ mod tests {
                 true
             ),
             (LocalServiceClass::Run, None)
+        );
+        // Managed worktree inside state_root: run-owned socket inside worktree is Run,
+        // while daemon socket directly under state_root stays Tamma (101 locked).
+        let managed_run = Path::new("/home/dev/.tamma/worktrees/wt-1");
+        assert_eq!(
+            classify_unix_socket(
+                "/home/dev/.tamma/worktrees/wt-1/app.sock",
+                false,
+                Some(managed_run),
+                Some(scratch),
+                Some(home),
+                &tamma,
+                true
+            ),
+            (LocalServiceClass::Run, None)
+        );
+        assert_eq!(
+            classify_unix_socket(
+                "/home/dev/.tamma/tammad.sock",
+                false,
+                Some(managed_run),
+                Some(scratch),
+                Some(home),
+                &tamma,
+                true
+            ),
+            (LocalServiceClass::Tamma, Some("tamma"))
         );
         // Unverified or outside socket -> Unidentified (90).
         assert_eq!(
