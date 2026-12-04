@@ -298,6 +298,7 @@ pub use run::{RunJev, RunJevError, BENCHMARK_POINTS, JEV_DECIDE_POINT};
 pub mod decision;
 pub mod env_floor;
 pub mod matrix;
+pub mod netscan;
 pub mod point_context;
 pub mod point_text;
 pub mod review_triage;

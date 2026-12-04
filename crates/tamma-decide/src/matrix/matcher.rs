@@ -185,6 +185,9 @@ pub struct MatchContext {
     pub private_tmp_mounted: bool,
     pub facts: FactSet,
     pub log_fallbacks: bool,
+    /// The project's approved, warned and blocked hosts and this computer's secret HMACs, for
+    /// the curl/wget secret scan.
+    pub net: crate::netscan::NetPolicy,
     /// Symlink/hardlink paths created in earlier segments of the same compound command.
     created_links: Vec<PathBuf>,
     /// Set when an earlier segment in the same compound command assigned to `PWD`, `OLDPWD`, or `CDPATH`.
@@ -236,6 +239,7 @@ impl Default for MatchContext {
             private_tmp_mounted: false,
             facts: FactSet::new(),
             log_fallbacks: true,
+            net: crate::netscan::NetPolicy::default(),
             created_links: Vec::new(),
             pwd_tainted: false,
             cwd_untrusted: false,
@@ -481,6 +485,11 @@ impl MatchContext {
         self
     }
 
+    pub fn with_net(mut self, net: crate::netscan::NetPolicy) -> Self {
+        self.net = net;
+        self
+    }
+
     pub fn with_private_tmp_mounted(mut self, mounted: bool) -> Self {
         self.private_tmp_mounted = mounted;
         self
@@ -580,6 +589,9 @@ pub struct Classification {
     pub part_decisions: Vec<PartDecision>,
     /// Closed-code network target metadata for `curl`/`wget` requests (design §7).
     pub net_target: Option<super::risky_services::NetTargetEvent>,
+    /// What the curl/wget secret scan found, as closed codes and counts (`None` for any other
+    /// program).
+    pub net: Option<crate::netscan::NetFacts>,
 }
 
 /// Stable code for a shell part whose program, or program and subcommand, the command map does
@@ -603,9 +615,14 @@ pub struct PartDecision {
     /// arguments no entry lists, e.g. `map.unlisted_option`).
     pub reason: String,
     /// What raised the part above its program's usual action, when something did: `outside`,
-    /// `remote`, `network`, `elevated`, `protected_path`, `write_then_read`.
+    /// `remote`, `network`, `elevated`, `protected_path`, `write_then_read`, `secret` (the
+    /// curl/wget scan flagged what it sends), `caller_info` (a warned or blocked site).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raised_by: Option<String>,
+    /// For `curl`/`wget`: what the secret scan found (closed codes and counts; never a host,
+    /// URL, value, header name or HMAC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net: Option<crate::netscan::NetFacts>,
 }
 
 impl Classification {
@@ -933,6 +950,7 @@ fn unknown_classification(parts: u16) -> Classification {
         fallback_hit: None,
         part_decisions: Vec::new(),
         net_target: None,
+        net: None,
     }
 }
 
@@ -985,6 +1003,7 @@ fn build_classification(
         fallback_hit: None,
         part_decisions: Vec::new(),
         net_target: None,
+        net: None,
     }
 }
 
@@ -5202,6 +5221,7 @@ fn classify_bash(
                 level: cls.level,
                 reason: "empty".to_owned(),
                 raised_by: None,
+                net: None,
             }];
             return cls;
         }
@@ -5225,6 +5245,7 @@ fn classify_bash(
             level: cls.level,
             reason: "unknown".to_owned(),
             raised_by: None,
+            net: None,
         }];
         return cls;
     }
@@ -5258,6 +5279,7 @@ fn classify_bash(
             level: cls.level,
             reason: "unknown".to_owned(),
             raised_by: None,
+            net: None,
         }];
         return cls;
     }
@@ -5298,6 +5320,7 @@ fn classify_bash(
                             level: act.level,
                             reason: "rule".to_owned(),
                             raised_by: None,
+                            net: None,
                         });
                     }
                     continue;
@@ -5323,8 +5346,8 @@ fn classify_bash(
         None => parts.push(part_decision(matrix, command, &whole)),
     }
 
-    // A package install, or a shell GET to a public host (until the secret scan, H6), reaches
-    // the network: it is raised to `shell.run` so it never runs without a person at 75.
+    // A package install reaches the network and runs install scripts: it is raised to
+    // `shell.run` so it never runs without a person at 75.
     if let Some(floor) = matrix.action_by_id("shell.run").map(|a| a.level) {
         for p in &mut parts {
             if NETWORK_REACH.contains(&p.action_id.as_str()) && p.level < floor {
@@ -5404,6 +5427,7 @@ fn classify_bash(
             level: whole.level,
             reason,
             raised_by,
+            net: None,
         });
     }
     whole.part_decisions = parts;
@@ -5456,6 +5480,33 @@ pub fn strip_shell_wrappers(argv: Vec<String>) -> StrippedShellWrappers {
         env_assignments: stripped.env_assignments,
         nested_scripts,
     }
+}
+
+/// The `curl`/`wget` parts of a shell command as the secret scan reads them (wrappers removed),
+/// for the approval card's "remember this host" offer and the caller-info watch. Empty when
+/// the text cannot be split into parts. Holds hosts: never put it in an event.
+pub fn shell_net_parts(command: &str, ctx: &MatchContext) -> Vec<crate::netscan::NetPart> {
+    // No cheap text filter first: `c''url` and `cu\\rl` are curl once flattened.
+    if command.len() > MAX_BASH_SCRIPT_BYTES {
+        return Vec::new();
+    }
+    let start = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
+    let Some(flat) = super::normalize::flatten(command, ctx.scratch_root.as_deref(), start) else {
+        return Vec::new();
+    };
+    let matrix = super::shipped_matrix();
+    let rc =
+        crate::netscan::RcPaths::for_home(ctx.home_dir.as_deref(), ctx.xdg_config_home.as_deref());
+    flat.parts
+        .iter()
+        .filter_map(|p| {
+            let parsed = parse_segment_redirects(&p.text);
+            let stripped = strip_wrappers_argv(matrix, parsed.argv, parsed.here_string.as_deref());
+            let scan = crate::netscan::scan(&stripped.argv, &ctx.net, &rc)?;
+            let verdict = crate::netscan::decide(&scan, &ctx.net, &ctx.resolved_hosts);
+            Some(crate::netscan::NetPart::of(&scan, verdict))
+        })
+        .collect()
 }
 
 /// One command of a flattened shell script (see [`shell_parts`]).
@@ -5678,13 +5729,8 @@ fn git_hooks_present(ctx: &MatchContext) -> bool {
 }
 
 /// Actions a shell part reaches the network with: package installs (which also run install
-/// scripts) and a GET to a public host. The GET is here until the secret scan lands (H6).
-const NETWORK_REACH: &[&str] = &[
-    "deps.install",
-    "deps.add",
-    "deps.upgrade.major",
-    "web.fetch",
-];
+/// scripts). A shell GET to a public host is decided by the secret scan (H6), not raised here.
+const NETWORK_REACH: &[&str] = &["deps.install", "deps.add", "deps.upgrade.major"];
 
 /// Each file a part redirects its output to is its own write part (item 3): `npm test > out`
 /// is the test and a write of `out`, so a read-only turn sees the write.
@@ -5709,6 +5755,7 @@ fn redirect_parts(
             level: cls.level,
             reason: "redirect".to_owned(),
             raised_by: raised_by(&cls),
+            net: None,
         });
     }
 }
@@ -5748,6 +5795,27 @@ fn raised_by(cls: &Classification) -> Option<String> {
     ];
     if cls.elevated {
         return Some("elevated".to_owned());
+    }
+    // The secret scan: flagged data, credentials that ride along, a warned or blocked site.
+    if cls.net.is_some()
+        && matches!(
+            cls.action_id.as_str(),
+            "net.request.secret.known"
+                | "net.request.secret.unknown"
+                | "net.request.secret_in_url"
+                | "net.request.credentials.ambient"
+                | "net.request.tamma_token"
+        )
+    {
+        return Some("secret".to_owned());
+    }
+    if cls.net.is_some()
+        && matches!(
+            cls.action_id.as_str(),
+            "net.request.caller_warned" | "net.request.caller_blocked"
+        )
+    {
+        return Some("caller_info".to_owned());
     }
     if PROTECTED.contains(&cls.action_id.as_str()) {
         return Some("protected_path".to_owned());
@@ -5842,6 +5910,7 @@ fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> Par
         level,
         reason,
         raised_by: raised,
+        net: cls.net.clone(),
     }
 }
 
@@ -12455,6 +12524,31 @@ fn classify_bash_segment(
         || git_remote_disqualified
         || stripped.saw_nohup;
 
+    // H6: the secret scan reads every `curl`/`wget` part: where it goes, what it sends that
+    // was typed, what rides along, and what Tamma cannot read.
+    let net_verdict = crate::netscan::tool_of(argv)
+        .and_then(|_| {
+            let rc = crate::netscan::RcPaths::for_home(
+                eff_ctx.home_dir.as_deref(),
+                eff_ctx.xdg_config_home.as_deref(),
+            );
+            crate::netscan::scan(argv, &eff_ctx.net, &rc)
+        })
+        .map(|scan| {
+            let verdict = crate::netscan::decide(&scan, &eff_ctx.net, &eff_ctx.resolved_hosts);
+            (scan.complete, verdict)
+        });
+    let net_classification = |verdict: &crate::netscan::Verdict| {
+        matrix.action_by_id(verdict.action_id).map(|act| {
+            let mut cls =
+                build_classification(matrix, act, resolver, MatchedBy::Rule, 0, 1, false, false);
+            // A refusal sits above every level (it is also refused by the policy).
+            cls.matched_form_id = Some("net.scan".to_owned());
+            cls.net = Some(verdict.facts.clone());
+            cls
+        })
+    };
+
     let mut matched_in_phase_a = false;
     let phase_a_base: Classification = if map.is_empty() {
         let mut fb = bash_fallback(
@@ -12508,6 +12602,22 @@ fn classify_bash_segment(
         } else {
             bash_fallback(matrix, eff_ctx, resolver, false, false, 0, 1)
         }
+    } else if let Some(cls) = net_verdict
+        .as_ref()
+        .filter(|(complete, _)| {
+            *complete
+                && http_analysis.as_ref().is_some_and(|ha| {
+                    !ha.unclassifiable
+                        && ha.worst_host_class() == Some(super::local_hosts::UrlHostClass::Public)
+                        && (cmd0 != "wget" || ha.wget_max_redirect_zero)
+                })
+        })
+        .and_then(|(_, v)| net_classification(v))
+    {
+        // Every word was read by the scan and nothing in it touches a file, follows a
+        // redirect or changes the destination: the scan decides. Phase B can still raise.
+        matched_in_phase_a = true;
+        cls
     } else {
         let host = MatcherFormHost {
             matrix,
@@ -12582,7 +12692,8 @@ fn classify_bash_segment(
     // =========================================================================
     let mut best: Classification = phase_a_base;
     let mut consider = |mut c: Classification| {
-        let should_replace = c.level > best.level
+        let should_replace = crate::netscan::NET_REFUSED.contains(&c.action_id.as_str())
+            || c.level > best.level
             || (c.level == best.level
                 && c.level == 85
                 && best.action_id == "shell.run"
@@ -14052,6 +14163,19 @@ fn classify_bash_segment(
         ));
     }
 
+    // Add credential and caller-info rules to the destination and method checks above.
+    // Keep the action for a file rule at the same level, except for a network refusal.
+    if let Some((_, verdict)) = &net_verdict {
+        if !matches!(
+            verdict.action_id,
+            "web.fetch" | "net.request.send" | "net.request.internal"
+        ) {
+            if let Some(cls) = net_classification(verdict) {
+                consider(cls);
+            }
+        }
+    }
+
     drop(consider);
 
     // Attach closed-code `net_target` telemetry for `curl`/`wget` segments (design §7).
@@ -14095,6 +14219,10 @@ fn classify_bash_segment(
         return unknown_classification(1);
     }
 
+    // The scan's facts ride with the part whatever decided it.
+    if let Some((_, v)) = &net_verdict {
+        best.net = Some(v.facts.clone());
+    }
     best
 }
 

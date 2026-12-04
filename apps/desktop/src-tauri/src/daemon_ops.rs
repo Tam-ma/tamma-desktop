@@ -687,6 +687,32 @@ pub enum DaemonOp {
         value: u8,
         surface: Option<String>,
     },
+    /// The secret scan's hosts for a project (H6): approved hosts and the caller-info warn and
+    /// block lists. Desktop only (tammad refuses agents and the CLI).
+    GovernanceHostsList {
+        project_id: String,
+    },
+    /// The person approves a host for the project, from the approval card or Settings.
+    GovernanceHostsGrant {
+        project_id: String,
+        #[serde(default)]
+        kind: Option<String>,
+        host: String,
+        #[serde(default)]
+        port: Option<u16>,
+        #[serde(default)]
+        source_request_id: Option<String>,
+    },
+    /// The person revokes an approved host.
+    GovernanceHostsRevoke {
+        project_id: String,
+        entry_id: String,
+    },
+    /// The person takes a site off the warn or block list.
+    GovernanceHostsClear {
+        project_id: String,
+        entry_id: String,
+    },
     /// Whether the automation tutorial is finished (nothing runs by itself until it is).
     GovernanceTutorialStatus,
     /// The action levels the tutorial builds its lists from.
@@ -2774,6 +2800,60 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("targets".into(), environment_labels(targets)?);
             "governance.environments.set"
         }
+        DaemonOp::GovernanceHostsList { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "governance.hosts.list"
+        }
+        DaemonOp::GovernanceHostsGrant {
+            project_id,
+            kind,
+            host,
+            port,
+            source_request_id,
+        } => {
+            let kind = kind.as_deref().unwrap_or("secret");
+            if !matches!(kind, "secret" | "lan") {
+                return Err(bad("kind must be secret or lan"));
+            }
+            let host = host.trim();
+            if host.is_empty()
+                || host.len() > 253
+                || !host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            {
+                return Err(bad("host must be a host name"));
+            }
+            if port == &Some(0) {
+                return Err(bad("port must be 1-65535"));
+            }
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("kind".into(), json!(kind));
+            m.insert("host".into(), json!(host.to_ascii_lowercase()));
+            put(&mut m, "port", port.map(|p| json!(p)));
+            put(
+                &mut m,
+                "source_request_id",
+                opt_id("source_request_id", source_request_id)?,
+            );
+            "governance.hosts.grant"
+        }
+        DaemonOp::GovernanceHostsRevoke {
+            project_id,
+            entry_id,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("entry_id".into(), json!(id("entry_id", entry_id)?));
+            "governance.hosts.revoke"
+        }
+        DaemonOp::GovernanceHostsClear {
+            project_id,
+            entry_id,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("entry_id".into(), json!(id("entry_id", entry_id)?));
+            "governance.hosts.clear"
+        }
         DaemonOp::GovernanceDialSet { value, surface } => {
             if !(0..=100).contains(value) {
                 return Err(bad("autonomy must be between 0 and 100"));
@@ -4526,6 +4606,23 @@ mod tests {
                 "governance.environments.set",
             ),
             (
+                json!({"op":"governance_hosts_list","project_id":"p1"}),
+                "governance.hosts.list",
+            ),
+            (
+                json!({"op":"governance_hosts_grant","project_id":"p1","host":"api.vendor.example",
+                       "port":8443,"source_request_id":"r1"}),
+                "governance.hosts.grant",
+            ),
+            (
+                json!({"op":"governance_hosts_revoke","project_id":"p1","entry_id":"ah-1"}),
+                "governance.hosts.revoke",
+            ),
+            (
+                json!({"op":"governance_hosts_clear","project_id":"p1","entry_id":"ci-1"}),
+                "governance.hosts.clear",
+            ),
+            (
                 json!({"op":"repo_hygiene_status","project_id":"p1"}),
                 "repo.hygiene.status",
             ),
@@ -5225,6 +5322,18 @@ mod tests {
             let o =
                 op(json!({"op": "governance_environments_set", "targets": [bad_label]})).unwrap();
             assert!(plan(&o).is_err());
+        }
+        for bad_host in [
+            json!({"op": "governance_hosts_grant", "project_id": "p", "host": ""}),
+            json!({"op": "governance_hosts_grant", "project_id": "p", "host": "a b.example"}),
+            json!({"op": "governance_hosts_grant", "project_id": "p", "host": "https://a.example"}),
+            json!({"op": "governance_hosts_grant", "project_id": "p", "host": "a.example", "port": 0}),
+            json!({"op": "governance_hosts_grant", "project_id": "p", "host": "a.example", "kind": "any"}),
+            json!({"op": "governance_hosts_grant", "project_id": "", "host": "a.example"}),
+            json!({"op": "governance_hosts_revoke", "project_id": "p", "entry_id": ""}),
+        ] {
+            let o = op(bad_host.clone()).unwrap();
+            assert!(plan(&o).is_err(), "{bad_host}");
         }
         let diff = op(json!({"op": "diff_page", "worktree_id": "w"})).unwrap();
         assert!(plan(&diff).is_err(), "needs checkpoint_id or worktree+turn");

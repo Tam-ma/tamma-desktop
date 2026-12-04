@@ -68,6 +68,7 @@ mod decisions;
 pub use decisions::CODE_KEYCHAIN_UNAVAILABLE;
 #[cfg(target_os = "macos")]
 mod keychain_acl;
+mod net_digests;
 mod os_store;
 mod provider_keychain;
 mod sign_in_keychain;

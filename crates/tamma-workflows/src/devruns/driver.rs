@@ -1147,6 +1147,7 @@ impl Workflows {
                 tamma_providers::approvals::ReadPolicy {
                     dial: self.read(crate::policy::load_policy)?.global_dial,
                     read_roots,
+                    net: self.net_hosts_for(""),
                     ..Default::default()
                 }
             }
