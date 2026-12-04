@@ -279,6 +279,14 @@
                       {#if item.decision}
                         <dl class="grid gap-x-5 gap-y-3 text-xs sm:grid-cols-2">
                           <div><dt class="text-faint">{i18n.t("activity.action")}</dt><dd class="mt-0.5 font-medium">{item.decision.action}</dd></div>
+                          {#if item.decision.shape}<div class="sm:col-span-2"><dt class="text-faint">{i18n.t("activity.shape")}</dt><dd class="mt-0.5 font-mono" dir="ltr">{item.decision.shape}</dd></div>{/if}
+                          {#if item.decision.scope}<div><dt class="text-faint">{i18n.t("activity.scope")}</dt><dd class="mt-0.5" dir="ltr">{item.decision.scope}</dd></div>{/if}
+                          {#if item.decision.cost}<div><dt class="text-faint">{i18n.t("activity.cost")}</dt><dd class="mt-0.5" dir="ltr">{item.decision.cost}</dd></div>{/if}
+                          {#if item.decision.parts.length}<div class="sm:col-span-2"><dt class="text-faint">{i18n.t("activity.parts")}</dt><dd class="mt-0.5"><ul class="font-mono" dir="ltr">
+                            {#each item.decision.parts as part, i (i)}
+                              <li>{part}</li>
+                            {/each}
+                          </ul></dd></div>{/if}
                           <div><dt class="text-faint">{i18n.t("activity.answeredBy")}</dt><dd class="mt-0.5">{item.decision.answeredBy}</dd></div>
                           <div><dt class="text-faint">{i18n.t("activity.actionLevel")}</dt><dd class="mt-0.5">{item.decision.actionLevel === 101 ? i18n.t("activity.alwaysAsk") : item.decision.actionLevel}</dd></div>
                           <div><dt class="text-faint">{i18n.t("activity.automationLevel")}</dt><dd class="mt-0.5">{item.decision.automationLevel}</dd></div>
