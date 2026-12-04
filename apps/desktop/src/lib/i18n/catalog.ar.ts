@@ -923,6 +923,7 @@ export const ar: Record<MessageKey, string> = {
   "tammaAi.signIn.denied.deviceKeyConflict": "تعارض مفتاح تسجيل الدخول لهذا الحاسوب مع تسجيل دخول سابق. حاول تسجيل الدخول مجددًا.",
   "tammaAi.signIn.denied.deviceLimit": "بلغ حسابك الحد الأقصى للحواسيب المتصلة. افصل أحدها من إعدادات حسابك ثم حاول مجددًا.",
   "tammaAi.signIn.denied.accountUnavailable": "حسابك في Tamma غير نشط لتسجيل الدخول الآن. تحقّق من إعدادات حسابك.",
+  "tammaAi.signIn.denied.emailInUse": "البريد الإلكتروني لطريقة الدخول هذه مستخدم في حساب Tamma آخر. سجّل الدخول إلى ذلك الحساب بالطريقة المعتادة، ثم اربط طريقة الدخول هذه من إعدادات حسابك.",
   "tammaAi.signIn.confirmed": "تم تسجيل الدخول إلى Tamma AI باسم {email}",
   "tammaAi.signIn.confirmedNoEmail": "تم تسجيل الدخول إلى Tamma AI",
   "tammaAi.signIn.expired": "انتهت صلاحية رمز تسجيل الدخول. ابدأ من جديد للحصول على رمز جديد.",

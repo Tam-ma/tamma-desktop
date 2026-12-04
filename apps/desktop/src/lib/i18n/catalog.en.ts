@@ -878,6 +878,7 @@ export const en = {
   "tammaAi.signIn.denied.deviceKeyConflict": "This computer's sign-in key conflicted with an earlier sign-in. Try signing in again.",
   "tammaAi.signIn.denied.deviceLimit": "Your account has reached its limit of connected computers. Disconnect one in your account settings and try again.",
   "tammaAi.signIn.denied.accountUnavailable": "Your Tamma account isn't active for sign-in right now. Check your account settings.",
+  "tammaAi.signIn.denied.emailInUse": "This sign-in's email already belongs to another Tamma account. Sign in to that account the usual way, then connect this sign-in method in your account settings.",
   "tammaAi.signIn.confirmed": "Signed in to Tamma AI as {email}",
   "tammaAi.signIn.confirmedNoEmail": "Signed in to Tamma AI",
   "tammaAi.signIn.expired": "The sign-in code expired. Start again to get a new one.",
