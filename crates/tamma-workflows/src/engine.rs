@@ -4374,8 +4374,11 @@ impl Workflows {
             scratch_dir,
             // Set from the project's monthly spend when the turn starts (B11).
             spend_over_limit: false,
-            // #316 sets this once the turn's OS sandbox is checked to have applied. Until
-            // then, code the run wrote or passed inline asks (owner decision, dial 75).
+            // Starts false (fail-closed) before provider routing. `ActiveTurnRegistry`,
+            // `ProviderHub`, and a wrapping driver (Claude Code `stream_json` on macOS) flip
+            // this to true per-dispatch only when a verified `Confined` OS sandbox wrapper is
+            // live for that turn; unsupported providers (e.g. Codex) and failed verifications
+            // stay false.
             sandbox_verified: false,
             // Only true when the active OS sandbox mounts a per-run private `/tmp` (Linux mount
             // namespace); macOS Seatbelt leaves this false so literal `/tmp` stays outside.

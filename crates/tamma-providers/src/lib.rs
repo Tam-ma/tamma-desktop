@@ -67,6 +67,7 @@ pub mod project_checks;
 pub mod registry;
 pub mod roles;
 pub mod run_ports;
+pub mod sandbox;
 pub mod session_usage;
 pub mod setup;
 mod shell_reach;

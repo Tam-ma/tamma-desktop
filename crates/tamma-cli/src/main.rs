@@ -8,6 +8,10 @@ use tamma_cli::cli::Cli;
 use tamma_cli::format::sanitize;
 
 fn main() -> ExitCode {
+    // Host the internal OS sandbox probe/launcher when `tamma daemon run` is the daemon binary.
+    if let Some(code) = tammad::maybe_run_sandbox_subcommand() {
+        std::process::exit(code);
+    }
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let cli = match Cli::try_parse_from(&args) {
         Ok(cli) => cli,

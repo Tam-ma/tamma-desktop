@@ -2436,6 +2436,9 @@ pub struct ProviderHub {
     /// This daemon runs in a data folder of unattended origin (benchmark kits, CI): nobody is
     /// there to accept an offered switch, so every turn falls back on its own.
     unattended: std::sync::atomic::AtomicBool,
+    /// Startup-verified OS command sandbox (macOS Seatbelt when `tammad`'s self-test passed).
+    /// `None` on unsupported OSes or when verification failed (strict fail-closed).
+    sandbox: std::sync::RwLock<Option<Arc<crate::sandbox::CommandSandbox>>>,
 }
 
 impl std::fmt::Debug for ProviderHub {
@@ -2459,6 +2462,10 @@ struct Dispatch {
     started_at_ms: i64,
     /// For a review: how independent the selected reviewer is from the authors.
     reviewer_independence: Option<crate::roles::ReviewerIndependence>,
+    /// Candidate `(sandbox, run_root, scratch)` for this dispatch when the daemon holds a
+    /// verified sandbox and the selected driver supports command wrapping. Verified outside the
+    /// hub lock right before dispatch.
+    sandbox_candidate: Option<(Arc<crate::sandbox::CommandSandbox>, PathBuf, PathBuf)>,
 }
 
 impl ProviderHub {
@@ -2558,6 +2565,7 @@ impl ProviderHub {
             env_secret_cache: Mutex::new(BTreeMap::new()),
             sign_in_keychain: config.sign_in_keychain,
             unattended: std::sync::atomic::AtomicBool::new(false),
+            sandbox: std::sync::RwLock::new(None),
         };
         {
             let mut inner = hub.lock();
@@ -5280,6 +5288,20 @@ impl ProviderHub {
             .store(unattended, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Attaches (or clears) the startup-verified OS command sandbox (`#316`). Only a verified
+    /// [`crate::sandbox::CommandSandbox`] enables per-turn confinement and `sandbox_verified`.
+    pub fn set_sandbox(&self, sandbox: Option<Arc<crate::sandbox::CommandSandbox>>) {
+        *self.sandbox.write().unwrap_or_else(|p| p.into_inner()) = sandbox;
+    }
+
+    /// The daemon's startup-verified OS command sandbox, if available on this host.
+    pub fn sandbox(&self) -> Option<Arc<crate::sandbox::CommandSandbox>> {
+        self.sandbox
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
     /// Whether `spec` stops and offers the next account when its account runs out.
     fn offers_switch(&self, spec: &TurnSpec) -> bool {
         spec.quota_switch == QuotaSwitch::Offer
@@ -5862,10 +5884,16 @@ impl ProviderHub {
                 ctx.cwd = cwd.clone();
                 // A4: the run's scratch folder is the agent's temporary folder, so its temp
                 // files stay in the run's data; the real `/tmp` stays outside the run.
-                if let Some(dir) = spec.approval_policy.scratch_dir.as_deref().filter(|d| {
-                    d.is_absolute()
-                        && std::fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_dir())
-                }) {
+                let scratch_dir = spec
+                    .approval_policy
+                    .scratch_dir
+                    .as_deref()
+                    .filter(|d| {
+                        d.is_absolute()
+                            && std::fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_dir())
+                    })
+                    .map(PathBuf::from);
+                if let Some(dir) = &scratch_dir {
                     ctx.env = ctx.env.with_scratch_dir(dir);
                 }
                 if let Some(e) = exec {
@@ -5873,6 +5901,16 @@ impl ProviderHub {
                 }
                 let driver = self.factory.driver(&inst);
                 let caps = driver.capabilities(&ctx);
+                let sandbox_candidate = if caps.supports_command_sandbox {
+                    match (self.sandbox(), &cwd, &scratch_dir) {
+                        (Some(sb), Some(run_root), Some(scratch)) => {
+                            Some((sb, run_root.clone(), scratch.clone()))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 if !caps.satisfies(spec.allowed_tools.as_deref(), spec.max_turns) {
                     // Defence in depth: routing already excluded non-enforcing accounts, but
                     // capabilities can change between the gate and dispatch. Never dispatch.
@@ -5984,8 +6022,46 @@ impl ProviderHub {
                     model_explanation: explanation,
                     started_at_ms: self.now(),
                     reviewer_independence,
+                    sandbox_candidate,
                 }
             };
+
+            if let Some(e) = exec {
+                e.sandbox_controller().reset_for_attempt();
+                if let Some((sb, run_root, scratch)) = dispatch.sandbox_candidate.take() {
+                    match sb.build_policy(&run_root, &scratch) {
+                        Ok((policy, read_only)) => match sb.verify_turn(&policy) {
+                            Ok(receipt) => {
+                                tracing::debug!(
+                                    backend = receipt.backend().code(),
+                                    spawn_id = receipt.spawn_id(),
+                                    "turn sandbox verified for dispatch"
+                                );
+                                e.sandbox_controller().set_prepared(
+                                    crate::sandbox::PreparedTurnSandbox {
+                                        sandbox: sb,
+                                        policy,
+                                        read_only,
+                                        receipt,
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    code = err.code(),
+                                    "turn sandbox verification failed; staying unverified"
+                                );
+                            }
+                        },
+                        Err(err) => {
+                            tracing::warn!(
+                                code = err.code(),
+                                "turn sandbox policy rejected; staying unverified"
+                            );
+                        }
+                    }
+                }
+            }
 
             let result = crate::mcp_config::private_agent_config(
                 &dispatch.ctx.profile_root,
