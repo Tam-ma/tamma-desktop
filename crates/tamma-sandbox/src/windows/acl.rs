@@ -10,10 +10,10 @@
 //! - **Pinned folders** (the two roots and every folder that holds a deny zone) get the allow
 //!   *without* `DELETE` for themselves, and the full allow as `INHERIT_ONLY` for their
 //!   children. So a deny zone can't be moved away by renaming one of its folders.
-//! - **Deny** `FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | DELETE
-//!   | FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER` on everything in a *deny zone* (the policy's
-//!   `deny_write`, which holds the run's `.git`, and the folder with the probe's copy): explicit,
-//!   before any allow, inheritable on folders. Reads stay allowed there.
+//! - **Allow only** `FILE_GENERIC_READ | FILE_GENERIC_EXECUTE` in a deny zone: the policy's
+//!   `deny_write` (including the run's `.git`) and the probe copy's folder. The lowbox access
+//!   check uses package SIDs in allow ACEs. A deny ACE for the same SID cannot subtract rights.
+//!   A conflicting preexisting package-wide grant fails setup.
 //!
 //! Nothing is granted on toolchains: `C:\Program Files` (Node.js, Git for Windows) and
 //! `C:\Windows` already carry Windows' own `ALL APPLICATION PACKAGES` read-and-execute ACE.
@@ -22,8 +22,8 @@
 //! outside the run and scratch folders.
 //!
 //! How it is applied: Tamma walks the tree itself and edits each object's own security
-//! descriptor with `SetKernelObjectSecurity`, which never propagates. `SetNamedSecurityInfo`'s
-//! automatic propagation is not used, because Tamma does not rely on how it treats junctions.
+//! descriptor with `SetSecurityInfo`. A handle opened with `MAXIMUM_ALLOWED` prevents that API
+//! from propagating ACL changes to existing descendants automatically.
 //! The walk:
 //!
 //! - opens every object with `FILE_FLAG_OPEN_REPARSE_POINT`, never edits or enters a reparse
@@ -32,8 +32,8 @@
 //! - when granting, marks a folder only after everything under it is done (post-order), so a
 //!   marked root means a complete grant, and skips files with more than one hard link (the same
 //!   file is reachable from outside the run, for example a package store);
-//! - treats everything under a deny zone as in the zone, and fails closed on a name it can't
-//!   compare;
+//! - treats everything under a deny zone as in the zone, and fails closed if it encounters a
+//!   link there or a name it can't compare;
 //! - when removing, removes every ACE for the SID (allow or deny, explicit or inherited,
 //!   hard-linked or not: removing only takes access away).
 //!
@@ -44,15 +44,16 @@
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 
-use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HANDLE};
+use windows_sys::Win32::Foundation::{
+    ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, GENERIC_ALL, GENERIC_WRITE, HANDLE,
+};
+use windows_sys::Win32::Security::Authorization::{SetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
-    AclSizeInformation, AddAccessAllowedAceEx, AddAccessDeniedAceEx, AddAce, EqualSid, GetAce,
-    GetAclInformation, GetKernelObjectSecurity, GetLengthSid, GetSecurityDescriptorControl,
-    GetSecurityDescriptorDacl, InitializeAcl, InitializeSecurityDescriptor,
-    SetKernelObjectSecurity, SetSecurityDescriptorControl, SetSecurityDescriptorDacl, ACE_HEADER,
-    ACL, ACL_REVISION, ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
-    INHERITED_ACE, INHERIT_ONLY_ACE, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_DESCRIPTOR, SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED,
+    AclSizeInformation, AddAccessAllowedAceEx, AddAce, EqualSid, GetAce, GetAclInformation,
+    GetKernelObjectSecurity, GetLengthSid, GetSecurityDescriptorDacl, GetSidIdentifierAuthority,
+    GetSidSubAuthority, GetSidSubAuthorityCount, InitializeAcl, ACE_HEADER, ACL, ACL_REVISION,
+    ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, INHERITED_ACE,
+    INHERIT_ONLY_ACE, OBJECT_INHERIT_ACE, PSID, SECURITY_APP_PACKAGE_AUTHORITY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_APPEND_DATA,
@@ -63,7 +64,11 @@ use windows_sys::Win32::Storage::FileSystem::{
     OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::SystemServices::{
-    ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION,
+    ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE,
+    ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE, ACCESS_ALLOWED_COMPOUND_ACE_TYPE,
+    ACCESS_ALLOWED_OBJECT_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, MAXIMUM_ALLOWED,
+    SECURITY_APP_PACKAGE_BASE_RID, SECURITY_BUILTIN_PACKAGE_ANY_PACKAGE,
+    SECURITY_BUILTIN_PACKAGE_ANY_RESTRICTED_PACKAGE,
 };
 
 use super::ffi::{final_path, last_error, own, wide_z, AlignedBuf, OsError};
@@ -76,15 +81,11 @@ pub(crate) const ALLOW: u32 =
 /// What it may do on a pinned folder itself: everything but delete or rename it.
 pub(crate) const ALLOW_PINNED: u32 = ALLOW & !DELETE;
 
-/// What it may not do in a deny zone.
-pub(crate) const DENY: u32 = FILE_WRITE_DATA
-    | FILE_APPEND_DATA
-    | FILE_WRITE_EA
-    | FILE_WRITE_ATTRIBUTES
-    | DELETE
-    | FILE_DELETE_CHILD
-    | WRITE_DAC
-    | WRITE_OWNER;
+pub(crate) const ALLOW_READ_ONLY: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+
+const CHANGE_SECURITY_OR_DELETE_CHILDREN: u32 = FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER;
+const WRITE_OR_DELETE: u32 =
+    FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | DELETE;
 
 const INHERIT: u32 = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
 
@@ -155,17 +156,16 @@ impl Plan {
 /// The explicit ACEs of ours an object should carry, in order.
 pub(crate) fn wanted(zone: bool, is_dir: bool, pinned: bool) -> Vec<Seen> {
     let flags = if is_dir { INHERIT } else { 0 };
-    let mut v = Vec::new();
     if zone {
-        v.push((ACCESS_DENIED_ACE_TYPE, flags, DENY));
-    }
-    if pinned && is_dir {
-        v.push((ACCESS_ALLOWED_ACE_TYPE, 0, ALLOW_PINNED));
-        v.push((ACCESS_ALLOWED_ACE_TYPE, INHERIT | INHERIT_ONLY_ACE, ALLOW));
+        vec![(ACCESS_ALLOWED_ACE_TYPE, flags, ALLOW_READ_ONLY)]
+    } else if pinned && is_dir {
+        vec![
+            (ACCESS_ALLOWED_ACE_TYPE, 0, ALLOW_PINNED),
+            (ACCESS_ALLOWED_ACE_TYPE, INHERIT | INHERIT_ONLY_ACE, ALLOW),
+        ]
     } else {
-        v.push((ACCESS_ALLOWED_ACE_TYPE, flags, ALLOW));
+        vec![(ACCESS_ALLOWED_ACE_TYPE, flags, ALLOW)]
     }
-    v
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,8 +185,8 @@ pub(crate) fn apply(root: &Path, sid: PSID, plan: &Plan) -> Result<WalkStats, Os
     }
 }
 
-/// Adds the grant to a deny zone and everything under it, without a rollback: removing our ACEs
-/// from a zone would leave it to the allow its folder passes on. The caller fails closed instead.
+/// Refresh the read-only grant after an outside writer (such as Git) may have replaced entries.
+/// On failure leave the grants in place and prevent the spawn.
 pub(crate) fn mark_zone(zone: &Path, sid: PSID, plan: &Plan) -> Result<WalkStats, OsError> {
     walk(zone, sid, plan, Mode::Add)
 }
@@ -249,6 +249,9 @@ fn walk(root: &Path, sid: PSID, plan: &Plan, mode: Mode) -> Result<WalkStats, Os
             if path == root {
                 return Err(OsError::new("grant_root_is_link"));
             }
+            if mode == Mode::Add && parent_zone {
+                return Err(OsError::new("zone_is_link"));
+            }
             stats.skipped_links += 1;
             continue;
         }
@@ -273,6 +276,9 @@ fn walk(root: &Path, sid: PSID, plan: &Plan, mode: Mode) -> Result<WalkStats, Os
         let is_dir = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
         let zone = parent_zone || plan.in_zone(&folded);
         if mode == Mode::Add && !is_dir && info.nNumberOfLinks > 1 {
+            if zone {
+                return Err(OsError::new("zone_hard_link"));
+            }
             stats.skipped_hard_links += 1;
             continue;
         }
@@ -313,10 +319,15 @@ fn push_children(dir: &Path, zone: bool, stack: &mut Vec<Step>) -> std::io::Resu
     Ok(())
 }
 
-/// Opens an object itself (never a link's target). `write_dac` only when its DACL will change.
+/// Opens the object itself. For DACL edits, `MAXIMUM_ALLOWED` disables SetSecurityInfo's
+/// propagation to existing children. The subsequent write still requires `WRITE_DAC`.
 pub(crate) fn open_object(path: &Path, write_dac: bool) -> Result<OwnedHandle, OsError> {
     let name = wide_z(path.as_os_str())?;
-    let access = READ_CONTROL | FILE_READ_ATTRIBUTES | if write_dac { WRITE_DAC } else { 0 };
+    let access = if write_dac {
+        MAXIMUM_ALLOWED
+    } else {
+        READ_CONTROL | FILE_READ_ATTRIBUTES
+    };
     // SAFETY: NUL-terminated path; the returned handle is owned below.
     let h = unsafe {
         CreateFileW(
@@ -427,85 +438,138 @@ unsafe fn ours(ace: *mut core::ffi::c_void, sid: PSID) -> Option<Seen> {
     Some((kind, u32::from(header.AceFlags), mask))
 }
 
-/// The DACL of an open object: `(descriptor buffer, dacl, control)`. `dacl` is null for a NULL
-/// DACL (everyone has access; never edited).
-fn dacl_of(h: HANDLE) -> Result<(AlignedBuf, *mut ACL, u16), OsError> {
+/// The DACL of an open object and its backing buffer.
+fn dacl_of(h: HANDLE) -> Result<(AlignedBuf, *mut ACL), OsError> {
     let sd = read_sd(h)?;
-    let psd = sd.as_ptr().cast_mut() as PSECURITY_DESCRIPTOR;
+    let psd = sd.as_ptr().cast_mut().cast();
     let mut present = 0;
     let mut defaulted = 0;
     let mut dacl: *mut ACL = std::ptr::null_mut();
-    let mut control = 0u16;
-    let mut revision = 0u32;
     // SAFETY: `psd` is the self-relative descriptor just read; the out-pointers point into it.
     unsafe {
         if GetSecurityDescriptorDacl(psd, &mut present, &mut dacl, &mut defaulted) == 0 {
             return Err(last_error("get_dacl"));
         }
-        if GetSecurityDescriptorControl(psd, &mut control, &mut revision) == 0 {
-            return Err(last_error("get_sd_control"));
-        }
     }
     if present == 0 {
         dacl = std::ptr::null_mut();
     }
-    Ok((sd, dacl, control))
+    Ok((sd, dacl))
 }
 
-/// Our ACEs on one object, in order. Opens it for reading only.
+/// Our ACEs on one object, in order.
+#[cfg(test)]
 pub(crate) fn our_aces(path: &Path, sid: PSID) -> Result<Vec<Seen>, OsError> {
     let h = open_object(path, false)?;
-    let (_sd, dacl, _) = dacl_of(h.as_raw_handle())?;
+    read_grant(h.as_raw_handle(), sid, None)
+}
+
+/// Check the grant on the object before using it as a setup marker.
+pub(crate) fn grant_matches(path: &Path, sid: PSID, want: &[Seen]) -> Result<bool, OsError> {
+    let h = open_object(path, false)?;
+    Ok(read_grant(h.as_raw_handle(), sid, Some(want))? == want)
+}
+
+fn read_grant(h: HANDLE, sid: PSID, want: Option<&[Seen]>) -> Result<Vec<Seen>, OsError> {
+    let (_sd, dacl) = dacl_of(h)?;
     if dacl.is_null() {
         return Ok(Vec::new());
     }
     // SAFETY: `dacl` points into `_sd`, alive for this scope.
-    let list = unsafe { aces(dacl)? };
-    // SAFETY: each pointer is an ACE inside `dacl`.
-    Ok(list
-        .into_iter()
-        .filter_map(|a| unsafe { ours(a, sid) })
-        .collect())
+    let mut seen = Vec::new();
+    for ace in unsafe { aces(dacl)? } {
+        // SAFETY: the ACE is inside the live DACL.
+        if let Some(grant) = unsafe { classify_ace(ace, sid, want)? } {
+            seen.push(grant);
+        }
+    }
+    Ok(seen)
 }
 
-/// Rewrites the DACL so our explicit ACEs are exactly `want` (`None`: none at all). Our deny
-/// ACEs go first, before every allow; our allow ACEs go after the other explicit ACEs and
-/// before the inherited ones (canonical order). Returns whether anything changed.
+/// # Safety
+/// `ace` must point to a valid ACE and `sid` must be a valid SID.
+unsafe fn classify_ace(
+    ace: *mut core::ffi::c_void,
+    sid: PSID,
+    want: Option<&[Seen]>,
+) -> Result<Option<Seen>, OsError> {
+    let grant = ours(ace, sid);
+    if let Some(want) = want {
+        if grant.is_none() && conflicting_ace(ace, want[0].2, sid) {
+            return Err(OsError::new("conflicting_package_grant"));
+        }
+    }
+    Ok(grant)
+}
+
+/// Whether an existing package-wide ACE can grant rights beyond the planned package grant.
+/// The per-run SID's simple ACEs are handled separately and replaced by the plan.
+///
+/// # Safety
+/// `ace` must point to a valid ACE other than a simple ACE for the run's SID.
+unsafe fn conflicting_ace(ace: *mut core::ffi::c_void, effective: u32, sid: PSID) -> bool {
+    let header = &*ace.cast::<ACE_HEADER>();
+    let kind = u32::from(header.AceType);
+    if !matches!(
+        kind,
+        ACCESS_ALLOWED_ACE_TYPE
+            | ACCESS_ALLOWED_CALLBACK_ACE_TYPE
+            | ACCESS_ALLOWED_COMPOUND_ACE_TYPE
+            | ACCESS_ALLOWED_OBJECT_ACE_TYPE
+            | ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE
+    ) {
+        return false;
+    }
+    let mask_ptr = ace.cast::<u8>().add(size_of::<ACE_HEADER>()).cast::<u32>();
+    let mut forbidden = CHANGE_SECURITY_OR_DELETE_CHILDREN | (WRITE_OR_DELETE & !effective);
+    if effective == ALLOW_READ_ONLY {
+        forbidden |= GENERIC_WRITE;
+    }
+    if *mask_ptr & (forbidden | GENERIC_ALL) == 0 {
+        return false;
+    }
+    // Ordinary allow ACEs and callback allow ACEs share the initial mask and SID layout.
+    // For the other formats, fail closed when the mask could exceed the plan.
+    if !matches!(
+        kind,
+        ACCESS_ALLOWED_ACE_TYPE | ACCESS_ALLOWED_CALLBACK_ACE_TYPE
+    ) {
+        return true;
+    }
+    let ace_sid = mask_ptr.add(1).cast();
+    EqualSid(ace_sid, sid) != 0
+        || ((*GetSidIdentifierAuthority(ace_sid)).Value == SECURITY_APP_PACKAGE_AUTHORITY.Value
+            && *GetSidSubAuthorityCount(ace_sid) == 2
+            && *GetSidSubAuthority(ace_sid, 0) == SECURITY_APP_PACKAGE_BASE_RID as u32
+            && matches!(
+                *GetSidSubAuthority(ace_sid, 1) as i32,
+                SECURITY_BUILTIN_PACKAGE_ANY_PACKAGE
+                    | SECURITY_BUILTIN_PACKAGE_ANY_RESTRICTED_PACKAGE
+            ))
+}
+
+/// Rewrites our explicit ACEs to exactly `want` (`None`: remove all of ours).
 fn edit_dacl(h: HANDLE, sid: PSID, want: Option<&[Seen]>) -> Result<bool, OsError> {
-    let (_sd, dacl, control) = dacl_of(h)?;
+    let (_sd, dacl) = dacl_of(h)?;
     if dacl.is_null() {
-        // A NULL DACL already allows everyone; adding an ACE would restrict it. Leave it.
+        if want.is_some() {
+            return Err(OsError::new("missing_dacl"));
+        }
         return Ok(false);
     }
     // SAFETY: `dacl` points into `_sd`, alive for this scope.
     let list = unsafe { aces(dacl)? };
     let mut keep = Vec::with_capacity(list.len());
     let mut seen = Vec::new();
-    // Index of our first deny and of the first allow ACE of anyone.
-    let (mut our_deny_at, mut first_allow_at) = (None, None);
-    for (i, &ace) in list.iter().enumerate() {
-        // SAFETY: an ACE inside `dacl`.
-        let header = unsafe { &*(ace as *const ACE_HEADER) };
-        if u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE && first_allow_at.is_none() {
-            first_allow_at = Some(i);
-        }
-        // SAFETY: as above.
-        match unsafe { ours(ace, sid) } {
-            Some(s) => {
-                if s.0 == ACCESS_DENIED_ACE_TYPE && our_deny_at.is_none() {
-                    our_deny_at = Some(i);
-                }
-                seen.push(s);
-            }
+    for &ace in &list {
+        // SAFETY: the ACE is inside the live DACL.
+        match unsafe { classify_ace(ace, sid, want)? } {
+            Some(s) => seen.push(s),
             None => keep.push(ace),
         }
     }
     let target = want.unwrap_or(&[]);
-    let deny_first = match (our_deny_at, first_allow_at) {
-        (Some(d), Some(a)) => d < a,
-        _ => true,
-    };
-    if seen == target && deny_first {
+    if seen == target {
         return Ok(false);
     }
 
@@ -528,22 +592,12 @@ fn edit_dacl(h: HANDLE, sid: PSID, want: Option<&[Seen]>) -> Result<bool, OsErro
     if unsafe { InitializeAcl(new_ptr, new_size as u32, acl_revision) } == 0 {
         return Err(last_error("init_acl"));
     }
-    for &(kind, flags, mask) in target.iter().filter(|s| s.0 == ACCESS_DENIED_ACE_TYPE) {
-        add_ours(new_ptr, acl_revision, kind, flags, mask, sid)?;
-    }
-    let allows: Vec<Seen> = target
-        .iter()
-        .copied()
-        .filter(|s| s.0 == ACCESS_ALLOWED_ACE_TYPE)
-        .collect();
-    let mut allows_added = allows.is_empty();
+    let mut allows_added = target.is_empty();
     for &ace in &keep {
         // SAFETY: an ACE inside `dacl`.
         let header = unsafe { &*(ace as *const ACE_HEADER) };
         if !allows_added && u32::from(header.AceFlags) & INHERITED_ACE != 0 {
-            for &(kind, flags, mask) in &allows {
-                add_ours(new_ptr, acl_revision, kind, flags, mask, sid)?;
-            }
+            add_grant(new_ptr, acl_revision, target, sid)?;
             allows_added = true;
         }
         // SAFETY: copies one complete ACE into an ACL with room for it.
@@ -561,52 +615,41 @@ fn edit_dacl(h: HANDLE, sid: PSID, want: Option<&[Seen]>) -> Result<bool, OsErro
         }
     }
     if !allows_added {
-        for &(kind, flags, mask) in &allows {
-            add_ours(new_ptr, acl_revision, kind, flags, mask, sid)?;
-        }
+        add_grant(new_ptr, acl_revision, target, sid)?;
     }
 
-    let mut abs = SECURITY_DESCRIPTOR::default();
-    let pabs = (&mut abs as *mut SECURITY_DESCRIPTOR).cast::<core::ffi::c_void>();
-    let keep_bits = control & (SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED);
-    // SAFETY: `abs` and `new_acl` outlive the SetKernelObjectSecurity call.
-    unsafe {
-        if InitializeSecurityDescriptor(pabs, SECURITY_DESCRIPTOR_REVISION) == 0 {
-            return Err(last_error("init_sd"));
-        }
-        if SetSecurityDescriptorDacl(pabs, 1, new_ptr, 0) == 0 {
-            return Err(last_error("set_sd_dacl"));
-        }
-        if SetSecurityDescriptorControl(pabs, SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED, keep_bits)
-            == 0
-        {
-            return Err(last_error("set_sd_control"));
-        }
-        if SetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, pabs) == 0 {
-            return Err(last_error("set_object_dacl"));
-        }
+    // SAFETY: the handle was opened with MAXIMUM_ALLOWED; the ACL lives through the call.
+    let code = unsafe {
+        SetSecurityInfo(
+            h,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            new_ptr,
+            std::ptr::null_mut(),
+        )
+    };
+    if code != ERROR_SUCCESS {
+        return Err(OsError {
+            op: "set_object_dacl",
+            code,
+        });
+    }
+    // Check what Windows installed. An inherited package grant must not survive a rewrite
+    // of a protected entry.
+    if read_grant(h, sid, want)? != target {
+        return Err(OsError::new("unexpected_package_grant"));
     }
     Ok(true)
 }
 
-fn add_ours(
-    acl: *mut ACL,
-    revision: u32,
-    kind: u32,
-    flags: u32,
-    mask: u32,
-    sid: PSID,
-) -> Result<(), OsError> {
-    // SAFETY: the ACL was sized for our ACEs.
-    let ok = unsafe {
-        if kind == ACCESS_DENIED_ACE_TYPE {
-            AddAccessDeniedAceEx(acl, revision, flags, mask, sid)
-        } else {
-            AddAccessAllowedAceEx(acl, revision, flags, mask, sid)
+fn add_grant(acl: *mut ACL, revision: u32, grant: &[Seen], sid: PSID) -> Result<(), OsError> {
+    for &(_, flags, mask) in grant {
+        // SAFETY: the ACL was sized for our ACEs.
+        if unsafe { AddAccessAllowedAceEx(acl, revision, flags, mask, sid) } == 0 {
+            return Err(last_error("add_our_ace"));
         }
-    };
-    if ok == 0 {
-        return Err(last_error("add_our_ace"));
     }
     Ok(())
 }

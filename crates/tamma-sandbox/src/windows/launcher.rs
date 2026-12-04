@@ -240,19 +240,17 @@ pub(crate) fn prepare(a: &LaunchArgs) -> Result<Prepared, OsError> {
     let sid = ContainerSid::open(&name, a.profile)?;
     // A root is marked after everything under it: marked means a complete grant.
     for root in [&run_root, &scratch] {
-        if acl::our_aces(root, sid.psid())? != plan.expect(root, true)? {
+        if !acl::grant_matches(root, sid.psid(), &plan.expect(root, true)?)? {
             acl::apply(root, sid.psid(), &plan)?;
         }
     }
-    // Zones are walked every time: git rewrites `.git`, and the walk is what keeps everything in
-    // it denied. The walk skips links and hard-linked files, so a zone top it could not mark
-    // fails closed.
+    // Git rewrites `.git`. Refresh each zone's read-only grant before starting the probe.
     for z in &zones {
         acl::mark_zone(z, sid.psid(), &plan)?;
         let is_dir = std::fs::symlink_metadata(z)
             .map_err(OsError::from)?
             .is_dir();
-        if acl::our_aces(z, sid.psid())? != plan.expect(z, is_dir)? {
+        if !acl::grant_matches(z, sid.psid(), &plan.expect(z, is_dir)?)? {
             return Err(OsError::new("zone_not_marked"));
         }
     }

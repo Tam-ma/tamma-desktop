@@ -12,8 +12,8 @@
 //!    and AppContainers can't reach loopback either.
 //! 3. Under the run's named mutex (`Local\Tamma.Sandbox.<container>`), so spawns of one run
 //!    never set up at once: grants the container SID the run and scratch folders ([`acl`] has
-//!    the exact ACEs), with write denied in the deny zones: the policy's `deny_write` (the run's
-//!    `.git`) and the folder holding the probe's copy. A root is marked last, so a marked root
+//!    the exact ACEs), with a read/execute-only grant in the deny zones: the policy's `deny_write`
+//!    (the run's `.git`) and the folder holding the probe's copy. A root is marked last, so a marked root
 //!    means a complete grant and is not walked again; the deny zones are walked on every spawn.
 //! 4. Copies the probe into that write-denied folder inside scratch, once per probe build
 //!    (`probe-<sha256>.exe`, checked before each use). The AppContainer can't read a per-user

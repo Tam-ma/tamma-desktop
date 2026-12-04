@@ -9,6 +9,7 @@
 
 #![allow(clippy::unwrap_used)]
 
+use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
@@ -20,7 +21,7 @@ use windows_sys::Win32::System::JobObjects::{
     JobObjectBasicAccountingInformation, QueryInformationJobObject,
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
 };
-use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
+use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
 use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 
 use super::ffi::{wide, wide_z};
@@ -103,7 +104,7 @@ fn system32() -> PathBuf {
     PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32")
 }
 
-/// Runs `cmd /d /s /c line` in the container with no standard handles; returns the exit code.
+/// Runs `cmd /d /s /c line` in the container and returns its exit code.
 fn cmd(sid: &ContainerSid, cwd: &Path, line: &str) -> u32 {
     let job = Job::new().unwrap();
     let (code, _) = cmd_in_job(sid, &job, cwd, line, true);
@@ -124,13 +125,19 @@ fn cmd_in_job(
         .map(|a| a.encode_utf16().collect())
         .collect();
     let command_line = winplan::command_line(&wide(program.as_os_str()), &args).unwrap();
+    let input = std::fs::File::open("NUL").unwrap();
+    let mut log = tempfile::tempfile().unwrap();
     let process = spawn::create(
         sid,
         job,
         &wide_z(program.as_os_str()).unwrap(),
         command_line,
         &wide_z(plain(cwd).as_os_str()).unwrap(),
-        [std::ptr::null_mut(); 3],
+        [
+            input.as_raw_handle(),
+            log.as_raw_handle(),
+            log.as_raw_handle(),
+        ],
     )
     .unwrap_or_else(|err| panic!("launching {program:?} in {cwd:?}: {err:?}"));
     if !wait {
@@ -143,6 +150,15 @@ fn cmd_in_job(
         unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) },
         0
     );
+    if code != 0 {
+        log.seek(SeekFrom::Start(0)).unwrap();
+        let mut output = Vec::new();
+        log.read_to_end(&mut output).unwrap();
+        eprintln!(
+            "cmd /c {line} exited {code}: {}",
+            String::from_utf8_lossy(&output)
+        );
+    }
     (Some(code), process)
 }
 
@@ -195,13 +211,10 @@ fn grants_cover_the_run_tree_but_never_links_or_hard_links_and_revoke_removes_th
         aces(&f.run.join("src").join("deep").join("a.txt")),
         vec![(ACCESS_ALLOWED_ACE_TYPE, 0, acl::ALLOW)]
     );
-    // The deny zone: deny first, then allow.
+    // The zone's package SID has read/execute only.
     assert_eq!(
         aces(&f.run.join(".git")),
-        vec![
-            (ACCESS_DENIED_ACE_TYPE, 0, acl::DENY),
-            (ACCESS_ALLOWED_ACE_TYPE, 0, acl::ALLOW)
-        ]
+        vec![(ACCESS_ALLOWED_ACE_TYPE, 0, acl::ALLOW_READ_ONLY)]
     );
     // The junction's target and the hard-linked file are outside the run: untouched.
     assert!(aces(&f.outside).is_empty());
@@ -215,10 +228,13 @@ fn grants_cover_the_run_tree_but_never_links_or_hard_links_and_revoke_removes_th
 
     // A file the container makes inherits the grant; revoking removes that too.
     assert_eq!(cmd(&sid, &f.run, "echo made>made.txt"), 0);
-    assert_eq!(
-        aces(&f.run.join("made.txt")),
-        vec![(ACCESS_ALLOWED_ACE_TYPE, INHERITED_ACE, acl::ALLOW)]
-    );
+    // Windows can copy a parent ACE into the new DACL without retaining the inheritance
+    // marker. The resulting access mask is what matters here.
+    let mut made = aces(&f.run.join("made.txt"));
+    for (_, flags, _) in &mut made {
+        *flags &= !INHERITED_ACE;
+    }
+    assert_eq!(made, vec![(ACCESS_ALLOWED_ACE_TYPE, 0, acl::ALLOW)]);
     acl::revoke(&f.run, sid.psid()).unwrap();
     for p in [
         f.run.clone(),
@@ -243,7 +259,7 @@ fn the_container_writes_only_its_run_and_cannot_touch_a_deny_zone() {
         .unwrap()
         .contains("inside"));
     // Ordinary files can be deleted (DELETE comes from the file's own ACE).
-    assert_eq!(cmd(&sid, &f.run, "del ok.txt"), 0);
+    assert_eq!(cmd(&sid, &f.run, r"del /q .\ok.txt"), 0);
     assert!(!f.run.join("ok.txt").exists());
 
     // `run` is `<home>\.tamma\worktrees\run-1`; `outside` is `<home>\other-project`.
@@ -286,13 +302,13 @@ fn a_git_folder_stays_read_only_inside_and_folders_holding_one_stay_put() {
     acl::apply(&f.run, sid.psid(), &zones).unwrap();
     let aces = |p: &Path| acl::our_aces(p, sid.psid()).unwrap();
 
-    // Everything in the zone is denied, not only its top.
-    let deny_dir = (ACCESS_DENIED_ACE_TYPE, DIR, acl::DENY);
-    assert_eq!(aces(&git)[0], deny_dir);
-    assert_eq!(aces(&git.join("objects").join("ab"))[0], deny_dir);
+    // The read-only grant covers the entire zone.
+    let read_only_dir = vec![(ACCESS_ALLOWED_ACE_TYPE, DIR, acl::ALLOW_READ_ONLY)];
+    assert_eq!(aces(&git), read_only_dir);
+    assert_eq!(aces(&git.join("objects").join("ab")), read_only_dir);
     assert_eq!(
-        aces(&git.join("objects").join("ab").join("cd"))[0],
-        (ACCESS_DENIED_ACE_TYPE, 0, acl::DENY)
+        aces(&git.join("objects").join("ab").join("cd")),
+        vec![(ACCESS_ALLOWED_ACE_TYPE, 0, acl::ALLOW_READ_ONLY)]
     );
     assert_eq!(aces(&f.run.join("pkg")), pinned());
 
@@ -323,29 +339,39 @@ fn a_git_folder_stays_read_only_inside_and_folders_holding_one_stay_put() {
 }
 
 #[test]
-fn a_non_tamma_allow_before_our_deny_is_reordered() {
+fn a_non_tamma_allow_does_not_restore_write_access_to_a_zone() {
     let f = fixture();
     let git = f.run.join(".git");
     std::fs::write(&git, "gitdir: elsewhere").unwrap();
     let Some(sid) = sid_for(&f) else { return };
     let zones = plan(&f.run, std::slice::from_ref(&git));
     acl::apply(&f.run, sid.psid(), &zones).unwrap();
-    // An explicit allow for everyone, put first by someone else.
+    // Even a normal-user write grant doesn't give the AppContainer package write access.
     let out = std::process::Command::new(system32().join("icacls.exe"))
         .arg(plain(&git))
-        .args(["/grant", "*S-1-1-0:(R)"])
+        .args(["/grant", "*S-1-1-0:(M)"])
         .output()
         .unwrap();
     assert!(out.status.success());
-    let changed = acl::mark_zone(&git, sid.psid(), &zones).unwrap().changed;
-    // Either it was already after our deny, or the walk put our deny first again.
-    assert!(changed <= 1);
+    acl::mark_zone(&git, sid.psid(), &zones).unwrap();
     assert_eq!(
         acl::our_aces(&git, sid.psid()).unwrap(),
         zones.expect(&git, false).unwrap()
     );
     let _ = cmd(&sid, &f.run, "echo x>>.git");
     assert_eq!(std::fs::read_to_string(&git).unwrap(), "gitdir: elsewhere");
+    // An allow for all packages can grant write access on the package side. Stop before
+    // spawning and preserve the foreign ACE, rather than rewriting someone else's grant.
+    let out = std::process::Command::new(system32().join("icacls.exe"))
+        .arg(plain(&git))
+        .args(["/grant", "*S-1-15-2-1:(M)"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        acl::mark_zone(&git, sid.psid(), &zones).unwrap_err().op,
+        "conflicting_package_grant"
+    );
     acl::revoke(&f.run, sid.psid()).unwrap();
 }
 
