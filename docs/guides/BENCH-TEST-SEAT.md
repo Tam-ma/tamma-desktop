@@ -1,10 +1,11 @@
 # Benchmark test seat
 
 A benchmark kit signs in with its own **test seat**, never with a borrowed
-copy of someone's seat. The platform owner makes the test seat on the identity
-portal, picks its plan (`paid` for setup 2, `free` for setup 3) and gives the
-kit a one-time enrollment code. The portal's side is in tamma-desktop-web
-`docs/TEST-SEATS.md`.
+copy of someone's seat. Test seats can be created and managed directly from
+GitHub Actions in `Tam-ma/tamma-desktop-web` using the **Make test seat** and
+**Manage test seat** workflows (no browser click required), or from the
+identity portal's `/admin` page. Pick `paid` for setup 2 or `free` for setup 3.
+The portal's side is in `Tam-ma/tamma-desktop-web` `docs/TEST-SEATS.md`.
 
 ## What the kit stores
 
@@ -16,18 +17,54 @@ All in the bench data folder (`--home`), made by the daemon:
 | `<home>/brain/device.key` | the Ed25519 private key, made on this machine | 0600 |
 | `<home>/brain/session.dat` | seat token and refresh value | 0600 |
 
-The enrollment code is written nowhere. Once used, it is worthless.
+The daemon never writes the enrollment code to `<home>`. Delete the temporary
+local code file once enrollment succeeds; a used code is worthless.
 
-## Steps
+## Create a test seat (GitHub Actions)
+
+Generate a one-time `tse_` enrollment code locally on the bench machine (32
+random bytes encoded as 43 base64url characters, stored in a `0600` file) and
+compute its lowercase 64-character hex SHA-256 digest without printing the
+code. Only the SHA-256 digest is sent to GitHub — the plaintext code never
+leaves the bench machine.
+
+```sh
+# 1. Generate a tse_<43 base64url chars> code into a 0600 file and capture only its SHA-256 hex:
+umask 077
+CODE_SHA256=$(node -e '
+  const { randomBytes, createHash } = require("node:crypto");
+  const { writeFileSync } = require("node:fs");
+  const code = "tse_" + randomBytes(32).toString("base64url");
+  writeFileSync("enrollment-code.txt", code, { mode: 0o600 });
+  process.stdout.write(createHash("sha256").update(code, "utf8").digest("hex"));
+')
+
+# 2. Dispatch "Make test seat" against main (production environment):
+gh workflow run "Make test seat" \
+  --repo Tam-ma/tamma-desktop-web \
+  --ref main \
+  -f label="bench-mac-1" \
+  -f plan=paid \
+  -f code_sha256="$CODE_SHA256"
+```
+
+Use `-f plan=paid` for setup 2 or `-f plan=free` for setup 3. Wait for the
+workflow run to succeed — its job log and step summary print `account_id`,
+`seat_id`, `plan`, and `expires_at_ms`. The enrollment code expires after 15
+minutes and can be used only once. Keep `account_id` (`acct_...`) if you need
+to change the seat's plan or revoke it later.
+
+## Enroll the bench machine
 
 ```sh
 HOME_DIR=/path/to/bench-home        # new or empty
 tamma --home "$HOME_DIR" unattended init
 tamma --home "$HOME_DIR" unattended brain-configure --tamma-ai on   # setup 2 (paid)
 tamma --home "$HOME_DIR" unattended workflow-consent
-# The code from the owner, through a file or stdin. Never as an argument or env variable.
-tamma --home "$HOME_DIR" unattended enroll --code-file /path/to/code --label "bench setup 2"
-#   or: ... unattended enroll --code-stdin < /path/to/code
+# Pass the code through a file or stdin. Never as an argument or env variable.
+tamma --home "$HOME_DIR" unattended enroll --code-file enrollment-code.txt --label "bench setup 2"
+#   or: ... unattended enroll --code-stdin < enrollment-code.txt
+rm -f enrollment-code.txt
 ```
 
 `enroll` prints `signed_in`, `test_seat: true`, `seat_tier`,
@@ -39,23 +76,56 @@ true, `email` null, `seat_refreshable` true, and the expected `seat_tier`.
 
 Remove `TAMMA_BORROWED_SEAT` from the kit. With it set, `enroll` is refused.
 
+## Manage or revoke a test seat (GitHub Actions)
+
+Use the **Manage test seat** workflow (`.github/workflows/manage-test-seat.yml`
+in `Tam-ma/tamma-desktop-web`, `main` / `production`) to change an existing
+seat's plan or revoke it permanently:
+
+```sh
+# Change plan (free | paid):
+gh workflow run "Manage test seat" \
+  --repo Tam-ma/tamma-desktop-web \
+  --ref main \
+  -f action=set-plan \
+  -f account_id="acct_..." \
+  -f plan=free
+
+# Revoke for good (revokes D1 devices/codes/sessions and erases the seat in tamma-brain):
+gh workflow run "Manage test seat" \
+  --repo Tam-ma/tamma-desktop-web \
+  --ref main \
+  -f action=revoke \
+  -f account_id="acct_..."
+```
+
+## Alternative: identity portal (`/admin`)
+
+Platform admins (members of `ADMIN_EMAILS`; admin list membership is enough,
+with no fresh sign-in step) can also create seats, change plans, issue a fresh
+enrollment code for an existing seat, list seats, or revoke them from `/admin`
+→ **Test seats** (or the `/api/v1/admin/test-seats` endpoints).
+
 ## Exit codes
 
 - `0` signed in.
 - `4` the code is malformed, unknown, used, expired or its seat is revoked.
-  Ask the owner for a new code.
+  Generate a new code and run **Make test seat** again, or get a fresh code
+  from `/admin`.
 - `2` the code was given on the command line. It is not echoed.
 - `9` not an unattended data folder, or setup is closed.
 - `13` the identity portal could not be reached.
 
 ## How it works
 
+- With the **Make test seat** workflow, the `tse_` code is generated on the
+  bench machine and only its SHA-256 hex digest is registered in production D1.
 - The daemon makes the device key pair locally. Enrolment sends the public key
   and a proof signed with the private key over the code. The portal binds the
   seat to that key.
 - Each refresh sends a fresh proof. Without one the portal refuses a test
   seat's refresh. Refreshes are limited to one every 10 seconds.
 - A test seat keeps one device. Enrolling again elsewhere revokes this one.
-- When the owner revokes the seat, the next refresh and every Brain call fail.
-  Make a new seat and enroll again.
+- When the seat is revoked, the next refresh and every Brain call fail. Make a
+  new seat and enroll again.
 - Agents cannot call `brain.auth.enroll_test_seat`. Only the CLI or Desktop can.
