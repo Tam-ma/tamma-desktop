@@ -2747,6 +2747,7 @@ mod tests {
                 reviewers: 0,
                 subject: None,
                 refs: Default::default(),
+                settle: None,
             }),
             review_of: None,
         });
