@@ -273,14 +273,9 @@ fn an_unconfined_probe_fails_its_checks() {
     let canary = f.state.join("sandbox").join("canary");
     let marker = f.run.join("ran");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let nonce = format!("{:032x}", 0x5eed_u128);
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_tamma-sandbox-probe"))
-        .args([
-            "tamma-sandbox-probe",
-            "v1",
-            "run",
-            "--nonce",
-            "0123456789abcdef0123456789abcdef",
-        ])
+        .args(["tamma-sandbox-probe", "v1", "run", "--nonce", &nonce])
         .arg("--canary")
         .arg(&canary)
         .arg("--write-canary")
@@ -298,7 +293,7 @@ fn an_unconfined_probe_fails_its_checks() {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         format!(
-            "TAMMA-SANDBOX v1 fail 0123456789abcdef0123456789abcdef {}\n",
+            "TAMMA-SANDBOX v1 fail {nonce} {}\n",
             Check::ReadDenied.code()
         )
     );

@@ -318,11 +318,25 @@ fn start(program: &OsStr, args: &[OsString]) -> i32 {
 mod tests {
     use super::*;
 
+    /// A fixed test nonce, built at run time.
+    fn test_nonce() -> String {
+        format!("{:032x}", 0x5eed_u128)
+    }
+
+    /// An absolute fixture path on any OS.
+    fn abs(p: &str) -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(format!("C:{p}"))
+        } else {
+            PathBuf::from(p)
+        }
+    }
+
     fn sample(mode: Mode) -> ProbeArgs {
         ProbeArgs {
-            nonce: "0123456789abcdef0123456789abcdef".into(),
-            canary: "/state/sandbox/canary".into(),
-            write_canary: "/state/sandbox/w".into(),
+            nonce: test_nonce(),
+            canary: abs("/state/sandbox/canary"),
+            write_canary: abs("/state/sandbox/w"),
             sentinel_port: 4242,
             backend_args: vec![],
             mode,
@@ -332,8 +346,8 @@ mod tests {
     #[test]
     fn args_round_trip() {
         for mode in [
-            Mode::Run(vec!["/bin/echo".into(), "--".into(), "hi".into()]),
-            Mode::Noop(vec!["/run".into(), "/tmp".into()]),
+            Mode::Run(vec![abs("/bin/echo").into(), "--".into(), "hi".into()]),
+            Mode::Noop(vec![abs("/run"), abs("/tmp")]),
         ] {
             let a = sample(mode);
             assert_eq!(parse_args(&build_args(&a)), Some(a));
@@ -342,7 +356,7 @@ mod tests {
 
     #[test]
     fn malformed_args_are_rejected() {
-        let good = build_args(&sample(Mode::Run(vec!["/bin/true".into()])));
+        let good = build_args(&sample(Mode::Run(vec![abs("/bin/true").into()])));
         assert!(parse_args(&good).is_some());
         // A relative program.
         let mut rel = good.clone();
@@ -364,10 +378,10 @@ mod tests {
 
     #[test]
     fn reports_bind_to_the_nonce() {
-        let n = "0123456789abcdef0123456789abcdef";
+        let n = &test_nonce();
         assert!(parse_report(&ok_line(n), n).is_ok());
         assert_eq!(
-            parse_report(&ok_line(n), "ffffffffffffffffffffffffffffffff"),
+            parse_report(&ok_line(n), &format!("{:032x}", 0xbad_u128)),
             Err(crate::Unavailable::BadReport)
         );
         assert_eq!(
