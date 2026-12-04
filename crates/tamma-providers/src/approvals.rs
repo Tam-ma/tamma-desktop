@@ -93,6 +93,10 @@ pub struct ReadPolicy {
     /// and the change under review, as full ids (a short id could be a ref someone made).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revisions: Vec<String>,
+    /// Anchor (PID + start time recorded at spawn) for this run's agent process, used to verify
+    /// that a loopback listener belongs to this run rather than another run or a reused PID.
+    #[serde(skip)]
+    pub agent_anchor: Option<crate::run_ports::ProcessAnchor>,
     /// Canonical dependency directories in the original checkout that this worktree links to
     /// read-only (e.g., `<project_root>/node_modules` or `<project_root>/.venv`). Allows
     /// confirmed test commands to invoke dependency binaries through the link (`test.run` 30)
@@ -1362,9 +1366,10 @@ impl ReadPolicy {
             ctx = ctx.with_xdg_config_home(xdg);
         }
         if crate::run_ports::mentions_loopback(command) {
-            ctx = ctx.with_run_listeners(crate::run_ports::listening_targets(
+            ctx = ctx.with_run_listeners(crate::run_ports::listening_targets_for_anchor(
                 root,
                 scratch.as_deref(),
+                self.agent_anchor,
             ));
         }
         if command.contains("curl") || command.contains("wget") {

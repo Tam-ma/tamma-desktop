@@ -79,6 +79,10 @@ pub(crate) trait PeerProcess: Send {
     fn kill(&mut self);
     /// Waits up to `timeout` for exit; `true` when the peer has exited.
     fn wait_for(&mut self, timeout: Duration) -> bool;
+    /// OS process ID of the peer when backed by a child process.
+    fn pid(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// A running peer: writable stdin, a channel of stdout lines (disconnect = EOF), process control
@@ -130,6 +134,10 @@ impl Peer {
         self.stdin.is_some()
     }
 
+    fn pid(&self) -> Option<u32> {
+        self.process.pid()
+    }
+
     fn take_stderr(&mut self) -> String {
         self.stderr
             .take()
@@ -147,6 +155,10 @@ impl PeerProcess for ChildProcess {
     fn kill(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+    }
+
+    fn pid(&self) -> Option<u32> {
+        Some(self.0.id())
     }
 
     fn wait_for(&mut self, timeout: Duration) -> bool {
@@ -1498,6 +1510,9 @@ impl ProviderDriver for ClaudeDriver {
             Ok(p) => p,
             Err(e) => return fail(e),
         };
+        if let Some(pid) = peer.pid() {
+            exec.record_agent_pid(pid);
+        }
         let result = drive_session_restricted(
             peer,
             Self::wire(launch.transport),
