@@ -105,6 +105,7 @@ fn request() -> AgentRequest {
         round: 0,
         role_prompt: None,
         may_ask_person: true,
+        env_facts: None,
     }
 }
 

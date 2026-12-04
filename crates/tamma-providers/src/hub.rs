@@ -973,6 +973,9 @@ struct EpisodeInput<'a> {
     /// When the current account ran out, offer the next one instead of switching
     /// ([`QuotaSwitch::Offer`]).
     offer_switch: bool,
+    /// A strict pin ([`TurnSpec::strict_pin`] with a model): the one-entry pinned chain is
+    /// authoritative; no other chain or role policy adds to it or filters it.
+    strict: bool,
 }
 
 struct StateOracle<'a> {
@@ -1592,13 +1595,15 @@ impl HubState {
         fallback: Option<&ProviderChain>,
         review_authors: &[String],
         review_author_models: &[String],
+        strict: bool,
     ) -> Result<ProviderChain, HubError> {
-        let mut chain = self
-            .chains
-            .resolve(request)
-            .or(fallback)
-            .cloned()
-            .ok_or_else(no_ready_provider)?;
+        // A strict pin's one-entry chain is the whole chain: no role's chain replaces it.
+        let resolved = if strict {
+            fallback
+        } else {
+            self.chains.resolve(request).or(fallback)
+        };
+        let mut chain = resolved.cloned().ok_or_else(no_ready_provider)?;
         for entry in &mut chain.entries {
             if entry.model.is_empty() {
                 if let Some(model) = self
@@ -1682,6 +1687,7 @@ impl HubState {
             inp.fallback,
             inp.review_authors,
             inp.review_author_models,
+            inp.strict,
         )?;
         // A pinned turn runs on its model first; the configured order follows it as fallback.
         let manual = match inp.pin {
@@ -1743,7 +1749,19 @@ impl HubState {
             excluded: inp.budget_excluded,
             unenforcing: inp.unenforcing,
         };
-        let plain = evaluate(&self.chains, &chain, inp.request, &oracle, None);
+        // A strict pin is not filtered by any role's policy: the pinned entry is the turn.
+        let unscoped;
+        let eval_request = if inp.strict {
+            unscoped = RoutingRequest {
+                role: None,
+                task_type: None,
+                ..inp.request.clone()
+            };
+            &unscoped
+        } else {
+            inp.request
+        };
+        let plain = evaluate(&self.chains, &chain, eval_request, &oracle, None);
         let policy = &chain.policy;
         let auto = matches!(
             policy.mode,
@@ -2026,7 +2044,8 @@ impl HubState {
                 manual_model: false,
                 suspended: None,
             });
-        if let Some((_, model)) = inp.manual {
+        // An explicit model (a manual switch or a pin) is kept: model sizing leaves it alone.
+        if let Some((_, model)) = manual {
             route.manual_model = model.is_some();
         } else if route.request != *inp.request || matches!(outcome, Outcome::Switched(_)) {
             route.manual_model = false;
@@ -2649,6 +2668,19 @@ impl ProviderHub {
         self.clock.now_ms()
     }
 
+    /// Whether `project_id` has passed its monthly spend limit (B11): a paid action then
+    /// becomes `spend.over_limit`, which always asks.
+    pub fn project_spend_over_limit(&self, project_id: Option<&str>) -> bool {
+        let Some(project) = project_id.filter(|p| !p.is_empty()) else {
+            return false;
+        };
+        let now = self.now();
+        self.lock()
+            .state
+            .cost
+            .project_month_over_limit(project, now)
+    }
+
     /// API list prices (USD per million tokens) of the models an account lists and of its
     /// default model, keyed by the model id as the account names it. Resolved through the same
     /// price table and aliases as every turn's equivalent cost; a model without a price is
@@ -3051,6 +3083,15 @@ impl ProviderHub {
         }
         let mut registry = inner.state.registry.clone();
         let ambient = self.ambient_vars();
+        // The program set when adding an account passes the same check as one chosen later.
+        self.check_chosen_binary(
+            instance_spec
+                .config
+                .as_ref()
+                .and_then(|c| c.get("binary"))
+                .and_then(Value::as_str),
+            &ambient,
+        )?;
         let folders = crate::account_folder::AccountFolders {
             layout: &self.layout,
             ambient: &ambient,
@@ -4397,6 +4438,7 @@ impl ProviderHub {
                 unenforcing: None,
                 pin: None,
                 offer_switch: false,
+                strict: false,
             };
             let Ok(e) = inner.state.episode(now, &inp) else {
                 continue;
@@ -5324,6 +5366,7 @@ impl ProviderHub {
             unenforcing: None,
             pin: None,
             offer_switch: false,
+            strict: false,
         };
         // Dry run first: the switch happens only when routing still moves to the offered account.
         let mut copy: HubState = serde_json::from_slice(&serde_json::to_vec(&inner.state)?)?;
@@ -5382,6 +5425,7 @@ impl ProviderHub {
                 unenforcing: None,
                 pin: None,
                 offer_switch: false,
+                strict: false,
             },
         )?;
         let mut v = e.view();
@@ -5465,6 +5509,7 @@ impl ProviderHub {
                 unenforcing: None,
                 pin: None,
                 offer_switch: false,
+                strict: false,
             },
         )?;
         inner.pending_model_hints.remove(&wf);
@@ -5618,8 +5663,10 @@ impl ProviderHub {
         };
         let unenforcing = self.restriction_gate(&spec, &req, fallback.as_ref())?;
         let offer = self.offers_switch(&spec);
-        // A fast decision's model sizing never swaps a reviewer back onto the author's model.
-        let hint = if is_review(&spec) {
+        let strict = spec.strict_pin && spec.model.is_some();
+        // A fast decision's model sizing never swaps a reviewer back onto the author's model,
+        // nor a pinned turn off the model it was pinned to.
+        let hint = if is_review(&spec) || spec.strict_pin || spec.model.is_some() {
             None
         } else {
             self.model_hint(&spec.workflow_id, &req, &task, false)
@@ -5639,6 +5686,7 @@ impl ProviderHub {
                     fallback.as_ref(),
                     &spec.review_authors,
                     &spec.review_author_models,
+                    strict,
                 )
                 .map_or(1, |c| c.entries.len() + 2)
         };
@@ -5671,6 +5719,7 @@ impl ProviderHub {
                             unenforcing: unenforcing.as_ref(),
                             pin: $pin,
                             offer_switch: offer,
+                            strict,
                         }
                     };
                 }
@@ -5811,6 +5860,14 @@ impl ProviderHub {
                     }
                 };
                 ctx.cwd = cwd.clone();
+                // A4: the run's scratch folder is the agent's temporary folder, so its temp
+                // files stay in the run's data; the real `/tmp` stays outside the run.
+                if let Some(dir) = spec.approval_policy.scratch_dir.as_deref().filter(|d| {
+                    d.is_absolute()
+                        && std::fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_dir())
+                }) {
+                    ctx.env = ctx.env.with_scratch_dir(dir);
+                }
                 let driver = self.factory.driver(&inst);
                 let caps = driver.capabilities(&ctx);
                 if !caps.satisfies(spec.allowed_tools.as_deref(), spec.max_turns) {
@@ -6077,6 +6134,7 @@ impl ProviderHub {
                 };
                 HubError::invalid(e.message).with_data(json!({ "reason": reason }))
             })?;
+        let strict = spec.strict_pin && spec.model.is_some();
         let (instances, candidate_ids) = {
             let inner = self.lock();
             let candidate_ids: Vec<String> = inner
@@ -6086,18 +6144,20 @@ impl ProviderHub {
                     fallback,
                     &spec.review_authors,
                     &spec.review_author_models,
+                    strict,
                 )
                 .map(|c| {
                     let studio_policy = req
                         .role
                         .as_ref()
+                        .filter(|_| !strict)
                         .and_then(|role| inner.state.chains.chains.get(&format!("desktop-{role}")))
                         .and_then(|ch| ch.policy.role_models.as_ref());
                     c.entries
                         .into_iter()
                         .filter(|e| {
-                            let role_ok =
-                                [&req.role, &req.task_type]
+                            let role_ok = strict
+                                || [&req.role, &req.task_type]
                                     .into_iter()
                                     .flatten()
                                     .all(|role| {
@@ -7353,6 +7413,33 @@ impl ProviderHub {
         }))
     }
 
+    /// The one check for a program set by path, when an account is added and when it is
+    /// edited ([`crate::detect::resolve_chosen_program`]): a local absolute path to a program
+    /// Tamma can start, outside Tamma's folder and its worktrees. A plain name (`claude`) is
+    /// looked up when it runs.
+    fn check_chosen_binary(
+        &self,
+        binary: Option<&str>,
+        ambient: &[(String, String)],
+    ) -> Result<(), HubError> {
+        let Some(path) = binary.map(str::trim).filter(|b| !b.is_empty()) else {
+            return Ok(());
+        };
+        if tamma_core::tool_path::is_bare_program_name(path) {
+            return Ok(());
+        }
+        let mut excluded = tamma_core::tool_path::excluded_roots();
+        let root = self.layout.root();
+        excluded.push(root.to_path_buf());
+        // `<Tamma's folder>/providers`: the whole of Tamma's folder (worktrees included).
+        if root.file_name().is_some_and(|n| n == "providers") {
+            excluded.extend(root.parent().map(std::path::Path::to_path_buf));
+        }
+        crate::detect::resolve_chosen_program(path, ambient, cfg!(windows), &excluded)
+            .map(|_| ())
+            .map_err(|e| HubError::invalid(e.message(cfg!(windows))))
+    }
+
     /// `provider.account.update`: edits mutable instance settings (`display_name`, `enabled`,
     /// `accent_color`, `binary`, `models`) with CAS on `expected_generation`.
     pub fn update(&self, mut spec: InstanceUpdateSpec) -> Result<Value, HubError> {
@@ -7372,6 +7459,8 @@ impl ProviderHub {
         let previous_binary = old.config.get("binary").cloned();
         let changing_folder = spec.account_home.is_some();
         let ambient = self.ambient_vars();
+        // A program chosen by hand passes the same checks as one found by name.
+        self.check_chosen_binary(spec.binary.as_deref(), &ambient)?;
         let folders = crate::account_folder::AccountFolders {
             layout: &self.layout,
             ambient: &ambient,
@@ -7712,7 +7801,9 @@ impl ProviderHub {
                 })
                 .ok_or_else(|| {
                     let name = candidates.first().copied().unwrap_or("CLI");
-                    HubError::not_found(format!("`{name}` was not found on PATH"))
+                    HubError::not_found(format!(
+                        "`{name}` was not found in any of the folders Tamma looked in"
+                    ))
                 })?
         };
         // A separate account on agy 1.5.22+ never signs in from a terminal (that would use this
@@ -8390,6 +8481,13 @@ mod own_sign_in_tests {
         std::fs::create_dir_all(home.join(".ssh")).unwrap();
         std::fs::create_dir_all(home.join(".gemini/config")).unwrap();
         std::os::unix::fs::symlink(home.join(".ssh"), home.join(".gemini/config/skills")).unwrap();
+        // The program set when adding the account must be one Tamma can start.
+        std::fs::write(home.join("agy"), b"").unwrap();
+        std::fs::set_permissions(
+            home.join("agy"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
         let mut config = HubConfig::new(home.join(".tamma/providers"));
         config.ambient = AmbientEnv::Fixed(vec![("HOME".into(), home.display().to_string())]);
         let hub = Arc::new(

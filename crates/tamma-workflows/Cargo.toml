@@ -30,8 +30,15 @@ uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["fs"] }
+rustix = { version = "1", features = ["fs"] }
+
+[features]
+# Test harnesses only; never enabled by the daemon or Desktop.
+test-fixtures = []
 
 [dev-dependencies]
+# The crate's own integration tests use its test fixtures.
+tamma-workflows = { path = ".", features = ["test-fixtures"] }
 tamma-connectors = { workspace = true, features = ["test-fixtures"] }
 tamma-computer-use = { workspace = true, features = ["test-fixtures"] }
 tamma-decide = { workspace = true, features = ["test-fixtures"] }

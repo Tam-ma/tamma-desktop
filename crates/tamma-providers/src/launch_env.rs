@@ -358,6 +358,20 @@ impl LaunchEnv {
         self
     }
 
+    /// Points the agent's temporary folder at the run's own scratch folder: `TMPDIR`, `TMP` and
+    /// `TEMP` on every platform, so each name the shell check reads as the scratch folder really
+    /// is it. The launcher owns these names, so an account's variables never replace them.
+    pub fn with_scratch_dir(mut self, dir: &std::path::Path) -> Self {
+        let value = dir.to_string_lossy().into_owned();
+        for name in ["TMPDIR", "TMP", "TEMP"] {
+            self.vars
+                .retain(|existing, _| !existing.eq_ignore_ascii_case(name));
+            self.vars.insert(name.to_owned(), value.clone());
+            self.owned.insert(name.to_owned());
+        }
+        self
+    }
+
     /// The same environment with every secret removed: the explicit credential, the account's
     /// secret variables, and any other name in `names` (case-insensitive).
     pub fn without_secrets<'a>(mut self, names: impl IntoIterator<Item = &'a String>) -> Self {
@@ -406,6 +420,19 @@ impl LaunchEnv {
                 // Normalize the key so a mixed-case duplicate cannot shadow the canonical one.
                 vars.insert(ku, v);
             }
+        }
+        // A program npm installed in a Node version manager's folder runs with that Node.
+        let program = instance
+            .config
+            .get("binary")
+            .and_then(serde_json::Value::as_str);
+        if let (Some(program), Some(path)) = (program, vars.get("PATH")) {
+            let path = tamma_core::tool_path::with_own_node_first(
+                path,
+                std::path::Path::new(program),
+                &tamma_core::tool_path::excluded_roots(),
+            );
+            vars.insert("PATH".into(), path);
         }
         if instance.account_home == crate::registry::AccountHome::Isolated {
             let p = |path: &std::path::Path| path.to_string_lossy().into_owned();
@@ -518,6 +545,25 @@ mod tests {
         .collect()
     }
 
+    /// A4: the shell check reads `$TMPDIR`, `$TMP` and `$TEMP` as the run's scratch folder,
+    /// so the launcher sets all three on every platform, over any inherited value.
+    #[test]
+    fn the_scratch_folder_is_every_temp_name() {
+        let mut vars = BTreeMap::new();
+        vars.insert("TMP".to_owned(), "/etc".to_owned());
+        vars.insert("temp".to_owned(), "/etc".to_owned());
+        let env = LaunchEnv {
+            vars,
+            secret_keys: Vec::new(),
+            owned: Default::default(),
+        }
+        .with_scratch_dir(std::path::Path::new("/run/scratch/r1"));
+        for name in ["TMPDIR", "TMP", "TEMP"] {
+            assert_eq!(env.get(name), Some("/run/scratch/r1"), "{name}");
+        }
+        assert!(!env.vars().contains_key("temp"));
+    }
+
     /// A turn runs in a worktree: a relative PATH entry (`.`, `bin`, `node_modules/.bin`)
     /// would find a program an agent put there. Such entries never reach the child.
     #[cfg(unix)]
@@ -539,13 +585,23 @@ mod tests {
             .clone();
         let id = ProviderInstanceId::parse("claude-work").unwrap();
         let profile = layout.ensure(&id, &inst.driver).unwrap();
+        // Only folders that are there are kept.
+        let tools = tempfile::tempdir().unwrap();
+        let local_bin = tools.path().join(".local/bin");
+        let app_bin = tools.path().join("app/node_modules/.bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::create_dir_all(&app_bin).unwrap();
         let ambient = vec![(
             "PATH".to_owned(),
-            ".:bin:node_modules/.bin:/home/dev/app/node_modules/.bin:/home/dev/.local/bin:/usr/bin"
-                .to_owned(),
+            format!(
+                ".:bin:node_modules/.bin:{}:{}:/usr/bin",
+                app_bin.display(),
+                local_bin.display()
+            ),
         )];
         let env = LaunchEnv::build(&inst, &profile, &ambient, None);
-        assert_eq!(env.get("PATH"), Some("/home/dev/.local/bin:/usr/bin"));
+        let want = format!("{}:/usr/bin", local_bin.display());
+        assert_eq!(env.get("PATH"), Some(want.as_str()));
     }
 
     #[test]

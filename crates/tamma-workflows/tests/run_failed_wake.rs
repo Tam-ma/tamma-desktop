@@ -184,6 +184,7 @@ fn start_call(test_command: bool) -> ChatReply {
         args["test_command"] = json!(["true"]);
     }
     ChatReply {
+        model: None,
         text: "Starting it again with the cause fixed.".into(),
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),
@@ -309,7 +310,22 @@ fn a_restarted_run_keeps_the_persons_request() {
     let out = wf.orc_wake("proj", &wake).unwrap();
     let result = &out["tool_results"][0];
     assert_eq!(result["status"], "approval_required", "{out}");
-    assert_eq!(result["proposal"]["input"]["original_request"], request);
+    assert!(
+        result.get("proposal").is_none(),
+        "orc_wake must not return proposal bodies: {result}"
+    );
+    let stored_body: Value = serde_json::from_str(
+        &rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite"))
+            .unwrap()
+            .query_row(
+                "SELECT body FROM orc_messages WHERE message_id = ?1",
+                [result["proposal_id"].as_str().unwrap()],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stored_body["input"]["original_request"], request);
 
     // Started again directly (a flow that needs nothing new), the run itself carries it, and
     // its completion check reads it as the request to compare the result with.
@@ -323,6 +339,7 @@ fn a_restarted_run_keeps_the_persons_request() {
         triggers(&h).last().unwrap().0.clone()
     };
     h.chat.push(ChatReply {
+        model: None,
         text: "Triaging it first.".into(),
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),
