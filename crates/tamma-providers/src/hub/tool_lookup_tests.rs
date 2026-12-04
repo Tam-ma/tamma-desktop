@@ -54,7 +54,7 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn claude_with_its_own_config_folder_works_without_dot_claude() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in(tamma_core::tool_path::neutral_temp_root().unwrap()).unwrap();
     let home = temp.path().canonicalize().unwrap();
     // Claude Code's own installer location, with launchd's bare PATH.
     fake_claude(&home.join(".local/bin"));
@@ -97,7 +97,7 @@ fn claude_with_its_own_config_folder_works_without_dot_claude() {
 
 #[test]
 fn a_tool_not_found_says_where_tamma_looked() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in(tamma_core::tool_path::neutral_temp_root().unwrap()).unwrap();
     let home = temp.path().canonicalize().unwrap();
     let hub = hub_with_home(&home, "/usr/bin:/bin");
     let missing = hub
@@ -118,4 +118,97 @@ fn a_tool_not_found_says_where_tamma_looked() {
         .as_str()
         .unwrap()
         .contains("not found"));
+}
+
+/// "Choose the file…" saves only a program Tamma could also have found: absolute, and one it
+/// can start. The choice is kept in Tamma's own account list, never in a project.
+#[test]
+fn a_chosen_file_is_checked_like_one_found_by_name() {
+    let temp = tempfile::tempdir_in(tamma_core::tool_path::neutral_temp_root().unwrap()).unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let hub = hub_with_home(&home, "/usr/bin:/bin");
+    hub.register(
+        serde_json::from_value(json!({"instance_id": "claude", "driver": "claude"})).unwrap(),
+    )
+    .unwrap();
+    let update = |binary: &str| {
+        hub.update(
+            serde_json::from_value(json!({"instance_id": "claude", "binary": binary})).unwrap(),
+        )
+    };
+    let not_runnable = home.join("notes.txt");
+    std::fs::write(&not_runnable, "not a program").unwrap();
+    for bad in [
+        not_runnable.display().to_string(),
+        home.join("missing/claude").display().to_string(),
+        "bin/claude".to_owned(),
+    ] {
+        assert!(update(&bad).is_err(), "{bad}");
+    }
+    // A program elsewhere, and a name to look up, are kept.
+    let chosen = fake_claude(&home.join("odd place"));
+    update(&chosen.display().to_string()).unwrap();
+    update("claude").unwrap();
+    // An empty value clears the choice.
+    update("").unwrap();
+}
+
+/// Adding an account checks its program the same way as choosing one later: never a
+/// PowerShell script, a relative path, a network share, a drive-relative path, or a program in
+/// Tamma's own folder (`~/.tamma`, its worktrees), even by a link.
+#[test]
+fn adding_an_account_checks_its_program_like_choosing_one() {
+    let temp = tempfile::tempdir_in(tamma_core::tool_path::neutral_temp_root().unwrap()).unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let hub = hub_with_home(&home, "/usr/bin:/bin");
+    let register = |id: &str, binary: &str| {
+        hub.register(
+            serde_json::from_value(json!({
+                "instance_id": id, "driver": "claude", "account_home": "isolated",
+                "config": {"binary": binary}
+            }))
+            .unwrap(),
+        )
+    };
+    let script = home.join("tools").join("claude.ps1");
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    std::fs::write(&script, "Write-Output hi").unwrap();
+    let in_tamma = fake_claude(&home.join(".tamma").join("worktrees").join("w1"));
+    let linked = home.join("tools").join("linked-claude");
+    std::os::unix::fs::symlink(&in_tamma, &linked).unwrap();
+    for (n, bad) in [
+        script.display().to_string(),
+        "bin/claude".to_owned(),
+        "./claude".to_owned(),
+        r"\\host\share\claude.exe".to_owned(),
+        "//host/share/claude".to_owned(),
+        "C:claude.exe".to_owned(),
+        in_tamma.display().to_string(),
+        linked.display().to_string(),
+        "~/.tamma/worktrees/w1/claude".to_owned(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let err = register(&format!("bad-{n}"), bad).unwrap_err();
+        assert_eq!(
+            err.code,
+            tamma_core::ErrorCode::InvalidParams,
+            "{bad}: {err:?}"
+        );
+        let listed = hub.list(true).to_string();
+        assert!(!listed.contains(&format!("\"bad-{n}\"")), "{bad}");
+    }
+    // The same checks when it is chosen later.
+    register("claude", "claude").unwrap();
+    for bad in [script.display().to_string(), in_tamma.display().to_string()] {
+        let changed = hub.update(
+            serde_json::from_value(json!({"instance_id": "claude", "binary": bad})).unwrap(),
+        );
+        assert!(changed.is_err(), "{bad}");
+    }
+    // A program installed elsewhere is fine, by path or by `~`.
+    let installed = fake_claude(&home.join(".local").join("bin"));
+    register("by-path", &installed.display().to_string()).unwrap();
+    register("by-home", "~/.local/bin/claude").unwrap();
 }

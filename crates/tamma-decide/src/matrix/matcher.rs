@@ -158,6 +158,11 @@ pub struct MatchContext {
     /// TCP ports a process started by this run listens on (for `net.request.local`).
     pub run_ports: Vec<u16>,
     pub sandbox_verified: bool,
+    /// True only when the active OS sandbox actually mounts a per-run private `/tmp` (e.g.
+    /// Linux mount-namespace bind of `scratch_root` onto `/tmp`). Defaults to `false`: even
+    /// when `sandbox_verified == true`, backends that cannot remap `/tmp` (like macOS
+    /// Seatbelt) leave this `false` so literal `/tmp` stays outside the run.
+    pub private_tmp_mounted: bool,
     pub facts: FactSet,
     pub log_fallbacks: bool,
     /// Symlink/hardlink paths created in earlier segments of the same compound command.
@@ -189,6 +194,7 @@ impl Default for MatchContext {
             preview_commands: Vec::new(),
             run_ports: Vec::new(),
             sandbox_verified: false,
+            private_tmp_mounted: false,
             facts: FactSet::new(),
             log_fallbacks: true,
             created_links: Vec::new(),
@@ -350,6 +356,11 @@ impl MatchContext {
 
     pub fn with_sandbox_verified(mut self, verified: bool) -> Self {
         self.sandbox_verified = verified;
+        self
+    }
+
+    pub fn with_private_tmp_mounted(mut self, mounted: bool) -> Self {
+        self.private_tmp_mounted = mounted;
         self
     }
 
@@ -1925,6 +1936,56 @@ fn path_traverses_created_link(raw_joined: &Path, normalized: &Path, links: &[Pa
     false
 }
 
+/// When `sandbox_verified && private_tmp_mounted` on Unix, the OS sandbox binds a per-run
+/// private `/tmp` (#316).
+/// Returns `(matched_root, raw_relative, normalized_relative)` for literal `/tmp` / `/tmp/...` or
+/// `/private/tmp` / `/private/tmp/...` paths whose raw components never climb above that root.
+/// Returns `None` on Windows (where `/tmp` is MSYS's tree) or on any `..` traversal escaping the
+/// tmp root (including `/tmp/../tmp/foo` or `/tmp/../etc/passwd`).
+fn sandboxed_tmp_root<'a>(
+    raw_joined: &'a Path,
+    normalized: &Path,
+) -> Option<(&'static Path, &'a Path, PathBuf)> {
+    if cfg!(windows) {
+        return None;
+    }
+    for root_str in ["/private/tmp", "/tmp"] {
+        let root = Path::new(root_str);
+        let Ok(rel) = raw_joined.strip_prefix(root) else {
+            continue;
+        };
+        let mut depth: usize = 0;
+        let mut escaped = false;
+        let mut norm_rel = PathBuf::new();
+        for comp in rel.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(part) => {
+                    depth += 1;
+                    norm_rel.push(part);
+                }
+                Component::ParentDir => {
+                    if depth == 0 {
+                        escaped = true;
+                        break;
+                    }
+                    depth -= 1;
+                    norm_rel.pop();
+                }
+                Component::RootDir | Component::Prefix(_) => {
+                    escaped = true;
+                    break;
+                }
+            }
+        }
+        if escaped || !normalized.starts_with(root) {
+            return None;
+        }
+        return Some((root, rel, norm_rel));
+    }
+    None
+}
+
 /// Computes `path.scope` (`run` | `project` | `outside`) from `MatchContext` roots.
 /// Any unplaceable path (`$VAR`, `$(...)`, `~user`), symlink escape, or path through a link
 /// created earlier in the same command returns `Some("outside")`.
@@ -1950,6 +2011,23 @@ fn infer_path_scope(resolved: &ResolvedPath, ctx: &MatchContext) -> Option<&'sta
             return Some("run");
         }
     }
+    if ctx.sandbox_verified && ctx.private_tmp_mounted {
+        if let Some((tmp_root, raw_rel, norm_rel)) =
+            sandboxed_tmp_root(&resolved.raw_joined, &resolved.path)
+        {
+            if escapes_root_via_symlink(&resolved.raw_joined, &resolved.path, tmp_root, ctx) {
+                return Some("outside");
+            }
+            if let Some(ref sr) = scratch_root {
+                let sr_raw = sr.join(raw_rel);
+                let sr_norm = sr.join(&norm_rel);
+                if escapes_root_via_symlink(&sr_raw, &sr_norm, sr, ctx) {
+                    return Some("outside");
+                }
+            }
+            return Some("run");
+        }
+    }
     if let Some(ref rr) = run_root {
         if resolved.path.starts_with(rr) {
             if escapes_root_via_symlink(&resolved.raw_joined, &resolved.path, rr, ctx) {
@@ -1971,7 +2049,7 @@ fn infer_path_scope(resolved: &ResolvedPath, ctx: &MatchContext) -> Option<&'sta
 }
 
 /// Returns true if deleting `resolved` would destroy the repository's `.git` directory or wipe
-/// the run/project root folder itself (`rm -rf .`, `rm -rf ./`, `rm -rf $PWD`, `rm -rf ./.git`).
+/// the run/project/temp root folder itself (`rm -rf .`, `rm -rf ./`, `rm -rf $PWD`, `rm -rf ./.git`).
 fn targets_repo_data(resolved: &ResolvedPath, ctx: &MatchContext) -> bool {
     if resolved
         .path
@@ -1982,6 +2060,17 @@ fn targets_repo_data(resolved: &ResolvedPath, ctx: &MatchContext) -> bool {
     }
     if resolved.unplaceable {
         return false;
+    }
+    if let Some(ref sr) = ctx.scratch_root.as_deref().map(normalize_path) {
+        if &resolved.path == sr {
+            return true;
+        }
+    }
+    if ctx.sandbox_verified
+        && ctx.private_tmp_mounted
+        && (resolved.path == Path::new("/tmp") || resolved.path == Path::new("/private/tmp"))
+    {
+        return true;
     }
     let run_root = ctx.run_root.as_deref().map(normalize_path);
     let project_root = ctx.project_root.as_deref().map(normalize_path);
@@ -2329,6 +2418,14 @@ fn classify_read(
             resolved.unplaceable = true;
         }
         if !resolved.unplaceable && has_glob_meta(&resolved.expanded_raw) {
+            // Classify the raw glob pattern itself BEFORE expanding against disk so explicit
+            // sensitive patterns like `.env*`, `.env?`, `.env[`, or `*.pem` keep level 101
+            // (`fs.read.secrets`) even when only `.env.example` (or no matching secret file)
+            // currently exists on disk.
+            let raw_cls = classify_read_single(matrix, ctx, alt, &resolved, resolver);
+            if best.as_ref().is_none_or(|b| raw_cls.level > b.level) {
+                best = Some(raw_cls);
+            }
             let expanded = expand_on_disk_glob(resolved, ctx);
             if ctx.is_path_budget_exceeded() {
                 return unknown_classification(1);
@@ -2358,8 +2455,25 @@ fn path_is_inside_state_root(
         return false;
     };
     let norm_sr = normalize_path(sr);
-    resolved.path.starts_with(&norm_sr)
-        || canon_resolved.is_some_and(|cr| cr.path.starts_with(&norm_sr))
+    let in_state = resolved.path.starts_with(&norm_sr)
+        || canon_resolved.is_some_and(|cr| cr.path.starts_with(&norm_sr));
+    if !in_state {
+        return false;
+    }
+    // The run's own private temp folder may live under Tamma's state root (e.g.,
+    // `<state>/worktrees/scratch/<wt>`). Paths that stay strictly inside it without
+    // escaping via symlink are the run's own scratch, not protected daemon state.
+    if let Some(scratch) = ctx.scratch_root.as_deref().map(normalize_path) {
+        if scratch.starts_with(&norm_sr)
+            && scratch != norm_sr
+            && resolved.path.starts_with(&scratch)
+            && canon_resolved.is_none_or(|cr| cr.path.starts_with(&scratch))
+            && !escapes_root_via_symlink(&resolved.raw_joined, &resolved.path, &scratch, ctx)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn path_targets_git_metadata(resolved: &ResolvedPath) -> bool {
@@ -2533,6 +2647,7 @@ struct StrippedCommand {
     extra_scripts: Vec<String>,
     env_assignments: Vec<(String, String)>,
     saw_nohup: bool,
+    stripped_wrapper: bool,
     chdir_override: Option<String>,
 }
 
@@ -2547,6 +2662,27 @@ fn split_env_assignment(word: &str) -> Option<(&str, &str)> {
 
 fn is_env_assignment(word: &str) -> bool {
     split_env_assignment(word).is_some()
+}
+
+/// Whether `k=v` is a safe command-scoped `IFS` prefix directly on the `read` builtin
+/// (e.g. `IFS=: read f l rest` or `IFS= read -r line`).
+///
+/// In POSIX `sh`/`dash`/`bash`/`zsh`, `read` is a regular builtin (not a special builtin), so a
+/// command-scoped `IFS=...` prefix applies only to that `read` call and does not mutate the shell's
+/// `IFS` for later commands. Standalone `IFS=:`, `IFS=: <other_cmd>`, and wrapper forms like
+/// `IFS=: env read` remain disallowed.
+fn is_safe_read_ifs_prefix(
+    cmd0: &str,
+    raw_argv0_full: &str,
+    stripped_wrapper: bool,
+    name: &str,
+    val: &str,
+) -> bool {
+    cmd0 == "read"
+        && raw_argv0_full == "read"
+        && !stripped_wrapper
+        && name == "IFS"
+        && !val.contains(['$', '`', '\n', '\r', '\0'])
 }
 
 /// Short allowlist of display/locale/logging environment variables that cannot redirect execution,
@@ -2776,6 +2912,7 @@ fn strip_wrappers_argv(
             extra_scripts: Vec::new(),
             env_assignments: Vec::new(),
             saw_nohup: false,
+            stripped_wrapper: false,
             chdir_override: None,
         };
     }
@@ -2787,6 +2924,7 @@ fn strip_wrappers_argv(
     let mut i = 0;
     let mut elevated = false;
     let mut saw_nohup = false;
+    let mut stripped_wrapper = false;
     let mut env_assignments: Vec<(String, String)> = Vec::new();
     let mut extra_scripts: Vec<String> = Vec::new();
     let mut wrapper_opaque = false;
@@ -2823,6 +2961,7 @@ fn strip_wrappers_argv(
                 let mut sub = strip_wrappers_argv(matrix, inner_tokens, None);
                 sub.elevated = true;
                 sub.saw_nohup |= saw_nohup;
+                sub.stripped_wrapper = true;
                 sub.opaque |= wrapper_opaque;
                 sub.env_assignments.extend(env_assignments);
                 sub.extra_scripts.extend(extra_scripts);
@@ -2835,6 +2974,7 @@ fn strip_wrappers_argv(
 
         if elevate_set.contains(base) {
             elevated = true;
+            stripped_wrapper = true;
             i += 1;
             if base == "runas" {
                 // Windows `runas /user:admin /noprofile <cmd>` uses `/flag` syntax.
@@ -2948,6 +3088,7 @@ fn strip_wrappers_argv(
                 if probe >= argv.len() {
                     break;
                 }
+                stripped_wrapper = true;
                 env_assignments.extend(local_envs);
                 i = probe;
                 continue;
@@ -2969,6 +3110,7 @@ fn strip_wrappers_argv(
                 if probe >= argv.len() {
                     break;
                 }
+                stripped_wrapper = true;
                 i = probe;
                 continue;
             }
@@ -2984,6 +3126,7 @@ fn strip_wrappers_argv(
             {
                 break;
             }
+            stripped_wrapper = true;
             i += 1;
             while i < argv.len() && argv[i].starts_with('-') {
                 let flag = argv[i].as_str();
@@ -3082,6 +3225,7 @@ fn strip_wrappers_argv(
         extra_scripts,
         env_assignments,
         saw_nohup,
+        stripped_wrapper,
         chdir_override,
     }
 }
@@ -3825,20 +3969,31 @@ fn strip_process_substitutions(segment: &str) -> String {
     let mut out = String::with_capacity(segment.len());
     let mut i = 0usize;
     let mut quote: Option<u8> = None;
+    // The end of the whole character that starts at byte `i`: `i` moves by whole characters,
+    // so slicing never lands inside one.
+    let char_end = |i: usize| -> usize {
+        segment
+            .get(i..)
+            .and_then(|s| s.chars().next())
+            .map_or(i + 1, |c| i + c.len_utf8())
+            .min(segment.len())
+    };
 
     while i < bytes.len() {
         let b = bytes[i];
         if let Some(q) = quote {
             if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
-                out.push_str(&segment[i..i + 2]);
-                i += 2;
+                let end = char_end(i + 1);
+                out.push_str(&segment[i..end]);
+                i = end;
                 continue;
             }
             if b == q {
                 quote = None;
             }
-            out.push(b as char);
-            i += 1;
+            let end = char_end(i);
+            out.push_str(&segment[i..end]);
+            i = end;
             continue;
         }
         if b == b'$' && bytes.get(i + 1) == Some(&b'\'') {
@@ -3855,8 +4010,9 @@ fn strip_process_substitutions(segment: &str) -> String {
             continue;
         }
         if b == b'\\' && i + 1 < bytes.len() {
-            out.push_str(&segment[i..i + 2]);
-            i += 2;
+            let end = char_end(i + 1);
+            out.push_str(&segment[i..end]);
+            i = end;
             continue;
         }
         if b == b'\'' || b == b'"' {
@@ -3888,8 +4044,9 @@ fn strip_process_substitutions(segment: &str) -> String {
             i = j;
             continue;
         }
-        out.push(b as char);
-        i += 1;
+        let end = char_end(i);
+        out.push_str(&segment[i..end]);
+        i = end;
     }
     out
 }
@@ -4185,7 +4342,7 @@ fn is_shell_loop_header(segment: &str) -> bool {
 /// Parsed single command segment with redirections separated cleanly from argv.
 struct ParsedSegment {
     argv: Vec<String>,
-    /// Per word of `argv`: whether it used `$…`, `$(…)` or backquotes.
+    /// Per word of `argv`: whether it used dynamic shell syntax.
     argv_dynamic: Vec<bool>,
     argv_starts_with_var: Vec<bool>,
     argv_starts_with_glob: Vec<bool>,
@@ -4269,6 +4426,15 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
     let mut tok_dynamic = false;
     let mut tok_starts_var = false;
     let mut tok_starts_glob = false;
+    // The character at byte `i` and its length. `i` only ever moves by whole characters, so
+    // it stays on a character boundary: a multi-byte character is pushed whole, never as
+    // its bytes, and slicing at `i` cannot panic.
+    let at = |i: usize| -> (char, usize) {
+        segment
+            .get(i..)
+            .and_then(|s| s.chars().next())
+            .map_or(('\u{FFFD}', 1), |c| (c, c.len_utf8()))
+    };
 
     let flush = |out: &mut Vec<RawShellToken>,
                  cur: &mut String,
@@ -4313,13 +4479,15 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
             i += 2;
             while i < bytes.len() && bytes[i] != b'\'' {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    cur.push(bytes[i] as char);
-                    cur.push(bytes[i + 1] as char);
-                    i += 2;
+                    let (c, n) = at(i + 1);
+                    cur.push('\\');
+                    cur.push(c);
+                    i += 1 + n;
                     continue;
                 }
-                cur.push(bytes[i] as char);
-                i += 1;
+                let (c, n) = at(i);
+                cur.push(c);
+                i += n;
             }
             if i < bytes.len() {
                 cur.push('\'');
@@ -4341,8 +4509,9 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
                         continue;
                     }
                 }
-                cur.push(bytes[i] as char);
-                i += 1;
+                let (c, n) = at(i);
+                cur.push(c);
+                i += n;
             }
             if i < bytes.len() {
                 i += 1;
@@ -4358,8 +4527,9 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
             has_token = true;
             i += 1;
             while i < bytes.len() && bytes[i] != b'\'' {
-                cur.push(bytes[i] as char);
-                i += 1;
+                let (c, n) = at(i);
+                cur.push(c);
+                i += n;
             }
             if i < bytes.len() {
                 i += 1;
@@ -4384,8 +4554,9 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
                     }
                     tok_dynamic = true;
                 }
-                cur.push(bytes[i] as char);
-                i += 1;
+                let (c, n) = at(i);
+                cur.push(c);
+                i += n;
             }
             if i < bytes.len() {
                 i += 1;
@@ -4394,8 +4565,9 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
         }
         if b == b'\\' && i + 1 < bytes.len() {
             has_token = true;
-            cur.push(bytes[i + 1] as char);
-            i += 2;
+            let (c, n) = at(i + 1);
+            cur.push(c);
+            i += 1 + n;
             continue;
         }
         // Check unquoted redirection operators (longest match first).
@@ -4433,8 +4605,9 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
             tok_dynamic = true;
         }
         has_token = true;
-        cur.push(b as char);
-        i += 1;
+        let (c, n) = at(i);
+        cur.push(c);
+        i += n;
     }
     flush(
         &mut out,
@@ -4851,9 +5024,30 @@ pub fn join_shell_parts<'a>(parts: impl IntoIterator<Item = (&'static str, &'a s
     out
 }
 
+/// The shell text the readers outside the matcher see (#315's floor, the governance check,
+/// #315's backslash check): the command with each heredoc that is only data taken out, so a
+/// body written to a file is never read as commands. A heredoc a program reads (`python3 -`,
+/// `bash`, `cat <<EOF | sh`) stays. `None` when the part-by-part pass does not read the
+/// command: the caller reads it as written, failing closed.
+pub fn shell_without_data_heredocs(command: &str) -> Option<super::DataHeredocs> {
+    if command.len() > MAX_BASH_SCRIPT_BYTES {
+        return None;
+    }
+    super::normalize::without_data_heredocs(command)
+}
+
+/// The command as a plain list of simple commands (`;`, `&&`, `||`, `|`), as the part-by-part
+/// pass lexes it. `None` for anything more: line breaks, comments, groups, heredocs, `&`.
+pub fn shell_plain_list(command: &str) -> Option<Vec<super::PlainStage>> {
+    if command.len() > MAX_BASH_SCRIPT_BYTES {
+        return None;
+    }
+    super::normalize::plain_list(command)
+}
+
 /// Actions that run code the agent chose in the run folder. Without a verified sandbox they are
 /// raised to `shell.run` (H6); remove an id here to let it follow the dial again.
-const UNSANDBOXED_CODE: &[&str] = &["shell.run.local", "process.server"];
+pub(crate) const UNSANDBOXED_CODE: &[&str] = &["shell.run.local", "process.server"];
 
 /// Git map forms that may run a repository hook: anything that commits, moves `HEAD`,
 /// checks files out or updates a ref (`reference-transaction`). Plain reads run none.
@@ -6321,6 +6515,7 @@ fn classify_bash_depth(
         // folder (or a command already allowed to run anything there) does not floor later parts.
         let mut seg_in_run_only = !map.is_empty();
         let mut seg_runs_code = false;
+        let seg_has_file_redirect = segment_has_file_redirect(seg_clean);
         for cand_cwd in &active_cwds {
             current_ctx.cwd = cand_cwd.clone();
             let seg_cls = classify_bash_segment(
@@ -6346,8 +6541,14 @@ fn classify_bash_depth(
             seg_in_run_only &= seg_cls.scope == ActionScope::Run
                 && !seg_cls.elevated
                 && S1_IN_RUN_ACTIONS.contains(&seg_cls.action_id.as_str());
+            // A later segment carrying an output or input file redirect (`> out.txt`, `< lnk`)
+            // is never exempt from S1, because an earlier segment may have staged a symlink at
+            // that target (e.g. pointing at an in-run `.env` file, which `tamma-sandbox` permits
+            // reading and writing). Similarly, file-naming `fs.read` / `git.read` / `fs.write`
+            // segments after `prior_ran_code` remain floored by S1 even when `sandbox_verified`.
             seg_exempt_from_s1 &= seg_cls.scope == ActionScope::Run
                 && !seg_cls.elevated
+                && !seg_has_file_redirect
                 && (S1_EXEMPT_AFTER.contains(&seg_cls.action_id.as_str())
                     || current_ctx.sandbox_verified
                         && UNSANDBOXED_CODE.contains(&seg_cls.action_id.as_str()));
@@ -6364,7 +6565,7 @@ fn classify_bash_depth(
         prior_ran_code |= seg_runs_code;
         match classify_s1_segment_state_role(matrix, seg_clean) {
             SegmentStateRole::None => {}
-            SegmentStateRole::GitAddOrCommit if seg_in_run_only => {}
+            SegmentStateRole::GitAddOrCommit if seg_in_run_only && !seg_runs_code => {}
             SegmentStateRole::GitAddOrCommit => prior_git_stage_or_commit = true,
             SegmentStateRole::Mutates
                 if seg_in_run_only
@@ -6684,9 +6885,24 @@ fn segment_reads_no_files(matrix: &ActionMatrix, seg_clean: &str) -> bool {
 }
 
 /// Parts that already run any code in the run folder: a state change before them cannot make
-/// them reach further, so S1 does not floor them. The confirmed test command always; an agent's
-/// own script only inside a verified sandbox (see [`UNSANDBOXED_CODE`]).
+/// them reach further (unless the part carries a shell file redirect), so S1 does not floor them.
+/// The confirmed test command always; an agent's own script only inside a verified sandbox (see
+/// [`UNSANDBOXED_CODE`]).
 const S1_EXEMPT_AFTER: &[&str] = &["test.run"];
+
+/// Whether a segment carries an output or input file redirection (other than `/dev/null`,
+/// `/dev/stdout`, `/dev/stderr`, or `/dev/stdin`).
+fn segment_has_file_redirect(seg_clean: &str) -> bool {
+    let parsed = parse_segment_redirects(seg_clean);
+    parsed
+        .output_targets
+        .iter()
+        .any(|t| !matches!(t.as_str(), "/dev/null" | "/dev/stdout" | "/dev/stderr"))
+        || parsed
+            .input_targets
+            .iter()
+            .any(|t| !matches!(t.as_str(), "/dev/null" | "/dev/stdin"))
+}
 
 /// Whether a segment can create a link (`ln`, `cp -s`, `cp -l`), which a later read could follow
 /// out of the folder.
@@ -9270,7 +9486,11 @@ fn is_sensitive_filename(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower == ".env"
         || lower.starts_with(".env.")
+        || lower.starts_with(".env*")
+        || lower.starts_with(".env?")
+        || lower.starts_with(".env[")
         || lower.ends_with(".env")
+        || lower.ends_with(".env*")
         || lower == ".envrc"
         || lower.ends_with(".pem")
         || lower.ends_with(".key")
@@ -10495,10 +10715,10 @@ fn skip_sed_addresses(script: &str, mut i: usize) -> usize {
 }
 
 /// Inspects `awk` program text for output redirections (`> "file"` / `>> "file"`) and
-/// dangerous side-effect constructs (`system(`, `| "`, `getline <`).
+/// dangerous side-effect constructs (`system(`, `| "`, `getline <`, `-f`, `-i`, `-l`, etc.).
 fn inspect_awk_program(argv: &[String]) -> (Vec<String>, bool) {
     let mut after_dd = false;
-    let mut has_prog_file = false;
+    let mut has_unsafe_opt = false;
     let mut program: Option<&str> = None;
     let mut i = 1usize;
     while i < argv.len() {
@@ -10509,31 +10729,57 @@ fn inspect_awk_program(argv: &[String]) -> (Vec<String>, bool) {
             continue;
         }
         if !after_dd && arg.starts_with('-') {
-            if matches!(arg, "-f" | "--file") {
-                has_prog_file = true;
+            if arg == "-F" {
+                if argv.get(i + 1).is_none() {
+                    has_unsafe_opt = true;
+                    break;
+                }
                 i += 2;
                 continue;
             }
-            if arg.starts_with("--file=") {
-                has_prog_file = true;
+            if arg.starts_with("-F") {
                 i += 1;
                 continue;
             }
-            if matches!(arg, "-F" | "-v") {
+            if arg == "-v" {
+                let Some(val) = argv.get(i + 1) else {
+                    has_unsafe_opt = true;
+                    break;
+                };
+                if super::command_map::awk_var_assign_name_ok(val).is_none() {
+                    has_unsafe_opt = true;
+                }
                 i += 2;
                 continue;
             }
-            i += 1;
+            if let Some(rest) = arg.strip_prefix("-v") {
+                if super::command_map::awk_var_assign_name_ok(rest).is_none() {
+                    has_unsafe_opt = true;
+                }
+                i += 1;
+                continue;
+            }
+            // Any other option (`-f`/`--file`, `-i`/`--include`, `-l`/`--load`, `-e`, etc.)
+            // may execute external scripts, edit files in place, or load extensions.
+            has_unsafe_opt = true;
+            if matches!(
+                arg,
+                "-f" | "--file" | "-i" | "--include" | "-l" | "--load" | "-e"
+            ) {
+                i += 2;
+            } else {
+                i += 1;
+            }
             continue;
         }
-        if !has_prog_file && program.is_none() {
+        if !has_unsafe_opt && program.is_none() {
             program = Some(arg);
         }
         break;
     }
 
     let mut write_targets = Vec::new();
-    let mut is_opaque_or_mutating = has_prog_file;
+    let mut is_opaque_or_mutating = has_unsafe_opt;
     if let Some(prog) = program {
         // The full program check (system with any spacing, pipes, print redirections to any
         // target, getline, comments), not only the literal shapes below.
@@ -10783,15 +11029,12 @@ impl FormValidationHost for MatcherFormHost<'_> {
                 self.validate_path_in_project(value, true, false)
                     && is_unambiguous_existing_worktree_path(value, self.eff_ctx)
             }
-            ArgKind::Int => {
-                !value.is_empty() && value.len() <= 12 && value.bytes().all(|b| b.is_ascii_digit())
-            }
+            ArgKind::Int => super::command_map::is_non_neg_int(value),
             ArgKind::PositiveInt => {
-                !value.is_empty()
-                    && value.len() <= 12
-                    && value.bytes().all(|b| b.is_ascii_digit())
+                super::command_map::is_non_neg_int(value)
                     && value.parse::<u64>().is_ok_and(|n| n >= 1)
             }
+            ArgKind::NonNegDecimal => super::command_map::is_non_neg_decimal(value),
             ArgKind::Literal { value: expected } => value == expected,
             ArgKind::LiteralOneOf { values } => values.iter().any(|v| v == value),
             ArgKind::RevHeadRelative => is_head_relative_rev(value),
@@ -10865,11 +11108,42 @@ impl FormValidationHost for MatcherFormHost<'_> {
             ArgKind::NonEmptyText => !value.is_empty(),
             ArgKind::SedScript => super::command_map::sed_script_is_safe(value),
             ArgKind::AwkProgram => super::command_map::awk_program_is_safe(value),
+            ArgKind::AwkVarAssign => {
+                let Some((_, val)) = super::command_map::awk_var_assign_name_ok(value) else {
+                    return false;
+                };
+                if val.contains(['$', '`']) {
+                    return false;
+                }
+                if !val.is_empty() {
+                    // Reject sensitive filenames even when bare (e.g. `-v f=.env`).
+                    let rcls = classify_read(self.matrix, self.eff_ctx, val, &ShippedLevels);
+                    if rcls.action_id == "fs.read.secrets" {
+                        return false;
+                    }
+                    // Any path-like value must resolve inside the run folder.
+                    if val.contains('/')
+                        || val.contains('\\')
+                        || val.contains("..")
+                        || val.starts_with('~')
+                    {
+                        return self.validate_path_in_project(val, false, false);
+                    }
+                }
+                true
+            }
             ArgKind::BareName => super::command_map::bare_name_ok(value),
             ArgKind::PathOrStdio => {
                 value == "-"
                     || value == "/dev/null"
                     || self.validate_path_in_project(value, false, false)
+            }
+            ArgKind::AwkFileOperand => {
+                !super::command_map::is_awk_operand_assignment(value)
+                    && !super::command_map::is_unanchored_awk_glob(value)
+                    && (value == "-"
+                        || value == "/dev/null"
+                        || self.validate_path_in_project(value, false, false))
             }
             ArgKind::EmptyText => value.is_empty(),
             ArgKind::RevColonPath => value.split_once(':').is_some_and(|(rev, path)| {
@@ -10967,16 +11241,19 @@ impl FormValidationHost for MatcherFormHost<'_> {
                 let Some(run_root) = self.eff_ctx.run_root.as_deref() else {
                     return false;
                 };
-                let Some(cwd) = self.eff_ctx.cwd.as_deref().or(Some(run_root)) else {
+                let Some(cwd_raw) = self.eff_ctx.cwd.as_deref().or(Some(run_root)) else {
                     return false;
                 };
-                let cwd = canonicalize_if_exists(cwd.to_path_buf());
+                let cwd = canonicalize_if_exists(cwd_raw.to_path_buf());
                 cwd.starts_with(run_root)
                     || self
                         .eff_ctx
                         .scratch_root
                         .as_deref()
                         .is_some_and(|s| cwd.starts_with(s))
+                    || (self.eff_ctx.sandbox_verified
+                        && self.eff_ctx.private_tmp_mounted
+                        && sandboxed_tmp_root(cwd_raw, &normalize_path(cwd_raw)).is_some())
             }
         }
     }
@@ -11024,10 +11301,16 @@ fn classify_bash_segment(
     let raw_argv0_full = stripped.argv.first().map(String::as_str).unwrap_or("");
     let raw_cmd0_pre = raw_argv0_full.rsplit(['/', '\\']).next().unwrap_or("");
     let shadowed_by_def = !raw_cmd0_pre.is_empty() && defined_names.contains(raw_cmd0_pre);
-    let has_non_harmless_env = stripped
-        .env_assignments
-        .iter()
-        .any(|(k, _)| !is_harmless_env_var(k));
+    let has_non_harmless_env = stripped.env_assignments.iter().any(|(k, v)| {
+        !is_harmless_env_var(k)
+            && !is_safe_read_ifs_prefix(
+                raw_cmd0_pre,
+                raw_argv0_full,
+                stripped.stripped_wrapper,
+                k,
+                v,
+            )
+    });
     let has_redirections = !parsed.output_targets.is_empty()
         || !parsed.input_targets.is_empty()
         || parsed.here_string.is_some();
@@ -11402,14 +11685,17 @@ fn classify_bash_segment(
     };
 
     // Evaluate env variable prefixes (`VAR=val cmd`, `env VAR=val cmd`, `sudo VAR=val cmd`).
-    if let Some(env_cls) = evaluate_env_assignments(
-        matrix,
-        ctx,
-        &stripped.env_assignments,
-        stripped.elevated,
-        resolver,
-        depth,
-    ) {
+    let eval_envs: Vec<(String, String)> = stripped
+        .env_assignments
+        .iter()
+        .filter(|(k, v)| {
+            !is_safe_read_ifs_prefix(cmd0, raw_argv0_full, stripped.stripped_wrapper, k, v)
+        })
+        .cloned()
+        .collect();
+    if let Some(env_cls) =
+        evaluate_env_assignments(matrix, ctx, &eval_envs, stripped.elevated, resolver, depth)
+    {
         consider(env_cls);
     }
 

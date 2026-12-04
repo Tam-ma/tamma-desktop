@@ -128,10 +128,13 @@ impl Git {
 
     /// Uses an explicit binary (verified with `git --version`).
     pub fn with_binary(binary: PathBuf) -> Result<Git> {
-        let out = Command::new(&binary)
-            .arg("--version")
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
+        let mut cmd = Command::new(&binary);
+        cmd.arg("--version").env("LC_ALL", "C").stdin(Stdio::null());
+        // On Windows, programs git starts by name are never taken from the working folder.
+        if cfg!(windows) {
+            cmd.env(tamma_core::tool_path::NO_CWD_EXE_SEARCH, "1");
+        }
+        let out = cmd
             .output()
             .map_err(|e| GitError::GitUnavailable(e.to_string()))?;
         if !out.status.success() {
@@ -459,6 +462,11 @@ impl<'a> GitCmd<'a> {
                     cmd.env_remove(key);
                 }
             }
+        }
+        // On Windows, programs git starts by name (hooks' tools, ssh, credential helpers) are
+        // never taken from the working folder (a worktree).
+        if cfg!(windows) {
+            cmd.env(tamma_core::tool_path::NO_CWD_EXE_SEARCH, "1");
         }
         cmd.env("LC_ALL", "C")
             .env("GIT_TERMINAL_PROMPT", "0")

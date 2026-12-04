@@ -515,6 +515,16 @@ export interface WorkflowRunState {
   reason?: string;
   /** Waiting for an account's usage to reset (every account for the step is out). */
   waitingForLimits?: { accounts: string[]; accountIds?: string[]; resumesAt: number | null; canAutoCheck?: boolean };
+  /**
+   * Waiting only on its own coding (or debug) run, which works on its own: busy, not waiting
+   * on you. The step is the one it was on when the run started waiting (the coding run's own
+   * card follows it).
+   */
+  codingWait?: { kind: string; step: string | null };
+  /** Its coding (or debug) run asks you something: the run waits on you until you answer. */
+  codingAsks?: { kind: string; step: string | null };
+  /** Its coding (or debug) run stopped on a failed call and nothing runs it: resume the run. */
+  codingStalled?: { kind: string; step: string | null };
   updatedAt: number;
 }
 
@@ -916,6 +926,16 @@ export interface GhCliStatus {
   loggedIn: boolean;
   login: string | null;
   host: string;
+  searched?: string[];
+}
+
+export interface SystemToolDetection {
+  id: string;
+  binaryName: string;
+  installed: boolean;
+  binaryPath?: string | null;
+  searched?: string[];
+  checkedAtMs: number;
 }
 
 export interface CliInstallTarget {
@@ -985,6 +1005,8 @@ export interface CommandMap {
   // GitHub CLI detection & consent-gated sign-in (src-tauri/src/connectors.rs)
   gh_cli_status: { args: { host?: string }; result: GhCliStatus };
   connector_connect_gh_cli: { args: { confirmed: boolean; host?: string; accountId?: string }; result: unknown };
+  // Non-provider system tool detection (src-tauri/src/system_tools.rs)
+  detect_system_tools: { args: { tools?: string[] }; result: SystemToolDetection[] };
   // Settings command-line tool installer (src-tauri/src/cli_install.rs)
   cli_install_status: { args: NoArgs; result: CliInstallStatus };
   cli_install: { args: { target?: string; confirmed: boolean }; result: CliInstallResult };
@@ -1022,6 +1044,7 @@ export const SHELL_COMMANDS = [
   "project_clone_cancel",
   "gh_cli_status",
   "connector_connect_gh_cli",
+  "detect_system_tools",
   "cli_install_status",
   "cli_install",
   "daemon_attach",

@@ -6,8 +6,11 @@
 pub mod command_map;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod command_map_fixtures;
+pub mod env_facts;
 mod matcher;
 mod normalize;
+
+pub use normalize::{DataHeredocs, PlainStage};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;
@@ -20,19 +23,27 @@ use crate::decision::{ActionCategory, ActionTrait, ALWAYS_HUMAN, DIAL_MAX, DIAL_
 use crate::state::ToolKind;
 
 pub use command_map::{
-    awk_program_is_safe, build_command_shape, is_safe_shape_option_name, redact_option_for_shape,
-    ArgKind, CommandFormSpec, CommandMap, CommandMapError, CommandMapSpec, CommandShape,
-    DoubleDashPolicy, DroppedForm, FormExamples, FormGuard, MapRejectionReason, OptionArity,
-    OptionDefSpec, PositionalRepeat, PositionalSlotSpec, PositionalsSpec, VerifiedCommandMap,
-    BUILTIN_COMMAND_MAP_TOML, COMMAND_MAP_DOMAIN, COMMAND_MAP_KIND, COMMAND_MAP_SCHEMA_VERSION,
-    MAX_COMMAND_MAP_BYTES, MAX_COMMAND_MAP_FORMS, PROD_COMMAND_MAP_KEYS,
+    awk_program_is_safe, awk_var_assign_name_ok, build_command_shape, is_awk_operand_assignment,
+    is_non_neg_decimal, is_non_neg_int, is_safe_awk_user_var, is_safe_shape_option_name,
+    is_unanchored_awk_glob, redact_option_for_shape, ArgKind, CommandFormSpec, CommandMap,
+    CommandMapError, CommandMapSpec, CommandShape, DoubleDashPolicy, DroppedForm, FormExamples,
+    FormGuard, MapRejectionReason, OptionArity, OptionDefSpec, PositionalRepeat,
+    PositionalSlotSpec, PositionalsSpec, VerifiedCommandMap, BUILTIN_COMMAND_MAP_TOML,
+    COMMAND_MAP_DOMAIN, COMMAND_MAP_KIND, COMMAND_MAP_SCHEMA_VERSION, MAX_COMMAND_MAP_BYTES,
+    MAX_COMMAND_MAP_FORMS, PROD_COMMAND_MAP_KEYS,
+};
+pub use env_facts::{
+    environment_facts_note, evaluate_env_facts, evaluate_env_facts_with_decision, EnvFactEntry,
+    EnvFacts, EnvFactsContext,
 };
 pub use matcher::{
     check_shell_command, classify_call, classify_call_with, classify_call_with_map, classify_step,
     classify_step_with, classify_step_with_map, git_index_may_hold_secrets, join_shell_parts,
-    shell_part_argvs, shell_parts, Classification, FactSet, MatchContext, PartDecision,
-    ShellCheckResult, ShellPart, ToolCall, ACTION_MISSING, SHELL_OPAQUE,
+    shell_part_argvs, shell_parts, shell_plain_list, shell_without_data_heredocs, Classification,
+    FactSet, MatchContext, PartDecision, ShellCheckResult, ShellPart, ToolCall, ACTION_MISSING,
+    SHELL_OPAQUE,
 };
+pub use normalize::assignment_is_local as is_safe_local_var_name;
 
 /// Embedded shipped v2 action matrix TOML.
 pub const ACTION_MATRIX_V2_TOML: &str = include_str!("action-matrix-v2.toml");

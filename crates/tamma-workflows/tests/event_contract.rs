@@ -253,6 +253,7 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
         }),
     )
     .unwrap();
+    wf.confirm_caller_test_commands_for_tests();
     wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
     let s = wf.workflow_start(json!({"definition_id": "adl.issue-to-pr", "project_id": "proj", "repo_path": repo_s, "test_command": ["make"]}), "local:test").unwrap();
@@ -785,4 +786,214 @@ fn every_emitted_event_appends_to_a_real_store() {
         missing.is_empty(),
         "never produced (untested contract): {missing:?}"
     );
+}
+
+/// #360: `ORC.TOOL.APPROVAL_REQUIRED` for a start proposal carries only ids and closed codes
+/// (`proposalId`, `flowKind`, etc.) — never the project folder path, proposed test/lint commands,
+/// or free-form proposal text. Full details are read through the local-only `orc.start_proposal`
+/// IPC call.
+#[test]
+fn start_proposal_event_carries_no_path_or_commands() {
+    let h = Harness::new();
+    let wf = h.open();
+    let canary_folder = "/home/dev/canary-folder-360-secret";
+    let canary_test = vec![
+        "cargo".to_owned(),
+        "test".to_owned(),
+        "--canary-test-360".to_owned(),
+    ];
+    let canary_lint = vec![
+        "cargo".to_owned(),
+        "clippy".to_owned(),
+        "--canary-lint-360".to_owned(),
+    ];
+    let canary_title = "CANARY_PROPOSAL_TITLE_360";
+    let canary_brief = "CANARY_PROPOSAL_BRIEF_360";
+
+    h.chat.push(ChatReply {
+        model: None,
+        text: "Please review and approve this start proposal.".into(),
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({
+                "definition_id": "adl.issue-to-pr",
+                "title": canary_title,
+                "brief": canary_brief,
+                "test_command": canary_test,
+                "lint_command": canary_lint,
+            }),
+        }],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 12,
+    });
+
+    let chat_req = json!({"text": "Fix the bug", "project_id": "shop", "command_id": "chat-360"});
+    let chat = wf
+        .orc_project_chat(
+            chat_req.clone(),
+            "local:test",
+            Some(("shop".into(), canary_folder.into())),
+        )
+        .unwrap();
+    let result = &chat["tool_results"][0];
+    assert_eq!(result["status"], "approval_required", "{chat}");
+    assert_eq!(result["flow_kind"], "adl.issue-to-pr", "{chat}");
+    assert!(
+        result.get("proposal").is_none(),
+        "orc.chat response must not embed `proposal`: {result}"
+    );
+    let chat_raw = serde_json::to_string(&chat).unwrap();
+    for canary in [
+        canary_folder,
+        "canary-folder-360-secret",
+        "--canary-test-360",
+        "--canary-lint-360",
+        canary_title,
+        canary_brief,
+        "cargo",
+    ] {
+        assert!(
+            !chat_raw.contains(canary),
+            "orc.chat response leaked `{canary}`: {chat_raw}"
+        );
+    }
+    let proposal_id = result["proposal_id"].as_str().unwrap().to_owned();
+
+    // Legacy replayed receipts stored before #360 must also have `proposal` stripped on replay.
+    {
+        let db =
+            rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+        let stored_receipt: String = db
+            .query_row(
+                "SELECT response FROM receipts WHERE scope = 'orc.chat' AND command_id = 'chat-360'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut legacy_receipt: Value = serde_json::from_str(&stored_receipt).unwrap();
+        legacy_receipt["tool_results"][0]["proposal"] = json!({
+            "repo_path": canary_folder,
+            "test_command": canary_test,
+            "lint_command": canary_lint,
+            "title": canary_title,
+            "brief": canary_brief,
+        });
+        db.execute(
+            "UPDATE receipts SET response = ?1 WHERE scope = 'orc.chat' AND command_id = 'chat-360'",
+            [serde_json::to_string(&legacy_receipt).unwrap()],
+        )
+        .unwrap();
+    }
+    let replayed = wf
+        .orc_project_chat(
+            chat_req,
+            "local:test",
+            Some(("shop".into(), canary_folder.into())),
+        )
+        .unwrap();
+    assert_eq!(replayed["replayed"], true);
+    assert_eq!(
+        replayed["tool_results"][0]["proposal_id"],
+        json!(proposal_id)
+    );
+    assert!(
+        replayed["tool_results"][0].get("proposal").is_none(),
+        "replayed orc.chat receipt must strip legacy `proposal`: {replayed}"
+    );
+    let replayed_raw = serde_json::to_string(&replayed).unwrap();
+    for canary in [
+        canary_folder,
+        "canary-folder-360-secret",
+        "--canary-test-360",
+        "--canary-lint-360",
+        canary_title,
+        canary_brief,
+        "cargo",
+    ] {
+        assert!(
+            !replayed_raw.contains(canary),
+            "replayed orc.chat receipt leaked `{canary}`: {replayed_raw}"
+        );
+    }
+
+    let events = h.events.lock().unwrap().clone();
+    let approval_ev = events
+        .iter()
+        .find(|e| e.event_type == "ORC.TOOL.APPROVAL_REQUIRED")
+        .expect("ORC.TOOL.APPROVAL_REQUIRED must be emitted");
+
+    let payload = &approval_ev.payload;
+    assert_eq!(payload["proposalId"], json!(proposal_id));
+    assert_eq!(payload["projectId"], json!("shop"));
+    assert_eq!(payload["tool"], json!("workflow.start"));
+    assert_eq!(
+        payload["actionKey"],
+        json!("platform-task:workflow.control")
+    );
+    assert_eq!(payload["flowKind"], json!("adl.issue-to-pr"));
+    assert!(
+        payload.get("proposal").is_none(),
+        "start proposal event must not embed `proposal`: {payload}"
+    );
+    assert!(
+        payload.get("flowTitle").is_none(),
+        "start proposal event should carry closed `flowKind` only: {payload}"
+    );
+
+    let keys: BTreeSet<&str> = payload
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        BTreeSet::from([
+            "orcId",
+            "projectId",
+            "tool",
+            "messageId",
+            "actionKey",
+            "proposalId",
+            "flowKind",
+        ]),
+        "unexpected fields on ORC.TOOL.APPROVAL_REQUIRED: {payload}"
+    );
+
+    let raw = serde_json::to_string(payload).unwrap();
+    for canary in [
+        canary_folder,
+        "canary-folder-360-secret",
+        "--canary-test-360",
+        "--canary-lint-360",
+        canary_title,
+        canary_brief,
+        "cargo",
+    ] {
+        assert!(
+            !raw.contains(canary),
+            "ORC.TOOL.APPROVAL_REQUIRED leaked `{canary}`: {raw}"
+        );
+    }
+
+    // Local IPC method returns the full proposal details for the owning project only.
+    let details = wf
+        .orc_start_proposal(json!({"project_id": "shop", "proposal_id": proposal_id}))
+        .unwrap();
+    assert_eq!(details["proposal_id"], json!(proposal_id));
+    assert_eq!(details["project_id"], json!("shop"));
+    assert_eq!(details["state"], json!("recorded"));
+    assert_eq!(details["flow_kind"], json!("adl.issue-to-pr"));
+    assert_eq!(details["flow_title"], json!("Fix and merge"));
+    assert_eq!(details["title"], json!(canary_title));
+    assert_eq!(details["brief"], json!(canary_brief));
+    assert_eq!(details["repo_path"], json!(canary_folder));
+    assert_eq!(details["test_command"], json!(canary_test));
+    assert_eq!(details["lint_command"], json!(canary_lint));
+
+    // Another project cannot read this proposal (fails closed as not found).
+    let wrong_project = wf
+        .orc_start_proposal(json!({"project_id": "other", "proposal_id": proposal_id}))
+        .unwrap_err();
+    assert_eq!(wrong_project.code, tamma_core::ErrorCode::NotFound);
 }

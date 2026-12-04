@@ -165,7 +165,7 @@ pub static TOOLS: &[ToolDef] = &[
         needs_agent_token: false,
         wait_timeout: false,
         name: "tamma_workflow_status",
-        description: "Status of one Tamma workflow (stages, pending decisions) when `workflow_id` is given; otherwise the most recent workflows, optionally filtered by `status`.",
+        description: "Status of one Tamma workflow (stages, pending decisions) when `workflow_id` is given; otherwise the most recent workflows, optionally filtered by `status`. A `waiting` workflow says what it waits on in `waiting_on`: `person` (a decision, a question or a tool approval), `coding` (its coding run is busy; nothing waits on you) or `stalled` (its coding run stopped on a failed call and nothing runs it; `workflow.resume` tries again). `coding` gives that run's step, whether it is stalled, and its pending tool approval count.",
         args: &[
             s("workflow_id", "Workflow id to inspect."),
             s("status", "Filter the list by workflow status."),
