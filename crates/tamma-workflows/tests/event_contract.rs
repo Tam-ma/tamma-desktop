@@ -771,16 +771,94 @@ fn start_proposal_event_carries_no_path_or_commands() {
         output_tokens: 12,
     });
 
+    let chat_req = json!({"text": "Fix the bug", "project_id": "shop", "command_id": "chat-360"});
     let chat = wf
         .orc_project_chat(
-            json!({"text": "Fix the bug", "project_id": "shop"}),
+            chat_req.clone(),
             "local:test",
             Some(("shop".into(), canary_folder.into())),
         )
         .unwrap();
     let result = &chat["tool_results"][0];
     assert_eq!(result["status"], "approval_required", "{chat}");
+    assert_eq!(result["flow_kind"], "adl.issue-to-pr", "{chat}");
+    assert!(
+        result.get("proposal").is_none(),
+        "orc.chat response must not embed `proposal`: {result}"
+    );
+    let chat_raw = serde_json::to_string(&chat).unwrap();
+    for canary in [
+        canary_folder,
+        "canary-folder-360-secret",
+        "--canary-test-360",
+        "--canary-lint-360",
+        canary_title,
+        canary_brief,
+        "cargo",
+    ] {
+        assert!(
+            !chat_raw.contains(canary),
+            "orc.chat response leaked `{canary}`: {chat_raw}"
+        );
+    }
     let proposal_id = result["proposal_id"].as_str().unwrap().to_owned();
+
+    // Legacy replayed receipts stored before #360 must also have `proposal` stripped on replay.
+    {
+        let db =
+            rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+        let stored_receipt: String = db
+            .query_row(
+                "SELECT response FROM receipts WHERE scope = 'orc.chat' AND command_id = 'chat-360'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut legacy_receipt: Value = serde_json::from_str(&stored_receipt).unwrap();
+        legacy_receipt["tool_results"][0]["proposal"] = json!({
+            "repo_path": canary_folder,
+            "test_command": canary_test,
+            "lint_command": canary_lint,
+            "title": canary_title,
+            "brief": canary_brief,
+        });
+        db.execute(
+            "UPDATE receipts SET response = ?1 WHERE scope = 'orc.chat' AND command_id = 'chat-360'",
+            [serde_json::to_string(&legacy_receipt).unwrap()],
+        )
+        .unwrap();
+    }
+    let replayed = wf
+        .orc_project_chat(
+            chat_req,
+            "local:test",
+            Some(("shop".into(), canary_folder.into())),
+        )
+        .unwrap();
+    assert_eq!(replayed["replayed"], true);
+    assert_eq!(
+        replayed["tool_results"][0]["proposal_id"],
+        json!(proposal_id)
+    );
+    assert!(
+        replayed["tool_results"][0].get("proposal").is_none(),
+        "replayed orc.chat receipt must strip legacy `proposal`: {replayed}"
+    );
+    let replayed_raw = serde_json::to_string(&replayed).unwrap();
+    for canary in [
+        canary_folder,
+        "canary-folder-360-secret",
+        "--canary-test-360",
+        "--canary-lint-360",
+        canary_title,
+        canary_brief,
+        "cargo",
+    ] {
+        assert!(
+            !replayed_raw.contains(canary),
+            "replayed orc.chat receipt leaked `{canary}`: {replayed_raw}"
+        );
+    }
 
     let events = h.events.lock().unwrap().clone();
     let approval_ev = events

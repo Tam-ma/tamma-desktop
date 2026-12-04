@@ -1630,7 +1630,7 @@ impl Workflows {
                             )
                         }) {
                             Ok(id) => {
-                                return json!({"tool":name,"status":"approval_required","proposal_id":id,"proposal":args,"flow_title":definition.title,"flow_kind":definition.id,"action_key":"platform-task:workflow.control"})
+                                return json!({"tool":name,"status":"approval_required","proposal_id":id,"flow_title":definition.title,"flow_kind":definition.id,"action_key":"platform-task:workflow.control"})
                             }
                             Err(e) => Err(e),
                         }
@@ -1811,6 +1811,7 @@ impl Workflows {
             "repo_path": body.get("repo_path").and_then(Value::as_str),
             "test_command": test_command,
             "lint_command": lint_command,
+            "dry_run": body.get("dry_run").and_then(Value::as_bool),
         }))
     }
 
@@ -1970,8 +1971,8 @@ impl Workflows {
             .emit(tx)?;
             Ok((orc_id, id, None))
         })?;
-        if let Some(previous) = replay {
-            let mut previous = previous;
+        if let Some(mut previous) = replay {
+            strip_chat_proposals(&mut previous);
             previous["replayed"] = json!(true);
             return Ok(previous);
         }
@@ -2565,6 +2566,16 @@ struct WakeRules {
     /// The person's request behind the failed run, carried to the run started again.
     original_request: Option<String>,
 }
+/// Strips any legacy `proposal` body (folder paths, proposed commands, free text) from
+/// `orc.chat` `tool_results` (e.g. replayed receipts persisted before #360).
+fn strip_chat_proposals(reply: &mut Value) {
+    for result in reply["tool_results"].as_array_mut().into_iter().flatten() {
+        if let Some(obj) = result.as_object_mut() {
+            obj.remove("proposal");
+        }
+    }
+}
+
 /// A tool result as Tamma's prompt shows it. Issue tools return text that anyone who can file
 /// an issue wrote, so their results are fenced as untrusted data (see
 /// [`crate::issues::fence_untrusted`]).

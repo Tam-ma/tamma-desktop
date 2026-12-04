@@ -136,7 +136,17 @@ describe("v0.1.7 copy polish", () => {
     expect(state.subThreads[0]?.title).toBe("Clarity check");
     expect(state.decisions[0]?.summary).toBe("Check the reviewer's verdict and decide whether work should continue.");
 
-    const spy = vi.spyOn(daemon, "call").mockResolvedValue({
+    let resolveProposal!: (value: unknown) => void;
+    const spy = vi.spyOn(daemon, "call").mockImplementation(
+      () => new Promise((resolve) => { resolveProposal = resolve; }),
+    );
+    if (startRow) render(OrcRow, { props: { item: startRow } });
+
+    // Approval must stay disabled while proposal details are still loading.
+    expect(screen.getByTestId("orc-row-action")).toBeDisabled();
+    expect(screen.getByTestId("orc-proposal-loading")).toBeInTheDocument();
+
+    resolveProposal({
       proposal_id: "prop-1",
       project_id: "shop",
       state: "recorded",
@@ -148,7 +158,7 @@ describe("v0.1.7 copy polish", () => {
       test_command: ["npm", "run", "test"],
       lint_command: ["npm", "run", "lint"],
     });
-    if (startRow) render(OrcRow, { props: { item: startRow } });
+
     await waitFor(() => {
       const text = screen.getByTestId("orc-proposal-details").textContent ?? "";
       expect(text).toContain("Fix and merge");
@@ -159,12 +169,72 @@ describe("v0.1.7 copy polish", () => {
       expect(text).not.toContain('["npm"');
       expect(text).not.toContain("/home/dev/shop-utils");
     });
+    expect(screen.getByTestId("orc-row-action")).toBeEnabled();
     expect(spy).toHaveBeenCalledWith({
       op: "orc_start_proposal",
       project_id: "shop",
       proposal_id: "prop-1",
     });
     expect(state.projects.find((p) => p.id === "shop")?.repoPath).toBe("/home/dev/shop-utils");
+  });
+
+  it("keeps Approve disabled on proposal load failure or non-recorded state and supports retry", async () => {
+    const item = {
+      kind: "activity" as const,
+      id: "prop-2",
+      at: Date.now(),
+      label: "Ready to start",
+      projectId: "shop",
+      proposalId: "prop-2",
+      details: ["Fix and merge"],
+      runId: null,
+    };
+    const spy = vi
+      .spyOn(daemon, "call")
+      .mockRejectedValueOnce(new Error("daemon temporarily unavailable"))
+      .mockResolvedValueOnce({
+        proposal_id: "prop-2",
+        project_id: "shop",
+        state: "recorded",
+        flow_kind: "adl.issue-to-pr",
+        flow_title: "Fix and merge",
+        test_command: ["cargo", "test"],
+        lint_command: ["cargo", "clippy"],
+      });
+
+    render(OrcRow, { props: { item } });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("orc-proposal-error")).toBeInTheDocument();
+    });
+    expect(screen.getByTestId("orc-row-action")).toBeDisabled();
+
+    // Retry loads the details and enables approval once state is "recorded".
+    await userEvent.click(screen.getByTestId("orc-proposal-retry"));
+    await waitFor(() => {
+      const text = screen.getByTestId("orc-proposal-details").textContent ?? "";
+      expect(text).toContain("Test: cargo test");
+      expect(text).toContain("Lint: cargo clippy");
+      expect(screen.getByTestId("orc-row-action")).toBeEnabled();
+    });
+    expect(screen.queryByTestId("orc-proposal-error")).not.toBeInTheDocument();
+    expect(spy).toHaveBeenCalledTimes(2);
+
+    // An already-approved (non-recorded) proposal never enables the Approve button.
+    cleanup();
+    vi.spyOn(daemon, "call").mockResolvedValueOnce({
+      proposal_id: "prop-2",
+      project_id: "shop",
+      state: "approved",
+      flow_kind: "adl.issue-to-pr",
+      flow_title: "Fix and merge",
+      test_command: ["cargo", "test"],
+    });
+    render(OrcRow, { props: { item } });
+    await waitFor(() => {
+      expect(screen.getByTestId("orc-proposal-details").textContent).toContain("Test: cargo test");
+    });
+    expect(screen.getByTestId("orc-row-action")).toBeDisabled();
   });
 
   it("shows project + plain subject on DecisionCard and hides raw task/worktree ids in Details", async () => {

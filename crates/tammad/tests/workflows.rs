@@ -552,6 +552,14 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
     let proposal = &chat["tool_results"][1];
     assert_eq!(proposal["status"], "approval_required");
     assert_eq!(proposal["flow_title"], "Fix and merge");
+    assert_eq!(proposal["flow_kind"], "adl.issue-to-pr");
+    assert!(proposal.get("proposal").is_none(), "{proposal}");
+    let raw_proposal = proposal.to_string();
+    assert!(
+        !raw_proposal.contains(&folder.to_string_lossy().to_string()),
+        "{raw_proposal}"
+    );
+    assert!(!raw_proposal.contains("npm"), "{raw_proposal}");
     assert!(call(&mut c, "workflow.list", json!({})).await["workflows"]
         .as_array()
         .unwrap()
