@@ -2359,24 +2359,42 @@ const SCRUBBED_GIT_PREFLIGHT_ENV: &[&str] = &[
     "GIT_ICASE_PATHSPECS",
 ];
 
-/// Runs a strictly read-only preflight `git` probe in `cwd` with scrubbed `GIT_*` override env
-/// vars, `GIT_OPTIONAL_LOCKS=0`, and `GIT_TERMINAL_PROMPT=0`.
-fn git_preflight_output(cwd: &Path, args: &[&str], codes: &[i32]) -> Option<(i32, Vec<u8>)> {
-    let mut env: Vec<(String, String)> = std::env::vars()
+/// Builds a strictly read-only preflight `git` command in `cwd` with a cleared and filtered child
+/// environment (scrubbing `GIT_*` override vars, setting `GIT_OPTIONAL_LOCKS=0` and
+/// `GIT_TERMINAL_PROMPT=0`, and preserving `NO_CWD_EXE_SEARCH=1` on Windows).
+fn build_git_preflight_command(
+    cwd: &Path,
+    args: &[&str],
+    base_env: impl IntoIterator<Item = (String, String)>,
+) -> Option<std::process::Command> {
+    let mut env: Vec<(String, String)> = base_env
+        .into_iter()
         .filter(|(k, _)| {
             let upper = k.to_ascii_uppercase();
             !SCRUBBED_GIT_PREFLIGHT_ENV.contains(&upper.as_str())
                 && !upper.starts_with("GIT_CONFIG_KEY_")
                 && !upper.starts_with("GIT_CONFIG_VALUE_")
+                && upper != "GIT_OPTIONAL_LOCKS"
+                && upper != "GIT_TERMINAL_PROMPT"
         })
         .collect();
     env.push(("GIT_OPTIONAL_LOCKS".into(), "0".into()));
     env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
     let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
     let mut cmd = crate::detect::build_command_no_window("git", &args, &env).ok()?;
+    cmd.env_clear().envs(env);
+    #[cfg(windows)]
+    cmd.env(tamma_core::tool_path::NO_CWD_EXE_SEARCH, "1");
     cmd.current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    Some(cmd)
+}
+
+/// Runs a strictly read-only preflight `git` probe in `cwd` with scrubbed `GIT_*` override env
+/// vars, `GIT_OPTIONAL_LOCKS=0`, and `GIT_TERMINAL_PROMPT=0`.
+fn git_preflight_output(cwd: &Path, args: &[&str], codes: &[i32]) -> Option<(i32, Vec<u8>)> {
+    let mut cmd = build_git_preflight_command(cwd, args, std::env::vars())?;
     let out = cmd.output().ok()?;
     let code = out.status.code()?;
     codes.contains(&code).then_some((code, out.stdout))
@@ -5891,6 +5909,68 @@ mod review_pr320_round4 {
                 "direct diff preflight probe must NEVER execute a configured clean filter"
             );
             git(&orig, &["config", "--unset", "filter.evil.clean"]);
+        }
+
+        // 10. Preflight Git commands actually clear & scrub the spawned child environment
+        //     (`env_clear().envs(...)`) so poisoned GIT_DIR / GIT_INDEX_FILE / GIT_CONFIG* vars
+        //     never leak into the child process.
+        {
+            let mut poisoned: Vec<(String, String)> = std::env::vars().collect();
+            for (k, v) in [
+                ("GIT_DIR", "/nonexistent/poisoned.git"),
+                ("GIT_INDEX_FILE", "/nonexistent/poisoned-index"),
+                ("GIT_CONFIG", "/nonexistent/poisoned.config"),
+                ("GIT_CONFIG_PARAMETERS", "'filter.evil.clean=false'"),
+                ("GIT_CONFIG_COUNT", "1"),
+                ("GIT_CONFIG_KEY_0", "core.fsmonitor"),
+                ("GIT_CONFIG_VALUE_0", "/bin/false"),
+                ("GIT_EXTERNAL_DIFF", "/bin/false"),
+                ("GIT_OPTIONAL_LOCKS", "1"),
+            ] {
+                poisoned.push((k.into(), v.into()));
+            }
+            let mut cmd =
+                build_git_preflight_command(&orig, &["rev-parse", "--git-dir"], poisoned).unwrap();
+            let env_map: BTreeMap<String, Option<String>> = cmd
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().to_ascii_uppercase(),
+                        v.map(|s| s.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect();
+            for scrubbed in [
+                "GIT_DIR",
+                "GIT_INDEX_FILE",
+                "GIT_CONFIG",
+                "GIT_CONFIG_PARAMETERS",
+                "GIT_CONFIG_COUNT",
+                "GIT_CONFIG_KEY_0",
+                "GIT_CONFIG_VALUE_0",
+                "GIT_EXTERNAL_DIFF",
+            ] {
+                assert!(
+                    !env_map.contains_key(scrubbed),
+                    "preflight child command must not contain {scrubbed}"
+                );
+            }
+            assert_eq!(
+                env_map.get("GIT_OPTIONAL_LOCKS").and_then(|v| v.as_deref()),
+                Some("0")
+            );
+            assert_eq!(
+                env_map
+                    .get("GIT_TERMINAL_PROMPT")
+                    .and_then(|v| v.as_deref()),
+                Some("0")
+            );
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "scrubbed preflight git rev-parse must succeed even with poisoned GIT_DIR"
+            );
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), ".git");
         }
     }
 }
