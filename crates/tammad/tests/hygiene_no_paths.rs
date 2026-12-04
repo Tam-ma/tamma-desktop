@@ -647,8 +647,11 @@ async fn an_agents_commit_never_lets_a_file_name_or_its_message_out() {
     {
         use std::os::unix::fs::PermissionsExt;
         let hooks = repo.join(".git/hooks");
-        for name in ["pre-commit", "CANARY_HYG_7Q-helper"] {
-            std::fs::write(hooks.join(name), "#!/bin/sh\nexit 0\n").unwrap();
+        for (name, script) in [
+            ("pre-commit", "#!/bin/sh\neslint .\n"),
+            ("CANARY_HYG_7Q-helper", "#!/bin/sh\nexit 0\n"),
+        ] {
+            std::fs::write(hooks.join(name), script).unwrap();
             std::fs::set_permissions(hooks.join(name), std::fs::Permissions::from_mode(0o755))
                 .unwrap();
         }
@@ -678,7 +681,13 @@ async fn an_agents_commit_never_lets_a_file_name_or_its_message_out() {
                 .contains("CANARY_HYG_7Q-helper"),
             "Desktop's own inbox names the changed hook: {task}"
         );
-        // Anyone else asking (an agent's connection, the orchestrator): no names.
+        assert!(
+            task["subject"]["hook_commands"]
+                .to_string()
+                .contains("eslint ."),
+            "Desktop's own inbox shows the classified command: {task}"
+        );
+        // Anyone else asking (an agent's connection, the orchestrator): no names or commands.
         let mut agent_side = Client::connect_and_hello(d.endpoint(), "agent-mcp")
             .await
             .unwrap();
@@ -690,6 +699,7 @@ async fn an_agents_commit_never_lets_a_file_name_or_its_message_out() {
             theirs.to_string().contains("hooks_changed"),
             "the question is there: {theirs}"
         );
+        assert!(!theirs.to_string().contains("eslint ."), "{theirs}");
         answers.push(("agent's task.inbox".into(), theirs));
         drop(agent_side);
         c.call(

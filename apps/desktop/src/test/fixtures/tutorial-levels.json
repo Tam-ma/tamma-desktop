@@ -1141,7 +1141,7 @@
       "locked": false
     },
     {
-      "about": "Run the project's commit or push hooks for an agent's commit or push. Hooks run code from the project outside a sandbox.",
+      "about": "Run the project's git hooks for an agent's commit or push. Asked at the level of what the hooks run.",
       "id": "repo.commit.hooks_changed",
       "level": 85,
       "locked": false

@@ -5199,7 +5199,9 @@ impl Workflows {
         action_key: &str,
         title: &str,
     ) -> Result<Option<Step>> {
-        self.action_gate_inner(wf, stage_id, action_key, title, None, None, false, None)
+        self.action_gate_inner(
+            wf, stage_id, action_key, title, None, None, false, None, None,
+        )
     }
 
     /// Governed approval gate with explicit summary and structured subject metadata.
@@ -5220,6 +5222,7 @@ impl Workflows {
             Some(summary),
             Some(subject),
             false,
+            None,
             None,
         )
     }
@@ -5246,6 +5249,36 @@ impl Workflows {
             Some(subject),
             false,
             Some(format!("g{}:{fingerprint}", wf.generation)),
+            None,
+        )
+    }
+
+    /// [`Self::action_gate_at_revision`] at `level` instead of `action_key`'s shipped level:
+    /// for an action whose level is worked out from what it would do (the commit hooks' level
+    /// is the highest of the commands they run). The person's own settings for the action
+    /// (a level of theirs, turning it off) still apply, as for any action.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn action_gate_at_level(
+        &self,
+        wf: &WorkflowRow,
+        stage_id: &str,
+        action_key: &str,
+        level: u8,
+        title: &str,
+        summary: &str,
+        subject: Value,
+        fingerprint: &str,
+    ) -> Result<Option<Step>> {
+        self.action_gate_inner(
+            wf,
+            stage_id,
+            action_key,
+            title,
+            Some(summary),
+            Some(subject),
+            false,
+            Some(format!("g{}:{fingerprint}", wf.generation)),
+            Some(level),
         )
     }
 
@@ -5268,6 +5301,7 @@ impl Workflows {
             Some(summary),
             Some(subject),
             true,
+            None,
             None,
         )
     }
@@ -5346,9 +5380,13 @@ impl Workflows {
         subject_override: Option<Value>,
         force_human: bool,
         revision: Option<String>,
+        level: Option<u8>,
     ) -> Result<Option<Step>> {
         let now = self.now();
-        let mut resolved = self.read(|c| crate::policy::decide(c, action_key))?;
+        let mut resolved = match level {
+            None => self.read(|c| crate::policy::decide(c, action_key))?,
+            Some(level) => self.read(|c| crate::policy::decide_at_level(c, action_key, level))?,
+        };
         if force_human && resolved.decision == Decision::Automated {
             resolved.decision = Decision::Human;
             resolved.always_escalate = true;
