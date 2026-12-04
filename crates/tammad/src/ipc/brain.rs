@@ -220,14 +220,16 @@ fn standalone_project(state: &ServerState) -> Option<(String, PathBuf)> {
         let threads = state.threads.as_ref()?;
         threads.sole_project_path().ok()?.map(PathBuf::from)
     })?;
-    let folder = std::fs::canonicalize(&folder).unwrap_or(folder);
+    // The spelling config keys use (`config.set_local`, Desktop): on Windows a plain drive path,
+    // not `\\?\C:\…`, or the person's confirmed test command is never found.
+    let folder = tamma_core::paths::canonicalize(&folder).unwrap_or(folder);
     let project = state
         .threads
         .as_ref()
         .and_then(|t| t.project_folders().ok())
         .and_then(|rows| {
             rows.into_iter().find_map(|(id, _, path)| {
-                (std::fs::canonicalize(&path).ok().as_deref() == Some(folder.as_path()))
+                (tamma_core::paths::canonicalize(&path).ok().as_deref() == Some(folder.as_path()))
                     .then_some(id)
             })
         })
