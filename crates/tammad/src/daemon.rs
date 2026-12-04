@@ -726,10 +726,12 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         )));
     }
     server_state.health = Arc::new(crate::telemetry::HealthEngine::new(config.health.clone()));
+    // Project folders in the spelling config keys, git and tools use: on Windows a plain drive
+    // path, not `\\?\C:\…` (dunce; `std::fs::canonicalize` everywhere else).
     server_state.workspace_roots = config
         .workspace_roots
         .iter()
-        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .filter_map(|p| tamma_core::paths::canonicalize(p).ok())
         .collect();
     let state = Arc::new(server_state);
     if let Some(host) = &state.saqr {
@@ -1246,7 +1248,7 @@ async fn open_brain(
         config
             .workspace_roots
             .iter()
-            .find_map(|p| std::fs::canonicalize(p).ok()),
+            .find_map(|p| tamma_core::paths::canonicalize(p).ok()),
         state
             .workflows
             .as_ref()
@@ -1271,7 +1273,7 @@ async fn open_brain(
             let workspace_root = config
                 .workspace_roots
                 .iter()
-                .find_map(|p| std::fs::canonicalize(p).ok());
+                .find_map(|p| tamma_core::paths::canonicalize(p).ok());
             let projects = state.threads.as_ref().map(Arc::downgrade);
             let engines = workflows.clone();
             let svc = svc.with_engine_observer(Arc::new(move |used| {
@@ -1299,7 +1301,7 @@ async fn open_brain(
                                 let projects = projects.as_ref()?.upgrade()?;
                                 projects.sole_project_path().ok()?.map(PathBuf::from)
                             })
-                            .and_then(|p| std::fs::canonicalize(p).ok());
+                            .and_then(|p| tamma_core::paths::canonicalize(p).ok());
                         if let Err(e) =
                             workflows.standalone_completion(id, status, folder.as_deref())
                         {
