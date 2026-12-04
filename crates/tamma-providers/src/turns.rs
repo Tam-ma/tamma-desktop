@@ -305,6 +305,8 @@ struct LiveTurn {
     decisions: Arc<dyn DecisionEngine>,
     cwd: Option<std::path::PathBuf>,
     policy: crate::approvals::ReadPolicy,
+    /// Shared per-turn verified OS sandbox controller (`#316`).
+    sandbox: Arc<crate::sandbox::TurnSandboxController>,
     project_id: Option<String>,
     role: Option<String>,
     agent: Option<Arc<dyn AgentChannel>>,
@@ -313,11 +315,14 @@ struct LiveTurn {
     workflow_id: String,
     started_at_ms: i64,
     control: TurnControl,
+    agent_anchor: crate::run_ports::TurnAnchorSlot,
     state: Mutex<TurnState>,
     changed: Condvar,
     /// Dropped once the turn finishes, releasing whatever the notifier holds (e.g. the
     /// starting connection's outbound queue).
     notify: Mutex<Option<TurnNotifier>>,
+    /// Effective `XDG_CONFIG_HOME` passed to the child process via `LaunchEnv`.
+    xdg_config_home: Arc<Mutex<Option<std::path::PathBuf>>>,
     store: EventSink,
 }
 
@@ -358,6 +363,36 @@ impl LiveTurn {
         }
     }
 
+    fn effective_policy<'a>(
+        &'a self,
+        confirmed_checks: Option<&crate::project_checks::ProjectChecks>,
+    ) -> std::borrow::Cow<'a, crate::approvals::ReadPolicy> {
+        // `sandbox_verified` is derived solely from the live `TurnSandboxController`; an
+        // incoming `policy.sandbox_verified = true` can never override an inactive controller,
+        // failed verification, or unsupported driver.
+        let sandbox_verified = !self.sandbox.is_latched_failed() && self.sandbox.is_verified();
+        let agent_anchor = self.agent_anchor.get();
+        let xdg = self.xdg_config_home.lock().ok().and_then(|g| g.clone());
+        let xdg_changed = xdg.is_some() && xdg != self.policy.xdg_config_home;
+        if confirmed_checks.is_none()
+            && agent_anchor.is_none()
+            && !xdg_changed
+            && sandbox_verified == self.policy.sandbox_verified
+        {
+            std::borrow::Cow::Borrowed(&self.policy)
+        } else {
+            std::borrow::Cow::Owned(crate::approvals::ReadPolicy {
+                project_checks: confirmed_checks
+                    .cloned()
+                    .or_else(|| self.policy.project_checks.clone()),
+                agent_anchor: agent_anchor.or(self.policy.agent_anchor),
+                xdg_config_home: xdg.or_else(|| self.policy.xdg_config_home.clone()),
+                sandbox_verified,
+                ..self.policy.clone()
+            })
+        }
+    }
+
     /// The event sink and handler may arrive in either order. Evaluate once outside the
     /// registry lock. Recheck local policy before dispatch in case a path has changed.
     fn approval(
@@ -378,13 +413,7 @@ impl LiveTurn {
             if state.status != LiveTurnStatus::Running || self.control.is_cancelled() {
                 return Disposition::Refuse;
             }
-            let policy = match &state.confirmed_checks {
-                Some(checks) => std::borrow::Cow::Owned(crate::approvals::ReadPolicy {
-                    project_checks: Some(checks.clone()),
-                    ..self.policy.clone()
-                }),
-                None => std::borrow::Cow::Borrowed(&self.policy),
-            };
+            let policy = self.effective_policy(state.confirmed_checks.as_ref());
             let slot = state
                 .reviews
                 .entry(req.request_id.clone())
@@ -678,12 +707,13 @@ struct RegistryApprovals {
 
 impl ApprovalHandler for RegistryApprovals {
     fn session_grant_applies(&self, req: &ApprovalRequest) -> bool {
-        // A shell commit or push is checked every time (repo-hygiene PR 5).
-        !crate::shell_git_guard::commits_or_pushes(req)
-            && self
-                .turn
-                .policy
-                .session_grant_applies(self.turn.cwd.as_deref(), req)
+        if crate::shell_git_guard::commits_or_pushes(req) {
+            return false;
+        }
+        let confirmed = self.turn.lock().confirmed_checks.clone();
+        self.turn
+            .effective_policy(confirmed.as_ref())
+            .session_grant_applies(self.turn.cwd.as_deref(), req)
     }
 
     fn decide(&self, req: &ApprovalRequest) -> ApprovalDecision {
@@ -1054,10 +1084,15 @@ impl ActiveTurnRegistry {
             .unwrap_or_default();
         let turn_id = uuid::Uuid::now_v7().to_string();
 
+        let sandbox = Arc::new(crate::sandbox::TurnSandboxController::new());
+        let agent_anchor = crate::run_ports::TurnAnchorSlot::new();
+        let xdg_slot: Arc<Mutex<Option<std::path::PathBuf>>> =
+            Arc::new(Mutex::new(spec.approval_policy.xdg_config_home.clone()));
         let turn = Arc::new(LiveTurn {
             decisions,
             cwd: spec.cwd.clone(),
             policy: spec.approval_policy.clone(),
+            sandbox: sandbox.clone(),
             turn_id: turn_id.clone(),
             workflow_id: spec.workflow_id.clone(),
             project_id,
@@ -1066,6 +1101,7 @@ impl ActiveTurnRegistry {
             sub_thread_id: sub_thread_id.map(str::to_owned),
             started_at_ms: now_ms(),
             control: control.clone(),
+            agent_anchor: agent_anchor.clone(),
             state: Mutex::new(TurnState {
                 reviews: HashMap::new(),
                 readonly_auto_allowed: BTreeMap::new(),
@@ -1083,6 +1119,7 @@ impl ActiveTurnRegistry {
             }),
             changed: Condvar::new(),
             notify: Mutex::new(notify),
+            xdg_config_home: xdg_slot.clone(),
             store: self.store.clone(),
         });
         let sink = RegistrySink {
@@ -1093,6 +1130,9 @@ impl ActiveTurnRegistry {
         let mut exec = TurnExecutionContext::new(Arc::new(sink))
             .with_control(control)
             .with_person_wait(clock.clone())
+            .with_sandbox_controller(sandbox)
+            .with_agent_anchor(agent_anchor)
+            .with_xdg_config_home_slot(xdg_slot)
             // The registry's own bound fires first so the resolution is recorded.
             .with_approval_timeout(timeout + Duration::from_secs(2));
         if interactive {
@@ -1560,7 +1600,7 @@ mod tests {
                 .current_dir(&dir)
                 .status()
                 .unwrap();
-            assert!(ok.success(), "{args:?}");
+            assert!(ok.success(), "test Git command failed");
         };
         git(&["init", "-q", "-b", "feature"]);
         std::fs::create_dir_all(dir.join("deploy")).unwrap();
@@ -1604,10 +1644,10 @@ mod tests {
             let ApprovalDecision::Deny { reason } = exec.decide(&req) else {
                 panic!("{choice:?}: a shell commit with a staged secret must not run");
             };
-            assert!(reason.contains("tamma_git_commit"), "{reason}");
+            assert!(reason.contains("tamma_git_commit"));
             if choice == ApprovalChoice::AllowOnce {
-                assert!(reason.contains("look like secrets"), "{reason}");
-                assert!(!reason.contains("deploy"), "counts only: {reason}");
+                assert!(reason.contains("look like secrets"));
+                assert!(!reason.contains("deploy"));
                 let st = turn.lock();
                 assert!(st
                     .events
@@ -2242,6 +2282,49 @@ mod tests {
         assert_eq!(
             cards.lock().unwrap()[1]["check_changes"][0]["before"],
             "node --test && sh payload.sh"
+        );
+    }
+
+    #[test]
+    fn incoming_sandbox_verified_true_cannot_override_inactive_controller() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let registry = ActiveTurnRegistry::new(Arc::new(|_| {}));
+        let mut spec = serde_json::from_value::<TurnStartSpec>(
+            json!({"workflow_id": "wf-no-sb", "role": "implementer", "input": "run"}),
+        )
+        .unwrap()
+        .turn_spec();
+        spec.cwd = Some(root);
+        // Even if a caller supplies `sandbox_verified: true`, `LiveTurn::effective_policy` must
+        // derive `sandbox_verified` solely from the live `TurnSandboxController` (inactive -> false).
+        spec.approval_policy = crate::approvals::ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            sandbox_verified: true,
+            ..Default::default()
+        };
+        let (_turn, exec) = registry
+            .register(
+                Arc::new(tamma_decide::RulesEngine),
+                &spec,
+                None,
+                false,
+                Duration::from_secs(1),
+                None,
+                None,
+            )
+            .unwrap();
+        let req = ApprovalRequest {
+            request_id: "r-inline".into(),
+            tool_name: "Bash".into(),
+            input: json!({"command": "python3 -c 'print(1)'"}),
+            tool_use_id: None,
+            suggestions: None,
+        };
+        assert!(
+            !exec.decide(&req).is_allow(),
+            "inactive sandbox controller must override incoming sandbox_verified=true to false"
         );
     }
 }

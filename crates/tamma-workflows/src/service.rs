@@ -189,6 +189,8 @@ impl Faults {
 pub struct WorkflowsConfig {
     /// `TAMMA_HOME/workflows`.
     pub dir: PathBuf,
+    /// `TAMMA_HOME` when opened from a daemon state root.
+    pub state_root: Option<PathBuf>,
     pub ports: Ports,
     pub clock: Arc<dyn Clock>,
     pub faults: Arc<Faults>,
@@ -205,6 +207,7 @@ impl WorkflowsConfig {
     pub fn new(dir: PathBuf, agent_pids: tamma_core::agent_pids::AgentPidRegistry) -> Self {
         WorkflowsConfig {
             dir,
+            state_root: None,
             ports: Ports::with_agent_pids(agent_pids),
             clock: Arc::new(SystemClock),
             faults: Faults::new(),
@@ -219,7 +222,9 @@ impl WorkflowsConfig {
         root: &tamma_core::StateRoot,
         agent_pids: tamma_core::agent_pids::AgentPidRegistry,
     ) -> Self {
-        Self::new(root.path().join("workflows"), agent_pids)
+        let mut cfg = Self::new(root.path().join("workflows"), agent_pids);
+        cfg.state_root = Some(root.path().to_path_buf());
+        cfg
     }
 }
 
@@ -283,6 +288,9 @@ pub struct Workflows {
     /// stop was asked. A child row that is not here after a restart is an orphan (its parent
     /// on Tamma AI was interrupted) and `devruns.resume` ends it.
     pub(crate) live_children: Mutex<HashMap<String, bool>>,
+    /// Test harnesses only (`test-fixtures`): a caller's test command counts as the person's
+    /// own on an engine with no test command card. Never set in the daemon or Desktop.
+    caller_test_command_confirmed: std::sync::atomic::AtomicBool,
     pub(crate) project_folder: Mutex<Option<ProjectFolder>>,
     /// The folder of a project that is still registered (no fallback to past runs).
     pub(crate) registered_project: Mutex<Option<ProjectFolder>>,
@@ -316,6 +324,15 @@ pub struct Workflows {
     /// Debug and coding runs whose server-side cancel is being sent right now → "asked again
     /// meanwhile" (see `requirements_cancels_in_flight`).
     pub(crate) devrun_cancels_in_flight: Mutex<HashMap<String, bool>>,
+    /// Workflows currently executing `workflow.cancel` teardown (stopping local turns, cancelling
+    /// cloud runs, and removing temp/worktree state). Replayed cancels check this so they never
+    /// delete a run's temp dir while the first cancel is still stopping local turns.
+    pub(crate) workflow_cancels_in_flight: Mutex<std::collections::HashSet<String>>,
+    /// Deferred run cleanups keyed by an active driver id (`driving` key): `(workflow_id, full_cancel)`.
+    /// When a cancel cannot clean up yet because a local driver/turn is still exiting, that driver
+    /// runs the full `cancel_cleanup` (design snapshot, temp, and worktree removal) — or temp-only
+    /// cleanup when `full_cancel == false` — immediately upon releasing its slot.
+    pub(crate) deferred_cleanups: Mutex<HashMap<String, Vec<(String, bool)>>>,
 }
 
 impl std::fmt::Debug for Workflows {
@@ -334,7 +351,7 @@ impl Workflows {
         let now = rfc3339_ms(cfg.clock.now_ms());
         let conn = crate::db::open(&cfg.dir.join("workflows.sqlite"), &now)?;
         crate::orc::begin_boot(&conn)?;
-        Ok(Workflows {
+        let svc = Workflows {
             conn: Mutex::new(conn),
             sink,
             flush_lock: Mutex::new(()),
@@ -345,6 +362,7 @@ impl Workflows {
             dev_briefs: Mutex::new(HashMap::new()),
             live_evidence: Mutex::new(Vec::new()),
             live_children: Mutex::new(HashMap::new()),
+            caller_test_command_confirmed: std::sync::atomic::AtomicBool::new(false),
             project_config: Mutex::new(None),
             test_command_store: Mutex::new(None),
             role_prompts: Mutex::new(None),
@@ -366,7 +384,11 @@ impl Workflows {
             dev_brain: Mutex::new(Vec::new()),
             local_device: Mutex::new(None),
             devrun_cancels_in_flight: Mutex::new(HashMap::new()),
-        })
+            workflow_cancels_in_flight: Mutex::new(std::collections::HashSet::new()),
+            deferred_cleanups: Mutex::new(HashMap::new()),
+        };
+        svc.reconcile_terminal_temp_dirs();
+        Ok(svc)
     }
 
     /// Installs how to read this computer's device id, recorded with answers given here.
@@ -499,6 +521,23 @@ impl Workflows {
         *lock(&self.kicker) = Some(kicker);
     }
 
+    /// Test harnesses only: on this engine (which has no test command card to ask the person
+    /// on), a test command passed to `workflow.start` counts as the person's confirmed one.
+    #[cfg(feature = "test-fixtures")]
+    pub fn confirm_caller_test_commands_for_tests(&self) {
+        self.caller_test_command_confirmed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether a test command passed to `workflow.start` is confirmed by being passed: only on
+    /// a test harness that said so, and never where a test command card can ask the person.
+    pub(crate) fn caller_test_command_confirmed(&self) -> bool {
+        !self.has_test_command_store()
+            && self
+                .caller_test_command_confirmed
+                .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub(crate) fn has_kicker(&self) -> bool {
         lock(&self.kicker).is_some()
     }
@@ -541,15 +580,98 @@ impl Workflows {
         Ok(out)
     }
 
-    /// Runs a read-only closure against the connection.
     /// Number of active executions for the desktop quit decision.
+    ///
+    /// Counts distinct active work items across `workflows` (`status = 'running'`),
+    /// `dev_runs` (coding/debug runs with `status = 'active'` that are actively working,
+    /// not paused waiting for a person or stalled after a failed call), and
+    /// `requirements_runs` (`status = 'active'` and actively working).
+    ///
+    /// Runs linked to a workflow (`work_workflow_id`) deduplicate against that workflow
+    /// and against sibling/child runs (such as a coding run and its debug hand-off) so one
+    /// active task is never double-counted.
     pub fn running_workflow_count(&self) -> Result<u64> {
         self.read(|c| {
-            Ok(c.query_row(
-                "SELECT COUNT(*) FROM workflows WHERE status = 'running'",
-                [],
-                |row| row.get(0),
-            )?)
+            // Lock order: `conn -> driving` (no caller acquires `conn` while holding `driving`).
+            // Snapshotting `driving` under `conn` prevents any concurrent SQLite commit between
+            // reading the rows and sampling `driving`, giving one consistent point-in-time view.
+            let driving: std::collections::HashSet<String> =
+                lock(&self.driving).keys().cloned().collect();
+            let mut active: std::collections::HashSet<(&'static str, String)> =
+                std::collections::HashSet::new();
+
+            let mut wf_stmt =
+                c.prepare("SELECT workflow_id FROM workflows WHERE status = 'running'")?;
+            for id in wf_stmt.query_map([], |row| row.get::<_, String>(0))? {
+                active.insert(("workflow", id?));
+            }
+
+            let mut dev_stmt = c.prepare(
+                "SELECT run_id, parent_run_id, work_workflow_id, phase, waiting_for, last_error
+                 FROM dev_runs
+                 WHERE status = 'active'",
+            )?;
+            let dev_rows = dev_stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            })?;
+            for row in dev_rows {
+                let (run_id, parent_run_id, work_workflow_id, phase, waiting_for, last_error) =
+                    row?;
+                if !is_run_working(
+                    &phase,
+                    &waiting_for,
+                    last_error.as_deref(),
+                    driving.contains(&run_id),
+                ) {
+                    continue;
+                }
+                if let Some(wf_id) = work_workflow_id.filter(|s| !s.is_empty()) {
+                    active.insert(("workflow", wf_id));
+                } else {
+                    let key = parent_run_id.filter(|s| !s.is_empty()).unwrap_or(run_id);
+                    active.insert(("devrun", key));
+                }
+            }
+
+            let mut req_stmt = c.prepare(
+                "SELECT run_id, work_workflow_id, phase, waiting_for, last_error
+                 FROM requirements_runs
+                 WHERE status = 'active'",
+            )?;
+            let req_rows = req_stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })?;
+            for row in req_rows {
+                let (run_id, work_workflow_id, phase, waiting_for, last_error) = row?;
+                if !is_run_working(
+                    &phase,
+                    &waiting_for,
+                    last_error.as_deref(),
+                    driving.contains(&run_id),
+                ) {
+                    continue;
+                }
+                if let Some(wf_id) = work_workflow_id.filter(|s| !s.is_empty()) {
+                    active.insert(("workflow", wf_id));
+                } else {
+                    active.insert(("requirements", run_id));
+                }
+            }
+
+            Ok(u64::try_from(active.len()).unwrap_or(u64::MAX))
         })
     }
 
@@ -735,6 +857,27 @@ impl Workflows {
     }
 }
 
+/// Whether an active (`status = 'active'`) dev or requirements run is currently working
+/// (as opposed to paused waiting for a person, waiting passively on a hand-off, or stalled
+/// after a failed call with no live driver).
+fn is_run_working(
+    phase: &str,
+    waiting_for: &str,
+    last_error: Option<&str>,
+    is_driving: bool,
+) -> bool {
+    let waiting_for_person =
+        phase == crate::requirements::store::phase::HUMAN && waiting_for == "human";
+    let stalled = last_error.is_some() && !is_driving;
+    let active_phase = matches!(
+        phase,
+        crate::requirements::store::phase::START
+            | crate::requirements::store::phase::STEP
+            | crate::requirements::store::phase::RESPOND
+    );
+    !waiting_for_person && !stalled && (active_phase || is_driving)
+}
+
 /// `YYYY-MM-DDTHH:MM:SS.mmmZ`.
 pub fn rfc3339_ms(ms: i64) -> String {
     let t = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
@@ -829,5 +972,329 @@ mod tests {
         assert!(f.hit("x").is_err());
         assert!(f.hit("x").is_ok());
         assert!(f.hit("y").is_ok());
+    }
+
+    fn open_test_workflows() -> (tempfile::TempDir, Workflows) {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = WorkflowsConfig::new(
+            dir.path().join("workflows"),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let wf = Workflows::open(cfg, crate::events::null_sink()).unwrap();
+        (dir, wf)
+    }
+
+    fn insert_workflow(wf: &Workflows, workflow_id: &str, status: &str) {
+        wf.tx(|tx| {
+            tx.execute(
+                "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id,
+                    project_id, correlation_id, status, stage_index, generation, dry_run, params,
+                    graph, accepted, outputs, created_at, updated_at)
+                 VALUES (?1, 'adl.issue-to-pr', 1, 'ISSUE-1', 'proj', 'corr', ?2, 0, 1, 0, '{}',
+                    '[]', '{}', '{}', '2026-12-04T00:00:00.000Z', '2026-12-04T00:00:00.000Z')",
+                params![workflow_id, status],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_dev_run(
+        wf: &Workflows,
+        run_id: &str,
+        kind: &str,
+        parent_run_id: Option<&str>,
+        work_workflow_id: Option<&str>,
+        status: &str,
+        phase: &str,
+        waiting_for: &str,
+        last_error: Option<&str>,
+    ) {
+        wf.tx(|tx| {
+            tx.execute(
+                "INSERT INTO dev_runs (run_id, kind, workflow_id, engine, parent_run_id,
+                    work_workflow_id, work_stage, project_id, thread_id, wire_thread_id, origin,
+                    status, phase, stage, waiting_for, last_error, started_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, 'adl.coding', 'local', ?3, ?4, 'implement/devrun', 'proj',
+                    'orc:proj', 't-wire', 'issue', ?5, ?6, 'red', ?7, ?8, 1000, 1000)",
+                params![
+                    run_id,
+                    kind,
+                    parent_run_id,
+                    work_workflow_id,
+                    status,
+                    phase,
+                    waiting_for,
+                    last_error
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn insert_requirements_run(
+        wf: &Workflows,
+        run_id: &str,
+        work_workflow_id: Option<&str>,
+        status: &str,
+        phase: &str,
+        waiting_for: &str,
+        last_error: Option<&str>,
+    ) {
+        wf.tx(|tx| {
+            tx.execute(
+                "INSERT INTO requirements_runs (run_id, workflow_id, engine, work_workflow_id,
+                    project_id, thread_id, wire_thread_id, origin, status, phase, stage,
+                    waiting_for, max_rounds, last_error, started_at_ms, updated_at_ms)
+                 VALUES (?1, 'adl.requirements', 'local', ?2, 'proj', 'orc:proj', 't-wire',
+                    'chat', ?3, ?4, 'assess', ?5, 3, ?6, 1000, 1000)",
+                params![
+                    run_id,
+                    work_workflow_id,
+                    status,
+                    phase,
+                    waiting_for,
+                    last_error
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn running_workflow_count_includes_active_devrun_on_waiting_workflow() {
+        let (_dir, wf) = open_test_workflows();
+        assert_eq!(wf.running_workflow_count().unwrap(), 0);
+
+        // Workflow waiting on its devrun gate: previously returned 0!
+        insert_workflow(&wf, "wf-1", "waiting");
+        assert_eq!(wf.running_workflow_count().unwrap(), 0);
+
+        insert_dev_run(
+            &wf,
+            "cod-1",
+            "coding",
+            None,
+            Some("wf-1"),
+            "active",
+            "step",
+            "step",
+            None,
+        );
+        assert_eq!(wf.running_workflow_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn running_workflow_count_includes_active_requirements_runs() {
+        let (_dir, wf) = open_test_workflows();
+        insert_workflow(&wf, "wf-1", "waiting");
+        insert_requirements_run(&wf, "req-1", Some("wf-1"), "active", "step", "step", None);
+        assert_eq!(wf.running_workflow_count().unwrap(), 1);
+
+        // Standalone requirements run (no parent workflow) counts separately.
+        insert_requirements_run(&wf, "req-2", None, "active", "start", "step", None);
+        assert_eq!(wf.running_workflow_count().unwrap(), 2);
+
+        // Answering a human wait puts phase='respond' while waiting_for stays 'human'.
+        insert_requirements_run(&wf, "req-3", None, "active", "respond", "human", None);
+        assert_eq!(wf.running_workflow_count().unwrap(), 3);
+    }
+
+    #[test]
+    fn running_workflow_count_ignores_terminal_waiting_for_person_and_stalled_runs() {
+        let (_dir, wf) = open_test_workflows();
+        insert_workflow(&wf, "wf-1", "waiting");
+
+        for (i, status) in ["completed", "halted", "escalated", "cancelled"]
+            .iter()
+            .enumerate()
+        {
+            insert_dev_run(
+                &wf,
+                &format!("cod-end-{i}"),
+                "coding",
+                None,
+                Some("wf-1"),
+                status,
+                "done",
+                "none",
+                None,
+            );
+            insert_requirements_run(
+                &wf,
+                &format!("req-end-{i}"),
+                Some("wf-1"),
+                status,
+                "done",
+                "none",
+                None,
+            );
+        }
+        // Paused waiting for the person to answer questions or approve: no agent working.
+        insert_dev_run(
+            &wf,
+            "dbg-human",
+            "debug",
+            None,
+            Some("wf-1"),
+            "active",
+            "human",
+            "human",
+            None,
+        );
+        insert_requirements_run(
+            &wf,
+            "req-human",
+            Some("wf-1"),
+            "active",
+            "human",
+            "human",
+            None,
+        );
+        // Stalled after a failed call with no live driver.
+        insert_dev_run(
+            &wf,
+            "cod-stalled",
+            "coding",
+            None,
+            Some("wf-1"),
+            "active",
+            "step",
+            "step",
+            Some("network timeout"),
+        );
+        insert_requirements_run(
+            &wf,
+            "req-stalled",
+            Some("wf-1"),
+            "active",
+            "step",
+            "step",
+            Some("network timeout"),
+        );
+        assert_eq!(wf.running_workflow_count().unwrap(), 0);
+
+        // While a driver actively retries a previously failed run, it counts as active.
+        lock(&wf.driving).insert("cod-stalled".into(), false);
+        assert_eq!(wf.running_workflow_count().unwrap(), 1);
+        lock(&wf.driving).remove("cod-stalled");
+        assert_eq!(wf.running_workflow_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn running_workflow_count_snapshots_driving_under_conn_lock_for_concurrent_retries() {
+        let (_dir, wf) = open_test_workflows();
+        let wf = Arc::new(wf);
+        insert_workflow(&wf, "wf-dev", "waiting");
+        insert_dev_run(
+            &wf,
+            "cod-retry",
+            "coding",
+            None,
+            Some("wf-dev"),
+            "active",
+            "step",
+            "step",
+            Some("transient error"),
+        );
+        insert_workflow(&wf, "wf-req", "waiting");
+        insert_requirements_run(
+            &wf,
+            "req-retry",
+            Some("wf-req"),
+            "active",
+            "step",
+            "step",
+            Some("transient error"),
+        );
+        assert_eq!(wf.running_workflow_count().unwrap(), 0);
+
+        for run_id in ["cod-retry", "req-retry"] {
+            // Hold `conn` while another thread enters `running_workflow_count()`, then claim
+            // `driving` before releasing `conn` (while `last_error` is still set in SQLite).
+            // Because `driving` is sampled inside `self.read()`, the live retry is seen as 1.
+            let conn_guard = lock(&wf.conn);
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let wf_reader = Arc::clone(&wf);
+            let reader = std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                wf_reader.running_workflow_count().unwrap()
+            });
+            started_rx.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            lock(&wf.driving).insert(run_id.into(), false);
+            drop(conn_guard);
+
+            assert_eq!(reader.join().unwrap(), 1);
+            lock(&wf.driving).remove(run_id);
+        }
+        assert_eq!(wf.running_workflow_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn running_workflow_count_avoids_double_counting_parent_and_child_runs() {
+        let (_dir, wf) = open_test_workflows();
+
+        // Running workflow + linked active dev_run + linked active requirements_run => 1.
+        insert_workflow(&wf, "wf-1", "running");
+        insert_dev_run(
+            &wf,
+            "cod-1",
+            "coding",
+            None,
+            Some("wf-1"),
+            "active",
+            "step",
+            "step",
+            None,
+        );
+        insert_requirements_run(&wf, "req-1", Some("wf-1"), "active", "step", "step", None);
+        assert_eq!(wf.running_workflow_count().unwrap(), 1);
+
+        // Coding run handed off to a debug child on a waiting workflow => 1 (not 2).
+        insert_workflow(&wf, "wf-2", "waiting");
+        insert_dev_run(
+            &wf,
+            "cod-2",
+            "coding",
+            None,
+            Some("wf-2"),
+            "active",
+            "human",
+            "debug",
+            None,
+        );
+        insert_dev_run(
+            &wf,
+            "dbg-2",
+            "debug",
+            Some("cod-2"),
+            Some("wf-2"),
+            "active",
+            "step",
+            "step",
+            None,
+        );
+        assert_eq!(wf.running_workflow_count().unwrap(), 2);
+
+        // Standalone coding run + debug hand-off child (no work_workflow_id) => 1 (not 2).
+        insert_dev_run(
+            &wf, "cod-3", "coding", None, None, "active", "step", "step", None,
+        );
+        insert_dev_run(
+            &wf,
+            "dbg-3",
+            "debug",
+            Some("cod-3"),
+            None,
+            "active",
+            "step",
+            "step",
+            None,
+        );
+        assert_eq!(wf.running_workflow_count().unwrap(), 3);
     }
 }

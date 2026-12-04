@@ -22,7 +22,12 @@ fn git(dir: &Path, args: &[&str]) {
         .current_dir(dir)
         .output()
         .unwrap();
-    assert!(out.status.success(), "git {args:?}: {out:?}");
+    assert!(
+        out.status.success(),
+        "git {} failed with {}",
+        args[0],
+        out.status
+    );
 }
 
 struct Repo {
@@ -187,6 +192,10 @@ fn what_the_check_cannot_read_fails_closed() {
         "git commit-tree HEAD^{tree} -m x",
         "git update-ref refs/heads/feature HEAD",
         "git stash create",
+        "git stash -u",
+        "git -c core.worktree=../elsewhere commit -m x",
+        "git -c push.default=matching push",
+        "git commit -m x && git push",
         "git am 0001.patch",
         "npm test && git commit -m x",
         "echo x > .env && git add -A && git commit -m x",
@@ -198,6 +207,7 @@ fn what_the_check_cannot_read_fails_closed() {
         "git push https://example.invalid/x.git feature",
         "git send-pack origin feature",
         "git push origin $BRANCH",
+        "env HOME=/tmp/other git push",
     ] {
         assert_eq!(check(cmd, Some(&r.dir)), Err(Blocked::Unreadable), "{cmd}");
     }
@@ -253,9 +263,9 @@ fn a_refusal_names_the_checked_tools() {
         else {
             panic!("{cmd}");
         };
-        assert!(reason.starts_with("no. "), "{reason}");
-        assert!(reason.contains("tamma_git_commit"), "{reason}");
-        assert!(reason.contains("tamma_git_push"), "{reason}");
+        assert!(reason.starts_with("no. "));
+        assert!(reason.contains("tamma_git_commit"));
+        assert!(reason.contains("tamma_git_push"));
     }
     assert_eq!(
         steer(ApprovalDecision::deny("no"), &bash("ls")),

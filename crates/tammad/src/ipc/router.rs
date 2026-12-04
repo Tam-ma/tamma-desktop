@@ -134,6 +134,8 @@ pub struct ServerState {
     pub github: Option<Arc<tamma_brain_client::GithubApp>>,
     /// Live streaming provider turns (`provider.turn.*`, Wave 13D).
     pub turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
+    /// Startup-verified OS command sandbox (`#316`); `None` on unsupported OSes or failed self-test.
+    pub sandbox: Option<Arc<tamma_providers::sandbox::CommandSandbox>>,
     instance_id: uuid::Uuid,
     next_subscription: AtomicU64,
     next_connection: AtomicU64,
@@ -187,6 +189,7 @@ impl ServerState {
             brain: None,
             github: None,
             turns,
+            sandbox: None,
             health: Arc::new(crate::telemetry::HealthEngine::new(
                 crate::telemetry::HealthConfig::default(),
             )),
@@ -828,7 +831,8 @@ async fn run_subscription(
         blocking(move || store.sync(&filter, after)).await
     };
     let mut cursor = match initial {
-        Ok(sync) => {
+        Ok(mut sync) => {
+            sanitize_sync(&mut sync);
             let hw = sync.high_water();
             out.respond(
                 id,
@@ -859,7 +863,10 @@ async fn run_subscription(
             blocking(move || store.sync(&filter, cursor)).await
         };
         let sync = match sync {
-            Ok(s) => s,
+            Ok(mut s) => {
+                sanitize_sync(&mut s);
+                s
+            }
             Err(e) => {
                 let _ = out
                     .notify(
@@ -1011,6 +1018,8 @@ async fn dispatch(
                 // Whether the app that launched it is still running (`null`: not watched).
                 "parent_alive": crate::parent_watch::parent_alive(),
                 "state_root": state.state_root.path(),
+                "sandbox_verified": state.sandbox.is_some(),
+                "sandbox_backend": state.sandbox.as_ref().map(|s| s.kind().code()),
                 "store": diag,
             }))
         }
@@ -1018,7 +1027,8 @@ async fn dispatch(
         "events.replay" => {
             let query: EventQuery = params(raw)?;
             let store = state.store.clone();
-            let page = blocking(move || store.read_page(&query)).await?;
+            let mut page = blocking(move || store.read_page(&query)).await?;
+            strip_legacy_proposals(&mut page.events);
             serde_json::to_value(page)
                 .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))
         }
@@ -1027,6 +1037,25 @@ async fn dispatch(
             ErrorCode::MethodNotFound,
             format!("unknown method `{other}`"),
         )),
+    }
+}
+
+/// Strips any legacy embedded `proposal` object (folder paths, proposed commands, free text)
+/// from persisted `ORC.TOOL.*` event rows before returning them over IPC, preserving event ids,
+/// sequence numbers, and closed-code fields.
+fn strip_legacy_proposals(events: &mut [tamma_core::StoredEvent]) {
+    for ev in events {
+        if ev.event_type.as_str().starts_with("ORC.TOOL.") {
+            if let Some(obj) = ev.payload.as_object_mut() {
+                obj.remove("proposal");
+            }
+        }
+    }
+}
+
+fn sanitize_sync(sync: &mut SyncResponse) {
+    if let SyncResponse::Delta { events, .. } = sync {
+        strip_legacy_proposals(events);
     }
 }
 

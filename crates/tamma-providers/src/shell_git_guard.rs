@@ -203,17 +203,18 @@ fn check_write(git: &Git, w: &ShellGitWrite) -> Result<(), Blocked> {
             // `ls-remote` runs here, outside the agent's sandbox: no program the checkout's
             // own settings name.
             let git = repo_guard::for_checks(git, dir, true).map_err(|_| Blocked::CheckFailed)?;
-            let git = &git;
+            let empty_hooks = tempfile::tempdir().map_err(|_| Blocked::CheckFailed)?;
             for (remote, src, dest) in targets {
                 let target = hy::push_target_for(
-                    git,
+                    &git,
                     dir,
                     remote.as_deref(),
                     src.as_deref(),
                     dest.as_deref(),
+                    empty_hooks.path(),
                 )
                 .map_err(|_| Blocked::CheckFailed)?;
-                let range = hy::push_range(git, dir, &target).map_err(|_| Blocked::CheckFailed)?;
+                let range = hy::push_range(&git, dir, &target).map_err(|_| Blocked::CheckFailed)?;
                 let (report, _) = range.changes.check(CheckOutcome::SecretStaged);
                 if report.counts.secret > 0 {
                     return Err(Blocked::SecretPushed(report.counts.secret));
@@ -239,6 +240,7 @@ fn inert_push_option(arg: &str) -> bool {
             | "-n"
             | "--dry-run"
             | "--atomic"
+            | "--no-verify"
             | "--no-atomic"
             | "--no-follow-tags"
             | "--recurse-submodules=no"

@@ -165,3 +165,79 @@ async fn desktop_answers_requirements_and_other_clients_cannot() {
     assert_eq!(status["status"], "cancelled");
     daemon.shutdown().await;
 }
+
+#[derive(Debug)]
+struct BlockingModel {
+    entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl RequirementsModel for BlockingModel {
+    fn turn(&self, turn: &RequirementsTurn) -> Result<String, PortError> {
+        if turn.stage == "assess" {
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(15));
+            }
+        }
+        Model.turn(turn)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_activity_counts_active_requirements_run_while_parent_workflow_waits() {
+    let home = Home::new();
+    home.seed_finished_tutorial();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let mut cfg = home.config();
+    cfg.workflows.requirements.gate_work = true;
+    cfg.workflow_ports_injected = true;
+    cfg.workflows.ports.requirements = Arc::new(BlockingModel {
+        entered: std::sync::Mutex::new(Some(entered_tx)),
+        release: std::sync::Mutex::new(Some(release_rx)),
+    });
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut c = client(&daemon).await;
+    c.call("governance.dial.set", json!({"value": 0}))
+        .await
+        .unwrap();
+
+    let started = c
+        .call(
+            "workflow.start",
+            json!({"definition_id": "adl.plan", "project_id": "shop", "title": "Export",
+                "brief": "Let people export invoices", "wait": false,
+                "requirements": {"origin": "chat", "request_id": "m-activity"}}),
+        )
+        .await
+        .unwrap();
+    let work = started["workflow_id"].clone();
+    assert_eq!(started["status"], "waiting", "{started}");
+
+    // Wait until the requirements `assess` turn is executing in-flight.
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(20)).unwrap())
+        .await
+        .unwrap();
+
+    // Parent workflow is `waiting`, but requirements is actively running a turn => activity == 1.
+    let activity = c.call("daemon.activity", json!({})).await.unwrap();
+    assert_eq!(activity, json!(1));
+
+    // Release the turn so requirements pauses on `ask` (`phase = 'human'`).
+    let _ = release_tx.send(());
+    let run = wait_for(&mut c, &work, "human").await;
+    assert_eq!(run["waiting_for_you"], true);
+    let activity = c.call("daemon.activity", json!({})).await.unwrap();
+    assert_eq!(activity, json!(0));
+
+    // After cancellation, activity stays 0.
+    c.call("requirements.cancel", json!({"run_id": run["run_id"]}))
+        .await
+        .unwrap();
+    let activity = c.call("daemon.activity", json!({})).await.unwrap();
+    assert_eq!(activity, json!(0));
+    daemon.shutdown().await;
+}

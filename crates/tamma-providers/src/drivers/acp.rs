@@ -1244,6 +1244,9 @@ impl AcpDriver {
         }
         validate_servers(&merge_servers(&ctx.mcp_servers, &req.mcp_servers))?;
         let (mut conn, slot) = self.acquire(ctx, exec)?;
+        if let Some(pid) = conn.pid() {
+            exec.record_agent_pid(pid);
+        }
         let (result, reusable) = self.turn(&mut conn, ctx, req, exec);
         if reusable {
             self.pool.put(slot, conn);

@@ -31,6 +31,8 @@
 //!   reviewer is from the author.
 //! * [`hub`] — the coordinator tying it together and emitting `PROVIDER.*` DCB events.
 
+#![deny(unsafe_code)]
+
 mod account_folder;
 pub mod account_history;
 mod acp_catalog;
@@ -65,6 +67,7 @@ pub mod project_checks;
 pub mod registry;
 pub mod roles;
 pub mod run_ports;
+pub mod sandbox;
 pub mod session_usage;
 pub mod setup;
 pub mod shell_git_guard;

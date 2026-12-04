@@ -577,11 +577,31 @@ impl Workspace {
         }
         std::fs::create_dir_all(self.layout.repo_dir(&repo.repo_id))?;
 
+        let common_dir_pin = crate::registry::DirPin::capture(&repo.common_dir);
+        let original_checkout_pin = common_dir_pin.as_ref().and_then(|cd_pin| {
+            let entries = self.git_worktrees(&cd_pin.path).ok()?;
+            let main = entries.first()?;
+            if main.bare || main.prunable.is_some() {
+                return None;
+            }
+            let main_pin = crate::registry::DirPin::capture(&main.path)?;
+            let id = RepoIdentity::discover(&self.git, &main_pin.path).ok()?;
+            if tamma_core::paths::simplified(&id.common_dir) != cd_pin.path.as_path()
+                || id.repo_id != repo.repo_id
+                || id.toplevel != main_pin.path
+            {
+                return None;
+            }
+            Some(main_pin)
+        });
+
         let now = tamma_core::now_rfc3339();
         let record = WorktreeRecord {
             worktree_id: uuid::Uuid::now_v7().to_string(),
             repo_id: repo.repo_id.clone(),
             repo_common_dir: repo.common_dir.clone(),
+            common_dir_pin,
+            original_checkout_pin,
             workflow_id: req.workflow_id.clone(),
             worktree_path: path.clone(),
             mode: req.mode,
@@ -598,6 +618,7 @@ impl Workspace {
             updated_at: now,
             note: None,
             setup: None,
+            deps: None,
         };
         // Durable intent before any Git I/O.
         self.mutate(|m| {
@@ -1014,6 +1035,15 @@ impl Workspace {
             }
             // A setup still running in the checkout would keep writing into it.
             self.stop_setup(&rec.worktree_id);
+            // Unlink read-only dependency symlinks cleanly before Git removes the worktree so
+            // the original checkout's dependencies are never touched. Abort if cleanup fails.
+            if let Some(deps) = &rec.deps {
+                if deps.mode == crate::deps::DepsMode::Linked {
+                    for rel in &deps.dep_entries {
+                        crate::deps::remove_worktree_dep_entry(&rec.worktree_path, rel)?;
+                    }
+                }
+            }
             let _ = self
                 .git
                 .cmd(repo_dir)
@@ -1290,6 +1320,22 @@ impl Workspace {
         Ok(true)
     }
 
+    /// Relative paths of Tamma-managed read-only dependency symlinks in `worktree`, if any.
+    /// Git's trailing-slash `.gitignore` rules (e.g. `node_modules/`) do not ignore symlinks,
+    /// so Tamma filters its own dependency symlinks out of dirty and snapshot checks.
+    pub(crate) fn linked_dep_entries_for(&self, worktree: &Path) -> Vec<String> {
+        let Some(rec) = self.worktree_containing(worktree) else {
+            return Vec::new();
+        };
+        if !same_path(&rec.worktree_path, worktree) {
+            return Vec::new();
+        }
+        match &rec.deps {
+            Some(d) if d.mode == crate::deps::DepsMode::Linked => d.dep_entries.clone(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Whether the checkout contains tracked or non-ignored untracked changes.
     pub fn is_dirty(&self, worktree: &Path) -> Result<bool> {
         let out = self
@@ -1297,7 +1343,26 @@ impl Workspace {
             .cmd(worktree)
             .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
             .run()?;
-        Ok(!out.stdout.is_empty())
+        if out.stdout.is_empty() {
+            return Ok(false);
+        }
+        let linked = self.linked_dep_entries_for(worktree);
+        if linked.is_empty() {
+            return Ok(true);
+        }
+        for entry in split_nul(&out.stdout) {
+            let Some(rest) = entry.strip_prefix(b"?? ") else {
+                return Ok(true);
+            };
+            let rel = String::from_utf8_lossy(rest);
+            let is_managed_link = linked.iter().any(|e| e == rel.as_ref())
+                && std::fs::symlink_metadata(worktree.join(rel.as_ref()))
+                    .is_ok_and(|m| m.file_type().is_symlink());
+            if !is_managed_link {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Commits `(ahead, behind)` of `HEAD` relative to `base_oid`.
@@ -1366,6 +1431,94 @@ impl Workspace {
             .args(["worktree", "list", "--porcelain", "-z"])
             .run()?;
         Ok(parse_worktree_porcelain(&out.stdout))
+    }
+
+    /// The canonical path of the original (main) checkout that owns managed worktree
+    /// `worktree_id`, resolved strictly from Tamma's pinned registry identity and Git's own
+    /// worktree records.
+    ///
+    /// Returns `None` (fails closed) when the record is missing or not active, either pinned
+    /// directory (`common_dir_pin` or `original_checkout_pin`) is absent or has been replaced
+    /// with a symlink/alias or different directory (`dev`/`ino` mismatch on Unix), the checkout
+    /// is bare or prunable, does not match the pinned repository common directory and `repo_id`,
+    /// resolves inside or contains the worktree or managed worktrees root, or resolves inside or
+    /// contains `state_root`.
+    pub fn original_checkout(
+        &self,
+        worktree_id: &str,
+        state_root: Option<&Path>,
+    ) -> Option<PathBuf> {
+        let rec = self.read(|m| m.worktree(worktree_id).cloned())?;
+        if rec.ownership_state != Ownership::Active {
+            return None;
+        }
+        // Verify pinned identities (non-symlink canonical path + Unix dev/ino) BEFORE querying Git
+        // so replacing `repo_common_dir` or the original checkout with a symlink/different repo
+        // can never redirect `git worktree list` or `RepoIdentity::discover`.
+        let common_dir = rec.common_dir_pin.as_ref()?.verify()?;
+        if tamma_core::paths::simplified(&rec.repo_common_dir) != common_dir.as_path()
+            || !crate::registry::has_no_symlink_components(tamma_core::paths::simplified(
+                &rec.repo_common_dir,
+            ))
+        {
+            return None;
+        }
+        let orig = rec.original_checkout_pin.as_ref()?.verify()?;
+        let wt = tamma_core::paths::canonicalize(&rec.worktree_path).ok()?;
+        if !crate::registry::has_no_symlink_components(&wt) || !wt.is_dir() {
+            return None;
+        }
+        let ws_root = tamma_core::paths::canonicalize(&self.layout.root).ok()?;
+        let entries = self.git_worktrees(&common_dir).ok()?;
+        let main = entries.first()?;
+        if main.bare || main.prunable.is_some() {
+            return None;
+        }
+        // Exact canonical match against the pinned original checkout (never follow symlink aliases
+        // via `same_path`).
+        let listed_main = tamma_core::paths::canonicalize(&main.path).ok()?;
+        if listed_main != orig {
+            return None;
+        }
+        let identity = RepoIdentity::discover(&self.git, &orig).ok()?;
+        if tamma_core::paths::simplified(&identity.common_dir) != common_dir.as_path()
+            || identity.repo_id != rec.repo_id
+            || identity.toplevel != orig
+        {
+            return None;
+        }
+        let wt_identity = RepoIdentity::discover(&self.git, &wt).ok()?;
+        if tamma_core::paths::simplified(&wt_identity.common_dir) != common_dir.as_path()
+            || wt_identity.repo_id != rec.repo_id
+            || wt_identity.toplevel != wt
+        {
+            return None;
+        }
+        if orig.starts_with(&wt)
+            || wt.starts_with(&orig)
+            || orig.starts_with(&ws_root)
+            || ws_root.starts_with(&orig)
+        {
+            return None;
+        }
+        if let Some(sr) = state_root {
+            let sr_canon = tamma_core::paths::canonicalize(sr)
+                .unwrap_or_else(|_| tamma_core::paths::simplified(sr).to_path_buf());
+            if orig.starts_with(&sr_canon) || sr_canon.starts_with(&orig) {
+                return None;
+            }
+        }
+        Some(orig)
+    }
+
+    /// [`Self::original_checkout`] for the active managed worktree containing `path`.
+    pub fn original_checkout_for_path(
+        &self,
+        path: &Path,
+        state_root: Option<&Path>,
+    ) -> Option<PathBuf> {
+        let rec = self.worktree_containing(path)?;
+        self.original_checkout(&rec.worktree_id, state_root)
     }
 }
 

@@ -75,6 +75,11 @@ fn every_commit_form_asks_at_101() {
         "git commit-tree HEAD^{tree} -p HEAD -m x",
         "git update-ref refs/heads/feature abc123",
         "git commit-tree HEAD^{tree} -m x | xargs git update-ref refs/heads/feature",
+        "git.exe -C app commit -m x",
+        "git stash",
+        "git stash -u",
+        "git stash push -q -- app",
+        "git stash save wip",
         "git stash create",
         "git stash store -m x abc123",
         "git rebase --continue",
@@ -186,7 +191,7 @@ fn other_git_work_is_unchanged() {
         "git diff",
         "git log --oneline -5",
         "git add -A",
-        "git stash push -q -- app",
+        "git stash list",
         "git stash pop -q",
     ] {
         let [built, _] = both(&run, cmd);
@@ -231,7 +236,7 @@ fn the_approval_check_finds_each_write_and_its_folder() {
         ),
         (
             "git add -A && git commit -m x && git push",
-            vec![(Commit, here.clone(), false), (Push, here.clone(), false)],
+            vec![(Commit, here.clone(), false), (Push, here.clone(), true)],
         ),
         (
             "GIT_DIR=/tmp/x git commit -m x",

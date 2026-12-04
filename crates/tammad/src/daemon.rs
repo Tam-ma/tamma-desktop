@@ -103,6 +103,11 @@ pub struct DaemonConfig {
     /// Inject the `tamma mcp` control-plane bridge into every provider turn when
     /// `providers.default_mcp_servers` is empty and the `tamma` CLI can be located (Wave 13D).
     pub inject_tamma_mcp: bool,
+    /// Executable hosting `tamma-sandbox-probe` / `tamma-sandbox-exec` (`tammad` or `tamma` in
+    /// production; `None` by default inside Rust test binaries unless a test sets it explicitly).
+    pub sandbox_probe: Option<PathBuf>,
+    /// Person's home folder for building OS sandbox deny rules (`~/.ssh`, `~/.claude*`, etc.).
+    pub sandbox_home: Option<PathBuf>,
 }
 
 /// Environment variable naming the `tamma` CLI used for the injected MCP bridge.
@@ -193,6 +198,19 @@ impl DaemonConfig {
         self
     }
 
+    /// Sets the executable hosting the internal OS sandbox probe and launcher (`#316`).
+    pub fn with_sandbox_probe(mut self, probe: Option<PathBuf>) -> Self {
+        self.sandbox_probe = probe;
+        self
+    }
+
+    /// Sets the home directory used when building OS sandbox policies (useful in tests so they
+    /// never touch the developer's real home directory).
+    pub fn with_sandbox_home(mut self, home: Option<PathBuf>) -> Self {
+        self.sandbox_home = home;
+        self
+    }
+
     pub fn new(state_root: StateRoot) -> Self {
         let mut connectors = tamma_connectors::ConnectorsConfig::for_state_root(&state_root);
         if std::env::var("TAMMA_CONNECTORS_OFFLINE").as_deref() != Ok("1") {
@@ -254,9 +272,34 @@ impl DaemonConfig {
             hold_lock_after_drain: false,
             health: crate::telemetry::HealthConfig::default(),
             inject_tamma_mcp: true,
+            sandbox_probe: default_sandbox_probe(),
+            sandbox_home: default_sandbox_home(),
             brain: tamma_brain_client::BrainConfig::for_state_root(state_root.path()),
             state_root,
         }
+    }
+}
+
+fn default_sandbox_probe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    (!tamma_core::os_keychain::is_test_binary_path(&exe)).then_some(exe)
+}
+
+fn default_sandbox_home() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                tamma_providers::launch_env::current_account().map(|(_, home)| PathBuf::from(home))
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
     }
 }
 
@@ -340,9 +383,15 @@ pub struct RunningDaemon {
     /// Ends once drained, handing back the state root lock when the config holds it.
     task: JoinHandle<Option<InstanceLock>>,
     agent_pids: tamma_core::agent_pids::AgentPidRegistry,
+    sandbox_verified: bool,
 }
 
 impl RunningDaemon {
+    /// Whether the daemon's OS command sandbox startup self-test passed on this host.
+    pub fn sandbox_verified(&self) -> bool {
+        self.sandbox_verified
+    }
+
     /// The daemon's registry of live agent processes (for embedders and tests).
     pub fn agent_pids(&self) -> &tamma_core::agent_pids::AgentPidRegistry {
         &self.agent_pids
@@ -501,6 +550,8 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     server_state.decisions = Some(decisions.clone());
     let decisions: Arc<dyn tamma_decide::DecisionEngine> =
         config.decision_engine.clone().unwrap_or(decisions);
+    let sandbox = open_sandbox(&config).await;
+    server_state.sandbox = sandbox.clone();
     server_state.providers = open_providers(
         &store,
         provider_config,
@@ -511,6 +562,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     if let Some(hub) = &server_state.providers {
         // Nobody is there to accept an offered account switch: the chat falls back on its own.
         hub.set_unattended(server_state.unattended_origin);
+        hub.set_sandbox(sandbox.clone());
     }
     server_state.native = open_native(&store, &config).await;
     server_state.workflows_use_accounts = !config.workflow_ports_injected;
@@ -553,7 +605,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     )
     .await;
     if let (Some(ws), Some(threads)) = (&server_state.workspace, &server_state.threads) {
-        install_worktree_setup(ws, threads, &store);
+        install_worktree_setup(ws, threads, server_state.workflows.as_ref(), &store);
     }
     let consent = match (&server_state.decisions, &server_state.threads) {
         (Some(service), Some(catalog)) => {
@@ -726,10 +778,12 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         )));
     }
     server_state.health = Arc::new(crate::telemetry::HealthEngine::new(config.health.clone()));
+    // Project folders in the spelling config keys, git and tools use: on Windows a plain drive
+    // path, not `\\?\C:\…` (dunce; `std::fs::canonicalize` everywhere else).
     server_state.workspace_roots = config
         .workspace_roots
         .iter()
-        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .filter_map(|p| tamma_core::paths::canonicalize(p).ok())
         .collect();
     let state = Arc::new(server_state);
     if let Some(host) = &state.saqr {
@@ -765,6 +819,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     #[cfg(test)]
     let test_state = state.clone();
     let agent_pids = state.agent_pids.clone();
+    let sandbox_verified = state.sandbox.is_some();
     if config.watch_parent {
         // Before the first connection is served, so `daemon.status` always knows.
         crate::parent_watch::spawn(shutdown.clone(), config.expected_parent);
@@ -780,16 +835,74 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         shutdown,
         task,
         agent_pids,
+        sandbox_verified,
     })
 }
 
-/// Runs each project's `project.setup` once in every new managed worktree. The event carries
-/// the result only: no command text, paths or output (those stay in the local setup log).
+/// Runs `tamma-sandbox`'s startup self-test on this host (`Sandbox::start`). Fails closed
+/// cleanly on unsupported OSes (e.g. Windows) or whenever the probe/self-test fails, leaving
+/// `sandbox_verified` false.
+async fn open_sandbox(
+    config: &DaemonConfig,
+) -> Option<Arc<tamma_providers::sandbox::CommandSandbox>> {
+    let (Some(probe), Some(home)) = (config.sandbox_probe.clone(), config.sandbox_home.clone())
+    else {
+        return None;
+    };
+    let state_root = config.state_root.path().to_path_buf();
+    let started = tokio::task::spawn_blocking(move || {
+        tamma_providers::sandbox::CommandSandbox::start(tamma_sandbox::SandboxConfig {
+            probe,
+            state_root,
+            home,
+        })
+    })
+    .await;
+    match started {
+        Ok(Ok(sb)) => {
+            tracing::info!(
+                backend = sb.kind().code(),
+                "command sandbox self-test passed"
+            );
+            Some(Arc::new(sb))
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(
+                code = err.code(),
+                "command sandbox unavailable; running fail-closed"
+            );
+            None
+        }
+        Err(_) => {
+            tracing::warn!("command sandbox startup task failed; running fail-closed");
+            None
+        }
+    }
+}
+
+/// Runs dependency provisioning and each project's `project.setup` once in every new managed
+/// worktree. The event carries closed codes and counts only: no command text, paths, package
+/// names or output (those stay in the local setup log).
 fn install_worktree_setup(
     ws: &Arc<tamma_git::Workspace>,
     threads: &Arc<tamma_threads::Threads>,
+    workflows: Option<&Arc<tamma_workflows::Workflows>>,
     store: &Store,
 ) {
+    let policy_allows = workflows.map(|wf| {
+        let wf = Arc::downgrade(wf);
+        Arc::new(move |action_id: &str| {
+            wf.upgrade()
+                .is_some_and(|w| w.action_auto_allowed(action_id))
+        }) as Arc<dyn Fn(&str) -> bool + Send + Sync>
+    });
+    ws.set_deps_hooks(tamma_git::DepsHooks {
+        policy_allows,
+        // Keep `sandbox_write_confined = false` until every workflow/test runner executes inside
+        // a verified OS write sandbox preventing writes through symlinks into the original checkout.
+        sandbox_write_confined: false,
+        ..tamma_git::DepsHooks::default()
+    });
     let threads = Arc::downgrade(threads);
     let store = store.clone();
     ws.set_setup_hooks(
@@ -798,10 +911,33 @@ fn install_worktree_setup(
             None => tamma_git::SetupPlan::Skip,
         }),
         Arc::new(move |rec, status| {
+            let deps = rec
+                .deps
+                .as_ref()
+                .map(tamma_git::DepsRecord::event_summary)
+                .unwrap_or_else(|| {
+                    tamma_git::DepsRecord::not_needed(tamma_git::Ecosystem::None).event_summary()
+                });
+            let mut payload = serde_json::json!({
+                "worktree_id": rec.worktree_id,
+                "status": status,
+                "deps": deps.deps,
+                "ecosystem": deps.ecosystem,
+                "outcome": deps.outcome,
+            });
+            if let Some(action_id) = deps.action_id {
+                payload["action_id"] = serde_json::json!(action_id);
+            }
+            if let Some(action_level) = deps.action_level {
+                payload["action_level"] = serde_json::json!(action_level);
+            }
+            if deps.script_packages > 0 {
+                payload["script_packages"] = serde_json::json!(deps.script_packages);
+            }
             crate::ipc::record_event(
                 &store,
                 "WORKTREE.SETUP.RESULT",
-                serde_json::json!({"worktree_id": rec.worktree_id, "status": status}),
+                payload,
                 &[
                     ("repoId", rec.repo_id.as_str()),
                     ("workflowId", rec.workflow_id.as_str()),
@@ -1246,7 +1382,7 @@ async fn open_brain(
         config
             .workspace_roots
             .iter()
-            .find_map(|p| std::fs::canonicalize(p).ok()),
+            .find_map(|p| tamma_core::paths::canonicalize(p).ok()),
         state
             .workflows
             .as_ref()
@@ -1262,6 +1398,17 @@ async fn open_brain(
         .await
     {
         Ok(Ok(svc)) => {
+            // The sign-in service's refresh token lives in the OS keychain; a test binary keeps
+            // it in memory.
+            let vault: Arc<dyn tamma_brain_client::IssuerVault> =
+                if tamma_core::os_keychain::is_test_harness() {
+                    Arc::new(tamma_brain_client::MemoryVault::default())
+                } else {
+                    Arc::new(crate::sign_in_keychain::SignInKeychain::for_state_root(
+                        config.state_root.path(),
+                    ))
+                };
+            svc.set_issuer_vault(vault);
             let workflows = state
                 .workflows
                 .as_ref()
@@ -1271,7 +1418,7 @@ async fn open_brain(
             let workspace_root = config
                 .workspace_roots
                 .iter()
-                .find_map(|p| std::fs::canonicalize(p).ok());
+                .find_map(|p| tamma_core::paths::canonicalize(p).ok());
             let projects = state.threads.as_ref().map(Arc::downgrade);
             let engines = workflows.clone();
             let svc = svc.with_engine_observer(Arc::new(move |used| {
@@ -1299,7 +1446,7 @@ async fn open_brain(
                                 let projects = projects.as_ref()?.upgrade()?;
                                 projects.sole_project_path().ok()?.map(PathBuf::from)
                             })
-                            .and_then(|p| std::fs::canonicalize(p).ok());
+                            .and_then(|p| tamma_core::paths::canonicalize(p).ok());
                         if let Err(e) =
                             workflows.standalone_completion(id, status, folder.as_deref())
                         {

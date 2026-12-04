@@ -27,7 +27,7 @@ pub enum GitWriteKind {
     /// It records what is staged (`git commit`, and `merge`/`cherry-pick`/`revert`/`rebase`/
     /// `am --continue`, which commit the index).
     Commit,
-    /// It makes a commit some other way (`commit-tree`, `update-ref`, `stash create`/`store`,
+    /// It makes a commit some other way (`commit-tree`, `update-ref`, stash writes,
     /// `fast-import`, `replace`, `am`): Tamma can't tell what it records.
     CommitPlumbing,
     /// It sends commits to a remote (`push`, `send-pack`, `http-push`, `subtree push`).
@@ -70,7 +70,8 @@ pub fn git_write_kind(argv: &[String]) -> Option<GitWriteKind> {
         "replace" if has(&["-l", "--list", "-d", "--delete"]) => None,
         "replace" => Some(GitWriteKind::CommitPlumbing),
         "stash" => match rest.first().map(String::as_str) {
-            Some("create" | "store") => Some(GitWriteKind::CommitPlumbing),
+            None | Some("create" | "store" | "push" | "save") => Some(GitWriteKind::CommitPlumbing),
+            Some(option) if option.starts_with('-') => Some(GitWriteKind::CommitPlumbing),
             _ => None,
         },
         "push" | "send-pack" | "http-push" => Some(GitWriteKind::Push),
@@ -94,8 +95,8 @@ pub struct ShellGitWrite {
     pub args: Vec<String>,
     /// An earlier part of the same command may change what this one records or sends: anything
     /// but `cd`, `echo`/`printf`/`true`/`pwd` with no redirect, git reads, `git add`/`rm`/`mv`
-    /// and the commits and pushes checked here. A check before the command runs can't see what
-    /// such a part does, so it fails closed.
+    /// and pushes checked here. A check before the command runs can't see what a previous commit
+    /// or other write to history does, so it fails closed.
     pub after_other_work: bool,
 }
 
@@ -302,19 +303,30 @@ pub(crate) fn peel_for_check(
             arg.strip_prefix("-c").filter(|r| !r.is_empty())
         };
         if arg.starts_with("-c") {
-            // An alias (or a key that is expanded only when it runs) can turn any subcommand
-            // into a commit or push.
-            match kv {
-                Some(kv) if !dynamic(kv) && !kv.to_ascii_lowercase().starts_with("alias.") => {}
-                _ => readable = false,
-            }
+            // Only overrides the classifier already recognizes as safe can be left out of
+            // the preflight command. Other overrides can change the repository or refspec.
+            readable &= kv.is_some_and(|kv| {
+                let (key, value) = kv.split_once('=').unwrap_or((kv, ""));
+                let key = key.trim().to_ascii_lowercase();
+                !dynamic(kv)
+                    && !key.starts_with("push.")
+                    && (super::matcher::is_safe_git_config_key(&key)
+                        || super::matcher::is_safe_git_config_key_value(&key, Some(value)))
+            });
             i += 1;
             continue;
         }
         if !inert_global_option(arg) {
             readable = false;
         }
-        i += 1;
+        i += if matches!(
+            arg,
+            "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+        ) {
+            2
+        } else {
+            1
+        };
     }
     let mut rest = vec!["git".to_owned()];
     rest.extend(argv.iter().skip(i).cloned());
@@ -332,6 +344,10 @@ fn join(base: &Path, d: &str) -> PathBuf {
 /// The variables that send git at another repository, index, object store or config.
 pub(crate) fn redirects_git(name: &str) -> bool {
     name.starts_with("GIT_")
+        || matches!(
+            name,
+            "HOME" | "XDG_CONFIG_HOME" | "PATH" | "BASH_ENV" | "ENV"
+        )
 }
 
 #[cfg(test)]
@@ -362,8 +378,8 @@ mod tests {
             ),
             ("git stash create", Some(GitWriteKind::CommitPlumbing)),
             ("git stash store abc", Some(GitWriteKind::CommitPlumbing)),
-            ("git stash push -m wip", None),
-            ("git stash", None),
+            ("git stash push -m wip", Some(GitWriteKind::CommitPlumbing)),
+            ("git stash", Some(GitWriteKind::CommitPlumbing)),
             (
                 "git replace --graft a b",
                 Some(GitWriteKind::CommitPlumbing),

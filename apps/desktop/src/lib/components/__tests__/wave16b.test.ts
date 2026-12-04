@@ -250,6 +250,7 @@ describe("Wave 16B Tamma AI sign-in panel", () => {
       { reason: "device_key_conflict", expected: "key conflicted", isBrowserDecline: false },
       { reason: "device_limit_reached", expected: "limit of connected computers", isBrowserDecline: false },
       { reason: "account_disabled", expected: "account isn't active", isBrowserDecline: false },
+      { reason: "email_in_use", expected: "already belongs to another Tamma account", isBrowserDecline: false },
       { reason: null, expected: "Sign-in wasn't approved", isBrowserDecline: false },
     ];
 

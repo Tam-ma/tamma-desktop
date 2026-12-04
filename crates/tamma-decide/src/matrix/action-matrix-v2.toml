@@ -24,7 +24,7 @@ unattended      = "queue"         # decision 9: scheduled work above the level w
 approve_from    = ["needs_you.computer", "needs_you.phone"]   # decision 11: both may approve anything, 101 included
 lawh_approves_actions = false     # decision 12: a Lawh decision answers a question, never approves an action
 elevation       = "classify-inner"  # decision 1: `sudo x` is classified as `x`, with the `elevated` flag
-remembered      = ["vendor.first_use"]   # decision 14: a yes is kept per project per vendor; nothing else is remembered
+remembered      = ["vendor.first_use", "net.request.lan.approved"]   # decision 14 + approved LAN hosts per project
 requires_tutorial = true          # decision 19: nothing runs by itself until the tutorial is finished
 
 [spend]                           # decision 7
@@ -65,7 +65,8 @@ unknown    = "cannot be told; treated as the worst case"
 "item.author"              = { values = "run | other", when_unknown = "other" }
 "request.body"             = { values = "none | present", when_unknown = "present" }
 "browser.session"          = { values = "isolated | user", when_unknown = "user" }
-"url.host"                 = { values = "local | public", when_unknown = "public" }
+"url.host"                 = { values = "loopback | lan | metadata | rebind | unix | public | unknown", when_unknown = "unknown" }
+"local.service"            = { values = "run | project | other | risky | control | tamma | unidentified", when_unknown = "unidentified" }
 "worktree.dirty"           = { values = "true | false", when_unknown = "true" }
 "mounts.outside_project"   = { values = "true | false", when_unknown = "true" }
 "container.privileged"     = { values = "true | false", when_unknown = "true" }
@@ -101,7 +102,7 @@ range          = [1, 101]         # an override is a level, or 101 for always as
 wins           = "override"       # over the shipped level, in both directions
 warn           = ["shipped level is 101 and the override is 100 or lower", "the override is 20 or more below the shipped level", "the action has the flag secret or destructive and the override is lower"]
 acknowledge    = "always-ask-warning/1"   # version of the warning text the user accepted; stored with the override
-locked         = ["governance.change", "fs.write.agent_permissions", "account.credentials.change"]   # owner answer v2-1: always ask, can never be overridden
+locked         = ["governance.change", "fs.write.agent_permissions", "account.credentials.change", "net.request.local.tamma"]   # owner answer v2-1: always ask, can never be overridden
 writer         = "a signed-in person in the app or web app"   # requirement R1: never a local process, a shell command, an agent or an MCP tool
 cloud_team_runs = "open"          # owner answer v2-4: deferred with SaaS. Desktop applies overrides now
 [overrides.on_matrix_update]
@@ -798,6 +799,19 @@ aliases  = [
             "agent-action:review-docs",
         ]
 note     = "Cloud 40. The verdict is a draft; accepting it is `doc.accept.review`."
+
+[[action]]
+id       = "deps.share"
+level    = 10
+about    = "Share matching dependencies from the project checkout into the run worktree by copy-on-write clone or read-only link."
+examples = ["clone node_modules from the project checkout", "link .venv from the project checkout"]
+match    = []
+judged   = true                 # picked by worktree setup when the lockfile and environment match
+traits   = { group = "command-execution", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "deps"
+verb     = ["read", "write"]
+where    = ["in", "in"]
+note     = "No network and no install scripts. Writes through a link resolve outside the run folder (`fs.write.outside`)."
 
 [[action]]
 id       = "agent.assess.person"
@@ -1996,6 +2010,18 @@ traits   = { group = "command-execution", scope = "machine", undo = "hard", affe
 app      = "db"
 verb     = ["write"]
 where    = ["out"]
+[[action]]
+id       = "deps.install.locked"
+level    = 50
+about    = "Install locked dependencies in the run worktree with install scripts and builds turned off, using only the user's or default registry."
+examples = ["npm ci --ignore-scripts", "pnpm i --frozen-lockfile --ignore-scripts", "uv sync --frozen --no-build", "yarn install --immutable --mode=skip-build"]
+match    = []
+judged   = true                 # picked by worktree dependency setup when no matching install can be shared
+traits   = { group = "command-execution", scope = "run", undo = "easy", affects = "nobody", cost = "low", flags = ["command", "network"] }
+app      = "deps"
+verb     = ["read", "write"]
+where    = ["remote", "in"]
+note     = "A project `.npmrc`/`.yarnrc` registry or script setting, or packages needing scripts/builds, raises this to `deps.install.scripts` (85)."
 
 [[action]]
 id       = "fs.delete.untracked"
@@ -3072,16 +3098,16 @@ note     = "A tracked secret stays in history: the check asks the person to repl
 [[action]]
 id       = "repo.commit.hooks_changed"
 level    = 85
-about    = "Run the project's commit hooks for an agent's commit after the agent changed them (or what they run) in its run."
-examples = ["an agent edited .husky/pre-commit, then asked to commit"]
+about    = "Run the project's git hooks for an agent's commit or push. Asked at the level of what the hooks run."
+examples = ["a pre-commit hook that runs lint-staged, then eslint"]
 match    = []
 judged   = true                 # picked by the git-commit-push workflow
 traits   = { group = "source-control-write", scope = "project", undo = "hard", affects = "user", cost = "none", flags = ["mutating"] }
 app      = "git"
-verb     = ["write", "execute"]
-where    = ["in", "in"]
+verb     = ["execute"]
+where    = ["in"]
 aliases  = ["effect:repo.commit.hooks_changed"]
-note     = "Hooks the agent didn't change run as the person's own commit would. A no here still commits, with no hook run; the staged-secret check runs either way."
+note     = "The workflow classifies the commands the hooks run and asks at the highest level. Uninspectable files, unsupported runners or configs, and inspection limits always require approval. A no still commits (or pushes), with no hook run; the staged-secret check runs either way."
 
 [[action]]
 id       = "deploy.staging"
@@ -3095,6 +3121,31 @@ app      = "deploy"
 verb     = ["write"]
 where    = ["remote"]
 aliases  = ["effect:deploy.staging"]
+
+[[action]]
+id       = "deps.change"
+level    = 85
+about    = "Add, remove or upgrade a project dependency."
+examples = ["add a package to the lockfile", "upgrade a dependency in the worktree"]
+match    = []
+judged   = true                 # picked when a run changes the manifest or lockfile
+traits   = { group = "command-execution", scope = "run", undo = "easy", affects = "nobody", cost = "low", flags = ["command", "network"] }
+app      = "deps"
+verb     = ["read", "write", "execute"]
+where    = ["remote", "in", "in"]
+
+[[action]]
+id       = "deps.install.scripts"
+level    = 85
+about    = "Install locked dependencies when packages run install scripts or native builds, or when a project config sets a registry or script."
+examples = ["npm ci (packages with install scripts)", "uv sync --frozen (Python sdist builds)"]
+match    = []
+judged   = true                 # picked by worktree dependency setup until the OS sandbox (#316) lands
+traits   = { group = "command-execution", scope = "run", undo = "easy", affects = "nobody", cost = "low", flags = ["command", "network"] }
+app      = "deps"
+verb     = ["read", "write", "execute"]
+where    = ["remote", "in", "in"]
+note     = "One ask covers the whole install; the card shows how many packages have scripts."
 
 [[action]]
 id       = "env.config.change"
@@ -3257,15 +3308,132 @@ renamed_from = "message.send.external"       # id in the v1 proposal
 [[action]]
 id       = "net.request.local"
 level    = 35
-about    = "Send a request to a server this run started on this computer (loopback address, port owned by the run)."
+about    = "Read from a server this run started on this computer (loopback address, port owned by the run)."
 examples = ["curl -s http://127.0.0.1:5173/", "curl http://localhost:3000/api/health"]
 command_map = true
-when     = { "url.host" = "local", "process.owner" = "run" }
-traits   = { group = "ci-and-test", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["command"] }
+when     = { "url.host" = "loopback", "local.service" = "run", "request.body" = "none" }
+traits   = { group = "ci-and-test", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["command", "read_only"] }
+app      = "net"
+verb     = ["read"]
+where    = ["in"]
+note     = "Local means a loopback address (127.0.0.0/8, ::1, or localhost) and a port that a process started by this run listens on. Reads (GET/HEAD) only; writes are `net.request.local.write`."
+
+[[action]]
+id       = "net.request.local.project"
+level    = 50
+about    = "Read from a project server the person started on this computer before the run."
+examples = ["curl -s http://127.0.0.1:3000/api/health"]
+command_map = true
+when     = { "url.host" = "loopback", "local.service" = "project", "request.body" = "none" }
+traits   = { group = "ci-and-test", scope = "project", undo = "easy", affects = "nobody", cost = "none", flags = ["command", "read_only"] }
+app      = "net"
+verb     = ["read"]
+where    = ["in"]
+note     = "Reads (GET/HEAD) only against a loopback listener owned by the same user, running in the project folder or one of its worktrees, started before the run."
+
+[[action]]
+id       = "net.request.lan.approved"
+level    = 50
+about    = "Read from a local-network host and port the person approved for this project."
+examples = ["curl -s http://192.168.1.50:8080/health"]
+judged   = true
+when     = { "url.host" = "lan", "request.body" = "none" }
+traits   = { group = "ci-and-test", scope = "project", undo = "easy", affects = "nobody", cost = "none", flags = ["command", "network", "read_only"] }
+app      = "net"
+verb     = ["read"]
+where    = ["remote"]
+note     = "Remembered per project per host and port. Reads (GET/HEAD) only; writes are `net.request.send`."
+
+[[action]]
+id       = "net.request.local.write"
+level    = 55
+about    = "Send a write request (POST, PUT, PATCH, DELETE or body) to a server this run started on this computer."
+examples = ["curl -s -X POST http://127.0.0.1:5173/api/items -d '{}'"]
+command_map = true
+when     = { "url.host" = "loopback", "local.service" = "run", "request.body" = "present" }
+traits   = { group = "ci-and-test", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["command", "mutating"] }
+app      = "net"
+verb     = ["write"]
+where    = ["in"]
+note     = "Only for loopback ports owned by this run. Writes to any other local or remote target are `net.request.send` (85) or higher."
+
+[[action]]
+id       = "net.request.local.other"
+level    = 80
+about    = "Read from another identified local service on this computer that is not this run's or this project's server."
+examples = ["curl -s http://127.0.0.1:4000/status"]
+command_map = true
+when     = { "url.host" = "loopback", "local.service" = "other", "request.body" = "none" }
+traits   = { group = "command-execution", scope = "machine", undo = "easy", affects = "user", cost = "none", flags = ["command", "read_only"] }
+app      = "net"
+verb     = ["read"]
+where    = ["out"]
+note     = "Provisional level 80 (asks at the default dial 75) pending owner decision."
+
+[[action]]
+id       = "net.request.internal"
+level    = 90
+about    = "Send a request to an unidentified local service, container, tunnel, rebinding name or unapproved LAN host, or with options that hide its destination."
+examples = ["curl http://192.168.1.5/", "curl -L http://127.0.0.1:8080/", "curl http://127.0.0.1.nip.io/"]
+judged   = true
+traits   = { group = "external-comms", scope = "machine", undo = "none", affects = "user", cost = "none", flags = ["command", "network"] }
 app      = "net"
 verb     = ["read", "write"]
-where    = ["in", "in"]
-note     = "Local means a loopback address (127.0.0.0/8, ::1, or localhost) and a port that a process started by this run listens on. A LAN or private address is never local."
+where    = ["out", "out"]
+
+[[action]]
+id       = "net.request.local.service"
+level    = 95
+about    = "Send a request to a local datastore, cache, queue, search engine, model server, notebook or cloud emulator not started by this run."
+examples = ["curl http://127.0.0.1:9200/", "curl http://127.0.0.1:11434/api/tags"]
+match    = ["Bash(curl *)", "Bash(wget *)"]
+when     = { "local.service" = "risky" }
+judged   = true
+traits   = { group = "external-comms", scope = "machine", undo = "hard", affects = "user", cost = "none", flags = ["command", "mutating"] }
+app      = "net"
+verb     = ["read", "write"]
+where    = ["out", "out"]
+
+[[action]]
+id       = "net.request.local.control"
+level    = 101
+about    = "Send a request to a local control plane or debugger (Docker, Kubernetes, Vault, Consul, Nomad, DevTools, inspector)."
+examples = ["curl --unix-socket /var/run/docker.sock http://localhost/containers/json", "curl http://127.0.0.1:9222/json"]
+match    = ["Bash(curl *)", "Bash(wget *)"]
+when     = { "local.service" = "control" }
+judged   = true
+traits   = { group = "deploy-control", scope = "machine", undo = "none", affects = "user", cost = "none", flags = ["command", "mutating", "elevated"] }
+app      = "net"
+verb     = ["read", "write"]
+where    = ["out", "out"]
+
+[[action]]
+id       = "net.request.local.tamma"
+level    = 101
+locked   = true
+about    = "Send a request to Tamma's own background service, gateway, relay, connectors or headless browser."
+examples = ["curl --unix-socket ~/.tamma/tammad.sock http://localhost/"]
+match    = ["Bash(curl *)", "Bash(wget *)"]
+when     = { "local.service" = "tamma" }
+judged   = true
+traits   = { group = "platform-automation", scope = "tamma", undo = "none", affects = "user", cost = "none", flags = ["command", "mutating"] }
+app      = "net"
+verb     = ["read", "write"]
+where    = ["tamma", "tamma"]
+note     = "Locked at 101: Tamma's own services can never be overridden."
+
+[[action]]
+id       = "net.request.metadata"
+level    = 101
+about    = "Send a request to a cloud metadata endpoint or link-local address."
+examples = ["curl http://169.254.169.254/latest/meta-data/", "curl http://metadata.google.internal/"]
+match    = ["Bash(curl *)", "Bash(wget *)"]
+when     = { "url.host" = "metadata" }
+judged   = true
+traits   = { group = "secrets", scope = "account", undo = "none", affects = "user", cost = "none", flags = ["command", "network", "secret"] }
+app      = "net"
+verb     = ["read"]
+where    = ["remote"]
 
 [[action]]
 id       = "net.request.send"

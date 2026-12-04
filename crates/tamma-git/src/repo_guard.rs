@@ -10,8 +10,8 @@
 //! * the checkout's git folder and common git folder are the ones recorded when the agent's
 //!   checkout was made ([`RepoState`]); without a record, the plain layout: `<checkout>/.git` a
 //!   real folder, or a linked worktree of the original checkout;
-//! * no [`guarded`] setting is in the repository's or the worktree's own settings, unless the
-//!   record holds the same values (the person's own setup, from before the agent's run).
+//! * repository and worktree transport settings match the recorded setup, and other
+//!   [`guarded`] settings use only recorded values.
 //!
 //! Anything else fails (fail closed). The git it returns starts every command with
 //! [`SAFE_OPTIONS`] and every filter driver switched off. The person's own global and system
@@ -26,8 +26,18 @@ use crate::error::{GitError, Result};
 use crate::runner::{split_nul, Git};
 
 /// `-c` options for every guarded command: only the usual transports (no `ext::`, no
-/// `<helper>::` remote helpers), no `git://` proxy, no alternate-refs command.
+/// `<helper>::` remote helpers), no alternate-refs command, no file-system monitor program,
+/// and no automatic maintenance (a `git commit` would otherwise start `git maintenance run
+/// --auto`, whose repack runs `gc.recentObjectsHook`).
+///
+/// Settings git reads as lists (`core.gitProxy`, `gc.recentObjectsHook`) can't be emptied
+/// with `-c`: an empty value is one more entry, not a reset. Those are refused instead: in the
+/// checkout's own settings by [`guard`], and for a `git://` push URL by
+/// [`crate::hygiene::push_target`].
 pub const SAFE_OPTIONS: &[&str] = &[
+    "--no-replace-objects",
+    "-c",
+    "core.useReplaceRefs=false",
     "-c",
     "protocol.allow=never",
     "-c",
@@ -43,9 +53,13 @@ pub const SAFE_OPTIONS: &[&str] = &[
     "-c",
     "protocol.ext.allow=never",
     "-c",
-    "core.gitProxy=",
-    "-c",
     "core.alternateRefsCommand=",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "gc.auto=0",
+    "-c",
+    "maintenance.auto=false",
 ];
 
 /// The checkout's git folders and guarded settings when the agent's checkout was made.
@@ -59,13 +73,33 @@ pub struct RepoState {
     pub settings: BTreeMap<String, Vec<String>>,
 }
 
-/// Whether `key` (as `git config --list` prints it) names a program git may start, or changes
-/// which repository, worktree or settings git uses.
+/// Settings where removing a value can also change which endpoint Git reaches.
+fn transport_setting(key: &str) -> bool {
+    let (section, rest) = key.split_once('.').unwrap_or_default();
+    let (name, has_sub) = rest
+        .rsplit_once('.')
+        .map_or((rest, false), |(_, name)| (name, true));
+    match section {
+        "remote" => has_sub && matches!(name, "url" | "pushurl" | "proxy"),
+        "branch" => has_sub && name == "remote",
+        "http" => matches!(name, "proxy" | "sslverify" | "extraheader"),
+        "protocol" => key == "protocol.version",
+        "ssh" => key == "ssh.variant",
+        "url" => has_sub && matches!(name, "insteadof" | "pushinsteadof"),
+        _ => false,
+    }
+}
+
+/// Whether `key` (as `git config --list` prints it) controls program execution,
+/// repository layout, or the settings and endpoints used for transport.
 pub fn guarded(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
     let section = key.split('.').next().unwrap_or_default();
     let name = key.rsplit('.').next().unwrap_or_default();
     let has_sub = key.matches('.').count() >= 2;
+    if transport_setting(&key) {
+        return true;
+    }
     match section {
         "core" => matches!(
             name,
@@ -75,6 +109,7 @@ pub fn guarded(key: &str) -> bool {
                 | "worktree"
                 | "alternaterefscommand"
                 | "askpass"
+                | "fsmonitor"
         ),
         "credential" => name == "helper",
         "gpg" => matches!(name, "program" | "defaultkeycommand"),
@@ -82,9 +117,13 @@ pub fn guarded(key: &str) -> bool {
         "remote" => has_sub && matches!(name, "uploadpack" | "receivepack" | "vcs"),
         "protocol" => name == "allow",
         "filter" | "include" | "includeif" => true,
-        "diff" => has_sub && matches!(name, "command" | "textconv"),
+        "diff" => (has_sub && matches!(name, "command" | "textconv")) || key == "diff.external",
         "merge" => has_sub && name == "driver",
         "uploadpack" => name == "packobjectshook",
+        "gc" => name == "recentobjectshook",
+        // Hooks named in settings (newer git): not covered by `core.hooksPath`.
+        "hook" => true,
+        "trailer" => has_sub && matches!(name, "command" | "cmd"),
         _ => false,
     }
 }
@@ -95,6 +134,7 @@ fn harmless(key: &str, value: &str) -> bool {
     let value = value.trim().to_ascii_lowercase();
     (key.ends_with(".gpgsign") && matches!(value.as_str(), "false" | "no" | "off" | "0"))
         || (key.starts_with("protocol.") && key.ends_with(".allow") && value == "never")
+        || (key == "core.fsmonitor" && matches!(value.as_str(), "false" | "no" | "off" | "0"))
 }
 
 /// The checkout's git folder and common git folder, canonical.
@@ -138,8 +178,10 @@ fn own_settings(git: &Git, checkout: &Path) -> Result<BTreeMap<String, Vec<Strin
         let entry = String::from_utf8_lossy(entry);
         let (key, value) = entry.split_once('\n').unwrap_or((&entry, ""));
         if matches!(scope, b"local" | b"worktree") && guarded(key) && !harmless(key, value) {
+            // Git normalizes the section and variable, but subsection names
+            // such as remotes and HTTP URL paths can be case-sensitive.
             settings
-                .entry(key.to_ascii_lowercase())
+                .entry(key.to_owned())
                 .or_default()
                 .push(value.to_owned());
         }
@@ -238,28 +280,50 @@ pub fn guard(
             }
         }
     }
+    // Inspect metadata only. Anything other than an absent or empty regular file
+    // could change the ancestry traversed by the commit and push checks.
+    let grafts = common_dir.join("info/grafts");
+    match std::fs::symlink_metadata(grafts) {
+        Ok(meta) if meta.is_file() && meta.len() == 0 => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        _ => {
+            return Err(GitError::Conflict(
+                "git grafts could affect repository history".into(),
+            ))
+        }
+    }
     let empty = BTreeMap::new();
     let allowed = recorded.map_or(&empty, |r| &r.settings);
-    for (key, values) in own_settings(git, checkout)? {
-        if allowed.get(&key) != Some(&values) {
-            return Err(GitError::Conflict(
-                "the checkout's own git settings name a program to run".into(),
-            ));
-        }
+    let settings = own_settings(git, checkout)?;
+    if settings
+        .iter()
+        .any(|(key, values)| allowed.get(key) != Some(values))
+        || allowed
+            .keys()
+            .any(|key| transport_setting(key) && !settings.contains_key(key))
+    {
+        return Err(GitError::Conflict(
+            "the checkout's protected git settings differ from the approved setup".into(),
+        ));
     }
     let filters = filters_off(git, checkout)?;
     Ok(git.with_defaults(SAFE_OPTIONS.iter().map(|s| s.to_string()).chain(filters)))
 }
 
-/// The git for checks Tamma runs on a checkout it has no record of (an agent's own `git
-/// commit` or `git push`, after the person allowed it): every filter driver switched off and
-/// [`SAFE_OPTIONS`]. With `network` (a check that asks the remote), any [`guarded`] setting in
-/// the repository's or worktree's own settings fails, since there is no record to tell the
-/// person's own setup from one an agent wrote. Errors name no path.
+/// Apply the guarded Git defaults to a shell check, which has no trusted baseline.
 pub fn for_checks(git: &Git, checkout: &Path, network: bool) -> Result<Git> {
-    if network && !own_settings(git, checkout)?.is_empty() {
+    if network
+        && own_settings(git, checkout)?.keys().any(|key| {
+            let (section, rest) = key.split_once('.').unwrap_or_default();
+            let (_, name) = rest.rsplit_once('.').unwrap_or_default();
+            !matches!(
+                (section, name),
+                ("remote", "url" | "pushurl") | ("branch", "remote")
+            )
+        })
+    {
         return Err(GitError::Conflict(
-            "the checkout's own git settings name a program to run".into(),
+            "the checkout's own git settings cannot be used for a shell push check".into(),
         ));
     }
     let filters = filters_off(git, checkout)?;
@@ -291,6 +355,18 @@ mod tests {
             "push.gpgSign",
             "remote.origin.uploadpack",
             "remote.origin.receivepack",
+            "remote.origin.url",
+            "remote.origin.pushurl",
+            "remote.origin.proxy",
+            "branch.main.remote",
+            "http.proxy",
+            "http.https://example.invalid.proxy",
+            "http.sslVerify",
+            "http.https://example.invalid.sslVerify",
+            "http.extraHeader",
+            "http.https://example.invalid.extraHeader",
+            "protocol.version",
+            "ssh.variant",
             "core.gitProxy",
             "protocol.ext.allow",
             "protocol.allow",
@@ -299,18 +375,25 @@ mod tests {
             "includeIf.gitdir:/x.path",
             "core.hooksPath",
             "core.worktree",
+            "core.fsmonitor",
+            "gc.recentObjectsHook",
+            "url.https://x.example/.insteadOf",
+            "url./tmp/decoy.pushInsteadOf",
+            "hook.lint.command",
+            "diff.external",
+            "trailer.sign.command",
         ] {
             assert!(guarded(k), "{k}");
         }
         for k in [
             "user.name",
-            "remote.origin.url",
             "remote.origin.fetch",
             "core.bare",
             "core.filemode",
             "diff.renames",
             "merge.ff",
-            "branch.main.remote",
+            "gc.auto",
+            "url.https://x.example/.other",
         ] {
             assert!(!guarded(k), "{k}");
         }

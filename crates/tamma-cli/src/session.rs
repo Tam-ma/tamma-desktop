@@ -302,6 +302,9 @@ fn detach(cmd: &mut Command) {
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    // Otherwise the daemon would inherit this command's stdout and stderr, and whoever reads
+    // them (a pipe, a script) would wait until the daemon exits.
+    tammad::win_std_handles::stop_implicit_inheritance();
 }
 
 #[cfg(not(any(unix, windows)))]

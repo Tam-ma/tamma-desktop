@@ -31,6 +31,8 @@ const SCRUBBED_ENV: &[&str] = &[
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_COMMON_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_REPLACE_REF_BASE",
     "GIT_NAMESPACE",
     "GIT_PREFIX",
     "GIT_CEILING_DIRECTORIES",
@@ -43,6 +45,8 @@ const SCRUBBED_ENV: &[&str] = &[
     // Programs git would start for a connection (ssh, or a proxy for `git://`).
     "GIT_SSH",
     "GIT_PROXY_COMMAND",
+    // Overrides every `protocol.*.allow` setting, `-c` ones included.
+    "GIT_ALLOW_PROTOCOL",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT",
     "GIT_GLOB_PATHSPECS",
@@ -174,10 +178,13 @@ impl Git {
 
     /// Uses an explicit binary (verified with `git --version`).
     pub fn with_binary(binary: PathBuf) -> Result<Git> {
-        let out = Command::new(&binary)
-            .arg("--version")
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
+        let mut cmd = Command::new(&binary);
+        cmd.arg("--version").env("LC_ALL", "C").stdin(Stdio::null());
+        // On Windows, programs git starts by name are never taken from the working folder.
+        if cfg!(windows) {
+            cmd.env(tamma_core::tool_path::NO_CWD_EXE_SEARCH, "1");
+        }
+        let out = cmd
             .output()
             .map_err(|e| GitError::GitUnavailable(e.to_string()))?;
         if !out.status.success() {
@@ -513,10 +520,16 @@ impl<'a> GitCmd<'a> {
         for key in SCRUBBED_ENV {
             cmd.env_remove(key);
         }
+        // On Windows, programs git starts by name (hooks' tools, ssh, credential helpers) are
+        // never taken from the working folder (a worktree).
+        if cfg!(windows) {
+            cmd.env(tamma_core::tool_path::NO_CWD_EXE_SEARCH, "1");
+        }
         cmd.env("LC_ALL", "C")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_LITERAL_PATHSPECS", "1")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
             .env("GIT_EDITOR", "true")
             .env("GIT_MERGE_AUTOEDIT", "no")
             .env("GIT_ASKPASS", "")
@@ -526,6 +539,9 @@ impl<'a> GitCmd<'a> {
         }
         cmd.args([
             "--no-pager",
+            "--no-replace-objects",
+            "-c",
+            "core.useReplaceRefs=false",
             "-c",
             "core.quotepath=off",
             "-c",

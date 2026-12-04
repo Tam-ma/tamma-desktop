@@ -515,6 +515,16 @@ export interface WorkflowRunState {
   reason?: string;
   /** Waiting for an account's usage to reset (every account for the step is out). */
   waitingForLimits?: { accounts: string[]; accountIds?: string[]; resumesAt: number | null; canAutoCheck?: boolean };
+  /**
+   * Waiting only on its own coding (or debug) run, which works on its own: busy, not waiting
+   * on you. The step is the one it was on when the run started waiting (the coding run's own
+   * card follows it).
+   */
+  codingWait?: { kind: string; step: string | null };
+  /** Its coding (or debug) run asks you something: the run waits on you until you answer. */
+  codingAsks?: { kind: string; step: string | null };
+  /** Its coding (or debug) run stopped on a failed call and nothing runs it: resume the run. */
+  codingStalled?: { kind: string; step: string | null };
   updatedAt: number;
 }
 
@@ -533,6 +543,16 @@ export interface DecisionOption {
   detail?: string;
   votes: number;
   recommended?: boolean;
+}
+
+/** One command a project's git hook would run, as the hooks question lists it (local only). */
+export interface HookCommand {
+  /** The git hook, e.g. `pre-commit`. */
+  hook: string;
+  /** The command as written. */
+  command: string;
+  /** Its level from the command map. */
+  level: number;
 }
 
 export interface LawhDecision {
@@ -591,6 +611,12 @@ export interface LawhDecision {
   commitPushOnly?: boolean;
   /** The changed hook files, by name: read from the task inbox, never carried in events. */
   hookFiles?: string[];
+  /** What the hooks would run, command by command, with each one's level: read from the task inbox only. */
+  hookCommands?: HookCommand[];
+  /** How many parts of the hook setup Tamma couldn't resolve. */
+  hookOpaque?: number;
+  /** The level the hooks question asks at: the highest of the commands. */
+  hookLevel?: number;
   /** Document body rendered directly inside the decision view. */
   documentBody?: Record<string, unknown> | null;
   /** Map of internal plan step IDs to their human-readable titles. */
@@ -902,6 +928,16 @@ export interface GhCliStatus {
   loggedIn: boolean;
   login: string | null;
   host: string;
+  searched?: string[];
+}
+
+export interface SystemToolDetection {
+  id: string;
+  binaryName: string;
+  installed: boolean;
+  binaryPath?: string | null;
+  searched?: string[];
+  checkedAtMs: number;
 }
 
 export interface CliInstallTarget {
@@ -971,6 +1007,8 @@ export interface CommandMap {
   // GitHub CLI detection & consent-gated sign-in (src-tauri/src/connectors.rs)
   gh_cli_status: { args: { host?: string }; result: GhCliStatus };
   connector_connect_gh_cli: { args: { confirmed: boolean; host?: string; accountId?: string }; result: unknown };
+  // Non-provider system tool detection (src-tauri/src/system_tools.rs)
+  detect_system_tools: { args: { tools?: string[] }; result: SystemToolDetection[] };
   // Settings command-line tool installer (src-tauri/src/cli_install.rs)
   cli_install_status: { args: NoArgs; result: CliInstallStatus };
   cli_install: { args: { target?: string; confirmed: boolean }; result: CliInstallResult };
@@ -1008,6 +1046,7 @@ export const SHELL_COMMANDS = [
   "project_clone_cancel",
   "gh_cli_status",
   "connector_connect_gh_cli",
+  "detect_system_tools",
   "cli_install_status",
   "cli_install",
   "daemon_attach",

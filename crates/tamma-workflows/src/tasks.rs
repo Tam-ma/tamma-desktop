@@ -507,10 +507,11 @@ pub(crate) fn create_task(
 /// local task inbox, while `LAWH.DECISION.PUBLISHED` carries closed-code metadata only.
 fn event_subject(subject: &Value) -> Value {
     if subject["kind"] == crate::git_commit_push::DEFINITION_ID {
-        // The names of changed hook files are on the card only.
+        // The names of changed hook files, and the commands the hooks run, are on the card only.
         let mut out = subject.clone();
         if let Some(o) = out.as_object_mut() {
             o.remove("hook_files");
+            o.remove("hook_commands");
         }
         return out;
     }
@@ -649,6 +650,14 @@ pub const ANSWERABLE_WITHOUT_DESKTOP: &[&str] = &[
 impl Workflows {
     /// `task.inbox`: the same projection backs listing, counts and badges.
     pub fn task_inbox(&self, raw: Value) -> Result<Value> {
+        self.task_inbox_with_local_hook_details(raw, false)
+    }
+
+    pub(crate) fn task_inbox_with_local_hook_details(
+        &self,
+        raw: Value,
+        local: bool,
+    ) -> Result<Value> {
         let p: InboxParams = parse(raw)?;
         let limit = i64::try_from(p.limit.unwrap_or(50).clamp(1, 200)).unwrap_or(50);
         let state = p.state.unwrap_or_else(|| "pending".into());
@@ -675,6 +684,11 @@ impl Workflows {
                     .map(|d| i64::try_from(d.unix_timestamp_nanos() / 1_000_000).unwrap_or(0))
                     .unwrap_or(now_ms);
                     let mut v = serde_json::to_value(&t).unwrap_or(Value::Null);
+                    if t.subject["kind"] == crate::git_commit_push::DEFINITION_ID
+                        && (!local || t.state != "pending")
+                    {
+                        v["subject"] = event_subject(&t.subject);
+                    }
                     if t.kind == crate::test_command::KIND && t.state == "pending" {
                         // The commands to confirm, for the person (never in an event).
                         v["subject"]["candidates"] = self.test_command_candidates(c, &t);
@@ -739,9 +753,10 @@ impl Workflows {
                 receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
                 return Ok((response, None, false));
             }
-            // An open point in the requirements is the person's to settle: never an agent's,
-            // Tamma's or a schedule's.
+            // An open point in the requirements or a worktree dependency install is the person's
+            // to settle: never an agent's, Tamma's or a schedule's.
             crate::open_points::check_answer(tx, &task.bookmark_id, principal)?;
+            crate::deps::check_human_answer(tx, &task.bookmark_id, principal)?;
             match p.response {
                 TaskResponse::RequestRevision if task.kind == "governance_change" => {
                     return Err(WorkflowError::invalid("governance change requests can only be allowed (accept) or denied (reject)"));

@@ -835,9 +835,7 @@ impl PushTarget {
     }
 }
 
-/// A remote `git remote` lists, and its one push URL. A name Tamma won't pass on, an unknown
-/// remote, a remote with no push URL or more than one, a `<helper>::` URL or one that starts
-/// with a dash fails.
+/// Resolve one named remote's effective push URL before asking the remote about its refs.
 fn remote_push_url(git: &Git, repo: &Path, remote: &str) -> Result<String> {
     if !safe_remote(remote) {
         return Err(GitError::Conflict("the branch has no remote".into()));
@@ -868,23 +866,45 @@ fn remote_push_url(git: &Git, repo: &Path, remote: &str) -> Result<String> {
             "the remote's push URL is not usable".into(),
         ));
     }
+    // `url.<base>.insteadOf` / `pushInsteadOf`, in any scope, would rewrite the URL again when
+    // it is given to `ls-remote` and to `push`, and differently for each: the check could see
+    // one repository and the push reach another. Only a URL no rule rewrites is used.
+    let rules = config_values(git, repo, r"^url\..*\.(insteadof|pushinsteadof)$")?;
+    if rules.iter().any(|base| url.starts_with(base.as_str())) {
+        return Err(GitError::Conflict(
+            "the remote's push URL is rewritten by url settings".into(),
+        ));
+    }
+    // A `git://` URL starts `core.gitProxy` when one is set in any scope (a list setting `-c`
+    // can't empty).
+    if url.to_ascii_lowercase().starts_with("git://")
+        && !config_values(git, repo, r"^core\.gitproxy$")?.is_empty()
+    {
+        return Err(GitError::Conflict(
+            "a git:// push URL would start a proxy program".into(),
+        ));
+    }
     Ok(url)
 }
 
-/// Asks the push URL itself (`ls-remote`) which branch is its default and what it holds now
-/// at `HEAD` and `dest`: no local tracking ref is trusted, since anything in the checkout can
-/// write one, and a fetch URL may be another repository.
+/// Read the destination and default-branch tips from the remote itself.
 fn ask_remote(
     git: &Git,
     repo: &Path,
     url: &str,
     dest: &str,
+    empty_hooks: &Path,
 ) -> Result<(Option<String>, Vec<String>)> {
+    let upload_pack = if is_local_url(url) {
+        local_pack(git, empty_hooks, "upload-pack")
+    } else {
+        "git-upload-pack".to_owned()
+    };
     let listed = cmd(git, repo)
         .args([
             "ls-remote",
             "--symref",
-            "--upload-pack=git-upload-pack",
+            &format!("--upload-pack={upload_pack}"),
             "--",
             url,
             "HEAD",
@@ -918,7 +938,7 @@ fn ask_remote(
 /// no local tracking ref is trusted, since anything in the checkout can write one, and a fetch
 /// URL may be another repository. A detached `HEAD`, an unknown remote, a remote with more than
 /// one push URL, a `<helper>::` URL or a remote that can't be reached fails.
-pub fn push_target(git: &Git, repo: &Path) -> Result<PushTarget> {
+pub fn push_target(git: &Git, repo: &Path, empty_hooks: &Path) -> Result<PushTarget> {
     let branch = current_branch(git, repo)?;
     let remote = config_get(git, repo, &format!("branch.{branch}.remote"))?
         .unwrap_or_else(|| "origin".into());
@@ -932,7 +952,7 @@ pub fn push_target(git: &Git, repo: &Path) -> Result<PushTarget> {
         .text()
         .trim()
         .to_owned();
-    let (default_branch, remote_tips) = ask_remote(git, repo, &url, &dest)?;
+    let (default_branch, remote_tips) = ask_remote(git, repo, &url, &dest, empty_hooks)?;
     Ok(PushTarget {
         remote,
         url,
@@ -955,7 +975,19 @@ pub fn push_target_for(
     remote: Option<&str>,
     src: Option<&str>,
     dest: Option<&str>,
+    empty_hooks: &Path,
 ) -> Result<PushTarget> {
+    // Git may take extra refspecs or a different remote from configuration.
+    if !config_values(
+        git,
+        repo,
+        r"^(remote\..*\.(push|mirror)|branch\..*\.pushremote|remote\.pushdefault|push\.(followtags|recursesubmodules))$",
+    )?
+    .is_empty()
+        || config_get(git, repo, "push.default")?.is_some_and(|v| v != "simple")
+    {
+        return Err(GitError::Conflict("a push Tamma can't check".into()));
+    }
     let src = src.unwrap_or("HEAD");
     if !safe_name(src) || dest.is_some_and(|d| !safe_name(d) || !d.starts_with("refs/")) {
         return Err(GitError::Conflict("a push Tamma can't check".into()));
@@ -989,7 +1021,7 @@ pub fn push_target_for(
         .text()
         .trim()
         .to_owned();
-    let (default_branch, remote_tips) = ask_remote(git, repo, &url, &dest)?;
+    let (default_branch, remote_tips) = ask_remote(git, repo, &url, &dest, empty_hooks)?;
     Ok(PushTarget {
         remote,
         url,
@@ -999,6 +1031,27 @@ pub fn push_target_for(
         default_branch,
         remote_tips,
     })
+}
+
+/// The values of every setting, in any scope, whose key matches `pattern` (git's extended
+/// regular expression over the lower-case key). A setting with no value counts as empty.
+fn config_values(git: &Git, repo: &Path, pattern: &str) -> Result<Vec<String>> {
+    let out = cmd(git, repo)
+        .args(["config", "-z", "--get-regexp", pattern])
+        .run_allow_fail()?;
+    // Exit code 1: none set.
+    if !matches!(out.code, Some(0 | 1)) {
+        return Err(GitError::Conflict("the settings could not be read".into()));
+    }
+    Ok(split_nul(&out.stdout)
+        .filter(|r| !r.is_empty())
+        .map(|r| {
+            let r = String::from_utf8_lossy(r);
+            r.split_once('\n')
+                .map(|(_, v)| v.to_owned())
+                .unwrap_or_default()
+        })
+        .collect())
 }
 
 /// What a push would send: its commits and the paths they add or change. Local only.
@@ -1215,14 +1268,29 @@ pub fn undo_commit(
 /// Pushes exactly `target.tip` to `target.dest` at `target.url` (the push URL checked, not
 /// whatever the remote's settings say by then). Never forces, never pushes submodules or tags
 /// along with it. After it, the remote's tracking branch shows the push when the remote keeps
-/// the usual ones.
-pub fn push(git: &Git, repo: &Path, target: &PushTarget, hooks: Hooks<'_>) -> Result<Ran<()>> {
+/// the usual ones; that update runs no hook (`empty_hooks`, as [`Hooks::Off`]).
+///
+/// A remote that is a folder on this computer runs its `receive-pack` here, in that
+/// repository: it runs with that repository's hooks, automatic maintenance, file-system
+/// monitor and alternate-refs command switched off, and never updates a checked-out branch.
+pub fn push(
+    git: &Git,
+    repo: &Path,
+    target: &PushTarget,
+    hooks: Hooks<'_>,
+    empty_hooks: &Path,
+) -> Result<Ran<()>> {
+    let receive_pack = if is_local_url(&target.url) {
+        local_pack(git, empty_hooks, "receive-pack")
+    } else {
+        "git-receive-pack".to_owned()
+    };
     let mut c = with_hooks(git, repo, hooks, HookEnv::Push).args([
         "push",
         "--porcelain",
         "--recurse-submodules=no",
         "--no-follow-tags",
-        "--receive-pack=git-receive-pack",
+        &format!("--receive-pack={receive_pack}"),
     ]);
     if matches!(hooks, Hooks::Off { .. }) {
         c = c.arg("--no-verify");
@@ -1247,7 +1315,11 @@ pub fn push(git: &Git, repo: &Path, target: &PushTarget, hooks: Hooks<'_>) -> Re
         .run_allow_fail()?
         .text();
     if fetch.lines().any(|l| l.trim() == usual) {
-        let _ = cmd(git, repo)
+        // `update-ref` runs the `reference-transaction` hook: never here.
+        let off = Hooks::Off {
+            empty_dir: empty_hooks,
+        };
+        let _ = with_hooks(git, repo, off, HookEnv::Commit)
             .args([
                 "update-ref",
                 "-m",
@@ -1258,4 +1330,86 @@ pub fn push(git: &Git, repo: &Path, target: &PushTarget, hooks: Hooks<'_>) -> Re
             .run();
     }
     Ok(Ran::Done(()))
+}
+
+/// Whether git would reach `url` as a folder on this computer (`file://`, or a path: no
+/// `scheme://` and no `host:` before the first `/`).
+fn is_local_url(url: &str) -> bool {
+    if let Some((scheme, _)) = url.split_once("://") {
+        let mut bytes = scheme.bytes();
+        if bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+            && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
+        {
+            return scheme.eq_ignore_ascii_case("file");
+        }
+    }
+    // `C:\…` / `C:/…` is a Windows path, not `host:path`.
+    let drive = cfg!(windows)
+        && matches!(url.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
+    drive || !url.split('/').next().unwrap_or_default().contains(':')
+}
+
+/// Options for the pack service in a local remote. Git runs it with the shell,
+/// and the service cannot rely on inheriting the caller's Git config overrides.
+fn local_pack(git: &Git, empty_hooks: &Path, service: &str) -> String {
+    fn quote(s: &str) -> String {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+    let bin = git.binary().to_string_lossy().replace('\\', "/");
+    let hooks = empty_hooks.to_string_lossy().replace('\\', "/");
+    let mut cmd = format!("{} --no-replace-objects", quote(&bin));
+    for opt in [
+        format!("core.hooksPath={hooks}"),
+        "core.fsmonitor=false".into(),
+        "core.alternateRefsCommand=".into(),
+        "core.useReplaceRefs=false".into(),
+        "gc.auto=0".into(),
+        "maintenance.auto=false".into(),
+    ] {
+        cmd.push_str(" -c ");
+        cmd.push_str(&quote(&opt));
+    }
+    if service == "receive-pack" {
+        cmd.push_str(" -c 'receive.autogc=false' -c 'receive.denyCurrentBranch=refuse'");
+    }
+    cmd.push(' ');
+    cmd.push_str(service);
+    cmd
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+
+    #[test]
+    fn local_transport_requires_git_path_syntax() {
+        for path in ["/tmp/a://b.git", "./origin.git", "file:///tmp/repo.git"] {
+            assert!(is_local_url(path), "{path}");
+        }
+        for url in [
+            "https://example.invalid/repo",
+            "git+ssh://host/repo",
+            "host:repo",
+        ] {
+            assert!(!is_local_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn local_upload_pack_carries_its_own_config_overrides() {
+        let git = Git::system().unwrap_or_else(|err| panic!("system Git unavailable: {err}"));
+        let cmd = local_pack(&git, Path::new("empty hooks"), "upload-pack");
+        for arg in [
+            "--no-replace-objects",
+            "core.hooksPath=empty hooks",
+            "core.fsmonitor=false",
+            "core.alternateRefsCommand=",
+            "core.useReplaceRefs=false",
+            "gc.auto=0",
+            "maintenance.auto=false",
+        ] {
+            assert!(cmd.contains(arg), "{arg}");
+        }
+        assert!(cmd.ends_with(" upload-pack"));
+    }
 }

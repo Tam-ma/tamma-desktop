@@ -872,7 +872,15 @@ async fn chat_approval_starts_a_cloud_playbook_in_the_project_dock() {
         .unwrap();
     let proposal = &chat["tool_results"][0];
     assert_eq!(proposal["flow_title"], "bugfix-fast", "{proposal}");
-    assert_eq!(proposal["proposal"]["brief"], request);
+    assert!(proposal.get("proposal").is_none(), "{proposal}");
+    let details = c
+        .call(
+            "orc.start_proposal",
+            json!({"project_id": "shop", "proposal_id": proposal["proposal_id"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(details["brief"], request);
     assert_eq!(mock.count("/v1/workflows/start"), 0);
     let consent = c.call("brain.workflow_consent", json!({})).await.unwrap();
     assert_eq!(consent["accepted"], true);
@@ -1008,7 +1016,15 @@ async fn cloud_dry_run_never_starts_remote_work() {
         json!({"definition_id":"adl.triage","dry_run":true}),
     )
     .await;
-    assert_eq!(p["proposal"]["dry_run"], true);
+    assert!(p.get("proposal").is_none(), "{p}");
+    let details = c
+        .call(
+            "orc.start_proposal",
+            json!({"project_id": "shop", "proposal_id": p["proposal_id"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(details["dry_run"], true);
     let q = approved(&mut c, &p).await;
     assert_eq!(terminal(&mut c, q).await["status"], "dry_run_completed");
     assert_eq!(mock.count("/v1/workflows/start"), 0);
@@ -1559,7 +1575,7 @@ async fn paid_without_test_command(
     .await
     .unwrap();
     rank_an_account(&mut c).await;
-    (mock, d, c, std::fs::canonicalize(ws).unwrap())
+    (mock, d, c, tamma_core::paths::canonicalize(ws).unwrap())
 }
 
 fn with(mut params: Value, key: &str, value: Value) -> Value {

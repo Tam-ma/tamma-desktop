@@ -55,6 +55,10 @@ pub trait PeerControl: Send {
     fn kill(&mut self);
     /// Waits up to `timeout` for exit; `true` once the peer has exited.
     fn wait_for(&mut self, timeout: Duration) -> bool;
+    /// OS process ID of the peer when backed by a child process.
+    fn pid(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// A connected peer: writable stdin, stdout lines (channel disconnect = EOF), process control and
@@ -130,6 +134,10 @@ impl PeerControl for ChildControl {
         let _ = self.0.wait();
     }
 
+    fn pid(&self) -> Option<u32> {
+        Some(self.0.id())
+    }
+
     fn wait_for(&mut self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
@@ -198,8 +206,33 @@ fn spawn_stderr_reader(mut r: impl Read + Send + 'static) -> std::thread::JoinHa
 
 impl PeerConnector for ProcessConnector {
     fn connect(&self, launch: &PeerLaunch, ctx: &DriverContext) -> Result<PeerIo, ProviderError> {
-        let mut cmd = Command::new(&launch.program);
-        cmd.args(&launch.args)
+        let not_started = |e: std::io::Error| {
+            crate::detect::refused_launch(&e).unwrap_or_else(|| {
+                let msg = if e.kind() == std::io::ErrorKind::NotFound {
+                    format!("`{}` is not installed on the isolated PATH", launch.program)
+                } else {
+                    format!("could not start the harness: {}", e.kind())
+                };
+                ProviderError::new(ErrorKind::Unavailable, msg)
+            })
+        };
+        let mut env: Vec<(String, String)> = ctx
+            .env
+            .vars()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (k, v) in &launch.env {
+            env.retain(|(ek, _)| !ek.eq_ignore_ascii_case(k));
+            env.push((k.clone(), v.clone()));
+        }
+        // Resolved like every program Tamma starts; an npm `.cmd` runs as its Node and script
+        // (Gemini, OpenCode and Cursor take the message as an argument).
+        let (resolved, args) =
+            crate::detect::launch_target(&launch.program, &launch.args, &env, cfg!(windows))
+                .map_err(not_started)?;
+        let mut cmd = Command::new(resolved);
+        cmd.args(args)
             .env_clear()
             .envs(ctx.env.vars())
             .envs(launch.env.iter().map(|(k, v)| (k, v)))
@@ -209,14 +242,7 @@ impl PeerConnector for ProcessConnector {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         ProviderError::seal_before_launch(&ctx.agent_pids)?;
-        let mut child = cmd.spawn().map_err(|e| {
-            let msg = if e.kind() == std::io::ErrorKind::NotFound {
-                format!("`{}` is not installed on the isolated PATH", launch.program)
-            } else {
-                format!("could not start the harness: {}", e.kind())
-            };
-            ProviderError::new(ErrorKind::Unavailable, msg)
-        })?;
+        let mut child = cmd.spawn().map_err(not_started)?;
         let pid_guard = ctx.agent_pids.register(child.id());
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
@@ -1656,6 +1682,9 @@ impl ProviderDriver for ExtraHarnessDriver {
             }
             let prepared = self.prepare(ctx, req)?;
             let peer = self.connector.connect(&prepared.launch, ctx)?;
+            if let Some(pid) = peer.control.pid() {
+                exec.record_agent_pid(pid);
+            }
             let mut codec = prepared.codec.build();
             let r = drive(peer, codec.as_mut(), &prepared.opening, exec, self.limits);
             // The per-session MCP config lives exactly as long as the session.

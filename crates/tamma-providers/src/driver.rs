@@ -59,6 +59,9 @@ impl ErrorKind {
 pub enum ReasonCode {
     /// A separate Antigravity account whose own sign-in could not be confirmed before a prompt.
     AgySignInUnconfirmed,
+    /// On Windows, a message with a line break can't go through the tool's `.cmd` file
+    /// ([`crate::detect::MULTILINE_THROUGH_BATCH`]).
+    MultilineThroughBatchShim,
     /// A code from a newer build.
     #[serde(other)]
     Other,
@@ -68,6 +71,7 @@ impl ReasonCode {
     pub fn as_str(self) -> &'static str {
         match self {
             ReasonCode::AgySignInUnconfirmed => "agy_sign_in_unconfirmed",
+            ReasonCode::MultilineThroughBatchShim => "multiline_through_batch_shim",
             ReasonCode::Other => "other",
         }
     }
@@ -251,6 +255,12 @@ pub struct Capabilities {
     /// steps). A driver that reports `false` fails a turn-budgeted turn closed before any effect.
     #[serde(default)]
     pub enforces_max_turns: bool,
+    /// The driver wraps every agent shell command it runs in Tamma's verified OS sandbox when
+    /// one is active for the turn (`CLAUDE_CODE_SHELL_PREFIX` for Claude Code `stream_json`).
+    /// Drivers that report `false` (Codex, ACP without client terminal, etc.) keep
+    /// `sandbox_verified = false` (strict fail-closed).
+    #[serde(default)]
+    pub supports_command_sandbox: bool,
     /// Human-readable notes (version gates, unsupported reasons).
     #[serde(default)]
     pub notes: Vec<String>,
@@ -274,6 +284,7 @@ impl Capabilities {
             enforces_tool_allowlist: false,
             tool_allowlist_empty_only: false,
             enforces_max_turns: false,
+            supports_command_sandbox: false,
             notes: Vec::new(),
         }
     }
@@ -1274,6 +1285,13 @@ pub struct TurnExecutionContext {
     pub approval_timeout: Duration,
     /// The turn's time waiting for a person, which its time limit leaves out (capped).
     person_wait: Arc<PersonWaitClock>,
+    /// Per-turn verified OS sandbox controller shared with the approval evaluator.
+    sandbox: Arc<crate::sandbox::TurnSandboxController>,
+    /// Anchor (PID + start time) recorded for the spawned agent process of this turn.
+    agent_anchor: crate::run_ports::TurnAnchorSlot,
+    /// Effective `XDG_CONFIG_HOME` passed to the child process via `LaunchEnv` (so approval
+    /// checks inspect `$XDG_CONFIG_HOME/.curlrc` and `$XDG_CONFIG_HOME/wgetrc`).
+    xdg_config_home: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl Debug for TurnExecutionContext {
@@ -1348,7 +1366,40 @@ impl TurnExecutionContext {
             durable_steer: None,
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
             person_wait: Arc::default(),
+            sandbox: Arc::default(),
+            agent_anchor: crate::run_ports::TurnAnchorSlot::new(),
+            xdg_config_home: Arc::default(),
         }
+    }
+
+    pub fn with_xdg_config_home_slot(mut self, slot: Arc<Mutex<Option<PathBuf>>>) -> Self {
+        self.xdg_config_home = slot;
+        self
+    }
+
+    /// Records the child's effective `XDG_CONFIG_HOME` from `LaunchEnv` before running a turn.
+    pub fn record_xdg_config_home(&self, value: Option<&str>) {
+        if let Ok(mut guard) = self.xdg_config_home.lock() {
+            *guard = value.filter(|v| !v.is_empty()).map(PathBuf::from);
+        }
+    }
+
+    /// Shares an explicit [`TurnAnchorSlot`] so the turn host sees the agent PID + start time
+    /// recorded by the driver at spawn.
+    pub fn with_agent_anchor(mut self, slot: crate::run_ports::TurnAnchorSlot) -> Self {
+        self.agent_anchor = slot;
+        self
+    }
+
+    /// Records the spawned agent process's PID and OS start time as the ancestry anchor for this
+    /// turn.
+    pub fn record_agent_pid(&self, pid: u32) {
+        self.agent_anchor.record(pid);
+    }
+
+    /// Returns the recorded agent process anchor for this turn, if any.
+    pub fn agent_anchor(&self) -> Option<crate::run_ports::ProcessAnchor> {
+        self.agent_anchor.get()
     }
 
     pub fn with_approvals(mut self, handler: Arc<dyn ApprovalHandler>) -> Self {
@@ -1439,6 +1490,26 @@ impl TurnExecutionContext {
             .min(MAX_PERSON_WAIT_CREDIT);
         now.saturating_duration_since(started)
             .saturating_sub(credit)
+    }
+
+    /// Shares a per-turn OS sandbox controller with the approval handler.
+    pub fn with_sandbox_controller(
+        mut self,
+        controller: Arc<crate::sandbox::TurnSandboxController>,
+    ) -> Self {
+        self.sandbox = controller;
+        self
+    }
+
+    /// The per-turn OS command sandbox controller shared between `ProviderHub`, the driver,
+    /// and the approval evaluator.
+    pub fn sandbox_controller(&self) -> &Arc<crate::sandbox::TurnSandboxController> {
+        &self.sandbox
+    }
+
+    /// Whether a verified `Confined` OS sandbox wrapper is actively mounted for this dispatch.
+    pub fn sandbox_verified(&self) -> bool {
+        self.sandbox.is_verified()
     }
 }
 
