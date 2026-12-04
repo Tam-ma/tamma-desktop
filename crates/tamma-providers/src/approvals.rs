@@ -1555,6 +1555,8 @@ fn command_list(command: &str, posix: bool) -> Option<Vec<(Condition, Vec<&str>)
             b if quote == Some(b) => quote = None,
             b'\'' | b'"' if quote.is_none() => quote = Some(b),
             b if b.is_ascii_alphanumeric() || b"./_-'\"".contains(&b) => {}
+            // A drive (`C:/`) in Git Bash: literal text there, and the path is checked as any.
+            b':' if cfg!(windows) && posix && quote.is_none() && drive_colon(bytes, i, start) => {}
             b'|' | b';' | b'&' if posix && quote.is_some() => {}
             b'{' | b'}' | b'$' if quote == Some(b'\'') => {}
             // To a POSIX shell quoted text is one literal argument, so a pattern such as
@@ -1579,6 +1581,15 @@ fn command_list(command: &str, posix: bool) -> Option<Vec<(Condition, Vec<&str>)
     stages.push(&command[start..end.unwrap_or(i)]);
     list.push((condition, stages));
     quote.is_none().then_some(list)
+}
+
+/// True when the `:` at `i` follows a drive letter that starts a word and comes before `/`
+/// (`C:/x`), the only colon a plain Windows read may hold.
+fn drive_colon(bytes: &[u8], i: usize, start: usize) -> bool {
+    i >= 1
+        && bytes[i - 1].is_ascii_alphabetic()
+        && (i - 1 == start || (i >= 2 && bytes[i - 2] == b' '))
+        && bytes.get(i + 1) == Some(&b'/')
 }
 
 /// A byte a quoted argument may hold: printable ASCII or part of a UTF-8 character.
@@ -2705,6 +2716,25 @@ mod tests {
             };
             assert!(policy.allows(Some(root.path()), &req), "{cmd}");
             assert!(!manual.allows(Some(root.path()), &req), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_drive_colon_starts_a_word_before_a_slash() {
+        let at = |s: &str| drive_colon(s.as_bytes(), s.rfind(':').unwrap(), 0);
+        for s in ["C:/x", "cat C:/x", "cat a C:/x"] {
+            assert!(at(s), "{s}");
+        }
+        for s in [
+            "C:x",
+            r"C:\x",
+            "cat aC:/x",
+            "cat ab:/x",
+            "cat C:/a:/b",
+            ":/x",
+            "cat C:",
+        ] {
+            assert!(!at(s), "{s}");
         }
     }
 
