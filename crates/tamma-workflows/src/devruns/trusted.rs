@@ -97,9 +97,19 @@ fn has_pytest_duration(line: &str) -> bool {
 }
 
 /// Every runner's summary but node's: `(last_line_idx, total, failed)`.
+/// Evaluates all runners and picks the candidate appearing latest in the output so earlier
+/// runner-like log lines (e.g. a Cargo-style snippet in a Jest/Vitest test) never override the
+/// actual trailing summary.
 fn other_runner(text: &str) -> Option<(usize, Option<u32>, Option<u32>)> {
     let wide = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
     let lines: Vec<&str> = text.lines().collect();
+    let mut best: Option<(usize, Option<u32>, Option<u32>)> = None;
+    let mut consider = |idx: usize, total: Option<u32>, failed: Option<u32>| {
+        if best.is_none_or(|(best_idx, _, _)| idx > best_idx) {
+            best = Some((idx, total, failed));
+        }
+    };
+
     // cargo / libtest: "test result: FAILED. 3 passed; 2 failed; 1 ignored; ..."
     let mut cargo: Option<(usize, u32, u32)> = None;
     for (idx, line) in lines
@@ -118,7 +128,7 @@ fn other_runner(text: &str) -> Option<(usize, Option<u32>, Option<u32>)> {
         }
     }
     if let Some((idx, t, f)) = cargo {
-        return Some((idx, Some(t), Some(f)));
+        consider(idx, Some(t), Some(f));
     }
     // jest / vitest: "Tests:       2 failed, 5 passed, 7 total" / "Tests  2 failed | 5 passed (7)"
     if let Some((idx, line)) =
@@ -132,7 +142,7 @@ fn other_runner(text: &str) -> Option<(usize, Option<u32>, Option<u32>)> {
             + number_before(line, " todo").unwrap_or(0);
         let total = number_before(line, " total").or_else(|| number_in_parens(line));
         if f + p > 0 || total.is_some() {
-            return Some((idx, Some(total.unwrap_or(f + p + s)), Some(f)));
+            consider(idx, Some(total.unwrap_or(f + p + s)), Some(f));
         }
     }
     // pytest: "==== 2 failed, 5 passed in 0.12s ====" ; "1 error"
@@ -145,7 +155,7 @@ fn other_runner(text: &str) -> Option<(usize, Option<u32>, Option<u32>)> {
         let p = number_before(line, " passed").unwrap_or(0);
         let s = number_before(line, " skipped").unwrap_or(0);
         if f + p > 0 {
-            return Some((idx, Some(p + f + s), Some(f)));
+            consider(idx, Some(p + f + s), Some(f));
         }
     }
     // mocha: a line of its own, "  5 passing (12ms)" / "  2 failing"
@@ -166,7 +176,7 @@ fn other_runner(text: &str) -> Option<(usize, Option<u32>, Option<u32>)> {
             .map_or(0, |(i, _)| i)
             .max(mocha_f.map_or(0, |(i, _)| i));
         let (p, f) = (mocha_p.map_or(0, |(_, n)| n), mocha_f.map_or(0, |(_, n)| n));
-        return Some((idx, Some(p + f), Some(f)));
+        consider(idx, Some(p + f), Some(f));
     }
     // dotnet: "Failed!  - Failed:     2, Passed:     5, Skipped:     0, Total:     7"
     if let Some((idx, line)) = lines
@@ -178,7 +188,7 @@ fn other_runner(text: &str) -> Option<(usize, Option<u32>, Option<u32>)> {
     {
         let total = number_after(line, "Total:");
         if total.is_some() {
-            return Some((idx, total, number_after(line, "Failed:")));
+            consider(idx, total, number_after(line, "Failed:"));
         }
     }
     // JUnit / Maven / Gradle: "Tests run: 7, Failures: 1, Errors: 1, Skipped: 0"
@@ -193,7 +203,7 @@ fn other_runner(text: &str) -> Option<(usize, Option<u32>, Option<u32>)> {
         let f = number_after(line, "Failures:").unwrap_or(0)
             + number_after(line, "Errors:").unwrap_or(0);
         if total.is_some() {
-            return Some((idx, total, Some(f)));
+            consider(idx, total, Some(f));
         }
     }
     // go test -v: "--- PASS: TestX" / "--- FAIL: TestY"
@@ -211,9 +221,9 @@ fn other_runner(text: &str) -> Option<(usize, Option<u32>, Option<u32>)> {
         }
     }
     if go_p + go_f > 0 {
-        return Some((go_last, Some(wide(go_p + go_f)), Some(wide(go_f))));
+        consider(go_last, Some(wide(go_p + go_f)), Some(wide(go_f)));
     }
-    None
+    best
 }
 
 /// The number a line of its own starts with, before `word` ("  5 passing (12ms)").
@@ -312,14 +322,16 @@ fn node_failing(text: &str, summary: &NodeSummary) -> BTreeSet<String> {
     let lines = &all_lines[..summary.start.min(all_lines.len())];
     // (indent, failed, name) of each result line.
     let mut results: Vec<(usize, bool, String)> = Vec::new();
-    let mut suites: BTreeSet<String> = BTreeSet::new();
+    let mut suite_headers: BTreeSet<(usize, String)> = BTreeSet::new();
+    let mut suite_names: BTreeSet<String> = BTreeSet::new();
     for l in lines {
         let indent = l.len() - l.trim_start().len();
         let t = l.trim();
         if let Some(suite_name) = t.strip_prefix("▶ ") {
             let s = suite_name.trim();
             if !s.is_empty() {
-                suites.insert(s.to_owned());
+                suite_headers.insert((indent, s.to_owned()));
+                suite_names.insert(s.to_owned());
             }
             continue;
         }
@@ -343,16 +355,17 @@ fn node_failing(text: &str, summary: &NodeSummary) -> BTreeSet<String> {
     }
     let mut names = BTreeSet::new();
     for (i, (indent, failed, name)) in results.iter().enumerate() {
-        let suite = (i > 0 && results[i - 1].0 > *indent) || suites.contains(name);
+        let suite = (i > 0 && results[i - 1].0 > *indent)
+            || suite_headers.contains(&(*indent, name.clone()));
         if suite && !name.is_empty() {
-            suites.insert(name.clone());
+            suite_names.insert(name.clone());
         } else if *failed && !suite && !name.is_empty() {
             names.insert(name.clone());
         }
     }
     // Also read Node's trailing `ℹ failing tests:` / `✖ failing tests:` recap so leaf failures
     // omitted from the middle of a >2 MiB capture are still recovered consistently with
-    // `test_report::parse_failures`. Known suites are excluded.
+    // `test_report::parse_failures`. Suite-only names are excluded.
     let recap_start = (summary.end + 1).min(all_lines.len());
     let mut in_recap = false;
     for l in &all_lines[recap_start..] {
@@ -371,7 +384,7 @@ fn node_failing(text: &str, summary: &NodeSummary) -> BTreeSet<String> {
                 continue;
             }
             let name = raw_name.split(" # ").next().unwrap_or(raw_name).trim();
-            if !name.is_empty() && !suites.contains(name) {
+            if !name.is_empty() && !suite_names.contains(name) {
                 names.insert(name.to_owned());
             }
         }
@@ -1458,5 +1471,25 @@ mod tests {
             adjacent,
             &["tests/new_feature.rs"]
         ));
+    }
+
+    #[test]
+    fn later_runner_summary_wins_across_all_runners_and_leaf_sharing_suite_name_survives() {
+        // An earlier Cargo-like snippet inside a Jest/Vitest test log must not outrank the real
+        // trailing Jest summary.
+        let jest_after_cargo_log =
+            "fixture output: test result: ok. 1 passed; 0 failed; 0 ignored\n\
+            FAIL src/a.test.ts\n\
+              ● currency › ac1_eur\n\
+            Tests:       1 failed, 9 passed, 10 total\n";
+        let jc = parse_counts(&out(1, jest_after_cargo_log));
+        assert_eq!((jc.total, jc.failed), (Some(10), Some(1)));
+
+        // A failing Node leaf test with the exact same name as its enclosing suite must be kept.
+        let same_name = "▶ parse\n  ✖ parse (1.2ms)\n    AssertionError: boom\n✖ parse (1.5ms)\n\
+            ℹ tests 1\nℹ suites 1\nℹ pass 0\nℹ fail 1\nℹ cancelled 0\n";
+        let sc = parse_counts(&out(1, same_name));
+        assert_eq!((sc.total, sc.failed), (Some(1), Some(1)));
+        assert_eq!(failing_tests(&out(1, same_name)), names(&["parse"]));
     }
 }
