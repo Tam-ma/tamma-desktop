@@ -876,7 +876,6 @@ fn r3_6_public_curl_asks_until_the_secret_scan() {
     let run = Run::new();
     for cmd in [
         "curl -s https://example.com/",
-        "curl -s https://169.254.169.254.nip.io/",
         "curl https://api.github.com/user?token=x",
     ] {
         let cls = run.bash(cmd);
@@ -893,6 +892,12 @@ fn r3_6_public_curl_asks_until_the_secret_scan() {
             cls.part_decisions
         );
     }
+    // Rebinding domain embedding cloud metadata is now caught directly as `net.request.metadata` (101).
+    let meta = run.bash("curl -s https://169.254.169.254.nip.io/");
+    assert_eq!(
+        (meta.action_id.as_str(), meta.level),
+        ("net.request.metadata", 101)
+    );
     let tool = classify_call(
         shipped_matrix(),
         &run.ctx(),
@@ -1314,7 +1319,12 @@ fn r4_m1_archive_needs_a_clean_index() {
 #[test]
 fn r4_l2_curl_remote_name_is_a_write() {
     let run = Run::new();
-    let ctx = run.ctx().with_run_ports(vec![8792]);
+    let ctx = run
+        .ctx()
+        .with_run_listeners([tamma_decide::matrix::RunListenerTarget::V4(
+            std::net::Ipv4Addr::LOCALHOST,
+            8792,
+        )]);
     for cmd in [
         "curl -s --output-dir /etc -O http://127.0.0.1:8792/x",
         "curl -s --output-dir=/etc --remote-name http://127.0.0.1:8792/x",
