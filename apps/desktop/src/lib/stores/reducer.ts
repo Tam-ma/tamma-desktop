@@ -29,6 +29,7 @@ import {
   type ProviderAccount,
   type QuotaState,
   type RepoHygieneState,
+  type CommitPushState,
   type RunCompletionItem,
   type SenderKind,
   type SimulatorState,
@@ -111,6 +112,8 @@ export interface DaemonState {
   workflowRuns: Record<string, WorkflowRunState>;
   /** Latest repository check per project (`REPO.HYGIENE.RECORDED`, `repo_hygiene_status`). */
   repoHygiene: Record<string, RepoHygieneState>;
+  /** Latest agent commit per project (`REPO.COMMIT_PUSH.RECORDED`). */
+  commitPush: Record<string, CommitPushState>;
   /**
    * Bumped per project on each `PROJECT.JEV_REASONING.CHANGED`, so an open Settings page reads
    * the switch again (it never trusts the event's value: the daemon's answer is the truth).
@@ -184,6 +187,7 @@ export function initialDaemonState(): DaemonState {
     subThreads: [],
     workflowRuns: {},
     repoHygiene: {},
+    commitPush: {},
     jevReasoningRevision: {},
     quota: { provider: "—", account: "—", sessionPct: null, weeklyPct: null, level: "unknown" },
     autonomy: 75,
@@ -275,6 +279,26 @@ export function recordRepoHygiene(state: DaemonState, projectId: string, raw: Re
     rulesAdded: num(raw["rulesAdded"] ?? raw["rules_added"]),
     filesUntracked: num(raw["filesUntracked"] ?? raw["files_untracked"]),
     workflowId: st === "waiting" && typeof wf === "string" ? wf : null,
+  };
+}
+
+/**
+ * Records an agent's commit from a `REPO.COMMIT_PUSH.RECORDED` payload: an outcome and counts,
+ * never file names or the commit message. A later record of an older run never replaces a newer one.
+ */
+export function recordCommitPush(state: DaemonState, projectId: string, raw: Record<string, unknown>): void {
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+  const outcome = raw["outcome"];
+  const wf = raw["workflowId"] ?? raw["workflow_id"];
+  if (typeof outcome !== "string" || !outcome || typeof wf !== "string") return;
+  const current = state.commitPush[projectId];
+  if (current && current.workflowId > wf) return;
+  state.commitPush[projectId] = {
+    outcome,
+    workflowId: wf,
+    secret: num(raw["secret"]),
+    files: num(raw["files"]),
+    push: raw["push"] === true,
   };
 }
 
