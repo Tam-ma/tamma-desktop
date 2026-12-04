@@ -1589,6 +1589,186 @@ fn refused_and_unreadable_answers_go_to_the_person_by_rule() {
     );
 }
 
+/// A revise the automation level asked about: the person's "request revision" grants exactly
+/// that one round, inside the same budget, with the open issues and their note. The next time
+/// the rounds run out, revise is no longer offered.
+#[test]
+fn approving_a_gated_revise_grants_exactly_that_round() {
+    let h = Harness::new();
+    let wf = h.open();
+    set_dial(&wf, 20);
+    push_reviews(&h, roombook_rounds());
+    h.agent.push(
+        K::Review,
+        review(
+            "request_changes",
+            vec![issue(
+                "move-page-shared-half-hour-slot",
+                "major",
+                "A moved meeting can be hidden in a shared cell.",
+            )],
+        ),
+    );
+    team_votes(&h, ["accept", "accept", "accept"]);
+    settle_reply(&h, "revise", "Converging; one more round.");
+    team_votes(&h, ["accept", "accept", "accept"]);
+    settle_reply(&h, "person", "Still one open correctness issue.");
+    let s = start_from_chat(&wf);
+    let id = s["workflow_id"].as_str().unwrap();
+    let task = past_early_gates(&wf, id);
+    assert_eq!(task["reason"], "RoundsExhausted", "{task}");
+    respond(
+        &wf,
+        &task,
+        "request_revision",
+        json!({"feedback": "Go ahead with the extra round."}),
+    );
+    let task = past_early_gates(&wf, id);
+    assert_eq!(task["reason"], "RoundsExhausted", "{task}");
+    assert_eq!(calls_of(&h, K::Plan).len(), 4, "exactly one more revision");
+    let fourth = calls_of(&h, K::Plan)[3].render_prompt();
+    assert!(
+        fourth.contains("move-overnight-conflict-across-clock-change [major]"),
+        "{fourth}"
+    );
+    assert!(
+        fourth.contains("Go ahead with the extra round."),
+        "{fourth}"
+    );
+    let turns = settle_turns(&h);
+    assert_eq!(
+        turns.len(),
+        2,
+        "the same budget: settle runs right after the next review"
+    );
+    assert!(
+        !turns[1].prompt.contains("\"revise\""),
+        "the extra round is spent"
+    );
+    let events = settled(&h);
+    assert_eq!(
+        (
+            &events[1]["extra_rounds_used"],
+            &events[1]["revise_allowed"]
+        ),
+        (&json!(1), &json!(false))
+    );
+}
+
+/// The acceptance gate checks the settle's accept again with a fresh policy read: a dial
+/// lowered after the settle still asks, and the routing records the settle's action and level.
+#[test]
+fn the_acceptance_gate_checks_the_settle_action_again() {
+    let h = Harness::new();
+    let id = {
+        let wf = h.open();
+        set_dial(&wf, 95);
+        push_reviews(&h, roombook_rounds());
+        team_votes(&h, ["accept", "accept", "accept"]);
+        settle_reply(
+            &h,
+            "accept",
+            "Both issues are edge cases the tests will catch.",
+        );
+        h.faults.arm("lifecycle.settle.after_commit", 1);
+        let err = wf
+            .workflow_start(
+                json!({"definition_id": "adl.plan", "issue_id": "ISSUE-1", "project_id": "proj",
+                       "input": {"original_request": REQUEST}}),
+                "local:test",
+            )
+            .unwrap_err();
+        assert_eq!(err.stable_code(), Some("FAULT.INJECTED"));
+        assert_eq!(
+            settled(&h)[0]["needs_person"],
+            false,
+            "within the dial at settle"
+        );
+        set_dial(&wf, 60);
+        wf.recover().unwrap()["resumed"][0]["workflow_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let wf = h.open();
+    let task = pending_task(&wf, &id);
+    assert_eq!(task["kind"], "acceptance", "{task}");
+    assert!(
+        task["reason"]
+            .as_str()
+            .unwrap()
+            .contains("review.settle.accept_protected, at level 90"),
+        "{task}"
+    );
+    let routed = h.events_of("ORC.ACCEPTANCE.ROUTED");
+    let plan = routed.last().unwrap();
+    assert_eq!(
+        (&plan["action"], &plan["threshold"], &plan["decision"]),
+        (
+            &json!("review.settle.accept_protected"),
+            &json!(90),
+            &json!("route_human")
+        )
+    );
+    let audit = h.events_of("DECISION.AUDIT.MADE");
+    assert!(
+        audit
+            .iter()
+            .any(|e| e.to_string().contains("review.settle.accept_protected")),
+        "{audit:?}"
+    );
+
+    // Not lowered: both are within the dial, and the stricter action is still the one recorded.
+    let h = Harness::new();
+    let wf = h.open();
+    set_dial(&wf, 95);
+    push_reviews(&h, roombook_rounds());
+    team_votes(&h, ["accept", "accept", "accept"]);
+    settle_reply(&h, "accept", "Good enough.");
+    common::assert_ended(&start_from_chat(&wf));
+    let routed = h.events_of("ORC.ACCEPTANCE.ROUTED");
+    let plan = routed.last().unwrap();
+    assert_eq!(
+        (&plan["action"], &plan["threshold"], &plan["decision"]),
+        (
+            &json!("review.settle.accept_protected"),
+            &json!(90),
+            &json!("self_accept")
+        )
+    );
+}
+
+/// The person sends a gated settle accept back: the open issues stay in front of the author,
+/// with their note.
+#[test]
+fn sending_a_gated_accept_back_keeps_the_open_issues() {
+    let h = Harness::new();
+    let wf = h.open();
+    push_reviews(&h, roombook_rounds());
+    h.agent.push(K::Review, review("approve", vec![]));
+    team_votes(&h, ["accept", "accept", "accept"]);
+    settle_reply(&h, "accept", "Good enough.");
+    let s = start_from_chat(&wf);
+    let task = pending_task(&wf, s["workflow_id"].as_str().unwrap());
+    assert_eq!(task["kind"], "acceptance");
+    let r = respond(
+        &wf,
+        &task,
+        "request_revision",
+        json!({"feedback": "Fix the clock-change rule first."}),
+    );
+    common::assert_ended(&status(&wf, r["workflow"]["workflow_id"].as_str().unwrap()));
+    let fourth = calls_of(&h, K::Plan)[3].render_prompt();
+    assert!(
+        fourth.contains("move-overnight-conflict-across-clock-change [major]"),
+        "{fourth}"
+    );
+    assert!(
+        fourth.contains("Fix the clock-change rule first."),
+        "{fourth}"
+    );
+}
+
 /// CI check: every built-in stage with a review cap says who settles it when its rounds run
 /// out, and every flow's reviewed stages settle as a team.
 #[test]
