@@ -313,6 +313,7 @@ struct LiveTurn {
     workflow_id: String,
     started_at_ms: i64,
     control: TurnControl,
+    agent_anchor: crate::run_ports::TurnAnchorSlot,
     state: Mutex<TurnState>,
     changed: Condvar,
     /// Dropped once the turn finishes, releasing whatever the notifier holds (e.g. the
@@ -378,12 +379,18 @@ impl LiveTurn {
             if state.status != LiveTurnStatus::Running || self.control.is_cancelled() {
                 return Disposition::Refuse;
             }
-            let policy = match &state.confirmed_checks {
-                Some(checks) => std::borrow::Cow::Owned(crate::approvals::ReadPolicy {
+            let agent_anchor = self.agent_anchor.get();
+            let policy = match (&state.confirmed_checks, agent_anchor) {
+                (Some(checks), anchor) => std::borrow::Cow::Owned(crate::approvals::ReadPolicy {
                     project_checks: Some(checks.clone()),
+                    agent_anchor: anchor.or(self.policy.agent_anchor),
                     ..self.policy.clone()
                 }),
-                None => std::borrow::Cow::Borrowed(&self.policy),
+                (None, Some(anchor)) => std::borrow::Cow::Owned(crate::approvals::ReadPolicy {
+                    agent_anchor: Some(anchor),
+                    ..self.policy.clone()
+                }),
+                (None, None) => std::borrow::Cow::Borrowed(&self.policy),
             };
             let slot = state
                 .reviews
@@ -1023,6 +1030,7 @@ impl ActiveTurnRegistry {
             .unwrap_or_default();
         let turn_id = uuid::Uuid::now_v7().to_string();
 
+        let agent_anchor = crate::run_ports::TurnAnchorSlot::new();
         let turn = Arc::new(LiveTurn {
             decisions,
             cwd: spec.cwd.clone(),
@@ -1035,6 +1043,7 @@ impl ActiveTurnRegistry {
             sub_thread_id: sub_thread_id.map(str::to_owned),
             started_at_ms: now_ms(),
             control: control.clone(),
+            agent_anchor: agent_anchor.clone(),
             state: Mutex::new(TurnState {
                 reviews: HashMap::new(),
                 readonly_auto_allowed: BTreeMap::new(),
@@ -1062,6 +1071,7 @@ impl ActiveTurnRegistry {
         let mut exec = TurnExecutionContext::new(Arc::new(sink))
             .with_control(control)
             .with_person_wait(clock.clone())
+            .with_agent_anchor(agent_anchor)
             // The registry's own bound fires first so the resolution is recorded.
             .with_approval_timeout(timeout + Duration::from_secs(2));
         if interactive {

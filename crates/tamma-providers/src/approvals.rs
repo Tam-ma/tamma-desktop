@@ -81,6 +81,10 @@ pub struct ReadPolicy {
     /// and the change under review, as full ids (a short id could be a ref someone made).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revisions: Vec<String>,
+    /// Anchor (PID + start time recorded at spawn) for this run's agent process, used to verify
+    /// that a loopback listener belongs to this run rather than another run or a reused PID.
+    #[serde(skip)]
+    pub agent_anchor: Option<crate::run_ports::ProcessAnchor>,
 }
 
 impl ReadPolicy {
@@ -670,7 +674,11 @@ impl ReadPolicy {
             ctx = ctx.with_scratch_root(s);
         }
         if crate::run_ports::mentions_loopback(command) {
-            ctx = ctx.with_run_ports(crate::run_ports::listening(root, scratch.as_deref()));
+            ctx = ctx.with_run_ports(crate::run_ports::listening_for_anchor(
+                root,
+                scratch.as_deref(),
+                self.agent_anchor,
+            ));
         }
         ctx
     }

@@ -1274,6 +1274,8 @@ pub struct TurnExecutionContext {
     pub approval_timeout: Duration,
     /// The turn's time waiting for a person, which its time limit leaves out (capped).
     person_wait: Arc<PersonWaitClock>,
+    /// Anchor (PID + start time) recorded for the spawned agent process of this turn.
+    agent_anchor: crate::run_ports::TurnAnchorSlot,
 }
 
 impl Debug for TurnExecutionContext {
@@ -1348,7 +1350,26 @@ impl TurnExecutionContext {
             durable_steer: None,
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
             person_wait: Arc::default(),
+            agent_anchor: crate::run_ports::TurnAnchorSlot::new(),
         }
+    }
+
+    /// Shares an explicit [`TurnAnchorSlot`] so the turn host sees the agent PID + start time
+    /// recorded by the driver at spawn.
+    pub fn with_agent_anchor(mut self, slot: crate::run_ports::TurnAnchorSlot) -> Self {
+        self.agent_anchor = slot;
+        self
+    }
+
+    /// Records the spawned agent process's PID and OS start time as the ancestry anchor for this
+    /// turn.
+    pub fn record_agent_pid(&self, pid: u32) {
+        self.agent_anchor.record(pid);
+    }
+
+    /// Returns the recorded agent process anchor for this turn, if any.
+    pub fn agent_anchor(&self) -> Option<crate::run_ports::ProcessAnchor> {
+        self.agent_anchor.get()
     }
 
     pub fn with_approvals(mut self, handler: Arc<dyn ApprovalHandler>) -> Self {

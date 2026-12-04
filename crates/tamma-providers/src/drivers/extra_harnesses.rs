@@ -55,6 +55,10 @@ pub trait PeerControl: Send {
     fn kill(&mut self);
     /// Waits up to `timeout` for exit; `true` once the peer has exited.
     fn wait_for(&mut self, timeout: Duration) -> bool;
+    /// OS process ID of the peer when backed by a child process.
+    fn pid(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// A connected peer: writable stdin, stdout lines (channel disconnect = EOF), process control and
@@ -128,6 +132,10 @@ impl PeerControl for ChildControl {
     fn kill(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+    }
+
+    fn pid(&self) -> Option<u32> {
+        Some(self.0.id())
     }
 
     fn wait_for(&mut self, timeout: Duration) -> bool {
@@ -1656,6 +1664,9 @@ impl ProviderDriver for ExtraHarnessDriver {
             }
             let prepared = self.prepare(ctx, req)?;
             let peer = self.connector.connect(&prepared.launch, ctx)?;
+            if let Some(pid) = peer.control.pid() {
+                exec.record_agent_pid(pid);
+            }
             let mut codec = prepared.codec.build();
             let r = drive(peer, codec.as_mut(), &prepared.opening, exec, self.limits);
             // The per-session MCP config lives exactly as long as the session.
