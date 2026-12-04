@@ -206,8 +206,33 @@ fn spawn_stderr_reader(mut r: impl Read + Send + 'static) -> std::thread::JoinHa
 
 impl PeerConnector for ProcessConnector {
     fn connect(&self, launch: &PeerLaunch, ctx: &DriverContext) -> Result<PeerIo, ProviderError> {
-        let mut cmd = Command::new(&launch.program);
-        cmd.args(&launch.args)
+        let not_started = |e: std::io::Error| {
+            crate::detect::refused_launch(&e).unwrap_or_else(|| {
+                let msg = if e.kind() == std::io::ErrorKind::NotFound {
+                    format!("`{}` is not installed on the isolated PATH", launch.program)
+                } else {
+                    format!("could not start the harness: {}", e.kind())
+                };
+                ProviderError::new(ErrorKind::Unavailable, msg)
+            })
+        };
+        let mut env: Vec<(String, String)> = ctx
+            .env
+            .vars()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (k, v) in &launch.env {
+            env.retain(|(ek, _)| !ek.eq_ignore_ascii_case(k));
+            env.push((k.clone(), v.clone()));
+        }
+        // Resolved like every program Tamma starts; an npm `.cmd` runs as its Node and script
+        // (Gemini, OpenCode and Cursor take the message as an argument).
+        let (resolved, args) =
+            crate::detect::launch_target(&launch.program, &launch.args, &env, cfg!(windows))
+                .map_err(not_started)?;
+        let mut cmd = Command::new(resolved);
+        cmd.args(args)
             .env_clear()
             .envs(ctx.env.vars())
             .envs(launch.env.iter().map(|(k, v)| (k, v)))
@@ -217,14 +242,7 @@ impl PeerConnector for ProcessConnector {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         ProviderError::seal_before_launch(&ctx.agent_pids)?;
-        let mut child = cmd.spawn().map_err(|e| {
-            let msg = if e.kind() == std::io::ErrorKind::NotFound {
-                format!("`{}` is not installed on the isolated PATH", launch.program)
-            } else {
-                format!("could not start the harness: {}", e.kind())
-            };
-            ProviderError::new(ErrorKind::Unavailable, msg)
-        })?;
+        let mut child = cmd.spawn().map_err(not_started)?;
         let pid_guard = ctx.agent_pids.register(child.id());
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())

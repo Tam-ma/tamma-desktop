@@ -11,7 +11,8 @@ fn fixture() -> (tempfile::TempDir, Arc<ProviderHub>) {
     let bin = tmp.path().join("kimi");
     std::fs::write(&bin, include_str!("fixtures/fake_acp.py")).unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut cfg = HubConfig::new(tmp.path().join("providers"));
+    // Tamma's folder beside the programs, not around them: a program in it is never run.
+    let mut cfg = HubConfig::new(tmp.path().join("tamma").join("providers"));
     let mut env = vec![(
         "PATH".into(),
         format!("{}:/usr/bin:/bin", tmp.path().display()),
