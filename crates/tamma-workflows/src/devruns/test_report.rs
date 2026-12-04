@@ -103,10 +103,16 @@ fn is_tracked_in_git(root: &Path, git: Option<&tamma_git::Git>) -> bool {
         Ok(out) if out.success() && out.text().trim() == "true" => {}
         Ok(out) if !out.success() => {
             // Only skip the index check when git explicitly confirms this path is not a
-            // repository AND no `.git` entry exists at `root`. Any other error fails closed.
+            // repository AND `.git` is confirmed absent (`NotFound`). Any other metadata or
+            // permission error fails closed.
             let stderr = out.stderr.to_ascii_lowercase();
             let not_a_repo = stderr.contains("not a git repository");
-            if not_a_repo && std::fs::symlink_metadata(root.join(".git")).is_err() {
+            if not_a_repo
+                && matches!(
+                    std::fs::symlink_metadata(root.join(".git")),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                )
+            {
                 return false;
             }
             return true;
@@ -853,18 +859,21 @@ fn parse_vitest_jest(lines: &[&str]) -> Vec<FailureItem> {
         }
     }
 
-    // Index every qualified `FAIL`/`●` entry and its ` > ` / ` › ` suffixes once for O(1)
-    // short-to-qualified deduplication (no O(D * S) scan).
-    let mut suffix_index: HashMap<String, usize> = HashMap::new();
-    for (pos, item) in detailed.iter().enumerate() {
-        suffix_index.entry(item.test_name.clone()).or_insert(pos);
+    // Index every qualified entry and its ` > ` / ` › ` suffixes once for O(1) short-to-qualified
+    // deduplication (no O(D * S) scan).
+    let index_suffixes = |map: &mut HashMap<String, usize>, name: &str, pos: usize| {
+        map.entry(name.to_owned()).or_insert(pos);
         for sep in [" > ", " › "] {
-            let mut rest = item.test_name.as_str();
+            let mut rest = name;
             while let Some((_, tail)) = rest.split_once(sep) {
-                suffix_index.entry(tail.to_owned()).or_insert(pos);
+                map.entry(tail.to_owned()).or_insert(pos);
                 rest = tail;
             }
         }
+    };
+    let mut suffix_index: HashMap<String, usize> = HashMap::new();
+    for (pos, item) in detailed.iter().enumerate() {
+        index_suffixes(&mut suffix_index, &item.test_name, pos);
     }
 
     for (short_name, short_detail) in short_entries {
@@ -878,7 +887,7 @@ fn parse_vitest_jest(lines: &[&str]) -> Vec<FailureItem> {
         } else {
             let pos = detailed.len();
             detailed_index.insert(short_name.clone(), pos);
-            suffix_index.insert(short_name.clone(), pos);
+            index_suffixes(&mut suffix_index, &short_name, pos);
             detailed.push(FailureItem {
                 test_name: short_name,
                 detail: short_detail,
@@ -1959,5 +1968,19 @@ mod tests {
         let cleaned = strip_ansi(escaped);
         assert_eq!(cleaned, "HEAD middle TAILred");
         assert!(!cleaned.contains('\x1b'));
+
+        // Inline qualified `× suite > leaf` followed by inline `× leaf` deduplicates cleanly.
+        let inline_vitest = " × src/a.test.ts > suite > ac1_leaf 5ms\n\
+               → expected 1 to be 2\n\
+             × ac1_leaf 5ms\n\
+            Tests  1 failed | 2 passed (3)\n";
+        let vf = parse_failures(inline_vitest);
+        assert_eq!(
+            vf.len(),
+            1,
+            "inline × suite > leaf + × leaf must dedup: {vf:?}"
+        );
+        assert_eq!(vf[0].test_name, "src/a.test.ts > suite > ac1_leaf");
+        assert_eq!(vf[0].detail.as_deref(), Some("expected 1 to be 2"));
     }
 }

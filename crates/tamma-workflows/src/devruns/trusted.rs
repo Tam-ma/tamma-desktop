@@ -131,32 +131,51 @@ fn other_runner(text: &str) -> Option<(usize, Option<u32>, Option<u32>)> {
         consider(idx, Some(t), Some(f));
     }
     // jest / vitest: "Tests:       2 failed, 5 passed, 7 total" / "Tests  2 failed | 5 passed (7)"
-    if let Some((idx, line)) =
-        lines.iter().copied().enumerate().rev().find(|(_, l)| {
-            l.trim_start().starts_with("Tests:") || l.trim_start().starts_with("Tests ")
-        })
+    if let Some((idx, total, failed)) =
+        lines
+            .iter()
+            .copied()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, line)| {
+                let t = line.trim_start();
+                if !(t.starts_with("Tests:") || t.starts_with("Tests ")) {
+                    return None;
+                }
+                let f = number_before(line, " failed").unwrap_or(0);
+                let p = number_before(line, " passed").unwrap_or(0);
+                let s = number_before(line, " skipped").unwrap_or(0)
+                    + number_before(line, " todo").unwrap_or(0);
+                let total = number_before(line, " total").or_else(|| number_in_parens(line));
+                (f + p > 0 || total.is_some())
+                    .then(|| (idx, Some(total.unwrap_or(f + p + s)), Some(f)))
+            })
     {
-        let f = number_before(line, " failed").unwrap_or(0);
-        let p = number_before(line, " passed").unwrap_or(0);
-        let s = number_before(line, " skipped").unwrap_or(0)
-            + number_before(line, " todo").unwrap_or(0);
-        let total = number_before(line, " total").or_else(|| number_in_parens(line));
-        if f + p > 0 || total.is_some() {
-            consider(idx, Some(total.unwrap_or(f + p + s)), Some(f));
-        }
+        consider(idx, total, failed);
     }
     // pytest: "==== 2 failed, 5 passed in 0.12s ====" ; "1 error"
-    if let Some((idx, line)) = lines.iter().copied().enumerate().rev().find(|(_, l)| {
-        has_pytest_duration(l)
-            && (l.contains(" passed") || l.contains(" failed") || l.contains(" error"))
-    }) {
-        let f = number_before(line, " failed").unwrap_or(0)
-            + number_before(line, " error").unwrap_or(0);
-        let p = number_before(line, " passed").unwrap_or(0);
-        let s = number_before(line, " skipped").unwrap_or(0);
-        if f + p > 0 {
-            consider(idx, Some(p + f + s), Some(f));
-        }
+    if let Some((idx, total, failed)) =
+        lines
+            .iter()
+            .copied()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, line)| {
+                if !(has_pytest_duration(line)
+                    && (line.contains(" passed")
+                        || line.contains(" failed")
+                        || line.contains(" error")))
+                {
+                    return None;
+                }
+                let f = number_before(line, " failed").unwrap_or(0)
+                    + number_before(line, " error").unwrap_or(0);
+                let p = number_before(line, " passed").unwrap_or(0);
+                let s = number_before(line, " skipped").unwrap_or(0);
+                (f + p > 0).then_some((idx, Some(p + f + s), Some(f)))
+            })
+    {
+        consider(idx, total, failed);
     }
     // mocha: a line of its own, "  5 passing (12ms)" / "  2 failing"
     let mocha_p = lines
@@ -179,32 +198,40 @@ fn other_runner(text: &str) -> Option<(usize, Option<u32>, Option<u32>)> {
         consider(idx, Some(p + f), Some(f));
     }
     // dotnet: "Failed!  - Failed:     2, Passed:     5, Skipped:     0, Total:     7"
-    if let Some((idx, line)) = lines
-        .iter()
-        .copied()
-        .enumerate()
-        .rev()
-        .find(|(_, l)| l.contains("Total:") && l.contains("Failed:"))
+    if let Some((idx, total, failed)) =
+        lines
+            .iter()
+            .copied()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, line)| {
+                if !(line.contains("Total:") && line.contains("Failed:")) {
+                    return None;
+                }
+                let total = number_after(line, "Total:")?;
+                Some((idx, Some(total), number_after(line, "Failed:")))
+            })
     {
-        let total = number_after(line, "Total:");
-        if total.is_some() {
-            consider(idx, total, number_after(line, "Failed:"));
-        }
+        consider(idx, total, failed);
     }
     // JUnit / Maven / Gradle: "Tests run: 7, Failures: 1, Errors: 1, Skipped: 0"
-    if let Some((idx, line)) = lines
-        .iter()
-        .copied()
-        .enumerate()
-        .rev()
-        .find(|(_, l)| l.contains("Tests run:"))
+    if let Some((idx, total, failed)) =
+        lines
+            .iter()
+            .copied()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, line)| {
+                if !line.contains("Tests run:") {
+                    return None;
+                }
+                let total = number_after(line, "Tests run:")?;
+                let f = number_after(line, "Failures:").unwrap_or(0)
+                    + number_after(line, "Errors:").unwrap_or(0);
+                Some((idx, Some(total), Some(f)))
+            })
     {
-        let total = number_after(line, "Tests run:");
-        let f = number_after(line, "Failures:").unwrap_or(0)
-            + number_after(line, "Errors:").unwrap_or(0);
-        if total.is_some() {
-            consider(idx, total, Some(f));
-        }
+        consider(idx, total, failed);
     }
     // go test -v: "--- PASS: TestX" / "--- FAIL: TestY"
     let mut go_p = 0usize;
@@ -1491,5 +1518,21 @@ mod tests {
         let sc = parse_counts(&out(1, same_name));
         assert_eq!((sc.total, sc.failed), (Some(1), Some(1)));
         assert_eq!(failing_tests(&out(1, same_name)), names(&["parse"]));
+
+        // Trailing loose-pattern chatter with invalid counts must not hide an earlier valid summary.
+        let jest_with_trailing_chatter =
+            "Tests:       2 failed, 8 passed, 10 total\nTests: completed cleanup\n";
+        let jwc = parse_counts(&out(1, jest_with_trailing_chatter));
+        assert_eq!((jwc.total, jwc.failed), (Some(10), Some(2)));
+
+        let pytest_with_trailing_chatter =
+            "==== 1 failed, 4 passed in 0.12s ====\nwarning: error in 5ms cleanup hook\n";
+        let pwc = parse_counts(&out(1, pytest_with_trailing_chatter));
+        assert_eq!((pwc.total, pwc.failed), (Some(5), Some(1)));
+
+        let junit_with_trailing_chatter =
+            "Tests run: 7, Failures: 1, Errors: 0, Skipped: 0\nTests run: done\n";
+        let juwc = parse_counts(&out(1, junit_with_trailing_chatter));
+        assert_eq!((juwc.total, juwc.failed), (Some(7), Some(1)));
     }
 }
