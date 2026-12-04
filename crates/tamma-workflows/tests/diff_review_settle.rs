@@ -1173,6 +1173,8 @@ fn cancelling_mid_settle_prevents_stale_writes_and_events() {
             }),
         )
         .unwrap();
+        // Store-less: the test command it passes stands in for the person's confirmed one.
+        wf.confirm_caller_test_commands_for_tests();
         h.seed_finished_tutorial();
         set_dial(&wf, 100);
 
