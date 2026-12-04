@@ -573,105 +573,88 @@ impl Workflows {
     /// and against sibling/child runs (such as a coding run and its debug hand-off) so one
     /// active task is never double-counted.
     pub fn running_workflow_count(&self) -> Result<u64> {
-        self.running_workflow_count_with_hook(|| {})
-    }
+        self.read(|c| {
+            // Lock order: `conn -> driving` (no caller acquires `conn` while holding `driving`).
+            // Snapshotting `driving` under `conn` prevents any concurrent SQLite commit between
+            // reading the rows and sampling `driving`, giving one consistent point-in-time view.
+            let driving: std::collections::HashSet<String> =
+                lock(&self.driving).keys().cloned().collect();
+            let mut active: std::collections::HashSet<(&'static str, String)> =
+                std::collections::HashSet::new();
 
-    /// Snapshots `self.driving` both before and after the SQLite read (without ever holding
-    /// `self.driving` and `self.conn` simultaneously) so a retry that claims `self.driving`
-    /// while `last_error` is still set cannot be misclassified as stalled.
-    fn running_workflow_count_with_hook(&self, after_read: impl FnOnce()) -> Result<u64> {
-        let driving_before: std::collections::HashSet<String> =
-            lock(&self.driving).keys().cloned().collect();
-        let (running_workflows, active_dev_runs, active_req_runs) = self.read(|c| {
             let mut wf_stmt =
                 c.prepare("SELECT workflow_id FROM workflows WHERE status = 'running'")?;
-            let running_workflows = wf_stmt
-                .query_map([], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for id in wf_stmt.query_map([], |row| row.get::<_, String>(0))? {
+                active.insert(("workflow", id?));
+            }
 
             let mut dev_stmt = c.prepare(
                 "SELECT run_id, parent_run_id, work_workflow_id, phase, waiting_for, last_error
                  FROM dev_runs
                  WHERE status = 'active'",
             )?;
-            let active_dev_runs = dev_stmt
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, Option<String>>(5)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let dev_rows = dev_stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            })?;
+            for row in dev_rows {
+                let (run_id, parent_run_id, work_workflow_id, phase, waiting_for, last_error) =
+                    row?;
+                if !is_run_working(
+                    &phase,
+                    &waiting_for,
+                    last_error.as_deref(),
+                    driving.contains(&run_id),
+                ) {
+                    continue;
+                }
+                if let Some(wf_id) = work_workflow_id.filter(|s| !s.is_empty()) {
+                    active.insert(("workflow", wf_id));
+                } else {
+                    let key = parent_run_id.filter(|s| !s.is_empty()).unwrap_or(run_id);
+                    active.insert(("devrun", key));
+                }
+            }
 
             let mut req_stmt = c.prepare(
                 "SELECT run_id, work_workflow_id, phase, waiting_for, last_error
                  FROM requirements_runs
                  WHERE status = 'active'",
             )?;
-            let active_req_runs = req_stmt
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, Option<String>>(4)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let req_rows = req_stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })?;
+            for row in req_rows {
+                let (run_id, work_workflow_id, phase, waiting_for, last_error) = row?;
+                if !is_run_working(
+                    &phase,
+                    &waiting_for,
+                    last_error.as_deref(),
+                    driving.contains(&run_id),
+                ) {
+                    continue;
+                }
+                if let Some(wf_id) = work_workflow_id.filter(|s| !s.is_empty()) {
+                    active.insert(("workflow", wf_id));
+                } else {
+                    active.insert(("requirements", run_id));
+                }
+            }
 
-            Ok((running_workflows, active_dev_runs, active_req_runs))
-        })?;
-        after_read();
-        let driving_after: std::collections::HashSet<String> =
-            lock(&self.driving).keys().cloned().collect();
-        let is_driving =
-            |run_id: &str| driving_before.contains(run_id) || driving_after.contains(run_id);
-
-        let mut active: std::collections::HashSet<(&'static str, String)> =
-            std::collections::HashSet::new();
-        for id in running_workflows {
-            active.insert(("workflow", id));
-        }
-        for (run_id, parent_run_id, work_workflow_id, phase, waiting_for, last_error) in
-            active_dev_runs
-        {
-            if !is_run_working(
-                &phase,
-                &waiting_for,
-                last_error.as_deref(),
-                is_driving(&run_id),
-            ) {
-                continue;
-            }
-            if let Some(wf_id) = work_workflow_id.filter(|s| !s.is_empty()) {
-                active.insert(("workflow", wf_id));
-            } else {
-                let key = parent_run_id.filter(|s| !s.is_empty()).unwrap_or(run_id);
-                active.insert(("devrun", key));
-            }
-        }
-        for (run_id, work_workflow_id, phase, waiting_for, last_error) in active_req_runs {
-            if !is_run_working(
-                &phase,
-                &waiting_for,
-                last_error.as_deref(),
-                is_driving(&run_id),
-            ) {
-                continue;
-            }
-            if let Some(wf_id) = work_workflow_id.filter(|s| !s.is_empty()) {
-                active.insert(("workflow", wf_id));
-            } else {
-                active.insert(("requirements", run_id));
-            }
-        }
-
-        Ok(u64::try_from(active.len()).unwrap_or(u64::MAX))
+            Ok(u64::try_from(active.len()).unwrap_or(u64::MAX))
+        })
     }
 
     /// Read-only link between a worktree's `workflow_id` and its workflow run, project, and any
@@ -1184,8 +1167,9 @@ mod tests {
     }
 
     #[test]
-    fn running_workflow_count_counts_concurrent_retry_claiming_driving_with_last_error_set() {
+    fn running_workflow_count_snapshots_driving_under_conn_lock_for_concurrent_retries() {
         let (_dir, wf) = open_test_workflows();
+        let wf = Arc::new(wf);
         insert_workflow(&wf, "wf-dev", "waiting");
         insert_dev_run(
             &wf,
@@ -1210,24 +1194,25 @@ mod tests {
         );
         assert_eq!(wf.running_workflow_count().unwrap(), 0);
 
-        // Simulate a concurrent devrun retry claiming `self.driving` after the pre-read snapshot
-        // while `last_error` is still populated in SQLite.
-        let count = wf
-            .running_workflow_count_with_hook(|| {
-                lock(&wf.driving).insert("cod-retry".into(), false);
-            })
-            .unwrap();
-        assert_eq!(count, 1);
-        lock(&wf.driving).remove("cod-retry");
+        for run_id in ["cod-retry", "req-retry"] {
+            // Hold `conn` while another thread enters `running_workflow_count()`, then claim
+            // `driving` before releasing `conn` (while `last_error` is still set in SQLite).
+            // Because `driving` is sampled inside `self.read()`, the live retry is seen as 1.
+            let conn_guard = lock(&wf.conn);
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let wf_reader = Arc::clone(&wf);
+            let reader = std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                wf_reader.running_workflow_count().unwrap()
+            });
+            started_rx.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            lock(&wf.driving).insert(run_id.into(), false);
+            drop(conn_guard);
 
-        // Same race for a concurrent requirements retry claiming `self.driving`.
-        let count = wf
-            .running_workflow_count_with_hook(|| {
-                lock(&wf.driving).insert("req-retry".into(), false);
-            })
-            .unwrap();
-        assert_eq!(count, 1);
-        lock(&wf.driving).remove("req-retry");
+            assert_eq!(reader.join().unwrap(), 1);
+            lock(&wf.driving).remove(run_id);
+        }
         assert_eq!(wf.running_workflow_count().unwrap(), 0);
     }
 
