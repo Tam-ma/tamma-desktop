@@ -266,6 +266,7 @@ fn open(
         }),
     )
     .unwrap();
+    wf.confirm_caller_test_commands_for_tests();
     h.seed_finished_tutorial();
     if let Some(b) = brain {
         wf.set_requirements_brain(b.clone());

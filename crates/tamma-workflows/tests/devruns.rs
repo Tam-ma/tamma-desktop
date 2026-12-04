@@ -894,6 +894,7 @@ fn requirements_that_mark_the_cause_unknown_start_a_debug_run() {
     cfg.ports.requirements = Arc::new(Model);
     cfg.requirements.gate_work = true;
     let wf = Workflows::open(cfg, Arc::new(|_| Ok(()))).unwrap();
+    wf.confirm_caller_test_commands_for_tests();
     f.h.seed_finished_tutorial();
     wf.governance_dial_set(json!({"value": 90}), "local:test")
         .unwrap();
@@ -2177,4 +2178,191 @@ fn a_step_stopped_after_its_work_run_ended_is_not_run_again() {
     assert_eq!(driver.join().unwrap().unwrap(), "cancelled");
     assert_eq!(design_prompts(&f.agent).len(), 1);
     assert_eq!(get(&wf, &id)["status"], "cancelled");
+}
+
+// ---------------------------------------------------------------------------------------
+// What a work run waits on while its coding run works: the coding run, not the person.
+
+fn wait_view(wf: &Workflows, work: &str) -> Value {
+    let s = wf.workflow_status(json!({"workflow_id": work})).unwrap();
+    let listed = wf.workflow_list(json!({})).unwrap()["workflows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workflow_id"] == work)
+        .cloned()
+        .unwrap();
+    // `workflow.list` (and so the `tamma_workflow_status` tool) says the same.
+    assert_eq!(listed["waiting_on"], s["waiting_on"]);
+    assert_eq!(listed["coding"], s["coding"]);
+    json!({"status": s["status"], "waiting_on": s["waiting_on"], "coding": s["coding"], "pending_tasks": s["pending_tasks"]})
+}
+
+#[test]
+fn a_work_run_busy_coding_says_so_and_a_pending_approval_says_it_waits_on_the_person() {
+    let f = fx();
+    let wf = Arc::new(f.open());
+    // Coding runs are driven in the background, as in the daemon.
+    wf.set_kicker(Arc::new(|_: String| {}));
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    f.agent.hold(coding::RED);
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let run = run_of(&wf, "coding");
+    let run_id = run["run_id"].as_str().unwrap().to_owned();
+
+    // The work run's status stays `waiting` (its gate is the coding run), and says what on.
+    let v = wait_view(&wf, &work);
+    assert_eq!(v["status"], "waiting");
+    assert_eq!(v["waiting_on"], "coding");
+    assert_eq!(v["pending_tasks"], json!([]));
+    let waiting = f.h.events_of("WORKFLOW.RUN.WAITING");
+    let event = waiting.last().unwrap();
+    assert_eq!(event["gate"], "devrun");
+    assert_eq!(event["waiting_on"], "coding");
+    assert_eq!(event["coding"]["kind"], "coding");
+    assert!(event["coding"]["step"].is_string());
+
+    let driver = {
+        let (wf, id) = (wf.clone(), run_id.clone());
+        std::thread::spawn(move || wf.devrun_drive(&id))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !f.agent.holding() {
+        assert!(std::time::Instant::now() < deadline, "red never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Busy on red: running, nothing asked of the person.
+    let v = wait_view(&wf, &work);
+    assert_eq!(v["waiting_on"], "coding");
+    assert_eq!(v["coding"]["run_id"], run_id.as_str());
+    assert_eq!(v["coding"]["kind"], "coding");
+    assert_eq!(v["coding"]["step"], coding::RED);
+    assert_eq!(v["coding"]["running"], true);
+    assert_eq!(v["coding"]["waiting_for_person"], false);
+    assert_eq!(v["coding"]["pending_approvals"], 0);
+
+    // The red turn asks a person to approve a tool call: now the run waits on the person.
+    f.agent.set_pending_approvals(1);
+    let v = wait_view(&wf, &work);
+    assert_eq!(v["status"], "waiting");
+    assert_eq!(v["waiting_on"], "person");
+    assert_eq!(v["coding"]["step"], coding::RED);
+    assert_eq!(v["coding"]["running"], false);
+    assert_eq!(v["coding"]["pending_approvals"], 1);
+
+    // Answered: coding again; then the run finishes and nothing is reported for it.
+    f.agent.set_pending_approvals(0);
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "coding");
+    f.agent.release();
+    assert_eq!(driver.join().unwrap().unwrap(), "completed");
+    let v = wait_view(&wf, &work);
+    assert_eq!(v["coding"], Value::Null);
+    assert_eq!(v["waiting_on"], Value::Null);
+    // The work run goes on from its coding run, and says so.
+    wf.drive(&work).unwrap();
+    assert!(f
+        .h
+        .events_of("WORKFLOW.RUN.RESUMED")
+        .iter()
+        .any(|e| e["resumed_by"] == "devrun"));
+    assert_past_implement(&wf, &work);
+    // The events and the status carry ids, steps and counts only.
+    assert_no_leaks(&f.h, &[SECRET_TASK]);
+}
+
+#[test]
+fn a_coding_run_stopped_on_a_failed_call_is_reported_stalled_not_coding() {
+    let f = fx();
+    let wf = Arc::new(f.open());
+    // Nothing drives the coding run in the background here.
+    wf.set_kicker(Arc::new(|_: String| {}));
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let run_id = run_of(&wf, "coding")["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "coding");
+    // A call failed (a backend that went away): the run stays active with its error.
+    let conn =
+        rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let secret = "backend at /srv/private failed";
+    conn.execute(
+        "UPDATE dev_runs SET last_error = ?2 WHERE run_id = ?1",
+        [&run_id, secret],
+    )
+    .unwrap();
+    let v = wait_view(&wf, &work);
+    assert_eq!(v["waiting_on"], "stalled");
+    assert_eq!(v["coding"]["running"], false);
+    assert_eq!(v["coding"]["stalled"], true);
+    assert_eq!(v["coding"]["stalled_reason"], "call_failed");
+    // The error's text stays in the store.
+    let full = wf.workflow_status(json!({"workflow_id": work})).unwrap();
+    assert!(!full.to_string().contains("/srv/private"));
+    // Cleared by the next call that goes through: coding again.
+    conn.execute(
+        "UPDATE dev_runs SET last_error = NULL WHERE run_id = ?1",
+        [&run_id],
+    )
+    .unwrap();
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "coding");
+}
+
+#[test]
+fn resuming_a_work_run_starts_its_stalled_coding_run_again() {
+    let f = fx();
+    let wf = Arc::new(f.open());
+    let kicked = Arc::new(Mutex::new(Vec::<String>::new()));
+    {
+        let kicked = kicked.clone();
+        wf.set_kicker(Arc::new(move |id: String| kicked.lock().unwrap().push(id)));
+    }
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let run_id = run_of(&wf, "coding")["run_id"].as_str().unwrap().to_owned();
+    // A run that is not stalled is left to its driver.
+    kicked.lock().unwrap().clear();
+    wf.workflow_resume(json!({"workflow_id": work}), "local:test")
+        .unwrap();
+    assert!(!kicked.lock().unwrap().contains(&run_id));
+    // A call failed and nothing drives the run any more: resume starts it again.
+    let conn =
+        rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    conn.execute(
+        "UPDATE dev_runs SET last_error = 'call failed' WHERE run_id = ?1",
+        [&run_id],
+    )
+    .unwrap();
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "stalled");
+    wf.workflow_resume(json!({"workflow_id": work}), "local:test")
+        .unwrap();
+    assert!(kicked.lock().unwrap().contains(&run_id));
+}
+
+#[test]
+fn a_failed_call_is_said_once_as_stalled_and_the_next_call_that_goes_through_steps_it_on() {
+    let f = fx();
+    let wf = f.open();
+    f.agent.fail(
+        Kind::Coding,
+        coding::DESIGN,
+        tamma_workflows::ports::PortError::retryable("no account at /srv/private is free"),
+    );
+    f.agent.fail(
+        Kind::Coding,
+        coding::DESIGN,
+        tamma_workflows::ports::PortError::retryable("no account at /srv/private is free"),
+    );
+    let id = start_coding(&f, &wf);
+    wf.devrun_drive(&id).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "active");
+    let stalled = f.h.events_of("DEVRUN.RUN.STALLED");
+    assert_eq!(stalled.len(), 1);
+    assert_eq!(stalled[0]["runId"], id.as_str());
+    assert_eq!(stalled[0]["reasonCode"], "call_failed");
+    assert!(!stalled[0].to_string().contains("/srv/private"));
+    let stepped = f.h.events_of("DEVRUN.RUN.STEPPED").len();
+    design_ok(&f.agent);
+    wf.devrun_drive(&id).unwrap();
+    assert!(f.h.events_of("DEVRUN.RUN.STEPPED").len() > stepped);
 }

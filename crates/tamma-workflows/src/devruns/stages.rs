@@ -63,6 +63,11 @@ pub trait DevAgent: Send + Sync + std::fmt::Debug {
     fn is_stopping(&self) -> bool {
         false
     }
+    /// How many tool approvals the live turns of a work run (its coding and debug runs) are
+    /// waiting on a person for. A count only: what was asked stays with the turn.
+    fn pending_approvals(&self, _workflow_id: &str) -> usize {
+        0
+    }
 }
 
 /// No agent is bound: debug and coding runs do not start (the implement stage keeps its
@@ -98,6 +103,8 @@ pub struct ScriptedDevAgent {
     held: Mutex<(Vec<String>, bool, bool)>,
     stopping: std::sync::atomic::AtomicBool,
     released: std::sync::Condvar,
+    /// The tool approvals a person is asked for now (see [`DevAgent::pending_approvals`]).
+    approvals: std::sync::atomic::AtomicUsize,
 }
 
 impl ScriptedDevAgent {
@@ -120,6 +127,11 @@ impl ScriptedDevAgent {
     pub fn set_stopping(&self) {
         self.stopping
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The turns now wait on `n` tool approvals for a person.
+    pub fn set_pending_approvals(&self, n: usize) {
+        self.approvals.store(n, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Lets held turns go on.
@@ -171,6 +183,10 @@ impl ScriptedDevAgent {
 impl DevAgent for ScriptedDevAgent {
     fn is_stopping(&self) -> bool {
         self.stopping.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn pending_approvals(&self, _workflow_id: &str) -> usize {
+        self.approvals.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn cancel_turns(&self, workflow_id: &str, kind: Kind) {

@@ -42,7 +42,7 @@ use std::{io::Read, path::Path};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::docs::parse;
 use crate::error::{Result, WorkflowError};
@@ -839,7 +839,31 @@ const ORC_START_FIELDS: &[&str] = &[
     "lint_command",
 ];
 
+/// The keys a start proposal's `input` may carry. `original_request` is the daemon's own (it
+/// always comes from the chat text); `test_command` and `lint_command` are proposed checks,
+/// moved to the top-level fields. Any other key is refused by name, never dropped.
+const ORC_START_INPUT_FIELDS: &[&str] = &["original_request", "test_command", "lint_command"];
+
+/// The `input` keys a start cannot take: keys outside [`ORC_START_INPUT_FIELDS`], and a
+/// proposed command that differs from the same top-level field (one of them would be lost).
+fn refused_input_keys<'a>(
+    fields: &Map<String, Value>,
+    input: &'a Map<String, Value>,
+) -> Vec<&'a str> {
+    input
+        .iter()
+        .filter(|(k, v)| {
+            !ORC_START_INPUT_FIELDS.contains(&k.as_str())
+                || (k.as_str() != "original_request"
+                    && fields.get(k.as_str()).is_some_and(|top| top != *v))
+        })
+        .map(|(k, _)| k.as_str())
+        .collect()
+}
+
 /// Maps the shapes the model echoes back from earlier proposals onto [`ORC_START_FIELDS`].
+/// An `input` the start cannot take (not an object, or with a key [`refused_input_keys`]
+/// names) stays as it is, so [`refused_start_keys`] names it.
 fn normalize_start_args(args: &Value) -> Value {
     let mut normalized = args.clone();
     if let Some(fields) = normalized.as_object_mut() {
@@ -853,11 +877,23 @@ fn normalize_start_args(args: &Value) -> Value {
         fields.remove("project");
         fields.remove("requires_approval");
         // `input` is the daemon's own field (start proposals show it), so a model copying a
-        // proposal sends it back. Its `original_request` always comes from the chat text; only
-        // a proposed lint command is kept, and it is validated like a top-level one.
-        if let Some(input) = fields.remove("input") {
-            if let Some(lint) = input.get("lint_command") {
-                fields.entry("lint_command").or_insert_with(|| lint.clone());
+        // proposal sends it back. Its `original_request` always comes from the chat text. A
+        // proposed test or lint command is moved to the top-level field and validated like one
+        // there. A test command stays a suggestion: the run's test command card offers it, and
+        // only the person's answer to that card confirms it (see `crate::test_command`). A
+        // lint command runs only once the person approves the proposal that shows it, or when
+        // the person already confirmed it in the project's settings.
+        let takes = fields
+            .get("input")
+            .and_then(Value::as_object)
+            .is_some_and(|input| refused_input_keys(fields, input).is_empty());
+        if takes {
+            if let Some(input) = fields.remove("input") {
+                for key in ["test_command", "lint_command"] {
+                    if let Some(cmd) = input.get(key) {
+                        fields.entry(key).or_insert_with(|| cmd.clone());
+                    }
+                }
             }
         }
     }
@@ -867,22 +903,41 @@ fn normalize_start_args(args: &Value) -> Value {
 /// Argument keys `workflow.start` refuses, sorted. Key names only, redacted and capped, so the
 /// failure event can show a schema mismatch without carrying model-chosen values.
 fn refused_start_keys(normalized: &Value) -> Vec<String> {
-    let mut refused: Vec<String> = normalized
-        .as_object()
+    let fields = normalized.as_object();
+    let mut refused: Vec<String> = fields
         .into_iter()
-        .flat_map(|o| o.keys())
-        .filter(|k| !ORC_START_FIELDS.contains(&k.as_str()))
-        .take(16)
-        // Redact first: a cut could leave a token too short for the patterns to recognise.
-        .map(|k| {
-            tamma_core::redact::redact_known_tokens(k)
-                .chars()
-                .take(64)
-                .collect::<String>()
+        .flatten()
+        .filter(|(k, _)| !ORC_START_FIELDS.contains(&k.as_str()))
+        .flat_map(|(k, v)| match (k.as_str(), v.as_object(), fields) {
+            // An `input` the start cannot take: name its refused keys (all of it if it is not
+            // an object).
+            ("input", Some(input), Some(fields)) => refused_input_keys(fields, input)
+                .into_iter()
+                .map(|k| format!("input.{}", shown_key(k)))
+                .collect::<Vec<_>>(),
+            _ => vec![shown_key(k)],
         })
+        .take(16)
         .collect();
     refused.sort_unstable();
+    refused.dedup();
     refused
+}
+
+/// A refused key as events and the model see it: a plain name (`[A-Za-z0-9_.-]`, at most 64
+/// characters, no known token in it) as it is; anything else (a path, text, a token) only as
+/// [`tamma_core::redact::REDACTED`].
+fn shown_key(key: &str) -> String {
+    let plain = (1..=64).contains(&key.len())
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        && tamma_core::redact::redact_known_tokens(key) == key;
+    if plain {
+        key.to_owned()
+    } else {
+        tamma_core::redact::REDACTED.to_owned()
+    }
 }
 
 /// Builds the `workflow.start` params for an orc tool call, rejecting any field outside
@@ -896,9 +951,10 @@ fn orc_start_args(args: &Value, project: &str, root: Option<&(String, String)>) 
     let refused = refused_start_keys(args);
     if !refused.is_empty() {
         return Err(WorkflowError::invalid(format!(
-            "Tamma cannot set {} on `workflow.start` (allowed: {})",
+            "Tamma cannot set {} on `workflow.start` (allowed: {}; inside `input`: {}; a command given both ways must be the same)",
             refused.join(", "),
-            ORC_START_FIELDS.join(", ")
+            ORC_START_FIELDS.join(", "),
+            ORC_START_INPUT_FIELDS.join(", ")
         )));
     }
     let mut out = args.clone();
@@ -1375,14 +1431,17 @@ impl Workflows {
             return Ok(false);
         };
         let config = resolve(Path::new(path))?;
-        Ok(config["confirmed_commands"]
-            .as_array()
-            .is_some_and(|confirmed| {
-                checks
-                    .into_iter()
-                    .flatten()
-                    .all(|argv| confirmed.contains(argv))
-            }))
+        // A test command counts only as the person's own answer to the test command card,
+        // while what it runs is what it ran when confirmed (never another command's slot).
+        let test_ok = checks[0].is_none_or(|argv| {
+            crate::test_command::confirmed_in(&config).is_some_and(|c| json!(c) == *argv)
+        });
+        let lint_ok = checks[1].is_none_or(|argv| {
+            config["confirmed_commands"]
+                .as_array()
+                .is_some_and(|confirmed| confirmed.contains(argv))
+        });
+        Ok(test_ok && lint_ok)
     }
 
     /// `project.jev_reasoning`: the per-project switch for the `jev.decide` tool (off by default).
@@ -2499,6 +2558,32 @@ mod refused_key_tests {
         assert!(
             !shown.contains(&token[..6]),
             "no token prefix survives: {shown}"
+        );
+    }
+
+    #[test]
+    fn only_plain_key_names_are_shown() {
+        let token = format!("{}{}{}", "gh", "p_", "A".repeat(36));
+        let refused = refused_start_keys(&json!({
+            "definition_id": "adl.triage",
+            "zeta-1.x": 1,
+            "/home/someone/repo": 1,
+            &token: 1,
+            "input": {"/etc/passwd": 1, "build_command": 1, "x y": 1},
+        }));
+        assert_eq!(
+            refused,
+            [
+                "input.[REDACTED]",
+                "input.build_command",
+                "[REDACTED]",
+                "zeta-1.x"
+            ]
+            .map(str::to_owned)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
         );
     }
 }
