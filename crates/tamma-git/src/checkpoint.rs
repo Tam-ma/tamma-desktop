@@ -289,7 +289,8 @@ impl Workspace {
     }
 
     /// Runs a managed incoming integration (merge or fast-forward of `target_ref`) inside an
-    /// open turn, sealing the authored delta on each side with pre/post snapshots.
+    /// open turn, sealing the authored delta on each side with pre/post snapshots. A secret
+    /// file it would bring in stops it before it starts ([`GitError::SecretBlocked`]).
     pub fn integrate(
         &self,
         checkpoint_id: &str,
@@ -320,6 +321,11 @@ impl Workspace {
             &mut attribution,
         )?;
 
+        // The names the integration brings in go through the staged-secret guard first.
+        crate::hygiene::guard(
+            &crate::hygiene::merge_adds(&self.git, wt, pre.head.as_deref(), &target.oid)?,
+            crate::hygiene::Guarded::Commit,
+        )?;
         let mut cmd = self.git.cmd(wt).args(["merge", "--no-edit", "--no-verify"]);
         if !self.git.has_identity(wt)? {
             cmd = cmd.checkpoint_identity();

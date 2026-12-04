@@ -151,7 +151,12 @@ impl From<tamma_git::GitError> for ThreadsError {
             tracing::error!(error = %e, "thread workspace git failure");
             "internal git error".to_owned()
         };
-        ThreadsError::new(e.code(), message).with_data(json!({"code": codes::WORKSPACE}))
+        // A blocked secret keeps its own code and counts (never a name).
+        let data = match &e {
+            tamma_git::GitError::SecretBlocked(b) => b.data(),
+            _ => json!({"code": codes::WORKSPACE}),
+        };
+        ThreadsError::new(e.code(), message).with_data(data)
     }
 }
 

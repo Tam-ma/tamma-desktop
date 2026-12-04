@@ -76,7 +76,8 @@ impl Workspace {
     ///
     /// Runs strictly inside the managed worktree (never the user's root checkout). On a merge
     /// conflict, runs `git merge --abort` so the worktree is left clean and returns
-    /// [`BranchSyncOutcome::Conflict`].
+    /// [`BranchSyncOutcome::Conflict`]. A secret file the merge would bring in stops it before
+    /// it starts ([`GitError::SecretBlocked`]).
     pub fn sync_branch(&self, worktree_id: &str) -> Result<BranchSyncOutcome> {
         let rec = self.active(worktree_id)?;
         let _guard = self.lock_record(&rec);
@@ -110,6 +111,11 @@ impl Workspace {
             });
         }
 
+        // The names the merge brings in go through the staged-secret guard first.
+        crate::hygiene::guard(
+            &crate::hygiene::merge_adds(&self.git, wt, Some(&head_before), &target_oid)?,
+            crate::hygiene::Guarded::Commit,
+        )?;
         let mut cmd = self.git.cmd(wt);
         if self.git.configured_identity(wt)?.is_some() {
             cmd = cmd.repository_identity()?;

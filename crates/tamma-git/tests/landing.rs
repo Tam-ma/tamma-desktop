@@ -161,7 +161,7 @@ fn merge_back_into_the_root_leaves_it_untouched() {
     // The root has uncommitted edits; that no longer blocks anything because it is not written.
     let out = fx
         .ws
-        .merge_back(&rec.worktree_id, &fx.repo, Some("refs/heads/main"))
+        .merge_back(&rec.worktree_id, &fx.repo, Some("refs/heads/main"), false)
         .unwrap();
     assert_eq!(out.landing, Landing::ReadyToMerge);
     assert_eq!(
@@ -177,7 +177,12 @@ fn merge_back_into_the_root_leaves_it_untouched() {
     // The fork guard still holds.
     let err = fx
         .ws
-        .merge_back(&rec.worktree_id, &fx.repo, Some("refs/heads/release"))
+        .merge_back(
+            &rec.worktree_id,
+            &fx.repo,
+            Some("refs/heads/release"),
+            false,
+        )
         .unwrap_err();
     assert!(err.to_string().contains("changed since the fork"), "{err}");
 }

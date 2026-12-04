@@ -4038,6 +4038,13 @@ impl Workflows {
         let head = if let Some(head) = &cp.reviewed_commit {
             head.clone()
         } else {
+            // What the commit records, through the staged-secret guard first.
+            tamma_git::hygiene::guard(
+                &tamma_git::hygiene::committed(ws.git(), &root, Some(parent), &snap.tree)
+                    .map_err(WorkflowError::from_git)?,
+                tamma_git::hygiene::Guarded::Commit,
+            )
+            .map_err(WorkflowError::from_git)?;
             let head = ws
                 .git()
                 .cmd(&root)
@@ -4115,7 +4122,9 @@ impl Workflows {
                     .map_err(git_err)?;
             }
         }
-        let outcome = ws.sync_branch(&rec.worktree_id).map_err(git_err)?;
+        let outcome = ws
+            .sync_branch(&rec.worktree_id)
+            .map_err(WorkflowError::from_git)?;
         let updated = match &outcome {
             tamma_git::BranchSyncOutcome::Synced {
                 changed: true,
@@ -5074,6 +5083,14 @@ impl Workflows {
         let base = state["base_oid"]
             .as_str()
             .ok_or_else(|| WorkflowError::conflict("Missing implementation base"))?;
+        // What the commit records against its base, through the staged-secret guard first: a
+        // secret file ends the run `blocked-secret` and nothing is committed.
+        tamma_git::hygiene::guard(
+            &tamma_git::hygiene::committed(ws.git(), &root, Some(base), tree)
+                .map_err(WorkflowError::from_git)?,
+            tamma_git::hygiene::Guarded::Commit,
+        )
+        .map_err(WorkflowError::from_git)?;
         let head = ws
             .git()
             .cmd(&root)
@@ -5860,6 +5877,16 @@ impl Workflows {
                         if let Some(result) = self.cfg.ports.forge.reconcile(&effect_key) {
                             return Ok(enrich(result));
                         }
+                    }
+                    // The staged-secret guard stopped the push before anything was sent.
+                    if error.reason.as_deref() == Some(tamma_git::hygiene::BLOCKED_SECRET_CODE) {
+                        return Err(WorkflowError::new(
+                            tamma_core::ErrorCode::Conflict,
+                            error.message,
+                        )
+                        .with_data(error.data.unwrap_or_else(
+                            || json!({"code": tamma_git::hygiene::BLOCKED_SECRET_CODE}),
+                        )));
                     }
                     Err(WorkflowError::coded(
                         tamma_core::ErrorCode::Conflict,

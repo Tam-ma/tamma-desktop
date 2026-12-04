@@ -168,50 +168,7 @@ impl Threads {
             let Some(id) = token.resolve(c)?.thread_id else {
                 return Ok(None);
             };
-            let row = load_thread(c, &id)?;
-            let path = match row.workspace_mode.as_str() {
-                "worktree" | "orch" => row.worktree_path.clone(),
-                "scratch" => None,
-                _ => row.worktree_path.clone().or(row.repo_path.clone()),
-            };
-            let Some(path) = path.filter(|p| !p.is_empty()) else {
-                return Ok(None);
-            };
-            let mut at = Some(row.thread_id.clone());
-            let mut recorded = None;
-            let mut hops = 0;
-            while let (Some(t), None) = (at.clone(), &recorded) {
-                recorded = c
-                    .query_row(
-                        "SELECT original_path, baseline FROM thread_hook_baselines WHERE thread_id = ?1",
-                        [&t],
-                        |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)),
-                    )
-                    .optional()?;
-                hops += 1;
-                if recorded.is_none() && hops < 32 {
-                    let parent = load_thread(c, &t)?;
-                    // Only a child working in its parent's checkout shares its baseline.
-                    at = (parent.workspace_mode == "shared")
-                        .then_some(parent.parent_thread_id)
-                        .flatten();
-                } else {
-                    at = None;
-                }
-            }
-            let (original, baseline) = match recorded {
-                Some((original, baseline)) => (original, serde_json::from_str(&baseline).ok()),
-                None => (None, None),
-            };
-            let original = original.or_else(|| match row.workspace_mode.as_str() {
-                "worktree" | "orch" => row.repo_path.clone(),
-                _ => None,
-            });
-            Ok(Some(AgentCheckout {
-                path: path.into(),
-                original: original.filter(|o| !o.is_empty()).map(Into::into),
-                hook_baseline: baseline,
-            }))
+            checkout_of(c, &id)
         })
     }
 
@@ -528,6 +485,54 @@ impl Threads {
             Ok(json!({"messages":items}))
         })
     }
+}
+
+/// The checkout a thread works in (see [`Threads::agent_checkout`]).
+pub(crate) fn checkout_of(c: &Connection, id: &str) -> Result<Option<AgentCheckout>> {
+    let row = load_thread(c, id)?;
+    let path = match row.workspace_mode.as_str() {
+        "worktree" | "orch" => row.worktree_path.clone(),
+        "scratch" => None,
+        _ => row.worktree_path.clone().or(row.repo_path.clone()),
+    };
+    let Some(path) = path.filter(|p| !p.is_empty()) else {
+        return Ok(None);
+    };
+    let mut at = Some(row.thread_id.clone());
+    let mut recorded = None;
+    let mut hops = 0;
+    while let (Some(t), None) = (at.clone(), &recorded) {
+        recorded = c
+            .query_row(
+                "SELECT original_path, baseline FROM thread_hook_baselines WHERE thread_id = ?1",
+                [&t],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        hops += 1;
+        if recorded.is_none() && hops < 32 {
+            let parent = load_thread(c, &t)?;
+            // Only a child working in its parent's checkout shares its baseline.
+            at = (parent.workspace_mode == "shared")
+                .then_some(parent.parent_thread_id)
+                .flatten();
+        } else {
+            at = None;
+        }
+    }
+    let (original, baseline) = match recorded {
+        Some((original, baseline)) => (original, serde_json::from_str(&baseline).ok()),
+        None => (None, None),
+    };
+    let original = original.or_else(|| match row.workspace_mode.as_str() {
+        "worktree" | "orch" => row.repo_path.clone(),
+        _ => None,
+    });
+    Ok(Some(AgentCheckout {
+        path: path.into(),
+        original: original.filter(|o| !o.is_empty()).map(Into::into),
+        hook_baseline: baseline,
+    }))
 }
 
 /// Where an agent's commits happen (see [`Threads::agent_checkout`]). Local only.

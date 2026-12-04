@@ -633,7 +633,16 @@ fn parse_raw(out: &[u8], into: &mut Vec<ChangedPath>) -> Result<()> {
 /// What `git commit` would record now: the index against `HEAD` (or against nothing before the
 /// first commit). Names, modes and blob ids only; no file is opened.
 pub fn staged(git: &Git, repo: &Path) -> Result<ChangeSet> {
-    let out = cmd(git, repo)
+    staged_in(git, repo, None)
+}
+
+/// [`staged`] for another index file (`None`: the checkout's own).
+pub fn staged_in(git: &Git, repo: &Path, index: Option<&Path>) -> Result<ChangeSet> {
+    let mut c = cmd(git, repo);
+    if let Some(index) = index {
+        c = c.index_file(index);
+    }
+    let out = c
         .args([
             "diff",
             "--cached",
@@ -1009,7 +1018,23 @@ pub fn commit_index(
     message: &str,
     hooks: Hooks<'_>,
 ) -> Result<Ran<String>> {
-    let mut c = with_hooks(git, repo, hooks).args(["commit", "-q", "--cleanup=strip"]);
+    commit_index_as(git, repo, message, hooks, false)
+}
+
+/// [`commit_index`], as Tamma's fixed checkpoint identity when `checkpoint_identity` is set
+/// (a commit Tamma makes on its own, such as a delegated thread's merge back).
+pub fn commit_index_as(
+    git: &Git,
+    repo: &Path,
+    message: &str,
+    hooks: Hooks<'_>,
+    checkpoint_identity: bool,
+) -> Result<Ran<String>> {
+    let mut c = with_hooks(git, repo, hooks);
+    if checkpoint_identity {
+        c = c.checkpoint_identity();
+    }
+    let mut c = c.args(["commit", "-q", "--cleanup=strip"]);
     if matches!(hooks, Hooks::Off { .. }) {
         c = c.arg("--no-verify");
     }
@@ -1089,4 +1114,118 @@ pub fn push(git: &Git, repo: &Path, target: &PushTarget, hooks: Hooks<'_>) -> Re
     } else {
         Ran::Failed(run_output(&out))
     })
+}
+
+// ---- The same guard where Tamma itself commits, merges or pushes. ----
+
+/// The stable code of a commit, merge or push the guard stopped.
+pub const BLOCKED_SECRET_CODE: &str = "REPO.BLOCKED_SECRET";
+
+/// Where the guard ran when it stopped something: the contract's step and the counts. Never a
+/// name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Blocked {
+    /// `hygiene-check` (a commit or a merge) or `push`.
+    pub step_id: &'static str,
+    pub counts: Counts,
+}
+
+impl Blocked {
+    /// What a stopped site records: the code, the step, `blocked-secret` and the counts, in the
+    /// contract's words.
+    pub fn data(&self) -> serde_json::Value {
+        serde_json::json!({
+            "code": BLOCKED_SECRET_CODE,
+            "step_id": self.step_id,
+            "outcome": "blocked-secret",
+            "counts": self.counts,
+        })
+    }
+}
+
+/// What a guarded site is about to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Guarded {
+    /// Record a commit (a commit, `commit-tree`, or a merge that makes one).
+    Commit,
+    /// Send commits to a remote.
+    Push,
+}
+
+/// The shared check where Tamma commits, merges or pushes `set`: a secret it adds or changes
+/// fails with [`GitError::SecretBlocked`] (deletions never count). Otherwise the counts.
+pub fn guard(set: &ChangeSet, what: Guarded) -> Result<Report> {
+    let (report, _) = set.check(CheckOutcome::SecretStaged);
+    if report.counts.secret > 0 {
+        return Err(GitError::SecretBlocked(Blocked {
+            step_id: match what {
+                Guarded::Commit => "hygiene-check",
+                Guarded::Push => "push",
+            },
+            counts: report.counts,
+        }));
+    }
+    Ok(report)
+}
+
+/// What `git add -A` and a commit would record, by name only and before anything is staged:
+/// what is staged now, tracked files changed in the checkout, and untracked files that aren't
+/// ignored. No file is opened or hashed. Deletions are left out (they never count).
+pub fn pending(git: &Git, repo: &Path) -> Result<ChangeSet> {
+    let mut set = staged(git, repo)?;
+    set.entries.retain(|e| !e.deleted);
+    let mut names = Vec::new();
+    for args in [
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--diff-filter=d",
+            "--no-ext-diff",
+        ][..],
+        &["ls-files", "-z", "--others", "--exclude-standard"][..],
+    ] {
+        let out = cmd(git, repo).args(args).run()?;
+        names.extend(
+            split_nul(&out.stdout)
+                .filter(|n| !n.is_empty())
+                .map(|n| String::from_utf8_lossy(n).into_owned()),
+        );
+    }
+    set.entries
+        .extend(names.into_iter().map(|path| ChangedPath {
+            path,
+            mode: String::new(),
+            blob: String::new(),
+            deleted: false,
+        }));
+    Ok(set)
+}
+
+/// The paths every commit in `from..to` adds or changes, commit by commit: a secret committed
+/// and deleted again still counts. More than [`MAX_PUSH_COMMITS`] commits fails.
+pub fn range_changes(git: &Git, repo: &Path, from: Option<&str>, to: &str) -> Result<ChangeSet> {
+    let commits = commits_between(git, repo, from, to)?;
+    changes_of(git, repo, &commits)
+}
+
+/// The paths a merge (or a fast-forward) of `incoming` into `head` brings in: what `incoming`
+/// changed since their merge base, or all of it when they share none (or there is no `head`).
+pub fn merge_adds(git: &Git, repo: &Path, head: Option<&str>, incoming: &str) -> Result<ChangeSet> {
+    let base = match head {
+        None => None,
+        Some(head) => {
+            let out = cmd(git, repo)
+                .args(["merge-base", "--end-of-options", head, incoming])
+                .run_allow_fail()?;
+            match out.code {
+                Some(0) => Some(out.text().trim().to_owned()).filter(|s| !s.is_empty()),
+                // No common history.
+                Some(1) if out.stdout.is_empty() => None,
+                _ => return Err(crate::runner::command_error(&["merge-base"], &out)),
+            }
+        }
+    };
+    committed(git, repo, base.as_deref(), incoming)
 }

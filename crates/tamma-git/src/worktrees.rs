@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{GitError, Result};
+use crate::hygiene;
 use crate::registry::{validate_workflow_id, CheckoutMode, Ownership, WorktreeRecord};
 use crate::repo_lock::{RepoGuard, RepoIdentity};
 use crate::runner::split_nul;
@@ -1118,11 +1119,18 @@ impl Workspace {
     /// Commit a managed child and merge its head into the parent checkout. A parent Tamma does
     /// not manage (the person's own checkout) is never written: its branch is fast-forwarded
     /// only when nothing has it checked out, else the work waits on the child's branch.
+    ///
+    /// Uncommitted work is committed through the staged-secret guard (see
+    /// [`Workspace::commit_child`]), and every commit the parent's branch would gain is checked
+    /// before anything lands: a secret file stops it with [`GitError::SecretBlocked`].
+    /// `run_hooks`: the project's commit hooks run for that commit (the caller found them
+    /// unchanged by the agent); otherwise none does.
     pub fn merge_back(
         &self,
         id: &str,
         parent: &Path,
         expected_branch: Option<&str>,
+        run_hooks: bool,
     ) -> Result<MergeBack> {
         let rec = self.active(id)?;
         let _guard = self.lock_record(&rec);
@@ -1173,21 +1181,38 @@ impl Workspace {
             ));
         }
         if self.is_dirty(child)? {
-            self.git.cmd(child).args(["add", "-A", "--", "."]).run()?;
-            self.git
-                .cmd(child)
-                .checkpoint_identity()
-                .args(["commit", "-m", "Commit delegated thread changes"])
-                .run()?;
+            self.commit_child(child, run_hooks)?;
         }
         let oid = self.git.resolve_commit(child, "HEAD")?.oid;
+        let target = if managed_parent {
+            parent_branch.as_str()
+        } else {
+            expected_branch.unwrap_or(&parent_branch)
+        };
+        if !managed_parent && target.is_empty() {
+            return Err(GitError::Conflict(
+                "The parent checkout is not on a branch to merge into".into(),
+            ));
+        }
+        // Everything the parent's branch gains, commit by commit: the child's own commits too,
+        // and a secret committed and deleted again.
+        let tip = self
+            .git
+            .cmd(parent)
+            .args([
+                "rev-parse",
+                "-q",
+                "--verify",
+                "--end-of-options",
+                &format!("{target}^{{commit}}"),
+            ])
+            .run_allow_fail()?;
+        let tip = tip.success().then(|| tip.text()).filter(|t| !t.is_empty());
+        hygiene::guard(
+            &hygiene::range_changes(&self.git, child, tip.as_deref(), &oid)?,
+            hygiene::Guarded::Commit,
+        )?;
         if !managed_parent {
-            let target = expected_branch.unwrap_or(&parent_branch);
-            if target.is_empty() {
-                return Err(GitError::Conflict(
-                    "The parent checkout is not on a branch to merge into".into(),
-                ));
-            }
             let landing = self.land_local(parent, target, &oid)?;
             let message = (landing == Landing::ReadyToMerge)
                 .then(|| ready_to_merge_message(rec.branch.as_deref().unwrap_or_default(), target));
@@ -1223,6 +1248,62 @@ impl Workspace {
             landing: Landing::Merged,
             message: None,
         })
+    }
+
+    /// `git add -A` and a commit of everything in a delegated child's checkout, through the
+    /// staged-secret guard. What `add -A` would stage is checked by name before anything is
+    /// staged, and the staged set again before the commit: a secret is unstaged again and
+    /// nothing is committed. The commit is checked again after (a hook may stage
+    /// more); a secret then is taken back. Hooks run only when `run_hooks` is set.
+    fn commit_child(&self, child: &Path, run_hooks: bool) -> Result<()> {
+        let empty = self.empty_hooks_dir()?;
+        let hooks = if run_hooks {
+            hygiene::Hooks::Run
+        } else {
+            hygiene::Hooks::Off { empty_dir: &empty }
+        };
+        // Nothing committed either way; the unstage is best effort.
+        let unstage = || {
+            let _ = self.git.cmd(child).args(["reset", "-q"]).run();
+        };
+        // By name first: a secret file is never read or hashed into the object store.
+        hygiene::guard(
+            &hygiene::pending(&self.git, child)?,
+            hygiene::Guarded::Commit,
+        )?;
+        self.git.cmd(child).args(["add", "-A", "--", "."]).run()?;
+        // Then exactly what is staged (something may have appeared since).
+        let staged = hygiene::staged(&self.git, child).and_then(|set| {
+            hygiene::guard(&set, hygiene::Guarded::Commit)?;
+            Ok(set)
+        });
+        if let Err(e) = staged {
+            unstage();
+            return Err(e);
+        }
+        let before = hygiene::head_commit(&self.git, child)?;
+        let after = match hygiene::commit_index_as(
+            &self.git,
+            child,
+            "Commit delegated thread changes",
+            hooks,
+            true,
+        )? {
+            hygiene::Ran::Done(after) => after,
+            hygiene::Ran::Failed(output) => {
+                return Err(GitError::Conflict(format!(
+                    "The commit did not go through: {output}"
+                )))
+            }
+        };
+        let checked = hygiene::range_changes(&self.git, child, before.as_deref(), &after)
+            .and_then(|set| hygiene::guard(&set, hygiene::Guarded::Commit));
+        if let Err(e) = checked {
+            hygiene::undo_commit(&self.git, child, &after, before.as_deref(), &empty)?;
+            unstage();
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Moves a clean, detached managed worktree to the freshly fetched remote default branch.

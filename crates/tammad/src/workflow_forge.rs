@@ -13,16 +13,27 @@ pub(crate) struct WorkflowForge {
 }
 
 fn git_error(e: GitError) -> PortError {
-    PortError::fatal(e.to_string())
+    match &e {
+        // The staged-secret guard: its code, step and counts (never a name).
+        GitError::SecretBlocked(b) => PortError {
+            reason: Some(tamma_git::hygiene::BLOCKED_SECRET_CODE.into()),
+            message: e.to_string(),
+            retryable: false,
+            outcome_unknown: false,
+            data: Some(b.data()),
+        },
+        _ => PortError::fatal(e.to_string()),
+    }
 }
 
 fn connector_error(e: tamma_connectors::ConnectorError) -> PortError {
+    let blocked = e.stable_code() == Some(tamma_git::hygiene::BLOCKED_SECRET_CODE);
     PortError {
         reason: e.stable_code().map(str::to_owned),
         message: e.to_string(),
         retryable: false,
-        outcome_unknown: e.is_uncertain(),
-        data: None,
+        outcome_unknown: !blocked && e.is_uncertain(),
+        data: blocked.then(|| e.data.clone()).flatten(),
     }
 }
 
