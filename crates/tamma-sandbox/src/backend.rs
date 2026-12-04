@@ -1,0 +1,169 @@
+//! The per-OS backend contract.
+//!
+//! A backend only builds the OS command that confines the probe. It never spawns and never
+//! decides whether a spawn is confined: the probe checks that from inside, and the verifier
+//! ([`crate::SandboxedCommand::spawn`]) reads the probe's report. So a backend bug can make a
+//! spawn fail, never make an unconfined one count as confined.
+
+use std::ffi::OsString;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::policy::Policy;
+use crate::probe::Check;
+
+/// Which OS mechanism confined a command. Closed codes for events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum BackendKind {
+    /// macOS `sandbox-exec` (Seatbelt).
+    Seatbelt,
+    /// Linux bubblewrap with Landlock and seccomp.
+    LinuxBwrap,
+    /// Windows restricted token or AppContainer.
+    Windows,
+}
+
+impl BackendKind {
+    pub fn code(self) -> &'static str {
+        match self {
+            BackendKind::Seatbelt => "seatbelt",
+            BackendKind::LinuxBwrap => "linux_bwrap",
+            BackendKind::Windows => "windows",
+        }
+    }
+}
+
+/// Why commands cannot be confined (now, or for this policy). Closed codes only: never a path.
+/// Any of these means `sandbox_verified` stays false.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum Unavailable {
+    /// No backend for this OS.
+    #[error("sandbox.unsupported_os")]
+    UnsupportedOs,
+    /// The OS tool or kernel feature the backend needs is missing.
+    #[error("sandbox.tool_missing")]
+    ToolMissing,
+    /// The probe is not an absolute, regular file in a folder only its owner can write.
+    #[error("sandbox.probe_untrusted")]
+    ProbeUntrusted,
+    /// The sandbox folder under the state root could not be prepared.
+    #[error("sandbox.state_dir")]
+    StateDir,
+    /// The policy is invalid.
+    #[error("sandbox.policy_invalid")]
+    PolicyInvalid,
+    /// The backend cannot express a rule of this policy.
+    #[error("sandbox.policy_not_expressible")]
+    PolicyNotExpressible,
+    /// The program is not an absolute path, or the working folder is outside the run.
+    #[error("sandbox.program_rejected")]
+    ProgramRejected,
+    /// The caller set a dynamic-loader variable (`DYLD_*`, `LD_*`, …).
+    #[error("sandbox.env_rejected")]
+    EnvRejected,
+    /// The wrapped command could not start.
+    #[error("sandbox.spawn_failed")]
+    SpawnFailed,
+    /// The command ended or closed its output without the probe's report.
+    #[error("sandbox.no_report")]
+    NoReport,
+    /// The probe's report did not arrive in time.
+    #[error("sandbox.timeout")]
+    Timeout,
+    /// The probe's report was malformed or for another spawn.
+    #[error("sandbox.bad_report")]
+    BadReport,
+    /// The probe found a limit not applied.
+    #[error("sandbox.check_failed")]
+    CheckFailed(Check),
+    /// The self-test's command ran but did not succeed.
+    #[error("sandbox.self_test_failed")]
+    SelfTestFailed,
+}
+
+impl Unavailable {
+    pub fn code(self) -> &'static str {
+        match self {
+            Unavailable::UnsupportedOs => "sandbox.unsupported_os",
+            Unavailable::ToolMissing => "sandbox.tool_missing",
+            Unavailable::ProbeUntrusted => "sandbox.probe_untrusted",
+            Unavailable::StateDir => "sandbox.state_dir",
+            Unavailable::PolicyInvalid => "sandbox.policy_invalid",
+            Unavailable::PolicyNotExpressible => "sandbox.policy_not_expressible",
+            Unavailable::ProgramRejected => "sandbox.program_rejected",
+            Unavailable::EnvRejected => "sandbox.env_rejected",
+            Unavailable::SpawnFailed => "sandbox.spawn_failed",
+            Unavailable::NoReport => "sandbox.no_report",
+            Unavailable::Timeout => "sandbox.timeout",
+            Unavailable::BadReport => "sandbox.bad_report",
+            Unavailable::CheckFailed(c) => c.code(),
+            Unavailable::SelfTestFailed => "sandbox.self_test_failed",
+        }
+    }
+}
+
+/// The probe invocation a backend wraps: `program args...`. The arguments already hold the
+/// checks and, after `--`, the command to run.
+#[derive(Debug, Clone)]
+pub struct ProbeLaunch {
+    program: PathBuf,
+    args: Vec<OsString>,
+}
+
+impl ProbeLaunch {
+    pub(crate) fn new(program: PathBuf, args: Vec<OsString>) -> Self {
+        Self { program, args }
+    }
+
+    /// The probe binary: absolute and canonical. The backend must make it readable and
+    /// executable inside the sandbox.
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+
+    pub fn args(&self) -> &[OsString] {
+        &self.args
+    }
+
+    /// Adds `--backend-arg <arg>` before the command, for a backend whose probe confines
+    /// itself before the checks (Linux Landlock and seccomp; see `probe::self_confine`).
+    pub fn push_backend_arg(&mut self, arg: impl Into<OsString>) {
+        let at = self
+            .args
+            .iter()
+            .position(|a| a == "--")
+            .unwrap_or(self.args.len());
+        self.args.insert(at, arg.into());
+        self.args.insert(at, OsString::from("--backend-arg"));
+    }
+}
+
+/// One OS mechanism. Implementations live in this crate, one module per OS.
+pub trait Backend: Send + Sync + fmt::Debug {
+    fn kind(&self) -> BackendKind;
+
+    /// Cheap check that this machine can run the backend (tool present, kernel features). No
+    /// spawn; the self-test does the real check.
+    fn check_available(&self) -> Result<(), Unavailable>;
+
+    /// The OS command that runs `probe` confined by `policy`. Must not spawn. The caller clears
+    /// the returned command's environment and then sets it, the working folder and stdio; a
+    /// backend that needs a variable inside passes it as an argument (`bwrap --setenv`).
+    /// stdout must reach the caller unchanged: the probe's report is its first line.
+    fn wrap(&self, policy: &Policy, probe: ProbeLaunch) -> Result<Command, Unavailable>;
+}
+
+/// The backend for this OS, or why there is none.
+pub fn platform_backend() -> Result<std::sync::Arc<dyn Backend>, Unavailable> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok(std::sync::Arc::new(crate::macos::Seatbelt::system()))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(Unavailable::UnsupportedOs)
+    }
+}

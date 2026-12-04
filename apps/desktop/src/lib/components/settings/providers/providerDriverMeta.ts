@@ -44,7 +44,7 @@ export const ALL_CLI_DRIVERS: readonly ProviderDriverMeta[] = [
     profileEnvVar: "CLAUDE_CONFIG_DIR",
     summary: "Use your Claude subscription with the official Claude Code CLI.",
     customModelPlaceholder: "claude-sonnet-4-6",
-    docsUrl: "https://docs.anthropic.com/en/docs/claude-code",
+    docsUrl: "https://code.claude.com/docs/en/setup",
     defaultAccent: "#d97757",
   },
   {
@@ -122,10 +122,20 @@ export const ALL_CLI_DRIVERS: readonly ProviderDriverMeta[] = [
     profileEnvVar: "GEMINI_HOME",
     summary: "Google Antigravity ACP agent runtime.",
     customModelPlaceholder: "gemini-2.5-pro",
-    docsUrl: "https://antigravity.google",
+    docsUrl: "https://antigravity.google/docs/getting-started",
     defaultAccent: "#f59e0b",
   },
 ];
+
+/**
+ * The official install steps for a built-in provider's command-line tool, from the reviewed
+ * table above (`docsUrl`): never from the ACP registry, the network, disk or a project.
+ * `null` for anything else.
+ */
+export function installDocsFor(driver: string): string | null {
+  const url = ALL_CLI_DRIVERS.find((d) => d.driverKind === driver)?.docsUrl ?? "";
+  return url.startsWith("https://") ? url : null;
+}
 
 export const FEATURED_DRIVERS: readonly ProviderDriverMeta[] = ALL_CLI_DRIVERS.filter((d) => d.featured);
 export const MORE_DRIVERS: readonly ProviderDriverMeta[] = ALL_CLI_DRIVERS.filter((d) => !d.featured);

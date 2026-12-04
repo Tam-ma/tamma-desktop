@@ -32,6 +32,10 @@ export interface ProviderDetection {
   readonly loginCommand: readonly string[] | null;
   /** Where the tool was looked for, when it wasn't found. */
   readonly searched?: readonly string[];
+  /** Not found, but its desktop app is installed (Antigravity's app has no `agy`). */
+  readonly appInstalled?: boolean;
+  /** Another app's private copy, chosen by hand: it may disappear when that app updates. */
+  readonly otherAppCopy?: boolean;
   readonly checkedAtMs: number;
 }
 
@@ -73,9 +77,14 @@ const VALID_AUTH_STATES: readonly ProviderAuthState[] = ["authenticated", "requi
 
 /** Why an account can't run, in the person's language: a known code, else a general sentence. */
 export function cannotRunReason(code: string | null | undefined): string {
-  return code === "agy_sign_in_unconfirmed"
-    ? i18n.t("provider.cannotRun.agy_sign_in_unconfirmed")
-    : i18n.t("provider.cannotRun.other");
+  switch (code) {
+    case "agy_sign_in_unconfirmed":
+      return i18n.t("provider.cannotRun.agy_sign_in_unconfirmed");
+    case "multiline_through_batch_shim":
+      return i18n.t("provider.cannotRun.multiline_through_batch_shim");
+    default:
+      return i18n.t("provider.cannotRun.other");
+  }
 }
 
 /** The reason code for an account that must sign in again (it can, here, unlike other stops). */
@@ -118,6 +127,8 @@ export function normalizeDetection(raw: unknown): ProviderDetection | null {
     // An account that can't run must never be offered a sign-in command.
     loginCommand: loginRaw.length > 0 && authState !== "cannot_run" ? loginRaw : null,
     searched: arr(o["searched"]).filter((x): x is string => typeof x === "string" && x.length > 0),
+    appInstalled: o["app_installed"] === true,
+    otherAppCopy: o["other_app_copy"] === true,
     checkedAtMs: n(o["checked_at_ms"], Date.now()),
   };
 }
@@ -202,10 +213,16 @@ export function getProviderSummary(
       detail: null,
     };
   }
+  if (!detection.installed && detection.appInstalled) {
+    return {
+      headline: i18n.t("provider.tool.cliMissing", { tool: detection.binaryName }),
+      detail: detection.authDetail || null,
+    };
+  }
   if (!detection.installed) {
     return {
       headline: "Not found",
-      detail: detection.authDetail || `CLI (${detection.binaryName}) was not found on PATH.`,
+      detail: detection.authDetail || `${detection.binaryName} wasn't found in the folders Tamma looked in.`,
     };
   }
   if (detection.authState === "cannot_run" || detection.authReason === SIGN_IN_AGAIN) {
