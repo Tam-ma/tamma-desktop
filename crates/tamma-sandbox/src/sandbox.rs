@@ -47,9 +47,19 @@ pub struct Sandbox {
 }
 
 impl Sandbox {
-    /// Runs the self-test with this OS's backend.
+    /// Runs the self-test with this OS's backends, best first, and keeps the first that
+    /// passes. When none passes, the error is the best backend's.
     pub fn start(config: &SandboxConfig) -> Result<Sandbox, Unavailable> {
-        Self::start_with(crate::backend::platform_backend()?, config)
+        let mut first_err = None;
+        for backend in crate::backend::platform_backends() {
+            match Self::start_with(backend, config) {
+                Ok(sandbox) => return Ok(sandbox),
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        Err(first_err.unwrap_or(Unavailable::UnsupportedOs))
     }
 
     /// Runs the self-test with `backend`: prepares the canary, confines the probe under a
@@ -318,6 +328,11 @@ fn is_loader_var(key: &OsStr) -> bool {
             "RES_OPTIONS",
             "NLSPATH",
             "LOCPATH",
+            // The rest of the list glibc drops for set-uid programs.
+            "GETCONF_DIR",
+            "NIS_PATH",
+            "RESOLV_HOST_CONF",
+            "TZDIR",
         ]
         .contains(&k.as_str())
 }
