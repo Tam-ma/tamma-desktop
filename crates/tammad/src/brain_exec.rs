@@ -272,9 +272,13 @@ Return a JSON object with:
             input.push_str(&note);
         }
         if let Some(w) = self.workflows.upgrade() {
-            if let Ok(env_note) =
-                w.environment_facts_note(access.sandbox_verified, permissions.write)
-            {
+            if let Ok(autonomy_policy) = w.effective_autonomy_policy() {
+                let env_note = brain_env_facts_note(
+                    &permissions,
+                    !commands.is_empty(),
+                    self.workflow.is_some(),
+                    &autonomy_policy,
+                );
                 input.push_str("\n\n");
                 input.push_str(&env_note);
             }
@@ -939,6 +943,12 @@ struct TurnPermissions {
 }
 
 impl TurnPermissions {
+    fn has_read(&self) -> bool {
+        self.tools
+            .iter()
+            .any(|t| matches!(t.as_str(), "Read" | "Grep" | "Glob"))
+    }
+
     fn require(&mut self, action: (&'static str, &'static str)) {
         if !self.actions.contains(&action) {
             self.actions.push(action);
@@ -1008,6 +1018,98 @@ impl TurnPermissions {
             .filter(|argv| confirmed.contains(argv))
             .collect()
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BrainAccess {
+    Auto,
+    Asks,
+    Denied,
+}
+
+/// Factual environment note for a Brain turn, derived directly from [`TurnPermissions`],
+/// the turn's confirmed command bounds (`within_bounds`), and the same `resolve_threshold`
+/// policy evaluation used by `authorize_cloud_action` in the approval callback.
+fn brain_env_facts_note(
+    permissions: &TurnPermissions,
+    has_confirmed_commands: bool,
+    has_workflow: bool,
+    policy: &tamma_workflows::governance::AutonomyPolicy,
+) -> String {
+    use tamma_workflows::governance::{resolve_threshold, shipped_catalog, Decision};
+
+    let catalog = shipped_catalog();
+    let classify = |allowed_by_turn: bool, action_key: &str| -> BrainAccess {
+        if !allowed_by_turn {
+            return BrainAccess::Denied;
+        }
+        match resolve_threshold(catalog, policy, action_key, policy.global_dial).decision {
+            Decision::Automated => BrainAccess::Auto,
+            Decision::Human if has_workflow => BrainAccess::Asks,
+            Decision::Human | Decision::Denied => BrainAccess::Denied,
+        }
+    };
+
+    let items = [
+        (
+            "reading files in the run folder",
+            classify(permissions.has_read(), "tool:file_read"),
+        ),
+        (
+            "editing files in the run folder",
+            classify(permissions.write, "tool:file_write"),
+        ),
+        (
+            "running the confirmed project checks",
+            // Matches the approval callback: shell invocations check `tool:shell_execute`
+            // and require shell permission plus confirmed project commands.
+            classify(
+                permissions.shell && has_confirmed_commands,
+                "tool:shell_execute",
+            ),
+        ),
+        // `within_bounds` denies unconfirmed commands, inline scripts, and outside reads/writes
+        // outright instead of asking.
+        (
+            "inline interpreter scripts and unconfirmed commands",
+            BrainAccess::Denied,
+        ),
+        ("reads outside the run folder", BrainAccess::Denied),
+        ("writes outside the run folder", BrainAccess::Denied),
+    ];
+
+    let mut auto = Vec::new();
+    let mut asks = Vec::new();
+    let mut denied = Vec::new();
+    for (label, access) in items {
+        match access {
+            BrainAccess::Auto => auto.push(label),
+            BrainAccess::Asks => asks.push(label),
+            BrainAccess::Denied => denied.push(label),
+        }
+    }
+
+    let mode = if !permissions.write && !permissions.shell {
+        "read-only scoped turn"
+    } else {
+        "scoped turn"
+    };
+    let auto_line = if auto.is_empty() {
+        "none".to_owned()
+    } else {
+        auto.join(", ")
+    };
+    let mut out = format!(
+        "Environment (dial {}, {mode}):\n- Runs automatically: {auto_line}.",
+        policy.global_dial
+    );
+    if !asks.is_empty() {
+        out.push_str(&format!("\n- Asks the person: {}.", asks.join(", ")));
+    }
+    if !denied.is_empty() {
+        out.push_str(&format!("\n- Denied: {}.", denied.join(", ")));
+    }
+    out
 }
 
 fn document_kind(role: Role) -> DocumentKind {
@@ -1915,5 +2017,83 @@ mod tests {
         assert_eq!(outcome.status, CallStatus::Blocked);
         assert_eq!(outcome.changed, Some(false));
         assert_eq!(outcome.note.as_deref(), Some("git_action.no_workspace"));
+    }
+
+    #[test]
+    fn brain_env_facts_match_turn_permissions_and_hard_denials() {
+        use tamma_workflows::governance::AutonomyPolicy;
+
+        let policy_75 = AutonomyPolicy {
+            global_dial: 75,
+            ..AutonomyPolicy::default()
+        };
+
+        // Read-only Brain planner: no write or shell tools at all.
+        let planner_perms = TurnPermissions::for_call(
+            Role::Planner,
+            &["Read".into(), "Grep".into(), "Glob".into()],
+        )
+        .unwrap();
+        let planner_note = brain_env_facts_note(&planner_perms, false, true, &policy_75);
+        assert!(
+            planner_note.contains("Environment (dial 75, read-only scoped turn):"),
+            "{planner_note}"
+        );
+        let (planner_auto, planner_denied) = planner_note.split_once("- Denied:").unwrap();
+        assert!(planner_auto.contains("reading files in the run folder"));
+        assert!(!planner_auto.contains("running the confirmed project checks"));
+        assert!(!planner_note.contains("- Asks the person:"));
+        assert!(planner_denied.contains("editing files in the run folder"));
+        assert!(planner_denied.contains("running the confirmed project checks"));
+        assert!(planner_denied.contains("inline interpreter scripts and unconfirmed commands"));
+
+        // Shell-enabled Brain implementer at dial 75 with confirmed commands:
+        // callback checks `tool:shell_execute` (level 85 > 75 -> asks), while unconfirmed
+        // commands and outside reads/writes are hard-denied by `within_bounds`.
+        let impl_perms = TurnPermissions::for_call(
+            Role::Implementer,
+            &["Read".into(), "Edit".into(), "Bash".into()],
+        )
+        .unwrap();
+        let impl_75 = brain_env_facts_note(&impl_perms, true, true, &policy_75);
+        assert!(
+            impl_75.contains("Environment (dial 75, scoped turn):"),
+            "{impl_75}"
+        );
+        let (auto_75, rest_75) = impl_75.split_once("- Asks the person:").unwrap();
+        let (asks_75, denied_75) = rest_75.split_once("- Denied:").unwrap();
+        assert!(auto_75.contains("reading files in the run folder"));
+        assert!(auto_75.contains("editing files in the run folder"));
+        assert!(!auto_75.contains("running the confirmed project checks"));
+        assert!(asks_75.contains("running the confirmed project checks"));
+        assert!(denied_75.contains("inline interpreter scripts and unconfirmed commands"));
+        assert!(denied_75.contains("reads outside the run folder"));
+        assert!(denied_75.contains("writes outside the run folder"));
+
+        // At dial 90 (>= 85), confirmed checks run automatically, while unconfirmed commands
+        // and outside access remain hard-denied.
+        let policy_90 = AutonomyPolicy {
+            global_dial: 90,
+            ..AutonomyPolicy::default()
+        };
+        let impl_90 = brain_env_facts_note(&impl_perms, true, true, &policy_90);
+        let (auto_90, denied_90) = impl_90.split_once("- Denied:").unwrap();
+        assert!(auto_90.contains("running the confirmed project checks"));
+        assert!(!impl_90.contains("- Asks the person:"));
+        assert!(denied_90.contains("inline interpreter scripts and unconfirmed commands"));
+
+        // Without a workflow to ask, `authorize_cloud_action` denies non-automated actions.
+        let impl_no_wf = brain_env_facts_note(&impl_perms, true, false, &policy_75);
+        assert!(!impl_no_wf.contains("- Asks the person:"), "{impl_no_wf}");
+        let (_, denied_no_wf) = impl_no_wf.split_once("- Denied:").unwrap();
+        assert!(denied_no_wf.contains("running the confirmed project checks"));
+
+        // Tool-neutral and compact across all variants.
+        for note in [&planner_note, &impl_75, &impl_90, &impl_no_wf] {
+            assert!(note.lines().count() <= 4, "{note}");
+            for banned in ["use Edit", "use Bash", "Bash", "Grep", "Glob"] {
+                assert!(!note.contains(banned), "banned `{banned}` in:\n{note}");
+            }
+        }
     }
 }

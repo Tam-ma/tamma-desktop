@@ -2,10 +2,10 @@
 //!
 //! Flows define steps; agents choose tools. Rather than prescribing tool names
 //! ("use Edit", "don't use Bash"), this module queries the real [`ActionMatrix`]
-//! (with any active [`LevelResolver`] or policy overrides) for the turn's effective
-//! dial, `sandbox_verified` state, and read/write scope, and renders a short,
-//! factual environment note describing what runs automatically vs what asks the
-//! person.
+//! (with any active [`LevelResolver`] or policy evaluator) for the turn's effective
+//! dial, `sandbox_verified` state, read/write scope, and confirmed-check eligibility,
+//! and renders a short, factual environment note describing what runs automatically
+//! vs what asks the person.
 
 use crate::decision::{ALWAYS_HUMAN, DIAL_MAX};
 
@@ -21,24 +21,29 @@ pub struct EnvFactsContext {
     /// Whether this turn is permitted to edit files in the run folder (`false` on
     /// read-only turns such as planning, reviewing, or research).
     pub worktree_edits: bool,
+    /// Whether this turn has confirmed commands or declared pinned project checks
+    /// eligible for `test.run` (matches `ReadPolicy`'s runtime eligibility check).
+    pub confirmed_checks: bool,
 }
 
 impl EnvFactsContext {
-    /// Context for an editing/coding turn at `dial` with the given sandbox state.
+    /// Context for an editing/coding turn with confirmed project checks at `dial`.
     pub const fn read_write(dial: u8, sandbox_verified: bool) -> Self {
         Self {
             dial,
             sandbox_verified,
             worktree_edits: true,
+            confirmed_checks: true,
         }
     }
 
-    /// Context for a read-only turn at `dial` with the given sandbox state.
+    /// Context for a read-only turn without confirmed project checks at `dial`.
     pub const fn read_only(dial: u8, sandbox_verified: bool) -> Self {
         Self {
             dial,
             sandbox_verified,
             worktree_edits: false,
+            confirmed_checks: false,
         }
     }
 }
@@ -49,55 +54,57 @@ struct EnvFactSpec {
     action_id: &'static str,
     label: &'static str,
     requires_write: bool,
+    requires_confirmed_checks: bool,
 }
 
-/// Representative action categories reported in the environment note.
-/// Levels are NEVER hardcoded here: every status is derived from the matrix + overrides.
+/// Representative agent-facing action categories reported in the environment note.
+///
+/// Levels are NEVER hardcoded here: every status is derived from the matrix + resolver.
+/// Engine-owned git actions (`git.commit`, `git.push`) are intentionally omitted because
+/// Tamma owns committing/pushing and the shell matcher raises hook-running commits and
+/// shell pushes to >= 85 without a verified sandbox.
 const ENV_FACT_SPECS: &[EnvFactSpec] = &[
     EnvFactSpec {
         action_id: "fs.read",
         label: "reading files in the run folder",
         requires_write: false,
+        requires_confirmed_checks: false,
     },
     EnvFactSpec {
         action_id: "fs.write",
         label: "editing files in the run folder",
         requires_write: true,
+        requires_confirmed_checks: false,
     },
     EnvFactSpec {
         action_id: "test.run",
         label: "running the confirmed project checks",
         requires_write: false,
-    },
-    EnvFactSpec {
-        action_id: "git.commit",
-        label: "local git commits",
-        requires_write: true,
+        requires_confirmed_checks: true,
     },
     EnvFactSpec {
         action_id: "shell.run.local",
         label: "inline interpreter scripts and unconfirmed local scripts",
         requires_write: true,
-    },
-    EnvFactSpec {
-        action_id: "git.push",
-        label: "pushing the run's branch",
-        requires_write: true,
+        requires_confirmed_checks: false,
     },
     EnvFactSpec {
         action_id: "shell.run",
         label: "unconfirmed commands",
         requires_write: true,
+        requires_confirmed_checks: false,
     },
     EnvFactSpec {
         action_id: "fs.read.outside",
         label: "reads outside the run folder",
         requires_write: false,
+        requires_confirmed_checks: false,
     },
     EnvFactSpec {
         action_id: "fs.write.outside",
         label: "writes outside the run folder",
         requires_write: true,
+        requires_confirmed_checks: false,
     },
 ];
 
@@ -117,6 +124,7 @@ pub struct EnvFacts {
     pub dial: u8,
     pub sandbox_verified: bool,
     pub worktree_edits: bool,
+    pub confirmed_checks: bool,
     pub entries: Vec<EnvFactEntry>,
 }
 
@@ -206,8 +214,7 @@ pub fn evaluate_env_facts(
 }
 
 /// Evaluates environment facts directly from `matrix` using a custom `(effective_level, enabled)`
-/// lookup (used by `tamma-workflows` to apply per-action / per-group / escalation-floor policy
-/// overrides alongside [`LevelResolver`]).
+/// lookup.
 pub fn evaluate_env_facts_with_decision<F>(
     matrix: &ActionMatrix,
     ctx: EnvFactsContext,
@@ -223,6 +230,7 @@ where
 
     let entries = ENV_FACT_SPECS
         .iter()
+        .filter(|spec| !spec.requires_confirmed_checks || ctx.confirmed_checks)
         .map(|spec| {
             let (mut level, enabled) = resolve(spec.action_id).unwrap_or((ALWAYS_HUMAN, false));
             if matrix
@@ -253,6 +261,7 @@ where
         dial,
         sandbox_verified: ctx.sandbox_verified,
         worktree_edits: ctx.worktree_edits,
+        confirmed_checks: ctx.confirmed_checks,
         entries,
     }
 }
@@ -290,12 +299,17 @@ mod tests {
     }
 
     #[test]
-    fn every_env_fact_action_exists_in_shipped_matrix() {
+    fn every_env_fact_action_exists_in_shipped_matrix_and_omits_engine_git_ops() {
         let matrix = shipped_matrix();
         for spec in ENV_FACT_SPECS {
             assert!(
                 matrix.action_by_id(spec.action_id).is_some(),
                 "env fact action `{}` missing from shipped matrix",
+                spec.action_id
+            );
+            assert!(
+                !matches!(spec.action_id, "git.commit" | "git.push"),
+                "engine-owned git action `{}` should not be advertised to agents",
                 spec.action_id
             );
         }
@@ -313,9 +327,7 @@ mod tests {
         assert!(at_25.entry("fs.read").unwrap().automated);
         assert!(at_25.entry("fs.write").unwrap().automated);
         assert!(!at_25.entry("test.run").unwrap().automated);
-        assert!(!at_25.entry("git.commit").unwrap().automated);
         assert!(!at_25.entry("shell.run.local").unwrap().automated);
-        assert!(!at_25.entry("git.push").unwrap().automated);
         assert!(!at_25.entry("shell.run").unwrap().automated);
         assert!(!at_25.entry("fs.read.outside").unwrap().automated);
         assert!(!at_25.entry("fs.write.outside").unwrap().automated);
@@ -328,11 +340,9 @@ mod tests {
         assert!(at_50.entry("fs.read").unwrap().automated);
         assert!(at_50.entry("fs.write").unwrap().automated);
         assert!(at_50.entry("test.run").unwrap().automated);
-        assert!(at_50.entry("git.commit").unwrap().automated);
         // Without a verified sandbox, shell.run.local is raised to shell.run (85).
         assert!(!at_50.entry("shell.run.local").unwrap().automated);
         assert_eq!(at_50.entry("shell.run.local").unwrap().effective_level, 85);
-        assert!(!at_50.entry("git.push").unwrap().automated);
         assert!(!at_50.entry("shell.run").unwrap().automated);
 
         let at_75 = evaluate_env_facts(
@@ -343,8 +353,6 @@ mod tests {
         assert!(at_75.entry("fs.read").unwrap().automated);
         assert!(at_75.entry("fs.write").unwrap().automated);
         assert!(at_75.entry("test.run").unwrap().automated);
-        assert!(at_75.entry("git.commit").unwrap().automated);
-        assert!(at_75.entry("git.push").unwrap().automated);
         assert!(!at_75.entry("shell.run.local").unwrap().automated);
         assert!(!at_75.entry("shell.run").unwrap().automated);
         assert!(!at_75.entry("fs.read.outside").unwrap().automated);
@@ -418,17 +426,31 @@ mod tests {
     }
 
     #[test]
-    fn read_only_turns_keep_mutating_actions_in_asks() {
+    fn read_only_and_unconfirmed_checks_gate_turn_scope_accurately() {
         let matrix = shipped_matrix();
-        let ro = evaluate_env_facts(matrix, EnvFactsContext::read_only(75, true), &ShippedLevels);
-        assert!(ro.entry("fs.read").unwrap().automated);
-        assert!(ro.entry("test.run").unwrap().automated);
-        assert!(!ro.entry("fs.write").unwrap().automated);
-        assert!(!ro.entry("git.commit").unwrap().automated);
-        assert!(!ro.entry("shell.run.local").unwrap().automated);
-        assert!(!ro.entry("git.push").unwrap().automated);
-        let note = ro.render();
+        let ro_no_checks =
+            evaluate_env_facts(matrix, EnvFactsContext::read_only(75, true), &ShippedLevels);
+        assert!(ro_no_checks.entry("fs.read").unwrap().automated);
+        assert!(ro_no_checks.entry("test.run").is_none());
+        assert!(!ro_no_checks.entry("fs.write").unwrap().automated);
+        assert!(!ro_no_checks.entry("shell.run.local").unwrap().automated);
+        let note = ro_no_checks.render();
         assert!(note.contains("read-only turn"), "{note}");
+        assert!(!note.contains("confirmed project checks"), "{note}");
+
+        let ro_with_checks = evaluate_env_facts(
+            matrix,
+            EnvFactsContext {
+                dial: 75,
+                sandbox_verified: false,
+                worktree_edits: false,
+                confirmed_checks: true,
+            },
+            &ShippedLevels,
+        );
+        assert!(ro_with_checks.entry("fs.read").unwrap().automated);
+        assert!(ro_with_checks.entry("test.run").unwrap().automated);
+        assert!(!ro_with_checks.entry("fs.write").unwrap().automated);
     }
 
     #[test]
@@ -469,6 +491,8 @@ mod tests {
             "MultiEdit",
             "Grep",
             "Glob",
+            "git commit",
+            "git push",
             "/Users/",
             "/home/",
             "/tmp/",
@@ -478,29 +502,32 @@ mod tests {
         for dial in [0, 25, 50, 75, 90, 100] {
             for sandbox_verified in [false, true] {
                 for worktree_edits in [false, true] {
-                    let note = environment_facts_note(
-                        matrix,
-                        EnvFactsContext {
-                            dial,
-                            sandbox_verified,
-                            worktree_edits,
-                        },
-                        &ShippedLevels,
-                    );
-                    assert!(
-                        note.lines().count() <= 4,
-                        "note too many lines at dial {dial}: {note}"
-                    );
-                    assert!(
-                        note.len() <= 500,
-                        "note too long ({} bytes) at dial {dial}: {note}",
-                        note.len()
-                    );
-                    for phrase in forbidden_phrases {
-                        assert!(
-                            !note.contains(phrase),
-                            "note at dial {dial} contained forbidden phrase `{phrase}`: {note}"
+                    for confirmed_checks in [false, true] {
+                        let note = environment_facts_note(
+                            matrix,
+                            EnvFactsContext {
+                                dial,
+                                sandbox_verified,
+                                worktree_edits,
+                                confirmed_checks,
+                            },
+                            &ShippedLevels,
                         );
+                        assert!(
+                            note.lines().count() <= 4,
+                            "note too many lines at dial {dial}: {note}"
+                        );
+                        assert!(
+                            note.len() <= 500,
+                            "note too long ({} bytes) at dial {dial}: {note}",
+                            note.len()
+                        );
+                        for phrase in forbidden_phrases {
+                            assert!(
+                                !note.contains(phrase),
+                                "note at dial {dial} contained forbidden phrase `{phrase}`: {note}"
+                            );
+                        }
                     }
                 }
             }

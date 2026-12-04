@@ -1,6 +1,7 @@
 //! Integration tests verifying that matrix-driven environment facts are injected into
-//! workflow, implement, and devrun agent prompts without prescribing tools or leaking
-//! sensitive host paths, and that they stay out of flow step definitions.
+//! tool-capable workflow, implement, and devrun agent prompts accurately (matching each
+//! turn's finalized `ReadPolicy`), without prescribing tools, leaking host paths, leaking
+//! into flow step definitions, or leaking into tool-less review-settlement prompts.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -12,7 +13,7 @@ use serde_json::json;
 use tamma_workflows::devruns::stages::ScriptedDevAgent;
 use tamma_workflows::devruns::{coding, debug, DevStart, Kind};
 use tamma_workflows::documents::DocumentTypeKey as K;
-use tamma_workflows::ports::ImplementPhase;
+use tamma_workflows::ports::{ChatReply, ImplementPhase, Scripted};
 
 const FORBIDDEN_TOOL_PHRASES: &[&str] = &[
     "use Edit",
@@ -24,6 +25,8 @@ const FORBIDDEN_TOOL_PHRASES: &[&str] = &[
     "avoid using",
     "prefer ",
     "instead of",
+    "git commit",
+    "git push",
 ];
 
 fn extract_env_block(prompt: &str) -> &str {
@@ -57,7 +60,7 @@ fn assert_clean_env_block(block: &str, host_base: &std::path::Path) {
     for phrase in FORBIDDEN_TOOL_PHRASES {
         assert!(
             !block.contains(phrase),
-            "env note must not prescribe tools (`{phrase}`):\n{block}"
+            "env note must not prescribe tools or engine git ops (`{phrase}`):\n{block}"
         );
     }
     let host_str = host_base.display().to_string();
@@ -116,6 +119,8 @@ fn workflow_and_implement_turns_receive_matrix_env_facts_for_effective_dial() {
         .iter()
         .find(|c| c.document_type == K::Plan)
         .expect("plan turn");
+    // Env facts are attached via `AgentRequest.env_facts`, NOT stuffed into `brief`.
+    assert!(!plan_call.brief.contains("Environment (dial "));
     let plan_prompt = plan_call.render_prompt();
     let plan_env = extract_env_block(&plan_prompt);
     assert_clean_env_block(plan_env, &h.base);
@@ -237,9 +242,132 @@ fn devrun_turns_receive_matrix_env_facts_outside_flow_step_definitions() {
     let (red_auto, red_asks) = red_env.split_once("- Asks the person:").unwrap();
     assert!(red_auto.contains("reading files in the run folder"));
     assert!(red_auto.contains("editing files in the run folder"));
-    assert!(red_auto.contains("running the confirmed project checks"));
+    // Standalone devrun without a linked work run has no confirmed commands or declared checks.
+    assert!(!red_env.contains("running the confirmed project checks"));
     assert!(red_asks.contains("inline interpreter scripts"));
     assert!(red_asks.contains("unconfirmed commands"));
     assert!(red_asks.contains("reads outside the run folder"));
     assert!(red_asks.contains("writes outside the run folder"));
+}
+
+#[test]
+fn ux_design_turn_does_not_advertise_automatic_project_checks() {
+    let (h, repo) = Harness::new().with_git();
+    // Make it a UI project so `adl.issue-to-pr` schedules the `ux_design` stage.
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"name":"ui-app","dependencies":{"react":"19.0.0"},"scripts":{"test":"echo ok"}}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(
+        repo.join("src/App.tsx"),
+        "export function App() { return <button>Save</button>; }\n",
+    )
+    .unwrap();
+    common::git(&repo, &["add", "-A"]);
+    common::git(&repo, &["commit", "-q", "--no-verify", "-m", "add ui"]);
+
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    let _ = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "ISSUE-UI",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["npm", "test"],
+                "title": "Redesign settings dialog UI"
+            }),
+            "local:test",
+        )
+        .unwrap();
+
+    let ux_call = h
+        .agent
+        .calls()
+        .into_iter()
+        .find(|c| c.document_type == K::UxSpec)
+        .expect("ux_design turn");
+    assert!(!ux_call.approval_policy.declared_checks);
+    assert!(ux_call.approval_policy.commands.is_empty());
+    assert!(!ux_call.approval_policy.worktree_edits);
+
+    let prompt = ux_call.render_prompt();
+    let env_block = extract_env_block(&prompt);
+    assert_clean_env_block(env_block, &h.base);
+    let (auto, asks) = env_block.split_once("- Asks the person:").unwrap();
+    assert!(
+        !auto.contains("running the confirmed project checks")
+            && !env_block.contains("running the confirmed project checks"),
+        "UX design cleared checks/commands and must not advertise confirmed checks:\n{env_block}"
+    );
+    assert!(asks.contains("editing files in the run folder"));
+}
+
+#[test]
+fn review_settlement_prompts_do_not_receive_environment_facts() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    // Script 3 review rounds with a major maintainability issue so the plan review hits
+    // its round cap and triggers settlement turns over `h.chat`.
+    let major = json!({
+        "id": "M-1",
+        "severity": "major",
+        "category": "maintainability",
+        "description": "Tighten structure across modules.",
+        "proposedAction": "Split module responsibilities."
+    });
+    for _ in 0..3 {
+        h.agent.push(
+            K::Review,
+            Scripted::Review {
+                verdict: "request_changes".into(),
+                issues: vec![major.clone()],
+            },
+        );
+    }
+    for _ in 0..4 {
+        h.chat.push(ChatReply {
+            text: json!({
+                "vote": "person",
+                "decision": "person",
+                "reason": "Let the person decide."
+            })
+            .to_string(),
+            tool_calls: Vec::new(),
+            provider_instance_id: Some("scripted-chat".into()),
+            output_tokens: 0,
+            model: Some("test-model".into()),
+        });
+    }
+
+    let _ = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "issue_id": "ISSUE-SETTLE",
+                "project_id": "proj",
+                "input": {"original_request": "Add rate limiting."}
+            }),
+            "local:test",
+        )
+        .unwrap();
+
+    let chat_calls = h.chat.calls();
+    assert!(
+        !chat_calls.is_empty(),
+        "expected at least one settlement chat turn"
+    );
+    for call in &chat_calls {
+        assert!(
+            !call.prompt.contains("Environment (dial "),
+            "settlement turn has no tools and must not receive environment facts:\n{}",
+            call.prompt
+        );
+    }
 }

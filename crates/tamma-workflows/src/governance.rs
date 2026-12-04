@@ -704,44 +704,53 @@ pub fn resolve_threshold_with(
 }
 
 /// Evaluates factual environment capabilities from the shipped v2 action matrix for the
-/// effective [`AutonomyPolicy`] (dial + per-action/per-group overrides + escalation floors)
-/// and the turn's `sandbox_verified` / `worktree_edits` state.
+/// effective [`AutonomyPolicy`]'s dial (already tutorial-gated when loaded via
+/// `policy::load_policy`) and the turn's `sandbox_verified`, `worktree_edits`, and
+/// `confirmed_checks` state — matching the exact shipped-matrix rules enforced by
+/// `tamma_providers::approvals::ReadPolicy::decide`.
 pub fn environment_facts(
     policy: &AutonomyPolicy,
     sandbox_verified: bool,
     worktree_edits: bool,
+    confirmed_checks: bool,
 ) -> EnvFacts {
-    environment_facts_with(policy, sandbox_verified, worktree_edits, &ShippedLevels)
+    environment_facts_with(
+        policy,
+        sandbox_verified,
+        worktree_edits,
+        confirmed_checks,
+        &ShippedLevels,
+    )
 }
 
-/// Like [`environment_facts`], resolving base matrix levels through a pluggable [`LevelResolver`].
+/// Like [`environment_facts`], resolving matrix levels through a pluggable [`LevelResolver`].
 pub fn environment_facts_with(
     policy: &AutonomyPolicy,
     sandbox_verified: bool,
     worktree_edits: bool,
+    confirmed_checks: bool,
     resolver: &dyn LevelResolver,
 ) -> EnvFacts {
-    let catalog = shipped_catalog();
-    let matrix = shipped_matrix();
-    let ctx = EnvFactsContext {
-        dial: policy.global_dial,
-        sandbox_verified,
-        worktree_edits,
-    };
-    evaluate_env_facts_with_decision(matrix, ctx, |action_id| {
-        let resolved =
-            resolve_threshold_with(catalog, policy, action_id, policy.global_dial, resolver);
-        Some((resolved.min_autonomy, resolved.enabled))
-    })
+    evaluate_env_facts(
+        shipped_matrix(),
+        EnvFactsContext {
+            dial: policy.global_dial,
+            sandbox_verified,
+            worktree_edits,
+            confirmed_checks,
+        },
+        resolver,
+    )
 }
 
-/// Renders the short, factual, matrix-driven environment note for an agent turn.
+/// Renders the short, factual, matrix-driven environment note matching `ReadPolicy::decide`.
 pub fn environment_facts_note(
     policy: &AutonomyPolicy,
     sandbox_verified: bool,
     worktree_edits: bool,
+    confirmed_checks: bool,
 ) -> String {
-    environment_facts(policy, sandbox_verified, worktree_edits).render()
+    environment_facts(policy, sandbox_verified, worktree_edits, confirmed_checks).render()
 }
 
 /// Acceptance routing for a document type: resolves `document-type:<wire>` to its v2
@@ -1045,67 +1054,48 @@ mod tests {
     }
 
     #[test]
-    fn environment_facts_follow_policy_dial_sandbox_and_overrides() {
+    fn environment_facts_match_effective_dial_sandbox_scope_and_tutorial_gate() {
         let mut policy = AutonomyPolicy {
             global_dial: 75,
             ..AutonomyPolicy::default()
         };
 
-        // At dial 75 without verified sandbox on an editing turn:
-        let unsandboxed = environment_facts(&policy, false, true);
+        // At dial 75 without verified sandbox on an editing turn with confirmed checks:
+        let unsandboxed = environment_facts(&policy, false, true, true);
         assert!(unsandboxed.entry("fs.read").unwrap().automated);
         assert!(unsandboxed.entry("fs.write").unwrap().automated);
         assert!(unsandboxed.entry("test.run").unwrap().automated);
-        assert!(unsandboxed.entry("git.commit").unwrap().automated);
-        assert!(unsandboxed.entry("git.push").unwrap().automated);
+        assert!(unsandboxed.entry("git.commit").is_none());
+        assert!(unsandboxed.entry("git.push").is_none());
         assert!(!unsandboxed.entry("shell.run.local").unwrap().automated);
         assert!(!unsandboxed.entry("shell.run").unwrap().automated);
         assert!(!unsandboxed.entry("fs.read.outside").unwrap().automated);
         assert!(!unsandboxed.entry("fs.write.outside").unwrap().automated);
 
         // Flipping sandbox_verified to true unlocks shell.run.local (40 <= 75).
-        let sandboxed = environment_facts(&policy, true, true);
+        let sandboxed = environment_facts(&policy, true, true, true);
         assert!(sandboxed.entry("shell.run.local").unwrap().automated);
         assert!(!sandboxed.entry("shell.run").unwrap().automated);
 
-        // Per-action override (including legacy v1 alias) raises fs.write above 75 and
-        // lowers fs.read.outside below 75; disabling git.push moves it to disabled.
+        // Without confirmed checks on the turn, test.run is omitted rather than advertised.
+        let no_checks = environment_facts(&policy, false, true, false);
+        assert!(no_checks.entry("test.run").is_none());
+        assert!(!no_checks.render().contains("confirmed project checks"));
+
+        // Local provider approvals (`ReadPolicy::decide`) do not apply `action_assignments`
+        // or `group_assignments`; `environment_facts` must stay aligned with runtime rather
+        // than diverging when unused overrides exist in `AutonomyPolicy`.
         policy.action_assignments.push(ActionAssignment {
             action_key: "tool:file_write".into(),
             min_autonomy: Some(80),
             enabled: None,
         });
-        policy.action_assignments.push(ActionAssignment {
-            action_key: "fs.read.outside".into(),
-            min_autonomy: Some(70),
-            enabled: None,
-        });
-        policy.action_assignments.push(ActionAssignment {
-            action_key: "git.push".into(),
-            min_autonomy: None,
-            enabled: Some(false),
-        });
-        let overridden = environment_facts(&policy, false, true);
-        assert!(!overridden.entry("fs.write").unwrap().automated);
-        assert!(overridden.entry("fs.read.outside").unwrap().automated);
-        assert!(overridden.entry("git.push").unwrap().disabled);
-        assert!(!overridden.entry("git.push").unwrap().automated);
-        let note = overridden.render();
-        assert!(note.contains("Disabled by policy: pushing the run's branch."));
+        let with_unused_override = environment_facts(&policy, false, true, true);
+        assert_eq!(with_unused_override, unsandboxed);
 
-        // Escalation floor keeps test.run asking even at dial 100.
-        policy.global_dial = 100;
-        policy.always_escalate.push(EscalationFloor {
-            action_key: "test.run".into(),
-            source: "user".into(),
-            reason: "always ask before tests".into(),
-        });
-        let floored = environment_facts(&policy, true, true);
-        assert!(!floored.entry("test.run").unwrap().automated);
-
-        // Tutorial gate forces dial 0 and drops overrides, so every category asks.
+        // Tutorial gate forces dial 0 so every category asks.
         let gated = crate::policy::tutorial_gated(policy);
-        let gated_facts = environment_facts(&gated, true, true);
+        let gated_facts = environment_facts(&gated, true, true, true);
         assert!(gated_facts.automated_labels().is_empty());
         assert!(gated_facts.render().contains("Runs automatically: none."));
     }

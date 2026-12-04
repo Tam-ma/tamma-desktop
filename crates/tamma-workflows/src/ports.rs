@@ -170,6 +170,9 @@ pub struct AgentRequest {
     /// reviewers cannot: an unreadable review already goes to the person as undecidable.
     #[serde(default)]
     pub may_ask_person: bool,
+    /// Matrix-derived factual environment note for this turn's finalized `approval_policy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_facts: Option<String>,
 }
 
 /// The heading of the closing section that lists a rejected reply's violations (the role
@@ -228,6 +231,10 @@ impl AgentRequest {
             "Issue: {}\nBrief: {}\n",
             self.issue_id, self.brief
         ));
+        if let Some(note) = &self.env_facts {
+            out.push_str(note);
+            out.push('\n');
+        }
         if let Some(s) = &self.subject {
             out.push_str(&format!("Review subject: {}\n", s.key()));
         }
@@ -1896,6 +1903,7 @@ mod tests {
             round: 1,
             role_prompt: None,
             may_ask_person: false,
+            env_facts: None,
         };
         let prompt = request.render_prompt();
         assert!(prompt.contains("LAST_ANSWER"), "the subject is not cut");
@@ -1943,6 +1951,7 @@ mod tests {
             round: 0,
             role_prompt: None,
             may_ask_person: false,
+            env_facts: None,
         };
         let prompt = request.render_prompt();
         assert!(prompt.contains(tail), "the requirements are never cut");

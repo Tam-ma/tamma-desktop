@@ -84,6 +84,37 @@ pub struct ReadPolicy {
 }
 
 impl ReadPolicy {
+    /// Whether this turn has confirmed commands or declared pinned project checks eligible
+    /// for `test.run` (the exact eligibility check enforced by [`Self::confirmed_commands`]).
+    pub fn has_confirmed_checks(&self) -> bool {
+        !self.commands.is_empty()
+            || (self.declared_checks
+                && self
+                    .project_checks
+                    .as_ref()
+                    .is_some_and(|checks| !checks.declared().is_empty()))
+    }
+
+    /// Evaluates matrix-driven environment facts for this exact [`ReadPolicy`], matching
+    /// the shipped matrix + dial + sandbox + turn-scope rules enforced by [`Self::decide`].
+    pub fn environment_facts(&self) -> tamma_decide::matrix::EnvFacts {
+        tamma_decide::matrix::evaluate_env_facts(
+            shipped_matrix(),
+            tamma_decide::matrix::EnvFactsContext {
+                dial: self.dial,
+                sandbox_verified: self.sandbox_verified,
+                worktree_edits: self.worktree_edits,
+                confirmed_checks: self.has_confirmed_checks(),
+            },
+            &ShippedLevels,
+        )
+    }
+
+    /// Renders the compact, factual environment note for this exact [`ReadPolicy`].
+    pub fn environment_facts_note(&self) -> String {
+        self.environment_facts().render()
+    }
+
     /// True when the request runs within the dial without asking.
     pub fn allows(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
         let decision_req = self.classify_decision("", "", root, req);
@@ -4497,5 +4528,89 @@ mod review_pr320_round4 {
         let src = repo.root.join("src/a.rs");
         assert!(policy.session_grant_applies(root, &read(&src.to_string_lossy())));
         assert!(policy.session_grant_applies(root, &bash("ls")));
+    }
+
+    /// Every category in `ReadPolicy::environment_facts()` must match `ReadPolicy::decide`
+    /// outcomes across dials, `sandbox_verified`, `worktree_edits`, and `confirmed_checks`.
+    #[test]
+    fn environment_facts_match_decide_outcomes_across_dials_and_modes() {
+        let repo = Repo::new();
+        std::fs::write(
+            repo.root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(repo.root.join("script.js"), "console.log(1);\n").unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside_file = tamma_core::paths::canonicalize(outside_dir.path())
+            .unwrap()
+            .join("notes.txt");
+        std::fs::write(&outside_file, "outside\n").unwrap();
+        let pin = ProjectChecks::live(&repo.root, true).unwrap();
+
+        let in_file = repo.root.join("src/a.rs");
+        let samples: &[(&str, ApprovalRequest)] = &[
+            ("fs.read", req("Read", json!({ "file_path": in_file }))),
+            (
+                "fs.write",
+                req(
+                    "Edit",
+                    json!({ "file_path": in_file, "old_string": "a", "new_string": "b" }),
+                ),
+            ),
+            ("test.run", bash("cargo test")),
+            ("shell.run.local", bash("node script.js")),
+            ("shell.run", bash("cat --unknown-flag src/a.rs")),
+            (
+                "fs.read.outside",
+                req("Read", json!({ "file_path": outside_file })),
+            ),
+            (
+                "fs.write.outside",
+                req(
+                    "Edit",
+                    json!({ "file_path": outside_file, "old_string": "a", "new_string": "b" }),
+                ),
+            ),
+        ];
+
+        for dial in [0, 25, 50, 75, 90] {
+            for sandbox_verified in [false, true] {
+                for worktree_edits in [false, true] {
+                    for confirmed_checks in [false, true] {
+                        let policy = ReadPolicy {
+                            dial,
+                            sandbox_verified,
+                            worktree_edits,
+                            project_checks: Some(pin.clone()),
+                            declared_checks: confirmed_checks,
+                            ..Default::default()
+                        };
+                        let facts = policy.environment_facts();
+                        assert_eq!(facts.confirmed_checks, confirmed_checks);
+                        if !confirmed_checks {
+                            assert!(facts.entry("test.run").is_none());
+                        }
+                        for (action_id, sample) in samples {
+                            let Some(entry) = facts.entry(action_id) else {
+                                assert_eq!(*action_id, "test.run");
+                                assert!(!confirmed_checks);
+                                continue;
+                            };
+                            let (decision, _) =
+                                policy.decide_with_audit("proj", "run", Some(&repo.root), sample);
+                            let runtime_auto = decision.is_proceed()
+                                && decision.choice.as_ref() == Some(&ChoiceId::allow_once());
+                            assert_eq!(
+                                entry.automated, runtime_auto,
+                                "env_facts diverged from ReadPolicy::decide for `{action_id}` \
+                                 (dial={dial}, sandbox_verified={sandbox_verified}, \
+                                 worktree_edits={worktree_edits}, confirmed_checks={confirmed_checks})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
