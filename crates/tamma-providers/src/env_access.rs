@@ -109,7 +109,12 @@ pub(crate) fn command_of(req: &ApprovalRequest) -> Option<String> {
         parts.push(req.input.to_string());
     }
     let mut text = parts.join("\n");
-    text.truncate(MAX_TEXT.min(text.len()));
+    // Cut on a character boundary: `truncate` panics inside a multi-byte character.
+    let mut cut = MAX_TEXT.min(text.len());
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text.truncate(cut);
     Some(text)
 }
 
@@ -407,7 +412,16 @@ pub(crate) fn state_root_reach(
         };
         let cwd = place.cwd.or(place.project);
         let bash = posix_shell_tool(&req.tool_name);
-        reach = shell_reach::reach(&command, cwd, &fence, cfg!(windows), bash);
+        // A heredoc that is only data (`cat > f <<'EOF'`) is read by #320's normalizer and taken
+        // out, so its body is not read as commands; the write's target is still read here. Any
+        // other heredoc, and a command the normalizer can't read, stays and asks (#353). A shell
+        // other than a POSIX one is read as written.
+        let text = if !cfg!(windows) || bash {
+            crate::approvals::without_data_heredocs(&command)
+        } else {
+            std::borrow::Cow::Borrowed(command.as_str())
+        };
+        reach = shell_reach::reach(&text, cwd, &fence, cfg!(windows), bash);
         if reach == Reach::Refuse {
             return reach;
         }
