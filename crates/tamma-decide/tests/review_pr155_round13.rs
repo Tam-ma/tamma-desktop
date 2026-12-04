@@ -346,7 +346,7 @@ fn l3_global_and_xdg_gitconfig_insteadof_and_fail_closed() {
         home.join(".gitconfig"),
         format!(
             "[url \"{}/\"]\n\tinsteadOf = git@gitlab.com:x/\n",
-            outside.display()
+            slashed(&outside)
         ),
     )
     .unwrap();
@@ -355,7 +355,7 @@ fn l3_global_and_xdg_gitconfig_insteadof_and_fail_closed() {
         home.join(".config/git/config"),
         format!(
             "[url \"{}/\"]\n\tpushInsteadOf = https://push-only.example.com/\n",
-            outside.display()
+            slashed(&outside)
         ),
     )
     .unwrap();
@@ -464,4 +464,10 @@ fn l4_oversized_git_config_fails_closed_fast() {
         elapsed_ms < 500,
         "L4 oversized config check took {elapsed_ms}ms, expected < 500ms"
     );
+}
+
+/// A path as a gitconfig value or subsection may hold it: `\` starts an escape there, so a
+/// Windows path is written with `/` (the same path to git). Unchanged on Unix.
+fn slashed(p: &std::path::Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
 }

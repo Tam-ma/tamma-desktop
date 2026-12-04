@@ -2390,7 +2390,7 @@ pub(crate) fn reach_for(
     bash: bool,
     sandbox_verified: bool,
 ) -> Reach {
-    let read = |escapes: bool| {
+    let read_text = |text: &str, escapes: bool| {
         let mut walk = Walk {
             fence,
             windows,
@@ -2403,13 +2403,19 @@ pub(crate) fn reach_for(
             stack: Vec::new(),
             reach: Cell::new(WalkReach::Clear),
         };
-        walk.run(command);
+        walk.run(text);
         walk.reach.get()
     };
+    let read = |escapes: bool| read_text(command, escapes);
     if !windows {
         to_reach(read(true), sandbox_verified)
     } else if bash {
-        to_reach(read(false).max(read(true)), sandbox_verified)
+        // Git Bash's own reading, and the one where every `\\` it would drop is a separator
+        // (`C:\x` read as `C:\x`, not `C:x`). Quoted text and escapes such as `\"` and `\$`
+        // inside double quotes mean what Git Bash makes of them in both.
+        let literal = tamma_core::win_path::literal_backslash_reading(command)
+            .map_or(WalkReach::Clear, |t| read_text(&t, true));
+        to_reach(read(true).max(literal), sandbox_verified)
     } else {
         // cmd, PowerShell or a shell Tamma can't name: their own reading, and what a POSIX
         // reading refuses too (a tool may run Git Bash under another name).
@@ -2747,6 +2753,21 @@ mod tests {
             r"cat '\\?\Volume{0}\x'",
         ] {
             assert_eq!(bash(c), Reach::Ask, "{c}");
+        }
+    }
+
+    #[test]
+    fn double_quoted_windows_prefixes_keep_the_literal_reading() {
+        let bash = |command| windows_reads(command, WIN_WT)[0];
+        assert_eq!(
+            bash(r#"cat "\\?\C:\Users\x\.tamma\tamma.db""#),
+            Reach::Refuse
+        );
+        for command in [
+            r#"cat "\\.\pipe\tamma-example""#,
+            r#"cat "\\localhost\share\file.txt""#,
+        ] {
+            assert!(bash(command) >= Reach::Ask, "{command}");
         }
     }
 
