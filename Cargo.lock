@@ -3714,6 +3714,7 @@ dependencies = [
  "tamma-git",
  "tamma-providers",
  "tamma-store",
+ "tamma-workflows",
  "tempfile",
  "thiserror 2.0.21",
  "time",

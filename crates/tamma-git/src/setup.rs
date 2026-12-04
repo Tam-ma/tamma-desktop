@@ -127,7 +127,6 @@ impl Workspace {
         let (_g, cv) = &*self.deps_done;
         cv.notify_all();
     }
-
     /// A worktree's own scratch folder: the agent's `TMPDIR` (and `TMP`/`TEMP` on Windows)
     /// while it works there. It sits in Tamma's worktree data, outside the checkout so git
     /// never sees it, is made private (0700) on first use, and is removed with the worktree.

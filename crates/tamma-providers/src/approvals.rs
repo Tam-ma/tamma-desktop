@@ -4544,7 +4544,6 @@ mod review_pr320_round4 {
         assert!(policy.session_grant_applies(root, &read(&src.to_string_lossy())));
         assert!(policy.session_grant_applies(root, &bash("ls")));
     }
-
     #[cfg(unix)]
     #[test]
     fn linked_deps_writes_are_fs_write_outside_101_and_dep_bins_are_test_run_30() {

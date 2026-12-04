@@ -587,6 +587,101 @@ fn row_to_workflow(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkflowRow> {
     })
 }
 
+/// A run's pending person tasks: its own, and the project's test command card while the run
+/// waits on it (the card is the project's, not the run's own).
+fn pending_tasks(c: &Connection, wf: &WorkflowRow) -> Result<Vec<String>> {
+    let mut stmt = c.prepare(
+        "SELECT task_id FROM tasks WHERE workflow_id = ?1 AND state = 'pending' ORDER BY created_at",
+    )?;
+    let mut tasks: Vec<String> = stmt
+        .query_map([&wf.workflow_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if let Some(card) = wf.outputs.get("test_command_wait").and_then(Value::as_str) {
+        let pending: bool = c
+            .query_row(
+                "SELECT state = 'pending' FROM tasks WHERE task_id = ?1",
+                [card],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if pending && !tasks.iter().any(|t| t == card) {
+            tasks.push(card.to_owned());
+        }
+    }
+    Ok(tasks)
+}
+
+/// What a status reads live, outside the store: the tool approvals a work run's turns wait on a
+/// person for, and the debug and coding runs a driver holds now.
+pub(crate) struct CodingLive {
+    pub approvals: usize,
+    pub driving: std::collections::HashSet<String>,
+}
+
+/// The closed reason a stalled coding run gives: its last call failed and no driver holds it
+/// (the message itself stays in the store).
+pub(crate) const CODING_STALLED_CALL_FAILED: &str = "call_failed";
+
+/// The work run's coding (or debug) run while one is active, as status readers see it: which
+/// step it is on, whether it works on its own now, whether it stalled, whether it asks the
+/// person something, and how many tool approvals its turns wait on a person for. Ids, step
+/// names, closed codes and counts only.
+fn coding_view(c: &Connection, wf: &WorkflowRow, live: &CodingLive) -> Result<Option<Value>> {
+    if !matches!(wf.status.as_str(), "running" | "waiting") {
+        return Ok(None);
+    }
+    let runs = crate::devruns::store::open_for_work(c, &wf.workflow_id)?;
+    // The latest active run does the work: a debug hand-off while its coding run waits on it.
+    let Some(current) = runs.last() else {
+        return Ok(None);
+    };
+    let asks = |r: &crate::devruns::DevRunRow| {
+        r.phase == crate::devruns::store::phase::HUMAN && r.waiting_for == "human"
+    };
+    let waiting_for_person = runs.iter().any(asks);
+    // A failed call leaves the run active with its error: nothing drives it until a resume.
+    let stalled = !waiting_for_person
+        && runs
+            .iter()
+            .any(|r| r.last_error.is_some() && !live.driving.contains(&r.run_id));
+    let approvals = live.approvals;
+    let kind = crate::devruns::Kind::parse(&current.kind).unwrap_or(crate::devruns::Kind::Coding);
+    Ok(Some(json!({
+        "run_id": current.run_id,
+        "kind": current.kind,
+        "step": current.stage,
+        "step_label": kind.stage_label(&current.stage, asks(current)),
+        "running": !waiting_for_person && !stalled && approvals == 0,
+        "waiting_for_person": waiting_for_person,
+        "pending_approvals": approvals,
+        "stalled": stalled,
+        "stalled_reason": stalled.then_some(CODING_STALLED_CALL_FAILED),
+    })))
+}
+
+/// What a waiting run waits on: `person` (a task or card, a coding run's question, or a tool
+/// approval), `coding` (only its coding run, which works on its own now), `stalled` (its
+/// coding run stopped on a failed call and nothing drives it), or nothing known here (an
+/// account's limits, a requirements run). `None` while the run is not waiting.
+fn waiting_on(wf: &WorkflowRow, tasks: bool, coding: Option<&Value>) -> Option<&'static str> {
+    if wf.status != "waiting" {
+        return None;
+    }
+    let coding_asks = coding.is_some_and(|c| {
+        c["waiting_for_person"] == true || c["pending_approvals"].as_u64().unwrap_or(0) > 0
+    });
+    if tasks || coding_asks {
+        Some("person")
+    } else if coding.is_some_and(|c| c["stalled"] == true) {
+        Some("stalled")
+    } else if coding.is_some_and(|c| c["running"] == true) {
+        Some("coding")
+    } else {
+        None
+    }
+}
+
 pub(crate) fn load_workflow(conn: &Connection, id: &str) -> Result<WorkflowRow> {
     conn.query_row(
         &format!("{SELECT_WORKFLOW} WHERE workflow_id = ?1"),
@@ -1371,11 +1466,24 @@ impl Workflows {
             }
             self.require_git_identity(repo)?;
         }
+        // A caller's test command is never confirmed by being passed. Where the host asks the
+        // person (it has a test command store), it is a suggestion for the project's test
+        // command card until the person answers it (see `crate::test_command`), and only the
+        // person's fingerprint-checked answer is confirmed. Without one, nothing can confirm
+        // it: the Orchestrator's proposed command is dropped (fails closed), and any other
+        // caller's runs unconfirmed, so every use of it asks. Only a test harness opts out
+        // (`test-fixtures`).
+        let asks_person = self.has_test_command_store();
+        if approved_proposal && !asks_person {
+            p.test_command = None;
+        }
         let mut confirmed: Vec<Vec<String>> = [
-            &p.test_command,
-            &p.lint_command,
-            &p.build_command,
-            &p.preview_command,
+            p.test_command
+                .as_ref()
+                .filter(|_| self.caller_test_command_confirmed()),
+            p.lint_command.as_ref(),
+            p.build_command.as_ref(),
+            p.preview_command.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -1383,6 +1491,10 @@ impl Workflows {
         .collect();
         if let (Some(repo), Some(resolve)) = (&repo_path, lock(&self.project_config).clone()) {
             let config = resolve(repo)?;
+            if let Some(argv) = crate::test_command::confirmed_in(&config) {
+                p.test_command.get_or_insert_with(|| argv.clone());
+                confirmed.push(argv);
+            }
             let trusted: Vec<Vec<String>> =
                 serde_json::from_value(config["confirmed_commands"].clone()).unwrap_or_default();
             for (command, key) in [
@@ -1396,7 +1508,12 @@ impl Workflows {
                         Some(serde_json::from_value(config[key].clone()).map_err(|_| {
                             WorkflowError::invalid(format!("invalid project.{key}"))
                         })?);
-                    if let Some(argv) = command.as_ref().filter(|a| trusted.contains(a)) {
+                    // Where the host asks the person, the test command is confirmed above, from
+                    // the person's answer only; without a card the host's own list confirms it.
+                    if let Some(argv) = command
+                        .as_ref()
+                        .filter(|a| (key != "test_command" || !asks_person) && trusted.contains(a))
+                    {
                         confirmed.push(argv.clone());
                     }
                 }
@@ -1527,9 +1644,36 @@ impl Workflows {
         Ok(status)
     }
 
-    /// `workflow.status`.
+    /// Tool approvals the live turns of a work run's coding and debug runs wait on a person
+    /// for (a count; nothing of what was asked).
+    fn coding_approvals(&self, workflow_id: &str) -> usize {
+        self.cfg
+            .ports
+            .dev_agent
+            .as_ref()
+            .map_or(0, |agent| agent.pending_approvals(workflow_id))
+    }
+
+    /// The debug and coding runs a driver holds now.
+    fn devruns_driving(&self) -> std::collections::HashSet<String> {
+        lock(&self.driving).keys().cloned().collect()
+    }
+
+    /// What [`coding_view`] reads live for one work run (outside the store's connection).
+    fn coding_live(&self, workflow_id: &str) -> CodingLive {
+        CodingLive {
+            approvals: self.coding_approvals(workflow_id),
+            driving: self.devruns_driving(),
+        }
+    }
+
+    /// `workflow.status`. `waiting_on` says what a waiting run waits on (`person`, `coding`, or
+    /// `stalled`: its coding run stopped on a failed call and nothing runs it, until
+    /// `workflow.resume` starts it again) and `coding` the state of its active coding or debug
+    /// run, if any.
     pub fn workflow_status(&self, raw: Value) -> Result<Value> {
         let p: WorkflowRef = parse(raw)?;
+        let live = self.coding_live(&p.workflow_id);
         let mut status = self.read(|c| {
             let wf = load_workflow(c, &p.workflow_id)?;
             let stages: Vec<Value> = wf
@@ -1572,19 +1716,11 @@ impl Workflows {
                 .collect();
             let mut stmt = c.prepare("SELECT bookmark_id FROM bookmarks WHERE workflow_id = ?1 AND closed_at IS NULL ORDER BY opened_at")?;
             let open: Vec<String> = stmt.query_map([&wf.workflow_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-            let mut stmt = c.prepare("SELECT task_id FROM tasks WHERE workflow_id = ?1 AND state = 'pending' ORDER BY created_at")?;
-            let mut tasks: Vec<String> = stmt.query_map([&wf.workflow_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-            // Waiting on the project's test command card (the project's, not the run's own).
-            if let Some(card) = wf.outputs.get("test_command_wait").and_then(Value::as_str) {
-                let pending: bool = c
-                    .query_row("SELECT state = 'pending' FROM tasks WHERE task_id = ?1", [card], |r| r.get(0))
-                    .optional()?
-                    .unwrap_or(false);
-                if pending && !tasks.iter().any(|t| t == card) {
-                    tasks.push(card.to_owned());
-                }
-            }
+            let tasks = pending_tasks(c, &wf)?;
+            let coding = coding_view(c, &wf, &live)?;
             let mut v = serde_json::to_value(&wf)?;
+            v["waiting_on"] = json!(waiting_on(&wf, !tasks.is_empty(), coding.as_ref()));
+            v["coding"] = json!(coding);
             v["completion_check"] = v["outputs"]["completion_check"].clone();
             v["review_history"] = crate::review_history::read(c, &wf)?;
             v["step_titles"] = json!(crate::review_history::workflow_step_titles(c, &wf.workflow_id)?);
@@ -1631,20 +1767,39 @@ impl Workflows {
     pub fn workflow_list(&self, raw: Value) -> Result<Value> {
         let p: ListParams = parse(raw)?;
         let limit = i64::try_from(p.limit.unwrap_or(50).clamp(1, 200)).unwrap_or(50);
-        self.read(|c| {
+        let workflows = self.read(|c| {
             let mut stmt = c.prepare(&format!(
                 "{SELECT_WORKFLOW} WHERE (?1 IS NULL OR status = ?1) ORDER BY created_at DESC, workflow_id LIMIT ?2"
             ))?;
-            let rows: Vec<Value> = stmt
+            let rows = stmt
                 .query_map(params![p.status, limit], row_to_workflow)?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-                .into_iter()
-                .map(|w| json!({
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })?;
+        // Live turns and drivers are read outside the store's connection.
+        let driving = self.devruns_driving();
+        let live: Vec<CodingLive> = workflows
+            .iter()
+            .map(|w| CodingLive {
+                approvals: match w.status.as_str() {
+                    "running" | "waiting" => self.coding_approvals(&w.workflow_id),
+                    _ => 0,
+                },
+                driving: driving.clone(),
+            })
+            .collect();
+        self.read(|c| {
+            let mut rows = Vec::with_capacity(workflows.len());
+            for (w, live) in workflows.iter().zip(live) {
+                let coding = coding_view(c, w, &live)?;
+                let tasks = w.status == "waiting" && !pending_tasks(c, w)?.is_empty();
+                rows.push(json!({
                     "workflow_id": w.workflow_id, "definition_id": w.definition_id, "status": w.status,
                     "issue_id": w.issue_id, "project_id": w.project_id, "dry_run": w.dry_run,
                     "stage": w.graph.get(w.stage_index).map(StageDef::id), "updated_at": w.updated_at,
-                }))
-                .collect();
+                    "waiting_on": waiting_on(w, tasks, coding.as_ref()), "coding": coding,
+                }));
+            }
             let definitions: Vec<Value> = catalog()
                 .into_iter()
                 .map(|d| json!({"id": d.id, "version": d.version, "title": d.title, "description": d.description, "stages": d.stages.iter().map(StageDef::id).collect::<Vec<_>>()}))
@@ -3315,13 +3470,24 @@ impl Workflows {
                 Ok(None)
             }
             Step::Waiting { bookmark_id, kind } => {
+                let live = (kind == "devrun").then(|| self.coding_live(&wf.workflow_id));
                 self.tx(|tx| {
                     let changed = tx.execute(
                         "UPDATE workflows SET status = 'waiting', updated_at = ?2 WHERE workflow_id = ?1 AND status = 'running'",
                         params![wf.workflow_id, now],
                     )?;
                     if changed == 1 {
-                        wf_event(tx, "WORKFLOW.RUN.WAITING", wf, "waiting", json!({"stage_id": stage.id(), "bookmark_id": bookmark_id, "gate": kind}))?;
+                        let mut payload = json!({"stage_id": stage.id(), "bookmark_id": bookmark_id, "gate": kind});
+                        if let Some(live) = &live {
+                            // Waiting on its own coding run is not waiting on the person: say
+                            // which (the run's own waits and approvals have their own events).
+                            let waiting = WorkflowRow { status: "waiting".into(), ..wf.clone() };
+                            if let Some(coding) = coding_view(tx, &waiting, live)? {
+                                payload["waiting_on"] = json!(waiting_on(&waiting, false, Some(&coding)));
+                                payload["coding"] = json!({"kind": coding["kind"], "step": coding["step"]});
+                            }
+                        }
+                        wf_event(tx, "WORKFLOW.RUN.WAITING", wf, "waiting", payload)?;
                         sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", "waiting", None)?;
                     }
                     Ok(())
@@ -5725,6 +5891,24 @@ impl Workflows {
     /// The implement stage through a debug or coding run (see [`crate::devruns`]). `Some`: the
     /// stage waits for the run or ends with it; `None`: the run finished and `state` holds its
     /// result for sealing.
+    /// Tries again the open coding and debug runs of a work run that stopped on a failed
+    /// call and that nothing drives (stalled): a debug hand-off first, then its coding run.
+    /// `true` when one was started again (`workflow.resume` goes through here).
+    fn kick_stalled_devruns(&self, work_id: &str) -> Result<bool> {
+        let open = self.read(|c| crate::devruns::store::open_for_work(c, work_id))?;
+        let driving = self.devruns_driving();
+        let stalled: Vec<String> = open
+            .into_iter()
+            .rev()
+            .filter(|r| r.last_error.is_some() && !driving.contains(&r.run_id))
+            .map(|r| r.run_id)
+            .collect();
+        for id in &stalled {
+            self.kick_devrun(id);
+        }
+        Ok(!stalled.is_empty())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn implement_via_devrun(
         &self,
@@ -5790,7 +5974,10 @@ impl Workflows {
                 id
             }
         };
-        let run = self.read(|c| crate::devruns::store::load(c, &run_id))?;
+        let mut run = self.read(|c| crate::devruns::store::load(c, &run_id))?;
+        if run.status == "active" && self.kick_stalled_devruns(&wf.workflow_id)? {
+            run = self.read(|c| crate::devruns::store::load(c, &run_id))?;
+        }
         match run.status.as_str() {
             "active" => Ok(Some(Step::Waiting {
                 bookmark_id: run_id,
@@ -5851,13 +6038,17 @@ impl Workflows {
                     state["previous_review"] = feedback;
                 }
                 self.save_stage_state(&wf.workflow_id, stage_id, state)?;
-                // The run woke this work run: it runs on from here.
+                // The run woke this work run: it runs on from here (said, so a view that showed
+                // it coding follows).
                 let now = self.now();
                 self.tx(|tx| {
-                    tx.execute(
+                    let changed = tx.execute(
                         "UPDATE workflows SET status = 'running', updated_at = ?2 WHERE workflow_id = ?1 AND status = 'waiting'",
                         params![wf.workflow_id, now],
                     )?;
+                    if changed == 1 {
+                        emit_resumed_event(tx, &load_workflow(tx, &wf.workflow_id)?, "devrun")?;
+                    }
                     Ok(())
                 })?;
                 Ok(None)

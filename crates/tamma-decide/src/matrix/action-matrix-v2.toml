@@ -1982,7 +1982,6 @@ traits   = { group = "command-execution", scope = "machine", undo = "hard", affe
 app      = "db"
 verb     = ["write"]
 where    = ["out"]
-
 [[action]]
 id       = "deps.install.locked"
 level    = 50
