@@ -233,7 +233,8 @@ fn s1_write_then_read_or_run_and_exceptions() {
             ("git add src/a.rs && git commit -m msg", "shell.run", 85),
             ("git add -A && git commit -m msg", "shell.run", 85),
             // `cd` before any state change
-            ("cd crates && cargo test", "test.run", 30),
+            // In the run folder itself only (#320, fourth review H5).
+            ("cd crates && cd .. && cargo test", "test.run", 30),
             ("cd clean && ls", "fs.read", 1),
         ],
     );
@@ -523,8 +524,10 @@ fn m4_m5_m7_m8_medium_fixes() {
         &c,
         "R15 pure && cd-and-back stays low",
         &[
+            // A confirmed command counts only in the run folder itself (#320, fourth review
+            // H5): the `cd` is still followed, back to the root.
             (
-                "cd crates && cargo test && cd .. && git status",
+                "cd crates && cd .. && cargo test && git status",
                 "test.run",
                 30,
             ),

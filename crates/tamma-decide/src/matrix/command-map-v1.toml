@@ -1322,10 +1322,10 @@ verb = ["read"]
 where = ["in"]
 options_after_positionals = false
 options = [
-  { names = ["-F", "-v"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-F"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
 ]
 positionals = { any = [{ kind = { kind = "awk_program" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_or_stdio" }, repeat = { type = "zero_or_more" } }] }
-examples = { match = ["awk '{print $1}' data.csv", "awk -F, 'NR<=2' data.csv"], not_match = ["awk '{system(\"ls\")}'", "awk '{print > \"out\"}'"] }
+examples = { match = ["awk '{print $1}' data.csv", "awk -F, 'NR<=2' data.csv"], not_match = ["awk '{system(\"ls\")}'", "awk '{print > \"out\"}'", "awk -v x=1 '{print x}' data.csv", "awk 'BEGIN { ARGV[1] = \"..\" } { print }' data.csv", "awk '/[/]/ { print $1 > $1 }' data.csv"] }
 
 [[form]]
 id = "sed.read"
@@ -1919,9 +1919,9 @@ options = [
   { names = ["--format"], arity = "attached_only", value_kind = { kind = "literal_one_of", values = ["tar", "tgz", "tar.gz", "zip"] } },
   { names = ["--prefix"], arity = "attached_only", value_kind = { kind = "bare_name" } },
 ]
-positionals = { pre_dd = [{ kind = { kind = "rev_no_colon" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
-guards = ["requires_same_repo"]
-examples = { match = ["git archive HEAD", "git archive HEAD src"], not_match = ["git archive -o /tmp/x.tar HEAD", "git archive --remote=x HEAD"] }
+positionals = { pre_dd = [{ kind = { kind = "literal_one_of", values = ["HEAD"] }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+guards = ["requires_same_repo", "requires_clean_index"]
+examples = { match = ["git archive HEAD", "git archive HEAD src"], not_match = ["git archive -o /tmp/x.tar HEAD", "git archive --remote=x HEAD", "git archive HEAD~3"] }
 
 [[form]]
 id = "git.worktree.list"

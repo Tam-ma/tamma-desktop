@@ -933,152 +933,280 @@ pub(crate) fn sed_script_is_safe(script: &str) -> bool {
     commands > 0
 }
 
-/// awk words after which `/` would start a regex, not divide.
-const AWK_KEYWORDS: &[&str] = &[
-    "print", "printf", "return", "in", "getline", "case", "do", "else", "if", "while", "for",
-    "delete", "exit", "next", "nextfile", "BEGIN", "END", "function", "func",
-];
+/// One token of a trivial awk program (see [`awk_program_is_safe`]).
+#[derive(Debug, Clone, PartialEq)]
+enum AwkTok {
+    /// `$0`, `$3`, `$NF`.
+    Field,
+    /// `NR`, `NF`, `FNR`, a number or a string literal.
+    Value,
+    /// `/re/`.
+    Regex,
+    /// `print` or `printf`.
+    Print,
+    /// `BEGIN` or `END`.
+    Special,
+    /// `==`, `!=`, `<`, `<=`, `>`, `>=`.
+    Compare,
+    /// `~` or `!~`.
+    Match,
+    And,
+    Or,
+    Not,
+    Comma,
+    Semi,
+    Open,
+    Close,
+    LParen,
+    RParen,
+}
 
-/// Whether an `awk` program only reads its input and prints to standard output: no `system()`,
-/// `getline`, `close`, `fflush`, pipe (`|`), or `print`/`printf` redirection (`>`, `>>`).
-/// String and regex literals are skipped. Unknown shapes are refused.
-pub(crate) fn awk_program_is_safe(prog: &str) -> bool {
-    // A `#` can start a comment that hides the rest of a line from one reading and not from
-    // another, and `@` loads or includes code (`@load`, `@include`): either refuses the
-    // program, wherever it sits (#320, third review H2).
-    if prog.contains(['#', '@']) {
-        return false;
-    }
+/// The tokens of a trivial awk program, or `None` when any character falls outside it.
+fn awk_tokens(prog: &str) -> Option<Vec<AwkTok>> {
     let b: Vec<char> = prog.chars().collect();
-    let mut code = String::new();
+    let mut out: Vec<AwkTok> = Vec::new();
     let mut i = 0;
-    let mut prev_sig = ' ';
     while i < b.len() {
         let c = b[i];
-        // A comment runs to the end of the line; it is not code, and a quote inside it opens no
-        // string.
-        if c == '#' {
-            while i < b.len() && b[i] != '\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if c == '"' {
-            i += 1;
-            while i < b.len() && b[i] != '"' {
-                if b[i] == '\\' {
-                    i += 1;
-                }
-                i += 1;
-            }
-            if i >= b.len() {
-                return false;
-            }
-            i += 1;
-            code.push_str(" S ");
-            prev_sig = 'S';
-            continue;
-        }
-        // `/` opens a regex literal where a new operand or pattern starts, and divides right
-        // after an operand (a number, a variable or `]`). Anywhere else (after `=`, `?`,
-        // `:`, `[`, an operator, or a keyword such as `print`, `return` or `in`) its role is
-        // not certain, so the program is refused.
-        if c == '/' {
-            let regex_start = matches!(
-                prev_sig,
-                ' ' | '(' | ',' | '{' | '}' | ';' | '!' | '~' | '&' | '|' | '\n'
-            );
-            if !regex_start {
-                let last_word: String = code
-                    .trim_end()
-                    .chars()
-                    .rev()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
-                // Not after `)`: `if (1) /re/` starts a pattern there.
-                let after_operand = prev_sig == ']'
-                    || (prev_sig.is_ascii_alphanumeric() || prev_sig == '_')
-                        && !AWK_KEYWORDS.contains(&last_word.as_str());
-                if !after_operand {
-                    return false;
-                }
-                code.push(c);
-                prev_sig = c;
+        let next = b.get(i + 1).copied();
+        // A regex opens only where an operand or a pattern starts.
+        let operand_starts = !matches!(
+            out.last(),
+            Some(AwkTok::Field | AwkTok::Value | AwkTok::Regex | AwkTok::RParen)
+        );
+        let tok = match c {
+            ' ' | '\t' => {
                 i += 1;
                 continue;
             }
-            i += 1;
-            while i < b.len() && b[i] != '/' {
-                if b[i] == '\\' {
+            '"' => {
+                // Plain text, `\t` and `\n` only.
+                i += 1;
+                loop {
+                    match b.get(i)? {
+                        '"' => break,
+                        '\\' if matches!(b.get(i + 1), Some('t' | 'n')) => i += 2,
+                        '\\' | '\n' | '\r' => return None,
+                        _ => i += 1,
+                    }
+                }
+                AwkTok::Value
+            }
+            '/' if operand_starts => {
+                // No bracket expression and no escape: every awk ends the regex at the first
+                // `/` (#320, fourth review H3). `"`, `#` and line breaks are refused too.
+                i += 1;
+                loop {
+                    match b.get(i)? {
+                        '/' => break,
+                        '[' | ']' | '\\' | '"' | '#' | '\n' | '\r' => return None,
+                        _ => i += 1,
+                    }
+                }
+                AwkTok::Regex
+            }
+            '$' => {
+                let rest: String = b[i + 1..]
+                    .iter()
+                    .take_while(|c| c.is_ascii_alphanumeric() || **c == '_')
+                    .collect();
+                if !(rest == "NF" || (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())))
+                {
+                    return None;
+                }
+                i += rest.len();
+                AwkTok::Field
+            }
+            '=' if next == Some('=') => {
+                i += 1;
+                AwkTok::Compare
+            }
+            '!' if next == Some('=') => {
+                i += 1;
+                AwkTok::Compare
+            }
+            '!' if next == Some('~') => {
+                i += 1;
+                AwkTok::Match
+            }
+            '<' | '>' => {
+                if next == Some('=') {
                     i += 1;
                 }
-                // A line break, `#` or `"` inside a regex could be read as the end of the
-                // regex by one awk and as text by another: refused.
-                if i < b.len() && matches!(b[i], '\n' | '\r' | '#' | '"') {
-                    return false;
-                }
+                AwkTok::Compare
+            }
+            '~' => AwkTok::Match,
+            '!' => AwkTok::Not,
+            '&' if next == Some('&') => {
                 i += 1;
+                AwkTok::And
             }
-            if i >= b.len() {
-                return false;
+            '|' if next == Some('|') => {
+                i += 1;
+                AwkTok::Or
             }
-            i += 1;
-            code.push_str(" R ");
-            prev_sig = 'R';
-            continue;
-        }
-        code.push(c);
-        if !c.is_whitespace() {
-            prev_sig = c;
-        }
+            ',' => AwkTok::Comma,
+            ';' => AwkTok::Semi,
+            '{' => AwkTok::Open,
+            '}' => AwkTok::Close,
+            '(' => AwkTok::LParen,
+            ')' => AwkTok::RParen,
+            _ if c.is_ascii_digit() => {
+                while b
+                    .get(i + 1)
+                    .is_some_and(|c| c.is_ascii_digit() || *c == '.')
+                {
+                    i += 1;
+                }
+                AwkTok::Value
+            }
+            _ if c.is_ascii_alphabetic() => {
+                let word: String = b[i..]
+                    .iter()
+                    .take_while(|c| c.is_ascii_alphanumeric() || **c == '_')
+                    .collect();
+                i += word.len() - 1;
+                match word.as_str() {
+                    "NR" | "NF" | "FNR" => AwkTok::Value,
+                    "print" | "printf" => AwkTok::Print,
+                    "BEGIN" | "END" => AwkTok::Special,
+                    // Any other name: a variable, a function, `ARGV`, `ENVIRON`, `getline`.
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        out.push(tok);
         i += 1;
     }
-    if code.replace("||", "").contains('|') {
+    Some(out)
+}
+
+/// A recursive-descent reading of the trivial awk grammar over [`awk_tokens`].
+struct AwkParser {
+    toks: Vec<AwkTok>,
+    at: usize,
+}
+
+impl AwkParser {
+    fn peek(&self) -> Option<&AwkTok> {
+        self.toks.get(self.at)
+    }
+
+    fn eat(&mut self, t: &AwkTok) -> bool {
+        if self.peek() == Some(t) {
+            self.at += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn operand(&mut self) -> bool {
+        self.eat(&AwkTok::Field) || self.eat(&AwkTok::Value)
+    }
+
+    /// `operand [cmp operand]`, `operand ~ /re/`, `/re/`, `!term`, `(expr)`.
+    fn term(&mut self) -> bool {
+        if self.eat(&AwkTok::Not) {
+            return self.term();
+        }
+        if self.eat(&AwkTok::LParen) {
+            return self.expr() && self.eat(&AwkTok::RParen);
+        }
+        if self.eat(&AwkTok::Regex) {
+            return true;
+        }
+        if !self.operand() {
+            return false;
+        }
+        if self.eat(&AwkTok::Compare) {
+            return self.operand();
+        }
+        if self.eat(&AwkTok::Match) {
+            return self.eat(&AwkTok::Regex);
+        }
+        true
+    }
+
+    fn expr(&mut self) -> bool {
+        if !self.term() {
+            return false;
+        }
+        while self.eat(&AwkTok::And) || self.eat(&AwkTok::Or) {
+            if !self.term() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// `{ print a, b; printf "%s", $1 }`: only print statements of operands, which leaves no
+    /// place for a redirection, a pipe or a call.
+    fn action(&mut self) -> bool {
+        if !self.eat(&AwkTok::Open) {
+            return false;
+        }
+        loop {
+            while self.eat(&AwkTok::Semi) {}
+            if self.eat(&AwkTok::Close) {
+                return true;
+            }
+            if !self.eat(&AwkTok::Print) {
+                return false;
+            }
+            while self.operand() {
+                self.eat(&AwkTok::Comma);
+            }
+            if !matches!(self.peek(), Some(AwkTok::Semi | AwkTok::Close)) {
+                return false;
+            }
+        }
+    }
+
+    fn program(&mut self) -> bool {
+        let mut rules = 0;
+        loop {
+            while self.eat(&AwkTok::Semi) {}
+            if self.peek().is_none() {
+                return rules > 0;
+            }
+            if self.eat(&AwkTok::Special) || self.peek() == Some(&AwkTok::Open) {
+                if !self.action() {
+                    return false;
+                }
+            } else {
+                if !self.expr() {
+                    return false;
+                }
+                if self.eat(&AwkTok::Comma) && !self.expr() {
+                    return false;
+                }
+                if self.peek() == Some(&AwkTok::Open) && !self.action() {
+                    return false;
+                }
+            }
+            rules += 1;
+        }
+    }
+}
+
+/// Whether an `awk` program is trivial: patterns (`NR<=2`, `$3 == "x"`, `/re/`, `!`, `&&`,
+/// `||`, a range `p1, p2`) with optional actions that only `print` or `printf` fields, `NR`,
+/// `NF`, `FNR`, numbers and strings. Anything else (a variable, an assignment, a function,
+/// `ARGV`, `getline`, `system`, a redirection, a regex with `[` or `\`) is refused, so the
+/// command asks. Narrowed in the fourth review of #320 instead of reading more of awk.
+pub fn awk_program_is_safe(prog: &str) -> bool {
+    // A `#` (a comment to one reader, text to another) or `@` (`@include`, `@load`) refuses
+    // the program wherever it sits, strings included (#320, third review H2).
+    if prog.contains(['#', '@']) {
         return false;
     }
-    let words: Vec<&str> = code
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .collect();
-    if words.iter().any(|w| {
-        matches!(
-            *w,
-            "system" | "getline" | "close" | "fflush" | "PROCINFO" | "ENVIRON"
-        )
-    }) {
+    let Some(toks) = awk_tokens(prog) else {
         return false;
-    }
-    // A `>` inside a print/printf statement (outside parentheses) is a redirection.
-    let mut in_print = false;
-    let mut depth = 0i32;
-    let cs: Vec<char> = code.chars().collect();
-    let mut j = 0;
-    while j < cs.len() {
-        let c = cs[j];
-        if c.is_ascii_alphabetic() {
-            let start = j;
-            while j < cs.len() && (cs[j].is_ascii_alphanumeric() || cs[j] == '_') {
-                j += 1;
-            }
-            let w: String = cs[start..j].iter().collect();
-            if w == "print" || w == "printf" {
-                in_print = true;
-                depth = 0;
-            }
-            continue;
-        }
-        match c {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            ';' | '}' | '\n' | '{' => in_print = false,
-            '>' if in_print && depth <= 0 => return false,
-            _ => {}
-        }
-        j += 1;
-    }
-    true
+    };
+    let mut p = AwkParser { toks, at: 0 };
+    p.program() && p.at == p.toks.len()
 }
 
 /// The port of an `http://` URL on a loopback host (`127.0.0.0/8`, `[::1]`, `localhost`), or

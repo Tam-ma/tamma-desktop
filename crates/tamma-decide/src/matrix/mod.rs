@@ -20,17 +20,18 @@ use crate::decision::{ActionCategory, ActionTrait, ALWAYS_HUMAN, DIAL_MAX, DIAL_
 use crate::state::ToolKind;
 
 pub use command_map::{
-    build_command_shape, is_safe_shape_option_name, redact_option_for_shape, ArgKind,
-    CommandFormSpec, CommandMap, CommandMapError, CommandMapSpec, CommandShape, DoubleDashPolicy,
-    DroppedForm, FormExamples, FormGuard, MapRejectionReason, OptionArity, OptionDefSpec,
-    PositionalRepeat, PositionalSlotSpec, PositionalsSpec, VerifiedCommandMap,
+    awk_program_is_safe, build_command_shape, is_safe_shape_option_name, redact_option_for_shape,
+    ArgKind, CommandFormSpec, CommandMap, CommandMapError, CommandMapSpec, CommandShape,
+    DoubleDashPolicy, DroppedForm, FormExamples, FormGuard, MapRejectionReason, OptionArity,
+    OptionDefSpec, PositionalRepeat, PositionalSlotSpec, PositionalsSpec, VerifiedCommandMap,
     BUILTIN_COMMAND_MAP_TOML, COMMAND_MAP_DOMAIN, COMMAND_MAP_KIND, COMMAND_MAP_SCHEMA_VERSION,
     MAX_COMMAND_MAP_BYTES, MAX_COMMAND_MAP_FORMS, PROD_COMMAND_MAP_KEYS,
 };
 pub use matcher::{
     check_shell_command, classify_call, classify_call_with, classify_call_with_map, classify_step,
-    classify_step_with, classify_step_with_map, shell_part_argvs, Classification, FactSet,
-    MatchContext, PartDecision, ShellCheckResult, ToolCall, ACTION_MISSING, SHELL_OPAQUE,
+    classify_step_with, classify_step_with_map, git_index_may_hold_secrets, shell_part_argvs,
+    Classification, FactSet, MatchContext, PartDecision, ShellCheckResult, ToolCall,
+    ACTION_MISSING, SHELL_OPAQUE,
 };
 
 /// Embedded shipped v2 action matrix TOML.

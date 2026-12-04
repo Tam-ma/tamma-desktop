@@ -2714,6 +2714,54 @@ fn extract_xargs_inner_command(rest: &[String]) -> Option<String> {
     }
 }
 
+/// One wrapper's own option grammar: `Some(true)` for an option that takes the next word as its
+/// value, `Some(false)` for one that takes none (or has it attached), `None` for any option the
+/// wrapper's grammar does not list. Only options that change timing, priority or buffering are
+/// listed: `time` takes `-p` alone, because `-o`/`--output`/`-a` write a file (H4).
+fn wrapper_option(base: &str, flag: &str) -> Option<bool> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let attached = |prefix: &str| flag.strip_prefix(prefix).is_some_and(|v| !v.is_empty());
+    match base {
+        "time" => (flag == "-p").then_some(false),
+        "nice" => match flag {
+            "-n" => Some(true),
+            _ if flag.strip_prefix("-n").is_some_and(digits)
+                || flag.strip_prefix('-').is_some_and(digits)
+                || flag
+                    .strip_prefix("--adjustment=")
+                    .is_some_and(|v| digits(v.trim_start_matches('-'))) =>
+            {
+                Some(false)
+            }
+            _ => None,
+        },
+        "timeout" => match flag {
+            "-s" | "-k" => Some(true),
+            "--preserve-status" | "--foreground" | "-v" | "--verbose" => Some(false),
+            _ if attached("-s")
+                || attached("-k")
+                || attached("--signal=")
+                || attached("--kill-after=") =>
+            {
+                Some(false)
+            }
+            _ => None,
+        },
+        "stdbuf" => match flag {
+            "-i" | "-o" | "-e" => Some(true),
+            _ if ["-i", "-o", "-e", "--input=", "--output=", "--error="]
+                .iter()
+                .any(|p| attached(p)) =>
+            {
+                Some(false)
+            }
+            _ => None,
+        },
+        "command" => (flag == "-p").then_some(false),
+        _ => None,
+    }
+}
+
 fn strip_wrappers_argv(
     matrix: &ActionMatrix,
     argv: Vec<String>,
@@ -2943,8 +2991,12 @@ fn strip_wrappers_argv(
                 if flag == "--" {
                     break;
                 }
-                if matches!(flag, "-n" | "-s" | "-k" | "-i" | "-o" | "-e") && i < argv.len() {
-                    i += 1;
+                match wrapper_option(base, flag) {
+                    Some(true) if i < argv.len() => i += 1,
+                    Some(_) => {}
+                    // An option this wrapper's grammar does not list (`time -o FILE` writes a
+                    // file): the wrapper is opaque (B5).
+                    None => wrapper_opaque = true,
                 }
             }
             if base == "timeout" && i < argv.len() {
@@ -4633,16 +4685,16 @@ fn classify_bash(
         None => parts.push(part_decision(matrix, command, &whole)),
     }
 
-    // A package install reaches the network: it is raised to `shell.run` so it never runs
-    // without a person, whatever its own level.
+    // A package install, or a shell GET to a public host (until the secret scan, H6), reaches
+    // the network: it is raised to `shell.run` so it never runs without a person at 75.
     if let Some(floor) = matrix.action_by_id("shell.run").map(|a| a.level) {
         for p in &mut parts {
-            if NETWORK_INSTALLS.contains(&p.action_id.as_str()) && p.level < floor {
+            if NETWORK_REACH.contains(&p.action_id.as_str()) && p.level < floor {
                 p.level = floor;
                 p.raised_by = Some("network".to_owned());
             }
         }
-        if NETWORK_INSTALLS.contains(&whole.action_id.as_str()) && whole.level < floor {
+        if NETWORK_REACH.contains(&whole.action_id.as_str()) && whole.level < floor {
             whole.level = floor;
         }
     }
@@ -4859,8 +4911,14 @@ fn git_hooks_present(ctx: &MatchContext) -> bool {
     })
 }
 
-/// Actions that fetch packages from the network and run their install scripts.
-const NETWORK_INSTALLS: &[&str] = &["deps.install", "deps.add", "deps.upgrade.major"];
+/// Actions a shell part reaches the network with: package installs (which also run install
+/// scripts) and a GET to a public host. The GET is here until the secret scan lands (H6).
+const NETWORK_REACH: &[&str] = &[
+    "deps.install",
+    "deps.add",
+    "deps.upgrade.major",
+    "web.fetch",
+];
 
 /// Each file a part redirects its output to is its own write part (item 3): `npm test > out`
 /// is the test and a write of `out`, so a read-only turn sees the write.
@@ -10914,11 +10972,12 @@ fn classify_bash_segment(
 
     // Confirmed project test/preview commands match EXACT argv only (never prefix match) and
     // require a non-empty verified CommandMap so an empty map fails closed on every shell command.
-    // A confirmed command counts only inside the run folder.
+    // A confirmed command counts only in the run folder itself: in a subfolder (`cd sub && npm
+    // test`) it would run a `package.json` or `Makefile` the agent may have written there.
     let at_run_root = ctx.run_root.as_deref().is_some_and(|root| {
-        ctx.cwd
-            .as_deref()
-            .is_none_or(|c| canonicalize_if_exists(c.to_path_buf()).starts_with(root))
+        ctx.cwd.as_deref().is_none_or(|c| {
+            canonicalize_if_exists(c.to_path_buf()) == canonicalize_if_exists(root.to_path_buf())
+        })
     });
     let exact_test_matched = !map.is_empty()
         && at_run_root
@@ -13672,6 +13731,14 @@ fn is_verified_configured_git_remote_for(remote: &str, is_push: bool, ctx: &Matc
 /// M9 + M10 + H19: Byte-safe, fail-closed pure-Rust parser of `.git/index` (v2/v3/v4, capped at
 /// 32 MiB / 200k entries, charged to the shared walk deadline (150 ms), cached per `git_dir`).
 /// Used ONLY for `git diff --cached`/`--staged` and H19 `git push`.
+/// Whether the git index of the repository holding `dir` may contain a secret (the check
+/// behind the `requires_clean_index` guard). `true` when Tamma can't tell; `false` outside a
+/// repository.
+pub fn git_index_may_hold_secrets(dir: &Path, ctx: &MatchContext) -> bool {
+    resolve_git_repo_for_dir(dir, ctx)
+        .is_some_and(|repo| repo_index_check_sensitive(&repo, ctx) != IndexCheckOutcome::Clean)
+}
+
 fn repo_index_check_sensitive(repo: &GitRepoInfo, ctx: &MatchContext) -> IndexCheckOutcome {
     if let Some(cached) = ctx
         .eval_state
@@ -16384,6 +16451,7 @@ fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
                 "--etag-save",
                 "--hsts",
                 "--alt-svc",
+                "--output-dir",
             ];
             let mut push = |p: &str| {
                 if p != "/dev/null" && p != "-" {
@@ -16395,6 +16463,17 @@ fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
                 let arg = argv[i].as_str();
                 if arg == "--" {
                     break;
+                }
+                // `-O` (also in a cluster, `-sO`), `--remote-name`, `--remote-name-all` and
+                // `-J` save under a name from the server, in the current folder (or
+                // `--output-dir`, also a destination) (#320, fourth review L2).
+                let short_cluster = arg.starts_with('-') && !arg.starts_with("--");
+                if matches!(
+                    arg,
+                    "--remote-name" | "--remote-name-all" | "--remote-header-name"
+                ) || (short_cluster && arg.contains(['O', 'J']))
+                {
+                    push(".");
                 }
                 if LONG.contains(&arg) || matches!(arg, "-o" | "-D" | "-c") {
                     if let Some(p) = argv.get(i + 1) {

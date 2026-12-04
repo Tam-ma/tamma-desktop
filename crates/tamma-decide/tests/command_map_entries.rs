@@ -231,12 +231,15 @@ fn everyday_entries_round15_overraises_and_confirming_review_followups() {
         ("git restore src/main.rs", "git.restore.file", 45),
         ("git checkout -- src/main.rs", "git.restore.file", 45),
         ("rm src/main.rs", "fs.delete.untracked", 50),
-        // Round-15 compound cd + exact test_command
+        // Round-15 compound cd + exact test_command. Since the fourth review of #320 a
+        // confirmed command counts only in the run folder itself: in a subfolder it would run
+        // a manifest the agent may have written, so `cd crates && cargo test` is `shell.run`.
         (
             "cd crates && cargo test && cd .. && git status",
-            "test.run",
-            30,
+            "shell.run",
+            85,
         ),
+        ("cd crates && cd .. && cargo test", "test.run", 30),
         ("cargo test", "test.run", 30),
         ("npm run dev", "preview.run", 35),
     ];

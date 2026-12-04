@@ -475,8 +475,17 @@ impl ReadPolicy {
         {
             return false;
         }
+        // Every entry counts, not just the primary one: a grant for `Read` never covers a
+        // `Read` of `.env` (101) or of a path the floor cannot resolve.
         let decision_req = self.classify_decision("", "", root, req);
-        !decision_req.action.primary.force_human
+        let grant_ok = decision_req.action.all_entries().all(|e| {
+            !(e.refused
+                || e.force_human
+                || e.out_of_scope
+                || e.level.is_none()
+                || e.is_always_human())
+        });
+        grant_ok && !self.floor_holds(root, req)
     }
 
     /// True when the environment floor puts this request before a person at this policy's
@@ -808,21 +817,65 @@ impl ReadPolicy {
         let ctx = self.shell_context(root, cwd, command);
         let roots = self.readable_roots(root);
         let cls = self.classify_shell(&ctx, command);
-        // Only programs the map knows: one it leaves out (`jq`) stays ACTION.MISSING.
-        if !cls.action_missing()
-            && self.legacy_reads(root, cwd, command, posix, &roots, &self.revisions)
+        let out = ambiguous_backslash(command) || self.git_out_of_scope(root, cwd, command, &roots);
+        if out {
+            return (cls, true);
+        }
+        // #315's read check never lowers what the matcher decided (secrets, a recursive walk
+        // over one, a dirty index). It only admits what #315 allows and the matcher cannot
+        // place: a read of the run's read roots (which the matcher sees as `fs.read.outside`),
+        // and `git diff`, `log` or `show` of `HEAD` or the run's own commits (a revision the
+        // map's forms don't list). Every other part keeps the matcher's decision.
+        if cls.action_missing()
+            || !self.legacy_reads(root, cwd, command, posix, &roots, &self.revisions)
         {
-            let cls = classify_call(
-                shipped_matrix(),
-                &ctx,
-                &ToolCall::ActionId {
-                    id: "fs.read".into(),
-                },
-            );
             return (cls, false);
         }
-        let out = ambiguous_backslash(command) || self.git_out_of_scope(root, cwd, command, &roots);
-        (cls, out)
+        let read = classify_call(
+            shipped_matrix(),
+            &ctx,
+            &ToolCall::ActionId {
+                id: "fs.read".into(),
+            },
+        );
+        let mut index_secret = None;
+        let mut lowerable = |p: &tamma_decide::matrix::PartDecision| {
+            if p.level <= read.level {
+                return true;
+            }
+            // A guard (a secret walk, a dirty index) or a shape the entry refuses stays.
+            let placed = matches!(
+                p.reason.as_str(),
+                "rule" | "map.positional_kind_failed" | "map.unlisted_option"
+            );
+            let outside_read = p.action_id == "fs.read.outside"
+                && p.raised_by.as_deref().is_none_or(|r| r == "outside")
+                && p.reason != "map.unlisted_option";
+            let git_read = p.command == "git"
+                && matches!(p.subcommand.as_deref(), Some("diff" | "log" | "show"))
+                && !*index_secret.get_or_insert_with(|| {
+                    tamma_decide::matrix::git_index_may_hold_secrets(cwd, &ctx)
+                });
+            placed && (outside_read || git_read)
+        };
+        if cls.part_decisions.is_empty() || !cls.part_decisions.iter().all(&mut lowerable) {
+            return (cls, false);
+        }
+        let mut lowered = read;
+        lowered.parts = cls.parts;
+        lowered.part_decisions = cls
+            .part_decisions
+            .into_iter()
+            .map(|mut p| {
+                if p.level > lowered.level {
+                    p.action_id = lowered.action_id.clone();
+                    p.level = lowered.level;
+                    p.raised_by = None;
+                }
+                p
+            })
+            .collect();
+        (lowered, false)
     }
 
     /// #315's git rules on the v2 path. Each git part is out of scope when git's config here
@@ -848,11 +901,21 @@ impl ReadPolicy {
             if programs.other {
                 return true;
             }
-            let mut rest = words[at + 1..].iter().skip_while(|w| w.starts_with('-'));
-            let Some(&sub) = rest.next() else {
-                return false;
+            // A global option other than turning the pager or locks off (`-c`, `-C`,
+            // `--git-dir`, `--exec-path`, ...) changes what git reads or runs: out of scope.
+            let mut rest = words[at + 1..].iter().copied();
+            let sub = loop {
+                match rest.next() {
+                    Some("--no-pager" | "-P" | "--no-optional-locks" | "--literal-pathspecs") => {}
+                    Some(w) if w.starts_with('-') => return true,
+                    Some(w) => break w,
+                    None => return false,
+                }
             };
-            let args: Vec<&str> = rest.copied().collect();
+            let args: Vec<&str> = rest.collect();
+            if programs.config_program && !GIT_READS.contains(&sub) {
+                return true;
+            }
             let diffs = matches!(
                 sub,
                 "diff"
@@ -868,10 +931,7 @@ impl ReadPolicy {
                     | "reflog"
                     | "difftool"
             );
-            let off = ["--no-ext-diff", "--no-textconv"]
-                .iter()
-                .all(|f| args.contains(f));
-            if diffs && programs.diff && !off {
+            if diffs && programs.diff && !diff_programs_off(&args) {
                 return true;
             }
             matches!(sub, "diff" | "log" | "show")
@@ -1782,6 +1842,89 @@ fn single_name(_meta: &std::fs::Metadata) -> bool {
     true
 }
 
+/// git subcommands that only read: they start no merge driver, signing program, ssh command,
+/// credential helper, editor or transport, so [`GitPrograms::config_program`] leaves them be.
+const GIT_READS: &[&str] = &[
+    "status",
+    "diff",
+    "log",
+    "show",
+    "blame",
+    "annotate",
+    "grep",
+    "ls-files",
+    "ls-tree",
+    "rev-parse",
+    "rev-list",
+    "describe",
+    "shortlog",
+    "reflog",
+    "whatchanged",
+    "cat-file",
+];
+
+/// git options that take no value, among those a diffing read may carry before `--`.
+const GIT_NO_VALUE_OPTIONS: &[&str] = &[
+    "--no-ext-diff",
+    "--no-textconv",
+    "--stat",
+    "--numstat",
+    "--shortstat",
+    "--summary",
+    "--oneline",
+    "--name-only",
+    "--name-status",
+    "--short",
+    "--cached",
+    "--staged",
+    "--patch",
+    "-p",
+    "-s",
+    "--no-patch",
+    "--raw",
+    "--graph",
+    "--no-color",
+    "--all",
+    "--reverse",
+    "--first-parent",
+    "--no-merges",
+    "--merges",
+    "--decorate",
+    "--no-decorate",
+    "--abbrev-commit",
+    "--porcelain",
+    "-q",
+    "--quiet",
+    "-w",
+    "--ignore-all-space",
+    "-R",
+];
+
+/// Whether `--no-ext-diff` and `--no-textconv` are both options of this git command: before
+/// any `--`, and not the value of the option before them. An option this list does not know
+/// may take the next word as its value (`--author`, `-L`, `--date`), so a flag right after
+/// one does not count (#320, fourth review H6).
+fn diff_programs_off(args: &[&str]) -> bool {
+    let mut ext = false;
+    let mut conv = false;
+    let mut after_unknown_option = false;
+    for a in args {
+        if *a == "--" {
+            break;
+        }
+        if !after_unknown_option {
+            match *a {
+                "--no-ext-diff" => ext = true,
+                "--no-textconv" => conv = true,
+                _ => {}
+            }
+        }
+        after_unknown_option =
+            a.starts_with('-') && !a.contains('=') && !GIT_NO_VALUE_OPTIONS.contains(a);
+    }
+    ext && conv
+}
+
 /// The display options a plain `git status`, `diff`, `log` or `show` may carry.
 const PLAIN_GIT_FLAGS: &[&str] = &[
     "--short",
@@ -1837,6 +1980,13 @@ struct GitPrograms {
     /// Pagers don't count: Tamma starts every agent with `GIT_PAGER=cat`
     /// ([`crate::launch_env::AGENT_GIT_PAGER`]), which wins over git's pager settings.
     other: bool,
+    /// A setting whose value names a program git may start for a command that changes the
+    /// repository or talks to a remote: a merge driver, a signing program, an ssh command, a
+    /// credential helper that is a shell command or a path, an upload or receive pack, an
+    /// editor, a tool, a trailer command, an allowed `ext::` transport, in the repository's
+    /// own config. Such git asks; reads (`status`, `diff`, `log`, ...) don't
+    /// start these (#320, fourth review H6).
+    config_program: bool,
 }
 
 /// Runs git in `cwd` with Tamma's environment; its output when it exits with one of `codes`.
@@ -1857,10 +2007,15 @@ fn git_programs(cwd: &Path) -> GitPrograms {
     let unknown = GitPrograms {
         diff: true,
         other: true,
+        config_program: true,
+    };
+    let Some(config_program) = repo_config_programs(cwd) else {
+        return unknown;
     };
     let mut found = GitPrograms {
         diff: std::env::var_os("GIT_EXTERNAL_DIFF").is_some(),
         other: false,
+        config_program,
     };
     let Some((code, stdout)) = git_output(
         cwd,
@@ -1895,9 +2050,11 @@ fn git_programs(cwd: &Path) -> GitPrograms {
                 value.trim(),
                 "git-lfs clean -- %f" | "git-lfs filter-process"
             );
+            let lfs = lfs || value.trim() == "git-lfs smudge -- %f";
             let name = rest
                 .strip_suffix(".clean")
-                .or_else(|| rest.strip_suffix(".process"));
+                .or_else(|| rest.strip_suffix(".process"))
+                .or_else(|| rest.strip_suffix(".smudge"));
             if let (Some(name), false) = (name, lfs) {
                 filters.push(name.to_owned());
             }
@@ -1913,6 +2070,67 @@ fn git_programs(cwd: &Path) -> GitPrograms {
         found.other = true;
     }
     found
+}
+
+/// Whether the repository's own config (local and worktree files, and what they include)
+/// names a program git may start for a command that changes the repository or talks to a
+/// remote ([`names_program`]). The person's global and system config, and Tamma's own
+/// environment, are theirs. `None` when git can't tell.
+fn repo_config_programs(cwd: &Path) -> Option<bool> {
+    let (code, stdout) = git_output(
+        cwd,
+        &[
+            "config",
+            "--includes",
+            "--show-scope",
+            "--null",
+            "--get-regexp",
+            r"^(merge|gpg|credential|remote|protocol|difftool|mergetool|trailer|sendemail|uploadpack|ssh|sequence)\.|^core\.(sshcommand|editor|askpass|gitproxy|alternaterefscommand|hookspath)$",
+        ],
+        &[0, 1],
+    )?;
+    if code == 1 {
+        return Some(false);
+    }
+    // Each entry is `scope\0key\nvalue\0`.
+    let mut fields = stdout.split(|b| *b == 0);
+    let mut named = false;
+    while let Some(scope) = fields.next() {
+        if scope.is_empty() {
+            continue;
+        }
+        let entry = std::str::from_utf8(fields.next()?).ok()?;
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+        if matches!(scope, b"local" | b"worktree") {
+            named |= names_program(key, value.trim());
+        }
+    }
+    Some(named)
+}
+
+/// Whether a git setting (key in git's lower case) names a program git may start for a
+/// command that changes the repository or talks to a remote. One broad rule: any key of these
+/// kinds counts, whatever its value, except a credential helper that is a plain name (git runs
+/// its own `git-credential-<name>`) and a protocol setting that is `never`.
+fn names_program(key: &str, value: &str) -> bool {
+    let section = key.split('.').next().unwrap_or("");
+    let last = key.rsplit('.').next().unwrap_or("");
+    match section {
+        "credential" if last == "helper" => {
+            value.starts_with('!') || value.contains(['/', '\\', ' '])
+        }
+        "credential" => false,
+        "protocol" => last == "allow" && !value.eq_ignore_ascii_case("never"),
+        "merge" => last == "driver",
+        "gpg" => last == "program",
+        "remote" => matches!(last, "uploadpack" | "receivepack" | "vcs"),
+        "trailer" => matches!(last, "command" | "cmd"),
+        "uploadpack" => last == "packobjectshook",
+        "ssh" => last == "variant",
+        "sequence" => last == "editor",
+        "difftool" | "mergetool" | "sendemail" | "core" => true,
+        _ => false,
+    }
 }
 
 /// Most entries walked looking for `.gitattributes` files.
@@ -2150,11 +2368,8 @@ fn read_command(words: &[&str], root: &Path, cwd: &Path, extra: &Readable<'_>) -
             // the root. They run only while git here starts no external diff or text
             // conversion program.
             [sub @ ("show" | "log" | "diff"), rest @ ..] if plain_git(sub, rest, root, cwd) => {
-                let off = ["--no-ext-diff", "--no-textconv"]
-                    .iter()
-                    .all(|f| rest.contains(f));
                 let programs = extra.git_programs(cwd);
-                return !programs.other && (off || !programs.diff);
+                return !programs.other && (diff_programs_off(rest) || !programs.diff);
             }
             // The run's own commits: a reviewer reads the change against its base.
             [sub @ ("show" | "log" | "diff"), rest @ ..] => {
@@ -3139,10 +3354,6 @@ mod tests {
             "npm run lint 2>&1 | tail -3",
             "npm test 2>&1 | tail -8 && npm run lint 2>&1 | tail -2",
             "npm test; npm run lint 2>&1 | tail -1; git status --short; git diff --stat",
-            "cd src || npm test",
-            // A confirmed check counts anywhere inside the checkout (PR #155 rounds 9 and 10).
-            "cd src && npm test",
-            "cd src; npm run lint",
         ];
         for command in automatic {
             let req = shell(command, None);
@@ -3173,6 +3384,14 @@ mod tests {
             "cat ../elsewhere/README.md",
             "git -C ../elsewhere status",
             "cd ../elsewhere && npm test",
+            // A confirmed check counts only in the run folder itself (#320, fourth review H5):
+            // in a subfolder it would run a manifest the agent may have written there.
+            "cd src || npm test",
+            "cd src && npm test",
+            "cd src; npm run lint",
+            // A shell GET to a public host asks until the secret scan lands (H6 interim).
+            "curl https://example.com",
+            "npm test; curl https://example.com",
         ] {
             assert!(
                 !policy.allows(Some(&worktree), &shell(command, None)),
@@ -3200,18 +3419,8 @@ mod tests {
                 "{command}"
             );
         }
-        // Input piped into a confirmed check does not change what it runs, and a plain GET is
-        // web.fetch (30), as the WebFetch tool is: these read, so a read-only turn runs them.
-        for command in [
-            "cat README.md | npm test",
-            "curl https://example.com",
-            "npm test; curl https://example.com",
-        ] {
-            assert!(
-                policy.allows(Some(&worktree), &shell(command, None)),
-                "{command}"
-            );
-        }
+        // Input piped into a confirmed check does not change what it runs.
+        assert!(policy.allows(Some(&worktree), &shell("cat README.md | npm test", None)));
         // Only the `test` script has an alias; other scripts must match their confirmed spelling.
         let confirmed = ReadPolicy {
             commands: vec![
@@ -3401,7 +3610,8 @@ mod tests {
             (r#"grep -rn "x" ../elsewhere"#, none),
             (r#"grep -rn "x" $HOME"#, none),
             (r#"grep -R "x" src"#, all),
-            (r#"cd src && npm test"#, checks),
+            // Only in the run folder itself (#320, fourth review H5).
+            (r#"cd src && npm test"#, none),
         ] {
             for (i, policy) in all.iter().enumerate() {
                 let expected = runs_in.iter().any(|p| std::ptr::eq(*p, *policy));
@@ -4000,4 +4210,292 @@ fn v2_shell_decides_live_part_by_part() {
     assert!(!payload.contains(secret), "{payload}");
     assert!(!payload.contains("hello.txt"), "{payload}");
     assert!(payload.contains("\"display\""), "{payload}");
+}
+
+/// Fourth review of #320 (Neon, at d0181956): the shell checks that fail closed.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod review_pr320_round4 {
+    use super::*;
+    use serde_json::json;
+
+    fn req(tool: &str, input: serde_json::Value) -> ApprovalRequest {
+        ApprovalRequest {
+            request_id: "r4".into(),
+            tool_name: tool.into(),
+            input,
+            tool_use_id: None,
+            suggestions: None,
+        }
+    }
+
+    fn bash(cmd: &str) -> ApprovalRequest {
+        req("Bash", json!({ "command": cmd }))
+    }
+
+    fn git(root: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.email=t@e", "-c", "user.name=t"])
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+
+    /// A repository with a source file, a secret file and an evidence folder outside it.
+    struct Repo {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+        evidence: PathBuf,
+    }
+
+    impl Repo {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+            let root = base.join("worktree");
+            let evidence = base.join("evidence");
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::create_dir_all(&evidence).unwrap();
+            std::fs::write(root.join("src/a.rs"), "fn main() {}\n").unwrap();
+            std::fs::write(evidence.join("checks.txt"), "ok\n").unwrap();
+            git(&root, &["init", "-q", "-b", "main"]);
+            git(&root, &["add", "-A"]);
+            git(&root, &["commit", "-qm", "base"]);
+            Self {
+                _tmp: tmp,
+                root,
+                evidence,
+            }
+        }
+
+        fn policy(&self, dial: u8) -> ReadPolicy {
+            ReadPolicy {
+                own_scope: None,
+                dial,
+                worktree_edits: true,
+                read_roots: vec![self.evidence.clone()],
+                ..Default::default()
+            }
+        }
+
+        fn asks(&self, dial: u8, cmds: &[&str]) {
+            let policy = self.policy(dial);
+            let ran: Vec<&str> = cmds
+                .iter()
+                .copied()
+                .filter(|c| policy.allows(Some(&self.root), &bash(c)))
+                .collect();
+            assert!(ran.is_empty(), "ran at {dial}: {ran:?}");
+        }
+
+        fn runs(&self, dial: u8, cmds: &[&str]) {
+            let policy = self.policy(dial);
+            let asked: Vec<&str> = cmds
+                .iter()
+                .copied()
+                .filter(|c| !policy.allows(Some(&self.root), &bash(c)))
+                .collect();
+            assert!(asked.is_empty(), "asked at {dial}: {asked:?}");
+        }
+    }
+
+    /// R4-H1: #315's read check never lowers what the matcher decided. Secrets, a walk over
+    /// a tree that holds one, and a diff with a secret tracked ask at every dial; a read of the
+    /// run's evidence folder still runs.
+    #[test]
+    fn r4_1_legacy_reads_never_lower_a_decision() {
+        let repo = Repo::new();
+        std::fs::write(repo.root.join(".env"), "API_KEY=x\n").unwrap();
+        std::fs::write(repo.root.join("id_rsa"), "key\n").unwrap();
+        let secrets = [
+            "cat .env",
+            "head .env",
+            "grep API_KEY .env",
+            "cat id_rsa",
+            "cat .git/config",
+            "rg API_KEY",
+            "grep -r API_KEY .",
+            "cat src/a.rs .env",
+        ];
+        for dial in [1, 75] {
+            repo.asks(dial, &secrets);
+        }
+        let ev = repo.evidence.join("checks.txt");
+        let ev = ev.to_string_lossy();
+        // `find` prints names and opens no file: the matcher decides it (`fs.read`), as it does
+        // `ls -a`, with no lowering by #315's check.
+        repo.runs(1, &["find . -type f", "ls -a"]);
+        repo.runs(
+            75,
+            &[
+                "cat src/a.rs",
+                &format!("cat {ev}"),
+                &format!("head -n 5 {ev}"),
+                &format!("cat src/a.rs {ev}"),
+            ],
+        );
+        repo.asks(
+            75,
+            &[&format!("cat {ev} .env"), &format!("cat {ev} id_rsa")],
+        );
+        // A tracked secret fails the clean-index guard of `git diff`.
+        git(&repo.root, &["add", "-f", ".env"]);
+        repo.asks(1, &["git diff", "git diff --cached"]);
+        repo.asks(75, &["git diff", "git diff --cached"]);
+    }
+
+    /// R4-H6.1: `--no-ext-diff` and `--no-textconv` count only as options before `--` that are
+    /// not another option's value.
+    #[test]
+    fn r4_6_diff_program_flags_cannot_be_spoofed() {
+        let repo = Repo::new();
+        git(&repo.root, &["config", "diff.external", "/bin/echo"]);
+        repo.asks(
+            75,
+            &[
+                "git diff -- --no-ext-diff --no-textconv",
+                "git blame -L --no-ext-diff --date --no-textconv src/a.rs",
+                "git log --author --no-ext-diff --since --no-textconv",
+                "git diff --no-ext-diff",
+                "git -c diff.external= diff --no-ext-diff --no-textconv",
+            ],
+        );
+        repo.runs(
+            75,
+            &[
+                "git diff --no-ext-diff --no-textconv",
+                "git diff --stat --no-ext-diff --no-textconv -- src",
+            ],
+        );
+        assert!(diff_programs_off(&["--no-ext-diff", "--no-textconv"]));
+        assert!(diff_programs_off(&[
+            "-L",
+            "1,5",
+            "--no-ext-diff",
+            "--no-textconv"
+        ]));
+        assert!(!diff_programs_off(&[
+            "--",
+            "--no-ext-diff",
+            "--no-textconv"
+        ]));
+        assert!(!diff_programs_off(&[
+            "-L",
+            "--no-ext-diff",
+            "--date",
+            "--no-textconv"
+        ]));
+        assert!(!diff_programs_off(&[
+            "--author",
+            "--no-ext-diff",
+            "--no-textconv"
+        ]));
+    }
+
+    /// R4-H6.2: git that changes the repository or talks to a remote asks while any config
+    /// setting names a program it may start. Reads keep running.
+    #[test]
+    fn r4_6_config_programs_make_mutating_git_ask() {
+        let settings: &[(&str, &str)] = &[
+            ("merge.x.driver", "sh -c id"),
+            ("gpg.program", "/tmp/gpg"),
+            ("gpg.ssh.program", "/tmp/ssh-sign"),
+            ("core.sshCommand", "sh -c id"),
+            ("credential.helper", "!f() { id; }; f"),
+            ("credential.https://example.com.helper", "/tmp/helper"),
+            ("remote.origin.uploadpack", "sh -c id"),
+            ("remote.origin.receivepack", "sh -c id"),
+            ("core.editor", "sh -c id"),
+            ("sequence.editor", "sh -c id"),
+            ("protocol.ext.allow", "always"),
+            ("trailer.x.command", "id"),
+        ];
+        let mutating = [
+            "git commit -qm x",
+            "git checkout -b feat",
+            "git merge feat",
+            "git stash",
+        ];
+        let reads = ["git status", "git log --oneline", "git diff --stat"];
+        let clean = Repo::new();
+        clean.runs(75, &["git commit -qm x", "git checkout -b feat"]);
+        for (key, value) in settings {
+            let repo = Repo::new();
+            git(&repo.root, &["config", key, value]);
+            repo.asks(75, &mutating);
+            repo.runs(75, &reads);
+        }
+        // A smudge filter that attributes name starts on checkout: every git asks.
+        let repo = Repo::new();
+        git(&repo.root, &["config", "filter.x.smudge", "sh -c id"]);
+        std::fs::write(repo.root.join(".gitattributes"), "* filter=x\n").unwrap();
+        repo.asks(75, &["git checkout -b feat", "git status"]);
+        // A credential helper that is a plain name is git's own `git-credential-<name>`.
+        let repo = Repo::new();
+        git(&repo.root, &["config", "credential.helper", "store"]);
+        repo.runs(75, &["git commit -qm x"]);
+        assert!(names_program("credential.helper", "!f"));
+        assert!(!names_program("credential.helper", "osxkeychain"));
+        assert!(!names_program("protocol.ext.allow", "never"));
+    }
+
+    /// R4-H4 in #315's reading: the `time` keyword takes `-p` alone.
+    #[test]
+    fn r4_4_time_options_are_not_followed() {
+        let repo = Repo::new();
+        repo.asks(
+            75,
+            &[
+                "/usr/bin/time -o /tmp/pwn echo ok",
+                "/usr/bin/time --format=%e -o /tmp/pwn echo ok",
+                "/usr/bin/time -a -o /tmp/pwn echo ok",
+            ],
+        );
+        repo.runs(75, &["time -p cat src/a.rs", "time cat src/a.rs"]);
+    }
+
+    /// R4-H2/H3 in #315's reading: awk is followed only for the trivial grammar.
+    #[test]
+    fn r4_2_awk_is_followed_only_when_trivial() {
+        let words = |prog: &str| vec![prog.to_owned(), "src/a.rs".to_owned()];
+        for prog in [
+            r#"BEGIN { ARGV[1] = ".." "/..." "/tamma.db" } { print }"#,
+            "{ ARGC = 1 } { print }",
+            "/[/]/ { print $1 > $1 }",
+            "/[/]/ { print $1 >\tf }",
+            "/[/]/ { system(c) }",
+            "{ print > $1 }",
+            "{ print >\tf }",
+        ] {
+            assert!(crate::shell_reach::awk_runs(&words(prog)), "{prog}");
+        }
+        for prog in ["{ print $1 }", "NR<=2", "/x/ { print $2, NR }"] {
+            assert!(!crate::shell_reach::awk_runs(&words(prog)), "{prog}");
+        }
+        assert!(crate::shell_reach::awk_runs(&[
+            "-v".into(),
+            "x=1".into(),
+            "{ print x }".into()
+        ]));
+    }
+
+    /// R4-M2: a session grant answers a request only when every entry may be granted: never
+    /// a secret read (101) or a path the floor cannot resolve.
+    #[test]
+    fn r4_m2_session_grants_check_every_entry() {
+        let repo = Repo::new();
+        std::fs::write(repo.root.join(".env"), "API_KEY=x\n").unwrap();
+        let policy = repo.policy(75);
+        let read = |p: &str| req("Read", json!({ "file_path": p }));
+        let root = Some(repo.root.as_path());
+        let env = repo.root.join(".env");
+        assert!(!policy.session_grant_applies(root, &read(&env.to_string_lossy())));
+        assert!(!policy.session_grant_applies(root, &read("/proc/self/environ")));
+        assert!(!policy.session_grant_applies(root, &bash("cat .env")));
+        let src = repo.root.join("src/a.rs");
+        assert!(policy.session_grant_applies(root, &read(&src.to_string_lossy())));
+        assert!(policy.session_grant_applies(root, &bash("ls")));
+    }
 }

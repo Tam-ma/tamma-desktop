@@ -586,12 +586,19 @@ fn r2_4_line_breaks_and_awk_slashes() {
             "awk '/#\"/ { system(\"id\") }' src/a.js",
         ],
     );
-    runs(
+    // Fourth review: awk runs only trivial programs, so arithmetic and counters now ask.
+    asks(
         &run,
         &ctx,
         &[
             "awk '{ print $1 / 2 }' src/a.js",
             "awk '/x/ { n++ } END { print n }' src/a.js",
+        ],
+    );
+    runs(
+        &run,
+        &ctx,
+        &[
             "echo 'line one\nline two'",
             "git commit -m 'subject\n\nbody'",
             "git add -A && git commit -qm \"subject\n\nbody\"",
@@ -778,16 +785,11 @@ fn r3_2_awk_comments_includes_and_patterns() {
             "awk '@include \"x.awk\"' src/a.js",
             "awk '@load \"filefuncs\"' src/a.js",
             "awk '{ x = (NR) / 2 }' src/a.js",
-        ],
-    );
-    runs(
-        &run,
-        &ctx,
-        &[
-            "awk '{print $1}' src/a.js",
+            // A variable is outside the trivial grammar (fourth review).
             "awk 'NR > 1 { n = n / 2 }' src/a.js",
         ],
     );
+    runs(&run, &ctx, &["awk '{print $1}' src/a.js"]);
 }
 
 /// R3-H3: a setter behind a wrapper (`time read -r f`) keeps no binding.
@@ -872,22 +874,40 @@ fn r3_5_double_dash_names_a_file() {
     runs(&run, &ctx, &[&format!("{MAKE_LINK} | cat -n")]);
 }
 
-/// R3-H6: a GET to a public host name is `web.fetch` (30). Whether that level stays is the
-/// owner's call; this pins today's decision so a change is deliberate.
+/// R3-H6, then the owner's decision on it (fourth review): until the secret scan lands, a
+/// shell GET to a public host is raised to `shell.run` (85) by `network`, so it asks at 75 as
+/// on main. The WebFetch tool keeps `web.fetch` (30).
 #[test]
-fn r3_6_public_curl_is_web_fetch() {
+fn r3_6_public_curl_asks_until_the_secret_scan() {
     let run = Run::new();
     for cmd in [
         "curl -s https://example.com/",
         "curl -s https://169.254.169.254.nip.io/",
+        "curl https://api.github.com/user?token=x",
     ] {
         let cls = run.bash(cmd);
         assert_eq!(
             (cls.action_id.as_str(), cls.level),
-            ("web.fetch", 30),
+            ("web.fetch", 85),
             "{cmd}"
         );
+        assert!(
+            cls.part_decisions
+                .iter()
+                .any(|p| p.raised_by.as_deref() == Some("network")),
+            "{cmd}: {:?}",
+            cls.part_decisions
+        );
     }
+    let tool = classify_call(
+        shipped_matrix(),
+        &run.ctx(),
+        &ToolCall::WebFetch {
+            url: "https://example.com/".into(),
+            has_body: false,
+        },
+    );
+    assert_eq!((tool.action_id.as_str(), tool.level), ("web.fetch", 30));
 }
 
 /// R3-H7: `shasum -c` reads every file a list names: it is not a plain read.
@@ -1008,4 +1028,178 @@ fn r3_13_help_is_not_a_read() {
         ],
     );
     runs(&run, &ctx, &["git log --oneline", "git show --stat HEAD"]);
+}
+
+/// R4-H2: awk runs only trivial programs (patterns, and actions that print fields, `NR`,
+/// `NF`, numbers and strings). `ARGV`/`ARGC` (which pick the files awk reads), variables,
+/// `-v` and any other name ask.
+#[test]
+fn r4_2_awk_argv_and_other_names_ask() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    asks(
+        &run,
+        &ctx,
+        &[
+            r#"awk 'BEGIN { ARGV[1] = ".." "/..." "/tamma.db" } { print }' src/a.js"#,
+            r#"awk 'BEGIN{ARGV[1]="/etc/passwd"}{print}' src/a.js"#,
+            "awk '{ ARGC = 1 } { print }' src/a.js",
+            "awk -v x=1 '{ print x }' src/a.js",
+            "awk '{ n++ } END { print n }' src/a.js",
+            "awk '{ print length($0) }' src/a.js",
+            "awk '{ print ENVIRON[\"HOME\"] }' src/a.js",
+        ],
+    );
+    runs(
+        &run,
+        &ctx,
+        &[
+            "awk '{print $1}' src/a.js",
+            "awk -F, 'NR<=2' src/a.js",
+            "awk 'NR==1, NR==5 { print $1, $NF }' src/a.js",
+            "awk '/foo|bar/ { print }' src/a.js",
+            "awk 'END { print NR }' src/a.js",
+            "awk '$2 == \"x\" && NF > 3 { printf \"%s\\n\", $1 }' src/a.js",
+        ],
+    );
+}
+
+/// R4-H3: a regex with a bracket expression or an escape can end at a different `/` for
+/// another reader, hiding a redirection or a call: refused. Any `>` in an action asks.
+#[test]
+fn r4_3_awk_regex_cannot_hide_a_redirect() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    asks(
+        &run,
+        &ctx,
+        &[
+            "awk '/[/]/ { print $1 > $1 }' src/a.js",
+            "awk '/[/]/ { print $1 >\tf }' src/a.js",
+            "awk '/[/]/ { system(c) }' src/a.js",
+            "awk '{ print $1 > $1 }' src/a.js",
+            "awk '{ print >\tf }' src/a.js",
+            "awk '/a\\/b/ { print }' src/a.js",
+            "awk '/[a-z]/ { print }' src/a.js",
+        ],
+    );
+    runs(
+        &run,
+        &ctx,
+        &["awk '/x/ { print $2 }' src/a.js", "awk '$1 > 5' src/a.js"],
+    );
+}
+
+/// R4-H4: each wrapper has its own option grammar. `time` takes `-p` alone: `-o`, `-a`,
+/// `--output` and `--format` (GNU time writes or appends to a file) make it opaque.
+#[test]
+fn r4_4_time_options_can_write_files() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    asks(
+        &run,
+        &ctx,
+        &[
+            "/usr/bin/time -o /tmp/pwn echo ok",
+            "/usr/bin/time --format=%e -o /tmp/pwn echo ok",
+            "/usr/bin/time -a -o /tmp/pwn echo ok",
+            "time -o /tmp/pwn echo ok",
+            "/usr/bin/time --output=/tmp/pwn echo ok",
+            "nice --foo cat src/a.js",
+            "timeout --bar 5 cat src/a.js",
+            "stdbuf -x cat src/a.js",
+        ],
+    );
+    runs(
+        &run,
+        &ctx,
+        &[
+            "time -p cat src/a.js",
+            "time cat src/a.js",
+            "nice -n 5 cat src/a.js",
+            "timeout -s KILL 5 cat src/a.js",
+            "stdbuf -oL cat src/a.js",
+        ],
+    );
+}
+
+/// R4-H5: a confirmed test or preview command counts only in the run folder itself, not in a
+/// subfolder whose `package.json` the agent may have written.
+#[test]
+fn r4_5_confirmed_commands_only_at_the_run_root() {
+    let run = Run::new();
+    std::fs::create_dir_all(run.wt.join("sub")).unwrap();
+    std::fs::write(
+        run.wt.join("sub/package.json"),
+        r#"{"scripts":{"test":"sh x.sh","dev":"sh x.sh"}}"#,
+    )
+    .unwrap();
+    let ctx = run
+        .ctx()
+        .with_test_commands(vec![vec!["npm".into(), "test".into()]])
+        .with_preview_commands(vec![vec!["npm".into(), "run".into(), "dev".into()]]);
+    asks(
+        &run,
+        &ctx,
+        &[
+            "cd sub && npm test",
+            "cd sub && npm run dev",
+            "cd ./sub && npm test",
+            "cd src && npm test",
+        ],
+    );
+    runs(
+        &run,
+        &ctx,
+        &["npm test", "cd sub/.. && npm test", "npm run dev"],
+    );
+}
+
+/// R4-M1: `git archive` reads only `HEAD`, and only while the index holds no secret.
+#[test]
+fn r4_m1_archive_needs_a_clean_index() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    runs(&run, &ctx, &["git archive HEAD", "git archive HEAD src"]);
+    asks(&run, &ctx, &["git archive HEAD~1", "git archive main"]);
+    std::fs::write(run.wt.join(".env"), "API_KEY=x\n").unwrap();
+    let out = std::process::Command::new("git")
+        .args(["-c", "user.email=t@e", "-c", "user.name=t"])
+        .args(["add", "-f", ".env"])
+        .current_dir(&run.wt)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    asks(
+        &run,
+        &ctx,
+        &["git archive HEAD", "git archive --format=zip HEAD"],
+    );
+}
+
+/// R4-L2: `--output-dir` and the options that save under the server's name (`-O`,
+/// `--remote-name`, `--remote-name-all`, `-J`) write a file: outside the run folder, 101.
+#[test]
+fn r4_l2_curl_remote_name_is_a_write() {
+    let run = Run::new();
+    let ctx = run.ctx().with_run_ports(vec![8792]);
+    for cmd in [
+        "curl -s --output-dir /etc -O http://127.0.0.1:8792/x",
+        "curl -s --output-dir=/etc --remote-name http://127.0.0.1:8792/x",
+        "cd /etc && curl -sO http://127.0.0.1:8792/x",
+        "cd /etc && curl --remote-name-all http://127.0.0.1:8792/x",
+        "cd /etc && curl -OJ http://127.0.0.1:8792/x",
+    ] {
+        let cls = run.bash_in(&ctx, cmd);
+        assert!(
+            cls.part_decisions
+                .iter()
+                .any(|p| p.action_id == "fs.write.outside"),
+            "{cmd}: {} {} {:?}",
+            cls.action_id,
+            cls.level,
+            cls.part_decisions
+        );
+    }
+    runs(&run, &ctx, &["curl -s http://127.0.0.1:8792/x"]);
 }
