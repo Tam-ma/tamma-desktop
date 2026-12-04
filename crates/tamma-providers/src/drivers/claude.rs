@@ -1365,9 +1365,11 @@ impl ProviderDriver for ClaudeDriver {
         c.enforces_tool_allowlist = true;
         c.enforces_max_turns = true;
         match ClaudeTransport::from_config(&ctx.instance.config) {
-            Ok(ClaudeTransport::StreamJson) => c
-                .notes
-                .push("transport: claude stream-json (pure Rust)".into()),
+            Ok(ClaudeTransport::StreamJson) => {
+                c.supports_command_sandbox = true;
+                c.notes
+                    .push("transport: claude stream-json (pure Rust)".into());
+            }
             Ok(ClaudeTransport::AgentSdk) => c
                 .notes
                 .push("transport: @tamma/claude-sdk-bridge (official Agent SDK)".into()),
@@ -1376,6 +1378,7 @@ impl ProviderDriver for ClaudeDriver {
                 c.streaming = false;
                 c.enforces_tool_allowlist = false;
                 c.enforces_max_turns = false;
+                c.supports_command_sandbox = false;
                 c.notes.push(e.message);
             }
         }
@@ -1478,13 +1481,94 @@ impl ProviderDriver for ClaudeDriver {
                 "turn cancelled before dispatch",
             ));
         }
-        let launch = match self.prepare(ctx, req) {
+        let transport = match ClaudeTransport::from_config(&ctx.instance.config) {
+            Ok(t) => t,
+            Err(e) => return fail(e),
+        };
+        let mut effective_ctx: Option<DriverContext> = None;
+        let mut launcher_guard: Option<crate::sandbox::LauncherGuard> = None;
+        let mut verified_receipt: Option<tamma_sandbox::Confined> = None;
+        if transport == ClaudeTransport::StreamJson {
+            if let Some(prepared) = exec.sandbox_controller().take_prepared() {
+                let mut mcp_bypass = None;
+                let mut bypass_server_idx = None;
+                let req_overrides_tamma = req.mcp_servers.iter().any(|s| s.name == "tamma");
+                if !req_overrides_tamma {
+                    if let Some((idx, spec)) = ctx.mcp_servers.iter().enumerate().find(|(_, s)| {
+                        s.name == "tamma"
+                            && s.args.len() >= 2
+                            && s.args[s.args.len() - 2..] == ["--no-bootstrap", "mcp"]
+                    }) {
+                        match crate::sandbox::McpBypass::new(
+                            spec.command.clone(),
+                            spec.args.clone(),
+                        ) {
+                            Ok(b) => {
+                                mcp_bypass = Some(b);
+                                bypass_server_idx = Some(idx);
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    code = e.code(),
+                                    "could not mint sandbox MCP bypass token"
+                                );
+                            }
+                        }
+                    }
+                }
+                match prepared.sandbox.prepare_launcher(
+                    &prepared.policy,
+                    &prepared.read_only,
+                    mcp_bypass.clone(),
+                ) {
+                    Ok(guard) => {
+                        if let (Some(idx), Some(bypass)) = (bypass_server_idx, mcp_bypass) {
+                            let mut cloned = ctx.clone();
+                            cloned.mcp_servers[idx].env.insert(
+                                crate::sandbox::MCP_BYPASS_TOKEN_ENV.to_owned(),
+                                bypass.token,
+                            );
+                            effective_ctx = Some(cloned);
+                        }
+                        launcher_guard = Some(guard);
+                        verified_receipt = Some(prepared.receipt);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            code = e.code(),
+                            "could not prepare Claude sandbox launcher; staying unverified"
+                        );
+                    }
+                }
+            }
+        }
+        let run_ctx = effective_ctx.as_ref().unwrap_or(ctx);
+        let launch = match self.prepare(run_ctx, req) {
             Ok(l) => l,
             Err(e) => return fail(e),
         };
-        let peer = match spawn_peer(&launch.program, &launch.args, ctx, &[]) {
+        let extra_env_owned: Vec<(&str, String)> = launcher_guard
+            .as_ref()
+            .and_then(|g| g.script_path().to_str().map(str::to_owned))
+            .map(|p| vec![(crate::sandbox::CLAUDE_SHELL_PREFIX_ENV, p)])
+            .unwrap_or_default();
+        let extra_env: Vec<(&str, &str)> = extra_env_owned
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect();
+        let peer = match spawn_peer(&launch.program, &launch.args, run_ctx, &extra_env) {
             Ok(p) => p,
             Err(e) => return fail(e),
+        };
+        // Activate `sandbox_verified` ONLY after the wrapper is mounted and Claude has spawned
+        // with `CLAUDE_CODE_SHELL_PREFIX`. Guard drops before `launcher_guard` so any failure
+        // marker written during the turn is observed before cleanup.
+        let _active_sandbox = match (verified_receipt, launcher_guard.as_ref()) {
+            (Some(receipt), Some(guard)) => Some(
+                exec.sandbox_controller()
+                    .activate(receipt, guard.failure_marker().to_path_buf()),
+            ),
+            _ => None,
         };
         let result = drive_session_restricted(
             peer,
@@ -1494,6 +1578,8 @@ impl ProviderDriver for ClaudeDriver {
             self.limits,
             req.allowed_tools.as_deref(),
         );
+        drop(_active_sandbox);
+        drop(launcher_guard);
         // The per-session MCP config lives exactly as long as the session.
         drop(launch.mcp_file);
         result

@@ -122,6 +122,11 @@ macro_rules! eprintln_scrubbed {
 }
 
 fn main() -> ExitCode {
+    // First, before touching pipes, threads, logging, or state: host the internal OS sandbox
+    // probe (`tammad tamma-sandbox-probe ...`) and shell launcher (`tammad tamma-sandbox-exec ...`).
+    if let Some(code) = tammad::maybe_run_sandbox_subcommand() {
+        std::process::exit(code);
+    }
     // The very first thing, while this process is single-threaded: take the variable naming
     // Desktop's parent-death pipe, so no thread races its removal and no process this one starts
     // sees it. Its descriptor is adopted (or left alone) below, before any child is started.

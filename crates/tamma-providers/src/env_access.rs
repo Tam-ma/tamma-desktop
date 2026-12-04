@@ -349,6 +349,7 @@ pub(crate) fn state_root_reach(
     place: Place<'_>,
     state_root: &Path,
     read_roots: &[PathBuf],
+    sandbox_verified: bool,
 ) -> Reach {
     // Every spelling of the root: as given, with links followed, and (on Windows) without a
     // `\\?\` prefix. The daemon's root comes from `std::fs::canonicalize`, which gives
@@ -410,6 +411,13 @@ pub(crate) fn state_root_reach(
         reach = shell_reach::reach(&command, cwd, &fence, cfg!(windows), bash);
         if reach == Reach::Refuse {
             return reach;
+        }
+        if sandbox_verified && reach == Reach::Ask {
+            // #316: the OS sandbox denies reading/writing the state root at the kernel level
+            // (verified per-spawn via the canary probe), so dynamic/inline shell commands whose
+            // paths static text analysis cannot trace do not escalate to ALWAYS_HUMAN here.
+            // Explicit state-root references above still Refuse, and env floors still apply.
+            reach = Reach::Clear;
         }
     }
     let name = req.tool_name.to_ascii_lowercase();
@@ -641,7 +649,12 @@ enum Verdict {
     Unresolved,
 }
 
-fn verdict(root: Option<&Path>, req: &ApprovalRequest, read_roots: &[PathBuf]) -> Option<Verdict> {
+fn verdict(
+    root: Option<&Path>,
+    req: &ApprovalRequest,
+    read_roots: &[PathBuf],
+    sandbox_verified: bool,
+) -> Option<Verdict> {
     let (project, cwd) = place_paths(root, req);
     let place = Place {
         project: project.as_deref(),
@@ -650,7 +663,9 @@ fn verdict(root: Option<&Path>, req: &ApprovalRequest, read_roots: &[PathBuf]) -
     // Without a state root Tamma can't tell what is its own: a person decides.
     let reach = env_floor::state_root()
         .filter(|s| s.is_absolute())
-        .map_or(Reach::Ask, |s| state_root_reach(req, place, &s, read_roots));
+        .map_or(Reach::Ask, |s| {
+            state_root_reach(req, place, &s, read_roots, sandbox_verified)
+        });
     if reach == Reach::Refuse {
         return Some(Verdict::StateRoot);
     }
@@ -668,8 +683,9 @@ pub(crate) fn floor_entry(
     root: Option<&Path>,
     req: &ApprovalRequest,
     read_roots: &[PathBuf],
+    sandbox_verified: bool,
 ) -> Option<ActionEntry> {
-    match verdict(root, req, read_roots)? {
+    match verdict(root, req, read_roots, sandbox_verified)? {
         Verdict::StateRoot => Some(
             ActionEntry::always_human("governance.change", "Change Tamma's own settings")
                 .with_refused(true, Some(DecisionReason::new(ReasonCode::PolicyDisabled))),
@@ -687,7 +703,7 @@ pub(crate) fn floor_entry(
 /// True when this request is refused outright (no person can allow it).
 pub(crate) fn denied(root: Option<&Path>, req: &ApprovalRequest, read_roots: &[PathBuf]) -> bool {
     matches!(
-        verdict(root, req, read_roots),
+        verdict(root, req, read_roots, false),
         Some(Verdict::StateRoot | Verdict::Floor(_, Floor::Never))
     )
 }
@@ -1463,7 +1479,10 @@ mod tests {
             cwd: Some(&r.wt),
         };
         let store = read(&missing.join("workflows.sqlite"));
-        assert_eq!(state_root_reach(&store, place, &root, &[]), Reach::Refuse);
+        assert_eq!(
+            state_root_reach(&store, place, &root, &[], false),
+            Reach::Refuse
+        );
     }
 
     /// A repo whose config names a text conversion or external diff program: plain git diff,

@@ -305,6 +305,8 @@ struct LiveTurn {
     decisions: Arc<dyn DecisionEngine>,
     cwd: Option<std::path::PathBuf>,
     policy: crate::approvals::ReadPolicy,
+    /// Shared per-turn verified OS sandbox controller (`#316`).
+    sandbox: Arc<crate::sandbox::TurnSandboxController>,
     project_id: Option<String>,
     role: Option<String>,
     agent: Option<Arc<dyn AgentChannel>>,
@@ -358,6 +360,30 @@ impl LiveTurn {
         }
     }
 
+    fn effective_policy<'a>(
+        &'a self,
+        confirmed_checks: Option<&crate::project_checks::ProjectChecks>,
+    ) -> std::borrow::Cow<'a, crate::approvals::ReadPolicy> {
+        let latched_failed = self.sandbox.is_latched_failed();
+        let live_verified = self.sandbox.is_verified();
+        let sandbox_verified = if latched_failed {
+            false
+        } else {
+            self.policy.sandbox_verified || live_verified
+        };
+        if confirmed_checks.is_none() && sandbox_verified == self.policy.sandbox_verified {
+            std::borrow::Cow::Borrowed(&self.policy)
+        } else {
+            std::borrow::Cow::Owned(crate::approvals::ReadPolicy {
+                project_checks: confirmed_checks
+                    .cloned()
+                    .or_else(|| self.policy.project_checks.clone()),
+                sandbox_verified,
+                ..self.policy.clone()
+            })
+        }
+    }
+
     /// The event sink and handler may arrive in either order. Evaluate once outside the
     /// registry lock. Recheck local policy before dispatch in case a path has changed.
     fn approval(
@@ -378,13 +404,7 @@ impl LiveTurn {
             if state.status != LiveTurnStatus::Running || self.control.is_cancelled() {
                 return Disposition::Refuse;
             }
-            let policy = match &state.confirmed_checks {
-                Some(checks) => std::borrow::Cow::Owned(crate::approvals::ReadPolicy {
-                    project_checks: Some(checks.clone()),
-                    ..self.policy.clone()
-                }),
-                None => std::borrow::Cow::Borrowed(&self.policy),
-            };
+            let policy = self.effective_policy(state.confirmed_checks.as_ref());
             let slot = state
                 .reviews
                 .entry(req.request_id.clone())
@@ -678,8 +698,9 @@ struct RegistryApprovals {
 
 impl ApprovalHandler for RegistryApprovals {
     fn session_grant_applies(&self, req: &ApprovalRequest) -> bool {
+        let confirmed = self.turn.lock().confirmed_checks.clone();
         self.turn
-            .policy
+            .effective_policy(confirmed.as_ref())
             .session_grant_applies(self.turn.cwd.as_deref(), req)
     }
 
@@ -1023,10 +1044,12 @@ impl ActiveTurnRegistry {
             .unwrap_or_default();
         let turn_id = uuid::Uuid::now_v7().to_string();
 
+        let sandbox = Arc::new(crate::sandbox::TurnSandboxController::new());
         let turn = Arc::new(LiveTurn {
             decisions,
             cwd: spec.cwd.clone(),
             policy: spec.approval_policy.clone(),
+            sandbox: sandbox.clone(),
             turn_id: turn_id.clone(),
             workflow_id: spec.workflow_id.clone(),
             project_id,
@@ -1062,6 +1085,7 @@ impl ActiveTurnRegistry {
         let mut exec = TurnExecutionContext::new(Arc::new(sink))
             .with_control(control)
             .with_person_wait(clock.clone())
+            .with_sandbox_controller(sandbox)
             // The registry's own bound fires first so the resolution is recorded.
             .with_approval_timeout(timeout + Duration::from_secs(2));
         if interactive {

@@ -251,6 +251,12 @@ pub struct Capabilities {
     /// steps). A driver that reports `false` fails a turn-budgeted turn closed before any effect.
     #[serde(default)]
     pub enforces_max_turns: bool,
+    /// The driver wraps every agent shell command it runs in Tamma's verified OS sandbox when
+    /// one is active for the turn (`CLAUDE_CODE_SHELL_PREFIX` for Claude Code `stream_json`).
+    /// Drivers that report `false` (Codex, ACP without client terminal, etc.) keep
+    /// `sandbox_verified = false` (strict fail-closed).
+    #[serde(default)]
+    pub supports_command_sandbox: bool,
     /// Human-readable notes (version gates, unsupported reasons).
     #[serde(default)]
     pub notes: Vec<String>,
@@ -274,6 +280,7 @@ impl Capabilities {
             enforces_tool_allowlist: false,
             tool_allowlist_empty_only: false,
             enforces_max_turns: false,
+            supports_command_sandbox: false,
             notes: Vec::new(),
         }
     }
@@ -1274,6 +1281,8 @@ pub struct TurnExecutionContext {
     pub approval_timeout: Duration,
     /// The turn's time waiting for a person, which its time limit leaves out (capped).
     person_wait: Arc<PersonWaitClock>,
+    /// Per-turn verified OS sandbox controller shared with the approval evaluator.
+    sandbox: Arc<crate::sandbox::TurnSandboxController>,
 }
 
 impl Debug for TurnExecutionContext {
@@ -1348,6 +1357,7 @@ impl TurnExecutionContext {
             durable_steer: None,
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
             person_wait: Arc::default(),
+            sandbox: Arc::default(),
         }
     }
 
@@ -1439,6 +1449,26 @@ impl TurnExecutionContext {
             .min(MAX_PERSON_WAIT_CREDIT);
         now.saturating_duration_since(started)
             .saturating_sub(credit)
+    }
+
+    /// Shares a per-turn OS sandbox controller with the approval handler.
+    pub fn with_sandbox_controller(
+        mut self,
+        controller: Arc<crate::sandbox::TurnSandboxController>,
+    ) -> Self {
+        self.sandbox = controller;
+        self
+    }
+
+    /// The per-turn OS command sandbox controller shared between `ProviderHub`, the driver,
+    /// and the approval evaluator.
+    pub fn sandbox_controller(&self) -> &Arc<crate::sandbox::TurnSandboxController> {
+        &self.sandbox
+    }
+
+    /// Whether a verified `Confined` OS sandbox wrapper is actively mounted for this dispatch.
+    pub fn sandbox_verified(&self) -> bool {
+        self.sandbox.is_verified()
     }
 }
 
