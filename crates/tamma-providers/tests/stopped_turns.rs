@@ -1,0 +1,108 @@
+//! Only Tamma's own stop makes a turn `cancelled`: a tool that ends its turn as cancelled on
+//! its own is a failed turn, both straight from the hub and through the turn registry.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+use tamma_providers::clock::SystemClock;
+use tamma_providers::driver::{
+    CollectingSink, ErrorKind, ProviderError, TurnControl, TurnExecutionContext,
+};
+use tamma_providers::drivers::ScriptedFactory;
+use tamma_providers::turns::ActiveTurnRegistry;
+use tamma_providers::{AmbientEnv, HubConfig, ProviderHub};
+
+fn spec<T: serde::de::DeserializeOwned>(v: Value) -> T {
+    serde_json::from_value(v).unwrap()
+}
+
+fn rig() -> (tempfile::TempDir, Arc<ScriptedFactory>, Arc<ProviderHub>) {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = ScriptedFactory::new();
+    let mut config = HubConfig::new(dir.path().join("providers"));
+    config.factory = factory.clone();
+    config.clock = Arc::new(SystemClock);
+    config.ambient = AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]);
+    let hub = Arc::new(
+        ProviderHub::open(
+            config,
+            Arc::new(|_| {}),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
+    hub.register(spec(json!({
+        "instance_id": "a", "driver": "claude", "account": "a@example.com",
+        "account_home": "isolated", "display_name": "Tool", "models": ["m"],
+    })))
+    .unwrap();
+    hub.set_chain(spec(json!({"chain": {
+        "id": "coding", "scope": {"role": "coder"},
+        "entries": [{"instance_id": "a", "model": "m"}],
+    }})))
+    .unwrap();
+    (dir, factory, hub)
+}
+
+fn turn() -> tamma_providers::hub::TurnSpec {
+    spec(json!({"workflow_id": "wf-1", "role": "coder", "input": "work"}))
+}
+
+fn error_kind(v: &Value) -> &str {
+    v["error"]["kind"].as_str().unwrap_or_default()
+}
+
+/// Tamma's stop, in either result shape.
+fn cancelled(v: &Value) -> bool {
+    v["status"] == "cancelled" || error_kind(v) == "cancelled"
+}
+
+fn tool_cancelled_on_its_own() -> ProviderError {
+    ProviderError::new(
+        ErrorKind::Cancelled,
+        "the tool reported the turn as cancelled",
+    )
+}
+
+#[test]
+fn a_tool_that_cancels_its_own_turn_fails_it_through_the_hub() {
+    let (_dir, factory, hub) = rig();
+    factory
+        .account("a")
+        .fail_next_turn(tool_cancelled_on_its_own());
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    let v = hub.run_turn_streaming(turn(), &exec).unwrap();
+    assert_eq!(v["status"], "failed", "{v}");
+    assert!(!cancelled(&v), "{v}");
+}
+
+#[test]
+fn a_tool_that_cancels_its_own_turn_fails_it_through_the_registry() {
+    let (_dir, factory, hub) = rig();
+    factory
+        .account("a")
+        .fail_next_turn(tool_cancelled_on_its_own());
+    let turns = ActiveTurnRegistry::new(Arc::new(|_| {}));
+    let v = turns.run_owned(&hub, turn(), None, None).unwrap();
+    assert_eq!(v["status"], "failed", "{v}");
+    assert!(!cancelled(&v), "{v}");
+}
+
+#[test]
+fn a_turn_tamma_stopped_stays_cancelled_through_the_hub_and_the_registry() {
+    let (_dir, _factory, hub) = rig();
+    let stopped = || {
+        let control = TurnControl::new();
+        control.cancel();
+        TurnExecutionContext::new(Arc::new(CollectingSink::new())).with_control(control)
+    };
+    let v = hub.run_turn_streaming(turn(), &stopped()).unwrap();
+    assert!(cancelled(&v), "{v}");
+
+    let turns = ActiveTurnRegistry::new(Arc::new(|_| {}));
+    let v = turns
+        .run_owned(&hub, turn(), None, Some(Arc::new(stopped())))
+        .unwrap();
+    assert!(cancelled(&v), "{v}");
+}
