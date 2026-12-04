@@ -3606,6 +3606,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tamma-sandbox"
+version = "0.1.36"
+dependencies = [
+ "getrandom 0.2.17",
+ "hex",
+ "nix 0.28.0",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "tamma-saqr"
 version = "0.1.36"
 dependencies = [
