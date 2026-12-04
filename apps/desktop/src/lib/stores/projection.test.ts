@@ -67,6 +67,14 @@ describe("live projection", () => {
     expect(s.dcb.length).toBe(MAX_DCB_LOG);
   });
 
+  it("marks a project completed from either spelling of its id", () => {
+    const s = live();
+    applyStoredEvents(s, [ev("PROJECT.COMPLETION.FLAGGED", { project_id: "p1", completed: true }, "1")], false, []);
+    expect(s.projects.find((p) => p.id === "p1")?.completed).toBe(true);
+    applyStoredEvents(s, [ev("PROJECT.COMPLETION.FLAGGED", { project_id: "p1", projectId: "p1", completed: false }, "2")], false, []);
+    expect(s.projects.find((p) => p.id === "p1")?.completed).toBe(false);
+  });
+
   it("ignores malformed payloads instead of guessing", () => {
     const s = live();
     applyStoredEvents(s, [ev("POLICY.AUTONOMY.CHANGED", { value: 12 }), ev("POLICY.AUTONOMY.CHANGED", { value: "90" }), ev("PROJECT.COMPLETION.FLAGGED", { projectId: 3 })], false, []);
