@@ -827,8 +827,9 @@ mod tests {
     fn shipped_catalog_is_exhaustive_and_clean() {
         let cat = shipped_catalog();
         assert_eq!(cat.catalog_version, 2);
-        // 283: 279 plus deps.share (10), deps.install.locked (50), deps.install.scripts (85), deps.change (85).
-        assert_eq!(cat.descriptors.len(), 283);
+        // 286: 282 (dial 75 + #350 + #362) plus deps.share (10), deps.install.locked (50),
+        // deps.install.scripts (85), and deps.change (85).
+        assert_eq!(cat.descriptors.len(), 286);
         assert_eq!(validate_catalog(cat), Vec::<Violation>::new());
         for a in tamma_decide::env_floor::EnvAction::ALL {
             assert!(cat.get(a.action_key()).is_some(), "{a:?}");

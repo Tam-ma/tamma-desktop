@@ -502,22 +502,36 @@ pub(crate) fn create_task(
     get_task(conn, &task_id)?.ok_or_else(|| WorkflowError::internal("task vanished"))
 }
 
-/// A task's subject as an event carries it. Requirements content stays on this computer:
-/// the open points of a requirements card go by id only (the card reads them from the task
-/// inbox).
+/// A task's subject as an event carries it. Requirements content and diff-settle free text
+/// (raw reviewer issues and model reasons) stay on this computer: the card reads them from the
+/// local task inbox, while `LAWH.DECISION.PUBLISHED` carries closed-code metadata only.
 fn event_subject(subject: &Value) -> Value {
-    if subject["kind"] != "requirements" {
-        return subject.clone();
-    }
-    let mut out = subject.clone();
-    if let Some(questions) = out["questions"].as_array_mut() {
-        for q in questions {
-            if let Some(o) = q.as_object_mut() {
-                o.remove("question");
+    if subject["kind"] == "requirements" {
+        let mut out = subject.clone();
+        if let Some(questions) = out["questions"].as_array_mut() {
+            for q in questions {
+                if let Some(o) = q.as_object_mut() {
+                    o.remove("question");
+                }
             }
         }
+        return out;
     }
-    out
+    if subject["kind"] == "stage" && subject.get("settle").is_some() {
+        let mut out = subject.clone();
+        if let Some(obj) = out.as_object_mut() {
+            let count = obj
+                .remove("issues")
+                .and_then(|v| v.as_array().map(Vec::len))
+                .unwrap_or(0);
+            obj.insert("issue_count".into(), json!(count));
+            if let Some(settle) = obj.get_mut("settle").and_then(Value::as_object_mut) {
+                settle.remove("reason");
+            }
+        }
+        return out;
+    }
+    subject.clone()
 }
 
 /// Cancels the pending task of one bookmark, if any (its question no longer needs an answer).
