@@ -1144,11 +1144,21 @@ pub struct CommandOutcome {
     pub timed_out: bool,
     /// Last bytes of combined stdout/stderr (bounded).
     pub output_tail: String,
+    /// Full combined stdout/stderr captured in memory (up to a generous cap) when the output
+    /// exceeded [`TAIL_BYTES`], used locally for failure parsing and full-output files; never
+    /// serialized into workflow state or events.
+    #[serde(skip)]
+    pub full_output: Option<String>,
 }
 
 impl CommandOutcome {
     pub fn passed(&self) -> bool {
         self.exit_code == Some(0) && !self.timed_out
+    }
+
+    /// The fullest captured stdout/stderr text available for this command.
+    pub fn full_text(&self) -> &str {
+        self.full_output.as_deref().unwrap_or(&self.output_tail)
     }
 }
 
@@ -1176,14 +1186,54 @@ impl ProcessRunner {
     }
 }
 
-/// The end of a command's output kept for reading: enough for a runner's per-test lines and
-/// its summary, so failing tests can be named. Prompts cut their own, shorter tails.
+/// The end of a command's output kept in `output_tail` for serialized state: enough for a
+/// runner's summary. Full output is captured separately up to [`MAX_CAPTURE_STREAM_BYTES`]
+/// per stream so local failure summaries and full-output files never lose early failures.
 const TAIL_BYTES: usize = 64 * 1024;
 const READ_CHUNK: usize = 8 * 1024;
+/// Maximum bytes retained per stream (stdout or stderr) before switching to head + tail retention.
+const MAX_CAPTURE_STREAM_BYTES: usize = 2 * 1024 * 1024;
+const CAPTURE_HEAD_BYTES: usize = 512 * 1024;
+const CAPTURE_TAIL_BYTES: usize = MAX_CAPTURE_STREAM_BYTES - CAPTURE_HEAD_BYTES;
 
 fn tail(bytes: &[u8]) -> String {
     let start = bytes.len().saturating_sub(TAIL_BYTES);
     String::from_utf8_lossy(&bytes[start..]).into_owned()
+}
+
+fn read_bounded_stream(mut r: impl Read) -> Vec<u8> {
+    let mut head = Vec::new();
+    let mut tail_buf: Option<Vec<u8>> = None;
+    let mut chunk = [0; READ_CHUNK];
+    while let Ok(n) = r.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        let slice = &chunk[..n];
+        if let Some(tb) = tail_buf.as_mut() {
+            tb.extend_from_slice(slice);
+            let excess = tb.len().saturating_sub(CAPTURE_TAIL_BYTES);
+            if excess > 0 {
+                tb.drain(..excess);
+            }
+        } else {
+            head.extend_from_slice(slice);
+            if head.len() > MAX_CAPTURE_STREAM_BYTES {
+                let overflow = head.split_off(CAPTURE_HEAD_BYTES);
+                let mut tb = overflow;
+                let excess = tb.len().saturating_sub(CAPTURE_TAIL_BYTES);
+                if excess > 0 {
+                    tb.drain(..excess);
+                }
+                tail_buf = Some(tb);
+            }
+        }
+    }
+    if let Some(tb) = tail_buf {
+        head.extend_from_slice(b"\n...[middle output omitted due to capture size cap]...\n");
+        head.extend_from_slice(&tb);
+    }
+    head
 }
 
 impl CommandRunner for ProcessRunner {
@@ -1299,6 +1349,7 @@ impl ProcessRunner {
                 exit_code: None,
                 timed_out: false,
                 output_tail: "empty command".into(),
+                full_output: None,
             };
         };
         // The program comes from a sanitized system path, never the project or a worktree.
@@ -1313,6 +1364,7 @@ impl ProcessRunner {
                     exit_code: None,
                     timed_out: false,
                     output_tail: e,
+                    full_output: None,
                 }
             }
         };
@@ -1352,6 +1404,7 @@ impl ProcessRunner {
                 exit_code: None,
                 timed_out: false,
                 output_tail: format!("refused: cannot close unattended setup: {e}"),
+                full_output: None,
             };
         }
         let child = cmd.spawn();
@@ -1362,6 +1415,7 @@ impl ProcessRunner {
                     exit_code: None,
                     timed_out: false,
                     output_tail: format!("spawn failed: {e}"),
+                    full_output: None,
                 }
             }
         };
@@ -1378,20 +1432,7 @@ impl ProcessRunner {
         ]
         .into_iter()
         .flatten()
-        .map(|mut r| {
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let mut chunk = [0; READ_CHUNK];
-                while let Ok(n) = r.read(&mut chunk) {
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                    buf.drain(..buf.len().saturating_sub(TAIL_BYTES));
-                }
-                buf
-            })
-        })
+        .map(|r| std::thread::spawn(move || read_bounded_stream(r)))
         .collect();
         let deadline = Instant::now() + timeout;
         let (exit_code, mut timed_out) = loop {
@@ -1420,10 +1461,13 @@ impl ProcessRunner {
                 timed_out = true;
             }
         }
+        let full_output =
+            (combined.len() > TAIL_BYTES).then(|| String::from_utf8_lossy(&combined).into_owned());
         CommandOutcome {
             exit_code,
             timed_out,
             output_tail: tail(&combined),
+            full_output,
         }
     }
 }
@@ -1462,6 +1506,7 @@ impl CommandRunner for ScriptedRunner {
             } else {
                 "test result: FAILED. 0 passed; 1 failed".into()
             },
+            full_output: None,
         }
     }
 }
@@ -2079,5 +2124,43 @@ mod tests {
         // Named, a program only in such a folder on the path is refused, not reported missing.
         assert!(resolve_program("tool", &other, &open.display().to_string())
             .is_err_and(|e| e.starts_with("refused") && e.contains("anyone can write")));
+    }
+
+    #[test]
+    fn bounded_stream_preserves_full_output_below_cap_and_head_plus_tail_above_cap() {
+        let medium = format!(
+            "HEAD_EARLY_FAIL\n{}TAIL_SUMMARY\n",
+            "passing line padding\n".repeat(4_000)
+        );
+        assert!(medium.len() > TAIL_BYTES);
+        let captured = read_bounded_stream(medium.as_bytes());
+        assert_eq!(captured, medium.as_bytes());
+
+        let outcome = CommandOutcome {
+            exit_code: Some(1),
+            timed_out: false,
+            output_tail: tail(&captured),
+            full_output: Some(String::from_utf8(captured).unwrap()),
+        };
+        assert!(outcome.output_tail.len() <= TAIL_BYTES);
+        assert!(!outcome.output_tail.contains("HEAD_EARLY_FAIL"));
+        assert!(outcome.full_text().contains("HEAD_EARLY_FAIL"));
+        assert!(outcome.full_text().contains("TAIL_SUMMARY"));
+        // full_output is never serialized into workflow JSON.
+        let serialized = serde_json::to_string(&outcome).unwrap();
+        assert!(!serialized.contains("full_output"));
+        assert!(!serialized.contains("HEAD_EARLY_FAIL"));
+
+        // Runaway stream above MAX_CAPTURE_STREAM_BYTES retains head + marker + tail.
+        let mut huge = Vec::with_capacity(MAX_CAPTURE_STREAM_BYTES + 1024 * 1024);
+        huge.extend_from_slice(b"HUGE_HEAD_MARKER\n");
+        huge.resize(MAX_CAPTURE_STREAM_BYTES + 512 * 1024, b'x');
+        huge.extend_from_slice(b"\nHUGE_TAIL_MARKER\n");
+        let capped = read_bounded_stream(huge.as_slice());
+        let text = String::from_utf8(capped).unwrap();
+        assert!(text.contains("HUGE_HEAD_MARKER"));
+        assert!(text.contains("HUGE_TAIL_MARKER"));
+        assert!(text.contains("middle output omitted"));
+        assert!(text.len() <= MAX_CAPTURE_STREAM_BYTES + 128);
     }
 }

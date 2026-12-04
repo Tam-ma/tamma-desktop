@@ -15,7 +15,7 @@ use crate::requirements::stages::sha256_hex;
 /// stay `None` when none matches. Node's summary is read last, so it never outranks another
 /// runner's.
 pub fn parse_counts(outcome: &CommandOutcome) -> RunCounts {
-    let text = &outcome.output_tail;
+    let text = outcome.full_text();
     let mut counts = RunCounts {
         passed: outcome.passed(),
         total: None,
@@ -353,7 +353,7 @@ fn number_in_parens(line: &str) -> Option<u32> {
 /// Empty when it names none; compare the size with the run's failed count to know the list
 /// is complete.
 pub fn failing_tests(outcome: &CommandOutcome) -> BTreeSet<String> {
-    let text = &outcome.output_tail;
+    let text = outcome.full_text();
     if let Summary::Node(summary) = summary_of(text) {
         return node_failing(text, &summary);
     }
@@ -835,6 +835,7 @@ mod tests {
             exit_code: Some(code),
             timed_out: false,
             output_tail: text.into(),
+            full_output: None,
         }
     }
 

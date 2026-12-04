@@ -17,8 +17,10 @@ use serde_json::{json, Value};
 use super::receipt::{DocKind, DocSummary, Status, StepReceipt};
 use super::stages::{self, DevTurn, PromptInputs};
 use super::store::{self, phase, status, DevRunRow, Facts, LocalDoc, NewRun};
-use super::trusted;
-use super::{coding, debug, DevAdvance, DevBackend, DevDecision, Kind, LocalBackend, StartSpec};
+use super::{
+    coding, debug, test_report, trusted, DevAdvance, DevBackend, DevDecision, Kind, LocalBackend,
+    StartSpec,
+};
 use crate::docs::parse;
 use crate::engine::load_workflow;
 use crate::error::{Result, WorkflowError};
@@ -31,8 +33,6 @@ use crate::service::{lock, new_id, receipt_lookup, receipt_store, Workflows};
 
 /// Longest answer or note kept (characters).
 const MAX_ANSWER_CHARS: usize = 8_000;
-/// Longest test output kept for prompts and hand-offs (bytes, cut on a character boundary).
-const MAX_OUTPUT: usize = 8 * 1024;
 /// Who answers a coding run's `needs_debug` wait: Desktop, from the debug run it started.
 pub(crate) const HANDOFF: &str = "debug_handoff";
 /// A hand-off whose coding run no longer waits for it.
@@ -265,17 +265,6 @@ fn head(text: &str, max: usize) -> String {
         "{}\n…[the rest of the diff is cut; run git diff to see it]",
         &text[..end]
     )
-}
-
-fn tail(text: &str) -> String {
-    if text.len() <= MAX_OUTPUT {
-        return text.to_owned();
-    }
-    let mut start = text.len() - MAX_OUTPUT;
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    text[start..].to_owned()
 }
 
 /// Whether the work run a dev run works for was cancelled (a failed work run can be resumed,
@@ -1594,7 +1583,7 @@ impl Workflows {
                 }
                 let output = after
                     .as_ref()
-                    .map(|o| o.output_tail.as_str())
+                    .map(crate::ports::CommandOutcome::full_text)
                     .unwrap_or_default();
                 let output_names_red_file =
                     marked_files.iter().any(|p| output.contains(p.as_str()));
@@ -1634,7 +1623,11 @@ impl Workflows {
                 facts.tests_written = rc.tests_written;
                 facts.tests_failed = rc.tests_failed;
                 if let Some(out) = after {
-                    let report = tail(&out.output_tail);
+                    let report = test_report::build_and_save(
+                        root,
+                        &test_report::test_output_filename(stage),
+                        out.full_text(),
+                    );
                     facts.last_test_output = Some(report.clone());
                     if !report.trim().is_empty() {
                         docs.retain(|(k, _)| *k != DocKind::TestReport);
@@ -1649,7 +1642,13 @@ impl Workflows {
                     .is_some_and(crate::ports::CommandOutcome::passed);
                 let output = run
                     .as_ref()
-                    .map(|o| tail(&o.output_tail))
+                    .map(|o| {
+                        test_report::build_and_save(
+                            root,
+                            &test_report::test_output_filename(stage),
+                            o.full_text(),
+                        )
+                    })
                     .unwrap_or_default();
                 facts.last_test_output = Some(output.clone());
                 facts.tests_passed = Some(passed);
@@ -1669,10 +1668,15 @@ impl Workflows {
                         stages::set_check(receipt, facts, stage, "tests", passed, &output);
                         if let Some(lint) = self.run_tests(root, facts.lint_command.as_ref()) {
                             let ok = lint.passed();
-                            facts.last_lint_output = Some(tail(&lint.output_tail));
+                            let lint_report = test_report::build_and_save(
+                                root,
+                                &test_report::lint_output_filename(stage),
+                                lint.full_text(),
+                            );
+                            facts.last_lint_output = Some(lint_report);
                             facts.lint_passed = Some(ok);
                             receipt.lint_passed = Some(ok);
-                            stages::set_check(receipt, facts, stage, "lint", ok, &lint.output_tail);
+                            stages::set_check(receipt, facts, stage, "lint", ok, lint.full_text());
                         }
                         if !output.trim().is_empty() {
                             docs.retain(|(k, _)| *k != DocKind::TestReport);
@@ -1707,7 +1711,11 @@ impl Workflows {
             receipt.status = Status::Blocked;
         }
         if let Some(o) = &run {
-            facts.last_test_output = Some(tail(&o.output_tail));
+            facts.last_test_output = Some(test_report::build_and_save(
+                root,
+                &test_report::test_output_filename(stage),
+                o.full_text(),
+            ));
         }
         let base = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
         let diff = git
@@ -1721,7 +1729,11 @@ impl Workflows {
             }
         } else {
             if let Some(lint) = self.run_tests(root, facts.lint_command.as_ref()) {
-                facts.last_lint_output = Some(tail(&lint.output_tail));
+                facts.last_lint_output = Some(test_report::build_and_save(
+                    root,
+                    &test_report::lint_output_filename(stage),
+                    lint.full_text(),
+                ));
                 receipt.lint_passed = Some(lint.passed());
             }
             let d = receipt.debug.get_or_insert_with(Default::default);
