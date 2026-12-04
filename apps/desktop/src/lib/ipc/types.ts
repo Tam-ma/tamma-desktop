@@ -503,6 +503,12 @@ export interface WorkflowRunState {
   reason?: string;
   /** Waiting for an account's usage to reset (every account for the step is out). */
   waitingForLimits?: { accounts: string[]; accountIds?: string[]; resumesAt: number | null; canAutoCheck?: boolean };
+  /**
+   * Waiting only on its own coding (or debug) run, which works on its own: busy, not waiting
+   * on you. The step is the one it was on when the run started waiting (the coding run's own
+   * card follows it).
+   */
+  codingWait?: { kind: string; step: string | null };
   updatedAt: number;
 }
 

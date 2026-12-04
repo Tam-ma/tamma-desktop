@@ -2174,3 +2174,88 @@ fn a_step_stopped_after_its_work_run_ended_is_not_run_again() {
     assert_eq!(design_prompts(&f.agent).len(), 1);
     assert_eq!(get(&wf, &id)["status"], "cancelled");
 }
+
+// ---------------------------------------------------------------------------------------
+// What a work run waits on while its coding run works: the coding run, not the person.
+
+fn wait_view(wf: &Workflows, work: &str) -> Value {
+    let s = wf.workflow_status(json!({"workflow_id": work})).unwrap();
+    let listed = wf.workflow_list(json!({})).unwrap()["workflows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workflow_id"] == work)
+        .cloned()
+        .unwrap();
+    // `workflow.list` (and so the `tamma_workflow_status` tool) says the same.
+    assert_eq!(listed["waiting_on"], s["waiting_on"], "{listed}");
+    assert_eq!(listed["coding"], s["coding"], "{listed}");
+    json!({"status": s["status"], "waiting_on": s["waiting_on"], "coding": s["coding"], "pending_tasks": s["pending_tasks"]})
+}
+
+#[test]
+fn a_work_run_busy_coding_says_so_and_a_pending_approval_says_it_waits_on_the_person() {
+    let f = fx();
+    let wf = Arc::new(f.open());
+    // Coding runs are driven in the background, as in the daemon.
+    wf.set_kicker(Arc::new(|_: String| {}));
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    f.agent.hold(coding::RED);
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let run = run_of(&wf, "coding");
+    let run_id = run["run_id"].as_str().unwrap().to_owned();
+
+    // The work run's status stays `waiting` (its gate is the coding run), and says what on.
+    let v = wait_view(&wf, &work);
+    assert_eq!(v["status"], "waiting", "{v}");
+    assert_eq!(v["waiting_on"], "coding", "{v}");
+    assert_eq!(v["pending_tasks"], json!([]), "{v}");
+    let waiting = f.h.events_of("WORKFLOW.RUN.WAITING");
+    let event = waiting.last().unwrap();
+    assert_eq!(event["gate"], "devrun", "{event}");
+    assert_eq!(event["waiting_on"], "coding", "{event}");
+    assert_eq!(event["coding"]["kind"], "coding", "{event}");
+    assert!(event["coding"]["step"].is_string(), "{event}");
+
+    let driver = {
+        let (wf, id) = (wf.clone(), run_id.clone());
+        std::thread::spawn(move || wf.devrun_drive(&id))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !f.agent.holding() {
+        assert!(std::time::Instant::now() < deadline, "red never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Busy on red: running, nothing asked of the person.
+    let v = wait_view(&wf, &work);
+    assert_eq!(v["waiting_on"], "coding", "{v}");
+    assert_eq!(v["coding"]["run_id"], run_id.as_str(), "{v}");
+    assert_eq!(v["coding"]["kind"], "coding", "{v}");
+    assert_eq!(v["coding"]["step"], coding::RED, "{v}");
+    assert_eq!(v["coding"]["running"], true, "{v}");
+    assert_eq!(v["coding"]["waiting_for_person"], false, "{v}");
+    assert_eq!(v["coding"]["pending_approvals"], 0, "{v}");
+
+    // The red turn asks a person to approve a tool call: now the run waits on the person.
+    f.agent.set_pending_approvals(1);
+    let v = wait_view(&wf, &work);
+    assert_eq!(v["status"], "waiting", "{v}");
+    assert_eq!(v["waiting_on"], "person", "{v}");
+    assert_eq!(v["coding"]["step"], coding::RED, "{v}");
+    assert_eq!(v["coding"]["running"], false, "{v}");
+    assert_eq!(v["coding"]["pending_approvals"], 1, "{v}");
+
+    // Answered: coding again; then the run finishes and nothing is reported for it.
+    f.agent.set_pending_approvals(0);
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "coding");
+    f.agent.release();
+    assert_eq!(driver.join().unwrap().unwrap(), "completed");
+    let v = wait_view(&wf, &work);
+    assert_eq!(v["coding"], Value::Null, "{v}");
+    assert_eq!(v["waiting_on"], Value::Null, "{v}");
+    // The events and the status carry ids, steps and counts only.
+    assert_no_leaks(&f.h, &[SECRET_TASK]);
+}

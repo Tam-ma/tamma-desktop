@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use common::{git, Harness};
 use serde_json::{json, Value};
 use tamma_workflows::ports::{
-    ChatModel, ChatReply, ChatRequest, EffectRequest, Forge, ImplementPhase, PortError,
+    ChatModel, ChatReply, ChatRequest, EffectRequest, Forge, ImplementPhase, PortError, ToolCall,
 };
 use tamma_workflows::test_command::{card_owner, TestCommandState};
 use tamma_workflows::{WorkflowEvent, Workflows};
@@ -44,13 +44,19 @@ impl Forge for LocalMergeForge {
     }
 }
 
-/// Tamma's chat model, claiming every item and plan task is done.
-#[derive(Debug)]
-struct ClaimsDone;
+/// Tamma's chat model, claiming every item and plan task is done. A chat turn gets the next
+/// queued reply, if any.
+#[derive(Debug, Default)]
+struct ClaimsDone {
+    queued: Mutex<Vec<ChatReply>>,
+}
 
 impl ChatModel for ClaimsDone {
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
         let Some((_, raw)) = req.prompt.split_once("Evidence:\n") else {
+            if let Some(next) = self.queued.lock().unwrap().pop() {
+                return Ok(next);
+            }
             return Ok(ChatReply {
                 text: "Noted.".into(),
                 tool_calls: vec![],
@@ -112,9 +118,13 @@ impl Project {
 }
 
 fn open(h: &Harness, project: &Arc<Project>) -> Workflows {
+    open_with_chat(h, project, Arc::default())
+}
+
+fn open_with_chat(h: &Harness, project: &Arc<Project>, chat: Arc<ClaimsDone>) -> Workflows {
     let mut cfg = h.config();
     cfg.ports.forge = Arc::new(LocalMergeForge);
-    cfg.ports.chat = Arc::new(ClaimsDone);
+    cfg.ports.chat = chat;
     let events = h.events.clone();
     let wf = common::open_after_tutorial(
         cfg,
@@ -548,4 +558,64 @@ fn with_nobody_to_answer_a_run_ends_not_done_without_a_card() {
     assert!(cards(&wf).is_empty());
     let not_done = h.events_of("WORKFLOW.RUN.NOT_DONE");
     assert_eq!(not_done[0]["failed_checks"], json!(["test_command"]));
+}
+
+#[test]
+fn a_test_command_tamma_proposes_only_fills_in_the_card_for_the_person() {
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new();
+    let chat = Arc::new(ClaimsDone::default());
+    let wf = open_with_chat(&h, &project, chat.clone());
+    let folder = repo.clone();
+    wf.set_project_folder(Arc::new(move |_| Ok(Some(folder.clone()))));
+    // Tamma proposes both checks inside `input`, as a model copying an earlier proposal does.
+    chat.queued.lock().unwrap().push(ChatReply {
+        text: "Starting.".into(),
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-1", "brief": "Fix pageCount.",
+                "input": {"test_command": ["node", "--test"], "lint_command": ["npm", "run", "lint"]}}),
+        }],
+        provider_instance_id: Some("tamma-chat".into()),
+        output_tokens: 5,
+    });
+    let r = wf
+        .orc_chat(
+            json!({"text": "Fix pageCount.", "project_id": "shop"}),
+            "local:test",
+        )
+        .unwrap();
+    let proposed = &r["tool_results"][0];
+    assert_eq!(proposed["status"], "approval_required", "{r}");
+    let started = wf
+        .orc_approve_start(
+            json!({"proposal_id": proposed["proposal_id"], "project_id": "shop"}),
+            PERSON,
+        )
+        .unwrap();
+    let id = started["workflow_id"].as_str().unwrap().to_owned();
+    wf.drive(&id).unwrap();
+    // Approving the start confirmed no test command: the run waits on the card, which offers
+    // the proposed command first, for the person to confirm or change.
+    let s = status(&wf, &id);
+    assert_eq!(s["status"], "waiting", "{s}");
+    assert_eq!(s["waiting_on"], "person", "{s}");
+    let task = card(&wf);
+    assert_eq!(task["subject"]["candidates"][0], json!(["node", "--test"]));
+    assert!(project.stored().is_empty(), "nothing answered the card");
+    // Only the person's answer goes on.
+    let r = answer(&wf, "accept", json!({"feedback": "node --test"}));
+    assert_eq!(r["test_command"]["answer"], "confirmed");
+    assert_eq!(
+        project.stored(),
+        vec![Some(vec!["node".to_owned(), "--test".to_owned()])]
+    );
+    // The card's events carry ids and counts only (the start proposal itself is shown to the
+    // person whole, as before).
+    for e in h.events.lock().unwrap().iter() {
+        if e.event_type.starts_with("TEST_COMMAND.") || e.event_type.starts_with("WORKFLOW.") {
+            let raw = serde_json::to_string(&e.payload).unwrap();
+            assert!(!raw.contains("--test"), "{}: {raw}", e.event_type);
+        }
+    }
 }

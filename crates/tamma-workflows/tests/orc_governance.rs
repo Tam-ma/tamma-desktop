@@ -439,6 +439,120 @@ fn a_start_that_echoes_the_proposal_input_still_starts() {
 }
 
 #[test]
+fn a_start_input_key_tamma_cannot_take_is_refused_by_name_not_dropped() {
+    let h = Harness::new();
+    let wf = h.open();
+    let start = |input: serde_json::Value| ToolCall {
+        tool: "workflow.start".into(),
+        args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-7", "input": input}),
+    };
+    h.chat.push(ChatReply {
+        text: "Starting.".into(),
+        tool_calls: vec![
+            start(
+                json!({"original_request": "x", "build_command": ["make"], "test_runner": "jest"}),
+            ),
+            start(json!("cargo test")),
+            ToolCall {
+                tool: "workflow.start".into(),
+                args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-7",
+                    "test_command": ["cargo", "test"], "input": {"test_command": ["npm", "test"]}}),
+            },
+        ],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+    });
+    let r = wf
+        .orc_chat(
+            json!({"text": "Triage ISSUE-7 please", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    let results = r["tool_results"].as_array().unwrap();
+    for t in results {
+        assert_eq!(t["status"], "failed", "{t}");
+    }
+    // Named back to the Orchestrator, with the keys it may use.
+    let reason = results[0]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("input.build_command, input.test_runner"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("inside `input`: original_request, test_command, lint_command"),
+        "{reason}"
+    );
+    assert_eq!(
+        results[0]["refused_args"],
+        json!(["input.build_command", "input.test_runner"])
+    );
+    // An `input` that is not an object is refused whole.
+    assert_eq!(
+        results[1]["refused_args"],
+        json!(["input"]),
+        "{}",
+        results[1]
+    );
+    // A test command given both ways, differently: neither is dropped in silence.
+    assert_eq!(
+        results[2]["refused_args"],
+        json!(["input.test_command"]),
+        "{}",
+        results[2]
+    );
+    let failed = h.events_of("ORC.TOOL.FAILED");
+    assert!(failed
+        .iter()
+        .any(|e| e["refusedArgs"] == json!(["input.build_command", "input.test_runner"])));
+    assert!(
+        !failed.iter().any(|e| e.to_string().contains("jest")),
+        "keys only, never values"
+    );
+    assert!(wf.workflow_list(json!({})).unwrap()["workflows"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn a_proposed_test_command_in_input_is_kept_as_a_suggestion_for_the_person() {
+    let h = Harness::new();
+    let wf = h.open();
+    h.chat.push(ChatReply {
+        text: "Starting with checks.".into(),
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-9", "input": {
+                "test_command": ["cargo", "test"], "lint_command": ["cargo", "clippy"]}}),
+        }],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+    });
+    let r = wf
+        .orc_chat(
+            json!({"text": "Triage ISSUE-9 with checks", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    // Neither command is confirmed anywhere: the start goes to the person as a proposal that
+    // shows both, and the test command is not dropped.
+    let proposed = &r["tool_results"][0];
+    assert_eq!(proposed["status"], "approval_required", "{r}");
+    assert_eq!(
+        proposed["proposal"]["test_command"],
+        json!(["cargo", "test"])
+    );
+    assert_eq!(
+        proposed["proposal"]["input"]["lint_command"],
+        json!(["cargo", "clippy"])
+    );
+    assert!(
+        proposed["proposal"]["input"].get("test_command").is_none(),
+        "{r}"
+    );
+}
+
+#[test]
 fn dial_bounds_floor_at_100_and_document_overrides() {
     let h = Harness::new();
     let wf = h.open();

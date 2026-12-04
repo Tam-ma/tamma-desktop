@@ -565,6 +565,17 @@ impl crate::devruns::stages::DevAgent for HubAgent {
             .cancel_sub_thread(workflow_id, &format!("{workflow_id}:{}", kind.as_str()));
     }
 
+    fn pending_approvals(&self, workflow_id: &str) -> usize {
+        self.turns.list()["turns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|t| t["workflow_id"] == workflow_id && t["status"] == "running")
+            .filter_map(|t| t["pending_approvals"].as_u64())
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+            .fold(0, usize::saturating_add)
+    }
+
     fn turn(
         &self,
         turn: &crate::devruns::stages::DevTurn,
