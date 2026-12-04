@@ -79,7 +79,7 @@ fn command_field(v: &Value) -> Vec<String> {
     }
 }
 
-fn is_shell(req: &ApprovalRequest) -> bool {
+pub(crate) fn is_shell(req: &ApprovalRequest) -> bool {
     let name = req.tool_name.to_ascii_lowercase();
     SHELL_TOOLS.contains(&name.as_str())
         || ["command", "cmd", "commands"].iter().any(|k| {

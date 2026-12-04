@@ -3443,16 +3443,19 @@ impl Workflows {
         &self,
         wf: &WorkflowRow,
     ) -> Result<tamma_providers::approvals::ReadPolicy> {
-        let record = self
+        let checkout = self
             .cfg
             .ports
             .workspace
             .as_ref()
-            .and_then(|ws| existing_checkout(ws, wf).ok().flatten());
-        let project_checks = match (&self.cfg.ports.workspace, &record) {
-            (Some(ws), Some(record)) => crate::check_pin::for_run(ws, record),
-            _ => None,
-        };
+            .and_then(|ws| Some((ws, existing_checkout(ws, wf).ok().flatten()?)));
+        let project_checks = checkout
+            .as_ref()
+            .and_then(|(ws, record)| crate::check_pin::for_run(ws, record));
+        // A4: the run's own scratch folder, the agent's TMPDIR, removed with the checkout.
+        let scratch_dir = checkout
+            .as_ref()
+            .and_then(|(ws, record)| ws.scratch_dir(&record.worktree_id).ok());
         Ok(tamma_providers::approvals::ReadPolicy {
             own_scope: None,
             dial: self.read(crate::policy::load_policy)?.global_dial,
@@ -3461,11 +3464,17 @@ impl Workflows {
                 .unwrap_or_default(),
             project_checks,
             declared_checks: false,
+            scratch_dir,
+            // Set from the project's monthly spend when the turn starts (B11).
+            spend_over_limit: false,
+            // #316 sets this once the turn's OS sandbox is checked to have applied. Until
+            // then, code the run wrote or passed inline asks (owner decision, dial 75).
+            sandbox_verified: false,
             // The run's own records, rewritten from the store for this turn, and its commits.
             read_roots: self.refresh_evidence(wf).into_iter().collect(),
             revisions: crate::evidence::revisions(
                 wf,
-                record.as_ref().map(|r| r.resolved_base_oid.as_str()),
+                checkout.as_ref().map(|(_, r)| r.resolved_base_oid.as_str()),
             ),
         })
     }

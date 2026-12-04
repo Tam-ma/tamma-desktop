@@ -827,7 +827,8 @@ mod tests {
     fn shipped_catalog_is_exhaustive_and_clean() {
         let cat = shipped_catalog();
         assert_eq!(cat.catalog_version, 2);
-        assert_eq!(cat.descriptors.len(), 280);
+        // 283: shell.run.local, net.request.local and shell.opaque joined for dial 75; four review.settle actions from #350.
+        assert_eq!(cat.descriptors.len(), 283);
         assert_eq!(validate_catalog(cat), Vec::<Violation>::new());
         for a in tamma_decide::env_floor::EnvAction::ALL {
             assert!(cat.get(a.action_key()).is_some(), "{a:?}");

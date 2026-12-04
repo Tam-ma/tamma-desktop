@@ -75,7 +75,7 @@ describe("automation tutorial model", () => {
 
   it("lists the always-ask actions with the three locked ones first, in plain words", () => {
     const all = alwaysAsk(matrix());
-    expect(all.length).toBe(41);
+    expect(all.length).toBe(42);
     expect(all.slice(0, 3).map((a) => a.id)).toEqual(["account.credentials.change", "fs.write.agent_permissions", "governance.change"]);
     expect(all.every((a) => a.level === 101)).toBe(true);
     const banned = /tammad|daemon|orchestrat|\bbrain\b|\borc\b/i;
