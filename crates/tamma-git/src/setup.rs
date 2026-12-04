@@ -444,10 +444,10 @@ impl Workspace {
         Ok(record)
     }
 
-    /// Atomically allocates the next monotonic `install_gen`, persists `record` to the manifest
-    /// (refusing to overwrite a newer `install_gen`), and inserts `(gen_id, child)` into
-    /// `running_deps_installs` while holding `running_deps_installs`. Kills any superseded child
-    /// after releasing the lock.
+    /// Atomically allocates the next monotonic `install_gen` (floored above any persisted
+    /// `install_gen` on disk so daemon restarts always advance monotonically), persists `record`
+    /// to the manifest, and inserts `(gen_id, child)` into `running_deps_installs` while holding
+    /// `running_deps_installs`. Kills any superseded child after releasing the lock.
     fn register_deps_install(
         &self,
         worktree_id: &str,
@@ -455,11 +455,10 @@ impl Workspace {
         record: &mut DepsRecord,
     ) -> Result<Option<u64>> {
         let mut running = self.running_deps_installs();
-        let gen_id = self.next_deps_install_gen();
+        let counter_gen = self.next_deps_install_gen();
         record.pending_reason = Some("installing".into());
-        record.install_gen = Some(gen_id);
-        match persist_deps_install_gen(self, worktree_id, gen_id, record.clone()) {
-            Ok(true) => {
+        match allocate_and_persist_deps_install_gen(self, worktree_id, counter_gen, record) {
+            Ok(Some(gen_id)) => {
                 let prev = running.insert(worktree_id.to_owned(), (gen_id, child));
                 drop(running);
                 if let Some((_, mut prev_child)) = prev {
@@ -467,7 +466,7 @@ impl Workspace {
                 }
                 Ok(Some(gen_id))
             }
-            Ok(false) => {
+            Ok(None) => {
                 drop(running);
                 kill_tree(&mut child);
                 self.notify_deps_done();
@@ -1094,34 +1093,34 @@ fn watch_deps_install(
     ws.notify_deps_done();
 }
 
-/// Atomically persists a pending `"installing"` `DepsRecord` with `install_gen = Some(gen_id)`
-/// ONLY if the manifest does not already hold a strictly newer `install_gen`. Prevents an older
-/// registration from overwriting a newer install and stranding the record in `"installing"`.
-fn persist_deps_install_gen(
+/// Atomically computes `next_gen = existing.saturating_add(1).max(counter_gen)` inside
+/// `Workspace::mutate`, updates `record.install_gen`, advances the in-memory counter, and
+/// persists `record`. Guarantees monotonic generation progress even across daemon restarts where
+/// an older on-disk `install_gen` could otherwise exceed a fresh counter.
+fn allocate_and_persist_deps_install_gen(
     ws: &Workspace,
     worktree_id: &str,
-    gen_id: u64,
-    record: DepsRecord,
-) -> Result<bool> {
-    let mut persisted = false;
+    counter_gen: u64,
+    record: &mut DepsRecord,
+) -> Result<Option<u64>> {
+    let mut assigned = None;
     ws.mutate(|m| {
         let Some(rec) = m.worktree_mut(worktree_id) else {
             return Ok(());
         };
-        if rec
-            .deps
-            .as_ref()
-            .and_then(|d| d.install_gen)
-            .is_some_and(|existing| existing > gen_id)
-        {
-            return Ok(());
-        }
-        rec.deps = Some(record);
+        let existing = rec.deps.as_ref().and_then(|d| d.install_gen).unwrap_or(0);
+        let next_gen = existing.saturating_add(1).max(counter_gen);
+        record.install_gen = Some(next_gen);
+        rec.deps = Some(record.clone());
         rec.updated_at = tamma_core::now_rfc3339();
-        persisted = true;
+        assigned = Some(next_gen);
         Ok(())
     })?;
-    Ok(persisted)
+    if let Some(gen_id) = assigned {
+        ws.deps_install_gen
+            .fetch_max(gen_id, std::sync::atomic::Ordering::SeqCst);
+    }
+    Ok(assigned)
 }
 
 /// Atomically transitions a worktree's `DepsRecord` out of `"installing"` ONLY if it still
@@ -1365,53 +1364,46 @@ mod tests {
         assert_eq!(after_current.pending_reason, None);
         assert_eq!(after_current.install_gen, None);
 
-        // Monotonic registration guard: an older gen_id (4) can NEVER overwrite a newer gen_id (5).
-        let gen5 = DepsRecord {
+        // Daemon restart monotonicity: even after reopening `Workspace` (fresh process counter) or
+        // passing a low counter value (1) while disk holds `install_gen = Some(42)`, allocation
+        // strictly advances past the persisted floor (`43`).
+        ws.set_deps_record(
+            &rec.worktree_id,
+            DepsRecord {
+                mode: DepsMode::None,
+                ecosystem: Ecosystem::Npm,
+                outcome: DepsOutcome::Pending,
+                pending_reason: Some("installing".into()),
+                install_gen: Some(42),
+                ..DepsRecord::default()
+            },
+        )
+        .expect("persist gen 42");
+        let mut restart_rec = DepsRecord {
             mode: DepsMode::None,
             ecosystem: Ecosystem::Npm,
             outcome: DepsOutcome::Pending,
             pending_reason: Some("installing".into()),
-            install_gen: Some(5),
             ..DepsRecord::default()
         };
-        assert!(persist_deps_install_gen(&ws, &rec.worktree_id, 5, gen5).expect("persist gen 5"));
-        let stale_gen4 = DepsRecord {
-            mode: DepsMode::None,
-            ecosystem: Ecosystem::Npm,
-            outcome: DepsOutcome::Pending,
-            pending_reason: Some("installing".into()),
-            install_gen: Some(4),
-            ..DepsRecord::default()
-        };
-        assert!(
-            !persist_deps_install_gen(&ws, &rec.worktree_id, 4, stale_gen4)
-                .expect("reject stale gen 4")
-        );
+        let allocated =
+            allocate_and_persist_deps_install_gen(&ws, &rec.worktree_id, 1, &mut restart_rec)
+                .expect("allocate after crash");
+        assert_eq!(allocated, Some(43));
+        assert_eq!(restart_rec.install_gen, Some(43));
         assert_eq!(
             ws.get(&rec.worktree_id)
                 .expect("get wt")
                 .deps
                 .expect("deps")
                 .install_gen,
-            Some(5)
+            Some(43)
         );
-        let gen6 = DepsRecord {
-            mode: DepsMode::None,
-            ecosystem: Ecosystem::Npm,
-            outcome: DepsOutcome::Pending,
-            pending_reason: Some("installing".into()),
-            install_gen: Some(6),
-            ..DepsRecord::default()
-        };
-        assert!(persist_deps_install_gen(&ws, &rec.worktree_id, 6, gen6).expect("persist gen 6"));
-        assert_eq!(
-            ws.get(&rec.worktree_id)
-                .expect("get wt")
-                .deps
-                .expect("deps")
-                .install_gen,
-            Some(6)
-        );
+
+        // Freshly reopened `Workspace` also seeds its atomic counter from disk (>= 43 -> next 44).
+        let reopened = Workspace::open(crate::WorkspaceConfig::new(base.join("home/worktrees")))
+            .expect("reopen ws");
+        assert_eq!(reopened.next_deps_install_gen(), 44);
     }
 
     #[cfg(unix)]

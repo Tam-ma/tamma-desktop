@@ -137,6 +137,14 @@ impl Workspace {
         };
         std::fs::create_dir_all(layout.tmp_dir())?;
         let manifest = Manifest::load(&layout.manifest())?;
+        // Seed the monotonic install generation counter past any persisted `install_gen` so a
+        // daemon restart never reuses or falls below a pre-crash generation ID.
+        let initial_deps_gen = manifest
+            .worktrees
+            .iter()
+            .filter_map(|w| w.deps.as_ref()?.install_gen)
+            .max()
+            .unwrap_or(0);
         Ok(Workspace {
             git,
             config,
@@ -148,7 +156,7 @@ impl Workspace {
             running_setups: Mutex::default(),
             deps_hooks: Mutex::new(deps::DepsHooks::default()),
             running_deps_installs: Mutex::default(),
-            deps_install_gen: std::sync::atomic::AtomicU64::new(0),
+            deps_install_gen: std::sync::atomic::AtomicU64::new(initial_deps_gen),
             deps_done: std::sync::Arc::new((Mutex::new(()), std::sync::Condvar::new())),
         })
     }

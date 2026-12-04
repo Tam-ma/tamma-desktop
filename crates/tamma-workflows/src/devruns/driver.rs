@@ -396,6 +396,37 @@ fn summary(row: &DevRunRow, facts: &Facts, children: &[DevRunRow]) -> Value {
     }
 }
 
+/// Allowlisted closed keys persisted on `Facts.last_error_data` and emitted on
+/// `DEVRUN.RUN.STALLED` when a devrun stalls on `IMPLEMENT.DEPS.PENDING`. Raw or unallowlisted
+/// error payload fields are stripped before persistence so `devruns.list`, `devruns.get`, and
+/// events never leak paths, package names, or arbitrary error payloads.
+const DEPS_PENDING_DATA_ALLOWLIST: &[&str] = &[
+    "code",
+    "reason",
+    "worktree_id",
+    "task_id",
+    "bookmark_id",
+    "ecosystem",
+    "action_id",
+    "action_level",
+    "script_packages",
+    "project_config_escalation",
+];
+
+fn allowlisted_error_data(code: Option<&str>, data: Option<&Value>) -> Option<Value> {
+    if code != Some("IMPLEMENT.DEPS.PENDING") {
+        return None;
+    }
+    let src = data.and_then(Value::as_object)?;
+    let mut filtered = serde_json::Map::new();
+    for &key in DEPS_PENDING_DATA_ALLOWLIST {
+        if let Some(val) = src.get(key) {
+            filtered.insert(key.to_owned(), val.clone());
+        }
+    }
+    (!filtered.is_empty()).then_some(Value::Object(filtered))
+}
+
 /// The view of a run the Desktop list and thread show.
 fn view(conn: &Connection, row: &DevRunRow) -> Result<Value> {
     let kind = kind_of(row);
@@ -421,8 +452,11 @@ fn view(conn: &Connection, row: &DevRunRow) -> Result<Value> {
         if let Some(code) = &facts.last_error_code {
             v["last_error_code"] = json!(code);
         }
-        if let Some(err_data) = &facts.last_error_data {
-            v["last_error_data"] = err_data.clone();
+        if let Some(err_data) = allowlisted_error_data(
+            facts.last_error_code.as_deref(),
+            facts.last_error_data.as_ref(),
+        ) {
+            v["last_error_data"] = err_data;
         }
     }
     let children = store::children(conn, &row.run_id)?;
@@ -898,19 +932,20 @@ impl Workflows {
     fn devrun_error(&self, row: &DevRunRow, e: &WorkflowError) -> Result<()> {
         let code = e.stable_code().map(str::to_owned);
         let is_deps_pending = code.as_deref() == Some("IMPLEMENT.DEPS.PENDING");
+        let filtered_data = allowlisted_error_data(code.as_deref(), e.data.as_ref());
         tracing::warn!(run_id = %row.run_id, code = code.as_deref().unwrap_or("unknown"), "devrun call failed");
         let message = tamma_core::redact::sanitize(&e.message, 300);
         let now_ms = self.now_ms();
         self.tx(|tx| {
             // Said once, when the run first stops on a failed call (or when transitioning to
             // `IMPLEMENT.DEPS.PENDING`). The error's message stays in the store; closed code and
-            // allowlisted structured approval details are preserved on both the devrun status and
-            // `DEVRUN.RUN.STALLED`. The next call that goes through steps it on.
+            // allowlisted structured approval details are filtered BEFORE persistence and preserved
+            // on both the devrun status and `DEVRUN.RUN.STALLED`.
             let was_stalled = store::load(tx, &row.run_id)?.last_error.is_some();
             let mut local = store::data(tx, &row.run_id)?;
             let code_changed = local.facts.last_error_code != code;
             local.facts.last_error_code = code.clone();
-            local.facts.last_error_data = e.data.clone();
+            local.facts.last_error_data = filtered_data.clone();
             store::save_facts(tx, &row.run_id, &local.facts)?;
             tx.execute(
                 "UPDATE dev_runs SET last_error = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
@@ -929,20 +964,11 @@ impl Workflows {
                 if is_deps_pending {
                     if let (Some(obj), Some(src)) = (
                         payload.as_object_mut(),
-                        e.data.as_ref().and_then(Value::as_object),
+                        filtered_data.as_ref().and_then(Value::as_object),
                     ) {
-                        for key in [
-                            "worktree_id",
-                            "task_id",
-                            "bookmark_id",
-                            "ecosystem",
-                            "action_id",
-                            "action_level",
-                            "script_packages",
-                            "project_config_escalation",
-                        ] {
-                            if let Some(val) = src.get(key) {
-                                obj.insert(key.to_owned(), val.clone());
+                        for (key, val) in src {
+                            if key != "code" && key != "reason" {
+                                obj.insert(key.clone(), val.clone());
                             }
                         }
                     }
@@ -2592,5 +2618,35 @@ mod tests {
             closed_decision(DevDecision::Halt { code: "a b".into(), message: String::new() }),
             DevDecision::Halt { ref code, .. } if code == "halted"
         ));
+    }
+
+    #[test]
+    fn allowlisted_error_data_strips_raw_fields_and_non_deps_pending_codes() {
+        let raw = json!({
+            "code": "IMPLEMENT.DEPS.PENDING",
+            "reason": "IMPLEMENT.DEPS.PENDING",
+            "worktree_id": "wt-1",
+            "ecosystem": "npm",
+            "action_id": "deps.change",
+            "action_level": 85,
+            "script_packages": 2,
+            "secret_path": "/srv/private/repo",
+            "package_name": "evil-secret-pkg",
+        });
+        let filtered = allowlisted_error_data(Some("IMPLEMENT.DEPS.PENDING"), Some(&raw)).unwrap();
+        let obj = filtered.as_object().unwrap();
+        assert_eq!(obj.get("worktree_id"), Some(&json!("wt-1")));
+        assert_eq!(obj.get("action_id"), Some(&json!("deps.change")));
+        assert_eq!(obj.get("action_level"), Some(&json!(85)));
+        assert_eq!(obj.get("script_packages"), Some(&json!(2)));
+        assert!(!obj.contains_key("secret_path"));
+        assert!(!obj.contains_key("package_name"));
+
+        // Non-IMPLEMENT.DEPS.PENDING errors never persist raw error data.
+        assert_eq!(
+            allowlisted_error_data(Some("DEVRUN.AGENT.UNAVAILABLE"), Some(&raw)),
+            None
+        );
+        assert_eq!(allowlisted_error_data(None, Some(&raw)), None);
     }
 }

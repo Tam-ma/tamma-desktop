@@ -1844,8 +1844,57 @@ fn source_install_verification_catches_missing_or_mismatched_npm_and_pnpm_packag
         MatchEvaluation::Matched(_)
     ));
 
-    // Workspace/local pnpm dep: a rogue package/symlink with the declared local name that does NOT
-    // resolve to the declared target directory MUST be rejected (never skipped by name alone)!
+    // Nested `<pkg>/node_modules/extra` inside a symlinked internal pnpm package NOT under `.pnpm/`
+    // MUST also be traversed (without cycling) and rejected!
+    let hidden_zod = pnpm_repo.join("node_modules/.hidden-zod");
+    std::fs::create_dir_all(hidden_zod.join("node_modules/hidden-evil")).unwrap();
+    std::fs::write(
+        hidden_zod.join("package.json"),
+        r#"{"name":"zod","version":"3.23.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        hidden_zod.join("node_modules/hidden-evil/package.json"),
+        r#"{"name":"hidden-evil","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::remove_file(pnpm_repo.join("node_modules/zod")).unwrap();
+    std::os::unix::fs::symlink(".hidden-zod", pnpm_repo.join("node_modules/zod")).unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &pnpm_repo,
+            &pnpm_wt.worktree_path,
+            Some(&pnpm_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
+    std::fs::remove_file(pnpm_repo.join("node_modules/zod")).unwrap();
+    std::fs::remove_dir_all(&hidden_zod).unwrap();
+    std::os::unix::fs::symlink(
+        ".pnpm/zod@3.23.0/node_modules/zod",
+        pnpm_repo.join("node_modules/zod"),
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &pnpm_repo,
+            &pnpm_wt.worktree_path,
+            Some(&pnpm_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::Matched(_)
+    ));
+
+    // Workspace/local pnpm dep:
+    // 1. Missing required direct `link:` dep -> InstallLockfileMismatch!
+    // 2. Spoofed `node_modules/my-lib` NOT resolving to `packages/my-lib` -> InstallLockfileMismatch!
+    // 3. Unresolvable bare `workspace:*` -> InstallLockfileMismatch!
     let pnpm_ws_repo = base.join("pnpm-local-validation");
     init_repo(&pnpm_ws_repo);
     std::fs::write(pnpm_ws_repo.join(".gitignore"), "node_modules/\n").unwrap();
@@ -1858,7 +1907,7 @@ fn source_install_verification_catches_missing_or_mismatched_npm_and_pnpm_packag
     std::fs::write(pnpm_ws_repo.join("package.json"), r#"{"name":"app"}"#).unwrap();
     std::fs::write(
         pnpm_ws_repo.join("pnpm-lock.yaml"),
-        "lockfileVersion: '9.0'\nimporters:\n  '.':\n    dependencies:\n      my-lib:\n        specifier: workspace:*\n        version: link:packages/my-lib\n      bare-ws:\n        specifier: workspace:*\n        version: workspace:*\n",
+        "lockfileVersion: '9.0'\nimporters:\n  '.':\n    dependencies:\n      my-lib:\n        specifier: workspace:*\n        version: link:packages/my-lib\n",
     )
     .unwrap();
     commit_all(&pnpm_ws_repo, "init");
@@ -1878,6 +1927,20 @@ fn source_install_verification_catches_missing_or_mismatched_npm_and_pnpm_packag
         "layoutVersion: 5\nstoreDir: /store\npendingBuilds: []\n",
     )
     .unwrap();
+    // Missing `node_modules/my-lib` even though `pnpm-lock.yaml` requires `link:packages/my-lib` -> rejected!
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &pnpm_ws_repo,
+            &pnpm_ws_wt.worktree_path,
+            Some(&pnpm_ws_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
     // Spoofed `node_modules/my-lib` directory (NOT pointing to `packages/my-lib`) -> rejected!
     std::fs::create_dir_all(pnpm_ws_repo.join("node_modules/my-lib")).unwrap();
     std::fs::write(
