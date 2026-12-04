@@ -1724,29 +1724,32 @@ fn source_install_verification_catches_missing_or_mismatched_npm_and_pnpm_packag
         MatchEvaluation::Matched(_)
     ));
 
-    // Undeclared package hidden in deep nested `<pkg>/src/node_modules/evil-pkg` inside a
-    // registry-only pnpm package MUST be caught by `scan_pnpm_installed_packages`!
-    let deep_evil = store_pkg.join("src/node_modules/evil-pkg");
-    std::fs::create_dir_all(&deep_evil).unwrap();
-    std::fs::write(
-        deep_evil.join("package.json"),
-        r#"{"name":"evil-pkg","version":"1.0.0"}"#,
-    )
-    .unwrap();
-    assert!(matches!(
-        evaluate_match(
-            ws.git(),
-            &pnpm_repo,
-            &pnpm_wt.worktree_path,
-            Some(&pnpm_wt.resolved_base_oid),
-            probe.as_ref(),
-        ),
-        MatchEvaluation::NoMatch {
-            reason: NoMatchReason::InstallLockfileMismatch,
-            ..
-        }
-    ));
-    std::fs::remove_dir_all(store_pkg.join("src")).unwrap();
+    // Undeclared package hidden in deep nested `<pkg>/src/node_modules/evil-pkg` (and
+    // differently-cased `src/Node_Modules/evil-pkg`) inside a registry-only pnpm package
+    // MUST be caught by `scan_pnpm_installed_packages`!
+    for nm_name in ["node_modules", "Node_Modules"] {
+        let deep_evil = store_pkg.join("src").join(nm_name).join("evil-pkg");
+        std::fs::create_dir_all(&deep_evil).unwrap();
+        std::fs::write(
+            deep_evil.join("package.json"),
+            r#"{"name":"evil-pkg","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            evaluate_match(
+                ws.git(),
+                &pnpm_repo,
+                &pnpm_wt.worktree_path,
+                Some(&pnpm_wt.resolved_base_oid),
+                probe.as_ref(),
+            ),
+            MatchEvaluation::NoMatch {
+                reason: NoMatchReason::InstallLockfileMismatch,
+                ..
+            }
+        ));
+        std::fs::remove_dir_all(store_pkg.join("src")).unwrap();
+    }
     assert!(matches!(
         evaluate_match(
             ws.git(),
@@ -2484,6 +2487,40 @@ fn source_install_verification_catches_missing_or_mismatched_npm_and_pnpm_packag
         }
     ));
     std::fs::remove_dir_all(dup_opt_dir.join("src")).unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &edge_repo,
+            &edge_wt.worktree_path,
+            Some(&edge_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::Matched(_)
+    ));
+
+    // A truncated/hashed pnpm-10 `.pnpm/<shortened_hash>` store key in a mixed `(name, version)`
+    // group cannot be unambiguously classified as registry vs `file:` and MUST fail closed!
+    install_store(
+        "dup-lib_truncated_deadbeef",
+        "dup-lib",
+        "1.0.0",
+        "ambiguous-truncated",
+    );
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &edge_repo,
+            &edge_wt.worktree_path,
+            Some(&edge_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
+    std::fs::remove_dir_all(edge_repo.join("node_modules/.pnpm/dup-lib_truncated_deadbeef"))
+        .unwrap();
     assert!(matches!(
         evaluate_match(
             ws.git(),
