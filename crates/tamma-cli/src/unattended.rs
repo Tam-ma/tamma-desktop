@@ -4,7 +4,8 @@
 //! consent from this client.
 //!
 //! The steps reuse Desktop's own daemon calls: `brain.auth.set_session` (seat sign-in, as
-//! `tamma ai login --token-stdin`), `decision.key.set` / `decision.key.verify` (the key in the
+//! `tamma ai login --token-stdin`), `brain.auth.enroll_test_seat` (an owner-made test seat's
+//! one-time enrollment code, bound to a device key made in this folder), `decision.key.set` / `decision.key.verify` (the key in the
 //! OS keychain) and `config.set_local decisions.consent`; and, in the shape Desktop sends
 //! them, `governance.dial.set` (automation level), `provider.roles.set` (the suggested
 //! rankings), `governance.tutorial.complete`, `brain.configure` (Tamma AI on or off) and
@@ -93,6 +94,29 @@ pub async fn run(ctx: &Ctx, action: &UnattendedAction) -> Result<Outcome, CliErr
                 return Err(CliError::new(Exit::Auth, "the seat token is not valid"));
             }
             signin(ctx, token).await
+        }
+        UnattendedAction::Enroll {
+            code_file,
+            code_stdin,
+            label,
+            argv_secret,
+        } => {
+            no_argv_secret(argv_secret)?;
+            // Never from the environment: only a file or stdin.
+            let code = read_secret(
+                code_file.as_deref(),
+                *code_stdin,
+                None,
+                "enrollment code",
+                "--code-file PATH or --code-stdin",
+            )?;
+            if !looks_like_enrollment_code(&code) {
+                return Err(CliError::new(
+                    Exit::Auth,
+                    "the enrollment code is not valid",
+                ));
+            }
+            enroll(ctx, code, label.clone()).await
         }
         UnattendedAction::DecisionsKey {
             key_file,
@@ -573,6 +597,47 @@ async fn signin(ctx: &Ctx, token: Zeroizing<String>) -> Result<Outcome, CliError
     ))
 }
 
+async fn enroll(
+    ctx: &Ctx,
+    code: Zeroizing<String>,
+    label: Option<String>,
+) -> Result<Outcome, CliError> {
+    let mut s = ctx.session().await?;
+    crate::ops::require(&s, "brain", "`tamma unattended enroll`")?;
+    let mut params = json!({"enrollment_code": code.as_str()});
+    drop(code);
+    if let Some(l) = label {
+        params["label"] = json!(l);
+    }
+    let v = s
+        .client
+        .call("brain.auth.enroll_test_seat", params)
+        .await
+        .map_err(|e| classify(e.into()))?;
+    if let Some(code) = v["auto_register_error"].as_str() {
+        let mut e = CliError::new(
+            Exit::Internal,
+            format!("enrolled, but registering this device failed ({code})"),
+        );
+        e.daemon_code = Some(code.to_owned());
+        return Err(classify(e));
+    }
+    let body = json!({
+        "signed_in": v["signed_in"],
+        "test_seat": true,
+        "seat_tier": v["seat_tier"],
+        "tamma_ai_enabled": v["tamma_ai_enabled"],
+        "device_registered": v["device_registered"],
+        "device_id": v["device_id"],
+    });
+    let tier = v["seat_tier"].as_str().unwrap_or("free").to_owned();
+    Ok(Outcome::ok(
+        "unattended.enroll",
+        body,
+        format!("test seat enrolled on this machine ({tier} seat)"),
+    ))
+}
+
 async fn decisions_key(
     ctx: &Ctx,
     key: Zeroizing<String>,
@@ -678,6 +743,7 @@ pub fn refuse_agent_session() -> Result<(), CliError> {
 pub fn refuse_argv_secret(action: &UnattendedAction) -> Result<(), CliError> {
     match action {
         UnattendedAction::Signin { argv_secret, .. }
+        | UnattendedAction::Enroll { argv_secret, .. }
         | UnattendedAction::DecisionsKey { argv_secret, .. } => no_argv_secret(argv_secret),
         UnattendedAction::Init
         | UnattendedAction::DecisionsConsent
@@ -741,6 +807,15 @@ fn read_secret(
 /// One line with no spaces or control characters.
 fn plain_token(value: &str) -> bool {
     !value.is_empty() && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// A test-seat enrollment code: `tse_` and 43 base64url characters.
+fn looks_like_enrollment_code(value: &str) -> bool {
+    value.len() == 47
+        && value.starts_with("tse_")
+        && value[4..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// A seat token is a compact JWT: three non-empty dot-separated parts.

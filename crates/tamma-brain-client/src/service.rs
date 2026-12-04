@@ -168,6 +168,30 @@ impl Drop for SetSessionParams {
     }
 }
 
+/// `brain.auth.enroll_test_seat`: an owner-made test seat's one-time enrollment code (from a
+/// file or stdin, never argv or the environment). Wiped on drop, redacted in `Debug`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollTestSeatParams {
+    pub enrollment_code: String,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+impl std::fmt::Debug for EnrollTestSeatParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnrollTestSeatParams")
+            .field("label", &self.label)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for EnrollTestSeatParams {
+    fn drop(&mut self) {
+        self.enrollment_code.zeroize();
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegisterParams {
@@ -977,6 +1001,124 @@ impl BrainService {
                 }
             }
         }
+        Ok(out)
+    }
+
+    /// `brain.auth.enroll_test_seat`: signs an owner-made test seat in on this device without a
+    /// browser. The device key never leaves this machine: the portal binds the seat to it after
+    /// a proof signed with it over the one-time code. The seat then refreshes like a browser
+    /// sign-in (with a key proof on every refresh). When Tamma AI is ON and the seat includes
+    /// it, the device is registered with the Brain, as after a browser sign-in.
+    ///
+    /// The code, seat value and refresh value are never returned, logged or written to events.
+    pub async fn enroll_test_seat(&self, mut p: EnrollTestSeatParams) -> BrainResult<Value> {
+        // Enrolling would replace the other computer's sign-in (same device id).
+        self.refuse_if_borrowed()?;
+        let code = zeroize::Zeroizing::new(std::mem::take(&mut p.enrollment_code));
+        if !crate::auth_flow::is_enrollment_code(code.trim()) {
+            return Err(BrainClientError::Invalid(
+                "the enrollment code is not valid".into(),
+            ));
+        }
+        let label = valid_label(p.label.take())?;
+        drop(p);
+        let (auth_url, _) = self.auth_url()?;
+        let (mut brain_origin, brain_source) = self.brain_url()?;
+        let auth = DeviceAuthClient::new(self.http.clone(), auth_url);
+        // A pending browser sign-in would race this one.
+        if let Ok(mut slot) = self.login.lock() {
+            if let Some(old) = slot.take() {
+                old.cancel.cancel();
+            }
+        }
+        let device = self.device.current();
+        let mut seat = match auth
+            .enroll_test_seat(code.trim(), &device, label.as_deref())
+            .await
+        {
+            // `409`: this device id was revoked or is bound to another key. The code is still
+            // unused: retry once with a fresh device identity.
+            Err(BrainClientError::Api { status: 409, .. }) => {
+                let next = self.device.rotate()?;
+                let _ = self.store.set_device_registered(false);
+                tracing::info!(
+                    old_device_id = %device.device_id(),
+                    new_device_id = %next.device_id(),
+                    "device identity rotated after an enrollment refusal; retrying once"
+                );
+                auth.enroll_test_seat(code.trim(), &next, label.as_deref())
+                    .await
+            }
+            other => other,
+        }
+        .map_err(|e| match e {
+            // The code is unknown, used, expired or replaced, or its seat was revoked.
+            BrainClientError::Api { status: 400, .. } => BrainClientError::Invalid(
+                "the enrollment code was refused (unknown, used, expired or revoked)".into(),
+            ),
+            BrainClientError::Api { status: 401, .. } => BrainClientError::Invalid(
+                "the identity portal refused this device's key proof".into(),
+            ),
+            e => e,
+        })?;
+        drop(code);
+        let seat_value = zeroize::Zeroizing::new(std::mem::take(&mut seat.seat_jwt));
+        let refresh_value = zeroize::Zeroizing::new(std::mem::take(&mut seat.refresh_token));
+        if !crate::auth_flow::valid_opaque(&seat_value)
+            || !crate::auth_flow::valid_opaque(&refresh_value)
+        {
+            return Err(BrainClientError::Protocol(
+                "test-seats/enroll: malformed sign-in values".into(),
+            ));
+        }
+        if let Some(raw) = seat.brain_url.as_deref() {
+            match validate_brain_url(raw, self.cfg.http.allow_insecure_http) {
+                Ok(n) if n != brain_origin && brain_source == "config" => {
+                    self.cancel_all();
+                    self.store.set_url(&n)?;
+                    brain_origin = n;
+                }
+                Ok(_) => {}
+                Err(_) => tracing::warn!("ignoring an invalid brain_url from the identity portal"),
+            }
+        }
+        // Another seat: its GitHub state is forgotten before the new session is saved.
+        let previous = self.session.load_any().ok().flatten();
+        if crate::github_app::seat_changed(previous.as_ref(), &brain_origin, &seat_value) {
+            self.store.gh_reset()?;
+        }
+        drop(previous);
+        {
+            let _guard = self.refresh_lock.lock().await;
+            self.session.save_session(&SeatSession {
+                brain_origin,
+                auth_origin: Some(auth.base_url().to_owned()),
+                seat_jwt: seat_value.clone(),
+                refresh_token: Some(refresh_value),
+                expires_at_ms: Some(seat.expires_at_ms),
+                seat_tier: Some(seat.seat_tier),
+                tamma_ai_enabled: Some(seat.tamma_ai_enabled),
+                email: None,
+            })?;
+        }
+        self.seat_changed();
+        self.store
+            .set_seat_tier(unverified_seat_tier(&seat_value).unwrap_or(seat.seat_tier))?;
+        self.store.set_device_registered(false)?;
+        drop(seat_value);
+        tracing::info!(
+            seat_tier = seat.seat_tier.as_str(),
+            "test seat enrolled on this device"
+        );
+        let mut out = self.status()?;
+        if seat.tamma_ai_enabled && self.store.settings()?.tamma_ai_enabled {
+            match self.register_device(RegisterParams::default()).await {
+                Ok(_) => out = self.status()?,
+                Err(BrainClientError::ConsentRequired) => {}
+                Err(e) => out["auto_register_error"] = json!(e.stable_code()),
+            }
+        }
+        out["test_seat"] = json!(true);
         Ok(out)
     }
 
