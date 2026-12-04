@@ -1380,12 +1380,19 @@ fn group_has_other_member(pgid: u32, self_pid: u32) -> bool {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn group_has_other_member(pgid: u32, self_pid: u32) -> bool {
-    let Ok(out) = std::process::Command::new("/bin/ps")
+    let Ok(child) = std::process::Command::new("/bin/ps")
         .args(["-g", &pgid.to_string(), "-o", "pid="])
         .env_clear()
         .env("PATH", "/bin:/usr/bin")
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
     else {
+        return true;
+    };
+    let ps_pid = child.id();
+    let Ok(out) = child.wait_with_output() else {
         return true;
     };
     if !out.status.success() {
@@ -1397,7 +1404,7 @@ fn group_has_other_member(pgid: u32, self_pid: u32) -> bool {
             continue;
         }
         match trimmed.parse::<u32>() {
-            Ok(pid) if pid == self_pid => {}
+            Ok(pid) if pid == self_pid || pid == ps_pid => {}
             _ => return true,
         }
     }

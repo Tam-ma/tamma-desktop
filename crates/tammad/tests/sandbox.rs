@@ -1118,6 +1118,23 @@ fn background_descendant_outliving_leader_is_killed_on_teardown() {
     let (policy, read_only) = sb.build_policy(&f.run, &f.scratch).unwrap();
     let guard = sb.prepare_launcher(&policy, &read_only, None).unwrap();
 
+    // First verify that a normal command with NO background descendants removes its PGID record
+    // cleanly on exit (i.e. `ps` does not count itself as a lingering descendant).
+    let clean_out = std::process::Command::new(guard.script_path())
+        .current_dir(&f.run)
+        .arg("echo clean-exit")
+        .output()
+        .unwrap();
+    assert!(clean_out.status.success(), "{clean_out:?}");
+    let after_clean: Vec<_> = std::fs::read_dir(guard.pgids_dir())
+        .unwrap()
+        .flatten()
+        .collect();
+    assert!(
+        after_clean.is_empty(),
+        "PGID record must be removed when no background descendants remain: {after_clean:?}"
+    );
+
     // Leader `sh` spawns a background `/bin/sleep 60` (closing stdio so the command returns
     // immediately) and exits 0. The PGID record MUST stay on disk while the descendant lives,
     // and dropping `guard` (turn teardown) MUST kill the background descendant.
