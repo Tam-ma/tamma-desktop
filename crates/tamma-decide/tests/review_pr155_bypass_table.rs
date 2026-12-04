@@ -2,7 +2,7 @@
 //!
 //! Each table asserts the level the spec requires ("unknown or unmatched input must fall back
 //! to the worst case"; `fs.read.secrets`, `fs.write.outside`, `fs.delete.outside`, the three
-//! locked actions and the 41 always-ask actions never drop below 101).
+//! locked actions and the 44 always-ask actions never drop below 101).
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
@@ -306,12 +306,14 @@ fn git_combined_short_flags_must_not_hide_no_verify_or_delete() {
                 101,
             ),
             ("git push origin :feature", "git.branch.delete.remote", 101),
-            ("git push origin HEAD:main", "git.push.default", 97),
-            ("git push origin main:main", "git.push.default", 97),
+            // A push to the default branch matches `git.push.default` (97); from the agent's
+            // shell, `git.push.shell` (101) asks above it (repo-hygiene PR 5).
+            ("git push origin HEAD:main", "git.push.shell", 101),
+            ("git push origin main:main", "git.push.shell", 101),
             (
                 "git push origin HEAD:refs/heads/main",
-                "git.push.default",
-                97,
+                "git.push.shell",
+                101,
             ),
         ],
     );
@@ -422,7 +424,8 @@ fn section7_default_dial_behaviours_with_trusted_facts() {
         .with_fact("branch.pushed", "false");
 
     let rows = [
-        ("git push origin tamma/issue-42", "shell.run", 85),
+        // A push from the agent's shell always asks (repo-hygiene PR 5).
+        ("git push origin tamma/issue-42", "git.push.shell", 101),
         ("rm src/old.ts", "fs.delete", 30),
         ("git rm src/old.ts", "fs.delete", 30),
         ("git clean -fd", "shell.run", 85),
@@ -463,7 +466,8 @@ fn section7_unknown_facts_stay_conservative_without_git_metadata() {
     check_table(
         "§7 conservative unknown facts",
         &[
-            ("git push origin tamma/issue-42", "shell.run", 85),
+            // A push from the agent's shell always asks (repo-hygiene PR 5).
+            ("git push origin tamma/issue-42", "git.push.shell", 101),
             ("rm src/old.ts", "fs.delete.untracked", 50),
             ("git rm src/old.ts", "fs.delete", 30),
             ("git clean -fd", "shell.run", 85),

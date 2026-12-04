@@ -650,6 +650,38 @@ pub fn staged(git: &Git, repo: &Path) -> Result<ChangeSet> {
     Ok(ChangeSet { entries })
 }
 
+/// Everything a commit made from the agent's shell could record: what is staged, every change
+/// to a tracked file, and every untracked file that isn't ignored (what `git add -A` would
+/// stage). Wider than [`staged`] on purpose: the check runs before a shell command that may
+/// stage more first. Names only; no file is opened.
+pub fn commit_candidates(git: &Git, repo: &Path) -> Result<ChangeSet> {
+    let mut set = staged(git, repo)?;
+    let out = cmd(git, repo)
+        .args([
+            "diff",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "--no-abbrev",
+            "--no-ext-diff",
+            "--ignore-submodules=none",
+        ])
+        .run()?;
+    parse_raw(&out.stdout, &mut set.entries)?;
+    let out = cmd(git, repo)
+        .args(["ls-files", "-z", "--others", "--exclude-standard"])
+        .run()?;
+    for path in split_nul(&out.stdout).filter(|p| !p.is_empty()) {
+        set.entries.push(ChangedPath {
+            path: String::from_utf8_lossy(path).into_owned(),
+            mode: "100644".into(),
+            blob: String::new(),
+            deleted: false,
+        });
+    }
+    Ok(set)
+}
+
 /// What changed between two commits (`from = None`: everything in `to`).
 pub fn committed(git: &Git, repo: &Path, from: Option<&str>, to: &str) -> Result<ChangeSet> {
     let mut c = cmd(git, repo).args([
@@ -860,6 +892,107 @@ pub fn push_target(git: &Git, repo: &Path) -> Result<PushTarget> {
         remote,
         url,
         branch,
+        dest,
+        tip,
+        default_branch,
+        remote_tips,
+    })
+}
+
+/// Where a push from the agent's shell goes: `remote` (a remote `git remote` lists; `None`:
+/// as [`push_target`] picks it), `src` (a branch, `HEAD` or a commit id; `None`: `HEAD`) and
+/// `dest` (`refs/heads/…`; `None`: the branch of the same name). The remote is asked what it
+/// holds, as in [`push_target`]. A name Tamma won't pass on, or a `src` that isn't a branch
+/// with no `dest`, fails.
+pub fn push_target_for(
+    git: &Git,
+    repo: &Path,
+    remote: Option<&str>,
+    src: Option<&str>,
+    dest: Option<&str>,
+) -> Result<PushTarget> {
+    let src = src.unwrap_or("HEAD");
+    if !safe_name(src) || dest.is_some_and(|d| !safe_name(d) || !d.starts_with("refs/")) {
+        return Err(GitError::Conflict("a push Tamma can't check".into()));
+    }
+    let branch = if src == "HEAD" {
+        current_branch(git, repo)?
+    } else {
+        src.strip_prefix("refs/heads/").unwrap_or(src).to_owned()
+    };
+    let remote = match remote {
+        Some(r) => r.to_owned(),
+        None => config_get(git, repo, &format!("branch.{branch}.remote"))?
+            .unwrap_or_else(|| "origin".into()),
+    };
+    if !safe_remote(&remote) {
+        return Err(GitError::Conflict("the branch has no remote".into()));
+    }
+    let remotes = cmd(git, repo).args(["remote"]).run()?.text();
+    if !remotes.lines().any(|r| r.trim() == remote) {
+        return Err(GitError::NotFound("a remote to push to".into()));
+    }
+    let url = cmd(git, repo)
+        .args(["remote", "get-url", "--push", &remote])
+        .run()?
+        .text();
+    if url.trim().is_empty() {
+        return Err(GitError::NotFound("a remote to push to".into()));
+    }
+    let dest = match dest {
+        Some(d) => d.to_owned(),
+        None if is_oid(src) => {
+            return Err(GitError::Conflict("a push Tamma can't check".into()));
+        }
+        None => format!("refs/heads/{branch}"),
+    };
+    let tip = cmd(git, repo)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{src}^{{commit}}"),
+        ])
+        .run()?
+        .text()
+        .trim()
+        .to_owned();
+    // Only the usual transports (no `ext::`), and the remote's own upload-pack, whatever the
+    // checkout's config says: this runs in Tamma, not in the agent's shell.
+    let listed = cmd(git, repo)
+        .env("GIT_ALLOW_PROTOCOL", "file:git:http:https:ssh")
+        .args([
+            "-c",
+            &format!("remote.{remote}.uploadpack=git-upload-pack"),
+            "ls-remote",
+            "--symref",
+            &remote,
+            "HEAD",
+            &dest,
+        ])
+        .timeout(std::time::Duration::from_secs(60))
+        .run()?
+        .text();
+    let mut default_branch = None;
+    let mut remote_tips = Vec::new();
+    for line in listed.lines() {
+        let Some((left, name)) = line.split_once('\t') else {
+            continue;
+        };
+        if let Some(target) = left.strip_prefix("ref: ") {
+            if name == "HEAD" {
+                default_branch = target.trim().strip_prefix("refs/heads/").map(str::to_owned);
+            }
+        } else if (name == "HEAD" || name == dest) && is_oid(left.trim()) {
+            remote_tips.push(left.trim().to_owned());
+        }
+    }
+    remote_tips.sort_unstable();
+    remote_tips.dedup();
+    Ok(PushTarget {
+        remote,
+        url,
+        branch: dest.strip_prefix("refs/heads/").unwrap_or(&dest).to_owned(),
         dest,
         tip,
         default_branch,

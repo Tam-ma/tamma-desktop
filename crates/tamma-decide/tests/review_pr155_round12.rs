@@ -289,8 +289,8 @@ fn h21_worktree_index_stash_diff_checks_and_path_disambiguation() {
             ("git status", "git.read", 1),
             ("git status -v", "git.read", 1),
             ("git status -vv", "git.read", 1),
-            ("git commit -a -v --dry-run", "shell.run", 85),
-            ("git commit -v -m msg", "shell.run", 85),
+            ("git commit -a -v --dry-run", "git.commit.shell", 101),
+            ("git commit -v -m msg", "git.commit.shell", 101),
             ("git stash list", "git.stash", 25),
             ("git stash list --oneline", "git.stash", 25),
             ("git stash list --format=%gd:%gs", "git.stash", 25),
@@ -464,12 +464,16 @@ fn l1_configured_remote_urls_and_l2_recurse_submodules() {
         ],
     );
 
-    // L1: configured inside-project local remote -> 85 (not 101).
+    // L1: configured inside-project local remote -> 85 (not 101). A push from the agent's
+    // shell is `git.push.shell` (101) wherever it goes (repo-hygiene PR 5).
+    assert_eq!(
+        bash_with(&c, "git push inproj tamma/x"),
+        ("git.push.shell".to_owned(), 101)
+    );
     for cmd in [
         "git fetch inproj",
         "git pull inproj main",
         "git ls-remote inproj",
-        "git push inproj tamma/x",
     ] {
         let (id, lv) = bash_with(&c, cmd);
         assert_eq!(
@@ -486,7 +490,7 @@ fn l1_configured_remote_urls_and_l2_recurse_submodules() {
             ("git fetch origin", "git.fetch", 3),
             ("git pull origin main", "git.pull", 40),
             ("git ls-remote origin", "git.fetch", 3),
-            ("git push origin tamma/x", "shell.run", 85),
+            ("git push origin tamma/x", "git.push.shell", 101),
             ("git fetch pushout", "git.fetch", 3),
         ],
     );
@@ -510,13 +514,13 @@ fn l1_configured_remote_urls_and_l2_recurse_submodules() {
         &[
             (
                 "git push --recurse-submodules=no origin tamma/x",
-                "shell.run",
-                85,
+                "git.push.shell",
+                101,
             ),
             (
                 "git push --recurse-submodules=check origin tamma/x",
-                "shell.run",
-                85,
+                "git.push.shell",
+                101,
             ),
         ],
     );

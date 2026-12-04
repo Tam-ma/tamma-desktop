@@ -240,9 +240,13 @@ fn h9_and_m3_strict_git_push_and_fact_audit() {
     table(
         "H9 git push deferred from initial map -> 85",
         &[
-            ("git push origin tamma/x", "shell.run", 85),
-            ("git push -u origin HEAD:tamma/x", "shell.run", 85),
-            ("git push origin HEAD:refs/heads/tamma/x", "shell.run", 85),
+            ("git push origin tamma/x", "git.push.shell", 101),
+            ("git push -u origin HEAD:tamma/x", "git.push.shell", 101),
+            (
+                "git push origin HEAD:refs/heads/tamma/x",
+                "git.push.shell",
+                101,
+            ),
         ],
     );
 
@@ -294,7 +298,8 @@ fn h9_and_m3_strict_git_push_and_fact_audit() {
                 101,
             ),
             ("git push origin :tamma/x", "git.branch.delete.remote", 101),
-            ("git push origin tamma/x:main", "git.push.default", 97),
+            // `git.push.default` (97) matches; a shell push asks above it (repo-hygiene PR 5).
+            ("git push origin tamma/x:main", "git.push.shell", 101),
             (
                 "git push --no-verify origin tamma/x",
                 "checks.skip.local",
@@ -315,7 +320,7 @@ fn h9_and_m3_strict_git_push_and_fact_audit() {
     table_with(
         &c_owned,
         "H9 git push deferred from initial map -> 85",
-        &[("git push origin HEAD", "shell.run", 85)],
+        &[("git push origin HEAD", "git.push.shell", 101)],
     );
     floor_with(
         &c_owned,

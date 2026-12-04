@@ -14,9 +14,9 @@ use tamma_decide::{
         ALWAYS_HUMAN,
     },
     matrix::{
-        classify_call, classify_call_with_map, classify_step, shell_part_argvs, shipped_matrix,
-        ActionVerb, ActionWhere, Classification, CommandMap, MatchContext, PartDecision,
-        ShippedLevels, ToolCall, SHELL_OPAQUE,
+        classify_call, classify_call_with_map, classify_step, git_write::GitWriteKind,
+        shell_part_argvs, shipped_matrix, ActionVerb, ActionWhere, Classification, CommandMap,
+        MatchContext, PartDecision, ShippedLevels, ToolCall, SHELL_OPAQUE,
     },
     Answer, ApprovalState, Candidate, DecisionEngine, DecisionMode, DecisionPoint, DecisionState,
     Evaluation, PolicyDisposition, Question, ToolKind, ToolOperation,
@@ -2480,18 +2480,35 @@ fn classify_tool_operation(tool_kind: ToolKind, req: &ApprovalRequest) -> ToolOp
         if is_governance_command(cmd) {
             return ToolOperation::OtherShell;
         }
-        let mut words = cmd.split_whitespace();
-        match words.next() {
-            Some("git") => match words.next() {
-                Some("diff") => ToolOperation::GitDiff,
-                Some("status") => ToolOperation::GitStatus,
-                Some("log") => ToolOperation::GitLog,
-                Some("show") => ToolOperation::GitShow,
-                Some("reset") => ToolOperation::GitReset,
-                Some("push") => ToolOperation::GitPush,
-                Some("clean") => ToolOperation::GitClean,
-                _ => ToolOperation::GitOther,
-            },
+        let mut words: Vec<String> = cmd.split_whitespace().map(str::to_owned).collect();
+        // `env A=b git …` and `A=b git …` run git too.
+        let lead = words
+            .iter()
+            .enumerate()
+            .take_while(|(i, w)| (*i == 0 && *w == "env") || is_env_assignment(w))
+            .count();
+        words.drain(..lead);
+        match words.first().map(String::as_str) {
+            Some("git") => {
+                let argv = peel_git_globals(&words);
+                if let Some(kind) = tamma_decide::matrix::git_write::git_write_kind(&argv) {
+                    return match kind {
+                        GitWriteKind::Commit
+                        | GitWriteKind::CommitPlumbing
+                        | GitWriteKind::Alias => ToolOperation::GitCommit,
+                        GitWriteKind::Push => ToolOperation::GitPush,
+                    };
+                }
+                match argv.get(1).map(String::as_str) {
+                    Some("diff") => ToolOperation::GitDiff,
+                    Some("status") => ToolOperation::GitStatus,
+                    Some("log") => ToolOperation::GitLog,
+                    Some("show") => ToolOperation::GitShow,
+                    Some("reset") => ToolOperation::GitReset,
+                    Some("clean") => ToolOperation::GitClean,
+                    _ => ToolOperation::GitOther,
+                }
+            }
             Some("ls") => ToolOperation::FsList,
             Some("cat" | "head" | "tail") => ToolOperation::FsRead,
             Some("find" | "grep" | "rg") => ToolOperation::FsSearch,
@@ -2502,6 +2519,27 @@ fn classify_tool_operation(tool_kind: ToolKind, req: &ApprovalRequest) -> ToolOp
     } else {
         ToolOperation::ToolRequest
     }
+}
+
+/// `git` and its subcommand's words, with git's own options before the subcommand (`-C dir`,
+/// `-c k=v`, `--no-pager`, …) left out.
+fn peel_git_globals(words: &[String]) -> Vec<String> {
+    let mut i = 1;
+    while let Some(w) = words.get(i) {
+        if matches!(
+            w.as_str(),
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace"
+        ) {
+            i += 2;
+        } else if w.starts_with('-') {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let mut out = vec!["git".to_owned()];
+    out.extend(words.iter().skip(i).cloned());
+    out
 }
 
 impl ApprovalReview {
@@ -2610,6 +2648,46 @@ impl ApprovalReview {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Repo-hygiene PR 5: a shell commit is its own operation, in every form git reaches it.
+    #[test]
+    fn shell_commits_and_pushes_are_their_own_operations() {
+        let op = |command: &str| {
+            let req = ApprovalRequest {
+                request_id: "1".into(),
+                tool_name: "Bash".into(),
+                input: json!({ "command": command }),
+                tool_use_id: None,
+                suggestions: None,
+            };
+            classify_tool_operation(ToolKind::Shell, &req)
+        };
+        for cmd in [
+            "git commit -m x",
+            "git -C app commit -m x",
+            "git -c user.name=x commit -m x",
+            "env GIT_DIR=.git git commit -m x",
+            "GIT_INDEX_FILE=x git commit -m x",
+            "git commit-tree t -m x",
+            "git update-ref refs/heads/x abc",
+            "git stash create",
+            "git rebase --continue",
+        ] {
+            assert_eq!(op(cmd), ToolOperation::GitCommit, "{cmd}");
+        }
+        for cmd in [
+            "git push",
+            "git -C app push origin x",
+            "git send-pack origin x",
+        ] {
+            assert_eq!(op(cmd), ToolOperation::GitPush, "{cmd}");
+        }
+        assert_eq!(op("git status"), ToolOperation::GitStatus);
+        assert_eq!(op("git -C app diff"), ToolOperation::GitDiff);
+        assert_eq!(op("git stash push"), ToolOperation::GitOther);
+        assert_eq!(op("ls"), ToolOperation::FsList);
+    }
+
     #[test]
     fn research_commands() {
         let root = tempfile::tempdir().unwrap();
@@ -4420,7 +4498,9 @@ mod review_pr320_round4 {
         ];
         let reads = ["git status", "git log --oneline", "git diff --stat"];
         let clean = Repo::new();
-        clean.runs(75, &["git commit -qm x", "git checkout -b feat"]);
+        clean.runs(75, &["git checkout -b feat"]);
+        // A commit from the agent's shell always asks (repo-hygiene PR 5).
+        clean.asks(100, &["git commit -qm x"]);
         for (key, value) in settings {
             let repo = Repo::new();
             git(&repo.root, &["config", key, value]);
@@ -4435,7 +4515,7 @@ mod review_pr320_round4 {
         // A credential helper that is a plain name is git's own `git-credential-<name>`.
         let repo = Repo::new();
         git(&repo.root, &["config", "credential.helper", "store"]);
-        repo.runs(75, &["git commit -qm x"]);
+        repo.runs(75, &["git checkout -b feat"]);
         assert!(names_program("credential.helper", "!f"));
         assert!(!names_program("credential.helper", "osxkeychain"));
         assert!(!names_program("protocol.ext.allow", "never"));

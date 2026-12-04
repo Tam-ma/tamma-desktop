@@ -13,6 +13,7 @@ use super::command_map::{
     build_command_shape, ArgKind, CommandMap, CommandShape, FormGuard, FormValidationHost,
     MapRejectionReason, SegmentMapOutcome,
 };
+use super::git_write::{GitWriteKind, ShellGitWrite};
 use super::{
     is_r3_fallback_action, log_fallback_hit, ActionAffects, ActionCost, ActionMatrix, ActionScope,
     ActionUndo, FallbackHit, LevelResolver, LevelSource, MatchedBy, MatrixAction, ShippedLevels,
@@ -4787,6 +4788,131 @@ pub fn shell_part_argvs(command: &str) -> Option<Vec<Vec<String>>> {
             .filter(|argv| !argv.is_empty())
             .collect(),
     )
+}
+
+/// Every commit or push a shell command makes, and the folder each runs in (`cd`, `git -C` and
+/// `env -C` followed from `cwd`), for the check that runs before a shell commit or push a
+/// person allowed. Wrappers (`bash -c '…'`, `eval`, `xargs`, `env -S`) are opened. `None` when
+/// the command can't be split into parts: the caller fails closed.
+pub fn shell_git_writes(command: &str, cwd: &Path) -> Option<Vec<ShellGitWrite>> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut out = Vec::new();
+        let mut other_work = false;
+        collect_shell_git_writes(
+            command,
+            Some(cwd.to_path_buf()),
+            0,
+            &mut other_work,
+            &mut out,
+        )?;
+        Some(out)
+    }))
+    .ok()
+    .flatten()
+}
+
+fn collect_shell_git_writes(
+    command: &str,
+    cwd: Option<PathBuf>,
+    depth: usize,
+    other_work: &mut bool,
+    out: &mut Vec<ShellGitWrite>,
+) -> Option<()> {
+    use super::git_write::{
+        git_write_kind, inert_program, is_git_builtin, keeps_refs, peel_for_check,
+    };
+    if depth > MAX_SHELL_RECURSION || command.len() > MAX_BASH_SCRIPT_BYTES {
+        return None;
+    }
+    let matrix = super::shipped_matrix();
+    let flat = super::normalize::flatten(command, None, cwd.as_deref())?;
+    let mut here = cwd;
+    for p in &flat.parts {
+        if let Some(dir) = literal_cd_target(&p.text) {
+            here = match (dir, here) {
+                (Some(d), Some(base)) => Some(if Path::new(&d).is_absolute() {
+                    PathBuf::from(d)
+                } else {
+                    base.join(d)
+                }),
+                _ => None,
+            };
+            continue;
+        }
+        let parsed = parse_segment_redirects(&p.text);
+        let writes_file = parsed
+            .output_targets
+            .iter()
+            .any(|t| t != "/dev/null" && t != "/dev/stdout" && t != "/dev/stderr");
+        let stripped = strip_wrappers_argv(matrix, parsed.argv, parsed.here_string.as_deref());
+        let mut dir = here.clone();
+        if stripped
+            .env_assignments
+            .iter()
+            .any(|(k, _)| super::git_write::redirects_git(k))
+        {
+            dir = None;
+        }
+        if let Some(d) = &stripped.chdir_override {
+            dir = match dir {
+                Some(base) if !d.contains(['$', '`', '~']) => Some(base.join(d)),
+                _ => None,
+            };
+        }
+        for inner in stripped
+            .opaque_inner_script
+            .iter()
+            .chain(stripped.extra_scripts.iter())
+        {
+            collect_shell_git_writes(inner, dir.clone(), depth + 1, other_work, out)?;
+        }
+        let cmd0 = stripped
+            .argv
+            .first()
+            .map(|f| f.rsplit(['/', '\\']).next().unwrap_or(f))
+            .unwrap_or("");
+        if cmd0 != "git" && cmd0 != "git.exe" {
+            if !cmd0.is_empty() && (writes_file || stripped.opaque || !inert_program(cmd0)) {
+                *other_work = true;
+            }
+            continue;
+        }
+        let (git_dir, argv) = peel_for_check(&stripped.argv, dir);
+        // An alias from `-c alias.*` can turn any subcommand into a commit or push.
+        let globals = stripped.argv.len().saturating_sub(argv.len());
+        let alias = stripped.argv[1..=globals.min(stripped.argv.len() - 1)]
+            .iter()
+            .any(|a| {
+                a.to_ascii_lowercase()
+                    .trim_start_matches("-c")
+                    .starts_with("alias.")
+            });
+        let sub = argv.get(1).map(String::as_str).unwrap_or("");
+        let kind = match git_write_kind(&argv) {
+            Some(k) => k,
+            None if alias => GitWriteKind::CommitPlumbing,
+            None if !sub.is_empty() && !sub.starts_with('-') && !is_git_builtin(sub) => {
+                GitWriteKind::Alias
+            }
+            None => {
+                if writes_file || !keeps_refs(&argv) {
+                    *other_work = true;
+                }
+                continue;
+            }
+        };
+        out.push(ShellGitWrite {
+            kind,
+            dir: git_dir.filter(|_| !argv.iter().any(|a| a.contains(['$', '`']))),
+            subcommand: argv.get(1).cloned().unwrap_or_default(),
+            args: argv.iter().skip(2).cloned().collect(),
+            after_other_work: *other_work,
+        });
+        if matches!(kind, GitWriteKind::CommitPlumbing | GitWriteKind::Alias) || writes_file {
+            *other_work = true;
+        }
+    }
+    Some(())
 }
 
 /// Actions that run code the agent chose in the run folder. Without a verified sandbox they are
@@ -12647,6 +12773,29 @@ fn classify_bash_segment(
         }
     }
 
+    // A commit or push from the agent's shell skips the staged-secret check of Tamma's
+    // `tamma_git_commit` / `tamma_git_push`: `git.commit.shell` / `git.push.shell` (101), which
+    // always ask. A more specific escalation at least as high (a forced push, `--no-verify`, a
+    // remote branch deletion) keeps its own action.
+    if let Some(kind) = (cmd0 == "git")
+        .then(|| super::git_write::git_write_kind(argv))
+        .flatten()
+    {
+        if let Some(act) = matrix.action_by_id(kind.action_id()) {
+            let level = matrix
+                .effective_level_with(&act.id, resolver)
+                .map_or(act.level, |(l, _)| l);
+            if !candidates.iter().any(|c| c.level >= level) {
+                candidates.push(MatchedCandidate {
+                    action: act,
+                    rule_key: kind.action_id(),
+                    has_when: false,
+                    level,
+                });
+            }
+        }
+    }
+
     if let Some(winner) = select_winner(&candidates) {
         consider(build_classification(
             matrix,
@@ -16989,15 +17138,15 @@ mod tests {
                 expect_fallback: false,
             },
             Case {
-                name: "git commit (deferred from initial map -> 85)",
+                name: "git commit from the shell always asks (repo-hygiene PR 5)",
                 call: ToolCall::Bash {
                     command: "git commit -m \"fix bug\"".into(),
                 },
                 ctx: test_ctx(),
-                expected_id: "shell.run",
-                expected_level: 85,
+                expected_id: "git.commit.shell",
+                expected_level: 101,
                 expect_elevated: false,
-                expect_fallback: true,
+                expect_fallback: false,
             },
             Case {
                 name: "git commit --no-verify always asks",
@@ -17043,28 +17192,29 @@ mod tests {
                 expect_elevated: false,
                 expect_fallback: false,
             },
-            // --- Push: own (deferred -> 85) vs default (97) vs force (101) ---
+            // --- Push from the shell: always asks (101); force keeps its own action ---
             Case {
-                name: "git push own branch (deferred from initial map -> 85)",
+                name: "git push own branch from the shell always asks (repo-hygiene PR 5)",
                 call: ToolCall::Bash {
                     command: "git push origin tamma/issue-42".into(),
                 },
                 ctx: test_ctx()
                     .with_fact_bool("branch.owned_by_run", true)
                     .with_fact_bool("branch.is_default", false),
-                expected_id: "shell.run",
-                expected_level: 85,
+                expected_id: "git.push.shell",
+                expected_level: 101,
                 expect_elevated: false,
-                expect_fallback: true,
+                expect_fallback: false,
             },
             Case {
+                // `git.push.default` (97) matches too; the shell push asks above it.
                 name: "git push default branch main",
                 call: ToolCall::Bash {
                     command: "git push origin main".into(),
                 },
                 ctx: test_ctx().with_fact_bool("branch.owned_by_run", true),
-                expected_id: "git.push.default",
-                expected_level: 97,
+                expected_id: "git.push.shell",
+                expected_level: 101,
                 expect_elevated: false,
                 expect_fallback: false,
             },

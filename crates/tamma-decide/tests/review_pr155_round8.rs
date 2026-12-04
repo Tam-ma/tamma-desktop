@@ -492,9 +492,9 @@ fn over_raises_git_config_read_and_fact_gated_git_and_db_rules() {
         .with_fact("branch.pushed", "false")
         .with_fact("push.force", "false");
     for (cmd, want_id, want_lv) in [
-        ("git commit --amend --no-edit", "shell.run", 85),
-        ("git push origin feat", "shell.run", 85),
-        ("git push -u origin feat", "shell.run", 85),
+        ("git commit --amend --no-edit", "git.commit.shell", 101),
+        ("git push origin feat", "git.push.shell", 101),
+        ("git push -u origin feat", "git.push.shell", 101),
         ("git rebase origin/main", "git.rebase", 45),
         ("git checkout -b feat", "git.branch.create", 20),
         ("git checkout -- src/x.rs", "git.restore.file", 45),

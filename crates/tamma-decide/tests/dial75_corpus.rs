@@ -209,6 +209,7 @@ fn corpus_replays_with_no_action_missing_and_in_folder_work_runs_at_75() {
     let mut rows = 0;
     let mut missing = Vec::new();
     let mut asked_in_folder = Vec::new();
+    let mut shell_commits = Vec::new();
     for name in FIXTURES {
         let cmds = corpus(name);
         assert!(!cmds.is_empty(), "{name}");
@@ -226,12 +227,20 @@ fn corpus_replays_with_no_action_missing_and_in_folder_work_runs_at_75() {
                     .collect();
                 missing.push(format!("{name}#{i}: {parts:?}"));
             }
-            if in_folder(&cls) && cls.level > 75 {
+            // A commit from the agent's shell always asks (repo-hygiene PR 5): it is the one
+            // in-folder write that does, so the agent uses the checked tamma_git_commit.
+            if cls.action_id == "git.commit.shell" {
+                assert_eq!(cls.level, 101, "{name}#{i}");
+                assert!(cmd.contains("git commit"), "{name}#{i}");
+                shell_commits.push(format!("{name}#{i}"));
+            } else if in_folder(&cls) && cls.level > 75 {
                 asked_in_folder.push(format!("{name}#{i}: {} {}", cls.action_id, cls.level));
             }
         }
     }
     assert_eq!(rows, 1182, "the corpus is 819 + 221 + 118 + 24 commands");
+    // The 18 commands with a `git commit` (all in claude-code-s0); the corpus has no push.
+    assert_eq!(shell_commits.len(), 18, "{shell_commits:?}");
     assert!(
         missing.is_empty(),
         "ACTION.MISSING:\n{}",
