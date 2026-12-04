@@ -880,7 +880,9 @@ pub fn login_shell_path(
 /// program blocks later reads of the login shell for this long at most.
 #[cfg(unix)]
 const LEFT_READER_LIMIT: Duration = if cfg!(test) {
-    Duration::from_secs(1)
+    // Long enough that a slow CI machine stalling for a moment cannot end a left reader
+    // before a test has checked that it is still running.
+    Duration::from_secs(2)
 } else {
     Duration::from_secs(10)
 };
@@ -1331,7 +1333,7 @@ mod tests {
         let turn = TURN
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // A left reader stops by itself within `LEFT_READER_LIMIT` (1 s in tests).
+        // A left reader stops by itself within `LEFT_READER_LIMIT` (2 s in tests).
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while LEFT_READERS.load(Ordering::SeqCst) > 0 {
             assert!(
@@ -1494,7 +1496,8 @@ mod tests {
             "#!/bin/sh\n/bin/sleep 30 &\necho $! > \"$HOME/background.pid\"\n/bin/sleep 30\n",
         );
         let started = std::time::Instant::now();
-        let got = login_shell_path(&shell, tmp.path(), &[], Duration::from_millis(300));
+        // Long enough for the shell to write `background.pid` even on a slow machine.
+        let got = login_shell_path(&shell, tmp.path(), &[], Duration::from_secs(1));
         assert_eq!(got, LoginShell::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(5));
         let returned = std::time::Instant::now();
@@ -1512,10 +1515,12 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
-        // ... so the pipe closed and the reader finished at once, not at its own limit.
+        // ... so the pipe closed and the reader finished at once, not at its own limit. Timed
+        // from when the program is gone, so a slow teardown does not count against the reader.
+        let gone = std::time::Instant::now();
         while LEFT_READERS.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             assert!(
-                returned.elapsed() < LEFT_READER_LIMIT / 2,
+                gone.elapsed() < LEFT_READER_LIMIT / 2,
                 "the reader waited for its limit, not the end of the output"
             );
             std::thread::sleep(Duration::from_millis(10));
@@ -1548,24 +1553,28 @@ mod tests {
         let _holder = Holder(holder_pid.clone());
         let leaving = tmp.path().join("leaving-shell");
         // `perl -e 'setpgrp'` puts the program in a process group of its own; it inherits the
-        // shell's output, so the pipe stays open after the shell is gone.
+        // shell's output, so the pipe stays open after the shell is gone. The program writes
+        // `holder.pid` only once it has left the group, and the shell waits for that file:
+        // otherwise a slow machine can stop the group while the program is still in it, the
+        // pipe closes, and the reader ends at once instead of at its limit.
         write_exec(
             &leaving,
-            "#!/bin/sh\n/usr/bin/perl -e 'setpgrp(0, 0); exec @ARGV or die' /bin/sleep 30 &\necho $! > \"$HOME/holder.pid\"\nexec /bin/sh -c \"$3\"\n",
+            "#!/bin/sh\n/usr/bin/perl -e 'setpgrp(0, 0); my $f = \"$ENV{HOME}/holder.pid\"; open(my $o, \">\", \"$f.tmp\") or die; print $o $$; close($o); rename(\"$f.tmp\", $f) or die; exec @ARGV or die' /bin/sleep 30 &\nwhile [ ! -f \"$HOME/holder.pid\" ]; do /bin/sleep 0.01; done\nexec /bin/sh -c \"$3\"\n",
         );
-        // The call marks its reader as left somewhere inside `login_shell_path`, so the reader
-        // cannot stop before `called_at + LEFT_READER_LIMIT`. Timing from after the call returns
-        // instead flakes on a slow machine, where the call itself takes part of the limit.
-        let called_at = std::time::Instant::now();
-        let got = login_shell_path(&leaving, tmp.path(), &[], Duration::from_secs(5));
-        assert_eq!(got, LoginShell::Failed("the login shell printed no PATH"));
-        assert!(holder_pid.is_file(), "the program never started");
-        let left_at = std::time::Instant::now();
+        // Written first, so no file work runs while the left reader's limit is counting.
         let good = tmp.path().join("good-shell");
         write_exec(
             &good,
             "#!/bin/sh\nPATH=/home/dev/bin:/usr/bin\nexport PATH\nexec /bin/sh -c \"$3\"\n",
         );
+        // The reader is marked left at the end of `login_shell_path`, so it cannot stop before
+        // `called_at + LEFT_READER_LIMIT`. Timing from after the call returns would also count
+        // the scheduling delay between that mark and the return against the reader.
+        let called_at = std::time::Instant::now();
+        let got = login_shell_path(&leaving, tmp.path(), &[], Duration::from_secs(5));
+        assert_eq!(got, LoginShell::Failed("the login shell printed no PATH"));
+        assert!(holder_pid.is_file(), "the program never started");
+        let left_at = std::time::Instant::now();
         // While the left reader waits, a new read is refused ...
         assert_eq!(
             login_shell_path(&good, tmp.path(), &[], Duration::from_secs(5)),
@@ -1618,7 +1627,7 @@ mod tests {
         );
         // A reader whose call is still waiting keeps reading to the end.
         let mut talker = std::process::Command::new("/bin/sh")
-            .args(["-c", "/bin/sleep 1; echo late"])
+            .args(["-c", "/bin/sleep 3; echo late"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .spawn()
