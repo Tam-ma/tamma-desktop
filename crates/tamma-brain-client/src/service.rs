@@ -23,7 +23,9 @@ use crate::auth_flow::{
     AUTH_URL_ENV, DEFAULT_AUTH_URL,
 };
 use crate::client::{build_http, validate_brain_url, HttpSettings, RemoteWorkflowBrain};
-use crate::device::{unverified_seat_tier, DeviceIdentity, SeatSession, SessionStore};
+use crate::device::{
+    unverified_seat_tier, unverified_tamma_ai_enabled, DeviceIdentity, SeatSession, SessionStore,
+};
 use crate::driver::{
     is_wire_id, ExactCallExecutor, HumanAnswer, HumanWaits, RemoteRunDriver, RetryPolicy,
     RunOutcome, DEFAULT_EVENT_POLL,
@@ -599,6 +601,30 @@ impl BrainService {
         matches!(self.current_session(), Ok(Some(_)))
     }
 
+    /// Whether `ss` is entitled to Tamma AI: portal metadata when present, else the unverified
+    /// `tamma_ai_enabled` JWT claim, else `seat_tier != SeatTier::Free` if the claim is absent.
+    fn session_entitled(s: &crate::store::BrainSettings, ss: &SeatSession) -> bool {
+        ss.tamma_ai_enabled
+            .or_else(|| unverified_tamma_ai_enabled(&ss.seat_jwt))
+            .unwrap_or(s.seat_tier != SeatTier::Free)
+    }
+
+    /// Whether the current session for the effective Brain origin is entitled to Tamma AI.
+    fn entitled(&self) -> bool {
+        let Ok(s) = self.store.settings() else {
+            return false;
+        };
+        let Ok(Some(ss)) = self.current_session() else {
+            return false;
+        };
+        Self::session_entitled(&s, &ss)
+    }
+
+    fn needs_registration(s: &crate::store::BrainSettings) -> bool {
+        !s.registered_for(s.route())
+            || (s.route().is_chosen_lite() && !s.registered_on(Engine::Full))
+    }
+
     /// The key the current seat's GitHub App state is stored under (see
     /// [`crate::github_app::seat_key`]), or `None` when signed out or the seat does not name
     /// a tenant and seat id.
@@ -642,17 +668,35 @@ impl BrainService {
         let _ = tokio::time::timeout(timeout, self.tasks.wait()).await;
     }
 
-    /// `brain.status` — never includes the seat value, refresh value, device code or private
-    /// key material.
+    /// `brain.workflow_consent` (local state only; no network I/O).
     pub fn accept_workflow_consent(&self) -> BrainResult<Value> {
         self.store.accept_workflow_consent()?;
         Ok(json!({"accepted": true}))
+    }
+
+    /// `brain.workflow_consent`, then, when Tamma AI is on, signed in, entitled and this device
+    /// is not registered for the route it now takes, registers it there (best effort, as sign-in
+    /// and [`Self::configure_and_register`] do: a failure is reported as `auto_register_error`
+    /// without failing consent).
+    pub async fn accept_workflow_consent_and_register(&self) -> BrainResult<Value> {
+        let mut out = self.accept_workflow_consent()?;
+        let s = self.store.settings()?;
+        if s.tamma_ai_enabled && self.signed_in() && self.entitled() && Self::needs_registration(&s)
+        {
+            match self.register_device(RegisterParams::default()).await {
+                Ok(_) => out["device_registered"] = json!(true),
+                Err(e) => out["auto_register_error"] = json!(e.stable_code()),
+            }
+        }
+        Ok(out)
     }
 
     pub fn planning_enabled(&self) -> BrainResult<bool> {
         Ok(self.store.settings()?.tamma_ai_enabled)
     }
 
+    /// `brain.status` — never includes the seat value, refresh value, device code or private
+    /// key material.
     pub fn status(&self) -> BrainResult<Value> {
         let s = self.store.settings()?;
         let (url, source) = match self.brain_url() {
@@ -666,7 +710,7 @@ impl BrainService {
         let session = self.current_session().ok().flatten();
         let entitled = session
             .as_ref()
-            .is_some_and(|ss| ss.tamma_ai_enabled.unwrap_or(s.seat_tier != SeatTier::Free));
+            .is_some_and(|ss| Self::session_entitled(&s, ss));
         let expires = session.as_ref().and_then(|ss| ss.expires_at_ms);
         // While a refresh is out its value is not on disk; the seat is still refreshable.
         let refreshable = !self.cfg.borrowed_seat
@@ -747,20 +791,22 @@ impl BrainService {
         self.status()
     }
 
-    /// `brain.configure`, then, when the engine was set and this device is not registered for
-    /// the route it now takes, registers it there (best effort, as sign-in does: a failure is
-    /// reported as `auto_register_error`). Only with Tamma AI on, signed in and the notice
-    /// accepted, so nothing is sent otherwise.
+    /// `brain.configure`, then, when the engine was set or Tamma AI was just turned on and this
+    /// device is not registered for the route it now takes, registers it there (best effort, as
+    /// sign-in does: a failure is reported as `auto_register_error`). Only with Tamma AI on,
+    /// signed in, entitled and the notice accepted, so nothing is sent otherwise.
     pub async fn configure_and_register(&self, p: ConfigureParams) -> BrainResult<Value> {
+        let was_enabled = self.store.settings()?.tamma_ai_enabled;
         let engine_set = p.engine.is_some();
         let mut out = self.configure(p)?;
         let s = self.store.settings()?;
-        if engine_set
+        let enabled_just_turned_on = !was_enabled && s.tamma_ai_enabled;
+        if (engine_set || enabled_just_turned_on)
             && s.tamma_ai_enabled
             && self.signed_in()
+            && self.entitled()
             && self.store.workflow_consent()?
-            && (!s.registered_for(s.route())
-                || (s.route().is_chosen_lite() && !s.registered_on(Engine::Full)))
+            && Self::needs_registration(&s)
         {
             match self.register_device(RegisterParams::default()).await {
                 Ok(_) => out = self.status()?,

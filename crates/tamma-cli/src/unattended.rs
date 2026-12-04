@@ -183,11 +183,16 @@ pub async fn run(ctx: &Ctx, action: &UnattendedAction) -> Result<Outcome, CliErr
                 .call("brain.configure", json!({"tamma_ai_enabled": on}))
                 .await
                 .map_err(|e| classify(e.into()))?;
-            Ok(Outcome::ok(
-                "unattended.brain_configure",
-                json!({"tamma_ai_enabled": v["tamma_ai_enabled"], "mode": v["mode"]}),
-                format!("Tamma AI {}", if on { "on" } else { "off" }),
-            ))
+            let mut data = json!({
+                "tamma_ai_enabled": v["tamma_ai_enabled"],
+                "mode": v["mode"],
+            });
+            let mut human = format!("Tamma AI {}", if on { "on" } else { "off" });
+            if let Some(code) = v["auto_register_error"].as_str() {
+                data["auto_register_error"] = json!(code);
+                human.push_str(&format!("; registering this device failed ({code})"));
+            }
+            Ok(Outcome::ok("unattended.brain_configure", data, human))
         }
         UnattendedAction::Engine { engine } => {
             let engine = engine.as_str();
@@ -223,15 +228,21 @@ pub async fn run(ctx: &Ctx, action: &UnattendedAction) -> Result<Outcome, CliErr
         UnattendedAction::WorkflowConsent => {
             let mut s = ctx.session().await?;
             crate::ops::require(&s, "brain", "`tamma unattended workflow-consent`")?;
-            s.client
+            let v = s
+                .client
                 .call("brain.workflow_consent", json!({}))
                 .await
                 .map_err(|e| classify(e.into()))?;
-            Ok(Outcome::ok(
-                "unattended.workflow_consent",
-                json!({"accepted": true}),
-                "Tamma AI workflow consent given".into(),
-            ))
+            let mut data = json!({"accepted": true});
+            let mut human = String::from("Tamma AI workflow consent given");
+            if let Some(reg) = v["device_registered"].as_bool() {
+                data["device_registered"] = json!(reg);
+            }
+            if let Some(code) = v["auto_register_error"].as_str() {
+                data["auto_register_error"] = json!(code);
+                human.push_str(&format!("; registering this device failed ({code})"));
+            }
+            Ok(Outcome::ok("unattended.workflow_consent", data, human))
         }
         UnattendedAction::JevReasoning { project, state } => {
             let project = project.trim();

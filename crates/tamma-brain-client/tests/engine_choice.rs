@@ -405,3 +405,120 @@ async fn a_repeat_requirements_cancel_answers_halt_again_with_either_token() {
         .unwrap_err();
     assert_eq!(e.code(), Some(ErrorCode::InstanceFinished));
 }
+
+fn bearer_with_claims(claims_json: &str) -> String {
+    let claims = tamma_brain_client::device::b64e(claims_json.as_bytes());
+    ["h.", claims.as_str(), ".s"].concat()
+}
+
+#[tokio::test]
+async fn free_seat_loaded_via_set_session_reports_entitlement_from_jwt_claim() {
+    let cases = [
+        (r#"{"seat_tier":"free","tamma_ai_enabled":true}"#, true),
+        (r#"{"seat_tier":"free","tamma_ai_enabled":false}"#, false),
+        (r#"{"seat_tier":"free"}"#, false),
+        (r#"{"seat_tier":"pro"}"#, true),
+    ];
+    for (claims, expected_entitled) in cases {
+        let jwt = bearer_with_claims(claims);
+        let dir = tempfile::tempdir().unwrap();
+        let svc =
+            BrainService::open(BrainConfig::new(dir.path().join("brain")), Arc::new(Ok)).unwrap();
+        let params: SetSessionParams = serde_json::from_value(json!({"seat_jwt": jwt})).unwrap();
+        let st = svc.set_session(params).await.unwrap();
+        assert_eq!(st["tamma_ai_entitled"], expected_entitled, "{claims}: {st}");
+    }
+}
+
+#[tokio::test]
+async fn enable_and_consent_auto_register_entitled_free_seat_and_skip_unentitled() {
+    // 1. Unentitled free seat (`tamma_ai_enabled: false`): never contacts the Brain on
+    //    `configure_and_register` or `accept_workflow_consent_and_register`.
+    let unentitled_jwt = bearer_with_claims(r#"{"seat_tier":"free","tamma_ai_enabled":false}"#);
+    let mock = MockBrain::start(&unentitled_jwt, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = BrainService::open(BrainConfig::new(dir.path().join("brain")), Arc::new(Ok)).unwrap();
+    svc.configure(ConfigureParams {
+        tamma_ai_enabled: Some(false),
+        brain_url: Some(mock.url()),
+        engine: None,
+    })
+    .unwrap();
+    let session: SetSessionParams =
+        serde_json::from_value(json!({"seat_jwt": unentitled_jwt})).unwrap();
+    svc.set_session(session).await.unwrap();
+    let st = svc
+        .configure_and_register(ConfigureParams {
+            tamma_ai_enabled: Some(true),
+            brain_url: None,
+            engine: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(st["tamma_ai_entitled"], false, "{st}");
+    assert_eq!(st["device_registered"], false, "{st}");
+    let consent = svc.accept_workflow_consent_and_register().await.unwrap();
+    assert_eq!(consent["accepted"], true);
+    assert!(consent.get("device_registered").is_none(), "{consent}");
+    svc.configure_and_register(configure(Some(Engine::Lite)))
+        .await
+        .unwrap();
+    assert_eq!(mock.request_count(), 0);
+
+    // 2. Entitled free seat (`tamma_ai_enabled: true`): consent before enable -> enabling
+    //    auto-registers on `/v1/devices/register` and starts a Lite run.
+    let entitled_jwt = bearer_with_claims(r#"{"seat_tier":"free","tamma_ai_enabled":true}"#);
+    let mock = MockBrain::start(&entitled_jwt, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = BrainService::open(BrainConfig::new(dir.path().join("brain")), Arc::new(Ok)).unwrap();
+    svc.configure(ConfigureParams {
+        tamma_ai_enabled: Some(false),
+        brain_url: Some(mock.url()),
+        engine: None,
+    })
+    .unwrap();
+    let session: SetSessionParams =
+        serde_json::from_value(json!({"seat_jwt": entitled_jwt})).unwrap();
+    svc.set_session(session).await.unwrap();
+    let consent = svc.accept_workflow_consent_and_register().await.unwrap();
+    assert_eq!(consent["accepted"], true);
+    assert_eq!(mock.request_count(), 0, "Tamma AI is still OFF");
+    let st = svc
+        .configure_and_register(ConfigureParams {
+            tamma_ai_enabled: Some(true),
+            brain_url: None,
+            engine: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(st["tamma_ai_entitled"], true, "{st}");
+    assert_eq!(st["device_registered"], true, "{st}");
+    assert_eq!(st["engine"], "lite", "{st}");
+    assert_eq!(mock.count("/v1/devices/register"), 1);
+    assert_eq!(mock.count("/v1/lite/devices/register"), 0);
+    let run = svc.run_start(start("feature.v1")).await.unwrap();
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(mock.count("/v1/workflows/start"), 1);
+    assert_eq!(mock.count("/v1/lite/workflows/start"), 0);
+
+    // 3. Unreachable Brain during consent: consent still succeeds and reports
+    //    `auto_register_error` without failing.
+    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+    let dir = tempfile::tempdir().unwrap();
+    let svc = BrainService::open(BrainConfig::new(dir.path().join("brain")), Arc::new(Ok)).unwrap();
+    svc.configure(ConfigureParams {
+        tamma_ai_enabled: Some(true),
+        brain_url: Some(format!("http://127.0.0.1:{dead_port}")),
+        engine: None,
+    })
+    .unwrap();
+    let session: SetSessionParams =
+        serde_json::from_value(json!({"seat_jwt": entitled_jwt})).unwrap();
+    svc.set_session(session).await.unwrap();
+    let consent = svc.accept_workflow_consent_and_register().await.unwrap();
+    assert_eq!(consent["accepted"], true, "{consent}");
+    assert!(consent["auto_register_error"].is_string(), "{consent}");
+    assert_eq!(svc.status().unwrap()["workflow_consent"], true);
+}

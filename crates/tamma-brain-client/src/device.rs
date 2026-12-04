@@ -713,6 +713,18 @@ pub fn unverified_seat_tier(bearer: &str) -> Option<crate::protocol::SeatTier> {
     crate::protocol::SeatTier::parse(v.get("seat_tier")?.as_str()?)
 }
 
+/// Reads the **unverified** `tamma_ai_enabled` claim from a compact JWT, for display and
+/// local gating only (the Brain verifies the real entitlement on every request).
+pub fn unverified_tamma_ai_enabled(bearer: &str) -> Option<bool> {
+    let payload = bearer.split('.').nth(1)?;
+    if payload.len() > MAX_BEARER_CHARS {
+        return None;
+    }
+    let bytes = Zeroizing::new(b64d(payload)?);
+    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    v.get("tamma_ai_enabled")?.as_bool()
+}
+
 /// Validates a display-only account email string (non-empty, bounded, no control/whitespace).
 pub(crate) fn sanitize_email(raw: &str) -> Option<String> {
     let s = raw.trim();
@@ -1109,5 +1121,27 @@ mod tests {
             store.load_any().unwrap().unwrap().seat_jwt.as_str(),
             "h.seat-b.s"
         );
+    }
+
+    #[test]
+    fn unverified_tamma_ai_enabled_reads_boolean_claim_only() {
+        let jwt = |body: &str| ["h.", &b64e(body.as_bytes()), ".s"].concat();
+        assert_eq!(
+            unverified_tamma_ai_enabled(&jwt(r#"{"seat_tier":"free","tamma_ai_enabled":true}"#)),
+            Some(true)
+        );
+        assert_eq!(
+            unverified_tamma_ai_enabled(&jwt(r#"{"seat_tier":"free","tamma_ai_enabled":false}"#)),
+            Some(false)
+        );
+        assert_eq!(
+            unverified_tamma_ai_enabled(&jwt(r#"{"seat_tier":"free"}"#)),
+            None
+        );
+        assert_eq!(
+            unverified_tamma_ai_enabled(&jwt(r#"{"tamma_ai_enabled":"true"}"#)),
+            None
+        );
+        assert_eq!(unverified_tamma_ai_enabled("not-a-jwt"), None);
     }
 }

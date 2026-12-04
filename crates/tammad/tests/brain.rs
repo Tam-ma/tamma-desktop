@@ -786,10 +786,9 @@ async fn browser_sign_in_over_ipc_registers_refreshes_and_signs_out() {
         0,
         "browser sign-in must wait for consent to register"
     );
-    c.call("brain.workflow_consent", json!({})).await.unwrap();
-    c.call("brain.device.register", json!({"label":"CI laptop"}))
-        .await
-        .unwrap();
+    let consent = c.call("brain.workflow_consent", json!({})).await.unwrap();
+    assert_eq!(consent["accepted"], true);
+    assert_eq!(consent["device_registered"], true, "{consent}");
     assert_eq!(mock.count("/v1/devices/register"), 1);
     let st = c.call("brain.status", json!({})).await.unwrap();
     assert_eq!(st["brain_url"], mock.url(), "portal's Brain origin adopted");

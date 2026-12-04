@@ -1595,3 +1595,163 @@ async fn a_test_seat_enrolls_with_a_one_time_code_from_a_file_or_stdin() {
         );
     }
 }
+
+/// Free test seat (`seat_tier: free, tamma_ai_enabled: true`) works end-to-end via the
+/// unattended CLI both when `brain-configure --tamma-ai on` + `workflow-consent` run before
+/// `enroll` and when `enroll` runs first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_free_test_seat_auto_registers_on_lite_regardless_of_unattended_step_order() {
+    use tamma_brain_client::mock::{MockBrain, SeatLedger};
+    use tamma_brain_client::mock_auth::{MockAuthOptions, MockAuthServer};
+    use tamma_brain_client::protocol::SeatTier;
+
+    for enroll_first in [false, true] {
+        let tmp = tempfile::Builder::new().prefix("tu").tempdir().unwrap();
+        let fake_home = tmp.path().join("u");
+        std::fs::create_dir(&fake_home).unwrap();
+        let home = tmp.path().join("h");
+        expect(&run(cmd(&fake_home, Some(&home), &["init"]), None).await, 0);
+
+        let ledger = SeatLedger::default();
+        let brain = MockBrain::start_with_ledger(ledger.clone(), "SENTINEL-free-lite-unattended")
+            .await
+            .unwrap();
+        let auth = MockAuthServer::start(
+            ledger,
+            MockAuthOptions {
+                seat_tier: SeatTier::Free,
+                tamma_ai_enabled: true,
+                brain_url: Some(brain.url()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let (mut cfg, _) = scripted_config(&home);
+        cfg.brain.auth_url_override = Some(auth.url());
+        let daemon = tammad::start(cfg).await.unwrap();
+        let mut kit = tammad::Client::connect_and_hello(daemon.endpoint(), "kit")
+            .await
+            .unwrap();
+
+        // Prepare provider ranking + tutorial so `brain.run.start` can reach the Brain.
+        expect(
+            &run(
+                cmd(&fake_home, Some(&home), &["tutorial", "--complete"]),
+                None,
+            )
+            .await,
+            0,
+        );
+        kit.call(
+            "provider.account.register",
+            json!({"instance_id": "work", "driver": "claude", "account": "work", "models": ["opus"]}),
+        )
+        .await
+        .unwrap();
+        expect(
+            &run(
+                cmd(&fake_home, Some(&home), &["ranking", "--accept-suggested"]),
+                None,
+            )
+            .await,
+            0,
+        );
+
+        let code = auth.issue_enrollment_code();
+        if enroll_first {
+            let v = expect(
+                &run(
+                    cmd(&fake_home, Some(&home), &["enroll", "--code-stdin"]),
+                    Some(format!("{code}\n")),
+                )
+                .await,
+                0,
+            );
+            assert_eq!(v["seat_tier"], "free", "{v}");
+            assert_eq!(v["device_registered"], false, "{v}");
+            assert_eq!(brain.request_count(), 0);
+
+            expect(
+                &run(
+                    cmd(
+                        &fake_home,
+                        Some(&home),
+                        &["brain-configure", "--tamma-ai", "on"],
+                    ),
+                    None,
+                )
+                .await,
+                0,
+            );
+            assert_eq!(brain.request_count(), 0, "consent not yet accepted");
+
+            expect(
+                &run(cmd(&fake_home, Some(&home), &["engine", "lite"]), None).await,
+                0,
+            );
+            assert_eq!(brain.request_count(), 0, "consent still not accepted");
+
+            let consent = expect(
+                &run(cmd(&fake_home, Some(&home), &["workflow-consent"]), None).await,
+                0,
+            );
+            assert_eq!(consent["accepted"], true, "{consent}");
+            assert_eq!(consent["device_registered"], true, "{consent}");
+        } else {
+            expect(
+                &run(
+                    cmd(
+                        &fake_home,
+                        Some(&home),
+                        &["brain-configure", "--tamma-ai", "on"],
+                    ),
+                    None,
+                )
+                .await,
+                0,
+            );
+            expect(
+                &run(cmd(&fake_home, Some(&home), &["workflow-consent"]), None).await,
+                0,
+            );
+            let v = expect(
+                &run(
+                    cmd(&fake_home, Some(&home), &["enroll", "--code-stdin"]),
+                    Some(format!("{code}\n")),
+                )
+                .await,
+                0,
+            );
+            assert_eq!(v["seat_tier"], "free", "{v}");
+            assert_eq!(v["device_registered"], true, "{v}");
+        }
+
+        let st = kit.call("brain.status", json!({})).await.unwrap();
+        assert_eq!(st["signed_in"], true, "{st}");
+        assert_eq!(st["seat_tier"], "free", "{st}");
+        assert_eq!(st["tamma_ai_entitled"], true, "{st}");
+        assert_eq!(st["engine"], "lite", "{st}");
+        assert_eq!(st["device_registered"], true, "{st}");
+        assert_eq!(brain.count("/v1/devices/register"), 1);
+        assert_eq!(brain.count("/v1/lite/devices/register"), 0);
+
+        let started = kit
+            .call(
+                "brain.run.start",
+                json!({
+                    "workflow_id": "feature.v1",
+                    "issue": {"title": "Free seat Lite run"},
+                    "wait": false,
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(started["run_id"].is_string(), "{started}");
+        assert_eq!(brain.count("/v1/workflows/start"), 1);
+        assert_eq!(brain.count("/v1/lite/workflows/start"), 0);
+
+        daemon.shutdown().await;
+    }
+}

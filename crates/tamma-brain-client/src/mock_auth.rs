@@ -491,6 +491,7 @@ fn mint(
     st.counter += 1;
     let mut claims = json!({
         "seat_tier": opts.seat_tier,
+        "tamma_ai_enabled": opts.tamma_ai_enabled,
         "cnf": {"jkt": thumb},
         "sub": opts.subject.as_deref().unwrap_or(device_id),
         "n": st.counter,
