@@ -169,7 +169,15 @@ fn reading_roles_and_checking_accounts_never_seal() {
 /// command, program, arguments or variables) seals before them, like a turn.
 #[test]
 fn an_account_with_its_own_commands_seals_when_checked() {
-    let bin = |f: &Fixture| f.dir.path().join("bin/codex").display().to_string();
+    // A program set by path is outside Tamma's folder (one inside it is never run); it logs
+    // its calls beside itself.
+    let tools = tempfile::tempdir().unwrap();
+    let program = tools.path().join("codex");
+    std::fs::write(&program, include_str!("../../tests/fixtures/fake_cli.py")).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let tools_calls = tools.path().join("calls");
+    let codex = program.display().to_string();
+    let bin = move |_: &Fixture| codex.clone();
     // (driver, its program, registration fields, the command line the check must have run)
     type Case = (
         &'static str,
@@ -219,11 +227,12 @@ fn an_account_with_its_own_commands_seals_when_checked() {
     ];
     for (n, (driver, program, extra, ran)) in cases.iter().enumerate() {
         let f = Fixture::new();
+        let _ = std::fs::remove_file(&tools_calls);
         f.add_with("work", driver, extra(&f));
         assert!(!f.account("work").runs_builtin_commands(), "case #{n}");
         f.hub.setup_check("work").unwrap();
         let _ = f.hub.roles(RolesGetSpec::default());
-        let calls = f.calls();
+        let calls = f.calls() + &std::fs::read_to_string(&tools_calls).unwrap_or_default();
         assert!(calls.contains(program), "case #{n}: {calls}");
         if let Some(ran) = ran {
             assert!(calls.lines().any(|l| l == *ran), "case #{n}: {calls}");

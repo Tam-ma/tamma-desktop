@@ -299,6 +299,15 @@ async fn saqr_release_demo() {
         Some(codes::PTY_FORBIDDEN)
     );
 
+    // Local-only start proposal details are never reachable from a remote Saqr peer.
+    assert_eq!(
+        send(&mut ws, &mut s, "orc.start_proposal", &cid())
+            .await
+            .err()
+            .as_deref(),
+        Some(codes::METHOD_FORBIDDEN)
+    );
+
     // Offline envelope ingest (and pairing/session wire methods) are refused over local IPC and
     // accepted only over the remote gateway/relay transport (`op = 6` on the LAN WebSocket gateway).
     let c2 = cid();

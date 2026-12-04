@@ -808,9 +808,16 @@ impl Workflows {
             "push": push,
             "trigger": trigger_of(wf),
         });
+        // Commit hooks and push hooks are separate questions: a yes to one never runs the other
+        // (push hooks also get the SSH agent).
+        let stage = if push {
+            "approve.push-hooks"
+        } else {
+            "approve.hooks"
+        };
         let gate = self.action_gate_at_revision(
             wf,
-            "approve.hooks",
+            stage,
             HOOKS_KEY,
             title,
             &summary,
@@ -821,7 +828,7 @@ impl Workflows {
             None => HookChoice::Run,
             Some(Step::Rejected { .. }) => HookChoice::Off,
             Some(Step::Waiting { bookmark_id, kind }) => {
-                self.cp_supersede(wf, "approve.hooks", &bookmark_id)?;
+                self.cp_supersede(wf, stage, &bookmark_id)?;
                 self.cp_announce_waiting(wf, &bookmark_id)?;
                 HookChoice::Stop(Step::Waiting { bookmark_id, kind })
             }
@@ -1231,7 +1238,7 @@ impl Workflows {
             Hooks::Off { empty_dir: &empty }
         };
         let counts = range.changes.check(CheckOutcome::SecretTracked).0.counts;
-        match hy::push(&co.git, &co.repo, target, hooks) {
+        match hy::push(&co.git, &co.repo, target, hooks, &empty) {
             Ok(Ran::Done(())) => Ok(done(json!({"outcome": "pushed", "counts": counts}))),
             Ok(Ran::Failed(text)) => {
                 keep_output(&wf.workflow_id, text);

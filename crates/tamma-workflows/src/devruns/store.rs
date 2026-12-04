@@ -187,7 +187,8 @@ pub(crate) fn load(conn: &Connection, run_id: &str) -> Result<DevRunRow> {
 /// The open runs of a work run (a cancelled work run ends them).
 pub(crate) fn open_for_work(conn: &Connection, work_id: &str) -> Result<Vec<DevRunRow>> {
     let mut stmt = conn.prepare(&format!(
-        "{SELECT} WHERE work_workflow_id = ?1 AND status = 'active' ORDER BY started_at_ms"
+        "{SELECT} WHERE work_workflow_id = ?1 AND status = 'active'
+         ORDER BY (parent_run_id IS NOT NULL), started_at_ms, rowid"
     ))?;
     let rows = stmt
         .query_map([work_id], row)?

@@ -8,8 +8,8 @@
 
 use crate::matrix::{
     ActionMatrix, ArgKind, CommandFormSpec, CommandMap, CommandMapSpec, DoubleDashPolicy,
-    FormGuard, OptionArity, OptionDefSpec, PositionalRepeat, PositionalSlotSpec, PositionalsSpec,
-    COMMAND_MAP_SCHEMA_VERSION,
+    FormExamples, FormGuard, OptionArity, OptionDefSpec, PositionalRepeat, PositionalSlotSpec,
+    PositionalsSpec, COMMAND_MAP_SCHEMA_VERSION,
 };
 
 fn s(vals: &[&str]) -> Vec<String> {
@@ -86,6 +86,9 @@ fn base_form(id: &str, command: &str, subcommand: &[&str], action_id: &str) -> C
         double_dash: DoubleDashPolicy::Optional,
         positionals: PositionalsSpec::default(),
         guards: Vec::new(),
+        verb: Vec::new(),
+        where_: Vec::new(),
+        examples: FormExamples::default(),
     }
 }
 

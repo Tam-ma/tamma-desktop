@@ -857,6 +857,24 @@ pub fn push_url(git: &Git, repo: &Path, remote: &str) -> Result<String> {
             "the remote's push URL is not usable".into(),
         ));
     }
+    // `url.<base>.insteadOf` / `pushInsteadOf`, in any scope, would rewrite the URL again when
+    // it is given to `ls-remote` and to `push`, and differently for each: the check could see
+    // one repository and the push reach another. Only a URL no rule rewrites is used.
+    let rules = config_values(git, repo, r"^url\..*\.(insteadof|pushinsteadof)$")?;
+    if rules.iter().any(|base| url.starts_with(base.as_str())) {
+        return Err(GitError::Conflict(
+            "the remote's push URL is rewritten by url settings".into(),
+        ));
+    }
+    // A `git://` URL starts `core.gitProxy` when one is set in any scope (a list setting `-c`
+    // can't empty).
+    if url.to_ascii_lowercase().starts_with("git://")
+        && !config_values(git, repo, r"^core\.gitproxy$")?.is_empty()
+    {
+        return Err(GitError::Conflict(
+            "a git:// push URL would start a proxy program".into(),
+        ));
+    }
     Ok(url)
 }
 
@@ -925,6 +943,27 @@ pub fn push_target(git: &Git, repo: &Path) -> Result<PushTarget> {
         default_branch,
         remote_tips,
     })
+}
+
+/// The values of every setting, in any scope, whose key matches `pattern` (git's extended
+/// regular expression over the lower-case key). A setting with no value counts as empty.
+fn config_values(git: &Git, repo: &Path, pattern: &str) -> Result<Vec<String>> {
+    let out = cmd(git, repo)
+        .args(["config", "-z", "--get-regexp", pattern])
+        .run_allow_fail()?;
+    // Exit code 1: none set.
+    if !matches!(out.code, Some(0 | 1)) {
+        return Err(GitError::Conflict("the settings could not be read".into()));
+    }
+    Ok(split_nul(&out.stdout)
+        .filter(|r| !r.is_empty())
+        .map(|r| {
+            let r = String::from_utf8_lossy(r);
+            r.split_once('\n')
+                .map(|(_, v)| v.to_owned())
+                .unwrap_or_default()
+        })
+        .collect())
 }
 
 /// What a push would send: its commits and the paths they add or change. Local only.
@@ -1156,14 +1195,29 @@ pub fn undo_commit(
 /// Pushes exactly `target.tip` to `target.dest` at `target.url` (the push URL checked, not
 /// whatever the remote's settings say by then). Never forces, never pushes submodules or tags
 /// along with it. After it, the remote's tracking branch shows the push when the remote keeps
-/// the usual ones.
-pub fn push(git: &Git, repo: &Path, target: &PushTarget, hooks: Hooks<'_>) -> Result<Ran<()>> {
+/// the usual ones; that update runs no hook (`empty_hooks`, as [`Hooks::Off`]).
+///
+/// A remote that is a folder on this computer runs its `receive-pack` here, in that
+/// repository: it runs with that repository's hooks, automatic maintenance, file-system
+/// monitor and alternate-refs command switched off, and never updates a checked-out branch.
+pub fn push(
+    git: &Git,
+    repo: &Path,
+    target: &PushTarget,
+    hooks: Hooks<'_>,
+    empty_hooks: &Path,
+) -> Result<Ran<()>> {
+    let receive_pack = if is_local_url(&target.url) {
+        local_receive_pack(git, empty_hooks)
+    } else {
+        "git-receive-pack".to_owned()
+    };
     let mut c = with_hooks(git, repo, hooks, HookEnv::Push).args([
         "push",
         "--porcelain",
         "--recurse-submodules=no",
         "--no-follow-tags",
-        "--receive-pack=git-receive-pack",
+        &format!("--receive-pack={receive_pack}"),
     ]);
     if matches!(hooks, Hooks::Off { .. }) {
         c = c.arg("--no-verify");
@@ -1188,7 +1242,11 @@ pub fn push(git: &Git, repo: &Path, target: &PushTarget, hooks: Hooks<'_>) -> Re
         .run_allow_fail()?
         .text();
     if fetch.lines().any(|l| l.trim() == usual) {
-        let _ = cmd(git, repo)
+        // `update-ref` runs the `reference-transaction` hook: never here.
+        let off = Hooks::Off {
+            empty_dir: empty_hooks,
+        };
+        let _ = with_hooks(git, repo, off, HookEnv::Commit)
             .args([
                 "update-ref",
                 "-m",
@@ -1199,6 +1257,46 @@ pub fn push(git: &Git, repo: &Path, target: &PushTarget, hooks: Hooks<'_>) -> Re
             .run();
     }
     Ok(Ran::Done(()))
+}
+
+/// Whether git would reach `url` as a folder on this computer (`file://`, or a path: no
+/// `scheme://` and no `host:` before the first `/`).
+fn is_local_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("file://") {
+        return true;
+    }
+    if url.contains("://") {
+        return false;
+    }
+    let first = url.split('/').next().unwrap_or_default();
+    // `C:\…` / `C:/…` is a Windows path, not `host:path`.
+    let drive = first.len() == 2 && first.as_bytes()[0].is_ascii_alphabetic();
+    !first.contains(':') || drive
+}
+
+/// The `receive-pack` command for a remote on this computer (git runs it with the shell).
+fn local_receive_pack(git: &Git, empty_hooks: &Path) -> String {
+    fn quote(s: &str) -> String {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+    let bin = git.binary().to_string_lossy().replace('\\', "/");
+    let hooks = empty_hooks.to_string_lossy().replace('\\', "/");
+    let mut cmd = quote(&bin);
+    for opt in [
+        format!("core.hooksPath={hooks}"),
+        "core.fsmonitor=false".into(),
+        "core.alternateRefsCommand=".into(),
+        "receive.autogc=false".into(),
+        "gc.auto=0".into(),
+        "maintenance.auto=false".into(),
+        "receive.denyCurrentBranch=refuse".into(),
+    ] {
+        cmd.push_str(" -c ");
+        cmd.push_str(&quote(&opt));
+    }
+    cmd.push_str(" receive-pack");
+    cmd
 }
 
 // ---- The same guard where Tamma itself commits, merges or pushes. ----

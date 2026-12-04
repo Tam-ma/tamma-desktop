@@ -1126,6 +1126,7 @@ impl Workspace {
         }
         self.stop_setup(&rec.worktree_id);
         let _ = std::fs::remove_file(self.setup_log_path(&rec.worktree_id));
+        self.remove_scratch(&rec.worktree_id);
         self.mutate(|m| {
             m.worktrees.retain(|w| w.worktree_id != rec.worktree_id);
             m.repo_states.remove(&rec.worktree_id);

@@ -335,6 +335,27 @@ pub(crate) async fn dispatch(
         > 0;
     let raw = raw.unwrap_or(Value::Null);
     let desktop = peer.user_session == super::UserSessionKind::DesktopCapability;
+    if method == "orc.start_proposal" {
+        if super::governance::peer_is_agent(state, peer).await {
+            return Err(RpcError::new(
+                ErrorCode::InvalidRequest,
+                "agent sessions cannot see a start proposal's commands and folder",
+            )
+            .with_data(serde_json::json!({"code": super::governance::CODE_AGENT_FORBIDDEN})));
+        }
+        if !desktop {
+            return Err(RpcError::new(
+                ErrorCode::InvalidRequest,
+                "only Tamma Desktop can see a start proposal's commands and folder",
+            )
+            .with_data(
+                serde_json::json!({"code": super::governance::CODE_USER_SESSION_REQUIRED}),
+            ));
+        }
+        return tokio::task::spawn_blocking(move || wf.orc_start_proposal(raw).map_err(rpc_error))
+            .await
+            .map_err(|_| RpcError::new(ErrorCode::Internal, "workflow task failed"))?;
+    }
     let threads = state.threads.clone();
     let turns = state.turns.clone();
     match tokio::task::spawn_blocking(move || {

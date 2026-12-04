@@ -59,6 +59,9 @@ impl ErrorKind {
 pub enum ReasonCode {
     /// A separate Antigravity account whose own sign-in could not be confirmed before a prompt.
     AgySignInUnconfirmed,
+    /// On Windows, a message with a line break can't go through the tool's `.cmd` file
+    /// ([`crate::detect::MULTILINE_THROUGH_BATCH`]).
+    MultilineThroughBatchShim,
     /// A code from a newer build.
     #[serde(other)]
     Other,
@@ -68,6 +71,7 @@ impl ReasonCode {
     pub fn as_str(self) -> &'static str {
         match self {
             ReasonCode::AgySignInUnconfirmed => "agy_sign_in_unconfirmed",
+            ReasonCode::MultilineThroughBatchShim => "multiline_through_batch_shim",
             ReasonCode::Other => "other",
         }
     }
@@ -1088,6 +1092,11 @@ impl<F: Fn(TurnEvent) + Send + Sync> TurnEventSink for FnSink<F> {
 /// Decides tool approvals for a session.
 pub trait ApprovalHandler: Send + Sync {
     fn decide(&self, req: &ApprovalRequest) -> ApprovalDecision;
+    /// Whether an earlier "allow for this session" may answer `req` without asking. A handler
+    /// with a policy re-checks refusals and requests that must ask a person.
+    fn session_grant_applies(&self, _req: &ApprovalRequest) -> bool {
+        true
+    }
 }
 
 /// The fail-closed default: every tool request is denied.
@@ -1391,6 +1400,13 @@ impl TurnExecutionContext {
             return next();
         }
         self.steer.as_ref()?.lock().ok()?.try_recv().ok()
+    }
+
+    /// Whether an earlier session grant may answer `req` (no handler: never).
+    pub fn session_grant_applies(&self, req: &ApprovalRequest) -> bool {
+        self.approvals
+            .as_ref()
+            .is_some_and(|h| h.session_grant_applies(req))
     }
 
     /// Asks the attached handler (or fails closed), bounded by `approval_timeout`.

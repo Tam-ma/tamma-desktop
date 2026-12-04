@@ -100,6 +100,39 @@ impl Workspace {
         });
     }
 
+    /// A worktree's own scratch folder: the agent's `TMPDIR` (and `TMP`/`TEMP` on Windows)
+    /// while it works there. It sits in Tamma's worktree data, outside the checkout so git
+    /// never sees it, is made private (0700) on first use, and is removed with the worktree.
+    pub fn scratch_dir(&self, worktree_id: &str) -> Result<PathBuf> {
+        if !plain_worktree_id(worktree_id) {
+            return Err(crate::GitError::InvalidId(worktree_id.to_owned()));
+        }
+        tamma_core::private_dir::ensure_private_dir(&self.layout.root, &["scratch", worktree_id])
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::PermissionDenied => crate::GitError::UnsafePath(
+                    self.layout
+                        .root
+                        .join("scratch")
+                        .join(worktree_id)
+                        .display()
+                        .to_string(),
+                ),
+                _ => e.into(),
+            })
+    }
+
+    /// Removes a worktree's scratch folder, if it has one. On Unix, uses directory-fd-anchored
+    /// traversal (`O_DIRECTORY | O_NOFOLLOW`) and `unlinkat`, refusing symlinks at any ancestor.
+    pub fn remove_scratch(&self, worktree_id: &str) {
+        if !plain_worktree_id(worktree_id) {
+            return;
+        }
+        let _ = tamma_core::private_dir::remove_private_dir(
+            &self.layout.root,
+            &["scratch", worktree_id],
+        );
+    }
+
     /// The local setup log of a worktree.
     pub fn setup_log_path(&self, worktree_id: &str) -> PathBuf {
         self.layout
@@ -334,6 +367,13 @@ fn kill_tree(child: &mut Child) {
     crate::runner::kill_tree(child);
 }
 
+fn plain_worktree_id(worktree_id: &str) -> bool {
+    !worktree_id.is_empty()
+        && worktree_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 fn append_log(path: &Path, text: &str, create: bool) -> std::io::Result<()> {
     use std::io::Write as _;
     if create {
@@ -382,5 +422,53 @@ mod tests {
         );
         let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(names, ["PATH", "NPM_REGISTRY_FOR_TEST"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scratch_dir_and_remove_scratch_refuse_symlinked_ancestors_and_enforce_0700() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        std::fs::create_dir_all(outside.join("wt-1")).unwrap();
+        std::fs::write(outside.join("wt-1/keep.txt"), "important").unwrap();
+
+        let ws = Workspace::open(crate::WorkspaceConfig::new(ws_root.clone())).unwrap();
+
+        // Pre-existing scratch parent as a symlink to `outside`: both creation and deletion must
+        // fail closed without touching `outside/wt-1`.
+        std::os::unix::fs::symlink(&outside, ws_root.join("scratch")).unwrap();
+        assert!(ws.scratch_dir("wt-1").is_err());
+        ws.remove_scratch("wt-1");
+        assert!(
+            outside.join("wt-1/keep.txt").is_file(),
+            "remove_scratch must never delete through a symlinked scratch parent"
+        );
+        std::fs::remove_file(ws_root.join("scratch")).unwrap();
+
+        // Real scratch dir gets 0700 on create and restores 0700 on reuse.
+        let dir = ws.scratch_dir("wt-1").unwrap();
+        let mode = std::fs::symlink_metadata(&dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let reused = ws.scratch_dir("wt-1").unwrap();
+        assert_eq!(reused, dir);
+        let mode = std::fs::symlink_metadata(&dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+
+        // Removing a real scratch dir works.
+        ws.remove_scratch("wt-1");
+        assert!(!dir.exists());
     }
 }

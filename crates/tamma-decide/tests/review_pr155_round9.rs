@@ -173,7 +173,8 @@ fn h7_failed_or_skipped_cd_evaluates_both_old_and_new_cwd() {
         &c,
         "H7 benign cd stays low",
         &[
-            ("cd crates && cargo test", "test.run", 30),
+            // In the run folder itself only (#320, fourth review H5).
+            ("cd crates && cd .. && cargo test", "test.run", 30),
             ("cd src && ls", "fs.read", 1),
         ],
     );
