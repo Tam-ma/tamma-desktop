@@ -1238,11 +1238,8 @@ fn path_tokens(value: &str) -> Vec<String> {
 /// not known before the command runs (or splits into several words).
 type Values = Option<Vec<String>>;
 
-/// Places a path text can resolve to, plus whether explicit MSYS `.`/`..` traversal was seen.
-struct Places {
-    targets: Vec<(PathBuf, Vec<String>)>,
-    boundary: bool,
-}
+/// Resolved path targets from [`Walk::places`]: base path plus trailing wildcard segments.
+type PathTargets = Vec<(PathBuf, Vec<String>)>;
 
 /// How a program uses a word.
 #[derive(Clone, Copy, PartialEq)]
@@ -1461,10 +1458,14 @@ impl Walk<'_> {
     }
 
     /// Where a (variable-free) path text lands from each possible folder, with the wildcard
-    /// part that follows its fixed folder, plus whether MSYS `.`/`..` traversal was seen.
-    /// `Err(WalkReach::Ask)` for explicit boundary forms (`/proc`, Windows device/share/drive
-    /// root climb, missing home); `Err(WalkReach::AskOpaque)` when the command's folder is lost.
-    fn places(&self, text: &str) -> Result<Places, WalkReach> {
+    /// part that follows its fixed folder. Raises [`WalkReach::Ask`] directly on MSYS `.`/`..`
+    /// traversal (including for printed, assigned, and embedded paths) while still returning the
+    /// drive targets so explicit state-root refusals apply.
+    ///
+    /// Returns `Err(WalkReach::Ask)` for explicit boundary forms (`/proc`, Windows
+    /// device/share/drive-root climb, missing home) and `Err(WalkReach::AskOpaque)` when the
+    /// command's folder is lost.
+    fn places(&self, text: &str) -> Result<PathTargets, WalkReach> {
         // `\\?\c:\x` and `\\.\c:\x` are `c:/x`; any other such form is not read here.
         let text = match device_prefix(text) {
             Device::Drive(rest) if self.windows => rest,
@@ -1482,17 +1483,17 @@ impl Walk<'_> {
         } else {
             text.to_owned()
         };
-        let mut boundary = false;
         if self.windows {
             match cygdrive(&unliteral(&text)) {
                 Some(Some(drive)) => text = drive,
                 Some(None) => return Err(WalkReach::Ask),
                 None => {}
             }
-            // MSYS's own tree reaches the drive mounts through `.` and `..`: a person decides,
-            // and the drive reading below still refuses (`/users/x/.tamma/./tamma.db`).
+            // MSYS's own tree reaches the drive mounts through `.` and `..`: a person decides
+            // (regardless of print/assign/embed context), and the drive reading below still
+            // refuses (`/users/x/.tamma/./tamma.db`).
             if msys_dots(&unliteral(&text)) {
-                boundary = true;
+                self.raise(WalkReach::Ask);
             }
         }
         // cmd and PowerShell expand a quoted wildcard too (`Get-Content 'c:\x\*'`).
@@ -1549,10 +1550,7 @@ impl Walk<'_> {
             return Err(WalkReach::Ask);
         }
         // Unfolded: `..` is resolved only after the links before it ([`Self::check`]).
-        Ok(Places {
-            targets: bases.into_iter().map(|b| (b, wild.clone())).collect(),
-            boundary,
-        })
+        Ok(bases.into_iter().map(|b| (b, wild.clone())).collect())
     }
 
     /// True when a wildcard after `fixed` can name the state root or something in it.
@@ -1651,7 +1649,7 @@ impl Walk<'_> {
                 if usage == Use::Print && !absolute && !text.contains(['*', '?', '[']) {
                     continue;
                 }
-                let Places { targets, boundary } = match self.places(text) {
+                let targets = match self.places(text) {
                     Ok(res) => res,
                     Err(miss) => {
                         if asks {
@@ -1660,9 +1658,6 @@ impl Walk<'_> {
                         continue;
                     }
                 };
-                if boundary && asks {
-                    self.raise(WalkReach::Ask);
-                }
                 for (path, wild) in targets {
                     self.check(&path, &wild, walker && usage != Use::Print);
                 }
@@ -1674,10 +1669,14 @@ impl Walk<'_> {
                     if token == whole {
                         continue;
                     }
-                    if let Ok(Places { targets, .. }) = self.places(&token) {
-                        for (path, wild) in targets {
-                            self.check(&path, &wild, false);
+                    match self.places(&token) {
+                        Ok(targets) => {
+                            for (path, wild) in targets {
+                                self.check(&path, &wild, false);
+                            }
                         }
+                        Err(WalkReach::Ask) => self.raise(WalkReach::Ask),
+                        Err(_) => {}
                     }
                 }
             }
@@ -1801,12 +1800,7 @@ impl Walk<'_> {
         for v in &values {
             // A value Tamma can't place loses the folder; the others are still checked.
             let places = match self.places(v) {
-                Ok(Places { targets, boundary }) => {
-                    if boundary {
-                        self.raise(WalkReach::Ask);
-                    }
-                    targets
-                }
+                Ok(targets) => targets,
                 Err(miss) => {
                     self.raise(miss);
                     self.go_lost();
@@ -3174,19 +3168,29 @@ mod tests {
             assert_eq!(eval(cmd, WT, true), Reach::Refuse, "sandboxed: {cmd}");
         }
 
-        // Explicit boundary ambiguities stay Ask even when sandbox_verified == true.
+        // Explicit boundary ambiguities (including embedded `/proc` inside inline code) stay Ask
+        // even when sandbox_verified == true.
         for (cmd, cwd) in [
             ("cat /proc/self/cwd/../../tamma.db", WT),
             ("cd /proc/self/cwd/../.. && ls", WT),
             ("cat ~root/.tamma/tamma.db", WT),
             ("rg secret", "/home/u"),
             ("cat $\\\n'\\x2e\\x2e/\\x2e\\x2e/tamma.db'", WT),
+            (
+                r#"python3 -c "print(open('/proc/self/environ').read())""#,
+                WT,
+            ),
+            (
+                r#"node -e "require('fs').readFileSync('/proc/self/cwd/../../tamma.db')""#,
+                WT,
+            ),
         ] {
             assert_eq!(eval(cmd, cwd, false), Reach::Ask, "unsandboxed: {cmd}");
             assert_eq!(eval(cmd, cwd, true), Reach::Ask, "sandboxed: {cmd}");
         }
 
-        // Windows explicit escape forms stay Ask even when sandbox_verified == true.
+        // Windows explicit escape forms (including embedded device/UNC and MSYS `.`/`..` traversal
+        // in printed, assigned, and embedded paths) stay Ask under both sandbox_verified settings.
         let win_roots = vec![PathBuf::from("c:/users/x/.tamma")];
         let win_own = vec![PathBuf::from("c:/users/x/.tamma/worktrees/r1")];
         let win_home = PathBuf::from("c:/users/x");
@@ -3199,14 +3203,20 @@ mod tests {
         let win_wt = Path::new("c:/users/x/.tamma/worktrees/r1");
         for cmd in [
             r"cat '\\?\UNC\server\share\x'",
+            r#"python3 -c "open('//?/UNC/server/share/x')""#,
             "cat /proc/cygdrive/c/../../self/cwd/../../tamma.db",
             "cat /./c/users/x/a.txt",
+            "echo /./c/users/x/a.txt",
+            "p=/./c/users/x/a.txt",
+            r#"python3 -c "open('/./c/users/x/a.txt')""#,
         ] {
-            assert_eq!(
-                reach_for(cmd, Some(win_wt), &win_fence, true, true, true),
-                Reach::Ask,
-                "windows sandboxed: {cmd}"
-            );
+            for verified in [false, true] {
+                assert_eq!(
+                    reach_for(cmd, Some(win_wt), &win_fence, true, true, verified),
+                    Reach::Ask,
+                    "windows verified={verified}: {cmd}"
+                );
+            }
         }
     }
 }

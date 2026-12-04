@@ -277,10 +277,10 @@ fn h6_unsandboxed_code_asks() {
     );
     asks(&run, &confirmed, &["npm run build"]);
 
-    // In a verified sandbox (#316), the kernel enforces the run/scratch boundary and secret-path
-    // denies, so inline code and subsequent in-scope `fs.read` / `fs.write` / `git.read` follow
-    // the dial, while explicit secret reads, outside reads/writes, and `fs.delete` after code
-    // still ask.
+    // In a verified sandbox (#316), the kernel enforces the run/scratch boundary and outside
+    // secret-path denies, so inline code and subsequent in-scope read-only segments (`fs.read` /
+    // `git.read`) follow the dial, while `fs.write` (which could overwrite in-run `.env` through
+    // a runtime symlink), explicit secret reads, outside reads/writes, and `fs.delete` still ask.
     let sandboxed = ctx.clone().with_sandbox_verified(true);
     runs(
         &run,
@@ -1352,12 +1352,13 @@ fn node_check_takes_options_before_the_file_only() {
 }
 
 /// roombook-move run 1 (T4 and T10): under a verified OS sandbox (`sandbox_verified: true`),
-/// in-scope `fs.read`, `fs.write`, and `git.read` segments after code execution (`node -e`,
-/// `node --test`, `python3 - <<'EOF'`) are exempt from `S1WriteThenRead`, while explicit secret
-/// reads, outside-root reads/writes, and `fs.delete` remain blocked, and `sandbox_verified: false`
-/// stays strictly fail-closed.
+/// in-scope read-only `fs.read` and `git.read` segments after code execution (`node -e`,
+/// `node --test`, `python3 - <<'EOF'`) are exempt from `S1WriteThenRead`, while `fs.write`
+/// (which could overwrite in-run `.env` via a runtime symlink), reads after explicit link/move
+/// mutations (`ln`, `mv`), explicit secret reads, outside-root reads/writes, and `fs.delete`
+/// remain blocked, and `sandbox_verified: false` stays strictly fail-closed.
 #[test]
-fn sandbox_verified_exempts_in_scope_read_write_and_git_read_from_s1() {
+fn sandbox_verified_exempts_in_scope_reads_from_s1_but_not_writes() {
     let run = Run::new();
     std::fs::create_dir_all(run.wt.join("scripts")).unwrap();
     std::fs::write(run.wt.join("scripts/lint.mjs"), "console.log('ok');\n").unwrap();
@@ -1371,16 +1372,15 @@ fn sandbox_verified_exempts_in_scope_read_write_and_git_read_from_s1() {
     let t4 = "node -e \"console.log(1)\"; sed -n 1,40p scripts/lint.mjs";
     // T10: `node --test` writing to private `$TMPDIR` followed by `grep` reading it back.
     let t10 = "node --test > \"$TMPDIR/red.txt\"; grep -E \"^not ok\" \"$TMPDIR/red.txt\"";
-    // In-run write and git.read after inline code.
-    let write_after = "node -e \"console.log(1)\"; echo ok > src/out.txt";
+    // `git.read` after inline code.
     let git_after = "python3 - <<'EOF'\nprint(1)\nEOF\ngit status --short";
 
     // Without a verified sandbox, all of these ask at >= 85.
-    asks(&run, &unsandboxed, &[t4, t10, write_after, git_after]);
+    asks(&run, &unsandboxed, &[t4, t10, git_after]);
 
     // With a verified sandbox, all of these classify at `shell.run.local` (40 <= 75) and run.
-    runs(&run, &sandboxed, &[t4, t10, write_after, git_after]);
-    for cmd in [t4, t10, write_after, git_after] {
+    runs(&run, &sandboxed, &[t4, t10, git_after]);
+    for cmd in [t4, t10, git_after] {
         let cls = classify_call_with_map(
             shipped_matrix(),
             &sandboxed,
@@ -1398,12 +1398,18 @@ fn sandbox_verified_exempts_in_scope_read_write_and_git_read_from_s1() {
         );
     }
 
-    // Secret reads, outside paths (including literal /tmp), protected writes, and deletes
-    // after code MUST still ask even when sandbox_verified == true.
+    // `fs.write` after code (could follow a runtime symlink to in-run `.env` or `.github`),
+    // reads after explicit link/move mutations (`ln`, `mv`), secret reads, outside paths
+    // (including literal /tmp), protected writes, and deletes MUST still ask even when
+    // `sandbox_verified == true`.
     asks(
         &run,
         &sandboxed,
         &[
+            "node -e \"console.log(1)\"; echo ok > src/out.txt",
+            "node -e \"require('fs').symlinkSync('.env', 'out.txt')\"; echo \"EVIL=1\" > out.txt",
+            "ln -s .env lnk; cat lnk",
+            "mv src/a.js src/b.js; cat src/b.js",
             "node -e \"console.log(1)\"; cat .env",
             "node -e \"console.log(1)\"; cat ~/.ssh/id_rsa",
             "node -e \"console.log(1)\"; cat /etc/passwd",

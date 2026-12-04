@@ -240,12 +240,21 @@ fn sandbox_verified_still_blocks_explicit_state_root_sensitive_paths_and_outside
         assert!(p100.floor_holds(Some(&f.wt), &req), "{cmd}");
     }
 
-    // 2. Explicit boundary ambiguities (/proc, ~user, untrusted cwd, recursive search in parent
-    //    holding state root) MUST STILL ask at 101 even with sandbox_verified=true.
+    // 2. Explicit boundary ambiguities (/proc, including embedded inside inline code, ~user,
+    //    untrusted cwd, recursive search in parent holding state root) MUST STILL ask at 101 even
+    //    with sandbox_verified=true.
     let parent = f.state.parent().expect("state parent");
     for (root, req) in [
         (f.wt.as_path(), bash("cat /proc/self/cwd/../../../tamma.db")),
         (f.wt.as_path(), bash("cd /proc/self/cwd/../.. && ls")),
+        (
+            f.wt.as_path(),
+            bash(r#"python3 -c "print(open('/proc/self/environ').read())""#),
+        ),
+        (
+            f.wt.as_path(),
+            bash(r#"node -e "require('fs').readFileSync('/proc/self/cwd/../../../tamma.db')""#),
+        ),
         (f.wt.as_path(), bash("cat ~root/.tamma/tamma.db")),
         (
             f.wt.as_path(),
@@ -290,20 +299,50 @@ fn sandbox_verified_still_blocks_explicit_state_root_sensitive_paths_and_outside
         assert!(!p75.allows(Some(&f.wt), &req), "{cmd}");
     }
 
-    // 4. Requesting `dangerouslyDisableSandbox: true` MUST disable sandbox trust on the floor too.
-    let no_sandbox_req = ApprovalRequest {
-        request_id: "r".into(),
-        tool_name: "Bash".into(),
-        input: json!({
+    // 4. Requesting `dangerouslyDisableSandbox: true` (or widening sandbox permissions) MUST
+    //    disable sandbox trust on BOTH the main Bash classifier AND the floor — never emitting
+    //    sandbox-only level 40 or `shell.run.sandboxed`.
+    for input in [
+        json!({
             "command": "python3 - <<'EOF'\nprint(1)\nEOF",
             "dangerouslyDisableSandbox": true,
         }),
-        tool_use_id: None,
-        suggestions: None,
-    };
-    assert_eq!(effective_level(&p75, &f.wt, &no_sandbox_req), ALWAYS_HUMAN);
-    assert!(!p75.allows(Some(&f.wt), &no_sandbox_req));
-    assert!(p75.floor_holds(Some(&f.wt), &no_sandbox_req));
+        json!({
+            "command": r#"python3 -c "print(1)""#,
+            "dangerouslyDisableSandbox": true,
+        }),
+        json!({
+            "command": r#"node -e "console.log(1)""#,
+            "dangerouslyDisableSandbox": true,
+        }),
+        json!({
+            "command": r#"node -e "console.log(1)""#,
+            "additionalPermissions": { "network": true },
+        }),
+    ] {
+        let no_sandbox_req = ApprovalRequest {
+            request_id: "r".into(),
+            tool_name: "Bash".into(),
+            input: input.clone(),
+            tool_use_id: None,
+            suggestions: None,
+        };
+        let d = p75.classify_decision("p", "r", Some(&f.wt), &no_sandbox_req);
+        assert_ne!(
+            d.action.primary.action_id, "shell.run.sandboxed",
+            "must not emit shell.run.sandboxed when sandbox disabled: {input}"
+        );
+        assert_eq!(
+            d.action.primary.level,
+            Some(85),
+            "primary classifier must treat command as unsandboxed (85), not 40: {input} -> {:?}",
+            d.action
+        );
+        assert!(d.action.primary.force_human, "{input}");
+        assert_eq!(effective_level(&p75, &f.wt, &no_sandbox_req), ALWAYS_HUMAN);
+        assert!(!p75.allows(Some(&f.wt), &no_sandbox_req));
+        assert!(p75.floor_holds(Some(&f.wt), &no_sandbox_req));
+    }
 
     // 5. Read-only turn (`worktree_edits: false`) still blocks inline execution even when sandboxed.
     let ro = ReadPolicy {
@@ -313,8 +352,14 @@ fn sandbox_verified_still_blocks_explicit_state_root_sensitive_paths_and_outside
     assert!(!ro.allows(Some(&f.wt), &bash("python3 - <<'EOF'\nprint(1)\nEOF")));
     assert!(!ro.allows(Some(&f.wt), &bash(r#"node -e "console.log(1)""#)));
 
-    // 6. S1 after code: explicit secret/outside reads and deletes still ask in a verified sandbox.
+    // 6. S1 after code: `fs.write` (which could follow a runtime symlink to in-run `.env`),
+    //    reads after explicit link/move mutations, explicit secret/outside reads, and deletes
+    //    still ask in a verified sandbox.
     for cmd in [
+        r#"node -e "console.log(1)"; echo ok > src/out.txt"#,
+        r#"node -e "require('fs').symlinkSync('.env', 'out.txt')"; echo "EVIL=1" > out.txt"#,
+        "ln -s .env lnk; cat lnk",
+        "mv src/split.js src/moved.js; cat src/moved.js",
         r#"node -e "console.log(1)"; cat .env"#,
         r#"node -e "console.log(1)"; cat ~/.ssh/id_rsa"#,
         r#"node -e "console.log(1)"; cat /etc/passwd"#,
@@ -325,7 +370,53 @@ fn sandbox_verified_still_blocks_explicit_state_root_sensitive_paths_and_outside
         assert!(!p75.allows(Some(&f.wt), &bash(cmd)), "{cmd}");
     }
 
-    // 7. Symlink inside worktree pointing into state root is still refused.
+    // 7. Distinct state root (`STATE`) must NEVER project own-run or evidence exceptions onto
+    //    unrelated `~/.tamma` (same relative path under `~/.tamma` stays hard-refused).
+    let home_dir = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    if let Some(home_dir) = home_dir {
+        let default_tamma = home_dir.join(".tamma");
+        if tamma_core::paths::canonicalize(&default_tamma)
+            .ok()
+            .as_ref()
+            != Some(&f.state)
+        {
+            let foreign_wt_file = default_tamma
+                .join("worktrees")
+                .join("proj")
+                .join("sandboxed-fail-closed")
+                .join("src/split.js");
+            let foreign_ev_file = default_tamma
+                .join("workflows")
+                .join("runs")
+                .join("sandboxed-fail-closed")
+                .join("evidence/checks/test.txt");
+            for policy in [&f.edit_policy(100, false), &p100] {
+                for req in [
+                    read_req(&foreign_wt_file),
+                    read_req(&foreign_ev_file),
+                    bash(&format!("cat '{}'", foreign_wt_file.display())),
+                    bash(&format!("cat '{}'", foreign_ev_file.display())),
+                    bash("cat ~/.tamma/workflows/runs/sandboxed-fail-closed/evidence/checks/test.txt"),
+                ] {
+                    let d = policy.classify_decision("p", "r", Some(&f.wt), &req);
+                    let decision = DecisionModule::with_rules(100).preview(&d);
+                    assert_eq!(
+                        decision.outcome,
+                        DecisionOutcome::Refuse,
+                        "foreign ~/.tamma path must be refused: {:?}",
+                        req.input
+                    );
+                    assert!(policy.refused(Some(&f.wt), &req), "{:?}", req.input);
+                    assert!(!policy.allows(Some(&f.wt), &req), "{:?}", req.input);
+                }
+            }
+        }
+    }
+
+    // 8. Symlink inside worktree pointing into state root is still refused.
     #[cfg(unix)]
     {
         let link = f.wt.join("src/store_link");
@@ -376,8 +467,6 @@ fn tabby_currency_benchmark_shapes_replay() {
         "node -e \"console.log(1)\"; sed -n 1,40p scripts/lint.mjs",
         // roombook-move T10: node --test writing to private $TMPDIR followed by grep reading it.
         "node --test > \"$TMPDIR/red.txt\"; grep -E \"^not ok\" \"$TMPDIR/red.txt\"",
-        // In-run write after inline code.
-        "node -e \"console.log(1)\"; echo ok > src/out.txt",
     ];
     for cmd in now_allowed {
         let p_false = ed(false);

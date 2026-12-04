@@ -6258,6 +6258,12 @@ fn classify_bash_depth(
         // S1 relaxation: a state change that is only a write or delete inside the run's own
         // folder (or a command already allowed to run anything there) does not floor later parts.
         let mut seg_in_run_only = !map.is_empty();
+        // Whether this segment is an un-elevated in-run code segment (`S1_RUNS_CODE`): when it
+        // redirects stdout to an in-run/scratch file (e.g. `node --test > "$TMPDIR/red.txt"`),
+        // it still sets `prior_ran_code` (and `prior_wrote_in_run`) rather than
+        // `prior_mutated_general`, so `sandbox_verified` read-only follow-ups work while link/move
+        // mutations (`ln`, `mv`) and later `fs.write` segments stay floored by S1.
+        let mut seg_in_run_code = !map.is_empty();
         let mut seg_runs_code = false;
         for cand_cwd in &active_cwds {
             current_ctx.cwd = cand_cwd.clone();
@@ -6284,11 +6290,20 @@ fn classify_bash_depth(
             seg_in_run_only &= seg_cls.scope == ActionScope::Run
                 && !seg_cls.elevated
                 && S1_IN_RUN_ACTIONS.contains(&seg_cls.action_id.as_str());
+            seg_in_run_code &= seg_cls.scope == ActionScope::Run
+                && !seg_cls.elevated
+                && S1_RUNS_CODE.contains(&seg_cls.action_id.as_str());
+            // Under a verified OS sandbox (#316), a read-only in-scope segment (`fs.read` or
+            // `git.read`) following sandboxed code execution (`prior_ran_code` only, not a
+            // general mutation/link/relocation or git stage/commit) cannot read beyond what the
+            // earlier sandboxed code already had kernel access to. `fs.write` stays subject to S1
+            // because the OS sandbox allows in-run writes to `.env` and other protected files.
             let sandbox_exempt_s1 = current_ctx.sandbox_verified
                 && (seg_cls.scope == ActionScope::Run
-                    && (UNSANDBOXED_CODE.contains(&seg_cls.action_id.as_str())
-                        || seg_cls.action_id == "fs.write")
-                    || seg_cls.scope == ActionScope::Project
+                    && UNSANDBOXED_CODE.contains(&seg_cls.action_id.as_str())
+                    || !prior_mutated_general
+                        && !prior_git_stage_or_commit
+                        && seg_cls.scope == ActionScope::Project
                         && matches!(seg_cls.action_id.as_str(), "fs.read" | "git.read"));
             seg_exempt_from_s1 &= !seg_cls.elevated
                 && ((seg_cls.scope == ActionScope::Run
@@ -6310,7 +6325,7 @@ fn classify_bash_depth(
             SegmentStateRole::GitAddOrCommit if seg_in_run_only => {}
             SegmentStateRole::GitAddOrCommit => prior_git_stage_or_commit = true,
             SegmentStateRole::Mutates
-                if seg_in_run_only
+                if (seg_in_run_only || seg_in_run_code)
                     && !segment_creates_link(matrix, seg_clean)
                     && !segment_relocates_files(matrix, seg_clean) =>
             {
@@ -6628,11 +6643,10 @@ fn segment_reads_no_files(matrix: &ActionMatrix, seg_clean: &str) -> bool {
 
 /// Parts that already run any code in the run folder: a state change before them cannot make
 /// them reach further, so S1 does not floor them. The confirmed test command always; inside a
-/// verified OS sandbox (#316), an agent's own script (`UNSANDBOXED_CODE`) and in-scope
-/// `fs.read` / `fs.write` / `git.read` parts are also exempt because the kernel prevents
-/// symlink escapes outside the run / scratch roots and blocks secret-path access (explicit
-/// secret/outside targets still classify as `fs.read.secrets` / `fs.read.outside` /
-/// `fs.write.outside` and remain rejected).
+/// verified OS sandbox (#316), an agent's own script (`UNSANDBOXED_CODE`) is also exempt, and
+/// in-scope read-only parts (`fs.read`, `git.read`) are exempt after `prior_ran_code` (not after
+/// general mutations/links/relocations or git stage/commit). `fs.write` stays floored by S1 so
+/// runtime symlinks to in-run `.env` or protected files cannot be overwritten silently.
 const S1_EXEMPT_AFTER: &[&str] = &["test.run"];
 
 /// Whether a segment can create a link (`ln`, `cp -s`, `cp -l`), which a later read could follow

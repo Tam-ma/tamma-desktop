@@ -362,43 +362,53 @@ pub(crate) fn state_root_reach(
     // `\\?\` prefix. The daemon's root comes from `std::fs::canonicalize`, which gives
     // `\\?\C:\…` there, while tool paths and canonical folders here are `C:\…`; the plain form
     // matches them even when the root does not exist yet, so the floor never misses it.
-    let mut real_roots = vec![
-        lexical(state_root),
-        landing(state_root),
-        lexical(tamma_core::paths::simplified(state_root)),
-    ];
-    // Also protect the user's default `~/.tamma` even when `--home` / `$TAMMA_HOME` points
-    // elsewhere (e.g. isolated runs or benchmarks).
-    if let Some(default_tamma) = home().map(|h| h.join(".tamma")) {
+    let root_spellings = |root: &Path| -> Vec<PathBuf> {
+        let mut out = Vec::with_capacity(3);
         for p in [
-            lexical(&default_tamma),
-            landing(&default_tamma),
-            lexical(tamma_core::paths::simplified(&default_tamma)),
+            lexical(root),
+            landing(root),
+            lexical(tamma_core::paths::simplified(root)),
         ] {
-            if !real_roots.contains(&p) {
-                real_roots.push(p);
+            if !out.contains(&p) {
+                out.push(p);
             }
         }
-    }
-    let inside = |p: &PathBuf| real_roots.iter().any(|r| p.starts_with(r) && p != r);
-    // The run's own folder when it lives inside the state root (a worktree or scratch folder).
-    let own = place.project.map(landing).filter(inside);
-    // What a read may name under the root: the run's own folder and its read roots.
+        out
+    };
+    let active_roots = root_spellings(state_root);
+    // Also protect the user's default `~/.tamma` even when `--home` / `$TAMMA_HOME` points
+    // elsewhere (e.g. isolated runs or benchmarks). Keep it in a separate group so own-run
+    // and read-root exceptions from the active state root never project onto an unrelated
+    // `~/.tamma` tree.
+    let active_folded: Vec<PathBuf> = active_roots.iter().map(|r| fold(r)).collect();
+    let default_roots = home()
+        .map(|h| root_spellings(&h.join(".tamma")))
+        .filter(|spellings| !spellings.iter().any(|p| active_folded.contains(&fold(p))))
+        .unwrap_or_default();
+    let inside_active = |p: &PathBuf| active_roots.iter().any(|r| p.starts_with(r) && p != r);
+    // The run's own folder when it lives inside the active state root (a worktree or scratch
+    // folder).
+    let own = place.project.map(landing).filter(inside_active);
+    // What a read may name under the active root: the run's own folder and its read roots.
     let named: Vec<PathBuf> = own
         .iter()
         .cloned()
-        .chain(read_roots.iter().map(|p| landing(p)).filter(inside))
+        .chain(read_roots.iter().map(|p| landing(p)).filter(inside_active))
         .collect();
-    let roots: Vec<PathBuf> = real_roots.iter().map(|r| fold(r)).collect();
-    // Each folder under each spelling of the root, folded like the text.
+    let roots: Vec<PathBuf> = active_roots
+        .iter()
+        .chain(default_roots.iter())
+        .map(|r| fold(r))
+        .collect();
+    // Each folder under each spelling of the active state root only, folded like the text.
     let spelled = |folders: &[PathBuf]| -> Vec<PathBuf> {
         folders
             .iter()
             .flat_map(|f| {
-                real_roots
+                active_roots
                     .iter()
                     .filter_map(move |r| f.strip_prefix(r).ok())
-                    .flat_map(|rel| real_roots.iter().map(move |r| fold(&r.join(rel))))
+                    .flat_map(|rel| active_roots.iter().map(move |r| fold(&r.join(rel))))
             })
             .collect()
     };
@@ -1774,5 +1784,108 @@ mod tests {
                 json!({"file_path": workspace.join("notes.md").to_string_lossy()})
             )
         ));
+    }
+
+    #[test]
+    fn custom_state_root_does_not_project_own_run_exceptions_onto_default_home() {
+        let Some(home_dir) = home() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let custom_state = tamma_core::paths::canonicalize(dir.path()).unwrap();
+        let wt = custom_state.join("worktrees").join("proj").join("run-1");
+        let evidence = custom_state
+            .join("workflows")
+            .join("runs")
+            .join("run-1")
+            .join("evidence");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&evidence).unwrap();
+
+        let default_home_tamma = home_dir.join(".tamma");
+        if landing(&default_home_tamma) == landing(&custom_state) {
+            return;
+        }
+        let place = Place {
+            project: Some(&wt),
+            cwd: Some(&wt),
+        };
+        let read_roots = [evidence.clone()];
+
+        // Active custom state root's own worktree and evidence remain allowed.
+        for verified in [false, true] {
+            assert_eq!(
+                state_root_reach(
+                    &req(
+                        "Read",
+                        json!({"file_path": wt.join("src/a.rs").to_string_lossy()}),
+                    ),
+                    place,
+                    &custom_state,
+                    &read_roots,
+                    verified,
+                ),
+                Reach::Clear
+            );
+            assert_eq!(
+                state_root_reach(
+                    &req(
+                        "Read",
+                        json!({"file_path": evidence.join("checks/a.txt").to_string_lossy()}),
+                    ),
+                    place,
+                    &custom_state,
+                    &read_roots,
+                    verified,
+                ),
+                Reach::Clear
+            );
+        }
+
+        // The exact same relative paths under unrelated `~/.tamma` MUST be refused (never inherit
+        // exceptions from `custom_state`), for both `sandbox_verified: false` and `true`.
+        let foreign_wt = default_home_tamma
+            .join("worktrees")
+            .join("proj")
+            .join("run-1")
+            .join("src/a.rs");
+        let foreign_evidence = default_home_tamma
+            .join("workflows")
+            .join("runs")
+            .join("run-1")
+            .join("evidence/checks/a.txt");
+        for verified in [false, true] {
+            for r in [
+                req("Read", json!({"file_path": foreign_wt.to_string_lossy()})),
+                req("Write", json!({"file_path": foreign_wt.to_string_lossy()})),
+                req(
+                    "Read",
+                    json!({"file_path": foreign_evidence.to_string_lossy()}),
+                ),
+                req(
+                    "Bash",
+                    json!({"command": format!("cat '{}'", foreign_wt.display())}),
+                ),
+                req(
+                    "Bash",
+                    json!({"command": format!("cat '{}'", foreign_evidence.display())}),
+                ),
+                req(
+                    "Bash",
+                    json!({"command": "cat ~/.tamma/workflows/runs/run-1/evidence/checks/a.txt"}),
+                ),
+                req(
+                    "Bash",
+                    json!({"command": "python3 -c \"open('~/.tamma/worktrees/proj/run-1/src/a.rs')\""}),
+                ),
+            ] {
+                assert_eq!(
+                    state_root_reach(&r, place, &custom_state, &read_roots, verified),
+                    Reach::Refuse,
+                    "verified={verified} req={:?}",
+                    r.input
+                );
+            }
+        }
     }
 }

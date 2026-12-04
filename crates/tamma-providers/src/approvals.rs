@@ -293,7 +293,13 @@ impl ReadPolicy {
             "Bash" | "shell" => {
                 let command = req.input["command"].as_str().unwrap_or("");
                 let (cls, foreign_revision) = match (&canonical_root, &validated_cwd) {
-                    (Some(r), Some(cwd)) => self.shell_decision(r, cwd, command, posix_shell(req)),
+                    (Some(r), Some(cwd)) => self.shell_decision(
+                        r,
+                        cwd,
+                        command,
+                        posix_shell(req),
+                        self.effective_sandbox_verified(req),
+                    ),
                     _ => (self.classify_shell(&match_ctx, command), false),
                 };
                 shape_parts = cls.part_decisions.clone();
@@ -610,7 +616,13 @@ impl ReadPolicy {
                 {
                     return ScopeKind::OutOfScope;
                 }
-                let (cls, foreign_revision) = self.shell_decision(&root, &cwd, command, true);
+                let (cls, foreign_revision) = self.shell_decision(
+                    &root,
+                    &cwd,
+                    command,
+                    true,
+                    self.effective_sandbox_verified(req),
+                );
                 if foreign_revision || !shell_stays_in_folder(&cls) {
                     ScopeKind::OutOfScope
                 } else if shell_reads_only(&cls) {
@@ -677,12 +689,18 @@ impl ReadPolicy {
     /// Where a shell request runs: the run folder, its scratch folder, the confirmed commands
     /// and, when the command names a loopback address, the ports the run's own processes
     /// listen on (B8).
-    fn shell_context(&self, root: &Path, cwd: &Path, command: &str) -> MatchContext {
+    fn shell_context(
+        &self,
+        root: &Path,
+        cwd: &Path,
+        command: &str,
+        sandbox_verified: bool,
+    ) -> MatchContext {
         let scratch = self.scratch();
         let mut ctx = MatchContext::for_run(root)
             .with_cwd(cwd)
             .with_test_commands(self.confirmed_commands(root))
-            .with_sandbox_verified(self.sandbox_verified);
+            .with_sandbox_verified(sandbox_verified);
         if let Some(s) = &scratch {
             ctx = ctx.with_scratch_root(s);
         }
@@ -830,8 +848,9 @@ impl ReadPolicy {
         cwd: &Path,
         command: &str,
         posix: bool,
+        sandbox_verified: bool,
     ) -> (Classification, bool) {
-        let ctx = self.shell_context(root, cwd, command);
+        let ctx = self.shell_context(root, cwd, command, sandbox_verified);
         let roots = self.readable_roots(root);
         let cls = self.classify_shell(&ctx, command);
         let out = ambiguous_backslash(command) || self.git_out_of_scope(root, cwd, command, &roots);
