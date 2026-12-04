@@ -966,8 +966,10 @@ impl ReadPolicy {
                     None => Some(r.clone()),
                     Some(v) => v.as_str().and_then(|s| scoped_path(r, r, s)),
                 };
+                let raw_root = root.unwrap_or(r);
                 self.shell_context(
                     r,
+                    raw_root,
                     cwd.as_deref().unwrap_or(r),
                     command,
                     &self.readable_roots(r),
