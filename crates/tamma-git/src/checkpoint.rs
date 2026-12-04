@@ -505,6 +505,7 @@ impl Workspace {
                 .run()?
                 .stdout,
         );
+        let linked_deps = self.linked_dep_entries_for(wt);
         let mut eligible = Vec::new();
         let mut skipped = Vec::new();
         for path in untracked {
@@ -514,6 +515,12 @@ impl Workspace {
                     size: None,
                     reason: SkipReason::NestedRepository,
                 });
+                continue;
+            }
+            if linked_deps.iter().any(|e| e == &path)
+                && std::fs::symlink_metadata(wt.join(&path))
+                    .is_ok_and(|m| m.file_type().is_symlink())
+            {
                 continue;
             }
             match std::fs::symlink_metadata(wt.join(&path)) {
