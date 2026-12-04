@@ -1409,6 +1409,10 @@ impl Workflows {
                 ctx.issue_is_bug,
             )?,
             may_ask_person: true,
+            env_facts: Some(
+                ctx.approval_policy
+                    .environment_facts_note(ctx.cwd.as_deref()),
+            ),
         };
         let output = if let Some(body) = user_code_review(ctx, spec, &run) {
             // The person is the code reviewer: no AI turn. Their accept / reject at the
@@ -1842,6 +1846,10 @@ impl Workflows {
                 round: run.round,
                 role_prompt: None,
                 may_ask_person: false,
+                env_facts: Some(
+                    ctx.approval_policy
+                        .environment_facts_note(ctx.cwd.as_deref()),
+                ),
             };
             let role = req.role.clone();
             // The previous issues the author answered: one may come back only with a

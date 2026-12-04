@@ -429,6 +429,19 @@ impl LaunchEnv {
                 vars.insert(ku, v);
             }
         }
+        // A program npm installed in a Node version manager's folder runs with that Node.
+        let program = instance
+            .config
+            .get("binary")
+            .and_then(serde_json::Value::as_str);
+        if let (Some(program), Some(path)) = (program, vars.get("PATH")) {
+            let path = tamma_core::tool_path::with_own_node_first(
+                path,
+                std::path::Path::new(program),
+                &tamma_core::tool_path::excluded_roots(),
+            );
+            vars.insert("PATH".into(), path);
+        }
         if instance.account_home == crate::registry::AccountHome::Isolated {
             let p = |path: &std::path::Path| path.to_string_lossy().into_owned();
             // OpenCode stores its authentication under XDG_DATA_HOME.
@@ -586,13 +599,23 @@ mod tests {
             .clone();
         let id = ProviderInstanceId::parse("claude-work").unwrap();
         let profile = layout.ensure(&id, &inst.driver).unwrap();
+        // Only folders that are there are kept.
+        let tools = tempfile::tempdir().unwrap();
+        let local_bin = tools.path().join(".local/bin");
+        let app_bin = tools.path().join("app/node_modules/.bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::create_dir_all(&app_bin).unwrap();
         let ambient = vec![(
             "PATH".to_owned(),
-            ".:bin:node_modules/.bin:/home/dev/app/node_modules/.bin:/home/dev/.local/bin:/usr/bin"
-                .to_owned(),
+            format!(
+                ".:bin:node_modules/.bin:{}:{}:/usr/bin",
+                app_bin.display(),
+                local_bin.display()
+            ),
         )];
         let env = LaunchEnv::build(&inst, &profile, &ambient, None);
-        assert_eq!(env.get("PATH"), Some("/home/dev/.local/bin:/usr/bin"));
+        let want = format!("{}:/usr/bin", local_bin.display());
+        assert_eq!(env.get("PATH"), Some(want.as_str()));
     }
 
     #[test]

@@ -150,7 +150,7 @@ fn recipe(row: &Value, target: &str) -> Option<Agent> {
     })
 }
 
-fn bundled() -> &'static [Agent] {
+pub(crate) fn bundled() -> &'static [Agent] {
     static AGENTS: std::sync::OnceLock<Vec<Agent>> = std::sync::OnceLock::new();
     AGENTS.get_or_init(|| {
         let raw: Value = serde_json::from_str(SNAPSHOT).expect("bundled ACP snapshot");

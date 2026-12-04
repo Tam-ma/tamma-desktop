@@ -605,7 +605,13 @@ fn sign_in(
         &program,
         &antigravity_layout::login_args(&folder),
         &env_vec,
-    );
+    )
+    .map_err(|e| {
+        failed(
+            ErrorKind::Unavailable,
+            &format!("could not start agy: {}", e.kind()),
+        )
+    })?;
     cmd.env_clear()
         .envs(&env)
         .current_dir(&folder)

@@ -3875,20 +3875,31 @@ fn strip_process_substitutions(segment: &str) -> String {
     let mut out = String::with_capacity(segment.len());
     let mut i = 0usize;
     let mut quote: Option<u8> = None;
+    // The end of the whole character that starts at byte `i`: `i` moves by whole characters,
+    // so slicing never lands inside one.
+    let char_end = |i: usize| -> usize {
+        segment
+            .get(i..)
+            .and_then(|s| s.chars().next())
+            .map_or(i + 1, |c| i + c.len_utf8())
+            .min(segment.len())
+    };
 
     while i < bytes.len() {
         let b = bytes[i];
         if let Some(q) = quote {
             if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
-                out.push_str(&segment[i..i + 2]);
-                i += 2;
+                let end = char_end(i + 1);
+                out.push_str(&segment[i..end]);
+                i = end;
                 continue;
             }
             if b == q {
                 quote = None;
             }
-            out.push(b as char);
-            i += 1;
+            let end = char_end(i);
+            out.push_str(&segment[i..end]);
+            i = end;
             continue;
         }
         if b == b'$' && bytes.get(i + 1) == Some(&b'\'') {
@@ -3905,8 +3916,9 @@ fn strip_process_substitutions(segment: &str) -> String {
             continue;
         }
         if b == b'\\' && i + 1 < bytes.len() {
-            out.push_str(&segment[i..i + 2]);
-            i += 2;
+            let end = char_end(i + 1);
+            out.push_str(&segment[i..end]);
+            i = end;
             continue;
         }
         if b == b'\'' || b == b'"' {
@@ -3938,8 +3950,9 @@ fn strip_process_substitutions(segment: &str) -> String {
             i = j;
             continue;
         }
-        out.push(b as char);
-        i += 1;
+        let end = char_end(i);
+        out.push_str(&segment[i..end]);
+        i = end;
     }
     out
 }
@@ -4317,6 +4330,15 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
     let mut tok_dynamic = false;
     let mut tok_starts_var = false;
     let mut tok_starts_glob = false;
+    // The character at byte `i` and its length. `i` only ever moves by whole characters, so
+    // it stays on a character boundary: a multi-byte character is pushed whole, never as
+    // its bytes, and slicing at `i` cannot panic.
+    let at = |i: usize| -> (char, usize) {
+        segment
+            .get(i..)
+            .and_then(|s| s.chars().next())
+            .map_or(('\u{FFFD}', 1), |c| (c, c.len_utf8()))
+    };
 
     let flush = |out: &mut Vec<RawShellToken>,
                  cur: &mut String,
@@ -4361,13 +4383,15 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
             i += 2;
             while i < bytes.len() && bytes[i] != b'\'' {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    cur.push(bytes[i] as char);
-                    cur.push(bytes[i + 1] as char);
-                    i += 2;
+                    let (c, n) = at(i + 1);
+                    cur.push('\\');
+                    cur.push(c);
+                    i += 1 + n;
                     continue;
                 }
-                cur.push(bytes[i] as char);
-                i += 1;
+                let (c, n) = at(i);
+                cur.push(c);
+                i += n;
             }
             if i < bytes.len() {
                 cur.push('\'');
@@ -4389,8 +4413,9 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
                         continue;
                     }
                 }
-                cur.push(bytes[i] as char);
-                i += 1;
+                let (c, n) = at(i);
+                cur.push(c);
+                i += n;
             }
             if i < bytes.len() {
                 i += 1;
@@ -4406,8 +4431,9 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
             has_token = true;
             i += 1;
             while i < bytes.len() && bytes[i] != b'\'' {
-                cur.push(bytes[i] as char);
-                i += 1;
+                let (c, n) = at(i);
+                cur.push(c);
+                i += n;
             }
             if i < bytes.len() {
                 i += 1;
@@ -4432,8 +4458,9 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
                     }
                     tok_dynamic = true;
                 }
-                cur.push(bytes[i] as char);
-                i += 1;
+                let (c, n) = at(i);
+                cur.push(c);
+                i += n;
             }
             if i < bytes.len() {
                 i += 1;
@@ -4442,8 +4469,9 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
         }
         if b == b'\\' && i + 1 < bytes.len() {
             has_token = true;
-            cur.push(bytes[i + 1] as char);
-            i += 2;
+            let (c, n) = at(i + 1);
+            cur.push(c);
+            i += 1 + n;
             continue;
         }
         // Check unquoted redirection operators (longest match first).
@@ -4481,8 +4509,9 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
             tok_dynamic = true;
         }
         has_token = true;
-        cur.push(b as char);
-        i += 1;
+        let (c, n) = at(i);
+        cur.push(c);
+        i += n;
     }
     flush(
         &mut out,
@@ -4839,9 +4868,30 @@ pub fn shell_part_argvs(command: &str) -> Option<Vec<Vec<String>>> {
     )
 }
 
+/// The shell text the readers outside the matcher see (#315's floor, the governance check,
+/// #315's backslash check): the command with each heredoc that is only data taken out, so a
+/// body written to a file is never read as commands. A heredoc a program reads (`python3 -`,
+/// `bash`, `cat <<EOF | sh`) stays. `None` when the part-by-part pass does not read the
+/// command: the caller reads it as written, failing closed.
+pub fn shell_without_data_heredocs(command: &str) -> Option<super::DataHeredocs> {
+    if command.len() > MAX_BASH_SCRIPT_BYTES {
+        return None;
+    }
+    super::normalize::without_data_heredocs(command)
+}
+
+/// The command as a plain list of simple commands (`;`, `&&`, `||`, `|`), as the part-by-part
+/// pass lexes it. `None` for anything more: line breaks, comments, groups, heredocs, `&`.
+pub fn shell_plain_list(command: &str) -> Option<Vec<super::PlainStage>> {
+    if command.len() > MAX_BASH_SCRIPT_BYTES {
+        return None;
+    }
+    super::normalize::plain_list(command)
+}
+
 /// Actions that run code the agent chose in the run folder. Without a verified sandbox they are
 /// raised to `shell.run` (H6); remove an id here to let it follow the dial again.
-const UNSANDBOXED_CODE: &[&str] = &["shell.run.local", "process.server"];
+pub(crate) const UNSANDBOXED_CODE: &[&str] = &["shell.run.local", "process.server"];
 
 /// Git map forms that may run a repository hook: anything that commits, moves `HEAD`,
 /// checks files out or updates a ref (`reference-transaction`). Plain reads run none.
