@@ -129,10 +129,11 @@ fn h1_to_h5_and_a_prime_simple_subset_gate() {
         101,
         &["git log >&~/.zshrc", "echo x >&/tmp/x", "ls >& ~/.zshrc"],
     );
-    floor(
-        "A'4 >&file inside project floors at 85",
-        85,
-        &["ls >&src/out.txt"],
+    // dial-75 A5: `>&file` is `> file 2>&1`, a write to that file; in the folder that is
+    // fs.write, as Edit would be.
+    table(
+        "A'4 >&file inside project is a write there",
+        &[("ls >&src/out.txt", "fs.write", 25)],
     );
 
     // H3 & M2: heredoc header backslash continuation and process substitution `>(sh)`.
@@ -181,22 +182,29 @@ fn h1_to_h5_and_a_prime_simple_subset_gate() {
         ],
     );
 
+    // dial-75 A5: loops over literal words, `if`, `( … )`, `{ …; }`, `&` and plain ANSI-C or
+    // double-quoted text are split into their parts, each classified; these read only.
+    table(
+        "A5 compound constructs are their parts",
+        &[
+            ("for f in src/*.rs; do wc -l \"$f\"; done", "fs.read", 1),
+            ("if true; then ls; fi", "fs.read", 1),
+            ("(ls)", "fs.read", 1),
+            ("{ ls; }", "fs.read", 1),
+            ("ls &", "fs.read", 1),
+            ("echo $'a'", "fs.read", 1),
+            ("echo \"a\\nb\"", "fs.read", 1),
+        ],
+    );
     // A'1 / A'2 / A'3 / A'4: constructs outside the positive simple subset floor at 85.
     floor(
         "A' simple-subset gate floors non-simple constructs at 85",
         85,
         &[
-            "for f in src/*.rs; do wc -l \"$f\"; done",
-            "if true; then ls; fi",
-            "(ls)",
-            "{ ls; }",
-            "ls &",
             "echo hi |& cat",
             "echo ${HOME}",
             "echo $((1+1))",
-            "echo $'a'",
             "echo $\"a\"",
-            "echo \"a\\nb\"",
             "ls src/*/x",
             "ls .?",
             "ls .*",

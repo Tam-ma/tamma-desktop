@@ -5,14 +5,16 @@
 //! across `fork` and `exec` and cannot be lifted by the confined process.
 //!
 //! What the profile allows (everything else is denied):
-//! - reading file metadata anywhere except denied paths, so path lookups work;
-//! - reading the policy's read roots and the probe binary; never the deny rules;
+//! - reading the policy's read roots and the probe binary, never the deny rules, and the
+//!   metadata of the folders above them (path lookups; no listing);
 //! - reading and writing the run and scratch folders, except writing the run's `.git`;
-//! - writing `/dev/null`, `/dev/tty`, `/dev/fd/*`, ttys;
+//! - a few device files (`/dev/null`, `/dev/zero`, `/dev/random`, `/dev/urandom`,
+//!   `/dev/fd/*`); never `/dev/tty` or other terminals;
 //! - `fork`/`exec`, signals and process info only within the same sandbox;
 //! - a short list of system services (directory lookups, logging, notifications, trust
 //!   evaluation); no keychain service, no DNS (`mDNSResponder`), no other IPC;
-//! - outbound TCP only to `localhost` on the policy's allowed ports. No listening.
+//! - outbound TCP only to `localhost` on the policy's allowed ports. No listening, no UDP,
+//!   no pseudo-terminals, no POSIX semaphores; `sysctl` reads from a short list.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -66,37 +68,103 @@ impl Backend for Seatbelt {
         let mut cmd = Command::new(&self.tool);
         cmd.arg("-p")
             .arg(profile)
+            .arg("--")
             .arg(probe.program())
             .args(probe.args());
         Ok(cmd)
     }
 }
 
+/// System links a path lookup follows.
+const SYSTEM_LINKS: &[&str] = &[
+    "/var",
+    "/etc",
+    "/tmp",
+    "/private/var/db/xcode_select_link",
+    "/private/var/select/developer_dir",
+    "/private/var/select/sh",
+];
+
+/// `sysctl` names a toolchain reads (CPU count, OS version, limits). Nothing else.
+const SYSCTL_PREFIXES: &[&str] = &["hw.", "machdep.cpu."];
+const SYSCTL_NAMES: &[&str] = &[
+    "kern.ostype",
+    "kern.osrelease",
+    "kern.osversion",
+    "kern.osproductversion",
+    "kern.version",
+    "kern.hostname",
+    "kern.argmax",
+    "kern.ngroups",
+    "kern.maxfilesperproc",
+    "kern.maxfiles",
+    "kern.clockrate",
+    "kern.boottime",
+    "kern.secure_kernel",
+    "kern.usrstack64",
+    "kern.pagesize",
+    "sysctl.proc_translated",
+    "vm.pagesize",
+];
+
 /// The Seatbelt profile for `policy`. Later rules win over earlier ones, which is how the
-/// policy's precedence is kept.
+/// policy's precedence is kept. Seatbelt matches the resolved, stored-case path.
 pub fn render(policy: &Policy, probe: &Path) -> Result<String, Unavailable> {
     let mut p = String::new();
     p.push_str("(version 1)\n(deny default)\n");
     p.push_str("(allow process-fork)\n(allow process-exec)\n");
     p.push_str("(allow signal (target same-sandbox))\n");
     p.push_str("(allow process-info* (target same-sandbox))\n");
-    p.push_str("(allow sysctl-read)\n(allow ipc-posix-sem)\n(allow pseudo-tty)\n");
+    p.push_str("(allow sysctl-read");
+    for s in SYSCTL_PREFIXES {
+        let _ = write!(p, " (sysctl-name-prefix {})", lit_str(s)?);
+    }
+    for s in SYSCTL_NAMES {
+        let _ = write!(p, " (sysctl-name {})", lit_str(s)?);
+    }
+    p.push_str(")\n");
     p.push_str("(allow mach-lookup");
     for s in MACH_SERVICES {
         let _ = write!(p, " (global-name {})", lit_str(s)?);
     }
     p.push_str(")\n");
 
-    // 2. Read roots (and metadata everywhere, for path lookups).
-    p.push_str("(allow file-read-metadata)\n");
+    // Lookups of the folders above everything allowed (no listing, no reading).
+    let roots = [policy.run_root(), policy.scratch()];
+    let mut ancestors: Vec<PathBuf> = Vec::new();
+    for r in roots
+        .iter()
+        .copied()
+        .chain(policy.write_files().iter().map(PathBuf::as_path))
+        .chain(policy.read_roots().iter().map(PathBuf::as_path))
+        .chain(policy.read_links().iter().map(PathBuf::as_path))
+        .chain(std::iter::once(probe))
+    {
+        ancestors.extend(r.ancestors().skip(1).map(Path::to_path_buf));
+    }
+    ancestors.sort();
+    ancestors.dedup();
+
+    // 2. Read roots, and metadata of the folders above them. The system links themselves
+    // (`/var`, `/etc`, `/tmp`, the developer folder link) must be readable to be followed.
     p.push_str("(allow file-read* (literal \"/\")");
+    for l in SYSTEM_LINKS {
+        let _ = write!(p, " (literal {})", lit_str(l)?);
+    }
     for r in policy.read_roots() {
         let _ = write!(p, " (subpath {})", lit(r)?);
     }
-    let _ = write!(p, " (literal {})", lit(probe)?);
+    for l in policy.read_links() {
+        let _ = write!(p, " (literal {})", lit(l)?);
+    }
+    p.push_str(")\n");
+    p.push_str("(allow file-read-metadata");
+    for a in &ancestors {
+        let _ = write!(p, " (literal {})", lit(a)?);
+    }
     p.push_str(")\n");
 
-    // 3. Deny rules, metadata included.
+    // 3. Deny rules, metadata included. Name and prefix rules ignore case.
     p.push_str("(deny file-read*");
     for d in policy.deny_read() {
         match d {
@@ -104,41 +172,42 @@ pub fn render(policy: &Policy, probe: &Path) -> Result<String, Unavailable> {
                 let _ = write!(p, " (subpath {})", lit(path)?);
             }
             Deny::Prefix(path) => {
-                let _ = write!(p, " (regex #\"^{}\")", regex_escape(path_str(path)?)?);
+                let _ = write!(p, " (regex #\"^{}\")", regex_ci(path_str(path)?)?);
             }
             Deny::Name(name) => {
-                let _ = write!(p, " (regex #\"/{}[^/]*$\")", regex_escape(name)?);
+                // The name as a file, or as a folder anywhere above.
+                let _ = write!(p, " (regex #\"/{}[^/]*(/|$)\")", regex_ci(name)?);
             }
         }
     }
     p.push_str(")\n");
 
+    // The probe, wherever `tammad` is installed (it may sit under a denied folder).
+    let _ = writeln!(
+        p,
+        "(allow file-read* file-map-executable (literal {}))",
+        lit(probe)?
+    );
+
     // 4. The run and scratch folders, and lookups of the folders above them.
-    let roots = [policy.run_root(), policy.scratch()];
-    let mut ancestors: Vec<PathBuf> = Vec::new();
+    p.push_str("(allow file-read-metadata");
     for r in roots
         .iter()
         .copied()
         .chain(policy.write_files().iter().map(PathBuf::as_path))
     {
-        ancestors.extend(r.ancestors().skip(1).map(Path::to_path_buf));
-    }
-    ancestors.sort();
-    ancestors.dedup();
-    if !ancestors.is_empty() {
-        p.push_str("(allow file-read-metadata");
-        for a in ancestors {
-            let _ = write!(p, " (literal {})", lit(&a)?);
+        for a in r.ancestors().skip(1) {
+            let _ = write!(p, " (literal {})", lit(a)?);
         }
-        p.push_str(")\n");
     }
+    p.push_str(")\n");
     p.push_str("(allow file-read* file-write*");
     for r in roots {
         let _ = write!(p, " (subpath {})", lit(r)?);
     }
     p.push_str(")\n");
 
-    // 5. Single writable files.
+    // 5. Single writable files, and a few device files (never other terminals).
     if !policy.write_files().is_empty() {
         p.push_str("(allow file-read* file-write*");
         for f in policy.write_files() {
@@ -146,10 +215,11 @@ pub fn render(policy: &Policy, probe: &Path) -> Result<String, Unavailable> {
         }
         p.push_str(")\n");
     }
-    p.push_str(
-        "(allow file-write-data file-ioctl (literal \"/dev/null\") (literal \"/dev/tty\") \
-         (regex #\"^/dev/fd/[0-9]+$\") (regex #\"^/dev/ttys[0-9]+$\"))\n",
-    );
+    p.push_str("(allow file-read* file-write-data file-ioctl");
+    for d in crate::defaults::DEVICE_FILES {
+        let _ = write!(p, " (literal {})", lit_str(d)?);
+    }
+    p.push_str(" (regex #\"^/dev/fd/[0-9]+$\"))\n");
 
     // 6. Unwritable paths inside the run folder.
     if !policy.deny_write().is_empty() {
@@ -160,12 +230,15 @@ pub fn render(policy: &Policy, probe: &Path) -> Result<String, Unavailable> {
         p.push_str(")\n");
     }
 
-    // 7. Network: nothing but loopback to the allowed ports.
+    // 7. Network: nothing but TCP to loopback on the allowed ports.
     let ports = policy.network().allowed_ports();
+    if ports.contains(&0) {
+        return Err(Unavailable::PolicyNotExpressible);
+    }
     if !ports.is_empty() {
         p.push_str("(allow network-outbound");
         for port in ports {
-            let _ = write!(p, " (remote ip \"localhost:{port}\")");
+            let _ = write!(p, " (remote tcp \"localhost:{port}\")");
         }
         p.push_str(")\n");
     }
@@ -189,17 +262,24 @@ fn lit_str(s: &str) -> Result<String, Unavailable> {
     Ok(format!("\"{s}\""))
 }
 
-/// `s` as a literal inside a Seatbelt `#"..."` regex.
-fn regex_escape(s: &str) -> Result<String, Unavailable> {
+/// `s` as a literal inside a Seatbelt `#"..."` regex, matching any letter case.
+fn regex_ci(s: &str) -> Result<String, Unavailable> {
     if s.chars().any(|c| c == '"' || c == '\\' || c.is_control()) {
         return Err(Unavailable::PolicyNotExpressible);
     }
-    let mut out = String::with_capacity(s.len());
+    let mut out = String::with_capacity(s.len() * 2);
     for c in s.chars() {
-        if ".^$|()[]{}*+?".contains(c) {
+        if c.is_ascii_alphabetic() {
+            out.push('[');
+            out.push(c.to_ascii_lowercase());
+            out.push(c.to_ascii_uppercase());
+            out.push(']');
+        } else if ".^$|()[]{}*+?".contains(c) {
             out.push('\\');
+            out.push(c);
+        } else {
+            out.push(c);
         }
-        out.push(c);
     }
     Ok(out)
 }
@@ -214,7 +294,8 @@ mod tests {
         assert_eq!(lit_str("/a\"b"), Err(Unavailable::PolicyNotExpressible));
         assert_eq!(lit_str("/a\\b"), Err(Unavailable::PolicyNotExpressible));
         assert_eq!(lit_str("/a\nb"), Err(Unavailable::PolicyNotExpressible));
-        assert_eq!(regex_escape("/h/.claude").unwrap(), "/h/\\.claude");
-        assert_eq!(regex_escape("a+b(c)").unwrap(), "a\\+b\\(c\\)");
+        assert_eq!(regex_ci("a+b(1)").unwrap(), "[aA]\\+[bB]\\(1\\)");
+        assert_eq!(regex_ci("/a\"b"), Err(Unavailable::PolicyNotExpressible));
+        assert_eq!(regex_ci("/.Env1").unwrap(), "/\\.[eE][nN][vV]1");
     }
 }

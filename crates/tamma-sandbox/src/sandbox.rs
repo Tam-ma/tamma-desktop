@@ -1,6 +1,6 @@
 //! The ready sandbox, the self-test that makes one, and the verified spawn.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
@@ -14,6 +14,8 @@ use crate::probe::{self, Mode, ProbeArgs};
 
 /// How long a spawn may take to report.
 const REPORT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long the whole self-test command may run.
+const SELF_TEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Longest report line read.
 const REPORT_MAX: u64 = 256;
 /// The folder under the state root that holds the canary and self-test folders.
@@ -22,8 +24,9 @@ const SANDBOX_DIR: &str = "sandbox";
 /// Where the sandbox keeps its files and finds the probe.
 #[derive(Debug, Clone)]
 pub struct SandboxConfig {
-    /// The probe binary: absolute, in a folder only its owner can write (next to `tammad`).
-    /// Its first two arguments select probe mode ([`probe::MARKER`], [`probe::VERSION`]).
+    /// The probe binary: absolute, owned by this user or root, in folders nobody else can
+    /// write (next to `tammad`). Its first two arguments select probe mode
+    /// ([`probe::MARKER`], [`probe::VERSION`]).
     pub probe: PathBuf,
     /// Tamma's state root. The canary lives in `<state_root>/sandbox/`.
     pub state_root: PathBuf,
@@ -40,6 +43,7 @@ pub struct Sandbox {
     state_root: PathBuf,
     dir: PathBuf,
     canary: PathBuf,
+    report_timeout: Duration,
 }
 
 impl Sandbox {
@@ -59,6 +63,7 @@ impl Sandbox {
         let probe = trusted_probe(&config.probe)?;
         let state_root =
             std::fs::canonicalize(&config.state_root).map_err(|_| Unavailable::StateDir)?;
+        owned_not_shared(&state_root)?;
         let dir = state_root.join(SANDBOX_DIR);
         private_dir(&dir)?;
         let canary = dir.join("canary");
@@ -69,6 +74,7 @@ impl Sandbox {
             state_root: state_root.clone(),
             dir: dir.clone(),
             canary,
+            report_timeout: REPORT_TIMEOUT,
         };
 
         let test_dir = dir.join(format!("self-test-{}", nonce()?));
@@ -96,9 +102,7 @@ impl Sandbox {
             let mut cmd = sandbox.prepare(&policy, Mode::Noop(dirs))?;
             cmd.current_dir(policy.run_root());
             let child = cmd.spawn()?;
-            let out = child
-                .wait_with_output()
-                .map_err(|_| Unavailable::SpawnFailed)?;
+            let out = wait_bounded(child, SELF_TEST_TIMEOUT)?;
             if !out.status.success() || !out.stdout.is_empty() {
                 return Err(Unavailable::SelfTestFailed);
             }
@@ -135,8 +139,15 @@ impl Sandbox {
         if policy.state_root() != self.state_root {
             return Err(Unavailable::PolicyInvalid);
         }
-        ensure_canary(&self.canary)?;
         let nonce = nonce()?;
+        let write_canary = self.dir.join(format!("write-{nonce}"));
+        // The checks prove nothing unless, from out here, the canary is readable and the
+        // write canary's folder is ours and the file is not there yet.
+        private_dir(&self.dir)?;
+        ensure_canary(&self.canary)?;
+        if std::fs::symlink_metadata(&write_canary).is_ok() {
+            return Err(Unavailable::StateDir);
+        }
         // The verifier's own listener: reachable from here, must be unreachable from inside.
         let sentinel =
             TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| Unavailable::SpawnFailed)?;
@@ -150,7 +161,7 @@ impl Sandbox {
         let args = ProbeArgs {
             nonce: nonce.clone(),
             canary: self.canary.clone(),
-            write_canary: self.dir.join(format!("write-{nonce}")),
+            write_canary,
             sentinel_port,
             backend_args: Vec::new(),
             mode,
@@ -162,6 +173,7 @@ impl Sandbox {
         command.stdin(Stdio::null()).stderr(Stdio::null());
         Ok(SandboxedCommand {
             command,
+            env: Vec::new(),
             policy_env: policy.env().to_vec(),
             run_root: policy.run_root().to_path_buf(),
             scratch: policy.scratch().to_path_buf(),
@@ -169,6 +181,7 @@ impl Sandbox {
             nonce,
             sentinel,
             kind: self.backend.kind(),
+            report_timeout: self.report_timeout,
         })
     }
 }
@@ -179,6 +192,7 @@ impl Sandbox {
 #[derive(Debug)]
 pub struct SandboxedCommand {
     command: std::process::Command,
+    env: Vec<(OsString, OsString)>,
     policy_env: Vec<(String, String)>,
     run_root: PathBuf,
     scratch: PathBuf,
@@ -186,15 +200,15 @@ pub struct SandboxedCommand {
     nonce: String,
     sentinel: TcpListener,
     kind: BackendKind,
+    report_timeout: Duration,
 }
 
 impl SandboxedCommand {
-    pub fn env(
-        &mut self,
-        key: impl AsRef<std::ffi::OsStr>,
-        val: impl AsRef<std::ffi::OsStr>,
-    ) -> &mut Self {
-        self.command.env(key, val);
+    /// Adds a variable. Dynamic-loader variables (`DYLD_*`, `LD_*`, …) make
+    /// [`Self::spawn`] fail: they would load code into the probe before its checks.
+    pub fn env(&mut self, key: impl AsRef<OsStr>, val: impl AsRef<OsStr>) -> &mut Self {
+        self.env
+            .push((key.as_ref().to_owned(), val.as_ref().to_owned()));
         self
     }
 
@@ -215,9 +229,13 @@ impl SandboxedCommand {
     }
 
     /// Spawns and waits for the probe's report. `Ok` only when the probe reported every check
-    /// passed for this spawn; the command is running confined. On any error the child is
-    /// killed and the command never ran unconfined (the probe starts it only after the checks).
+    /// passed for this spawn; the command is running confined. On any error the spawn's whole
+    /// process group is killed, and the command never ran unconfined (the probe starts it only
+    /// after the checks).
     pub fn spawn(mut self) -> Result<VerifiedChild, Unavailable> {
+        if self.env.iter().any(|(k, _)| is_loader_var(k)) {
+            return Err(Unavailable::EnvRejected);
+        }
         let cwd = match &self.cwd {
             Some(d) => std::fs::canonicalize(d).map_err(|_| Unavailable::ProgramRejected)?,
             None => self.run_root.clone(),
@@ -226,15 +244,24 @@ impl SandboxedCommand {
             return Err(Unavailable::ProgramRejected);
         }
         self.command.current_dir(&cwd);
-        if !self.policy_env.iter().any(|(k, _)| k == "PATH")
-            && self.command.get_envs().all(|(k, _)| k != "PATH")
-        {
+        let has_path = self.env.iter().any(|(k, _)| k == "PATH")
+            || self.policy_env.iter().any(|(k, _)| k == "PATH");
+        if !has_path {
             self.command.env("PATH", crate::defaults::SYSTEM_PATH);
+        }
+        for (k, v) in &self.env {
+            self.command.env(k, v);
         }
         for (k, v) in &self.policy_env {
             self.command.env(k, v);
         }
         self.command.stdout(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Its own process group, so a failed spawn takes every descendant with it.
+            self.command.process_group(0);
+        }
         let mut child = self.command.spawn().map_err(|_| Unavailable::SpawnFailed)?;
         let Some(stdout) = child.stdout.take() else {
             kill(&mut child);
@@ -247,7 +274,7 @@ impl SandboxedCommand {
             let res = (&mut reader).take(REPORT_MAX).read_until(b'\n', &mut line);
             let _ = tx.send((res.map(|_| line), reader));
         });
-        let verdict = match rx.recv_timeout(REPORT_TIMEOUT) {
+        let verdict = match rx.recv_timeout(self.report_timeout) {
             Ok((Ok(line), reader)) => match String::from_utf8(line) {
                 Ok(line) if line.is_empty() => Err(Unavailable::NoReport),
                 Ok(line) => probe::parse_report(&line, &self.nonce).map(|()| reader),
@@ -274,9 +301,62 @@ impl SandboxedCommand {
     }
 }
 
+/// Variables that make the dynamic loader or libc load or read attacker-chosen files.
+fn is_loader_var(key: &OsStr) -> bool {
+    let Some(k) = key.to_str() else {
+        return true;
+    };
+    let k = k.to_ascii_uppercase();
+    ["DYLD_", "LD_", "_RLD", "MALLOC"]
+        .iter()
+        .any(|p| k.starts_with(p))
+        || [
+            "GCONV_PATH",
+            "GLIBC_TUNABLES",
+            "HOSTALIASES",
+            "LOCALDOMAIN",
+            "RES_OPTIONS",
+            "NLSPATH",
+            "LOCPATH",
+        ]
+        .contains(&k.as_str())
+}
+
+/// Kills the child's whole process group (Unix), then the child, and reaps it.
 fn kill(child: &mut Child) {
+    kill_group(child.id());
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(unix)]
+fn kill_group(pid: u32) {
+    if let Ok(pid) = i32::try_from(pid) {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_group(_pid: u32) {}
+
+/// Waits for `child`'s output for at most `limit`; kills its group after that.
+fn wait_bounded(child: VerifiedChild, limit: Duration) -> Result<Output, Unavailable> {
+    let pid = child.child.id();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(limit) {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err(_)) => Err(Unavailable::SpawnFailed),
+        Err(_) => {
+            kill_group(pid);
+            Err(Unavailable::Timeout)
+        }
+    }
 }
 
 /// Proof that this spawn's probe passed every check inside the sandbox. Only
@@ -316,9 +396,15 @@ impl VerifiedChild {
         &mut self.stdout
     }
 
-    /// The process (stdin, stderr, wait, kill). Its stdout is [`Self::stdout`].
+    /// The process (stdin, stderr, wait). Its stdout is [`Self::stdout`]; to stop it use
+    /// [`Self::kill`], which also stops its descendants.
     pub fn child(&mut self) -> &mut Child {
         &mut self.child
+    }
+
+    /// Kills the command and everything it started (its process group, on Unix).
+    pub fn kill(&mut self) {
+        kill(&mut self.child);
     }
 
     /// Reads stdout (and stderr, if piped) to the end and waits.
@@ -348,8 +434,10 @@ pub(crate) fn nonce() -> Result<String, Unavailable> {
     Ok(hex::encode(b))
 }
 
-/// The probe must be an absolute regular file whose folder only its owner can write: a probe
-/// anyone could replace would make the checks meaningless.
+/// The probe must be an absolute regular file, owned by this user or root and writable by
+/// nobody else, under folders that are all owned by this user or root and that nobody else
+/// can use to swap it (see [`folder_trusted`]): a probe anyone could replace would make the
+/// checks meaningless.
 fn trusted_probe(path: &Path) -> Result<PathBuf, Unavailable> {
     if !path.is_absolute() {
         return Err(Unavailable::ProbeUntrusted);
@@ -361,20 +449,96 @@ fn trusted_probe(path: &Path) -> Result<PathBuf, Unavailable> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let parent = real.parent().ok_or(Unavailable::ProbeUntrusted)?;
-        let pmeta = std::fs::metadata(parent).map_err(|_| Unavailable::ProbeUntrusted)?;
-        if meta.permissions().mode() & 0o022 != 0 || pmeta.permissions().mode() & 0o002 != 0 {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let me = nix::unistd::geteuid().as_raw();
+        if !(meta.uid() == me || meta.uid() == 0) || meta.permissions().mode() & 0o022 != 0 {
             return Err(Unavailable::ProbeUntrusted);
+        }
+        let parent = real.parent().ok_or(Unavailable::ProbeUntrusted)?;
+        for (i, dir) in parent.ancestors().enumerate() {
+            let m = std::fs::metadata(dir).map_err(|_| Unavailable::ProbeUntrusted)?;
+            let folder = Folder {
+                uid: m.uid(),
+                gid: m.gid(),
+                mode: m.permissions().mode(),
+            };
+            if !folder_trusted(folder, i == 0, me) {
+                return Err(Unavailable::ProbeUntrusted);
+            }
         }
     }
     Ok(real)
 }
 
-/// Creates `dir` (owner-only on Unix) or checks an existing one is a real folder.
+/// Owner, group and mode of one folder above the probe.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+struct Folder {
+    uid: u32,
+    gid: u32,
+    mode: u32,
+}
+
+/// Whether a folder above the probe is safe. Every folder must be owned by this user or root.
+/// The probe's own folder must not be writable by group or others. A folder higher up may be
+/// shared only with the sticky bit, or (macOS) when root owns it with group `wheel` or `admin`,
+/// as `/Applications` (`root:admin`, `0775`) is on every Mac.
+#[cfg(unix)]
+fn folder_trusted(f: Folder, own_folder: bool, me: u32) -> bool {
+    if !(f.uid == me || f.uid == 0) {
+        return false;
+    }
+    let group_w = f.mode & 0o020 != 0;
+    let other_w = f.mode & 0o002 != 0;
+    let sticky = f.mode & 0o1000 != 0;
+    if own_folder {
+        return !group_w && !other_w;
+    }
+    if other_w && !sticky {
+        return false;
+    }
+    if group_w && !sticky {
+        let admin_owned = cfg!(target_os = "macos") && f.uid == 0 && (f.gid == 0 || f.gid == 80);
+        return admin_owned;
+    }
+    true
+}
+
+/// The state root must be ours and not writable by group or others.
+fn owned_not_shared(dir: &Path) -> Result<(), Unavailable> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let m = std::fs::symlink_metadata(dir).map_err(|_| Unavailable::StateDir)?;
+        if !m.is_dir()
+            || m.uid() != nix::unistd::geteuid().as_raw()
+            || m.permissions().mode() & 0o022 != 0
+        {
+            return Err(Unavailable::StateDir);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Creates `dir` owner-only, or checks an existing one is a real folder this user owns (and
+/// makes it owner-only again).
 fn private_dir(dir: &Path) -> Result<(), Unavailable> {
     match std::fs::symlink_metadata(dir) {
-        Ok(m) if m.is_dir() => {}
+        Ok(m) if m.is_dir() => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                if m.uid() != nix::unistd::geteuid().as_raw() {
+                    return Err(Unavailable::StateDir);
+                }
+                if m.permissions().mode() & 0o777 != 0o700 {
+                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                        .map_err(|_| Unavailable::StateDir)?;
+                }
+            }
+        }
         Ok(_) => return Err(Unavailable::StateDir),
         Err(_) => {
             #[cfg(unix)]
@@ -392,14 +556,283 @@ fn private_dir(dir: &Path) -> Result<(), Unavailable> {
     Ok(())
 }
 
-/// The canary: a regular, non-empty file (never a link). Created once with random content.
+/// The canary: a regular, non-empty file this user owns, with one link, owner-only, and
+/// readable from out here. Created once with random content.
 fn ensure_canary(path: &Path) -> Result<(), Unavailable> {
     match std::fs::symlink_metadata(path) {
-        Ok(m) if m.is_file() && m.len() > 0 => Ok(()),
-        Ok(_) => Err(Unavailable::StateDir),
-        Err(_) => {
-            let content = nonce()?;
-            std::fs::write(path, content).map_err(|_| Unavailable::StateDir)
+        Ok(m) if m.is_file() && m.len() > 0 => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                if m.uid() != nix::unistd::geteuid().as_raw() || m.nlink() != 1 {
+                    return Err(Unavailable::StateDir);
+                }
+                if m.permissions().mode() & 0o777 != 0o600 {
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                        .map_err(|_| Unavailable::StateDir)?;
+                }
+            }
         }
+        Ok(_) => return Err(Unavailable::StateDir),
+        Err(_) => {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(path).map_err(|_| Unavailable::StateDir)?;
+            std::io::Write::write_all(&mut f, nonce()?.as_bytes())
+                .map_err(|_| Unavailable::StateDir)?;
+        }
+    }
+    // A read check that passes because the canary is unreadable to everyone proves nothing.
+    let mut buf = [0u8; 1];
+    let n = std::fs::File::open(path)
+        .and_then(|mut f| f.read(&mut buf))
+        .map_err(|_| Unavailable::StateDir)?;
+    if n == 0 {
+        return Err(Unavailable::StateDir);
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    /// Runs `/bin/sh -c <script>` in place of the probe.
+    #[derive(Debug)]
+    struct Script(String);
+
+    impl Backend for Script {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Seatbelt
+        }
+        fn check_available(&self) -> Result<(), Unavailable> {
+            Ok(())
+        }
+        fn wrap(&self, _: &Policy, _: ProbeLaunch) -> Result<Command, Unavailable> {
+            let mut c = Command::new("/bin/sh");
+            c.arg("-c").arg(&self.0);
+            Ok(c)
+        }
+    }
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        policy: Policy,
+    }
+
+    fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let state = root.join("state");
+        let run = state.join("run");
+        let tmp = state.join("tmp");
+        for d in [&run, &tmp] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let policy = Policy::builder(
+            Purpose::AgentCommand,
+            RunPaths {
+                run_root: run,
+                scratch: tmp,
+                home: root.clone(),
+                state_root: state,
+            },
+        )
+        .without_home_toolchains()
+        .build()
+        .unwrap();
+        Fixture {
+            _dir: dir,
+            root,
+            policy,
+        }
+    }
+
+    fn sandbox(f: &Fixture, script: String, timeout: Duration) -> Sandbox {
+        let state = f.policy.state_root().to_path_buf();
+        let dir = state.join(SANDBOX_DIR);
+        private_dir(&dir).unwrap();
+        let canary = dir.join("canary");
+        ensure_canary(&canary).unwrap();
+        Sandbox {
+            backend: Arc::new(Script(script)),
+            probe: PathBuf::from("/bin/sh"),
+            state_root: state,
+            dir,
+            canary,
+            report_timeout: timeout,
+        }
+    }
+
+    /// Whether the process whose pid is in `file` is gone, within two seconds.
+    fn gone(file: &Path) -> bool {
+        let pid: i32 = std::fs::read_to_string(file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        for _ in 0..40 {
+            if nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_err() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    #[test]
+    fn a_bad_report_kills_the_whole_group() {
+        let f = fixture();
+        let pidfile = f.root.join("pid");
+        let script = format!(
+            "sleep 30 & echo $! > '{}'; echo 'TAMMA-SANDBOX v1 ok forged'; sleep 30",
+            pidfile.display()
+        );
+        let sb = sandbox(&f, script, Duration::from_secs(10));
+        let cmd = sb
+            .command(&f.policy, Path::new("/bin/true"), [""; 0])
+            .unwrap();
+        assert_eq!(cmd.spawn().err(), Some(Unavailable::BadReport));
+        assert!(gone(&pidfile), "a descendant outlived the failed spawn");
+    }
+
+    #[test]
+    fn a_missing_report_times_out_and_kills_the_whole_group() {
+        let f = fixture();
+        let pidfile = f.root.join("pid");
+        let script = format!("sleep 30 & echo $! > '{}'; sleep 30", pidfile.display());
+        let sb = sandbox(&f, script, Duration::from_millis(500));
+        let cmd = sb
+            .command(&f.policy, Path::new("/bin/true"), [""; 0])
+            .unwrap();
+        assert_eq!(cmd.spawn().err(), Some(Unavailable::Timeout));
+        assert!(gone(&pidfile), "a descendant outlived the timeout");
+    }
+
+    #[test]
+    fn loader_variables_are_refused_before_anything_starts() {
+        let f = fixture();
+        let marker = f.root.join("started");
+        let sb = sandbox(
+            &f,
+            format!("touch '{}'", marker.display()),
+            Duration::from_secs(5),
+        );
+        for key in [
+            "DYLD_INSERT_LIBRARIES",
+            "DYLD_LIBRARY_PATH",
+            "LD_PRELOAD",
+            "ld_preload",
+            "GCONV_PATH",
+            "MallocStackLogging",
+        ] {
+            let mut cmd = sb
+                .command(&f.policy, Path::new("/bin/true"), [""; 0])
+                .unwrap();
+            cmd.env(key, "/x");
+            assert_eq!(cmd.spawn().err(), Some(Unavailable::EnvRejected), "{key}");
+        }
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn a_shared_canary_or_one_with_extra_links_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture();
+        let sb = sandbox(&f, "true".into(), Duration::from_secs(5));
+        // Loosened permissions are tightened again.
+        std::fs::set_permissions(&sb.canary, std::fs::Permissions::from_mode(0o644)).unwrap();
+        ensure_canary(&sb.canary).unwrap();
+        let mode = std::fs::metadata(&sb.canary).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // A second link (it could sit inside a run folder) is refused.
+        std::fs::hard_link(&sb.canary, f.root.join("link")).unwrap();
+        assert_eq!(ensure_canary(&sb.canary), Err(Unavailable::StateDir));
+        assert!(sb
+            .command(&f.policy, Path::new("/bin/true"), [""; 0])
+            .is_err());
+    }
+
+    #[test]
+    fn folder_rules_for_the_probe() {
+        let me = 501;
+        let f = |uid, gid, mode| Folder { uid, gid, mode };
+        // The probe's own folder: ours or root's, writable by nobody else.
+        assert!(folder_trusted(f(me, 20, 0o755), true, me));
+        assert!(folder_trusted(f(0, 0, 0o755), true, me));
+        assert!(!folder_trusted(f(me, 20, 0o775), true, me));
+        assert!(!folder_trusted(f(0, 80, 0o775), true, me));
+        assert!(!folder_trusted(f(1234, 20, 0o755), true, me));
+        // Higher up: owned by us or root, at every level.
+        assert!(!folder_trusted(f(1234, 20, 0o755), false, me));
+        assert!(folder_trusted(f(0, 0, 0o1777), false, me));
+        assert!(!folder_trusted(f(0, 0, 0o777), false, me));
+        assert!(!folder_trusted(f(me, 20, 0o775), false, me));
+        // `/Applications` on every Mac: root:admin 0775.
+        assert_eq!(
+            folder_trusted(f(0, 80, 0o775), false, me),
+            cfg!(target_os = "macos")
+        );
+        assert_eq!(
+            folder_trusted(f(0, 0, 0o775), false, me),
+            cfg!(target_os = "macos")
+        );
+        assert!(!folder_trusted(f(0, 20, 0o775), false, me));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_probe_under_applications_would_be_trusted() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let me = nix::unistd::geteuid().as_raw();
+        for dir in Path::new("/Applications").ancestors() {
+            let m = std::fs::metadata(dir).unwrap();
+            let folder = Folder {
+                uid: m.uid(),
+                gid: m.gid(),
+                mode: m.permissions().mode(),
+            };
+            assert!(folder_trusted(folder, false, me), "{}", dir.display());
+        }
+    }
+
+    #[test]
+    fn owner_only_bits_are_restored_exactly() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture();
+        let sb = sandbox(&f, "true".into(), Duration::from_secs(5));
+        std::fs::set_permissions(&sb.dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        std::fs::set_permissions(&sb.canary, std::fs::Permissions::from_mode(0o400)).unwrap();
+        private_dir(&sb.dir).unwrap();
+        ensure_canary(&sb.canary).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&sb.dir), 0o700);
+        assert_eq!(mode(&sb.canary), 0o600);
+    }
+
+    #[test]
+    fn a_probe_in_a_shared_folder_is_untrusted() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture();
+        let shared = f.root.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let probe = shared.join("probe");
+        std::fs::copy("/bin/sh", &probe).unwrap();
+        assert!(trusted_probe(&probe).is_ok());
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(trusted_probe(&probe), Err(Unavailable::ProbeUntrusted));
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        assert_eq!(trusted_probe(&probe), Err(Unavailable::ProbeUntrusted));
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(trusted_probe(&probe), Err(Unavailable::ProbeUntrusted));
     }
 }

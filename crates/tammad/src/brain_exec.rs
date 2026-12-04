@@ -1593,10 +1593,11 @@ mod tests {
         ] {
             assert!(!ok(&r), "{:?}", r.input);
         }
-        // What the floor puts before a person is out too: a step has no one to ask.
+        // What the floor puts before a person is out too: a step has no one to ask. (Since
+        // the fourth review of #320 the matcher's own decision for a walk over Tamma's data
+        // also stands: #315's read check no longer lowers it, so either layer keeps it out.)
         let above = state.parent().unwrap();
         let search = shell("rg secret".into());
-        assert!(policy.in_scope(Some(above), &search));
         assert!(!policy.refused(Some(above), &search));
         assert!(!super::within_bounds(&policy, Some(above), &search));
         // Without a run there is nothing to read beyond the worktree.
