@@ -1043,43 +1043,52 @@ pub fn curlrc_text_is_dangerous(text: &str) -> bool {
     })
 }
 
-/// Checks curl's startup config locations (`$XDG_CONFIG_HOME/.curlrc`, `$HOME/.config/.curlrc`,
-/// `$HOME/.curlrc`, `$HOME/_curlrc`). Fails closed (`true`) if any present file is unreadable,
-/// oversized, not a regular file, or contains any non-blank, non-comment directive.
-pub fn curlrc_has_dangerous_directives(
-    home_dir: Option<&Path>,
-    xdg_config_home: Option<&Path>,
-) -> bool {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(xdg) = xdg_config_home {
-        candidates.push(xdg.join(".curlrc"));
-    }
-    if let Some(home) = home_dir {
-        candidates.push(home.join(".config").join(".curlrc"));
-        candidates.push(home.join(".curlrc"));
-        candidates.push(home.join("_curlrc"));
-    }
-    for path in candidates {
-        match std::fs::symlink_metadata(&path) {
+/// Inspects a list of candidate rc file paths and returns `true` (fail closed) if any present
+/// file is unreadable, oversized, not a regular file, or satisfies `is_dangerous`.
+fn rc_paths_have_dangerous_directives(paths: &[PathBuf], is_dangerous: fn(&str) -> bool) -> bool {
+    for path in paths {
+        match std::fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return true,
             Ok(_) => {
-                let Ok(meta) = std::fs::metadata(&path) else {
+                let Ok(meta) = std::fs::metadata(path) else {
                     return true;
                 };
                 if !meta.is_file() || meta.len() > MAX_RC_BYTES {
                     return true;
                 }
-                let Ok(text) = std::fs::read_to_string(&path) else {
+                let Ok(text) = std::fs::read_to_string(path) else {
                     return true;
                 };
-                if curlrc_text_is_dangerous(&text) {
+                if is_dangerous(&text) {
                     return true;
                 }
             }
         }
     }
     false
+}
+
+/// Checks curl's startup config locations (`$XDG_CONFIG_HOME/curlrc`, `$XDG_CONFIG_HOME/.curlrc`,
+/// `$HOME/.config/curlrc`, `$HOME/.config/.curlrc`, `$HOME/.curlrc`, `$HOME/_curlrc`). Fails
+/// closed (`true`) if any present file is unreadable, oversized, not a regular file, or contains
+/// any non-blank, non-comment directive.
+pub fn curlrc_has_dangerous_directives(
+    home_dir: Option<&Path>,
+    xdg_config_home: Option<&Path>,
+) -> bool {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(xdg) = xdg_config_home {
+        candidates.push(xdg.join("curlrc"));
+        candidates.push(xdg.join(".curlrc"));
+    }
+    if let Some(home) = home_dir {
+        candidates.push(home.join(".config").join("curlrc"));
+        candidates.push(home.join(".config").join(".curlrc"));
+        candidates.push(home.join(".curlrc"));
+        candidates.push(home.join("_curlrc"));
+    }
+    rc_paths_have_dangerous_directives(&candidates, curlrc_text_is_dangerous)
 }
 
 /// Returns `true` if a `.wgetrc` / `wgetrc` file's text contains any active (non-blank,
@@ -1091,14 +1100,23 @@ pub fn wgetrc_text_is_dangerous(text: &str) -> bool {
     })
 }
 
-/// Checks wget's startup config locations (`$XDG_CONFIG_HOME/wgetrc`, `$HOME/.config/wgetrc`,
-/// `$HOME/.wgetrc`). Fails closed (`true`) if any present file is unreadable, oversized, not a
-/// regular file, or contains any non-blank, non-comment directive.
-pub fn wgetrc_has_dangerous_directives(
+/// System-wide GNU Wget startup config paths checked before user config files on Unix.
+#[cfg(unix)]
+const SYSTEM_WGETRC_PATHS: &[&str] = &[
+    "/etc/wgetrc",
+    "/usr/local/etc/wgetrc",
+    "/opt/homebrew/etc/wgetrc",
+];
+
+#[cfg(not(unix))]
+const SYSTEM_WGETRC_PATHS: &[&str] = &[];
+
+fn wgetrc_has_dangerous_directives_with_system(
     home_dir: Option<&Path>,
     xdg_config_home: Option<&Path>,
+    system_paths: &[&Path],
 ) -> bool {
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut candidates: Vec<PathBuf> = system_paths.iter().map(|p| p.to_path_buf()).collect();
     if let Some(xdg) = xdg_config_home {
         candidates.push(xdg.join("wgetrc"));
     }
@@ -1106,27 +1124,19 @@ pub fn wgetrc_has_dangerous_directives(
         candidates.push(home.join(".config").join("wgetrc"));
         candidates.push(home.join(".wgetrc"));
     }
-    for path in candidates {
-        match std::fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return true,
-            Ok(_) => {
-                let Ok(meta) = std::fs::metadata(&path) else {
-                    return true;
-                };
-                if !meta.is_file() || meta.len() > MAX_RC_BYTES {
-                    return true;
-                }
-                let Ok(text) = std::fs::read_to_string(&path) else {
-                    return true;
-                };
-                if wgetrc_text_is_dangerous(&text) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    rc_paths_have_dangerous_directives(&candidates, wgetrc_text_is_dangerous)
+}
+
+/// Checks wget's startup config locations (system-wide `/etc/wgetrc`, `/usr/local/etc/wgetrc`,
+/// `/opt/homebrew/etc/wgetrc` on Unix, plus `$XDG_CONFIG_HOME/wgetrc`, `$HOME/.config/wgetrc`,
+/// `$HOME/.wgetrc`). Fails closed (`true`) if any present file is unreadable, oversized, not a
+/// regular file, or contains any non-blank, non-comment directive.
+pub fn wgetrc_has_dangerous_directives(
+    home_dir: Option<&Path>,
+    xdg_config_home: Option<&Path>,
+) -> bool {
+    let system: Vec<&Path> = SYSTEM_WGETRC_PATHS.iter().map(Path::new).collect();
+    wgetrc_has_dangerous_directives_with_system(home_dir, xdg_config_home, &system)
 }
 
 /// Analyzes a `curl` argv (with `argv[0]` as `"curl"`) and optional command env prefix.
@@ -2017,5 +2027,52 @@ mod tests {
             )
             .unclassifiable
         );
+    }
+
+    #[test]
+    fn curlrc_xdg_nodot_and_system_wgetrc_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let xdg = dir.path().join("xdg");
+        let sys_etc = dir.path().join("etc");
+        std::fs::create_dir_all(home.join(".config")).unwrap();
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&sys_etc).unwrap();
+
+        assert!(!curlrc_has_dangerous_directives(Some(&home), Some(&xdg)));
+
+        // `$XDG_CONFIG_HOME/curlrc` (without leading dot) must fail closed on any active line.
+        std::fs::write(xdg.join("curlrc"), "# comment only\n\n").unwrap();
+        assert!(!curlrc_has_dangerous_directives(Some(&home), Some(&xdg)));
+        std::fs::write(xdg.join("curlrc"), "location\n").unwrap();
+        assert!(curlrc_has_dangerous_directives(Some(&home), Some(&xdg)));
+        std::fs::remove_file(xdg.join("curlrc")).unwrap();
+
+        // `$HOME/.config/curlrc` (without leading dot) must also fail closed.
+        std::fs::write(
+            home.join(".config").join("curlrc"),
+            "proxy = http://127.0.0.1:8080\n",
+        )
+        .unwrap();
+        assert!(curlrc_has_dangerous_directives(Some(&home), None));
+        std::fs::remove_file(home.join(".config").join("curlrc")).unwrap();
+        assert!(!curlrc_has_dangerous_directives(Some(&home), None));
+
+        // System-wide `wgetrc` paths (e.g. `/etc/wgetrc`) fail closed on any active directive.
+        let sys_wgetrc = sys_etc.join("wgetrc");
+        std::fs::write(&sys_wgetrc, "# default system wgetrc comments\n\n").unwrap();
+        assert!(!wgetrc_has_dangerous_directives_with_system(
+            Some(&home),
+            Some(&xdg),
+            &[sys_wgetrc.as_path()]
+        ));
+        std::fs::write(&sys_wgetrc, "http_proxy = http://127.0.0.1:8080/\n").unwrap();
+        assert!(wgetrc_has_dangerous_directives_with_system(
+            Some(&home),
+            Some(&xdg),
+            &[sys_wgetrc.as_path()]
+        ));
+        #[cfg(unix)]
+        assert!(SYSTEM_WGETRC_PATHS.contains(&"/etc/wgetrc"));
     }
 }
