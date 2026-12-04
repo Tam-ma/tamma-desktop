@@ -4741,6 +4741,124 @@ pub fn shell_part_argvs(command: &str) -> Option<Vec<Vec<String>>> {
 /// raised to `shell.run` (H6); remove an id here to let it follow the dial again.
 const UNSANDBOXED_CODE: &[&str] = &["shell.run.local", "process.server"];
 
+/// Git map forms that may run a repository hook: anything that commits, moves `HEAD`,
+/// checks files out or updates a ref (`reference-transaction`). Plain reads run none.
+fn runs_git_hooks(form_id: &str) -> bool {
+    form_id.starts_with("git.")
+        && !matches!(
+            form_id,
+            "git.init"
+                | "git.remote.list"
+                | "git.ls_remote"
+                | "git.stash.list"
+                | "git.stash.show"
+                | "git.status"
+                | "git.blame.file"
+        )
+        && !form_id.starts_with("git.diff")
+        && !form_id.starts_with("git.log")
+        && !form_id.starts_with("git.show")
+        && !form_id.starts_with("git.reflog")
+        && !form_id.starts_with("git.config")
+}
+
+/// Whether git here may run a hook: an executable hook in the repository's `hooks` folder, a
+/// `.husky` folder in the run, or config that sets `core.hooksPath` or includes other files
+/// (repository, global or system config, or `GIT_CONFIG_*` in the environment). Anything Tamma
+/// cannot read counts as a hook. No repository: git runs nothing.
+fn git_hooks_present(ctx: &MatchContext) -> bool {
+    let Some(start) = ctx.cwd.as_deref().or(ctx.run_root.as_deref()) else {
+        return true;
+    };
+    let Some(repo) = resolve_git_repo_for_dir(start, ctx) else {
+        return false;
+    };
+    if ctx
+        .run_root
+        .as_deref()
+        .is_some_and(|r| r.join(".husky").exists())
+    {
+        return true;
+    }
+    match std::fs::read_dir(repo.common_dir.join("hooks")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return true,
+        Ok(entries) => {
+            for entry in entries {
+                let Ok(entry) = entry else { return true };
+                let name = entry.file_name();
+                if name.to_string_lossy().ends_with(".sample") {
+                    continue;
+                }
+                let Ok(meta) = std::fs::metadata(entry.path()) else {
+                    return true;
+                };
+                #[cfg(unix)]
+                let runs = {
+                    use std::os::unix::fs::PermissionsExt;
+                    meta.is_file() && meta.permissions().mode() & 0o111 != 0
+                };
+                #[cfg(not(unix))]
+                let runs = meta.is_file();
+                if runs {
+                    return true;
+                }
+            }
+        }
+    }
+    if ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some())
+    {
+        return true;
+    }
+    let env_path = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let home = ctx.home_dir.clone().or_else(|| env_path("HOME"));
+    let mut files = vec![
+        repo.common_dir.join("config"),
+        repo.common_dir.join("config.worktree"),
+        repo.git_dir.join("config.worktree"),
+    ];
+    match env_path("GIT_CONFIG_GLOBAL") {
+        Some(g) => files.push(g),
+        None => {
+            if let Some(h) = &home {
+                files.push(h.join(".gitconfig"));
+            }
+            match (env_path("XDG_CONFIG_HOME"), &home) {
+                (Some(x), _) => files.push(x.join("git/config")),
+                (None, Some(h)) => files.push(h.join(".config/git/config")),
+                (None, None) => {}
+            }
+        }
+    }
+    if std::env::var_os("GIT_CONFIG_NOSYSTEM").is_none() {
+        match env_path("GIT_CONFIG_SYSTEM") {
+            Some(s) => files.push(s),
+            None => files.extend(
+                [
+                    "/etc/gitconfig",
+                    "/usr/local/etc/gitconfig",
+                    "/opt/homebrew/etc/gitconfig",
+                ]
+                .map(PathBuf::from),
+            ),
+        }
+    }
+    files.iter().any(|f| match std::fs::read(f) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => !f.is_dir(),
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+            text.contains("hookspath") || text.contains("include")
+        }
+    })
+}
+
 /// Actions that fetch packages from the network and run their install scripts.
 const NETWORK_INSTALLS: &[&str] = &["deps.install", "deps.add", "deps.upgrade.major"];
 
@@ -4810,7 +4928,10 @@ fn raised_by(cls: &Classification) -> Option<String> {
     if PROTECTED.contains(&cls.action_id.as_str()) {
         return Some("protected_path".to_owned());
     }
-    if UNSANDBOXED_CODE.contains(&cls.action_id.as_str()) && cls.level >= 85 {
+    if (UNSANDBOXED_CODE.contains(&cls.action_id.as_str())
+        || cls.matched_form_id.as_deref().is_some_and(runs_git_hooks))
+        && cls.level >= 85
+    {
         return Some("no_sandbox".to_owned());
     }
     match cls.scope {
@@ -6096,7 +6217,12 @@ fn classify_bash_depth(
             any_opaque |= seg_cls.opaque_wrapper;
             seg_max_unknown = seg_max_unknown.max(seg_cls.facts_unknown);
             seg_runs_code |= S1_RUNS_CODE.contains(&seg_cls.action_id.as_str())
-                || prior_wrote_in_run && seg_cls.action_id == "test.run";
+                || prior_wrote_in_run && seg_cls.action_id == "test.run"
+                || seg_cls
+                    .matched_form_id
+                    .as_deref()
+                    .is_some_and(runs_git_hooks)
+                    && git_hooks_present(&current_ctx);
             seg_in_run_only &= seg_cls.scope == ActionScope::Run
                 && !seg_cls.elevated
                 && S1_IN_RUN_ACTIONS.contains(&seg_cls.action_id.as_str());
@@ -6322,6 +6448,10 @@ fn segment_reads_no_files(matrix: &ActionMatrix, seg_clean: &str) -> bool {
     let Some((cmd0, args)) = stripped.argv.split_first() else {
         return false;
     };
+    // `--` ends the options: every word after it is a file (`cat -- -lnk`), so it is refused.
+    if args.iter().any(|a| a == "--") {
+        return false;
+    }
     let flags_only = || args.iter().all(|a| a.starts_with('-') && a.len() > 1);
     match cmd0.as_str() {
         "echo" | "printf" | "true" | "false" | ":" => true,
@@ -10798,6 +10928,7 @@ fn classify_bash_segment(
             .iter()
             .any(|c| !c.is_empty() && c == &stripped.argv);
     let exact_preview_matched = !map.is_empty()
+        && at_run_root
         && !stripped.argv.is_empty()
         && ctx
             .preview_commands
@@ -11073,6 +11204,16 @@ fn classify_bash_segment(
                     // confirmed, a build that runs build scripts) asks until it runs in a verified
                     // sandbox. The confirmed test command and pinned checks are `test.run`.
                     if !eff_ctx.sandbox_verified && UNSANDBOXED_CODE.contains(&act.id.as_str()) {
+                        if let Some(floor) = matrix.action_by_id("shell.run").map(|a| a.level) {
+                            cls.level = cls.level.max(floor);
+                        }
+                    }
+                    // H4 (third review): git that may run the repository's hooks runs code the
+                    // agent could have written. It asks like a script until a verified sandbox.
+                    if !eff_ctx.sandbox_verified
+                        && runs_git_hooks(&hit.form_id)
+                        && git_hooks_present(eff_ctx)
+                    {
                         if let Some(floor) = matrix.action_by_id("shell.run").map(|a| a.level) {
                             cls.level = cls.level.max(floor);
                         }
@@ -16227,39 +16368,62 @@ fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
                 }
             }
         }
+        // Every option that writes a file (`-o`, `-D` header dump, cookie jar, traces), as a
+        // separate value, attached long (`--dump-header=f`) or at the end of a cluster (`-sD f`,
+        // `-sDf`) (#320, third review M8).
         "curl" => {
+            const SHORT: &[char] = &['o', 'D', 'c'];
+            const LONG: &[&str] = &[
+                "--output",
+                "--dump-header",
+                "--cookie-jar",
+                "--trace",
+                "--trace-ascii",
+                "--stderr",
+                "--libcurl",
+                "--etag-save",
+                "--hsts",
+                "--alt-svc",
+            ];
+            let mut push = |p: &str| {
+                if p != "/dev/null" && p != "-" {
+                    dests.push(p.to_owned());
+                }
+            };
             let mut i = 1usize;
             while i < argv.len() {
                 let arg = argv[i].as_str();
                 if arg == "--" {
                     break;
                 }
-                if matches!(arg, "-o" | "--output") {
+                if LONG.contains(&arg) || matches!(arg, "-o" | "-D" | "-c") {
                     if let Some(p) = argv.get(i + 1) {
-                        if p != "/dev/null" && p != "-" {
-                            dests.push(p.clone());
-                        }
+                        push(p);
                     }
                     i += 2;
                     continue;
                 }
-                if let Some(p) = arg.strip_prefix("--output=") {
-                    if p != "/dev/null" && p != "-" {
-                        dests.push(p.to_owned());
+                if let Some((name, p)) = arg.split_once('=') {
+                    if LONG.contains(&name) {
+                        push(p);
+                        i += 1;
+                        continue;
                     }
+                }
+                let mut consumed = false;
+                for &c in SHORT {
+                    if let Some((p, next)) =
+                        extract_clustered_short_opt_value(arg, c, argv.get(i + 1))
+                    {
+                        push(&p);
+                        i += if next { 2 } else { 1 };
+                        consumed = true;
+                        break;
+                    }
+                }
+                if !consumed {
                     i += 1;
-                    continue;
                 }
-                if let Some((p, consumed_next)) =
-                    extract_clustered_short_opt_value(arg, 'o', argv.get(i + 1))
-                {
-                    if p != "/dev/null" && p != "-" {
-                        dests.push(p);
-                    }
-                    i += if consumed_next { 2 } else { 1 };
-                    continue;
-                }
-                i += 1;
             }
         }
         "wget" => {

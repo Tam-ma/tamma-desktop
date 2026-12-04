@@ -412,7 +412,7 @@ where = ["in"]
 allow_short_clusters = true
 short_numeric_flag = true
 options = [
-  { names = ["-s", "--no-patch", "-g", "--walk-reflogs", "--oneline", "--graph", "--no-decorate", "--all", "--name-only", "--name-status", "--shortstat", "--numstat", "--no-merges", "--merges", "--first-parent", "--reverse", "--follow", "--no-follow", "--no-color", "--abbrev-commit", "--no-abbrev-commit", "--tags", "--remotes", "--topo-order", "--date-order", "--help"], arity = "flag" },
+  { names = ["-s", "--no-patch", "-g", "--walk-reflogs", "--oneline", "--graph", "--no-decorate", "--all", "--name-only", "--name-status", "--shortstat", "--numstat", "--no-merges", "--merges", "--first-parent", "--reverse", "--follow", "--no-follow", "--no-color", "--abbrev-commit", "--no-abbrev-commit", "--tags", "--remotes", "--topo-order", "--date-order"], arity = "flag" },
   { names = ["--pretty", "--decorate", "--stat", "--color", "--branches"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
   { names = ["--format"], arity = "attached_only", value_kind = { kind = "non_empty_text" } },
   { names = ["-n"], arity = "separate_or_attached", value_kind = { kind = "positive_int" }, cluster_tail = true },
@@ -433,7 +433,7 @@ where = ["in"]
 allow_short_clusters = true
 short_numeric_flag = true
 options = [
-  { names = ["-s", "--no-patch", "-g", "--walk-reflogs", "--oneline", "--graph", "--no-decorate", "--all", "--name-only", "--name-status", "--shortstat", "--numstat", "--no-merges", "--merges", "--first-parent", "--reverse", "--follow", "--no-follow", "--no-color", "--abbrev-commit", "--no-abbrev-commit", "--tags", "--remotes", "--topo-order", "--date-order", "--help"], arity = "flag" },
+  { names = ["-s", "--no-patch", "-g", "--walk-reflogs", "--oneline", "--graph", "--no-decorate", "--all", "--name-only", "--name-status", "--shortstat", "--numstat", "--no-merges", "--merges", "--first-parent", "--reverse", "--follow", "--no-follow", "--no-color", "--abbrev-commit", "--no-abbrev-commit", "--tags", "--remotes", "--topo-order", "--date-order"], arity = "flag" },
   { names = ["--pretty", "--decorate", "--stat", "--color", "--branches"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
   { names = ["--format"], arity = "attached_only", value_kind = { kind = "non_empty_text" } },
   { names = ["-n"], arity = "separate_or_attached", value_kind = { kind = "positive_int" }, cluster_tail = true },
@@ -454,7 +454,7 @@ where = ["in"]
 allow_short_clusters = true
 short_numeric_flag = true
 options = [
-  { names = ["-s", "--no-patch", "-g", "--walk-reflogs", "--oneline", "--graph", "--no-decorate", "--all", "--name-only", "--name-status", "--shortstat", "--numstat", "--no-merges", "--merges", "--first-parent", "--reverse", "--follow", "--no-follow", "--no-color", "--abbrev-commit", "--no-abbrev-commit", "--tags", "--remotes", "--topo-order", "--date-order", "--help"], arity = "flag" },
+  { names = ["-s", "--no-patch", "-g", "--walk-reflogs", "--oneline", "--graph", "--no-decorate", "--all", "--name-only", "--name-status", "--shortstat", "--numstat", "--no-merges", "--merges", "--first-parent", "--reverse", "--follow", "--no-follow", "--no-color", "--abbrev-commit", "--no-abbrev-commit", "--tags", "--remotes", "--topo-order", "--date-order"], arity = "flag" },
   { names = ["--pretty", "--decorate", "--stat", "--color", "--branches"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
   { names = ["--format"], arity = "attached_only", value_kind = { kind = "non_empty_text" } },
   { names = ["-n"], arity = "separate_or_attached", value_kind = { kind = "positive_int" }, cluster_tail = true },
@@ -474,7 +474,7 @@ verb = ["read"]
 where = ["in"]
 required_any_option = ["--stat", "--name-only", "--name-status", "--shortstat", "--numstat", "-s", "--no-patch"]
 options = [
-  { names = ["--name-only", "--name-status", "--shortstat", "--numstat", "-s", "--no-patch", "--oneline", "--no-color", "--abbrev-commit", "--no-abbrev-commit", "--no-notes", "--help"], arity = "flag" },
+  { names = ["--name-only", "--name-status", "--shortstat", "--numstat", "-s", "--no-patch", "--oneline", "--no-color", "--abbrev-commit", "--no-abbrev-commit", "--no-notes"], arity = "flag" },
   { names = ["--stat", "--pretty", "--color"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
   { names = ["--format"], arity = "attached_only", value_kind = { kind = "non_empty_text" } },
 ]
@@ -1280,10 +1280,10 @@ verb = ["read"]
 where = ["in"]
 options = [
   { names = ["-a"], arity = "separate_or_attached", value_kind = { kind = "int" } },
-  { names = ["-b", "-t", "-c", "--check"], arity = "flag" },
+  { names = ["-b", "-t"], arity = "flag" },
 ]
 positionals = { any = [{ kind = { kind = "path_or_stdio" }, repeat = { type = "zero_or_more" } }] }
-examples = { match = ["shasum -a 256 package.json"] }
+examples = { match = ["shasum -a 256 package.json"], not_match = ["shasum -c sums.txt", "shasum --check sums.txt"] }
 
 [[form]]
 id = "md5.read"
@@ -2477,7 +2477,7 @@ examples = { match = ["uv add requests"] }
 [[form]]
 id = "uv.run.pytest"
 command = "uv"
-subcommand = ["run"]
+subcommand = ["run", "pytest"]
 action_id = "shell.run.local"
 verb = ["execute"]
 where = ["in"]
@@ -2487,9 +2487,9 @@ options = [
   { names = ["-k", "--tb", "-r", "-n"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
   { names = ["--maxfail", "--durations"], arity = "separate_or_attached", value_kind = { kind = "int" } },
 ]
-positionals = { any = [{ kind = { kind = "literal", value = "pytest" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
 guards = ["requires_cwd_in_run"]
-examples = { match = ["uv run pytest -q tests"], not_match = ["uv run rm -rf build", "uv run -s pytest"] }
+examples = { match = ["uv run pytest -q tests"], not_match = ["uv run rm -rf build", "uv run -s pytest", "uv run -n env pytest"] }
 
 [[form]]
 id = "uv.run.python"
@@ -2537,7 +2537,7 @@ examples = { match = ["poetry add requests"] }
 [[form]]
 id = "poetry.run.pytest"
 command = "poetry"
-subcommand = ["run"]
+subcommand = ["run", "pytest"]
 action_id = "shell.run.local"
 verb = ["execute"]
 where = ["in"]
@@ -2547,9 +2547,9 @@ options = [
   { names = ["-k", "--tb", "-r", "-n"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
   { names = ["--maxfail", "--durations"], arity = "separate_or_attached", value_kind = { kind = "int" } },
 ]
-positionals = { any = [{ kind = { kind = "literal", value = "pytest" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
 guards = ["requires_cwd_in_run"]
-examples = { match = ["poetry run pytest -q tests"], not_match = ["poetry run rm -rf build"] }
+examples = { match = ["poetry run pytest -q tests"], not_match = ["poetry run rm -rf build", "poetry run -n env pytest"] }
 
 [[form]]
 id = "poetry.run.python"

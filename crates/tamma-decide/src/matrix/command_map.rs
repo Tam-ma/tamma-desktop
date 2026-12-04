@@ -943,6 +943,12 @@ const AWK_KEYWORDS: &[&str] = &[
 /// `getline`, `close`, `fflush`, pipe (`|`), or `print`/`printf` redirection (`>`, `>>`).
 /// String and regex literals are skipped. Unknown shapes are refused.
 pub(crate) fn awk_program_is_safe(prog: &str) -> bool {
+    // A `#` can start a comment that hides the rest of a line from one reading and not from
+    // another, and `@` loads or includes code (`@load`, `@include`): either refuses the
+    // program, wherever it sits (#320, third review H2).
+    if prog.contains(['#', '@']) {
+        return false;
+    }
     let b: Vec<char> = prog.chars().collect();
     let mut code = String::new();
     let mut i = 0;
@@ -974,7 +980,7 @@ pub(crate) fn awk_program_is_safe(prog: &str) -> bool {
             continue;
         }
         // `/` opens a regex literal where a new operand or pattern starts, and divides right
-        // after an operand (a number, a variable, `)` or `]`). Anywhere else (after `=`, `?`,
+        // after an operand (a number, a variable or `]`). Anywhere else (after `=`, `?`,
         // `:`, `[`, an operator, or a keyword such as `print`, `return` or `in`) its role is
         // not certain, so the program is refused.
         if c == '/' {
@@ -992,7 +998,8 @@ pub(crate) fn awk_program_is_safe(prog: &str) -> bool {
                     .into_iter()
                     .rev()
                     .collect();
-                let after_operand = matches!(prev_sig, ')' | ']')
+                // Not after `)`: `if (1) /re/` starts a pattern there.
+                let after_operand = prev_sig == ']'
                     || (prev_sig.is_ascii_alphanumeric() || prev_sig == '_')
                         && !AWK_KEYWORDS.contains(&last_word.as_str());
                 if !after_operand {

@@ -3,8 +3,8 @@
 //!
 //! A port belongs to the run when the listening process descends from this daemon and works in
 //! the run folder or its scratch folder. Anything else (another run's server, a database the
-//! person started, a LAN address) is not the run's. Listing fails closed: no tool, an error, or
-//! an unsupported platform gives no ports, so the request asks.
+//! person started, a LAN address) is not the run's. Listing fails closed: no tool, an error, an
+//! unsupported platform, or a lookup past its time budget gives no ports, so the request asks.
 
 use std::path::Path;
 #[cfg(unix)]
@@ -23,11 +23,34 @@ pub fn mentions_loopback(command: &str) -> bool {
     command.contains("localhost") || command.contains("127.") || command.contains("[::1]")
 }
 
+/// The last lookup, reused for a second: one approval asks for the ports several times.
+#[cfg(unix)]
+type Recent = Option<(PathBuf, Option<PathBuf>, std::time::Instant, Vec<u16>)>;
+#[cfg(unix)]
+static RECENT: std::sync::Mutex<Recent> = std::sync::Mutex::new(None);
+
 /// TCP ports that processes started by this daemon listen on, from inside `root` or `scratch`.
 pub fn listening(root: &Path, scratch: Option<&Path>) -> Vec<u16> {
     #[cfg(unix)]
     {
-        listening_unix(root, scratch)
+        let fresh = std::time::Duration::from_secs(1);
+        if let Ok(guard) = RECENT.lock() {
+            if let Some((r, s, at, ports)) = guard.as_ref() {
+                if r == root && s.as_deref() == scratch && at.elapsed() < fresh {
+                    return ports.clone();
+                }
+            }
+        }
+        let ports = listening_unix(root, scratch);
+        if let Ok(mut guard) = RECENT.lock() {
+            *guard = Some((
+                root.to_path_buf(),
+                scratch.map(Path::to_path_buf),
+                std::time::Instant::now(),
+                ports.clone(),
+            ));
+        }
+        ports
     }
     #[cfg(not(unix))]
     {
@@ -41,25 +64,68 @@ fn tool(candidates: &'static [&'static str]) -> Option<&'static str> {
     candidates.iter().copied().find(|p| Path::new(p).is_file())
 }
 
+/// How long one lookup may take in all. `lsof` can block for minutes on a busy machine or a
+/// stalled mount; an approval must not wait on it.
+#[cfg(unix)]
+const LOOKUP_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Runs `cmd` and returns its standard output, or `None` when it fails to start or is still
+/// running at `deadline` (it is then killed).
+#[cfg(unix)]
+fn output_by(mut cmd: Command, deadline: std::time::Instant) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = cmd
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        stdout.read_to_end(&mut buf).ok().map(|_| buf)
+    });
+    loop {
+        match child.try_wait() {
+            // `lsof` exits 1 when it finds nothing: the output decides, not the status.
+            Ok(Some(_)) => return reader.join().ok().flatten(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            _ => {
+                let _ = child.kill();
+                // Reap it off this thread: a process stuck in the kernel may take a while.
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return None;
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 fn listening_unix(root: &Path, scratch: Option<&Path>) -> Vec<u16> {
     let Some(lsof) = tool(LSOF) else {
         return Vec::new();
     };
-    let Ok(out) = Command::new(lsof)
-        .args(["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"])
-        .env_clear()
-        .output()
-    else {
+    let deadline = std::time::Instant::now() + LOOKUP_BUDGET;
+    let mut cmd = Command::new(lsof);
+    cmd.args(["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"]);
+    let Some(out) = output_by(cmd, deadline) else {
         return Vec::new();
     };
     let me = std::process::id();
     let mut ports = Vec::new();
-    for (pid, port) in parse_listeners(&String::from_utf8_lossy(&out.stdout)) {
+    for (pid, port) in parse_listeners(&String::from_utf8_lossy(&out)) {
         if ports.contains(&port) {
             continue;
         }
-        if descends_from(pid, me) && cwd_of(lsof, pid).is_some_and(|c| inside(&c, root, scratch)) {
+        if descends_from(pid, me, deadline)
+            && cwd_of(lsof, pid, deadline).is_some_and(|c| inside(&c, root, scratch))
+        {
             ports.push(port);
         }
     }
@@ -89,7 +155,7 @@ fn parse_listeners(text: &str) -> Vec<(u32, u16)> {
 }
 
 #[cfg(unix)]
-fn descends_from(mut pid: u32, ancestor: u32) -> bool {
+fn descends_from(mut pid: u32, ancestor: u32, deadline: std::time::Instant) -> bool {
     let Some(ps) = tool(PS) else {
         return false;
     };
@@ -100,14 +166,12 @@ fn descends_from(mut pid: u32, ancestor: u32) -> bool {
         if pid <= 1 {
             return false;
         }
-        let Ok(out) = Command::new(ps)
-            .args(["-o", "ppid=", "-p", &pid.to_string()])
-            .env_clear()
-            .output()
-        else {
+        let mut cmd = Command::new(ps);
+        cmd.args(["-o", "ppid=", "-p", &pid.to_string()]);
+        let Some(out) = output_by(cmd, deadline) else {
             return false;
         };
-        match String::from_utf8_lossy(&out.stdout).trim().parse::<u32>() {
+        match String::from_utf8_lossy(&out).trim().parse::<u32>() {
             Ok(parent) => pid = parent,
             Err(_) => return false,
         }
@@ -116,13 +180,11 @@ fn descends_from(mut pid: u32, ancestor: u32) -> bool {
 }
 
 #[cfg(unix)]
-fn cwd_of(lsof: &str, pid: u32) -> Option<PathBuf> {
-    let out = Command::new(lsof)
-        .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
-        .env_clear()
-        .output()
-        .ok()?;
-    String::from_utf8_lossy(&out.stdout)
+fn cwd_of(lsof: &str, pid: u32, deadline: std::time::Instant) -> Option<PathBuf> {
+    let mut cmd = Command::new(lsof);
+    cmd.args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"]);
+    let out = output_by(cmd, deadline)?;
+    String::from_utf8_lossy(&out)
         .lines()
         .find_map(|l| l.strip_prefix('n'))
         .map(PathBuf::from)
@@ -145,6 +207,23 @@ mod tests {
             parse_listeners(text),
             vec![(10, 8787), (11, 3199), (11, 4000)]
         );
+    }
+
+    /// A lookup that hangs (a stalled `lsof`) is cut off at its deadline: the approval does not
+    /// wait on it, and no port counts.
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_lookup_stops_at_its_deadline() {
+        let started = std::time::Instant::now();
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("30");
+        let out = output_by(cmd, started + std::time::Duration::from_millis(200));
+        assert!(out.is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let mut echo = Command::new("/bin/echo");
+        echo.arg("p1");
+        let out = output_by(echo, std::time::Instant::now() + LOOKUP_BUDGET);
+        assert_eq!(out.as_deref(), Some(&b"p1\n"[..]));
     }
 
     #[test]

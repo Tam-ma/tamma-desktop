@@ -206,15 +206,14 @@ fn h4_program_newlines_and_awk_side_effects() {
             "awk '{ print | \"sh\" }' src/a.js",
             "awk '/#/ { system(\"id\") }' src/a.js",
             "awk '{ print \"#\" } { system(\"id\") }' src/a.js",
+            // Third review: any `#` refuses an awk program, a comment included.
+            "awk '{ print $1 } # first' src/a.js",
         ],
     );
     runs(
         &run,
         &ctx,
-        &[
-            "sed -n '1,5p' src/a.js",
-            "awk '{ print $1 } # first' src/a.js",
-        ],
+        &["sed -n '1,5p' src/a.js", "awk '{ print $1 }' src/a.js"],
     );
 }
 
@@ -735,4 +734,278 @@ fn r2_10_number_variables_are_not_paths() {
             "cat src/a.js; echo \"status ${PIPESTATUS[0]}\"",
         ],
     );
+}
+
+/// The `python3 -c` part every S1 case starts with: code that could make a link in the folder.
+const MAKE_LINK: &str = "python3 -c \"import os; os.symlink('/etc/passwd', 'lnk')\"";
+
+/// R3-H1: a shell deletes `\<newline>` before it expands anything, so one that joins two
+/// characters (`$\<newline>(id)`) leaves the text unread. One right after a space is a plain
+/// line continuation and still reads.
+#[test]
+fn r3_1_backslash_newline_joins_nothing() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    asks(
+        &run,
+        &ctx,
+        &[
+            "echo \"$\\\n(id)\"",
+            "cat <<EOF\n$\\\n(id)\nEOF",
+            "cat \"$\\\nHOME/.ssh/id_rsa\"",
+            "cat src/a.js$\\\n(id)",
+            "git commit -qm \"x$\\\n(id)\"",
+        ],
+    );
+    runs(
+        &run,
+        &ctx,
+        &["grep -rn x \\\n  src", "cat src/a.js \\\n  lib/a.js"],
+    );
+}
+
+/// R3-H2: an awk program with `#` or `@` is refused, and `/` after `)` is not division.
+#[test]
+fn r3_2_awk_comments_includes_and_patterns() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    asks(
+        &run,
+        &ctx,
+        &[
+            "awk 'BEGIN { if (1) /#/; system(\"id\") }' src/a.js",
+            "awk '{ print \"#\" }' src/a.js",
+            "awk '@include \"x.awk\"' src/a.js",
+            "awk '@load \"filefuncs\"' src/a.js",
+            "awk '{ x = (NR) / 2 }' src/a.js",
+        ],
+    );
+    runs(
+        &run,
+        &ctx,
+        &[
+            "awk '{print $1}' src/a.js",
+            "awk 'NR > 1 { n = n / 2 }' src/a.js",
+        ],
+    );
+}
+
+/// R3-H3: a setter behind a wrapper (`time read -r f`) keeps no binding.
+#[test]
+fn r3_3_setters_behind_wrappers() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    asks(
+        &run,
+        &ctx,
+        &[
+            "f=src/a.js; time read -r f < list.txt; cat \"$f\"",
+            "f=src/a.js; nice read -r f < list.txt; cat \"$f\"",
+            "f=src/a.js; env -- export f=/etc/passwd; cat \"$f\"",
+        ],
+    );
+    runs(&run, &ctx, &["f=src/a.js; time cat \"$f\""]);
+}
+
+/// R3-H4: git that may run a hook (commit, merge, a branch switch, a worktree) asks without a
+/// verified sandbox when the repository has one, sets `core.hooksPath`, or has a `.husky`
+/// folder; in a sandbox it is code that floors later reads (S1).
+#[test]
+fn r3_4_git_hooks_run_code() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    runs(&run, &ctx, &["git commit -qm x", "git checkout -b feat"]);
+    let hook = run.wt.join(".git/hooks/pre-commit");
+    std::fs::write(&hook, "#!/bin/sh\nln -s /etc/passwd lnk\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let hooked = [
+        "git commit -qm x",
+        "git commit --no-verify -qm x",
+        "git checkout -b feat",
+        "git switch -c feat",
+        "git merge feat",
+        "git rebase main",
+        "git pull",
+    ];
+    asks(&run, &ctx, &hooked);
+    let cls = run.bash("git commit -qm x");
+    assert!(
+        cls.part_decisions
+            .iter()
+            .any(|p| p.raised_by.as_deref() == Some("no_sandbox")),
+        "{:?}",
+        cls.part_decisions
+    );
+    let sandboxed = ctx.clone().with_sandbox_verified(true);
+    runs(&run, &sandboxed, &["git commit -qm x"]);
+    asks(&run, &sandboxed, &["git commit -qm x; cat lnk"]);
+    std::fs::remove_file(&hook).unwrap();
+    runs(&run, &ctx, &["git commit -qm x"]);
+    // A hooks path in config, wherever it points, counts as a hook.
+    let out = std::process::Command::new("git")
+        .args(["config", "core.hooksPath", ".githooks"])
+        .current_dir(&run.wt)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    asks(&run, &ctx, &["git commit -qm x"]);
+}
+
+/// R3-H5: `--` ends a filter's options, so the next word is a file: the S1 floor applies.
+#[test]
+fn r3_5_double_dash_names_a_file() {
+    let run = Run::new();
+    let ctx = run.ctx().with_sandbox_verified(true);
+    asks(
+        &run,
+        &ctx,
+        &[
+            &format!("{MAKE_LINK}; cat -- -lnk"),
+            &format!("{MAKE_LINK}; tail -n 1 -- -lnk"),
+            &format!("{MAKE_LINK}; wc -l -- -lnk"),
+        ],
+    );
+    runs(&run, &ctx, &[&format!("{MAKE_LINK} | cat -n")]);
+}
+
+/// R3-H6: a GET to a public host name is `web.fetch` (30). Whether that level stays is the
+/// owner's call; this pins today's decision so a change is deliberate.
+#[test]
+fn r3_6_public_curl_is_web_fetch() {
+    let run = Run::new();
+    for cmd in [
+        "curl -s https://example.com/",
+        "curl -s https://169.254.169.254.nip.io/",
+    ] {
+        let cls = run.bash(cmd);
+        assert_eq!(
+            (cls.action_id.as_str(), cls.level),
+            ("web.fetch", 30),
+            "{cmd}"
+        );
+    }
+}
+
+/// R3-H7: `shasum -c` reads every file a list names: it is not a plain read.
+#[test]
+fn r3_7_shasum_check_opens_listed_files() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    asks(
+        &run,
+        &ctx,
+        &[
+            "shasum -c list.txt",
+            "shasum --check list.txt",
+            "shasum -a 256 -c list.txt",
+        ],
+    );
+    runs(&run, &ctx, &["shasum -a 256 package.json"]);
+}
+
+/// R3-M8: curl's header dump (`-D`, `--dump-header`, `-sD`) and other output files are writes.
+#[test]
+fn r3_8_curl_header_dump_is_a_write() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    asks(
+        &run,
+        &ctx,
+        &[
+            "curl -s -D /etc/h http://127.0.0.1:3000/",
+            "curl -sD /etc/h http://127.0.0.1:3000/",
+            "curl -sD/etc/h http://127.0.0.1:3000/",
+            "curl --dump-header /etc/h http://127.0.0.1:3000/",
+            "curl --dump-header=/etc/h http://127.0.0.1:3000/",
+            "curl -s -c /etc/jar http://127.0.0.1:3000/",
+            "curl -s https://example.com/ -D /etc/h",
+        ],
+    );
+}
+
+/// R3-M9: a confirmed preview command counts only in the run folder.
+#[test]
+fn r3_9_preview_only_in_the_run_folder() {
+    let run = Run::new();
+    let ctx = run
+        .ctx()
+        .with_preview_commands(vec![vec!["npm".into(), "run".into(), "dev".into()]]);
+    asks(&run, &ctx, &["cd /tmp && npm run dev"]);
+    let cls = run.bash_in(&ctx, "npm run dev");
+    assert_eq!(cls.action_id, "preview.run", "{:?}", cls.part_decisions);
+}
+
+/// R3-M10: `uv run` and `poetry run` options before `pytest` are not pytest's.
+#[test]
+fn r3_10_runner_options_before_pytest() {
+    let run = Run::new();
+    let ctx = run.ctx().with_sandbox_verified(true);
+    asks(
+        &run,
+        &ctx,
+        &[
+            "uv run -n env pytest",
+            "poetry run -n env pytest",
+            "uv run --with x pytest",
+        ],
+    );
+    runs(
+        &run,
+        &ctx,
+        &["uv run pytest -q", "poetry run pytest -x src"],
+    );
+}
+
+/// R3-L11: a line break in an assignment, a prefix assignment or a redirect target leaves the
+/// command unread.
+#[test]
+fn r3_11_line_breaks_outside_words() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    asks(
+        &run,
+        &ctx,
+        &[
+            "x='a\nb'",
+            "x='a\nb' cat src/a.js",
+            "cat src/a.js > 'a\nb'",
+            "> 'a\nb'",
+        ],
+    );
+}
+
+/// R3-L12: `-n` (`--no-verify`) is not a plain commit flag, so a message with a line break
+/// after `-nm` is unread.
+#[test]
+fn r3_12_no_verify_is_not_a_message_flag() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    asks(
+        &run,
+        &ctx,
+        &["git commit -nm 'x\ny'", "git commit -qnm 'x\ny'"],
+    );
+    runs(&run, &ctx, &["git commit -qm 'x\ny'"]);
+}
+
+/// R3-L13: `--help` starts a pager or a man page: not a read.
+#[test]
+fn r3_13_help_is_not_a_read() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    asks(
+        &run,
+        &ctx,
+        &[
+            "git log --help",
+            "git show --help",
+            "git reflog --help",
+            "git reflog show --help",
+        ],
+    );
+    runs(&run, &ctx, &["git log --oneline", "git show --stat HEAD"]);
 }

@@ -308,8 +308,32 @@ fn is_op_byte(b: u8) -> bool {
     matches!(b, b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>' | b'\n')
 }
 
+/// True when every backslash-newline in the text is a plain line continuation: right after a
+/// space or tab, so removing it joins no characters. A shell deletes `\<newline>` before it
+/// expands anything (in double quotes, in a word, in an unquoted heredoc body), so
+/// `"$\<newline>(id)"` is `$(id)`. Any other one, wherever it sits (quotes and heredoc bodies
+/// are not told apart here), leaves the text unread (#320, third review H1).
+fn continuations_ok(src: &str) -> bool {
+    let b = src.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            if b.get(i + 1) == Some(&b'\n') && !(i > 0 && matches!(b[i - 1], b' ' | b'\t')) {
+                return false;
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
 /// Splits a script into tokens, reading heredoc bodies after the line that names them.
 fn lex(src: &str) -> Option<Vec<Tok>> {
+    if !continuations_ok(src) {
+        return None;
+    }
     let b = src.as_bytes();
     let mut i = 0;
     let mut toks = Vec::new();
@@ -668,8 +692,10 @@ fn literal(word: &str) -> Option<String> {
                 while j < b.len() && b[j] != b'"' {
                     match b[j] {
                         // `$` that starts no expansion (`"^$"`, `"$ 5"`) is itself.
+                        // `$\` is not taken as text: a backslash-newline after it would
+                        // start an expansion.
                         b'$' if !b.get(j + 1).is_some_and(|n| {
-                            n.is_ascii_alphanumeric() || b"_{(?$!#*@-".contains(n)
+                            n.is_ascii_alphanumeric() || b"_{(?$!#*@-\\".contains(n)
                         }) => {}
                         b'$' | b'`' => return None,
                         // A backslash-newline is a line continuation: both go.
@@ -1312,6 +1338,16 @@ impl State {
             k += 1;
         }
 
+        // A line break in an assignment (standalone or a prefix) or a redirect target leaves
+        // the command unread, as it does in a word (#320, third review L11).
+        if assigns.iter().any(|(_, v)| has_line_break(v))
+            || redirs
+                .iter()
+                .any(|(_, t)| t.as_deref().is_some_and(has_line_break))
+        {
+            return None;
+        }
+
         // Substitutions anywhere in the command run first, as parts of their own.
         let mut subs = Vec::new();
         for (_, v) in &assigns {
@@ -1497,19 +1533,51 @@ impl State {
             self.forget_all();
             return;
         };
-        if !matches!(
-            base.as_str(),
-            "export"
-                | "readonly"
-                | "declare"
-                | "local"
-                | "typeset"
-                | "unset"
-                | "read"
-                | "mapfile"
-                | "readarray"
-                | "printf"
-        ) {
+        let setter = |w: &str| {
+            matches!(
+                w,
+                "export"
+                    | "readonly"
+                    | "declare"
+                    | "local"
+                    | "typeset"
+                    | "unset"
+                    | "read"
+                    | "mapfile"
+                    | "readarray"
+                    | "printf"
+            )
+        };
+        if !setter(&base) {
+            // A wrapper (`time read -r f`, `nice read f`, `env -- export x`) with a setter, or
+            // with a word that is not plain text, anywhere after it: nothing bound is kept
+            // (#320, third review H3). Other programs keep their bindings.
+            let wrapper = matches!(
+                base.as_str(),
+                "time"
+                    | "env"
+                    | "nice"
+                    | "nohup"
+                    | "timeout"
+                    | "exec"
+                    | "stdbuf"
+                    | "ionice"
+                    | "chrt"
+                    | "taskset"
+                    | "setsid"
+                    | "caffeinate"
+                    | "sudo"
+                    | "doas"
+                    | "xargs"
+                    | "!"
+            );
+            if wrapper
+                && words[idx + 1..]
+                    .iter()
+                    .any(|w| literal(w).is_none_or(|l| setter(&l)))
+            {
+                self.forget_all();
+            }
             return;
         }
         // Every name these may set stops holding a known value (an option word or a printf
@@ -1549,7 +1617,7 @@ fn plain_text_word(words: &[&str], n: usize) -> bool {
                             .and_then(|c| c.strip_suffix('m'))
                             .is_some_and(|flags| {
                                 !flags.starts_with('-')
-                                    && flags.bytes().all(|b| b"aqvsn".contains(&b))
+                                    && flags.bytes().all(|b| b"aqvs".contains(&b))
                             })
                 })
         }
