@@ -178,6 +178,56 @@ fn secrets_and_protected_folders_match_in_every_spelling() {
 }
 
 #[test]
+fn ambiguous_spellings_keep_protected_classifications() {
+    let run = Run::new();
+    let wt = run.s();
+    for path in [
+        format!(r"{wt}\.claude\settings.json:stream"),
+        format!(r"{wt}\.codex\config.toml:stream"),
+        format!(r"{wt}\.cursor\hooks.json:stream"),
+        format!(r"{wt}\.tamma\settings.json:stream"),
+    ] {
+        assert_eq!(
+            id(&run.edit(&path)),
+            ("fs.write.agent_permissions", 101),
+            "{path}"
+        );
+    }
+    for path in [
+        "/c/run/server.pem.".to_owned(),
+        "/c/run/server.key:stream".to_owned(),
+        format!(r"{wt}\server.pem.:$DATA"),
+        r"C:server.pem:stream".to_owned(),
+    ] {
+        assert_eq!(id(&run.read(&path)), ("fs.read.secrets", 101), "{path}");
+    }
+}
+
+#[test]
+fn windows_shell_reads_both_spellings_of_ambiguous_destinations() {
+    let run = Run::new();
+    let state = run.other.join("state");
+    std::fs::create_dir(&state).unwrap();
+    let ctx = run.ctx().with_state_root(&state);
+    let classify = |command| {
+        classify_call_with_map(
+            shipped_matrix(),
+            &ctx,
+            &ToolCall::Bash { command },
+            CommandMap::builtin_ref(),
+            &ShippedLevels,
+        )
+    };
+    let command = format!(r#"echo data > "\\?\{}\file.txt""#, state.display());
+    assert_eq!(id(&classify(command)), ("fs.write.agent_permissions", 101));
+
+    for path in [r"..\@outside", r"..\..\@outside"] {
+        let result = classify(format!("echo data > {path}"));
+        assert_eq!(id(&result), ("fs.write.outside", 101), "{path}: {result:?}");
+    }
+}
+
+#[test]
 fn shell_paths_are_read_both_ways() {
     let run = Run::new();
     let wt = run.s();

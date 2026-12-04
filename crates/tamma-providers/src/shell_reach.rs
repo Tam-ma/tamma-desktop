@@ -2756,6 +2756,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn double_quoted_windows_prefixes_keep_the_literal_reading() {
+        let bash = |command| windows_reads(command, WIN_WT)[0];
+        assert_eq!(
+            bash(r#"cat "\\?\C:\Users\x\.tamma\tamma.db""#),
+            Reach::Refuse
+        );
+        for command in [
+            r#"cat "\\.\pipe\tamma-example""#,
+            r#"cat "\\localhost\share\file.txt""#,
+        ] {
+            assert!(bash(command) >= Reach::Ask, "{command}");
+        }
+    }
+
     /// The escapes from the Windows re-check, on every platform: each asks or is refused, under
     /// every reading.
     #[test]

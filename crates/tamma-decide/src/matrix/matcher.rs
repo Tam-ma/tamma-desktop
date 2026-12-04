@@ -1978,14 +1978,10 @@ fn escapes_root_via_symlink(
     //    if any component on disk is a symlink whose target lies outside `canon_root` (e.g.
     //    `odocs/../secret.txt` where `odocs -> <outside>`), the kernel resolves the symlink first
     //    and escapes `root`. Skipping the `root` prefix avoids false positives on `/var -> /private/var`.
-    let rel_and_base = raw_joined
-        .strip_prefix(root)
-        .ok()
+    let rel_and_base = plat_path::strip_raw_prefix(raw_joined, root)
         .map(|rel| (root, rel))
         .or_else(|| {
-            raw_joined
-                .strip_prefix(&canon_root)
-                .ok()
+            plat_path::strip_raw_prefix(raw_joined, &canon_root)
                 .map(|rel| (canon_root.as_path(), rel))
         });
     if let Some((base, rel)) = rel_and_base {
@@ -2041,14 +2037,14 @@ fn path_traverses_created_link(raw_joined: &Path, normalized: &Path, links: &[Pa
         return false;
     }
     for link in links {
-        if normalized == link || normalized.starts_with(link) {
+        if plat_path::within(normalized, link) {
             return true;
         }
         // Also walk prefixes of `raw_joined` before `..` collapse (`link/../foo`).
         let mut prefix = PathBuf::new();
         for comp in raw_joined.components() {
             prefix.push(comp.as_os_str());
-            if normalize_path(&prefix) == *link {
+            if plat_path::same(&normalize_path(&prefix), link) {
                 return true;
             }
         }
@@ -2275,7 +2271,7 @@ fn targets_repo_data(resolved: &ResolvedPath, ctx: &MatchContext) -> bool {
         return false;
     }
     if let Some(ref sr) = ctx.scratch_root.as_deref().map(normalize_path) {
-        if &resolved.path == sr {
+        if plat_path::same(&resolved.path, sr) {
             return true;
         }
     }
@@ -2348,8 +2344,8 @@ fn protected_rule_matches_folded(
             .flatten()
             .chain(ctx.read_roots.iter().map(PathBuf::as_path))
         {
-            if let Ok(rel) = resolved.path.strip_prefix(normalize_path(root)) {
-                subjects.push(rel.to_string_lossy().replace('\\', "/"));
+            if let Some(rel) = plat_path::below(&resolved.path, &normalize_path(root)) {
+                subjects.push(rel);
             }
         }
         if pat.starts_with("**/") {
@@ -2361,36 +2357,62 @@ fn protected_rule_matches_folded(
         .any(|s| path_glob_match(&pat, &s.to_lowercase()))
 }
 
+fn windows_drive_prefix(path: &str) -> bool {
+    matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
+}
+
+/// The filename a protective rule should also consider. This spelling never establishes scope.
+fn windows_file_name_for_protection(name: &str) -> &str {
+    name.split(':')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches(['.', ' '])
+}
+
+fn windows_protection_spelling(path: &str) -> &str {
+    let name_at = path
+        .rfind(['/', '\\'])
+        .map_or_else(|| if windows_drive_prefix(path) { 2 } else { 0 }, |i| i + 1);
+    let end = name_at + windows_file_name_for_protection(&path[name_at..]).len();
+    &path[..end]
+}
+
 fn path_rule_matches(
     pattern: &str,
     raw_path: &str,
     resolved: &ResolvedPath,
     ctx: &MatchContext,
+    always_human: bool,
 ) -> bool {
     // Windows names differ only in ASCII case: rules match folded text there.
-    let resolved_slash = plat_path::fold(&resolved.path.to_string_lossy().replace('\\', "/"));
-    let raw_slash = plat_path::fold(&raw_path.trim().replace('\\', "/"));
-    let expanded_slash = plat_path::fold(&resolved.expanded_raw.replace('\\', "/"));
+    let protected_spelling = |path| {
+        if cfg!(windows) && always_human {
+            windows_protection_spelling(path)
+        } else {
+            path
+        }
+    };
+    let spelling = |path| plat_path::fold(&protected_spelling(path).replace('\\', "/"));
+    let resolved_text = resolved.path.to_string_lossy();
+    let resolved_slash = spelling(&resolved_text);
+    let raw_slash = spelling(raw_path.trim());
+    let expanded_slash = spelling(&resolved.expanded_raw);
 
     // Relative path inside run_root or project_root (for rules like `Edit(.claude/**)`, `Read(**/.env)`).
-    let rel_to_run = if resolved.unplaceable {
-        None
-    } else {
-        ctx.run_root
-            .as_deref()
-            .map(normalize_path)
-            .and_then(|rr| plat_path::below(&resolved.path, &rr))
-            .map(|p| plat_path::fold(&p))
+    let relative_to = |root: Option<&Path>| {
+        if resolved.unplaceable && !(cfg!(windows) && always_human) {
+            return None;
+        }
+        let root = normalize_path(root?);
+        let path = if cfg!(windows) && always_human {
+            Path::new(protected_spelling(&resolved_text))
+        } else {
+            &resolved.path
+        };
+        plat_path::below(path, &root).map(|p| plat_path::fold(&p))
     };
-    let rel_to_project = if resolved.unplaceable {
-        None
-    } else {
-        ctx.project_root
-            .as_deref()
-            .map(normalize_path)
-            .and_then(|pr| plat_path::below(&resolved.path, &pr))
-            .map(|p| plat_path::fold(&p))
-    };
+    let rel_to_run = relative_to(ctx.run_root.as_deref());
+    let rel_to_project = relative_to(ctx.project_root.as_deref());
 
     let mut pat = plat_path::fold(&pattern.trim().replace('\\', "/"));
 
@@ -2444,7 +2466,12 @@ fn path_rule_matches(
         }
         // Also match `/Users/<any>/<rest>` and `/home/<any>/<rest>` so paths like
         // `/Users/$USER/.aws/credentials` still hit `Read(~/.aws/**)`.
-        for user_home_prefix in ["/Users/*/", "/home/*/"] {
+        let home_prefixes: &[&str] = if cfg!(windows) {
+            &["/users/*/", "/home/*/", "?:/users/*/"]
+        } else {
+            &["/Users/*/", "/home/*/"]
+        };
+        for user_home_prefix in home_prefixes {
             let any_home_pat = format!("{user_home_prefix}{rest}");
             if path_glob_match(&any_home_pat, &resolved_slash)
                 || path_glob_match(&any_home_pat, &raw_slash)
@@ -2459,6 +2486,9 @@ fn path_rule_matches(
     // Absolute pattern (e.g. expanded `${project.root}/**`).
     if pat.starts_with('/') {
         return path_glob_match(&pat, &resolved_slash);
+    }
+    if cfg!(windows) && windows_drive_prefix(&pat) && pat.as_bytes().get(2) == Some(&b'/') {
+        return (!resolved.unplaceable || always_human) && path_glob_match(&pat, &resolved_slash);
     }
 
     // Relative pattern: test against relative paths (run_root / project_root) and raw path.
@@ -2587,13 +2617,14 @@ fn classify_read_single(
                 && inner.contains(".env");
             let skip_canon_env =
                 action.id == "fs.read.secrets" && canon_is_env_example && inner.contains(".env");
+            let always_human = action.level >= ALWAYS_HUMAN;
             let raw_matched = !skip_raw_env
-                && (path_rule_matches(inner, raw_path, resolved, ctx)
+                && (path_rule_matches(inner, raw_path, resolved, ctx, always_human)
                     || (action.level >= PROTECTED_FOLD_LEVEL
                         && protected_rule_matches_folded(inner, raw_path, resolved, ctx)));
             let canon_matched = !skip_canon_env
                 && canon_resolved.as_ref().is_some_and(|(cs, cr)| {
-                    path_rule_matches(inner, cs, cr, ctx)
+                    path_rule_matches(inner, cs, cr, ctx, always_human)
                         || (action.level >= PROTECTED_FOLD_LEVEL
                             && protected_rule_matches_folded(inner, cs, cr, ctx))
                 });
@@ -2812,10 +2843,11 @@ fn classify_edit_single(
             if scope_is_outside && action.level < ALWAYS_HUMAN && !inner.starts_with("~/") {
                 continue;
             }
-            let rule_matched = path_rule_matches(inner, raw_path, resolved, ctx)
+            let always_human = action.level >= ALWAYS_HUMAN;
+            let rule_matched = path_rule_matches(inner, raw_path, resolved, ctx, always_human)
                 || canon_resolved
                     .as_ref()
-                    .is_some_and(|(cs, cr)| path_rule_matches(inner, cs, cr, ctx))
+                    .is_some_and(|(cs, cr)| path_rule_matches(inner, cs, cr, ctx, always_human))
                 || action.level >= PROTECTED_FOLD_LEVEL
                     && (protected_rule_matches_folded(inner, raw_path, resolved, ctx)
                         || canon_resolved.as_ref().is_some_and(|(cs, cr)| {
@@ -9863,6 +9895,11 @@ pub fn scan_search_dir_for_protection(
 /// recursive search/archive walks, `git show <rev>:path`, and git-index checks.
 fn is_sensitive_file_path(path: &Path) -> bool {
     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        let name = if cfg!(windows) {
+            windows_file_name_for_protection(name)
+        } else {
+            name
+        };
         if is_env_example_file(name) {
             return false;
         }
@@ -17787,6 +17824,59 @@ mod tests {
             ])
             .with_preview_commands(vec![vec!["npm".into(), "run".into(), "dev".into()]])
             .with_log_fallbacks(false)
+    }
+
+    #[test]
+    fn windows_protection_spelling_keeps_drive_prefixes() {
+        for (raw, expected) in [
+            ("/c/run/server.pem. ", "/c/run/server.pem"),
+            (r"C:\run\server.pem.:$DATA", r"C:\run\server.pem"),
+            ("C:server.pem:stream", "C:server.pem"),
+            (
+                r"\\?\C:\run\.cursor\hooks.json:stream",
+                r"\\?\C:\run\.cursor\hooks.json",
+            ),
+        ] {
+            assert_eq!(windows_protection_spelling(raw), expected);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_path_rules_match_drive_absolute_and_user_home_patterns() {
+        let ctx = MatchContext::for_run(r"C:\Repo").with_project_root(r"C:\Repo");
+        let path = resolve_logical_path(r"Src\FILE.rs", Some(Path::new(r"c:\repo")), None);
+        assert!(path_rule_matches(
+            "${project.root}/src/**",
+            r"Src\FILE.rs",
+            &path,
+            &ctx,
+            false
+        ));
+        for raw in [
+            r"D:\Users\dev\private\file.txt",
+            "/Users/dev/private/file.txt",
+        ] {
+            let path = resolve_logical_path(raw, None, None);
+            assert!(path_rule_matches("~/private/**", raw, &path, &ctx, true));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_created_links_and_scratch_root_are_case_insensitive() {
+        let ctx = MatchContext::for_run(r"C:\run").with_scratch_root(r"C:\Scratch");
+        let scratch = resolve_logical_path(r"c:\SCRATCH", None, None);
+        assert!(targets_repo_data(&scratch, &ctx));
+        let links = [PathBuf::from(r"C:\run\Link")];
+        for raw in [r"c:\RUN\LINK\file.txt", r"c:\RUN\LINK\..\file.txt"] {
+            let path = resolve_logical_path(raw, None, None);
+            assert!(path_traverses_created_link(
+                &path.raw_joined,
+                &path.path,
+                &links
+            ));
+        }
     }
 
     #[test]

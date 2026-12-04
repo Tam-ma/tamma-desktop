@@ -351,11 +351,9 @@ fn same(a: &str, b: &str) -> bool {
 /// parser) read its backslashes: every unquoted `\` that a POSIX shell such as Git Bash
 /// would drop is kept. `None` when there is no such backslash, so both readings agree.
 ///
-/// Only a `\` before a character that can be part of a path is kept: a letter or digit,
-/// `\`, `.`, `_`, `-`, `~`, `?`, `*`, `$` or a non-ASCII character. A `\` before a blank,
-/// a quote, an operator or a line break keeps its shell meaning in both readings. Text in
-/// single quotes is literal in both; in double quotes a POSIX shell already keeps such a
-/// `\`.
+/// Unquoted backslashes before filename characters are kept. Escaped whitespace, quotes,
+/// shell operators and line breaks keep their shell meaning. In double quotes, backslash
+/// pairs are kept for Windows path prefixes and other literal separators.
 pub fn literal_backslash_reading(command: &str) -> Option<String> {
     let b = command.as_bytes();
     let mut out = String::with_capacity(command.len() + 8);
@@ -365,40 +363,30 @@ pub fn literal_backslash_reading(command: &str) -> Option<String> {
         let c = b[i];
         if single {
             single = c != b'\'';
-        } else if c == b'\\' && !double {
-            let next = b.get(i + 1).copied();
-            if next == Some(b'\\') {
-                // `\\` reads as one `\` in a POSIX shell and as two in Windows.
+        } else if c == b'\\' {
+            let next = command[i + 1..].chars().next();
+            if next == Some('\\') {
+                // Keep both backslashes through POSIX quote removal.
                 out.push_str(r"\\\\");
                 changed = true;
                 i += 2;
                 continue;
             }
-            let path_char = next.is_some_and(|n| {
-                n.is_ascii_alphanumeric()
-                    || matches!(n, b'.' | b'_' | b'-' | b'~' | b'?' | b'*' | b'$')
-                    || n >= 0x80
-            });
+            let path_char = !double
+                && next.is_some_and(|n| {
+                    !n.is_whitespace()
+                        && !matches!(
+                            n,
+                            '\'' | '"' | '`' | '<' | '>' | '|' | '&' | ';' | '(' | ')'
+                        )
+                });
+            out.push('\\');
+            i += 1;
             if path_char {
-                // A POSIX shell drops this `\`; Windows keeps it.
-                out.push_str(r"\\");
+                out.push('\\');
                 changed = true;
-                i += 1;
-                continue;
-            }
-            // Keep the escape and the character it escapes together.
-            out.push('\\');
-            i += 1;
-            if let Some(ch) = command[i..].chars().next() {
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-            continue;
-        } else if c == b'\\' {
-            // Inside double quotes: `\\`, `\"`, `\$` and `` \` `` stay escapes.
-            out.push('\\');
-            i += 1;
-            if let Some(ch) = command[i..].chars().next() {
+            } else if let Some(ch) = next {
+                // Keep an escape and its character together so it cannot change our quotes.
                 out.push(ch);
                 i += ch.len_utf8();
             }
@@ -634,6 +622,20 @@ mod tests {
             Some(r"cat \\\\host\\share\\x")
         );
         assert_eq!(r(r"cat src\.env").as_deref(), Some(r"cat src\\.env"));
+        for name in [
+            "@outside", "+name", "%name", ",name", "=name", "^name", "#name", "[name]",
+        ] {
+            assert_eq!(r(&format!(r"..\{name}")), Some(format!(r"..\\{name}")));
+        }
+        for path in [
+            r"\\?\C:\run\file",
+            r"\\.\pipe\example",
+            r"\\localhost\share\file",
+        ] {
+            let word = format!("\"{path}\"");
+            let literal = format!(r#""\\\\{}""#, &path[2..]);
+            assert_eq!(r(&word), Some(literal));
+        }
         // Quoted text, escaped blanks and operators, and line continuations are unchanged.
         assert_eq!(r(r"cat 'C:\run\a' && echo done"), None);
         assert_eq!(r(r#"cat "C:\run\a""#), None);

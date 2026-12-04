@@ -16,10 +16,12 @@ use tamma_core::win_path::{self, WinPath};
 /// True when `path` is `root` or inside it.
 pub(super) fn within(path: &Path, root: &Path) -> bool {
     #[cfg(windows)]
-    if let (Some(p), Some(r)) = (path.to_str(), root.to_str()) {
-        if let Some(inside) = win_within(p, r) {
-            return inside;
-        }
+    if let Some(inside) = win_within(path.to_str(), root.to_str()) {
+        return inside;
+    }
+    #[cfg(windows)]
+    if root.is_absolute() {
+        return false;
     }
     path.starts_with(root)
 }
@@ -38,14 +40,53 @@ pub(super) fn same(a: &Path, b: &Path) -> bool {
 /// `path` below `root`, with `/` between parts; `None` when it is not inside.
 pub(super) fn below(path: &Path, root: &Path) -> Option<String> {
     #[cfg(windows)]
-    if let (Some(p), Some(r)) = (path.to_str(), root.to_str()) {
-        if let (Some(_), Some(_)) = (WinPath::parse(p), WinPath::parse(r)) {
-            return win_below(p, r);
-        }
+    if let Some(root) = root.to_str().and_then(WinPath::parse) {
+        return win_below(&WinPath::parse(path.to_str()?)?, &root);
+    }
+    #[cfg(windows)]
+    if root.is_absolute() {
+        return None;
     }
     path.strip_prefix(root)
         .ok()
         .map(|p| p.to_string_lossy().replace('\\', "/"))
+}
+
+/// Strip a root from an unnormalized path without consuming any trailing parent components.
+pub(super) fn strip_raw_prefix<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+    #[cfg(windows)]
+    if is_windows_path(root) {
+        use std::path::{Component, Prefix};
+
+        let mut remaining = path.components();
+        for expected in root.components() {
+            let actual = remaining.next()?;
+            let matches = match (actual, expected) {
+                (Component::Prefix(a), Component::Prefix(b)) => match (a.kind(), b.kind()) {
+                    (
+                        Prefix::Disk(x) | Prefix::VerbatimDisk(x),
+                        Prefix::Disk(y) | Prefix::VerbatimDisk(y),
+                    ) => x.eq_ignore_ascii_case(&y),
+                    (
+                        Prefix::UNC(a, b) | Prefix::VerbatimUNC(a, b),
+                        Prefix::UNC(c, d) | Prefix::VerbatimUNC(c, d),
+                    ) => {
+                        matches!((a.to_str(), b.to_str(), c.to_str(), d.to_str()), (Some(a), Some(b), Some(c), Some(d)) if a.eq_ignore_ascii_case(c) && b.eq_ignore_ascii_case(d))
+                    }
+                    _ => false,
+                },
+                (Component::Normal(a), Component::Normal(b)) => {
+                    b.to_str().is_some_and(|b| part_is(a, b))
+                }
+                _ => actual == expected,
+            };
+            if !matches {
+                return None;
+            }
+        }
+        return Some(remaining.as_path());
+    }
+    path.strip_prefix(root).ok()
 }
 
 /// Text for a path rule to match: ASCII case folded on Windows, unchanged elsewhere.
@@ -113,18 +154,21 @@ fn disk_canon(p: &WinPath) -> Canon {
     }
 }
 
-/// `path` inside `root` (ASCII case ignored). `None` when either is not a full Windows path.
+/// `path` inside `root` (ASCII case ignored). Only a non-Windows root permits the native fallback.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(super) fn win_within(path: &str, root: &str) -> Option<bool> {
-    Some(WinPath::parse(path)?.starts_with(&WinPath::parse(root)?))
+pub(super) fn win_within(path: Option<&str>, root: Option<&str>) -> Option<bool> {
+    let root = WinPath::parse(root?)?;
+    Some(
+        path.and_then(WinPath::parse)
+            .is_some_and(|p| p.starts_with(&root)),
+    )
 }
 
 /// The parts of `path` below `root`, joined by `/`.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(super) fn win_below(path: &str, root: &str) -> Option<String> {
-    let (p, r) = (WinPath::parse(path)?, WinPath::parse(root)?);
-    p.starts_with(&r)
-        .then(|| p.parts()[r.parts().len()..].join("/"))
+pub(super) fn win_below(path: &WinPath, root: &WinPath) -> Option<String> {
+    path.starts_with(root)
+        .then(|| path.parts()[root.parts().len()..].join("/"))
 }
 
 /// Places `raw` (joined to `cwd`), resolving short names with `canon`.
@@ -186,23 +230,40 @@ mod tests {
 
     #[test]
     fn containment_ignores_case_and_separator_spelling() {
-        assert_eq!(win_within(r"c:\RUN\src", r"C:\run"), Some(true));
-        assert_eq!(win_within(r"\\?\C:\run\src", r"C:\run"), Some(true));
-        assert_eq!(win_within("C:/run/src", r"\\?\c:\Run"), Some(true));
-        assert_eq!(win_within(r"C:\runner", r"C:\run"), Some(false));
+        let within = |path, root| win_within(Some(path), Some(root));
+        assert_eq!(within(r"c:\RUN\src", r"C:\run"), Some(true));
+        assert_eq!(within(r"\\?\C:\run\src", r"C:\run"), Some(true));
+        assert_eq!(within("C:/run/src", r"\\?\c:\Run"), Some(true));
+        assert_eq!(within(r"C:\runner", r"C:\run"), Some(false));
+        assert_eq!(within(r"C:\run\..\Users\x\.ssh", r"C:\run"), Some(false));
+        assert_eq!(within(r"\\?\C:\run\..\x", r"C:\run"), Some(false));
+        assert_eq!(within(r"C:\run\file:stream", r"C:\run"), Some(false));
+        assert_eq!(win_within(None, Some(r"C:\run")), Some(false));
+        assert_eq!(within(r"\\host\share\run", r"C:\run"), Some(false));
+        assert_eq!(within("/home/dev/run", "/home/dev"), None);
         assert_eq!(
-            win_within(r"C:\run\..\Users\x\.ssh", r"C:\run"),
-            Some(false)
-        );
-        assert_eq!(win_within(r"\\?\C:\run\..\x", r"C:\run"), None);
-        assert_eq!(win_within(r"\\host\share\run", r"C:\run"), Some(false));
-        assert_eq!(win_within("/home/dev/run", "/home/dev"), None);
-        assert_eq!(
-            win_below(r"C:\RUN\Src\a.rs", r"c:\run").as_deref(),
+            win_below(&w(r"C:\RUN\Src\a.rs"), &w(r"c:\run")).as_deref(),
             Some("Src/a.rs")
         );
-        assert_eq!(win_below(r"C:\run", r"C:\run").as_deref(), Some(""));
-        assert_eq!(win_below(r"D:\run\a", r"C:\run"), None);
+        assert_eq!(win_below(&w(r"C:\run"), &w(r"C:\run")).as_deref(), Some(""));
+        assert_eq!(win_below(&w(r"D:\run\a"), &w(r"C:\run")), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn raw_prefix_comparison_keeps_parent_components() {
+        assert_eq!(
+            strip_raw_prefix(Path::new(r"\\?\C:\RUN\Link"), Path::new(r"c:\run")),
+            Some(Path::new("Link"))
+        );
+        assert_eq!(
+            strip_raw_prefix(Path::new(r"C:\RUN\Link\..\file"), Path::new(r"c:\run")),
+            Some(Path::new(r"Link\..\file"))
+        );
+        assert_eq!(
+            strip_raw_prefix(Path::new(r"C:\Runner\file"), Path::new(r"c:\run")),
+            None
+        );
     }
 
     #[test]

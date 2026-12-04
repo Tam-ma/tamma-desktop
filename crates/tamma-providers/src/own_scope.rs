@@ -382,7 +382,7 @@ fn fragments(text: &str) -> Vec<&str> {
         if piece.contains("://") || piece.starts_with("git@") {
             vec![piece]
         } else {
-            // Windows: the colon of a drive (`C:\x`, `C:/x`) does not split a path, and a
+            // Windows: the colon of a drive (`C:\x`, `C:/x`, `C:x`) does not split a path, and a
             // drive path inside a word (`url.C:/a/.insteadOf`) is a piece of its own too.
             if cfg!(windows) {
                 let mut out = split_colons_keeping_drives(piece);
@@ -397,9 +397,12 @@ fn fragments(text: &str) -> Vec<&str> {
     .collect()
 }
 
-/// `piece` cut at each `:` except a drive's (a letter that starts a word, a colon, then `\`
-/// or `/`), so `C:\x` stays whole instead of leaving a rooted `\x` behind.
+/// Split at colons while preserving drive paths. A leading drive-relative path stays whole
+/// because another colon may belong to its stream name.
 fn split_colons_keeping_drives(piece: &str) -> Vec<&str> {
+    if is_drive_path(piece) && !matches!(piece.as_bytes()[2], b'\\' | b'/') {
+        return vec![piece];
+    }
     let b = piece.as_bytes();
     let drive_colon = |p: usize| {
         p >= 1
@@ -443,14 +446,14 @@ fn drive_paths(piece: &str) -> Vec<&str> {
         .collect()
 }
 
-/// A word that spells a Windows path: a `\`, or a drive and a separator. Only on Windows.
+/// A word that spells a Windows path: a backslash or a drive prefix. Only on Windows.
 fn windows_path_word(w: &str) -> bool {
     cfg!(windows) && (w.contains('\\') || is_drive_path(w))
 }
 
 fn is_drive_path(w: &str) -> bool {
     let b = w.as_bytes();
-    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
 
 fn slug_like(f: &str) -> bool {
@@ -1795,9 +1798,11 @@ mod tests {
         assert_eq!(split(r"C:\Users\x"), vec![r"C:\Users\x"]);
         assert_eq!(split("url.C:/a/.insteadOf"), vec!["url.C:/a/.insteadOf"]);
         assert_eq!(split(r"C:\a:D:/b"), vec![r"C:\a", "D:/b"]);
-        assert_eq!(split("s:a:b:"), vec!["s", "a", "b", ""]);
+        assert_eq!(split("s:a:b:"), vec!["s:a:b:"]);
         assert_eq!(split("HEAD:src/a.rs"), vec!["HEAD", "src/a.rs"]);
-        assert_eq!(split(r"x:C:\a"), vec!["x", r"C:\a"]);
+        assert_eq!(split(r"x:C:\a"), vec![r"x:C:\a"]);
+        assert_eq!(drive_paths(r"x:C:\a"), vec![r"C:\a"]);
+        assert_eq!(split("D:notes.txt"), vec!["D:notes.txt"]);
         assert!(owns_windows(r"C:\run", r"c:\RUN\src"));
         assert!(owns_windows(r"C:\run", r"C:\run"));
         assert!(!owns_windows(r"C:\run", r"C:\runner"));
@@ -1821,6 +1826,10 @@ mod tests {
         let unc = format!(r"\\localhost\{}$\{}", &a[..1], &a[3..]);
         let verbatim_up = format!(r"\\?\{a}\..\b");
         for command in [
+            "rm D:notes.txt".into(),
+            "cp src.rs D:notes.txt".into(),
+            "git fetch D:other main".into(),
+            "D:tool.exe".into(),
             format!("echo hi > {b}\\notes.txt"),
             format!("echo hi > '{b}\\notes.txt'"),
             format!("echo hi > \"{}\"", fwd(&b).to_ascii_uppercase() + "/x"),
