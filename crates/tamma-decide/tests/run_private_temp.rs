@@ -409,8 +409,17 @@ fn state_root_carveout_accepts_managed_worktree_only() {
     let setup_logs = worktrees_dir.join("setup-logs");
     std::fs::create_dir_all(&setup_logs).unwrap();
     std::fs::write(setup_logs.join("wt.log"), "log\n").unwrap();
-    let dotdot_wt = worktrees_dir.join("sub").join("..").join("wt-1");
     std::fs::create_dir_all(worktrees_dir.join("sub")).unwrap();
+    let dotdot_wt = tamma_core::paths::simplified(&worktrees_dir)
+        .join("sub")
+        .join("..")
+        .join("wt-1");
+    assert!(
+        dotdot_wt
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir)),
+        "dotdot_wt must preserve `..` component on all platforms"
+    );
 
     for (bad_root, target) in [
         (f.state_root.clone(), f.state_root.join("tamma.db")),
@@ -464,11 +473,17 @@ fn state_root_carveout_accepts_managed_worktree_only() {
             "symlinked scratch_root alias must never carve out state_root"
         );
 
-        let dotdot_scratch = worktrees_dir
+        let dotdot_scratch = tamma_core::paths::simplified(&worktrees_dir)
             .join("scratch")
             .join("wt-1")
             .join("..")
             .join("wt-1");
+        assert!(
+            dotdot_scratch
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir)),
+            "dotdot_scratch must preserve `..` component on all platforms"
+        );
         let dotdot_scratch_ctx = MatchContext::for_run(&f.wt)
             .with_scratch_root(&dotdot_scratch)
             .with_state_root(&f.state_root)
@@ -491,6 +506,7 @@ fn state_root_carveout_accepts_managed_worktree_only() {
     std::fs::create_dir_all(&evidence_dir).unwrap();
     let ev_file = evidence_dir.join("checks.txt");
     std::fs::write(&ev_file, "ok\n").unwrap();
+    let ev_file_simplified = tamma_core::paths::simplified(&ev_file).to_path_buf();
     let ev_ctx = MatchContext::for_run(&f.wt)
         .with_state_root(&f.state_root)
         .with_read_roots([evidence_dir.clone()])
@@ -501,9 +517,19 @@ fn state_root_carveout_accepts_managed_worktree_only() {
         "direct ToolCall::Read on valid managed evidence folder should be fs.read (1)"
     );
     assert_eq!(
-        classify_bash(&ev_ctx, &format!("cat {}", ev_file.display())),
+        classify_read(&ev_ctx, ev_file_simplified.to_str().unwrap()),
+        ("fs.read".into(), 1),
+        "direct ToolCall::Read via simplified non-verbatim path should match canonicalized evidence read_root"
+    );
+    assert_eq!(
+        classify_bash(&ev_ctx, &format!("cat '{}'", ev_file.display())),
         ("fs.read".into(), 1),
         "shell read on valid managed evidence folder should be fs.read (1)"
+    );
+    assert_eq!(
+        classify_bash(&ev_ctx, &format!("cat '{}'", ev_file_simplified.display())),
+        ("fs.read".into(), 1),
+        "shell read via simplified non-verbatim path should match canonicalized evidence read_root"
     );
     assert_eq!(
         classify_edit(&ev_ctx, ev_file.to_str().unwrap()),
@@ -511,7 +537,7 @@ fn state_root_carveout_accepts_managed_worktree_only() {
         "writes into evidence folder must stay locked at 101"
     );
     assert_eq!(
-        classify_bash(&ev_ctx, &format!("rm {}", ev_file.display())),
+        classify_bash(&ev_ctx, &format!("rm '{}'", ev_file.display())),
         ("fs.write.agent_permissions".into(), 101),
         "deletes inside evidence folder must stay locked at 101"
     );
@@ -519,8 +545,8 @@ fn state_root_carveout_accepts_managed_worktree_only() {
         classify_bash(
             &ev_ctx,
             &format!(
-                "curl -s --unix-socket {}/app.sock http://localhost/ping",
-                evidence_dir.display()
+                "curl -s --unix-socket '{}' http://localhost/ping",
+                evidence_dir.join("app.sock").display()
             )
         ),
         ("net.request.local.tamma".into(), 101),
@@ -541,12 +567,18 @@ fn state_root_carveout_accepts_managed_worktree_only() {
         "non-evidence read_root under state_root must not lower ToolCall::Read to fs.read"
     );
 
-    let dotdot_ev = workflows_dir
+    let dotdot_ev = tamma_core::paths::simplified(&workflows_dir)
         .join("runs")
         .join("run-1")
         .join("evidence")
         .join("..")
         .join("evidence");
+    assert!(
+        dotdot_ev
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir)),
+        "dotdot_ev must preserve `..` component on all platforms"
+    );
     let dotdot_ev_ctx = MatchContext::for_run(&f.wt)
         .with_state_root(&f.state_root)
         .with_read_roots([dotdot_ev])

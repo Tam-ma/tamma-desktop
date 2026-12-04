@@ -1100,21 +1100,23 @@ mod tests {
             ("net.request.local.tamma", 101)
         );
 
-        // 3. `cd -P <symlink>/.. && curl --unix-socket daemon.sock` invalidates `eff_ctx.cwd`
-        //    and fails closed to locked `net.request.local.tamma` (101) instead of trusting a
-        //    logically collapsed `cwd`!
+        // 3. Dedicated `cd -P` WITHOUT `..` (both on a symlink dir and on a plain non-symlink
+        //    subdir) exercises the `-P` guard independently of `<symlink>/..` and fails closed
+        //    to locked `net.request.local.tamma` (101).
         symlink(&state_sub, wt.join("sym_to_state")).unwrap();
-        let via_cd_physical = classify_shell_with_probe(
-            &probe,
+        for cmd in [
+            "cd -P sym_to_state && curl -s --unix-socket daemon.sock http://localhost/ping",
+            "cd -P nested && curl -s --unix-socket app.sock http://localhost/ping",
             "cd -P sym_to_state/.. && curl -s --unix-socket daemon.sock http://localhost/ping",
-            match_ctx_root.clone(),
-            &svc_ctx_root,
-        );
-        assert_eq!(
-            (via_cd_physical.action_id.as_str(), via_cd_physical.level),
-            ("net.request.local.tamma", 101),
-            "cd -P <symlink>/.. must invalidate cwd and fail closed at 101 for relative unix sockets"
-        );
+        ] {
+            let via_cd_physical =
+                classify_shell_with_probe(&probe, cmd, match_ctx_root.clone(), &svc_ctx_root);
+            assert_eq!(
+                (via_cd_physical.action_id.as_str(), via_cd_physical.level),
+                ("net.request.local.tamma", 101),
+                "{cmd} must invalidate cwd via -P and fail closed at 101 for relative unix sockets"
+            );
+        }
 
         // 4. Even without `-P`, `cd <symlink>/..` traverses a symlink with `..` -> invalidates
         //    `eff_ctx.cwd` and fails closed at 101!
@@ -1134,15 +1136,15 @@ mod tests {
         );
 
         // 5. Provider path (`ReadPolicy::classify_decision`) passes raw uncanonicalized `run_root`
-        //    and `scratch_dir` spellings into `MatchContext`, so a symlinked `run_root` alias under
-        //    `state_root` is NOT carved out!
+        //    and `scratch_dir` spellings into `MatchContext`, so symlinked or `..` aliases under
+        //    `state_root` are NOT carved out!
         let wt_alias = state_root.join("worktrees").join("wt-alias");
         symlink(&wt, &wt_alias).unwrap();
         std::fs::write(wt.join("src.txt"), "hello\n").unwrap();
         let policy = crate::approvals::ReadPolicy {
             dial: 100,
             worktree_edits: true,
-            tamma_endpoints: tamma,
+            tamma_endpoints: tamma.clone(),
             ..Default::default()
         };
         let edit_req = crate::driver::ApprovalRequest {
@@ -1163,5 +1165,54 @@ mod tests {
             ("fs.write.agent_permissions", Some(101)),
             "ReadPolicy::classify_decision must preserve raw symlinked run_root spelling so state_root carve-out rejects it"
         );
+
+        // Raw `scratch_dir` symlink alias (via a symlinked parent dir AND via `..` spelling) under
+        // `state_root` must also be rejected by `ReadPolicy::classify_decision` (never carved out!).
+        let scratch_base = state_root.join("worktrees").join("scratch");
+        let real_scratch = scratch_base.join("wt-1");
+        std::fs::create_dir_all(&real_scratch).unwrap();
+        let scratch_file = real_scratch.join("tmp.txt");
+        std::fs::write(&scratch_file, "scratch\n").unwrap();
+
+        let scratch_leaf_alias = scratch_base.join("scratch-alias");
+        symlink(&real_scratch, &scratch_leaf_alias).unwrap();
+        let scratch_parent_alias = state_root.join("worktrees").join("scratch-link");
+        symlink(&scratch_base, &scratch_parent_alias).unwrap();
+        let scratch_via_parent_symlink = scratch_parent_alias.join("wt-1");
+        let scratch_dotdot = scratch_base.join("wt-1").join("..").join("wt-1");
+
+        for bad_scratch in [
+            scratch_leaf_alias,
+            scratch_via_parent_symlink,
+            scratch_dotdot,
+        ] {
+            let scratch_policy = crate::approvals::ReadPolicy {
+                dial: 100,
+                worktree_edits: true,
+                scratch_dir: Some(bad_scratch.clone()),
+                tamma_endpoints: tamma.clone(),
+                ..Default::default()
+            };
+            let scratch_edit_req = crate::driver::ApprovalRequest {
+                request_id: "req-scratch-alias".into(),
+                tool_name: "Edit".into(),
+                input: serde_json::json!({
+                    "file_path": scratch_file.to_string_lossy()
+                }),
+                tool_use_id: None,
+                suggestions: None,
+            };
+            let scratch_decision =
+                scratch_policy.classify_decision("p", "r", Some(&wt), &scratch_edit_req);
+            assert_eq!(
+                (
+                    scratch_decision.action.primary.action_id.as_str(),
+                    scratch_decision.action.primary.level
+                ),
+                ("fs.write.agent_permissions", Some(101)),
+                "ReadPolicy::classify_decision must reject aliased/.. scratch_dir {}",
+                bad_scratch.display()
+            );
+        }
     }
 }

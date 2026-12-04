@@ -1162,14 +1162,26 @@ struct ResolvedUnixSocket {
     resolution_failed: bool,
 }
 
+/// Joins `rel` onto `base` after stripping any Windows verbatim `\\?\` prefix from `base` so
+/// `..` components in `rel` stay `Component::ParentDir` and are never collapsed or turned into
+/// literal verbatim segments before `walk_kernel_path` resolves symlinks on disk.
+fn join_preserving_parent_dirs(base: &Path, rel: &Path) -> PathBuf {
+    let mut out = tamma_core::paths::simplified(base).to_path_buf();
+    for comp in rel.components() {
+        out.push(comp.as_os_str());
+    }
+    out
+}
+
 /// Walks `path` component by component the way the OS kernel does: resolves symlinks on disk
 /// *before* applying any following `..` component (never collapses `..` lexically before symlink
 /// resolution). Records every symlink target *before* recursing so loops, depth-limit errors,
 /// and I/O errors never discard protected target evidence.
-fn walk_kernel_path(
+fn walk_kernel_path_with_reader(
     path: &Path,
     depth: usize,
     visited_symlinks: &mut Vec<(PathBuf, PathBuf)>,
+    read_link: &dyn Fn(&Path) -> std::io::Result<PathBuf>,
 ) -> Result<PathBuf, ()> {
     if depth > MAX_UNIX_SOCKET_SYMLINK_DEPTH {
         return Err(());
@@ -1193,14 +1205,14 @@ fn walk_kernel_path(
                 match std::fs::symlink_metadata(&cur) {
                     Ok(meta) if meta.file_type().is_symlink() => {
                         let link_path = cur.clone();
-                        let Ok(target) = std::fs::read_link(&cur) else {
+                        let Ok(target) = read_link(&cur) else {
                             visited_symlinks.push((link_path.clone(), link_path));
                             return Err(());
                         };
                         let next_path = if target.is_absolute() {
                             target
                         } else if let Some(parent) = cur.parent() {
-                            parent.join(&target)
+                            join_preserving_parent_dirs(parent, &target)
                         } else {
                             target
                         };
@@ -1212,7 +1224,12 @@ fn walk_kernel_path(
                         if next_canon != next_lex {
                             visited_symlinks.push((link_path.clone(), next_canon));
                         }
-                        let resolved = walk_kernel_path(&next_path, depth + 1, visited_symlinks)?;
+                        let resolved = walk_kernel_path_with_reader(
+                            &next_path,
+                            depth + 1,
+                            visited_symlinks,
+                            read_link,
+                        )?;
                         if resolved != next_lex {
                             visited_symlinks.push((link_path, resolved.clone()));
                         }
@@ -1231,10 +1248,13 @@ fn walk_kernel_path(
     Ok(cur)
 }
 
-fn resolve_unix_socket_path(raw_joined: &Path) -> ResolvedUnixSocket {
+fn resolve_unix_socket_path_with_reader(
+    raw_joined: &Path,
+    read_link: &dyn Fn(&Path) -> std::io::Result<PathBuf>,
+) -> ResolvedUnixSocket {
     let lexical = normalize_lexical_path(raw_joined);
     let mut visited_symlinks = Vec::new();
-    match walk_kernel_path(raw_joined, 0, &mut visited_symlinks) {
+    match walk_kernel_path_with_reader(raw_joined, 0, &mut visited_symlinks, read_link) {
         Ok(kernel) => ResolvedUnixSocket {
             lexical,
             kernel,
@@ -1268,12 +1288,37 @@ pub fn classify_unix_socket(
     tamma: &TammaEndpoints,
     verified_run_owned: bool,
 ) -> (LocalServiceClass, Option<&'static str>) {
+    classify_unix_socket_with_reader(
+        raw_path,
+        is_abstract,
+        cwd,
+        run_root,
+        scratch_root,
+        home_dir,
+        tamma,
+        verified_run_owned,
+        &|p| std::fs::read_link(p),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_unix_socket_with_reader(
+    raw_path: &str,
+    is_abstract: bool,
+    cwd: Option<&Path>,
+    run_root: Option<&Path>,
+    scratch_root: Option<&Path>,
+    home_dir: Option<&Path>,
+    tamma: &TammaEndpoints,
+    verified_run_owned: bool,
+    read_link: &dyn Fn(&Path) -> std::io::Result<PathBuf>,
+) -> (LocalServiceClass, Option<&'static str>) {
     if is_abstract || raw_path.is_empty() {
         return (LocalServiceClass::Unidentified, None);
     }
     let expanded = if let Some(rest) = raw_path.strip_prefix("~/") {
         if let Some(home) = home_dir {
-            home.join(rest)
+            join_preserving_parent_dirs(home, Path::new(rest))
         } else {
             PathBuf::from(raw_path)
         }
@@ -1283,11 +1328,11 @@ pub fn classify_unix_socket(
     let raw_joined = if expanded.is_absolute() {
         expanded
     } else if let Some(base) = cwd.or(run_root) {
-        base.join(expanded)
+        join_preserving_parent_dirs(base, &expanded)
     } else {
         expanded
     };
-    let resolved = resolve_unix_socket_path(&raw_joined);
+    let resolved = resolve_unix_socket_path_with_reader(&raw_joined, read_link);
 
     // Check Tamma IPC socket under `state_root` first (locked 101). Only carve out paths that
     // stay strictly inside a validated managed per-run worktree (`run_root`) or scratch folder
@@ -2212,6 +2257,65 @@ mod tests {
                 true,
             ),
             (LocalServiceClass::Run, None),
+        );
+
+        // 9. Direct `read_link` I/O failure branch: fails closed at 101 (`Tamma` when `state_root`
+        //    is configured or link sits inside `state_root`; `Control` when `state_root` is `None`;
+        //    `Control("docker")` when the unreadable link itself is named `docker.sock`).
+        let unreadable_ext_link = external_wt.join("unreadable.sock");
+        symlink(external_wt.join("target.sock"), &unreadable_ext_link).unwrap();
+        let unreadable_docker_link = external_wt.join("docker.sock");
+        let failing_reader = |_p: &Path| -> std::io::Result<PathBuf> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated read_link EACCES",
+            ))
+        };
+        assert_eq!(
+            classify_unix_socket_with_reader(
+                "unreadable.sock",
+                false,
+                Some(&external_wt),
+                Some(&external_wt),
+                None,
+                None,
+                &tamma,
+                true,
+                &failing_reader,
+            ),
+            (LocalServiceClass::Tamma, Some("tamma")),
+            "read_link error with state_root configured must fail closed to Tamma (101)"
+        );
+        assert_eq!(
+            classify_unix_socket_with_reader(
+                "unreadable.sock",
+                false,
+                Some(&external_wt),
+                Some(&external_wt),
+                None,
+                None,
+                &TammaEndpoints::default(),
+                true,
+                &failing_reader,
+            ),
+            (LocalServiceClass::Control, None),
+            "read_link error without state_root must fail closed to Control (101), never Unidentified (90)"
+        );
+        assert!(unreadable_docker_link.symlink_metadata().is_ok());
+        assert_eq!(
+            classify_unix_socket_with_reader(
+                "docker.sock",
+                false,
+                Some(&external_wt),
+                Some(&external_wt),
+                None,
+                None,
+                &TammaEndpoints::default(),
+                true,
+                &failing_reader,
+            ),
+            (LocalServiceClass::Control, Some("docker")),
+            "read_link error on docker.sock symlink preserves Control(\"docker\") (101)"
         );
     }
 }

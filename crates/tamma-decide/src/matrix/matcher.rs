@@ -142,7 +142,8 @@ const MAX_PATH_COMPONENTS: usize = 128;
 const UNKNOWN_OUTSIDE_CWD: &str = "/__tamma_outside_unknown__";
 
 fn canonicalize_if_exists(path: PathBuf) -> PathBuf {
-    std::fs::canonicalize(&path).unwrap_or(path)
+    tamma_core::paths::canonicalize(&path)
+        .unwrap_or_else(|_| tamma_core::paths::simplified(&path).to_path_buf())
 }
 
 /// Local matching context (paths, confirmed commands, sandbox state, and facts).
@@ -385,7 +386,7 @@ impl MatchContext {
                 return hit.clone();
             }
         }
-        let res = std::fs::canonicalize(path).ok();
+        let res = tamma_core::paths::canonicalize(path).ok();
         if let Ok(mut s) = self.eval_state.lock() {
             s.canon_cache.insert(path.to_path_buf(), res.clone());
         }
@@ -1958,6 +1959,7 @@ fn resolve_logical_paths_ctx(
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
+    let path = tamma_core::paths::simplified(path);
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
@@ -1991,12 +1993,20 @@ fn escapes_root_via_symlink(
     //    if any component on disk is a symlink whose target lies outside `canon_root` (e.g.
     //    `odocs/../secret.txt` where `odocs -> <outside>`), the kernel resolves the symlink first
     //    and escapes `root`. Skipping the `root` prefix avoids false positives on `/var -> /private/var`.
+    let simp_raw = tamma_core::paths::simplified(raw_joined);
     let rel_and_base = raw_joined
         .strip_prefix(root)
         .ok()
         .map(|rel| (root, rel))
         .or_else(|| {
             raw_joined
+                .strip_prefix(&canon_root)
+                .ok()
+                .map(|rel| (canon_root.as_path(), rel))
+        })
+        .or_else(|| simp_raw.strip_prefix(root).ok().map(|rel| (root, rel)))
+        .or_else(|| {
+            simp_raw
                 .strip_prefix(&canon_root)
                 .ok()
                 .map(|rel| (canon_root.as_path(), rel))
@@ -2190,6 +2200,7 @@ fn lexically_in_read_root(resolved: &ResolvedPath, ctx: &MatchContext) -> Option
     }
     let run_root = ctx.run_root.as_deref().map(normalize_path);
     let state_root = ctx.state_root.as_deref().map(normalize_path);
+    let res_path = normalize_path(&resolved.path);
     for raw_rr in &ctx.read_roots {
         if !raw_rr.is_absolute() {
             continue;
@@ -2204,7 +2215,7 @@ fn lexically_in_read_root(resolved: &ResolvedPath, ctx: &MatchContext) -> Option
         if state_root.as_deref().is_some_and(|sr| sr.starts_with(&rr)) {
             continue;
         }
-        if resolved.path.starts_with(&rr) {
+        if res_path.starts_with(&rr) {
             return Some(rr);
         }
     }
