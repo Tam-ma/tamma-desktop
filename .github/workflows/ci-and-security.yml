@@ -263,6 +263,9 @@ jobs:
       - run: cargo test --locked -p tamma-providers --lib detect::tests::windows
       # A Desktop-launched daemon stops with its app on Windows (real binary, real parent).
       - run: cargo test --locked -p tammad --test process_windows
+      # OS sandbox (#316): real AppContainer processes, Job Objects and ACEs in temp folders.
+      - run: cargo clippy --locked -p tamma-sandbox --all-targets -- -D warnings
+      - run: cargo test --locked -p tamma-sandbox -- --nocapture
 
   # apps/desktop/src-tauri is its own Cargo project (not a workspace member).
   # Two static jobs (not a matrix) so the Windows check is always created and

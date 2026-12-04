@@ -1,0 +1,42 @@
+[package]
+name = "tamma-sandbox"
+description = "OS sandbox for agent shell commands: the run policy and the per-platform backends (Windows: AppContainer + Job Object)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+getrandom.workspace = true
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+# Only the audited `cfg(windows)` FFI modules under `src/windows/` call Win32. `src/lib.rs`
+# re-applies `#![deny(unsafe_code)]` and each FFI module opts back in with
+# `#![allow(unsafe_code)]`, so every other module stays unsafe-free.
+[lints.rust]
+unsafe_code = "allow"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
