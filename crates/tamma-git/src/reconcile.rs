@@ -150,6 +150,7 @@ impl Workspace {
             Decision::Drop => {
                 self.mutate(|m| {
                     m.worktrees.retain(|w| w.worktree_id != id);
+                    m.repo_states.remove(id.as_str());
                     Ok(())
                 })?;
                 report.dropped.push(id);

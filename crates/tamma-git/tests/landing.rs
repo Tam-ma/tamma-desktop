@@ -478,13 +478,13 @@ impl Fx {
 fn an_ignored_file_at_an_added_path_is_never_overwritten() {
     let fx = Fx::new();
     fx.clean_root();
-    std::fs::write(fx.repo.join(".git/info/exclude"), ".env\n").unwrap();
+    std::fs::write(fx.repo.join(".git/info/exclude"), "settings.ini\n").unwrap();
     let secret = b"LOCAL_ONLY=1\r\nkept as is\n";
-    std::fs::write(fx.repo.join(".env"), secret).unwrap();
-    // The work force-adds a tracked `.env`.
+    std::fs::write(fx.repo.join("settings.ini"), secret).unwrap();
+    // The work force-adds a tracked `settings.ini` (not a secret name: a secret is stopped before this).
     let head = fx.work_with("w1", |wt| {
-        std::fs::write(wt.join(".env"), "from the work\n").unwrap();
-        git(wt, &["add", "-f", ".env"]);
+        std::fs::write(wt.join("settings.ini"), "from the work\n").unwrap();
+        git(wt, &["add", "-f", "settings.ini"]);
     });
     let before = fx.root_bytes();
 
@@ -495,7 +495,7 @@ fn an_ignored_file_at_an_added_path_is_never_overwritten() {
         Some(RootUpdate::Blocked(RootBlock::UntrackedInTheWay))
     );
     assert_eq!(fx.root_bytes(), before);
-    assert!(std::fs::read(fx.repo.join(".env")).unwrap() == secret);
+    assert!(std::fs::read(fx.repo.join("settings.ini")).unwrap() == secret);
 }
 
 #[test]

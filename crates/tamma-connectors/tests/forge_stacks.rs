@@ -431,3 +431,55 @@ fn only_real_rebase_conflicts_are_restack_conflicts() {
         "a failed restack never moves the branch"
     );
 }
+
+#[test]
+fn restack_blocks_secrets_on_either_side_before_creating_a_worktree() {
+    let fx = Fx::new();
+    let repo = stacked_repo(fx.dir.path());
+    let scratch = fx.dir.path().join("restack-scratch");
+    let git = tamma_git::Git::system().unwrap();
+    let base = rev(&repo, "main");
+    let original = rev(&repo, "feat-a");
+    for side in ["feat-a", "main"] {
+        common::git(&repo, &["checkout", "-q", side]);
+        std::fs::write(repo.join(".env"), "test fixture").unwrap();
+        common::git(&repo, &["add", ".env"]);
+        common::git(&repo, &["commit", "-qm", "fixture addition"]);
+        common::git(&repo, &["rm", ".env"]);
+        common::git(&repo, &["commit", "-qm", "fixture removal"]);
+        let tip = rev(&repo, "feat-a");
+        let target = rev(&repo, "main");
+        let err = tamma_connectors::stack::restack_leg(
+            &git, &repo, &scratch, "feat-a", &tip, &base, &target,
+        )
+        .unwrap_err();
+        assert_eq!(err.stable_code(), Some("REPO.BLOCKED_SECRET"));
+        assert!(!err.data.unwrap().to_string().contains(".env"));
+        assert_eq!(rev(&repo, "feat-a"), tip);
+        assert!(!scratch.exists());
+        if side == "feat-a" {
+            common::git(&repo, &["reset", "--hard", &original]);
+        }
+    }
+}
+
+#[test]
+fn restack_refuses_repository_checkout_and_merge_drivers() {
+    let fx = Fx::new();
+    let repo = stacked_repo(fx.dir.path());
+    let scratch = fx.dir.path().join("restack-scratch");
+    let git = tamma_git::Git::system().unwrap();
+    let base = rev(&repo, "main");
+    let tip = rev(&repo, "feat-a");
+    for setting in ["filter.fixture.smudge", "merge.fixture.driver"] {
+        common::git(&repo, &["config", setting, "cat"]);
+        let err = tamma_connectors::stack::restack_leg(
+            &git, &repo, &scratch, "feat-a", &tip, &base, &base,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("checkout filter or merge driver"));
+        assert_eq!(rev(&repo, "feat-a"), tip);
+        assert!(!scratch.exists());
+        common::git(&repo, &["config", "--unset", setting]);
+    }
+}

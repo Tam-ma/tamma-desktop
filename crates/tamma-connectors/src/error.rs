@@ -146,6 +146,11 @@ impl From<tamma_git::GitError> for ConnectorError {
             tracing::error!(error = %e, "stack git failure");
             "internal git error".to_owned()
         };
-        ConnectorError::new(e.code(), message)
+        let err = ConnectorError::new(e.code(), message);
+        // A blocked secret keeps its own code and counts (never a name).
+        match &e {
+            tamma_git::GitError::SecretBlocked(b) => err.with_data(b.data()),
+            _ => err,
+        }
     }
 }
