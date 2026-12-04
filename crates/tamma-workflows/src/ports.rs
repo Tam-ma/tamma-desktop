@@ -1196,42 +1196,156 @@ const MAX_CAPTURE_STREAM_BYTES: usize = 2 * 1024 * 1024;
 const CAPTURE_HEAD_BYTES: usize = 512 * 1024;
 const CAPTURE_TAIL_BYTES: usize = MAX_CAPTURE_STREAM_BYTES - CAPTURE_HEAD_BYTES;
 
+/// Advances past any leading UTF-8 continuation bytes (`10xxxxxx`) left behind by a raw byte cut,
+/// so decoding the tail never begins with stray U+FFFD replacement characters.
+fn skip_leading_utf8_continuations(bytes: &[u8]) -> &[u8] {
+    let mut i = 0;
+    while i < bytes.len() && i < 3 && (bytes[i] & 0b1100_0000) == 0b1000_0000 {
+        i += 1;
+    }
+    &bytes[i..]
+}
+
+/// Trims an incomplete trailing UTF-8 sequence left behind by a raw byte cut at the end of `buf`,
+/// so decoding the head never ends with a stray U+FFFD replacement character.
+fn trim_trailing_incomplete_utf8(buf: &mut Vec<u8>) {
+    let len = buf.len();
+    if len == 0 {
+        return;
+    }
+    // Walk back past up to 3 continuation bytes to find the lead byte of the final character.
+    let mut start = len - 1;
+    let floor = len.saturating_sub(4);
+    while start > floor && (buf[start] & 0b1100_0000) == 0b1000_0000 {
+        start -= 1;
+    }
+    let lead = buf[start];
+    let expected = if lead & 0b1000_0000 == 0 {
+        1
+    } else if lead & 0b1110_0000 == 0b1100_0000 {
+        2
+    } else if lead & 0b1111_0000 == 0b1110_0000 {
+        3
+    } else if lead & 0b1111_1000 == 0b1111_0000 {
+        4
+    } else {
+        // Stray continuation byte with no lead byte in the last 4 bytes.
+        return;
+    };
+    if len - start < expected {
+        buf.truncate(start);
+    }
+}
+
+/// Fixed-capacity circular byte buffer for O(1)-amortized tail retention without shifting.
+struct TailRing {
+    buf: Vec<u8>,
+    pos: usize,
+    full: bool,
+}
+
+impl TailRing {
+    fn new(cap: usize) -> Self {
+        Self {
+            buf: vec![0; cap],
+            pos: 0,
+            full: false,
+        }
+    }
+
+    fn push_slice(&mut self, mut slice: &[u8]) {
+        let cap = self.buf.len();
+        if cap == 0 || slice.is_empty() {
+            return;
+        }
+        if slice.len() >= cap {
+            slice = &slice[slice.len() - cap..];
+            self.buf.copy_from_slice(slice);
+            self.pos = 0;
+            self.full = true;
+            return;
+        }
+        let first = (cap - self.pos).min(slice.len());
+        self.buf[self.pos..self.pos + first].copy_from_slice(&slice[..first]);
+        let rem = slice.len() - first;
+        if rem > 0 {
+            self.buf[..rem].copy_from_slice(&slice[first..]);
+            self.pos = rem;
+            self.full = true;
+        } else {
+            self.pos += first;
+            if self.pos == cap {
+                self.pos = 0;
+                self.full = true;
+            }
+        }
+    }
+
+    fn append_aligned_to(&self, out: &mut Vec<u8>) {
+        if !self.full {
+            out.extend_from_slice(skip_leading_utf8_continuations(&self.buf[..self.pos]));
+            return;
+        }
+        let (first, second) = (&self.buf[self.pos..], &self.buf[..self.pos]);
+        // Skip up to 3 leading continuation bytes across the wrap boundary.
+        let mut skip = 0usize;
+        let total = self.buf.len();
+        while skip < 3 && skip < total {
+            let b = if skip < first.len() {
+                first[skip]
+            } else {
+                second[skip - first.len()]
+            };
+            if (b & 0b1100_0000) == 0b1000_0000 {
+                skip += 1;
+            } else {
+                break;
+            }
+        }
+        if skip < first.len() {
+            out.extend_from_slice(&first[skip..]);
+            out.extend_from_slice(second);
+        } else {
+            out.extend_from_slice(&second[skip - first.len()..]);
+        }
+    }
+}
+
 fn tail(bytes: &[u8]) -> String {
     let start = bytes.len().saturating_sub(TAIL_BYTES);
-    String::from_utf8_lossy(&bytes[start..]).into_owned()
+    let slice = if start > 0 {
+        skip_leading_utf8_continuations(&bytes[start..])
+    } else {
+        bytes
+    };
+    String::from_utf8_lossy(slice).into_owned()
 }
 
 fn read_bounded_stream(mut r: impl Read) -> Vec<u8> {
     let mut head = Vec::new();
-    let mut tail_buf: Option<Vec<u8>> = None;
+    let mut ring: Option<TailRing> = None;
     let mut chunk = [0; READ_CHUNK];
     while let Ok(n) = r.read(&mut chunk) {
         if n == 0 {
             break;
         }
         let slice = &chunk[..n];
-        if let Some(tb) = tail_buf.as_mut() {
-            tb.extend_from_slice(slice);
-            let excess = tb.len().saturating_sub(CAPTURE_TAIL_BYTES);
-            if excess > 0 {
-                tb.drain(..excess);
-            }
+        if let Some(rb) = ring.as_mut() {
+            rb.push_slice(slice);
         } else {
             head.extend_from_slice(slice);
             if head.len() > MAX_CAPTURE_STREAM_BYTES {
                 let overflow = head.split_off(CAPTURE_HEAD_BYTES);
-                let mut tb = overflow;
-                let excess = tb.len().saturating_sub(CAPTURE_TAIL_BYTES);
-                if excess > 0 {
-                    tb.drain(..excess);
-                }
-                tail_buf = Some(tb);
+                trim_trailing_incomplete_utf8(&mut head);
+                let mut rb = TailRing::new(CAPTURE_TAIL_BYTES);
+                rb.push_slice(&overflow);
+                ring = Some(rb);
             }
         }
     }
-    if let Some(tb) = tail_buf {
+    if let Some(rb) = ring {
         head.extend_from_slice(b"\n...[middle output omitted due to capture size cap]...\n");
-        head.extend_from_slice(&tb);
+        rb.append_aligned_to(&mut head);
     }
     head
 }
@@ -2151,16 +2265,27 @@ mod tests {
         assert!(!serialized.contains("full_output"));
         assert!(!serialized.contains("HEAD_EARLY_FAIL"));
 
-        // Runaway stream above MAX_CAPTURE_STREAM_BYTES retains head + marker + tail.
+        // Runaway stream above MAX_CAPTURE_STREAM_BYTES retains head + marker + tail and aligns
+        // multi-byte UTF-8 boundaries cleanly without stray U+FFFD replacement chars.
         let mut huge = Vec::with_capacity(MAX_CAPTURE_STREAM_BYTES + 1024 * 1024);
         huge.extend_from_slice(b"HUGE_HEAD_MARKER\n");
-        huge.resize(MAX_CAPTURE_STREAM_BYTES + 512 * 1024, b'x');
+        // Fill with 3-byte UTF-8 '€' characters so both the head cut and tail cut fall mid-char.
+        let euro = "€".as_bytes();
+        while huge.len() < MAX_CAPTURE_STREAM_BYTES + 512 * 1024 {
+            huge.extend_from_slice(euro);
+        }
         huge.extend_from_slice(b"\nHUGE_TAIL_MARKER\n");
         let capped = read_bounded_stream(huge.as_slice());
-        let text = String::from_utf8(capped).unwrap();
+        let text = String::from_utf8(capped).expect("head+tail capture must be valid UTF-8");
+        assert!(!text.contains('\u{FFFD}'));
         assert!(text.contains("HUGE_HEAD_MARKER"));
         assert!(text.contains("HUGE_TAIL_MARKER"));
         assert!(text.contains("middle output omitted"));
         assert!(text.len() <= MAX_CAPTURE_STREAM_BYTES + 128);
+
+        // `tail()` also aligns multi-byte UTF-8 boundaries without U+FFFD.
+        let utf8_tail = tail(huge.as_slice());
+        assert!(!utf8_tail.contains('\u{FFFD}'));
+        assert!(utf8_tail.ends_with("HUGE_TAIL_MARKER\n"));
     }
 }

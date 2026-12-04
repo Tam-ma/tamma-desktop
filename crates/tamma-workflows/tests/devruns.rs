@@ -2462,13 +2462,19 @@ fn large_red_node_test_output_keeps_failures_and_readable_git_clean_full_file() 
     assert_eq!(run["summary"]["tests_failed"], 2);
 
     // Inspect the red test_report document stored locally.
-    let detail = get(&wf, run["run_id"].as_str().unwrap());
+    let run_id = run["run_id"].as_str().unwrap();
+    let detail = get(&wf, run_id);
     let red_doc = detail["documents"]
         .as_array()
         .unwrap()
         .iter()
         .find(|d| d["kind"] == "test_report" && d["stage"] == "red")
         .expect("red test_report document");
+    let red_step_seq = red_doc["step_seq"].as_u64().unwrap() as u32;
+    let expected_rel = format!(
+        ".run-output/{}",
+        tamma_workflows::devruns::test_report::test_output_filename(run_id, "red", red_step_seq)
+    );
     let red_body = red_doc["body"].as_str().unwrap();
     assert!(
         red_body.len() <= MAX_REPORT_BYTES,
@@ -2476,10 +2482,7 @@ fn large_red_node_test_output_keeps_failures_and_readable_git_clean_full_file() 
         red_body.len(),
         MAX_REPORT_BYTES
     );
-    assert!(
-        red_body.contains(".run-output/red-test-output.txt"),
-        "{red_body}"
-    );
+    assert!(red_body.contains(&expected_rel), "{red_body}");
     assert!(red_body.contains("ac1_formats_negative_eur"), "{red_body}");
     assert!(
         red_body.contains("Expected '-€12.34' but received '€-12.34'"),
@@ -2505,13 +2508,11 @@ fn large_red_node_test_output_keeps_failures_and_readable_git_clean_full_file() 
         .expect("green turn");
     assert!(green_call.prompt.contains("ac1_formats_negative_eur"));
     assert!(green_call.prompt.contains("ac2_rejects_unknown_currency"));
-    assert!(green_call
-        .prompt
-        .contains(".run-output/red-test-output.txt"));
+    assert!(green_call.prompt.contains(&expected_rel));
 
     // The full untruncated >32 KB output file exists inside the run's worktree.
     let wt = green_call.cwd.as_deref().expect("worktree cwd");
-    let full_file = wt.join(".run-output/red-test-output.txt");
+    let full_file = wt.join(&expected_rel);
     assert_eq!(std::fs::read_to_string(&full_file).unwrap(), red_out);
 
     // At dial 75, the agent is allowed to read/search/inspect the full-output file inside the
@@ -2525,30 +2526,24 @@ fn large_red_node_test_output_keeps_failures_and_readable_git_clean_full_file() 
             .unwrap()
     };
     for r in [
-        req(
-            "Read",
-            json!({"file_path": ".run-output/red-test-output.txt"}),
-        ),
+        req("Read", json!({"file_path": &expected_rel})),
         req("Read", json!({"file_path": full_file.to_string_lossy()})),
         req(
             "Grep",
-            json!({"pattern": "AssertionError", "path": ".run-output/red-test-output.txt"}),
+            json!({"pattern": "AssertionError", "path": &expected_rel}),
+        ),
+        req("Bash", json!({"command": format!("cat {expected_rel}")})),
+        req(
+            "Bash",
+            json!({"command": format!("grep -n reject {expected_rel}")}),
         ),
         req(
             "Bash",
-            json!({"command": "cat .run-output/red-test-output.txt"}),
+            json!({"command": format!("head -n 40 {expected_rel}")}),
         ),
         req(
             "Bash",
-            json!({"command": "grep -n reject .run-output/red-test-output.txt"}),
-        ),
-        req(
-            "Bash",
-            json!({"command": "head -n 40 .run-output/red-test-output.txt"}),
-        ),
-        req(
-            "Bash",
-            json!({"command": "tail -n 40 .run-output/red-test-output.txt"}),
+            json!({"command": format!("tail -n 40 {expected_rel}")}),
         ),
     ] {
         assert!(

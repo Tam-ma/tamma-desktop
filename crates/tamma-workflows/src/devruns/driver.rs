@@ -1419,6 +1419,8 @@ impl Workflows {
         match kind {
             _ if stopped => {}
             Kind::Coding => self.measure_coding(
+                &row.run_id,
+                row.step_seq,
                 &stage,
                 &root,
                 git.as_ref(),
@@ -1427,6 +1429,8 @@ impl Workflows {
                 &mut parsed.documents,
             ),
             Kind::Debug => self.measure_debug(
+                &row.run_id,
+                row.step_seq,
                 &stage,
                 &root,
                 git.as_ref(),
@@ -1525,6 +1529,8 @@ impl Workflows {
     #[allow(clippy::too_many_arguments)]
     fn measure_coding(
         &self,
+        run_id: &str,
+        step_seq: u32,
         stage: &str,
         root: &Path,
         git: Option<&tamma_git::Git>,
@@ -1585,8 +1591,9 @@ impl Workflows {
                     .as_ref()
                     .map(crate::ports::CommandOutcome::full_text)
                     .unwrap_or_default();
+                let marked_refs: Vec<&str> = marked_files.iter().map(|p| p.as_str()).collect();
                 let output_names_red_file =
-                    marked_files.iter().any(|p| output.contains(p.as_str()));
+                    trusted::output_names_missing_code_file(output, &marked_refs);
                 let after_failing = after
                     .as_ref()
                     .map(trusted::failing_tests)
@@ -1625,7 +1632,8 @@ impl Workflows {
                 if let Some(out) = after {
                     let report = test_report::build_and_save(
                         root,
-                        &test_report::test_output_filename(stage),
+                        git,
+                        &test_report::test_output_filename(run_id, stage, step_seq),
                         out.full_text(),
                     );
                     facts.last_test_output = Some(report.clone());
@@ -1645,7 +1653,8 @@ impl Workflows {
                     .map(|o| {
                         test_report::build_and_save(
                             root,
-                            &test_report::test_output_filename(stage),
+                            git,
+                            &test_report::test_output_filename(run_id, stage, step_seq),
                             o.full_text(),
                         )
                     })
@@ -1670,7 +1679,8 @@ impl Workflows {
                             let ok = lint.passed();
                             let lint_report = test_report::build_and_save(
                                 root,
-                                &test_report::lint_output_filename(stage),
+                                git,
+                                &test_report::lint_output_filename(run_id, stage, step_seq),
                                 lint.full_text(),
                             );
                             facts.last_lint_output = Some(lint_report);
@@ -1693,6 +1703,8 @@ impl Workflows {
     #[allow(clippy::too_many_arguments)]
     fn measure_debug(
         &self,
+        run_id: &str,
+        step_seq: u32,
         stage: &str,
         root: &Path,
         git: Option<&tamma_git::Git>,
@@ -1713,7 +1725,8 @@ impl Workflows {
         if let Some(o) = &run {
             facts.last_test_output = Some(test_report::build_and_save(
                 root,
-                &test_report::test_output_filename(stage),
+                git,
+                &test_report::test_output_filename(run_id, stage, step_seq),
                 o.full_text(),
             ));
         }
@@ -1731,7 +1744,8 @@ impl Workflows {
             if let Some(lint) = self.run_tests(root, facts.lint_command.as_ref()) {
                 facts.last_lint_output = Some(test_report::build_and_save(
                     root,
-                    &test_report::lint_output_filename(stage),
+                    git,
+                    &test_report::lint_output_filename(run_id, stage, step_seq),
                     lint.full_text(),
                 ));
                 receipt.lint_passed = Some(lint.passed());

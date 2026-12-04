@@ -41,7 +41,7 @@ pub struct FailureItem {
     pub detail: Option<String>,
 }
 
-/// Sanitizes a stage/label name into a plain file-name stem (`[a-z0-9_-]`).
+/// Sanitizes a stage/run identifier into a plain file-name stem (`[a-z0-9_-]`).
 fn safe_stem(name: &str) -> String {
     let out: String = name
         .chars()
@@ -57,49 +57,120 @@ fn safe_stem(name: &str) -> String {
     if trimmed.is_empty() {
         "last".to_owned()
     } else {
-        trimmed.chars().take(48).collect()
+        trimmed.chars().take(32).collect()
     }
 }
 
-/// Returns the relative file path (inside the run folder) for a stage's test output.
-pub fn test_output_filename(stage: &str) -> String {
-    format!("{}-test-output.txt", safe_stem(stage))
+/// Returns a unique relative file name (inside `.run-output/`) for a run step's test output,
+/// so retries and coding vs debug `verify` steps never overwrite earlier report links.
+pub fn test_output_filename(run_id: &str, stage: &str, step_seq: u32) -> String {
+    format!(
+        "{}-{}-s{step_seq}-test-output.txt",
+        safe_stem(run_id),
+        safe_stem(stage)
+    )
 }
 
-/// Returns the relative file path (inside the run folder) for a stage's lint output.
-pub fn lint_output_filename(stage: &str) -> String {
-    format!("{}-lint-output.txt", safe_stem(stage))
+/// Returns a unique relative file name (inside `.run-output/`) for a run step's lint output.
+pub fn lint_output_filename(run_id: &str, stage: &str, step_seq: u32) -> String {
+    format!(
+        "{}-{}-s{step_seq}-lint-output.txt",
+        safe_stem(run_id),
+        safe_stem(stage)
+    )
+}
+
+/// Returns `true` when `.run-output` (or any file under it, such as `.run-output/.gitignore`) is
+/// tracked in Git's index, or when Git status cannot be verified inside a Git worktree.
+fn is_tracked_in_git(root: &Path, git: Option<&tamma_git::Git>) -> bool {
+    let discovered;
+    let git = match git {
+        Some(g) => Some(g),
+        None => {
+            discovered = tamma_git::Git::system().ok();
+            discovered.as_ref()
+        }
+    };
+    let Some(g) = git else {
+        // Fail closed when `.git` exists but the git binary is unavailable.
+        return root.join(".git").exists();
+    };
+    let inside = g
+        .cmd(root)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .run_allow_fail();
+    let is_work_tree = inside
+        .as_ref()
+        .is_ok_and(|o| o.success() && o.text().trim() == "true");
+    if !is_work_tree {
+        return false;
+    }
+    match g
+        .cmd(root)
+        .args(["ls-files", "-z", "--", RUN_OUTPUT_DIR])
+        .run_allow_fail()
+    {
+        Ok(out) if out.success() => !out.stdout.is_empty(),
+        // Fail closed inside a git worktree if `ls-files` cannot answer.
+        _ => true,
+    }
+}
+
+/// Verifies `<canonical_root>/.run-output` is a real directory (never a symlink or reparse point)
+/// whose canonical path matches `<canonical_root>/.run-output`.
+fn verify_real_output_dir(canonical_root: &Path) -> Option<std::path::PathBuf> {
+    let expected = canonical_root.join(RUN_OUTPUT_DIR);
+    let meta = std::fs::symlink_metadata(&expected).ok()?;
+    if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let canonical = tamma_core::paths::canonicalize(&expected).ok()?;
+    (canonical == expected).then_some(canonical)
 }
 
 /// Writes `full_output` into `<root>/.run-output/<filename>`, ensuring `<root>/.run-output/.gitignore`
 /// contains `*` so git status, diff, checkpoints, and repo hygiene stay completely clean.
 ///
-/// Refuses symlinks at every component under `root`. Returns the relative path
-/// (`.run-output/<filename>`) on success, or `None` if `root` is unavailable or unsafe.
-pub fn save_full_output(root: &Path, filename: &str, full_output: &str) -> Option<String> {
+/// Safety guarantees:
+/// - Refuses to write if any path under `.run-output` is tracked in Git (so raw logs can never
+///   be staged into checkpoints or commits).
+/// - Verifies `root` and `.run-output` are real directories (never symlinks/reparse points).
+/// - Never truncates an existing file in place: writes to an exclusively created `0o600` temp
+///   file inside `.run-output` and atomically renames it into place, so a pre-planted hard link
+///   or symlink target inode outside the worktree can never be modified.
+///
+/// Returns the relative path (`.run-output/<filename>`) on success, or `None` if `root` is
+/// unavailable, tracked in Git, or unsafe.
+pub fn save_full_output(
+    root: &Path,
+    git: Option<&tamma_git::Git>,
+    filename: &str,
+    full_output: &str,
+) -> Option<String> {
     if full_output.trim().is_empty() || !valid_filename(filename) {
         return None;
     }
     let root_meta = std::fs::symlink_metadata(root).ok()?;
-    if !root_meta.file_type().is_dir() {
+    if !root_meta.file_type().is_dir() || root_meta.file_type().is_symlink() {
         return None;
     }
-    let dir = root.join(RUN_OUTPUT_DIR);
-    match std::fs::symlink_metadata(&dir) {
-        Ok(m) if m.file_type().is_dir() => {}
+    let canonical_root = tamma_core::paths::canonicalize(root).ok()?;
+    if is_tracked_in_git(&canonical_root, git) {
+        return None;
+    }
+    let dir_path = canonical_root.join(RUN_OUTPUT_DIR);
+    let dir = match std::fs::symlink_metadata(&dir_path) {
+        Ok(_) => verify_real_output_dir(&canonical_root)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir(&dir).ok()?;
-            // Re-verify it is a real directory after creation.
-            let m = std::fs::symlink_metadata(&dir).ok()?;
-            if !m.file_type().is_dir() {
-                return None;
-            }
+            std::fs::create_dir(&dir_path).ok()?;
+            verify_real_output_dir(&canonical_root)?
         }
         _ => return None,
-    }
-    // Self-ignore the entire `.run-output` directory (including `.gitignore` itself).
-    write_no_follow(&dir.join(".gitignore"), b"*\n").ok()?;
-    write_no_follow(&dir.join(filename), full_output.as_bytes()).ok()?;
+    };
+    // Self-ignore the entire `.run-output` directory (including `.gitignore` itself) via atomic
+    // exclusive-create + rename so neither file ever truncates a pre-planted hard link.
+    write_atomic_no_follow(&canonical_root, &dir, ".gitignore", b"*\n").ok()?;
+    write_atomic_no_follow(&canonical_root, &dir, filename, full_output.as_bytes()).ok()?;
     Some(format!("{RUN_OUTPUT_DIR}/{filename}"))
 }
 
@@ -114,51 +185,99 @@ fn valid_filename(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-fn write_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err(std::io::Error::other("refusing to write through non-file"));
+/// Writes `bytes` to a brand-new `create_new` temporary file (mode `0o600` on Unix) inside `dir`
+/// and atomically replaces `dir.join(filename)` via `rename`, never opening or truncating any
+/// pre-existing file/hard-link/symlink at the destination path.
+fn write_atomic_no_follow(
+    canonical_root: &Path,
+    dir: &Path,
+    filename: &str,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let target = dir.join(filename);
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if meta.file_type().is_dir() {
+            return Err(std::io::Error::other(
+                "refusing to overwrite directory in .run-output",
+            ));
         }
     }
+    let tmp_name = format!(".tmp-{}", uuid::Uuid::new_v4().simple());
+    let tmp_path = dir.join(&tmp_name);
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use nix::fcntl::OFlag;
         use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
         opts.custom_flags(OFlag::O_NOFOLLOW.bits());
     }
-    let mut file = opts.open(path)?;
-    file.write_all(bytes)?;
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    // Re-verify `.run-output` was not swapped for a symlink between creation and rename.
+    if verify_real_output_dir(canonical_root).as_deref() != Some(dir) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(std::io::Error::other(".run-output directory changed"));
+    }
+    // On Windows, `rename` may not overwrite an existing file; unlinking the directory entry
+    // leaves any hard-linked target inode untouched before renaming the fresh temp file into place.
+    #[cfg(windows)]
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if !meta.file_type().is_dir() {
+            let _ = std::fs::remove_file(&target);
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, &target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
     Ok(())
 }
 
-/// Persists the full output inside the run folder and returns the bounded report.
-pub fn build_and_save(root: &Path, filename: &str, full_output: &str) -> String {
+/// Persists the full output inside the run folder (when safe and untracked) and returns the
+/// bounded report.
+pub fn build_and_save(
+    root: &Path,
+    git: Option<&tamma_git::Git>,
+    filename: &str,
+    full_output: &str,
+) -> String {
     if full_output.trim().is_empty() {
         return String::new();
     }
-    let rel_path = save_full_output(root, filename, full_output);
+    let rel_path = save_full_output(root, git, filename, full_output);
     format_report(full_output, rel_path.as_deref())
 }
 
 /// Builds a bounded report (<= [`MAX_REPORT_BYTES`] bytes) from `full_output`.
 ///
-/// When `full_output` fits within [`MAX_REPORT_BYTES`] (including the file-path note when given),
-/// returns it untruncated. Otherwise preserves:
+/// ANSI escape sequences are stripped from all formatted excerpts (inline, head, parsed failure
+/// summary, and tail). When `full_output` fits within [`MAX_REPORT_BYTES`] (including the
+/// file-path note when given), returns it untruncated. Otherwise preserves:
 /// - the full-output file path (when provided),
 /// - parsed failing test names and first assertion/error line (or error excerpts fallback),
 /// - the head of the output, and
 /// - the tail of the output.
 pub fn format_report(full_output: &str, full_output_path: Option<&str>) -> String {
-    if full_output.trim().is_empty() {
+    let cleaned = strip_ansi(full_output);
+    let text = cleaned.as_ref();
+    if text.trim().is_empty() {
         return String::new();
     }
     let inline_header = full_output_path
         .map(|p| format!("Full output saved to: {p}\n\n"))
         .unwrap_or_default();
-    if inline_header.len() + full_output.len() <= MAX_REPORT_BYTES {
-        return format!("{inline_header}{full_output}");
+    if inline_header.len() + text.len() <= MAX_REPORT_BYTES {
+        return format!("{inline_header}{text}");
     }
 
     let header = match full_output_path {
@@ -172,15 +291,15 @@ pub fn format_report(full_output: &str, full_output_path: Option<&str>) -> Strin
         ),
     };
 
-    let summary = build_summary_section(full_output, full_output_path);
+    let summary = build_summary_section(text, full_output_path);
     let head_banner = "\n## Output head\n";
     let tail_banner = "\n\n## Output tail\n";
     let fixed_len = header.len() + summary.len() + head_banner.len() + tail_banner.len();
     let remaining = MAX_REPORT_BYTES.saturating_sub(fixed_len);
     let head_budget = MAX_HEAD_BYTES.min(remaining / 2);
-    let head_slice = take_head_lines(full_output, head_budget);
+    let head_slice = take_head_lines(text, head_budget);
     let tail_budget = remaining.saturating_sub(head_slice.len());
-    let tail_slice = take_tail_lines(full_output, tail_budget);
+    let tail_slice = take_tail_lines(text, tail_budget);
 
     let mut out = String::with_capacity(
         MAX_REPORT_BYTES.min(fixed_len + head_slice.len() + tail_slice.len()),
@@ -457,16 +576,18 @@ fn parse_go(lines: &[&str]) -> Vec<FailureItem> {
     }
 
     // Drop parent tests when a subtest (`Parent/Sub`) is present and parent has no own detail.
-    let all_names: Vec<String> = raw_failures.iter().map(|(n, _)| n.clone()).collect();
+    // Index all parent prefixes in a single O(F * depth) pass instead of scanning O(F^2).
+    let mut parents_with_subtests: HashSet<String> = HashSet::new();
+    for (name, _) in &raw_failures {
+        for (i, b) in name.bytes().enumerate() {
+            if b == b'/' {
+                parents_with_subtests.insert(name[..i].to_owned());
+            }
+        }
+    }
     raw_failures
         .into_iter()
-        .filter(|(name, detail)| {
-            if detail.is_some() {
-                return true;
-            }
-            let prefix = format!("{name}/");
-            !all_names.iter().any(|other| other.starts_with(&prefix))
-        })
+        .filter(|(name, detail)| detail.is_some() || !parents_with_subtests.contains(name.as_str()))
         .map(|(test_name, detail)| FailureItem { test_name, detail })
         .collect()
 }
@@ -556,28 +677,29 @@ fn parse_pytest(lines: &[&str]) -> Vec<FailureItem> {
 // Vitest / Jest parser
 
 fn parse_vitest_jest(lines: &[&str]) -> Vec<FailureItem> {
-    let mut out: Vec<FailureItem> = Vec::new();
-    let mut index: BTreeMap<String, usize> = BTreeMap::new();
-    let mut record = |name: String, detail: Option<String>| {
-        if let Some(&pos) = index.get(&name) {
-            if out[pos].detail.is_none() && detail.is_some() {
-                out[pos].detail = detail;
+    let mut detailed: Vec<FailureItem> = Vec::new();
+    let mut detailed_index: BTreeMap<String, usize> = BTreeMap::new();
+    let mut record_detailed = |name: String, detail: Option<String>| {
+        if let Some(&pos) = detailed_index.get(&name) {
+            if detailed[pos].detail.is_none() && detail.is_some() {
+                detailed[pos].detail = detail;
             }
         } else {
-            index.insert(name.clone(), out.len());
-            out.push(FailureItem {
+            detailed_index.insert(name.clone(), detailed.len());
+            detailed.push(FailureItem {
                 test_name: name,
                 detail,
             });
         }
     };
+    let mut short_entries: Vec<(String, Option<String>)> = Vec::new();
 
     for (idx, line) in lines.iter().enumerate() {
         let t = line.trim();
-        // Jest failure block: `● Suite › test name`
+        // Jest failure block: `● Suite › test name` (never the non-test `● Console` heading).
         if let Some(rest) = t.strip_prefix("● ") {
             let name = rest.trim();
-            if !name.is_empty() {
+            if !name.is_empty() && !name.eq_ignore_ascii_case("console") {
                 let detail = first_error_after(lines, idx + 1, |l| {
                     l.starts_with("● ")
                         || l.starts_with("FAIL ")
@@ -585,7 +707,7 @@ fn parse_vitest_jest(lines: &[&str]) -> Vec<FailureItem> {
                         || l.starts_with("Test Suites:")
                         || l.starts_with("Tests:")
                 });
-                record(name.to_owned(), detail);
+                record_detailed(name.to_owned(), detail);
             }
             continue;
         }
@@ -600,11 +722,11 @@ fn parse_vitest_jest(lines: &[&str]) -> Vec<FailureItem> {
                         || l.starts_with("Tests ")
                         || is_divider_line(l)
                 });
-                record(name.to_owned(), detail);
+                record_detailed(name.to_owned(), detail);
             }
             continue;
         }
-        // Vitest v2/v3 verbose / summary line: `× src/foo.test.ts > suite > test 12ms`
+        // Vitest/Jest inline/summary failure line: `× ... 12ms` or `✕ ... (12 ms)`.
         if let Some(rest) = t.strip_prefix("× ").or_else(|| t.strip_prefix("✕ ")) {
             let trimmed = strip_trailing_duration(rest.trim());
             if !trimmed.is_empty() && (trimmed.contains(" > ") || has_vitest_jest_summary(lines)) {
@@ -620,11 +742,38 @@ fn parse_vitest_jest(lines: &[&str]) -> Vec<FailureItem> {
                         || l.starts_with("Test Suites")
                         || is_divider_line(l)
                 });
-                record(trimmed.to_owned(), detail);
+                short_entries.push((trimmed.to_owned(), detail));
             }
         }
     }
-    out
+
+    // Merge short `×`/`✕` lines into matching detailed `FAIL`/`●` blocks so Vitest/Jest never
+    // double-counts a short leaf name alongside its qualified failure block.
+    drop(record_detailed);
+    for (short_name, short_detail) in short_entries {
+        let vitest_suffix = format!(" > {short_name}");
+        let jest_suffix = format!(" › {short_name}");
+        if let Some(existing) = detailed.iter_mut().find(|item| {
+            item.test_name == short_name
+                || item.test_name.ends_with(&vitest_suffix)
+                || item.test_name.ends_with(&jest_suffix)
+        }) {
+            if existing.detail.is_none() && short_detail.is_some() {
+                existing.detail = short_detail;
+            }
+        } else if let Some(&pos) = detailed_index.get(&short_name) {
+            if detailed[pos].detail.is_none() && short_detail.is_some() {
+                detailed[pos].detail = short_detail;
+            }
+        } else {
+            detailed_index.insert(short_name.clone(), detailed.len());
+            detailed.push(FailureItem {
+                test_name: short_name,
+                detail: short_detail,
+            });
+        }
+    }
+    detailed
 }
 
 fn has_vitest_jest_summary(lines: &[&str]) -> bool {
@@ -690,9 +839,17 @@ fn parse_node(lines: &[&str]) -> Vec<FailureItem> {
     let scan_end = summary_start.unwrap_or(lines.len());
     // (indent, is_fail, is_tap, name, line_idx)
     let mut results: Vec<(usize, bool, bool, String, usize)> = Vec::new();
+    let mut suites: HashSet<String> = HashSet::new();
     for (idx, line) in lines[..scan_end].iter().enumerate() {
         let indent = line.len() - line.trim_start().len();
         let t = line.trim();
+        if let Some(suite_name) = t.strip_prefix("▶ ") {
+            let s = suite_name.trim();
+            if !s.is_empty() {
+                suites.insert(s.to_owned());
+            }
+            continue;
+        }
         let parsed = if let Some(rest) = t.strip_prefix("✖ ") {
             Some((true, false, strip_trailing_duration(rest)))
         } else if let Some(rest) = t.strip_prefix("✔ ").or_else(|| t.strip_prefix("﹣ ")) {
@@ -713,13 +870,18 @@ fn parse_node(lines: &[&str]) -> Vec<FailureItem> {
     }
 
     for (k, (indent, failed, is_tap, name, line_idx)) in results.iter().enumerate() {
-        let is_suite = k > 0 && results[k - 1].0 > *indent;
-        if !*failed || is_suite || name.is_empty() {
+        let is_suite = (k > 0 && results[k - 1].0 > *indent) || suites.contains(name);
+        if is_suite && !name.is_empty() {
+            suites.insert(name.clone());
+            continue;
+        }
+        if !*failed || name.is_empty() {
             continue;
         }
         if *is_tap {
             let (tap_is_suite, detail) = extract_tap_yaml(lines, *line_idx, *indent);
             if tap_is_suite {
+                suites.insert(name.clone());
                 continue;
             }
             record(name.clone(), detail);
@@ -729,12 +891,13 @@ fn parse_node(lines: &[&str]) -> Vec<FailureItem> {
         }
     }
 
-    // 2. Also scan Node 20/22's `ℹ failing tests:` recap section after the summary block.
+    // 2. Also scan Node 18/20/22's `ℹ failing tests:` / `✖ failing tests:` recap section after the
+    // summary block, excluding known suite names.
     if let Some(start) = summary_start {
         let mut in_recap = false;
         for (idx, line) in lines.iter().enumerate().skip(start) {
             let t = line.trim();
-            if t == "ℹ failing tests:" {
+            if t == "ℹ failing tests:" || t == "✖ failing tests:" {
                 in_recap = true;
                 continue;
             }
@@ -744,7 +907,7 @@ fn parse_node(lines: &[&str]) -> Vec<FailureItem> {
             if let Some(rest) = t.strip_prefix("✖ ") {
                 let indent = line.len() - line.trim_start().len();
                 let name = strip_trailing_duration(rest).trim();
-                if !name.is_empty() {
+                if !name.is_empty() && !suites.contains(name) {
                     let detail = extract_node_spec_detail(lines, idx, indent, lines.len(), false);
                     record(name.to_owned(), detail);
                 }
@@ -1349,9 +1512,20 @@ mod tests {
             .unwrap();
 
         let big = "line\n".repeat(10_000);
-        let rel = save_full_output(root, &test_output_filename("red"), &big).unwrap();
-        assert_eq!(rel, ".run-output/red-test-output.txt");
+        let fname = test_output_filename("cod-run1", "red", 2);
+        let rel = save_full_output(root, Some(&git), &fname, &big).unwrap();
+        assert_eq!(rel, format!(".run-output/{fname}"));
         assert_eq!(std::fs::read_to_string(root.join(&rel)).unwrap(), big);
+
+        // Unique filenames across retries and coding vs debug runs.
+        assert_ne!(
+            test_output_filename("cod-run1", "red", 2),
+            test_output_filename("cod-run1", "red", 3)
+        );
+        assert_ne!(
+            test_output_filename("cod-run1", "verify", 5),
+            test_output_filename("dbg-run2", "verify", 5)
+        );
 
         // Git status and ls-files must remain completely clean.
         let status = git
@@ -1381,19 +1555,187 @@ mod tests {
             String::from_utf8_lossy(&others.stdout)
         );
 
-        // Symlink inside `.run-output` is refused.
+        // Pre-planted hard link at `.run-output/<file>` and `.run-output/.gitignore` must NEVER
+        // be modified in place: atomic create_new + rename replaces the directory entry on a new
+        // inode while leaving the linked outside file intact.
+        let outside_dir = tempfile::tempdir().unwrap();
+        let hard_target = outside_dir.path().join("outside-hard.txt");
+        let hard_gi_target = outside_dir.path().join("outside-gitignore.txt");
+        std::fs::write(&hard_target, "do-not-clobber").unwrap();
+        std::fs::write(&hard_gi_target, "do-not-clobber-gi").unwrap();
+        let planted_file = root.join(RUN_OUTPUT_DIR).join("hardlinked.txt");
+        let planted_gi = root.join(RUN_OUTPUT_DIR).join(".gitignore");
+        let _ = std::fs::remove_file(&planted_gi);
+        std::fs::hard_link(&hard_target, &planted_file).unwrap();
+        std::fs::hard_link(&hard_gi_target, &planted_gi).unwrap();
+
+        let replaced = save_full_output(root, Some(&git), "hardlinked.txt", "new-test-log")
+            .expect("atomic rename should replace pre-planted hard link cleanly");
+        assert_eq!(replaced, ".run-output/hardlinked.txt");
+        assert_eq!(
+            std::fs::read_to_string(&hard_target).unwrap(),
+            "do-not-clobber",
+            "hard-linked target outside worktree must not be modified in place"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&hard_gi_target).unwrap(),
+            "do-not-clobber-gi",
+            "hard-linked .gitignore target outside worktree must not be modified in place"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&planted_file).unwrap(),
+            "new-test-log"
+        );
+        assert_eq!(std::fs::read_to_string(&planted_gi).unwrap(), "*\n");
+
+        // Pre-planted symlink at `.run-output/<file>` never writes through to its target, and
+        // a symlinked `.run-output` directory itself is refused outright.
         #[cfg(unix)]
         {
-            let target = tmp.path().join("outside.txt");
-            std::fs::write(&target, "secret").unwrap();
-            let link = root.join(RUN_OUTPUT_DIR).join("green-test-output.txt");
-            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let sym_target = outside_dir.path().join("outside-sym.txt");
+            std::fs::write(&sym_target, "secret").unwrap();
+            let link = root.join(RUN_OUTPUT_DIR).join("symlinked.txt");
+            std::os::unix::fs::symlink(&sym_target, &link).unwrap();
+            let _ = save_full_output(root, Some(&git), "symlinked.txt", "overwrite");
+            assert_eq!(std::fs::read_to_string(&sym_target).unwrap(), "secret");
+
+            let sym_root = tempfile::tempdir().unwrap();
+            let real_outside = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(real_outside.path(), sym_root.path().join(RUN_OUTPUT_DIR))
+                .unwrap();
             assert_eq!(
-                save_full_output(root, "green-test-output.txt", "overwrite"),
+                save_full_output(sym_root.path(), None, "red-test-output.txt", "payload"),
                 None
             );
-            assert_eq!(std::fs::read_to_string(&target).unwrap(), "secret");
+            assert!(std::fs::read_dir(real_outside.path())
+                .unwrap()
+                .next()
+                .is_none());
         }
+    }
+
+    #[test]
+    fn tracked_run_output_in_git_refuses_persistence_and_falls_back_in_memory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let git = tamma_git::Git::system().unwrap();
+        git.cmd(root).args(["init", "-q"]).run().unwrap();
+        git.cmd(root)
+            .args(["config", "user.email", "test@example.invalid"])
+            .run()
+            .unwrap();
+        git.cmd(root)
+            .args(["config", "user.name", "Test"])
+            .run()
+            .unwrap();
+        let dir = root.join(RUN_OUTPUT_DIR);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(".gitignore"), "# tracked by repo\n").unwrap();
+        git.cmd(root)
+            .args(["add", "-f", ".run-output/.gitignore"])
+            .run()
+            .unwrap();
+        git.cmd(root)
+            .args(["commit", "-q", "-m", "track run-output gitignore"])
+            .run()
+            .unwrap();
+
+        let big = format!(
+            "HEAD\n  ✖ ac1_fails (1ms)\n    AssertionError: boom\n{}ℹ tests 501\nℹ pass 500\nℹ fail 1\n",
+            pad_passing_node_spec(500)
+        );
+        let fname = test_output_filename("cod-1", "red", 2);
+        assert_eq!(save_full_output(root, Some(&git), &fname, &big), None);
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".gitignore")).unwrap(),
+            "# tracked by repo\n"
+        );
+        assert!(!dir.join(&fname).exists());
+        let status = git
+            .cmd(root)
+            .args(["status", "--porcelain=v1"])
+            .run()
+            .unwrap();
+        assert!(status.stdout.is_empty());
+
+        // `build_and_save` still returns a valid in-memory bounded report without a file path.
+        let report = build_and_save(root, Some(&git), &fname, &big);
+        assert!(report.len() <= MAX_REPORT_BYTES);
+        assert!(!report.contains(".run-output/"));
+        assert!(
+            report.contains("ac1_fails: AssertionError: boom"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn vitest_deduplicates_short_and_qualified_and_jest_skips_console_heading() {
+        let vitest = "\x1b[32mHEAD_COLOR\x1b[0m\n\
+             ❯ src/currency.test.ts (2 tests | 1 failed) 12ms\n\
+               ✓ formats USD 2ms\n\
+               × ac1_negative_eur 5ms\n\
+                 → expected '€-12.34' to be '-€12.34'\n\
+             FAIL  src/currency.test.ts > currency > ac1_negative_eur\n\
+            AssertionError: expected '€-12.34' to be '-€12.34'\n\
+             Test Files  1 failed (1)\n\
+                  Tests  1 failed | 1 passed (2)\n";
+        let vf = parse_failures(vitest);
+        assert_eq!(
+            vf.len(),
+            1,
+            "Vitest must not double-count × and FAIL: {vf:?}"
+        );
+        assert_eq!(
+            vf[0].test_name,
+            "src/currency.test.ts > currency > ac1_negative_eur"
+        );
+        assert_eq!(
+            vf[0].detail.as_deref(),
+            Some("AssertionError: expected '€-12.34' to be '-€12.34'")
+        );
+
+        let jest = "FAIL src/currency.test.ts\n\
+              ● Console\n\n\
+                console.log\n\
+                  debug currency value\n\n\
+              ✕ ac2_rejects_bad_code (2 ms)\n\
+              ● currency › ac2_rejects_bad_code\n\n\
+                expect(received).toThrow(expected)\n\n\
+            Tests:       1 failed, 3 passed, 4 total\n";
+        let jf = parse_failures(jest);
+        assert_eq!(
+            jf.len(),
+            1,
+            "Jest must skip `● Console` and dedup `✕`: {jf:?}"
+        );
+        assert_eq!(jf[0].test_name, "currency › ac2_rejects_bad_code");
+        assert_eq!(
+            jf[0].detail.as_deref(),
+            Some("expect(received).toThrow(expected)")
+        );
+
+        // ANSI escapes are stripped from head, summary, AND tail in `format_report`.
+        let mut colored = String::from("\x1b[36mHEAD_ANSI\x1b[0m\n");
+        colored.push_str(
+            "\x1b[31m FAIL \x1b[0m src/c.test.ts > s > ac1\n\x1b[31mAssertionError\x1b[0m: bad\n",
+        );
+        for i in 0..500 {
+            colored.push_str(&format!(
+                "\x1b[32m ✓ \x1b[0m case_{i:04}_padding_text_long_line\n"
+            ));
+        }
+        colored.push_str("\x1b[33mTAIL_ANSI\x1b[0m Tests  1 failed | 500 passed (501)\n");
+        let report = format_report(&colored, Some(".run-output/cod-1-red-s2-test-output.txt"));
+        assert!(
+            !report.contains('\x1b'),
+            "ANSI leaked into report:\n{report}"
+        );
+        assert!(report.contains("HEAD_ANSI"), "{report}");
+        assert!(report.contains("TAIL_ANSI"), "{report}");
+        assert!(
+            report.contains("src/c.test.ts > s > ac1: AssertionError: bad"),
+            "{report}"
+        );
     }
 
     #[test]
