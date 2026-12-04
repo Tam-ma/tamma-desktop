@@ -1271,9 +1271,14 @@ pub(crate) fn public_http_url(value: &str) -> bool {
             }
         })
         .to_ascii_lowercase();
-    // A host name only: its last label is letters. Every numeric spelling of an address
-    // (`127.1`, `0177.0.0.1`, `0x7f.1`, `10.1`, `169.254.43518`, a plain public IPv4) is refused,
-    // since curl reads short, octal and hex forms as loopback, private or metadata addresses.
+    public_host_name(&host)
+}
+
+/// Whether `host` (lowercase, no port) is a public DNS name. A host name only: its last label
+/// is letters. Every numeric spelling of an address (`127.1`, `0177.0.0.1`, `0x7f.1`, `10.1`,
+/// `169.254.43518`, a plain public IPv4) is refused, since curl reads short, octal and hex
+/// forms as loopback, private or metadata addresses.
+pub(crate) fn public_host_name(host: &str) -> bool {
     let tld_ok = host
         .rsplit('.')
         .next()

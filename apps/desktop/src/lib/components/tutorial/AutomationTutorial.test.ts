@@ -91,7 +91,7 @@ describe("AutomationTutorial", () => {
     expect(step()).toBe(5);
     await needs(async () => { await fireEvent.click(within(screen.getByTestId("tutorial-tick-5")).getByRole("checkbox")); });
     // 6.
-    expect(screen.getByTestId("tutorial-locked").querySelectorAll("li")).toHaveLength(3);
+    expect(screen.getByTestId("tutorial-locked").querySelectorAll("li")).toHaveLength(5);
     await advance();
     // 7: approve one practice request and decline the other.
     expect(cont()).toBeDisabled();

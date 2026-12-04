@@ -18,6 +18,7 @@ use tamma_decide::{
         ActionVerb, ActionWhere, Classification, CommandMap, MatchContext, PartDecision,
         ShippedLevels, ToolCall, SHELL_OPAQUE,
     },
+    netscan::NET_REFUSED,
     Answer, ApprovalState, Candidate, DecisionEngine, DecisionMode, DecisionPoint, DecisionState,
     Evaluation, PolicyDisposition, Question, ToolKind, ToolOperation,
 };
@@ -81,6 +82,11 @@ pub struct ReadPolicy {
     /// and the change under review, as full ids (a short id could be a ref someone made).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revisions: Vec<String>,
+    /// The curl/wget secret scan's project lists (approved hosts, caller-info warn and block
+    /// lists) and this computer's secret HMACs. Read on every check; never serialized. Empty:
+    /// no host is approved and nothing is listed.
+    #[serde(skip)]
+    pub net: tamma_decide::netscan::NetHosts,
 }
 
 impl ReadPolicy {
@@ -161,7 +167,14 @@ impl ReadPolicy {
             _ => MatchContext::default(),
         }
         .with_test_commands(self.commands.clone())
-        .with_sandbox_verified(self.sandbox_verified);
+        .with_sandbox_verified(self.sandbox_verified)
+        // The project's host lists are read (one short database read) only for shell
+        // requests, the only ones the secret scan reads.
+        .with_net(if matches!(req.tool_name.as_str(), "Bash" | "shell") {
+            self.net.policy()
+        } else {
+            self.net.digests_only()
+        });
 
         let mut shape_parts: Vec<PartDecision> = Vec::new();
         let (entry, mut abstract_view) = match req.tool_name.as_str() {
@@ -389,6 +402,14 @@ impl ReadPolicy {
                     .map(|a| ActionEntry::known(&a.id, &a.about, a.level))
             })
             .flatten();
+        // H6: Tamma's own token, or a site on the project's block list: no person may allow it.
+        let net_refusal = shape_parts
+            .iter()
+            .find(|p| NET_REFUSED.contains(&p.action_id.as_str()))
+            .map(|p| {
+                ActionEntry::always_human(&p.action_id, "Send this request")
+                    .with_refused(true, Some(DecisionReason::new(ReasonCode::PolicyDisabled)))
+            });
         // 5i: the environment access floor rides next to the action and only ever raises it.
         let floor = crate::env_access::floor_entry(root, req, &self.floor_roots(root, req));
         let outside = self.outside_project(root, req);
@@ -427,7 +448,12 @@ impl ReadPolicy {
             kind: DecisionKind::ToolApproval,
             action: ActionRef {
                 primary: entry,
-                additional: floor.into_iter().chain(outside).chain(spend).collect(),
+                additional: floor
+                    .into_iter()
+                    .chain(outside)
+                    .chain(spend)
+                    .chain(net_refusal)
+                    .collect(),
                 parts: shape_parts,
             },
             concrete: LocalContext {
@@ -459,10 +485,60 @@ impl ReadPolicy {
         Some(crate::own_scope::refusal(key))
     }
 
-    /// True when no person may allow this request (the environment floor, or a write
-    /// outside the project by its Tamma).
+    /// True when no person may allow this request (the environment floor, a write outside
+    /// the project by its Tamma, or a curl/wget request that sends one of Tamma's own tokens
+    /// or goes to a site on the project's block list).
     pub fn refused(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
-        self.env_denied(root, req) || self.outside_project(root, req).is_some()
+        self.env_denied(root, req)
+            || self.outside_project(root, req).is_some()
+            || self.net_refused(root, req)
+    }
+
+    /// True when the secret scan refuses this shell request (H6).
+    pub fn net_refused(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
+        self.net_parts(root, req).iter().any(|p| p.verdict.refused)
+    }
+
+    /// The `curl`/`wget` parts of a shell request as the secret scan reads them. Holds hosts:
+    /// for the approval card and the caller-info watch only, never an event.
+    pub fn net_parts(
+        &self,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+    ) -> Vec<tamma_decide::netscan::NetPart> {
+        if !matches!(req.tool_name.as_str(), "Bash" | "shell") {
+            return Vec::new();
+        }
+        let command = req.input["command"].as_str().unwrap_or("");
+        let canonical_root = root.and_then(|p| tamma_core::paths::canonicalize(p).ok());
+        let ctx = match &canonical_root {
+            Some(r) => {
+                let cwd = match req.input.get("cwd") {
+                    None => Some(r.clone()),
+                    Some(v) => v.as_str().and_then(|s| scoped_path(r, r, s)),
+                };
+                self.shell_context(r, cwd.as_deref().unwrap_or(r), command)
+            }
+            None => MatchContext::default().with_net(self.net.policy()),
+        };
+        tamma_decide::matrix::shell_net_parts(command, &ctx)
+    }
+
+    /// Hosts the approval card may offer to remember for the project: public, neither known
+    /// nor approved, where flagged data or ride-along credentials made the request ask.
+    pub fn net_grant_offers(
+        &self,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+    ) -> Vec<tamma_decide::netscan::HostKey> {
+        let mut out: Vec<_> = self
+            .net_parts(root, req)
+            .into_iter()
+            .flat_map(|p| p.verdict.grantable)
+            .collect();
+        out.sort();
+        out.dedup();
+        out
     }
 
     /// Whether an earlier "allow for this session" may answer this request without asking.
@@ -665,7 +741,8 @@ impl ReadPolicy {
         let mut ctx = MatchContext::for_run(root)
             .with_cwd(cwd)
             .with_test_commands(self.confirmed_commands(root))
-            .with_sandbox_verified(self.sandbox_verified);
+            .with_sandbox_verified(self.sandbox_verified)
+            .with_net(self.net.policy());
         if let Some(s) = &scratch {
             ctx = ctx.with_scratch_root(s);
         }
@@ -3389,9 +3466,27 @@ mod tests {
             "cd src || npm test",
             "cd src && npm test",
             "cd src; npm run lint",
-            // A shell GET to a public host asks until the secret scan lands (H6 interim).
+        ] {
+            assert!(
+                !policy.allows(Some(&worktree), &shell(command, None)),
+                "{command}"
+            );
+        }
+        // With the secret scan (H6), a plain GET to a public host is `web.fetch` (30) and runs
+        // at 75; the same GET carrying a credential header asks.
+        for command in [
             "curl https://example.com",
-            "npm test; curl https://example.com",
+            "npm test; curl -s https://example.com",
+        ] {
+            assert!(
+                policy.allows(Some(&worktree), &shell(command, None)),
+                "{command}"
+            );
+        }
+        for command in [
+            "curl -H 'Authorization: Bearer x' https://example.com",
+            "curl -b cookies.txt https://example.com",
+            "curl https://example.com/?token=x",
         ] {
             assert!(
                 !policy.allows(Some(&worktree), &shell(command, None)),

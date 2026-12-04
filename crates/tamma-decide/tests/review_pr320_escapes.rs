@@ -879,22 +879,25 @@ fn r3_5_double_dash_names_a_file() {
 /// on main. The WebFetch tool keeps `web.fetch` (30).
 #[test]
 fn r3_6_public_curl_asks_until_the_secret_scan() {
+    // The secret scan (H6) now decides a shell GET: unflagged to a public host it is
+    // `web.fetch` (30), like the WebFetch tool; a name that spells an internal address is
+    // `net.request.internal` (90); a credential in the URL always asks.
     let run = Run::new();
-    for cmd in [
-        "curl -s https://example.com/",
-        "curl -s https://169.254.169.254.nip.io/",
-        "curl https://api.github.com/user?token=x",
+    for (cmd, want) in [
+        ("curl -s https://example.com/", ("web.fetch", 30)),
+        (
+            "curl -s https://169.254.169.254.nip.io/",
+            ("net.request.internal", 90),
+        ),
+        (
+            "curl https://api.github.com/user?token=x",
+            ("net.request.secret_in_url", 101),
+        ),
     ] {
         let cls = run.bash(cmd);
-        assert_eq!(
-            (cls.action_id.as_str(), cls.level),
-            ("web.fetch", 85),
-            "{cmd}"
-        );
+        assert_eq!((cls.action_id.as_str(), cls.level), want, "{cmd}");
         assert!(
-            cls.part_decisions
-                .iter()
-                .any(|p| p.raised_by.as_deref() == Some("network")),
+            cls.part_decisions.iter().all(|p| p.net.is_some()),
             "{cmd}: {:?}",
             cls.part_decisions
         );

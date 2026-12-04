@@ -393,6 +393,7 @@ impl RunningDaemon {
 
 /// Boots the daemon and starts serving in the background.
 pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
+    let mut config = config;
     let root = config.state_root.clone();
     let mut lock = match InstanceLock::acquire(&root) {
         Ok(lock) => lock,
@@ -455,6 +456,14 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         .clone()
         .unwrap_or_else(crate::ipc::UserSessionSecret::generate);
     server_state.user_session_secret = user_session_secret.clone();
+    // H6 secret scan: keyed HMACs of this computer's secrets and identity. The keychain entry
+    // is read on a background thread (the macOS keychain waits for its start-up check).
+    let net_digests = open_net_digests(&config, &user_session_secret);
+    config.providers.env_secrets = Arc::new(crate::net_digests::DigestingEnvSecrets {
+        inner: config.providers.env_secrets.clone(),
+        digests: net_digests.clone(),
+    });
+    config.workflows.net_digests = Some(net_digests.digests());
     server_state.unattended = unattended;
     server_state.desktop_child = config.desktop_child;
     // After a Desktop launch removed marker and seal, so a Desktop folder is never of
@@ -656,6 +665,12 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         }
     }
     server_state.brain = open_brain(&config, &server_state).await;
+    if let Some(brain) = &server_state.brain {
+        net_digests.register(
+            tamma_decide::netscan::DigestKind::DeviceId,
+            brain.device().device_id(),
+        );
+    }
     // Answers and approvals given on this computer record its device id (read live, so a
     // re-registered device is picked up).
     if let Some(brain) = &server_state.brain {
@@ -918,6 +933,43 @@ async fn open_providers(
             None
         }
     }
+}
+
+/// The secret scan's HMACs: the session secret now, the stored key and identity values on a
+/// background thread. A test binary keeps them in memory and reads none of this computer's
+/// identity.
+fn open_net_digests(
+    config: &DaemonConfig,
+    session: &crate::ipc::UserSessionSecret,
+) -> Arc<crate::net_digests::NetDigests> {
+    use crate::net_digests::{DigestVault, KeychainVault, MemoryVault, NetDigests};
+    let test_harness = tamma_core::os_keychain::is_test_harness();
+    let vault: Arc<dyn DigestVault> = if test_harness {
+        Arc::new(MemoryVault::default())
+    } else {
+        Arc::new(KeychainVault::for_state_root(config.state_root.path()))
+    };
+    let digests = NetDigests::new(vault);
+    digests.register(
+        tamma_decide::netscan::DigestKind::TammaToken,
+        session.as_str(),
+    );
+    let loading = digests.clone();
+    let spawned = std::thread::Builder::new()
+        .name("tamma-net-digests".into())
+        .spawn(move || {
+            if !test_harness {
+                let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                    .filter(|h| !h.is_empty())
+                    .map(PathBuf::from);
+                loading.register_identity(home.as_deref());
+            }
+            loading.load();
+        });
+    if spawned.is_err() {
+        tracing::warn!("secret-scan HMACs: cannot start the loader; kept in memory only");
+    }
+    digests
 }
 
 /// Opens the workflow runtime (documents, lifecycle, orchestrator, governance, schedules). A

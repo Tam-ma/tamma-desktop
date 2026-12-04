@@ -1189,6 +1189,54 @@
       "locked": false
     },
     {
+      "about": "Send a request from a command to an internal address: a private, loopback or link-local address, an IP or IPv6 literal, or a local name.",
+      "id": "net.request.internal",
+      "level": 90,
+      "locked": false
+    },
+    {
+      "about": "Send a credential from a command to the host it belongs to, or to a host the person approved for this project.",
+      "id": "net.request.secret.known",
+      "level": 55,
+      "locked": false
+    },
+    {
+      "about": "Send a credential, or a value Tamma cannot read, from a command to a host it does not belong to.",
+      "id": "net.request.secret.unknown",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Put a credential in a URL a command requests: user info, a token in the path or query.",
+      "id": "net.request.secret_in_url",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Send credentials that ride along without being typed (cookies, .netrc, a client certificate, a proxy user, Kerberos or NTLM, a config file, ~/.curlrc, ~/.wgetrc) to a host that is not known.",
+      "id": "net.request.credentials.ambient",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Send a request from a command to a site that asked for caller info (it set a cookie or redirected).",
+      "id": "net.request.caller_warned",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Send a request from a command to a site on the project's block list (it asked for credentials, or flagged data was sent to it after a warning).",
+      "id": "net.request.caller_blocked",
+      "level": 101,
+      "locked": true
+    },
+    {
+      "about": "Send one of Tamma's own tokens from a command.",
+      "id": "net.request.tamma_token",
+      "level": 101,
+      "locked": true
+    },
+    {
       "about": "Stop a process this run did not start.",
       "id": "process.kill.other",
       "level": 85,

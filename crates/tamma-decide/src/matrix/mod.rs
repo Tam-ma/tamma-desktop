@@ -29,9 +29,9 @@ pub use command_map::{
 };
 pub use matcher::{
     check_shell_command, classify_call, classify_call_with, classify_call_with_map, classify_step,
-    classify_step_with, classify_step_with_map, git_index_may_hold_secrets, shell_part_argvs,
-    Classification, FactSet, MatchContext, PartDecision, ShellCheckResult, ToolCall,
-    ACTION_MISSING, SHELL_OPAQUE,
+    classify_step_with, classify_step_with_map, git_index_may_hold_secrets, shell_net_parts,
+    shell_part_argvs, Classification, FactSet, MatchContext, PartDecision, ShellCheckResult,
+    ToolCall, ACTION_MISSING, SHELL_OPAQUE,
 };
 
 /// Embedded shipped v2 action matrix TOML.
@@ -933,13 +933,16 @@ mod tests {
         assert_eq!(m.dial.max, 100);
         assert_eq!(m.dial.default, 75);
         assert_eq!(m.dial.never, 101);
-        assert_eq!(m.actions.len(), 279);
+        // 287: eight net.request.* actions from the curl/wget secret scan (H6).
+        assert_eq!(m.actions.len(), 287);
         assert_eq!(m.plumbing.len(), 6);
         assert_eq!(m.facts.len(), 35);
 
         let always_ask_count = m.actions.iter().filter(|a| a.level == ALWAYS_HUMAN).count();
-        // 41 before dial-75, plus shell.opaque (code built at run time is never auto-allowed).
-        assert_eq!(always_ask_count, 42);
+        // 41 before dial-75, plus shell.opaque (code built at run time is never auto-allowed),
+        // plus six from the secret scan (secret.unknown, secret_in_url, credentials.ambient,
+        // caller_warned, caller_blocked, tamma_token).
+        assert_eq!(always_ask_count, 48);
 
         let locked: Vec<&str> = m
             .actions
@@ -950,6 +953,8 @@ mod tests {
         assert_eq!(
             locked,
             vec![
+                "net.request.caller_blocked",
+                "net.request.tamma_token",
                 "account.credentials.change",
                 "fs.write.agent_permissions",
                 "governance.change",

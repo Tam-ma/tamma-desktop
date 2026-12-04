@@ -109,6 +109,12 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
         keywords: "environments production prod staging qa dev local ssh hosts kubernetes kubectl context database db server label read-only redacted access",
       },
       {
+        id: "net-hosts",
+        label: en["netHosts.page.label"],
+        summary: en["netHosts.page.summary"],
+        keywords: "sites secrets hosts curl wget token api key approved allow remember revoke cookie redirect sign in warn block list caller network",
+      },
+      {
         id: "prompts",
         label: en["prompts.page.label"],
         summary: en["prompts.page.summary"],

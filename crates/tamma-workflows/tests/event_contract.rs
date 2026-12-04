@@ -483,6 +483,39 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
         )
         .unwrap();
     assert_eq!(checked["outcome"], "fixed", "{checked}");
+
+    // The secret scan's host store (H6): ids and closed codes only, never the host.
+    let granted = wf
+        .governance_hosts_grant(
+            json!({"project_id": "proj", "kind": "secret", "host": "api.canary-host-7q.example",
+                   "port": 8443}),
+            "local:test",
+        )
+        .unwrap();
+    wf.governance_hosts_revoke(
+        json!({"project_id": "proj", "entry_id": granted["entry_id"]}),
+        "local:test",
+    )
+    .unwrap();
+    {
+        use tamma_decide::netscan::{CallerAsk, CallerAskReason, HostKey, NetHostSource};
+        let source = tamma_workflows::net_hosts::DbNetHosts::new(
+            h.config().dir.join("workflows.sqlite"),
+            "proj",
+        );
+        let key = HostKey {
+            host: "login.canary-host-7q.example".into(),
+            port: None,
+        };
+        let entry = source
+            .record_caller_ask(&key, CallerAsk::new(CallerAskReason::AuthChallenge))
+            .unwrap();
+        wf.governance_hosts_clear(
+            json!({"project_id": "proj", "entry_id": entry}),
+            "local:test",
+        )
+        .unwrap();
+    }
     drop(wf);
     // The wake was recorded with no host to run it; mark it as cut off mid-turn.
     rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite"))
@@ -526,7 +559,7 @@ fn every_emitted_event_appends_to_a_real_store() {
             "{} leaks a local path: {raw}",
             e.event_type
         );
-        for name in ["CANARY_HYG_7Q", "canary_dir_7Q"] {
+        for name in ["CANARY_HYG_7Q", "canary_dir_7Q", "canary-host-7q"] {
             assert!(
                 !raw.contains(name),
                 "{} leaks a file name: {raw}",
@@ -588,6 +621,18 @@ fn every_emitted_event_appends_to_a_real_store() {
             .payload
             .clone()
     };
+    for ty in [
+        "NET.HOST.GRANTED",
+        "NET.HOST.REVOKED",
+        "NET.CALLER_INFO.ASKED",
+        "NET.CALLER_INFO.CLEARED",
+    ] {
+        let p = first(ty);
+        assert!(
+            p["project_id"] == "proj" && p["entry_id"].is_string(),
+            "{ty}: {p}"
+        );
+    }
     let m = first("ORC.MESSAGE.APPENDED");
     assert!(m["projectId"].is_string() && m["text"].is_string() && m["author"] == "orc");
     let m = first("ORC.MESSAGE.SUBMITTED");

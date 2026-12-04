@@ -1053,6 +1053,8 @@ impl Workflows {
             Some(wf) => self.approval_policy(wf)?,
             None => tamma_providers::approvals::ReadPolicy {
                 dial: self.read(crate::policy::load_policy)?.global_dial,
+                // No project: the secret scan still knows this computer's secrets.
+                net: self.net_hosts_for(""),
                 ..Default::default()
             },
         };

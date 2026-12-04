@@ -324,6 +324,12 @@ Return a JSON object with:
             // tool argument against the same path and command rules as local implementation.
             worktree_edits: permissions.write,
             commands,
+            // The secret scan's approved hosts, caller-info lists and this computer's HMACs.
+            net: match (self.workflows.upgrade(), &self.workflow) {
+                (Some(wf), Some(row)) => wf.net_hosts_for(&row.project_id),
+                (Some(wf), None) => wf.net_hosts_for(""),
+                _ => access.net.clone(),
+            },
             ..access
         };
         let workflows = self.workflows.clone();

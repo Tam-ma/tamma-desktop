@@ -199,6 +199,9 @@ pub struct WorkflowsConfig {
     pub requirements: crate::requirements::RequirementsConfig,
     /// Debug and coding runs behind implement stages.
     pub devruns: crate::devruns::DevRunsConfig,
+    /// This computer's secret and identity HMACs for the curl/wget secret scan (set by
+    /// `tammad` from the keychain; `None` in tests and without a keychain).
+    pub net_digests: Option<Arc<tamma_decide::netscan::Digests>>,
 }
 
 impl WorkflowsConfig {
@@ -212,6 +215,7 @@ impl WorkflowsConfig {
             resume_on_recover: true,
             requirements: crate::requirements::RequirementsConfig::default(),
             devruns: crate::devruns::DevRunsConfig::default(),
+            net_digests: None,
         }
     }
 

@@ -7,7 +7,7 @@
  * 33 ms during bursts) and applied in one pass, so a burst of N events costs
  * one reactive update.
  */
-import { normalizeTurnPage, type PendingApproval } from "../usage/provider-setup";
+import { normalizeTurnPage, type CallerInfoNotice, type PendingApproval, type TurnStreamEvent } from "../usage/provider-setup";
 import type { ConnectionInfo, Transport, Unsubscribe } from "../ipc/transport";
 import { toTransportError } from "../ipc/transport";
 import type { StudioConfig } from "../config/studio";
@@ -992,6 +992,21 @@ export class DaemonStore {
   }
 
   approvals = $state<(PendingApproval & { projectId: string; subThreadId: string | null })[]>([]);
+  /** H6: sites that asked for caller info in a live chat turn; a card shows each one until dismissed. */
+  callerInfo = $state<CallerInfoNotice[]>([]);
+
+  private noteCallerInfo(projectId: string, turn: string, events: readonly TurnStreamEvent[]): void {
+    for (const e of events) {
+      if (!e.netCallerInfo) continue;
+      const id = `${turn}/${e.seq}`;
+      if (this.callerInfo.some((n) => n.id === id)) continue;
+      this.callerInfo = [...this.callerInfo.slice(-19), { id, projectId, ...e.netCallerInfo }];
+    }
+  }
+
+  dismissCallerInfo(id: string): void {
+    this.callerInfo = this.callerInfo.filter((n) => n.id !== id);
+  }
   chatSessions = $state<Record<string, string>>({});
   approvalTime = $state(Date.now());
 
@@ -1045,6 +1060,7 @@ export class DaemonStore {
             try {
               const page = normalizeTurnPage(await this.request("daemon_call", { op: { op: "provider_turn_events", turn_id: turn, limit: 256, after_seq: after } }));
               if (!stopped && this.chatStreams[project]?.turn === turn && page.events.length) {
+                this.noteCallerInfo(project, turn, page.events);
                 this.chatStreams[project] = appendChatTurnEvents(this.chatStreams[project], turn, page.nextAfterSeq, page.events);
               }
             } catch {
@@ -1061,6 +1077,7 @@ export class DaemonStore {
           const after_seq = prev && prev.turn === turn ? prev.after : undefined;
           const page = normalizeTurnPage(await this.request("daemon_call", { op: { op: "provider_turn_events", turn_id: turn, limit: chat ? 256 : 1, ...(after_seq !== undefined ? { after_seq } : {}) } }));
           if (chat && !stopped) {
+            this.noteCallerInfo(project, turn, page.events);
             this.chatStreams[project] = appendChatTurnEvents(this.chatStreams[project], turn, page.nextAfterSeq, page.events);
           }
           return page.approvals.map(a => ({ ...a, projectId: String(t["project_id"] ?? ""), subThreadId: typeof t["sub_thread_id"] === "string" ? t["sub_thread_id"] : null }));
