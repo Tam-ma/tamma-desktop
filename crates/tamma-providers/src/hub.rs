@@ -8209,9 +8209,12 @@ mod account_reuse_tests {
     #[test]
     fn a_replaced_account_is_not_offered_on_the_old_ones_sign_in() {
         let dir = tempfile::tempdir().unwrap();
-        let hub = hub(dir.path());
+        let factory = crate::drivers::ScriptedFactory::new();
+        let (hub, refreshed) = hub_reporting_refreshes(dir.path(), factory.clone());
         add(&hub, "first");
+        wait_for_refresh(&refreshed, "first");
         add(&hub, "claude");
+        wait_for_refresh(&refreshed, "claude");
         hub.set_roles(
             serde_json::from_value(json!({"roles": [
                 {"role": "chat", "entries": [{"instance_id": "first", "model": ""}]}
@@ -8220,6 +8223,12 @@ mod account_reuse_tests {
         )
         .unwrap();
         let stale = hub.lock().state.registry.live("claude").unwrap().clone();
+        // The new account's own check (its background model refresh) offers it to the
+        // rankings. It is held until the old account's late sign-in and offer were checked.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        factory.account("claude").during_next_call(move || {
+            let _ = held.recv_timeout(std::time::Duration::from_secs(30));
+        });
         hub.remove("claude", None).unwrap();
         add(&hub, "claude");
         let fresh = hub.lock().state.registry.live("claude").unwrap().clone();
@@ -8237,6 +8246,14 @@ mod account_reuse_tests {
         hub.note_signed_in(&fresh, true);
         hub.offer_account("claude", stale.credential_generation, &stale.instance_nonce);
         assert_eq!(chat(&hub), ["first"]);
+        // The new account's own check lets it join (its offer follows the refresh's event).
+        release.send(()).unwrap();
+        wait_for_refresh(&refreshed, "claude");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while chat(&hub) != ["first", "claude"] {
+            assert!(std::time::Instant::now() < deadline, "{:?}", chat(&hub));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         hub.offer_account("claude", fresh.credential_generation, &fresh.instance_nonce);
         assert_eq!(chat(&hub), ["first", "claude"]);
     }

@@ -879,8 +879,10 @@ mod tests {
     fn shipped_catalog_is_exhaustive_and_clean() {
         let cat = shipped_catalog();
         assert_eq!(cat.catalog_version, 2);
-        // 291: 282 before local-hosts (#350, #362), plus 9 net.request.{local.{project,write,other,service,control,tamma},lan.approved,internal,metadata}.
-        assert_eq!(cat.descriptors.len(), 291);
+        // 295: 282 before local-hosts (#350, #362), plus 9 net.request.{local.{project,write,other,service,control,tamma},lan.approved,internal,metadata},
+        // plus 4 worktree-deps actions: deps.share (10), deps.install.locked (50),
+        // deps.install.scripts (85), and deps.change (85).
+        assert_eq!(cat.descriptors.len(), 295);
         assert_eq!(validate_catalog(cat), Vec::<Violation>::new());
         for a in tamma_decide::env_floor::EnvAction::ALL {
             assert!(cat.get(a.action_key()).is_some(), "{a:?}");

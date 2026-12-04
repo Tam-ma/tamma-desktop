@@ -326,9 +326,10 @@ fn mounts_respect_repo_trust() {
         .unwrap()
         .iter()
         .any(|c| c["id"] == "adapter/AGENTS"));
+    // TOML literal strings: a Windows path holds backslashes.
     write(
         &fx.home.join("config.toml"),
-        &format!("trusted_repos = [\"{}\"]\n", fx.repo.display()),
+        &format!("trusted_repos = ['{}']\n", fx.repo.display()),
     );
     let trusted = ok(
         &t,
@@ -341,10 +342,7 @@ fn mounts_respect_repo_trust() {
     std::fs::remove_file(fx.home.join("config.toml")).unwrap();
     write(
         &fx.repo.join(".tamma/config.toml"),
-        &format!(
-            "autonomy = 80\ntrusted_repos = [\"{}\"]\n",
-            fx.repo.display()
-        ),
+        &format!("autonomy = 80\ntrusted_repos = ['{}']\n", fx.repo.display()),
     );
     assert_eq!(
         ok(&t, "config.mounts", json!({"repo_path": repo}))["repo_trusted"],

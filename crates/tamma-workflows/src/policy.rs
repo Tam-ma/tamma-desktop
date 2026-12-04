@@ -342,6 +342,26 @@ fn explain(r: &ResolvedThreshold) -> String {
 }
 
 impl Workflows {
+    /// Effective automation dial (respects the tutorial gate; fails closed to 0 on read error).
+    pub fn effective_dial(&self) -> u8 {
+        self.read(load_policy).map_or(DIAL_MIN, |p| p.global_dial)
+    }
+
+    /// Resolves `action_key` through the full autonomy policy resolver (respecting the tutorial
+    /// gate, global dial, per-action overrides, per-group overrides, and `always_escalate` floors).
+    pub fn decide_action(&self, action_key: &str) -> Result<ResolvedThreshold> {
+        self.read(|c| decide(c, action_key))
+    }
+
+    /// True ONLY when the full policy resolver returns [`Decision::Automated`] for `action_key`.
+    /// Fails closed to `false` on any storage or resolution error.
+    pub fn action_auto_allowed(&self, action_key: &str) -> bool {
+        matches!(
+            self.decide_action(action_key),
+            Ok(resolved) if resolved.decision == Decision::Automated
+        )
+    }
+
     /// `governance.dial.get`.
     pub fn governance_dial_get(&self) -> Result<Value> {
         let (policy, tutorial) = self.read(|c| {
