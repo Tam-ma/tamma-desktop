@@ -13,6 +13,7 @@ use tamma_git::hygiene::{
 use tamma_git::repo_guard;
 use tamma_git::Git;
 
+#[track_caller]
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .current_dir(dir)
@@ -29,11 +30,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .output()
         .unwrap();
     // Git's arguments and output can contain names from the secret fixtures.
-    assert!(
-        out.status.success(),
-        "git failed (exit {:?})",
-        out.status.code()
-    );
+    assert!(out.status.success(), "git fixture command failed");
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
