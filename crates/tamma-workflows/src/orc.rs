@@ -2218,6 +2218,10 @@ impl Workflows {
                 }
             }
         }
+        let env_note = approval_policy
+            .environment_facts_note(workdir.as_ref().and_then(|w| w.path.as_deref()));
+        prompt.push_str("\n\n");
+        prompt.push_str(&env_note);
         let mut req = ChatRequest {
             approval_policy,
             cwd: workdir.as_ref().and_then(|w| w.path.clone()),
