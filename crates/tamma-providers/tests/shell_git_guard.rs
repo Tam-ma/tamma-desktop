@@ -257,6 +257,38 @@ fn bash(command: &str) -> ApprovalRequest {
 }
 
 #[test]
+fn the_check_reads_git_commands_across_shell_request_shapes() {
+    let r = repo();
+    std::fs::write(r.dir.join(".env"), "TOKEN=x\n").unwrap();
+    git(&r.dir, &["add", ".env"]);
+    for (tool, input) in [
+        ("terminal", json!({"cmd": "git commit -m x"})),
+        (
+            "exec_command",
+            json!({"command": ["git", "commit", "-m", "x"]}),
+        ),
+        ("bash", json!({"metadata": {"command": "git commit -m x"}})),
+    ] {
+        let req = ApprovalRequest {
+            tool_name: tool.into(),
+            request_id: "1".into(),
+            input,
+            tool_use_id: None,
+            suggestions: None,
+        };
+        assert_eq!(
+            check_request(Some(&r.dir), &req),
+            Err(Blocked::SecretStaged(1))
+        );
+        let ApprovalDecision::Deny { reason } = steer(ApprovalDecision::deny("declined"), &req)
+        else {
+            panic!("expected refusal");
+        };
+        assert!(reason.contains("tamma_git_commit"));
+    }
+}
+
+#[test]
 fn a_refusal_names_the_checked_tools() {
     for cmd in ["git commit -m x", "git push", "git -C app commit -m x"] {
         let ApprovalDecision::Deny { reason } = steer(ApprovalDecision::deny("no"), &bash(cmd))

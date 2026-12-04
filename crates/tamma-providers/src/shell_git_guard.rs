@@ -91,25 +91,19 @@ pub fn steer(decision: ApprovalDecision, req: &ApprovalRequest) -> ApprovalDecis
 /// Whether a shell request commits or pushes (or may, through an alias or text Tamma can't
 /// split).
 pub fn commits_or_pushes(req: &ApprovalRequest) -> bool {
-    if !matches!(req.tool_name.as_str(), "Bash" | "shell") {
-        return false;
-    }
-    let Some(command) = req.input["command"].as_str() else {
+    let Some(command) = crate::env_access::shell_command_text(req) else {
         return false;
     };
-    match shell_git_writes(command, Path::new("/")) {
+    match shell_git_writes(&command, Path::new("/")) {
         Some(writes) => !writes.is_empty(),
-        None => names_git(command),
+        None => names_git(&command),
     }
 }
 
 /// Whether a shell request a person allowed may run. `root` is the turn's folder; the request's
 /// own `cwd`, when it has one, must be inside it.
 pub fn check_request(root: Option<&Path>, req: &ApprovalRequest) -> Result<(), Blocked> {
-    if !matches!(req.tool_name.as_str(), "Bash" | "shell") {
-        return Ok(());
-    }
-    let Some(command) = req.input["command"].as_str() else {
+    let Some(command) = crate::env_access::shell_command_text(req) else {
         return Ok(());
     };
     let cwd = root
@@ -118,7 +112,7 @@ pub fn check_request(root: Option<&Path>, req: &ApprovalRequest) -> Result<(), B
             None => Some(root),
             Some(v) => v.as_str().and_then(|s| inside(&root, s)),
         });
-    check(command, cwd.as_deref())
+    check(&command, cwd.as_deref())
 }
 
 fn inside(root: &Path, arg: &str) -> Option<PathBuf> {

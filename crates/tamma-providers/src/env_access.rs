@@ -93,6 +93,18 @@ pub(crate) fn is_shell(req: &ApprovalRequest) -> bool {
 /// newlines (so none of them can pass as a single simple command). A shell tool with no
 /// command field is judged by its whole request.
 pub(crate) fn command_of(req: &ApprovalRequest) -> Option<String> {
+    let mut text = shell_command_text(req)?;
+    // Cut on a character boundary: `truncate` panics inside a multi-byte character.
+    let mut cut = MAX_TEXT.min(text.len());
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text.truncate(cut);
+    Some(text)
+}
+
+/// Full command text for checks that must fail closed when the shell parser's limit is exceeded.
+pub(crate) fn shell_command_text(req: &ApprovalRequest) -> Option<String> {
     if !is_shell(req) {
         return None;
     }
@@ -108,14 +120,7 @@ pub(crate) fn command_of(req: &ApprovalRequest) -> Option<String> {
         parts.push(req.tool_name.clone());
         parts.push(req.input.to_string());
     }
-    let mut text = parts.join("\n");
-    // Cut on a character boundary: `truncate` panics inside a multi-byte character.
-    let mut cut = MAX_TEXT.min(text.len());
-    while !text.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    text.truncate(cut);
-    Some(text)
+    Some(parts.join("\n"))
 }
 
 /// Paths a write or edit request names, across harnesses.
