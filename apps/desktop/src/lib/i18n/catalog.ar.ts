@@ -1744,6 +1744,8 @@ export const ar: Record<MessageKey, string> = {
   "devruns.work.coding": "برمجة · {step}",
   "devruns.work.debug": "تصحيح أخطاء · {step}",
   "devruns.work.codingPlain": "برمجة",
+  "devruns.work.codingStalled": "توقفت البرمجة · استأنف لتحاول مجددًا",
+  "devruns.work.debugStalled": "توقف تصحيح الأخطاء · استأنف لتحاول مجددًا",
   "devruns.work.debugPlain": "تصحيح أخطاء",
   "devruns.work.approvalOne": "ينتظرك · موافقة واحدة على أداة",
   "devruns.work.approvals": "ينتظرك · موافقات على أدوات: {count}",

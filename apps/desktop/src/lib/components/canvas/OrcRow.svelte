@@ -26,7 +26,10 @@
   const liveRun = $derived(item.kind === "activity" && item.runId ? (daemon.state.workflowRuns[item.runId] ?? null) : null);
   const liveStages = $derived(liveRun ? Object.values(liveRun.stages) : []);
   /** Tool approvals the run's turns wait on you for (they win over "coding"). */
-  const liveApprovals = $derived(liveRun ? runApprovalCount(liveRun, daemon.approvals) : 0);
+  // Approvals wait on you only while the run is live (a stale entry after it ended counts for nothing).
+  const liveApprovals = $derived(
+    liveRun && (liveRun.status === "running" || liveRun.status === "waiting") ? runApprovalCount(liveRun, daemon.approvals) : 0,
+  );
   type LimitsWait = NonNullable<WorkflowRunState["waitingForLimits"]>;
   /** The accounts a run waits on that still exist and can run (removed or off accounts drop). */
   const waitAccounts = (w: LimitsWait) =>
@@ -71,7 +74,13 @@
           class="chip !h-5 text-2xs {liveRun.status === 'escalated' || liveApprovals > 0 ? 'border-warn/40 bg-warn/10 text-warn' : ''}"
           data-testid="activity-run-state"
           data-status={liveRun.status}
-          data-waiting-on={liveApprovals > 0 ? "person" : liveRun.status === "waiting" && liveRun.codingWait ? "coding" : undefined}
+          data-waiting-on={liveApprovals > 0
+            ? "person"
+            : liveRun.status === "waiting" && liveRun.codingWait
+              ? "coding"
+              : liveRun.status === "waiting" && liveRun.codingStalled
+                ? "stalled"
+                : undefined}
         >
           {runChipText(liveRun, liveApprovals)}
         </span>

@@ -734,3 +734,39 @@ fn a_test_command_tamma_proposes_only_fills_in_the_card_for_the_person() {
         }
     }
 }
+
+#[test]
+fn without_a_card_store_a_callers_test_command_is_never_confirmed_or_run() {
+    let (h, repo) = Harness::new().with_git();
+    let mut cfg = h.config();
+    cfg.ports.forge = Arc::new(LocalMergeForge);
+    cfg.ports.chat = Arc::<ClaimsDone>::default();
+    let events = h.events.clone();
+    // As the daemon opens it with no card store: nothing marks a caller's command confirmed.
+    let wf = Workflows::open(
+        cfg,
+        Arc::new(move |e: &WorkflowEvent| {
+            events.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+    h.seed_finished_tutorial();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    implemented(&h);
+    let id = start_with(
+        &wf,
+        &repo,
+        "ISSUE-1",
+        json!({"test_command": ["make", "test"], "lint_command": ["make", "lint"]}),
+    );
+    let confirmed = confirmed_commands(&h, &id);
+    assert!(!confirmed.contains(&json!(["make", "test"])));
+    wf.drive(&id).ok();
+    let s = status(&wf, &id);
+    assert_eq!(s["status"], "rejected");
+    assert_eq!(asked(&h), 0);
+    let not_done = h.events_of("WORKFLOW.RUN.NOT_DONE");
+    assert_eq!(not_done[0]["failed_checks"], json!(["test_command"]));
+}

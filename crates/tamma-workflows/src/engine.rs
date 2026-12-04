@@ -1325,18 +1325,21 @@ impl Workflows {
             }
             self.require_git_identity(repo)?;
         }
-        // Where the host asks the person (it has a test command store), a caller's test
-        // command is never confirmed by being passed: it is a suggestion for the project's
-        // test command card until the person answers it (see `crate::test_command`), and only
-        // the person's fingerprint-checked answer is confirmed. Without one, the Orchestrator's
-        // proposed command is dropped, never run (fails closed); a direct caller's (an embedder
-        // or a test harness with no person to ask) stays its own, as before.
+        // A caller's test command is never confirmed by being passed. Where the host asks the
+        // person (it has a test command store), it is a suggestion for the project's test
+        // command card until the person answers it (see `crate::test_command`), and only the
+        // person's fingerprint-checked answer is confirmed. Without one, nothing can confirm
+        // it: the Orchestrator's proposed command is dropped (fails closed), and any other
+        // caller's runs unconfirmed, so every use of it asks. Only a test harness opts out
+        // (`test-fixtures`).
         let asks_person = self.has_test_command_store();
         if approved_proposal && !asks_person {
             p.test_command = None;
         }
         let mut confirmed: Vec<Vec<String>> = [
-            p.test_command.as_ref().filter(|_| !asks_person),
+            p.test_command
+                .as_ref()
+                .filter(|_| self.caller_test_command_confirmed()),
             p.lint_command.as_ref(),
             p.build_command.as_ref(),
             p.preview_command.as_ref(),
@@ -1523,8 +1526,10 @@ impl Workflows {
         }
     }
 
-    /// `workflow.status`. `waiting_on` says what a waiting run waits on (`person` or `coding`)
-    /// and `coding` the state of its active coding or debug run, if any.
+    /// `workflow.status`. `waiting_on` says what a waiting run waits on (`person`, `coding`, or
+    /// `stalled`: its coding run stopped on a failed call and nothing runs it, until
+    /// `workflow.resume` starts it again) and `coding` the state of its active coding or debug
+    /// run, if any.
     pub fn workflow_status(&self, raw: Value) -> Result<Value> {
         let p: WorkflowRef = parse(raw)?;
         let live = self.coding_live(&p.workflow_id);
@@ -5268,6 +5273,24 @@ impl Workflows {
     /// The implement stage through a debug or coding run (see [`crate::devruns`]). `Some`: the
     /// stage waits for the run or ends with it; `None`: the run finished and `state` holds its
     /// result for sealing.
+    /// Tries again the open coding and debug runs of a work run that stopped on a failed
+    /// call and that nothing drives (stalled): a debug hand-off first, then its coding run.
+    /// `true` when one was started again (`workflow.resume` goes through here).
+    fn kick_stalled_devruns(&self, work_id: &str) -> Result<bool> {
+        let open = self.read(|c| crate::devruns::store::open_for_work(c, work_id))?;
+        let driving = self.devruns_driving();
+        let stalled: Vec<String> = open
+            .into_iter()
+            .rev()
+            .filter(|r| r.last_error.is_some() && !driving.contains(&r.run_id))
+            .map(|r| r.run_id)
+            .collect();
+        for id in &stalled {
+            self.kick_devrun(id);
+        }
+        Ok(!stalled.is_empty())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn implement_via_devrun(
         &self,
@@ -5333,7 +5356,10 @@ impl Workflows {
                 id
             }
         };
-        let run = self.read(|c| crate::devruns::store::load(c, &run_id))?;
+        let mut run = self.read(|c| crate::devruns::store::load(c, &run_id))?;
+        if run.status == "active" && self.kick_stalled_devruns(&wf.workflow_id)? {
+            run = self.read(|c| crate::devruns::store::load(c, &run_id))?;
+        }
         match run.status.as_str() {
             "active" => Ok(Some(Step::Waiting {
                 bookmark_id: run_id,

@@ -893,10 +893,22 @@ impl Workflows {
         let message = tamma_core::redact::sanitize(&e.message, 300);
         let now_ms = self.now_ms();
         self.tx(|tx| {
+            // Said once, when the run first stops on a failed call (a fixed reason code; the
+            // error's text stays in the store). The next call that goes through steps it on.
+            let was_stalled = store::load(tx, &row.run_id)?.last_error.is_some();
             tx.execute(
                 "UPDATE dev_runs SET last_error = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
                 params![row.run_id, message, now_ms],
             )?;
+            if !was_stalled {
+                let now = store::load(tx, &row.run_id)?;
+                event(
+                    tx,
+                    "DEVRUN.RUN.STALLED",
+                    &now,
+                    json!({"reasonCode": crate::engine::CODING_STALLED_CALL_FAILED}),
+                )?;
+            }
             Ok(())
         })
     }
@@ -1758,7 +1770,8 @@ impl Workflows {
                 row.remote_run_id = Some(id.clone());
             }
             row.pending_receipt = None;
-            row.last_error = None;
+            // A run that had stopped on a failed call goes on: said even on the same step.
+            let recovered = row.last_error.take().is_some();
             row.updated_at_ms = now_ms;
             let wake = After::Wake {
                 work: row.work_workflow_id.clone().filter(|_| row.parent_run_id.is_none()),
@@ -1786,7 +1799,7 @@ impl Workflows {
                     row.phase = phase::STEP.into();
                     row.waiting_for = "step".into();
                     row.wait = None;
-                    if moved {
+                    if moved || recovered {
                         event(tx, "DEVRUN.RUN.STEPPED", &row, json!({}))?;
                     }
                 }
@@ -1814,6 +1827,9 @@ impl Workflows {
                             _ => "Tamma has questions about this bug.",
                         };
                         thread_note(tx, &row, note, &now)?;
+                    } else if recovered {
+                        // Back on the same wait after a failed call: said again, no new note.
+                        event(tx, "DEVRUN.RUN.WAITING", &row, json!({"waitId": wait_id, "reasonCode": reason, "questions": questions}))?;
                     }
                 }
                 DevDecision::Complete { body } => {

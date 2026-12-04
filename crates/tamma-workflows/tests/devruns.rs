@@ -890,6 +890,7 @@ fn requirements_that_mark_the_cause_unknown_start_a_debug_run() {
     cfg.ports.requirements = Arc::new(Model);
     cfg.requirements.gate_work = true;
     let wf = Workflows::open(cfg, Arc::new(|_| Ok(()))).unwrap();
+    wf.confirm_caller_test_commands_for_tests();
     f.h.seed_finished_tutorial();
     wf.governance_dial_set(json!({"value": 90}), "local:test")
         .unwrap();
@@ -2301,4 +2302,63 @@ fn a_coding_run_stopped_on_a_failed_call_is_reported_stalled_not_coding() {
     )
     .unwrap();
     assert_eq!(wait_view(&wf, &work)["waiting_on"], "coding");
+}
+
+#[test]
+fn resuming_a_work_run_starts_its_stalled_coding_run_again() {
+    let f = fx();
+    let wf = Arc::new(f.open());
+    let kicked = Arc::new(Mutex::new(Vec::<String>::new()));
+    {
+        let kicked = kicked.clone();
+        wf.set_kicker(Arc::new(move |id: String| kicked.lock().unwrap().push(id)));
+    }
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let run_id = run_of(&wf, "coding")["run_id"].as_str().unwrap().to_owned();
+    // A run that is not stalled is left to its driver.
+    kicked.lock().unwrap().clear();
+    wf.workflow_resume(json!({"workflow_id": work}), "local:test")
+        .unwrap();
+    assert!(!kicked.lock().unwrap().contains(&run_id));
+    // A call failed and nothing drives the run any more: resume starts it again.
+    let conn =
+        rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    conn.execute(
+        "UPDATE dev_runs SET last_error = 'call failed' WHERE run_id = ?1",
+        [&run_id],
+    )
+    .unwrap();
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "stalled");
+    wf.workflow_resume(json!({"workflow_id": work}), "local:test")
+        .unwrap();
+    assert!(kicked.lock().unwrap().contains(&run_id));
+}
+
+#[test]
+fn a_failed_call_is_said_once_as_stalled_and_the_next_call_that_goes_through_steps_it_on() {
+    let f = fx();
+    let wf = f.open();
+    f.agent.fail(
+        Kind::Coding,
+        coding::DESIGN,
+        tamma_workflows::ports::PortError::retryable("no account at /srv/private is free"),
+    );
+    f.agent.fail(
+        Kind::Coding,
+        coding::DESIGN,
+        tamma_workflows::ports::PortError::retryable("no account at /srv/private is free"),
+    );
+    let id = start_coding(&f, &wf);
+    wf.devrun_drive(&id).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "active");
+    let stalled = f.h.events_of("DEVRUN.RUN.STALLED");
+    assert_eq!(stalled.len(), 1);
+    assert_eq!(stalled[0]["runId"], id.as_str());
+    assert_eq!(stalled[0]["reasonCode"], "call_failed");
+    assert!(!stalled[0].to_string().contains("/srv/private"));
+    let stepped = f.h.events_of("DEVRUN.RUN.STEPPED").len();
+    design_ok(&f.agent);
+    wf.devrun_drive(&id).unwrap();
+    assert!(f.h.events_of("DEVRUN.RUN.STEPPED").len() > stepped);
 }

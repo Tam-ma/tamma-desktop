@@ -1743,6 +1743,8 @@ export const en = {
   "devruns.work.coding": "coding · {step}",
   "devruns.work.debug": "debugging · {step}",
   "devruns.work.codingPlain": "coding",
+  "devruns.work.codingStalled": "coding stopped · resume to try again",
+  "devruns.work.debugStalled": "debugging stopped · resume to try again",
   "devruns.work.debugPlain": "debugging",
   "devruns.work.approvalOne": "waiting for you · 1 tool approval",
   "devruns.work.approvals": "waiting for you · {count} tool approvals",

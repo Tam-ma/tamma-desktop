@@ -247,7 +247,10 @@ describe("live projection", () => {
     // Its debug hand-off works on: still coding, and the child's end hands back.
     dev("DEVRUN.RUN.WAITING", { stage: "green", reasonCode: "needs_debug" });
     expect(run().codingWait).toEqual({ kind: "coding", step: "green" });
+    // As the daemon says it: the hand-off starts, then the coding run notes it started it.
+    applyStoredEvents(s, [ev("DEVRUN.RUN.STARTED", { runId: "dbg-1", kind: "debug", projectId: "shop", workId: "wf-1", parentRunId: "cod-1", stage: "reproduce" })], false, fx);
     dev("DEVRUN.HANDOFF.STARTED", { stage: "green" });
+    expect(codingWaitText(run().codingWait!)).toBe("debugging · reproducing the bug");
     applyStoredEvents(s, [ev("DEVRUN.RUN.STEPPED", { runId: "dbg-1", kind: "debug", projectId: "shop", workId: "wf-1", parentRunId: "cod-1", stage: "reproduce" })], false, fx);
     expect(codingWaitText(run().codingWait!)).toBe("debugging · reproducing the bug");
     applyStoredEvents(s, [ev("DEVRUN.RUN.COMPLETED", { runId: "dbg-1", kind: "debug", projectId: "shop", workId: "wf-1", parentRunId: "cod-1", stage: "review" })], false, fx);
@@ -257,6 +260,78 @@ describe("live projection", () => {
     dev("DEVRUN.RUN.COMPLETED", { stage: "self_review", status: "completed" });
     expect(run().codingWait).toBeUndefined();
     expect(run().codingAsks).toBeUndefined();
+  });
+
+  it("a coding run stopped on a failed call shows stalled until it steps on", () => {
+    const s = live();
+    const fx: Effect[] = [];
+    const dev = (type: string, payload: Record<string, unknown>) =>
+      applyStoredEvents(s, [ev(type, { runId: "cod-1", kind: "coding", projectId: "shop", workId: "wf-1", parentRunId: null, status: "active", ...payload })], false, fx);
+    const run = () => s.workflowRuns["wf-1"]!;
+    const project = () => s.projects.find((p) => p.id === "shop")!;
+    applyStoredEvents(s, [ev("WORKFLOW.RUN.STARTED", { workflow_id: "wf-1", project_id: "shop", status: "running" })], false, fx);
+    applyStoredEvents(s, [ev("WORKFLOW.RUN.WAITING", { workflow_id: "wf-1", project_id: "shop", status: "waiting", stage_id: "implement", gate: "devrun", waiting_on: "coding", coding: { kind: "coding", step: "red" } })], false, fx);
+    expect(project().status).toBe("running");
+
+    dev("DEVRUN.RUN.STALLED", { stage: "red", reasonCode: "call_failed" });
+    expect(run().codingWait).toBeUndefined();
+    expect(run().codingStalled).toEqual({ kind: "coding", step: "red" });
+    expect(runChipText(run(), 0)).toBe("coding stopped · resume to try again");
+    expect(project().status).toBe("waiting_decision");
+
+    // The next call that goes through steps it on: coding again.
+    dev("DEVRUN.RUN.STEPPED", { stage: "red" });
+    expect(run().codingStalled).toBeUndefined();
+    expect(run().codingWait).toEqual({ kind: "coding", step: "red" });
+    expect(project().status).toBe("running");
+
+    // An answer clears it too.
+    dev("DEVRUN.RUN.STALLED", { stage: "green", reasonCode: "call_failed" });
+    dev("DEVRUN.RUN.ANSWERED", { stage: "green" });
+    expect(run().codingStalled).toBeUndefined();
+    expect(run().codingWait).toEqual({ kind: "coding", step: "green" });
+  });
+
+  it("a run that starts out waiting on its coding run's question or its stall still follows it", () => {
+    const s = live();
+    const fx: Effect[] = [];
+    const work = (id: string, payload: Record<string, unknown>) =>
+      applyStoredEvents(s, [ev("WORKFLOW.RUN.WAITING", { workflow_id: id, project_id: "shop", status: "waiting", stage_id: "implement", gate: "devrun", ...payload })], false, fx);
+    work("wf-1", { waiting_on: "person", coding: { kind: "debug", step: "reproduce" } });
+    expect(s.workflowRuns["wf-1"]!.codingAsks).toEqual({ kind: "debug", step: "reproduce" });
+    expect(s.workflowRuns["wf-1"]!.codingWait).toBeUndefined();
+    applyStoredEvents(s, [ev("DEVRUN.RUN.ANSWERED", { runId: "dbg-1", kind: "debug", projectId: "shop", workId: "wf-1", parentRunId: null, stage: "reproduce" })], false, fx);
+    expect(s.workflowRuns["wf-1"]!.codingAsks).toBeUndefined();
+    expect(s.workflowRuns["wf-1"]!.codingWait).toEqual({ kind: "debug", step: "reproduce" });
+
+    work("wf-2", { waiting_on: "stalled", coding: { kind: "coding", step: "green" } });
+    expect(s.workflowRuns["wf-2"]!.codingStalled).toEqual({ kind: "coding", step: "green" });
+    expect(runChipText(s.workflowRuns["wf-2"]!, 0)).toBe("coding stopped · resume to try again");
+    applyStoredEvents(s, [ev("DEVRUN.RUN.STEPPED", { runId: "cod-2", kind: "coding", projectId: "shop", workId: "wf-2", parentRunId: null, stage: "green" })], false, fx);
+    expect(s.workflowRuns["wf-2"]!.codingStalled).toBeUndefined();
+    expect(s.workflowRuns["wf-2"]!.codingWait).toEqual({ kind: "coding", step: "green" });
+
+    // Any other gate waiting on you is not a coding run's.
+    applyStoredEvents(s, [ev("WORKFLOW.RUN.WAITING", { workflow_id: "wf-3", project_id: "shop", status: "waiting", stage_id: "plan", gate: "task", waiting_on: "person" })], false, fx);
+    expect(s.workflowRuns["wf-3"]!.codingAsks).toBeUndefined();
+  });
+
+  it("a run that ends forgets its coding run", () => {
+    for (const [type, extra] of [
+      ["WORKFLOW.RUN.COMPLETED", {}],
+      ["WORKFLOW.RUN.CANCELLED", {}],
+      ["WORKFLOW.RUN.REJECTED", {}],
+      ["WORKFLOW.RUN.FAILED", { message: "x" }],
+    ] as const) {
+      const s = live();
+      const fx: Effect[] = [];
+      applyStoredEvents(s, [ev("WORKFLOW.RUN.WAITING", { workflow_id: "wf-1", project_id: "shop", status: "waiting", stage_id: "implement", gate: "devrun", waiting_on: "person", coding: { kind: "coding", step: "red" } })], false, fx);
+      s.workflowRuns["wf-1"]!.codingWait = { kind: "coding", step: "red" };
+      s.workflowRuns["wf-1"]!.codingStalled = { kind: "coding", step: "red" };
+      applyStoredEvents(s, [ev(type, { workflow_id: "wf-1", project_id: "shop", ...extra })], false, fx);
+      const run = s.workflowRuns["wf-1"]!;
+      expect([type, run.codingWait, run.codingAsks, run.codingStalled]).toEqual([type, undefined, undefined, undefined]);
+    }
   });
 
   it("a completed stage ends a coding wait, and a pending tool approval waits on you", () => {

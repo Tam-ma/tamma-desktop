@@ -145,6 +145,7 @@ export const PROJECTED_TYPES = [
   "DEVRUN.RUN.ESCALATED",
   "DEVRUN.RUN.HALTED",
   "DEVRUN.RUN.CANCELLED",
+  "DEVRUN.RUN.STALLED",
   "DEVRUN.HANDOFF.STARTED",
   "WORKFLOW.RUN.STARTED",
   "WORKFLOW.RUN.WAITING",
@@ -400,7 +401,17 @@ export function runChipText(run: WorkflowRunState, approvals: number): string {
     return approvals === 1 ? i18n.t("devruns.work.approvalOne") : i18n.t("devruns.work.approvals", { count: approvals });
   }
   if (run.status === "waiting" && run.codingWait) return codingWaitText(run.codingWait);
+  if (run.status === "waiting" && run.codingStalled) {
+    return i18n.t(run.codingStalled.kind === "debug" ? "devruns.work.debugStalled" : "devruns.work.codingStalled");
+  }
   return run.status;
+}
+
+/** Forgets what the run's coding run was doing (the run went on, or ended). */
+function clearCodingRun(run: WorkflowRunState): void {
+  delete run.codingWait;
+  delete run.codingAsks;
+  delete run.codingStalled;
 }
 
 /**
@@ -432,34 +443,44 @@ function followCodingRun(state: DaemonState, type: string, p: Payload): void {
   const workId = str(p, "workId");
   const run = workId ? state.workflowRuns[workId] : undefined;
   if (!run || run.status !== "waiting") return;
+  // Only a run that waits on its coding run follows it.
+  if (!run.codingWait && !run.codingAsks && !run.codingStalled) return;
   const current = { kind: str(p, "kind") ?? "coding", step: str(p, "stage") };
   const root = !str(p, "parentRunId");
   switch (type) {
     case "DEVRUN.RUN.WAITING":
       // A coding run waiting on its own debug hand-off still works; anything else asks you.
       if (str(p, "reasonCode") === "needs_debug") {
-        if (run.codingWait) run.codingWait = current;
-      } else if (run.codingWait) {
+        if (!run.codingAsks) run.codingWait = current;
+        delete run.codingStalled;
+      } else {
         run.codingAsks = current;
         delete run.codingWait;
+        delete run.codingStalled;
       }
+      break;
+    case "DEVRUN.RUN.STALLED":
+      // A call failed and nothing runs it: stopped until the run is resumed.
+      run.codingStalled = current;
+      delete run.codingWait;
+      delete run.codingAsks;
+      break;
+    case "DEVRUN.HANDOFF.STARTED":
+      // The coding run's own note that its debug hand-off started; the hand-off's events
+      // (which come first) say what runs.
       break;
     case "DEVRUN.RUN.COMPLETED":
     case "DEVRUN.RUN.ESCALATED":
     case "DEVRUN.RUN.HALTED":
     case "DEVRUN.RUN.CANCELLED":
       // A debug hand-off's end hands back to its coding run (whose answer follows).
-      if (root) {
-        delete run.codingWait;
-        delete run.codingAsks;
-      }
+      if (root) clearCodingRun(run);
       break;
     default:
-      // Started, stepped, answered, or a hand-off started: working on its own again.
-      if (run.codingWait || run.codingAsks) {
-        run.codingWait = current;
-        delete run.codingAsks;
-      }
+      // Started, stepped or answered: working on its own again.
+      run.codingWait = current;
+      delete run.codingAsks;
+      delete run.codingStalled;
   }
   syncProjectWorkflowStatus(state, run.projectId);
 }
@@ -975,6 +996,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
     case "DEVRUN.RUN.ESCALATED":
     case "DEVRUN.RUN.HALTED":
     case "DEVRUN.RUN.CANCELLED":
+    case "DEVRUN.RUN.STALLED":
     case "DEVRUN.HANDOFF.STARTED": {
       // Debug and coding runs: events carry ids, stages and counts only; the run is read from tammad.
       const projectId = str(p, "projectId") ?? tag(ev, "projectId");
@@ -1600,12 +1622,16 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         delete run.waitingForLimits;
       }
       // Waiting on its own coding run is not waiting on you (older events carry no `waiting_on`).
+      // Asking you or stalled, it is still followed: its next step says it works again.
       const coding = p["coding"] && typeof p["coding"] === "object" ? (p["coding"] as Payload) : null;
-      delete run.codingAsks;
+      const codingRun = { kind: (coding && str(coding, "kind")) ?? "coding", step: coding ? str(coding, "step") : null };
+      clearCodingRun(run);
       if (!isEscalated && p["waiting_on"] === "coding") {
-        run.codingWait = { kind: (coding && str(coding, "kind")) ?? "coding", step: coding ? str(coding, "step") : null };
-      } else {
-        delete run.codingWait;
+        run.codingWait = codingRun;
+      } else if (!isEscalated && p["gate"] === "devrun" && p["waiting_on"] === "person") {
+        run.codingAsks = codingRun;
+      } else if (!isEscalated && p["gate"] === "devrun" && p["waiting_on"] === "stalled") {
+        run.codingStalled = codingRun;
       }
       if (stageId) {
         run.currentStageId = stageId;
@@ -1634,8 +1660,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       delete run.failure;
       delete run.reason;
       delete run.waitingForLimits;
-      delete run.codingWait;
-      delete run.codingAsks;
+      clearCodingRun(run);
       const stageId = str(p, "stage_id") ?? run.currentStageId;
       if (stageId) {
         run.currentStageId = stageId;
@@ -1669,8 +1694,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!run) return;
       // A stage that completes leaves whatever it waited on: the run goes on.
       if (run.status === "waiting") run.status = "running";
-      delete run.codingWait;
-      delete run.codingAsks;
+      clearCodingRun(run);
       const stageId = str(p, "stage_id");
       if (stageId) {
         const meta = workflowStageMeta(stageId);
@@ -1696,6 +1720,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const run = ensureWorkflowRun(state, ev, p, "failed");
       if (!run) return;
       run.status = "failed";
+      clearCodingRun(run);
       const failure = parseFailure(p["failure"]) ?? (str(p, "message") ? { code: str(p, "error_code") ?? "", message: str(p, "message")!, details: undefined } : undefined);
       if (failure) run.failure = failure;
       const stageId = str(p, "stage_id") ?? run.currentStageId;
@@ -1723,6 +1748,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const run = ensureWorkflowRun(state, ev, p, "failed");
       if (!run) return;
       run.status = "failed";
+      clearCodingRun(run);
       const failure =
         parseFailure(p["failure"]) ??
         (str(p, "message") ? { code: str(p, "error_code") ?? "", message: str(p, "message")!, details: undefined } : undefined);
@@ -1761,6 +1787,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!run) return;
       run.status = targetStatus;
       run.currentStageId = null;
+      clearCodingRun(run);
       const reason = str(p, "reason");
       if (reason) run.reason = reason;
       for (const st of Object.values(run.stages)) {

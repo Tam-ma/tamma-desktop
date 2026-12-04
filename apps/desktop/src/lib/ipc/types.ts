@@ -511,6 +511,8 @@ export interface WorkflowRunState {
   codingWait?: { kind: string; step: string | null };
   /** Its coding (or debug) run asks you something: the run waits on you until you answer. */
   codingAsks?: { kind: string; step: string | null };
+  /** Its coding (or debug) run stopped on a failed call and nothing runs it: resume the run. */
+  codingStalled?: { kind: string; step: string | null };
   updatedAt: number;
 }
 
