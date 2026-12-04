@@ -65,7 +65,9 @@ struct Fx {
 impl Fx {
     fn new() -> Fx {
         let home = Home::new();
-        let repo = std::fs::canonicalize(home.dir.path()).unwrap().join("repo");
+        let repo = tamma_core::paths::canonicalize(home.dir.path())
+            .unwrap()
+            .join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         git(&repo, &["init", "-q", "-b", "main"]);
         git(&repo, &["config", "user.name", "Test"]);

@@ -1297,7 +1297,7 @@ fn only_a_root_thread_without_a_base_starts_from_origin() {
 }
 
 fn same_dir(a: &str, b: &std::path::Path) -> bool {
-    std::fs::canonicalize(a).unwrap() == std::fs::canonicalize(b).unwrap()
+    tamma_core::paths::canonicalize(a).unwrap() == tamma_core::paths::canonicalize(b).unwrap()
 }
 
 #[test]
