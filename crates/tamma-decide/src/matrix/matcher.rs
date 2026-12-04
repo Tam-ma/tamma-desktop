@@ -4907,6 +4907,34 @@ pub fn shell_part_argvs(command: &str) -> Option<Vec<Vec<String>>> {
     )
 }
 
+/// Result of stripping transparent and elevating shell wrappers from one command argv using the
+/// shipped v2 matrix rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrippedShellWrappers {
+    /// Remaining command argv after peeling leading `VAR=val` assignments and wrappers.
+    pub argv: Vec<String>,
+    /// Leading `VAR=val` assignments collected across peeled wrappers.
+    pub env_assignments: Vec<(String, String)>,
+    /// Nested shell scripts extracted from wrappers like `env -S '...'`, `sh -c '...'`, or `eval`.
+    pub nested_scripts: Vec<String>,
+}
+
+/// Peels leading `VAR=val` assignments and shell wrappers (`env`, `exec`, `command`, `builtin`,
+/// `nohup`, `time`, `nice`, `stdbuf`, `timeout`, `sudo`, `doas`, `runas`, `pkexec`, `su -c`) from
+/// `argv` using the exact same [`strip_wrappers_argv`] grammar as [`classify_call`].
+pub fn strip_shell_wrappers(argv: Vec<String>) -> StrippedShellWrappers {
+    let stripped = strip_wrappers_argv(super::shipped_matrix(), argv, None);
+    let mut nested_scripts = stripped.extra_scripts;
+    if let Some(inner) = stripped.opaque_inner_script {
+        nested_scripts.push(inner);
+    }
+    StrippedShellWrappers {
+        argv: stripped.argv,
+        env_assignments: stripped.env_assignments,
+        nested_scripts,
+    }
+}
+
 /// The shell text the readers outside the matcher see (#315's floor, the governance check,
 /// #315's backslash check): the command with each heredoc that is only data taken out, so a
 /// body written to a file is never read as commands. A heredoc a program reads (`python3 -`,

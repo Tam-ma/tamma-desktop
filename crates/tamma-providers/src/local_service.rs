@@ -15,8 +15,8 @@ use tamma_decide::matrix::risky_services::{
     LocalServiceClass, NetTargetEvent, PortClass, TammaEndpoints,
 };
 use tamma_decide::matrix::{
-    classify_call_with_map, shell_part_argvs, shipped_matrix, Classification, CommandMap,
-    MatchContext, RunListenerTarget, ShippedLevels, ToolCall,
+    classify_call_with_map, shell_part_argvs, shipped_matrix, strip_shell_wrappers, Classification,
+    CommandMap, MatchContext, RunListenerTarget, ShippedLevels, ToolCall,
 };
 
 use crate::run_ports::{
@@ -357,135 +357,92 @@ pub fn inspect_http_analysis(
     })
 }
 
-struct PeeledHttpCommand<'a> {
-    cmd0: &'a str,
-    argv: &'a [String],
-    env_assignments: Vec<(String, String)>,
-}
-
-/// Peels leading `VAR=val` assignments and transparent command wrappers (`env`, `command`,
-/// `nohup`, `time`, `nice`, `timeout`, `exec`, `builtin`) from a shell segment argv so wrapped
-/// `curl`/`wget` calls are never skipped by [`inspect_shell_command`].
-fn peel_http_command(argv: &[String]) -> Option<PeeledHttpCommand<'_>> {
-    let mut i = 0usize;
-    let mut env_assignments: Vec<(String, String)> = Vec::new();
-
-    for _ in 0..8 {
-        while i < argv.len() {
-            let tok = argv[i].as_str();
-            if let Some((k, v)) = tok.split_once('=') {
-                if !k.is_empty()
-                    && !k.starts_with('-')
-                    && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                {
-                    env_assignments.push((k.to_owned(), v.to_owned()));
-                    i += 1;
-                    continue;
+fn merge_inspection(
+    combined: Option<LocalServiceInspection>,
+    insp: LocalServiceInspection,
+) -> LocalServiceInspection {
+    match combined {
+        None => insp,
+        Some(mut prev) => {
+            for t in insp.run_owned_targets {
+                if !prev.run_owned_targets.contains(&t) {
+                    prev.run_owned_targets.push(t);
                 }
             }
-            break;
-        }
-        let raw0 = argv.get(i)?;
-        let cmd0 = raw0.rsplit(['/', '\\']).next().unwrap_or(raw0.as_str());
-        match cmd0 {
-            "curl" | "wget" => {
-                return Some(PeeledHttpCommand {
-                    cmd0,
-                    argv: &argv[i..],
-                    env_assignments,
+            for (target, svc) in insp.target_services {
+                if let Some((_, existing)) =
+                    prev.target_services.iter_mut().find(|(t, _)| *t == target)
+                {
+                    *existing = existing.stricter(svc);
+                } else {
+                    prev.target_services.push((target, svc));
+                }
+            }
+            let prev_svc_rank = prev
+                .local_service
+                .map_or(0, LocalServiceClass::strictness_rank);
+            let next_svc_rank = insp
+                .local_service
+                .map_or(0, LocalServiceClass::strictness_rank);
+            if let Some(s) = insp.local_service {
+                prev.local_service = Some(match prev.local_service {
+                    Some(cur) => cur.stricter(s),
+                    None => s,
                 });
             }
-            "env" => {
-                i += 1;
-                while i < argv.len() {
-                    let tok = argv[i].as_str();
-                    if tok == "--" {
-                        i += 1;
-                        break;
-                    }
-                    if matches!(
-                        tok,
-                        "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string"
-                    ) {
-                        i += 2;
-                        continue;
-                    }
-                    if tok.starts_with('-') {
-                        i += 1;
-                        continue;
-                    }
-                    if let Some((k, v)) = tok.split_once('=') {
-                        if !k.is_empty()
-                            && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                        {
-                            env_assignments.push((k.to_owned(), v.to_owned()));
-                            i += 1;
-                            continue;
-                        }
-                    }
-                    break;
-                }
+            if next_svc_rank > prev_svc_rank
+                || (next_svc_rank == prev_svc_rank
+                    && prev.net_target.kind.is_none()
+                    && insp.net_target.kind.is_some())
+            {
+                prev.net_target = insp.net_target;
             }
-            "command" | "builtin" | "nohup" | "exec" => {
-                i += 1;
-                while i < argv.len() && argv[i].starts_with('-') {
-                    if argv[i] == "--" {
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            "time" => {
-                i += 1;
-                while i < argv.len() && argv[i].starts_with('-') {
-                    if argv[i] == "--" {
-                        i += 1;
-                        break;
-                    }
-                    if matches!(argv[i].as_str(), "-o" | "-f" | "--output" | "--format") {
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-            "nice" => {
-                i += 1;
-                while i < argv.len() && argv[i].starts_with('-') {
-                    if argv[i] == "--" {
-                        i += 1;
-                        break;
-                    }
-                    if matches!(argv[i].as_str(), "-n" | "--adjustment") {
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-            "timeout" => {
-                i += 1;
-                while i < argv.len() && argv[i].starts_with('-') {
-                    if argv[i] == "--" {
-                        i += 1;
-                        break;
-                    }
-                    if matches!(argv[i].as_str(), "-k" | "-s" | "--kill-after" | "--signal") {
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
-                // Consume the duration positional argument.
-                if i < argv.len() {
-                    i += 1;
-                }
-            }
-            _ => return None,
+            prev
         }
     }
-    None
+}
+
+fn inspect_shell_command_depth(
+    probe: &dyn ListenerProbe,
+    snapshot: &ProbeSnapshot,
+    command: &str,
+    ctx: &ServiceCheckContext<'_>,
+    depth: u8,
+) -> Option<LocalServiceInspection> {
+    const MAX_NESTED_DEPTH: u8 = 4;
+    let parts = shell_part_argvs(command)?;
+    let mut combined: Option<LocalServiceInspection> = None;
+
+    for argv in parts {
+        // Reuse `tamma_decide::matrix::strip_shell_wrappers` directly so wrapper peeling
+        // (including `exec -a name`, `exec -c -l --`, `env`, `sudo`, and arbitrary nesting depth)
+        // stays 1:1 in sync with `matcher.rs`.
+        let stripped = strip_shell_wrappers(argv);
+        if let Some(raw0) = stripped.argv.first() {
+            let cmd0 = raw0.rsplit(['/', '\\']).next().unwrap_or(raw0.as_str());
+            let analysis = match cmd0 {
+                "curl" => Some(analyze_curl(&stripped.argv, &stripped.env_assignments)),
+                "wget" => Some(analyze_wget(&stripped.argv, &stripped.env_assignments)),
+                _ => None,
+            };
+            if let Some(analysis) = analysis {
+                if let Some(insp) = inspect_http_analysis(probe, snapshot, &analysis, ctx) {
+                    combined = Some(merge_inspection(combined, insp));
+                }
+            }
+        }
+        if depth < MAX_NESTED_DEPTH {
+            for script in &stripped.nested_scripts {
+                if let Some(insp) =
+                    inspect_shell_command_depth(probe, snapshot, script, ctx, depth + 1)
+                {
+                    combined = Some(merge_inspection(combined, insp));
+                }
+            }
+        }
+    }
+
+    combined
 }
 
 /// Inspects every `curl`/`wget` command in a shell script string using `probe` + `snapshot`.
@@ -495,63 +452,7 @@ pub fn inspect_shell_command(
     command: &str,
     ctx: &ServiceCheckContext<'_>,
 ) -> Option<LocalServiceInspection> {
-    let parts = shell_part_argvs(command)?;
-    let mut combined: Option<LocalServiceInspection> = None;
-
-    for argv in parts {
-        let Some(peeled) = peel_http_command(&argv) else {
-            continue;
-        };
-        let analysis = match peeled.cmd0 {
-            "curl" => analyze_curl(peeled.argv, &peeled.env_assignments),
-            "wget" => analyze_wget(peeled.argv, &peeled.env_assignments),
-            _ => continue,
-        };
-        let Some(insp) = inspect_http_analysis(probe, snapshot, &analysis, ctx) else {
-            continue;
-        };
-        combined = Some(match combined {
-            None => insp,
-            Some(mut prev) => {
-                for t in insp.run_owned_targets {
-                    if !prev.run_owned_targets.contains(&t) {
-                        prev.run_owned_targets.push(t);
-                    }
-                }
-                for (target, svc) in insp.target_services {
-                    if let Some((_, existing)) =
-                        prev.target_services.iter_mut().find(|(t, _)| *t == target)
-                    {
-                        *existing = existing.stricter(svc);
-                    } else {
-                        prev.target_services.push((target, svc));
-                    }
-                }
-                let prev_svc_rank = prev
-                    .local_service
-                    .map_or(0, LocalServiceClass::strictness_rank);
-                let next_svc_rank = insp
-                    .local_service
-                    .map_or(0, LocalServiceClass::strictness_rank);
-                if let Some(s) = insp.local_service {
-                    prev.local_service = Some(match prev.local_service {
-                        Some(cur) => cur.stricter(s),
-                        None => s,
-                    });
-                }
-                if next_svc_rank > prev_svc_rank
-                    || (next_svc_rank == prev_svc_rank
-                        && prev.net_target.kind.is_none()
-                        && insp.net_target.kind.is_some())
-                {
-                    prev.net_target = insp.net_target;
-                }
-                prev
-            }
-        });
-    }
-
-    combined
+    inspect_shell_command_depth(probe, snapshot, command, ctx, 0)
 }
 
 /// Convenience helper for tests and callers: runs `inspect_shell_command` with an injected
@@ -1054,6 +955,69 @@ mod tests {
         assert_eq!(
             (blanket_leak.action_id.as_str(), blanket_leak.level),
             ("net.request.internal", 90)
+        );
+
+        // 17. Wrapper peeling parity with `matcher.rs`: `exec -a name`, `exec -c -l --`, `sudo`,
+        //     and >8 nested wrappers all inspect inner `curl`/`wget` targets identically.
+        let exec_a_tamma = classify_shell_with_probe(
+            &probe,
+            "exec -a fake curl -s http://127.0.0.1:19876/",
+            base_match_ctx(),
+            &svc_ctx,
+        );
+        assert_eq!(
+            (exec_a_tamma.action_id.as_str(), exec_a_tamma.level),
+            ("net.request.local.tamma", 101)
+        );
+
+        let exec_cl_redis = classify_shell_with_probe(
+            &probe,
+            "exec -c -l -- curl -s http://127.0.0.1:16379/",
+            base_match_ctx(),
+            &svc_ctx,
+        );
+        assert_eq!(
+            (exec_cl_redis.action_id.as_str(), exec_cl_redis.level),
+            ("net.request.local.service", 95)
+        );
+
+        let deep_wrappers_redis = classify_shell_with_probe(
+            &probe,
+            "env env env env env env env env env env curl -s http://127.0.0.1:16379/",
+            base_match_ctx(),
+            &svc_ctx,
+        );
+        assert_eq!(
+            (
+                deep_wrappers_redis.action_id.as_str(),
+                deep_wrappers_redis.level
+            ),
+            ("net.request.local.service", 95)
+        );
+
+        let deep_wrappers_tamma = classify_shell_with_probe(
+            &probe,
+            "curl -s http://127.0.0.1:3000/ && env env env env env env env env env env curl -s http://127.0.0.1:19876/",
+            base_match_ctx(),
+            &svc_ctx,
+        );
+        assert_eq!(
+            (
+                deep_wrappers_tamma.action_id.as_str(),
+                deep_wrappers_tamma.level
+            ),
+            ("net.request.local.tamma", 101)
+        );
+
+        let sudo_tamma = classify_shell_with_probe(
+            &probe,
+            "sudo -u root curl -s http://127.0.0.1:19876/",
+            base_match_ctx(),
+            &svc_ctx,
+        );
+        assert_eq!(
+            (sudo_tamma.action_id.as_str(), sudo_tamma.level),
+            ("net.request.local.tamma", 101)
         );
     }
 }
