@@ -29,8 +29,6 @@ pub mod stream;
 pub mod tui;
 pub mod unattended;
 
-use std::time::Duration;
-
 use serde_json::json;
 use tamma_core::StateRoot;
 use tammad::{DaemonConfig, StartError};
@@ -239,7 +237,7 @@ fn daemon_run(root: StateRoot, log_stderr: bool, user_session_stdin: bool) -> Re
             Ok(d) => d,
             Err(StartError::AlreadyRunning { .. }) => {
                 // Lost a concurrent cold-start race: confirm the winner answers, then exit.
-                let s = session::wait_for_daemon(&root, Duration::from_secs(10)).await?;
+                let s = session::wait_for_daemon(&root, session::bootstrap_timeout()).await?;
                 println!(
                     "{}",
                     json!({"status": "already_running", "pid": s.info.pid, "endpoint": s.info.endpoint})
