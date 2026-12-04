@@ -1815,6 +1815,7 @@ impl Walk<'_> {
     /// A `cd` to one folder word: each place it can be is checked and added.
     fn enter(&mut self, target: &str) {
         let Some(values) = self.expand(target) else {
+            self.check_arg_value(target, Use::Open, false);
             self.go_lost();
             return;
         };
@@ -1995,7 +1996,9 @@ impl Walk<'_> {
             .filter(|v| v.len() == 1)
             .and_then(|v| v.into_iter().next());
         let Some(program) = named else {
-            // A program Tamma cannot name: what it opens is unknown.
+            // A program Tamma cannot name: what it opens is unknown; still scan its literal
+            // path so `/proc/$X` or Windows UNC/device paths raise concrete `Ask`.
+            self.arg(program, Use::Open, false);
             return self.unfollowed(args);
         };
         let program = base_name(&unliteral(&program).to_ascii_lowercase()).to_owned();
@@ -3209,6 +3212,9 @@ mod tests {
             ("cat /proc/self/environ/$UNKNOWN", WT),
             ("cat \"${UNKNOWN:-/proc/self/environ}\"", WT),
             ("cd /proc/self/cwd/../.. && ls", WT),
+            ("cd /proc/$UNKNOWN && ls", WT),
+            ("pushd /proc/$UNKNOWN", WT),
+            ("/proc/$UNKNOWN/exe", WT),
             ("cat ~root/.tamma/tamma.db", WT),
             ("rg secret", "/home/u"),
             ("cat $\\\n'\\x2e\\x2e/\\x2e\\x2e/tamma.db'", WT),
@@ -3251,6 +3257,9 @@ mod tests {
             r#"python3 -c "open('//?/UNC/server/share/x')""#,
             r#"python3 -c "x = '$UNKNOWN'; open('//?/UNC/server/share/x')""#,
             r#"cat //?/UNC/server/share/$UNKNOWN"#,
+            "cd //host/$UNKNOWN",
+            "pushd //?/UNC/server/$UNKNOWN",
+            "cd /./c/users/x/$UNKNOWN",
             "cat /proc/cygdrive/c/../../self/cwd/../../tamma.db",
             "cat /./c/users/x/a.txt",
             "echo /./c/users/x/a.txt",
