@@ -168,6 +168,11 @@ pub enum ArgKind {
     PublicHttpUrl,
     /// Request data given inline (never `@file`, which would read a file).
     InlineData,
+    /// `curl -w` / `--write-out` inline format string: never `@file` and never curl 8.3+
+    /// `%output{filename}` which writes arbitrary files at read tier.
+    CurlWriteOut,
+    /// `curl --data-urlencode` inline payload: never `@file`, `name@file`, or `<file`.
+    CurlUrlencodeData,
     /// A shell variable name a script may set without changing how later commands resolve:
     /// never `PATH`, `IFS`, `CDPATH`, `HOME`, `TMPDIR` or another name a program reads (see
     /// `normalize::assignment_is_local`).
@@ -711,6 +716,8 @@ impl FormValidationHost for LexicalHost {
             }
             ArgKind::PublicHttpUrl => public_http_url(value),
             ArgKind::InlineData => !value.starts_with('@'),
+            ArgKind::CurlWriteOut => super::local_hosts::curl_write_out_is_safe(value),
+            ArgKind::CurlUrlencodeData => super::local_hosts::curl_urlencode_data_is_safe(value),
             ArgKind::LocalVarName => super::normalize::assignment_is_local(value),
             ArgKind::SafePattern => true,
             _ => !value.is_empty(),
@@ -1229,6 +1236,11 @@ pub(crate) fn loopback_http_port(value: &str) -> Option<u16> {
 /// Whether `value` is an `http(s)://` URL on a public host name: a dotted DNS name that is not
 /// `localhost`, `*.local`, `*.internal`, `*.lan`, `*.home.arpa`, metadata, rebinding, or an IP
 /// literal; no user info and no curl globbing.
+///
+/// Security note: shell `curl.get.public` matches `web.fetch`, which `classify_bash` always
+/// raises to `shell.run` (85, `NETWORK_REACH`) so unverified public DNS names never run at level
+/// 30; decision-time DNS resolution (`MatchContext::with_resolved_host`) monotonically upgrades
+/// any hostname resolving to metadata (101) or private/loopback (90).
 pub(crate) fn public_http_url(value: &str) -> bool {
     let Some(rest) = value
         .strip_prefix("https://")

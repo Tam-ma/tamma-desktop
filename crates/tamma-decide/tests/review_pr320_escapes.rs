@@ -1187,7 +1187,12 @@ fn r4_m1_archive_needs_a_clean_index() {
 #[test]
 fn r4_l2_curl_remote_name_is_a_write() {
     let run = Run::new();
-    let ctx = run.ctx().with_run_ports(vec![8792]);
+    let ctx = run
+        .ctx()
+        .with_run_listeners([tamma_decide::matrix::RunListenerTarget::V4(
+            std::net::Ipv4Addr::LOCALHOST,
+            8792,
+        )]);
     for cmd in [
         "curl -s --output-dir /etc -O http://127.0.0.1:8792/x",
         "curl -s --output-dir=/etc --remote-name http://127.0.0.1:8792/x",

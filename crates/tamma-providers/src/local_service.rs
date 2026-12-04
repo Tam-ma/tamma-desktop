@@ -16,7 +16,7 @@ use tamma_decide::matrix::risky_services::{
 };
 use tamma_decide::matrix::{
     classify_call_with_map, shell_part_argvs, shipped_matrix, Classification, CommandMap,
-    MatchContext, ShippedLevels, ToolCall,
+    MatchContext, RunListenerTarget, ShippedLevels, ToolCall,
 };
 
 use crate::run_ports::{
@@ -51,8 +51,8 @@ pub struct ServiceCheckContext<'a> {
 pub struct LocalServiceInspection {
     /// Strictest `local.service` fact across all loopback/unix targets (`None` if only non-local).
     pub local_service: Option<LocalServiceClass>,
-    /// Loopback TCP ports that positively classified as `LocalServiceClass::Run`.
-    pub run_owned_ports: Vec<u16>,
+    /// Exact loopback `(address / family, port)` targets positively classified as `LocalServiceClass::Run`.
+    pub run_owned_targets: Vec<RunListenerTarget>,
     /// Closed-code event metadata for the strictest target (never URLs, hosts, ports, PIDs, paths).
     pub net_target: NetTargetEvent,
 }
@@ -66,6 +66,21 @@ pub fn current_effective_uid() -> Option<u32> {
     #[cfg(not(unix))]
     {
         None
+    }
+}
+
+fn run_target_for_url(u: &ParsedUrlTarget) -> Option<RunListenerTarget> {
+    let port = u.port?;
+    if !u.canonical_loopback {
+        return None;
+    }
+    match u.literal_ip {
+        Some(IpAddr::V4(v4)) => Some(RunListenerTarget::V4(v4, port)),
+        Some(IpAddr::V6(v6)) => Some(RunListenerTarget::V6(v6, port)),
+        None if u.host.eq_ignore_ascii_case("localhost") => {
+            Some(RunListenerTarget::Localhost(port))
+        }
+        None => None,
     }
 }
 
@@ -219,7 +234,7 @@ pub fn inspect_http_analysis(
         );
         return Some(LocalServiceInspection {
             local_service: Some(svc),
-            run_owned_ports: Vec::new(),
+            run_owned_targets: Vec::new(),
             net_target: NetTargetEvent {
                 class: UrlHostClass::Unix.as_fact_str().to_owned(),
                 kind: kind.map(str::to_owned),
@@ -239,15 +254,15 @@ pub fn inspect_http_analysis(
     let mut worst_result = IdentResult::Ok;
     let mut worst_family = TargetFamily::Both;
     let mut worst_port_class: Option<PortClass> = None;
-    let mut run_owned_ports = Vec::new();
+    let mut run_owned_targets = Vec::new();
 
     for url in &analysis.urls {
         let (svc_opt, kind_opt, backend, result) = if url.host_class == UrlHostClass::Loopback {
             let (svc, kind, b, r) = classify_loopback_url(probe, snapshot, url, ctx);
             if svc == LocalServiceClass::Run {
-                if let Some(p) = url.port {
-                    if !run_owned_ports.contains(&p) {
-                        run_owned_ports.push(p);
+                if let Some(target) = run_target_for_url(url) {
+                    if !run_owned_targets.contains(&target) {
+                        run_owned_targets.push(target);
                     }
                 }
             }
@@ -290,7 +305,7 @@ pub fn inspect_http_analysis(
     let class = worst_host.unwrap_or(UrlHostClass::Unknown);
     Some(LocalServiceInspection {
         local_service: worst_svc,
-        run_owned_ports,
+        run_owned_targets,
         net_target: NetTargetEvent {
             class: class.as_fact_str().to_owned(),
             kind: worst_kind.map(str::to_owned),
@@ -329,9 +344,9 @@ pub fn inspect_shell_command(
         combined = Some(match combined {
             None => insp,
             Some(mut prev) => {
-                for p in insp.run_owned_ports {
-                    if !prev.run_owned_ports.contains(&p) {
-                        prev.run_owned_ports.push(p);
+                for t in insp.run_owned_targets {
+                    if !prev.run_owned_targets.contains(&t) {
+                        prev.run_owned_targets.push(t);
                     }
                 }
                 let prev_svc_rank = prev
@@ -375,8 +390,8 @@ pub fn classify_shell_with_probe(
         if let Some(svc) = insp.local_service {
             base_ctx = base_ctx.with_fact("local.service", svc.as_fact_str());
         }
-        if !insp.run_owned_ports.is_empty() {
-            base_ctx = base_ctx.with_run_ports(insp.run_owned_ports);
+        if !insp.run_owned_targets.is_empty() {
+            base_ctx = base_ctx.with_run_listeners(insp.run_owned_targets);
         }
         base_ctx = base_ctx.with_net_target(insp.net_target);
     }

@@ -153,10 +153,15 @@ pub struct MatchContext {
     pub state_root: Option<PathBuf>,
     pub cwd: Option<PathBuf>,
     pub home_dir: Option<PathBuf>,
+    pub xdg_config_home: Option<PathBuf>,
     pub test_commands: Vec<Vec<String>>,
     pub preview_commands: Vec<Vec<String>>,
-    /// TCP ports a process started by this run listens on (for `net.request.local`).
-    pub run_ports: Vec<u16>,
+    /// Exact loopback `(address / family, port)` targets verified as exclusively owned by this
+    /// run (for `net.request.local` / `net.request.local.write`). Never inferred from port alone.
+    pub run_listeners: Vec<super::local_hosts::RunListenerTarget>,
+    /// Optional decision-time DNS resolutions (`lowercase_hostname -> resolved_ips`) used to
+    /// upgrade public-looking hostnames that resolve to metadata, LAN, or loopback addresses.
+    pub resolved_hosts: BTreeMap<String, Vec<std::net::IpAddr>>,
     /// Closed-code `net_target` metadata populated by the listener probe (never paths/hosts/ports).
     pub net_target: Option<super::risky_services::NetTargetEvent>,
     pub sandbox_verified: bool,
@@ -187,9 +192,11 @@ impl Default for MatchContext {
             state_root: None,
             cwd: None,
             home_dir: default_home_dir().map(canonicalize_if_exists),
+            xdg_config_home: None,
             test_commands: Vec::new(),
             preview_commands: Vec::new(),
-            run_ports: Vec::new(),
+            run_listeners: Vec::new(),
+            resolved_hosts: BTreeMap::new(),
             net_target: None,
             sandbox_verified: false,
             facts: FactSet::new(),
@@ -280,6 +287,7 @@ impl MatchContext {
         c.state_root = c.state_root.map(canonicalize_if_exists);
         c.cwd = c.cwd.map(canonicalize_if_exists);
         c.home_dir = c.home_dir.map(canonicalize_if_exists);
+        c.xdg_config_home = c.xdg_config_home.map(canonicalize_if_exists);
         c.eval_state = Arc::new(Mutex::new(PathEvalState::default()));
         c
     }
@@ -346,8 +354,8 @@ impl MatchContext {
         self
     }
 
-    pub fn with_run_ports(mut self, ports: Vec<u16>) -> Self {
-        self.run_ports = ports;
+    pub fn with_xdg_config_home(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.xdg_config_home = Some(canonicalize_if_exists(dir.into()));
         self
     }
 
@@ -356,6 +364,31 @@ impl MatchContext {
         self
     }
 
+    pub fn with_run_listeners(
+        mut self,
+        listeners: impl IntoIterator<Item = super::local_hosts::RunListenerTarget>,
+    ) -> Self {
+        self.run_listeners = listeners.into_iter().collect();
+        self
+    }
+
+    pub fn with_resolved_host(
+        mut self,
+        host: impl AsRef<str>,
+        ips: impl IntoIterator<Item = std::net::IpAddr>,
+    ) -> Self {
+        let key = host
+            .as_ref()
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        self.resolved_hosts.insert(key, ips.into_iter().collect());
+        self
+    }
+
+    pub(crate) fn url_matches_run_listener(&self, u: &super::local_hosts::ParsedUrlTarget) -> bool {
+        self.run_listeners.iter().any(|t| t.matches_url(u))
+    }
     pub fn with_sandbox_verified(mut self, verified: bool) -> Self {
         self.sandbox_verified = verified;
         self
@@ -10844,11 +10877,15 @@ impl FormValidationHost for MatcherFormHost<'_> {
                     })
                     && self.validate_path_in_project(path, true, false)
             }),
-            ArgKind::LoopbackUrlRunPort => super::command_map::loopback_http_port(value)
-                .is_some_and(|port| self.eff_ctx.run_ports.contains(&port)),
+            ArgKind::LoopbackUrlRunPort => {
+                let parsed = super::local_hosts::parse_url_target(value);
+                !parsed.non_http_scheme && self.eff_ctx.url_matches_run_listener(&parsed)
+            }
             ArgKind::LoopbackHttpUrl => super::command_map::loopback_http_port(value).is_some(),
             ArgKind::PublicHttpUrl => super::command_map::public_http_url(value),
             ArgKind::InlineData => !value.starts_with('@'),
+            ArgKind::CurlWriteOut => super::local_hosts::curl_write_out_is_safe(value),
+            ArgKind::CurlUrlencodeData => super::local_hosts::curl_urlencode_data_is_safe(value),
             ArgKind::LocalVarName => super::normalize::assignment_is_local(value),
         }
     }
@@ -11072,7 +11109,7 @@ fn classify_bash_segment(
 
     // Analyze curl/wget once so both fact inference (Phase A) and raise-only checks (Phase B)
     // share the exact same host, method, and unclassifiable-option classification.
-    let http_analysis = match cmd0 {
+    let mut http_analysis = match cmd0 {
         "curl" => Some(super::local_hosts::analyze_curl(
             argv,
             &stripped.env_assignments,
@@ -11083,6 +11120,37 @@ fn classify_bash_segment(
         )),
         _ => None,
     };
+
+    if let Some(ref mut ha) = http_analysis {
+        if cmd0 == "curl"
+            && !ha.curl_disabled_rc
+            && super::local_hosts::curlrc_has_dangerous_directives(
+                eff_ctx.home_dir.as_deref(),
+                eff_ctx.xdg_config_home.as_deref(),
+            )
+        {
+            ha.unclassifiable = true;
+        }
+        if cmd0 == "wget"
+            && !ha.wget_no_config
+            && super::local_hosts::wgetrc_has_dangerous_directives(eff_ctx.home_dir.as_deref())
+        {
+            ha.unclassifiable = true;
+        }
+        if !eff_ctx.resolved_hosts.is_empty() {
+            for u in &mut ha.urls {
+                if u.literal_ip.is_none() && !u.host.is_empty() {
+                    if let Some(ips) = eff_ctx.resolved_hosts.get(&u.host) {
+                        let resolved = super::local_hosts::classify_resolved_ips(ips);
+                        u.host_class = u.host_class.stricter(resolved);
+                        if u.host_class != super::local_hosts::UrlHostClass::Loopback {
+                            u.canonical_loopback = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // Infer command-specific facts (never overriding caller-supplied facts) BEFORE Phase A so
     // CommandMap forms can evaluate matrix `when` predicates (`branch.merged`, `commit.pushed`,
@@ -11120,10 +11188,7 @@ fn classify_bash_segment(
                 http_event_kind = kind;
             } else if !ha.unclassifiable
                 && ha.all_canonical_loopback()
-                && ha
-                    .urls
-                    .iter()
-                    .all(|u| u.port.is_some_and(|p| eff_ctx.run_ports.contains(&p)))
+                && ha.urls.iter().all(|u| eff_ctx.url_matches_run_listener(u))
             {
                 facts.set("local.service", "run");
                 if !facts.contains_key("process.owner") {
@@ -12777,8 +12842,10 @@ fn classify_bash_segment(
         if local_service == "risky" {
             push_net_action("net.request.local.service");
         }
+        // Even the run's own dev server can return a 302 redirect to metadata or an external host,
+        // so `wget` must explicitly disable redirects (`--max-redirect=0`) on all targets.
         let wget_needs_no_redirect =
-            cmd0 == "wget" && !ha.urls.is_empty() && !is_run_server && !ha.wget_max_redirect_zero;
+            cmd0 == "wget" && !ha.urls.is_empty() && !ha.wget_max_redirect_zero;
         let has_internal_url = ha.urls.iter().any(|u| {
             matches!(
                 u.host_class,

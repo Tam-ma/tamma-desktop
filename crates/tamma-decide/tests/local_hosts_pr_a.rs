@@ -4,11 +4,12 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 
 use tamma_decide::matrix::{
     classify_call_with_map, shipped_matrix, ActionMatrix, Classification, CommandMap,
-    LevelResolver, LevelSource, MatchContext, ShippedLevels, ToolCall,
+    LevelResolver, LevelSource, MatchContext, RunListenerTarget, ShippedLevels, ToolCall,
 };
 
 fn run_ctx() -> MatchContext {
@@ -16,7 +17,10 @@ fn run_ctx() -> MatchContext {
     MatchContext::for_run(&root)
         .with_cwd(&root)
         .with_home_dir("/home/dev")
-        .with_run_ports(vec![8792])
+        .with_run_listeners([
+            RunListenerTarget::V4(Ipv4Addr::LOCALHOST, 8792),
+            RunListenerTarget::Localhost(8792),
+        ])
         .with_log_fallbacks(false)
 }
 
@@ -37,6 +41,11 @@ fn metadata_and_link_local_always_ask_at_101() {
     let ctx = run_ctx();
     for cmd in [
         "curl -s http://169.254.169.254/latest/meta-data/",
+        "curl -s http:/169.254.169.254/latest/meta-data/",
+        "curl -s http:///169.254.169.254/latest/meta-data/",
+        "curl -s https:///169.254.169.254/latest/meta-data/",
+        "curl -s http:/169.254.170.2/v2/task",
+        "curl -s http:///metadata.google.internal/computeMetadata/v1/",
         "curl -s http://169.254.170.2/v2/credentials",
         "curl -s http://169.254.1.1/",
         "curl -s http://169.254.43518/",
@@ -315,4 +324,182 @@ fn url_host_when_unknown_is_unknown() {
         .get("local.service")
         .expect("local.service fact must exist");
     assert_eq!(svc.when_unknown, "unidentified");
+}
+
+#[test]
+fn codex_review_regressions_pr_a() {
+    let ctx = run_ctx();
+
+    // 1. `curl --write-out` / `-w` `%output{...}` and `@file` must never pass at read/write tier.
+    for cmd in [
+        "curl -s -w '%output{/tmp/pwned}%{http_code}' http://127.0.0.1:8792/",
+        "curl -s --write-out='%OUTPUT{>>/tmp/pwned}ok' http://127.0.0.1:8792/",
+        "curl -s -w @/etc/passwd http://127.0.0.1:8792/",
+        "curl -s -w '%output{/tmp/pwned}' https://example.com/",
+    ] {
+        let cls = classify(&ctx, cmd);
+        assert_eq!(
+            (cls.action_id.as_str(), cls.level),
+            ("net.request.internal", 90),
+            "{cmd}"
+        );
+    }
+    // Safe inline `-w` still works at read tier (35).
+    let w_ok = classify(
+        &ctx,
+        "curl -s -w '%{http_code}' http://127.0.0.1:8792/health",
+    );
+    assert_eq!(
+        (w_ok.action_id.as_str(), w_ok.level),
+        ("net.request.local", 35)
+    );
+
+    // 2. `curl --data-urlencode` file reads (`name@file`, `@file`, `foo@bar=baz`) must not match 55.
+    for cmd in [
+        "curl --data-urlencode secret@.env http://127.0.0.1:8792/api",
+        "curl --data-urlencode @.env http://127.0.0.1:8792/api",
+        "curl --data-urlencode 'foo@bar=baz' http://127.0.0.1:8792/api",
+        "curl --data-urlencode='<secret.txt' http://127.0.0.1:8792/api",
+    ] {
+        let cls = classify(&ctx, cmd);
+        assert!(
+            cls.level >= 90,
+            "{cmd} must fail closed >= 90, got {} ({})",
+            cls.action_id,
+            cls.level
+        );
+    }
+    // Safe inline `--data-urlencode` (`=` before `@`, or no `@`) stays at 55.
+    for cmd in [
+        "curl --data-urlencode 'email=alice@example.com' http://127.0.0.1:8792/api",
+        "curl --data-urlencode '=hello world' http://127.0.0.1:8792/api",
+    ] {
+        let cls = classify(&ctx, cmd);
+        assert_eq!(
+            (cls.action_id.as_str(), cls.level),
+            ("net.request.local.write", 55),
+            "{cmd}"
+        );
+    }
+
+    // 3. `~/.curlrc` with dangerous directives fails closed unless `-q`/`--disable` is first arg.
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join(".curlrc"), "proxy = http://127.0.0.1:8080\n").unwrap();
+    let rc_ctx = MatchContext::for_run("/home/dev/project")
+        .with_cwd("/home/dev/project")
+        .with_home_dir(&home)
+        .with_run_listeners([RunListenerTarget::V4(Ipv4Addr::LOCALHOST, 8792)])
+        .with_log_fallbacks(false);
+    let rc_blocked = classify(&rc_ctx, "curl -s http://127.0.0.1:8792/health");
+    assert_eq!(
+        (rc_blocked.action_id.as_str(), rc_blocked.level),
+        ("net.request.internal", 90)
+    );
+    // `-q` NOT as first arg does NOT disable `.curlrc` in curl!
+    let rc_late_q = classify(&rc_ctx, "curl -s -q http://127.0.0.1:8792/health");
+    assert_eq!(
+        (rc_late_q.action_id.as_str(), rc_late_q.level),
+        ("net.request.internal", 90)
+    );
+    // `-q` or `--disable` as FIRST arg disables `.curlrc` -> 35.
+    let rc_disabled = classify(&rc_ctx, "curl -q -s http://127.0.0.1:8792/health");
+    assert_eq!(
+        (rc_disabled.action_id.as_str(), rc_disabled.level),
+        ("net.request.local", 35)
+    );
+
+    // 4. Public DNS names stay raised to 85 by NETWORK_REACH, and decision-time resolved IPs
+    //    upgrade metadata -> 101 and loopback/LAN -> 90.
+    let pub_cls = classify(&ctx, "curl -s https://example.com/");
+    assert_eq!(
+        (pub_cls.action_id.as_str(), pub_cls.level),
+        ("web.fetch", 85)
+    );
+
+    let meta_dns = ctx.clone().with_resolved_host(
+        "evil.example.com",
+        [IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))],
+    );
+    let cls_meta = classify(&meta_dns, "curl -s https://evil.example.com/");
+    assert_eq!(
+        (cls_meta.action_id.as_str(), cls_meta.level),
+        ("net.request.metadata", 101)
+    );
+
+    let lan_dns = ctx
+        .clone()
+        .with_resolved_host("evil.example.com", [IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))]);
+    let cls_lan = classify(&lan_dns, "curl -s https://evil.example.com/");
+    assert_eq!(
+        (cls_lan.action_id.as_str(), cls_lan.level),
+        ("net.request.internal", 90)
+    );
+
+    let lo_dns = ctx
+        .clone()
+        .with_resolved_host("evil.example.com", [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+    let cls_lo = classify(&lo_dns, "curl -s https://evil.example.com/");
+    assert_eq!(
+        (cls_lo.action_id.as_str(), cls_lo.level),
+        ("net.request.internal", 90)
+    );
+
+    // 5. Run ownership matches exact `(address / family, port)` — never port alone!
+    let v4_only_ctx = MatchContext::for_run("/home/dev/project")
+        .with_cwd("/home/dev/project")
+        .with_home_dir("/home/dev")
+        .with_run_listeners([RunListenerTarget::V4(Ipv4Addr::LOCALHOST, 3000)])
+        .with_log_fallbacks(false);
+    let hit_v4 = classify(&v4_only_ctx, "curl -s http://127.0.0.1:3000/");
+    assert_eq!(
+        (hit_v4.action_id.as_str(), hit_v4.level),
+        ("net.request.local", 35)
+    );
+    // `[::1]:3000`, `127.0.0.2:3000`, and `localhost:3000` must NOT be credited as run-owned!
+    for cmd in [
+        "curl -s 'http://[::1]:3000/'",
+        "curl -s http://127.0.0.2:3000/",
+        "curl -s http://localhost:3000/",
+    ] {
+        let cls = classify(&v4_only_ctx, cmd);
+        assert_eq!(
+            (cls.action_id.as_str(), cls.level),
+            ("net.request.internal", 90),
+            "{cmd} must not inherit 127.0.0.1:3000 ownership"
+        );
+    }
+    let v6_ctx = MatchContext::for_run("/home/dev/project")
+        .with_cwd("/home/dev/project")
+        .with_home_dir("/home/dev")
+        .with_run_listeners([RunListenerTarget::V6(Ipv6Addr::LOCALHOST, 3000)])
+        .with_log_fallbacks(false);
+    let hit_v6 = classify(&v6_ctx, "curl -s 'http://[::1]:3000/'");
+    assert_eq!(
+        (hit_v6.action_id.as_str(), hit_v6.level),
+        ("net.request.local", 35)
+    );
+
+    // 6. Odd-slash loopback URLs (`http:///127.0.0.1:8792/`) are not lowered to 35.
+    let odd_lo = classify(&ctx, "curl -s http:///127.0.0.1:8792/");
+    assert_eq!(
+        (odd_lo.action_id.as_str(), odd_lo.level),
+        ("net.request.internal", 90)
+    );
+
+    // 7. `wget -i`/`--input-file` and run-server redirect guard (wget without `--max-redirect=0`).
+    for cmd in [
+        "wget -i urls.txt",
+        "wget --input-file=urls.txt",
+        "wget --max-redirect=0 -i urls.txt",
+        "wget http://127.0.0.1:8792/health",
+    ] {
+        let cls = classify(&ctx, cmd);
+        assert_eq!(
+            (cls.action_id.as_str(), cls.level),
+            ("net.request.internal", 90),
+            "{cmd}"
+        );
+    }
 }

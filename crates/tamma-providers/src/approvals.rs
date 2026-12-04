@@ -725,12 +725,12 @@ impl ReadPolicy {
                 if let Some(svc) = insp.local_service {
                     ctx = ctx.with_fact("local.service", svc.as_fact_str());
                 }
-                if !insp.run_owned_ports.is_empty() {
-                    ctx = ctx.with_run_ports(insp.run_owned_ports);
+                if !insp.run_owned_targets.is_empty() {
+                    ctx = ctx.with_run_listeners(insp.run_owned_targets);
                 }
                 ctx = ctx.with_net_target(insp.net_target);
             } else if crate::run_ports::mentions_loopback(command) {
-                ctx = ctx.with_run_ports(crate::run_ports::listening_for_anchor(
+                ctx = ctx.with_run_listeners(crate::run_ports::listening_targets_for_anchor(
                     root,
                     scratch.as_deref(),
                     self.agent_anchor,
