@@ -888,6 +888,7 @@ export const en = {
   "tammaAi.signOut": "Sign out",
   "tammaAi.requestLength": "Shorten your request to 4,256 characters or fewer for Tamma AI.",
   "tammaAi.revoke": "Unlink this computer",
+  "tammaAi.borrowed": "This app is using another computer's Tamma AI sign-in, so it can't sign in, sign out, unlink or disconnect GitHub.",
   "tammaAi.conn.expired": "Your sign-in expired. Sign in again.",
   "tammaAi.conn.linkFailed": "Signed in. This computer couldn't be linked.",
   "tammaAi.conn.linkedLocal": "Linked. Tamma AI is off, so planning happens on this computer.",

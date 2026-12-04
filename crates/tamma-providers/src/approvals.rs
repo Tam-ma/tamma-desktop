@@ -2,8 +2,9 @@
 use crate::driver::{ApprovalDecision, ApprovalRequest};
 use crate::project_checks::{CheckChange, ProjectChecks, Verdict};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
+
 use std::sync::Arc;
 use tamma_decide::{
     decision::{
@@ -71,6 +72,15 @@ pub struct ReadPolicy {
     /// level, 85: the owner's decision for dial 75. Only Tamma sets it; never the project.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sandbox_verified: bool,
+    /// Folders the turn may read but never write, besides its root: the run's own evidence
+    /// folder under Tamma's data home (the checks Tamma ran, the run's reports). A folder that
+    /// holds the turn's root is ignored.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_roots: Vec<PathBuf>,
+    /// Commits `git diff`, `git log` and `git show` may name besides `HEAD`: the run's base
+    /// and the change under review, as full ids (a short id could be a ref someone made).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revisions: Vec<String>,
 }
 
 impl ReadPolicy {
@@ -167,7 +177,23 @@ impl ReadPolicy {
                     }
                     _ => raw_path.to_owned(),
                 };
-                let cls = classify_call(matrix, &match_ctx, &ToolCall::Read { path: resolved_arg });
+                // A read inside one of the run's read roots is the run's own (like its scratch
+                // folder); anything else keeps the project and outside levels.
+                let read_root = canonical_root.as_ref().and_then(|r| {
+                    self.readable_roots(r)
+                        .into_iter()
+                        .find(|rr| Path::new(&resolved_arg).starts_with(rr))
+                });
+                let cls = match read_root {
+                    Some(rr) => classify_call(
+                        matrix,
+                        &match_ctx.clone().with_scratch_root(rr),
+                        &ToolCall::Read { path: resolved_arg },
+                    ),
+                    None => {
+                        classify_call(matrix, &match_ctx, &ToolCall::Read { path: resolved_arg })
+                    }
+                };
                 let mut abs = AbstractContext::from_classification(&cls);
                 // Outside-project reads (90) and toolchain reads (20) are governed by their
                 // own v2 levels (Decision 13 & v2-3), while missing root still fails closed.
@@ -179,6 +205,30 @@ impl ReadPolicy {
                     ActionEntry::known(&cls.action_id, &cls.about, cls.level)
                         .with_out_of_scope(out_of_scope),
                     abs,
+                )
+            }
+            // A search in scope reads its folder: the same levels as a read there. Out of
+            // scope it stays an unknown tool (a person decides).
+            "Grep" | "Glob" if self.scope_kind(root, req) == ScopeKind::ReadOnly => {
+                let from = req.input["path"].as_str().unwrap_or(".");
+                let dir = validated_cwd
+                    .as_ref()
+                    .and_then(|cwd| tamma_core::paths::canonicalize(cwd.join(from)).ok())
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let read_root = canonical_root.as_ref().and_then(|r| {
+                    self.readable_roots(r)
+                        .into_iter()
+                        .find(|rr| Path::new(&dir).starts_with(rr))
+                });
+                let ctx = match read_root {
+                    Some(rr) => match_ctx.clone().with_scratch_root(rr),
+                    None => match_ctx.clone(),
+                };
+                let cls = classify_call(matrix, &ctx, &ToolCall::Read { path: dir });
+                (
+                    ActionEntry::known(&cls.action_id, &cls.about, cls.level),
+                    AbstractContext::from_classification(&cls),
                 )
             }
             "Edit" | "Write" | "MultiEdit" => {
@@ -242,11 +292,10 @@ impl ReadPolicy {
             }
             "Bash" | "shell" => {
                 let command = req.input["command"].as_str().unwrap_or("");
-                let shell_ctx = match (&canonical_root, &validated_cwd) {
-                    (Some(r), Some(cwd)) => self.shell_context(r, cwd, command),
-                    _ => match_ctx.clone(),
+                let (cls, foreign_revision) = match (&canonical_root, &validated_cwd) {
+                    (Some(r), Some(cwd)) => self.shell_decision(r, cwd, command, posix_shell(req)),
+                    _ => (self.classify_shell(&match_ctx, command), false),
                 };
-                let cls = self.classify_shell(&shell_ctx, command);
                 shape_parts = cls.part_decisions.clone();
                 let mut abs = AbstractContext::from_classification(&cls);
                 // A read-only turn runs a shell part that changes or runs something in the
@@ -254,6 +303,7 @@ impl ReadPolicy {
                 let out_of_scope = canonical_root.is_none()
                     || validated_cwd.is_none()
                     || !posix_shell(req)
+                    || foreign_revision
                     || (!self.worktree_edits && !shell_reads_only(&cls));
                 if out_of_scope {
                     abs.traits.insert(ActionTrait::OutOfScope);
@@ -340,7 +390,7 @@ impl ReadPolicy {
             })
             .flatten();
         // 5i: the environment access floor rides next to the action and only ever raises it.
-        let floor = crate::env_access::floor_entry(root, req);
+        let floor = crate::env_access::floor_entry(root, req, &self.floor_roots(root, req));
         let outside = self.outside_project(root, req);
         let effective_level = entry.level.map_or(ALWAYS_HUMAN, |level| {
             level
@@ -396,7 +446,7 @@ impl ReadPolicy {
 
     /// True when the environment access floor denies this request: no person may allow it.
     pub fn env_denied(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
-        crate::env_access::denied(root, req)
+        crate::env_access::denied(root, req, &self.floor_roots(root, req))
     }
 
     /// The refused entry when a project's Tamma aims a write outside its own project.
@@ -427,6 +477,15 @@ impl ReadPolicy {
         }
         let decision_req = self.classify_decision("", "", root, req);
         !decision_req.action.primary.force_human
+    }
+
+    /// True when the environment floor puts this request before a person at this policy's
+    /// dial, or refuses it: Tamma's data, paths Tamma can't resolve, a guarded environment.
+    /// A step with no person to ask (a Tamma AI step) leaves such a request out.
+    pub fn floor_holds(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
+        crate::env_access::floor_entry(root, req, &self.floor_roots(root, req)).is_some_and(|f| {
+            f.refused || f.is_always_human() || f.level.is_none_or(|level| level > self.dial)
+        })
     }
 
     /// Path and command bounds, independent of the human or policy granting approval.
@@ -482,10 +541,33 @@ impl ReadPolicy {
                 }
             }
             "Read" => {
+                let roots = self.readable_roots(&root);
                 if req.input["file_path"]
                     .as_str()
-                    .is_some_and(|s| contained(&root, &cwd, s))
+                    .is_some_and(|s| readable(&root, &roots, &cwd, s))
                 {
+                    ScopeKind::ReadOnly
+                } else {
+                    ScopeKind::OutOfScope
+                }
+            }
+            // A search from a readable folder, with a pattern that stays under it.
+            "Grep" | "Glob" => {
+                let roots = self.readable_roots(&root);
+                let from = match &req.input["path"] {
+                    serde_json::Value::Null => true,
+                    v => v.as_str().is_some_and(|s| readable(&root, &roots, &cwd, s)),
+                };
+                let key = if req.tool_name == "Glob" {
+                    "pattern"
+                } else {
+                    "glob"
+                };
+                let pattern = match &req.input[key] {
+                    serde_json::Value::Null => true,
+                    v => v.as_str().is_some_and(relative_glob),
+                };
+                if from && pattern {
                     ScopeKind::ReadOnly
                 } else {
                     ScopeKind::OutOfScope
@@ -502,8 +584,8 @@ impl ReadPolicy {
                 {
                     return ScopeKind::OutOfScope;
                 }
-                let cls = self.classify_shell(&self.shell_context(&root, &cwd, command), command);
-                if !shell_stays_in_folder(&cls) {
+                let (cls, foreign_revision) = self.shell_decision(&root, &cwd, command, true);
+                if foreign_revision || !shell_stays_in_folder(&cls) {
                     ScopeKind::OutOfScope
                 } else if shell_reads_only(&cls) {
                     ScopeKind::ReadOnly
@@ -608,6 +690,196 @@ impl ReadPolicy {
         )
     }
 
+    /// #315's read check (main's shell scope before #320): plain read commands with paths in
+    /// the root or the run's read roots, and git reads of the run's own commits. Used only for
+    /// what it adds over the v2 matcher: the evidence folder and the run's revisions.
+    fn legacy_reads(
+        &self,
+        root: &Path,
+        cwd: &Path,
+        command: &str,
+        posix: bool,
+        roots: &[PathBuf],
+        revisions: &[String],
+    ) -> bool {
+        let Some(list) = command_list(command, posix) else {
+            return false;
+        };
+        let extra = Readable::new(roots, revisions);
+        let compound = list.len() > 1;
+        // Keep the possible directories for each exit status separately. A failed
+        // cd leaves cwd unchanged, and a skipped pipeline preserves its status.
+        let mut success = BTreeSet::from([cwd.to_owned()]);
+        let mut failure = BTreeSet::new();
+        let mut used_configured = false;
+        for (condition, stages) in list {
+            let active = match condition {
+                Condition::Always => {
+                    success.append(&mut failure);
+                    std::mem::take(&mut success)
+                }
+                Condition::OnSuccess => std::mem::take(&mut success),
+                Condition::OnFailure => std::mem::take(&mut failure),
+            };
+            let piped = stages.len() > 1;
+            let mut destinations = None;
+            for (stage, segment) in stages.into_iter().enumerate() {
+                let plain = segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b" ./_-'\"".contains(&b));
+                // A POSIX shell keeps quoted text literal (`command_list` already left out
+                // what still expands there); any other shell gets only plain words.
+                if !plain && !posix {
+                    return false;
+                }
+                let Some(argv) = shlex::split(segment) else {
+                    return false;
+                };
+                let words = argv.iter().map(String::as_str).collect::<Vec<_>>();
+                if let ["cd", path] = words.as_slice() {
+                    if !posix || !compound || piped || path.is_empty() || path.starts_with('-') {
+                        return false;
+                    }
+                    let dirs: Option<BTreeSet<_>> = active
+                        .iter()
+                        .map(|dir| scoped_path(root, dir, path).filter(|p| p.is_dir()))
+                        .collect();
+                    let Some(dirs) = dirs else {
+                        return false;
+                    };
+                    destinations = Some(dirs);
+                    continue;
+                }
+                // A confirmed command may sit in a list or lead a pipeline: every other part is
+                // checked on its own, and the only redirects kept go to the terminal or null. It
+                // must run in the project root and read nothing piped into it. A pinned project
+                // check counts only while everything it runs is as pinned, even when its argv
+                // was confirmed (#244).
+                let configured = plain
+                    && stage == 0
+                    && active.iter().all(|dir| dir == root)
+                    && Self::configured_command(root, &words)
+                    && match self.pinned_check(root, &argv) {
+                        // A pinned check runs only as pinned: changed, it asks even when a
+                        // person confirmed its argv.
+                        Some(false) => false,
+                        Some(true) => {
+                            self.declared_checks
+                                || self.commands.iter().any(|c| same_command(c, &argv))
+                        }
+                        None => self.commands.iter().any(|c| same_command(c, &argv)),
+                    };
+                if configured {
+                    used_configured = true;
+                } else if !(posix && piped && pipeline_filter(&words))
+                    && !active
+                        .iter()
+                        .all(|dir| read_command(&words, root, dir, &extra))
+                {
+                    return false;
+                }
+            }
+            failure.extend(active.iter().cloned());
+            success.extend(destinations.unwrap_or(active));
+            // Bound filesystem work on long lists with branching cd commands.
+            if success.len() + failure.len() > 64 {
+                return false;
+            }
+        }
+        // Only plain reads count: a confirmed command is the v2 matcher's to judge.
+        !used_configured
+    }
+
+    /// How a shell command in the run is judged: the v2 classification, with #315's rules.
+    ///
+    /// - A plain read #315's check allows (main's read scope: the worktree, the run's evidence
+    ///   folder, its own commits), with programs the map knows, is `fs.read`.
+    /// - The `bool` is true when the command is out of scope: a `git diff`, `log` or `show`
+    ///   naming a commit #315's check does not allow; git that would start a program its
+    ///   config names; a word with an unquoted `\` before a letter or digit, which Git Bash
+    ///   and Windows read as different paths.
+    fn shell_decision(
+        &self,
+        root: &Path,
+        cwd: &Path,
+        command: &str,
+        posix: bool,
+    ) -> (Classification, bool) {
+        let ctx = self.shell_context(root, cwd, command);
+        let roots = self.readable_roots(root);
+        let cls = self.classify_shell(&ctx, command);
+        // Only programs the map knows: one it leaves out (`jq`) stays ACTION.MISSING.
+        if !cls.action_missing()
+            && self.legacy_reads(root, cwd, command, posix, &roots, &self.revisions)
+        {
+            let cls = classify_call(
+                shipped_matrix(),
+                &ctx,
+                &ToolCall::ActionId {
+                    id: "fs.read".into(),
+                },
+            );
+            return (cls, false);
+        }
+        let out = ambiguous_backslash(command) || self.git_out_of_scope(root, cwd, command, &roots);
+        (cls, out)
+    }
+
+    /// #315's git rules on the v2 path. Each git part is out of scope when git's config here
+    /// names a program it would start (a filter an attributes file uses, an fsmonitor hook),
+    /// or, for a part that diffs (`diff`, `log`, `show`, `blame`, `grep`, ...), an external
+    /// diff or text conversion program it does not turn off with `--no-ext-diff
+    /// --no-textconv`. A `git diff`, `log` or `show` naming a commit other than `HEAD` needs
+    /// #315's check: the run's own commits as full ids, with both flags.
+    fn git_out_of_scope(&self, root: &Path, cwd: &Path, command: &str, roots: &[PathBuf]) -> bool {
+        let Some(argvs) = shell_part_argvs(command) else {
+            return false;
+        };
+        let extra = Readable::new(roots, &self.revisions);
+        argvs.iter().any(|argv| {
+            let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let Some(at) = words
+                .iter()
+                .position(|w| *w == "git" || w.ends_with("/git"))
+            else {
+                return false;
+            };
+            let programs = extra.git_programs(cwd);
+            if programs.other {
+                return true;
+            }
+            let mut rest = words[at + 1..].iter().skip_while(|w| w.starts_with('-'));
+            let Some(&sub) = rest.next() else {
+                return false;
+            };
+            let args: Vec<&str> = rest.copied().collect();
+            let diffs = matches!(
+                sub,
+                "diff"
+                    | "log"
+                    | "show"
+                    | "blame"
+                    | "annotate"
+                    | "grep"
+                    | "whatchanged"
+                    | "format-patch"
+                    | "stash"
+                    | "range-diff"
+                    | "reflog"
+                    | "difftool"
+            );
+            let off = ["--no-ext-diff", "--no-textconv"]
+                .iter()
+                .all(|f| args.contains(f));
+            if diffs && programs.diff && !off {
+                return true;
+            }
+            matches!(sub, "diff" | "log" | "show")
+                && names_revision(&args, cwd)
+                && !extra.git_read(sub, &args, root, cwd)
+        })
+    }
+
     /// `Some(true)` when `argv` is a pinned project check whose script, hooks and files are
     /// all as pinned; `Some(false)` when it is one but something changed; `None` otherwise.
     fn pinned_check(&self, root: &Path, argv: &[String]) -> Option<bool> {
@@ -651,6 +923,47 @@ impl ReadPolicy {
         }
         review.confirmed = confirmable.then_some(pin);
         Some(review)
+    }
+
+    /// The read roots a turn may use: real folders with no link anywhere in their path, that
+    /// do not hold the turn's root, and that hold only plain files (each with one name) and
+    /// folders. A root with anything else in it (a link, a second name for some other file,
+    /// a device) is left out whole, so nothing reached through it is read.
+    ///
+    /// Each root comes back in the canonical spelling every other path here is compared in.
+    /// On Windows a root may be given in the `\\?\C:\…` form `std::fs::canonicalize` returns;
+    /// it is the same folder as `C:\…`, so both spellings are kept as that one folder. Any
+    /// other difference from the canonical path (a link, `..`, a short name) drops the root.
+    fn readable_roots(&self, root: &Path) -> Vec<PathBuf> {
+        self.read_roots
+            .iter()
+            .filter(|r| r.is_absolute())
+            .filter_map(|r| {
+                let real = tamma_core::paths::canonicalize(r).ok()?;
+                (real == tamma_core::paths::simplified(r)).then_some(real)
+            })
+            .filter(|r| clean_tree(r) && !root.starts_with(r))
+            .collect()
+    }
+
+    /// The read roots the state-root floor lets a request name: for a tool that only reads,
+    /// or a command already scoped as read-only (which names nothing outside the turn's root
+    /// and these). The same roots, checked the same way, as the read scope uses.
+    fn floor_roots(&self, root: Option<&Path>, req: &ApprovalRequest) -> Vec<PathBuf> {
+        if self.read_roots.is_empty() {
+            return Vec::new();
+        }
+        let Some(canonical) = root.and_then(|p| tamma_core::paths::canonicalize(p).ok()) else {
+            return Vec::new();
+        };
+        let read_tool = crate::env_access::READ_TOOLS
+            .contains(&req.tool_name.to_ascii_lowercase().as_str())
+            && crate::env_access::command_of(req).is_none();
+        if read_tool || self.scope_kind(root, req) == ScopeKind::ReadOnly {
+            self.readable_roots(&canonical)
+        } else {
+            Vec::new()
+        }
     }
 
     fn configured_command(root: &Path, words: &[&str]) -> bool {
@@ -1213,6 +1526,164 @@ fn literal_byte(b: u8) -> bool {
     b >= 0x20 && b != 0x7f
 }
 
+/// True when `argv` runs the confirmed command. `npm test`, `pnpm test` and `yarn test` run
+/// the same package script as their `run test` spelling, so either matches the other.
+fn same_command(confirmed: &[String], argv: &[String]) -> bool {
+    fn script(argv: &[String]) -> Vec<&str> {
+        let mut words: Vec<&str> = argv.iter().map(String::as_str).collect();
+        if let [pm @ ("npm" | "pnpm" | "yarn"), "test", ..] = words.as_slice() {
+            let pm = *pm;
+            words.splice(0..2, [pm, "run", "test"]);
+        }
+        words
+    }
+    confirmed == argv || script(confirmed) == script(argv)
+}
+
+/// True when a word has an unquoted `\` before a letter, digit or `?`: Git Bash drops it
+/// (`C:\x` is `C:x`) while Windows reads a path, so Tamma can't tell which file it names.
+/// Quoted text and comments are skipped; a heredoc body is not, so one with such a `\` asks.
+fn ambiguous_backslash(command: &str) -> bool {
+    let b = command.as_bytes();
+    let (mut single, mut double) = (false, false);
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if single {
+            single = c != b'\'';
+        } else if c == b'\\' {
+            if !double
+                && b.get(i + 1)
+                    .is_some_and(|n| n.is_ascii_alphanumeric() || *n == b'?')
+            {
+                return true;
+            }
+            i += 1;
+        } else if c == b'"' {
+            double = !double;
+        } else if c == b'\'' && !double {
+            single = true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Options of `git diff`, `log` and `show` whose value may be the next word.
+const GIT_VALUE_OPTIONS: &[&str] = &[
+    "-n",
+    "--max-count",
+    "--author",
+    "--committer",
+    "--since",
+    "--until",
+    "--after",
+    "--before",
+    "--date",
+    "--grep",
+    "--skip",
+    "-L",
+    "-G",
+    "-S",
+    "-O",
+    "--format",
+    "--pretty",
+];
+
+/// True when a word before `--` may name a commit: not an option or its value, not `HEAD`,
+/// not an existing path from `cwd`.
+fn names_revision(args: &[&str], cwd: &Path) -> bool {
+    let mut words = args.iter();
+    while let Some(&w) = words.next() {
+        if w == "--" {
+            return false;
+        }
+        if w.starts_with('-') {
+            if GIT_VALUE_OPTIONS.contains(&w) {
+                words.next();
+            }
+            continue;
+        }
+        if w != "HEAD" && !cwd.join(w).exists() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Stdin filters have their own positive argv grammars. In particular, uniq's
+/// second operand and several sort options can name an output file.
+fn pipeline_filter(words: &[&str]) -> bool {
+    match words {
+        ["head" | "tail", count] => count.strip_prefix('-').is_some_and(decimal),
+        ["head" | "tail", "-n", count] => decimal(count),
+        // One pattern and no file: grep reads only its input. No `-r`, which searches the
+        // working directory when it has no file, and no `-f`, which reads a file.
+        ["grep", rest @ ..] => match rest.split_last() {
+            Some((pattern, flags)) => {
+                !pattern.starts_with('-')
+                    && grep_options(flags, |f| grep_flags(f, "EFvicnwoxhHs")) == flags.len()
+            }
+            None => false,
+        },
+        ["wc", flags @ ..] => flags
+            .iter()
+            .all(|f| matches!(*f, "-l" | "-w" | "-c" | "-m")),
+        ["sort", flags @ ..] => flags.iter().all(|f| matches!(*f, "-n" | "-r" | "-u")),
+        ["uniq", flags @ ..] => flags.iter().all(|f| matches!(*f, "-c" | "-d" | "-u")),
+        ["cut", "-f" | "-c", n] => decimal(n),
+        ["tr", from, to] => [from, to]
+            .iter()
+            .all(|s| !s.is_empty() && !s.starts_with('-')),
+        ["sed", "-n", address] => address.strip_suffix('p').is_some_and(decimal),
+        ["awk", script] => script
+            .strip_prefix("{print $")
+            .and_then(|s| s.strip_suffix('}'))
+            .is_some_and(decimal),
+        ["jq", filter] => filter
+            .strip_prefix('.')
+            .is_some_and(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')),
+        _ => false,
+    }
+}
+
+/// How many leading words of `args` are grep options: words `flag` accepts, and the context
+/// options `-A N`, `-B N`, `-C N` (also `-A3`), which only print more lines of what matched.
+fn grep_options(args: &[&str], flag: impl Fn(&str) -> bool) -> usize {
+    let mut i = 0;
+    while let Some(word) = args.get(i) {
+        if flag(word) {
+            i += 1;
+        } else if matches!(*word, "-A" | "-B" | "-C")
+            && args.get(i + 1).is_some_and(|n| context_lines(n))
+        {
+            i += 2;
+        } else if ["-A", "-B", "-C"]
+            .iter()
+            .any(|p| word.strip_prefix(p).is_some_and(context_lines))
+        {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// One short grep option word, such as `-n` or `-rnE`, made only of `allowed` letters.
+fn grep_flags(word: &str, allowed: &str) -> bool {
+    word.strip_prefix('-')
+        .is_some_and(|letters| !letters.is_empty() && letters.chars().all(|c| allowed.contains(c)))
+}
+
+fn decimal(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A grep context count: a plain decimal of at most 999 lines.
+fn context_lines(s: &str) -> bool {
+    (1..=3).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+}
 /// Walk from the canonical root so missing leaves can be created safely. Reject
 /// symlinks, including dangling ones, before treating any component as new.
 fn writable(root: &Path, cwd: &Path, arg: &str) -> bool {
@@ -1253,6 +1724,364 @@ fn contained(root: &Path, cwd: &Path, arg: &str) -> bool {
     scoped_path(root, cwd, arg).is_some()
 }
 
+/// Inside the turn's root or one of its (canonical) read roots.
+fn readable(root: &Path, roots: &[PathBuf], cwd: &Path, arg: &str) -> bool {
+    contained(root, cwd, arg) || roots.iter().any(|r| scoped_path(r, cwd, arg).is_some())
+}
+
+/// A search pattern that stays under the folder it starts from: relative, with no `..` part
+/// and no drive or home spelling.
+fn relative_glob(pattern: &str) -> bool {
+    !pattern.is_empty()
+        && !pattern.starts_with(['/', '\\', '~', '$', '%'])
+        && !pattern.contains(':')
+        && !pattern.split(['/', '\\']).any(|part| part == "..")
+}
+
+/// True when `dir` is a real folder (not a link) holding only real folders and plain files
+/// with a single name each, at most 1024 entries in all.
+fn clean_tree(dir: &Path) -> bool {
+    let mut stack = vec![dir.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(at) = stack.pop() {
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if m.file_type().is_dir() => {}
+            _ => return false,
+        }
+        let Ok(entries) = std::fs::read_dir(&at) else {
+            return false;
+        };
+        for entry in entries {
+            seen += 1;
+            let Ok(entry) = entry else { return false };
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                return false;
+            };
+            let kind = meta.file_type();
+            if seen > 1024 || kind.is_symlink() {
+                return false;
+            }
+            if kind.is_dir() {
+                stack.push(entry.path());
+            } else if !kind.is_file() || !single_name(&meta) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+fn single_name(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.nlink() == 1
+}
+
+#[cfg(not(unix))]
+fn single_name(_meta: &std::fs::Metadata) -> bool {
+    true
+}
+
+/// The display options a plain `git status`, `diff`, `log` or `show` may carry.
+const PLAIN_GIT_FLAGS: &[&str] = &[
+    "--short",
+    "--stat",
+    "--oneline",
+    "--name-only",
+    "--porcelain",
+    "--cached",
+    "--staged",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--",
+];
+
+/// `git diff`, `log` or `show` with no revision but `HEAD`: display options, and paths inside
+/// the root that cannot be read as a revision (no `^`, `~`, `:`, `@`, `{` or `..`).
+fn plain_git(sub: &str, args: &[&str], root: &Path, cwd: &Path) -> bool {
+    // `git log -n N`: the count is not a path.
+    let mut rest: Vec<&str> = Vec::new();
+    let mut words = args.iter();
+    while let Some(&a) = words.next() {
+        if sub == "log" && a == "-n" {
+            match words.next() {
+                Some(n) if n.parse::<u32>().is_ok() => continue,
+                _ => return false,
+            }
+        }
+        rest.push(a);
+    }
+    match rest.as_slice() {
+        ["HEAD"] => true,
+        _ => rest.iter().all(|a| {
+            PLAIN_GIT_FLAGS.contains(a)
+                || (!a.starts_with('-')
+                    && !a.contains(['^', '~', ':', '@', '{'])
+                    && !a.contains("..")
+                    && contained(root, cwd, a))
+        }),
+    }
+}
+
+/// Programs git may start in a folder, from the config and environment it reads there.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct GitPrograms {
+    /// An external diff or text conversion program (`GIT_EXTERNAL_DIFF`, `diff.external`,
+    /// `diff.<driver>.command`, `diff.<driver>.textconv`). `--no-ext-diff --no-textconv`
+    /// turn these off.
+    diff: bool,
+    /// One those flags don't turn off: a clean filter (`filter.<name>.clean` or `.process`,
+    /// other than Git LFS's own) that an attributes file names, or an fsmonitor hook
+    /// (`core.fsmonitor` naming a program rather than `true` or `false`).
+    ///
+    /// Pagers don't count: Tamma starts every agent with `GIT_PAGER=cat`
+    /// ([`crate::launch_env::AGENT_GIT_PAGER`]), which wins over git's pager settings.
+    other: bool,
+}
+
+/// Runs git in `cwd` with Tamma's environment; its output when it exits with one of `codes`.
+fn git_output(cwd: &Path, args: &[&str], codes: &[i32]) -> Option<(i32, Vec<u8>)> {
+    let env: Vec<(String, String)> = std::env::vars().collect();
+    let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+    let mut cmd = crate::detect::build_command_no_window("git", &args, &env);
+    cmd.current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let out = cmd.output().ok()?;
+    let code = out.status.code()?;
+    codes.contains(&code).then_some((code, out.stdout))
+}
+
+/// The programs git would start in `cwd`. When git can't tell, both kinds count.
+fn git_programs(cwd: &Path) -> GitPrograms {
+    let unknown = GitPrograms {
+        diff: true,
+        other: true,
+    };
+    let mut found = GitPrograms {
+        diff: std::env::var_os("GIT_EXTERNAL_DIFF").is_some(),
+        other: false,
+    };
+    let Some((code, stdout)) = git_output(
+        cwd,
+        &[
+            "config",
+            "--includes",
+            "--null",
+            "--get-regexp",
+            r"^(diff|filter)\.|^core\.fsmonitor$",
+        ],
+        &[0, 1],
+    ) else {
+        return unknown;
+    };
+    if code == 1 {
+        // None of these settings.
+        return found;
+    }
+    let mut filters = Vec::new();
+    // Each entry is `key\nvalue\0` (or `key\0` with no value): a name can't hide behind a
+    // blank. Git gives the section and the name in lower case, a driver's name as written.
+    for entry in stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let Ok(entry) = std::str::from_utf8(entry) else {
+            return unknown;
+        };
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+        if key.starts_with("diff.") {
+            found.diff |=
+                key == "diff.external" || key.ends_with(".command") || key.ends_with(".textconv");
+        } else if let Some(rest) = key.strip_prefix("filter.") {
+            let lfs = matches!(
+                value.trim(),
+                "git-lfs clean -- %f" | "git-lfs filter-process"
+            );
+            let name = rest
+                .strip_suffix(".clean")
+                .or_else(|| rest.strip_suffix(".process"));
+            if let (Some(name), false) = (name, lfs) {
+                filters.push(name.to_owned());
+            }
+        } else if key == "core.fsmonitor" {
+            // `true` and `false` are git's own daemon, or none; anything else is a hook.
+            found.other |= !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "" | "true" | "false" | "yes" | "no" | "on" | "off" | "1" | "0"
+            );
+        }
+    }
+    if !filters.is_empty() && filters_named(cwd, &filters) != Some(false) {
+        found.other = true;
+    }
+    found
+}
+
+/// Most entries walked looking for `.gitattributes` files.
+const MAX_ATTRIBUTE_WALK: usize = 50_000;
+
+/// Whether any attributes git reads in `cwd` names one of `filters` (`filter=<name>`, also in
+/// a macro): the `.gitattributes` files of the work tree, the repository's
+/// `info/attributes`, and the global and system files. `None` when Tamma can't tell.
+fn filters_named(cwd: &Path, filters: &[String]) -> Option<bool> {
+    let names = |text: &str| {
+        text.split_whitespace().any(|w| {
+            w.strip_prefix("filter=")
+                .is_some_and(|n| filters.iter().any(|f| f == n))
+        })
+    };
+    let read = |p: &Path| match std::fs::read(p) {
+        Ok(bytes) => Some(names(&String::from_utf8_lossy(&bytes))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    };
+    let line = |args: &[&str]| -> Option<Option<PathBuf>> {
+        let (code, out) = git_output(cwd, args, &[0, 1])?;
+        let text = String::from_utf8_lossy(&out).trim().to_owned();
+        Some((code == 0 && !text.is_empty()).then(|| PathBuf::from(text)))
+    };
+    let mut files: Vec<PathBuf> = Vec::new();
+    // The repository's own, and the global and system files (git 2.42 or later names them).
+    if let Some(Some(info)) = line(&[
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "info/attributes",
+    ]) {
+        files.push(info);
+    }
+    files.extend(line(&["var", "GIT_ATTR_GLOBAL"])?);
+    if std::env::var_os("GIT_ATTR_NOSYSTEM").is_none() {
+        files.extend(line(&["var", "GIT_ATTR_SYSTEM"])?);
+    }
+    // `core.attributesFile` from any config, besides the default global place.
+    if let Some(Some(custom)) = line(&[
+        "config",
+        "--includes",
+        "--path",
+        "--get",
+        "core.attributesFile",
+    ]) {
+        files.push(custom);
+    }
+    for f in &files {
+        if read(f)? {
+            return Some(true);
+        }
+    }
+    // Every `.gitattributes` in the work tree (links not followed, `.git` skipped).
+    let Some(Some(top)) = line(&["rev-parse", "--show-toplevel"]) else {
+        return Some(false);
+    };
+    let mut stack = vec![top];
+    let mut seen = 0;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return None;
+        };
+        for entry in entries {
+            seen += 1;
+            if seen > MAX_ATTRIBUTE_WALK {
+                return None;
+            }
+            let entry = entry.ok()?;
+            let kind = entry.file_type().ok()?;
+            let name = entry.file_name();
+            if kind.is_dir() && name != ".git" {
+                stack.push(entry.path());
+            } else if kind.is_file() && name == ".gitattributes" && read(&entry.path())? {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
+}
+
+/// What a read-only command may name besides paths inside the turn's root.
+struct Readable<'a> {
+    /// Canonical read roots.
+    roots: &'a [PathBuf],
+    revisions: &'a [String],
+    /// The programs git may start, per folder, read once per check.
+    git: std::cell::RefCell<BTreeMap<PathBuf, GitPrograms>>,
+}
+
+impl<'a> Readable<'a> {
+    fn new(roots: &'a [PathBuf], revisions: &'a [String]) -> Self {
+        Self {
+            roots,
+            revisions,
+            git: Default::default(),
+        }
+    }
+
+    /// What git may start in `cwd`. A project check earlier in the same command may change
+    /// it, but that check already runs code the agent wrote, with the same reach.
+    fn git_programs(&self, cwd: &Path) -> GitPrograms {
+        *self
+            .git
+            .borrow_mut()
+            .entry(cwd.to_owned())
+            .or_insert_with(|| git_programs(cwd))
+    }
+
+    fn path(&self, root: &Path, cwd: &Path, arg: &str) -> bool {
+        readable(root, self.roots, cwd, arg)
+    }
+
+    /// `HEAD` or one of the run's commits, spelled exactly as a full id (a short id or a
+    /// name could be a ref someone made).
+    fn commit(&self, arg: &str) -> bool {
+        arg == "HEAD"
+            || ((40..=64).contains(&arg.len())
+                && arg.bytes().all(|b| b.is_ascii_hexdigit())
+                && self.revisions.iter().any(|k| k.eq_ignore_ascii_case(arg)))
+    }
+
+    /// A range of the run's commits: `a..b` or `a...b`.
+    fn range(&self, arg: &str) -> bool {
+        arg.split_once("...")
+            .or_else(|| arg.split_once(".."))
+            .is_some_and(|(a, b)| self.commit(a) && self.commit(b))
+    }
+
+    /// `git show`, `git diff` or `git log` that reads only the run's commits: the options
+    /// that turn off external diff and text conversion programs, a few read-only display
+    /// options, then the run's commits (for `log`, exactly one range of them), then paths
+    /// inside the root after `--`. Any other option, commit spelling or path is out.
+    fn git_read(&self, sub: &str, args: &[&str], root: &Path, cwd: &Path) -> bool {
+        let (before, paths) = match args.iter().position(|a| *a == "--") {
+            Some(at) => (&args[..at], &args[at + 1..]),
+            None => (args, &[][..]),
+        };
+        let mut no_ext = false;
+        let mut no_conv = false;
+        let mut commits = 0;
+        let mut ranges = 0;
+        for a in before {
+            match *a {
+                "--no-ext-diff" => no_ext = true,
+                "--no-textconv" => no_conv = true,
+                "--stat" | "--oneline" | "--name-only" | "--name-status" | "--short" => {}
+                "--cached" | "--staged" if sub == "diff" => {}
+                a if self.commit(a) => commits += 1,
+                a if self.range(a) => ranges += 1,
+                _ => return false,
+            }
+        }
+        let commits_ok = match sub {
+            "log" => ranges == 1 && commits == 0,
+            "show" => ranges == 0 && commits <= 1,
+            _ => (ranges == 1 && commits == 0) || (ranges == 0 && commits <= 2),
+        };
+        no_ext
+            && no_conv
+            && commits_ok
+            && paths
+                .iter()
+                .all(|p| !p.starts_with('-') && !p.starts_with(':') && contained(root, cwd, p))
+            && !self.git_programs(cwd).other
+    }
+}
+
 fn scoped_path(root: &Path, cwd: &Path, arg: &str) -> Option<std::path::PathBuf> {
     let path = cwd.join(arg);
     if (cfg!(windows) && !tamma_core::paths::simplified(&path).starts_with(root))
@@ -1263,6 +2092,94 @@ fn scoped_path(root: &Path, cwd: &Path, arg: &str) -> Option<std::path::PathBuf>
     tamma_core::paths::canonicalize(path)
         .ok()
         .filter(|path| path.starts_with(root))
+}
+
+fn read_command(words: &[&str], root: &Path, cwd: &Path, extra: &Readable<'_>) -> bool {
+    let Some((&program, args)) = words.split_first() else {
+        return false;
+    };
+    let (args, flags): (&[&str], &[&str]) = match program {
+        "cat" => (args, &["-n", "-b"]),
+        "ls" => (args, &["-a", "-l", "-la", "-al", "-lh"]),
+        "head" | "tail" => {
+            let args = match args {
+                ["-n", n, rest @ ..] if n.parse::<u32>().is_ok() => rest,
+                _ => args,
+            };
+            (args, &[])
+        }
+        "find" => {
+            let first = args
+                .iter()
+                .position(|a| a.starts_with('-'))
+                .unwrap_or(args.len());
+            let mut predicates = args[first..].iter().copied();
+            while let Some(flag) = predicates.next() {
+                match flag {
+                    "-type" if matches!(predicates.next(), Some("f" | "d" | "l")) => {}
+                    "-name" if predicates.next().is_some_and(|s| !s.contains('/')) => {}
+                    "-maxdepth" if predicates.next().is_some_and(|s| s.parse::<u32>().is_ok()) => {}
+                    "-print" => {}
+                    _ => return false,
+                }
+            }
+            (&args[..first], &[])
+        }
+        "rg" if args == ["--files"] => return true,
+        "grep" | "rg" => {
+            // rg reads some of grep's letters differently (`-E` names an encoding there, `-r`
+            // takes a replacement, `-A` and friends are not parsed here): only plain flags.
+            let skip = match program {
+                "grep" => grep_options(args, |s| grep_flags(s, "nirlLEFvwcoxhHs")),
+                _ => args
+                    .iter()
+                    .take_while(|s| matches!(**s, "-n" | "-i" | "-l"))
+                    .count(),
+            };
+            let args = &args[skip..];
+            let Some((pattern, paths)) = args.split_first() else {
+                return false;
+            };
+            if pattern.starts_with('-') {
+                return false;
+            }
+            (paths, &[])
+        }
+        "git" => match args {
+            // Everyday reads of the worktree, as before: no revision but `HEAD`, paths inside
+            // the root. They run only while git here starts no external diff or text
+            // conversion program.
+            [sub @ ("show" | "log" | "diff"), rest @ ..] if plain_git(sub, rest, root, cwd) => {
+                let off = ["--no-ext-diff", "--no-textconv"]
+                    .iter()
+                    .all(|f| rest.contains(f));
+                let programs = extra.git_programs(cwd);
+                return !programs.other && (off || !programs.diff);
+            }
+            // The run's own commits: a reviewer reads the change against its base.
+            [sub @ ("show" | "log" | "diff"), rest @ ..] => {
+                return extra.git_read(sub, rest, root, cwd);
+            }
+            ["status", ..] if extra.git_programs(cwd).other => return false,
+            ["status", rest @ ..] => (
+                rest,
+                &[
+                    "--short",
+                    "--stat",
+                    "--oneline",
+                    "--name-only",
+                    "--porcelain",
+                    "--cached",
+                    "--staged",
+                    "--",
+                ],
+            ),
+            _ => return false,
+        },
+        _ => return false,
+    };
+    args.iter()
+        .all(|a| flags.contains(a) || (!a.starts_with('-') && extra.path(root, cwd, a)))
 }
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq)]
@@ -1568,6 +2485,41 @@ mod tests {
 
     /// Item 6: "allow for this session" remembers the exact command, never the program or the
     /// tool, and a harness is never told to remember a shell rule of its own.
+    /// A POSIX shell (Git Bash for `Bash` on Windows) takes an unquoted `\` as an escape:
+    /// `cat \\?\C:\…\checks.txt` reads `\?C:…`, not that file, so it is never a read in scope.
+    /// A read root, even in its `\\?\` spelling, is named only quoted.
+    #[test]
+    fn unquoted_backslash_paths_are_not_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = &tamma_core::paths::canonicalize(dir.path()).unwrap();
+        let policy = ReadPolicy {
+            dial: 75,
+            ..ReadPolicy::default()
+        };
+        let bash = |command: &str| ApprovalRequest {
+            request_id: "id".into(),
+            tool_name: "Bash".into(),
+            input: json!({ "command": command }),
+            tool_use_id: None,
+            suggestions: None,
+        };
+        std::fs::create_dir_all(root.join("src/x")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "").unwrap();
+        // The same reads, written so a POSIX shell reads them as paths, are in scope.
+        for cmd in ["ls src/x", "cat src/a.rs"] {
+            assert!(policy.allows(Some(root), &bash(cmd)), "{cmd}");
+        }
+        for cmd in [
+            r"cat \\?\C:\Users\x\.tamma\workflows\runs\r1\evidence\checks.txt",
+            r"cat C:\Users\x\src\a.rs",
+            r"ls src\x",
+            r"cat src\a.rs",
+        ] {
+            assert!(command_list(cmd, true).is_none(), "{cmd}");
+            assert!(!policy.allows(Some(root), &bash(cmd)), "{cmd}");
+        }
+    }
+
     #[test]
     fn a_session_grant_covers_only_that_command() {
         let req = |tool: &str, input: serde_json::Value| ApprovalRequest {
@@ -1683,15 +2635,17 @@ mod tests {
                     "ls | head\nls",
                     "git status\nls",
                     "env ls",
+                    // #315: plain git reads of the worktree as on main, while git here starts
+                    // no external diff or text conversion program.
+                    "git show HEAD",
                 ],
             ),
             (
                 false,
                 vec![
                     // jq is not in the command map (its `env` builtin reads secrets):
-                    // ACTION.MISSING. A full `git show` patch needs a summary option in the map.
+                    // ACTION.MISSING.
                     "cat 'sample file' | jq '.name'",
-                    "git show HEAD",
                     "ls |",
                     "| ls",
                     "ls | | head",
@@ -1747,6 +2701,16 @@ mod tests {
                     "find . -exec sh",
                     "rg --pre cmd data .",
                     "git diff --output file",
+                    "git diff --no-ext-diff --no-textconv --output=file",
+                    "git -c diff.external=sh diff --no-ext-diff --no-textconv",
+                    "git --git-dir=.git diff --no-ext-diff --no-textconv",
+                    "git --work-tree=/ diff --no-ext-diff --no-textconv",
+                    "GIT_EXTERNAL_DIFF=sh git diff --no-ext-diff --no-textconv",
+                    "git show other^!",
+                    "git diff HEAD..other",
+                    "git show HEAD~1",
+                    "git show HEAD:src/lib.rs",
+                    "git show @",
                     "git -C / status",
                 ],
             ),
@@ -2422,7 +3386,8 @@ mod tests {
             ("npm test 2>&1 | grep -f patterns", none),
             ("npm test 2>&1 | grep -E", none),
             (r#"npm test && rm "README.md""#, edit),
-            (r#"npm test; (rm README.md)"#, edit),
+            // #315's floor asks about a subshell at every dial.
+            (r#"npm test; (rm README.md)"#, none),
             (r#"FOO=1 npm test"#, none),
             (r#"npm test -- --update-snapshots"#, none),
             // Scripts nobody confirmed run code the agent picks: they ask (H6).
@@ -2490,7 +3455,6 @@ mod tests {
             r#"grep -n "a\$(id)" README.md"#,
             r#"grep -n "a\`id\`" README.md"#,
             r#"grep -n "a\\" README.md"#,
-            "grep -n \"a\\\nb\" README.md",
             r#"grep -n a\|b README.md"#,
             r#"grep -A 99999 "x" README.md"#,
             r#"rg -A3 "a" README.md"#,
@@ -2504,6 +3468,8 @@ mod tests {
             format!(r#"cd {outside} && ls && grep -n -i -A3 "a\|b" README.md | head -60"#),
             r#"node -e "console.log(1)"; sed -n 1,50p README.md"#.into(),
             r#"grep -A "x" README.md"#.into(),
+            // A `\<newline>` outside single quotes is unread (#320, third review): it asks.
+            "grep -n \"a\\\nb\" README.md".into(),
             r#"grep -A3 -f patterns README.md"#.into(),
             r#"grep -A1e3 "x" README.md"#.into(),
             // rg takes a replacement after -r and its own context syntax: not read here.
@@ -2681,10 +3647,21 @@ mod tests {
             sandbox_verified: true,
             ..without.clone()
         };
+        // The action drops from 85 to 40 with the flag. #315's floor still asks about inline
+        // code at every dial (it can't read what the code opens) until that floor moves onto
+        // the command map's normalizer, so neither runs yet.
         for command in [r#"python3 -c "print(1)""#, r#"node -e "console.log(1)""#] {
             let req = bash(command, Some(root.path()));
+            let level = |p: &ReadPolicy| {
+                p.classify_decision("", "", Some(root.path()), &req)
+                    .action
+                    .primary
+                    .level
+            };
+            assert_eq!(level(&without), Some(85), "{command}");
+            assert_eq!(level(&with), Some(40), "{command}");
             assert!(!without.allows(Some(root.path()), &req), "{command}");
-            assert!(with.allows(Some(root.path()), &req), "{command}");
+            assert!(!with.allows(Some(root.path()), &req), "{command}");
         }
         // The flag never opens what asks for another reason.
         let outside = bash(r#"python3 -c "print(1)" > /etc/x"#, Some(root.path()));
@@ -2914,6 +3891,11 @@ fn v2_shell_decides_live_part_by_part() {
         "git status; tamma dial set 100",
     ] {
         let d = decide(100, cmd);
+        // #315's floor refuses a recursive delete from a folder that holds Tamma's data.
+        if cmd.contains("rm -rf ~") {
+            assert_eq!(d.outcome, DecisionOutcome::Refuse, "{cmd}");
+            continue;
+        }
         assert_eq!(d.outcome, DecisionOutcome::Escalate, "{cmd}");
         assert_eq!(d.level, ALWAYS_HUMAN, "{cmd}");
     }

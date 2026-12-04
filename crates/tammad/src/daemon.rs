@@ -743,6 +743,11 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     if let (Some(github), Some(_)) = (&state.github, config.schedule_tick) {
         github.start();
     }
+    // The stored Tamma AI seat is renewed before it expires, so an idle app keeps its sign-in
+    // (identity portal only, with Tamma AI on; never with `TAMMA_BORROWED_SEAT=1`).
+    if let (Some(brain), Some(_)) = (&state.brain, config.schedule_tick) {
+        brain.start_seat_refresher();
+    }
     start_watchdog(
         state.clone(),
         config.health.watchdog_interval,

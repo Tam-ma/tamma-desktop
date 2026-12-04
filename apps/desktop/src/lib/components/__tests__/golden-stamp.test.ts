@@ -629,6 +629,7 @@ describe("Tam golden completion stamp", () => {
       authUrl: "https://desktop.tamma.dev",
       activeLogin: null,
       activeRuns: 0,
+      borrowedSeat: false,
     };
     tammaAi.lastRun = {
       runId: "run-ai-1",

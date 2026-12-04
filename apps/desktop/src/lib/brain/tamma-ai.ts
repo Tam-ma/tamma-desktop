@@ -61,6 +61,8 @@ export interface BrainStatus {
   authUrl: string;
   activeLogin: BrainLogin | null;
   activeRuns: number;
+  /** This app uses another computer's sign-in: sign in, sign out, unlink and GitHub disconnect are refused. */
+  borrowedSeat: boolean;
 }
 
 export interface BrainRun {
@@ -313,6 +315,7 @@ export function normalizeBrainStatus(v: unknown): BrainStatus {
     authUrl: safeLink(o["auth_url"]) ? s(o["auth_url"]) : "",
     activeLogin: normalizeBrainLogin(o["active_login"]),
     activeRuns: Math.max(0, n(o["active_runs"])),
+    borrowedSeat: b(o["borrowed_seat"]),
   };
 }
 

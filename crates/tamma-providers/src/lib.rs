@@ -67,6 +67,7 @@ pub mod roles;
 pub mod run_ports;
 pub mod session_usage;
 pub mod setup;
+mod shell_reach;
 pub mod sign_ins;
 pub mod suggestions;
 pub mod turn_usage;

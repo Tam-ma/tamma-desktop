@@ -134,11 +134,17 @@ struct Fx {
 }
 
 async fn fx() -> Fx {
+    fx_with(false).await
+}
+
+/// A signed-in, registered app; `borrowed` turns `TAMMA_BORROWED_SEAT` mode on.
+async fn fx_with(borrowed: bool) -> Fx {
     let seat = seat();
     let mock = MockBrain::start(&seat, "unused-marker").await.unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let brain =
-        BrainService::open(BrainConfig::new(dir.path().join("brain")), Arc::new(NoExec)).unwrap();
+    let mut cfg = BrainConfig::new(dir.path().join("brain"));
+    cfg.borrowed_seat = borrowed;
+    let brain = BrainService::open(cfg, Arc::new(NoExec)).unwrap();
     brain
         .configure(ConfigureParams {
             tamma_ai_enabled: Some(true),
@@ -572,6 +578,23 @@ async fn disconnect_unbinds_stops_polling_and_forgets_local_state() {
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(fx.mock.github_acks().len(), polls);
     app.shutdown(Duration::from_secs(3)).await;
+}
+
+#[tokio::test]
+async fn a_borrowed_seat_refuses_disconnect_and_keeps_the_bindings() {
+    let fx = fx_with(true).await;
+    fx.host.add("p-a", PROJECT_A, REPO_A, 1001);
+    let app = fx.app(fast());
+    fx.connect(&app, &[1001]).await;
+    assert!(!app.sync_bindings().await.unwrap());
+    assert_eq!(fx.mock.github_bindings(), vec![(77, 1001)]);
+    let before = fx.mock.request_count();
+
+    let e = app.disconnect().await.unwrap_err();
+    assert_eq!(e.stable_code(), tamma_brain_client::BORROWED_SEAT);
+    assert_eq!(fx.mock.request_count(), before);
+    assert_eq!(fx.mock.github_bindings(), vec![(77, 1001)]);
+    assert_eq!(app.status().unwrap()["connected"], true);
 }
 
 #[tokio::test]

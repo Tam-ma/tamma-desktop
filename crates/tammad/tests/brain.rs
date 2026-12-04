@@ -635,6 +635,35 @@ async fn hello_advertises_brain_feature() {
     d.shutdown().await;
 }
 
+/// `TAMMA_BORROWED_SEAT=1`: status says so, and sign-in, sign-out, unlinking and GitHub
+/// disconnect are refused over IPC with `BRAIN.BORROWED_SEAT`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_borrowed_seat_is_reported_and_its_sign_in_actions_are_refused_over_ipc() {
+    let home = Home::new();
+    let mut cfg = home.config();
+    cfg.brain.borrowed_seat = true;
+    let d = tammad::start(cfg).await.unwrap();
+    let mut c = client(&d).await;
+
+    let st = c.call("brain.status", json!({})).await.unwrap();
+    assert_eq!(st["borrowed_seat"], true);
+    assert_eq!(st["seat_refreshable"], false);
+    c.call("brain.configure", json!({"tamma_ai_enabled": true}))
+        .await
+        .unwrap();
+    for (method, params) in [
+        ("brain.login.start", json!({})),
+        ("brain.logout", json!({})),
+        ("brain.device.revoke", json!({})),
+        ("brain.github.disconnect", json!({})),
+    ] {
+        let e = c.call(method, params).await.unwrap_err();
+        assert_eq!(code_of(&e), "BRAIN.BORROWED_SEAT", "{method}");
+    }
+    drop(c);
+    d.shutdown().await;
+}
+
 /// Wave 16B: one-click browser sign-in over IPC. `brain.login.start` → pending (user code and
 /// link only) → the user approves at the mock identity portal → the background poller stores
 /// the seat, adopts the portal's Brain origin and registers the device with DPoP →
@@ -770,17 +799,20 @@ async fn browser_sign_in_over_ipc_registers_refreshes_and_signs_out() {
     responses.push(done);
     responses.push(st);
 
-    // Silent refresh before expiry, then after the Brain rejects an expired seat.
+    // Silent refresh before expiry, then after the Brain rejects an expired seat. The 30 s
+    // seat is already inside the refresh window: the background refresher may renew it first
+    // (once, then the minimum gap holds it back), or a request does.
     rank_an_account(&mut c).await;
 
     let run = c.call("brain.run.start", start_params(true)).await.unwrap();
     assert_not_done_locally(&run);
-    assert_eq!(auth.count("/api/v1/token/refresh"), 1);
+    let refreshed = auth.count("/api/v1/token/refresh");
+    assert!((1..=2).contains(&refreshed), "{refreshed}");
     let current = auth.minted_seats().last().cloned().unwrap();
     mock.ledger().revoke(&current);
     let run = c.call("brain.run.start", start_params(true)).await.unwrap();
     assert_not_done_locally(&run);
-    assert_eq!(auth.count("/api/v1/token/refresh"), 2);
+    assert_eq!(auth.count("/api/v1/token/refresh"), refreshed + 1);
     assert!(!auth.reuse_detected());
     responses.push(run);
 

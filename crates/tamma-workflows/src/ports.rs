@@ -910,6 +910,10 @@ impl ImplementRequest {
         if let Some(brief) = &self.design_brief {
             prompt.push_str(&crate::ux_design::render_design_brief(brief));
         }
+        if let Some(note) = crate::evidence::note(&self.approval_policy) {
+            prompt.push('\n');
+            prompt.push_str(&note);
+        }
         crate::role_prompts::compose(self.role_prompt.as_deref(), prompt)
     }
 }
