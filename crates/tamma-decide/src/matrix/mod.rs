@@ -6,6 +6,7 @@
 pub mod command_map;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod command_map_fixtures;
+pub mod env_facts;
 mod matcher;
 mod normalize;
 
@@ -28,6 +29,10 @@ pub use command_map::{
     OptionDefSpec, PositionalRepeat, PositionalSlotSpec, PositionalsSpec, VerifiedCommandMap,
     BUILTIN_COMMAND_MAP_TOML, COMMAND_MAP_DOMAIN, COMMAND_MAP_KIND, COMMAND_MAP_SCHEMA_VERSION,
     MAX_COMMAND_MAP_BYTES, MAX_COMMAND_MAP_FORMS, PROD_COMMAND_MAP_KEYS,
+};
+pub use env_facts::{
+    environment_facts_note, evaluate_env_facts, evaluate_env_facts_with_decision, EnvFactEntry,
+    EnvFacts, EnvFactsContext,
 };
 pub use matcher::{
     check_shell_command, classify_call, classify_call_with, classify_call_with_map, classify_step,

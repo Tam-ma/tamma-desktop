@@ -170,6 +170,9 @@ pub struct AgentRequest {
     /// reviewers cannot: an unreadable review already goes to the person as undecidable.
     #[serde(default)]
     pub may_ask_person: bool,
+    /// Matrix-derived factual environment note for this turn's finalized `approval_policy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_facts: Option<String>,
 }
 
 /// The heading of the closing section that lists a rejected reply's violations (the role
@@ -228,6 +231,10 @@ impl AgentRequest {
             "Issue: {}\nBrief: {}\n",
             self.issue_id, self.brief
         ));
+        if let Some(note) = &self.env_facts {
+            out.push_str(note);
+            out.push('\n');
+        }
         if let Some(s) = &self.subject {
             out.push_str(&format!("Review subject: {}\n", s.key()));
         }
@@ -860,6 +867,10 @@ pub struct ImplementRequest {
     /// diagnosis slot: its issues are still open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_review: Option<Value>,
+    /// Matrix-derived factual environment note for this turn's effective dial, sandbox state,
+    /// and policy overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_facts: Option<String>,
 }
 
 /// Key of the person's escalation feedback inside a review handed to a fix round.
@@ -957,6 +968,10 @@ impl ImplementRequest {
         if let Some(note) = crate::evidence::note(&self.approval_policy) {
             prompt.push('\n');
             prompt.push_str(&note);
+        }
+        if let Some(note) = &self.env_facts {
+            prompt.push('\n');
+            prompt.push_str(note);
         }
         crate::role_prompts::compose(self.role_prompt.as_deref(), prompt)
     }
@@ -2047,6 +2062,7 @@ mod tests {
             round: 1,
             role_prompt: None,
             may_ask_person: false,
+            env_facts: None,
         };
         let prompt = request.render_prompt();
         assert!(prompt.contains("LAST_ANSWER"), "the subject is not cut");
@@ -2094,6 +2110,7 @@ mod tests {
             round: 0,
             role_prompt: None,
             may_ask_person: false,
+            env_facts: None,
         };
         let prompt = request.render_prompt();
         assert!(prompt.contains(tail), "the requirements are never cut");
@@ -2131,6 +2148,7 @@ mod tests {
             requirements: None,
             checks: None,
             open_review: None,
+            env_facts: None,
         };
         let prompt = request.render_prompt();
         // One fence, opened and closed once, at the very end: the text cannot close it early.

@@ -84,6 +84,48 @@ pub struct ReadPolicy {
 }
 
 impl ReadPolicy {
+    /// Whether this turn has at least one runtime-validated confirmed command or unchanged
+    /// pinned project check eligible for `test.run` under `root` (calling the exact
+    /// [`Self::confirmed_commands`] filter that runtime enforcement uses).
+    pub fn has_confirmed_checks(&self, root: Option<&Path>) -> bool {
+        let Some(r) = root
+            .and_then(|p| tamma_core::paths::canonicalize(p).ok())
+            .filter(|p| p.is_dir())
+        else {
+            return false;
+        };
+        !self.confirmed_commands(&r).is_empty()
+    }
+
+    /// Evaluates matrix-driven environment facts for this exact [`ReadPolicy`] and `root`,
+    /// matching the shipped matrix + dial + sandbox + pin-validated check + checkout-scope
+    /// rules enforced by [`Self::decide`].
+    pub fn environment_facts(&self, root: Option<&Path>) -> tamma_decide::matrix::EnvFacts {
+        let canonical_root = root
+            .and_then(|p| tamma_core::paths::canonicalize(p).ok())
+            .filter(|p| p.is_dir());
+        let has_checkout = canonical_root.is_some();
+        let confirmed_checks = canonical_root
+            .as_deref()
+            .is_some_and(|r| !self.confirmed_commands(r).is_empty());
+        tamma_decide::matrix::evaluate_env_facts(
+            shipped_matrix(),
+            tamma_decide::matrix::EnvFactsContext {
+                dial: self.dial,
+                sandbox_verified: self.sandbox_verified,
+                worktree_edits: has_checkout && self.worktree_edits,
+                confirmed_checks,
+                has_checkout,
+            },
+            &ShippedLevels,
+        )
+    }
+
+    /// Renders the compact, factual environment note for this exact [`ReadPolicy`] and `root`.
+    pub fn environment_facts_note(&self, root: Option<&Path>) -> String {
+        self.environment_facts(root).render()
+    }
+
     /// True when the request runs within the dial without asking.
     pub fn allows(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
         let decision_req = self.classify_decision("", "", root, req);
@@ -4518,6 +4560,152 @@ mod review_pr320_round4 {
         let src = repo.root.join("src/a.rs");
         assert!(policy.session_grant_applies(root, &read(&src.to_string_lossy())));
         assert!(policy.session_grant_applies(root, &bash("ls")));
+    }
+
+    /// Every category in `ReadPolicy::environment_facts()` must match `ReadPolicy::decide`
+    /// outcomes across dials, `sandbox_verified`, `worktree_edits`, and `confirmed_checks`.
+    #[test]
+    fn environment_facts_match_decide_outcomes_across_dials_and_modes() {
+        let repo = Repo::new();
+        std::fs::write(
+            repo.root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(repo.root.join("script.js"), "console.log(1);\n").unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside_file = tamma_core::paths::canonicalize(outside_dir.path())
+            .unwrap()
+            .join("notes.txt");
+        std::fs::write(&outside_file, "outside\n").unwrap();
+        let pin = ProjectChecks::live(&repo.root, true).unwrap();
+
+        let in_file = repo.root.join("src/a.rs");
+        let samples: &[(&str, ApprovalRequest)] = &[
+            ("fs.read", req("Read", json!({ "file_path": in_file }))),
+            (
+                "fs.write",
+                req(
+                    "Edit",
+                    json!({ "file_path": in_file, "old_string": "a", "new_string": "b" }),
+                ),
+            ),
+            ("test.run", bash("cargo test")),
+            ("shell.run.local", bash("node script.js")),
+            ("shell.run", bash("cat --unknown-flag src/a.rs")),
+            (
+                "fs.read.outside",
+                req("Read", json!({ "file_path": outside_file })),
+            ),
+            (
+                "fs.write.outside",
+                req(
+                    "Edit",
+                    json!({ "file_path": outside_file, "old_string": "a", "new_string": "b" }),
+                ),
+            ),
+        ];
+
+        for dial in [0, 25, 50, 75, 90] {
+            for sandbox_verified in [false, true] {
+                for worktree_edits in [false, true] {
+                    for confirmed_checks in [false, true] {
+                        let policy = ReadPolicy {
+                            dial,
+                            sandbox_verified,
+                            worktree_edits,
+                            project_checks: Some(pin.clone()),
+                            declared_checks: confirmed_checks,
+                            ..Default::default()
+                        };
+                        let facts = policy.environment_facts(Some(&repo.root));
+                        assert_eq!(facts.confirmed_checks, confirmed_checks);
+                        assert!(facts.has_checkout);
+                        if !confirmed_checks {
+                            assert!(facts.entry("test.run").is_none());
+                        }
+                        for (action_id, sample) in samples {
+                            let Some(entry) = facts.entry(action_id) else {
+                                assert_eq!(*action_id, "test.run");
+                                assert!(!confirmed_checks);
+                                continue;
+                            };
+                            let (decision, _) =
+                                policy.decide_with_audit("proj", "run", Some(&repo.root), sample);
+                            let runtime_auto = decision.is_proceed()
+                                && decision.choice.as_ref() == Some(&ChoiceId::allow_once());
+                            assert_eq!(
+                                entry.automated, runtime_auto,
+                                "env_facts diverged from ReadPolicy::decide for `{action_id}` \
+                                 (dial={dial}, sandbox_verified={sandbox_verified}, \
+                                 worktree_edits={worktree_edits}, confirmed_checks={confirmed_checks})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Invalidated pinned checks and no-checkout turns must match `ReadPolicy::decide`:
+    /// a changed pinned check stops advertising automatic checks, and `root = None` never
+    /// advertises automatic reads or checks.
+    #[test]
+    fn changed_pinned_check_and_missing_checkout_match_runtime_decide() {
+        let repo = Repo::new();
+        std::fs::write(
+            repo.root.join("package.json"),
+            r#"{"name":"demo","scripts":{"test":"echo ok"}}"#,
+        )
+        .unwrap();
+        let pin = ProjectChecks::live(&repo.root, true).unwrap();
+        let policy = ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            project_checks: Some(pin),
+            declared_checks: true,
+            ..Default::default()
+        };
+
+        // Before mutation: pinned check is valid -> advertised as automatic and allowed.
+        assert!(policy.has_confirmed_checks(Some(&repo.root)));
+        let valid_facts = policy.environment_facts(Some(&repo.root));
+        assert!(valid_facts.entry("test.run").unwrap().automated);
+        assert!(policy.allows(Some(&repo.root), &bash("npm test")));
+
+        // Mutate the pinned manifest so the only pinned check is now invalidated.
+        std::fs::write(
+            repo.root.join("package.json"),
+            r#"{"name":"demo","scripts":{"test":"echo tampered"}}"#,
+        )
+        .unwrap();
+        assert!(!policy.has_confirmed_checks(Some(&repo.root)));
+        let changed_facts = policy.environment_facts(Some(&repo.root));
+        assert!(changed_facts.entry("test.run").is_none());
+        assert!(
+            !changed_facts.render().contains("confirmed project checks"),
+            "{}",
+            changed_facts.render()
+        );
+        assert!(!policy.allows(Some(&repo.root), &bash("npm test")));
+
+        // Without a checkout (`root = None`), runtime treats reads/edits/commands as out of
+        // scope even at dial 90, so env_facts must not advertise automatic reads.
+        let high_dial = ReadPolicy {
+            dial: 90,
+            sandbox_verified: true,
+            ..policy
+        };
+        assert!(!high_dial.has_confirmed_checks(None));
+        let no_checkout = high_dial.environment_facts(None);
+        assert!(!no_checkout.has_checkout);
+        assert!(no_checkout.automated_labels().is_empty());
+        assert!(no_checkout.entry("test.run").is_none());
+        let note = no_checkout.render();
+        assert!(note.contains("no checkout"), "{note}");
+        assert!(note.contains("Runs automatically: none."), "{note}");
+        let read_req = req("Read", json!({ "file_path": repo.root.join("src/a.rs") }));
+        assert!(!high_dial.allows(None, &read_req));
     }
 }
 

@@ -336,7 +336,11 @@ fn coding_runs_test_first_and_trusts_the_runner_not_the_model() {
             call.prompt
         );
     }
-    assert!(!f.agent.calls()[0].prompt.contains("run folder"));
+    // Design asks for notes in `document`, not written to `design.md` in the run folder.
+    assert!(!f.agent.calls()[0].prompt.contains("design.md"));
+    assert!(!f.agent.calls()[0]
+        .prompt
+        .contains("Keep the notes in the run folder"));
     assert!(red.approval_policy.worktree_edits);
     assert!(!f.agent.calls()[0].approval_policy.worktree_edits);
     // The work run moved past implement with the run's change.

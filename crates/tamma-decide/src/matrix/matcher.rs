@@ -4841,7 +4841,7 @@ pub fn shell_plain_list(command: &str) -> Option<Vec<super::PlainStage>> {
 
 /// Actions that run code the agent chose in the run folder. Without a verified sandbox they are
 /// raised to `shell.run` (H6); remove an id here to let it follow the dial again.
-const UNSANDBOXED_CODE: &[&str] = &["shell.run.local", "process.server"];
+pub(crate) const UNSANDBOXED_CODE: &[&str] = &["shell.run.local", "process.server"];
 
 /// Git map forms that may run a repository hook: anything that commits, moves `HEAD`,
 /// checks files out or updates a ref (`reference-transaction`). Plain reads run none.

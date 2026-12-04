@@ -544,6 +544,7 @@ fn hub_agent_runs_design_role_on_a_non_claude_account() {
         round: 0,
         role_prompt: None,
         may_ask_person: true,
+        env_facts: None,
     };
     let output = agent.run(&request).unwrap();
     assert!(output.body.is_some());
