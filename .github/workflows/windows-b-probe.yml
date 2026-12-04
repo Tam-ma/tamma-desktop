@@ -33,6 +33,6 @@ jobs:
         with:
           tool: cargo-nextest
       - name: Diag
-        run: cargo nextest run --locked -p tamma-providers --no-capture -E 'test(probe_diag) | test(a_run_reads_its_own_evidence) | test(command_lists_respect)' || true
+        run: cargo nextest run --locked -p tamma-decide -p tamma-providers -p tamma-workflows --no-capture --no-fail-fast -E 'test(probe_diag) | test(corpus_replays) | test(a_run_reads_its_own_evidence) | test(command_lists_respect) | test(reviewers_and_implementers_read)' || true
       - name: Test
         run: cargo nextest run --locked -p tamma-decide -p tamma-providers -p tamma-workflows --profile ci --no-fail-fast
