@@ -153,7 +153,11 @@ fn high2_git_config_allowlist_for_dash_c_and_git_config_writes() {
             ("git -c color.ui=always diff", "git.read", 1),
             ("git -c core.quotepath=false status", "git.read", 1),
             ("git -c advice.detachedHead=false log", "git.read", 1),
-            ("git -c user.email=a@b.c commit -m msg", "shell.run", 85),
+            (
+                "git -c user.email=a@b.c commit -m msg",
+                "git.commit.shell",
+                101,
+            ),
             ("git config user.email a@b.c", "git.config.local", 85),
         ],
     );
@@ -187,7 +191,7 @@ fn high3_git_transport_exec_flags_across_subcommands() {
         &[
             ("git status -u", "git.read", 1),
             ("git add -u", "shell.run", 85),
-            ("git push -u origin tamma/fix-1", "shell.run", 85),
+            ("git push -u origin tamma/fix-1", "git.push.shell", 101),
         ],
     );
 }

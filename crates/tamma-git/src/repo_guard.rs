@@ -295,18 +295,7 @@ pub fn guard(
             }
         }
     }
-    // Inspect metadata only. Anything other than an absent or empty regular file
-    // could change the ancestry traversed by the commit and push checks.
-    let grafts = common_dir.join("info/grafts");
-    match std::fs::symlink_metadata(grafts) {
-        Ok(meta) if meta.is_file() && meta.len() == 0 => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        _ => {
-            return Err(GitError::Conflict(
-                "git grafts could affect repository history".into(),
-            ))
-        }
-    }
+    check_grafts(&common_dir)?;
     let empty = BTreeMap::new();
     let allowed = recorded.map_or(&empty, |r| &r.settings);
     let settings = own_settings(git, checkout)?;
@@ -319,6 +308,44 @@ pub fn guard(
     {
         return Err(GitError::Conflict(
             "the checkout's protected git settings differ from the approved setup".into(),
+        ));
+    }
+    let filters = filters_off(git, checkout)?;
+    Ok(git.with_defaults(SAFE_OPTIONS.iter().map(|s| s.to_string()).chain(filters)))
+}
+
+fn check_grafts(common_dir: &Path) -> Result<()> {
+    // Inspect metadata only. Anything other than an absent or empty regular file
+    // could change the ancestry traversed by the commit and push checks.
+    let grafts = common_dir.join("info/grafts");
+    match std::fs::symlink_metadata(grafts) {
+        Ok(meta) if meta.is_file() && meta.len() == 0 => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        _ => {
+            return Err(GitError::Conflict(
+                "git grafts could affect repository history".into(),
+            ))
+        }
+    }
+    Ok(())
+}
+
+/// Apply the guarded Git defaults to a shell check, which has no trusted baseline.
+pub fn for_checks(git: &Git, checkout: &Path, network: bool) -> Result<Git> {
+    let (_, common_dir) = dirs(git, checkout)?;
+    check_grafts(&common_dir)?;
+    if network
+        && own_settings(git, checkout)?.keys().any(|key| {
+            let (section, rest) = key.split_once('.').unwrap_or_default();
+            let (_, name) = rest.rsplit_once('.').unwrap_or_default();
+            !matches!(
+                (section, name),
+                ("remote", "url" | "pushurl") | ("branch", "remote")
+            )
+        })
+    {
+        return Err(GitError::Conflict(
+            "the checkout's own git settings cannot be used for a shell push check".into(),
         ));
     }
     let filters = filters_off(git, checkout)?;

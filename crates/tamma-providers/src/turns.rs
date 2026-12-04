@@ -845,8 +845,32 @@ struct RegistryApprovals {
     clock: Arc<crate::driver::PersonWaitClock>,
 }
 
+impl RegistryApprovals {
+    fn check_shell_git(
+        &self,
+        req: &ApprovalRequest,
+        decision: ApprovalDecision,
+    ) -> ApprovalDecision {
+        match crate::shell_git_guard::check_request(self.turn.cwd.as_deref(), req) {
+            Ok(()) => decision,
+            Err(blocked) => {
+                let denied = ApprovalDecision::deny(blocked.message());
+                // Closed code and counts only: no names, paths or command.
+                self.turn.push(json!({
+                    "type": "approval_resolved", "request_id": req.request_id,
+                    "decision": denied, "cause": "secret_check", "code": blocked.code(),
+                }));
+                denied
+            }
+        }
+    }
+}
+
 impl ApprovalHandler for RegistryApprovals {
     fn session_grant_applies(&self, req: &ApprovalRequest) -> bool {
+        if crate::shell_git_guard::commits_or_pushes(req) {
+            return false;
+        }
         let confirmed = self.turn.lock().confirmed_checks.clone();
         self.turn
             .effective_policy(confirmed.as_ref())
@@ -855,19 +879,25 @@ impl ApprovalHandler for RegistryApprovals {
 
     fn decide(&self, req: &ApprovalRequest) -> ApprovalDecision {
         match self.turn.approval(req, Some(self.timeout), true) {
-            Disposition::Run => return ApprovalDecision::AllowOnce,
+            // Even with a lowered level, a shell commit or push runs only after the check.
+            Disposition::Run => {
+                return self.check_shell_git(req, ApprovalDecision::AllowOnce);
+            }
             Disposition::Refuse => {
                 let cwd = self.turn.cwd.as_deref();
-                return ApprovalDecision::deny(
-                    if self.turn.policy.outside_project(cwd, req).is_some() {
-                        OUTSIDE_REFUSAL
-                    } else if self.turn.policy.env_denied(cwd, req) {
-                        ENV_REFUSAL
-                    } else if self.turn.policy.net_refused(cwd, req) {
-                        NET_REFUSAL
-                    } else {
-                        "the request is no longer available"
-                    },
+                return crate::shell_git_guard::steer(
+                    ApprovalDecision::deny(
+                        if self.turn.policy.outside_project(cwd, req).is_some() {
+                            OUTSIDE_REFUSAL
+                        } else if self.turn.policy.env_denied(cwd, req) {
+                            ENV_REFUSAL
+                        } else if self.turn.policy.net_refused(cwd, req) {
+                            NET_REFUSAL
+                        } else {
+                            "the request is no longer available"
+                        },
+                    ),
+                    req,
                 );
             }
             Disposition::Ask => {}
@@ -906,6 +936,14 @@ impl ApprovalHandler for RegistryApprovals {
         } else {
             drop(wait);
         }
+        // A shell commit or push the person allowed runs only after the same secret-file check
+        // as tamma_git_commit / tamma_git_push (repo-hygiene PR 5); a refusal of one tells the
+        // agent to use those tools.
+        let decision = if decision.is_allow() {
+            self.check_shell_git(req, decision)
+        } else {
+            crate::shell_git_guard::steer(decision, req)
+        };
         let (removed, meta) = {
             let mut st = self.turn.lock();
             let removed = st.pending.remove(&req.request_id).is_some();
@@ -1692,6 +1730,120 @@ mod tests {
             err.data.as_ref().and_then(|d| d["reason"].as_str()),
             Some(DAEMON_STOPPING)
         );
+    }
+
+    /// Repo-hygiene PR 5: a person's "Allow once" on a shell commit with a staged `.env` reaches
+    /// the agent as a refusal that names Tamma's checked tools; a "Deny" names them too.
+    #[test]
+    fn an_allowed_shell_commit_with_a_staged_secret_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.email=dev@example.invalid",
+                    "-c",
+                    "user.name=dev",
+                ])
+                .args(args)
+                .current_dir(&dir)
+                .status()
+                .unwrap();
+            assert!(ok.success(), "test Git command failed");
+        };
+        git(&["init", "-q", "-b", "feature"]);
+        std::fs::create_dir_all(dir.join("deploy")).unwrap();
+        std::fs::write(dir.join("deploy/.env.production"), "TOKEN=x\n").unwrap();
+        git(&["add", "deploy"]);
+        for choice in [ApprovalChoice::AllowOnce, ApprovalChoice::Deny] {
+            let registry = Arc::new(ActiveTurnRegistry::new(Arc::new(|_| {})));
+            let weak = Arc::downgrade(&registry);
+            let notify: TurnNotifier = Arc::new(move |id, event| {
+                if kind_of(&event.event) == "approval_requested" {
+                    let weak = weak.clone();
+                    let id = id.to_owned();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(50));
+                        let _ = weak.upgrade().unwrap().respond(&id, "1", choice, None);
+                    });
+                }
+            });
+            let start: TurnStartSpec =
+                serde_json::from_value(json!({"workflow_id":"w", "input":"test"})).unwrap();
+            let mut spec = start.turn_spec();
+            spec.cwd = Some(dir.clone());
+            let (turn, exec) = registry
+                .register(
+                    Arc::new(tamma_decide::RulesEngine),
+                    &spec,
+                    None,
+                    true,
+                    Duration::from_secs(5),
+                    None,
+                    Some(notify),
+                )
+                .unwrap();
+            let req: ApprovalRequest = serde_json::from_value(json!({
+                "tool_name": "Bash", "request_id": "1",
+                "input": {"command": "git commit -m 'add config'"},
+            }))
+            .unwrap();
+            exec.sink
+                .on_event(TurnEvent::ApprovalRequested(req.clone()));
+            let ApprovalDecision::Deny { reason } = exec.decide(&req) else {
+                panic!("{choice:?}: a shell commit with a staged secret must not run");
+            };
+            assert!(reason.contains("tamma_git_commit"));
+            if choice == ApprovalChoice::AllowOnce {
+                assert!(reason.contains("look like secrets"));
+                assert!(!reason.contains("deploy"));
+                let st = turn.lock();
+                assert!(st
+                    .events
+                    .iter()
+                    .any(|e| e.event["cause"] == "secret_check"
+                        && e.event["code"] == "secret_staged"));
+            }
+        }
+
+        let registry = Arc::new(ActiveTurnRegistry::new(Arc::new(|_| {})));
+        let start: TurnStartSpec =
+            serde_json::from_value(json!({"workflow_id":"w", "input":"test"})).unwrap();
+        let mut spec = start.turn_spec();
+        spec.cwd = Some(dir);
+        spec.approval_policy.dial = 75;
+        let (turn, exec) = registry
+            .register(
+                Arc::new(tamma_decide::RulesEngine),
+                &spec,
+                None,
+                true,
+                Duration::from_secs(1),
+                None,
+                None,
+            )
+            .unwrap();
+        // The ordinary approval sees the read-only command. Preflight also inspects the shell
+        // metadata, which some harnesses use to carry commands.
+        let req: ApprovalRequest = serde_json::from_value(json!({
+            "tool_name": "Bash", "request_id": "auto",
+            "input": {
+                "command": "git status",
+                "metadata": {"command": "git commit -m x"},
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            turn.approval(&req, Some(Duration::from_secs(1)), false),
+            Disposition::Run
+        );
+        assert!(!exec.decide(&req).is_allow());
+        assert!(turn.lock().events.iter().any(|event| {
+            event.event["request_id"] == "auto"
+                && event.event["cause"] == "secret_check"
+                && event.event["code"] == "secret_staged"
+        }));
     }
 
     #[test]

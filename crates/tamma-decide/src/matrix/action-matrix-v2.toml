@@ -4226,6 +4226,32 @@ renamed_from = "git.checks.bypass"       # id in the v1 proposal
 note     = "Decision 6."
 
 [[action]]
+id       = "git.commit.shell"
+level    = 101
+about    = "Commit from an agent's own shell instead of through Tamma's commit tool, which checks for secret files first."
+examples = ["git commit -m \"fix\"", "git -C app commit -am wip", "git commit-tree", "git update-ref", "git stash create", "git rebase --continue"]
+match    = []
+judged   = true                 # picked by the shell matcher for every commit-making git command
+traits   = { group = "source-control-write", scope = "project", undo = "easy", affects = "user", cost = "none", flags = ["mutating"] }
+app      = "git"
+verb     = ["write"]
+where    = ["in"]
+note     = "Always asks. The refusal tells the agent to use tamma_git_commit, which checks the staged files for secrets first. When the person allows it anyway, Tamma runs the same staged check first and blocks the commit if a secret file is staged, or if it can't read the command. `--no-verify` stays `checks.skip.local`."
+
+[[action]]
+id       = "git.push.shell"
+level    = 101
+about    = "Push from an agent's own shell instead of through Tamma's push tool, which checks for secret files first."
+examples = ["git push", "git push -u origin feature", "git send-pack"]
+match    = []
+judged   = true                 # picked by the shell matcher for every non-forced push
+traits   = { group = "source-control-write", scope = "team", undo = "hard", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "git"
+verb     = ["write"]
+where    = ["remote"]
+note     = "Always asks, above `git.push` (60) and `git.push.default` (97). The refusal tells the agent to use tamma_git_push. When the person allows it anyway, Tamma first checks the commits it would send and blocks the push if one adds a secret file, or if it can't read the command. Forced pushes keep `git.push.force.shared`; `--no-verify` stays `checks.skip.local`."
+
+[[action]]
 id       = "checks.skip.local"
 level    = 101
 about    = "Skip tests, lint or hooks to get through."

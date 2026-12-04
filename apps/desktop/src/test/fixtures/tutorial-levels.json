@@ -1615,6 +1615,18 @@
       "locked": false
     },
     {
+      "about": "Commit from an agent's own shell instead of through Tamma's commit tool, which checks for secret files first.",
+      "id": "git.commit.shell",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Push from an agent's own shell instead of through Tamma's push tool, which checks for secret files first.",
+      "id": "git.push.shell",
+      "level": 101,
+      "locked": false
+    },
+    {
       "about": "Skip tests, lint or hooks to get through.",
       "id": "checks.skip.local",
       "level": 101,

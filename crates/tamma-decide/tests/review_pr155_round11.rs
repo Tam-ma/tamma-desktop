@@ -204,16 +204,16 @@ fn h17_simplified_s1_closes_write_only_symlink_relocation_and_git_mutators() {
         &c,
         "H17 git add/commit/push deferred with S1 flag off -> 85",
         &[
-            ("git add -A && git commit -m x", "shell.run", 85),
+            ("git add -A && git commit -m x", "git.commit.shell", 101),
             (
                 "git add -A && git commit -m x && git push origin tamma/x",
-                "shell.run",
-                85,
+                "git.commit.shell",
+                101,
             ),
             (
                 "git commit -m x && git push origin tamma/x",
-                "shell.run",
-                85,
+                "git.commit.shell",
+                101,
             ),
         ],
     );
@@ -276,11 +276,11 @@ fn h19_git_push_floors_at_85_when_index_tracks_secret_or_fails_closed() {
         &c,
         "H19 git push deferred from initial map -> 85",
         &[
-            ("git push origin tamma/x", "shell.run", 85),
+            ("git push origin tamma/x", "git.push.shell", 101),
             (
                 "git add -A && git commit -m x && git push origin tamma/x",
-                "shell.run",
-                85,
+                "git.commit.shell",
+                101,
             ),
         ],
     );
@@ -334,7 +334,7 @@ fn m9_byte_safe_v4_index_multibyte_and_300_fuzzed_indexes_never_panic() {
         "M9 clean multi-byte v4 index parses safely without panic",
         &[
             ("git diff --cached", "git.read", 1),
-            ("git push origin tamma/x", "shell.run", 85),
+            ("git push origin tamma/x", "git.push.shell", 101),
         ],
     );
 

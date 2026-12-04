@@ -115,6 +115,20 @@ fn asks(run: &Run, ctx: &MatchContext, cmds: &[&str]) {
     assert!(ran.is_empty(), "ran at 75:\n{}", ran.join("\n"));
 }
 
+/// A commit from the agent's shell always asks (repo-hygiene PR 5); these must still be read
+/// as that commit, not as text Tamma can't read.
+fn commits(run: &Run, ctx: &MatchContext, cmds: &[&str]) {
+    for cmd in cmds {
+        let cls = run.bash_in(ctx, cmd);
+        assert_eq!(
+            (cls.action_id.as_str(), cls.level),
+            ("git.commit.shell", 101),
+            "{cmd:?}: {:?}",
+            cls.part_decisions
+        );
+    }
+}
+
 fn runs(run: &Run, ctx: &MatchContext, cmds: &[&str]) {
     let mut asked = Vec::new();
     for cmd in cmds {
@@ -589,11 +603,11 @@ fn r2_4_line_breaks_and_awk_slashes() {
     // Arithmetic division still asks; safe scalar counters (`n++`) now run.
     asks(&run, &ctx, &["awk '{ print $1 / 2 }' src/a.js"]);
     runs(&run, &ctx, &["awk '/x/ { n++ } END { print n }' src/a.js"]);
-    runs(
+    runs(&run, &ctx, &["echo 'line one\nline two'"]);
+    commits(
         &run,
         &ctx,
         &[
-            "echo 'line one\nline two'",
             "git commit -m 'subject\n\nbody'",
             "git add -A && git commit -qm \"subject\n\nbody\"",
         ],
@@ -810,7 +824,8 @@ fn r3_3_setters_behind_wrappers() {
 fn r3_4_git_hooks_run_code() {
     let run = Run::new();
     let ctx = run.ctx();
-    runs(&run, &ctx, &["git commit -qm x", "git checkout -b feat"]);
+    commits(&run, &ctx, &["git commit -qm x"]);
+    runs(&run, &ctx, &["git checkout -b feat"]);
     let hook = run.wt.join(".git/hooks/pre-commit");
     std::fs::write(&hook, "#!/bin/sh\nln -s /etc/passwd lnk\n").unwrap();
     #[cfg(unix)]
@@ -828,7 +843,7 @@ fn r3_4_git_hooks_run_code() {
         "git pull",
     ];
     asks(&run, &ctx, &hooked);
-    let cls = run.bash("git commit -qm x");
+    let cls = run.bash("git checkout -b feat");
     assert!(
         cls.part_decisions
             .iter()
@@ -837,10 +852,10 @@ fn r3_4_git_hooks_run_code() {
         cls.part_decisions
     );
     let sandboxed = ctx.clone().with_sandbox_verified(true);
-    runs(&run, &sandboxed, &["git commit -qm x"]);
-    asks(&run, &sandboxed, &["git commit -qm x; cat lnk"]);
+    runs(&run, &sandboxed, &["git checkout -b feat"]);
+    asks(&run, &sandboxed, &["git checkout -b feat; cat lnk"]);
     std::fs::remove_file(&hook).unwrap();
-    runs(&run, &ctx, &["git commit -qm x"]);
+    runs(&run, &ctx, &["git checkout -b feat"]);
     // A hooks path in config, wherever it points, counts as a hook.
     let out = std::process::Command::new("git")
         .args(["config", "core.hooksPath", ".githooks"])
@@ -848,7 +863,7 @@ fn r3_4_git_hooks_run_code() {
         .output()
         .unwrap();
     assert!(out.status.success());
-    asks(&run, &ctx, &["git commit -qm x"]);
+    asks(&run, &ctx, &["git checkout -b feat"]);
 }
 
 /// R3-H5: `--` ends a filter's options, so the next word is a file: the S1 floor applies.
@@ -1003,7 +1018,7 @@ fn r3_12_no_verify_is_not_a_message_flag() {
         &ctx,
         &["git commit -nm 'x\ny'", "git commit -qnm 'x\ny'"],
     );
-    runs(&run, &ctx, &["git commit -qm 'x\ny'"]);
+    commits(&run, &ctx, &["git commit -qm 'x\ny'"]);
 }
 
 /// R3-L13: `--help` starts a pager or a man page: not a read.

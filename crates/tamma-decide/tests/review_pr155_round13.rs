@@ -397,7 +397,7 @@ fn l3_global_and_xdg_gitconfig_insteadof_and_fail_closed() {
         "L3 unaffected origin stays low",
         &[
             ("git fetch origin", "git.fetch", 3),
-            ("git push origin tamma/x", "shell.run", 85),
+            ("git push origin tamma/x", "git.push.shell", 101),
         ],
     );
 
