@@ -265,8 +265,12 @@ jobs:
       - run: cargo test --locked -p tammad --test process_windows
       # The command sandbox's AppContainer backend (#316): real AppContainer processes, Job
       # Objects and ACEs in temp folders; derived SIDs, so nothing is written to the registry.
+      # REQUIRE_VERIFIED: a runner whose firewall lets the container reach loopback fails, never
+      # skips.
       - run: cargo clippy --locked -p tamma-sandbox --all-targets -- -D warnings
       - run: cargo test --locked -p tamma-sandbox -- --nocapture
+        env:
+          TAMMA_SANDBOX_REQUIRE_VERIFIED: "1"
 
   sandbox-macos:
     name: Command Sandbox (macOS)

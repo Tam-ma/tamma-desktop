@@ -45,7 +45,7 @@ impl ChildToken {
                 return Err(err);
             }
         }
-        let mut buf = AlignedBuf::new(needed.max(8) as usize);
+        let mut buf = AlignedBuf::new((needed as usize).max(size_of::<TOKEN_GROUPS>()));
         let len = buf.len_bytes() as u32;
         // SAFETY: the buffer holds `len` bytes.
         let ok = unsafe {

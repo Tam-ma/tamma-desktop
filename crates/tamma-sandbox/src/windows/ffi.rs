@@ -83,3 +83,105 @@ impl AlignedBuf {
         self.0.len() * 8
     }
 }
+
+/// `%SystemRoot%` from the OS (`GetSystemWindowsDirectoryW`), never from the environment.
+pub(crate) fn windows_dir() -> Result<std::path::PathBuf, OsError> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: the buffer holds `buf.len()` UTF-16 units.
+    let len = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 || len >= buf.len() {
+        return Err(last_error("windows_dir"));
+    }
+    Ok(std::ffi::OsString::from_wide(&buf[..len]).into())
+}
+
+/// A known folder of the current user from the shell (`SHGetKnownFolderPath`), never from the
+/// environment.
+pub(crate) fn known_folder(id: &windows_sys::core::GUID) -> Result<std::path::PathBuf, OsError> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
+    let mut p: windows_sys::core::PWSTR = std::ptr::null_mut();
+    // SAFETY: `p` receives a CoTaskMem string we free below, success or not.
+    let hr = unsafe { SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut p) };
+    let out = if hr >= 0 && !p.is_null() {
+        // SAFETY: a NUL-terminated string from the shell.
+        let len = (0..).take_while(|&i| unsafe { *p.add(i) } != 0).count();
+        // SAFETY: `len` units before the terminator.
+        let s = unsafe { std::slice::from_raw_parts(p, len) };
+        Ok(std::ffi::OsString::from_wide(s).into())
+    } else {
+        Err(OsError {
+            op: "known_folder",
+            code: hr as u32,
+        })
+    };
+    // SAFETY: freeing NULL is allowed.
+    unsafe { CoTaskMemFree(p as *const core::ffi::c_void) };
+    out
+}
+
+/// The path an open handle really refers to (`GetFinalPathNameByHandleW`, `\\?\C:\...` form).
+pub(crate) fn final_path(h: HANDLE) -> Result<std::path::PathBuf, OsError> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, VOLUME_NAME_DOS,
+    };
+    let mut buf = vec![0u16; 1024];
+    loop {
+        // SAFETY: the buffer holds `buf.len()` UTF-16 units.
+        let len = unsafe {
+            GetFinalPathNameByHandleW(
+                h,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+            )
+        } as usize;
+        if len == 0 {
+            return Err(last_error("final_path"));
+        }
+        if len < buf.len() {
+            return Ok(std::ffi::OsString::from_wide(&buf[..len]).into());
+        }
+        if len > 65_536 {
+            return Err(OsError::new("final_path_long"));
+        }
+        buf.resize(len + 1, 0);
+    }
+}
+
+/// A held named mutex (`Local\...`), released and closed on drop.
+#[derive(Debug)]
+pub(crate) struct HeldMutex(OwnedHandle);
+
+impl HeldMutex {
+    /// Waits up to `timeout_ms` for the mutex. An abandoned mutex (its holder died) counts as
+    /// held: the state it guards is safe to redo.
+    pub(crate) fn acquire(name: &str, timeout_ms: u32) -> Result<Self, OsError> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+        let name = wide_z(OsStr::new(name))?;
+        // SAFETY: NUL-terminated name, default security, not initially owned.
+        let h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        let h = own(h).ok_or_else(|| last_error("create_mutex"))?;
+        // SAFETY: a mutex handle we own.
+        let waited = unsafe { WaitForSingleObject(h.as_raw_handle(), timeout_ms) };
+        if waited != WAIT_OBJECT_0 && waited != WAIT_ABANDONED {
+            return Err(OsError::new("mutex_timeout"));
+        }
+        Ok(HeldMutex(h))
+    }
+}
+
+impl Drop for HeldMutex {
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::ReleaseMutex;
+        // SAFETY: held by this thread since `acquire`.
+        unsafe { ReleaseMutex(self.0.as_raw_handle()) };
+    }
+}

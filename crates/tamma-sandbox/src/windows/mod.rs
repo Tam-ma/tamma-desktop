@@ -10,11 +10,14 @@
 //! 2. Opens the run's AppContainer, `Tamma.Run.<volume>-<file id of the run folder>`, with
 //!    `CreateAppContainerProfile` and **no capabilities**: no `internetClient`, so no network,
 //!    and AppContainers can't reach loopback either.
-//! 3. Grants the container SID the run and scratch folders ([`acl`] has the exact ACEs), with
-//!    write denied in the deny zones: the policy's `deny_write` (the run's `.git`) and the folder
-//!    holding the probe's copy. A run folder already granted is not walked again.
-//! 4. Copies the probe into that write-denied folder inside scratch (the AppContainer can't read
-//!    a per-user install folder; it can read and run this copy, never change it).
+//! 3. Under the run's named mutex (`Local\Tamma.Sandbox.<container>`), so spawns of one run
+//!    never set up at once: grants the container SID the run and scratch folders ([`acl`] has
+//!    the exact ACEs), with write denied in the deny zones: the policy's `deny_write` (the run's
+//!    `.git`) and the folder holding the probe's copy. A root is marked last, so a marked root
+//!    means a complete grant and is not walked again; the deny zones are walked on every spawn.
+//! 4. Copies the probe into that write-denied folder inside scratch, once per probe build
+//!    (`probe-<sha256>.exe`, checked before each use). The AppContainer can't read a per-user
+//!    install folder; it can read and run this copy, never change it.
 //! 5. Creates the copy in the AppContainer, suspended, inside a new Job Object from creation
 //!    (`PROC_THREAD_ATTRIBUTE_JOB_LIST`; kill-on-close, no breakaway, UI limits), with only the
 //!    launcher's three standard handles inherited.
@@ -121,21 +124,26 @@ pub(crate) fn plain(path: &Path) -> PathBuf {
 }
 
 /// The folders a grant may never cover, besides the person's profile and Tamma's sandbox folder.
-fn system_protected() -> Vec<PathBuf> {
-    [
-        "USERPROFILE",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "ProgramData",
-        "ProgramFiles",
-        "ProgramFiles(x86)",
-        "ProgramW6432",
-        "SystemRoot",
-    ]
-    .iter()
-    .filter_map(std::env::var_os)
-    .map(PathBuf::from)
-    .collect()
+/// Asked from the OS (known folders, `GetSystemWindowsDirectoryW`), never from the environment,
+/// which the caller controls (`prepare` clears it). Fails closed when a mandatory one is missing.
+fn system_protected() -> Result<Vec<PathBuf>, &'static str> {
+    use windows_sys::Win32::UI::Shell::{
+        FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_ProgramData, FOLDERID_ProgramFiles,
+        FOLDERID_ProgramFilesX86, FOLDERID_RoamingAppData,
+    };
+    let mut out = vec![ffi::windows_dir().map_err(|_| "protected_folder_missing")?];
+    for id in [
+        &FOLDERID_Profile,
+        &FOLDERID_RoamingAppData,
+        &FOLDERID_LocalAppData,
+        &FOLDERID_ProgramData,
+        &FOLDERID_ProgramFiles,
+    ] {
+        out.push(ffi::known_folder(id).map_err(|_| "protected_folder_missing")?);
+    }
+    // Not on every edition.
+    out.extend(ffi::known_folder(&FOLDERID_ProgramFilesX86).ok());
+    Ok(out)
 }
 
 fn folded(path: &Path) -> Option<String> {
@@ -151,7 +159,7 @@ pub(crate) fn checked_targets(
     scratch: &Path,
 ) -> Result<(PathBuf, PathBuf), &'static str> {
     let allowed = folded(state_root).ok_or("state_root_shape")?;
-    let mut protected: Vec<String> = system_protected()
+    let mut protected: Vec<String> = system_protected()?
         .iter()
         .filter_map(|p| folded(p))
         .collect();
@@ -170,12 +178,27 @@ pub(crate) fn checked_targets(
     }
     let scratch = out.pop().ok_or("grant_path_missing")?;
     let run = out.pop().ok_or("grant_path_missing")?;
+    // One inside the other would mix two grant plans on the same objects.
+    let (r, s) = (folded(&run), folded(&scratch));
+    match (r, s) {
+        (Some(r), Some(s)) if !winplan::is_within(&r, &s) && !winplan::is_within(&s, &r) => {}
+        (Some(_), Some(_)) => return Err("grant_targets_nested"),
+        _ => return Err("grant_path_shape"),
+    }
     Ok((run, scratch))
+}
+
+/// Whether an entry (from `symlink_metadata`) is a reparse point: a symlink, junction or other
+/// link.
+pub(crate) fn is_reparse(m: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    m.file_type().is_symlink() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
 /// The AppContainer name of the run whose folder is `run_root`.
 pub(crate) fn run_container_name(run_root: &Path) -> Result<String, OsError> {
-    let h = acl::open_object(run_root)?;
+    let h = acl::open_object(run_root, false)?;
     let info = acl::file_info(&h)?;
     let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
     Ok(winplan::container_name(info.dwVolumeSerialNumber, index))
@@ -194,14 +217,19 @@ pub fn revoke_run(policy: &Policy, profile: ProfileMode) -> Result<(), Unavailab
     )
     .map_err(|_| Unavailable::PolicyInvalid)?;
     let name = run_container_name(&run).map_err(|_| Unavailable::StateDir)?;
+    // Never while a spawn of the same run is setting up.
+    let _setup = launcher::run_mutex(&name).map_err(|_| Unavailable::StateDir)?;
     let sid = ContainerSid::for_cleanup(&name, profile).map_err(|_| Unavailable::StateDir)?;
     let mut failed = false;
     for dir in [&run, &scratch] {
         failed |= acl::revoke(dir, sid.psid()).is_err();
     }
+    // Only a real folder: never follow a link the container may have planted in its place.
     let zone = scratch.join(PROBE_ZONE);
-    if zone.is_dir() {
-        let _ = std::fs::remove_dir_all(&zone);
+    match std::fs::symlink_metadata(&zone) {
+        Ok(m) if m.is_dir() && !is_reparse(&m) => failed |= std::fs::remove_dir_all(&zone).is_err(),
+        Ok(_) => failed = true,
+        Err(_) => {}
     }
     drop(sid);
     if failed {

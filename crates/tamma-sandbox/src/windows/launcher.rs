@@ -23,10 +23,10 @@ use windows_sys::Win32::System::Console::{
 };
 use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
 
-use super::ffi::{wide, wide_z, OsError};
+use super::ffi::{wide, wide_z, windows_dir, HeldMutex, OsError};
 use super::job::Job;
 use super::sid::{ContainerSid, ProfileMode};
-use super::{acl, checked_targets, plain, run_container_name, spawn, PROBE_ZONE};
+use super::{acl, checked_targets, is_reparse, plain, run_container_name, spawn, PROBE_ZONE};
 use crate::probe::{EXIT_USAGE, MARKER, VERSION};
 use crate::winplan;
 
@@ -100,47 +100,107 @@ fn same_file(a: &Path, b: &Path) -> bool {
     matches!((fold(a), fold(b)), (Some(x), Some(y)) if x == y)
 }
 
-/// A real folder (not a link) at `dir`, created if missing.
-fn real_dir(dir: &Path) -> Result<(), OsError> {
-    match std::fs::symlink_metadata(dir) {
-        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {
-            use std::os::windows::fs::MetadataExt;
-            const REPARSE: u32 = 0x400;
-            if m.file_attributes() & REPARSE != 0 {
-                return Err(OsError::new("zone_is_link"));
-            }
-            Ok(())
-        }
-        Ok(_) => Err(OsError::new("zone_not_a_folder")),
-        Err(_) => std::fs::create_dir(dir).map_err(OsError::from),
+/// How long a spawn waits for another spawn of the same run to finish setting up.
+const SETUP_WAIT_MS: u32 = 120_000;
+
+/// Fails unless `path` is a real entry (never a link) of the expected kind.
+fn check_real(path: &Path, dir: bool) -> Result<(), OsError> {
+    let m = std::fs::symlink_metadata(path).map_err(OsError::from)?;
+    if is_reparse(&m) {
+        return Err(OsError::new("zone_is_link"));
     }
+    if dir && !m.is_dir() {
+        return Err(OsError::new("zone_not_a_folder"));
+    }
+    Ok(())
+}
+
+/// A real folder (not a link) at `dir`, created if missing. Another spawn creating it first is
+/// fine; what is there afterwards is checked either way.
+fn real_dir(dir: &Path) -> Result<(), OsError> {
+    match std::fs::create_dir(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    check_real(dir, true)
+}
+
+/// Holds the place of a missing deny-write path the container could otherwise create (a fresh
+/// `.git`): an empty file the container can't change. An existing entry is kept; either way it
+/// must not be a link.
+fn placeholder(path: &Path) -> Result<(), OsError> {
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    check_real(path, false)
+}
+
+fn sha256_of(path: &Path) -> Result<[u8; 32], OsError> {
+    use sha2::{Digest, Sha256};
+    let mut f = std::fs::File::open(path).map_err(OsError::from)?;
+    let mut h = Sha256::new();
+    std::io::copy(&mut f, &mut h).map_err(OsError::from)?;
+    Ok(h.finalize().into())
+}
+
+/// The probe's copy in the zone, one per probe build: `probe-<sha256>.exe`. An existing copy is
+/// used only when its content still matches; a mismatch fails closed. Call it holding the run's
+/// mutex.
+fn probe_copy(me: &Path, zone_dir: &Path) -> Result<PathBuf, OsError> {
+    let digest = sha256_of(me)?;
+    let copy = zone_dir.join(format!("probe-{}.exe", hex::encode(&digest[..16])));
+    if std::fs::symlink_metadata(&copy).is_err() {
+        let mut nonce = [0u8; 8];
+        getrandom::getrandom(&mut nonce).map_err(|_| OsError::new("getrandom"))?;
+        let part = zone_dir.join(format!("probe-{}.part", hex::encode(nonce)));
+        let written = (|| -> Result<(), OsError> {
+            let mut src = std::fs::File::open(me).map_err(OsError::from)?;
+            let mut dst = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&part)
+                .map_err(OsError::from)?;
+            std::io::copy(&mut src, &mut dst).map_err(OsError::from)?;
+            dst.flush().map_err(OsError::from)?;
+            drop(dst);
+            std::fs::rename(&part, &copy).map_err(OsError::from)
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+        written?;
+    }
+    let m = std::fs::symlink_metadata(&copy).map_err(OsError::from)?;
+    if is_reparse(&m) || !m.is_file() {
+        return Err(OsError::new("probe_copy_not_a_file"));
+    }
+    if sha256_of(&copy)? != digest {
+        return Err(OsError::new("probe_copy_mismatch"));
+    }
+    Ok(copy)
 }
 
 /// Everything the launcher prepared for one spawn.
 #[derive(Debug)]
 pub(crate) struct Prepared {
     pub sid: ContainerSid,
-    pub scratch: PathBuf,
     /// The probe's copy, in the write-denied zone inside scratch.
     pub probe_copy: PathBuf,
 }
 
-impl Prepared {
-    /// Deletes this spawn's probe copy, and older copies no longer running.
-    pub(crate) fn tidy(&self) {
-        let _ = std::fs::remove_file(&self.probe_copy);
-        if let Ok(entries) = std::fs::read_dir(self.scratch.join(PROBE_ZONE)) {
-            for e in entries.flatten() {
-                if e.file_name().to_string_lossy().starts_with("probe-") {
-                    // Fails for copies still running, which is what we want.
-                    let _ = std::fs::remove_file(e.path());
-                }
-            }
-        }
-    }
+/// The named mutex that serializes one run's sandbox setup and cleanup.
+pub(crate) fn run_mutex(container: &str) -> Result<HeldMutex, OsError> {
+    HeldMutex::acquire(&format!("Local\\Tamma.Sandbox.{container}"), SETUP_WAIT_MS)
 }
 
-/// Steps 1–4: guard, container, grants (with deny zones), probe copy.
+/// Steps 1–4: guard, container, probe copy, grants (with deny zones).
 pub(crate) fn prepare(a: &LaunchArgs) -> Result<Prepared, OsError> {
     let (run_root, scratch) =
         checked_targets(&a.state_root, &a.home, &a.run_root, &a.scratch).map_err(OsError::new)?;
@@ -148,6 +208,8 @@ pub(crate) fn prepare(a: &LaunchArgs) -> Result<Prepared, OsError> {
     if !same_file(Path::new(&a.probe[0]), &me) {
         return Err(OsError::new("probe_not_self"));
     }
+    let name = run_container_name(&run_root)?;
+    let _setup = run_mutex(&name)?;
 
     let zone_dir = scratch.join(PROBE_ZONE);
     real_dir(&zone_dir)?;
@@ -165,66 +227,36 @@ pub(crate) fn prepare(a: &LaunchArgs) -> Result<Prepared, OsError> {
             // Outside the grants: the container can't write there anyway.
             continue;
         }
-        let Some(name) = d.file_name() else {
+        let Some(leaf) = d.file_name() else {
             return Err(OsError::new("deny_write_shape"));
         };
-        let path = parent.join(name);
-        if std::fs::symlink_metadata(&path).is_err() {
-            // A missing path the container could create (a fresh `.git`): hold its place with an
-            // empty file the container can't change.
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .map_err(OsError::from)?;
-        }
+        let path = parent.join(leaf);
+        placeholder(&path)?;
         zones.push(path);
     }
-    let folded_zones: Vec<String> = zones
-        .iter()
-        .filter_map(|z| z.to_str().and_then(winplan::fold_path))
-        .collect();
-    if folded_zones.len() != zones.len() {
-        return Err(OsError::new("zone_shape"));
-    }
+    let plan = acl::Plan::new(&[&run_root, &scratch], &zones)?;
+    let probe_copy = probe_copy(&me, &zone_dir)?;
 
-    let sid = ContainerSid::open(&run_container_name(&run_root)?, a.profile)?;
-    let root_wanted = acl::wanted(false, true);
+    let sid = ContainerSid::open(&name, a.profile)?;
+    // A root is marked after everything under it: marked means a complete grant.
     for root in [&run_root, &scratch] {
-        if acl::our_aces(root, sid.psid())? != root_wanted {
-            acl::apply(root, sid.psid(), &folded_zones)?;
+        if acl::our_aces(root, sid.psid())? != plan.expect(root, true)? {
+            acl::apply(root, sid.psid(), &plan)?;
         }
     }
-    // A zone replaced since the last grant (git rewrites `.git`) gets its deny again.
+    // Zones are walked every time: git rewrites `.git`, and the walk is what keeps everything in
+    // it denied. The walk skips links and hard-linked files, so a zone top it could not mark
+    // fails closed.
     for z in &zones {
-        let meta = std::fs::symlink_metadata(z).map_err(OsError::from)?;
-        let want = acl::wanted(true, meta.is_dir());
-        if acl::our_aces(z, sid.psid())? != want {
-            acl::apply(z, sid.psid(), &folded_zones)?;
-            // The walk skips links and hard-linked files: a zone it could not mark fails closed.
-            if acl::our_aces(z, sid.psid())? != want {
-                return Err(OsError::new("zone_not_marked"));
-            }
+        acl::mark_zone(z, sid.psid(), &plan)?;
+        let is_dir = std::fs::symlink_metadata(z)
+            .map_err(OsError::from)?
+            .is_dir();
+        if acl::our_aces(z, sid.psid())? != plan.expect(z, is_dir)? {
+            return Err(OsError::new("zone_not_marked"));
         }
     }
-
-    let mut nonce = [0u8; 16];
-    getrandom::getrandom(&mut nonce).map_err(|_| OsError::new("getrandom"))?;
-    let probe_copy = zone_dir.join(format!("probe-{}.exe", hex::encode(nonce)));
-    let mut src = std::fs::File::open(&me).map_err(OsError::from)?;
-    let mut dst = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe_copy)
-        .map_err(OsError::from)?;
-    std::io::copy(&mut src, &mut dst).map_err(OsError::from)?;
-    dst.flush().map_err(OsError::from)?;
-    drop(dst);
-    Ok(Prepared {
-        sid,
-        scratch,
-        probe_copy,
-    })
+    Ok(Prepared { sid, probe_copy })
 }
 
 fn std_handles() -> [HANDLE; 3] {
@@ -240,20 +272,18 @@ fn std_handles() -> [HANDLE; 3] {
 
 /// Steps 5–7: creates the checked probe and waits for it. Returns its exit code.
 pub(crate) fn run(p: &Prepared, a: &LaunchArgs) -> Result<i32, OsError> {
-    // Winsock needs `SystemRoot`; without it the probe's loopback check would fail for the wrong
-    // reason and pass. The probe and the command inherit this environment.
-    if std::env::var_os("SystemRoot").is_none() {
-        if let Some(windir) = std::env::var_os("windir") {
-            std::env::set_var("SystemRoot", windir);
-        } else {
-            return Err(OsError::new("no_system_root"));
-        }
-    }
+    // Winsock needs `SystemRoot`: without it (the environment is cleared) or with a wrong one, the
+    // probe's loopback check would fail for the wrong reason and pass. Always the OS's own value;
+    // the probe and the command inherit this environment.
+    let windows = windows_dir()?;
+    std::env::set_var("SystemRoot", &windows);
+    std::env::set_var("windir", &windows);
     let job = Job::new()?;
-    let program = wide(p.probe_copy.as_os_str());
+    let exe = plain(&p.probe_copy);
+    let program = wide(exe.as_os_str());
     let args: Vec<Vec<u16>> = a.probe[1..].iter().map(|s| wide(s)).collect();
     let line = winplan::command_line(&program, &args).map_err(OsError::new)?;
-    let application = wide_z(p.probe_copy.as_os_str())?;
+    let application = wide_z(exe.as_os_str())?;
     let cwd = std::env::current_dir().map_err(OsError::from)?;
     let cwd = wide_z(plain(&cwd).as_os_str())?;
     let process = spawn::create(&p.sid, &job, &application, line, &cwd, std_handles())?;
@@ -282,10 +312,7 @@ pub fn main_with(args: &[OsString]) -> i32 {
         Ok(p) => p,
         Err(_) => return EXIT_LAUNCH_FAILED,
     };
-    let code = run(&p, &a).unwrap_or(EXIT_LAUNCH_FAILED);
-    p.tidy();
-    // Dropping the SID deletes a registered profile: the next spawn creates it again (same SID,
-    // same grants), so no profile outlives its commands.
-    drop(p);
-    code
+    // The profile, grants and probe copy stay for the run's other spawns; `revoke_run` removes
+    // them when the run ends.
+    run(&p, &a).unwrap_or(EXIT_LAUNCH_FAILED)
 }

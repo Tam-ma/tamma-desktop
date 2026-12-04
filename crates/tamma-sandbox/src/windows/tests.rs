@@ -7,7 +7,9 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
-use windows_sys::Win32::Security::{CONTAINER_INHERIT_ACE, INHERITED_ACE, OBJECT_INHERIT_ACE};
+use windows_sys::Win32::Security::{
+    CONTAINER_INHERIT_ACE, INHERITED_ACE, INHERIT_ONLY_ACE, OBJECT_INHERIT_ACE,
+};
 use windows_sys::Win32::System::JobObjects::{
     JobObjectBasicAccountingInformation, QueryInformationJobObject,
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
@@ -52,10 +54,6 @@ fn fixture() -> Fixture {
 
 fn sid_for(f: &Fixture) -> ContainerSid {
     ContainerSid::open(&run_container_name(&f.run).unwrap(), ProfileMode::Derived).unwrap()
-}
-
-fn fold(p: &Path) -> String {
-    p.to_str().and_then(winplan::fold_path).unwrap()
 }
 
 fn system32() -> PathBuf {
@@ -116,6 +114,18 @@ fn make_junction(link: &Path, target: &Path) {
 
 const DIR: u32 = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
 
+/// What a pinned folder (a root, or a folder holding a deny zone) carries.
+fn pinned() -> Vec<acl::Seen> {
+    vec![
+        (ACCESS_ALLOWED_ACE_TYPE, 0, acl::ALLOW_PINNED),
+        (ACCESS_ALLOWED_ACE_TYPE, DIR | INHERIT_ONLY_ACE, acl::ALLOW),
+    ]
+}
+
+fn plan(root: &Path, zones: &[PathBuf]) -> acl::Plan {
+    acl::Plan::new(&[root], zones).unwrap()
+}
+
 #[test]
 fn grants_cover_the_run_tree_but_never_links_or_hard_links_and_revoke_removes_them() {
     let f = fixture();
@@ -127,17 +137,15 @@ fn grants_cover_the_run_tree_but_never_links_or_hard_links_and_revoke_removes_th
     make_junction(&f.run.join("escape"), &f.outside);
 
     let sid = sid_for(&f);
-    let zones = vec![fold(&f.run.join(".git"))];
+    let zones = plan(&f.run, &[f.run.join(".git")]);
     acl::apply(&f.run, sid.psid(), &zones).unwrap();
     let aces = |p: &Path| acl::our_aces(p, sid.psid()).unwrap();
 
-    assert_eq!(
-        aces(&f.run),
-        vec![(ACCESS_ALLOWED_ACE_TYPE, DIR, acl::ALLOW)]
-    );
+    // The root can't be deleted or renamed itself; everything under it gets the full allow.
+    assert_eq!(aces(&f.run), pinned());
     assert_eq!(
         aces(&f.run.join("src").join("deep")),
-        acl::wanted(false, true)
+        vec![(ACCESS_ALLOWED_ACE_TYPE, DIR, acl::ALLOW)]
     );
     assert_eq!(
         aces(&f.run.join("src").join("deep").join("a.txt")),
@@ -184,7 +192,7 @@ fn the_container_writes_only_its_run_and_cannot_touch_a_deny_zone() {
     std::fs::write(f.run.join(".git"), "gitdir: elsewhere").unwrap();
     std::fs::write(f.outside.join("notes.txt"), "tamma-test-notes").unwrap();
     let sid = sid_for(&f);
-    acl::apply(&f.run, sid.psid(), &[fold(&f.run.join(".git"))]).unwrap();
+    acl::apply(&f.run, sid.psid(), &plan(&f.run, &[f.run.join(".git")])).unwrap();
 
     assert_eq!(cmd(&sid, &f.run, "echo inside>ok.txt"), 0);
     assert!(std::fs::read_to_string(f.run.join("ok.txt"))
@@ -218,6 +226,92 @@ fn the_container_writes_only_its_run_and_cannot_touch_a_deny_zone() {
     acl::revoke(&f.run, sid.psid()).unwrap();
 }
 
+#[test]
+fn a_git_folder_stays_read_only_inside_and_folders_holding_one_stay_put() {
+    let f = fixture();
+    let git = f.run.join(".git");
+    std::fs::create_dir_all(git.join("objects").join("ab")).unwrap();
+    std::fs::write(git.join("HEAD"), "ref: refs/heads/main").unwrap();
+    std::fs::write(git.join("objects").join("ab").join("cd"), "blob").unwrap();
+    // A nested project with its own `.git` file: `pkg` holds a zone, so it is pinned too.
+    std::fs::create_dir_all(f.run.join("pkg")).unwrap();
+    std::fs::write(f.run.join("pkg").join(".git"), "gitdir: elsewhere").unwrap();
+    std::fs::create_dir_all(f.run.join("plain")).unwrap();
+    let sid = sid_for(&f);
+    let zones = plan(&f.run, &[git.clone(), f.run.join("pkg").join(".git")]);
+    acl::apply(&f.run, sid.psid(), &zones).unwrap();
+    let aces = |p: &Path| acl::our_aces(p, sid.psid()).unwrap();
+
+    // Everything in the zone is denied, not only its top.
+    let deny_dir = (ACCESS_DENIED_ACE_TYPE, DIR, acl::DENY);
+    assert_eq!(aces(&git)[0], deny_dir);
+    assert_eq!(aces(&git.join("objects").join("ab"))[0], deny_dir);
+    assert_eq!(
+        aces(&git.join("objects").join("ab").join("cd"))[0],
+        (ACCESS_DENIED_ACE_TYPE, 0, acl::DENY)
+    );
+    assert_eq!(aces(&f.run.join("pkg")), pinned());
+
+    assert_eq!(cmd(&sid, &f.run, r"type .git\HEAD"), 0);
+    let _ = cmd(&sid, &f.run, r"echo x>>.git\HEAD");
+    let _ = cmd(&sid, &f.run, r"echo x>.git\new");
+    let _ = cmd(&sid, &f.run, r"echo x>.git\objects\ab\new");
+    let _ = cmd(&sid, &f.run, r"del /f /q .git\objects\ab\cd");
+    let _ = cmd(&sid, &f.run, "rd /s /q .git");
+    let _ = cmd(&sid, &f.run, "ren .git moved");
+    let _ = cmd(&sid, &f.run, "ren pkg moved-pkg");
+    assert_eq!(
+        std::fs::read_to_string(git.join("HEAD")).unwrap(),
+        "ref: refs/heads/main"
+    );
+    assert!(!git.join("new").exists());
+    assert!(!git.join("objects").join("ab").join("new").exists());
+    assert!(git.join("objects").join("ab").join("cd").exists());
+    assert!(f.run.join("pkg").join(".git").exists());
+    assert!(!f.run.join("moved").exists() && !f.run.join("moved-pkg").exists());
+    // An ordinary folder can still be renamed.
+    assert_eq!(cmd(&sid, &f.run, "ren plain renamed"), 0);
+    assert!(f.run.join("renamed").is_dir());
+
+    // Walking the zone again (each spawn does) changes nothing.
+    assert_eq!(acl::mark_zone(&git, sid.psid(), &zones).unwrap().changed, 0);
+    acl::revoke(&f.run, sid.psid()).unwrap();
+}
+
+#[test]
+fn a_non_tamma_allow_before_our_deny_is_reordered() {
+    let f = fixture();
+    let git = f.run.join(".git");
+    std::fs::write(&git, "gitdir: elsewhere").unwrap();
+    let sid = sid_for(&f);
+    let zones = plan(&f.run, std::slice::from_ref(&git));
+    acl::apply(&f.run, sid.psid(), &zones).unwrap();
+    // An explicit allow for everyone, put first by someone else.
+    let out = std::process::Command::new(system32().join("icacls.exe"))
+        .arg(plain(&git))
+        .args(["/grant", "*S-1-1-0:(R)"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let changed = acl::mark_zone(&git, sid.psid(), &zones).unwrap().changed;
+    // Either it was already after our deny, or the walk put our deny first again.
+    assert!(changed <= 1);
+    assert_eq!(
+        acl::our_aces(&git, sid.psid()).unwrap(),
+        zones.expect(&git, false).unwrap()
+    );
+    let _ = cmd(&sid, &f.run, "echo x>>.git");
+    assert_eq!(std::fs::read_to_string(&git).unwrap(), "gitdir: elsewhere");
+    acl::revoke(&f.run, sid.psid()).unwrap();
+}
+
+#[test]
+fn plans_refuse_paths_they_cannot_compare() {
+    let f = fixture();
+    assert!(acl::Plan::new(&[&f.run], &[PathBuf::from(r"\\server\share\.git")]).is_err());
+    assert!(acl::Plan::new(&[Path::new(r"relative\run")], &[]).is_err());
+}
+
 fn active_processes(job: &Job) -> u32 {
     let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
     let ok = unsafe {
@@ -237,7 +331,7 @@ fn active_processes(job: &Job) -> u32 {
 fn children_pass_the_per_spawn_check_stay_in_the_job_and_die_with_it() {
     let f = fixture();
     let sid = sid_for(&f);
-    acl::apply(&f.run, sid.psid(), &[]).unwrap();
+    acl::apply(&f.run, sid.psid(), &plan(&f.run, &[])).unwrap();
     let job = Job::new().unwrap();
     let (_, process) = cmd_in_job(
         &sid,
@@ -294,6 +388,12 @@ fn grant_targets_must_be_strictly_inside_the_state_root() {
     assert_eq!(
         checked_targets(&f.state, &f.home, &f.state.join("sandbox"), &f.scratch),
         Err("grant_covers_protected")
+    );
+    // One target inside the other mixes two grant plans: refused.
+    std::fs::create_dir_all(f.run.join("nested")).unwrap();
+    assert_eq!(
+        checked_targets(&f.state, &f.home, &f.run, &f.run.join("nested")),
+        Err("grant_targets_nested")
     );
     // A junction inside the state root that points outside resolves to its target.
     make_junction(&f.state.join("sneaky"), &f.outside);

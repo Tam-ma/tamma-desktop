@@ -1,6 +1,11 @@
 //! The Windows AppContainer backend end to end: the self-test, confined spawns through the
 //! launcher, and what they can and cannot do. Neutral temporary folders for the state root,
 //! home and run; never the real ones. SIDs are derived, so nothing is written to the registry.
+//!
+//! `ProfileMode::Registered` (the product's mode) is not run here: it writes the profile to the
+//! user's registry hive, and tests never touch the real registry. It differs from `Derived` only
+//! in `CreateAppContainerProfile` / `DeleteAppContainerProfile`; the SID, grants and checks are
+//! the same.
 #![cfg(windows)]
 #![allow(clippy::unwrap_used)]
 
@@ -51,7 +56,9 @@ fn fixture() -> Fixture {
 /// The self-test with the AppContainer backend. `None` (and a note in the log) only when the
 /// one check that depends on the machine failed: AppContainer network isolation is enforced by
 /// the Windows Firewall service, and a runner with it off reaches loopback. That is the
-/// fail-closed outcome (not verified); every other failure fails the test.
+/// fail-closed outcome (not verified); every other failure fails the test. With
+/// `TAMMA_SANDBOX_REQUIRE_VERIFIED=1` (set in CI) that is a failure too, so a runner with the
+/// firewall off can't pass by skipping.
 fn sandbox(f: &Fixture) -> Option<Sandbox> {
     match Sandbox::start_with(
         Arc::new(AppContainer::new(ProfileMode::Derived)),
@@ -63,6 +70,9 @@ fn sandbox(f: &Fixture) -> Option<Sandbox> {
     ) {
         Ok(sb) => Some(sb),
         Err(Unavailable::CheckFailed(Check::NetworkDenied)) => {
+            if std::env::var_os("TAMMA_SANDBOX_REQUIRE_VERIFIED").is_some_and(|v| v == "1") {
+                panic!("self-test: loopback reachable from the AppContainer");
+            }
             eprintln!("windows sandbox: loopback reachable (firewall off?): not verified");
             None
         }
@@ -141,25 +151,86 @@ fn confined_commands_work_in_the_run_and_nowhere_else() {
 }
 
 #[test]
+fn a_git_folder_stays_read_only_and_concurrent_spawns_share_one_setup() {
+    let f = fixture();
+    std::fs::remove_file(f.run.join(".git")).unwrap();
+    std::fs::create_dir_all(f.run.join(".git").join("refs")).unwrap();
+    std::fs::write(f.run.join(".git").join("HEAD"), "ref: refs/heads/main").unwrap();
+    let Some(sb) = sandbox(&f) else { return };
+    let p = policy(&f);
+
+    let (code, out) = cmd(&sb, &p, r"type .git\HEAD");
+    assert_eq!(code, 0);
+    assert!(out.contains("refs/heads/main"));
+    let _ = cmd(&sb, &p, r"echo x>.git\HEAD");
+    let _ = cmd(&sb, &p, r"echo x>.git\refs\planted");
+    assert_eq!(
+        std::fs::read_to_string(f.run.join(".git").join("HEAD")).unwrap(),
+        "ref: refs/heads/main"
+    );
+    assert!(!f.run.join(".git").join("refs").join("planted").exists());
+
+    // Spawns of one run at once: each sets up under the run's mutex, none tears down another's
+    // profile, grants or probe copy, and every one is verified.
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..6)
+            .map(|i| {
+                let (sb, p) = (&sb, &p);
+                s.spawn(move || cmd(sb, p, &format!("echo {i}>par-{i}.txt")).0)
+            })
+            .collect();
+        for h in handles {
+            assert_eq!(h.join().unwrap(), 0);
+        }
+    });
+    for i in 0..6 {
+        assert!(f.run.join(format!("par-{i}.txt")).exists());
+    }
+    // One copy of the probe per build, not one per spawn.
+    let copies = std::fs::read_dir(f.scratch.join(".tamma-probe"))
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".exe")
+        })
+        .count();
+    assert_eq!(copies, 1);
+    revoke_run(&p, ProfileMode::Derived).unwrap();
+}
+
+#[test]
 fn policies_the_backend_cannot_express_are_refused() {
     let f = fixture();
     let Some(sb) = sandbox(&f) else { return };
-    let with_port = Policy::builder(
-        Purpose::AgentCommand,
-        RunPaths {
-            run_root: f.run.clone(),
-            scratch: f.scratch.clone(),
-            home: f.home.clone(),
-            state_root: f.state.clone(),
-        },
-    )
-    .loopback_ports(vec![4000])
-    .build()
-    .unwrap();
-    let err = sb
-        .command(&with_port, &system32().join("cmd.exe"), ["/c", "exit"])
-        .unwrap_err();
-    assert_eq!(err, Unavailable::PolicyNotExpressible);
+    let paths = || RunPaths {
+        run_root: f.run.clone(),
+        scratch: f.scratch.clone(),
+        home: f.home.clone(),
+        state_root: f.state.clone(),
+    };
+    let refused = [
+        Policy::builder(Purpose::AgentCommand, paths())
+            .loopback_ports(vec![4000])
+            .build()
+            .unwrap(),
+        Policy::builder(Purpose::AgentCommand, paths())
+            .proxy(4001, vec!["registry.npmjs.org".to_owned()])
+            .build()
+            .unwrap(),
+        Policy::builder(Purpose::AgentCommand, paths())
+            .write_file(f.outside.join("notes.txt"))
+            .build()
+            .unwrap(),
+    ];
+    for policy in &refused {
+        let err = sb
+            .command(policy, &system32().join("cmd.exe"), ["/c", "exit"])
+            .unwrap_err();
+        assert_eq!(err, Unavailable::PolicyNotExpressible);
+    }
 }
 
 /// Node.js and Git for Windows where their installers put them. Under the AppContainer they run

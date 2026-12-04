@@ -19,8 +19,9 @@ const HRESULT_ALREADY_EXISTS: i32 = 0x8007_00B7_u32 as i32;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileMode {
     /// `CreateAppContainerProfile` (the product path). Windows records the profile in the
-    /// user's registry hive and makes its `Packages` folder; [`ContainerSid`]'s drop deletes
-    /// both with `DeleteAppContainerProfile`.
+    /// user's registry hive and makes its `Packages` folder. The profile stays while the run's
+    /// commands may still be running; [`super::revoke_run`] deletes it with
+    /// `DeleteAppContainerProfile` when the run ends.
     Registered,
     /// `DeriveAppContainerSidFromAppContainerName` only: the same SID, computed from the name,
     /// with nothing written to the registry. Tests use this (they never touch the real
@@ -28,12 +29,14 @@ pub enum ProfileMode {
     Derived,
 }
 
-/// An AppContainer SID, freed (and its profile deleted, when registered) on drop.
+/// An AppContainer SID, freed on drop. Only a [`ContainerSid::for_cleanup`] value in
+/// `Registered` mode also deletes the profile: a spawn never deletes it, because other spawns of
+/// the same run may still be using it.
 #[derive(Debug)]
 pub(crate) struct ContainerSid {
     sid: PSID,
     name: Vec<u16>,
-    registered: bool,
+    delete_profile: bool,
 }
 
 // SAFETY: the SID is an immutable heap block owned by this value; nothing else frees it.
@@ -45,7 +48,6 @@ impl ContainerSid {
     pub(crate) fn open(name: &str, mode: ProfileMode) -> Result<Self, OsError> {
         let name_w = wide_z(OsStr::new(name))?;
         let mut sid: PSID = std::ptr::null_mut();
-        let mut registered = false;
         if mode == ProfileMode::Registered {
             let display = wide_z(OsStr::new("Tamma run sandbox"))?;
             let description = wide_z(OsStr::new("Tamma Desktop agent command sandbox"))?;
@@ -61,16 +63,12 @@ impl ContainerSid {
                     &mut sid,
                 )
             };
-            if hr >= 0 {
-                registered = true;
-            } else if hr != HRESULT_ALREADY_EXISTS {
+            // ALREADY_EXISTS: another spawn of this run (or one a crash left behind) made it.
+            if hr < 0 && hr != HRESULT_ALREADY_EXISTS {
                 return Err(OsError {
                     op: "create_appcontainer_profile",
                     code: hr as u32,
                 });
-            } else {
-                // Left over from a run that did not clean up: ours to delete on drop too.
-                registered = true;
             }
         }
         if sid.is_null() {
@@ -87,7 +85,7 @@ impl ContainerSid {
         Ok(ContainerSid {
             sid,
             name: name_w,
-            registered,
+            delete_profile: false,
         })
     }
 
@@ -95,7 +93,7 @@ impl ContainerSid {
     /// from the name, and (in `Registered` mode) its profile deleted on drop.
     pub(crate) fn for_cleanup(name: &str, mode: ProfileMode) -> Result<Self, OsError> {
         let mut sid = Self::open(name, ProfileMode::Derived)?;
-        sid.registered = mode == ProfileMode::Registered;
+        sid.delete_profile = mode == ProfileMode::Registered;
         Ok(sid)
     }
 
@@ -129,9 +127,9 @@ impl ProfileMode {
 
 impl Drop for ContainerSid {
     fn drop(&mut self) {
-        if self.registered {
+        if self.delete_profile {
             // SAFETY: NUL-terminated name. Failure leaves an empty profile behind, which the
-            // next run with the same id reuses and deletes.
+            // next cleanup of the same run deletes.
             unsafe { DeleteAppContainerProfile(self.name.as_ptr()) };
         }
         // SAFETY: allocated by the userenv call above and freed exactly once here.

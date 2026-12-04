@@ -2,15 +2,18 @@
 //!
 //! Exactly what is granted, all for the run's AppContainer SID only:
 //!
-//! - **Allow** `FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE` on the run
-//!   folder, the scratch folder and everything in them. Folders get it with
+//! - **Allow** `FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE` on
+//!   everything in the run and scratch folders. Folders pass it on with
 //!   `OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE`, so new files inherit it. Never `WRITE_DAC`,
-//!   `WRITE_OWNER` or `FILE_DELETE_CHILD` (without that right a child can only be deleted through
-//!   its own `DELETE`, which a deny zone takes away).
+//!   `WRITE_OWNER` or `FILE_DELETE_CHILD` (without that right a child can only be deleted
+//!   through its own `DELETE`).
+//! - **Pinned folders** (the two roots and every folder that holds a deny zone) get the allow
+//!   *without* `DELETE` for themselves, and the full allow as `INHERIT_ONLY` for their
+//!   children. So a deny zone can't be moved away by renaming one of its folders.
 //! - **Deny** `FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | DELETE
-//!   | FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER` on each *deny zone* (the policy's
+//!   | FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER` on everything in a *deny zone* (the policy's
 //!   `deny_write`, which holds the run's `.git`, and the folder with the probe's copy): explicit,
-//!   first in the list, inheritable on folders. Reads stay allowed there.
+//!   before any allow, inheritable on folders. Reads stay allowed there.
 //!
 //! Nothing is granted on toolchains: `C:\Program Files` (Node.js, Git for Windows) and
 //! `C:\Windows` already carry Windows' own `ALL APPLICATION PACKAGES` read-and-execute ACE.
@@ -23,10 +26,14 @@
 //! automatic propagation is not used, because Tamma does not rely on how it treats junctions.
 //! The walk:
 //!
-//! - opens every object with `FILE_FLAG_OPEN_REPARSE_POINT` and never edits or enters a reparse
-//!   point (junction, symlink, mount point), so a link inside the run can't lead a grant out;
-//! - when granting, skips files with more than one hard link (the same file is reachable from
-//!   outside the run, for example a package store);
+//! - opens every object with `FILE_FLAG_OPEN_REPARSE_POINT`, never edits or enters a reparse
+//!   point, and checks each handle's final path (`GetFinalPathNameByHandleW`) is inside the root,
+//!   so a link anywhere on the way can't lead a grant out;
+//! - when granting, marks a folder only after everything under it is done (post-order), so a
+//!   marked root means a complete grant, and skips files with more than one hard link (the same
+//!   file is reachable from outside the run, for example a package store);
+//! - treats everything under a deny zone as in the zone, and fails closed on a name it can't
+//!   compare;
 //! - when removing, removes every ACE for the SID (allow or deny, explicit or inherited,
 //!   hard-linked or not: removing only takes access away).
 //!
@@ -44,8 +51,8 @@ use windows_sys::Win32::Security::{
     GetSecurityDescriptorDacl, InitializeAcl, InitializeSecurityDescriptor,
     SetKernelObjectSecurity, SetSecurityDescriptorControl, SetSecurityDescriptorDacl, ACE_HEADER,
     ACL, ACL_REVISION, ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
-    INHERITED_ACE, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SECURITY_DESCRIPTOR,
-    SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED,
+    INHERITED_ACE, INHERIT_ONLY_ACE, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_DESCRIPTOR, SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_APPEND_DATA,
@@ -59,11 +66,15 @@ use windows_sys::Win32::System::SystemServices::{
     ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION,
 };
 
-use super::ffi::{last_error, own, wide_z, AlignedBuf, OsError};
+use super::ffi::{final_path, last_error, own, wide_z, AlignedBuf, OsError};
+use crate::winplan::{fold_path, is_within};
 
 /// What the run's container may do in its run and scratch folders.
 pub(crate) const ALLOW: u32 =
     FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE;
+
+/// What it may do on a pinned folder itself: everything but delete or rename it.
+pub(crate) const ALLOW_PINNED: u32 = ALLOW & !DELETE;
 
 /// What it may not do in a deny zone.
 pub(crate) const DENY: u32 = FILE_WRITE_DATA
@@ -75,6 +86,8 @@ pub(crate) const DENY: u32 = FILE_WRITE_DATA
     | WRITE_DAC
     | WRITE_OWNER;
 
+const INHERIT: u32 = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+
 /// Counts from one walk (no paths).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct WalkStats {
@@ -84,42 +97,117 @@ pub struct WalkStats {
     pub skipped_hard_links: u64,
 }
 
+/// Where the deny zones are and which folders are pinned. All folded
+/// ([`crate::winplan::fold_path`]).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Plan {
+    pub zones: Vec<String>,
+    pub pinned: Vec<String>,
+}
+
+impl Plan {
+    /// Pins the roots and every folder from a root down to each zone's parent.
+    pub(crate) fn new(roots: &[&Path], zones: &[PathBuf]) -> Result<Self, OsError> {
+        let fold = |p: &Path| -> Result<String, OsError> {
+            p.to_str()
+                .and_then(fold_path)
+                .ok_or(OsError::new("plan_path_shape"))
+        };
+        let roots: Vec<String> = roots.iter().map(|r| fold(r)).collect::<Result<_, _>>()?;
+        let zones: Vec<String> = zones.iter().map(|z| fold(z)).collect::<Result<_, _>>()?;
+        let mut pinned = roots.clone();
+        for z in &zones {
+            let Some(root) = roots.iter().find(|r| is_within(z, r)) else {
+                continue;
+            };
+            let mut at = z.as_str();
+            while let Some(i) = at.rfind('\\') {
+                at = &at[..i];
+                if at.len() < root.len() {
+                    break;
+                }
+                pinned.push(at.to_string());
+            }
+        }
+        pinned.sort();
+        pinned.dedup();
+        Ok(Plan { zones, pinned })
+    }
+
+    /// Our ACEs an object at the top of a walk should carry after a grant.
+    pub(crate) fn expect(&self, path: &Path, is_dir: bool) -> Result<Vec<Seen>, OsError> {
+        let f = path
+            .to_str()
+            .and_then(fold_path)
+            .ok_or(OsError::new("plan_path_shape"))?;
+        Ok(wanted(self.in_zone(&f), is_dir, self.is_pinned(&f)))
+    }
+
+    fn in_zone(&self, folded: &str) -> bool {
+        self.zones.iter().any(|z| is_within(folded, z))
+    }
+
+    fn is_pinned(&self, folded: &str) -> bool {
+        self.pinned.iter().any(|p| p == folded)
+    }
+}
+
+/// The explicit ACEs of ours an object should carry, in order.
+pub(crate) fn wanted(zone: bool, is_dir: bool, pinned: bool) -> Vec<Seen> {
+    let flags = if is_dir { INHERIT } else { 0 };
+    let mut v = Vec::new();
+    if zone {
+        v.push((ACCESS_DENIED_ACE_TYPE, flags, DENY));
+    }
+    if pinned && is_dir {
+        v.push((ACCESS_ALLOWED_ACE_TYPE, 0, ALLOW_PINNED));
+        v.push((ACCESS_ALLOWED_ACE_TYPE, INHERIT | INHERIT_ONLY_ACE, ALLOW));
+    } else {
+        v.push((ACCESS_ALLOWED_ACE_TYPE, flags, ALLOW));
+    }
+    v
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
-    /// Allow everywhere, and deny too where the object is in a zone.
     Add,
     Remove,
 }
 
-/// Adds the grant to `root` and everything under it, with the deny ACE on everything inside
-/// `zones` (folded paths, see [`crate::winplan::fold_path`]). On error, removes it again.
-pub(crate) fn apply(root: &Path, sid: PSID, zones: &[String]) -> Result<WalkStats, OsError> {
-    match walk(root, sid, zones, Mode::Add) {
+/// Adds the grant to `root` and everything under it. On error, removes it again.
+pub(crate) fn apply(root: &Path, sid: PSID, plan: &Plan) -> Result<WalkStats, OsError> {
+    match walk(root, sid, plan, Mode::Add) {
         Ok(stats) => Ok(stats),
         Err(e) => {
-            let _ = walk(root, sid, zones, Mode::Remove);
+            let _ = walk(root, sid, plan, Mode::Remove);
             Err(e)
         }
     }
 }
 
+/// Adds the grant to a deny zone and everything under it, without a rollback: removing our ACEs
+/// from a zone would leave it to the allow its folder passes on. The caller fails closed instead.
+pub(crate) fn mark_zone(zone: &Path, sid: PSID, plan: &Plan) -> Result<WalkStats, OsError> {
+    walk(zone, sid, plan, Mode::Add)
+}
+
 /// Removes every ACE for `sid` from `root` and everything under it. Keeps going past single
 /// failures and returns the first error at the end.
 pub(crate) fn revoke(root: &Path, sid: PSID) -> Result<WalkStats, OsError> {
-    walk(root, sid, &[], Mode::Remove)
+    walk(root, sid, &Plan::default(), Mode::Remove)
 }
 
-fn in_zone(path: &Path, zones: &[String]) -> bool {
-    let Some(p) = path.to_str().and_then(crate::winplan::fold_path) else {
-        return false;
-    };
-    zones.iter().any(|z| crate::winplan::is_within(&p, z))
+/// One entry of the walk's stack.
+enum Step {
+    /// Visit this path. `in_zone`: an ancestor is a deny zone.
+    Visit(PathBuf, bool),
+    /// Every child of this folder is done: mark the folder itself.
+    Mark(PathBuf, bool),
 }
 
-fn walk(root: &Path, sid: PSID, zones: &[String], mode: Mode) -> Result<WalkStats, OsError> {
+fn walk(root: &Path, sid: PSID, plan: &Plan, mode: Mode) -> Result<WalkStats, OsError> {
     let mut stats = WalkStats::default();
     let mut first_err: Option<OsError> = None;
-    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
     // In `Add` mode the first error stops the walk; in `Remove` mode it is kept for the end.
     macro_rules! fail {
         ($e:expr) => {{
@@ -130,8 +218,20 @@ fn walk(root: &Path, sid: PSID, zones: &[String], mode: Mode) -> Result<WalkStat
             first_err.get_or_insert(e);
         }};
     }
-    while let Some(path) = stack.pop() {
-        let opened = match open_object(&path) {
+    let root_folded = {
+        let h = open_object(root, false)?;
+        final_path(h.as_raw_handle())?
+            .to_str()
+            .and_then(fold_path)
+            .ok_or(OsError::new("root_path_shape"))?
+    };
+    let mut stack = vec![Step::Visit(root.to_path_buf(), false)];
+    while let Some(step) = stack.pop() {
+        let (path, parent_zone, mark) = match step {
+            Step::Visit(p, z) => (p, z, false),
+            Step::Mark(p, z) => (p, z, true),
+        };
+        let opened = match open_object(&path, true) {
             Ok(o) => o,
             Err(e) => {
                 fail!(e);
@@ -152,33 +252,50 @@ fn walk(root: &Path, sid: PSID, zones: &[String], mode: Mode) -> Result<WalkStat
             stats.skipped_links += 1;
             continue;
         }
+        // Where this handle really is: a folder swapped for a link on the way leads elsewhere.
+        let folded = match final_path(opened.as_raw_handle())
+            .ok()
+            .and_then(|p| p.to_str().and_then(fold_path))
+        {
+            Some(f) if is_within(&f, &root_folded) => f,
+            Some(_) => {
+                if mode == Mode::Add {
+                    return Err(OsError::new("walk_left_root"));
+                }
+                stats.skipped_links += 1;
+                continue;
+            }
+            None => {
+                fail!(OsError::new("walk_path_shape"));
+                continue;
+            }
+        };
         let is_dir = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+        let zone = parent_zone || plan.in_zone(&folded);
         if mode == Mode::Add && !is_dir && info.nNumberOfLinks > 1 {
             stats.skipped_hard_links += 1;
             continue;
         }
+        // Add mode marks folders after their children (post-order); files and Remove mode now.
+        if mode == Mode::Add && is_dir && !mark {
+            drop(opened);
+            stack.push(Step::Mark(path.clone(), parent_zone));
+            push_children(&path, zone, &mut stack).map_err(OsError::from)?;
+            continue;
+        }
         let want = match mode {
-            Mode::Add => Some(in_zone(&path, zones)),
+            Mode::Add => Some(wanted(zone, is_dir, plan.is_pinned(&folded))),
             Mode::Remove => None,
         };
-        match edit_dacl(opened.as_raw_handle(), sid, want, is_dir) {
+        match edit_dacl(opened.as_raw_handle(), sid, want.as_deref()) {
             Ok(true) => stats.changed += 1,
             Ok(false) => stats.unchanged += 1,
             Err(e) => fail!(e),
         }
         drop(opened);
-        if is_dir {
-            // `read_dir` lists names only; each child is opened again without following links.
-            match std::fs::read_dir(&path) {
-                Ok(entries) => {
-                    for entry in entries {
-                        match entry {
-                            Ok(entry) => stack.push(entry.path()),
-                            Err(e) => fail!(e.into()),
-                        }
-                    }
-                }
-                Err(e) => fail!(e.into()),
+        if mode == Mode::Remove && is_dir {
+            if let Err(e) = push_children(&path, zone, &mut stack) {
+                fail!(e.into());
             }
         }
     }
@@ -188,14 +305,23 @@ fn walk(root: &Path, sid: PSID, zones: &[String], mode: Mode) -> Result<WalkStat
     }
 }
 
-/// Opens an object itself (never a link's target) for reading and changing its DACL.
-pub(crate) fn open_object(path: &Path) -> Result<OwnedHandle, OsError> {
+/// `read_dir` lists names only; each child is opened again without following links.
+fn push_children(dir: &Path, zone: bool, stack: &mut Vec<Step>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        stack.push(Step::Visit(entry?.path(), zone));
+    }
+    Ok(())
+}
+
+/// Opens an object itself (never a link's target). `write_dac` only when its DACL will change.
+pub(crate) fn open_object(path: &Path, write_dac: bool) -> Result<OwnedHandle, OsError> {
     let name = wide_z(path.as_os_str())?;
+    let access = READ_CONTROL | FILE_READ_ATTRIBUTES | if write_dac { WRITE_DAC } else { 0 };
     // SAFETY: NUL-terminated path; the returned handle is owned below.
     let h = unsafe {
         CreateFileW(
             name.as_ptr(),
-            READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES,
+            access,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null(),
             OPEN_EXISTING,
@@ -326,9 +452,9 @@ fn dacl_of(h: HANDLE) -> Result<(AlignedBuf, *mut ACL, u16), OsError> {
     Ok((sd, dacl, control))
 }
 
-/// Our ACEs on one object, in order.
+/// Our ACEs on one object, in order. Opens it for reading only.
 pub(crate) fn our_aces(path: &Path, sid: PSID) -> Result<Vec<Seen>, OsError> {
-    let h = open_object(path)?;
+    let h = open_object(path, false)?;
     let (_sd, dacl, _) = dacl_of(h.as_raw_handle())?;
     if dacl.is_null() {
         return Ok(Vec::new());
@@ -342,29 +468,10 @@ pub(crate) fn our_aces(path: &Path, sid: PSID) -> Result<Vec<Seen>, OsError> {
         .collect())
 }
 
-fn inherit_flags(is_dir: bool) -> u32 {
-    if is_dir {
-        OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
-    } else {
-        0
-    }
-}
-
-/// The explicit ACEs of ours an object should carry, in order: deny (in a zone), then allow.
-pub(crate) fn wanted(zone: bool, is_dir: bool) -> Vec<Seen> {
-    let flags = inherit_flags(is_dir);
-    let mut v = Vec::new();
-    if zone {
-        v.push((ACCESS_DENIED_ACE_TYPE, flags, DENY));
-    }
-    v.push((ACCESS_ALLOWED_ACE_TYPE, flags, ALLOW));
-    v
-}
-
-/// Rewrites the DACL. `want = Some(zone)`: our explicit deny (zones only) goes first, our allow
-/// after the other explicit ACEs and before the inherited ones (canonical order), and any other
-/// copy of ours goes. `want = None`: every ACE for the SID goes. Returns whether it changed.
-fn edit_dacl(h: HANDLE, sid: PSID, want: Option<bool>, is_dir: bool) -> Result<bool, OsError> {
+/// Rewrites the DACL so our explicit ACEs are exactly `want` (`None`: none at all). Our deny
+/// ACEs go first, before every allow; our allow ACEs go after the other explicit ACEs and
+/// before the inherited ones (canonical order). Returns whether anything changed.
+fn edit_dacl(h: HANDLE, sid: PSID, want: Option<&[Seen]>) -> Result<bool, OsError> {
     let (_sd, dacl, control) = dacl_of(h)?;
     if dacl.is_null() {
         // A NULL DACL already allows everyone; adding an ACE would restrict it. Leave it.
@@ -374,15 +481,31 @@ fn edit_dacl(h: HANDLE, sid: PSID, want: Option<bool>, is_dir: bool) -> Result<b
     let list = unsafe { aces(dacl)? };
     let mut keep = Vec::with_capacity(list.len());
     let mut seen = Vec::new();
-    for &ace in &list {
+    // Index of our first deny and of the first allow ACE of anyone.
+    let (mut our_deny_at, mut first_allow_at) = (None, None);
+    for (i, &ace) in list.iter().enumerate() {
         // SAFETY: an ACE inside `dacl`.
+        let header = unsafe { &*(ace as *const ACE_HEADER) };
+        if u32::from(header.AceType) == ACCESS_ALLOWED_ACE_TYPE && first_allow_at.is_none() {
+            first_allow_at = Some(i);
+        }
+        // SAFETY: as above.
         match unsafe { ours(ace, sid) } {
-            Some(s) => seen.push(s),
+            Some(s) => {
+                if s.0 == ACCESS_DENIED_ACE_TYPE && our_deny_at.is_none() {
+                    our_deny_at = Some(i);
+                }
+                seen.push(s);
+            }
             None => keep.push(ace),
         }
     }
-    let target = want.map(|zone| wanted(zone, is_dir)).unwrap_or_default();
-    if seen == target {
+    let target = want.unwrap_or(&[]);
+    let deny_first = match (our_deny_at, first_allow_at) {
+        (Some(d), Some(a)) => d < a,
+        _ => true,
+    };
+    if seen == target && deny_first {
         return Ok(false);
     }
 
@@ -395,7 +518,7 @@ fn edit_dacl(h: HANDLE, sid: PSID, want: Option<bool>, is_dir: bool) -> Result<b
         )
     };
     let per_ace = size_of::<ACE_HEADER>() + size_of::<u32>() + sid_len;
-    let new_size = (old_size + 2 * per_ace + 3) & !3;
+    let new_size = (old_size + target.len() * per_ace + 3) & !3;
     if new_size > usize::from(u16::MAX) {
         return Err(OsError::new("acl_too_large"));
     }
@@ -405,20 +528,23 @@ fn edit_dacl(h: HANDLE, sid: PSID, want: Option<bool>, is_dir: bool) -> Result<b
     if unsafe { InitializeAcl(new_ptr, new_size as u32, acl_revision) } == 0 {
         return Err(last_error("init_acl"));
     }
-    let flags = inherit_flags(is_dir);
-    if want == Some(true) {
-        // SAFETY: the ACL has room for it.
-        if unsafe { AddAccessDeniedAceEx(new_ptr, acl_revision, flags, DENY, sid) } == 0 {
-            return Err(last_error("add_denied_ace"));
-        }
+    for &(kind, flags, mask) in target.iter().filter(|s| s.0 == ACCESS_DENIED_ACE_TYPE) {
+        add_ours(new_ptr, acl_revision, kind, flags, mask, sid)?;
     }
-    let mut allow_added = want.is_none();
+    let allows: Vec<Seen> = target
+        .iter()
+        .copied()
+        .filter(|s| s.0 == ACCESS_ALLOWED_ACE_TYPE)
+        .collect();
+    let mut allows_added = allows.is_empty();
     for &ace in &keep {
         // SAFETY: an ACE inside `dacl`.
         let header = unsafe { &*(ace as *const ACE_HEADER) };
-        if !allow_added && u32::from(header.AceFlags) & INHERITED_ACE != 0 {
-            add_allowed(new_ptr, acl_revision, flags, sid)?;
-            allow_added = true;
+        if !allows_added && u32::from(header.AceFlags) & INHERITED_ACE != 0 {
+            for &(kind, flags, mask) in &allows {
+                add_ours(new_ptr, acl_revision, kind, flags, mask, sid)?;
+            }
+            allows_added = true;
         }
         // SAFETY: copies one complete ACE into an ACL with room for it.
         let ok = unsafe {
@@ -434,8 +560,10 @@ fn edit_dacl(h: HANDLE, sid: PSID, want: Option<bool>, is_dir: bool) -> Result<b
             return Err(last_error("add_ace"));
         }
     }
-    if !allow_added {
-        add_allowed(new_ptr, acl_revision, flags, sid)?;
+    if !allows_added {
+        for &(kind, flags, mask) in &allows {
+            add_ours(new_ptr, acl_revision, kind, flags, mask, sid)?;
+        }
     }
 
     let mut abs = SECURITY_DESCRIPTOR::default();
@@ -461,10 +589,24 @@ fn edit_dacl(h: HANDLE, sid: PSID, want: Option<bool>, is_dir: bool) -> Result<b
     Ok(true)
 }
 
-fn add_allowed(acl: *mut ACL, revision: u32, flags: u32, sid: PSID) -> Result<(), OsError> {
+fn add_ours(
+    acl: *mut ACL,
+    revision: u32,
+    kind: u32,
+    flags: u32,
+    mask: u32,
+    sid: PSID,
+) -> Result<(), OsError> {
     // SAFETY: the ACL was sized for our ACEs.
-    if unsafe { AddAccessAllowedAceEx(acl, revision, flags, ALLOW, sid) } == 0 {
-        return Err(last_error("add_allowed_ace"));
+    let ok = unsafe {
+        if kind == ACCESS_DENIED_ACE_TYPE {
+            AddAccessDeniedAceEx(acl, revision, flags, mask, sid)
+        } else {
+            AddAccessAllowedAceEx(acl, revision, flags, mask, sid)
+        }
+    };
+    if ok == 0 {
+        return Err(last_error("add_our_ace"));
     }
     Ok(())
 }
