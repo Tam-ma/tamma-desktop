@@ -24,8 +24,9 @@ pub enum ProfileMode {
     /// `DeleteAppContainerProfile` when the run ends.
     Registered,
     /// `DeriveAppContainerSidFromAppContainerName` only: the same SID, computed from the name,
-    /// with nothing written to the registry. Tests use this (they never touch the real
-    /// registry); `CreateProcess` builds the container's object directories itself.
+    /// with nothing written to the registry. Enough to find or remove a run's ACEs, but
+    /// `CreateProcess` refuses a container with no registered profile (`ERROR_FILE_NOT_FOUND`),
+    /// so a backend in this mode never spawns: its self-test fails, closed.
     Derived,
 }
 

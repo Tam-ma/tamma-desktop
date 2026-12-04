@@ -99,14 +99,19 @@ impl Sandbox {
                 policy.run_root().to_path_buf(),
                 policy.scratch().to_path_buf(),
             ];
-            let mut cmd = sandbox.prepare(&policy, Mode::Noop(dirs))?;
-            cmd.current_dir(policy.run_root());
-            let child = cmd.spawn()?;
-            let out = wait_bounded(child, SELF_TEST_TIMEOUT)?;
-            if !out.status.success() || !out.stdout.is_empty() {
-                return Err(Unavailable::SelfTestFailed);
-            }
-            Ok(())
+            let checked = (|| {
+                let mut cmd = sandbox.prepare(&policy, Mode::Noop(dirs))?;
+                cmd.current_dir(policy.run_root());
+                let child = cmd.spawn()?;
+                let out = wait_bounded(child, SELF_TEST_TIMEOUT)?;
+                if !out.status.success() || !out.stdout.is_empty() {
+                    return Err(Unavailable::SelfTestFailed);
+                }
+                Ok(())
+            })();
+            // Every self-test has a new run folder: what the backend made for it goes too.
+            sandbox.backend.release(&policy);
+            checked
         })();
         let _ = std::fs::remove_dir_all(&test_dir);
         result.map(|()| sandbox)

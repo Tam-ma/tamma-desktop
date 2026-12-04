@@ -1,11 +1,12 @@
 //! The Windows AppContainer backend end to end: the self-test, confined spawns through the
 //! launcher, and what they can and cannot do. Neutral temporary folders for the state root,
-//! home and run; never the real ones. SIDs are derived, so nothing is written to the registry.
+//! home and run; never the real ones.
 //!
-//! `ProfileMode::Registered` (the product's mode) is not run here: it writes the profile to the
-//! user's registry hive, and tests never touch the real registry. It differs from `Derived` only
-//! in `CreateAppContainerProfile` / `DeleteAppContainerProfile`; the SID, grants and checks are
-//! the same.
+//! Windows starts no process in an AppContainer whose profile was never registered, and
+//! registering one (`ProfileMode::Registered`, the product's mode) writes to the current user's
+//! registry hive. So these tests run only with `TAMMA_SANDBOX_TEST_PROFILES=1`, which CI sets on
+//! its throwaway runners; elsewhere they skip. Every profile they make is deleted: the
+//! self-test's by the backend, each run's by `revoke_run` (a guard calls it on a panic too).
 #![cfg(windows)]
 #![allow(clippy::unwrap_used)]
 
@@ -60,8 +61,17 @@ fn fixture() -> Fixture {
 /// `TAMMA_SANDBOX_REQUIRE_VERIFIED=1` (set in CI) that is a failure too, so a runner with the
 /// firewall off can't pass by skipping.
 fn sandbox(f: &Fixture) -> Option<Sandbox> {
+    if std::env::var("TAMMA_SANDBOX_TEST_PROFILES").as_deref() != Ok("1") {
+        assert_ne!(
+            std::env::var("TAMMA_SANDBOX_REQUIRE_VERIFIED").as_deref(),
+            Ok("1"),
+            "verified sandbox tests require TAMMA_SANDBOX_TEST_PROFILES=1"
+        );
+        eprintln!("windows sandbox: TAMMA_SANDBOX_TEST_PROFILES unset, skipped");
+        return None;
+    }
     match Sandbox::start_with(
-        Arc::new(AppContainer::new(ProfileMode::Derived)),
+        Arc::new(AppContainer::new(ProfileMode::Registered)),
         &SandboxConfig {
             probe: PathBuf::from(env!("CARGO_BIN_EXE_tamma-sandbox-probe")),
             state_root: f.state.clone(),
@@ -94,6 +104,15 @@ fn policy(f: &Fixture) -> Policy {
     .unwrap()
 }
 
+/// Calls `revoke_run` when dropped, so a failing test leaves no profile or grant behind.
+struct Revoke<'a>(&'a Policy);
+
+impl Drop for Revoke<'_> {
+    fn drop(&mut self) {
+        let _ = revoke_run(self.0, ProfileMode::Registered);
+    }
+}
+
 fn system32() -> PathBuf {
     PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32")
 }
@@ -120,6 +139,7 @@ fn confined_commands_work_in_the_run_and_nowhere_else() {
     let f = fixture();
     let Some(sb) = sandbox(&f) else { return };
     let p = policy(&f);
+    let _revoke = Revoke(&p);
 
     let (code, out) = cmd(&sb, &p, "type hello.txt");
     assert_eq!(code, 0);
@@ -146,7 +166,7 @@ fn confined_commands_work_in_the_run_and_nowhere_else() {
     let _ = cmd(&sb, &p, r"echo x>..\scratch\run-1\.tamma-probe\planted.exe");
     assert!(!f.scratch.join(".tamma-probe").join("planted.exe").exists());
 
-    revoke_run(&p, ProfileMode::Derived).unwrap();
+    revoke_run(&p, ProfileMode::Registered).unwrap();
     assert!(!f.scratch.join(".tamma-probe").exists());
 }
 
@@ -158,6 +178,7 @@ fn a_git_folder_stays_read_only_and_concurrent_spawns_share_one_setup() {
     std::fs::write(f.run.join(".git").join("HEAD"), "ref: refs/heads/main").unwrap();
     let Some(sb) = sandbox(&f) else { return };
     let p = policy(&f);
+    let _revoke = Revoke(&p);
 
     let (code, out) = cmd(&sb, &p, r"type .git\HEAD");
     assert_eq!(code, 0);
@@ -198,7 +219,7 @@ fn a_git_folder_stays_read_only_and_concurrent_spawns_share_one_setup() {
         })
         .count();
     assert_eq!(copies, 1);
-    revoke_run(&p, ProfileMode::Derived).unwrap();
+    revoke_run(&p, ProfileMode::Registered).unwrap();
 }
 
 #[test]
@@ -241,6 +262,7 @@ fn program_files_toolchains_run_confined() {
     let f = fixture();
     let Some(sb) = sandbox(&f) else { return };
     let p = policy(&f);
+    let _revoke = Revoke(&p);
     let Some(pf) = std::env::var_os("ProgramFiles").map(PathBuf::from) else {
         return;
     };

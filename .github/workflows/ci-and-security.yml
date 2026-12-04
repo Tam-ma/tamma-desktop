@@ -264,12 +264,16 @@ jobs:
       # A Desktop-launched daemon stops with its app on Windows (real binary, real parent).
       - run: cargo test --locked -p tammad --test process_windows
       # The command sandbox's AppContainer backend (#316): real AppContainer processes, Job
-      # Objects and ACEs in temp folders; derived SIDs, so nothing is written to the registry.
+      # Objects and ACEs in temp folders.
+      # TEST_PROFILES: Windows only starts processes in a registered AppContainer profile, so
+      # the spawn tests register profiles (in this throwaway runner's registry hive) and delete
+      # them; they skip on machines without it.
       # REQUIRE_VERIFIED: a runner whose firewall lets the container reach loopback fails, never
       # skips.
       - run: cargo clippy --locked -p tamma-sandbox --all-targets -- -D warnings
       - run: cargo test --locked -p tamma-sandbox -- --nocapture
         env:
+          TAMMA_SANDBOX_TEST_PROFILES: "1"
           TAMMA_SANDBOX_REQUIRE_VERIFIED: "1"
 
   sandbox-macos:

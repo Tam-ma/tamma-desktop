@@ -75,8 +75,8 @@ pub struct AppContainer {
 }
 
 impl AppContainer {
-    /// [`ProfileMode::Registered`] in the product; tests use [`ProfileMode::Derived`] so they
-    /// never write to the registry.
+    /// Always [`ProfileMode::Registered`] for spawning: Windows starts no process in an
+    /// AppContainer whose profile was never registered.
     pub fn new(profile: ProfileMode) -> Self {
         AppContainer { profile }
     }
@@ -111,6 +111,10 @@ impl Backend for AppContainer {
         }
         cmd.arg("--").arg(probe.program()).args(probe.args());
         Ok(cmd)
+    }
+
+    fn release(&self, policy: &Policy) {
+        let _ = revoke_run(policy, self.profile);
     }
 }
 

@@ -1,5 +1,11 @@
 //! Windows-only unit tests: real AppContainer processes, Job Objects and ACEs inside temporary
-//! folders. They never touch the registry: SIDs are derived ([`ProfileMode::Derived`]).
+//! folders.
+//!
+//! Windows starts no process in an AppContainer whose profile was never registered, and
+//! registering one writes to the current user's registry hive. So the tests that start a
+//! process run only with `TAMMA_SANDBOX_TEST_PROFILES=1`, which CI sets on its throwaway
+//! runners; elsewhere they skip, and nothing touches the registry. Each profile they register
+//! is named after a fresh temporary folder and deleted when the test ends, even on a panic.
 
 #![allow(clippy::unwrap_used)]
 
@@ -52,8 +58,45 @@ fn fixture() -> Fixture {
     }
 }
 
-fn sid_for(f: &Fixture) -> ContainerSid {
-    ContainerSid::open(&run_container_name(&f.run).unwrap(), ProfileMode::Derived).unwrap()
+/// Whether tests may register AppContainer profiles (see the module docs).
+fn profiles_allowed() -> bool {
+    let on = std::env::var("TAMMA_SANDBOX_TEST_PROFILES").as_deref() == Ok("1");
+    if !on {
+        assert_ne!(
+            std::env::var("TAMMA_SANDBOX_REQUIRE_VERIFIED").as_deref(),
+            Ok("1"),
+            "verified sandbox tests require TAMMA_SANDBOX_TEST_PROFILES=1"
+        );
+        eprintln!("windows sandbox: TAMMA_SANDBOX_TEST_PROFILES unset, spawn tests skipped");
+    }
+    on
+}
+
+/// A registered run SID whose profile is deleted on drop.
+struct TestSid {
+    sid: ContainerSid,
+    _delete: ContainerSid,
+}
+
+impl std::ops::Deref for TestSid {
+    type Target = ContainerSid;
+    fn deref(&self) -> &ContainerSid {
+        &self.sid
+    }
+}
+
+/// The run's registered SID, or `None` when tests may not register profiles.
+fn sid_for(f: &Fixture) -> Option<TestSid> {
+    if !profiles_allowed() {
+        return None;
+    }
+    let name = run_container_name(&f.run).unwrap();
+    // Made first, so it is in place to delete the profile if the next call panics.
+    let delete = ContainerSid::for_cleanup(&name, ProfileMode::Registered).unwrap();
+    Some(TestSid {
+        sid: ContainerSid::open(&name, ProfileMode::Registered).unwrap(),
+        _delete: delete,
+    })
 }
 
 fn system32() -> PathBuf {
@@ -75,6 +118,7 @@ fn cmd_in_job(
     wait: bool,
 ) -> (Option<u32>, std::os::windows::io::OwnedHandle) {
     let program = system32().join("cmd.exe");
+    assert!(program.is_file(), "missing test executable at {program:?}");
     let args: Vec<Vec<u16>> = ["/d", "/s", "/c", line]
         .iter()
         .map(|a| a.encode_utf16().collect())
@@ -88,7 +132,7 @@ fn cmd_in_job(
         &wide_z(plain(cwd).as_os_str()).unwrap(),
         [std::ptr::null_mut(); 3],
     )
-    .unwrap();
+    .unwrap_or_else(|err| panic!("launching {program:?} in {cwd:?}: {err:?}"));
     if !wait {
         return (None, process);
     }
@@ -136,7 +180,7 @@ fn grants_cover_the_run_tree_but_never_links_or_hard_links_and_revoke_removes_th
     std::fs::hard_link(f.outside.join("shared.txt"), f.run.join("linked.txt")).unwrap();
     make_junction(&f.run.join("escape"), &f.outside);
 
-    let sid = sid_for(&f);
+    let Some(sid) = sid_for(&f) else { return };
     let zones = plan(&f.run, &[f.run.join(".git")]);
     acl::apply(&f.run, sid.psid(), &zones).unwrap();
     let aces = |p: &Path| acl::our_aces(p, sid.psid()).unwrap();
@@ -191,7 +235,7 @@ fn the_container_writes_only_its_run_and_cannot_touch_a_deny_zone() {
     let f = fixture();
     std::fs::write(f.run.join(".git"), "gitdir: elsewhere").unwrap();
     std::fs::write(f.outside.join("notes.txt"), "tamma-test-notes").unwrap();
-    let sid = sid_for(&f);
+    let Some(sid) = sid_for(&f) else { return };
     acl::apply(&f.run, sid.psid(), &plan(&f.run, &[f.run.join(".git")])).unwrap();
 
     assert_eq!(cmd(&sid, &f.run, "echo inside>ok.txt"), 0);
@@ -237,7 +281,7 @@ fn a_git_folder_stays_read_only_inside_and_folders_holding_one_stay_put() {
     std::fs::create_dir_all(f.run.join("pkg")).unwrap();
     std::fs::write(f.run.join("pkg").join(".git"), "gitdir: elsewhere").unwrap();
     std::fs::create_dir_all(f.run.join("plain")).unwrap();
-    let sid = sid_for(&f);
+    let Some(sid) = sid_for(&f) else { return };
     let zones = plan(&f.run, &[git.clone(), f.run.join("pkg").join(".git")]);
     acl::apply(&f.run, sid.psid(), &zones).unwrap();
     let aces = |p: &Path| acl::our_aces(p, sid.psid()).unwrap();
@@ -283,7 +327,7 @@ fn a_non_tamma_allow_before_our_deny_is_reordered() {
     let f = fixture();
     let git = f.run.join(".git");
     std::fs::write(&git, "gitdir: elsewhere").unwrap();
-    let sid = sid_for(&f);
+    let Some(sid) = sid_for(&f) else { return };
     let zones = plan(&f.run, std::slice::from_ref(&git));
     acl::apply(&f.run, sid.psid(), &zones).unwrap();
     // An explicit allow for everyone, put first by someone else.
@@ -330,7 +374,7 @@ fn active_processes(job: &Job) -> u32 {
 #[test]
 fn children_pass_the_per_spawn_check_stay_in_the_job_and_die_with_it() {
     let f = fixture();
-    let sid = sid_for(&f);
+    let Some(sid) = sid_for(&f) else { return };
     acl::apply(&f.run, sid.psid(), &plan(&f.run, &[])).unwrap();
     let job = Job::new().unwrap();
     let (_, process) = cmd_in_job(
