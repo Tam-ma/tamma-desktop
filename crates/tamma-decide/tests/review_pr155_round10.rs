@@ -230,8 +230,12 @@ fn s1_write_then_read_or_run_and_exceptions() {
         "S1 allowed exceptions (git add/commit deferred with S1 flag off -> 85)",
         &[
             // Initial map omits git add / commit and keeps S1 chain exception off -> 85
-            ("git add src/a.rs && git commit -m msg", "shell.run", 85),
-            ("git add -A && git commit -m msg", "shell.run", 85),
+            (
+                "git add src/a.rs && git commit -m msg",
+                "git.commit.shell",
+                101,
+            ),
+            ("git add -A && git commit -m msg", "git.commit.shell", 101),
             // `cd` before any state change
             // In the run folder itself only (#320, fourth review H5).
             ("cd crates && cd .. && cargo test", "test.run", 30),
@@ -283,7 +287,7 @@ fn h11_h12_h14_h15_and_low_targeted_fixes() {
     table_with(
         &c,
         "H11 git push deferred from initial map -> 85",
-        &[("git push origin HEAD:tamma/x", "shell.run", 85)],
+        &[("git push origin HEAD:tamma/x", "git.push.shell", 101)],
     );
 
     // H11: unconfigured plain name or local path (`evil` -> `./evil.git`, `e`, `src`, unconfigured `nope`) -> >= 85;

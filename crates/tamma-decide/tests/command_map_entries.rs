@@ -328,7 +328,7 @@ fn everyday_entries_round15_overraises_and_confirming_review_followups() {
 }
 
 #[test]
-fn separable_s1_git_commit_push_flag_controls_chain_exception() {
+fn s1_chain_flag_cannot_lower_a_shell_commit() {
     let matrix = shipped_matrix();
     let (_tmp, _home, _state, _repo, ctx) = make_repo("s1-flag", false);
 
@@ -385,9 +385,8 @@ fn separable_s1_git_commit_push_flag_controls_chain_exception() {
         examples: Default::default(),
     });
 
-    // With S1 flag OFF: `git add && git commit` inside the run folder no longer floors (an
-    // in-run add or commit moves no file a later part reads); the flag now only governs a push
-    // after them.
+    // A commit from the agent's shell is `git.commit.shell` (101) whatever the S1 flag says,
+    // and whatever a map form maps it to (repo-hygiene PR 5): the flag can't lower it.
     spec.allow_s1_git_commit_push_chain = false;
     let map_off = CommandMap::from_spec(spec.clone(), matrix).expect("compile map_off");
     let res_off = check_shell_command(
@@ -396,9 +395,10 @@ fn separable_s1_git_commit_push_flag_controls_chain_exception() {
         &ctx,
         "git add src/main.rs && git commit -m ok",
     );
-    assert_eq!(res_off.classification.level, 30);
+    assert_eq!(res_off.classification.action_id, "git.commit.shell");
+    assert_eq!(res_off.classification.level, 101);
 
-    // Flip ONLY the S1 flag to ON: same chain classifies at `git.commit` (30).
+    // Flip ONLY the S1 flag to ON: the same chain still asks.
     spec.allow_s1_git_commit_push_chain = true;
     let map_on = CommandMap::from_spec(spec, matrix).expect("compile map_on");
     let res_on = check_shell_command(
@@ -407,8 +407,12 @@ fn separable_s1_git_commit_push_flag_controls_chain_exception() {
         &ctx,
         "git add src/main.rs && git commit -m ok",
     );
-    assert_eq!(res_on.classification.action_id, "git.commit");
-    assert_eq!(res_on.classification.level, 30);
+    assert_eq!(res_on.classification.action_id, "git.commit.shell");
+    assert_eq!(res_on.classification.level, 101);
+    // `git add` alone keeps its form.
+    let add = check_shell_command(matrix, &map_on, &ctx, "git add src/main.rs");
+    assert_eq!(add.classification.action_id, "git.commit");
+    assert_eq!(add.classification.level, 30);
 }
 
 #[test]

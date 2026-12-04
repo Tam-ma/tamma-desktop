@@ -651,12 +651,46 @@ pub fn staged_in(git: &Git, repo: &Path, index: Option<&Path>) -> Result<ChangeS
             "--no-renames",
             "--no-abbrev",
             "--no-ext-diff",
+            "--no-relative",
             "--ignore-submodules=none",
         ])
         .run()?;
     let mut entries = Vec::new();
     parse_raw(&out.stdout, &mut entries)?;
     Ok(ChangeSet { entries })
+}
+
+/// Everything a commit made from the agent's shell could record: what is staged, every change
+/// to a tracked file, and every untracked file that isn't ignored (what `git add -A` would
+/// stage). Wider than [`staged`] on purpose: the check runs before a shell command that may
+/// stage more first. Names only; no file is opened.
+pub fn commit_candidates(git: &Git, repo: &Path) -> Result<ChangeSet> {
+    let mut set = staged(git, repo)?;
+    let out = cmd(git, repo)
+        .args([
+            "diff",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "--no-abbrev",
+            "--no-ext-diff",
+            "--no-relative",
+            "--ignore-submodules=none",
+        ])
+        .run()?;
+    parse_raw(&out.stdout, &mut set.entries)?;
+    let out = cmd(git, repo)
+        .args(["ls-files", "-z", "--others", "--exclude-standard"])
+        .run()?;
+    for path in split_nul(&out.stdout).filter(|p| !p.is_empty()) {
+        set.entries.push(ChangedPath {
+            path: String::from_utf8_lossy(path).into_owned(),
+            mode: "100644".into(),
+            blob: String::new(),
+            deleted: false,
+        });
+    }
+    Ok(set)
 }
 
 /// What changed between two commits (`from = None`: everything in `to`).
@@ -751,13 +785,20 @@ pub fn first_parent(git: &Git, repo: &Path, commit: &str) -> Result<Option<Strin
 }
 
 fn config_get(git: &Git, repo: &Path, key: &str) -> Result<Option<String>> {
+    config_setting(git, repo, key, &[])
+}
+
+fn config_setting(git: &Git, repo: &Path, key: &str, options: &[&str]) -> Result<Option<String>> {
     let out = cmd(git, repo)
-        .args(["config", "--get", key])
+        .args(["config", "--get"])
+        .args(options.iter().copied())
+        .args([key])
         .run_allow_fail()?;
-    Ok(out
-        .success()
-        .then(|| out.text().trim().to_owned())
-        .filter(|s| !s.is_empty()))
+    match out.code {
+        Some(0) => Ok(Some(out.text().trim().to_owned())),
+        Some(1) => Ok(None),
+        _ => Err(GitError::Conflict("the settings could not be read".into())),
+    }
 }
 
 fn safe_name(s: &str) -> bool {
@@ -832,6 +873,18 @@ impl PushTarget {
     }
 }
 
+/// Resolve one named remote's effective push URL before asking the remote about its refs.
+fn remote_push_url(git: &Git, repo: &Path, remote: &str) -> Result<String> {
+    if !safe_remote(remote) {
+        return Err(GitError::Conflict("the branch has no remote".into()));
+    }
+    let remotes = cmd(git, repo).args(["remote"]).run()?.text();
+    if !remotes.lines().any(|r| r.trim() == remote) {
+        return Err(GitError::NotFound("a remote to push to".into()));
+    }
+    push_url(git, repo, remote)
+}
+
 /// `remote`'s one push URL (`get-url --push --all`). None, more than one, a `<helper>::`
 /// URL (a program) or one that starts with a dash fails.
 pub fn push_url(git: &Git, repo: &Path, remote: &str) -> Result<String> {
@@ -878,34 +931,15 @@ pub fn push_url(git: &Git, repo: &Path, remote: &str) -> Result<String> {
     Ok(url)
 }
 
-/// The current branch, its remote (`branch.<name>.remote`, else `origin`, and only a remote
-/// `git remote` lists), that remote's one push URL and the branch of the same name there. The
-/// push URL itself is asked which branch is its default and what it holds now (`ls-remote`):
-/// no local tracking ref is trusted, since anything in the checkout can write one, and a fetch
-/// URL may be another repository. A detached `HEAD`, an unknown remote, a remote with more than
-/// one push URL, a `<helper>::` URL or a remote that can't be reached fails.
-pub fn push_target(git: &Git, repo: &Path, empty_hooks: &Path) -> Result<PushTarget> {
-    let branch = current_branch(git, repo)?;
-    let remote = config_get(git, repo, &format!("branch.{branch}.remote"))?
-        .unwrap_or_else(|| "origin".into());
-    if !safe_remote(&remote) {
-        return Err(GitError::Conflict("the branch has no remote".into()));
-    }
-    let remotes = cmd(git, repo).args(["remote"]).run()?.text();
-    if !remotes.lines().any(|r| r.trim() == remote) {
-        return Err(GitError::NotFound("a remote to push to".into()));
-    }
-    let url = push_url(git, repo, &remote)?;
-    // As `push.default=simple`: always the branch of the same name. A branch started from
-    // `origin/main` tracks `main`, and following that would push a feature onto `main`.
-    let dest = format!("refs/heads/{branch}");
-    let tip = cmd(git, repo)
-        .args(["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"])
-        .run()?
-        .text()
-        .trim()
-        .to_owned();
-    let upload_pack = if is_local_url(&url) {
+/// Read the destination and default-branch tips from the remote itself.
+fn ask_remote(
+    git: &Git,
+    repo: &Path,
+    url: &str,
+    dest: &str,
+    empty_hooks: &Path,
+) -> Result<(Option<String>, Vec<String>)> {
+    let upload_pack = if is_local_url(url) {
         local_pack(git, empty_hooks, "upload-pack")
     } else {
         "git-upload-pack".to_owned()
@@ -916,9 +950,9 @@ pub fn push_target(git: &Git, repo: &Path, empty_hooks: &Path) -> Result<PushTar
             "--symref",
             &format!("--upload-pack={upload_pack}"),
             "--",
-            &url,
+            url,
             "HEAD",
-            &dest,
+            dest,
         ])
         .timeout(std::time::Duration::from_secs(60))
         .run()?
@@ -939,10 +973,121 @@ pub fn push_target(git: &Git, repo: &Path, empty_hooks: &Path) -> Result<PushTar
     }
     remote_tips.sort_unstable();
     remote_tips.dedup();
+    Ok((default_branch, remote_tips))
+}
+
+/// The current branch, its remote (`branch.<name>.remote`, else `origin`, and only a remote
+/// `git remote` lists), that remote's one push URL and the branch of the same name there. The
+/// push URL itself is asked which branch is its default and what it holds now (`ls-remote`):
+/// no local tracking ref is trusted, since anything in the checkout can write one, and a fetch
+/// URL may be another repository. A detached `HEAD`, an unknown remote, a remote with more than
+/// one push URL, a `<helper>::` URL or a remote that can't be reached fails.
+pub fn push_target(git: &Git, repo: &Path, empty_hooks: &Path) -> Result<PushTarget> {
+    let branch = current_branch(git, repo)?;
+    let remote = config_get(git, repo, &format!("branch.{branch}.remote"))?
+        .unwrap_or_else(|| "origin".into());
+    let url = remote_push_url(git, repo, &remote)?;
+    // As `push.default=simple`: always the branch of the same name. A branch started from
+    // `origin/main` tracks `main`, and following that would push a feature onto `main`.
+    let dest = format!("refs/heads/{branch}");
+    let tip = cmd(git, repo)
+        .args(["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"])
+        .run()?
+        .text()
+        .trim()
+        .to_owned();
+    let (default_branch, remote_tips) = ask_remote(git, repo, &url, &dest, empty_hooks)?;
     Ok(PushTarget {
         remote,
         url,
         branch,
+        dest,
+        tip,
+        default_branch,
+        remote_tips,
+    })
+}
+
+/// Where a push from the agent's shell goes: `remote` (a remote `git remote` lists; `None`:
+/// as [`push_target`] picks it), `src` (a branch, `HEAD` or a commit id; `None`: `HEAD`) and
+/// `dest` (`refs/heads/…`; `None`: the branch of the same name). The remote's one push URL is
+/// asked what it holds, as in [`push_target`], with the same limits. A name Tamma won't pass
+/// on, or a commit id `src` with no `dest`, fails.
+pub fn push_target_for(
+    git: &Git,
+    repo: &Path,
+    remote: Option<&str>,
+    src: Option<&str>,
+    dest: Option<&str>,
+    empty_hooks: &Path,
+) -> Result<PushTarget> {
+    let implicit_refspec = src.is_none();
+    let src = src.unwrap_or("HEAD");
+    if !safe_name(src) || dest.is_some_and(|d| !safe_name(d) || !d.starts_with("refs/")) {
+        return Err(GitError::Conflict("a push Tamma can't check".into()));
+    }
+    let branch = if src == "HEAD" {
+        current_branch(git, repo)?
+    } else {
+        src.strip_prefix("refs/heads/").unwrap_or(src).to_owned()
+    };
+    let unsupported = || GitError::Conflict("a push Tamma can't check".into());
+    let remote = match remote {
+        Some(r) => r.to_owned(),
+        None => {
+            if config_get(git, repo, "remote.pushDefault")?.is_some()
+                || config_get(git, repo, &format!("branch.{branch}.pushRemote"))?.is_some()
+            {
+                return Err(unsupported());
+            }
+            config_get(git, repo, &format!("branch.{branch}.remote"))?
+                .unwrap_or_else(|| "origin".into())
+        }
+    };
+    // Explicit refspecs override push.default and the remote's implicit refspecs. Mirror,
+    // followed tags and recursion can still widen an explicit push.
+    let enabled = |key| {
+        config_setting(git, repo, key, &["--type=bool"])
+            .map(|setting| setting.is_some_and(|v| v != "false"))
+    };
+    if (implicit_refspec
+        && (config_get(git, repo, "push.default")?.is_some_and(|v| v != "simple")
+            || config_get(git, repo, &format!("remote.{remote}.push"))?.is_some()))
+        || enabled("push.followTags")?
+        || enabled(&format!("remote.{remote}.mirror"))?
+        || config_get(git, repo, "push.recurseSubmodules")?.is_some_and(|value| {
+            !matches!(
+                value.to_ascii_lowercase().as_str(),
+                "no" | "false" | "off" | "0"
+            )
+        })
+    {
+        return Err(unsupported());
+    }
+    let url = remote_push_url(git, repo, &remote)?;
+    let dest = match dest {
+        Some(d) => d.to_owned(),
+        None if is_oid(src) => {
+            return Err(GitError::Conflict("a push Tamma can't check".into()));
+        }
+        None => format!("refs/heads/{branch}"),
+    };
+    let tip = cmd(git, repo)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{src}^{{commit}}"),
+        ])
+        .run()?
+        .text()
+        .trim()
+        .to_owned();
+    let (default_branch, remote_tips) = ask_remote(git, repo, &url, &dest, empty_hooks)?;
+    Ok(PushTarget {
+        remote,
+        url,
+        branch: dest.strip_prefix("refs/heads/").unwrap_or(&dest).to_owned(),
         dest,
         tip,
         default_branch,
@@ -1267,6 +1412,9 @@ pub fn push(
 /// Whether git would reach `url` as a folder on this computer (`file://`, or a path: no
 /// `scheme://` and no `host:` before the first `/`).
 fn is_local_url(url: &str) -> bool {
+    if url.starts_with(r"\\?\") || url.starts_with("//?/") {
+        return true;
+    }
     if let Some((scheme, _)) = url.split_once("://") {
         let mut bytes = scheme.bytes();
         if bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
@@ -1318,6 +1466,8 @@ mod transport_tests {
         for path in ["/tmp/a://b.git", "./origin.git", "file:///tmp/repo.git"] {
             assert!(is_local_url(path), "{path}");
         }
+        assert!(is_local_url(r"\\?\C:\test repo\remote.git"));
+        assert!(is_local_url("//?/C:/test repo/remote.git"));
         for url in [
             "https://example.invalid/repo",
             "git+ssh://host/repo",

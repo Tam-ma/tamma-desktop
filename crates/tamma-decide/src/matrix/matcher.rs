@@ -13,6 +13,7 @@ use super::command_map::{
     build_command_shape, ArgKind, CommandMap, CommandShape, FormGuard, FormValidationHost,
     MapRejectionReason, SegmentMapOutcome,
 };
+use super::git_write::{GitWriteKind, ShellGitWrite};
 use super::plat_path;
 use super::{
     is_r3_fallback_action, log_fallback_hit, ActionAffects, ActionCost, ActionMatrix, ActionScope,
@@ -3129,6 +3130,7 @@ struct StrippedCommand {
     saw_nohup: bool,
     stripped_wrapper: bool,
     chdir_override: Option<String>,
+    repeated_chdir: bool,
 }
 
 fn split_env_assignment(word: &str) -> Option<(&str, &str)> {
@@ -3283,51 +3285,80 @@ fn join_argv_with_basename(argv: &[String]) -> String {
         .join(" ")
 }
 
-/// Extracts the inner command run by `xargs [flags...] <cmd> [args...]`.
-fn extract_xargs_inner_command(rest: &[String]) -> Option<String> {
-    let mut j = 1usize;
-    while j < rest.len() {
-        let arg = rest[j].as_str();
+struct XargsTemplate<'a> {
+    argv: &'a [String],
+    replacement: Option<&'a str>,
+    // GNU treats a separate operand to -e/-l as the command, whereas other xargs variants
+    // may consume it. A template we might have parsed in the wrong place cannot be checked.
+    ambiguous_operand: bool,
+}
+
+/// Reads `xargs [flags...] <cmd> [args...]`, including the token used for substitution.
+fn xargs_template(rest: &[String]) -> Option<XargsTemplate<'_>> {
+    let mut index = 1;
+    let mut replacement = None;
+    let mut ambiguous_operand = false;
+    while let Some(arg) = rest.get(index).map(String::as_str) {
         if arg == "--" {
-            j += 1;
+            index += 1;
             break;
         }
-        if !arg.starts_with('-') {
+        if !arg.starts_with('-') || arg == "-" {
             break;
         }
-        j += 1;
-        // Flags that consume a separate argument token.
-        if matches!(
-            arg,
-            "-I" | "-L"
-                | "-l"
-                | "-n"
-                | "-P"
-                | "-d"
-                | "-E"
-                | "-e"
-                | "-s"
-                | "-J"
-                | "-R"
-                | "-a"
-                | "--replace"
-                | "--max-lines"
-                | "--max-args"
-                | "--max-procs"
-                | "--delimiter"
-                | "--eof"
-                | "--max-chars"
-                | "--arg-file"
-        ) && j < rest.len()
-        {
-            j += 1;
+        index += 1;
+        if let Some(long) = arg.strip_prefix("--") {
+            let (name, attached) = long
+                .split_once('=')
+                .map_or((long, None), |(name, value)| (name, Some(value)));
+            match name {
+                "replace" => replacement = Some(attached.unwrap_or("{}")),
+                "max-lines" | "eof" => {}
+                "max-args" | "max-procs" | "delimiter" | "max-chars" | "arg-file"
+                | "process-slot-var" => {
+                    if attached.is_none() {
+                        rest.get(index)?;
+                        index += 1;
+                    }
+                }
+                "null" | "no-run-if-empty" | "interactive" | "verbose" | "exit" | "open-tty"
+                | "show-limits"
+                    if attached.is_none() => {}
+                _ => return None,
+            }
+            continue;
+        }
+        let flags = &arg[1..];
+        for (offset, flag) in flags.bytes().enumerate() {
+            if b"0oprtx".contains(&flag) {
+                continue;
+            }
+            if !b"ILlnPdEesSJRa".contains(&flag) {
+                return None;
+            }
+            // A value-taking flag ends the bundle. Its value is the remaining bytes or the
+            // next argument. The flags already checked are ASCII, so this boundary is UTF-8 safe.
+            let attached = &flags[offset + 1..];
+            let value = if attached.is_empty() {
+                ambiguous_operand |= matches!(flag, b'e' | b'l');
+                let value = rest.get(index)?.as_str();
+                index += 1;
+                value
+            } else {
+                attached
+            };
+            if matches!(flag, b'I' | b'J') {
+                replacement = Some(value);
+            }
+            break;
         }
     }
-    if j < rest.len() {
-        Some(join_argv_with_basename(&rest[j..]))
-    } else {
-        None
-    }
+    let argv = rest.get(index..)?;
+    (!argv.is_empty() && replacement != Some("")).then_some(XargsTemplate {
+        argv,
+        replacement,
+        ambiguous_operand,
+    })
 }
 
 /// One wrapper's own option grammar: `Some(true)` for an option that takes the next word as its
@@ -3394,6 +3425,7 @@ fn strip_wrappers_argv(
             saw_nohup: false,
             stripped_wrapper: false,
             chdir_override: None,
+            repeated_chdir: false,
         };
     }
 
@@ -3409,6 +3441,7 @@ fn strip_wrappers_argv(
     let mut extra_scripts: Vec<String> = Vec::new();
     let mut wrapper_opaque = false;
     let mut chdir_override: Option<String> = None;
+    let mut repeated_chdir = false;
 
     while i < argv.len() {
         let word = argv[i].as_str();
@@ -3445,6 +3478,8 @@ fn strip_wrappers_argv(
                 sub.opaque |= wrapper_opaque;
                 sub.env_assignments.extend(env_assignments);
                 sub.extra_scripts.extend(extra_scripts);
+                sub.repeated_chdir |=
+                    repeated_chdir || (chdir_override.is_some() && sub.chdir_override.is_some());
                 if sub.chdir_override.is_none() {
                     sub.chdir_override = chdir_override;
                 }
@@ -3525,7 +3560,7 @@ fn strip_wrappers_argv(
                     }
                     if matches!(flag, "-C" | "--chdir") {
                         if let Some(dir) = argv.get(probe) {
-                            chdir_override = Some(dir.clone());
+                            repeated_chdir |= chdir_override.replace(dir.clone()).is_some();
                             probe += 1;
                         }
                         continue;
@@ -3534,7 +3569,7 @@ fn strip_wrappers_argv(
                         .strip_prefix("--chdir=")
                         .or_else(|| flag.strip_prefix("-C").filter(|r| !r.is_empty()))
                     {
-                        chdir_override = Some(dir.to_owned());
+                        repeated_chdir |= chdir_override.replace(dir.to_owned()).is_some();
                         continue;
                     }
                     if flag == "-P" && probe < argv.len() {
@@ -3666,16 +3701,18 @@ fn strip_wrappers_argv(
             let mut j = 1usize;
             while j < rest.len() {
                 let arg = rest[j].as_str();
-                if arg == "--" {
+                if !arg.starts_with(['-', '+']) || matches!(arg, "-" | "--") {
                     break;
                 }
-                if matches!(arg, "-o" | "+o") {
+                if matches!(arg, "-o" | "+o" | "-O" | "+O") {
                     j += 2;
                     continue;
                 }
                 if short_flag_contains(arg, 'c') {
                     opaque = true;
-                    opaque_inner_script = rest.get(j + 1).cloned();
+                    let args = &rest[j + 1..];
+                    opaque_inner_script = super::normalize::c_script_operand(args.iter().map(Some))
+                        .map(|index| args[index].clone());
                     break;
                 }
                 j += 1;
@@ -3693,7 +3730,8 @@ fn strip_wrappers_argv(
             }
         } else if first == "xargs" {
             opaque = true;
-            opaque_inner_script = extract_xargs_inner_command(&rest);
+            opaque_inner_script =
+                xargs_template(&rest).map(|template| join_argv_with_basename(template.argv));
         }
     }
 
@@ -3707,6 +3745,7 @@ fn strip_wrappers_argv(
         saw_nohup,
         stripped_wrapper,
         chdir_override,
+        repeated_chdir,
     }
 }
 
@@ -5587,6 +5626,200 @@ pub fn shell_plain_list(command: &str) -> Option<Vec<super::PlainStage>> {
         return None;
     }
     super::normalize::plain_list(command)
+}
+
+/// Every commit or push a shell command makes, and the folder each runs in (`cd`, `git -C` and
+/// `env -C` followed from `cwd`), for the check that runs before a shell commit or push a
+/// person allowed. Wrappers (`bash -c '…'`, `eval`, `xargs`, `env -S`) are opened. `None` when
+/// the command can't be split into parts: the caller fails closed.
+pub fn shell_git_writes(command: &str, cwd: &Path) -> Option<Vec<ShellGitWrite>> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut out = Vec::new();
+        let mut other_work = false;
+        collect_shell_git_writes(
+            command,
+            Some(cwd.to_path_buf()),
+            0,
+            &mut other_work,
+            &mut out,
+        )?;
+        Some(out)
+    }))
+    .ok()
+    .flatten()
+}
+
+fn collect_shell_git_writes(
+    command: &str,
+    cwd: Option<PathBuf>,
+    depth: usize,
+    other_work: &mut bool,
+    out: &mut Vec<ShellGitWrite>,
+) -> Option<()> {
+    use super::git_write::{
+        git_argv, git_write_kind, inert_program, is_git_builtin, is_git_executable, keeps_refs,
+        peel_for_check, GitPreflightArgs,
+    };
+    if depth > MAX_SHELL_RECURSION || command.len() > MAX_BASH_SCRIPT_BYTES {
+        return None;
+    }
+    let matrix = super::shipped_matrix();
+    let flat = super::normalize::flatten(command, None, cwd.as_deref())?;
+    // A flattened cd can come from a conditional, subshell or nested shell. Only the same
+    // literal cd in a simple, top-level list can set the directory for later commands.
+    let literal_cds = flat
+        .parts
+        .iter()
+        .any(|part| literal_cd_target(&part.text).is_some())
+        .then(|| super::normalize::plain_list(command))
+        .flatten()
+        .filter(|stages| {
+            stages.len() == flat.parts.len()
+                && stages
+                    .iter()
+                    .all(|stage| matches!(stage.sep, "" | ";" | "&&"))
+        });
+    let mut here = cwd;
+    for (index, p) in flat.parts.iter().enumerate() {
+        if let Some(dir) = literal_cd_target(&p.text) {
+            let top_level = literal_cds.as_ref().is_some_and(|stages| {
+                let stage = &stages[index];
+                // A skipped cd must also skip every later command that would use its cwd.
+                (stage.sep != "&&" || stages[index + 1..].iter().all(|s| s.sep == "&&"))
+                    && stage.redirs.is_empty()
+                    && literal_cd_target(&stage.words.join(" ")) == Some(dir.clone())
+            });
+            here = here.zip(dir).and_then(|(base, dir)| {
+                (top_level
+                    && !dir.contains(['`', '?', '[', ']'])
+                    && !Path::new(&dir)
+                        .components()
+                        .any(|c| c == std::path::Component::ParentDir))
+                .then(|| base.join(dir))
+            });
+            continue;
+        }
+        let parsed = parse_segment_redirects(&p.text);
+        let writes_file = parsed
+            .output_targets
+            .iter()
+            .any(|t| t != "/dev/null" && t != "/dev/stdout" && t != "/dev/stderr");
+        let stripped = strip_wrappers_argv(matrix, parsed.argv, parsed.here_string.as_deref());
+        let mut dir = here.clone();
+        if stripped
+            .env_assignments
+            .iter()
+            .any(|(k, _)| super::git_write::redirects_git(k))
+        {
+            dir = None;
+        }
+        if stripped.repeated_chdir {
+            dir = None;
+        }
+        if let Some(d) = &stripped.chdir_override {
+            dir = match dir {
+                Some(base) if !d.contains(['$', '`', '~']) => Some(base.join(d)),
+                _ => None,
+            };
+        }
+        let cmd0 = stripped
+            .argv
+            .first()
+            .map(|f| f.rsplit(['/', '\\']).next().unwrap_or(f))
+            .unwrap_or("");
+        let wrapper = cmd0.to_ascii_lowercase();
+        let wrapper = wrapper.strip_suffix(".exe").unwrap_or(&wrapper);
+        if wrapper == "xargs" {
+            // Stdin can append arguments or replace part of the template at runtime.
+            let template = xargs_template(&stripped.argv)?;
+            let inner = strip_wrappers_argv(matrix, template.argv.to_vec(), None);
+            let program = inner.argv.first()?;
+            let wrapper_args = template.argv.strip_suffix(inner.argv.as_slice())?;
+            let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
+            let base = base.to_ascii_lowercase();
+            let base = base.strip_suffix(".exe").unwrap_or(&base);
+            let is_wrapper = matrix
+                .wrappers
+                .strip
+                .iter()
+                .chain(&matrix.wrappers.elevate)
+                .chain(&matrix.wrappers.opaque)
+                .filter_map(|entry| entry.split_whitespace().next())
+                .any(|name| name.eq_ignore_ascii_case(base));
+            if template.ambiguous_operand
+                || program.starts_with('{')
+                || template.replacement.is_some_and(|token| {
+                    program.contains(token) || wrapper_args.iter().any(|arg| arg.contains(token))
+                })
+                || !inner.extra_scripts.is_empty()
+                || is_wrapper
+                || is_git_executable(base)
+                || is_shell_binary(base)
+            {
+                return None;
+            }
+        }
+        for inner in stripped
+            .opaque_inner_script
+            .iter()
+            .chain(stripped.extra_scripts.iter())
+        {
+            collect_shell_git_writes(inner, dir.clone(), depth + 1, other_work, out)?;
+        }
+        let Some(git_words) = git_argv(&stripped.argv) else {
+            if (is_shell_binary(wrapper) || matches!(wrapper, "xargs" | "eval"))
+                && stripped.opaque_inner_script.is_none()
+            {
+                return None;
+            }
+            if !cmd0.is_empty() && (writes_file || stripped.opaque || !inert_program(cmd0)) {
+                *other_work = true;
+            }
+            continue;
+        };
+        let GitPreflightArgs {
+            dir: git_dir,
+            argv,
+            unparsed,
+        } = peel_for_check(&git_words, dir);
+        if unparsed || git_words.len() == 1 {
+            return None;
+        }
+        // An alias from `-c alias.*` can turn any subcommand into a commit or push.
+        let globals = git_words.len().saturating_sub(argv.len());
+        let alias = git_words[1..=globals.min(git_words.len() - 1)]
+            .iter()
+            .any(|a| {
+                a.to_ascii_lowercase()
+                    .trim_start_matches("-c")
+                    .starts_with("alias.")
+            });
+        let sub = argv.get(1).map(String::as_str).unwrap_or("");
+        let kind = match git_write_kind(&argv) {
+            Some(k) => k,
+            None if alias && !is_git_builtin(sub) => GitWriteKind::CommitPlumbing,
+            None if !sub.is_empty() && !sub.starts_with('-') && !is_git_builtin(sub) => {
+                GitWriteKind::Alias
+            }
+            None => {
+                if writes_file || git_dir.is_none() || git_dir != here || !keeps_refs(&argv) {
+                    *other_work = true;
+                }
+                continue;
+            }
+        };
+        out.push(ShellGitWrite {
+            kind,
+            dir: git_dir.filter(|_| !argv.iter().any(|a| a.contains(['$', '`']))),
+            subcommand: argv.get(1).cloned().unwrap_or_default(),
+            args: argv.iter().skip(2).cloned().collect(),
+            after_other_work: *other_work,
+        });
+        if kind != GitWriteKind::Push || writes_file {
+            *other_work = true;
+        }
+    }
+    Some(())
 }
 
 /// Actions that run code the agent chose in the run folder. Without a verified sandbox they are
@@ -8329,7 +8562,7 @@ struct PeeledGit {
 /// load external config/files, redirect hooks/worktree/gitdir/remotes, or alter transport/signing.
 /// Every other key in `-c`, `--config-env`, `GIT_CONFIG_*`, or `git config <key> <val>` escalates
 /// to `fs.write.git_hooks` (90) at minimum.
-fn is_safe_git_config_key(key: &str) -> bool {
+pub(super) fn is_safe_git_config_key(key: &str) -> bool {
     let k = key.trim().to_ascii_lowercase();
     k.starts_with("user.")
         || k.starts_with("color.")
@@ -8389,7 +8622,7 @@ fn is_safe_git_config_key(key: &str) -> bool {
 
 /// Returns true if a git config override `key=val` is a known-safe disabling value
 /// (e.g. `core.fsmonitor=false`, `core.pager=cat`, `commit.gpgsign=false`).
-fn is_safe_git_config_key_value(key_lower: &str, val: Option<&str>) -> bool {
+pub(super) fn is_safe_git_config_key_value(key_lower: &str, val: Option<&str>) -> bool {
     let Some(v) = val else {
         return false;
     };
@@ -8607,7 +8840,10 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
             i += 1;
             continue;
         }
-        if matches!(arg, "--work-tree" | "--namespace" | "--super-prefix") {
+        if matches!(
+            arg,
+            "--work-tree" | "--namespace" | "--super-prefix" | "--attr-source"
+        ) {
             if arg == "--work-tree" {
                 // H12: `--work-tree` overrides the repository working tree -> 90 (or 101 if outside + mutating).
                 dangerous_config = true;
@@ -8623,7 +8859,7 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
                 } else {
                     hook_config = true;
                 }
-            } else if arg == "--namespace" {
+            } else if matches!(arg, "--namespace" | "--attr-source" | "--super-prefix") {
                 dangerous_config = true;
             }
             i += 2;
@@ -8662,7 +8898,11 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
             i += 1;
             continue;
         }
-        if arg.starts_with("--namespace=") || arg == "--bare" {
+        if arg.starts_with("--namespace=")
+            || arg.starts_with("--attr-source=")
+            || arg.starts_with("--super-prefix=")
+            || arg == "--bare"
+        {
             dangerous_config = true;
             i += 1;
             continue;
@@ -8672,23 +8912,23 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
             i += 1;
             continue;
         }
-        if arg.starts_with("--super-prefix=")
-            || matches!(
-                arg,
-                "--no-pager"
-                    | "-p"
-                    | "--paginate"
-                    | "-P"
-                    | "--no-replace-objects"
-                    | "--literal-pathspecs"
-                    | "--glob-pathspecs"
-                    | "--noglob-pathspecs"
-                    | "--icase-pathspecs"
-                    | "--html-path"
-                    | "--man-path"
-                    | "--info-path"
-            )
-        {
+        if matches!(
+            arg,
+            "--no-pager"
+                | "-p"
+                | "--paginate"
+                | "-P"
+                | "--no-replace-objects"
+                | "--literal-pathspecs"
+                | "--glob-pathspecs"
+                | "--noglob-pathspecs"
+                | "--icase-pathspecs"
+                | "--html-path"
+                | "--man-path"
+                | "--info-path"
+                | "--no-advice"
+                | "--no-lazy-fetch"
+        ) {
             i += 1;
             continue;
         }
@@ -12202,18 +12442,19 @@ fn classify_bash_segment(
     let base_eff_ctx = env_chdir_ctx_owned.as_ref().unwrap_or(ctx);
 
     // Peel `git` global options (`-c`, `-C`, `--no-pager`, `--git-dir`, etc.) before matching & facts.
-    let (effective_argv, effective_ctx_owned, peeled_git) = if raw_cmd0 == "git" {
-        let peeled = peel_git_global_options(&stripped.argv, base_eff_ctx);
-        let ov_ctx = peeled.cwd_override.clone().map(|dir| {
-            let mut c = base_eff_ctx.clone();
-            c.cwd = Some(dir);
-            c
-        });
-        let argv = peeled.argv.clone();
-        (argv, ov_ctx, Some(peeled))
-    } else {
-        (stripped.argv.clone(), None, None)
-    };
+    let (effective_argv, effective_ctx_owned, peeled_git) =
+        if let Some(git_words) = super::git_write::git_argv(&stripped.argv) {
+            let peeled = peel_git_global_options(&git_words, base_eff_ctx);
+            let ov_ctx = peeled.cwd_override.clone().map(|dir| {
+                let mut c = base_eff_ctx.clone();
+                c.cwd = Some(dir);
+                c
+            });
+            let argv = peeled.argv.clone();
+            (argv, ov_ctx, Some(peeled))
+        } else {
+            (stripped.argv.clone(), None, None)
+        };
     let eff_ctx = effective_ctx_owned.as_ref().unwrap_or(base_eff_ctx);
     let inner_normalized = join_argv_with_basename(&effective_argv);
     let inner = inner_normalized.as_str();
@@ -13957,7 +14198,10 @@ fn classify_bash_segment(
         && !is_git_push_force;
     let is_git_push_delete = is_git_push
         && argv.iter().skip(2).any(|a| {
-            a == "--delete" || a == "-d" || short_flag_contains(a, 'd') || a.starts_with(':')
+            a == "--delete"
+                || a == "-d"
+                || short_flag_contains(a, 'd')
+                || (a.starts_with(':') && a.len() > 1)
         });
     let is_git_commit = cmd0 == "git" && argv.get(1).map(String::as_str) == Some("commit");
     let is_git_commit_no_verify = is_git_commit && git_commit_has_no_verify(argv);
@@ -14147,6 +14391,29 @@ fn classify_bash_segment(
         }
         if ha.method == super::local_hosts::RequestMethodKind::Write && !is_run_server {
             push_net_action("net.request.send");
+        }
+    }
+
+    // A commit or push from the agent's shell skips the staged-secret check of Tamma's
+    // `tamma_git_commit` / `tamma_git_push`: `git.commit.shell` / `git.push.shell` (101), which
+    // always ask. A more specific escalation at least as high (a forced push, `--no-verify`, a
+    // remote branch deletion) keeps its own action.
+    if let Some(kind) = (cmd0 == "git")
+        .then(|| super::git_write::git_write_kind(argv))
+        .flatten()
+    {
+        if let Some(act) = matrix.action_by_id(kind.action_id()) {
+            let level = matrix
+                .effective_level_with(&act.id, resolver)
+                .map_or(act.level, |(l, _)| l);
+            if !candidates.iter().any(|c| c.level >= level) {
+                candidates.push(MatchedCandidate {
+                    action: act,
+                    rule_key: kind.action_id(),
+                    has_when: false,
+                    level,
+                });
+            }
         }
     }
 
@@ -18754,15 +19021,15 @@ mod tests {
                 expect_fallback: false,
             },
             Case {
-                name: "git commit (deferred from initial map -> 85)",
+                name: "git commit from the shell always asks (repo-hygiene PR 5)",
                 call: ToolCall::Bash {
                     command: "git commit -m \"fix bug\"".into(),
                 },
                 ctx: test_ctx(),
-                expected_id: "shell.run",
-                expected_level: 85,
+                expected_id: "git.commit.shell",
+                expected_level: 101,
                 expect_elevated: false,
-                expect_fallback: true,
+                expect_fallback: false,
             },
             Case {
                 name: "git commit --no-verify always asks",
@@ -18808,28 +19075,29 @@ mod tests {
                 expect_elevated: false,
                 expect_fallback: false,
             },
-            // --- Push: own (deferred -> 85) vs default (97) vs force (101) ---
+            // --- Push from the shell: always asks (101); force keeps its own action ---
             Case {
-                name: "git push own branch (deferred from initial map -> 85)",
+                name: "git push own branch from the shell always asks (repo-hygiene PR 5)",
                 call: ToolCall::Bash {
                     command: "git push origin tamma/issue-42".into(),
                 },
                 ctx: test_ctx()
                     .with_fact_bool("branch.owned_by_run", true)
                     .with_fact_bool("branch.is_default", false),
-                expected_id: "shell.run",
-                expected_level: 85,
+                expected_id: "git.push.shell",
+                expected_level: 101,
                 expect_elevated: false,
-                expect_fallback: true,
+                expect_fallback: false,
             },
             Case {
+                // `git.push.default` (97) matches too; the shell push asks above it.
                 name: "git push default branch main",
                 call: ToolCall::Bash {
                     command: "git push origin main".into(),
                 },
                 ctx: test_ctx().with_fact_bool("branch.owned_by_run", true),
-                expected_id: "git.push.default",
-                expected_level: 97,
+                expected_id: "git.push.shell",
+                expected_level: 101,
                 expect_elevated: false,
                 expect_fallback: false,
             },

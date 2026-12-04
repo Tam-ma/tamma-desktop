@@ -110,6 +110,22 @@ impl Fx {
 }
 
 #[test]
+fn staged_paths_are_relative_to_the_checkout_even_from_a_subdirectory() {
+    let f = Fx::new();
+    write(&f.repo, "app/note.txt", "in app");
+    write(&f.repo, "root.txt", "outside app");
+    git(&f.repo, &["config", "diff.relative", "true"]);
+    git(&f.repo, &["add", "-A"]);
+
+    let staged = staged(&f.git, &f.repo.join("app")).unwrap();
+    assert!(staged.entries.iter().any(|entry| entry.path == "root.txt"));
+    assert!(staged
+        .entries
+        .iter()
+        .any(|entry| entry.path == "app/note.txt"));
+}
+
+#[test]
 fn a_staged_secret_is_found_by_name_and_a_staged_removal_is_not() {
     let fx = Fx::new();
     write(&fx.repo, "README.md", "changed\n");

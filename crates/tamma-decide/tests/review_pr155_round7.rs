@@ -631,9 +631,9 @@ fn d_over_raise_fixes_and_benign_baselines() {
         .with_fact("branch.pushed", "false")
         .with_fact("push.force", "false");
     for (cmd, want_id, want_lv) in [
-        ("git commit --amend --no-edit", "shell.run", 85),
-        ("git push origin feat", "shell.run", 85),
-        ("git push -u origin feat", "shell.run", 85),
+        ("git commit --amend --no-edit", "git.commit.shell", 101),
+        ("git push origin feat", "git.push.shell", 101),
+        ("git push -u origin feat", "git.push.shell", 101),
         ("git rebase origin/main", "git.rebase", 45),
         ("git checkout -b feat", "git.branch.create", 20),
         ("git checkout -- src/x.rs", "git.restore.file", 45),

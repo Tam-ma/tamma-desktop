@@ -7,6 +7,7 @@ pub mod command_map;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod command_map_fixtures;
 pub mod env_facts;
+pub mod git_write;
 pub mod local_hosts;
 mod matcher;
 mod normalize;
@@ -43,8 +44,8 @@ pub use local_hosts::RunListenerTarget;
 pub use matcher::{
     check_shell_command, classify_call, classify_call_with, classify_call_with_map, classify_step,
     classify_step_with, classify_step_with_map, git_index_may_hold_secrets, is_harmless_env_var,
-    is_sensitive_path, join_shell_parts, scan_search_dir_for_protection, shell_net_parts,
-    shell_part_argvs, shell_parts, shell_plain_list, shell_without_data_heredocs,
+    is_sensitive_path, join_shell_parts, scan_search_dir_for_protection, shell_git_writes,
+    shell_net_parts, shell_part_argvs, shell_parts, shell_plain_list, shell_without_data_heredocs,
     strip_shell_wrappers, Classification, FactSet, MatchContext, PartDecision, ShellCheckResult,
     ShellPart, StrippedShellWrappers, ToolCall, ACTION_MISSING, SHELL_OPAQUE,
 };
@@ -956,14 +957,12 @@ mod tests {
         assert_eq!(m.dial.max, 100);
         assert_eq!(m.dial.default, 75);
         assert_eq!(m.dial.never, 101);
-        // 299 on main plus seven secret-scan actions.
-        assert_eq!(m.actions.len(), 306);
+        assert_eq!(m.actions.len(), 308);
         assert_eq!(m.plumbing.len(), 6);
         assert_eq!(m.facts.len(), 36);
 
         let always_ask_count = m.actions.iter().filter(|a| a.level == ALWAYS_HUMAN).count();
-        // 45 on main plus six secret-scan actions.
-        assert_eq!(always_ask_count, 51);
+        assert_eq!(always_ask_count, 53);
 
         let locked: Vec<&str> = m
             .actions

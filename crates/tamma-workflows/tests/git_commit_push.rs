@@ -1091,6 +1091,16 @@ fn a_failing_post_commit_hook_that_commits_is_taken_back_and_never_pushed() {
     git(&repo, &["add", "notes.txt"]);
     let before = head(&repo);
     let out = start(&wf, &repo, "agent-commit", true);
+    assert_eq!(out["outcome"], "waiting-approval");
+    let run = id(&out);
+    let task = common::pending_task(&wf, &run);
+    assert_eq!(task["action_key"], "effect:repo.commit.hooks_changed");
+    assert_eq!(task["subject"]["hook_level"], 101);
+    assert_eq!(head(&repo), before);
+    common::respond(&wf, &task, "accept", json!({}));
+    let out = wf
+        .git_commit_push_status(json!({"workflow_id": run}))
+        .unwrap();
     assert_eq!(out["outcome"], "failed", "{out}");
     assert_eq!(out["reason"], "changed");
     assert_eq!(head(&repo), before, "taken back");

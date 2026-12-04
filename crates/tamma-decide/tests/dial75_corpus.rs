@@ -218,6 +218,8 @@ fn corpus_replays_with_no_action_missing_and_in_folder_work_runs_at_75() {
     let mut rows = 0;
     let mut missing = Vec::new();
     let mut asked_in_folder = Vec::new();
+    let mut shell_commits = Vec::new();
+    let mut stash_writes = Vec::new();
     for name in FIXTURES {
         let cmds = corpus(name);
         assert!(!cmds.is_empty(), "{name}");
@@ -235,12 +237,26 @@ fn corpus_replays_with_no_action_missing_and_in_folder_work_runs_at_75() {
                     .collect();
                 missing.push(format!("{name}#{i}: {parts:?}"));
             }
-            if in_folder(&cls) && cls.level > 75 {
+            // Raw commits and commands that create stashes now ask at every dial.
+            if cls.action_id == "git.commit.shell" {
+                assert_eq!(cls.level, 101, "{name}#{i}");
+                let row = format!("{name}#{i}");
+                if cmd.contains("git commit") {
+                    shell_commits.push(row);
+                } else {
+                    assert!(cmd.contains("git stash"), "{row}");
+                    stash_writes.push(row);
+                }
+            } else if in_folder(&cls) && cls.level > 75 {
                 asked_in_folder.push(format!("{name}#{i}: {} {}", cls.action_id, cls.level));
             }
         }
     }
     assert_eq!(rows, 1182, "the corpus is 819 + 221 + 118 + 24 commands");
+    // All raw commits and stash writes are in claude-code-s0; the corpus has no push.
+    assert_eq!(shell_commits.len(), 18, "{shell_commits:?}");
+    assert_eq!(stash_writes.len(), 10, "{stash_writes:?}");
+    eprintln!("Shell commit rows: {shell_commits:?}; stash write rows: {stash_writes:?}");
     assert!(
         missing.is_empty(),
         "ACTION.MISSING:\n{}",

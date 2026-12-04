@@ -396,9 +396,17 @@ Return a JSON object with:
                     })
                     .unwrap_or(false)
                 }) {
-                    ApprovalDecision::AllowOnce
+                    // A shell commit or push runs only after Tamma's secret-file check.
+                    match tamma_providers::shell_git_guard::check_request(scope.as_deref(), request)
+                    {
+                        Ok(()) => ApprovalDecision::AllowOnce,
+                        Err(blocked) => ApprovalDecision::deny(blocked.message()),
+                    }
                 } else {
-                    ApprovalDecision::deny("Project policy requires approval.")
+                    tamma_providers::shell_git_guard::steer(
+                        ApprovalDecision::deny("Project policy requires approval."),
+                        request,
+                    )
                 }
             })))
             .with_control(tamma_providers::driver::TurnControl::from_token(
