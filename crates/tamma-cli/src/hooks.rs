@@ -132,7 +132,11 @@ fn remove_all_at(path: &Path) -> Result<Outcome, CliError> {
         "hooks.remove",
         json!({"removed": removed, "failed": failed}),
         human,
-        if failed == 0 { Exit::Ok } else { Exit::Internal },
+        if failed == 0 {
+            Exit::Ok
+        } else {
+            Exit::Internal
+        },
     ))
 }
 

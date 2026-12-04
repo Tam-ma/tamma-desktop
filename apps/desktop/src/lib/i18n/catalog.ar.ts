@@ -1716,7 +1716,7 @@ export const ar: Record<MessageKey, string> = {
   "secretHook.reason.husky": "خطاف pre-commit لديك يولّده husky، وسيحذف فحص Tamma، لذا تركه Tamma كما هو.",
   "secretHook.reason.lefthook": "خطاف pre-commit لديك يولّده lefthook، وسيحذف فحص Tamma، لذا تركه Tamma كما هو.",
   "secretHook.reason.notShell": "خطاف pre-commit لديك ليس سكربت shell، لذا تركه Tamma كما هو.",
-  "secretHook.reason.notAFile": "خطاف pre-commit لديك رابط أو مجلد، لذا تركه Tamma كما هو.",
+  "secretHook.reason.notAFile": "يشير خطاف pre-commit أو مجلده إلى موقع آخر، أو أن نوع الملف غير متوقّع.",
   "secretHook.reason.notRepoTop": "هذا المجلد ليس المجلد الأعلى لمستودعه.",
   "secretHook.reason.cliUnavailable": "لم يُعثر على أداة سطر الأوامر الخاصة بـ Tamma بجوار التطبيق.",
   "commitPush.title": "إيداع الوكيل",

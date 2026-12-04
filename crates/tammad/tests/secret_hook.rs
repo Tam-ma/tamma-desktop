@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 use common::{client, Home};
 use serde_json::{json, Value};
+use tamma_core::Seq;
+use tamma_store::EventPage;
 use tammad::{Client, CODE_AGENT_FORBIDDEN, CODE_USER_SESSION_REQUIRED};
 
 const CANARY_FOLDER: &str = "canary-folder-q7x";
@@ -37,7 +39,12 @@ fn git(dir: &Path, args: &[&str]) {
         .env_remove("GIT_INDEX_FILE")
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "git {} failed ({})",
+        args[0],
+        out.status
+    );
 }
 
 struct Fx {
@@ -49,7 +56,10 @@ struct Fx {
 
 impl Fx {
     fn new() -> Fx {
-        let tmp = tempfile::Builder::new().prefix("tamma-hook").tempdir().unwrap();
+        let tmp = tempfile::Builder::new()
+            .prefix("tamma-hook")
+            .tempdir()
+            .unwrap();
         let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         let repo = base.join(CANARY_FOLDER).join("shop");
         let other = base.join("not-a-project");
@@ -97,7 +107,7 @@ async fn wait_for(what: &str, check: impl Fn() -> bool) {
 async fn status(c: &mut Client, project: &str) -> Value {
     let all = c.call("secret_hook.status", json!({})).await.unwrap();
     let text = all.to_string();
-    assert!(!text.contains(CANARY_FOLDER) && !text.contains("pre-commit"), "{text}");
+    assert!(!text.contains(CANARY_FOLDER) && !text.contains("pre-commit"));
     all["projects"][project].clone()
 }
 
@@ -115,21 +125,21 @@ async fn settled(c: &mut Client, project: &str) -> Value {
 }
 
 async fn all_events(c: &mut Client) -> String {
-    let mut after = 0u64;
+    let mut after = Seq::default();
     let mut text = String::new();
     loop {
-        let page = c
+        let response = c
             .call("events.replay", json!({"after_seq": after, "limit": 128}))
             .await
             .unwrap();
-        let events = page["events"].as_array().cloned().unwrap_or_default();
-        if events.is_empty() {
+        let page: EventPage = serde_json::from_value(response.clone())
+            .unwrap_or_else(|_| panic!("invalid replay page"));
+        text.push_str(&response["events"].to_string());
+        if !page.has_more {
             return text;
         }
-        for e in &events {
-            after = after.max(e["seq"].as_u64().unwrap_or(after));
-            text.push_str(&e.to_string());
-        }
+        assert!(page.next_after_seq > after, "replay cursor did not advance");
+        after = page.next_after_seq;
     }
 }
 
@@ -144,7 +154,9 @@ fn log_text(root: &Path) -> String {
             } else if path.extension().is_some_and(|e| e == "log")
                 || path.to_string_lossy().contains("log")
             {
-                text.push_str(&String::from_utf8_lossy(&std::fs::read(&path).unwrap_or_default()));
+                text.push_str(&String::from_utf8_lossy(
+                    &std::fs::read(&path).unwrap_or_default(),
+                ));
             }
         }
     }
@@ -228,7 +240,10 @@ async fn a_project_gets_the_check_and_only_the_person_turns_it_off() {
         .unwrap();
     assert!(fx.hook().is_file());
     let s = status(&mut desktop, &project).await;
-    assert_eq!((s["project"].clone(), s["enabled"].clone()), (json!(true), json!(true)));
+    assert_eq!(
+        (s["project"].clone(), s["enabled"].clone()),
+        (json!(true), json!(true))
+    );
     desktop
         .call("secret_hook.set", json!({"enabled": true}))
         .await
@@ -269,8 +284,14 @@ async fn a_project_gets_the_check_and_only_the_person_turns_it_off() {
     // Nothing that leaves the hook list carries a path or a file name.
     let events = all_events(&mut desktop).await;
     for canary in [CANARY_FOLDER, CANARY_FILE, "pre-commit"] {
-        assert!(!events.contains(canary), "{canary} in events");
-        assert!(!log_text(home.root.path()).contains(canary), "{canary} in logs");
+        assert!(
+            !events.contains(canary),
+            "unexpected fixture data in events"
+        );
+        assert!(
+            !log_text(home.root.path()).contains(canary),
+            "unexpected fixture data in logs"
+        );
     }
     daemon.shutdown().await;
 }

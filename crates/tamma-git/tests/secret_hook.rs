@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use tamma_git::secret_hook::{
-    self, created_script, find_block, install, remove, staged_secret_names,
-    HookMode, HookRecord, InstallOutcome, ProjectHook, Refusal, RemoveOutcome, Store,
+    self, created_script, find_block, install, remove, staged_secret_names, HookMode, HookRecord,
+    InstallOutcome, ProjectHook, Refusal, RemoveOutcome, Store,
 };
 use tamma_git::Git;
 
@@ -29,8 +29,9 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .unwrap();
     assert!(
         out.status.success(),
-        "git {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
+        "git {} failed ({})",
+        args[0],
+        out.status
     );
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
@@ -170,7 +171,10 @@ fn a_shell_hook_with_crlf_is_chained_byte_for_byte_and_restored_exactly() {
     let mut without = after[..range.start].to_vec();
     without.extend_from_slice(&after[range.end..]);
     assert_eq!(without, theirs);
-    assert!(!after[range.clone()].contains(&b'\r'), "the block is LF only");
+    assert!(
+        !after[range.clone()].contains(&b'\r'),
+        "the block is LF only"
+    );
     assert_eq!(record.digest, secret_hook::digest(&after[range]));
     #[cfg(unix)]
     assert_eq!(mode(&hook), 0o700);
@@ -251,10 +255,40 @@ fn any_core_hooks_path_is_refused() {
         fx.install(None),
         InstallOutcome::Refused(Refusal::HooksPathHusky)
     );
-    git(&fx.repo, &["config", "core.hooksPath", "/home/dev/.githooks"]);
-    assert_eq!(fx.install(None), InstallOutcome::Refused(Refusal::HooksPath));
-    assert!(!fx.hook().exists());
+    git(
+        &fx.repo,
+        &["config", "core.hooksPath", "/home/dev/.githooks"],
+    );
+    assert_eq!(
+        fx.install(None),
+        InstallOutcome::Refused(Refusal::HooksPath)
+    );
+    git(&fx.repo, &["config", "core.hooksPath", ""]);
+    assert_eq!(
+        fx.install(None),
+        InstallOutcome::Refused(Refusal::HooksPath)
+    );
+    assert!(!fx.repo.join(".git/hooks/pre-commit").exists());
+    assert!(!fx.repo.join("pre-commit").exists());
     assert!(!fx.repo.join(".husky").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shared_hooks_directory_is_never_modified() {
+    let fx = Fx::new();
+    let record = installed(fx.install(None));
+    let hooks = record.hook_path.parent().unwrap();
+    let shared = fx.base.join("shared-hooks");
+    std::fs::rename(hooks, &shared).unwrap();
+    std::os::unix::fs::symlink(&shared, hooks).unwrap();
+
+    assert_eq!(
+        fx.install(Some(&record)),
+        InstallOutcome::Refused(Refusal::NotAFile)
+    );
+    assert_eq!(remove(&record).unwrap(), RemoveOutcome::NothingToRemove);
+    assert!(shared.join("pre-commit").is_file());
 }
 
 #[cfg(unix)]
@@ -431,9 +465,13 @@ fn the_check_reads_staged_names_only() {
     git(&fx.repo, &["add", "--", ".env.example"]);
     let mut names = staged_secret_names(Path::new("git"), &fx.repo).unwrap();
     names.sort();
-    assert_eq!(
-        names,
-        vec![".env", "config/my keys/id_ed25519", "مفاتيح/.env.production"]
+    assert!(
+        names
+            == [
+                ".env",
+                "config/my keys/id_ed25519",
+                "مفاتيح/.env.production"
+            ]
     );
 }
 
@@ -455,8 +493,5 @@ fn the_check_works_before_the_first_commit() {
     let repo = tamma_core::paths::canonicalize(tmp.path()).unwrap();
     init(&repo);
     stage_unreadable(&repo, "server.pem");
-    assert_eq!(
-        staged_secret_names(Path::new("git"), &repo).unwrap(),
-        vec!["server.pem"]
-    );
+    assert!(staged_secret_names(Path::new("git"), &repo).unwrap() == ["server.pem"]);
 }

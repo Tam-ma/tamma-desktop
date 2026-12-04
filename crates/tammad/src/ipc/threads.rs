@@ -109,7 +109,10 @@ pub(crate) async fn dispatch(
         "config.set_local" | "config.reset_section" | "project.jev_reasoning.set"
     );
     let changes_projects = matches!(method, "project.add" | "project.remove");
-    let changes_hooks = matches!(method, "project.add" | "project.remove" | "project.git_init");
+    let changes_hooks = matches!(
+        method,
+        "project.add" | "project.remove" | "project.git_init"
+    );
     let method = method.to_owned();
     let hook_method = method.clone();
     let principal = peer.principal.as_str().to_owned();

@@ -33,8 +33,9 @@ fn git(dir: &Path, args: &[&str]) -> String {
     let out = git_cmd(dir, args).output().unwrap();
     assert!(
         out.status.success(),
-        "git {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
+        "git {} failed ({})",
+        args[0],
+        out.status
     );
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
@@ -114,15 +115,15 @@ fn a_staged_env_file_is_blocked_by_a_real_commit() {
     let out = commit(&fx.repo, &[]);
     assert!(!out.status.success(), "the commit went through");
     let err = stderr(&out);
-    assert!(err.contains("Tamma stopped this commit"), "{err}");
-    assert!(err.contains("  .env\n"), "{err}");
-    assert!(!err.contains("notes.md"), "{err}");
-    assert!(!err.contains("canary-value"), "contents are never read: {err}");
+    assert!(err.contains("Tamma stopped this commit"));
+    assert!(err.contains("  .env\n"));
+    assert!(!err.contains("notes.md"));
+    assert!(!err.contains("canary-value"), "contents are never read");
     assert_eq!(fx.head(), before);
 
     // --no-verify is still the person's choice.
     let out = commit(&fx.repo, &["--no-verify"]);
-    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(out.status.success());
     assert_ne!(fx.head(), before);
 }
 
@@ -133,8 +134,8 @@ fn a_clean_commit_goes_through_quietly() {
     fx.stage("src/main.rs", false);
     fx.stage(".env.example", false);
     let out = commit(&fx.repo, &[]);
-    assert!(out.status.success(), "{}", stderr(&out));
-    assert!(!stderr(&out).contains("Tamma"), "{}", stderr(&out));
+    assert!(out.status.success());
+    assert!(!stderr(&out).contains("Tamma"));
 }
 
 #[test]
@@ -149,7 +150,7 @@ fn a_partial_commit_is_checked_against_the_index_git_is_committing() {
     let before = fx.head();
     let out = commit(&fx.repo, &["--", "prod.env"]);
     assert!(!out.status.success());
-    assert!(stderr(&out).contains("  prod.env\n"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("  prod.env\n"));
     assert_eq!(fx.head(), before);
     let out = commit(&fx.repo, &["-a"]);
     assert!(!out.status.success());
@@ -169,15 +170,18 @@ fn a_linked_worktree_is_covered() {
     git(&wt, &["add", "--", "id_rsa"]);
     let out = commit(&wt, &[]);
     assert!(!out.status.success());
-    assert!(stderr(&out).contains("  id_rsa\n"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("  id_rsa\n"));
 }
 
 #[test]
 fn a_chained_hook_still_runs_the_persons_own_lines() {
     let fx = Fx::new();
     let hook = tamma_git::secret_hook::hook_path(&Git::system().unwrap(), &fx.repo).unwrap();
-    std::fs::write(&hook, "#!/bin/sh\necho ran > \"$(git rev-parse --git-dir)/mine-ran\"\n")
-        .unwrap();
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\necho ran > \"$(git rev-parse --git-dir)/mine-ran\"\n",
+    )
+    .unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -190,23 +194,28 @@ fn a_chained_hook_still_runs_the_persons_own_lines() {
     fx.stage("credentials.json", false);
     let out = commit(&fx.repo, &[]);
     assert!(!out.status.success());
-    assert!(!marker.exists(), "a blocked commit stops before their lines");
+    assert!(
+        !marker.exists(),
+        "a blocked commit stops before their lines"
+    );
 
-    git(&fx.repo, &["rm", "-q", "--cached", "--", "credentials.json"]);
+    git(
+        &fx.repo,
+        &["rm", "-q", "--cached", "--", "credentials.json"],
+    );
     fx.stage("lib.rs", false);
     let out = commit(&fx.repo, &[]);
-    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(out.status.success());
     assert!(marker.exists(), "their own hook ran after the check");
 }
 
 #[test]
 fn a_missing_tamma_fails_open_with_one_line() {
     let fx = Fx::new();
-    let gone = fx.base.join("Tamma App").join(if cfg!(windows) {
-        "tamma.exe"
-    } else {
-        "tamma"
-    });
+    let gone = fx
+        .base
+        .join("Tamma App")
+        .join(if cfg!(windows) { "tamma.exe" } else { "tamma" });
     std::fs::create_dir_all(gone.parent().unwrap()).unwrap();
     std::fs::copy(TAMMA, &gone).unwrap();
     fx.install_with(&gone);
@@ -214,9 +223,9 @@ fn a_missing_tamma_fails_open_with_one_line() {
     fx.stage(".env", true);
     let before = fx.head();
     let out = commit(&fx.repo, &[]);
-    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(out.status.success());
     assert_ne!(fx.head(), before);
-    assert_eq!(stderr(&out).trim(), UNAVAILABLE_WARNING);
+    assert!(stderr(&out).trim() == UNAVAILABLE_WARNING);
 }
 
 #[test]
@@ -239,7 +248,7 @@ fn hooks_remove_all_takes_tammas_hooks_out() {
         .arg(&home)
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(out.status.success());
     assert!(!record.hook_path.exists());
     let after = Store::load(&Store::path(&home)).unwrap();
     assert_eq!(after.projects["p1"].install, None);

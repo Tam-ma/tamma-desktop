@@ -189,7 +189,11 @@ impl SecretHooks {
     }
 
     /// The global switch; every registered project follows (unless it has its own).
-    pub fn set_global(&self, enabled: bool, projects: &[(String, PathBuf)]) -> tamma_git::Result<()> {
+    pub fn set_global(
+        &self,
+        enabled: bool,
+        projects: &[(String, PathBuf)],
+    ) -> tamma_git::Result<()> {
         {
             let _one = self.guard();
             let mut store = self.load()?;
@@ -220,9 +224,10 @@ impl SecretHooks {
 
 /// Registered projects as `(id, folder)`.
 fn registered(state: &ServerState) -> Result<Vec<(String, PathBuf)>, RpcError> {
-    let threads = state.threads.as_ref().ok_or_else(|| {
-        RpcError::new(ErrorCode::Internal, "projects are unavailable")
-    })?;
+    let threads = state
+        .threads
+        .as_ref()
+        .ok_or_else(|| RpcError::new(ErrorCode::Internal, "projects are unavailable"))?;
     threads
         .project_folders()
         .map(|rows| {
@@ -234,7 +239,10 @@ fn registered(state: &ServerState) -> Result<Vec<(String, PathBuf)>, RpcError> {
 }
 
 fn failed(e: tamma_git::GitError) -> RpcError {
-    tracing::warn!(code = e.stable_code().unwrap_or("io"), "pre-commit secret check settings failed");
+    tracing::warn!(
+        code = e.stable_code().unwrap_or("io"),
+        "pre-commit secret check settings failed"
+    );
     RpcError::new(
         ErrorCode::Internal,
         "Tamma couldn't update its pre-commit check settings",

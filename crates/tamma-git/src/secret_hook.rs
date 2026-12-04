@@ -238,7 +238,9 @@ pub fn find_block(bytes: &[u8]) -> Option<std::ops::Range<usize>> {
 fn find_line(bytes: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     let mut at = from;
     while at + needle.len() <= bytes.len() {
-        let rel = bytes[at..].windows(needle.len()).position(|w| w == needle)?;
+        let rel = bytes[at..]
+            .windows(needle.len())
+            .position(|w| w == needle)?;
         let pos = at + rel;
         let starts_line = pos == 0 || bytes[pos - 1] == b'\n';
         let rest = &bytes[pos + needle.len()..];
@@ -329,7 +331,7 @@ pub fn install_for(
         .cmd(&top)
         .args(["config", "--get", "core.hooksPath"])
         .run_allow_fail()?;
-    if hooks_path.success() && !hooks_path.text().is_empty() {
+    if hooks_path.success() {
         return Ok(InstallOutcome::Refused(
             if hooks_path.text().to_ascii_lowercase().contains("husky") {
                 Refusal::HooksPathHusky
@@ -338,7 +340,17 @@ pub fn install_for(
             },
         ));
     }
+    if hooks_path.code != Some(1) {
+        return Err(GitError::Conflict(
+            "could not read Git's hook configuration".into(),
+        ));
+    }
     let hook_path = hook_path(git, &top)?;
+    if hook_path != tamma_core::paths::simplified(&identity.common_dir).join("hooks/pre-commit")
+        || !hook_directory_is_local(&hook_path)?
+    {
+        return Ok(InstallOutcome::Refused(Refusal::NotAFile));
+    }
     let record = |mode, written: &[u8], added_newline| HookRecord {
         hook_path: hook_path.clone(),
         mode,
@@ -369,13 +381,25 @@ pub fn install_for(
         return Ok(InstallOutcome::Refused(Refusal::NotShell));
     }
     let bytes = std::fs::read(&hook_path)?;
+    if let Some(refusal) = generated_by(&bytes) {
+        return Ok(InstallOutcome::Refused(refusal));
+    }
+    let Some(after_shebang) = shell_shebang(&bytes) else {
+        return Ok(InstallOutcome::Refused(Refusal::NotShell));
+    };
     if let Some(range) = find_block(&bytes) {
-        // Tamma's own file: the shebang and the block, nothing else.
+        let script = created_script(&literal);
+        // Only treat the whole file as ours if it matches a script we wrote.
         let created = range.start == CREATED_SHEBANG.len()
             && bytes.starts_with(CREATED_SHEBANG.as_bytes())
-            && range.end == bytes.len();
+            && range.end == bytes.len()
+            && (bytes == script.as_bytes()
+                || prior.is_some_and(|p| {
+                    p.hook_path == hook_path
+                        && p.mode == HookMode::Created
+                        && p.digest == digest(&bytes)
+                }));
         if created {
-            let script = created_script(&literal);
             if bytes == script.as_bytes() {
                 return Ok(InstallOutcome::Unchanged(record(
                     HookMode::Created,
@@ -410,12 +434,6 @@ pub fn install_for(
             added_newline,
         )));
     }
-    if let Some(refusal) = generated_by(&bytes) {
-        return Ok(InstallOutcome::Refused(refusal));
-    }
-    let Some(after_shebang) = shell_shebang(&bytes) else {
-        return Ok(InstallOutcome::Refused(Refusal::NotShell));
-    };
     let new_block = block(&literal, false);
     let added_newline = bytes[..after_shebang].last() != Some(&b'\n');
     let mut next = Vec::with_capacity(bytes.len() + new_block.len() + 1);
@@ -437,7 +455,12 @@ pub fn install_for(
 pub fn hook_path(git: &Git, top: &Path) -> Result<PathBuf> {
     let out = git
         .cmd(top)
-        .args(["rev-parse", "--git-path", "hooks/pre-commit"])
+        .args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "hooks/pre-commit",
+        ])
         .run()?;
     let raw = PathBuf::from(out.text());
     if raw.as_os_str().is_empty() {
@@ -450,9 +473,26 @@ pub fn hook_path(git: &Git, top: &Path) -> Result<PathBuf> {
     })
 }
 
+/// A shared hooks directory reached through a symlink or junction is not ours to edit.
+fn hook_directory_is_local(path: &Path) -> Result<bool> {
+    let Some(parent) = path.parent() else {
+        return Ok(false);
+    };
+    match std::fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            Ok(meta.file_type().is_dir() && tamma_core::paths::canonicalize(parent)? == parent)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Removes what Tamma installed, as `record` describes it. Every byte that isn't Tamma's
 /// stays; a symlink or a folder at the hook path is never touched.
 pub fn remove(record: &HookRecord) -> Result<RemoveOutcome> {
+    if !hook_directory_is_local(&record.hook_path)? {
+        return Ok(RemoveOutcome::NothingToRemove);
+    }
     let meta = match std::fs::symlink_metadata(&record.hook_path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -541,11 +581,15 @@ pub fn staged_secret_names(git: &Path, cwd: &Path) -> std::io::Result<Vec<String
         .args([
             "-c",
             "core.quotePath=false",
+            "-c",
+            "core.fsmonitor=false",
             "diff",
             "--cached",
             "--name-only",
             "-z",
             "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
             "--diff-filter=ACMRT",
         ])
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -688,15 +732,25 @@ mod tests {
     #[test]
     fn literals_are_quoted_and_windows_paths_use_forward_slashes() {
         assert_eq!(
-            cli_literal(Path::new("/Applications/Tamma.app/Contents/MacOS/tamma"), false)
-                .as_deref(),
+            cli_literal(
+                Path::new("/Applications/Tamma.app/Contents/MacOS/tamma"),
+                false
+            )
+            .as_deref(),
             Some("\"/Applications/Tamma.app/Contents/MacOS/tamma\"")
         );
         assert_eq!(
             cli_literal(Path::new(r"C:\Program Files\Tamma\tamma.exe"), true).as_deref(),
             Some("\"C:/Program Files/Tamma/tamma.exe\"")
         );
-        for bad in ["tamma", "/a/$HOME/tamma", "/a/`x`", "/a/\"q\"", "/a/b\nc", "/a\\b"] {
+        for bad in [
+            "tamma",
+            "/a/$HOME/tamma",
+            "/a/`x`",
+            "/a/\"q\"",
+            "/a/b\nc",
+            "/a\\b",
+        ] {
             assert_eq!(cli_literal(Path::new(bad), false), None, "{bad:?}");
         }
         assert_eq!(cli_literal(Path::new(r"Tamma\tamma.exe"), true), None);
