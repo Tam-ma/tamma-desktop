@@ -150,6 +150,9 @@ pub struct MatchContext {
     pub run_root: Option<PathBuf>,
     pub project_root: Option<PathBuf>,
     pub scratch_root: Option<PathBuf>,
+    /// Canonical folders the turn may read (but never write, delete, or execute from),
+    /// such as the run's evidence folder or a worktree run's original checkout.
+    pub read_roots: Vec<PathBuf>,
     pub state_root: Option<PathBuf>,
     pub cwd: Option<PathBuf>,
     pub home_dir: Option<PathBuf>,
@@ -192,6 +195,7 @@ impl Default for MatchContext {
             run_root: None,
             project_root: None,
             scratch_root: None,
+            read_roots: Vec::new(),
             state_root: None,
             cwd: None,
             home_dir: default_home_dir().map(canonicalize_if_exists),
@@ -233,6 +237,11 @@ impl MatchContext {
 
     pub fn with_scratch_root(mut self, scratch_root: impl Into<PathBuf>) -> Self {
         self.scratch_root = Some(canonicalize_if_exists(scratch_root.into()));
+        self
+    }
+
+    pub fn with_read_roots(mut self, read_roots: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.read_roots = read_roots.into_iter().map(canonicalize_if_exists).collect();
         self
     }
 
@@ -290,6 +299,11 @@ impl MatchContext {
         c.run_root = c.run_root.map(canonicalize_if_exists);
         c.project_root = c.project_root.map(canonicalize_if_exists);
         c.scratch_root = c.scratch_root.map(canonicalize_if_exists);
+        c.read_roots = c
+            .read_roots
+            .into_iter()
+            .map(canonicalize_if_exists)
+            .collect();
         c.state_root = c.state_root.map(canonicalize_if_exists);
         c.cwd = c.cwd.map(canonicalize_if_exists);
         c.home_dir = c.home_dir.map(canonicalize_if_exists);
@@ -2098,6 +2112,99 @@ fn infer_path_scope(resolved: &ResolvedPath, ctx: &MatchContext) -> Option<&'sta
     None
 }
 
+/// Returns the matching read root when `resolved` lexically sits inside one of `ctx.read_roots`
+/// (ignoring relative roots, roots overlapping `run_root`, or roots holding `state_root`),
+/// WITHOUT checking whether a symlink inside the read root escapes it.
+fn lexically_in_read_root(resolved: &ResolvedPath, ctx: &MatchContext) -> Option<PathBuf> {
+    if ctx.read_roots.is_empty() || resolved.unplaceable {
+        return None;
+    }
+    let run_root = ctx.run_root.as_deref().map(normalize_path);
+    let state_root = ctx.state_root.as_deref().map(normalize_path);
+    for raw_rr in &ctx.read_roots {
+        if !raw_rr.is_absolute() {
+            continue;
+        }
+        let rr = normalize_path(raw_rr);
+        if run_root
+            .as_deref()
+            .is_some_and(|run| run.starts_with(&rr) || rr.starts_with(run))
+        {
+            continue;
+        }
+        if state_root.as_deref().is_some_and(|sr| sr.starts_with(&rr)) {
+            continue;
+        }
+        if resolved.path.starts_with(&rr) {
+            return Some(rr);
+        }
+    }
+    None
+}
+
+/// True when `path` exists as a non-directory, non-symlink entry that is either not a regular
+/// file (FIFO, device, socket) or has more than one hard link (`nlink > 1` on Unix).
+fn is_hardlinked_or_special_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    let ft = meta.file_type();
+    if ft.is_dir() || ft.is_symlink() {
+        return false;
+    }
+    if !ft.is_file() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.nlink() > 1
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Returns the matching read root when `resolved` sits inside one of `ctx.read_roots` without
+/// escaping it via a symlink, traversing a command-created link, or naming a hard-linked /
+/// non-regular file.
+///
+/// Read roots that are relative, hold or equal `run_root`, or hold or equal `state_root` are
+/// ignored (fail closed).
+fn read_root_for_path(resolved: &ResolvedPath, ctx: &MatchContext) -> Option<PathBuf> {
+    if path_traverses_created_link(&resolved.raw_joined, &resolved.path, &ctx.created_links) {
+        return None;
+    }
+    let rr = lexically_in_read_root(resolved, ctx)?;
+    if escapes_root_via_symlink(&resolved.raw_joined, &resolved.path, &rr, ctx) {
+        return None;
+    }
+    if is_hardlinked_or_special_file(&resolved.raw_joined) {
+        return None;
+    }
+    if let Some(canon) = canonicalize_with_suffix(&resolved.raw_joined, ctx) {
+        if !normalize_path(&canon).starts_with(&rr) || is_hardlinked_or_special_file(&canon) {
+            return None;
+        }
+    }
+    Some(rr)
+}
+
+fn is_in_read_root(resolved: &ResolvedPath, ctx: &MatchContext) -> bool {
+    read_root_for_path(resolved, ctx).is_some()
+}
+
+fn read_root_for_dir(dir: &Path, ctx: &MatchContext) -> Option<PathBuf> {
+    let resolved = ResolvedPath {
+        path: normalize_path(dir),
+        raw_joined: dir.to_path_buf(),
+        unplaceable: false,
+        expanded_raw: dir.to_string_lossy().into_owned(),
+    };
+    read_root_for_path(&resolved, ctx)
+}
+
 /// Returns true if deleting `resolved` would destroy the repository's `.git` directory or wipe
 /// the run/project/temp root folder itself (`rm -rf .`, `rm -rf ./`, `rm -rf $PWD`, `rm -rf ./.git`).
 fn targets_repo_data(resolved: &ResolvedPath, ctx: &MatchContext) -> bool {
@@ -2183,6 +2290,7 @@ fn protected_rule_matches_folded(
         for root in [ctx.run_root.as_deref(), ctx.project_root.as_deref()]
             .into_iter()
             .flatten()
+            .chain(ctx.read_roots.iter().map(PathBuf::as_path))
         {
             if let Ok(rel) = resolved.path.strip_prefix(normalize_path(root)) {
                 subjects.push(rel.to_string_lossy().replace('\\', "/"));
@@ -2332,6 +2440,11 @@ fn classify_read_single(
     let mut facts = ctx.facts.clone();
     if !facts.contains_key("path.scope") {
         if let Some(scope) = infer_path_scope(resolved, ctx) {
+            let scope = if scope == "outside" && is_in_read_root(resolved, ctx) {
+                "project"
+            } else {
+                scope
+            };
             facts.set("path.scope", scope);
         }
     }
@@ -2355,21 +2468,24 @@ fn classify_read_single(
             }
         });
 
-    let is_env_example = is_env_example_file(raw_path)
-        || is_env_example_file(&resolved.path.to_string_lossy())
-        || canon_resolved
-            .as_ref()
-            .is_some_and(|(cs, _)| is_env_example_file(cs));
+    let raw_is_env_example = is_env_example_file(raw_path);
+    let resolved_is_env_example = is_env_example_file(&resolved.path.to_string_lossy());
+    let canon_is_env_example = canon_resolved
+        .as_ref()
+        .is_some_and(|(cs, _)| is_env_example_file(cs));
 
     // H16: Unified shared sensitive-file list used identically by direct reads (`cat`, `Read`,
     // `git show <rev>:path`), recursive search/archive walks, and index checks.
-    if !is_env_example
-        && (is_sensitive_file_path(&resolved.path)
-            || is_sensitive_file_path(Path::new(raw_path))
-            || canon_resolved
-                .as_ref()
-                .is_some_and(|(_, cr)| is_sensitive_file_path(&cr.path)))
-    {
+    // Never let a `.env.example` alias exempt a canonical `.env` (or sensitive) target: each
+    // spelling must independently pass, and when canonicalization followed a symlink both
+    // requested and canonical targets must be checked on their own names.
+    let raw_sensitive = !raw_is_env_example && is_sensitive_file_path(Path::new(raw_path));
+    let resolved_sensitive = !resolved_is_env_example && is_sensitive_file_path(&resolved.path);
+    let canon_sensitive = canon_resolved
+        .as_ref()
+        .is_some_and(|(_, cr)| !canon_is_env_example && is_sensitive_file_path(&cr.path));
+
+    if raw_sensitive || resolved_sensitive || canon_sensitive {
         if let Some(act) = matrix.action_by_id("fs.read.secrets") {
             return build_classification(
                 matrix,
@@ -2384,6 +2500,28 @@ fn classify_read_single(
         }
     }
 
+    // Any path inside a read root that escapes that read root via a symlink, traverses a
+    // command-created link, or names a hard-linked (`nlink > 1`) / non-regular file fails closed
+    // at level 101 so it never degrades to an overridable level-90 outside read.
+    if let Some(rr) = lexically_in_read_root(resolved, ctx) {
+        let escaped = escapes_root_via_symlink(&resolved.raw_joined, &resolved.path, &rr, ctx)
+            || path_traverses_created_link(
+                &resolved.raw_joined,
+                &resolved.path,
+                &ctx.created_links,
+            )
+            || canon_resolved
+                .as_ref()
+                .is_some_and(|(_, cr)| !cr.path.starts_with(&rr));
+        let bad_file = is_hardlinked_or_special_file(&resolved.raw_joined)
+            || canon_resolved
+                .as_ref()
+                .is_some_and(|(_, cr)| is_hardlinked_or_special_file(&cr.raw_joined));
+        if escaped || bad_file {
+            return unknown_classification(1);
+        }
+    }
+
     let mut unknown_facts = BTreeSet::new();
     let mut candidates = Vec::new();
     for action in &matrix.actions {
@@ -2391,19 +2529,24 @@ fn classify_read_single(
             let Some(inner) = rule.strip_prefix("Read(").and_then(|s| s.strip_suffix(')')) else {
                 continue;
             };
-            // §6 & §15 note 3: `.env.example`, `.env.sample`, `.env.template` are ordinary reads.
-            if action.id == "fs.read.secrets" && is_env_example && inner.contains(".env") {
-                continue;
-            }
-            let rule_matched = path_rule_matches(inner, raw_path, resolved, ctx)
-                || canon_resolved
-                    .as_ref()
-                    .is_some_and(|(cs, cr)| path_rule_matches(inner, cs, cr, ctx))
-                || action.level >= PROTECTED_FOLD_LEVEL
-                    && (protected_rule_matches_folded(inner, raw_path, resolved, ctx)
-                        || canon_resolved.as_ref().is_some_and(|(cs, cr)| {
-                            protected_rule_matches_folded(inner, cs, cr, ctx)
-                        }));
+            // §6 & §15 note 3: `.env.example`, `.env.sample`, `.env.template` are ordinary reads,
+            // but ONLY when that spelling is not aliasing a canonical `.env` target.
+            let skip_raw_env = action.id == "fs.read.secrets"
+                && (raw_is_env_example || resolved_is_env_example)
+                && inner.contains(".env");
+            let skip_canon_env =
+                action.id == "fs.read.secrets" && canon_is_env_example && inner.contains(".env");
+            let raw_matched = !skip_raw_env
+                && (path_rule_matches(inner, raw_path, resolved, ctx)
+                    || (action.level >= PROTECTED_FOLD_LEVEL
+                        && protected_rule_matches_folded(inner, raw_path, resolved, ctx)));
+            let canon_matched = !skip_canon_env
+                && canon_resolved.as_ref().is_some_and(|(cs, cr)| {
+                    path_rule_matches(inner, cs, cr, ctx)
+                        || (action.level >= PROTECTED_FOLD_LEVEL
+                            && protected_rule_matches_folded(inner, cs, cr, ctx))
+                });
+            let rule_matched = raw_matched || canon_matched;
             if rule_matched && evaluate_when(matrix, action, &facts, &mut unknown_facts) {
                 let level = matrix
                     .effective_level_with(&action.id, resolver)
@@ -2569,6 +2712,29 @@ fn classify_edit_single(
     // `command-map.signed.json`) is unconditionally locked at `fs.write.agent_permissions` (101).
     if path_is_inside_state_root(resolved, canon_resolved.as_ref().map(|(_, cr)| cr), ctx) {
         if let Some(act) = matrix.action_by_id("fs.write.agent_permissions") {
+            return build_classification(
+                matrix,
+                act,
+                resolver,
+                MatchedBy::Rule,
+                0,
+                1,
+                false,
+                false,
+            );
+        }
+        return unknown_classification(1);
+    }
+
+    // Any write/edit destination inside a read root (lexically or via canonical target) is
+    // unconditionally locked at `fs.write.outside` (101) BEFORE matching write rules so a write
+    // to `<orig>/.env` can never match `fs.write.env` (85).
+    if lexically_in_read_root(resolved, ctx).is_some()
+        || canon_resolved
+            .as_ref()
+            .is_some_and(|(_, cr)| lexically_in_read_root(cr, ctx).is_some())
+    {
+        if let Some(act) = matrix.action_by_id("fs.write.outside") {
             return build_classification(
                 matrix,
                 act,
@@ -7682,6 +7848,8 @@ struct PeeledGit {
     cwd_override: Option<PathBuf>,
     git_dir_outside: bool,
     explicit_dir_outside: bool,
+    explicit_dir_in_read_root: bool,
+    no_optional_locks: bool,
     inline_scripts: Vec<String>,
     dangerous_config: bool,
     hook_config: bool,
@@ -7815,6 +7983,8 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
     let mut cwd_override: Option<PathBuf> = None;
     let mut git_dir_outside = false;
     let mut explicit_dir_outside = false;
+    let mut explicit_dir_in_read_root = false;
+    let mut no_optional_locks = false;
     let mut inline_scripts = Vec::new();
     let mut worktree_overrides = Vec::new();
     let mut dangerous_config = false;
@@ -7834,6 +8004,44 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
                 }
             }
             (chosen, outside)
+        };
+
+    enum GitChdirScope {
+        Run,
+        ReadRoot,
+        Outside,
+    }
+    let check_chdir =
+        |dir: &str, base_cwd: Option<&Path>, ctx: &MatchContext| -> (PathBuf, GitChdirScope) {
+            let resolved = resolve_logical_paths_ctx(dir, base_cwd, ctx);
+            if resolved.is_empty() {
+                return (
+                    PathBuf::from("/__tamma_outside_unknown__"),
+                    GitChdirScope::Outside,
+                );
+            }
+            let mut scope = GitChdirScope::Run;
+            let mut chosen = PathBuf::from("/__tamma_outside_unknown__");
+            for r in resolved {
+                if r.unplaceable {
+                    return (
+                        PathBuf::from("/__tamma_outside_unknown__"),
+                        GitChdirScope::Outside,
+                    );
+                }
+                if infer_path_scope(&r, ctx) == Some("run") {
+                    chosen = r.path;
+                } else if is_in_read_root(&r, ctx) {
+                    chosen = r.path;
+                    scope = GitChdirScope::ReadRoot;
+                } else {
+                    return (
+                        PathBuf::from("/__tamma_outside_unknown__"),
+                        GitChdirScope::Outside,
+                    );
+                }
+            }
+            (chosen, scope)
         };
 
     while i < argv.len() {
@@ -7957,11 +8165,15 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
                     .as_deref()
                     .or(ctx.cwd.as_deref())
                     .or(ctx.run_root.as_deref());
-                let (p, is_out) = check_dir_outside(dir, cwd, ctx);
+                let (p, scope) = check_chdir(dir, cwd, ctx);
                 cwd_override = Some(p);
-                if is_out {
-                    explicit_dir_outside = true;
+                match scope {
+                    GitChdirScope::Run => {}
+                    GitChdirScope::ReadRoot => explicit_dir_in_read_root = true,
+                    GitChdirScope::Outside => explicit_dir_outside = true,
                 }
+            } else {
+                explicit_dir_outside = true;
             }
             i += 2;
             continue;
@@ -7985,6 +8197,11 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
             i += 1;
             continue;
         }
+        if arg == "--no-optional-locks" {
+            no_optional_locks = true;
+            i += 1;
+            continue;
+        }
         if arg.starts_with("--super-prefix=")
             || matches!(
                 arg,
@@ -7997,7 +8214,6 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
                     | "--glob-pathspecs"
                     | "--noglob-pathspecs"
                     | "--icase-pathspecs"
-                    | "--no-optional-locks"
                     | "--html-path"
                     | "--man-path"
                     | "--info-path"
@@ -8028,9 +8244,24 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
         cwd_override,
         git_dir_outside,
         explicit_dir_outside,
+        explicit_dir_in_read_root,
+        no_optional_locks,
         inline_scripts,
         dangerous_config,
         hook_config,
+    }
+}
+
+/// Returns true when a read-only git subcommand may take an optional lock and rewrite `.git/index`
+/// (stat-cache refresh) unless `--no-optional-locks` is passed.
+fn git_subcommand_may_refresh_index(argv: &[String]) -> bool {
+    match argv.get(1).map(String::as_str) {
+        Some("status") => true,
+        Some("diff") => !argv[2..]
+            .iter()
+            .take_while(|a| a.as_str() != "--")
+            .any(|a| matches!(a.as_str(), "--cached" | "--staged" | "--no-index")),
+        _ => false,
     }
 }
 
@@ -9365,9 +9596,10 @@ fn walk_for_escaping_symlinks(
                     return best;
                 }
             }
-            // Only walk directory trees that currently sit inside `run`; paths already outside
-            // `run` are already escalated by `classify_read` and need not be traversed on disk.
-            if infer_path_scope(&r, ctx) != Some("run") {
+            // Only walk directory trees that currently sit inside `run` or a read root; paths
+            // already outside both are already escalated by `classify_read` and need not be
+            // traversed on disk.
+            if infer_path_scope(&r, ctx) != Some("run") && !is_in_read_root(&r, ctx) {
                 continue;
             }
             let Ok(meta) = std::fs::metadata(&r.raw_joined) else {
@@ -9513,6 +9745,68 @@ fn is_sensitive_filename(name: &str) -> bool {
         )
 }
 
+/// Shared H16 sensitive-path predicate exposed for provider/git diff checks.
+pub fn is_sensitive_path(path: &Path) -> bool {
+    is_sensitive_file_path(path)
+}
+
+/// Scans a searched directory (used by native `Grep` / `Glob` tools) for reachable sensitive
+/// files, hard-linked / non-regular files in read roots, and escaping symlinks.
+///
+/// Returns `Some(Classification)` when the search must escalate (101 for protected/sensitive hits,
+/// budget exhaustion, or symlink escapes out of a read root; 90 for non-secret symlink escapes out
+/// of the run root), or `None` when the directory is clean.
+pub fn scan_search_dir_for_protection(
+    matrix: &ActionMatrix,
+    ctx: &MatchContext,
+    dir: &Path,
+) -> Option<Classification> {
+    let dir_key = ctx
+        .cached_canonicalize(dir)
+        .unwrap_or_else(|| normalize_path(dir));
+    let in_rr = read_root_for_dir(dir, ctx).is_some() || read_root_for_dir(&dir_key, ctx).is_some();
+    match walk_single_root_for_sensitive_files(
+        matrix,
+        ctx,
+        dir,
+        dir_key,
+        true,
+        false,
+        &ShippedLevels,
+    ) {
+        TreeWalkOutcome::SensitiveFound => {
+            if let Some(act) = matrix.action_by_id("fs.read.secrets") {
+                return Some(build_classification(
+                    matrix,
+                    act,
+                    &ShippedLevels,
+                    MatchedBy::Rule,
+                    0,
+                    1,
+                    false,
+                    false,
+                ));
+            }
+            return Some(unknown_classification(1));
+        }
+        TreeWalkOutcome::OverBudget => {
+            return Some(unknown_classification(1));
+        }
+        TreeWalkOutcome::Clean => {}
+    }
+    let op = dir.to_string_lossy().into_owned();
+    if let Some(cls) = walk_for_escaping_symlinks(matrix, ctx, &[op], false, &ShippedLevels) {
+        if cls.level >= ALWAYS_HUMAN {
+            return Some(cls);
+        }
+        if in_rr {
+            return Some(unknown_classification(1));
+        }
+        return Some(cls);
+    }
+    None
+}
+
 /// Shared H16 sensitive-path predicate used uniformly by direct reads (`classify_read_single`),
 /// recursive search/archive walks, `git show <rev>:path`, and git-index checks.
 fn is_sensitive_file_path(path: &Path) -> bool {
@@ -9607,9 +9901,14 @@ fn walk_single_root_for_sensitive_files(
     skip_dotfiles: bool,
     resolver: &dyn LevelResolver,
 ) -> TreeWalkOutcome {
+    let read_root_norm = read_root_for_dir(root_raw, ctx)
+        .or_else(|| read_root_for_dir(&root_key, ctx))
+        .map(|p| normalize_path(&p));
+    let in_read_root = read_root_norm.is_some();
     if skip_dotfiles {
-        // Check ancestor directories up to `run_root` for `.rgignore`, `.ignore`, or a `.gitignore`
-        // (and `.git/info/exclude`) with `!` negations that can un-ignore hidden files like `!.env`.
+        // Check ancestor directories up to `run_root` (or the enclosing read root) for
+        // `.rgignore`, `.ignore`, or a `.gitignore` (and `.git/info/exclude`) with `!` negations
+        // that can un-ignore hidden files like `!.env`.
         let mut cur = Some(root_raw);
         let run_root_norm = ctx.run_root.as_deref().map(normalize_path);
         while let Some(dir) = cur {
@@ -9628,9 +9927,9 @@ fn walk_single_root_for_sensitive_files(
                     resolver,
                 );
             }
-            if run_root_norm
-                .as_deref()
-                .is_some_and(|rr| normalize_path(dir) == rr)
+            let dir_norm = normalize_path(dir);
+            if run_root_norm.as_deref() == Some(dir_norm.as_path())
+                || read_root_norm.as_deref() == Some(dir_norm.as_path())
             {
                 break;
             }
@@ -9717,6 +10016,10 @@ fn walk_single_root_for_sensitive_files(
                     queue.push_back(ep);
                 }
                 continue;
+            }
+            if in_read_root && !ft.is_symlink() && is_hardlinked_or_special_file(&ep) {
+                outcome = TreeWalkOutcome::SensitiveFound;
+                break 'bfs;
             }
             if ft.is_symlink() {
                 // Check if the symlink points to a sensitive file (e.g., `n.txt -> .env` or `~/.ssh/id_rsa`).
@@ -10151,35 +10454,49 @@ fn walk_recursive_search_targets(
                     ));
                 }
             }
-            // M7: Walk every root whose scope isn't `outside` (covers both `run` and `project` roots).
-            if !matches!(infer_path_scope(&r, ctx), Some("run" | "project")) {
+            // M7: Walk every root whose scope isn't `outside` (covers `run`, `project`, and
+            // `read_roots` — checking BOTH lexical and canonical starting paths so an alias or
+            // symlink pointing into a read root still runs the secret scan and stays at 101).
+            let canon_opt = ctx.cached_canonicalize(&r.raw_joined);
+            let canon_in_rr = canon_opt.as_deref().is_some_and(|c| {
+                let c_res = ResolvedPath {
+                    path: normalize_path(c),
+                    raw_joined: c.to_path_buf(),
+                    unplaceable: false,
+                    expanded_raw: c.to_string_lossy().into_owned(),
+                };
+                is_in_read_root(&c_res, ctx)
+            });
+            let in_run_or_project = matches!(infer_path_scope(&r, ctx), Some("run" | "project"));
+            let in_rr = is_in_read_root(&r, ctx) || canon_in_rr;
+            if !in_run_or_project && !in_rr {
                 continue;
             }
-            let Ok(meta) = std::fs::metadata(&r.raw_joined) else {
+            let walk_root = canon_opt.as_deref().unwrap_or(&r.raw_joined);
+            let Ok(meta) = std::fs::metadata(walk_root) else {
                 continue;
             };
             if !meta.is_dir() {
                 continue;
             }
-            let root_key = ctx
-                .cached_canonicalize(&r.raw_joined)
-                .unwrap_or_else(|| r.path.clone());
+            let root_key = canon_opt.clone().unwrap_or_else(|| r.path.clone());
             if !seen_roots.insert(root_key.clone()) {
                 continue;
             }
             match walk_single_root_for_sensitive_files(
                 matrix,
                 ctx,
-                &r.raw_joined,
+                walk_root,
                 root_key,
                 follow_links,
                 skip_dotfiles,
                 resolver,
             ) {
                 TreeWalkOutcome::SensitiveFound => {
-                    if is_search_cmd {
-                        // M6: Reachable sensitive file in a recursive search -> 85 (asks by default,
-                        // overridable by dial; direct `cat .env` stays 101).
+                    if is_search_cmd && !in_rr {
+                        // M6: Reachable sensitive file in a recursive search inside the run
+                        // folder -> 85 (asks by default, overridable by dial; direct `cat .env`
+                        // and any sensitive hit inside a read root stay 101).
                         saw_search_sensitive = true;
                     } else if let Some(act) = matrix.action_by_id("fs.read.secrets") {
                         return Some(build_classification(
@@ -10195,6 +10512,9 @@ fn walk_recursive_search_targets(
                     }
                 }
                 TreeWalkOutcome::OverBudget => {
+                    if in_rr {
+                        return Some(unknown_classification(1));
+                    }
                     saw_over_budget = true;
                 }
                 TreeWalkOutcome::Clean => {}
@@ -10925,7 +11245,14 @@ struct MatcherFormHost<'a> {
 }
 
 impl MatcherFormHost<'_> {
-    fn repo_top_for_cwd(&self) -> Option<PathBuf> {
+    fn repo_top_for_cwd(&self, allow_read_roots: bool) -> Option<PathBuf> {
+        if allow_read_roots {
+            if let Some(cwd) = self.eff_ctx.cwd.as_deref() {
+                if let Some(rr) = read_root_for_dir(cwd, self.eff_ctx) {
+                    return Some(rr);
+                }
+            }
+        }
         self.eff_ctx.run_root.clone()
     }
 
@@ -10934,6 +11261,7 @@ impl MatcherFormHost<'_> {
         value: &str,
         check_repo_climb: bool,
         allow_repo_git_config: bool,
+        allow_read_roots: bool,
     ) -> bool {
         if value.is_empty() || self.eff_ctx.is_path_budget_exceeded() {
             return false;
@@ -10944,7 +11272,8 @@ impl MatcherFormHost<'_> {
             .as_deref()
             .or(self.eff_ctx.run_root.as_deref());
         if check_repo_climb {
-            if let (Some(eff_cwd), Some(repo_top)) = (cwd, self.repo_top_for_cwd()) {
+            if let (Some(eff_cwd), Some(repo_top)) = (cwd, self.repo_top_for_cwd(allow_read_roots))
+            {
                 if path_climbs_above_root(eff_cwd, value, &repo_top, self.eff_ctx) {
                     return false;
                 }
@@ -10960,7 +11289,9 @@ impl MatcherFormHost<'_> {
             .as_deref()
             .map(|r| normalize_path(&r.join(".git/config")));
         for rp in &resolved_list {
-            if rp.unplaceable || infer_path_scope(rp, self.eff_ctx) != Some("run") {
+            let in_allowed = infer_path_scope(rp, self.eff_ctx) == Some("run")
+                || (allow_read_roots && is_in_read_root(rp, self.eff_ctx));
+            if rp.unplaceable || !in_allowed {
                 return false;
             }
             let canon_rp = canonicalize_with_suffix(&rp.raw_joined, self.eff_ctx).map(|canon| {
@@ -10993,14 +11324,14 @@ impl MatcherFormHost<'_> {
 }
 
 impl FormValidationHost for MatcherFormHost<'_> {
-    fn validate_arg(&self, kind: &ArgKind, value: &str) -> bool {
+    fn validate_arg(&self, kind: &ArgKind, value: &str, read_only: bool) -> bool {
         match kind {
-            ArgKind::PathInProject => self.validate_path_in_project(value, false, false),
+            ArgKind::PathInProject => self.validate_path_in_project(value, false, false, read_only),
             ArgKind::GitConfigFileInProject => {
-                !value.starts_with('-') && self.validate_path_in_project(value, false, true)
+                !value.starts_with('-') && self.validate_path_in_project(value, false, true, false)
             }
             ArgKind::PathInProjectNotRepoRoot => {
-                if !self.validate_path_in_project(value, false, false) {
+                if !self.validate_path_in_project(value, false, false, false) {
                     return false;
                 }
                 let cwd = self
@@ -11012,9 +11343,9 @@ impl FormValidationHost for MatcherFormHost<'_> {
                     .iter()
                     .all(|rp| !targets_repo_data(rp, self.eff_ctx))
             }
-            ArgKind::GitPathInRepo => self.validate_path_in_project(value, true, false),
+            ArgKind::GitPathInRepo => self.validate_path_in_project(value, true, false, read_only),
             ArgKind::ExistingWorktreePath => {
-                self.validate_path_in_project(value, true, false)
+                self.validate_path_in_project(value, true, false, read_only)
                     && is_unambiguous_existing_worktree_path(value, self.eff_ctx)
             }
             ArgKind::Int => super::command_map::is_non_neg_int(value),
@@ -11035,7 +11366,7 @@ impl FormValidationHost for MatcherFormHost<'_> {
                         .cwd
                         .as_deref()
                         .or(self.eff_ctx.run_root.as_deref()),
-                    self.repo_top_for_cwd(),
+                    self.repo_top_for_cwd(read_only),
                 ) {
                     if path_climbs_above_root(eff_cwd, value, &repo_top, self.eff_ctx) {
                         return false;
@@ -11115,7 +11446,7 @@ impl FormValidationHost for MatcherFormHost<'_> {
                         || val.contains("..")
                         || val.starts_with('~')
                     {
-                        return self.validate_path_in_project(val, false, false);
+                        return self.validate_path_in_project(val, false, false, false);
                     }
                 }
                 true
@@ -11124,14 +11455,14 @@ impl FormValidationHost for MatcherFormHost<'_> {
             ArgKind::PathOrStdio => {
                 value == "-"
                     || value == "/dev/null"
-                    || self.validate_path_in_project(value, false, false)
+                    || self.validate_path_in_project(value, false, false, read_only)
             }
             ArgKind::AwkFileOperand => {
                 !super::command_map::is_awk_operand_assignment(value)
                     && !super::command_map::is_unanchored_awk_glob(value)
                     && (value == "-"
                         || value == "/dev/null"
-                        || self.validate_path_in_project(value, false, false))
+                        || self.validate_path_in_project(value, false, false, read_only))
             }
             ArgKind::EmptyText => value.is_empty(),
             ArgKind::RevColonPath => value.split_once(':').is_some_and(|(rev, path)| {
@@ -11142,7 +11473,7 @@ impl FormValidationHost for MatcherFormHost<'_> {
                         b.is_ascii_alphanumeric()
                             || matches!(b, b'_' | b'/' | b'-' | b'.' | b'~' | b'^' | b'@')
                     })
-                    && self.validate_path_in_project(path, true, false)
+                    && self.validate_path_in_project(path, true, false, read_only)
             }),
             ArgKind::LoopbackUrlRunPort => {
                 let parsed = super::local_hosts::parse_url_target(value);
@@ -11157,7 +11488,13 @@ impl FormValidationHost for MatcherFormHost<'_> {
         }
     }
 
-    fn check_guard(&self, guard: FormGuard, argv: &[String], positionals: &[&str]) -> bool {
+    fn check_guard(
+        &self,
+        guard: FormGuard,
+        argv: &[String],
+        positionals: &[&str],
+        read_only: bool,
+    ) -> bool {
         match guard {
             FormGuard::RequiresSameRepo => {
                 let Some(run_root) = self.eff_ctx.run_root.as_deref() else {
@@ -11170,7 +11507,12 @@ impl FormValidationHost for MatcherFormHost<'_> {
                 let eff_dir = self.eff_ctx.cwd.as_deref().unwrap_or(run_root);
                 let eff_repo = resolve_git_repo_for_dir(eff_dir, self.eff_ctx);
                 match (&run_repo, &eff_repo) {
-                    (Some(rr), Some(er)) => rr.git_dir == er.git_dir,
+                    (Some(rr), Some(er)) => {
+                        rr.git_dir == er.git_dir
+                            || (read_only
+                                && read_root_for_dir(eff_dir, self.eff_ctx).is_some()
+                                && rr.common_dir == er.common_dir)
+                    }
                     (None, None) => true,
                     _ => false,
                 }
@@ -11563,6 +11905,9 @@ fn classify_bash_segment(
             || !pg.inline_scripts.is_empty()
             || pg.git_dir_outside
             || pg.explicit_dir_outside
+            || (pg.explicit_dir_in_read_root
+                && (!is_git_readonly_subcommand(argv)
+                    || (!pg.no_optional_locks && git_subcommand_may_refresh_index(argv))))
     });
     let opt_inject = !is_confirmed_project_command
         && args_may_inject_option(
@@ -12101,18 +12446,6 @@ fn classify_bash_segment(
 
         // Outside git repository / work-tree detection via `-C`, `--work-tree`, `--git-dir`,
         // `GIT_DIR`/`GIT_WORK_TREE`/`GIT_COMMON_DIR`/`GIT_INDEX_FILE`, or current `cwd`.
-        let git_cwd_outside = eff_ctx.cwd.as_deref().is_some_and(|c| {
-            let cwd_res = ResolvedPath {
-                path: normalize_path(c),
-                raw_joined: c.to_path_buf(),
-                unplaceable: false,
-                expanded_raw: c.to_string_lossy().into_owned(),
-            };
-            matches!(
-                infer_path_scope(&cwd_res, eff_ctx),
-                Some("outside") | Some("project")
-            )
-        });
         let git_env_dir_outside = stripped.env_assignments.iter().any(|(k, v)| {
             matches!(
                 k.as_str(),
@@ -12124,10 +12457,42 @@ fn classify_bash_segment(
                         || matches!(infer_path_scope(r, ctx), Some("outside") | Some("project"))
                 })
         });
-        if (pg.git_dir_outside || pg.explicit_dir_outside || git_cwd_outside || git_env_dir_outside)
+        let git_read_root_index_write = pg.explicit_dir_in_read_root
+            && !pg.no_optional_locks
+            && git_subcommand_may_refresh_index(argv);
+        let git_cwd_outside = eff_ctx.cwd.as_deref().is_some_and(|c| {
+            let cwd_res = ResolvedPath {
+                path: normalize_path(c),
+                raw_joined: c.to_path_buf(),
+                unplaceable: false,
+                expanded_raw: c.to_string_lossy().into_owned(),
+            };
+            let allowed_read_root_chdir = pg.explicit_dir_in_read_root
+                && !pg.git_dir_outside
+                && !pg.explicit_dir_outside
+                && !git_env_dir_outside
+                && !git_read_root_index_write
+                && is_git_readonly_subcommand(argv)
+                && is_in_read_root(&cwd_res, eff_ctx);
+            !allowed_read_root_chdir
+                && matches!(
+                    infer_path_scope(&cwd_res, eff_ctx),
+                    Some("outside") | Some("project")
+                )
+        });
+        let git_read_root_write = (pg.explicit_dir_in_read_root
+            && !is_git_readonly_subcommand(argv))
+            || git_read_root_index_write;
+        if (pg.git_dir_outside
+            || pg.explicit_dir_outside
+            || git_read_root_write
+            || git_cwd_outside
+            || git_env_dir_outside)
             && argv.len() >= 2
         {
-            let target_action_id = if is_git_readonly_subcommand(argv) {
+            let target_action_id = if git_read_root_index_write {
+                "fs.write.outside"
+            } else if is_git_readonly_subcommand(argv) {
                 "fs.read.outside"
             } else if matches!(argv.get(1).map(String::as_str), Some("clean" | "rm")) {
                 "fs.delete.outside"
@@ -12807,6 +13172,19 @@ fn classify_bash_segment(
         }
         if hits_repo_data && worst_scope != Some("outside") {
             if let Some(act) = matrix.action_by_id("fs.delete.repo_data") {
+                consider(build_classification(
+                    matrix,
+                    act,
+                    resolver,
+                    MatchedBy::Rule,
+                    0,
+                    1,
+                    stripped.elevated,
+                    stripped.opaque,
+                ));
+            }
+        } else if worst_scope == Some("outside") {
+            if let Some(act) = matrix.action_by_id("fs.delete.outside") {
                 consider(build_classification(
                     matrix,
                     act,
@@ -14649,7 +15027,11 @@ fn git_diff_is_effective_no_index(argv: &[String], ctx: &MatchContext) -> bool {
         return false;
     }
     let cwd = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
-    let repo_root = ctx.run_root.as_deref().or(ctx.project_root.as_deref());
+    let read_root_cwd = cwd.and_then(|c| read_root_for_dir(c, ctx));
+    let repo_root = read_root_cwd
+        .as_deref()
+        .or(ctx.run_root.as_deref())
+        .or(ctx.project_root.as_deref());
     for op in &ops {
         if let (Some(c), Some(rr)) = (cwd, repo_root) {
             if path_climbs_above_root(c, op, rr, ctx) {
@@ -14657,7 +15039,9 @@ fn git_diff_is_effective_no_index(argv: &[String], ctx: &MatchContext) -> bool {
             }
         }
         for r in resolve_logical_paths_ctx(op, cwd, ctx) {
-            if r.unplaceable || infer_path_scope(&r, ctx) != Some("run") {
+            let in_allowed = infer_path_scope(&r, ctx) == Some("run")
+                || (read_root_cwd.is_some() && is_in_read_root(&r, ctx));
+            if r.unplaceable || !in_allowed {
                 return true;
             }
         }

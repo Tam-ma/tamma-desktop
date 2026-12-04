@@ -439,3 +439,447 @@ fn tabby_red_temp_output_patterns_match_expected_sandbox_and_s1_rules() {
         &req("Bash", json!({ "command": cmd_edit_then_test_then_read }))
     ));
 }
+
+#[cfg(unix)]
+#[test]
+fn mounted_tmp_read_translates_to_scratch_not_host_tmp_and_fails_closed_without_scratch() {
+    use std::os::unix::fs::symlink;
+
+    let run = Run::new("mounted-tmp-read");
+    let mounted = run.policy(true, true);
+
+    // Create a benign file on the HOST `/tmp`, and put an escaping symlink with the SAME name
+    // inside `run.scratch`. `Read /tmp/<name>` must inspect `run.scratch/<name>`, NOT host `/tmp`.
+    let host_benign = tempfile::Builder::new()
+        .prefix("tamma-pr377-benign-")
+        .tempfile_in("/tmp")
+        .unwrap();
+    let escape_name = host_benign.path().file_name().unwrap().to_string_lossy();
+    std::fs::write(host_benign.path(), "benign on host\n").unwrap();
+    symlink(
+        run.outside.path().join("host.txt"),
+        run.scratch.join(escape_name.as_ref()),
+    )
+    .unwrap();
+
+    let escape_req = req(
+        "Read",
+        json!({ "file_path": format!("/tmp/{escape_name}") }),
+    );
+    let escape_dec = mounted.classify_decision("p", "r", Some(&run.wt), &escape_req);
+    assert_eq!(escape_dec.action.primary.level, Some(101));
+    assert!(escape_dec.action.primary.out_of_scope);
+    assert!(escape_dec.action.primary.force_human);
+    assert!(
+        !mounted.allows(Some(&run.wt), &escape_req),
+        "Read /tmp/<name> must catch escaping symlink inside scratch even when host /tmp/<name> is benign"
+    );
+
+    // Same setup for a symlink inside `run.scratch` pointing to a protected `.env` inside `scratch`.
+    let host_benign_env = tempfile::Builder::new()
+        .prefix("tamma-pr377-env-")
+        .tempfile_in("/tmp")
+        .unwrap();
+    let env_alias_name = host_benign_env
+        .path()
+        .file_name()
+        .unwrap()
+        .to_string_lossy();
+    std::fs::write(host_benign_env.path(), "benign on host\n").unwrap();
+    std::fs::write(run.scratch.join(".env"), "SECRET=1\n").unwrap();
+    symlink(
+        run.scratch.join(".env"),
+        run.scratch.join(env_alias_name.as_ref()),
+    )
+    .unwrap();
+
+    let env_req = req(
+        "Read",
+        json!({ "file_path": format!("/tmp/{env_alias_name}") }),
+    );
+    let env_dec = mounted.classify_decision("p", "r", Some(&run.wt), &env_req);
+    assert_eq!(env_dec.action.primary.action_id, "fs.read.secrets");
+    assert_eq!(env_dec.action.primary.level, Some(101));
+    assert!(
+        !mounted.allows(Some(&run.wt), &env_req),
+        "Read /tmp/<alias> must catch symlink to scratch/.env even when host /tmp/<alias> is benign"
+    );
+
+    // Symlink + `..` traversal inside scratch (`scratch/dir_link -> outside/sub`, reading
+    // `/tmp/dir_link/../host.txt`) must NOT lexically collapse away `dir_link`.
+    let outside_sub = run.outside.path().join("sub");
+    std::fs::create_dir_all(&outside_sub).unwrap();
+    symlink(&outside_sub, run.scratch.join("dir_link")).unwrap();
+    let dotdot_req = req("Read", json!({ "file_path": "/tmp/dir_link/../host.txt" }));
+    let dotdot_dec = mounted.classify_decision("p", "r", Some(&run.wt), &dotdot_req);
+    assert_eq!(dotdot_dec.action.primary.level, Some(101));
+    assert!(dotdot_dec.action.primary.out_of_scope);
+    assert!(dotdot_dec.action.primary.force_human);
+    assert!(!mounted.allows(Some(&run.wt), &dotdot_req));
+
+    // Conversely, a benign file inside `run.scratch` stays allowed even if host `/tmp/<name>` is
+    // an unrelated symlink pointing outside.
+    let host_link_path = std::path::PathBuf::from(format!(
+        "/tmp/tamma-pr377-host-symlink-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&host_link_path);
+    symlink(run.outside.path().join("host.txt"), &host_link_path).unwrap();
+    struct RemoveOnDrop(std::path::PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = RemoveOnDrop(host_link_path.clone());
+    let benign_name = host_link_path.file_name().unwrap().to_string_lossy();
+    std::fs::write(run.scratch.join(benign_name.as_ref()), "safe\n").unwrap();
+    let benign_req = req(
+        "Read",
+        json!({ "file_path": format!("/tmp/{benign_name}") }),
+    );
+    assert!(
+        mounted.allows(Some(&run.wt), &benign_req),
+        "Read /tmp/<benign> must inspect scratch rather than an unrelated host /tmp symlink"
+    );
+
+    // Without a validated scratch dir, `private_tmp_mounted: true` MUST fail closed (never read
+    // host `/tmp` or classify `/tmp/...` as in-run).
+    let mut no_scratch = run.policy(true, true);
+    no_scratch.scratch_dir = None;
+    let missing_req = req(
+        "Read",
+        json!({ "file_path": format!("/tmp/{escape_name}") }),
+    );
+    let missing_dec = no_scratch.classify_decision("p", "r", Some(&run.wt), &missing_req);
+    assert_eq!(missing_dec.action.primary.action_id, "fs.read.outside");
+    assert_eq!(missing_dec.action.primary.level, Some(90));
+    assert!(missing_dec.action.primary.out_of_scope);
+    assert!(!no_scratch.allows(Some(&run.wt), &missing_req));
+}
+
+#[cfg(unix)]
+#[test]
+fn mounted_tmp_grep_and_glob_preserve_dotdot_symlinks_and_fail_closed_without_scratch() {
+    use std::os::unix::fs::symlink;
+
+    let run = Run::new("mounted-tmp-search");
+    let mounted = run.policy(true, true);
+
+    // Symlink to an outside subdirectory: `/tmp/dir_link/..` resolves to `run.outside`, NOT
+    // `run.scratch` — lexical collapse would hide the escape.
+    let outside_sub = run.outside.path().join("sub");
+    std::fs::create_dir_all(&outside_sub).unwrap();
+    symlink(&outside_sub, run.scratch.join("dir_link")).unwrap();
+
+    let mut mounted_100 = mounted.clone();
+    mounted_100.dial = 100;
+    for r in [
+        req(
+            "Grep",
+            json!({ "path": "/tmp/dir_link/..", "pattern": "host" }),
+        ),
+        req(
+            "Glob",
+            json!({ "path": "/tmp/dir_link/..", "pattern": "*.txt" }),
+        ),
+    ] {
+        let dec = mounted.classify_decision("p", "r", Some(&run.wt), &r);
+        assert!(
+            dec.action.primary.is_unknown() || dec.action.primary.level == Some(101),
+            "symlink + .. escape out of mounted /tmp must fail closed as unknown/101: {r:?} -> {:?}",
+            dec.action.primary
+        );
+        assert!(
+            !mounted.allows(Some(&run.wt), &r) && !mounted_100.allows(Some(&run.wt), &r),
+            "Grep/Glob /tmp/dir_link/.. must not auto-allow at any dial: {r:?}"
+        );
+    }
+
+    // Internal symlink + `..` landing in a directory with `.env`: `/tmp/inner_link/..` resolves to
+    // `scratch/secret_parent` (which holds `.env`), NOT `scratch` root.
+    let secret_parent = run.scratch.join("secret_parent");
+    let leaf = secret_parent.join("leaf");
+    std::fs::create_dir_all(&leaf).unwrap();
+    std::fs::write(secret_parent.join(".env"), "API_KEY=secret\n").unwrap();
+    symlink(&leaf, run.scratch.join("inner_link")).unwrap();
+
+    for r in [
+        req(
+            "Grep",
+            json!({ "path": "/tmp/inner_link/..", "pattern": "API_KEY" }),
+        ),
+        req(
+            "Glob",
+            json!({ "path": "/tmp/inner_link/..", "pattern": "*" }),
+        ),
+    ] {
+        let dec = mounted.classify_decision("p", "r", Some(&run.wt), &r);
+        assert!(
+            dec.action.primary.is_unknown() || dec.action.primary.level == Some(101),
+            "internal symlink + .. into dir with .env must fail closed as unknown/101: {r:?} -> {:?}",
+            dec.action.primary
+        );
+        assert!(
+            !mounted.allows(Some(&run.wt), &r) && !mounted_100.allows(Some(&run.wt), &r),
+            "Grep/Glob /tmp/inner_link/.. into dir with .env must not auto-allow: {r:?}"
+        );
+    }
+
+    // Missing/invalid `scratch_dir` with `private_tmp_mounted: true` MUST fail closed (never
+    // allow Grep/Glob without running a protection scan).
+    let mut no_scratch = run.policy(true, true);
+    no_scratch.scratch_dir = None;
+    let mut no_scratch_100 = no_scratch.clone();
+    no_scratch_100.dial = 100;
+    for r in [
+        req("Grep", json!({ "path": "/tmp", "pattern": "ok" })),
+        req("Glob", json!({ "path": "/tmp", "pattern": "*.txt" })),
+    ] {
+        let dec = no_scratch.classify_decision("p", "r", Some(&run.wt), &r);
+        assert!(
+            dec.action.primary.is_unknown() || dec.action.primary.level.unwrap_or(0) >= 90,
+            "missing scratch with private_tmp_mounted must fail closed: {r:?} -> {:?}",
+            dec.action.primary
+        );
+        assert!(
+            !no_scratch.allows(Some(&run.wt), &r) && !no_scratch_100.allows(Some(&run.wt), &r),
+            "Grep/Glob /tmp without validated scratch must never auto-allow: {r:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn mounted_tmp_never_consults_host_tmp_for_matcher_scope_or_env_floor() {
+    use std::os::unix::fs::symlink;
+
+    struct RemoveOnDrop(Vec<std::path::PathBuf>);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
+    let run = Run::new("mounted-tmp-env-floor");
+    let mounted = run.policy(true, true);
+    let pid = std::process::id();
+
+    // (1) Host `/tmp` symlinks pointing to protected/secret targets (an `id_rsa` secret file,
+    // Tamma's `state_root/tamma.db`, and Tamma's `state_root` dir) MUST NOT poison benign
+    // `Read`, `Grep`, or `Glob` requests whose real targets in `run.scratch` are clean.
+    let secret_ssh = run.outside.path().join(".ssh");
+    std::fs::create_dir_all(&secret_ssh).unwrap();
+    let fake_id_rsa = secret_ssh.join("id_rsa");
+    std::fs::write(&fake_id_rsa, "PRIVATE KEY\n").unwrap();
+
+    let host_to_secret = std::path::PathBuf::from(format!("/tmp/tamma-pr377-host-secret-{pid}"));
+    let host_to_db = std::path::PathBuf::from(format!("/tmp/tamma-pr377-host-db-{pid}"));
+    let host_to_state_dir =
+        std::path::PathBuf::from(format!("/tmp/tamma-pr377-host-statedir-{pid}"));
+    for p in [&host_to_secret, &host_to_db, &host_to_state_dir] {
+        let _ = std::fs::remove_file(p);
+    }
+    let _cleanup = RemoveOnDrop(vec![
+        host_to_secret.clone(),
+        host_to_db.clone(),
+        host_to_state_dir.clone(),
+    ]);
+    symlink(&fake_id_rsa, &host_to_secret).unwrap();
+    symlink(STATE.join("tamma.db"), &host_to_db).unwrap();
+    symlink(STATE.as_path(), &host_to_state_dir).unwrap();
+
+    let secret_name = host_to_secret.file_name().unwrap().to_string_lossy();
+    let db_name = host_to_db.file_name().unwrap().to_string_lossy();
+    let dir_name = host_to_state_dir.file_name().unwrap().to_string_lossy();
+
+    std::fs::write(run.scratch.join(secret_name.as_ref()), "clean file\n").unwrap();
+    std::fs::write(run.scratch.join(db_name.as_ref()), "clean file\n").unwrap();
+    let clean_dir = run.scratch.join(dir_name.as_ref());
+    std::fs::create_dir_all(&clean_dir).unwrap();
+    std::fs::write(clean_dir.join("note.txt"), "hello\n").unwrap();
+
+    for r in [
+        req(
+            "Read",
+            json!({ "file_path": format!("/tmp/{secret_name}") }),
+        ),
+        req("Read", json!({ "file_path": format!("/tmp/{db_name}") })),
+        req(
+            "Grep",
+            json!({ "path": format!("/tmp/{dir_name}"), "pattern": "hello" }),
+        ),
+        req(
+            "Glob",
+            json!({ "path": format!("/tmp/{dir_name}"), "pattern": "*.txt" }),
+        ),
+    ] {
+        assert!(
+            !mounted.refused(Some(&run.wt), &r),
+            "host /tmp symlink to protected/state target must NOT refuse benign scratch request: {r:?}"
+        );
+        assert!(
+            mounted.allows(Some(&run.wt), &r),
+            "host /tmp symlink to protected/state target must NOT block benign scratch request: {r:?}"
+        );
+    }
+
+    // (2) Symlinks inside `run.scratch` pointing to Tamma's protected state root MUST trigger
+    // the environment floor's hard refusal for `Read`, `Grep`, and `Glob` on `/tmp/<name>`
+    // (including `<symlink>/..` traversals).
+    let state_sub = STATE.join("sub-probe");
+    std::fs::create_dir_all(&state_sub).unwrap();
+    symlink(STATE.join("tamma.db"), run.scratch.join("to_state_db")).unwrap();
+    symlink(STATE.as_path(), run.scratch.join("to_state_dir")).unwrap();
+    symlink(&state_sub, run.scratch.join("to_state_sub")).unwrap();
+
+    for r in [
+        req("Read", json!({ "file_path": "/tmp/to_state_db" })),
+        req(
+            "Grep",
+            json!({ "path": "/tmp/to_state_dir", "pattern": "sqlite" }),
+        ),
+        req(
+            "Glob",
+            json!({ "path": "/tmp/to_state_dir", "pattern": "*" }),
+        ),
+        req(
+            "Grep",
+            json!({ "path": "/tmp/to_state_sub/..", "pattern": "sqlite" }),
+        ),
+        req(
+            "Glob",
+            json!({ "path": "/tmp/to_state_sub/..", "pattern": "*" }),
+        ),
+    ] {
+        assert!(
+            mounted.refused(Some(&run.wt), &r),
+            "scratch symlink into Tamma state root must trigger env_access hard refusal: {r:?}"
+        );
+        let dec = mounted.classify_decision("p", "r", Some(&run.wt), &r);
+        assert!(
+            dec.action.additional.iter().any(|e| e.refused),
+            "decision must carry refused env_access floor entry: {r:?} -> {:?}",
+            dec.action.additional
+        );
+        assert!(!mounted.allows(Some(&run.wt), &r));
+    }
+
+    // (3) With `scratch_dir: None` and `private_tmp_mounted: true`, even when host `/tmp/<name>`
+    // symlinks to Tamma's state root, we fail closed directly without canonicalizing host `/tmp`.
+    let mut no_scratch = run.policy(true, true);
+    no_scratch.scratch_dir = None;
+    let mut no_scratch_100 = no_scratch.clone();
+    no_scratch_100.dial = 100;
+    for r in [
+        req("Read", json!({ "file_path": format!("/tmp/{db_name}") })),
+        req(
+            "Grep",
+            json!({ "path": format!("/tmp/{dir_name}"), "pattern": "x" }),
+        ),
+        req(
+            "Glob",
+            json!({ "path": format!("/tmp/{dir_name}"), "pattern": "*" }),
+        ),
+    ] {
+        assert!(
+            !no_scratch.allows(Some(&run.wt), &r) && !no_scratch_100.allows(Some(&run.wt), &r),
+            "missing scratch must fail closed at every dial: {r:?}"
+        );
+        assert!(
+            no_scratch.floor_holds(Some(&run.wt), &r),
+            "missing scratch must hold on floor without touching host /tmp: {r:?}"
+        );
+        assert!(
+            !no_scratch.refused(Some(&run.wt), &r),
+            "missing scratch must NOT inspect host /tmp symlink: {r:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn grep_pattern_matching_tmp_stays_in_repo_and_multitarget_patch_preserves_state_refusal() {
+    let run = Run::new("mounted-tmp-grep-and-patch");
+    let mounted = run.policy(true, true);
+    let mut no_scratch = run.policy(true, true);
+    no_scratch.scratch_dir = None;
+
+    // (a) `Grep` searching the repo worktree for regex pattern `"/tmp/foo"` must NOT rewrite
+    // `pattern` or treat `.` as a mounted scratch path.
+    for (label, policy) in [("with_scratch", &mounted), ("without_scratch", &no_scratch)] {
+        for r in [
+            req("Grep", json!({ "pattern": "/tmp/foo" })),
+            req("Grep", json!({ "path": ".", "pattern": "/tmp/foo" })),
+        ] {
+            assert!(
+                policy.in_scope(Some(&run.wt), &r),
+                "{label}: Grep with pattern /tmp/foo must stay in scope: {r:?}"
+            );
+            assert!(
+                !policy.refused(Some(&run.wt), &r),
+                "{label}: Grep with pattern /tmp/foo must not be refused: {r:?}"
+            );
+            assert!(
+                policy.allows(Some(&run.wt), &r),
+                "{label}: Grep with pattern /tmp/foo in repo must auto-allow: {r:?}"
+            );
+        }
+    }
+
+    // (b) Multi-target `apply_patch` touching `/tmp/a` (with missing scratch) AND
+    // `state_root/tamma.db` MUST still trigger the `env_access` hard refusal rather than
+    // downgrading to human approval.
+    let db = STATE.join("tamma.db").to_string_lossy().into_owned();
+    for patch in [
+        req(
+            "apply_patch",
+            json!({
+                "changes": [
+                    { "path": "/tmp/a", "kind": {} },
+                    { "path": db, "kind": {} }
+                ]
+            }),
+        ),
+        req(
+            "apply_patch",
+            json!({
+                "changes": [
+                    { "path": "/tmp/a", "kind": { "move_path": STATE.join("tamma.db") } }
+                ]
+            }),
+        ),
+    ] {
+        assert!(
+            no_scratch.refused(Some(&run.wt), &patch),
+            "multi-target apply_patch touching /tmp/a + state_root/tamma.db must be hard-refused: {patch:?}"
+        );
+        let dec = no_scratch.classify_decision("p", "r", Some(&run.wt), &patch);
+        assert!(
+            dec.action.additional.iter().any(|e| e.refused),
+            "decision must carry refused env_access floor entry: {patch:?} -> {:?}",
+            dec.action.additional
+        );
+        assert!(!no_scratch.allows(Some(&run.wt), &patch));
+    }
+
+    // (c) Single-target write / apply_patch touching `/tmp/a` with missing scratch uses the valid
+    // matrix action id `"fs.write.outside"` (never nonexistent `"fs.edit.outside"`).
+    for r in [
+        req("Write", json!({ "file_path": "/tmp/a", "content": "x" })),
+        req(
+            "apply_patch",
+            json!({ "changes": [{ "path": "/tmp/a", "kind": {} }] }),
+        ),
+    ] {
+        let dec = no_scratch.classify_decision("p", "r", Some(&run.wt), &r);
+        assert_eq!(
+            dec.action.primary.action_id, "fs.write.outside",
+            "missing-scratch write fallback must use matrix id fs.write.outside: {r:?}"
+        );
+        assert!(dec.action.primary.out_of_scope);
+        assert!(!no_scratch.allows(Some(&run.wt), &r));
+    }
+}

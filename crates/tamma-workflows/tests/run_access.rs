@@ -78,22 +78,24 @@ fn reviewers_and_implementers_read_the_runs_records_and_diff_but_nothing_else() 
         .worktree_path;
     let workflows_dir = h.base.join("state").join("workflows");
     let dir = workflows_dir.join("runs").join(&id).join("evidence");
+    let canonical_repo = tamma_core::paths::canonicalize(&repo).unwrap();
 
-    // The reviewer's turn: the folder and the run's commits, and its brief says where.
+    // The reviewer's turn: the evidence folder, the project's original checkout (read only),
+    // and the run's commits, and its brief says where the evidence folder is.
     let calls = h.agent.calls();
     let reviewer = calls
         .iter()
         .find(|c| c.document_type == K::Review && c.brief.contains("Review the exact commit"))
         .unwrap();
     let policy = &reviewer.approval_policy;
-    let only_dir = std::slice::from_ref(&dir);
-    assert_eq!(policy.read_roots, only_dir);
+    let expected_roots = vec![dir.clone(), canonical_repo.clone()];
+    assert_eq!(policy.read_roots, expected_roots);
     assert!(policy.revisions.contains(&base) && policy.revisions.contains(&head));
     assert!(reviewer.brief.contains(&dir.display().to_string()));
-    // Every other stage turn has the same folder.
+    // Every other stage turn has the same read roots.
     for c in &calls {
         assert_eq!(
-            c.approval_policy.read_roots, only_dir,
+            c.approval_policy.read_roots, expected_roots,
             "{:?}",
             c.document_type
         );
@@ -101,7 +103,7 @@ fn reviewers_and_implementers_read_the_runs_records_and_diff_but_nothing_else() 
     let implementer = h.implementer.calls();
     assert!(implementer
         .iter()
-        .all(|c| c.approval_policy.read_roots == only_dir));
+        .all(|c| c.approval_policy.read_roots == expected_roots));
     assert!(implementer[0]
         .render_prompt()
         .contains(&dir.display().to_string()));
@@ -166,7 +168,16 @@ fn reviewers_and_implementers_read_the_runs_records_and_diff_but_nothing_else() 
             r.input
         );
     }
-    // The implementer writes in its worktree, never in the evidence folder.
+    // The implementer writes in its worktree, never in the evidence folder or the original
+    // checkout; it can read the original checkout, but cannot execute or read secrets there.
+    std::fs::write(canonical_repo.join(".env"), "API_KEY=secret\n").unwrap();
+    std::fs::create_dir_all(canonical_repo.join("node_modules/.bin")).unwrap();
+    std::fs::write(
+        canonical_repo.join("node_modules/.bin/tool"),
+        "#!/bin/sh\necho hi\n",
+    )
+    .unwrap();
+    let repo_readme = canonical_repo.join("README.md");
     let implementer_at_75 = at(&implementer[0].approval_policy, true);
     let write = |p: &Path| {
         req(
@@ -177,8 +188,30 @@ fn reviewers_and_implementers_read_the_runs_records_and_diff_but_nothing_else() 
     assert!(implementer_at_75.in_scope(Some(&wt), &write(&wt.join("src/new.rs"))));
     assert!(!implementer_at_75.in_scope(Some(&wt), &write(&file)));
     assert!(!implementer_at_75.allows(Some(&wt), &write(&file)));
+    assert!(!implementer_at_75.in_scope(Some(&wt), &write(&repo_readme)));
+    assert!(!implementer_at_75.allows(Some(&wt), &write(&repo_readme)));
+    assert!(reviewer_at_75.allows(Some(&wt), &read(&repo_readme)));
+    assert!(reviewer_at_75.allows(
+        Some(&wt),
+        &shell(format!("cat '{}'", repo_readme.display()))
+    ));
+    assert!(reviewer_at_75.allows(
+        Some(&wt),
+        &shell(format!(
+            "git -C '{}' log --oneline -n 5",
+            canonical_repo.display()
+        ))
+    ));
+    assert!(!implementer_at_75.allows(Some(&wt), &read(&canonical_repo.join(".env"))));
+    assert!(!implementer_at_75.allows(
+        Some(&wt),
+        &shell(format!(
+            "'{}'",
+            canonical_repo.join("node_modules/.bin/tool").display()
+        ))
+    ));
 
-    // Nothing that leaves this computer names the folder.
+    // Nothing that leaves this computer names the evidence folder or original checkout path.
     for e in h.events.lock().unwrap().iter() {
         let raw = serde_json::to_string(&e.payload).unwrap();
         assert!(
@@ -186,6 +219,112 @@ fn reviewers_and_implementers_read_the_runs_records_and_diff_but_nothing_else() 
             "{}: {raw}",
             e.event_type
         );
+        assert!(
+            !raw.contains(&canonical_repo.display().to_string()),
+            "{}: {raw}",
+            e.event_type
+        );
         assert!(!raw.contains("/runs/"), "{}: {raw}", e.event_type);
+    }
+}
+
+#[test]
+fn in_place_runs_do_not_add_original_checkout_read_root() {
+    let h = Harness::new();
+    let repo = h.base.join("in-place-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    // No workspace port -> runs in-place in `repo`, not in a managed worktree.
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.triage",
+                "issue_id": "ISSUE-8",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "title": "Triage in place"
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let id = s["workflow_id"].as_str().unwrap().to_owned();
+    let dir = h
+        .base
+        .join("state/workflows/runs")
+        .join(&id)
+        .join("evidence");
+    let calls = h.agent.calls();
+    assert!(!calls.is_empty());
+    for c in &calls {
+        assert_eq!(c.cwd.as_deref(), Some(repo.as_path()));
+        assert_eq!(c.approval_policy.read_roots, std::slice::from_ref(&dir));
+    }
+}
+
+#[test]
+fn original_checkout_inside_state_root_is_not_added_as_read_root() {
+    let mut h = Harness::new();
+    let nested_repo = h.base.join("state").join("nested-repo");
+    std::fs::create_dir_all(&nested_repo).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "Test"],
+        &["config", "user.email", "test@example.invalid"],
+        &["config", "commit.gpgsign", "false"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&nested_repo)
+            .status()
+            .unwrap()
+            .success());
+    }
+    std::fs::write(nested_repo.join("README.md"), "nested\n").unwrap();
+    for args in [
+        &["add", "-A"][..],
+        &["commit", "-q", "--no-verify", "-m", "init"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&nested_repo)
+            .status()
+            .unwrap()
+            .success());
+    }
+    h.workspace = Some(std::sync::Arc::new(
+        tamma_git::Workspace::open(tamma_git::WorkspaceConfig::new(
+            h.base.join("state").join("worktrees"),
+        ))
+        .unwrap(),
+    ));
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.triage",
+                "issue_id": "ISSUE-9",
+                "project_id": "proj",
+                "repo_path": nested_repo.to_string_lossy(),
+                "title": "Nested repo in state root"
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let id = s["workflow_id"].as_str().unwrap().to_owned();
+    let dir = h
+        .base
+        .join("state/workflows/runs")
+        .join(&id)
+        .join("evidence");
+    let calls = h.agent.calls();
+    assert!(!calls.is_empty());
+    // Fail closed: original checkout inside state_root is never added to read_roots.
+    for c in &calls {
+        assert_eq!(c.approval_policy.read_roots, std::slice::from_ref(&dir));
     }
 }
