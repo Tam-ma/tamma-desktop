@@ -124,10 +124,21 @@ pub fn resolve_gh_binary_in_env(env: &[(String, String)], is_windows: bool) -> O
         return Some(found);
     }
     if is_windows {
+        let excluded = tamma_core::tool_path::excluded_roots();
         for var in ["ProgramFiles", "ProgramFiles(x86)"] {
-            if let Some((_, val)) = env.iter().find(|(k, _)| k.eq_ignore_ascii_case(var)) {
-                let candidate = PathBuf::from(val).join("GitHub CLI").join("gh.exe");
-                if candidate.is_file() {
+            // Only a local folder, checked like every tool (nobody else can change it).
+            let base = env
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(var))
+                .and_then(|(_, v)| tamma_core::tool_path::local_folder(v));
+            if let Some(base) = base {
+                let candidate = base.join("GitHub CLI").join("gh.exe");
+                if candidate.is_file()
+                    && candidate
+                        .parent()
+                        .is_some_and(|d| tamma_core::tool_path::usable_entry(d, &excluded))
+                    && tamma_core::tool_path::usable_program(&candidate)
+                {
                     return Some(candidate);
                 }
             }
@@ -193,14 +204,27 @@ pub fn parse_gh_auth_status(output: &str) -> (bool, Option<String>) {
     (false, None)
 }
 
-fn build_gh_command(gh_bin: &PathBuf, args: &[&str]) -> Command {
+fn build_gh_command(gh_bin: &PathBuf, args: &[&str], env: &[(String, String)]) -> Command {
     let mut cmd = Command::new(gh_bin);
     cmd.args(args);
+    // Programs gh starts by name (git, a credential helper) come only from usable folders.
+    let path = tamma_core::tool_path::current_path().or_else(|| {
+        env.iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .map(|(_, v)| v.clone())
+            .or_else(|| std::env::var("PATH").ok())
+    });
+    if let Some(path) = path {
+        cmd.env("PATH", tamma_core::tool_path::sanitize(&path));
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
+        // Programs gh starts by name (git, a browser helper) never come from the working folder.
+        cmd.env(tamma_core::tool_path::NO_CWD_EXE_SEARCH, "1");
     }
     cmd
 }
@@ -214,7 +238,7 @@ fn check_gh_cli_in_env(host: &str, env: &[(String, String)]) -> GhCliStatus {
             host: host.to_owned(),
         };
     };
-    let mut cmd = build_gh_command(&gh_bin, &["auth", "status", "--hostname", host]);
+    let mut cmd = build_gh_command(&gh_bin, &["auth", "status", "--hostname", host], env);
     match run_command_with_timeout(&mut cmd, GH_CLI_TIMEOUT) {
         Ok(out) => {
             let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -269,7 +293,7 @@ fn read_gh_token_if_confirmed_in_env(
             "GitHub CLI (gh) could not be found on this computer",
         )
     })?;
-    let mut cmd = build_gh_command(&gh_bin, &["auth", "token", "--hostname", host]);
+    let mut cmd = build_gh_command(&gh_bin, &["auth", "token", "--hostname", host], env);
     let out = run_command_with_timeout(&mut cmd, GH_CLI_TIMEOUT).map_err(|e| match e {
         CommandRunError::TimedOut => err(
             "CONNECTOR.GH_CLI_TIMEOUT",
@@ -467,7 +491,8 @@ github.com
 
     #[test]
     fn resolves_gh_in_windows_program_files_fallback() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir =
+            tempfile::tempdir_in(tamma_core::tool_path::neutral_temp_root().unwrap()).unwrap();
         let gh_dir = dir.path().join("GitHub CLI");
         std::fs::create_dir_all(&gh_dir).unwrap();
         let gh_exe = gh_dir.join("gh.exe");

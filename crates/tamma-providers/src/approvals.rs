@@ -1994,7 +1994,7 @@ struct GitPrograms {
 fn git_output(cwd: &Path, args: &[&str], codes: &[i32]) -> Option<(i32, Vec<u8>)> {
     let env: Vec<(String, String)> = std::env::vars().collect();
     let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
-    let mut cmd = crate::detect::build_command_no_window("git", &args, &env);
+    let mut cmd = crate::detect::build_command_no_window("git", &args, &env).ok()?;
     cmd.current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());

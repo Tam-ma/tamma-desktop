@@ -295,7 +295,8 @@ if [ -f '{}' ]; then echo '{{"loggedIn":true}}'; else echo '{{"loggedIn":false}}
         ErrorKind::AuthExpired,
         "signed out",
     )));
-    let mut cfg = HubConfig::new(dir.path().join("providers"));
+    // Tamma's folder beside the program, not around it: a program in it is never run.
+    let mut cfg = HubConfig::new(dir.path().join("tamma").join("providers"));
     cfg.factory = factory;
     let (tx, rx) = mpsc::channel();
     let hub = Arc::new(
