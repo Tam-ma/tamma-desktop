@@ -304,6 +304,10 @@ pub fn resolve_executable_in_env(
             .find(|c| is_executable_file(c, is_windows, &pathext))?;
         // A program whose real path can't be read isn't run: where it leads is unknown.
         let real = std::fs::canonicalize(&found).ok()?;
+        // A local link may lead to a network share: what it leads to must be local too.
+        if !tamma_core::tool_path::is_local_absolute(&real) {
+            return None;
+        }
         return (!tamma_core::tool_path::inside_any_with(&found, Some(&real), &excluded))
             .then_some(found);
     }

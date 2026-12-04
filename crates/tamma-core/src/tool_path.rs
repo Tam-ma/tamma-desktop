@@ -1079,7 +1079,9 @@ pub fn inside_any_with(path: &Path, real: Option<&Path>, roots: &[PathBuf]) -> b
 ///   program straight in a project's `node_modules/.bin` is never run;
 /// - where its link points is local, isn't a folder that isn't the person's
 ///   ([`not_the_persons`]), isn't inside the folders no tool comes from (Tamma's data folder,
-///   with its worktrees), and its folder can't be changed by other accounts.
+///   with its worktrees);
+/// - neither the folder it is in nor the folder its link leads to can be changed by other
+///   accounts.
 ///
 /// Where the link points may be inside `node_modules`: every `npm install -g` program is a link
 /// such as `bin/claude -> ../lib/node_modules/@anthropic-ai/claude-code/cli.js`.
@@ -1094,6 +1096,7 @@ pub fn usable_program(path: &Path) -> bool {
         && is_local_absolute(&real)
         && !not_the_persons(&real)
         && !inside_any_with(path, Some(&real), &excluded_roots())
+        && path.parent().is_some_and(|dir| !writable_by_others(dir))
         && real.parent().is_some_and(|dir| !writable_by_others(dir))
 }
 
@@ -3093,6 +3096,14 @@ mod manager_tests {
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
         std::os::unix::fs::symlink(open.join("cli.js"), bin.join("opencode")).unwrap();
         assert!(!usable_program(&bin.join("opencode")));
+
+        // A link to a safe program, but in a folder anyone can change, isn't run either.
+        std::os::unix::fs::symlink(
+            root.join("lib/node_modules/@pkg/cli/cli.js"),
+            open.join("claude"),
+        )
+        .unwrap();
+        assert!(!usable_program(&open.join("claude")));
     }
 
     #[test]
