@@ -208,10 +208,9 @@ pub(crate) fn run_container_name(run_root: &Path) -> Result<String, OsError> {
     Ok(winplan::container_name(info.dwVolumeSerialNumber, index))
 }
 
-/// Removes everything a run's sandbox added: every ACE for the run's SID on the run and scratch
-/// folders, the probe copies, and (in `Registered` mode) the profile. Idempotent; call it when
-/// the run ends, and at startup for runs a crash left behind. Call it only after the run's
-/// commands have ended.
+/// Removes the run SID's ACEs, the probe copies and, in `Registered` mode, the profile.
+/// Protected DACLs keep their explicit host ACEs. Call this idempotent cleanup when the
+/// run ends or at startup for runs a crash left behind, after their commands have ended.
 pub fn revoke_run(policy: &Policy, profile: ProfileMode) -> Result<(), Unavailable> {
     let (run, scratch) = checked_targets(
         policy.state_root(),

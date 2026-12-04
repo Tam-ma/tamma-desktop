@@ -22,8 +22,8 @@
 //! outside the run and scratch folders.
 //!
 //! How it is applied: Tamma walks the tree itself and edits each object's own security
-//! descriptor with `SetSecurityInfo`. A handle opened with `MAXIMUM_ALLOWED` prevents that API
-//! from propagating ACL changes to existing descendants automatically.
+//! descriptor with `SetKernelObjectSecurity`. This writes only the object behind the
+//! verified handle. Deny zones protect their DACLs against re-inheritance.
 //! The walk:
 //!
 //! - opens every object with `FILE_FLAG_OPEN_REPARSE_POINT`, never edits or enters a reparse
@@ -45,15 +45,17 @@ use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, GENERIC_ALL, GENERIC_WRITE, HANDLE,
+    ERROR_INSUFFICIENT_BUFFER, GENERIC_ALL, GENERIC_WRITE, HANDLE,
 };
-use windows_sys::Win32::Security::Authorization::{SetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
     AclSizeInformation, AddAccessAllowedAceEx, AddAce, EqualSid, GetAce, GetAclInformation,
-    GetKernelObjectSecurity, GetLengthSid, GetSecurityDescriptorDacl, GetSidIdentifierAuthority,
-    GetSidSubAuthority, GetSidSubAuthorityCount, InitializeAcl, ACE_HEADER, ACL, ACL_REVISION,
-    ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, INHERITED_ACE,
-    INHERIT_ONLY_ACE, OBJECT_INHERIT_ACE, PSID, SECURITY_APP_PACKAGE_AUTHORITY,
+    GetKernelObjectSecurity, GetLengthSid, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+    GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount, InitializeAcl,
+    InitializeSecurityDescriptor, SetKernelObjectSecurity, SetSecurityDescriptorControl,
+    SetSecurityDescriptorDacl, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
+    CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, INHERITED_ACE, INHERIT_ONLY_ACE,
+    OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_APP_PACKAGE_AUTHORITY,
+    SECURITY_DESCRIPTOR, SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_APPEND_DATA,
@@ -66,9 +68,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::SystemServices::{
     ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE,
     ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE, ACCESS_ALLOWED_COMPOUND_ACE_TYPE,
-    ACCESS_ALLOWED_OBJECT_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, MAXIMUM_ALLOWED,
-    SECURITY_APP_PACKAGE_BASE_RID, SECURITY_BUILTIN_PACKAGE_ANY_PACKAGE,
-    SECURITY_BUILTIN_PACKAGE_ANY_RESTRICTED_PACKAGE,
+    ACCESS_ALLOWED_OBJECT_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, SECURITY_APP_PACKAGE_BASE_RID,
+    SECURITY_BUILTIN_PACKAGE_ANY_PACKAGE, SECURITY_BUILTIN_PACKAGE_ANY_RESTRICTED_PACKAGE,
+    SECURITY_DESCRIPTOR_REVISION,
 };
 
 use super::ffi::{final_path, last_error, own, wide_z, AlignedBuf, OsError};
@@ -246,11 +248,15 @@ fn walk(root: &Path, sid: PSID, plan: &Plan, mode: Mode) -> Result<WalkStats, Os
             }
         };
         if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            let named_zone = path
+                .to_str()
+                .and_then(fold_path)
+                .is_some_and(|p| plan.in_zone(&p));
+            if mode == Mode::Add && (parent_zone || named_zone) {
+                return Err(OsError::new("zone_is_link"));
+            }
             if path == root {
                 return Err(OsError::new("grant_root_is_link"));
-            }
-            if mode == Mode::Add && parent_zone {
-                return Err(OsError::new("zone_is_link"));
             }
             stats.skipped_links += 1;
             continue;
@@ -319,15 +325,10 @@ fn push_children(dir: &Path, zone: bool, stack: &mut Vec<Step>) -> std::io::Resu
     Ok(())
 }
 
-/// Opens the object itself. For DACL edits, `MAXIMUM_ALLOWED` disables SetSecurityInfo's
-/// propagation to existing children. The subsequent write still requires `WRITE_DAC`.
+/// Opens the object itself with rights that can coexist with mapped images and open files.
 pub(crate) fn open_object(path: &Path, write_dac: bool) -> Result<OwnedHandle, OsError> {
     let name = wide_z(path.as_os_str())?;
-    let access = if write_dac {
-        MAXIMUM_ALLOWED
-    } else {
-        READ_CONTROL | FILE_READ_ATTRIBUTES
-    };
+    let access = READ_CONTROL | FILE_READ_ATTRIBUTES | if write_dac { WRITE_DAC } else { 0 };
     // SAFETY: NUL-terminated path; the returned handle is owned below.
     let h = unsafe {
         CreateFileW(
@@ -438,23 +439,28 @@ unsafe fn ours(ace: *mut core::ffi::c_void, sid: PSID) -> Option<Seen> {
     Some((kind, u32::from(header.AceFlags), mask))
 }
 
-/// The DACL of an open object and its backing buffer.
-fn dacl_of(h: HANDLE) -> Result<(AlignedBuf, *mut ACL), OsError> {
+/// The DACL of an open object, descriptor control flags, and its backing buffer.
+fn dacl_of(h: HANDLE) -> Result<(AlignedBuf, *mut ACL, u16), OsError> {
     let sd = read_sd(h)?;
     let psd = sd.as_ptr().cast_mut().cast();
     let mut present = 0;
     let mut defaulted = 0;
     let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut control = 0;
+    let mut revision = 0;
     // SAFETY: `psd` is the self-relative descriptor just read; the out-pointers point into it.
     unsafe {
         if GetSecurityDescriptorDacl(psd, &mut present, &mut dacl, &mut defaulted) == 0 {
             return Err(last_error("get_dacl"));
         }
+        if GetSecurityDescriptorControl(psd, &mut control, &mut revision) == 0 {
+            return Err(last_error("get_sd_control"));
+        }
     }
     if present == 0 {
         dacl = std::ptr::null_mut();
     }
-    Ok((sd, dacl))
+    Ok((sd, dacl, control))
 }
 
 /// Our ACEs on one object, in order.
@@ -467,11 +473,12 @@ pub(crate) fn our_aces(path: &Path, sid: PSID) -> Result<Vec<Seen>, OsError> {
 /// Check the grant on the object before using it as a setup marker.
 pub(crate) fn grant_matches(path: &Path, sid: PSID, want: &[Seen]) -> Result<bool, OsError> {
     let h = open_object(path, false)?;
-    Ok(read_grant(h.as_raw_handle(), sid, Some(want))? == want)
+    Ok(read_grant(h.as_raw_handle(), sid, Some(want))? == want
+        && (!requires_protection(want) || dacl_of(h.as_raw_handle())?.2 & SE_DACL_PROTECTED != 0))
 }
 
 fn read_grant(h: HANDLE, sid: PSID, want: Option<&[Seen]>) -> Result<Vec<Seen>, OsError> {
-    let (_sd, dacl) = dacl_of(h)?;
+    let (_sd, dacl, _) = dacl_of(h)?;
     if dacl.is_null() {
         return Ok(Vec::new());
     }
@@ -550,7 +557,7 @@ unsafe fn conflicting_ace(ace: *mut core::ffi::c_void, effective: u32, sid: PSID
 
 /// Rewrites our explicit ACEs to exactly `want` (`None`: remove all of ours).
 fn edit_dacl(h: HANDLE, sid: PSID, want: Option<&[Seen]>) -> Result<bool, OsError> {
-    let (_sd, dacl) = dacl_of(h)?;
+    let (_sd, dacl, control) = dacl_of(h)?;
     if dacl.is_null() {
         if want.is_some() {
             return Err(OsError::new("missing_dacl"));
@@ -569,7 +576,8 @@ fn edit_dacl(h: HANDLE, sid: PSID, want: Option<&[Seen]>) -> Result<bool, OsErro
         }
     }
     let target = want.unwrap_or(&[]);
-    if seen == target {
+    let protect = requires_protection(target);
+    if seen == target && (!protect || control & SE_DACL_PROTECTED != 0) {
         return Ok(false);
     }
 
@@ -595,13 +603,18 @@ fn edit_dacl(h: HANDLE, sid: PSID, want: Option<&[Seen]>) -> Result<bool, OsErro
     let mut allows_added = target.is_empty();
     for &ace in &keep {
         // SAFETY: an ACE inside `dacl`.
-        let header = unsafe { &*(ace as *const ACE_HEADER) };
+        let header = unsafe { *ace.cast::<ACE_HEADER>() };
         if !allows_added && u32::from(header.AceFlags) & INHERITED_ACE != 0 {
             add_grant(new_ptr, acl_revision, target, sid)?;
             allows_added = true;
         }
         // SAFETY: copies one complete ACE into an ACL with room for it.
         let ok = unsafe {
+            // Copy the host ACEs as explicit entries on the protected DACL so ordinary
+            // user, SYSTEM and administrator access survives disabling inheritance.
+            if protect {
+                (*ace.cast::<ACE_HEADER>()).AceFlags &= !(INHERITED_ACE as u8);
+            }
             AddAce(
                 new_ptr,
                 acl_revision,
@@ -618,30 +631,45 @@ fn edit_dacl(h: HANDLE, sid: PSID, want: Option<&[Seen]>) -> Result<bool, OsErro
         add_grant(new_ptr, acl_revision, target, sid)?;
     }
 
-    // SAFETY: the handle was opened with MAXIMUM_ALLOWED; the ACL lives through the call.
-    let code = unsafe {
-        SetSecurityInfo(
-            h,
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            new_ptr,
-            std::ptr::null_mut(),
-        )
-    };
-    if code != ERROR_SUCCESS {
-        return Err(OsError {
-            op: "set_object_dacl",
-            code,
-        });
-    }
+    write_dacl(h, new_ptr, control, protect)?;
     // Check what Windows installed. An inherited package grant must not survive a rewrite
     // of a protected entry.
-    if read_grant(h, sid, want)? != target {
+    if read_grant(h, sid, want)? != target || (protect && dacl_of(h)?.2 & SE_DACL_PROTECTED == 0) {
         return Err(OsError::new("unexpected_package_grant"));
     }
     Ok(true)
+}
+
+fn requires_protection(grant: &[Seen]) -> bool {
+    grant.first().is_some_and(|ace| ace.2 == ALLOW_READ_ONLY)
+}
+
+fn write_dacl(h: HANDLE, acl: *mut ACL, control: u16, protect: bool) -> Result<(), OsError> {
+    let mut sd = SECURITY_DESCRIPTOR::default();
+    let psd = (&mut sd as *mut SECURITY_DESCRIPTOR).cast();
+    let control_mask = SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED;
+    let mut set_control = control & control_mask;
+    let mut info = DACL_SECURITY_INFORMATION;
+    if protect {
+        set_control |= SE_DACL_PROTECTED;
+        info |= PROTECTED_DACL_SECURITY_INFORMATION;
+    }
+    // SAFETY: the descriptor and ACL outlive the call, and the handle has WRITE_DAC.
+    unsafe {
+        if InitializeSecurityDescriptor(psd, SECURITY_DESCRIPTOR_REVISION) == 0 {
+            return Err(last_error("init_sd"));
+        }
+        if SetSecurityDescriptorDacl(psd, 1, acl, 0) == 0 {
+            return Err(last_error("set_sd_dacl"));
+        }
+        if SetSecurityDescriptorControl(psd, control_mask, set_control) == 0 {
+            return Err(last_error("set_sd_control"));
+        }
+        if SetKernelObjectSecurity(h, info, psd) == 0 {
+            return Err(last_error("set_object_dacl"));
+        }
+    }
+    Ok(())
 }
 
 fn add_grant(acl: *mut ACL, revision: u32, grant: &[Seen], sid: PSID) -> Result<(), OsError> {

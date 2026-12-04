@@ -10,7 +10,8 @@
 #![allow(clippy::unwrap_used)]
 
 use std::io::{Read, Seek, SeekFrom};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
@@ -22,7 +23,9 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
 };
 use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
-use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetExitCodeProcess, WaitForSingleObject,
+};
 
 use super::ffi::{wide, wide_z};
 use super::job::Job;
@@ -119,11 +122,19 @@ fn cmd_in_job(
     wait: bool,
 ) -> (Option<u32>, std::os::windows::io::OwnedHandle) {
     let program = system32().join("cmd.exe");
+    run_in_job(sid, job, cwd, &program, &["/d", "/s", "/c", line], wait)
+}
+
+fn run_in_job(
+    sid: &ContainerSid,
+    job: &Job,
+    cwd: &Path,
+    program: &Path,
+    args: &[&str],
+    wait: bool,
+) -> (Option<u32>, OwnedHandle) {
     assert!(program.is_file(), "missing test executable at {program:?}");
-    let args: Vec<Vec<u16>> = ["/d", "/s", "/c", line]
-        .iter()
-        .map(|a| a.encode_utf16().collect())
-        .collect();
+    let args: Vec<Vec<u16>> = args.iter().map(|a| a.encode_utf16().collect()).collect();
     let command_line = winplan::command_line(&wide(program.as_os_str()), &args).unwrap();
     let input = std::fs::File::open("NUL").unwrap();
     let mut log = tempfile::tempfile().unwrap();
@@ -155,11 +166,58 @@ fn cmd_in_job(
         let mut output = Vec::new();
         log.read_to_end(&mut output).unwrap();
         eprintln!(
-            "cmd /c {line} exited {code}: {}",
+            "{program:?} {args:?} exited {code}: {}",
             String::from_utf8_lossy(&output)
         );
     }
     (Some(code), process)
+}
+
+#[test]
+fn a_zone_root_cannot_be_a_junction() {
+    let f = fixture();
+    let git = f.run.join(".git");
+    make_junction(&git, &f.outside);
+    let name = run_container_name(&f.run).unwrap();
+    let sid = ContainerSid::open(&name, ProfileMode::Derived).unwrap();
+    let zones = plan(&f.run, &[git]);
+    assert_eq!(
+        acl::apply(&f.run, sid.psid(), &zones).unwrap_err().op,
+        "zone_is_link"
+    );
+    assert!(acl::our_aces(&f.outside, sid.psid()).unwrap().is_empty());
+}
+
+#[test]
+fn acl_updates_do_not_need_write_data_or_delete_sharing() {
+    let f = fixture();
+    let git = f.run.join(".git");
+    std::fs::write(&git, "gitdir: elsewhere").unwrap();
+    let name = run_container_name(&f.run).unwrap();
+    let sid = ContainerSid::open(&name, ProfileMode::Derived).unwrap();
+    let zones = plan(&f.run, std::slice::from_ref(&git));
+    let _read_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+        .open(&git)
+        .unwrap();
+    acl::apply(&f.run, sid.psid(), &zones).unwrap();
+    acl::revoke(&f.run, sid.psid()).unwrap();
+}
+
+/// Entry point run by the confined deletion test. Exercise the file's DELETE right directly.
+#[test]
+fn native_delete_probe() {
+    let token = super::token::ChildToken::open(unsafe { GetCurrentProcess() }).unwrap();
+    if token.is_app_container().unwrap() {
+        drop(
+            std::fs::OpenOptions::new()
+                .access_mode(windows_sys::Win32::Storage::FileSystem::DELETE)
+                .open("ok.txt")
+                .expect("open the newly created file with DELETE access"),
+        );
+        std::fs::remove_file("ok.txt").expect("delete an ordinary file created by the container");
+    }
 }
 
 fn make_junction(link: &Path, target: &Path) {
@@ -252,14 +310,49 @@ fn the_container_writes_only_its_run_and_cannot_touch_a_deny_zone() {
     std::fs::write(f.run.join(".git"), "gitdir: elsewhere").unwrap();
     std::fs::write(f.outside.join("notes.txt"), "tamma-test-notes").unwrap();
     let Some(sid) = sid_for(&f) else { return };
+    let helper = f.scratch.join("acl-test.exe");
+    std::fs::copy(std::env::current_exe().unwrap(), &helper).unwrap();
+    acl::apply(&f.scratch, sid.psid(), &plan(&f.scratch, &[])).unwrap();
     acl::apply(&f.run, sid.psid(), &plan(&f.run, &[f.run.join(".git")])).unwrap();
 
     assert_eq!(cmd(&sid, &f.run, "echo inside>ok.txt"), 0);
     assert!(std::fs::read_to_string(f.run.join("ok.txt"))
         .unwrap()
         .contains("inside"));
-    // Ordinary files can be deleted (DELETE comes from the file's own ACE).
-    assert_eq!(cmd(&sid, &f.run, r"del /q .\ok.txt"), 0);
+    // The new file inherits DELETE. Its parent cannot grant FILE_DELETE_CHILD while it
+    // holds .git. Check deletion in the same AppContainer through the native file API.
+    let created = f.run.join("ok.txt");
+    let grant = acl::our_aces(&created, sid.psid()).unwrap();
+    assert_eq!(grant.len(), 1);
+    assert_eq!(grant[0].2, acl::ALLOW);
+    assert!(!std::fs::metadata(&created)
+        .unwrap()
+        .permissions()
+        .readonly());
+    let job = Job::new().unwrap();
+    let (code, _) = run_in_job(
+        &sid,
+        &job,
+        &f.run,
+        &plain(&helper),
+        &[
+            "--exact",
+            "windows::tests::native_delete_probe",
+            "--nocapture",
+        ],
+        true,
+    );
+    if code != Some(0) {
+        let output = std::process::Command::new(system32().join("icacls.exe"))
+            .arg(plain(&created))
+            .output()
+            .unwrap();
+        eprintln!(
+            "ordinary file DACL: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    assert_eq!(code, Some(0));
     assert!(!f.run.join("ok.txt").exists());
 
     // `run` is `<home>\.tamma\worktrees\run-1`; `outside` is `<home>\other-project`.
@@ -284,6 +377,7 @@ fn the_container_writes_only_its_run_and_cannot_touch_a_deny_zone() {
     );
     assert!(!f.run.join("moved").exists());
     acl::revoke(&f.run, sid.psid()).unwrap();
+    acl::revoke(&f.scratch, sid.psid()).unwrap();
 }
 
 #[test]
