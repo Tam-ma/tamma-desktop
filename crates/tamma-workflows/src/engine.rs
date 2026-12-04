@@ -3326,6 +3326,33 @@ impl Workflows {
                         snapshot_note = snapshot.evidence_note().map(str::to_owned);
                         ctx.turn_integrity = Some(snapshot);
                     }
+                    if spec.role == "researcher" && review_of.is_none() {
+                        // Research stays read-only (`worktree_edits = false`) and may run the
+                        // project's pinned checks (`npm test`, `npm run lint`, etc.) within the
+                        // dial only while the checkout is clean relative to its starting base
+                        // commit (no unsafe Git filters, no `assume-unchanged`/`skip-worktree`
+                        // entries, no uncommitted or newly-ignored changes).
+                        let baseline = self
+                            .cfg
+                            .ports
+                            .workspace
+                            .as_deref()
+                            .and_then(|ws| existing_checkout(ws, wf).ok().flatten())
+                            .and_then(|record| {
+                                crate::check_pin::clean_ignored_baseline(
+                                    &record.worktree_path,
+                                    &record.resolved_base_oid,
+                                )
+                            });
+                        if let (Some(pin), Some(baseline)) =
+                            (ctx.approval_policy.project_checks.as_mut(), baseline)
+                        {
+                            if pin.base_oid.is_some() {
+                                pin.ignored_baseline = Some(baseline);
+                                ctx.approval_policy.declared_checks = true;
+                            }
+                        }
+                    }
                     if spec.role == crate::ux_design::ROLE {
                         ctx.approval_policy.commands.clear();
                         ctx.approval_policy.declared_checks = false;
@@ -4174,8 +4201,8 @@ impl Workflows {
 
     /// A stage turn's approval policy: the dial, the person's confirmed commands, and the
     /// project's checks pinned at the run's base commit, so a confirmed check whose script an
-    /// agent changed asks. Only the implement and fix turns declare the pinned checks
-    /// ([`Self::implement_policy`]).
+    /// agent changed asks. Only the research, implement, and fix turns declare the pinned checks
+    /// (plus the Orchestrator).
     pub(crate) fn approval_policy(
         &self,
         wf: &WorkflowRow,

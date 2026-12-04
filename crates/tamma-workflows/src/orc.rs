@@ -2207,8 +2207,18 @@ impl Workflows {
             self.cfg.ports.workspace.as_deref(),
             workdir.as_ref().and_then(|w| w.path.as_deref()),
         ) {
-            approval_policy.project_checks = crate::check_pin::at_head(ws.git(), path);
-            approval_policy.declared_checks = approval_policy.project_checks.is_some();
+            let mut pin = crate::check_pin::at_head(ws.git(), path);
+            let baseline = pin
+                .as_ref()
+                .and_then(|p| p.base_oid.as_deref())
+                .and_then(|oid| crate::check_pin::clean_ignored_baseline(path, oid));
+            if let (Some(p), Some(b)) = (pin.as_mut(), baseline) {
+                p.ignored_baseline = Some(b);
+                approval_policy.declared_checks = true;
+            } else {
+                approval_policy.declared_checks = false;
+            }
+            approval_policy.project_checks = pin;
         }
         let env_note = approval_policy
             .environment_facts_note(workdir.as_ref().and_then(|w| w.path.as_deref()));
