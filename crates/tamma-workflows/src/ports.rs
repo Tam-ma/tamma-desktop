@@ -969,6 +969,10 @@ impl ImplementRequest {
             prompt.push('\n');
             prompt.push_str(&note);
         }
+        if let Some(note) = crate::evidence::temp_dir_note(&self.approval_policy) {
+            prompt.push('\n');
+            prompt.push_str(&note);
+        }
         if let Some(note) = &self.env_facts {
             prompt.push('\n');
             prompt.push_str(note);
