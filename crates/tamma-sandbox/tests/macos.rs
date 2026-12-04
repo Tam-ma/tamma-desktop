@@ -500,3 +500,49 @@ fn a_state_root_inside_a_denied_folder_works() {
     let (code, _, _) = sh(&sb, &p, &format!("ls '{}'", state.display()));
     assert_ne!(code, 0);
 }
+
+#[test]
+fn on_spawn_hook_fires_before_report_and_error_kills_spawned_group() {
+    use std::sync::{Arc, Mutex};
+    let f = fixture();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+
+    // 1. Success path: hook observes the spawned child PID before `spawn()` returns.
+    let seen_pid = Arc::new(Mutex::new(None));
+    let seen_c = Arc::clone(&seen_pid);
+    let mut cmd = sb
+        .command(&p, std::path::Path::new("/bin/echo"), ["ok"])
+        .unwrap();
+    cmd.on_spawn(move |pid| {
+        *seen_c.lock().unwrap() = Some(pid);
+        Ok(())
+    });
+    let mut child = cmd.spawn().unwrap();
+    let pid = child.child().id();
+    assert_eq!(*seen_pid.lock().unwrap(), Some(pid));
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+
+    // 2. Failure path: returning Err from `on_spawn` kills the spawned process group immediately
+    //    and fails closed with that exact error.
+    let killed_pid = Arc::new(Mutex::new(None));
+    let killed_c = Arc::clone(&killed_pid);
+    let mut cmd = sb
+        .command(&p, std::path::Path::new("/bin/sleep"), ["60"])
+        .unwrap();
+    cmd.on_spawn(move |pid| {
+        *killed_c.lock().unwrap() = Some(pid);
+        Err(tamma_sandbox::Unavailable::StateDir)
+    });
+    assert_eq!(
+        cmd.spawn().unwrap_err(),
+        tamma_sandbox::Unavailable::StateDir
+    );
+    let pid = killed_pid.lock().unwrap().expect("hook saw pid");
+    let alive = std::process::Command::new("/bin/kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(!alive, "on_spawn error must kill spawned process {pid}");
+}

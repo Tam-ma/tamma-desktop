@@ -12,6 +12,7 @@ publish.workspace = true
 tokio-util.workspace = true
 tamma-decide.workspace = true
 tamma-core.workspace = true
+tamma-sandbox.workspace = true
 tamma-agy-usage.workspace = true
 futures-util.workspace = true
 hex.workspace = true
@@ -49,7 +50,7 @@ todo = "warn"
 unwrap_used = "warn"
 
 [target."cfg(unix)".dependencies]
-nix = { workspace = true, features = ["user"] }
+nix = { workspace = true, features = ["fs", "process", "signal", "user"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
