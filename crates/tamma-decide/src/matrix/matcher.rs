@@ -3109,7 +3109,7 @@ fn join_argv_with_basename(argv: &[String]) -> String {
 }
 
 /// Extracts the inner command run by `xargs [flags...] <cmd> [args...]`.
-fn extract_xargs_inner_command(rest: &[String]) -> Option<String> {
+fn xargs_inner_argv(rest: &[String]) -> Option<&[String]> {
     let mut j = 1usize;
     while j < rest.len() {
         let arg = rest[j].as_str();
@@ -3148,11 +3148,7 @@ fn extract_xargs_inner_command(rest: &[String]) -> Option<String> {
             j += 1;
         }
     }
-    if j < rest.len() {
-        Some(join_argv_with_basename(&rest[j..]))
-    } else {
-        None
-    }
+    rest.get(j..).filter(|argv| !argv.is_empty())
 }
 
 /// One wrapper's own option grammar: `Some(true)` for an option that takes the next word as its
@@ -3524,7 +3520,7 @@ fn strip_wrappers_argv(
             }
         } else if first == "xargs" {
             opaque = true;
-            opaque_inner_script = extract_xargs_inner_command(&rest);
+            opaque_inner_script = xargs_inner_argv(&rest).map(join_argv_with_basename);
         }
     }
 
@@ -5387,7 +5383,8 @@ fn collect_shell_git_writes(
     out: &mut Vec<ShellGitWrite>,
 ) -> Option<()> {
     use super::git_write::{
-        git_argv, git_write_kind, inert_program, is_git_builtin, keeps_refs, peel_for_check,
+        git_argv, git_write_kind, inert_program, is_git_builtin, is_git_executable, keeps_refs,
+        peel_for_check, GitPreflightArgs,
     };
     if depth > MAX_SHELL_RECURSION || command.len() > MAX_BASH_SCRIPT_BYTES {
         return None;
@@ -5413,7 +5410,9 @@ fn collect_shell_git_writes(
         if let Some(dir) = literal_cd_target(&p.text) {
             let top_level = literal_cds.as_ref().is_some_and(|stages| {
                 let stage = &stages[index];
-                stage.redirs.is_empty()
+                // A skipped cd must also skip every later command that would use its cwd.
+                (stage.sep != "&&" || stages[index + 1..].iter().all(|s| s.sep == "&&"))
+                    && stage.redirs.is_empty()
                     && literal_cd_target(&stage.words.join(" ")) == Some(dir.clone())
             });
             here = here.zip(dir).and_then(|(base, dir)| {
@@ -5449,6 +5448,30 @@ fn collect_shell_git_writes(
                 _ => None,
             };
         }
+        let cmd0 = stripped
+            .argv
+            .first()
+            .map(|f| f.rsplit(['/', '\\']).next().unwrap_or(f))
+            .unwrap_or("");
+        let wrapper = cmd0.to_ascii_lowercase();
+        let wrapper = wrapper.strip_suffix(".exe").unwrap_or(&wrapper);
+        if wrapper == "xargs" {
+            // Stdin can append arguments or replace part of the template at runtime.
+            let template = xargs_inner_argv(&stripped.argv)?;
+            let inner = strip_wrappers_argv(matrix, template.to_vec(), None);
+            if !inner.extra_scripts.is_empty()
+                || inner.argv.first().is_some_and(|word| {
+                    let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
+                    let base = base.to_ascii_lowercase();
+                    let base = base.strip_suffix(".exe").unwrap_or(&base);
+                    is_git_executable(base)
+                        || is_shell_binary(base)
+                        || matches!(base, "eval" | "xargs")
+                })
+            {
+                return None;
+            }
+        }
         for inner in stripped
             .opaque_inner_script
             .iter()
@@ -5456,14 +5479,7 @@ fn collect_shell_git_writes(
         {
             collect_shell_git_writes(inner, dir.clone(), depth + 1, other_work, out)?;
         }
-        let cmd0 = stripped
-            .argv
-            .first()
-            .map(|f| f.rsplit(['/', '\\']).next().unwrap_or(f))
-            .unwrap_or("");
         let Some(git_words) = git_argv(&stripped.argv) else {
-            let wrapper = cmd0.to_ascii_lowercase();
-            let wrapper = wrapper.strip_suffix(".exe").unwrap_or(&wrapper);
             if (is_shell_binary(wrapper) || matches!(wrapper, "xargs" | "eval"))
                 && stripped.opaque_inner_script.is_none()
             {
@@ -5474,7 +5490,14 @@ fn collect_shell_git_writes(
             }
             continue;
         };
-        let (git_dir, argv) = peel_for_check(&git_words, dir);
+        let GitPreflightArgs {
+            dir: git_dir,
+            argv,
+            unparsed,
+        } = peel_for_check(&git_words, dir);
+        if unparsed || git_words.len() == 1 {
+            return None;
+        }
         // An alias from `-c alias.*` can turn any subcommand into a commit or push.
         let globals = git_words.len().saturating_sub(argv.len());
         let alias = git_words[1..=globals.min(git_words.len() - 1)]
@@ -5487,14 +5510,11 @@ fn collect_shell_git_writes(
         let sub = argv.get(1).map(String::as_str).unwrap_or("");
         let kind = match git_write_kind(&argv) {
             Some(k) => k,
-            None if alias => GitWriteKind::CommitPlumbing,
+            None if alias && !is_git_builtin(sub) => GitWriteKind::CommitPlumbing,
             None if !sub.is_empty() && !sub.starts_with('-') && !is_git_builtin(sub) => {
                 GitWriteKind::Alias
             }
             None => {
-                if sub.is_empty() || (git_dir.is_none() && sub != "add") {
-                    return None;
-                }
                 if writes_file || git_dir.is_none() || git_dir != here || !keeps_refs(&argv) {
                     *other_work = true;
                 }

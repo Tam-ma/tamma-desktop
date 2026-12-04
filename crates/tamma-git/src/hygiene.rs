@@ -651,6 +651,7 @@ pub fn staged_in(git: &Git, repo: &Path, index: Option<&Path>) -> Result<ChangeS
             "--no-renames",
             "--no-abbrev",
             "--no-ext-diff",
+            "--no-relative",
             "--ignore-submodules=none",
         ])
         .run()?;

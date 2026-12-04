@@ -72,6 +72,8 @@ fn an_allowed_shell_commit_with_a_staged_env_file_is_blocked() {
         "bash -c 'git commit -m x'",
         "bash -c -- 'git commit -m x'",
         "sh -c -e 'git commit -m x'",
+        "bash -c - 'git commit -m x'",
+        "sh -c - 'git commit -m x'",
         "env EXAMPLE=1 bash -c -- 'git commit -m x'",
         "env EXAMPLE=1 sh -c -e 'git commit -m x'",
         "GIT.EXE --no-advice --no-lazy-fetch commit -m x",
@@ -286,8 +288,11 @@ fn what_the_check_cannot_read_fails_closed() {
         "git fetch origin main:feature && git push origin feature",
         "git add -Af . && git commit -m x",
         "git add --force . && git commit -m x",
+        "git add --f . && git commit -m x",
+        "git add --fo . && git commit -m x",
         "(cd other && true) && git commit -m x",
         "true || cd other; git commit -m x",
+        "git rev-parse --verify nope && cd clean_repo; git commit -m x",
         "if true; then cd other; else cd alternate; fi; git commit -m x",
         "cd symlink && cd .. && git commit -m x",
         "env -C sub -C nested git commit -m x",
@@ -295,8 +300,12 @@ fn what_the_check_cannot_read_fails_closed() {
         "git --attr-source=HEAD commit -m x",
         "git --super-prefix dir/ commit -m x",
         "git --ambiguous status commit -m x",
+        "git --unknown add commit -m x",
         "echo 'GIT-COMMIT.EXE -m x' | sh",
         "echo commit | xargs git",
+        "echo --all | xargs git push",
+        "echo commit | xargs -I{} git {} -m x",
+        "echo 'git commit -m x' | xargs sh -c",
         "git push origin :",
         "git notes --ref review copy one two",
         "git commit-tree HEAD^{tree} -m x",
@@ -363,7 +372,24 @@ fn an_alias_from_git_config_is_looked_up() {
 #[test]
 fn other_commands_are_untouched() {
     let r = repo();
-    for cmd in ["ls", "git status", "git diff && git log -1", "npm test"] {
+    for cmd in [
+        "ls",
+        "git status",
+        "git diff && git log -1",
+        "npm test",
+        "git --version",
+        "git -v",
+        "git --help",
+        "GIT_PAGER=cat git diff",
+        "GIT_PAGER=cat git log -5",
+        "GIT_TERMINAL_PROMPT=0 git status",
+        "(cd app && git status)",
+        "cd .. && git status",
+        "git -c diff.context=5 diff",
+        "git --git-dir=.git status",
+        "git diff --name-only | xargs grep foo",
+        "git diff --name-only | xargs grep git",
+    ] {
         assert!(check(cmd, Some(&r.dir)).is_ok());
     }
 }

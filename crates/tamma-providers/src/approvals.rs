@@ -4457,7 +4457,7 @@ fn classify_tool_operation(tool_kind: ToolKind, req: &ApprovalRequest) -> ToolOp
             .count();
         words.drain(..lead);
         if let Some(git_words) = git_argv(&words) {
-            let (_, argv) = peel_for_check(&git_words, None);
+            let argv = peel_for_check(&git_words, None).argv;
             if let Some(kind) = tamma_decide::matrix::git_write::git_write_kind(&argv) {
                 return match kind {
                     GitWriteKind::Commit | GitWriteKind::CommitPlumbing | GitWriteKind::Alias => {

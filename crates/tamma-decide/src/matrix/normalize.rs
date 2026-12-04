@@ -2039,7 +2039,7 @@ pub(crate) fn c_script_operand<T: AsRef<str>>(
         let Some(arg) = arg.as_ref().map(AsRef::as_ref) else {
             return Some(i);
         };
-        if arg == "--" {
+        if matches!(arg, "--" | "-") {
             return args.next().map(|(index, _)| index);
         }
         if matches!(arg, "-o" | "+o" | "-O" | "+O") {

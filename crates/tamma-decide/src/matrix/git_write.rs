@@ -151,9 +151,9 @@ pub struct ShellGitWrite {
 /// Git subcommands that change no ref and stage nothing a full-worktree check misses.
 pub(crate) fn keeps_refs(argv: &[String]) -> bool {
     match argv.get(1).map(String::as_str) {
-        Some("status" | "diff" | "log" | "show" | "ls-files" | "rev-parse") => true,
+        Some("status" | "diff" | "log" | "show" | "ls-files" | "rev-parse" | "version") => true,
         Some("add") => !argv[2..].iter().take_while(|arg| *arg != "--").any(|arg| {
-            arg.starts_with("--for")
+            arg.starts_with("--f")
                 || arg
                     .strip_prefix('-')
                     .is_some_and(|flags| !flags.starts_with('-') && flags.contains('f'))
@@ -313,12 +313,23 @@ fn dynamic(word: &str) -> bool {
     word.contains(['$', '`'])
 }
 
-/// Peels git's global options off `argv` (`git …`). Returns the folder git runs in (`base` with
-/// every `-C` applied) and `git <subcommand> …`. The folder is `None` when an option can't be
-/// read, redirects the repository or hides the subcommand (an alias): the caller fails closed.
-pub fn peel_for_check(argv: &[String], base: Option<PathBuf>) -> (Option<PathBuf>, Vec<String>) {
+/// The Git command and the information available to check it before it runs.
+#[derive(Debug)]
+pub struct GitPreflightArgs {
+    /// The directory to inspect, absent when an option or wrapper changes what Git sees.
+    pub dir: Option<PathBuf>,
+    /// Git's argv with the global options removed.
+    pub argv: Vec<String>,
+    /// An option may have hidden or changed the meaning of the subcommand.
+    pub unparsed: bool,
+}
+
+/// Peels Git's global options, tracking the directory independently of whether the command
+/// could be parsed. Known options can make a write uncheckable without affecting a read.
+pub fn peel_for_check(argv: &[String], base: Option<PathBuf>) -> GitPreflightArgs {
     let mut dir = base;
     let mut readable = true;
+    let mut unparsed = false;
     let mut i = 1;
     while i < argv.len() {
         let arg = argv[i].as_str();
@@ -330,7 +341,8 @@ pub fn peel_for_check(argv: &[String], base: Option<PathBuf>) -> (Option<PathBuf
                 Some(d) if !dynamic(d) && !d.starts_with('~') => {
                     dir = dir.map(|b| join(&b, d));
                 }
-                _ => readable = false,
+                Some(_) => readable = false,
+                None => unparsed = true,
             }
             i += 2;
             continue;
@@ -342,6 +354,7 @@ pub fn peel_for_check(argv: &[String], base: Option<PathBuf>) -> (Option<PathBuf
             arg.strip_prefix("-c").filter(|r| !r.is_empty())
         };
         if arg.starts_with("-c") {
+            unparsed |= kv.is_none();
             // Only overrides the classifier already recognizes as safe can be left out of
             // the preflight command. Other overrides can change the repository or refspec.
             readable &= kv.is_some_and(|kv| {
@@ -355,26 +368,51 @@ pub fn peel_for_check(argv: &[String], base: Option<PathBuf>) -> (Option<PathBuf
             i += 1;
             continue;
         }
-        if !inert_global_option(arg) {
-            readable = false;
+        if matches!(arg, "--version" | "-v" | "--help" | "-h") {
+            let sub = if matches!(arg, "--version" | "-v") {
+                "version"
+            } else {
+                "help"
+            };
+            return GitPreflightArgs {
+                dir: dir.filter(|_| readable),
+                argv: vec!["git".to_owned(), sub.to_owned()],
+                unparsed,
+            };
         }
-        i += if matches!(
-            arg,
-            "--git-dir"
-                | "--work-tree"
-                | "--namespace"
-                | "--config-env"
-                | "--attr-source"
-                | "--super-prefix"
-        ) {
-            2
-        } else {
-            1
-        };
+        if inert_global_option(arg) {
+            i += 1;
+            continue;
+        }
+        readable = false;
+        if arg == "--bare" {
+            i += 1;
+            continue;
+        }
+        let (option, value) = arg
+            .split_once('=')
+            .map_or((arg, None), |(key, value)| (key, Some(value)));
+        match option {
+            "--git-dir" | "--work-tree" | "--namespace" | "--config-env" => {}
+            "--attr-source" | "--super-prefix" | "--exec-path" => unparsed = true,
+            _ => {
+                unparsed = true;
+                break;
+            }
+        }
+        if value.is_none() && option != "--exec-path" {
+            unparsed |= argv.get(i + 1).is_none();
+            i += 1;
+        }
+        i += 1;
     }
     let mut rest = vec!["git".to_owned()];
     rest.extend(argv.iter().skip(i).cloned());
-    (dir.filter(|_| readable), rest)
+    GitPreflightArgs {
+        dir: dir.filter(|_| readable && !unparsed),
+        argv: rest,
+        unparsed,
+    }
 }
 
 fn join(base: &Path, d: &str) -> PathBuf {
@@ -450,12 +488,13 @@ mod tests {
     #[test]
     fn peel_reads_only_options_that_keep_the_repository() {
         let base = Some(PathBuf::from("/home/dev/run"));
-        let (dir, argv) = peel_for_check(
+        let parsed = peel_for_check(
             &v("git -C app -c user.name=x --no-pager commit -m x"),
             base.clone(),
         );
-        assert_eq!(dir, Some(PathBuf::from("/home/dev/run/app")));
-        assert_eq!(argv, v("git commit -m x"));
+        assert_eq!(parsed.dir, Some(PathBuf::from("/home/dev/run/app")));
+        assert_eq!(parsed.argv, v("git commit -m x"));
+        assert!(!parsed.unparsed);
         for cmd in [
             "git --git-dir=/tmp/x commit -m x",
             "git --work-tree /tmp commit -m x",
@@ -465,7 +504,35 @@ mod tests {
             "git --bare commit",
             "git --namespace x push",
         ] {
-            assert_eq!(peel_for_check(&v(cmd), base.clone()).0, None, "{cmd}");
+            let parsed = peel_for_check(&v(cmd), base.clone());
+            assert_eq!(parsed.dir, None, "{cmd}");
+            assert!(!parsed.unparsed, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn directory_overrides_are_distinct_from_unparsed_commands() {
+        let parsed = peel_for_check(&v("git --git-dir=.git status"), None);
+        assert!(parsed.dir.is_none());
+        assert!(!parsed.unparsed);
+        assert_eq!(parsed.argv, v("git status"));
+
+        for command in [
+            "git --unknown add commit -m x",
+            "git --attr-source HEAD status",
+            "git --super-prefix dir/ status",
+            "git --exec-path=other status",
+        ] {
+            assert!(peel_for_check(&v(command), None).unparsed);
+        }
+        for (option, subcommand) in [
+            ("--version", "version"),
+            ("-v", "version"),
+            ("--help", "help"),
+        ] {
+            let parsed = peel_for_check(&v(&format!("git {option}")), None);
+            assert!(!parsed.unparsed);
+            assert_eq!(parsed.argv, v(&format!("git {subcommand}")));
         }
     }
 }

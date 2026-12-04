@@ -93,6 +93,8 @@ fn every_commit_form_asks_at_101() {
         "git notes copy one two",
         "bash -c -- 'git commit -m x'",
         "sh -c -e 'git commit -m x'",
+        "bash -c - 'git commit -m x'",
+        "sh -c - 'git commit -m x'",
         "env EXAMPLE=1 bash -c -- 'git commit -m x'",
         "env EXAMPLE=1 sh -c -e 'git commit -m x'",
         "git stash",
