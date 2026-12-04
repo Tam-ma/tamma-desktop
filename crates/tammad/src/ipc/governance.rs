@@ -182,6 +182,12 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "governance.environments.set" => Some("label environments"),
         // Finishing the tutorial turns automation on at the chosen level.
         "governance.tutorial.complete" => Some("finish the automation tutorial"),
+        // Which sites may receive a secret, and which asked for who the caller is: only the
+        // person sees or changes them (the list names hosts, so reading is Desktop's too).
+        "governance.hosts.list" => Some("see the sites approved for secrets"),
+        "governance.hosts.grant" => Some("approve a site for secrets"),
+        "governance.hosts.revoke" => Some("revoke a site approved for secrets"),
+        "governance.hosts.clear" => Some("clear a site from the warn or block list"),
         "task.respond" => Some("respond to approval tasks"),
         "orc.approve_start" => Some("approve workflow starts"),
         // Local only: the start proposal carries the project folder path and proposed commands.
@@ -370,6 +376,9 @@ fn submit_contains_governance_event(raw: Option<&Value>) -> bool {
             // made: a forged one would light up Git features for a folder without Git.
             || ty.starts_with("PROJECT.REGISTRATION.")
             || ty.starts_with("PROJECT.GIT.")
+            // Only the daemon records a site approved for secrets or put on a caller-info list.
+            || ty.starts_with("NET.HOST.")
+            || ty.starts_with("NET.CALLER_INFO.")
     })
 }
 
@@ -1674,6 +1683,80 @@ mod tests {
             err.message,
             "cannot verify caller identity to enroll a Tamma AI test seat"
         );
+    }
+
+    #[tokio::test]
+    async fn only_the_person_sees_or_changes_the_secret_scan_hosts() {
+        let dir = tempfile::Builder::new().prefix("gh").tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+        let store = tamma_store::Store::open(&root, Default::default()).unwrap();
+        let state = ServerState::new(
+            store,
+            root,
+            tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::from_secs(5),
+        );
+        let me = std::process::id();
+        let grant = json!({"project_id": "p", "kind": "secret", "host": "api.example.test"});
+        // Without the app's session (the CLI, an MCP bridge): refused.
+        let cli = Peer {
+            principal: tamma_core::PrincipalId::local_user("test"),
+            pid: Some(me),
+            consent_surface: false,
+            user_session: UserSessionKind::None,
+        };
+        for method in [
+            "governance.hosts.list",
+            "governance.hosts.grant",
+            "governance.hosts.revoke",
+            "governance.hosts.clear",
+        ] {
+            assert!(required_action(method, None).is_some(), "{method}");
+            enforce_if_required(&state, &cli, method, Some(&grant))
+                .await
+                .expect_err("only Tamma Desktop");
+        }
+        // An agent holding a Desktop session: refused too.
+        let _guard = state.agent_pids.register(me);
+        let agent = Peer {
+            user_session: UserSessionKind::DesktopCapability,
+            ..cli
+        };
+        for method in [
+            "governance.hosts.list",
+            "governance.hosts.grant",
+            "governance.hosts.revoke",
+            "governance.hosts.clear",
+        ] {
+            let err = enforce_if_required(&state, &agent, method, Some(&grant))
+                .await
+                .expect_err("an agent must not change approved hosts");
+            assert_eq!(
+                err.data.as_ref().and_then(|d| d["code"].as_str()),
+                Some(CODE_AGENT_FORBIDDEN),
+                "{method}"
+            );
+        }
+        // Nor forge the events through a raw submit.
+        for ty in ["NET.HOST.GRANTED", "NET.CALLER_INFO.CLEARED"] {
+            assert!(submit_contains_governance_event(Some(
+                &json!({"events": [{"type": ty}]})
+            )));
+        }
+        // And no remote device reaches them.
+        for method in [
+            "governance.hosts.list",
+            "governance.hosts.grant",
+            "governance.hosts.revoke",
+            "governance.hosts.clear",
+        ] {
+            assert!(
+                !tamma_saqr::allowlist::REMOTE_METHODS
+                    .iter()
+                    .any(|(m, _)| *m == method),
+                "{method}"
+            );
+        }
     }
 
     #[tokio::test]

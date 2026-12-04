@@ -41,6 +41,7 @@ pub mod intake;
 pub mod issue_sources;
 pub mod issues;
 pub mod lifecycle;
+pub mod net_hosts;
 pub mod open_points;
 pub mod orc;
 pub mod policy;

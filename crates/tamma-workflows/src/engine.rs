@@ -4389,6 +4389,9 @@ impl Workflows {
                 wf,
                 checkout.as_ref().map(|(_, r)| r.resolved_base_oid.as_str()),
             ),
+            // The project's approved hosts and caller-info lists, read on every check, and this
+            // computer's secret HMACs (the curl/wget secret scan).
+            net: self.net_hosts_for(&wf.project_id),
             shared_dep_roots,
             dep_bin_pins,
             ..Default::default()

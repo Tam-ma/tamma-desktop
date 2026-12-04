@@ -12,7 +12,7 @@ use crate::error::Result;
 
 /// The latest schema version. Each version has one ordered migration in [`open`]; a file
 /// stamped with a newer version is refused rather than misread.
-pub const SCHEMA_VERSION: i64 = 14;
+pub const SCHEMA_VERSION: i64 = 15;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -676,6 +676,14 @@ fn migrate_14(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     Ok(())
 }
 
+/// Schema 15: approved hosts and caller-info lists. Early secret-scan builds used version 14
+/// for these tables, so also ensure the commit-and-push tables from main's version 14 exist.
+fn migrate_15(tx: &rusqlite::Transaction<'_>, now: &str) -> Result<()> {
+    migrate_14(tx, now)?;
+    tx.execute_batch(crate::net_hosts::SCHEMA)?;
+    Ok(())
+}
+
 const MIGRATIONS: &[(i64, Migration)] = &[
     (1, migrate_1),
     (2, migrate_2),
@@ -691,6 +699,7 @@ const MIGRATIONS: &[(i64, Migration)] = &[
     (12, migrate_12),
     (13, migrate_13),
     (14, migrate_14),
+    (15, migrate_15),
 ];
 
 /// Opens (creating if needed) and migrates the database.
@@ -846,6 +855,69 @@ mod tests {
         }
         drop(conn);
         // Opening again changes nothing.
+        let conn = open(&path, "2026-12-03T00:00:00Z").unwrap();
+        assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn pre_merge_secret_scan_database_gains_the_commit_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflows.sqlite");
+        let conn = open(&path, "2026-12-01T00:00:00Z").unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER git_commit_push_runs_ended;
+             DROP TABLE git_commit_push_runs;
+             INSERT INTO approved_hosts (project_id, kind, host, granted_at, granted_by)
+             VALUES ('p', 'secret', 'api.example.test', 'now', 'local:dev');
+             UPDATE meta SET value = '14' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+        drop(conn);
+        let conn = open(&path, "2026-12-02T00:00:00Z").unwrap();
+        assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
+        conn.prepare("SELECT intent_id FROM git_commit_push_runs")
+            .unwrap();
+        let approved: i64 = conn
+            .query_row("SELECT COUNT(*) FROM approved_hosts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(approved, 1);
+    }
+
+    #[test]
+    fn schema_14_gains_the_secret_scan_host_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflows.sqlite");
+        let conn = open(&path, "2026-12-01T00:00:00Z").unwrap();
+        conn.execute_batch(
+            "DROP TABLE approved_hosts; DROP TABLE caller_info_hosts;
+             UPDATE meta SET value = '14' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+        drop(conn);
+        let conn = open(&path, "2026-12-02T00:00:00Z").unwrap();
+        assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
+        conn.execute(
+            "INSERT INTO approved_hosts (project_id, kind, host, granted_at, granted_by)
+             VALUES ('p', 'secret', 'api.example.test', 'now', 'local:dev')",
+            [],
+        )
+        .unwrap();
+        // Closed kinds and ports, and one active row per host.
+        for bad in [
+            "INSERT INTO approved_hosts (project_id, kind, host, granted_at, granted_by)
+             VALUES ('p', 'any', 'h.example.test', 'now', 'x')",
+            "INSERT INTO approved_hosts (project_id, kind, host, port, granted_at, granted_by)
+             VALUES ('p', 'secret', 'h.example.test', 0, 'now', 'x')",
+            "INSERT INTO approved_hosts (project_id, kind, host, granted_at, granted_by)
+             VALUES ('p', 'secret', 'api.example.test', 'now', 'x')",
+            "INSERT INTO caller_info_hosts (project_id, host, list, reason, added_at, updated_at)
+             VALUES ('p', 'h.example.test', 'allow', 'redirect', 'now', 'now')",
+            "INSERT INTO caller_info_hosts (project_id, host, list, reason, added_at, updated_at)
+             VALUES ('p', 'h.example.test', 'warn', 'other', 'now', 'now')",
+        ] {
+            assert!(conn.execute(bad, []).is_err(), "{bad}");
+        }
+        drop(conn);
         let conn = open(&path, "2026-12-03T00:00:00Z").unwrap();
         assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
     }

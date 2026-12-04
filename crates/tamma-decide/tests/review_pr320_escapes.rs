@@ -868,26 +868,21 @@ fn r3_5_double_dash_names_a_file() {
     runs(&run, &ctx, &[&format!("{MAKE_LINK} | cat -n")]);
 }
 
-/// R3-H6, then the owner's decision on it (fourth review): until the secret scan lands, a
-/// shell GET to a public host is raised to `shell.run` (85) by `network`, so it asks at 75 as
-/// on main. The WebFetch tool keeps `web.fetch` (30).
+/// A public shell GET uses the same level as WebFetch unless it sends flagged data.
 #[test]
-fn r3_6_public_curl_asks_until_the_secret_scan() {
+fn r3_6_public_curl_scans_for_secrets() {
     let run = Run::new();
-    for cmd in [
-        "curl -s https://example.com/",
-        "curl https://api.github.com/user?token=x",
+    for (cmd, want) in [
+        ("curl -s https://example.com/", ("web.fetch", 30)),
+        (
+            "curl https://api.github.com/user?token=x",
+            ("net.request.secret_in_url", 101),
+        ),
     ] {
         let cls = run.bash(cmd);
-        assert_eq!(
-            (cls.action_id.as_str(), cls.level),
-            ("web.fetch", 85),
-            "{cmd}"
-        );
+        assert_eq!((cls.action_id.as_str(), cls.level), want, "{cmd}");
         assert!(
-            cls.part_decisions
-                .iter()
-                .any(|p| p.raised_by.as_deref() == Some("network")),
+            cls.part_decisions.iter().all(|p| p.net.is_some()),
             "{cmd}: {:?}",
             cls.part_decisions
         );

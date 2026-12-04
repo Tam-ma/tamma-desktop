@@ -685,7 +685,7 @@ pub fn classify_host(raw_host: &str) -> (UrlHostClass, Option<IpAddr>, Option<Ip
 ///
 /// Returns `(scheme_lowercase, rest_after_scheme_and_slashes, has_standard_double_slash)`.
 /// Bare `host:port` targets (such as `localhost:8792/api`) return `(None, raw, true)`.
-fn strip_curl_scheme(raw: &str) -> (Option<String>, &str, bool) {
+pub(crate) fn strip_curl_scheme(raw: &str) -> (Option<String>, &str, bool) {
     let bytes = raw.as_bytes();
     if bytes.is_empty() || !bytes[0].is_ascii_alphabetic() {
         return (None, raw, true);
@@ -964,6 +964,13 @@ fn curl_long_opt_takes_arg(opt: &str) -> bool {
             | "--cookie-jar"
             | "--user"
             | "--proxy-user"
+            | "--delegation"
+            | "--pass"
+            | "--proxy-pass"
+            | "--tlsuser"
+            | "--tlspassword"
+            | "--proxy-tlsuser"
+            | "--proxy-tlspassword"
             | "--max-time"
             | "--connect-timeout"
             | "--retry"
@@ -1030,7 +1037,10 @@ pub fn curlrc_text_is_dangerous(text: &str) -> bool {
 
 /// Inspects a list of candidate rc file paths and returns `true` (fail closed) if any present
 /// file is unreadable, oversized, not a regular file, or satisfies `is_dangerous`.
-fn rc_paths_have_dangerous_directives(paths: &[PathBuf], is_dangerous: fn(&str) -> bool) -> bool {
+pub(crate) fn rc_paths_have_dangerous_directives(
+    paths: &[PathBuf],
+    is_dangerous: fn(&str) -> bool,
+) -> bool {
     for path in paths {
         match std::fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -1062,18 +1072,45 @@ pub fn curlrc_has_dangerous_directives(
     home_dir: Option<&Path>,
     xdg_config_home: Option<&Path>,
 ) -> bool {
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    rc_paths_have_dangerous_directives(
+        &curlrc_paths(home_dir, xdg_config_home),
+        curlrc_text_is_dangerous,
+    )
+}
+
+pub(crate) fn curlrc_paths(
+    home_dir: Option<&Path>,
+    xdg_config_home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(curl_home) = rc_env_path(home_dir, "CURL_HOME") {
+        paths.push(curl_home.join(".curlrc"));
+    }
     if let Some(xdg) = xdg_config_home {
-        candidates.push(xdg.join("curlrc"));
-        candidates.push(xdg.join(".curlrc"));
+        paths.extend([xdg.join("curlrc"), xdg.join(".curlrc")]);
     }
     if let Some(home) = home_dir {
-        candidates.push(home.join(".config").join("curlrc"));
-        candidates.push(home.join(".config").join(".curlrc"));
-        candidates.push(home.join(".curlrc"));
-        candidates.push(home.join("_curlrc"));
+        paths.extend([
+            home.join(".config/curlrc"),
+            home.join(".config/.curlrc"),
+            home.join(".curlrc"),
+            home.join("_curlrc"),
+        ]);
     }
-    rc_paths_have_dangerous_directives(&candidates, curlrc_text_is_dangerous)
+    paths
+}
+
+fn rc_env_path(home_dir: Option<&Path>, name: &str) -> Option<PathBuf> {
+    let home_dir = home_dir?;
+    let process_home =
+        PathBuf::from(std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?);
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    if canonical(home_dir) != canonical(&process_home) {
+        return None;
+    }
+    std::env::var_os(name)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 /// Returns `true` if a `.wgetrc` / `wgetrc` file's text contains any active (non-blank,
@@ -1087,41 +1124,40 @@ pub fn wgetrc_text_is_dangerous(text: &str) -> bool {
 
 /// System-wide GNU Wget startup config paths checked before user config files on Unix.
 #[cfg(unix)]
-const SYSTEM_WGETRC_PATHS: &[&str] = &[
+pub(crate) const SYSTEM_WGETRC_PATHS: &[&str] = &[
     "/etc/wgetrc",
     "/usr/local/etc/wgetrc",
     "/opt/homebrew/etc/wgetrc",
 ];
 
 #[cfg(not(unix))]
-const SYSTEM_WGETRC_PATHS: &[&str] = &[];
+pub(crate) const SYSTEM_WGETRC_PATHS: &[&str] = &[];
 
-fn wgetrc_has_dangerous_directives_with_system(
+pub(crate) fn wgetrc_paths(
     home_dir: Option<&Path>,
     xdg_config_home: Option<&Path>,
-    system_paths: &[&Path],
-) -> bool {
-    let mut candidates: Vec<PathBuf> = system_paths.iter().map(|p| p.to_path_buf()).collect();
+    system_paths: &[&str],
+) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = system_paths.iter().map(PathBuf::from).collect();
     if let Some(xdg) = xdg_config_home {
-        candidates.push(xdg.join("wgetrc"));
+        paths.push(xdg.join("wgetrc"));
     }
     if let Some(home) = home_dir {
-        candidates.push(home.join(".config").join("wgetrc"));
-        candidates.push(home.join(".wgetrc"));
+        paths.push(home.join(".config/wgetrc"));
+        paths.push(rc_env_path(home_dir, "WGETRC").unwrap_or_else(|| home.join(".wgetrc")));
     }
-    rc_paths_have_dangerous_directives(&candidates, wgetrc_text_is_dangerous)
+    paths
 }
 
-/// Checks wget's startup config locations (system-wide `/etc/wgetrc`, `/usr/local/etc/wgetrc`,
-/// `/opt/homebrew/etc/wgetrc` on Unix, plus `$XDG_CONFIG_HOME/wgetrc`, `$HOME/.config/wgetrc`,
-/// `$HOME/.wgetrc`). Fails closed (`true`) if any present file is unreadable, oversized, not a
-/// regular file, or contains any non-blank, non-comment directive.
+/// Checks both system and user Wget startup config locations for active directives.
 pub fn wgetrc_has_dangerous_directives(
     home_dir: Option<&Path>,
     xdg_config_home: Option<&Path>,
 ) -> bool {
-    let system: Vec<&Path> = SYSTEM_WGETRC_PATHS.iter().map(Path::new).collect();
-    wgetrc_has_dangerous_directives_with_system(home_dir, xdg_config_home, &system)
+    rc_paths_have_dangerous_directives(
+        &wgetrc_paths(home_dir, xdg_config_home, SYSTEM_WGETRC_PATHS),
+        wgetrc_text_is_dangerous,
+    )
 }
 
 /// Analyzes a `curl` argv (with `argv[0]` as `"curl"`) and optional command env prefix.
@@ -2046,16 +2082,14 @@ mod tests {
         // System-wide `wgetrc` paths (e.g. `/etc/wgetrc`) fail closed on any active directive.
         let sys_wgetrc = sys_etc.join("wgetrc");
         std::fs::write(&sys_wgetrc, "# default system wgetrc comments\n\n").unwrap();
-        assert!(!wgetrc_has_dangerous_directives_with_system(
-            Some(&home),
-            Some(&xdg),
-            &[sys_wgetrc.as_path()]
+        assert!(!rc_paths_have_dangerous_directives(
+            &wgetrc_paths(Some(&home), Some(&xdg), &[sys_wgetrc.to_str().unwrap()]),
+            wgetrc_text_is_dangerous,
         ));
         std::fs::write(&sys_wgetrc, "http_proxy = http://127.0.0.1:8080/\n").unwrap();
-        assert!(wgetrc_has_dangerous_directives_with_system(
-            Some(&home),
-            Some(&xdg),
-            &[sys_wgetrc.as_path()]
+        assert!(rc_paths_have_dangerous_directives(
+            &wgetrc_paths(Some(&home), Some(&xdg), &[sys_wgetrc.to_str().unwrap()]),
+            wgetrc_text_is_dangerous,
         ));
         #[cfg(unix)]
         assert!(SYSTEM_WGETRC_PATHS.contains(&"/etc/wgetrc"));

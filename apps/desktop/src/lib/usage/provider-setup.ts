@@ -147,8 +147,26 @@ function checkChanges(value: unknown): CheckChange[] {
   });
 }
 
+/** A host the card may offer to remember for the project (H6). */
+export interface NetGrantHost {
+  host: string;
+  port: number | null;
+}
+
+function netGrant(value: unknown): NetGrantHost[] {
+  return arr(value).flatMap((x) => {
+    const h = obj(x);
+    const host = s(h["host"]).trim().toLowerCase();
+    if (!host || host.length > 253 || !/^[a-z0-9.-]+$/.test(host)) return [];
+    const port = nOrNull(h["port"]);
+    return [{ host, port: port !== null && Number.isInteger(port) && port > 0 && port < 65536 ? port : null }];
+  });
+}
+
 export interface PendingApproval {
   hint?: { run: number; ask: number; refuse: number };
+  /** Hosts the person may approve for the project with "Allow and remember" (H6). */
+  netGrant?: NetGrantHost[];
   /** What the project check in this request runs that changed since it was pinned. */
   checkChanges?: CheckChange[];
   turnId: string;
@@ -169,6 +187,17 @@ export interface TurnStreamEvent {
   toolName?: string;
   toolSummary?: string;
   isError?: boolean;
+  /** `net_caller_info`: a site asked for caller info and went on a list (H6). */
+  netCallerInfo?: { list: "warn" | "block"; reason: string; sites: number };
+}
+
+/** H6: one caller-info card (no host: the event names none). */
+export interface CallerInfoNotice {
+  id: string;
+  projectId: string;
+  list: "warn" | "block";
+  reason: string;
+  sites: number;
 }
 
 export interface TurnPage {
@@ -281,6 +310,10 @@ export function normalizeTurnPage(raw: unknown): TurnPage {
           isError: b(ev["is_error"]),
         };
       }
+      if (type === "net_caller_info") {
+        const list = ev["list"] === "block" ? "block" : "warn";
+        return { seq: n(e["seq"]), type, text: null, netCallerInfo: { list, reason: s(ev["reason"]), sites: Math.max(1, n(ev["sites"])) } };
+      }
       return { seq: n(e["seq"]), type, text };
     }),
     approvals: arr(v["pending_approvals"]).flatMap((x) => {
@@ -294,7 +327,8 @@ export function normalizeTurnPage(raw: unknown): TurnPage {
       const detail = formatApprovalInput(req["input"]) || summary;
       const hint = approvalHint(p["hint"]);
       const changes = checkChanges(p["check_changes"]);
-      return [{ ...(hint ? { hint } : {}), ...(changes.length ? { checkChanges: changes } : {}), turnId, requestId, toolName, summary, detail, expiresAt: nOrNull(p["expires_at_ms"]) }];
+      const grant = netGrant(p["net_grant"]);
+      return [{ ...(hint ? { hint } : {}), ...(changes.length ? { checkChanges: changes } : {}), ...(grant.length ? { netGrant: grant } : {}), turnId, requestId, toolName, summary, detail, expiresAt: nOrNull(p["expires_at_ms"]) }];
     }),
   };
 }

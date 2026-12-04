@@ -96,6 +96,12 @@ pub(super) fn call(
         "governance.tutorial.status" => wf.governance_tutorial_status(),
         "governance.tutorial.levels" => wf.governance_tutorial_levels(),
         "governance.tutorial.complete" => wf.governance_tutorial_complete(raw, principal),
+        // The secret scan's approved hosts and caller-info lists (H6): Desktop only, never an
+        // agent, an MCP tool or a remote device.
+        "governance.hosts.list" => wf.governance_hosts_list(raw),
+        "governance.hosts.grant" => wf.governance_hosts_grant(raw, principal),
+        "governance.hosts.revoke" => wf.governance_hosts_revoke(raw, principal),
+        "governance.hosts.clear" => wf.governance_hosts_clear(raw, principal),
         "task.inbox" => wf.task_inbox(raw),
         "task.respond" => wf.task_respond(raw, principal),
         "schedule.create" => wf.schedule_create(raw, principal),

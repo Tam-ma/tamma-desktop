@@ -26,6 +26,7 @@
   import KeybindingsEditor from "../views/KeybindingsEditor.svelte";
   import DevicesSettingsPanel from "./DevicesSettingsPanel.svelte";
   import EnvironmentsPanel from "./EnvironmentsPanel.svelte";
+  import NetHostsPanel from "./NetHostsPanel.svelte";
   import CliInstallPanel from "./CliInstallPanel.svelte";
   import FastDecisionsPanel from "./FastDecisionsPanel.svelte";
   import ProjectsSection from "./ProjectsSection.svelte";
@@ -263,6 +264,8 @@
         </div>
       {:else if key === "agents/environments"}
         <EnvironmentsPanel />
+      {:else if key === "agents/net-hosts"}
+        <NetHostsPanel />
       {:else if key === "agents/prompts"}
         <PromptsPanel />
       {:else if key === "agents/messaging"}
