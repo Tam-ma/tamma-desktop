@@ -190,7 +190,7 @@ impl Default for MatchContext {
             state_root: None,
             cwd: None,
             home_dir: default_home_dir().map(canonicalize_if_exists),
-            xdg_config_home: None,
+            xdg_config_home: default_xdg_config_home().map(canonicalize_if_exists),
             test_commands: Vec::new(),
             preview_commands: Vec::new(),
             run_listeners: Vec::new(),
@@ -242,6 +242,9 @@ impl MatchContext {
 
     pub fn with_home_dir(mut self, home: impl Into<PathBuf>) -> Self {
         self.home_dir = Some(canonicalize_if_exists(home.into()));
+        // Clear inherited ambient `XDG_CONFIG_HOME` when callers pin an explicit home directory
+        // (call `with_xdg_config_home` afterwards to set a custom XDG config dir).
+        self.xdg_config_home = None;
         self
     }
 
@@ -411,6 +414,12 @@ impl MatchContext {
 fn default_home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+fn default_xdg_config_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
 }
 
@@ -11112,14 +11121,18 @@ fn classify_bash_segment(
         }
         if cmd0 == "wget"
             && !ha.wget_no_config
-            && super::local_hosts::wgetrc_has_dangerous_directives(eff_ctx.home_dir.as_deref())
+            && super::local_hosts::wgetrc_has_dangerous_directives(
+                eff_ctx.home_dir.as_deref(),
+                eff_ctx.xdg_config_home.as_deref(),
+            )
         {
             ha.unclassifiable = true;
         }
         if !eff_ctx.resolved_hosts.is_empty() {
             for u in &mut ha.urls {
                 if u.literal_ip.is_none() && !u.host.is_empty() {
-                    if let Some(ips) = eff_ctx.resolved_hosts.get(&u.host) {
+                    let lookup_host = u.host.trim_end_matches('.');
+                    if let Some(ips) = eff_ctx.resolved_hosts.get(lookup_host) {
                         let resolved = super::local_hosts::classify_resolved_ips(ips);
                         u.host_class = u.host_class.stricter(resolved);
                         if u.host_class != super::local_hosts::UrlHostClass::Loopback {
