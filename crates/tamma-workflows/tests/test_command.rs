@@ -580,6 +580,7 @@ fn a_test_command_tamma_proposes_only_fills_in_the_card_for_the_person() {
         }],
         provider_instance_id: Some("tamma-chat".into()),
         output_tokens: 5,
+        model: None,
     });
     let r = wf
         .orc_chat(

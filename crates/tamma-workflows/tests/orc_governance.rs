@@ -469,6 +469,7 @@ fn a_start_input_key_tamma_cannot_take_is_refused_by_name_not_dropped() {
         ],
         provider_instance_id: Some("scripted".into()),
         output_tokens: 5,
+        model: None,
     });
     let r = wf
         .orc_chat(
@@ -535,6 +536,7 @@ fn a_proposed_test_command_in_input_is_kept_as_a_suggestion_for_the_person() {
         }],
         provider_instance_id: Some("scripted".into()),
         output_tokens: 5,
+        model: None,
     });
     let r = wf
         .orc_chat(
