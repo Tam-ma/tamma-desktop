@@ -379,7 +379,7 @@ impl RcPaths {
     pub fn for_home(home: Option<&Path>, xdg_config_home: Option<&Path>) -> Self {
         let mut me = Self::default();
         if let Some(dir) = xdg_config_home {
-            me.curlrc.push(dir.join(".curlrc"));
+            me.curlrc.extend([dir.join("curlrc"), dir.join(".curlrc")]);
             me.wgetrc.push(dir.join("wgetrc"));
         }
         let Some(home) = home else {
@@ -399,7 +399,12 @@ impl RcPaths {
         if let Some(dir) = env("CURL_HOME") {
             me.curlrc.push(dir.join(".curlrc"));
         }
-        me.curlrc.push(home.join(".curlrc"));
+        me.curlrc.extend([
+            home.join(".config/curlrc"),
+            home.join(".config/.curlrc"),
+            home.join(".curlrc"),
+        ]);
+        me.wgetrc.push(home.join(".config/wgetrc"));
         me.curlrc.push(home.join("_curlrc"));
         match env("WGETRC") {
             Some(f) => me.wgetrc.push(f),
@@ -630,7 +635,12 @@ impl Scanner<'_> {
     fn curl(&mut self, args: &[String], rc: &RcPaths) {
         // `-q`/`--disable` only works as the very first option.
         let skip_rc = matches!(args.first().map(String::as_str), Some("-q" | "--disable"));
-        if !skip_rc && rc.curlrc.iter().any(|p| present(p)) {
+        if !skip_rc
+            && crate::matrix::local_hosts::rc_paths_have_dangerous_directives(
+                &rc.curlrc,
+                crate::matrix::local_hosts::curlrc_text_is_dangerous,
+            )
+        {
             self.ride("curlrc");
         }
         let mut i = 0;
@@ -857,7 +867,12 @@ impl Scanner<'_> {
 
     fn wget(&mut self, args: &[String], rc: &RcPaths) {
         let no_config = args.iter().any(|a| a == "--no-config");
-        if !no_config && rc.wgetrc.iter().any(|p| present(p)) {
+        if !no_config
+            && crate::matrix::local_hosts::rc_paths_have_dangerous_directives(
+                &rc.wgetrc,
+                crate::matrix::local_hosts::wgetrc_text_is_dangerous,
+            )
+        {
             self.ride("wgetrc");
         }
         // wget reads `~/.netrc` by itself.

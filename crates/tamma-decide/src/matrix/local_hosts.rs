@@ -964,6 +964,7 @@ fn curl_long_opt_takes_arg(opt: &str) -> bool {
             | "--cookie-jar"
             | "--user"
             | "--proxy-user"
+            | "--delegation"
             | "--max-time"
             | "--connect-timeout"
             | "--retry"
@@ -1030,7 +1031,10 @@ pub fn curlrc_text_is_dangerous(text: &str) -> bool {
 
 /// Inspects a list of candidate rc file paths and returns `true` (fail closed) if any present
 /// file is unreadable, oversized, not a regular file, or satisfies `is_dangerous`.
-fn rc_paths_have_dangerous_directives(paths: &[PathBuf], is_dangerous: fn(&str) -> bool) -> bool {
+pub(crate) fn rc_paths_have_dangerous_directives(
+    paths: &[PathBuf],
+    is_dangerous: fn(&str) -> bool,
+) -> bool {
     for path in paths {
         match std::fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,

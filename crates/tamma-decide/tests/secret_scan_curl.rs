@@ -310,10 +310,12 @@ fn each_ride_along_credential_counts_as_secret_bearing() {
             },
             ..NetPolicy::default()
         };
+        // A config file can change the destination even for a known or approved URL.
+        let ceiling = if code == "config_file" { 90 } else { 85 };
         let cls = run.bash_with(approved, &cmd);
-        assert!(cls.level <= 85, "{cmd}: {}", cls.level);
+        assert!(cls.level <= ceiling, "{cmd}: {}", cls.level);
         let cls = run.bash(&format!("curl -s {opts} https://api.github.com/"));
-        assert!(cls.level <= 85, "{opts}: {}", cls.level);
+        assert!(cls.level <= ceiling, "{opts}: {}", cls.level);
     }
 }
 
