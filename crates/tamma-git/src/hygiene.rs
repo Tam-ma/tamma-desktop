@@ -633,7 +633,16 @@ fn parse_raw(out: &[u8], into: &mut Vec<ChangedPath>) -> Result<()> {
 /// What `git commit` would record now: the index against `HEAD` (or against nothing before the
 /// first commit). Names, modes and blob ids only; no file is opened.
 pub fn staged(git: &Git, repo: &Path) -> Result<ChangeSet> {
-    let out = cmd(git, repo)
+    staged_in(git, repo, None)
+}
+
+/// [`staged`] for another index file (`None`: the checkout's own).
+pub fn staged_in(git: &Git, repo: &Path, index: Option<&Path>) -> Result<ChangeSet> {
+    let mut c = cmd(git, repo);
+    if let Some(index) = index {
+        c = c.index_file(index);
+    }
+    let out = c
         .args([
             "diff",
             "--cached",
@@ -661,14 +670,34 @@ pub fn committed(git: &Git, repo: &Path, from: Option<&str>, to: &str) -> Result
         "--no-abbrev",
         "--no-commit-id",
     ]);
-    c = match from {
-        Some(from) => c.args(["--end-of-options", from, to]),
-        None => c.args(["--root", "--end-of-options", to]),
+    // Without `from`, against the empty tree: `--root` alone would compare a merge commit
+    // with nothing, and a tree with nothing to compare it to.
+    let empty;
+    let from = match from {
+        Some(from) => from,
+        None => {
+            empty = empty_tree(git, repo)?;
+            empty.as_str()
+        }
     };
+    c = c.args(["--end-of-options", from, to]);
     let out = c.run()?;
     let mut entries = Vec::new();
     parse_raw(&out.stdout, &mut entries)?;
     Ok(ChangeSet { entries })
+}
+
+/// The empty tree's id in this repository's hash.
+fn empty_tree(git: &Git, repo: &Path) -> Result<String> {
+    let oid = cmd(git, repo)
+        .args(["hash-object", "-t", "tree", "--stdin"])
+        .stdin(Vec::new())
+        .run()?
+        .text();
+    if !is_oid(&oid) {
+        return Err(GitError::Conflict("unexpected git output".into()));
+    }
+    Ok(oid)
 }
 
 /// The commits in `from..to` (everything reachable from `to` when `from` is `None`), newest
@@ -803,25 +832,11 @@ impl PushTarget {
     }
 }
 
-/// The current branch, its remote (`branch.<name>.remote`, else `origin`, and only a remote
-/// `git remote` lists), that remote's one push URL and the branch of the same name there. The
-/// push URL itself is asked which branch is its default and what it holds now (`ls-remote`):
-/// no local tracking ref is trusted, since anything in the checkout can write one, and a fetch
-/// URL may be another repository. A detached `HEAD`, an unknown remote, a remote with more than
-/// one push URL, a `<helper>::` URL or a remote that can't be reached fails.
-pub fn push_target(git: &Git, repo: &Path, empty_hooks: &Path) -> Result<PushTarget> {
-    let branch = current_branch(git, repo)?;
-    let remote = config_get(git, repo, &format!("branch.{branch}.remote"))?
-        .unwrap_or_else(|| "origin".into());
-    if !safe_remote(&remote) {
-        return Err(GitError::Conflict("the branch has no remote".into()));
-    }
-    let remotes = cmd(git, repo).args(["remote"]).run()?.text();
-    if !remotes.lines().any(|r| r.trim() == remote) {
-        return Err(GitError::NotFound("a remote to push to".into()));
-    }
+/// `remote`'s one push URL (`get-url --push --all`). None, more than one, a `<helper>::`
+/// URL (a program) or one that starts with a dash fails.
+pub fn push_url(git: &Git, repo: &Path, remote: &str) -> Result<String> {
     let urls = cmd(git, repo)
-        .args(["remote", "get-url", "--push", "--all", "--", &remote])
+        .args(["remote", "get-url", "--push", "--all", "--", remote])
         .run()?
         .text();
     let urls: Vec<&str> = urls
@@ -860,6 +875,27 @@ pub fn push_target(git: &Git, repo: &Path, empty_hooks: &Path) -> Result<PushTar
             "a git:// push URL would start a proxy program".into(),
         ));
     }
+    Ok(url)
+}
+
+/// The current branch, its remote (`branch.<name>.remote`, else `origin`, and only a remote
+/// `git remote` lists), that remote's one push URL and the branch of the same name there. The
+/// push URL itself is asked which branch is its default and what it holds now (`ls-remote`):
+/// no local tracking ref is trusted, since anything in the checkout can write one, and a fetch
+/// URL may be another repository. A detached `HEAD`, an unknown remote, a remote with more than
+/// one push URL, a `<helper>::` URL or a remote that can't be reached fails.
+pub fn push_target(git: &Git, repo: &Path, empty_hooks: &Path) -> Result<PushTarget> {
+    let branch = current_branch(git, repo)?;
+    let remote = config_get(git, repo, &format!("branch.{branch}.remote"))?
+        .unwrap_or_else(|| "origin".into());
+    if !safe_remote(&remote) {
+        return Err(GitError::Conflict("the branch has no remote".into()));
+    }
+    let remotes = cmd(git, repo).args(["remote"]).run()?.text();
+    if !remotes.lines().any(|r| r.trim() == remote) {
+        return Err(GitError::NotFound("a remote to push to".into()));
+    }
+    let url = push_url(git, repo, &remote)?;
     // As `push.default=simple`: always the branch of the same name. A branch started from
     // `origin/main` tracks `main`, and following that would push a feature onto `main`.
     let dest = format!("refs/heads/{branch}");
@@ -1081,8 +1117,23 @@ pub fn commit_index(
     message: &str,
     hooks: Hooks<'_>,
 ) -> Result<Ran<String>> {
-    let mut c =
-        with_hooks(git, repo, hooks, HookEnv::Commit).args(["commit", "-q", "--cleanup=strip"]);
+    commit_index_as(git, repo, message, hooks, false)
+}
+
+/// [`commit_index`], as Tamma's fixed checkpoint identity when `checkpoint_identity` is set
+/// (a commit Tamma makes on its own, such as a delegated thread's merge back).
+pub fn commit_index_as(
+    git: &Git,
+    repo: &Path,
+    message: &str,
+    hooks: Hooks<'_>,
+    checkpoint_identity: bool,
+) -> Result<Ran<String>> {
+    let mut c = with_hooks(git, repo, hooks, HookEnv::Commit);
+    if checkpoint_identity {
+        c = c.checkpoint_identity();
+    }
+    let mut c = c.args(["commit", "-q", "--cleanup=strip"]);
     if matches!(hooks, Hooks::Off { .. }) {
         c = c.arg("--no-verify");
     }
@@ -1293,4 +1344,98 @@ mod transport_tests {
         }
         assert!(cmd.ends_with(" upload-pack"));
     }
+}
+
+// ---- The same guard where Tamma itself commits, merges or pushes. ----
+
+/// The stable code of a commit, merge or push the guard stopped.
+pub const BLOCKED_SECRET_CODE: &str = "REPO.BLOCKED_SECRET";
+
+/// Where the guard ran when it stopped something: the contract's step and the counts. Never a
+/// name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Blocked {
+    /// `hygiene-check` (a commit or a merge) or `push`.
+    pub step_id: &'static str,
+    pub counts: Counts,
+}
+
+impl Blocked {
+    /// What a stopped site records: the code, the step, `blocked-secret` and the counts, in the
+    /// contract's words.
+    pub fn data(&self) -> serde_json::Value {
+        serde_json::json!({
+            "code": BLOCKED_SECRET_CODE,
+            "step_id": self.step_id,
+            "outcome": "blocked-secret",
+            "counts": self.counts,
+        })
+    }
+}
+
+/// What a guarded site is about to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Guarded {
+    /// Record a commit (a commit, `commit-tree`, or a merge that makes one).
+    Commit,
+    /// Send commits to a remote.
+    Push,
+}
+
+/// The shared check where Tamma commits, merges or pushes `set`: a secret it adds or changes
+/// fails with [`GitError::SecretBlocked`] (deletions never count). Otherwise the counts.
+pub fn guard(set: &ChangeSet, what: Guarded) -> Result<Report> {
+    let (report, _) = set.check(CheckOutcome::SecretStaged);
+    if report.counts.secret > 0 {
+        return Err(GitError::SecretBlocked(Blocked {
+            step_id: match what {
+                Guarded::Commit => "hygiene-check",
+                Guarded::Push => "push",
+            },
+            counts: report.counts,
+        }));
+    }
+    Ok(report)
+}
+
+/// What `git add -A` and a commit would record, by name only and before anything is staged:
+/// what is staged now, tracked files changed in the checkout, and untracked files that aren't
+/// ignored. No file is opened or hashed. Deletions are left out (they never count).
+pub fn pending(git: &Git, repo: &Path) -> Result<ChangeSet> {
+    let mut set = staged(git, repo)?;
+    set.entries.retain(|e| !e.deleted);
+    let mut names = Vec::new();
+    for args in [
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--diff-filter=d",
+            "--no-ext-diff",
+        ][..],
+        &["ls-files", "-z", "--others", "--exclude-standard"][..],
+    ] {
+        let out = cmd(git, repo).args(args).run()?;
+        names.extend(
+            split_nul(&out.stdout)
+                .filter(|n| !n.is_empty())
+                .map(|n| String::from_utf8_lossy(n).into_owned()),
+        );
+    }
+    set.entries
+        .extend(names.into_iter().map(|path| ChangedPath {
+            path,
+            mode: String::new(),
+            blob: String::new(),
+            deleted: false,
+        }));
+    Ok(set)
+}
+
+/// The paths every commit in `from..to` adds or changes, commit by commit: a secret committed
+/// and deleted again still counts. More than [`MAX_PUSH_COMMITS`] commits fails.
+pub fn range_changes(git: &Git, repo: &Path, from: Option<&str>, to: &str) -> Result<ChangeSet> {
+    let commits = commits_between(git, repo, from, to)?;
+    changes_of(git, repo, &commits)
 }
