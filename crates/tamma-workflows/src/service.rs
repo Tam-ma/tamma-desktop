@@ -319,6 +319,15 @@ pub struct Workflows {
     /// Debug and coding runs whose server-side cancel is being sent right now → "asked again
     /// meanwhile" (see `requirements_cancels_in_flight`).
     pub(crate) devrun_cancels_in_flight: Mutex<HashMap<String, bool>>,
+    /// Workflows currently executing `workflow.cancel` teardown (stopping local turns, cancelling
+    /// cloud runs, and removing temp/worktree state). Replayed cancels check this so they never
+    /// delete a run's temp dir while the first cancel is still stopping local turns.
+    pub(crate) workflow_cancels_in_flight: Mutex<std::collections::HashSet<String>>,
+    /// Deferred run cleanups keyed by an active driver id (`driving` key): `(workflow_id, full_cancel)`.
+    /// When a cancel cannot clean up yet because a local driver/turn is still exiting, that driver
+    /// runs the full `cancel_cleanup` (design snapshot, temp, and worktree removal) — or temp-only
+    /// cleanup when `full_cancel == false` — immediately upon releasing its slot.
+    pub(crate) deferred_cleanups: Mutex<HashMap<String, Vec<(String, bool)>>>,
 }
 
 impl std::fmt::Debug for Workflows {
@@ -337,7 +346,7 @@ impl Workflows {
         let now = rfc3339_ms(cfg.clock.now_ms());
         let conn = crate::db::open(&cfg.dir.join("workflows.sqlite"), &now)?;
         crate::orc::begin_boot(&conn)?;
-        Ok(Workflows {
+        let svc = Workflows {
             conn: Mutex::new(conn),
             sink,
             flush_lock: Mutex::new(()),
@@ -370,7 +379,11 @@ impl Workflows {
             dev_brain: Mutex::new(Vec::new()),
             local_device: Mutex::new(None),
             devrun_cancels_in_flight: Mutex::new(HashMap::new()),
-        })
+            workflow_cancels_in_flight: Mutex::new(std::collections::HashSet::new()),
+            deferred_cleanups: Mutex::new(HashMap::new()),
+        };
+        svc.reconcile_terminal_temp_dirs();
+        Ok(svc)
     }
 
     /// Installs how to read this computer's device id, recorded with answers given here.

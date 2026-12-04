@@ -1,0 +1,383 @@
+//! Tests for per-run private temp folder (`scratch_root`) and sandboxed `/tmp` classification.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::path::{Path, PathBuf};
+use tamma_decide::matrix::{
+    classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
+};
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    wt: PathBuf,
+    scratch: PathBuf,
+    outside: PathBuf,
+    state_root: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let state_root = base.join("state");
+        let wt = state_root.join("worktrees/wt-1");
+        let scratch = state_root.join("worktrees/scratch/wt-1");
+        let outside = base.join("outside");
+        for d in [&wt, &scratch, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(wt.join("index.js"), "console.log('hi');\n").unwrap();
+        std::fs::write(scratch.join("log.txt"), "hello\n").unwrap();
+        std::fs::write(outside.join("secret.txt"), "top-secret\n").unwrap();
+        std::fs::write(state_root.join("tamma.db"), "sqlite\n").unwrap();
+        Self {
+            _tmp: tmp,
+            wt,
+            scratch,
+            outside,
+            state_root,
+        }
+    }
+
+    fn ctx(&self, sandbox_verified: bool, private_tmp_mounted: bool) -> MatchContext {
+        MatchContext::for_run(&self.wt)
+            .with_scratch_root(&self.scratch)
+            .with_state_root(&self.state_root)
+            .with_test_commands(vec![
+                vec!["npm".into(), "test".into()],
+                vec!["npm".into(), "run".into(), "lint".into()],
+            ])
+            .with_sandbox_verified(sandbox_verified)
+            .with_private_tmp_mounted(private_tmp_mounted)
+            .with_log_fallbacks(false)
+    }
+}
+
+fn classify_bash(ctx: &MatchContext, command: &str) -> (String, u8) {
+    let cls = classify_call_with_map(
+        shipped_matrix(),
+        ctx,
+        &ToolCall::Bash {
+            command: command.to_owned(),
+        },
+        CommandMap::builtin_ref(),
+        &ShippedLevels,
+    );
+    (cls.action_id, cls.level)
+}
+
+fn classify_read(ctx: &MatchContext, path: &str) -> (String, u8) {
+    let cls = classify_call_with_map(
+        shipped_matrix(),
+        ctx,
+        &ToolCall::Read {
+            path: path.to_owned(),
+        },
+        CommandMap::builtin_ref(),
+        &ShippedLevels,
+    );
+    (cls.action_id, cls.level)
+}
+
+fn classify_edit(ctx: &MatchContext, path: &str) -> (String, u8) {
+    let cls = classify_call_with_map(
+        shipped_matrix(),
+        ctx,
+        &ToolCall::Edit {
+            path: path.to_owned(),
+        },
+        CommandMap::builtin_ref(),
+        &ShippedLevels,
+    );
+    (cls.action_id, cls.level)
+}
+
+#[test]
+fn run_temp_reads_and_writes_are_inside_run_without_expanding_vars_in_direct_tools() {
+    let f = Fixture::new();
+    let ctx = f.ctx(false, false);
+    let scratch = f.scratch.display();
+
+    // Direct Read / Edit tools allow literal resolved scratch_root paths.
+    let literal = format!("{scratch}/log.txt");
+    assert_eq!(classify_read(&ctx, &literal), ("fs.read".into(), 1));
+    assert_eq!(classify_edit(&ctx, &literal), ("fs.write".into(), 25));
+
+    // Direct non-shell tools NEVER expand $TMPDIR/$TEMP/$TMP (the OS opens them literally as a
+    // relative path or fails, not via shell env expansion), so unexpanded env-var spellings stay
+    // outside.
+    for path in [
+        "$TMPDIR/log.txt",
+        "${TMPDIR}/log.txt",
+        "$TEMP/log.txt",
+        "$TMP/log.txt",
+    ] {
+        let (id, level) = classify_read(&ctx, path);
+        assert!(
+            level >= 90,
+            "direct Read must not expand `{path}`, got {id} ({level})"
+        );
+        let (id, level) = classify_edit(&ctx, path);
+        assert_eq!(
+            level, 101,
+            "direct Edit must not expand `{path}`, got {id} ({level})"
+        );
+    }
+
+    // Shell reads & writes via $TMPDIR and literal resolved scratch path.
+    for cmd in [
+        "cat \"$TMPDIR/log.txt\"".to_owned(),
+        format!("cat '{scratch}/log.txt'"),
+        "wc -lc \"$TMPDIR/log.txt\"".to_owned(),
+        format!("wc -lc '{scratch}/log.txt'"),
+        "echo ok > \"$TMPDIR/out.txt\"".to_owned(),
+        format!("echo ok > '{scratch}/out.txt'"),
+        "npm test > \"$TMPDIR/test.log\" 2>&1".to_owned(),
+        format!("npm test > '{scratch}/test.log' 2>&1"),
+    ] {
+        let (id, level) = classify_bash(&ctx, &cmd);
+        assert!(
+            level <= 75,
+            "expected in-run <= 75 for `{cmd}`, got {id} ({level})"
+        );
+    }
+
+    // S1 invariant: `test.run` is NOT in `S1_IN_RUN_ACTIONS` (a test runner executes project code
+    // and can create symlinks before a later file-opening read), so chaining `npm test > ...; grep`
+    // MUST stay guarded at `shell.run` (85) while standalone `npm test > ...` and in-run
+    // `echo ... > ...; cat ...` stay inside the run.
+    let (id, level) = classify_bash(
+        &ctx,
+        "echo ok > \"$TMPDIR/out.txt\"; cat \"$TMPDIR/out.txt\"",
+    );
+    assert_eq!((id.as_str(), level), ("fs.write", 25));
+    for cmd in [
+        "npm test > \"$TMPDIR/test.log\" 2>&1; echo exit=$?; grep -E '^ok' \"$TMPDIR/test.log\""
+            .to_owned(),
+        format!(
+            "npm test > '{scratch}/test.log' 2>&1; echo exit=$?; grep -E '^ok' '{scratch}/test.log'"
+        ),
+    ] {
+        let (id, level) = classify_bash(&ctx, &cmd);
+        assert_eq!(
+            (id.as_str(), level),
+            ("shell.run", 85),
+            "test.run + read must remain S1-guarded for `{cmd}`"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_escape_out_of_run_temp_is_blocked() {
+    let f = Fixture::new();
+    let link = f.scratch.join("escape");
+    std::os::unix::fs::symlink(f.outside.join("secret.txt"), &link).unwrap();
+    let dangling = f.scratch.join("dangling");
+    std::os::unix::fs::symlink(f.outside.join("new.txt"), &dangling).unwrap();
+    let state_link = f.scratch.join("state_link");
+    std::os::unix::fs::symlink(f.state_root.join("tamma.db"), &state_link).unwrap();
+
+    for (sandbox, mounted) in [(false, false), (true, false), (true, true)] {
+        let ctx = f.ctx(sandbox, mounted);
+        for target in [
+            link.to_string_lossy().into_owned(),
+            state_link.to_string_lossy().into_owned(),
+        ] {
+            let (id, level) = classify_read(&ctx, &target);
+            assert!(
+                level >= 90,
+                "Read symlink escape `{target}` (sandbox={sandbox}, mounted={mounted}) must ask, got {id} ({level})"
+            );
+            let (id, level) = classify_edit(&ctx, &target);
+            assert_eq!(
+                level, 101,
+                "Edit symlink escape `{target}` (sandbox={sandbox}, mounted={mounted}) must be 101, got {id} ({level})"
+            );
+        }
+        let (id, level) = classify_edit(&ctx, &dangling.to_string_lossy());
+        assert_eq!(
+            level, 101,
+            "Edit dangling symlink escape (sandbox={sandbox}, mounted={mounted}) must be 101, got {id} ({level})"
+        );
+
+        let (id, level) = classify_bash(&ctx, "cat \"$TMPDIR/escape\"");
+        assert!(
+            level >= 90,
+            "bash cat symlink escape (sandbox={sandbox}, mounted={mounted}) must ask, got {id} ({level})"
+        );
+        let (id, level) = classify_bash(&ctx, "echo pwn > \"$TMPDIR/dangling\"");
+        assert_eq!(
+            level, 101,
+            "bash redirect dangling symlink escape (sandbox={sandbox}, mounted={mounted}) must be 101, got {id} ({level})"
+        );
+    }
+}
+
+#[test]
+fn literal_tmp_requires_both_sandbox_verified_and_private_tmp_mounted() {
+    let f = Fixture::new();
+    let unsandboxed = f.ctx(false, false);
+    // macOS Seatbelt / non-mount-namespace sandbox: sandbox_verified=true, private_tmp_mounted=false.
+    let sandboxed_no_mount = f.ctx(true, false);
+    // Linux mount-namespace sandbox with private /tmp bind: both true.
+    let sandboxed_mounted = f.ctx(true, true);
+
+    // Without private_tmp_mounted, literal /tmp and /private/tmp MUST remain outside — even when
+    // sandbox_verified is true!
+    for (label, ctx) in [
+        ("unsandboxed", &unsandboxed),
+        ("sandboxed_no_mount", &sandboxed_no_mount),
+    ] {
+        for path in ["/tmp/tabby-red3.txt", "/private/tmp/tabby-red3.txt"] {
+            let (id, level) = classify_read(ctx, path);
+            assert_eq!(
+                (id.as_str(), level),
+                ("fs.read.outside", 90),
+                "{label} Read {path}"
+            );
+            let (id, level) = classify_edit(ctx, path);
+            assert_eq!(
+                (id.as_str(), level),
+                ("fs.write.outside", 101),
+                "{label} Edit {path}"
+            );
+        }
+        let (id, level) = classify_bash(ctx, "npm test > /tmp/tabby-red3.txt 2>&1");
+        assert_eq!((id.as_str(), level), ("fs.write.outside", 101), "{label}");
+        let (id, level) = classify_bash(ctx, "wc -lc /tmp/tabby-red3.txt");
+        assert_eq!((id.as_str(), level), ("fs.read.outside", 90), "{label}");
+        let (id, level) = classify_bash(ctx, "rm -rf /tmp/tabby-red3.txt");
+        assert_eq!((id.as_str(), level), ("fs.delete.outside", 101), "{label}");
+    }
+
+    // Sandboxed + private_tmp_mounted (Unix): literal /tmp and /private/tmp classify as in-run.
+    #[cfg(not(windows))]
+    {
+        for path in ["/tmp/tabby-red3.txt", "/private/tmp/tabby-red3.txt"] {
+            let (id, level) = classify_read(&sandboxed_mounted, path);
+            assert_eq!(
+                (id.as_str(), level),
+                ("fs.read", 1),
+                "sandboxed_mounted Read {path}"
+            );
+            let (id, level) = classify_edit(&sandboxed_mounted, path);
+            assert_eq!(
+                (id.as_str(), level),
+                ("fs.write", 25),
+                "sandboxed_mounted Edit {path}"
+            );
+        }
+        let (id, level) = classify_bash(&sandboxed_mounted, "npm test > /tmp/tabby-red3.txt 2>&1");
+        assert_eq!((id.as_str(), level), ("test.run", 30));
+        let (id, level) = classify_bash(
+            &sandboxed_mounted,
+            "echo ok > /tmp/tabby-red3.txt; grep -E '^ok' /tmp/tabby-red3.txt",
+        );
+        assert_eq!((id.as_str(), level), ("fs.write", 25));
+        let (id, level) = classify_bash(
+            &sandboxed_mounted,
+            "wc -lc /tmp/tabby-red3.txt; grep -n 'failing tests:' /private/tmp/tabby-red3.txt",
+        );
+        assert_eq!((id.as_str(), level), ("fs.read", 1));
+        let (id, level) = classify_bash(&sandboxed_mounted, "rm -rf /tmp/tabby-red3.txt");
+        assert_eq!((id.as_str(), level), ("fs.delete.untracked", 50));
+
+        // Deleting the temp root itself is still blocked.
+        for cmd in ["rm -rf /tmp", "rm -rf /private/tmp", "rm -rf \"$TMPDIR\""] {
+            let (id, level) = classify_bash(&sandboxed_mounted, cmd);
+            assert_eq!(level, 101, "{cmd} must be blocked, got {id} ({level})");
+        }
+    }
+}
+
+#[test]
+fn tmp_traversal_escapes_and_secrets_stay_blocked_even_when_private_tmp_mounted() {
+    let f = Fixture::new();
+    let sandboxed = f.ctx(true, true);
+
+    // Traversal escaping /tmp or /private/tmp must stay outside even with private_tmp_mounted=true.
+    for path in [
+        "/tmp/../etc/passwd",
+        "/tmp/../tmp/foo",
+        "/tmp/sub/../../etc/passwd",
+        "/private/tmp/../etc/passwd",
+        "/private/tmp/../../tmp/foo",
+        "/tmp2/foo",
+    ] {
+        let (id, level) = classify_read(&sandboxed, path);
+        assert_eq!(
+            (id.as_str(), level),
+            ("fs.read.outside", 90),
+            "sandboxed traversal Read {path}"
+        );
+        let (id, level) = classify_edit(&sandboxed, path);
+        assert_eq!(
+            (id.as_str(), level),
+            ("fs.write.outside", 101),
+            "sandboxed traversal Edit {path}"
+        );
+        let (id, level) = classify_bash(&sandboxed, &format!("cat {path}"));
+        assert!(
+            level >= 90,
+            "sandboxed traversal bash cat {path} must ask, got {id} ({level})"
+        );
+        let (id, level) = classify_bash(&sandboxed, &format!("echo x > {path}"));
+        assert_eq!(
+            level, 101,
+            "sandboxed traversal bash write {path} must be 101, got {id} ({level})"
+        );
+    }
+
+    // Secrets in /tmp or resolved scratch still trigger secret / env rules.
+    let scratch_env = f.scratch.join(".env").to_string_lossy().into_owned();
+    for path in ["/tmp/.env", scratch_env.as_str()] {
+        let (id, level) = classify_read(&sandboxed, path);
+        assert_eq!(
+            (id.as_str(), level),
+            ("fs.read.secrets", 101),
+            "Read {path}"
+        );
+        let (id, level) = classify_edit(&sandboxed, path);
+        assert_eq!((id.as_str(), level), ("fs.write.env", 85), "Edit {path}");
+    }
+
+    // Explicit sensitive glob patterns (`.env*`, `**/.env*`, `*.pem`) MUST keep level 101 even
+    // when ONLY `.env.example` exists on disk (no real `.env` file).
+    std::fs::write(f.scratch.join(".env.example"), "EXAMPLE=1\n").unwrap();
+    let scratch = f.scratch.display();
+    assert_eq!(
+        classify_read(&sandboxed, &format!("{scratch}/.env.example")),
+        ("fs.read".into(), 1),
+        "literal .env.example stays ordinary read"
+    );
+    for pat in [
+        format!("{scratch}/.env*"),
+        format!("{scratch}/**/.env*"),
+        format!("{scratch}/.env?"),
+        format!("{scratch}/**/*.pem"),
+    ] {
+        let (id, level) = classify_read(&sandboxed, &pat);
+        assert_eq!(
+            (id.as_str(), level),
+            ("fs.read.secrets", 101),
+            "sensitive glob `{pat}` must stay 101 even when only .env.example exists on disk"
+        );
+    }
+
+    // Symlink inside scratch_root accessed via /tmp/<name> when private_tmp_mounted=true.
+    #[cfg(unix)]
+    {
+        let link = f.scratch.join("mapped_escape");
+        std::os::unix::fs::symlink(f.outside.join("secret.txt"), &link).unwrap();
+        assert!(Path::new(&link).symlink_metadata().is_ok());
+        let (id, level) = classify_read(&sandboxed, "/tmp/mapped_escape");
+        assert_eq!((id.as_str(), level), ("fs.read.outside", 90));
+        let (id, level) = classify_edit(&sandboxed, "/tmp/mapped_escape");
+        assert_eq!((id.as_str(), level), ("fs.write.outside", 101));
+    }
+
+    // Overriding TMPDIR in a shell script still blocks.
+    let (id, level) = classify_bash(&sandboxed, "TMPDIR=/etc; cat \"$TMPDIR/hosts\"");
+    assert!(level >= 85, "TMPDIR override must ask, got {id} ({level})");
+}
