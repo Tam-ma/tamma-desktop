@@ -42,7 +42,7 @@ use std::{io::Read, path::Path};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::docs::parse;
 use crate::error::{Result, WorkflowError};
@@ -839,7 +839,31 @@ const ORC_START_FIELDS: &[&str] = &[
     "lint_command",
 ];
 
+/// The keys a start proposal's `input` may carry. `original_request` is the daemon's own (it
+/// always comes from the chat text); `test_command` and `lint_command` are proposed checks,
+/// moved to the top-level fields. Any other key is refused by name, never dropped.
+const ORC_START_INPUT_FIELDS: &[&str] = &["original_request", "test_command", "lint_command"];
+
+/// The `input` keys a start cannot take: keys outside [`ORC_START_INPUT_FIELDS`], and a
+/// proposed command that differs from the same top-level field (one of them would be lost).
+fn refused_input_keys<'a>(
+    fields: &Map<String, Value>,
+    input: &'a Map<String, Value>,
+) -> Vec<&'a str> {
+    input
+        .iter()
+        .filter(|(k, v)| {
+            !ORC_START_INPUT_FIELDS.contains(&k.as_str())
+                || (k.as_str() != "original_request"
+                    && fields.get(k.as_str()).is_some_and(|top| top != *v))
+        })
+        .map(|(k, _)| k.as_str())
+        .collect()
+}
+
 /// Maps the shapes the model echoes back from earlier proposals onto [`ORC_START_FIELDS`].
+/// An `input` the start cannot take (not an object, or with a key [`refused_input_keys`]
+/// names) stays as it is, so [`refused_start_keys`] names it.
 fn normalize_start_args(args: &Value) -> Value {
     let mut normalized = args.clone();
     if let Some(fields) = normalized.as_object_mut() {
@@ -853,11 +877,23 @@ fn normalize_start_args(args: &Value) -> Value {
         fields.remove("project");
         fields.remove("requires_approval");
         // `input` is the daemon's own field (start proposals show it), so a model copying a
-        // proposal sends it back. Its `original_request` always comes from the chat text; only
-        // a proposed lint command is kept, and it is validated like a top-level one.
-        if let Some(input) = fields.remove("input") {
-            if let Some(lint) = input.get("lint_command") {
-                fields.entry("lint_command").or_insert_with(|| lint.clone());
+        // proposal sends it back. Its `original_request` always comes from the chat text. A
+        // proposed test or lint command is moved to the top-level field and validated like one
+        // there. A test command stays a suggestion: the run's test command card offers it, and
+        // only the person's answer to that card confirms it (see `crate::test_command`). A
+        // lint command runs only once the person approves the proposal that shows it, or when
+        // the person already confirmed it in the project's settings.
+        let takes = fields
+            .get("input")
+            .and_then(Value::as_object)
+            .is_some_and(|input| refused_input_keys(fields, input).is_empty());
+        if takes {
+            if let Some(input) = fields.remove("input") {
+                for key in ["test_command", "lint_command"] {
+                    if let Some(cmd) = input.get(key) {
+                        fields.entry(key).or_insert_with(|| cmd.clone());
+                    }
+                }
             }
         }
     }
@@ -867,22 +903,41 @@ fn normalize_start_args(args: &Value) -> Value {
 /// Argument keys `workflow.start` refuses, sorted. Key names only, redacted and capped, so the
 /// failure event can show a schema mismatch without carrying model-chosen values.
 fn refused_start_keys(normalized: &Value) -> Vec<String> {
-    let mut refused: Vec<String> = normalized
-        .as_object()
+    let fields = normalized.as_object();
+    let mut refused: Vec<String> = fields
         .into_iter()
-        .flat_map(|o| o.keys())
-        .filter(|k| !ORC_START_FIELDS.contains(&k.as_str()))
-        .take(16)
-        // Redact first: a cut could leave a token too short for the patterns to recognise.
-        .map(|k| {
-            tamma_core::redact::redact_known_tokens(k)
-                .chars()
-                .take(64)
-                .collect::<String>()
+        .flatten()
+        .filter(|(k, _)| !ORC_START_FIELDS.contains(&k.as_str()))
+        .flat_map(|(k, v)| match (k.as_str(), v.as_object(), fields) {
+            // An `input` the start cannot take: name its refused keys (all of it if it is not
+            // an object).
+            ("input", Some(input), Some(fields)) => refused_input_keys(fields, input)
+                .into_iter()
+                .map(|k| format!("input.{}", shown_key(k)))
+                .collect::<Vec<_>>(),
+            _ => vec![shown_key(k)],
         })
+        .take(16)
         .collect();
     refused.sort_unstable();
+    refused.dedup();
     refused
+}
+
+/// A refused key as events and the model see it: a plain name (`[A-Za-z0-9_.-]`, at most 64
+/// characters, no known token in it) as it is; anything else (a path, text, a token) only as
+/// [`tamma_core::redact::REDACTED`].
+fn shown_key(key: &str) -> String {
+    let plain = (1..=64).contains(&key.len())
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        && tamma_core::redact::redact_known_tokens(key) == key;
+    if plain {
+        key.to_owned()
+    } else {
+        tamma_core::redact::REDACTED.to_owned()
+    }
 }
 
 /// Builds the `workflow.start` params for an orc tool call, rejecting any field outside
@@ -896,9 +951,10 @@ fn orc_start_args(args: &Value, project: &str, root: Option<&(String, String)>) 
     let refused = refused_start_keys(args);
     if !refused.is_empty() {
         return Err(WorkflowError::invalid(format!(
-            "Tamma cannot set {} on `workflow.start` (allowed: {})",
+            "Tamma cannot set {} on `workflow.start` (allowed: {}; inside `input`: {}; a command given both ways must be the same)",
             refused.join(", "),
-            ORC_START_FIELDS.join(", ")
+            ORC_START_FIELDS.join(", "),
+            ORC_START_INPUT_FIELDS.join(", ")
         )));
     }
     let mut out = args.clone();
@@ -1375,14 +1431,17 @@ impl Workflows {
             return Ok(false);
         };
         let config = resolve(Path::new(path))?;
-        Ok(config["confirmed_commands"]
-            .as_array()
-            .is_some_and(|confirmed| {
-                checks
-                    .into_iter()
-                    .flatten()
-                    .all(|argv| confirmed.contains(argv))
-            }))
+        // A test command counts only as the person's own answer to the test command card,
+        // while what it runs is what it ran when confirmed (never another command's slot).
+        let test_ok = checks[0].is_none_or(|argv| {
+            crate::test_command::confirmed_in(&config).is_some_and(|c| json!(c) == *argv)
+        });
+        let lint_ok = checks[1].is_none_or(|argv| {
+            config["confirmed_commands"]
+                .as_array()
+                .is_some_and(|confirmed| confirmed.contains(argv))
+        });
+        Ok(test_ok && lint_ok)
     }
 
     /// `project.jev_reasoning`: the per-project switch for the `jev.decide` tool (off by default).
@@ -1571,7 +1630,7 @@ impl Workflows {
                             )
                         }) {
                             Ok(id) => {
-                                return json!({"tool":name,"status":"approval_required","proposal_id":id,"proposal":args,"flow_title":definition.title,"action_key":"platform-task:workflow.control"})
+                                return json!({"tool":name,"status":"approval_required","proposal_id":id,"flow_title":definition.title,"flow_kind":definition.id,"action_key":"platform-task:workflow.control"})
                             }
                             Err(e) => Err(e),
                         }
@@ -1690,6 +1749,70 @@ impl Workflows {
             Ok(())
         })?;
         Ok(result)
+    }
+
+    /// `orc.start_proposal {project_id, proposal_id}`: the full start proposal (folder path,
+    /// title, brief, proposed test and lint commands). **Local Desktop session only**: events
+    /// carry only ids and closed codes (`proposalId`, `flowKind`).
+    pub fn orc_start_proposal(&self, raw: Value) -> Result<Value> {
+        let id = raw["proposal_id"]
+            .as_str()
+            .ok_or_else(|| WorkflowError::invalid("Missing proposal"))?;
+        let project = raw["project_id"]
+            .as_str()
+            .ok_or_else(|| WorkflowError::invalid("Missing project"))?;
+        stable_id("proposal_id", id)?;
+        stable_id("project_id", project)?;
+        let Some((raw_body, state)) = self.read(|c| {
+            Ok(c.query_row(
+                "SELECT body, state FROM orc_messages
+                 WHERE message_id = ?1 AND project_id = ?2 AND kind = 'start.proposal'",
+                [id, project],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?)
+        })?
+        else {
+            return Err(WorkflowError::not_found(
+                "No start proposal with that id in this project.",
+            ));
+        };
+        let body: Value = serde_json::from_str(&raw_body)?;
+        let flow_kind = body["definition_id"].as_str();
+        let flow_title = flow_kind
+            .and_then(crate::engine::definition)
+            .map(|d| d.title);
+        let test_command = body
+            .get("test_command")
+            .filter(|v| !v.is_null())
+            .or_else(|| {
+                body.get("input")
+                    .and_then(|i| i.get("test_command"))
+                    .filter(|v| !v.is_null())
+            })
+            .cloned();
+        let lint_command = body
+            .get("lint_command")
+            .filter(|v| !v.is_null())
+            .or_else(|| {
+                body.get("input")
+                    .and_then(|i| i.get("lint_command"))
+                    .filter(|v| !v.is_null())
+            })
+            .cloned();
+        Ok(json!({
+            "proposal_id": id,
+            "project_id": project,
+            "state": state,
+            "flow_kind": flow_kind,
+            "flow_title": flow_title,
+            "title": body.get("title").and_then(Value::as_str),
+            "brief": body.get("brief").and_then(Value::as_str),
+            "repo_path": body.get("repo_path").and_then(Value::as_str),
+            "test_command": test_command,
+            "lint_command": lint_command,
+            "dry_run": body.get("dry_run").and_then(Value::as_bool),
+        }))
     }
 
     /// `requirements.route`: the person says whether a held chat message answers the open
@@ -1848,8 +1971,8 @@ impl Workflows {
             .emit(tx)?;
             Ok((orc_id, id, None))
         })?;
-        if let Some(previous) = replay {
-            let mut previous = previous;
+        if let Some(mut previous) = replay {
+            strip_chat_proposals(&mut previous);
             previous["replayed"] = json!(true);
             return Ok(previous);
         }
@@ -2084,9 +2207,50 @@ impl Workflows {
             self.cfg.ports.workspace.as_deref(),
             workdir.as_ref().and_then(|w| w.path.as_deref()),
         ) {
-            approval_policy.project_checks = crate::check_pin::at_head(ws.git(), path);
-            approval_policy.declared_checks = approval_policy.project_checks.is_some();
+            let mut pin = crate::check_pin::at_head(ws.git(), path);
+            let baseline = pin
+                .as_ref()
+                .and_then(|p| p.base_oid.as_deref())
+                .and_then(|oid| crate::check_pin::clean_ignored_baseline(path, oid));
+            if let (Some(p), Some(b)) = (pin.as_mut(), baseline) {
+                p.ignored_baseline = Some(b);
+                approval_policy.declared_checks = true;
+            } else {
+                approval_policy.declared_checks = false;
+            }
+            approval_policy.project_checks = pin;
         }
+        // Real per-turn private temp folder (`0700`), cleaned up when the turn ends.
+        struct FallbackTurnTemp {
+            dir: std::path::PathBuf,
+            id: String,
+        }
+        impl Drop for FallbackTurnTemp {
+            fn drop(&mut self) {
+                crate::evidence::remove_run_temp_dir(&self.dir, &self.id);
+            }
+        }
+        let mut _fallback_temp: Option<FallbackTurnTemp> = None;
+        approval_policy.scratch_dir = workdir
+            .as_ref()
+            .and_then(|w| w.scratch_dir.clone())
+            .or_else(|| {
+                let id = format!("orc-{}", uuid::Uuid::now_v7());
+                let path = crate::evidence::ensure_run_temp_dir(&self.cfg.dir, &id).ok()?;
+                _fallback_temp = Some(FallbackTurnTemp {
+                    dir: self.cfg.dir.clone(),
+                    id,
+                });
+                Some(path)
+            });
+        if let Some(note) = crate::evidence::temp_dir_note(&approval_policy) {
+            prompt.push('\n');
+            prompt.push_str(&note);
+        }
+        let env_note = approval_policy
+            .environment_facts_note(workdir.as_ref().and_then(|w| w.path.as_deref()));
+        prompt.push_str("\n\n");
+        prompt.push_str(&env_note);
         let mut req = ChatRequest {
             approval_policy,
             cwd: workdir.as_ref().and_then(|w| w.path.clone()),
@@ -2099,6 +2263,7 @@ impl Workflows {
             run_id,
             model: t.model.clone(),
             options: t.options.clone(),
+            strict_pin: false,
         };
         let mut tool_results = Vec::new();
         let mut provider = None;
@@ -2205,7 +2370,15 @@ impl Workflows {
                         body: json!({"tool":r["tool"], "status":r["status"], "workflow_id":r["result"]["workflow_id"], "reason":r["reason"]}),
                         correlation_id: command_id, causation_id: Some(&message_id),
                     }, &self.now())?;
-                    ev(ty, json!({"orcId": orc_id, "projectId": project, "tool": r["tool"], "messageId": message_id, "reason": r["reason"], "actionKey": r["action_key"], "proposalId": r["proposal_id"], "proposal":r["proposal"], "flowTitle":r["flow_title"], "workflowId":r["result"]["workflow_id"], "refusedArgs":r["refused_args"]}))
+                    // Events carry ids and closed codes only (never the proposal's path, commands,
+                    // or free-form text); the desktop card reads proposal details via
+                    // `orc.start_proposal`.
+                    let flow_title = if ty == "ORC.TOOL.APPROVAL_REQUIRED" {
+                        Value::Null
+                    } else {
+                        r["flow_title"].clone()
+                    };
+                    ev(ty, json!({"orcId": orc_id, "projectId": project, "tool": r["tool"], "messageId": message_id, "reason": r["reason"], "actionKey": r["action_key"], "proposalId": r["proposal_id"], "flowKind": r["flow_kind"], "flowTitle": flow_title, "workflowId":r["result"]["workflow_id"], "refusedArgs":r["refused_args"]}))
                         .tag("projectId", &project)
                         .tag("orcId", &orc_id)
                         .emit(tx)
@@ -2434,6 +2607,16 @@ struct WakeRules {
     /// The person's request behind the failed run, carried to the run started again.
     original_request: Option<String>,
 }
+/// Strips any legacy `proposal` body (folder paths, proposed commands, free text) from
+/// `orc.chat` `tool_results` (e.g. replayed receipts persisted before #360).
+fn strip_chat_proposals(reply: &mut Value) {
+    for result in reply["tool_results"].as_array_mut().into_iter().flatten() {
+        if let Some(obj) = result.as_object_mut() {
+            obj.remove("proposal");
+        }
+    }
+}
+
 /// A tool result as Tamma's prompt shows it. Issue tools return text that anyone who can file
 /// an issue wrote, so their results are fenced as untrusted data (see
 /// [`crate::issues::fence_untrusted`]).
@@ -2495,6 +2678,32 @@ mod refused_key_tests {
         assert!(
             !shown.contains(&token[..6]),
             "no token prefix survives: {shown}"
+        );
+    }
+
+    #[test]
+    fn only_plain_key_names_are_shown() {
+        let token = format!("{}{}{}", "gh", "p_", "A".repeat(36));
+        let refused = refused_start_keys(&json!({
+            "definition_id": "adl.triage",
+            "zeta-1.x": 1,
+            "/home/someone/repo": 1,
+            &token: 1,
+            "input": {"/etc/passwd": 1, "build_command": 1, "x y": 1},
+        }));
+        assert_eq!(
+            refused,
+            [
+                "input.[REDACTED]",
+                "input.build_command",
+                "[REDACTED]",
+                "zeta-1.x"
+            ]
+            .map(str::to_owned)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
         );
     }
 }

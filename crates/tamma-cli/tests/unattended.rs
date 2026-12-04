@@ -1499,3 +1499,99 @@ async fn a_quiet_check_cannot_approve_a_start() {
     assert_ne!(code(&out), REFUSED, "{}", text(&out));
     daemon.shutdown().await;
 }
+
+/// `tamma unattended enroll`: an owner-made test seat signs in on this folder's own device key
+/// with a one-time code from a file or stdin. The code is never taken from argv, never echoed
+/// and written to no file; a used or malformed code is a bad secret.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_test_seat_enrolls_with_a_one_time_code_from_a_file_or_stdin() {
+    use tamma_brain_client::mock::SeatLedger;
+    use tamma_brain_client::mock_auth::{MockAuthOptions, MockAuthServer};
+
+    let tmp = tempfile::Builder::new().prefix("tu").tempdir().unwrap();
+    let fake_home = tmp.path().join("u");
+    std::fs::create_dir(&fake_home).unwrap();
+    let home = tmp.path().join("h");
+    expect(&run(cmd(&fake_home, Some(&home), &["init"]), None).await, 0);
+
+    let auth = MockAuthServer::start(SeatLedger::default(), MockAuthOptions::default())
+        .await
+        .unwrap();
+    let root = StateRoot::open(&home).unwrap();
+    let mut cfg = tammad::DaemonConfig::new(root);
+    cfg.brain.auth_url_override = Some(auth.url());
+    let daemon = tammad::start(cfg).await.unwrap();
+
+    // On the command line: refused before anything is read, and never echoed.
+    for args in [
+        &["enroll", "tse_argv-code-must-not-echo"][..],
+        &["enroll", "--code-stdin=tse_argv-code-must-not-echo"][..],
+    ] {
+        let out = run(cmd(&fake_home, Some(&home), args), None).await;
+        expect(&out, USAGE);
+        assert!(
+            !text(&out).contains("argv-code-must-not-echo"),
+            "{}",
+            text(&out)
+        );
+    }
+    // Not shaped like a code: a bad secret, and the portal is never asked.
+    let out = run(
+        cmd(&fake_home, Some(&home), &["enroll", "--code-stdin"]),
+        Some("not-a-code\n".into()),
+    )
+    .await;
+    expect(&out, BAD_SECRET);
+    assert_eq!(
+        auth.count(tamma_brain_client::auth_flow::auth_paths::TEST_SEAT_ENROLL),
+        0
+    );
+
+    // From a file: signed in as a test seat on this folder's device key.
+    let code = auth.issue_enrollment_code();
+    let code_file = tmp.path().join("enrollment-code");
+    std::fs::write(&code_file, format!("{code}\n")).unwrap();
+    let out = run(
+        cmd(
+            &fake_home,
+            Some(&home),
+            &[
+                "enroll",
+                "--code-file",
+                code_file.to_str().unwrap(),
+                "--label",
+                "bench setup 2",
+            ],
+        ),
+        None,
+    )
+    .await;
+    let v = expect(&out, 0);
+    assert_eq!(v["command"], "unattended.enroll");
+    assert_eq!(v["test_seat"], true, "{v}");
+    assert_eq!(v["signed_in"], true, "{v}");
+    assert_eq!(v["seat_tier"], "pro", "{v}");
+    assert!(!text(&out).contains(&code));
+    assert!(home.join("brain").join("session.dat").is_file());
+
+    // The same code again, from stdin: used up, so a bad secret.
+    let out = run(
+        cmd(&fake_home, Some(&home), &["enroll", "--code-stdin"]),
+        Some(format!("{code}\n")),
+    )
+    .await;
+    expect(&out, BAD_SECRET);
+    assert!(!text(&out).contains(&code));
+
+    daemon.shutdown().await;
+    let mut files = Vec::new();
+    files_under(&home, &mut files);
+    for f in files {
+        let bytes = std::fs::read(&f).unwrap();
+        assert!(
+            !bytes.windows(code.len()).any(|w| w == code.as_bytes()),
+            "the enrollment code was written to {}",
+            f.display()
+        );
+    }
+}

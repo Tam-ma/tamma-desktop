@@ -2231,6 +2231,7 @@ impl Workflows {
                         run_id: Some(wf.workflow_id.clone()),
                         model: None,
                         options: None,
+                        strict_pin: false,
                     });
                     #[derive(Deserialize)]
                     struct ReadOnlyAssessment {
@@ -2411,6 +2412,7 @@ impl Workflows {
                     run_id: Some(wf.workflow_id.clone()),
                     model: None,
                     options: None,
+                    strict_pin: false,
                 });
                 #[derive(Deserialize)]
                 struct Assessment {
@@ -2747,6 +2749,7 @@ mod tests {
                 reviewers: 0,
                 subject: None,
                 refs: Default::default(),
+                settle: None,
             }),
             review_of: None,
         });

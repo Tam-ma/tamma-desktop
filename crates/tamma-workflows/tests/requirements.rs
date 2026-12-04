@@ -266,6 +266,7 @@ fn open(
         }),
     )
     .unwrap();
+    wf.confirm_caller_test_commands_for_tests();
     h.seed_finished_tutorial();
     if let Some(b) = brain {
         wf.set_requirements_brain(b.clone());
@@ -934,6 +935,7 @@ fn chat_during_a_wait_is_the_answer_and_a_new_request_is_asked_about() {
     model.push("assess", vague());
     // The chat path: a work request to Tamma starts work behind the requirements stage.
     h.chat.push(ChatReply {
+        model: None,
         text: "Starting.".into(),
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),
@@ -1020,6 +1022,7 @@ fn chat_during_a_wait_is_the_answer_and_a_new_request_is_asked_about() {
 
     // The held message, routed as a new request now, gets a normal Tamma turn.
     h.chat.push(ChatReply {
+        model: None,
         text: "Noted.".into(),
         tool_calls: vec![],
         provider_instance_id: Some("scripted".into()),

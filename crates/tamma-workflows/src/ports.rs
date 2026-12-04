@@ -170,6 +170,9 @@ pub struct AgentRequest {
     /// reviewers cannot: an unreadable review already goes to the person as undecidable.
     #[serde(default)]
     pub may_ask_person: bool,
+    /// Matrix-derived factual environment note for this turn's finalized `approval_policy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_facts: Option<String>,
 }
 
 /// The heading of the closing section that lists a rejected reply's violations (the role
@@ -228,6 +231,10 @@ impl AgentRequest {
             "Issue: {}\nBrief: {}\n",
             self.issue_id, self.brief
         ));
+        if let Some(note) = &self.env_facts {
+            out.push_str(note);
+            out.push('\n');
+        }
         if let Some(s) = &self.subject {
             out.push_str(&format!("Review subject: {}\n", s.key()));
         }
@@ -565,6 +572,17 @@ impl crate::devruns::stages::DevAgent for HubAgent {
             .cancel_sub_thread(workflow_id, &format!("{workflow_id}:{}", kind.as_str()));
     }
 
+    fn pending_approvals(&self, workflow_id: &str) -> usize {
+        self.turns.list()["turns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|t| t["workflow_id"] == workflow_id && t["status"] == "running")
+            .filter_map(|t| t["pending_approvals"].as_u64())
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+            .fold(0, usize::saturating_add)
+    }
+
     fn turn(
         &self,
         turn: &crate::devruns::stages::DevTurn,
@@ -629,6 +647,9 @@ pub enum Scripted {
 /// case to each planned task).
 #[derive(Debug, Default)]
 pub struct ScriptedAgent {
+    /// The account and model each document type's turns run on (default `scripted` /
+    /// `scripted-model`).
+    routes: Mutex<HashMap<DocumentTypeKey, (String, String)>>,
     queues: Mutex<HashMap<DocumentTypeKey, VecDeque<Scripted>>>,
     calls: Mutex<Vec<AgentRequest>>,
     reviewer_independence: Mutex<Option<String>>,
@@ -647,6 +668,11 @@ impl ScriptedAgent {
 
     pub fn push(&self, key: DocumentTypeKey, s: Scripted) {
         lock(&self.queues).entry(key).or_default().push_back(s);
+    }
+
+    /// Runs `key`'s turns on `instance_id` and `model`.
+    pub fn set_route(&self, key: DocumentTypeKey, instance_id: &str, model: &str) {
+        lock(&self.routes).insert(key, (instance_id.to_owned(), model.to_owned()));
     }
 
     pub fn push_body(&self, key: DocumentTypeKey, body: Value) {
@@ -748,6 +774,10 @@ impl Agent for ScriptedAgent {
     }
     fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError> {
         lock(&self.calls).push(req.clone());
+        let route = lock(&self.routes)
+            .get(&req.document_type)
+            .cloned()
+            .unwrap_or_else(|| ("scripted".into(), "scripted-model".into()));
         let next = lock(&self.queues)
             .get_mut(&req.document_type)
             .and_then(VecDeque::pop_front);
@@ -780,10 +810,10 @@ impl Agent for ScriptedAgent {
             provider: None,
             body,
             raw,
-            provider_instance_id: Some("scripted".into()),
+            provider_instance_id: Some(route.0),
             native_thread_id: Some(format!("scripted-{}", req.op_id)),
             output_tokens: 16,
-            model: Some("scripted-model".into()),
+            model: Some(route.1),
             reviewer_independence: if req.review_authors.is_empty() {
                 None
             } else {
@@ -837,6 +867,10 @@ pub struct ImplementRequest {
     /// diagnosis slot: its issues are still open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_review: Option<Value>,
+    /// Matrix-derived factual environment note for this turn's effective dial, sandbox state,
+    /// and policy overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_facts: Option<String>,
 }
 
 /// Key of the person's escalation feedback inside a review handed to a fix round.
@@ -934,6 +968,14 @@ impl ImplementRequest {
         if let Some(note) = crate::evidence::note(&self.approval_policy) {
             prompt.push('\n');
             prompt.push_str(&note);
+        }
+        if let Some(note) = crate::evidence::temp_dir_note(&self.approval_policy) {
+            prompt.push('\n');
+            prompt.push_str(&note);
+        }
+        if let Some(note) = &self.env_facts {
+            prompt.push('\n');
+            prompt.push_str(note);
         }
         crate::role_prompts::compose(self.role_prompt.as_deref(), prompt)
     }
@@ -1036,6 +1078,7 @@ pub type ScriptedFiles = Vec<(String, String)>;
 pub struct ScriptedImplementer {
     queues: Mutex<HashMap<ImplementPhase, VecDeque<ScriptedFiles>>>,
     calls: Mutex<Vec<ImplementRequest>>,
+    route: Mutex<Option<(String, Option<String>)>>,
 }
 
 impl ScriptedImplementer {
@@ -1050,6 +1093,16 @@ impl ScriptedImplementer {
                 .map(|(p, c)| ((*p).to_owned(), (*c).to_owned()))
                 .collect(),
         );
+    }
+
+    /// Runs implementer turns on `instance_id` and `model`.
+    pub fn set_route(&self, instance_id: &str, model: &str) {
+        *lock(&self.route) = Some((instance_id.to_owned(), Some(model.to_owned())));
+    }
+
+    /// Runs implementer turns on `instance_id` with no recorded model.
+    pub fn set_route_without_model(&self, instance_id: &str) {
+        *lock(&self.route) = Some((instance_id.to_owned(), None));
     }
 
     pub fn calls(&self) -> Vec<ImplementRequest> {
@@ -1072,6 +1125,12 @@ pub fn contained(root: &Path, rel: &str) -> Option<PathBuf> {
 impl Implementer for ScriptedImplementer {
     fn implement(&self, req: &ImplementRequest) -> Result<ImplementReport, PortError> {
         lock(&self.calls).push(req.clone());
+        let (instance_id, model) = lock(&self.route).clone().unwrap_or_else(|| {
+            (
+                "scripted-implementer".into(),
+                Some("scripted-implementer-model".into()),
+            )
+        });
         let files = lock(&self.queues)
             .get_mut(&req.phase)
             .and_then(VecDeque::pop_front)
@@ -1089,8 +1148,8 @@ impl Implementer for ScriptedImplementer {
         Ok(ImplementReport {
             derived: false,
             provider: Some("Scripted implementer".into()),
-            provider_instance_id: Some("scripted-implementer".into()),
-            model: None,
+            provider_instance_id: Some(instance_id),
+            model,
             summary: format!("{:?} wrote {} file(s)", req.phase, changed.len()),
             changed_files: changed,
         })
@@ -1104,11 +1163,21 @@ pub struct CommandOutcome {
     pub timed_out: bool,
     /// Last bytes of combined stdout/stderr (bounded).
     pub output_tail: String,
+    /// Full combined stdout/stderr captured in memory (up to a generous cap) when the output
+    /// exceeded [`TAIL_BYTES`], used locally for failure parsing and full-output files; never
+    /// serialized into workflow state or events.
+    #[serde(skip)]
+    pub full_output: Option<String>,
 }
 
 impl CommandOutcome {
     pub fn passed(&self) -> bool {
         self.exit_code == Some(0) && !self.timed_out
+    }
+
+    /// The fullest captured stdout/stderr text available for this command.
+    pub fn full_text(&self) -> &str {
+        self.full_output.as_deref().unwrap_or(&self.output_tail)
     }
 }
 
@@ -1136,14 +1205,168 @@ impl ProcessRunner {
     }
 }
 
-/// The end of a command's output kept for reading: enough for a runner's per-test lines and
-/// its summary, so failing tests can be named. Prompts cut their own, shorter tails.
+/// The end of a command's output kept in `output_tail` for serialized state: enough for a
+/// runner's summary. Full output is captured separately up to [`MAX_CAPTURE_STREAM_BYTES`]
+/// per stream so local failure summaries and full-output files never lose early failures.
 const TAIL_BYTES: usize = 64 * 1024;
 const READ_CHUNK: usize = 8 * 1024;
+/// Maximum bytes retained per stream (stdout or stderr) before switching to head + tail retention.
+const MAX_CAPTURE_STREAM_BYTES: usize = 2 * 1024 * 1024;
+const CAPTURE_HEAD_BYTES: usize = 512 * 1024;
+const CAPTURE_TAIL_BYTES: usize = MAX_CAPTURE_STREAM_BYTES - CAPTURE_HEAD_BYTES;
+
+/// Advances past any leading UTF-8 continuation bytes (`10xxxxxx`) left behind by a raw byte cut,
+/// so decoding the tail never begins with stray U+FFFD replacement characters.
+fn skip_leading_utf8_continuations(bytes: &[u8]) -> &[u8] {
+    let mut i = 0;
+    while i < bytes.len() && i < 3 && (bytes[i] & 0b1100_0000) == 0b1000_0000 {
+        i += 1;
+    }
+    &bytes[i..]
+}
+
+/// Trims an incomplete trailing UTF-8 sequence left behind by a raw byte cut at the end of `buf`,
+/// so decoding the head never ends with a stray U+FFFD replacement character.
+fn trim_trailing_incomplete_utf8(buf: &mut Vec<u8>) {
+    let len = buf.len();
+    if len == 0 {
+        return;
+    }
+    // Walk back past up to 3 continuation bytes to find the lead byte of the final character.
+    let mut start = len - 1;
+    let floor = len.saturating_sub(4);
+    while start > floor && (buf[start] & 0b1100_0000) == 0b1000_0000 {
+        start -= 1;
+    }
+    let lead = buf[start];
+    let expected = if lead & 0b1000_0000 == 0 {
+        1
+    } else if lead & 0b1110_0000 == 0b1100_0000 {
+        2
+    } else if lead & 0b1111_0000 == 0b1110_0000 {
+        3
+    } else if lead & 0b1111_1000 == 0b1111_0000 {
+        4
+    } else {
+        // Stray continuation byte with no lead byte in the last 4 bytes.
+        return;
+    };
+    if len - start < expected {
+        buf.truncate(start);
+    }
+}
+
+/// Fixed-capacity circular byte buffer for O(1)-amortized tail retention without shifting.
+struct TailRing {
+    buf: Vec<u8>,
+    pos: usize,
+    full: bool,
+}
+
+impl TailRing {
+    fn new(cap: usize) -> Self {
+        Self {
+            buf: vec![0; cap],
+            pos: 0,
+            full: false,
+        }
+    }
+
+    fn push_slice(&mut self, mut slice: &[u8]) {
+        let cap = self.buf.len();
+        if cap == 0 || slice.is_empty() {
+            return;
+        }
+        if slice.len() >= cap {
+            slice = &slice[slice.len() - cap..];
+            self.buf.copy_from_slice(slice);
+            self.pos = 0;
+            self.full = true;
+            return;
+        }
+        let first = (cap - self.pos).min(slice.len());
+        self.buf[self.pos..self.pos + first].copy_from_slice(&slice[..first]);
+        let rem = slice.len() - first;
+        if rem > 0 {
+            self.buf[..rem].copy_from_slice(&slice[first..]);
+            self.pos = rem;
+            self.full = true;
+        } else {
+            self.pos += first;
+            if self.pos == cap {
+                self.pos = 0;
+                self.full = true;
+            }
+        }
+    }
+
+    fn append_aligned_to(&self, out: &mut Vec<u8>) {
+        if !self.full {
+            out.extend_from_slice(skip_leading_utf8_continuations(&self.buf[..self.pos]));
+            return;
+        }
+        let (first, second) = (&self.buf[self.pos..], &self.buf[..self.pos]);
+        // Skip up to 3 leading continuation bytes across the wrap boundary.
+        let mut skip = 0usize;
+        let total = self.buf.len();
+        while skip < 3 && skip < total {
+            let b = if skip < first.len() {
+                first[skip]
+            } else {
+                second[skip - first.len()]
+            };
+            if (b & 0b1100_0000) == 0b1000_0000 {
+                skip += 1;
+            } else {
+                break;
+            }
+        }
+        if skip < first.len() {
+            out.extend_from_slice(&first[skip..]);
+            out.extend_from_slice(second);
+        } else {
+            out.extend_from_slice(&second[skip - first.len()..]);
+        }
+    }
+}
 
 fn tail(bytes: &[u8]) -> String {
     let start = bytes.len().saturating_sub(TAIL_BYTES);
-    String::from_utf8_lossy(&bytes[start..]).into_owned()
+    let slice = if start > 0 {
+        skip_leading_utf8_continuations(&bytes[start..])
+    } else {
+        bytes
+    };
+    String::from_utf8_lossy(slice).into_owned()
+}
+
+fn read_bounded_stream(mut r: impl Read) -> Vec<u8> {
+    let mut head = Vec::new();
+    let mut ring: Option<TailRing> = None;
+    let mut chunk = [0; READ_CHUNK];
+    while let Ok(n) = r.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        let slice = &chunk[..n];
+        if let Some(rb) = ring.as_mut() {
+            rb.push_slice(slice);
+        } else {
+            head.extend_from_slice(slice);
+            if head.len() > MAX_CAPTURE_STREAM_BYTES {
+                let overflow = head.split_off(CAPTURE_HEAD_BYTES);
+                trim_trailing_incomplete_utf8(&mut head);
+                let mut rb = TailRing::new(CAPTURE_TAIL_BYTES);
+                rb.push_slice(&overflow);
+                ring = Some(rb);
+            }
+        }
+    }
+    if let Some(rb) = ring {
+        head.extend_from_slice(b"\n...[middle output omitted due to capture size cap]...\n");
+        rb.append_aligned_to(&mut head);
+    }
+    head
 }
 
 impl CommandRunner for ProcessRunner {
@@ -1259,6 +1482,7 @@ impl ProcessRunner {
                 exit_code: None,
                 timed_out: false,
                 output_tail: "empty command".into(),
+                full_output: None,
             };
         };
         // The program comes from a sanitized system path, never the project or a worktree.
@@ -1273,6 +1497,7 @@ impl ProcessRunner {
                     exit_code: None,
                     timed_out: false,
                     output_tail: e,
+                    full_output: None,
                 }
             }
         };
@@ -1312,6 +1537,7 @@ impl ProcessRunner {
                 exit_code: None,
                 timed_out: false,
                 output_tail: format!("refused: cannot close unattended setup: {e}"),
+                full_output: None,
             };
         }
         let child = cmd.spawn();
@@ -1322,6 +1548,7 @@ impl ProcessRunner {
                     exit_code: None,
                     timed_out: false,
                     output_tail: format!("spawn failed: {e}"),
+                    full_output: None,
                 }
             }
         };
@@ -1338,20 +1565,7 @@ impl ProcessRunner {
         ]
         .into_iter()
         .flatten()
-        .map(|mut r| {
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let mut chunk = [0; READ_CHUNK];
-                while let Ok(n) = r.read(&mut chunk) {
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                    buf.drain(..buf.len().saturating_sub(TAIL_BYTES));
-                }
-                buf
-            })
-        })
+        .map(|r| std::thread::spawn(move || read_bounded_stream(r)))
         .collect();
         let deadline = Instant::now() + timeout;
         let (exit_code, mut timed_out) = loop {
@@ -1380,10 +1594,13 @@ impl ProcessRunner {
                 timed_out = true;
             }
         }
+        let full_output =
+            (combined.len() > TAIL_BYTES).then(|| String::from_utf8_lossy(&combined).into_owned());
         CommandOutcome {
             exit_code,
             timed_out,
             output_tail: tail(&combined),
+            full_output,
         }
     }
 }
@@ -1422,6 +1639,7 @@ impl CommandRunner for ScriptedRunner {
             } else {
                 "test result: FAILED. 0 passed; 1 failed".into()
             },
+            full_output: None,
         }
     }
 }
@@ -1567,6 +1785,10 @@ pub struct ChatRequest {
     /// Reasoning options for that model (the hub checks them against what it advertises).
     #[serde(default)]
     pub options: Option<tamma_providers::driver::TurnOptions>,
+    /// Run on `model` or fail: never fall back to another account or model. A settle vote
+    /// is a member's own, so it may not be answered by someone else.
+    #[serde(default)]
+    pub strict_pin: bool,
 }
 
 /// A tool call proposed by the model (executed only through the governed gateway).
@@ -1587,6 +1809,9 @@ pub struct ChatReply {
     pub provider_instance_id: Option<String>,
     #[serde(default)]
     pub output_tokens: u64,
+    /// The model that answered (the hub's selected route), when known.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 /// The orchestrator's model.
@@ -1631,6 +1856,7 @@ impl ChatModel for HubChat {
         }
         spec.model = req.model.clone();
         spec.options = req.options.clone();
+        spec.strict_pin = req.strict_pin;
         // The chat never moves to another account on its own when its account runs out: it
         // says why and offers the next one (automatic in an unattended folder).
         spec.quota_switch = tamma_providers::hub::QuotaSwitch::Offer;
@@ -1683,6 +1909,7 @@ impl ChatModel for HubChat {
             text = format!("{note}\n\n{text}");
         }
         Ok(ChatReply {
+            model: v["selected"]["model"].as_str().map(str::to_owned),
             text,
             tool_calls,
             provider_instance_id: v["selected"]["instance_id"].as_str().map(str::to_owned),
@@ -1699,6 +1926,7 @@ pub struct LocalChat;
 impl ChatModel for LocalChat {
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
         Ok(ChatReply {
+            model: None,
             text: format!(
                 "No provider account is configured, so I can't reason about \"{}\" yet. I recorded it; the status, inbox and workflow tools still work.",
                 req.text.chars().take(80).collect::<String>()
@@ -1713,7 +1941,7 @@ impl ChatModel for LocalChat {
 /// Deterministic test double: queued replies, then a fixed acknowledgement.
 #[derive(Debug, Default)]
 pub struct ScriptedChat {
-    queue: Mutex<VecDeque<ChatReply>>,
+    queue: Mutex<VecDeque<Result<ChatReply, PortError>>>,
     calls: Mutex<Vec<ChatRequest>>,
 }
 
@@ -1723,7 +1951,14 @@ impl ScriptedChat {
     }
 
     pub fn push(&self, reply: ChatReply) {
-        lock(&self.queue).push_back(reply);
+        lock(&self.queue).push_back(Ok(reply));
+    }
+
+    /// The next reply in turn fails, as a provider turn that did not complete.
+    pub fn push_failure(&self) {
+        lock(&self.queue).push_back(Err(PortError::retryable(
+            "The provider did not complete the reply.",
+        )));
     }
 
     pub fn calls(&self) -> Vec<ChatRequest> {
@@ -1732,14 +1967,28 @@ impl ScriptedChat {
 }
 
 impl ChatModel for ScriptedChat {
+    /// A queued reply, else an acknowledgement. Like the hub, a reply that does not say who
+    /// answered was answered by the pinned account and model, else by `scripted` /
+    /// `scripted-chat`.
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
         lock(&self.calls).push(req.clone());
-        Ok(lock(&self.queue).pop_front().unwrap_or_else(|| ChatReply {
-            text: format!("Acknowledged: {}", req.text),
-            tool_calls: Vec::new(),
-            provider_instance_id: Some("scripted".into()),
-            output_tokens: 8,
-        }))
+        let mut reply = lock(&self.queue)
+            .pop_front()
+            .transpose()?
+            .unwrap_or_else(|| ChatReply {
+                model: None,
+                text: format!("Acknowledged: {}", req.text),
+                tool_calls: Vec::new(),
+                provider_instance_id: None,
+                output_tokens: 8,
+            });
+        let (instance, model) = req.model.as_ref().map_or_else(
+            || ("scripted".to_owned(), "scripted-chat".to_owned()),
+            |p| (p.instance_id.clone(), p.model.clone()),
+        );
+        reply.provider_instance_id.get_or_insert(instance);
+        reply.model.get_or_insert(model);
+        Ok(reply)
     }
 }
 
@@ -1817,6 +2066,7 @@ mod tests {
             round: 1,
             role_prompt: None,
             may_ask_person: false,
+            env_facts: None,
         };
         let prompt = request.render_prompt();
         assert!(prompt.contains("LAST_ANSWER"), "the subject is not cut");
@@ -1864,6 +2114,7 @@ mod tests {
             round: 0,
             role_prompt: None,
             may_ask_person: false,
+            env_facts: None,
         };
         let prompt = request.render_prompt();
         assert!(prompt.contains(tail), "the requirements are never cut");
@@ -1901,6 +2152,7 @@ mod tests {
             requirements: None,
             checks: None,
             open_review: None,
+            env_facts: None,
         };
         let prompt = request.render_prompt();
         // One fence, opened and closed once, at the very end: the text cannot close it early.
@@ -2008,5 +2260,54 @@ mod tests {
         // Named, a program only in such a folder on the path is refused, not reported missing.
         assert!(resolve_program("tool", &other, &open.display().to_string())
             .is_err_and(|e| e.starts_with("refused") && e.contains("anyone can write")));
+    }
+
+    #[test]
+    fn bounded_stream_preserves_full_output_below_cap_and_head_plus_tail_above_cap() {
+        let medium = format!(
+            "HEAD_EARLY_FAIL\n{}TAIL_SUMMARY\n",
+            "passing line padding\n".repeat(4_000)
+        );
+        assert!(medium.len() > TAIL_BYTES);
+        let captured = read_bounded_stream(medium.as_bytes());
+        assert_eq!(captured, medium.as_bytes());
+
+        let outcome = CommandOutcome {
+            exit_code: Some(1),
+            timed_out: false,
+            output_tail: tail(&captured),
+            full_output: Some(String::from_utf8(captured).unwrap()),
+        };
+        assert!(outcome.output_tail.len() <= TAIL_BYTES);
+        assert!(!outcome.output_tail.contains("HEAD_EARLY_FAIL"));
+        assert!(outcome.full_text().contains("HEAD_EARLY_FAIL"));
+        assert!(outcome.full_text().contains("TAIL_SUMMARY"));
+        // full_output is never serialized into workflow JSON.
+        let serialized = serde_json::to_string(&outcome).unwrap();
+        assert!(!serialized.contains("full_output"));
+        assert!(!serialized.contains("HEAD_EARLY_FAIL"));
+
+        // Runaway stream above MAX_CAPTURE_STREAM_BYTES retains head + marker + tail and aligns
+        // multi-byte UTF-8 boundaries cleanly without stray U+FFFD replacement chars.
+        let mut huge = Vec::with_capacity(MAX_CAPTURE_STREAM_BYTES + 1024 * 1024);
+        huge.extend_from_slice(b"HUGE_HEAD_MARKER\n");
+        // Fill with 3-byte UTF-8 '€' characters so both the head cut and tail cut fall mid-char.
+        let euro = "€".as_bytes();
+        while huge.len() < MAX_CAPTURE_STREAM_BYTES + 512 * 1024 {
+            huge.extend_from_slice(euro);
+        }
+        huge.extend_from_slice(b"\nHUGE_TAIL_MARKER\n");
+        let capped = read_bounded_stream(huge.as_slice());
+        let text = String::from_utf8(capped).expect("head+tail capture must be valid UTF-8");
+        assert!(!text.contains('\u{FFFD}'));
+        assert!(text.contains("HUGE_HEAD_MARKER"));
+        assert!(text.contains("HUGE_TAIL_MARKER"));
+        assert!(text.contains("middle output omitted"));
+        assert!(text.len() <= MAX_CAPTURE_STREAM_BYTES + 128);
+
+        // `tail()` also aligns multi-byte UTF-8 boundaries without U+FFFD.
+        let utf8_tail = tail(huge.as_slice());
+        assert!(!utf8_tail.contains('\u{FFFD}'));
+        assert!(utf8_tail.ends_with("HUGE_TAIL_MARKER\n"));
     }
 }

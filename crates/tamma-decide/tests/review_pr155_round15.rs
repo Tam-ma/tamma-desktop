@@ -295,8 +295,10 @@ fn round15_over_raises_reflog_no_includes_cd_and_rg_dotfiles() {
             ("git log --walk-reflogs -n 5", "git.read", 1),
             ("git config --local --no-includes -l", "git.read", 1),
             ("git config --local --no-includes --list", "git.read", 1),
+            // A confirmed command counts only in the run folder itself (#320, fourth review
+            // H5): the `cd` is still followed, back to the root.
             (
-                "cd crates && cargo test && cd .. && git status",
+                "cd crates && cd .. && cargo test && git status",
                 "test.run",
                 30,
             ),

@@ -41,6 +41,7 @@ impl ChatModel for Chat {
             })
         };
         Ok(ChatReply {
+            model: None,
             text: if tool.is_none() {
                 "Done.".into()
             } else {
@@ -90,8 +91,16 @@ async fn chat(jev: Arc<common::ScriptedJev>) -> String {
     let reply: Value = client.call("orc.chat", req).await.unwrap();
     let last = reply["tool_results"].as_array().unwrap().last().unwrap();
     assert_eq!(last["status"], "approval_required", "{reply}");
-    assert_eq!(last["proposal"]["definition_id"], FLOW);
-    assert_eq!(last["proposal"]["brief"], WORK);
+    assert_eq!(last["flow_kind"], FLOW);
+    assert!(last.get("proposal").is_none(), "{last}");
+    let details = client
+        .call(
+            "orc.start_proposal",
+            json!({"project_id": project["project_id"], "proposal_id": last["proposal_id"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(details["brief"], WORK);
     daemon.shutdown().await;
     let prompt = chat.prompts.lock().unwrap()[0].clone();
     prompt

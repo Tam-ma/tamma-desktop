@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tamma_core::{ErrorCode, EventFilter, EventType, Seq, StoredEvent};
-use tamma_decide::decision::{DeciderKind, DecisionKind, ReasonCode, ALWAYS_HUMAN};
+use tamma_decide::decision::{ActionShape, DeciderKind, DecisionKind, ReasonCode, ALWAYS_HUMAN};
 use tamma_providers::turn_usage::TurnUsageRecord;
 use tamma_store::{EventQuery, ReplaySession, Store};
 
@@ -130,6 +130,17 @@ struct DecisionDetail {
     reason: String,
     answered_by: &'static str,
     outcome: &'static str,
+    /// `git · read · remote (git.fetch, 25)`: what the action is (B9). Ids, levels and program
+    /// words only, never a path, host or URL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shape: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cost: Option<&'static str>,
+    /// Each part of a shell request: `git status: git.read (1)`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    parts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -699,6 +710,61 @@ fn safe_action_label(action_id: Option<&str>) -> String {
     }
 }
 
+/// What a decision's action is, from the audit event's `shape`: only for an action the shipped
+/// matrix lists, rebuilt from its own fields (never shown as stored text).
+#[allow(clippy::type_complexity)]
+fn decision_shape(
+    p: &Map<String, Value>,
+    level: u8,
+) -> (
+    Option<String>,
+    Option<&'static str>,
+    Option<&'static str>,
+    Vec<String>,
+) {
+    let matrix = tamma_decide::matrix::shipped_matrix();
+    let Some(action) = string(p, &["actionId"]).and_then(|id| matrix.action_by_id(id)) else {
+        return (None, None, None, Vec::new());
+    };
+    let Some(shape) = p
+        .get("shape")
+        .cloned()
+        .and_then(|v| serde_json::from_value::<ActionShape>(v).ok())
+    else {
+        return (None, None, None, Vec::new());
+    };
+    let word = |w: &str| {
+        (!w.is_empty() && w.len() <= 40 && w.bytes().all(|b| b.is_ascii_graphic()))
+            .then(|| w.to_owned())
+    };
+    let parts = shape
+        .parts
+        .iter()
+        .take(16)
+        .filter_map(|part| {
+            let known = matrix.action_by_id(&part.action_id)?;
+            let program = word(&part.command)?;
+            let sub = part.subcommand.as_deref().and_then(word);
+            let name = sub.map_or(program.clone(), |s| format!("{program} {s}"));
+            Some(format!("{name}: {} ({})", known.id, part.level))
+        })
+        .collect();
+    let canonical = ActionShape {
+        app: action.app.clone(),
+        verb: action.verb.clone(),
+        where_: action.where_.clone(),
+        scope: action.traits.scope,
+        cost: action.traits.cost,
+        parts: Vec::new(),
+    };
+    (
+        Some(canonical.display(&action.id, level)),
+        Some(canonical.scope.as_str()),
+        Some(canonical.cost.as_str()),
+        parts,
+    )
+}
+
 fn choice_label(choice: Option<&str>) -> Option<String> {
     let label = match choice? {
         "allow_once" => "Allow once",
@@ -774,6 +840,9 @@ fn decision_reason(code: Option<&str>, level: u8, automation: u8, count: u32) ->
         }
         Some(ReasonCode::OutsideProject) => {
             "this changes another project; that project's own thread does it instead".into()
+        }
+        Some(ReasonCode::ActionMissing) => {
+            "Tamma does not know this command yet (ACTION.MISSING), so it asks you".into()
         }
         None => "the reason was not recorded.".into(),
     }
@@ -1067,6 +1136,31 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
                 .map(|m| tamma_core::redact::sanitize(m, 300))
                 .or(stage_detail),
         ),
+        // Waiting on its own coding run is not waiting on the person: it is coding.
+        "WORKFLOW.RUN.WAITING" if p.get("waiting_on").and_then(Value::as_str) == Some("coding") => {
+            // A fixed label for the step (never the payload's own text).
+            let step = p
+                .get("coding")
+                .and_then(|c| Some((c.get("kind")?.as_str()?, c.get("step")?.as_str()?)))
+                .map(|(kind, step)| {
+                    tamma_workflows::devruns::Kind::parse(kind)
+                        .unwrap_or(tamma_workflows::devruns::Kind::Coding)
+                        .stage_label(step, false)
+                });
+            let detail = match (stage_detail, step) {
+                (Some(stage), Some(step)) => Some(format!("{stage} · {step}")),
+                (stage, step) => stage.or(step.map(str::to_owned)),
+            };
+            item(
+                event,
+                project,
+                run,
+                payload_agent,
+                ActivityCategory::Run,
+                "Run is coding",
+                detail,
+            )
+        }
         "WORKFLOW.RUN.WAITING" => item(
             event,
             project,
@@ -1246,6 +1340,7 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
             };
             let choice = choice_label(string(p, &["choice"]));
             let reason = decision_reason(string(p, &["reasonCode"]), level, dial, count);
+            let (shape, scope, cost, parts) = decision_shape(p, level);
             let outcome = match p.get("outcome").and_then(Value::as_str) {
                 Some("escalate") => "Needs you",
                 Some("refuse") => "Refused",
@@ -1285,6 +1380,10 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
                 reason,
                 answered_by,
                 outcome,
+                shape,
+                scope,
+                cost,
+                parts,
             });
             decision
         }
@@ -1359,6 +1458,10 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
                 reason: "Resolved by you.".into(),
                 answered_by: "You",
                 outcome: "Answered",
+                shape: None,
+                scope: None,
+                cost: None,
+                parts: Vec::new(),
             });
             approval
         }
@@ -2726,6 +2829,45 @@ mod tests {
         )
         .unwrap();
         assert_eq!(gate.title, "Run is waiting");
+    }
+
+    #[test]
+    fn a_run_waiting_on_its_coding_run_says_it_is_coding_not_waiting() {
+        let mut context = ProjectionContext::default();
+        let coding = project_event(
+            &mut context,
+            &case(
+                "WORKFLOW.RUN.WAITING",
+                json!({"stage_id": "implement", "gate": "devrun", "waiting_on": "coding",
+                       "coding": {"kind": "coding", "step": "red"}}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(coding.title, "Run is coding");
+        assert_eq!(coding.category, ActivityCategory::Run);
+        // A fixed expected text; nothing from the item is printed on failure.
+        assert!(coding.detail.as_deref() == Some("Step: Implementation · Writing failing tests"));
+        // A step the label table does not know is shown as plain coding, never as given.
+        let odd = project_event(
+            &mut context,
+            &case(
+                "WORKFLOW.RUN.WAITING",
+                json!({"stage_id": "implement", "gate": "devrun", "waiting_on": "coding",
+                       "coding": {"kind": "coding", "step": "private text"}}),
+            ),
+        )
+        .unwrap();
+        assert!(!odd.detail.unwrap().contains("private"));
+        // An older event without `waiting_on` keeps its wording.
+        let older = project_event(
+            &mut context,
+            &case(
+                "WORKFLOW.RUN.WAITING",
+                json!({"stage_id": "implement", "gate": "devrun"}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(older.title, "Run is waiting");
     }
 
     #[test]

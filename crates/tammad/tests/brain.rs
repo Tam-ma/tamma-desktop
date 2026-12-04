@@ -858,6 +858,7 @@ async fn chat_approval_starts_a_cloud_playbook_in_the_project_dock() {
     use tamma_workflows::ports::{ChatReply, ToolCall};
     let (_home, d, mut c, mock, model) = chat_fixture(&ScriptedFactory::new()).await;
     model.push(ChatReply {
+        model: None,
         text: String::new(), provider_instance_id: None, output_tokens: 1,
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),
@@ -871,7 +872,15 @@ async fn chat_approval_starts_a_cloud_playbook_in_the_project_dock() {
         .unwrap();
     let proposal = &chat["tool_results"][0];
     assert_eq!(proposal["flow_title"], "bugfix-fast", "{proposal}");
-    assert_eq!(proposal["proposal"]["brief"], request);
+    assert!(proposal.get("proposal").is_none(), "{proposal}");
+    let details = c
+        .call(
+            "orc.start_proposal",
+            json!({"project_id": "shop", "proposal_id": proposal["proposal_id"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(details["brief"], request);
     assert_eq!(mock.count("/v1/workflows/start"), 0);
     let consent = c.call("brain.workflow_consent", json!({})).await.unwrap();
     assert_eq!(consent["accepted"], true);
@@ -956,6 +965,7 @@ async fn propose(
     // An unconfirmed check requests a start card under every supported dial.
     args["test_command"] = json!(["cargo", "test"]);
     model.push(ChatReply {
+        model: None,
         text: String::new(),
         provider_instance_id: None,
         output_tokens: 1,
@@ -1006,7 +1016,15 @@ async fn cloud_dry_run_never_starts_remote_work() {
         json!({"definition_id":"adl.triage","dry_run":true}),
     )
     .await;
-    assert_eq!(p["proposal"]["dry_run"], true);
+    assert!(p.get("proposal").is_none(), "{p}");
+    let details = c
+        .call(
+            "orc.start_proposal",
+            json!({"project_id": "shop", "proposal_id": p["proposal_id"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(details["dry_run"], true);
     let q = approved(&mut c, &p).await;
     assert_eq!(terminal(&mut c, q).await["status"], "dry_run_completed");
     assert_eq!(mock.count("/v1/workflows/start"), 0);
