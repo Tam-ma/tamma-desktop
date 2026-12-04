@@ -7,22 +7,13 @@ mod common;
 
 use common::{err_code, ok, Fx};
 use serde_json::{json, Value};
+use tamma_providers::clock::Clock;
 use tamma_providers::driver::{ErrorKind, ProviderError};
 use tamma_providers::usage::WindowKind;
 
 fn outcome(text: &str) -> tamma_providers::driver::TurnOutcome {
     serde_json::from_value(
         json!({"output": text, "usage": {"input_tokens": 12, "output_tokens": 34}}),
-    )
-    .unwrap()
-}
-
-fn now_ms() -> i64 {
-    i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis(),
     )
     .unwrap()
 }
@@ -273,7 +264,7 @@ fn quota_failover_switches_accounts_with_an_inspectable_handoff() {
         .fail_next_turn(ProviderError::quota(
             "weekly",
             WindowKind::Weekly,
-            Some(now_ms() + 86_400_000),
+            Some(fx.clock.now_ms() + 86_400_000),
         ));
     ok(
         &t,
@@ -636,7 +627,7 @@ fn review_panel_spans_distinct_families_and_escalates_when_independence_collapse
         .fail_next_turn(ProviderError::quota(
             "weekly",
             WindowKind::Weekly,
-            Some(now_ms() + 86_400_000),
+            Some(fx.clock.now_ms() + 86_400_000),
         ));
     for m in p2["members"].as_array().unwrap() {
         ok(&t, "thread.drive", json!({"thread_id": m["thread_id"]}));
@@ -856,15 +847,15 @@ fn planner(fx: &Fx, t: &tamma_threads::Threads) -> String {
     child
 }
 
-/// How far ahead a test's limit resets. The account counts as back only if its limit was seen
-/// before the reset, and the turn that sees it may take a while on a busy machine.
-const RESET_AHEAD_MS: i64 = 2_000;
+/// When a test's limit resets: a minute ahead on the fixture's clock, which stands still
+/// until [`pass_reset`] moves it, however long the turns take.
+fn reset_ahead(fx: &Fx) -> i64 {
+    fx.clock.now_ms() + 60_000
+}
 
-/// Sleeps until `at_ms` has passed.
-fn wait_past(at_ms: i64) {
-    while now_ms() <= at_ms {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+/// Moves the fixture's clock past a reset from [`reset_ahead`].
+fn pass_reset(fx: &Fx) {
+    fx.clock.advance(61_000);
 }
 
 /// Queues work that the only account cannot take: it is out until `resets`.
@@ -892,7 +883,7 @@ fn work_waits_for_the_only_account_and_resumes_when_its_limit_resets() {
     let fx = Fx::new();
     let t = fx.threads();
     let child = planner(&fx, &t);
-    let resets = now_ms() + RESET_AHEAD_MS;
+    let resets = reset_ahead(&fx);
     out_until(&fx, &t, &child, resets);
     assert_eq!(fx.count("THREAD.ATTEMPT.SUSPENDED"), 1);
 
@@ -903,7 +894,7 @@ fn work_waits_for_the_only_account_and_resumes_when_its_limit_resets() {
     assert_eq!(suspended[0]["nextEligibleAtMs"], resets);
 
     // After the reset the thread resumes by itself and the queued work runs.
-    wait_past(resets);
+    pass_reset(&fx);
     assert_eq!(limits_tick(&fx, &t), vec![child.clone()]);
     ok(&t, "thread.drive", json!({"thread_id": child}));
     let g = get(&t, &child);
@@ -941,14 +932,14 @@ fn only_waits_on_limits_resume_by_themselves() {
     let fx = Fx::new();
     let t = fx.threads();
     let child = planner(&fx, &t);
-    let resets = now_ms() + RESET_AHEAD_MS;
+    let resets = reset_ahead(&fx);
     out_until(&fx, &t, &child, resets);
     ok(
         &t,
         "thread.cancel",
         json!({"thread_id": child, "reason": "not needed"}),
     );
-    wait_past(resets);
+    pass_reset(&fx);
     assert!(limits_tick(&fx, &t).is_empty());
     assert_eq!(fx.factory.account("claude-work").counters().turns, turns);
 }
@@ -958,14 +949,14 @@ fn a_rule_tightened_while_waiting_keeps_the_work_parked_and_says_why_once() {
     let fx = Fx::new();
     let t = fx.threads();
     let child = planner(&fx, &t);
-    let resets = now_ms() + RESET_AHEAD_MS;
+    let resets = reset_ahead(&fx);
     out_until(&fx, &t, &child, resets);
     ok(
         &t,
         "config.set_local",
         json!({"scope": "runtime", "path": "governance.denied_actions", "value": ["agent-action:delegate.planner"]}),
     );
-    wait_past(resets);
+    pass_reset(&fx);
     assert!(limits_tick(&fx, &t).is_empty());
     assert!(limits_tick(&fx, &t).is_empty());
     let blocked = fx.events_of("THREAD.RESUME.BLOCKED");
@@ -982,10 +973,10 @@ fn try_again_picks_the_oldest_thread_waiting_on_the_account_and_shows_only_limit
     let fx = Fx::new();
     let t = fx.threads();
     let first = planner(&fx, &t);
-    out_until(&fx, &t, &first, now_ms() + 3_600_000);
+    out_until(&fx, &t, &first, fx.clock.now_ms() + 3_600_000);
     std::thread::sleep(std::time::Duration::from_millis(20));
     let second = planner(&fx, &t);
-    out_until(&fx, &t, &second, now_ms() + 3_600_000);
+    out_until(&fx, &t, &second, fx.clock.now_ms() + 3_600_000);
 
     // Each thread names the accounts it waits on (its own, not every account).
     let list = ok(&t, "thread.list", json!({}));
@@ -1040,10 +1031,10 @@ fn try_again_skips_a_thread_its_rules_now_stop_and_never_resumes_a_cancelled_one
     let fx = Fx::new();
     let t = fx.threads();
     let first = planner(&fx, &t);
-    out_until(&fx, &t, &first, now_ms() + 3_600_000);
+    out_until(&fx, &t, &first, fx.clock.now_ms() + 3_600_000);
     std::thread::sleep(std::time::Duration::from_millis(20));
     let second = planner(&fx, &t);
-    out_until(&fx, &t, &second, now_ms() + 3_600_000);
+    out_until(&fx, &t, &second, fx.clock.now_ms() + 3_600_000);
 
     // Cancelled: never resumed, and no longer listed as waiting.
     ok(
