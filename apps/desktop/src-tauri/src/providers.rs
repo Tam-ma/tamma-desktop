@@ -142,6 +142,49 @@ fn home_from_env(env: &[(String, String)], is_windows: bool) -> Option<PathBuf> 
         .map(PathBuf::from)
 }
 
+/// Before any tool is looked up in this app: no tool comes from Tamma's own folder (with its
+/// worktrees). The daemon does the same in its own process.
+pub fn init_tool_lookup() {
+    let home = crate::daemon_link::user_home();
+    if let Some(root) =
+        crate::ipc::tamma_home(std::env::var("TAMMA_HOME").ok().as_deref(), home.as_deref())
+    {
+        tamma_core::tool_path::set_excluded_roots(vec![root]);
+    }
+    // Short (8.3) names are expanded the way the daemon does, so both check `FNM_MU~1` as
+    // `fnm_multishells`, through junctions too.
+    #[cfg(windows)]
+    tamma_core::tool_path::install_long_path_expander(long_path);
+}
+
+/// An existing `path` with each short (8.3) name expanded to its long name (`GetLongPathNameW`,
+/// as in the daemon); `None` when the call fails (the path is gone, or can't be read).
+#[cfg(windows)]
+fn long_path(path: &Path) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    if wide[..wide.len() - 1].contains(&0) {
+        return None;
+    }
+    // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives the call; a null output
+    // buffer with a size of 0 only asks for the size needed (in u16s, with the NUL).
+    let needed = unsafe { GetLongPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+    if needed == 0 || needed > 32_768 {
+        return None;
+    }
+    let mut buf = vec![0u16; needed as usize];
+    // SAFETY: `buf` holds `needed` u16s and `needed` is passed as its size; Windows writes at
+    // most that many, NUL included, and returns the length written without the NUL.
+    let written = unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), needed) };
+    if written == 0 || written >= needed {
+        return None;
+    }
+    buf.truncate(written as usize);
+    Some(PathBuf::from(OsString::from_wide(&buf)))
+}
+
 pub fn expand_home_path(raw: &str, home: Option<&Path>) -> PathBuf {
     let trimmed = raw.trim();
     if trimmed == "~" {
@@ -214,49 +257,69 @@ fn is_executable_file(path: &Path, is_windows: bool, pathext: &[String]) -> bool
     }
 }
 
+/// The daemon's rules: only a plain name (`claude`, never `C:claude.exe` or `bin\claude`) is
+/// looked up, in usable `PATH` folders and the standard install folders, and each program found
+/// must itself be usable ([`tamma_core::tool_path::usable_program`]). Anything else is a path:
+/// a local absolute one (`~` is the home folder), without `.` or `..`, outside Tamma's folder,
+/// to a program Tamma can start. Nothing is read from disk before a path passes those checks.
 pub fn resolve_executable_in_env(
     program: &str,
     env: &[(String, String)],
     is_windows: bool,
 ) -> Option<PathBuf> {
+    use std::path::Component;
     let trimmed = program.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let home = home_from_env(env, is_windows);
     let pathext = if is_windows {
         windows_pathext(env)
     } else {
         Vec::new()
     };
 
-    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.starts_with('~') {
-        let expanded = expand_home_path(trimmed, home.as_deref());
-        // A relative path would resolve against whatever folder Tamma runs in.
-        if !expanded.is_absolute() {
+    if !tamma_core::tool_path::is_bare_program_name(trimmed) {
+        let home =
+            home_from_env(env, is_windows).filter(|h| tamma_core::tool_path::is_local_absolute(h));
+        let expanded = expand_home_path(trimmed.trim_matches('"'), home.as_deref());
+        if trimmed.contains('\0')
+            || !tamma_core::tool_path::is_local_absolute(&expanded)
+            || expanded
+                .components()
+                .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+        {
             return None;
         }
-        if is_executable_file(&expanded, is_windows, &pathext) {
-            return Some(expanded);
-        }
+        let mut candidates = vec![expanded.clone()];
         if is_windows && expanded.extension().is_none() {
-            for ext in &pathext {
+            candidates.extend(pathext.iter().map(|ext| {
                 let mut os = expanded.as_os_str().to_os_string();
                 os.push(ext);
-                let candidate = PathBuf::from(os);
-                if is_executable_file(&candidate, true, &pathext) {
-                    return Some(candidate);
-                }
-            }
+                PathBuf::from(os)
+            }));
         }
-        return None;
+        let excluded = tamma_core::tool_path::excluded_roots();
+        let found = candidates
+            .into_iter()
+            .find(|c| is_executable_file(c, is_windows, &pathext))?;
+        // A program whose real path can't be read isn't run: where it leads is unknown.
+        let real = std::fs::canonicalize(&found).ok()?;
+        // A local link may lead to a network share: what it leads to must be local too.
+        if !tamma_core::tool_path::is_local_absolute(&real) {
+            return None;
+        }
+        return (!tamma_core::tool_path::inside_any_with(&found, Some(&real), &excluded))
+            .then_some(found);
     }
 
     let candidates = candidate_filenames(trimmed, &pathext, is_windows);
     for dir in search_dirs(env, is_windows) {
         for name in &candidates {
             let candidate = dir.join(name);
-            if is_executable_file(&candidate, is_windows, &pathext) {
+            // A link into a worktree, a project or another app's copy is not run.
+            if is_executable_file(&candidate, is_windows, &pathext)
+                && tamma_core::tool_path::usable_program(&candidate)
+            {
                 return Some(candidate);
             }
         }
@@ -264,20 +327,39 @@ pub fn resolve_executable_in_env(
     None
 }
 
-/// The folders a bare program name is looked for in: `PATH`, then the standard install
-/// folders. Only absolute folders that aren't a project's own (`node_modules`) or writable by
-/// anyone, so a program planted in a project is never found.
-pub fn search_dirs(env: &[(String, String)], is_windows: bool) -> Vec<PathBuf> {
+fn path_entries(env: &[(String, String)], is_windows: bool) -> Vec<PathBuf> {
     let delim = if is_windows { ';' } else { ':' };
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    let path_entries = env_lookup(env, "PATH")
+    env_lookup(env, "PATH")
         .into_iter()
         .flat_map(|v| v.split(delim))
         .map(|raw| raw.trim().trim_matches('"'))
         .filter(|e| !e.is_empty())
-        .map(PathBuf::from);
-    for dir in path_entries.chain(extra_search_dirs(env, is_windows)) {
-        if tamma_core::tool_path::usable_entry(&dir, &[]) && !dirs.contains(&dir) {
+        .map(PathBuf::from)
+        .chain(extra_search_dirs(env, is_windows))
+        .collect()
+}
+
+/// The folders a bare program name is looked for in: `PATH`, then the standard install
+/// folders. Only local absolute folders that are there, aren't a project's own
+/// (`node_modules`), another app's copy, Tamma's folder, or writable by anyone, so a program
+/// planted in a project is never found.
+pub fn search_dirs(env: &[(String, String)], is_windows: bool) -> Vec<PathBuf> {
+    let excluded = tamma_core::tool_path::excluded_roots();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for dir in path_entries(env, is_windows) {
+        if tamma_core::tool_path::usable_entry(&dir, &excluded) && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+/// The folders shown as "looked in" when a tool isn't found: those [`search_dirs`] would
+/// search, including ones that aren't there yet. Nothing is read from disk.
+fn looked_in(env: &[(String, String)], is_windows: bool) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for dir in path_entries(env, is_windows) {
+        if tamma_core::tool_path::lexically_usable(&dir) && !dirs.contains(&dir) {
             dirs.push(dir);
         }
     }
@@ -290,8 +372,7 @@ pub fn is_windows_batch_shim(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
 }
 
-fn build_command_no_window(program: &Path, args: &[&str], env: &[(String, String)]) -> Command {
-    let _ = env;
+fn build_command_no_window(program: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(program);
     cmd.args(args);
     #[cfg(windows)]
@@ -359,9 +440,31 @@ fn run_probe(
 ) -> std::io::Result<Captured> {
     let mut probe_env: BTreeMap<String, String> = env.iter().cloned().collect();
     probe_env.insert("MISE_OFFLINE".into(), "1".into());
+    if cfg!(windows) {
+        // `cmd.exe` (an npm shim) and `CreateProcess` never look in the working folder.
+        probe_env.insert(tamma_core::tool_path::NO_CWD_EXE_SEARCH.into(), "1".into());
+    }
+    let excluded = tamma_core::tool_path::excluded_roots();
+    for (key, value) in probe_env.iter_mut() {
+        if key.eq_ignore_ascii_case("PATH") {
+            // Only usable folders, with a version manager's Node beside the program first.
+            *value = tamma_core::tool_path::with_own_node_first(
+                &tamma_core::tool_path::sanitize(value),
+                program,
+                &excluded,
+            );
+        }
+    }
     let env_vec: Vec<(String, String)> = probe_env.into_iter().collect();
 
-    let mut cmd = build_command_no_window(program, args, &env_vec);
+    // Only a program resolved to a local absolute path is started, never a bare name.
+    if !tamma_core::tool_path::is_local_absolute(program) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "not a local absolute path",
+        ));
+    }
+    let mut cmd = build_command_no_window(program, args);
     cmd.env_clear()
         .envs(env_vec.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .stdin(Stdio::null())
@@ -492,8 +595,11 @@ fn interpret_auth(
 
 fn check_gemini_auth(env: &[(String, String)]) -> (AuthState, Option<String>, String) {
     let dirs: Vec<PathBuf> = [
-        env_lookup(env, "GEMINI_HOME").map(PathBuf::from),
-        home_from_env(env, cfg!(windows)).map(|h| h.join(".gemini")),
+        // Only local folders: a network share is never opened.
+        env_lookup(env, "GEMINI_HOME").and_then(tamma_core::tool_path::local_folder),
+        home_from_env(env, cfg!(windows))
+            .filter(|h| tamma_core::tool_path::is_local_absolute(h))
+            .map(|h| h.join(".gemini")),
     ]
     .into_iter()
     .flatten()
@@ -574,14 +680,17 @@ pub fn detect_driver_in_env(
             auth_detail: format!("`{binary_name}` was not found."),
             login_command,
             searched: match override_clean {
-                Some(ov) if ov.contains('/') || ov.contains('\\') || ov.starts_with('~') => {
-                    vec![
-                        expand_home_path(ov, home_from_env(env, cfg!(windows)).as_deref())
-                            .display()
-                            .to_string(),
-                    ]
+                // Only a local path is named at all.
+                Some(ov) if !tamma_core::tool_path::is_bare_program_name(ov) => {
+                    let home = home_from_env(env, cfg!(windows))
+                        .filter(|h| tamma_core::tool_path::is_local_absolute(h));
+                    let expanded = expand_home_path(ov, home.as_deref());
+                    tamma_core::tool_path::is_local_absolute(&expanded)
+                        .then(|| expanded.display().to_string())
+                        .into_iter()
+                        .collect()
                 }
-                _ => search_dirs(env, cfg!(windows))
+                _ => looked_in(env, cfg!(windows))
                     .iter()
                     .map(|d| d.display().to_string())
                     .collect(),
@@ -607,7 +716,9 @@ pub fn detect_driver_in_env(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
                 false,
                 None,
-                Some(format!("`{binary_name}` was not found on PATH.")),
+                Some(format!(
+                    "`{binary_name}` was found but could not be started: it is no longer there."
+                )),
             ),
             Err(e) => (
                 true,

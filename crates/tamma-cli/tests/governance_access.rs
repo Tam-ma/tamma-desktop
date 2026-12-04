@@ -181,7 +181,7 @@ async fn agent_turn_and_double_fork_orphan_pty_cannot_change_dial() {
     let mut c = client(&daemon).await;
 
     let tamma_bin = env!("CARGO_BIN_EXE_tamma");
-    let script_path = home.dir.path().join("agent-provider");
+    let script_path = home.tools().join("agent-provider");
     let report_path = home.dir.path().join("agent-cli-report.json");
     let orphan_report_path = home.dir.path().join("orphan-report.json");
     let home_dir = home.path().to_path_buf();
