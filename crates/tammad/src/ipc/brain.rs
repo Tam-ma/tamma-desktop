@@ -6,7 +6,7 @@
 //! | `brain.configure` | `{ tamma_ai_enabled?, brain_url? }` (https, or loopback http for dev) |
 //! | `brain.auth.set_session` / `clear_session` | Store / remove the seat bearer (`0600` file; never echoed) |
 //! | `brain.auth.enroll_test_seat` | `{ enrollment_code, label? }` — sign an owner-made test seat in on this device with its one-time code (no browser; never echoed) |
-//! | `brain.login.start` | `{ label? }` — browser sign-in (RFC 8628 device flow at the identity portal) |
+//! | `brain.login.start` | `{ label? }` — browser sign-in (RFC 8628 device flow at the identity portal, or at the sign-in service it names) |
 //! | `brain.login.status` / `cancel` | `{ login_id? }` — pending / completed / denied / expired / failed / cancelled |
 //! | `brain.logout` | Revoke the refresh value at the portal (best effort) and remove the session |
 //! | `brain.device.register` / `revoke` | Device-bound DPoP key enrolment and revocation |
@@ -220,14 +220,16 @@ fn standalone_project(state: &ServerState) -> Option<(String, PathBuf)> {
         let threads = state.threads.as_ref()?;
         threads.sole_project_path().ok()?.map(PathBuf::from)
     })?;
-    let folder = std::fs::canonicalize(&folder).unwrap_or(folder);
+    // The spelling config keys use (`config.set_local`, Desktop): on Windows a plain drive path,
+    // not `\\?\C:\…`, or the person's confirmed test command is never found.
+    let folder = tamma_core::paths::canonicalize(&folder).unwrap_or(folder);
     let project = state
         .threads
         .as_ref()
         .and_then(|t| t.project_folders().ok())
         .and_then(|rows| {
             rows.into_iter().find_map(|(id, _, path)| {
-                (std::fs::canonicalize(&path).ok().as_deref() == Some(folder.as_path()))
+                (tamma_core::paths::canonicalize(&path).ok().as_deref() == Some(folder.as_path()))
                     .then_some(id)
             })
         })

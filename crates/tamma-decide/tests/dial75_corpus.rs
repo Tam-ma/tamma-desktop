@@ -39,7 +39,12 @@ impl Run {
             .with_cwd(&self.worktree)
             .with_home_dir(&self.home)
             .with_scratch_root(&self.scratch)
-            .with_run_ports(RUN_PORTS.to_vec())
+            .with_run_listeners(RUN_PORTS.iter().flat_map(|&p| {
+                [
+                    tamma_decide::matrix::RunListenerTarget::V4(std::net::Ipv4Addr::LOCALHOST, p),
+                    tamma_decide::matrix::RunListenerTarget::Localhost(p),
+                ]
+            }))
     }
 
     fn fill(&self, cmd: &str) -> String {

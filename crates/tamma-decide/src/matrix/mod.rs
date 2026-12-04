@@ -6,8 +6,12 @@
 pub mod command_map;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod command_map_fixtures;
+pub mod env_facts;
+pub mod local_hosts;
 mod matcher;
 mod normalize;
+
+pub use normalize::{DataHeredocs, PlainStage};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;
@@ -20,19 +24,27 @@ use crate::decision::{ActionCategory, ActionTrait, ALWAYS_HUMAN, DIAL_MAX, DIAL_
 use crate::state::ToolKind;
 
 pub use command_map::{
-    awk_program_is_safe, build_command_shape, is_safe_shape_option_name, redact_option_for_shape,
-    ArgKind, CommandFormSpec, CommandMap, CommandMapError, CommandMapSpec, CommandShape,
-    DoubleDashPolicy, DroppedForm, FormExamples, FormGuard, MapRejectionReason, OptionArity,
-    OptionDefSpec, PositionalRepeat, PositionalSlotSpec, PositionalsSpec, VerifiedCommandMap,
-    BUILTIN_COMMAND_MAP_TOML, COMMAND_MAP_DOMAIN, COMMAND_MAP_KIND, COMMAND_MAP_SCHEMA_VERSION,
-    MAX_COMMAND_MAP_BYTES, MAX_COMMAND_MAP_FORMS, PROD_COMMAND_MAP_KEYS,
+    awk_program_is_safe, awk_var_assign_name_ok, build_command_shape, is_awk_operand_assignment,
+    is_non_neg_decimal, is_non_neg_int, is_safe_awk_user_var, is_safe_shape_option_name,
+    is_unanchored_awk_glob, redact_option_for_shape, ArgKind, CommandFormSpec, CommandMap,
+    CommandMapError, CommandMapSpec, CommandShape, DoubleDashPolicy, DroppedForm, FormExamples,
+    FormGuard, MapRejectionReason, OptionArity, OptionDefSpec, PositionalRepeat,
+    PositionalSlotSpec, PositionalsSpec, VerifiedCommandMap, BUILTIN_COMMAND_MAP_TOML,
+    COMMAND_MAP_DOMAIN, COMMAND_MAP_KIND, COMMAND_MAP_SCHEMA_VERSION, MAX_COMMAND_MAP_BYTES,
+    MAX_COMMAND_MAP_FORMS, PROD_COMMAND_MAP_KEYS,
 };
+pub use env_facts::{
+    environment_facts_note, evaluate_env_facts, evaluate_env_facts_with_decision, EnvFactEntry,
+    EnvFacts, EnvFactsContext,
+};
+pub use local_hosts::RunListenerTarget;
 pub use matcher::{
     check_shell_command, classify_call, classify_call_with, classify_call_with_map, classify_step,
     classify_step_with, classify_step_with_map, git_index_may_hold_secrets, shell_net_parts,
-    shell_part_argvs, Classification, FactSet, MatchContext, PartDecision, ShellCheckResult,
-    ToolCall, ACTION_MISSING, SHELL_OPAQUE,
+    shell_part_argvs, shell_plain_list, shell_without_data_heredocs, Classification, FactSet,
+    MatchContext, PartDecision, ShellCheckResult, ToolCall, ACTION_MISSING, SHELL_OPAQUE,
 };
+pub use normalize::assignment_is_local as is_safe_local_var_name;
 
 /// Embedded shipped v2 action matrix TOML.
 pub const ACTION_MATRIX_V2_TOML: &str = include_str!("action-matrix-v2.toml");
@@ -933,16 +945,14 @@ mod tests {
         assert_eq!(m.dial.max, 100);
         assert_eq!(m.dial.default, 75);
         assert_eq!(m.dial.never, 101);
-        // 290: eight net.request.* actions from the curl/wget secret scan (H6).
-        assert_eq!(m.actions.len(), 290);
+        // 295 on main plus seven secret-scan actions.
+        assert_eq!(m.actions.len(), 302);
         assert_eq!(m.plumbing.len(), 6);
-        assert_eq!(m.facts.len(), 35);
+        assert_eq!(m.facts.len(), 36);
 
         let always_ask_count = m.actions.iter().filter(|a| a.level == ALWAYS_HUMAN).count();
-        // 41 before dial-75, plus shell.opaque (code built at run time is never auto-allowed),
-        // plus six from the secret scan (secret.unknown, secret_in_url, credentials.ambient,
-        // caller_warned, caller_blocked, tamma_token).
-        assert_eq!(always_ask_count, 48);
+        // 45 on main plus six secret-scan actions.
+        assert_eq!(always_ask_count, 51);
 
         let locked: Vec<&str> = m
             .actions
@@ -953,7 +963,7 @@ mod tests {
         assert_eq!(
             locked,
             vec![
-                "net.request.caller_blocked",
+                "net.request.local.tamma",
                 "net.request.tamma_token",
                 "account.credentials.change",
                 "fs.write.agent_permissions",
@@ -998,6 +1008,7 @@ mod tests {
             "governance.change",
             "fs.write.agent_permissions",
             "account.credentials.change",
+            "net.request.local.tamma",
         ] {
             assert_eq!(
                 m.effective_level_with(locked, &LooseResolver),

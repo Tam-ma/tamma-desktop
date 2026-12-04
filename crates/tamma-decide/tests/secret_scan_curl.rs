@@ -232,17 +232,23 @@ fn internal_addresses_are_90_and_the_runs_own_server_stays_35() {
     for cmd in [
         "curl http://192.168.1.4/",
         "curl http://10.0.0.2:8080/",
-        "curl http://169.254.169.254/latest/meta-data/",
         "curl http://[fd00::1]/",
         "curl http://printer.local/",
         "curl http://intranet/",
-        "curl https://169.254.169.254.nip.io/",
         "curl https://10-0-0-1.sslip.io/",
         "curl http://127.0.0.1:9999/",
     ] {
         assert_eq!(got(&run.bash(cmd)), ("net.request.internal", 90), "{cmd}");
     }
-    let ctx = run.ctx(NetPolicy::default()).with_run_ports(vec![5173]);
+    for cmd in [
+        "curl http://169.254.169.254/latest/meta-data/",
+        "curl https://169.254.169.254.nip.io/",
+    ] {
+        assert_eq!(got(&run.bash(cmd)), ("net.request.metadata", 101), "{cmd}");
+    }
+    let ctx = run.ctx(NetPolicy::default()).with_run_listeners([
+        tamma_decide::matrix::RunListenerTarget::V4(std::net::Ipv4Addr::LOCALHOST, 5173),
+    ]);
     let cls = classify_call_with_map(
         shipped_matrix(),
         &ctx,

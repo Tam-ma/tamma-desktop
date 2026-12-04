@@ -16,6 +16,8 @@
     ADD_PROJECT_OPTIONS, addProjectError, checkGitUrl, cloneIntoProjects, cloneProgress, createNewProject,
     filterRepos, projectNameError, repoCloneUrl, startWithoutProject, type AddOutcome, type AddProjectOption,
   } from "../../shell/new-project.svelte";
+  import { missingToolFromError, type SystemToolId } from "../../tools/install-links";
+  import ToolInstallHelp from "../tools/ToolInstallHelp.svelte";
 
   let { initial = "folder", initialTarget = THIS_COMPUTER, ondone = undefined }:
     { initial?: AddProjectOption; initialTarget?: string; ondone?: () => void } = $props();
@@ -38,6 +40,7 @@
   // -- Local folder: a typed or pasted path goes through the same checks as the dialog's folder.
   let path = $state("");
   let error = $state("");
+  let missingTool = $state<SystemToolId | null>(null);
   let busy = $state(false);
 
   /**
@@ -48,6 +51,7 @@
     if (destroyed) return false;
     if (outcome.kind === "error") {
       error = outcome.message;
+      missingTool = outcome.missingTool ?? null;
       return false;
     }
     if (outcome.kind === "cancelled") return false;
@@ -57,7 +61,13 @@
   }
 
   function folderOutcome({ added, notice }: AddProjectResult): AddOutcome {
-    if (notice?.level === "error") return { kind: "error", message: notice.message };
+    if (notice?.level === "error") {
+      return {
+        kind: "error",
+        message: notice.message,
+        ...(notice.missingTool ? { missingTool: notice.missingTool } : {}),
+      };
+    }
     if (!added) return { kind: "cancelled" };
     return notice ? { kind: "added", notice } : { kind: "added" };
   }
@@ -67,6 +77,7 @@
     if (busy) return;
     busy = true;
     error = "";
+    missingTool = null;
     try {
       if (finish(folderOutcome(await target.addFolder(path)))) path = "";
     } finally {
@@ -78,6 +89,7 @@
     if (busy) return;
     busy = true;
     error = "";
+    missingTool = null;
     try {
       finish(folderOutcome(await target.pickFolder()));
     } finally {
@@ -101,18 +113,20 @@
   // -- Previews: "Creates <path>" / "Clones into <path>", checked by the native host.
   let preview = $state("");
   let previewError = $state("");
+  let previewMissingTool = $state<SystemToolId | null>(null);
   let previewSeq = 0;
   function runPreview(request: () => Promise<{ path: string }>) {
     const seq = ++previewSeq;
     request().then(
-      (r) => { if (seq === previewSeq) { preview = r.path; previewError = ""; } },
-      (e) => { if (seq === previewSeq) { preview = ""; previewError = addProjectError(e); } },
+      (r) => { if (seq === previewSeq) { preview = r.path; previewError = ""; previewMissingTool = null; } },
+      (e) => { if (seq === previewSeq) { preview = ""; previewError = addProjectError(e); previewMissingTool = missingToolFromError(e); } },
     );
   }
   function clearPreview() {
     previewSeq += 1;
     preview = "";
     previewError = "";
+    previewMissingTool = null;
   }
 
   // -- New project
@@ -136,6 +150,7 @@
     if (busy) return;
     busy = true;
     error = "";
+    missingTool = null;
     try {
       if (finish(await createNewProject(name, target, { git: makeGit }))) {
         name = "";
@@ -160,6 +175,7 @@
     if (busy) return false;
     busy = true;
     error = "";
+    missingTool = null;
     const run = { id: crypto.randomUUID(), target };
     active = run;
     try {
@@ -260,6 +276,7 @@
     if (busy) return;
     targetId = next;
     error = "";
+    missingTool = null;
     clearPreview();
   }
 
@@ -267,11 +284,13 @@
     if (busy) return;
     option = next;
     error = "";
+    missingTool = null;
     clearPreview();
   }
 
   const fieldError = $derived(error || (option === "new" && nameKey ? i18n.t(nameKey) : "")
     || (option === "url" && urlCheck && !urlCheck.ok ? i18n.t(urlCheck.error) : "") || previewError);
+  const activeMissingTool = $derived(missingTool ?? previewMissingTool);
 </script>
 
 <div class="flex w-full flex-col items-center gap-3 py-3" data-testid="add-project-options" data-option={option} data-target={target.id}>
@@ -301,10 +320,11 @@
         <input id="{uid}-path" class="field !h-8 min-w-0 flex-1 font-mono text-xs" type="text" dir="ltr" autocomplete="off" spellcheck="false"
           placeholder={i18n.t("project.path.placeholder")}
           aria-invalid={error ? "true" : undefined} aria-describedby={error ? `${uid}-error` : undefined}
-          bind:value={path} oninput={() => (error = "")} disabled={!daemon.isLive} data-testid="add-project-path" />
+          bind:value={path} oninput={() => { error = ""; missingTool = null; }} disabled={!daemon.isLive} data-testid="add-project-path" />
         <button type="submit" class="btn !h-8" disabled={!daemon.isLive || busy || !path.trim()} data-testid="add-project-path-submit">{i18n.t("project.path.add")}</button>
       </div>
       {#if error}<p id="{uid}-error" class="text-xs text-danger" role="alert" data-testid="add-project-path-error">{error}</p>{/if}
+      {#if activeMissingTool}<ToolInstallHelp tool={activeMissingTool} compact />{/if}
     </form>
   {:else if option === "new"}
     <form class="flex w-full max-w-sm flex-col gap-1" onsubmit={create} data-testid="add-project-new-form">
@@ -313,13 +333,14 @@
         <input id="{uid}-name" class="field !h-8 min-w-0 flex-1 text-xs" type="text" autocomplete="off" spellcheck="false"
           placeholder={i18n.t("project.new.placeholder")}
           aria-invalid={fieldError ? "true" : undefined} aria-describedby={fieldError ? `${uid}-error` : preview ? `${uid}-preview` : undefined}
-          bind:value={name} oninput={() => (error = "")} disabled={!daemon.isLive || busy} data-testid="add-project-new-name" />
+          bind:value={name} oninput={() => { error = ""; missingTool = null; }} disabled={!daemon.isLive || busy} data-testid="add-project-new-name" />
         <button type="submit" class="btn btn-primary !h-8" disabled={!daemon.isLive || busy || !name.trim() || !!nameKey} data-testid="add-project-new-submit">
           {busy ? i18n.t("project.new.busy") : i18n.t("project.new.submit")}
         </button>
       </div>
       {#if fieldError}
         <p id="{uid}-error" class="text-xs text-danger" role="alert" data-testid="add-project-new-error">{fieldError}</p>
+        {#if activeMissingTool}<ToolInstallHelp tool={activeMissingTool} compact />{/if}
       {:else if preview}
         <p id="{uid}-preview" class="truncate text-xs text-muted" data-testid="add-project-new-preview">{i18n.t("project.new.preview", { path: preview })}</p>
       {/if}
@@ -337,11 +358,12 @@
         <input id="{uid}-url" class="field !h-8 min-w-0 flex-1 font-mono text-xs" type="text" dir="ltr" autocomplete="off" spellcheck="false"
           placeholder={i18n.t("project.url.placeholder")}
           aria-invalid={fieldError ? "true" : undefined} aria-describedby={fieldError ? `${uid}-error` : preview ? `${uid}-preview` : undefined}
-          bind:value={url} oninput={() => (error = "")} disabled={!daemon.isLive || busy} data-testid="add-project-url" />
+          bind:value={url} oninput={() => { error = ""; missingTool = null; }} disabled={!daemon.isLive || busy} data-testid="add-project-url" />
         <button type="submit" class="btn btn-primary !h-8" disabled={!daemon.isLive || busy || !urlCheck?.ok} data-testid="add-project-url-submit">{i18n.t("project.url.submit")}</button>
       </div>
       {#if fieldError}
         <p id="{uid}-error" class="text-xs text-danger" role="alert" data-testid="add-project-url-error">{fieldError}</p>
+        {#if activeMissingTool}<ToolInstallHelp tool={activeMissingTool} compact />{/if}
       {:else if preview && !busy}
         <p id="{uid}-preview" class="truncate text-xs text-muted" data-testid="add-project-url-preview">{i18n.t("project.url.preview", { path: preview })}</p>
       {/if}
@@ -391,6 +413,7 @@
         {#if host}<p class="text-2xs text-faint">{i18n.t("project.host.hint", { host: host.host })}</p>{/if}
         {#if fieldError}
           <p class="text-xs text-danger" role="alert" data-testid="add-project-host-clone-error">{fieldError}</p>
+          {#if activeMissingTool}<ToolInstallHelp tool={activeMissingTool} compact />{/if}
         {:else if preview && !busy}
           <p class="truncate text-xs text-muted" data-testid="add-project-host-preview">{i18n.t("project.url.preview", { path: preview })}</p>
         {/if}

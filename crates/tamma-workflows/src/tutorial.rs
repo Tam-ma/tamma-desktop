@@ -312,7 +312,7 @@ mod tests {
         assert_eq!(
             locked,
             [
-                "net.request.caller_blocked",
+                "net.request.local.tamma",
                 "net.request.tamma_token",
                 "account.credentials.change",
                 "fs.write.agent_permissions",

@@ -75,12 +75,12 @@ describe("automation tutorial model", () => {
 
   it("lists the always-ask actions with the five locked ones first, in plain words", () => {
     const all = alwaysAsk(matrix());
-    expect(all.length).toBe(48);
+    expect(all.length).toBe(51);
     expect(all.slice(0, 5).map((a) => a.id)).toEqual([
       "account.credentials.change",
       "fs.write.agent_permissions",
       "governance.change",
-      "net.request.caller_blocked",
+      "net.request.local.tamma",
       "net.request.tamma_token",
     ]);
     expect(all.every((a) => a.level === 101)).toBe(true);

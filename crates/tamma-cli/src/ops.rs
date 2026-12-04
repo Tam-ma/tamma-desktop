@@ -1324,9 +1324,18 @@ async fn ai_browser_login(
                     .or_else(|| login["verification_uri"].as_str())
                     .map(format::clean)
                     .unwrap_or_default();
-                eprintln!("To sign in to Tamma Desktop, open this link in your browser:\n\n    {link}\n\nand confirm the code:  {user_code}\n");
-                if !no_wait && !status_only {
-                    eprintln!("Waiting for approval… (check later with `tamma ai login --status`)");
+                if user_code.is_empty() || link.is_empty() {
+                    // A silent sign-in with the stored sign-in: there is no link or code yet.
+                    if !no_wait && !status_only {
+                        eprintln!("Signing in…");
+                    }
+                } else {
+                    eprintln!("To sign in to Tamma Desktop, open this link in your browser:\n\n    {link}\n\nand confirm the code:  {user_code}\n");
+                    if !no_wait && !status_only {
+                        eprintln!(
+                            "Waiting for approval… (check later with `tamma ai login --status`)"
+                        );
+                    }
                 }
             }
         }

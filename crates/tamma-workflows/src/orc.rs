@@ -1631,7 +1631,7 @@ impl Workflows {
                             )
                         }) {
                             Ok(id) => {
-                                return json!({"tool":name,"status":"approval_required","proposal_id":id,"proposal":args,"flow_title":definition.title,"action_key":"platform-task:workflow.control"})
+                                return json!({"tool":name,"status":"approval_required","proposal_id":id,"flow_title":definition.title,"flow_kind":definition.id,"action_key":"platform-task:workflow.control"})
                             }
                             Err(e) => Err(e),
                         }
@@ -1750,6 +1750,70 @@ impl Workflows {
             Ok(())
         })?;
         Ok(result)
+    }
+
+    /// `orc.start_proposal {project_id, proposal_id}`: the full start proposal (folder path,
+    /// title, brief, proposed test and lint commands). **Local Desktop session only**: events
+    /// carry only ids and closed codes (`proposalId`, `flowKind`).
+    pub fn orc_start_proposal(&self, raw: Value) -> Result<Value> {
+        let id = raw["proposal_id"]
+            .as_str()
+            .ok_or_else(|| WorkflowError::invalid("Missing proposal"))?;
+        let project = raw["project_id"]
+            .as_str()
+            .ok_or_else(|| WorkflowError::invalid("Missing project"))?;
+        stable_id("proposal_id", id)?;
+        stable_id("project_id", project)?;
+        let Some((raw_body, state)) = self.read(|c| {
+            Ok(c.query_row(
+                "SELECT body, state FROM orc_messages
+                 WHERE message_id = ?1 AND project_id = ?2 AND kind = 'start.proposal'",
+                [id, project],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?)
+        })?
+        else {
+            return Err(WorkflowError::not_found(
+                "No start proposal with that id in this project.",
+            ));
+        };
+        let body: Value = serde_json::from_str(&raw_body)?;
+        let flow_kind = body["definition_id"].as_str();
+        let flow_title = flow_kind
+            .and_then(crate::engine::definition)
+            .map(|d| d.title);
+        let test_command = body
+            .get("test_command")
+            .filter(|v| !v.is_null())
+            .or_else(|| {
+                body.get("input")
+                    .and_then(|i| i.get("test_command"))
+                    .filter(|v| !v.is_null())
+            })
+            .cloned();
+        let lint_command = body
+            .get("lint_command")
+            .filter(|v| !v.is_null())
+            .or_else(|| {
+                body.get("input")
+                    .and_then(|i| i.get("lint_command"))
+                    .filter(|v| !v.is_null())
+            })
+            .cloned();
+        Ok(json!({
+            "proposal_id": id,
+            "project_id": project,
+            "state": state,
+            "flow_kind": flow_kind,
+            "flow_title": flow_title,
+            "title": body.get("title").and_then(Value::as_str),
+            "brief": body.get("brief").and_then(Value::as_str),
+            "repo_path": body.get("repo_path").and_then(Value::as_str),
+            "test_command": test_command,
+            "lint_command": lint_command,
+            "dry_run": body.get("dry_run").and_then(Value::as_bool),
+        }))
     }
 
     /// `requirements.route`: the person says whether a held chat message answers the open
@@ -1908,8 +1972,8 @@ impl Workflows {
             .emit(tx)?;
             Ok((orc_id, id, None))
         })?;
-        if let Some(previous) = replay {
-            let mut previous = previous;
+        if let Some(mut previous) = replay {
+            strip_chat_proposals(&mut previous);
             previous["replayed"] = json!(true);
             return Ok(previous);
         }
@@ -2144,9 +2208,50 @@ impl Workflows {
             self.cfg.ports.workspace.as_deref(),
             workdir.as_ref().and_then(|w| w.path.as_deref()),
         ) {
-            approval_policy.project_checks = crate::check_pin::at_head(ws.git(), path);
-            approval_policy.declared_checks = approval_policy.project_checks.is_some();
+            let mut pin = crate::check_pin::at_head(ws.git(), path);
+            let baseline = pin
+                .as_ref()
+                .and_then(|p| p.base_oid.as_deref())
+                .and_then(|oid| crate::check_pin::clean_ignored_baseline(path, oid));
+            if let (Some(p), Some(b)) = (pin.as_mut(), baseline) {
+                p.ignored_baseline = Some(b);
+                approval_policy.declared_checks = true;
+            } else {
+                approval_policy.declared_checks = false;
+            }
+            approval_policy.project_checks = pin;
         }
+        // Real per-turn private temp folder (`0700`), cleaned up when the turn ends.
+        struct FallbackTurnTemp {
+            dir: std::path::PathBuf,
+            id: String,
+        }
+        impl Drop for FallbackTurnTemp {
+            fn drop(&mut self) {
+                crate::evidence::remove_run_temp_dir(&self.dir, &self.id);
+            }
+        }
+        let mut _fallback_temp: Option<FallbackTurnTemp> = None;
+        approval_policy.scratch_dir = workdir
+            .as_ref()
+            .and_then(|w| w.scratch_dir.clone())
+            .or_else(|| {
+                let id = format!("orc-{}", uuid::Uuid::now_v7());
+                let path = crate::evidence::ensure_run_temp_dir(&self.cfg.dir, &id).ok()?;
+                _fallback_temp = Some(FallbackTurnTemp {
+                    dir: self.cfg.dir.clone(),
+                    id,
+                });
+                Some(path)
+            });
+        if let Some(note) = crate::evidence::temp_dir_note(&approval_policy) {
+            prompt.push('\n');
+            prompt.push_str(&note);
+        }
+        let env_note = approval_policy
+            .environment_facts_note(workdir.as_ref().and_then(|w| w.path.as_deref()));
+        prompt.push_str("\n\n");
+        prompt.push_str(&env_note);
         let mut req = ChatRequest {
             approval_policy,
             cwd: workdir.as_ref().and_then(|w| w.path.clone()),
@@ -2266,7 +2371,15 @@ impl Workflows {
                         body: json!({"tool":r["tool"], "status":r["status"], "workflow_id":r["result"]["workflow_id"], "reason":r["reason"]}),
                         correlation_id: command_id, causation_id: Some(&message_id),
                     }, &self.now())?;
-                    ev(ty, json!({"orcId": orc_id, "projectId": project, "tool": r["tool"], "messageId": message_id, "reason": r["reason"], "actionKey": r["action_key"], "proposalId": r["proposal_id"], "proposal":r["proposal"], "flowTitle":r["flow_title"], "workflowId":r["result"]["workflow_id"], "refusedArgs":r["refused_args"]}))
+                    // Events carry ids and closed codes only (never the proposal's path, commands,
+                    // or free-form text); the desktop card reads proposal details via
+                    // `orc.start_proposal`.
+                    let flow_title = if ty == "ORC.TOOL.APPROVAL_REQUIRED" {
+                        Value::Null
+                    } else {
+                        r["flow_title"].clone()
+                    };
+                    ev(ty, json!({"orcId": orc_id, "projectId": project, "tool": r["tool"], "messageId": message_id, "reason": r["reason"], "actionKey": r["action_key"], "proposalId": r["proposal_id"], "flowKind": r["flow_kind"], "flowTitle": flow_title, "workflowId":r["result"]["workflow_id"], "refusedArgs":r["refused_args"]}))
                         .tag("projectId", &project)
                         .tag("orcId", &orc_id)
                         .emit(tx)
@@ -2495,6 +2608,16 @@ struct WakeRules {
     /// The person's request behind the failed run, carried to the run started again.
     original_request: Option<String>,
 }
+/// Strips any legacy `proposal` body (folder paths, proposed commands, free text) from
+/// `orc.chat` `tool_results` (e.g. replayed receipts persisted before #360).
+fn strip_chat_proposals(reply: &mut Value) {
+    for result in reply["tool_results"].as_array_mut().into_iter().flatten() {
+        if let Some(obj) = result.as_object_mut() {
+            obj.remove("proposal");
+        }
+    }
+}
+
 /// A tool result as Tamma's prompt shows it. Issue tools return text that anyone who can file
 /// an issue wrote, so their results are fenced as untrusted data (see
 /// [`crate::issues::fence_untrusted`]).

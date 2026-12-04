@@ -118,10 +118,12 @@ pub enum ArgKind {
     GitPathInRepo,
     /// `GitPathInRepo` + exists on disk + not an ambiguous hex SHA, `HEAD`-like rev, or git ref.
     ExistingWorktreePath,
-    /// Non-negative ASCII integer (`0..`).
+    /// Non-negative ASCII integer (`0..`, up to 12 digits).
     Int,
     /// Strictly positive ASCII integer (`1..`).
     PositiveInt,
+    /// Strictly bounded non-negative ASCII decimal (`^[0-9]{1,8}(\.[0-9]{1,8})?$`), e.g. `read -t`.
+    NonNegDecimal,
     /// Exact literal token equality.
     Literal { value: String },
     /// Exact literal match against a small allowlisted set.
@@ -149,10 +151,17 @@ pub enum ArgKind {
     /// An `awk` program with no `system()`, `getline`, pipe or output redirection. See
     /// [`awk_program_is_safe`].
     AwkProgram,
+    /// A `var=val` variable assignment for `awk -v`: a safe user variable name (never an awk
+    /// built-in special variable or keyword) and a value with no control chars/expansions and,
+    /// when path-like, inside the project and non-sensitive.
+    AwkVarAssign,
     /// A plain name with no `/` (a program or file-name template), never `.` or `..`.
     BareName,
     /// `-` (standard input or output), `/dev/null`, or a `PathInProject`.
     PathOrStdio,
+    /// `PathOrStdio` for AWK file operands: rejects POSIX AWK `name=value` variable assignment
+    /// operands (requiring `./foo=bar` if a filename literally contains `=`).
+    AwkFileOperand,
     /// Exactly the empty string (the BSD `sed -i ''` backup suffix).
     EmptyText,
     /// `REV:PATH` for `git show`: a head-relative or plain revision and a `GitPathInRepo`.
@@ -160,11 +169,19 @@ pub enum ArgKind {
     /// An `http://` URL on a loopback address (127.0.0.0/8, `::1`, `localhost`) whose port a
     /// process started by this run listens on.
     LoopbackUrlRunPort,
+    /// Any canonical `http://` URL on a loopback address (127.x.x.x, `[::1]`, `localhost`) with
+    /// no userinfo and no curl globbing; gated by `local.service` via `when`.
+    LoopbackHttpUrl,
     /// An `http(s)://` URL on a public host name: no user info, and not a loopback, private,
     /// link-local or single-label host. See [`public_http_url`].
     PublicHttpUrl,
     /// Request data given inline (never `@file`, which would read a file).
     InlineData,
+    /// `curl -w` / `--write-out` inline format string: never `@file` and never curl 8.3+
+    /// `%output{filename}` which writes arbitrary files at read tier.
+    CurlWriteOut,
+    /// `curl --data-urlencode` inline payload: never `@file`, `name@file`, or `<file`.
+    CurlUrlencodeData,
     /// A shell variable name a script may set without changing how later commands resolve:
     /// never `PATH`, `IFS`, `CDPATH`, `HOME`, `TMPDIR` or another name a program reads (see
     /// `normalize::assignment_is_local`).
@@ -692,20 +709,33 @@ impl FormValidationHost for LexicalHost {
             | ArgKind::GitPathInRepo
             | ArgKind::ExistingWorktreePath => lexical_path_ok(value),
             ArgKind::PathOrStdio => value == "-" || value == "/dev/null" || lexical_path_ok(value),
+            ArgKind::AwkFileOperand => {
+                !is_awk_operand_assignment(value)
+                    && !is_unanchored_awk_glob(value)
+                    && (value == "-" || value == "/dev/null" || lexical_path_ok(value))
+            }
             ArgKind::EmptyText => value.is_empty(),
             ArgKind::RevColonPath => value
                 .split_once(':')
                 .is_some_and(|(r, p)| !r.is_empty() && !r.starts_with('-') && lexical_path_ok(p)),
-            ArgKind::Int => !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()),
-            ArgKind::PositiveInt => value.parse::<u64>().is_ok_and(|n| n >= 1),
+            ArgKind::Int => is_non_neg_int(value),
+            ArgKind::PositiveInt => {
+                is_non_neg_int(value) && value.parse::<u64>().is_ok_and(|n| n >= 1)
+            }
+            ArgKind::NonNegDecimal => is_non_neg_decimal(value),
             ArgKind::Literal { value: v } => v == value,
             ArgKind::LiteralOneOf { values } => values.iter().any(|v| v == value),
             ArgKind::SedScript => sed_script_is_safe(value),
             ArgKind::AwkProgram => awk_program_is_safe(value),
+            ArgKind::AwkVarAssign => awk_var_assign_lexical_ok(value),
             ArgKind::BareName => bare_name_ok(value),
-            ArgKind::LoopbackUrlRunPort => loopback_http_port(value).is_some(),
+            ArgKind::LoopbackUrlRunPort | ArgKind::LoopbackHttpUrl => {
+                loopback_http_port(value).is_some()
+            }
             ArgKind::PublicHttpUrl => public_http_url(value),
             ArgKind::InlineData => !value.starts_with('@'),
+            ArgKind::CurlWriteOut => super::local_hosts::curl_write_out_is_safe(value),
+            ArgKind::CurlUrlencodeData => super::local_hosts::curl_urlencode_data_is_safe(value),
             ArgKind::LocalVarName => super::normalize::assignment_is_local(value),
             ArgKind::SafePattern => true,
             _ => !value.is_empty(),
@@ -933,21 +963,227 @@ pub(crate) fn sed_script_is_safe(script: &str) -> bool {
     commands > 0
 }
 
-/// One token of a trivial awk program (see [`awk_program_is_safe`]).
+/// Whether `name` is a plain user variable name in `awk`: an ASCII identifier that is neither a
+/// keyword, a built-in/gawk special variable (`ARGV`, `ENVIRON`, `PROCINFO`, `SYMTAB`, `FS`, ...),
+/// nor a built-in function name.
+pub fn is_safe_awk_user_var(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty()
+        || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return false;
+    }
+    !matches!(
+        name,
+        // Special/built-in awk and gawk variables.
+        "ARGC"
+            | "ARGIND"
+            | "ARGV"
+            | "BINMODE"
+            | "CONVFMT"
+            | "ENVIRON"
+            | "ERRNO"
+            | "FIELDWIDTHS"
+            | "FILENAME"
+            | "FNR"
+            | "FPAT"
+            | "FS"
+            | "FUNCTAB"
+            | "IGNORECASE"
+            | "LINT"
+            | "NF"
+            | "NR"
+            | "OFMT"
+            | "OFS"
+            | "ORS"
+            | "PREC"
+            | "PROCINFO"
+            | "RLENGTH"
+            | "ROUNDMODE"
+            | "RS"
+            | "RSTART"
+            | "RT"
+            | "SUBSEP"
+            | "SYMTAB"
+            | "TEXTDOMAIN"
+            // Keywords and statements.
+            | "BEGIN"
+            | "END"
+            | "BEGINFILE"
+            | "ENDFILE"
+            | "break"
+            | "case"
+            | "continue"
+            | "default"
+            | "delete"
+            | "do"
+            | "else"
+            | "exit"
+            | "for"
+            | "func"
+            | "function"
+            | "getline"
+            | "if"
+            | "in"
+            | "next"
+            | "nextfile"
+            | "print"
+            | "printf"
+            | "return"
+            | "switch"
+            | "while"
+            // Built-in / gawk functions (including I/O, exec, mutating, and pure functions).
+            | "and"
+            | "asort"
+            | "asorti"
+            | "atan2"
+            | "bindtextdomain"
+            | "close"
+            | "compl"
+            | "cos"
+            | "dcgettext"
+            | "dcngettext"
+            | "exp"
+            | "fflush"
+            | "gensub"
+            | "gsub"
+            | "index"
+            | "int"
+            | "isarray"
+            | "length"
+            | "log"
+            | "lshift"
+            | "match"
+            | "mktime"
+            | "or"
+            | "patsplit"
+            | "rand"
+            | "rshift"
+            | "sin"
+            | "split"
+            | "sprintf"
+            | "sqrt"
+            | "srand"
+            | "strftime"
+            | "strtonum"
+            | "sub"
+            | "substr"
+            | "system"
+            | "systime"
+            | "tolower"
+            | "toupper"
+            | "typeof"
+            | "xor"
+    )
+}
+
+/// Checks the `var=val` syntax for `awk -v`: `var` must be a safe user variable (see
+/// [`is_safe_awk_user_var`]) and `val` must contain no control characters (`\0`, `\n`, `\r`).
+/// Returns `Some((name, val))` when valid.
+pub fn awk_var_assign_name_ok(value: &str) -> Option<(&str, &str)> {
+    let (name, val) = value.split_once('=')?;
+    if !is_safe_awk_user_var(name) || val.contains(['\0', '\n', '\r']) {
+        return None;
+    }
+    Some((name, val))
+}
+
+/// Strictly bounded non-negative ASCII integer (`^[0-9]{1,12}$`).
+pub fn is_non_neg_int(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 12 && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Strictly bounded non-negative ASCII decimal literal (`^[0-9]{1,8}(\.[0-9]{1,8})?$`).
+/// Used for `read -t` so zsh's `matheval` cannot evaluate arbitrary expressions or mutate state.
+pub fn is_non_neg_decimal(value: &str) -> bool {
+    match value.split_once('.') {
+        Some((int_part, frac_part)) => {
+            (1..=8).contains(&int_part.len())
+                && (1..=8).contains(&frac_part.len())
+                && int_part.bytes().all(|b| b.is_ascii_digit())
+                && frac_part.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => (1..=8).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_digit()),
+    }
+}
+
+fn is_awk_ident(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// True when an AWK file operand has the POSIX AWK `name=value` or GNU AWK namespace-qualified
+/// `ns::name=value` variable assignment shape. POSIX/GNU AWK interprets such operands as variable
+/// assignments rather than filenames; a filename containing `=` must be written with a path prefix
+/// such as `./foo=bar`.
+pub fn is_awk_operand_assignment(value: &str) -> bool {
+    let Some((lhs, _)) = value.split_once('=') else {
+        return false;
+    };
+    !lhs.is_empty() && lhs.split("::").all(is_awk_ident)
+}
+
+/// True when an AWK file operand contains glob metacharacters (`*`, `?`, `[`) in its first path
+/// segment (before any `/`), so it is not anchored by `/`, `./`, `../`, or a literal directory
+/// prefix such as `test/*.js`. Unanchored globs like `*`, `foo*`, or `F*/bar` can expand in the
+/// working directory to `FS=x` or `FS=dir/file`, which AWK executes as a variable assignment.
+pub fn is_unanchored_awk_glob(value: &str) -> bool {
+    let first_segment = value.split('/').next().unwrap_or(value);
+    first_segment.contains(['*', '?', '['])
+}
+
+/// Load-time lexical check for `ArgKind::AwkVarAssign` (`examples` in `command-map-v1.toml`).
+fn awk_var_assign_lexical_ok(value: &str) -> bool {
+    let Some((_, val)) = awk_var_assign_name_ok(value) else {
+        return false;
+    };
+    if val.contains(['$', '`']) {
+        return false;
+    }
+    if val.contains('/') || val.contains('\\') || val.contains("..") || val.starts_with('~') {
+        return lexical_path_ok(val);
+    }
+    true
+}
+
+/// One token of a read-only awk program (see [`awk_program_is_safe`]).
 #[derive(Debug, Clone, PartialEq)]
 enum AwkTok {
     /// `$0`, `$3`, `$NF`.
     Field,
-    /// `NR`, `NF`, `FNR`, a number or a string literal.
+    /// `NR`, `NF`, `FNR`, `FILENAME`, a number or a string literal.
     Value,
+    /// A safe user scalar variable (see [`is_safe_awk_user_var`]).
+    Var,
+    /// `length`: POSIX awk allows bare `length` (meaning `length($0)`) as well as `length(...)`.
+    Length,
+    /// A pure, side-effect-free built-in function that requires parentheses (`substr`, `index`,
+    /// `tolower`, `toupper`, `int`).
+    PureFn,
     /// `/re/`.
     Regex,
     /// `print` or `printf`.
     Print,
     /// `BEGIN` or `END`.
     Special,
+    /// `if`.
+    If,
+    /// `next`.
+    Next,
     /// `==`, `!=`, `<`, `<=`, `>`, `>=`.
     Compare,
+    /// `=` (statement-only scalar variable assignment).
+    Assign,
+    /// `+=` or `-=` (statement-only scalar update).
+    CompoundAssign,
+    /// `++` or `--` (statement-only scalar increment/decrement).
+    IncDec,
     /// `~` or `!~`.
     Match,
     And,
@@ -961,7 +1197,7 @@ enum AwkTok {
     RParen,
 }
 
-/// The tokens of a trivial awk program, or `None` when any character falls outside it.
+/// The tokens of a read-only awk program, or `None` when any character or identifier falls outside it.
 fn awk_tokens(prog: &str) -> Option<Vec<AwkTok>> {
     let b: Vec<char> = prog.chars().collect();
     let mut out: Vec<AwkTok> = Vec::new();
@@ -972,7 +1208,15 @@ fn awk_tokens(prog: &str) -> Option<Vec<AwkTok>> {
         // A regex opens only where an operand or a pattern starts.
         let operand_starts = !matches!(
             out.last(),
-            Some(AwkTok::Field | AwkTok::Value | AwkTok::Regex | AwkTok::RParen)
+            Some(
+                AwkTok::Field
+                    | AwkTok::Value
+                    | AwkTok::Var
+                    | AwkTok::Length
+                    | AwkTok::Regex
+                    | AwkTok::RParen
+                    | AwkTok::IncDec
+            )
         );
         let tok = match c {
             ' ' | '\t' => {
@@ -1021,6 +1265,19 @@ fn awk_tokens(prog: &str) -> Option<Vec<AwkTok>> {
                 i += 1;
                 AwkTok::Compare
             }
+            '=' => AwkTok::Assign,
+            '+' if next == Some('+') => {
+                i += 1;
+                AwkTok::IncDec
+            }
+            '-' if next == Some('-') => {
+                i += 1;
+                AwkTok::IncDec
+            }
+            '+' | '-' if next == Some('=') => {
+                i += 1;
+                AwkTok::CompoundAssign
+            }
             '!' if next == Some('=') => {
                 i += 1;
                 AwkTok::Compare
@@ -1028,6 +1285,10 @@ fn awk_tokens(prog: &str) -> Option<Vec<AwkTok>> {
             '!' if next == Some('~') => {
                 i += 1;
                 AwkTok::Match
+            }
+            '>' if next == Some('>') => {
+                // Append redirection `>>` is always refused.
+                return None;
             }
             '<' | '>' => {
                 if next == Some('=') {
@@ -1060,17 +1321,22 @@ fn awk_tokens(prog: &str) -> Option<Vec<AwkTok>> {
                 }
                 AwkTok::Value
             }
-            _ if c.is_ascii_alphabetic() => {
+            _ if c.is_ascii_alphabetic() || c == '_' => {
                 let word: String = b[i..]
                     .iter()
                     .take_while(|c| c.is_ascii_alphanumeric() || **c == '_')
                     .collect();
                 i += word.len() - 1;
                 match word.as_str() {
-                    "NR" | "NF" | "FNR" => AwkTok::Value,
+                    "NR" | "NF" | "FNR" | "FILENAME" => AwkTok::Value,
+                    "length" => AwkTok::Length,
+                    "substr" | "index" | "tolower" | "toupper" | "int" => AwkTok::PureFn,
                     "print" | "printf" => AwkTok::Print,
                     "BEGIN" | "END" => AwkTok::Special,
-                    // Any other name: a variable, a function, `ARGV`, `ENVIRON`, `getline`.
+                    "if" => AwkTok::If,
+                    "next" => AwkTok::Next,
+                    w if is_safe_awk_user_var(w) => AwkTok::Var,
+                    // Any other name: `system`, `getline`, `ARGV`, `ENVIRON`, `PROCINFO`, etc.
                     _ => return None,
                 }
             }
@@ -1082,13 +1348,28 @@ fn awk_tokens(prog: &str) -> Option<Vec<AwkTok>> {
     Some(out)
 }
 
-/// A recursive-descent reading of the trivial awk grammar over [`awk_tokens`].
+/// Maximum nesting depth allowed across AWK pure-function calls, parenthesized expressions,
+/// and unary `!` operators (prevents stack overflow on deeply nested adversarial inputs).
+const MAX_AWK_EXPR_DEPTH: usize = 32;
+
+/// A recursive-descent reading of the read-only awk grammar over [`awk_tokens`].
 struct AwkParser {
     toks: Vec<AwkTok>,
     at: usize,
+    depth: usize,
 }
 
 impl AwkParser {
+    fn nested(&mut self, f: impl FnOnce(&mut Self) -> bool) -> bool {
+        if self.depth >= MAX_AWK_EXPR_DEPTH {
+            return false;
+        }
+        self.depth += 1;
+        let ok = f(self);
+        self.depth -= 1;
+        ok
+    }
+
     fn peek(&self) -> Option<&AwkTok> {
         self.toks.get(self.at)
     }
@@ -1103,16 +1384,45 @@ impl AwkParser {
     }
 
     fn operand(&mut self) -> bool {
-        self.eat(&AwkTok::Field) || self.eat(&AwkTok::Value)
+        if self.eat(&AwkTok::Field) || self.eat(&AwkTok::Value) || self.eat(&AwkTok::Var) {
+            return true;
+        }
+        if self.eat(&AwkTok::Length) {
+            if !self.eat(&AwkTok::LParen) {
+                return true;
+            }
+            if self.eat(&AwkTok::RParen) {
+                return true;
+            }
+            return self.nested(|p| p.operand()) && self.eat(&AwkTok::RParen);
+        }
+        if self.eat(&AwkTok::PureFn) {
+            if !self.eat(&AwkTok::LParen) {
+                return false;
+            }
+            if self.eat(&AwkTok::RParen) {
+                return true;
+            }
+            return self.nested(|p| loop {
+                if !p.operand() {
+                    return false;
+                }
+                if p.eat(&AwkTok::Comma) {
+                    continue;
+                }
+                return p.eat(&AwkTok::RParen);
+            });
+        }
+        false
     }
 
     /// `operand [cmp operand]`, `operand ~ /re/`, `/re/`, `!term`, `(expr)`.
     fn term(&mut self) -> bool {
         if self.eat(&AwkTok::Not) {
-            return self.term();
+            return self.nested(|p| p.term());
         }
         if self.eat(&AwkTok::LParen) {
-            return self.expr() && self.eat(&AwkTok::RParen);
+            return self.nested(|p| p.expr()) && self.eat(&AwkTok::RParen);
         }
         if self.eat(&AwkTok::Regex) {
             return true;
@@ -1141,8 +1451,33 @@ impl AwkParser {
         true
     }
 
-    /// `{ print a, b; printf "%s", $1 }`: only print statements of operands, which leaves no
-    /// place for a redirection, a pipe or a call.
+    /// One side-effect-free statement: `print`/`printf` of operands (never `>`, `>>`, `|`),
+    /// safe scalar state assignment (`f=1`, `c+=1`, `c++`), or `next`.
+    fn simple_stmt(&mut self) -> bool {
+        if self.eat(&AwkTok::Print) {
+            while self.operand() {
+                self.eat(&AwkTok::Comma);
+            }
+            return true;
+        }
+        if self.eat(&AwkTok::Next) {
+            return true;
+        }
+        if self.eat(&AwkTok::Var) {
+            if self.eat(&AwkTok::Assign) || self.eat(&AwkTok::CompoundAssign) {
+                return self.operand();
+            }
+            if self.eat(&AwkTok::IncDec) {
+                return true;
+            }
+            return false;
+        }
+        false
+    }
+
+    /// `{ print a, b; f=1; if (f) print $0 }`: only safe print, pure scalar variable updates,
+    /// `next`, and single-level `if (expr) simple_stmt`, leaving no place for redirections, pipes,
+    /// `getline`, or `system()`.
     fn action(&mut self) -> bool {
         if !self.eat(&AwkTok::Open) {
             return false;
@@ -1152,11 +1487,16 @@ impl AwkParser {
             if self.eat(&AwkTok::Close) {
                 return true;
             }
-            if !self.eat(&AwkTok::Print) {
+            if self.eat(&AwkTok::If) {
+                if !(self.eat(&AwkTok::LParen)
+                    && self.expr()
+                    && self.eat(&AwkTok::RParen)
+                    && self.simple_stmt())
+                {
+                    return false;
+                }
+            } else if !self.simple_stmt() {
                 return false;
-            }
-            while self.operand() {
-                self.eat(&AwkTok::Comma);
             }
             if !matches!(self.peek(), Some(AwkTok::Semi | AwkTok::Close)) {
                 return false;
@@ -1191,11 +1531,14 @@ impl AwkParser {
     }
 }
 
-/// Whether an `awk` program is trivial: patterns (`NR<=2`, `$3 == "x"`, `/re/`, `!`, `&&`,
-/// `||`, a range `p1, p2`) with optional actions that only `print` or `printf` fields, `NR`,
-/// `NF`, `FNR`, numbers and strings. Anything else (a variable, an assignment, a function,
-/// `ARGV`, `getline`, `system`, a redirection, a regex with `[` or `\`) is refused, so the
-/// command asks. Narrowed in the fourth review of #320 instead of reading more of awk.
+/// Whether an `awk` program is strictly read-only: patterns (`NR<=2`, `length($0)>100`,
+/// `$3 == "x"`, `/re/`, `f`, `!`, `&&`, `||`, a range `p1, p2`) with optional actions that only
+/// `print`/`printf` operands (fields, `NR`/`NF`/`FNR`/`FILENAME`, numbers, strings, safe user
+/// scalar vars, pure string/int functions `length`/`substr`/`index`/`tolower`/`toupper`/`int`),
+/// update safe user scalar state variables (`{f=1}`, `{c++}`, `{c+=1}`), `next`, or `if (expr)`
+/// guarding one such statement. Anything else (`system`, `getline`, `ARGV`, `ENVIRON`, `PROCINFO`,
+/// `SYMTAB`, pipes `|`/`|&`, output redirections `>`/`>>`, arrays `[...]`, user functions,
+/// `#`/`@`, escapes in regexes) is refused.
 pub fn awk_program_is_safe(prog: &str) -> bool {
     // A `#` (a comment to one reader, text to another) or `@` (`@include`, `@load`) refuses
     // the program wherever it sits, strings included (#320, third review H2).
@@ -1205,48 +1548,34 @@ pub fn awk_program_is_safe(prog: &str) -> bool {
     let Some(toks) = awk_tokens(prog) else {
         return false;
     };
-    let mut p = AwkParser { toks, at: 0 };
+    let mut p = AwkParser {
+        toks,
+        at: 0,
+        depth: 0,
+    };
     p.program() && p.at == p.toks.len()
 }
 
-/// The port of an `http://` URL on a loopback host (`127.0.0.0/8`, `[::1]`, `localhost`), or
-/// `None` for any other URL. A LAN or private address is never loopback.
+/// The port of an `http://` URL on a canonical loopback host (`127.x.x.x` dotted-quad, `[::1]`,
+/// `localhost`), or `None` for any other URL. A LAN, private, or obfuscated IP is never accepted.
+/// URL globbing without `-g`/`--globoff` is rejected by `local_hosts::analyze_curl`.
 pub(crate) fn loopback_http_port(value: &str) -> Option<u16> {
-    // curl reads a URL with no scheme as `http://`.
-    let rest = match value.strip_prefix("http://") {
-        Some(rest) => rest,
-        None if !value.contains("://") => value,
-        None => return None,
-    };
-    let authority = rest.split(['/', '?', '#']).next()?;
-    if authority.contains('@') {
-        return None;
-    }
-    let (host, port) = if let Some(h) = authority.strip_prefix('[') {
-        let (h, p) = h.split_once(']')?;
-        (h.to_owned(), p.strip_prefix(':').unwrap_or(""))
+    let parsed = super::local_hosts::parse_url_target(value);
+    if !parsed.non_http_scheme && parsed.canonical_loopback {
+        parsed.port
     } else {
-        match authority.rsplit_once(':') {
-            Some((h, p)) => (h.to_owned(), p),
-            None => (authority.to_owned(), ""),
-        }
-    };
-    let loopback = host.eq_ignore_ascii_case("localhost")
-        || host == "::1"
-        || host
-            .parse::<std::net::Ipv4Addr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    if !loopback {
-        return None;
+        None
     }
-    if port.is_empty() {
-        return Some(80);
-    }
-    port.parse::<u16>().ok()
 }
 
-/// Whether `value` is an `http(s)://` URL on a public host: a dotted DNS name that is not
-/// `localhost`, `*.local`, `*.internal` or `*.localhost`, or a public IP literal; no user info.
+/// Whether `value` is an `http(s)://` URL on a public host name: a dotted DNS name that is not
+/// `localhost`, `*.local`, `*.internal`, `*.lan`, `*.home.arpa`, metadata, rebinding, or an IP
+/// literal; no user info and no curl globbing.
+///
+/// Security note: shell `curl.get.public` matches `web.fetch`, which `classify_bash` always
+/// raises to `shell.run` (85, `NETWORK_REACH`) so unverified public DNS names never run at level
+/// 30; decision-time DNS resolution (`MatchContext::with_resolved_host`) monotonically upgrades
+/// any hostname resolving to metadata (101) or private/loopback (90).
 pub(crate) fn public_http_url(value: &str) -> bool {
     let Some(rest) = value
         .strip_prefix("https://")
@@ -1254,46 +1583,20 @@ pub(crate) fn public_http_url(value: &str) -> bool {
     else {
         return false;
     };
+    if super::local_hosts::url_has_curl_glob(value) {
+        return false;
+    }
     let Some(authority) = rest.split(['/', '?', '#']).next() else {
         return false;
     };
-    // No user info, and no IPv6 literal (not checked here).
     if authority.is_empty() || authority.contains('@') || authority.starts_with('[') {
         return false;
     }
-    let host = authority
-        .rsplit_once(':')
-        .map_or(authority, |(h, p)| {
-            if p.bytes().all(|b| b.is_ascii_digit()) {
-                h
-            } else {
-                authority
-            }
-        })
-        .to_ascii_lowercase();
-    public_host_name(&host)
-}
-
-/// Whether `host` (lowercase, no port) is a public DNS name. A host name only: its last label
-/// is letters. Every numeric spelling of an address (`127.1`, `0177.0.0.1`, `0x7f.1`, `10.1`,
-/// `169.254.43518`, a plain public IPv4) is refused, since curl reads short, octal and hex
-/// forms as loopback, private or metadata addresses.
-pub(crate) fn public_host_name(host: &str) -> bool {
-    let tld_ok = host
-        .rsplit('.')
-        .next()
-        .is_some_and(|l| l.len() >= 2 && l.bytes().all(|b| b.is_ascii_alphabetic()));
-    tld_ok
-        && host.contains('.')
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-        && !host.ends_with(".local")
-        && !host.ends_with(".localhost")
-        && !host.ends_with(".internal")
-        && !host.ends_with(".lan")
-        && !host.ends_with(".home.arpa")
-        && host != "localhost"
+    let parsed = super::local_hosts::parse_url_target(value);
+    !parsed.non_http_scheme
+        && parsed.host_class == super::local_hosts::UrlHostClass::Public
+        && parsed.literal_ip.is_none()
+        && parsed.port.is_some()
 }
 
 fn validate_and_compile_form(

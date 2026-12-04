@@ -190,6 +190,8 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "governance.hosts.clear" => Some("clear a site from the warn or block list"),
         "task.respond" => Some("respond to approval tasks"),
         "orc.approve_start" => Some("approve workflow starts"),
+        // Local only: the start proposal carries the project folder path and proposed commands.
+        "orc.start_proposal" => Some("see a start proposal's commands and folder"),
         "repo.hygiene.run" => Some("run a repository check"),
         "repo.hygiene.proposal" => Some("see a repository check's file list"),
         "repo.hygiene.keep" | "repo.hygiene.replaced" => Some("change a repository check"),
@@ -325,6 +327,14 @@ pub(crate) fn request_only_action(method: &str) -> Option<&'static str> {
     match method {
         "governance.dial.request" => Some("request automation level changes"),
         "brain.auth.set_session" => Some("store a Tamma AI sign-in"),
+        // Signing in spends the sign-in service's refresh token in the keychain; signing out
+        // deletes it. Devices are the person's to link and unlink.
+        "brain.login.start" => Some("sign in to Tamma AI"),
+        "brain.login.cancel" => Some("cancel a Tamma AI sign-in"),
+        "brain.logout" => Some("sign out of Tamma AI"),
+        "brain.auth.clear_session" => Some("clear the Tamma AI sign-in"),
+        "brain.device.register" => Some("link this device to Tamma AI"),
+        "brain.device.revoke" => Some("unlink a Tamma AI device"),
         "brain.auth.enroll_test_seat" => Some("enroll a Tamma AI test seat"),
         "workflow.start" => Some("start work directly"),
         "schedule.create" => Some("schedule work"),
@@ -884,6 +894,7 @@ mod tests {
             "governance.tutorial.complete",
             "task.respond",
             "orc.approve_start",
+            "orc.start_proposal",
             "provider.turn.approval.respond",
             "thread.respond",
             "config.set_local",
@@ -1744,6 +1755,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agents_cannot_sign_in_out_or_change_tamma_ai_devices_but_a_person_can() {
+        let dir = tempfile::Builder::new().prefix("gs").tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+        let store = tamma_store::Store::open(&root, Default::default()).unwrap();
+        let state = ServerState::new(
+            store,
+            root,
+            tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::from_secs(5),
+        );
+        let me = std::process::id();
+        let peer = Peer {
+            principal: tamma_core::PrincipalId::local_user("test"),
+            pid: Some(me),
+            consent_surface: false,
+            user_session: UserSessionKind::None,
+        };
+        let methods = [
+            "brain.login.start",
+            "brain.login.cancel",
+            "brain.logout",
+            "brain.auth.clear_session",
+            "brain.device.register",
+            "brain.device.revoke",
+        ];
+        let raw = json!({});
+        // A person's own client (`tamma ai login`) needs no Desktop session.
+        for method in methods {
+            assert!(
+                enforce_if_required(&state, &peer, method, Some(&raw))
+                    .await
+                    .is_ok(),
+                "{method}"
+            );
+        }
+        let _guard = state.agent_pids.register(me);
+        for user_session in [UserSessionKind::None, UserSessionKind::DesktopCapability] {
+            let agent = Peer {
+                user_session,
+                ..peer.clone()
+            };
+            for method in methods {
+                let err = enforce_if_required(&state, &agent, method, Some(&raw))
+                    .await
+                    .expect_err("an agent must not sign in, sign out or change devices");
+                assert_eq!(
+                    err.data.as_ref().and_then(|d| d["code"].as_str()),
+                    Some(CODE_AGENT_FORBIDDEN),
+                    "{method}"
+                );
+            }
+        }
+        // Reading the sign-in stays open.
+        assert!(request_only_action("brain.login.status").is_none());
+        assert!(request_only_action("brain.status").is_none());
+    }
+
+    #[tokio::test]
     async fn only_tamma_desktop_answers_tamma_ai_questions() {
         let dir = tempfile::Builder::new().prefix("gb").tempdir().unwrap();
         let root = tamma_core::StateRoot::open(dir.path()).unwrap();
@@ -1909,6 +1978,10 @@ mod tests {
             ("config.set_local", test.clone()),
             ("orc.approve_start", json!({"project_id": "p1"})),
             (
+                "orc.start_proposal",
+                json!({"project_id": "p1", "proposal_id": "m-1"}),
+            ),
+            (
                 "orc.approve_start",
                 json!({"project_id": "p1", "proposal_id": ""}),
             ),
@@ -1976,7 +2049,11 @@ mod tests {
         // An agent never may, even holding a Desktop session: it must not approve its own
         // proposal or confirm the command it proposed.
         let _guard = state.agent_pids.register(me);
-        for (method, params) in [("orc.approve_start", &start), ("config.set_local", &test)] {
+        for (method, params) in [
+            ("orc.approve_start", &start),
+            ("orc.start_proposal", &start),
+            ("config.set_local", &test),
+        ] {
             for session in [UserSessionKind::None, UserSessionKind::DesktopCapability] {
                 let err = enforce_if_required(&state, &peer(session), method, Some(params))
                     .await

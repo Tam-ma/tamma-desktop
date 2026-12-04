@@ -22,8 +22,8 @@ uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["poll"] }
-# `waitid` with `WNOWAIT` (nix has no `waitid` on macOS).
-rustix = { version = "1", default-features = false, features = ["std", "process"] }
+# `waitid` with `WNOWAIT` (nix has no `waitid` on macOS) and fd-anchored `openat`/`mkdirat`/`fchmod`/`unlinkat`.
+rustix = { version = "1", default-features = false, features = ["std", "process", "fs"] }
 
 [target.'cfg(windows)'.dependencies]
 # Reads a folder's access list: a tool folder any account can add files to is never searched.

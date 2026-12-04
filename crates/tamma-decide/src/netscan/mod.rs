@@ -209,12 +209,7 @@ pub fn grant_host_ok(kind: &str, host: &str) -> bool {
         && host == host.to_ascii_lowercase()
         && !host.ends_with('.');
     match kind {
-        "secret" => {
-            plain
-                && crate::matrix::command_map::public_host_name(host)
-                && !embeds_address(host)
-                && !formats::host_is_tamma(host)
-        }
+        "secret" => plain && public_dns_name(host) && !formats::host_is_tamma(host),
         "lan" => {
             plain
                 && (host.parse::<std::net::IpAddr>().is_ok()
@@ -381,8 +376,12 @@ pub struct RcPaths {
 impl RcPaths {
     /// The files under `home`; `$CURL_HOME`, `$XDG_CONFIG_HOME` and `$WGETRC` count only when
     /// `home` is this process's own home (so a test's fake HOME is never mixed with the real one).
-    pub fn for_home(home: Option<&Path>) -> Self {
+    pub fn for_home(home: Option<&Path>, xdg_config_home: Option<&Path>) -> Self {
         let mut me = Self::default();
+        if let Some(dir) = xdg_config_home {
+            me.curlrc.push(dir.join(".curlrc"));
+            me.wgetrc.push(dir.join("wgetrc"));
+        }
         let Some(home) = home else {
             return me;
         };
@@ -398,9 +397,6 @@ impl RcPaths {
                 .map(PathBuf::from)
         };
         if let Some(dir) = env("CURL_HOME") {
-            me.curlrc.push(dir.join(".curlrc"));
-        }
-        if let Some(dir) = env("XDG_CONFIG_HOME") {
             me.curlrc.push(dir.join(".curlrc"));
         }
         me.curlrc.push(home.join(".curlrc"));
@@ -1364,9 +1360,7 @@ fn parse_target(raw: &str, s: &mut Scanner<'_>) -> Target {
     if host.is_none() {
         s.incomplete();
     }
-    t.public = host
-        .as_deref()
-        .is_some_and(|h| crate::matrix::command_map::public_host_name(h) && !embeds_address(h));
+    t.public = host.as_deref().is_some_and(public_dns_name);
     t.host = host;
     t.port = port;
     // The path, query and fragment: formats and HMACs anywhere; names and entropy in the query.
@@ -1389,6 +1383,12 @@ fn parse_target(raw: &str, s: &mut Scanner<'_>) -> Target {
     t.in_url
         .extend(t.formats_in_url.iter().map(|f| f.id).collect::<Vec<_>>());
     t
+}
+
+fn public_dns_name(host: &str) -> bool {
+    use crate::matrix::local_hosts::{classify_host, UrlHostClass};
+    let (class, ip, _, _) = classify_host(host);
+    class == UrlHostClass::Public && ip.is_none() && !embeds_address(host)
 }
 
 /// A DNS name that spells an address (`169.254.169.254.nip.io`, `10-0-0-1.sslip.io`) or a
@@ -1420,7 +1420,12 @@ fn embeds_address(host: &str) -> bool {
 }
 
 /// Decides one scanned part.
-pub fn decide(scan: &Scan, policy: &NetPolicy, run_ports: &[u16]) -> Verdict {
+pub fn decide(
+    scan: &Scan,
+    policy: &NetPolicy,
+    resolved_hosts: &std::collections::BTreeMap<String, Vec<std::net::IpAddr>>,
+) -> Verdict {
+    use crate::matrix::local_hosts::{classify_resolved_ips, UrlHostClass};
     let lists = &policy.lists;
     let typed = scan.typed_flagged();
     let ride = !scan.ride_along.is_empty();
@@ -1434,13 +1439,17 @@ pub fn decide(scan: &Scan, policy: &NetPolicy, run_ports: &[u16]) -> Verdict {
     for t in &scan.targets {
         let host = t.host.as_deref();
         let port = t.port;
+        let public = t.public
+            && host
+                .and_then(|h| resolved_hosts.get(h))
+                .is_none_or(|ips| classify_resolved_ips(ips) == UrlHostClass::Public);
         let in_list =
             |list: &[HostKey]| host.is_some_and(|h| list.iter().any(|k| k.covers(h, port)));
         let approved = !lists.unavailable && in_list(&lists.approved);
         let tamma_host = host.is_some_and(formats::host_is_tamma);
         let class = if tamma_host {
             HostClass::Tamma
-        } else if !t.public {
+        } else if !public {
             HostClass::Internal
         } else if approved {
             HostClass::Approved
@@ -1465,9 +1474,9 @@ pub fn decide(scan: &Scan, policy: &NetPolicy, run_ports: &[u16]) -> Verdict {
         if !t.in_url.is_empty() {
             consider(101, "net.request.secret_in_url", class);
         }
-        let public_unapproved = t.public && !tamma_host && !approved && host.is_some();
+        let public_unapproved = public && !tamma_host && !approved && host.is_some();
         if ride {
-            if (approved || host.is_some_and(formats::host_is_known)) && t.public && !tamma_host {
+            if (approved || host.is_some_and(formats::host_is_known)) && public && !tamma_host {
                 consider(55, "net.request.secret.known", class);
             } else {
                 consider(101, "net.request.credentials.ambient", class);
@@ -1483,9 +1492,9 @@ pub fn decide(scan: &Scan, policy: &NetPolicy, run_ports: &[u16]) -> Verdict {
                     Owner::Tamma => false,
                 });
             let only_formats = scan.sent_kinds.is_empty() && scan.dynamic == 0;
-            if approved && t.public && !tamma_host {
+            if approved && public && !tamma_host {
                 consider(55, "net.request.secret.known", HostClass::Approved);
-            } else if formats_fit && only_formats && t.public {
+            } else if formats_fit && only_formats && public {
                 consider(55, "net.request.secret.known", HostClass::Known);
             } else {
                 consider(101, "net.request.secret.unknown", class);
@@ -1494,17 +1503,7 @@ pub fn decide(scan: &Scan, policy: &NetPolicy, run_ports: &[u16]) -> Verdict {
                 }
             }
         }
-        let local_run = !t.public
-            && host.is_some_and(|h| {
-                h == "localhost"
-                    || h == "[::1]"
-                    || h.parse::<std::net::Ipv4Addr>()
-                        .is_ok_and(|ip| ip.is_loopback())
-            })
-            && run_ports.contains(&port.unwrap_or(80));
-        if local_run {
-            consider(35, "net.request.local", HostClass::Internal);
-        } else if !t.public {
+        if !public {
             consider(90, "net.request.internal", class);
         } else if scan.body {
             consider(85, "net.request.send", class);

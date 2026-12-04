@@ -58,6 +58,7 @@ export type DaemonOp =
   | { op: "tamma_status"; project_id?: string }
   | { op: "orc_chat"; project_id: string; text: string; command_id?: string; model?: ChatModelPick; options?: TurnOptions }
   | { op: "orc_approve_start"; project_id: string; proposal_id: string }
+  | { op: "orc_start_proposal"; project_id: string; proposal_id: string }
   | {
       op: "orc_peer_send";
       message_id?: string;
