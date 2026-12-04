@@ -253,6 +253,7 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
         }),
     )
     .unwrap();
+    wf.confirm_caller_test_commands_for_tests();
     wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
     let s = wf.workflow_start(json!({"definition_id": "adl.issue-to-pr", "project_id": "proj", "repo_path": repo_s, "test_command": ["make"]}), "local:test").unwrap();

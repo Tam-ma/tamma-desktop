@@ -1136,6 +1136,31 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
                 .map(|m| tamma_core::redact::sanitize(m, 300))
                 .or(stage_detail),
         ),
+        // Waiting on its own coding run is not waiting on the person: it is coding.
+        "WORKFLOW.RUN.WAITING" if p.get("waiting_on").and_then(Value::as_str) == Some("coding") => {
+            // A fixed label for the step (never the payload's own text).
+            let step = p
+                .get("coding")
+                .and_then(|c| Some((c.get("kind")?.as_str()?, c.get("step")?.as_str()?)))
+                .map(|(kind, step)| {
+                    tamma_workflows::devruns::Kind::parse(kind)
+                        .unwrap_or(tamma_workflows::devruns::Kind::Coding)
+                        .stage_label(step, false)
+                });
+            let detail = match (stage_detail, step) {
+                (Some(stage), Some(step)) => Some(format!("{stage} · {step}")),
+                (stage, step) => stage.or(step.map(str::to_owned)),
+            };
+            item(
+                event,
+                project,
+                run,
+                payload_agent,
+                ActivityCategory::Run,
+                "Run is coding",
+                detail,
+            )
+        }
         "WORKFLOW.RUN.WAITING" => item(
             event,
             project,
@@ -2804,6 +2829,45 @@ mod tests {
         )
         .unwrap();
         assert_eq!(gate.title, "Run is waiting");
+    }
+
+    #[test]
+    fn a_run_waiting_on_its_coding_run_says_it_is_coding_not_waiting() {
+        let mut context = ProjectionContext::default();
+        let coding = project_event(
+            &mut context,
+            &case(
+                "WORKFLOW.RUN.WAITING",
+                json!({"stage_id": "implement", "gate": "devrun", "waiting_on": "coding",
+                       "coding": {"kind": "coding", "step": "red"}}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(coding.title, "Run is coding");
+        assert_eq!(coding.category, ActivityCategory::Run);
+        // A fixed expected text; nothing from the item is printed on failure.
+        assert!(coding.detail.as_deref() == Some("Step: Implementation · Writing failing tests"));
+        // A step the label table does not know is shown as plain coding, never as given.
+        let odd = project_event(
+            &mut context,
+            &case(
+                "WORKFLOW.RUN.WAITING",
+                json!({"stage_id": "implement", "gate": "devrun", "waiting_on": "coding",
+                       "coding": {"kind": "coding", "step": "private text"}}),
+            ),
+        )
+        .unwrap();
+        assert!(!odd.detail.unwrap().contains("private"));
+        // An older event without `waiting_on` keeps its wording.
+        let older = project_event(
+            &mut context,
+            &case(
+                "WORKFLOW.RUN.WAITING",
+                json!({"stage_id": "implement", "gate": "devrun"}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(older.title, "Run is waiting");
     }
 
     #[test]

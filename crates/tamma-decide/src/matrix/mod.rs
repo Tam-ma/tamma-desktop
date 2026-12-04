@@ -933,8 +933,8 @@ mod tests {
         assert_eq!(m.dial.max, 100);
         assert_eq!(m.dial.default, 75);
         assert_eq!(m.dial.never, 101);
-        // 287: eight net.request.* actions from the curl/wget secret scan (H6).
-        assert_eq!(m.actions.len(), 287);
+        // 290: eight net.request.* actions from the curl/wget secret scan (H6).
+        assert_eq!(m.actions.len(), 290);
         assert_eq!(m.plumbing.len(), 6);
         assert_eq!(m.facts.len(), 35);
 

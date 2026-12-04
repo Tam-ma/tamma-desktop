@@ -1209,59 +1209,90 @@ fn r4_l2_curl_remote_name_is_a_write() {
 
 /// tabby-currency v0.1.33, command 3: inline code that starts with a line break is read as
 /// inline code (`shell.run.local`, raised to 85 without a sandbox), not left unread (101). It
-/// still asks at 75; only the reason changes. A line break anywhere else still leaves it unread.
+/// still asks at 75; only the reason changes. Only the program text after `node -e`/`--eval`,
+/// `python -c` or `perl -e` is read this way: any other word with a leading line break stays
+/// unread, because the program gets it as text while a shell check would read an option.
 #[test]
-fn a_leading_line_break_in_inline_code_is_read() {
+fn a_leading_line_break_is_read_only_in_inline_code() {
     let run = Run::new();
     let ctx = run.ctx();
-    let read = [
-        "git status --short; node -e \"\nconst s=require('./src/split.js'); console.log(s)\"; echo done",
-        "node -e \"\nconsole.log(1)\"",
-        "node -e '\n\nconsole.log(1)'",
-        "python3 -c \"\nprint(1)\"",
-        "node -e \"\r\nconsole.log(1)\"",
+    let twins = [
+        (
+            "git status --short; node -e \"\nconst s=require('./src/split.js'); console.log(s)\"; echo done",
+            "git status --short; node -e \"const s=require('./src/split.js'); console.log(s)\"; echo done",
+        ),
+        ("node -e \"\nconsole.log(1)\"", "node -e \"console.log(1)\""),
+        ("node -e '\n\nconsole.log(1)'", "node -e 'console.log(1)'"),
+        ("node -e \"\r\nconsole.log(1)\"", "node -e \"console.log(1)\""),
+        ("node --eval \"\nconsole.log(1)\"", "node --eval \"console.log(1)\""),
+        ("node -pe \"\n1+1\"", "node -pe \"1+1\""),
+        ("python3 -c \"\nprint(1)\"", "python3 -c \"print(1)\""),
+        ("python3 -I -c \"\nprint(1)\"", "python3 -I -c \"print(1)\""),
+        ("python -c \"\nprint(1)\"", "python -c \"print(1)\""),
+        ("perl -e \"\nprint 1\"", "perl -e \"print 1\""),
+        ("perl -ne \"\nprint\" src/a.txt", "perl -ne \"print\" src/a.txt"),
     ];
-    asks(&run, &ctx, &read);
-    for cmd in read {
+    for (cmd, plain) in twins {
         let cls = run.bash(cmd);
+        let without = run.bash(plain);
         assert_eq!(
             (cls.action_id.as_str(), cls.level),
             ("shell.run.local", 85),
-            "{cmd}"
+            "{cmd:?}: {:?}",
+            cls.part_decisions
         );
         assert!(
             cls.part_decisions
                 .iter()
                 .any(|p| p.action_id == "shell.run.local"
                     && p.raised_by.as_deref() == Some("no_sandbox")),
-            "{cmd}: {:?}",
+            "{cmd:?}: {:?}",
             cls.part_decisions
         );
-        // The same decision as without the leading line break.
-        let plain = cmd
-            .replace("\"\r\n", "\"")
-            .replace("\"\n", "\"")
-            .replace("'\n\n", "'");
-        let without = run.bash(&plain);
         assert_eq!(
             (cls.action_id.as_str(), cls.level),
             (without.action_id.as_str(), without.level),
-            "{cmd} vs {plain}"
+            "{cmd:?} vs {plain:?}"
         );
     }
-    // Nothing widens: a line break after the start, a command name that starts with one, or a
-    // value with one stays unread.
-    for cmd in [
+    // Neon's commands at 094387e4, plus variants: each program gets the word as text while an
+    // option-reading check would see `--`, `-name`, `-e`, `-m` or a command name. All unread.
+    let unread = [
+        "rg -e x \"\n--\" --pre=sh payload.sh",
+        "rg -v $'\\r--' --pre=sh payload.sh",
+        "rg -v \"\r--\" --pre=sh payload.sh",
+        "rg -v $'\\n--' --pre=sh payload.sh",
+        "find src \"\n-name\" -delete",
+        "find src \"\r\n-name\" -delete",
+        "grep -e x \"\n-e\" -f.env src/a.txt",
+        "grep -e x \"\n-e\" -f/etc/passwd src/a.txt",
+        "grep -e x \"\n-e\" --file=/etc/passwd src/a.txt",
+        "curl -s \"\n-m\" -d@/etc/passwd http://127.0.0.1:8792/x",
+        "curl -s \"\n-m\" -L http://127.0.0.1:8792/x",
+        "env \"\nls\" src/a.txt",
+        "node \"\n--check\" payload.js",
+        // Inline code that is not plainly the interpreter's program text stays unread too.
+        "node -e \"\n--check\" payload.js",
+        "node -e \"\rconsole.log(1)\"",
+        "node -e $'\\nconsole.log(1)'",
+        "python3 -c $'\\nprint(1)'",
+        "time node -e \"\nconsole.log(1)\"",
+        "env node -e \"\nconsole.log(1)\"",
+        "command node -e \"\nconsole.log(1)\"",
+        "perl -F -e \"\nprint\"",
+        "perl -i -pe \"\ns/a/b/\" src/a.txt",
+        "python3 -m -c \"\nprint(1)\"",
         "node -e \"\nconst a=1\nconsole.log(a)\"",
         "node -e \"\nconsole.log(1)\n\"",
         "'\nnode' -e x",
         "sed -n \"\n1p\nw /tmp/x\" a",
         "X=\"\nconsole.log(1)\"; node -e \"$X\"",
-    ] {
+    ];
+    for cmd in unread {
         let cls = run.bash(cmd);
         assert_eq!(
             cls.level, 101,
-            "{cmd}: {} {:?}",
+            "{cmd:?}: {} {:?}",
             cls.action_id, cls.part_decisions
         );
     }
@@ -1271,4 +1302,17 @@ fn a_leading_line_break_in_inline_code_is_read() {
         &ctx.clone().with_sandbox_verified(true),
         &["node -e \"\nconsole.log(1)\""],
     );
+}
+
+/// `node FILE --check` runs FILE (`--check` is the script's argument), like `node.script`.
+#[test]
+fn node_check_takes_options_before_the_file_only() {
+    let run = Run::new();
+    for cmd in ["node payload.js --check", "node payload.js -c"] {
+        let cls = run.bash(cmd);
+        assert_ne!(cls.action_id, "fs.read", "{cmd}");
+        assert!(cls.level > 75, "{cmd}: {} {}", cls.action_id, cls.level);
+    }
+    let cls = run.bash("node --check src/a.js");
+    assert_eq!((cls.action_id.as_str(), cls.level), ("fs.read", 1));
 }
