@@ -355,8 +355,12 @@ pub(crate) async fn enforce_if_required(
 ) -> Result<(), RpcError> {
     let action = required_action(method, raw);
     // Open to any non-agent local peer, but never to an agent: filing a dial request, and
-    // storing a seat sign-in (`tamma ai login --token-stdin`, `tamma unattended signin`).
-    let is_request_only = matches!(method, "governance.dial.request" | "brain.auth.set_session");
+    // storing a seat sign-in (`tamma ai login --token-stdin`, `tamma unattended signin`,
+    // `tamma unattended enroll`).
+    let is_request_only = matches!(
+        method,
+        "governance.dial.request" | "brain.auth.set_session" | "brain.auth.enroll_test_seat"
+    );
     if action.is_none() && !is_request_only {
         return Ok(());
     }
