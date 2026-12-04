@@ -472,31 +472,31 @@ fn state_root_carveout_accepts_managed_worktree_only() {
             ("fs.write.agent_permissions".into(), 101),
             "symlinked scratch_root alias must never carve out state_root"
         );
-
-        let dotdot_scratch = tamma_core::paths::simplified(&worktrees_dir)
-            .join("scratch")
-            .join("wt-1")
-            .join("..")
-            .join("wt-1");
-        assert!(
-            dotdot_scratch
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir)),
-            "dotdot_scratch must preserve `..` component on all platforms"
-        );
-        let dotdot_scratch_ctx = MatchContext::for_run(&f.wt)
-            .with_scratch_root(&dotdot_scratch)
-            .with_state_root(&f.state_root)
-            .with_log_fallbacks(false);
-        assert_eq!(
-            classify_edit(
-                &dotdot_scratch_ctx,
-                f.scratch.join("log.txt").to_str().unwrap()
-            ),
-            ("fs.write.agent_permissions".into(), 101),
-            "scratch_root containing .. must never carve out state_root"
-        );
     }
+
+    let dotdot_scratch = tamma_core::paths::simplified(&worktrees_dir)
+        .join("scratch")
+        .join("wt-1")
+        .join("..")
+        .join("wt-1");
+    assert!(
+        dotdot_scratch
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir)),
+        "dotdot_scratch must preserve `..` component on all platforms"
+    );
+    let dotdot_scratch_ctx = MatchContext::for_run(&f.wt)
+        .with_scratch_root(&dotdot_scratch)
+        .with_state_root(&f.state_root)
+        .with_log_fallbacks(false);
+    assert_eq!(
+        classify_edit(
+            &dotdot_scratch_ctx,
+            f.scratch.join("log.txt").to_str().unwrap()
+        ),
+        ("fs.write.agent_permissions".into(), 101),
+        "scratch_root containing .. must never carve out state_root"
+    );
 
     // Direct `ToolCall::Read` and shell reads on a valid managed evidence folder
     // `<state_root>/workflows/runs/<id>/evidence` succeed (`fs.read` 1), while writes, deletes,

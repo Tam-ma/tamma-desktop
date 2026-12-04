@@ -934,27 +934,89 @@ pub fn classify_unidentified_port(
     (LocalServiceClass::Unidentified, None)
 }
 
-fn normalize_lexical_path(path: &Path) -> PathBuf {
-    let path = tamma_core::paths::simplified(path);
-    let mut out = PathBuf::new();
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PathStep {
+    Prefix(std::ffi::OsString),
+    RootDir,
+    ParentDir,
+    Normal(std::ffi::OsString),
+}
+
+fn decompose_path_steps(path: &Path) -> Vec<PathStep> {
+    let mut steps = Vec::new();
     for comp in path.components() {
         match comp {
+            Component::Prefix(p) => steps.push(PathStep::Prefix(p.as_os_str().to_os_string())),
+            Component::RootDir => steps.push(PathStep::RootDir),
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp.as_os_str());
+            Component::ParentDir => steps.push(PathStep::ParentDir),
+            Component::Normal(seg) => steps.push(PathStep::Normal(seg.to_os_string())),
+        }
+    }
+    steps
+}
+
+/// Joins `rel` onto `base` purely at the component-step level without calling `PathBuf::push`,
+/// so `..` components in `rel` are ALWAYS preserved as [`PathStep::ParentDir`] even when `base`
+/// is a Windows verbatim UNC (`\\?\UNC\...`) or long (>260-char) verbatim drive path.
+fn join_path_steps(base: Option<&Path>, rel: &Path) -> Vec<PathStep> {
+    if rel.is_absolute() {
+        return decompose_path_steps(rel);
+    }
+    let Some(base) = base else {
+        return decompose_path_steps(rel);
+    };
+    let mut steps = decompose_path_steps(base);
+    steps.extend(decompose_path_steps(rel));
+    steps
+}
+
+fn normalize_lexical_steps(steps: &[PathStep]) -> Vec<PathStep> {
+    let mut out: Vec<PathStep> = Vec::with_capacity(steps.len());
+    for step in steps {
+        match step {
+            PathStep::Prefix(p) => out.push(PathStep::Prefix(p.clone())),
+            PathStep::RootDir => out.push(PathStep::RootDir),
+            PathStep::Normal(seg) => out.push(PathStep::Normal(seg.clone())),
+            PathStep::ParentDir => {
+                if matches!(out.last(), Some(PathStep::Normal(_))) {
+                    out.pop();
+                } else if !out
+                    .iter()
+                    .any(|s| matches!(s, PathStep::RootDir | PathStep::Prefix(_)))
+                {
+                    out.push(PathStep::ParentDir);
                 }
             }
-            other => out.push(other.as_os_str()),
         }
     }
     out
 }
 
+fn steps_to_path(steps: &[PathStep]) -> PathBuf {
+    let mut out = PathBuf::new();
+    for step in steps {
+        match step {
+            PathStep::Prefix(p) => out.push(p),
+            PathStep::RootDir => out.push(std::path::MAIN_SEPARATOR_STR),
+            PathStep::ParentDir => out.push(".."),
+            PathStep::Normal(seg) => out.push(seg),
+        }
+    }
+    out
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    if let Some(p) = super::plat_path::normalized(path) {
+        return p;
+    }
+    steps_to_path(&normalize_lexical_steps(&decompose_path_steps(path)))
+}
+
 /// Canonicalizes the longest existing ancestor of `path` and re-appends the remaining suffix,
 /// so non-existent paths under platform symlinks/mounts (e.g. macOS `/var -> /private/var` or
 /// `/home -> /System/Volumes/Data/home`) and Windows verbatim `\\?\` drive prefixes compare
-/// consistently with `walk_kernel_path` and `normalize_lexical_path`.
+/// consistently with `walk_kernel_steps_with_hooks` and `normalize_lexical_path`.
 fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
     let norm = normalize_lexical_path(path);
     if let Ok(canon) = tamma_core::paths::canonicalize(&norm) {
@@ -986,19 +1048,16 @@ fn is_strict_managed_subdir_under_state_root(
     state_root: &Path,
     predicate: impl FnOnce(&[&std::ffi::OsStr]) -> bool,
 ) -> bool {
-    if candidate
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
+    if candidate.components().any(|c| {
+        matches!(c, Component::ParentDir) || matches!(c, Component::Normal(s) if s == "..")
+    }) {
         return false;
     }
     let norm_sr = normalize_lexical_path(state_root);
     let canon_sr = canonicalize_existing_prefix(state_root);
     let norm_cand = normalize_lexical_path(candidate);
-    let Some(rel) = norm_cand
-        .strip_prefix(&norm_sr)
-        .ok()
-        .or_else(|| norm_cand.strip_prefix(&canon_sr).ok())
+    let Some(rel) = super::plat_path::strip_raw_prefix(&norm_cand, &norm_sr)
+        .or_else(|| super::plat_path::strip_raw_prefix(&norm_cand, &canon_sr))
     else {
         return false;
     };
@@ -1032,7 +1091,7 @@ fn is_strict_managed_subdir_under_state_root(
         let Ok(canon_cand) = tamma_core::paths::canonicalize(candidate) else {
             return false;
         };
-        if canon_cand != canon_sr.join(rel) {
+        if !super::plat_path::same(&canon_cand, &canon_sr.join(rel)) {
             return false;
         }
     }
@@ -1092,14 +1151,19 @@ fn looks_like_repo_parent_dir(candidate: &Path, first_id: &str) -> bool {
 /// files, and any other subdirectory of `state_root` (such as `workflows`, `accounts`, `config`).
 pub(crate) fn is_managed_run_root_under_state_root(run_root: &Path, state_root: &Path) -> bool {
     is_strict_managed_subdir_under_state_root(run_root, state_root, |segs| {
-        if segs.first().and_then(|s| s.to_str()) != Some("worktrees") {
+        if !segs
+            .first()
+            .is_some_and(|s| super::plat_path::part_is(s, "worktrees"))
+        {
             return false;
         }
         let Some(first_id) = segs.get(1).and_then(|s| s.to_str()) else {
             return false;
         };
         if !is_plain_managed_segment(segs[1])
-            || matches!(first_id, "scratch" | "setup-logs" | "registry.json")
+            || super::plat_path::part_is(segs[1], "scratch")
+            || super::plat_path::part_is(segs[1], "setup-logs")
+            || super::plat_path::part_is(segs[1], "registry.json")
         {
             return false;
         }
@@ -1121,15 +1185,15 @@ pub(crate) fn is_managed_scratch_root_under_state_root(
 ) -> bool {
     is_strict_managed_subdir_under_state_root(scratch_root, state_root, |segs| match segs.len() {
         3 => {
-            segs[0].to_str() == Some("worktrees")
-                && segs[1].to_str() == Some("scratch")
+            super::plat_path::part_is(segs[0], "worktrees")
+                && super::plat_path::part_is(segs[1], "scratch")
                 && is_plain_managed_segment(segs[2])
         }
         4 => {
-            segs[0].to_str() == Some("workflows")
-                && segs[1].to_str() == Some("runs")
+            super::plat_path::part_is(segs[0], "workflows")
+                && super::plat_path::part_is(segs[1], "runs")
                 && is_plain_managed_segment(segs[2])
-                && segs[3].to_str() == Some("tmp")
+                && super::plat_path::part_is(segs[3], "tmp")
         }
         _ => false,
     })
@@ -1145,10 +1209,10 @@ pub(crate) fn is_managed_evidence_read_root_under_state_root(
 ) -> bool {
     is_strict_managed_subdir_under_state_root(read_root, state_root, |segs| {
         segs.len() == 4
-            && segs[0].to_str() == Some("workflows")
-            && segs[1].to_str() == Some("runs")
+            && super::plat_path::part_is(segs[0], "workflows")
+            && super::plat_path::part_is(segs[1], "runs")
             && is_plain_managed_segment(segs[2])
-            && segs[3].to_str() == Some("evidence")
+            && super::plat_path::part_is(segs[3], "evidence")
     })
 }
 
@@ -1162,102 +1226,104 @@ struct ResolvedUnixSocket {
     resolution_failed: bool,
 }
 
-/// Joins `rel` onto `base` after stripping any Windows verbatim `\\?\` prefix from `base` so
-/// `..` components in `rel` stay `Component::ParentDir` and are never collapsed or turned into
-/// literal verbatim segments before `walk_kernel_path` resolves symlinks on disk.
-fn join_preserving_parent_dirs(base: &Path, rel: &Path) -> PathBuf {
-    let mut out = tamma_core::paths::simplified(base).to_path_buf();
-    for comp in rel.components() {
-        out.push(comp.as_os_str());
-    }
-    out
-}
-
-/// Walks `path` component by component the way the OS kernel does: resolves symlinks on disk
-/// *before* applying any following `..` component (never collapses `..` lexically before symlink
-/// resolution). Records every symlink target *before* recursing so loops, depth-limit errors,
-/// and I/O errors never discard protected target evidence.
-fn walk_kernel_path_with_reader(
-    path: &Path,
+/// Walks `steps` component by component the way the OS kernel does: resolves symlinks on disk
+/// *before* applying any following `..` step (never collapses `..` lexically before symlink
+/// resolution, and never joins `rel` onto a verbatim base with `PathBuf::push`). Records every
+/// symlink target *before* recursing so loops, depth-limit errors, and I/O errors never discard
+/// protected target evidence.
+fn walk_kernel_steps_with_hooks(
+    steps: &[PathStep],
     depth: usize,
     visited_symlinks: &mut Vec<(PathBuf, PathBuf)>,
+    probe_entry: &dyn Fn(&Path) -> Option<bool>,
     read_link: &dyn Fn(&Path) -> std::io::Result<PathBuf>,
-) -> Result<PathBuf, ()> {
+) -> Result<Vec<PathStep>, ()> {
     if depth > MAX_UNIX_SOCKET_SYMLINK_DEPTH {
         return Err(());
     }
-    let path = tamma_core::paths::simplified(path);
-    let mut cur = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => cur.push(p.as_os_str()),
-            Component::RootDir => cur.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !cur.pop() {
-                    cur.push(comp.as_os_str());
-                } else if let Ok(canon) = tamma_core::paths::canonicalize(&cur) {
-                    cur = canon;
+    let mut cur_steps: Vec<PathStep> = Vec::with_capacity(steps.len());
+    for step in steps {
+        match step {
+            PathStep::Prefix(p) => cur_steps.push(PathStep::Prefix(p.clone())),
+            PathStep::RootDir => cur_steps.push(PathStep::RootDir),
+            PathStep::ParentDir => {
+                if matches!(cur_steps.last(), Some(PathStep::Normal(_))) {
+                    cur_steps.pop();
+                    let cur_path = steps_to_path(&cur_steps);
+                    if let Ok(canon) = tamma_core::paths::canonicalize(&cur_path) {
+                        cur_steps = decompose_path_steps(&canon);
+                    }
+                } else if !cur_steps
+                    .iter()
+                    .any(|s| matches!(s, PathStep::RootDir | PathStep::Prefix(_)))
+                {
+                    cur_steps.push(PathStep::ParentDir);
                 }
             }
-            Component::Normal(seg) => {
-                cur.push(seg);
-                match std::fs::symlink_metadata(&cur) {
-                    Ok(meta) if meta.file_type().is_symlink() => {
-                        let link_path = cur.clone();
-                        let Ok(target) = read_link(&cur) else {
+            PathStep::Normal(seg) => {
+                cur_steps.push(PathStep::Normal(seg.clone()));
+                let cur_path = steps_to_path(&cur_steps);
+                match probe_entry(&cur_path) {
+                    Some(true) => {
+                        let link_path = cur_path;
+                        let Ok(target) = read_link(&link_path) else {
                             visited_symlinks.push((link_path.clone(), link_path));
                             return Err(());
                         };
-                        let next_path = if target.is_absolute() {
-                            target
-                        } else if let Some(parent) = cur.parent() {
-                            join_preserving_parent_dirs(parent, &target)
+                        let next_steps = if target.is_absolute() {
+                            decompose_path_steps(&target)
                         } else {
-                            target
+                            let parent_len = cur_steps.len().saturating_sub(1);
+                            let mut combined = cur_steps[..parent_len].to_vec();
+                            combined.extend(decompose_path_steps(&target));
+                            combined
                         };
                         // Record target evidence BEFORE recursing so a loop or depth-limit
                         // failure downstream never erases protected targets seen along the chain.
-                        let next_lex = normalize_lexical_path(&next_path);
-                        let next_canon = canonicalize_existing_prefix(&next_path);
+                        let next_lex = steps_to_path(&normalize_lexical_steps(&next_steps));
+                        let next_canon = canonicalize_existing_prefix(&next_lex);
                         visited_symlinks.push((link_path.clone(), next_lex.clone()));
                         if next_canon != next_lex {
                             visited_symlinks.push((link_path.clone(), next_canon));
                         }
-                        let resolved = walk_kernel_path_with_reader(
-                            &next_path,
+                        let resolved_steps = walk_kernel_steps_with_hooks(
+                            &next_steps,
                             depth + 1,
                             visited_symlinks,
+                            probe_entry,
                             read_link,
                         )?;
-                        if resolved != next_lex {
-                            visited_symlinks.push((link_path, resolved.clone()));
+                        let resolved_path = steps_to_path(&resolved_steps);
+                        if resolved_path != next_lex {
+                            visited_symlinks.push((link_path, resolved_path));
                         }
-                        cur = resolved;
+                        cur_steps = resolved_steps;
                     }
-                    Ok(_) => {
-                        if let Ok(canon) = tamma_core::paths::canonicalize(&cur) {
-                            cur = canon;
+                    Some(false) => {
+                        if let Ok(canon) = tamma_core::paths::canonicalize(&cur_path) {
+                            cur_steps = decompose_path_steps(&canon);
                         }
                     }
-                    Err(_) => {}
+                    None => {}
                 }
             }
         }
     }
-    Ok(cur)
+    Ok(cur_steps)
 }
 
-fn resolve_unix_socket_path_with_reader(
-    raw_joined: &Path,
+fn resolve_unix_socket_steps_with_hooks(
+    raw_steps: &[PathStep],
+    probe_entry: &dyn Fn(&Path) -> Option<bool>,
     read_link: &dyn Fn(&Path) -> std::io::Result<PathBuf>,
 ) -> ResolvedUnixSocket {
-    let lexical = normalize_lexical_path(raw_joined);
+    let lexical = steps_to_path(&normalize_lexical_steps(raw_steps));
     let mut visited_symlinks = Vec::new();
-    match walk_kernel_path_with_reader(raw_joined, 0, &mut visited_symlinks, read_link) {
-        Ok(kernel) => ResolvedUnixSocket {
+    match walk_kernel_steps_with_hooks(raw_steps, 0, &mut visited_symlinks, probe_entry, read_link)
+    {
+        Ok(kernel_steps) => ResolvedUnixSocket {
             lexical,
-            kernel,
+            kernel: steps_to_path(&kernel_steps),
             visited_symlinks,
             resolution_failed: false,
         },
@@ -1316,23 +1382,29 @@ fn classify_unix_socket_with_reader(
     if is_abstract || raw_path.is_empty() {
         return (LocalServiceClass::Unidentified, None);
     }
-    let expanded = if let Some(rest) = raw_path.strip_prefix("~/") {
+    let raw_steps = if let Some(rest) = raw_path.strip_prefix("~/") {
         if let Some(home) = home_dir {
-            join_preserving_parent_dirs(home, Path::new(rest))
+            join_path_steps(Some(home), Path::new(rest))
         } else {
-            PathBuf::from(raw_path)
+            decompose_path_steps(Path::new(raw_path))
         }
     } else {
-        PathBuf::from(raw_path)
+        let raw = Path::new(raw_path);
+        if raw.is_absolute() {
+            decompose_path_steps(raw)
+        } else {
+            join_path_steps(cwd.or(run_root), raw)
+        }
     };
-    let raw_joined = if expanded.is_absolute() {
-        expanded
-    } else if let Some(base) = cwd.or(run_root) {
-        join_preserving_parent_dirs(base, &expanded)
-    } else {
-        expanded
-    };
-    let resolved = resolve_unix_socket_path_with_reader(&raw_joined, read_link);
+    let resolved = resolve_unix_socket_steps_with_hooks(
+        &raw_steps,
+        &|p| {
+            std::fs::symlink_metadata(p)
+                .ok()
+                .map(|m| m.file_type().is_symlink())
+        },
+        read_link,
+    );
 
     // Check Tamma IPC socket under `state_root` first (locked 101). Only carve out paths that
     // stay strictly inside a validated managed per-run worktree (`run_root`) or scratch folder
@@ -1340,7 +1412,12 @@ fn classify_unix_socket_with_reader(
     if let Some(ref sr) = tamma.state_root {
         let norm_sr = normalize_lexical_path(sr);
         let canon_sr = canonicalize_existing_prefix(sr);
-        let in_state = |p: &Path| p.starts_with(&norm_sr) || p.starts_with(&canon_sr);
+        let in_state = |p: &Path| {
+            super::plat_path::within(p, &norm_sr)
+                || super::plat_path::within(p, &canon_sr)
+                || super::plat_path::strip_raw_prefix(p, &norm_sr).is_some()
+                || super::plat_path::strip_raw_prefix(p, &canon_sr).is_some()
+        };
         let touches_state = in_state(&resolved.lexical)
             || in_state(&resolved.kernel)
             || resolved
@@ -1364,14 +1441,14 @@ fn classify_unix_socket_with_reader(
             })
             .collect();
             let inside_managed_root = |p: &Path| {
-                managed_roots
-                    .iter()
-                    .any(|(norm_a, canon_a)| p.starts_with(norm_a) || p.starts_with(canon_a))
+                managed_roots.iter().any(|(norm_a, canon_a)| {
+                    super::plat_path::within(p, norm_a) || super::plat_path::within(p, canon_a)
+                })
             };
             let kernel_safe = !in_state(&resolved.kernel)
                 || managed_roots
                     .iter()
-                    .any(|(_, canon_a)| resolved.kernel.starts_with(canon_a));
+                    .any(|(_, canon_a)| super::plat_path::within(&resolved.kernel, canon_a));
             let lexical_safe =
                 !in_state(&resolved.lexical) || inside_managed_root(&resolved.lexical);
             let symlinks_safe = resolved
@@ -1427,13 +1504,13 @@ fn classify_unix_socket_with_reader(
         let root_contains_without_escape = |root: &Path| {
             let norm_r = normalize_lexical_path(root);
             let canon_r = canonicalize_existing_prefix(root);
-            if !resolved.kernel.starts_with(&canon_r) {
+            if !super::plat_path::within(&resolved.kernel, &canon_r) {
                 return false;
             }
             resolved.visited_symlinks.iter().all(|(link_path, target)| {
-                let link_below_root =
-                    link_path.starts_with(&norm_r) || link_path.starts_with(&canon_r);
-                !link_below_root || target.starts_with(&canon_r)
+                let link_below_root = super::plat_path::within(link_path, &norm_r)
+                    || super::plat_path::within(link_path, &canon_r);
+                !link_below_root || super::plat_path::within(target, &canon_r)
             })
         };
         let in_run = run_root.is_some_and(root_contains_without_escape);
@@ -2317,5 +2394,62 @@ mod tests {
             (LocalServiceClass::Control, Some("docker")),
             "read_link error on docker.sock symlink preserves Control(\"docker\") (101)"
         );
+    }
+
+    #[test]
+    fn join_path_steps_and_kernel_walk_preserve_parent_dirs_on_verbatim_unc_and_long_bases() {
+        let unc_base = Path::new(r"\\?\UNC\server\share\run");
+        let long_base_str = format!(r"\\?\C:\{}\run", "a".repeat(270));
+        assert!(long_base_str.len() > 260);
+        let long_base = Path::new(&long_base_str);
+        let rel = PathBuf::from("link").join("..").join("target.sock");
+
+        for base in [unc_base, long_base] {
+            let joined = join_path_steps(Some(base), &rel);
+            assert!(
+                joined.iter().any(|s| matches!(s, PathStep::ParentDir)),
+                "ParentDir must be preserved for verbatim base {}: {:?}",
+                base.display(),
+                joined
+            );
+
+            // Simulate `link` being a symlink to a sibling `secret/sub` folder: because
+            // `ParentDir` is preserved without `PathBuf::push` collapsing `link/..`, the
+            // kernel-faithful walk MUST resolve `link` BEFORE applying `..` and land on
+            // `.../secret/target.sock` rather than collapsing `link/..` back to `base`.
+            let link_path = steps_to_path(&join_path_steps(Some(base), Path::new("link")));
+            let link_target = PathBuf::from("secret").join("sub");
+            let expected = steps_to_path(&join_path_steps(
+                Some(base),
+                &PathBuf::from("secret").join("target.sock"),
+            ));
+            let resolved = resolve_unix_socket_steps_with_hooks(
+                &joined,
+                &|p| {
+                    if p == link_path {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                },
+                &|p| {
+                    if p == link_path {
+                        Ok(link_target.clone())
+                    } else {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "not a symlink",
+                        ))
+                    }
+                },
+            );
+            assert!(!resolved.resolution_failed);
+            assert_eq!(
+                resolved.kernel,
+                expected,
+                "kernel walk must resolve symlink before `..` even on verbatim base {}",
+                base.display()
+            );
+        }
     }
 }

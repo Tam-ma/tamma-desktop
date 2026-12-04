@@ -2302,24 +2302,35 @@ fn read_root_permitted_under_state_root(read_root: &Path, ctx: &MatchContext) ->
     let Some(ref sr) = ctx.state_root else {
         return true;
     };
-    let norm_sr = normalize_path(tamma_core::paths::simplified(sr));
-    let norm_rr = normalize_path(tamma_core::paths::simplified(read_root));
-    let raw_entry = ctx
+    let norm_sr = normalize_path(sr);
+    let norm_rr = normalize_path(read_root);
+    let matched_pair = ctx
         .raw_read_roots
         .iter()
         .zip(ctx.read_roots.iter())
-        .find(|(_, canon_r)| normalize_path(tamma_core::paths::simplified(canon_r)) == norm_rr)
-        .map(|(raw_r, _)| raw_r.as_path());
-    let in_state = norm_rr.starts_with(&norm_sr)
+        .find(|(_, canon_r)| plat_path::same(&normalize_path(canon_r), &norm_rr));
+    let raw_entry = matched_pair.map(|(raw_r, _)| raw_r.as_path());
+    let canon_entry = matched_pair
+        .map(|(_, canon_r)| canon_r.as_path())
+        .or_else(|| {
+            ctx.read_roots
+                .iter()
+                .find(|canon_r| plat_path::same(&normalize_path(canon_r), &norm_rr))
+                .map(PathBuf::as_path)
+        })
+        .unwrap_or(read_root);
+    let in_state = plat_path::within(&norm_rr, &norm_sr)
+        || plat_path::strip_raw_prefix(canon_entry, &norm_sr).is_some()
         || raw_entry.is_some_and(|raw_r| {
-            normalize_path(tamma_core::paths::simplified(raw_r)).starts_with(&norm_sr)
+            plat_path::within(&normalize_path(raw_r), &norm_sr)
+                || plat_path::strip_raw_prefix(raw_r, &norm_sr).is_some()
         });
     if !in_state {
         return true;
     }
     raw_entry.is_some_and(|raw_r| {
         super::risky_services::is_managed_evidence_read_root_under_state_root(raw_r, sr)
-    }) && super::risky_services::is_managed_evidence_read_root_under_state_root(&norm_rr, sr)
+    }) && super::risky_services::is_managed_evidence_read_root_under_state_root(canon_entry, sr)
 }
 
 /// Returns the matching read root when `resolved` sits inside one of `ctx.read_roots` without
@@ -2337,7 +2348,13 @@ fn read_root_for_path(resolved: &ResolvedPath, ctx: &MatchContext) -> Option<Pat
     if !read_root_permitted_under_state_root(&rr, ctx) {
         return None;
     }
-    if escapes_root_via_symlink(&resolved.raw_joined, &resolved.path, &rr, ctx) {
+    let canon_rr = ctx
+        .read_roots
+        .iter()
+        .find(|r| plat_path::same(&normalize_path(r), &rr))
+        .map(PathBuf::as_path)
+        .unwrap_or(&rr);
+    if escapes_root_via_symlink(&resolved.raw_joined, &resolved.path, canon_rr, ctx) {
         return None;
     }
     if is_hardlinked_or_special_file(&resolved.raw_joined) {
@@ -7984,10 +8001,10 @@ fn try_apply_dir_change(
         } else {
             cwd.unwrap_or(Path::new("/"))
         };
-        let rel = resolved.raw_joined.strip_prefix(base).ok().or_else(|| {
+        let rel = plat_path::strip_raw_prefix(&resolved.raw_joined, base).or_else(|| {
             current_ctx
                 .cached_canonicalize(base)
-                .and_then(|cb| resolved.raw_joined.strip_prefix(&cb).ok())
+                .and_then(|cb| plat_path::strip_raw_prefix(&resolved.raw_joined, &cb))
         });
         rel.is_some_and(|r| {
             let mut probe = base.to_path_buf();
@@ -11661,12 +11678,11 @@ impl MatcherFormHost<'_> {
             });
             let in_managed_evidence_read_root = matched_read_root.as_ref().is_some_and(|rr| {
                 self.eff_ctx.state_root.as_deref().is_some_and(|_| {
-                    let norm_rr = normalize_path(tamma_core::paths::simplified(rr));
+                    let norm_rr = normalize_path(rr);
                     read_root_permitted_under_state_root(rr, self.eff_ctx)
-                        && canon_rp.as_ref().is_none_or(|cr| {
-                            normalize_path(tamma_core::paths::simplified(&cr.path))
-                                .starts_with(&norm_rr)
-                        })
+                        && canon_rp
+                            .as_ref()
+                            .is_none_or(|cr| plat_path::within(&cr.path, &norm_rr))
                 })
             });
             if !in_managed_evidence_read_root
@@ -11676,7 +11692,10 @@ impl MatcherFormHost<'_> {
             }
             let is_own_git_config = allow_repo_git_config
                 && repo_git_cfg.as_ref().is_some_and(|cfg| {
-                    &rp.path == cfg && canon_rp.as_ref().is_none_or(|cr| &cr.path == cfg)
+                    plat_path::same(&rp.path, cfg)
+                        && canon_rp
+                            .as_ref()
+                            .is_none_or(|cr| plat_path::same(&cr.path, cfg))
                 });
             if !is_own_git_config
                 && (path_targets_git_metadata(rp)
@@ -15412,13 +15431,39 @@ fn path_climbs_above_root(
     }
     let norm_root = normalize_path(repo_root);
     let canon_root = ctx.cached_canonicalize(repo_root);
+
+    #[cfg(windows)]
+    if let (Some(root_s), Some(cwd_s)) = (norm_root.to_str(), eff_cwd.to_str()) {
+        if plat_path::is_windows_path(&norm_root) {
+            if plat_path::win_operand_climbs_above_root(cwd_s, raw_operand, root_s) == Some(false) {
+                return false;
+            }
+            if let Some(cr) = canon_root.as_deref().and_then(Path::to_str) {
+                if plat_path::win_operand_climbs_above_root(cwd_s, raw_operand, cr) == Some(false) {
+                    return false;
+                }
+                if let Some(cc) = ctx
+                    .cached_canonicalize(eff_cwd)
+                    .as_deref()
+                    .and_then(Path::to_str)
+                {
+                    if plat_path::win_operand_climbs_above_root(cc, raw_operand, cr) == Some(false)
+                    {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+    }
+
     let op_path = Path::new(raw_operand);
 
     if op_path.is_absolute() {
-        let rel = op_path.strip_prefix(&norm_root).ok().or_else(|| {
+        let rel = plat_path::strip_raw_prefix(op_path, &norm_root).or_else(|| {
             canon_root
                 .as_deref()
-                .and_then(|cr| op_path.strip_prefix(cr).ok())
+                .and_then(|cr| plat_path::strip_raw_prefix(op_path, cr))
         });
         let Some(rel) = rel else {
             return true;
@@ -15441,51 +15486,23 @@ fn path_climbs_above_root(
     }
 
     let norm_cwd = normalize_path(eff_cwd);
-    let cwd_rel = norm_cwd
-        .strip_prefix(&norm_root)
-        .ok()
-        .or_else(|| {
-            canon_root
-                .as_deref()
-                .and_then(|cr| norm_cwd.strip_prefix(cr).ok())
-        })
-        .or_else(|| {
-            ctx.cached_canonicalize(eff_cwd).and_then(|cc| {
-                canon_root
-                    .as_deref()
-                    .and_then(|cr| cc.strip_prefix(cr).ok().map(Path::to_path_buf))
-                    .map(|_| Path::new("")) // handled below via owned depth
-            })
-        });
-
-    let start_depth: usize = if let Some(rel) = cwd_rel {
-        // Recompute depth accurately when canonical fallback matched.
-        if let Ok(r) = norm_cwd.strip_prefix(&norm_root) {
-            r.components()
-                .filter(|c| matches!(c, Component::Normal(_)))
-                .count()
-        } else if let Some(r) = canon_root
-            .as_deref()
-            .and_then(|cr| norm_cwd.strip_prefix(cr).ok())
-        {
-            r.components()
-                .filter(|c| matches!(c, Component::Normal(_)))
-                .count()
-        } else if let (Some(cc), Some(cr)) =
-            (ctx.cached_canonicalize(eff_cwd), canon_root.as_deref())
-        {
-            cc.strip_prefix(cr)
-                .map(|r| {
-                    r.components()
-                        .filter(|c| matches!(c, Component::Normal(_)))
-                        .count()
-                })
-                .unwrap_or(0)
-        } else {
-            rel.components()
-                .filter(|c| matches!(c, Component::Normal(_)))
-                .count()
-        }
+    let normal_depth = |r: &Path| {
+        r.components()
+            .filter(|c| matches!(c, Component::Normal(_)))
+            .count()
+    };
+    let start_depth: usize = if let Some(r) = plat_path::strip_raw_prefix(&norm_cwd, &norm_root) {
+        normal_depth(r)
+    } else if let Some(r) = canon_root
+        .as_deref()
+        .and_then(|cr| plat_path::strip_raw_prefix(&norm_cwd, cr))
+    {
+        normal_depth(r)
+    } else if let (Some(cc), Some(cr)) = (ctx.cached_canonicalize(eff_cwd), canon_root.as_deref()) {
+        let Some(r) = plat_path::strip_raw_prefix(&cc, cr) else {
+            return true;
+        };
+        normal_depth(r)
     } else {
         // `eff_cwd` is already outside `repo_root`.
         return true;
@@ -18302,6 +18319,67 @@ mod tests {
             ..ctx
         };
         assert!(lexically_in_read_root(&file, &overlapping_state).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_long_verbatim_descendant_and_verbatim_operand_match_short_root() {
+        let short_root = PathBuf::from(r"C:\repo");
+        let short_read_root = PathBuf::from(r"C:\ev");
+        let long_seg = "a".repeat(270);
+        let long_ev_verbatim = format!(r"\\?\C:\ev\{long_seg}\checks.txt");
+        assert!(long_ev_verbatim.len() > 260);
+
+        let ctx = MatchContext {
+            run_root: Some(short_root.clone()),
+            raw_run_root: Some(short_root.clone()),
+            read_roots: vec![short_read_root.clone()],
+            raw_read_roots: vec![short_read_root.clone()],
+            ..MatchContext::default()
+        };
+        let resolved_ev = resolve_logical_path(&long_ev_verbatim, None, None);
+        assert_eq!(
+            lexically_in_read_root(&resolved_ev, &ctx),
+            Some(short_read_root.clone())
+        );
+        assert_eq!(
+            read_root_for_path(&resolved_ev, &ctx),
+            Some(short_read_root)
+        );
+
+        // Even when `ResolvedPath.path` retains the verbatim `\\?\` prefix directly (e.g.
+        // >260-char canonicalized path), containment under the short root still matches.
+        let direct_verbatim = ResolvedPath {
+            path: PathBuf::from(&long_ev_verbatim),
+            raw_joined: PathBuf::from(&long_ev_verbatim),
+            unplaceable: false,
+            expanded_raw: long_ev_verbatim,
+        };
+        assert_eq!(
+            lexically_in_read_root(&direct_verbatim, &ctx),
+            Some(PathBuf::from(r"C:\ev"))
+        );
+
+        // Verbatim in-tree `raw_operand` (short and >260 chars) must not falsely climb above root.
+        let long_repo_op = format!(r"\\?\C:\repo\{long_seg}\src\lib.rs");
+        assert!(!path_climbs_above_root(
+            &short_root,
+            r"\\?\C:\repo\src\lib.rs",
+            &short_root,
+            &ctx
+        ));
+        assert!(!path_climbs_above_root(
+            &short_root,
+            &long_repo_op,
+            &short_root,
+            &ctx
+        ));
+        assert!(path_climbs_above_root(
+            &short_root,
+            r"\\?\C:\repo\..\repo\src\lib.rs",
+            &short_root,
+            &ctx
+        ));
     }
 
     #[cfg(windows)]
