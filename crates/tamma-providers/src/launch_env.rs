@@ -121,9 +121,15 @@ const FORBIDDEN_EXACT: &[&str] = &[
     // Programs Git runs.
     "GIT_SSH_COMMAND",
     "GIT_EXEC_PATH",
+    // Set by the launcher: no pager for an agent's commands.
+    "GIT_PAGER",
+    "PAGER",
     // Turns an Electron app into a plain Node runtime.
     "ELECTRON_RUN_AS_NODE",
 ];
+
+/// The pager variable the launcher sets to `cat` for every provider process.
+pub const AGENT_GIT_PAGER: &str = "GIT_PAGER";
 
 /// Prefixes for loader injection and cloud/provider credential families.
 const FORBIDDEN_PREFIXES: &[&str] = &[
@@ -460,6 +466,13 @@ impl LaunchEnv {
         // inside an agent session regardless of TTY, and never inherit a user-session secret.
         vars.insert(tamma_core::AGENT_SESSION_ENV.into(), "1".into());
         owned.insert(upper(tamma_core::AGENT_SESSION_ENV));
+        // No pager for anything an agent runs, even under a terminal: git's pager settings
+        // (`core.pager`, `pager.<command>`) never start a program the read rules didn't see.
+        // `GIT_PAGER` wins over both.
+        for key in [AGENT_GIT_PAGER, "PAGER"] {
+            vars.insert(key.into(), "cat".into());
+            owned.insert(key.into());
+        }
         if cfg!(windows) {
             // A shim's bare `node` is never looked for in the turn's worktree.
             let key = upper(tamma_core::tool_path::NO_CWD_EXE_SEARCH);
@@ -597,6 +610,12 @@ mod tests {
         assert_eq!(env.get("LANG"), Some("en_US.UTF-8"));
         assert_eq!(env.get(tamma_core::AGENT_SESSION_ENV), Some("1"));
         assert_eq!(system.get(tamma_core::AGENT_SESSION_ENV), Some("1"));
+        // No pager for an agent's commands, and no account may set one.
+        for key in ["GIT_PAGER", "PAGER"] {
+            assert_eq!(env.get(key), Some("cat"), "{key}");
+            assert_eq!(system.get(key), Some("cat"), "{key}");
+            assert!(is_forbidden_override(key), "{key}");
+        }
         assert!(is_forbidden_override(tamma_core::AGENT_SESSION_ENV));
         assert!(is_forbidden_override("TAMMA_USER_SESSION_SECRET"));
         // Mixed-case `Path` folds onto the canonical key instead of adding a second entry.

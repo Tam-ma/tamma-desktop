@@ -3934,6 +3934,91 @@ mod tests {
         assert_eq!(projection.state.lock().unwrap().project_order.len(), order);
     }
 
+    /// The benchmark below, cut down to a size every test run can afford and checking results
+    /// instead of timing them: past the point where history checkpoints are thinned, deep
+    /// pages, a long walk back and a run's replay still match a fold of the whole log.
+    #[test]
+    fn deep_pages_and_replays_match_a_full_fold_after_checkpoints_thin() {
+        let (_dir, store) = fixture();
+        let count = (MAX_HISTORY_CHECKPOINTS as u64 + 4) * HISTORY_CHECKPOINT_STRIDE;
+        append(&store, mixed_history(usize::try_from(count).unwrap()));
+        call(&store, "activity.list", Some(json!({"project_id": "pa"}))).unwrap();
+        let projection = projection_for(&store);
+        let (last, oldest, stride, checkpoints) = {
+            let state = projection.state.lock().unwrap();
+            (
+                state.last,
+                *state.projects["pa"].items.first_key_value().unwrap().0,
+                state.history.stride,
+                state.history.segments.len(),
+            )
+        };
+        assert!(
+            stride > HISTORY_CHECKPOINT_STRIDE,
+            "the checkpoints were never thinned ({checkpoints} of them)"
+        );
+        assert!(checkpoints <= MAX_HISTORY_CHECKPOINTS, "{checkpoints}");
+
+        // A page from the middle, with and without a kind filter.
+        let middle = Seq::new(last.get() / 2).unwrap();
+        for filters in [
+            json!({"project_id": "pa"}),
+            json!({"project_id": "pa", "kind": "decisions"}),
+        ] {
+            let mut params = filters.clone();
+            params["before_seq"] = json!(middle);
+            params["limit"] = json!(50);
+            let page = call(&store, "activity.list", Some(params)).unwrap();
+            let expected = full_fold(&store, filters.clone(), Some(middle));
+            assert!(expected.len() > 50, "{filters}");
+            assert_eq!(page["items"], json!(expected[..50]), "{filters}");
+            assert_eq!(page["has_more"], true, "{filters}");
+        }
+        // The unfiltered page starts at the checkpoint below it, not at the start of the log.
+        let page = call(
+            &store,
+            "activity.list",
+            Some(json!({"project_id": "pa", "before_seq": middle, "limit": 50})),
+        )
+        .unwrap();
+        assert_eq!(page["items"].as_array().unwrap().len(), 50);
+        assert!(
+            last_deep_scan() <= 2 * stride,
+            "scanned {} of {} events",
+            last_deep_scan(),
+            last.get()
+        );
+
+        // Twenty pages in a row below the retained tail, each going on where the last stopped.
+        let expected = full_fold(&store, json!({"project_id": "pa"}), Some(oldest));
+        assert!(expected.len() >= 20 * 50, "{}", expected.len());
+        let mut before = json!(oldest);
+        let mut walked = Vec::new();
+        for _ in 0..20 {
+            let page = call(
+                &store,
+                "activity.list",
+                Some(json!({"project_id": "pa", "before_seq": before, "limit": 50})),
+            )
+            .unwrap();
+            walked.extend(page["items"].as_array().unwrap().iter().cloned());
+            before = page["next_before_seq"].clone();
+        }
+        assert_eq!(walked.len(), 20 * 50);
+        assert_eq!(json!(walked), json!(expected[..walked.len()]));
+
+        // A run's replay, early and late in the log.
+        for run in ["run-0", "run-700"] {
+            let params = json!({"project_id": "pa", "run_id": run});
+            let replay = call(&store, "activity.replay", Some(params.clone())).unwrap();
+            let mut expected = full_fold(&store, params, None);
+            expected.reverse();
+            assert!(!expected.is_empty(), "{run}");
+            assert_eq!(replay["steps"], json!(expected), "{run}");
+            assert_eq!(replay["truncated"], false, "{run}");
+        }
+    }
+
     /// Timings for the PR: `cargo test -p tammad --lib activity_timings -- --ignored --nocapture`.
     #[test]
     #[ignore = "benchmark; run by hand"]

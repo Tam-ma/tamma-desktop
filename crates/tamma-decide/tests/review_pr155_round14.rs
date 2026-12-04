@@ -343,6 +343,10 @@ fn h27_git_config_reads_global_secrets_vs_local_and_allowlisted_keys() {
     );
 }
 
+/// A debug build on a busy machine: well under the 15.6 s M1 took before its fix, with room for
+/// a slow runner (1.5 s failed under load while the same check took 0.4 s alone).
+const M1_LIMIT_MS: u128 = 5_000;
+
 #[test]
 fn m1_packed_refs_arc_cache_and_deadline_is_fast() {
     let (_tmp, _home, repo, ctx) = make_repo_and_home("m1");
@@ -367,7 +371,7 @@ fn m1_packed_refs_arc_cache_and_deadline_is_fast() {
     let (_id400, lv400) = bash_with(&ctx, &cmd400);
     let elapsed400 = start400.elapsed();
     assert!(
-        elapsed400.as_millis() < 1500,
+        elapsed400.as_millis() < M1_LIMIT_MS,
         "M1 regression: 400-positional git diff with 3.5 MiB packed-refs took {:?}",
         elapsed400
     );
@@ -383,7 +387,7 @@ fn m1_packed_refs_arc_cache_and_deadline_is_fast() {
     let (_id1800, lv1800) = bash_with(&ctx, &cmd1800);
     let elapsed1800 = start1800.elapsed();
     assert!(
-        elapsed1800.as_millis() < 1500,
+        elapsed1800.as_millis() < M1_LIMIT_MS,
         "M1 regression: 1800-positional git diff with 3.5 MiB packed-refs took {:?}",
         elapsed1800
     );

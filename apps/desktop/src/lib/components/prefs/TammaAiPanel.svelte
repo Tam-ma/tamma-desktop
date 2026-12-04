@@ -40,6 +40,8 @@
     return () => clearInterval(t);
   });
   const paid = $derived(st?.enabled ?? false);
+  // Another computer's sign-in: tammad refuses sign in, sign out and unlink, so they're hidden.
+  const borrowed = $derived(st?.borrowedSeat ?? false);
   // One account story for the whole page (see account-state.ts).
   const account = $derived(tammaAi.account);
   const login = $derived(tammaAi.login);
@@ -128,6 +130,9 @@
 
     <div class="flex flex-col gap-2 rounded-md border border-line p-3" data-testid="tamma-ai-account" aria-labelledby="prefs-tamma-ai-account">
       <h3 id="prefs-tamma-ai-account" class="text-xs font-semibold">{i18n.t("tammaAi.account")}</h3>
+      {#if borrowed}
+        <p class="text-xs text-muted" role="status" data-testid="tamma-ai-borrowed">{i18n.t("tammaAi.borrowed")}</p>
+      {/if}
       <!-- A sign-in in progress comes first: it may be replacing an expired one. -->
       {#if login?.status === "pending"}
         {#if isReconnectingReason(login.reason)}
@@ -162,16 +167,20 @@
           {#if manageLink}
             <a class="btn btn-sm" href={manageLink} target="_blank" rel="noopener noreferrer" data-testid="tamma-ai-manage-plan"><Icon name="external" size={13} />{i18n.t("tammaAi.managePlan")}</a>
           {/if}
-          <button type="button" class="btn btn-sm" disabled={tammaAi.busy} onclick={() => tammaAi.signOut()} data-testid="tamma-ai-sign-out"><Icon name="power" size={13} />{i18n.t("tammaAi.signOut")}</button>
+          {#if !borrowed}
+            <button type="button" class="btn btn-sm" disabled={tammaAi.busy} onclick={() => tammaAi.signOut()} data-testid="tamma-ai-sign-out"><Icon name="power" size={13} />{i18n.t("tammaAi.signOut")}</button>
+          {/if}
         </div>
       {:else if account.phase === "expired"}
         <!-- A stored seat that can't be used any more is not "Signed in". -->
         <p class="text-xs text-warn" role="status" data-testid="tamma-ai-expired">{i18n.t("tammaAi.expired")}</p>
-        <div class="flex flex-wrap gap-2">
-          <button type="button" class="btn btn-sm btn-primary" disabled={tammaAi.busy} onclick={() => tammaAi.signIn()} data-testid="tamma-ai-sign-in"><Icon name="key" size={13} />{i18n.t("tammaAi.signInAgain")}</button>
-          <button type="button" class="btn btn-sm" disabled={tammaAi.busy} onclick={() => tammaAi.signOut()} data-testid="tamma-ai-sign-out"><Icon name="power" size={13} />{i18n.t("tammaAi.signOut")}</button>
-        </div>
-      {:else}
+        {#if !borrowed}
+          <div class="flex flex-wrap gap-2">
+            <button type="button" class="btn btn-sm btn-primary" disabled={tammaAi.busy} onclick={() => tammaAi.signIn()} data-testid="tamma-ai-sign-in"><Icon name="key" size={13} />{i18n.t("tammaAi.signInAgain")}</button>
+            <button type="button" class="btn btn-sm" disabled={tammaAi.busy} onclick={() => tammaAi.signOut()} data-testid="tamma-ai-sign-out"><Icon name="power" size={13} />{i18n.t("tammaAi.signOut")}</button>
+          </div>
+        {/if}
+      {:else if !borrowed}
         <p class="text-xs text-muted">{i18n.t("tammaAi.signIn.body")}</p>
         {#if login && login.status !== "completed"}
           <p class="text-xs text-warn" role="status" data-testid="tamma-ai-sign-in-result" data-status={login.status} data-reason={login.reason ?? undefined}>
@@ -204,7 +213,7 @@
     {:else if account.linkError}
       <!-- Linked, but turning Tamma AI on (or accepting the notice) failed. -->
       {@render linkError()}
-    {:else if account.phase === "ready"}
+    {:else if account.phase === "ready" && !borrowed}
       <div class="flex flex-wrap gap-2">
         <button type="button" class="btn btn-sm" disabled={tammaAi.busy} onclick={() => tammaAi.revoke()} data-testid="tamma-ai-revoke"><Icon name="shield" size={13} />{i18n.t("tammaAi.revoke")}</button>
       </div>

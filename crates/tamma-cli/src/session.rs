@@ -34,6 +34,19 @@ pub const DAEMON_BIN_ENV: &str = "TAMMA_DAEMON_BIN";
 pub const NO_BOOTSTRAP_ENV: &str = "TAMMA_NO_BOOTSTRAP";
 /// Default bootstrap deadline.
 pub const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Environment override for the bootstrap deadline, in whole seconds (1 to 600). For slow
+/// machines and test runs that start many daemons at once; unset or invalid means
+/// [`BOOTSTRAP_TIMEOUT`].
+pub const BOOTSTRAP_TIMEOUT_ENV: &str = "TAMMA_BOOTSTRAP_TIMEOUT_SECS";
+
+/// How long a cold start may take before the CLI gives up (see [`BOOTSTRAP_TIMEOUT_ENV`]).
+pub fn bootstrap_timeout() -> Duration {
+    std::env::var(BOOTSTRAP_TIMEOUT_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|s| (1..=600).contains(s))
+        .map_or(BOOTSTRAP_TIMEOUT, Duration::from_secs)
+}
 /// Single-launcher lock file inside the state root.
 pub const BOOTSTRAP_LOCK_FILE: &str = "bootstrap.lock";
 
@@ -217,14 +230,14 @@ async fn bootstrap_with_auth(
     root: &StateRoot,
     auth: Option<tamma_core::UserSessionAuth>,
 ) -> Result<Session, CliError> {
-    let _lock = BootstrapLock::acquire(root, BOOTSTRAP_TIMEOUT * 2).await?;
+    let _lock = BootstrapLock::acquire(root, bootstrap_timeout() * 2).await?;
     match try_attach_with_auth(root, auth.clone()).await {
         Ok(s) => return Ok(s),
         Err(e) if e.is_protocol_mismatch() => return Err(e),
         Err(_) => {}
     }
     spawn_daemon(root)?;
-    let mut session = wait_for_daemon_with_auth(root, BOOTSTRAP_TIMEOUT, auth).await?;
+    let mut session = wait_for_daemon_with_auth(root, bootstrap_timeout(), auth).await?;
     session.bootstrapped = true;
     Ok(session)
 }
