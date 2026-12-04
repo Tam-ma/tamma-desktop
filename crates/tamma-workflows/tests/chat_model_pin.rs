@@ -131,10 +131,11 @@ fn a_strict_pin_never_falls_back_to_another_account() {
     req.strict_pin = true;
     assert!(chat.reply(&req).is_err());
     assert_eq!(factory.account("first").counters().turns, 0);
-    // Strict and available: it runs there.
+    // Strict and available: it runs there, and the reply says which account and model.
     let (_, chat) = self::chat();
     let reply = chat.reply(&req).unwrap();
     assert_eq!(reply.provider_instance_id.as_deref(), Some("second"));
+    assert_eq!(reply.model.as_deref(), Some("m"));
 }
 
 #[test]

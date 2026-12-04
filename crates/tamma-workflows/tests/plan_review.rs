@@ -841,22 +841,30 @@ fn an_answered_issue_comes_back_only_with_a_reason() {
 // the reviewer vote in that order. A strict majority decides unless there is a red flag; a
 // red flag, a tie or too few valid votes hands the decision to the Orchestrator.
 
-fn chat_reply(h: &Harness, text: Value, instance: &str) {
+/// A chat reply. `answered_by` overrides who answered (account, model); otherwise the scripted
+/// chat says the pinned account and model answered, or `scripted` / `scripted-chat` for the
+/// Orchestrator.
+fn chat_reply(h: &Harness, text: Value, answered_by: Option<(&str, &str)>) {
     h.chat.push(tamma_workflows::ports::ChatReply {
+        model: answered_by.map(|(_, m)| m.to_owned()),
         text: text.to_string(),
         tool_calls: Vec::new(),
-        provider_instance_id: Some(instance.into()),
+        provider_instance_id: answered_by.map(|(i, _)| i.to_owned()),
         output_tokens: 8,
     });
 }
 
+/// The planner and the reviewer on accounts and models of their own, apart from the
+/// Orchestrator's (`scripted` / `scripted-chat`): three distinct voters.
+fn distinct_accounts(h: &Harness) {
+    h.agent.set_route(K::Plan, "planner-acct", "planner-model");
+    h.agent
+        .set_route(K::Review, "reviewer-acct", "reviewer-model");
+}
+
 /// The Orchestrator's decision for the team.
 fn settle_reply(h: &Harness, decision: &str, reason: &str) {
-    chat_reply(
-        h,
-        json!({"decision": decision, "reason": reason}),
-        "scripted",
-    );
+    chat_reply(h, json!({"decision": decision, "reason": reason}), None);
 }
 
 /// One member's vote, with extra fields (`red_flag`, `objections`).
@@ -865,7 +873,7 @@ fn vote_reply(h: &Harness, vote: &str, reason: &str, extra: Value) {
     for (k, x) in extra.as_object().into_iter().flatten() {
         v[k] = x.clone();
     }
-    chat_reply(h, v, "scripted");
+    chat_reply(h, v, None);
 }
 
 /// The three members' votes: Orchestrator, author, reviewer.
@@ -996,6 +1004,7 @@ fn past_early_gates(wf: &tamma_workflows::Workflows, id: &str) -> Value {
 fn settle_grants_one_more_revision_and_the_plan_converges() {
     let h = Harness::new();
     let wf = h.open();
+    distinct_accounts(&h);
     push_reviews(&h, roombook_rounds());
     h.agent.push(K::Review, review("approve", vec![]));
     team_votes(&h, ["accept", "accept", "revise"]);
@@ -1028,7 +1037,11 @@ fn settle_grants_one_more_revision_and_the_plan_converges() {
         let pin = v.model.as_ref().unwrap();
         assert_eq!(
             (pin.instance_id.as_str(), pin.model.as_str(), v.strict_pin),
-            ("scripted", "scripted-model", true)
+            if v.message_id.ends_with(":author") {
+                ("planner-acct", "planner-model", true)
+            } else {
+                ("reviewer-acct", "reviewer-model", true)
+            }
         );
         assert_eq!(v.allowed_tools, Some(Vec::new()), "no tools");
     }
@@ -1096,7 +1109,7 @@ fn settle_grants_one_more_revision_and_the_plan_converges() {
     );
     assert_eq!(
         e["votes"][2],
-        json!({"slot": "reviewer-1", "vote": "revise", "valid": true, "red_flag": false, "objections": []})
+        json!({"slot": "reviewer-1", "vote": "revise", "valid": true, "red_flag": false, "objections": [], "voter": 2})
     );
     assert_eq!(e["risk"], "protected");
     // Ids, counts, votes and who decided: no plan text and no reason.
@@ -1118,6 +1131,7 @@ fn settle_grants_one_more_revision_and_the_plan_converges() {
 fn accepting_with_a_protected_issue_open_asks_the_person_at_the_default_dial() {
     let h = Harness::new();
     let wf = h.open();
+    distinct_accounts(&h);
     push_reviews(&h, roombook_rounds());
     h.agent.push(
         K::Review,
@@ -1176,6 +1190,7 @@ fn accepting_with_a_protected_issue_open_asks_the_person_at_the_default_dial() {
 fn a_high_dial_lets_the_settler_accept_with_a_protected_issue_open() {
     let h = Harness::new();
     let wf = h.open();
+    distinct_accounts(&h);
     set_dial(&wf, 95);
     push_reviews(&h, roombook_rounds());
     team_votes(&h, ["accept", "accept", "accept"]);
@@ -1219,6 +1234,7 @@ fn documentation_rounds() -> Vec<Vec<Value>> {
 fn a_team_majority_accepts_unprotected_majors_and_the_dial_decides_whether_to_ask() {
     let h = Harness::new();
     let wf = h.open();
+    distinct_accounts(&h);
     push_reviews(&h, documentation_rounds());
     team_votes(&h, ["accept", "revise", "accept"]);
     let s = start_from_chat(&wf);
@@ -1256,6 +1272,7 @@ fn a_team_majority_accepts_unprotected_majors_and_the_dial_decides_whether_to_as
 
     let h = Harness::new();
     let wf = h.open();
+    distinct_accounts(&h);
     set_dial(&wf, 50);
     push_reviews(&h, documentation_rounds());
     team_votes(&h, ["accept", "accept", "accept"]);
@@ -1272,6 +1289,7 @@ fn a_team_majority_accepts_unprotected_majors_and_the_dial_decides_whether_to_as
 fn a_members_red_flag_hands_the_decision_to_the_orchestrator() {
     let h = Harness::new();
     let wf = h.open();
+    distinct_accounts(&h);
     push_reviews(&h, documentation_rounds());
     vote_reply(&h, "accept", "Fine.", json!({"objections": ["DOCS_2"]}));
     vote_reply(&h, "accept", "Fine.", json!({"red_flag": false}));
@@ -1316,6 +1334,7 @@ fn a_members_red_flag_hands_the_decision_to_the_orchestrator() {
     // Objections alone: the majority still decides.
     let h = Harness::new();
     let wf = h.open();
+    distinct_accounts(&h);
     push_reviews(&h, documentation_rounds());
     vote_reply(&h, "accept", "Fine.", json!({"objections": ["DOCS_2"]}));
     vote_reply(&h, "accept", "Fine.", json!({}));
@@ -1330,6 +1349,7 @@ fn a_members_red_flag_hands_the_decision_to_the_orchestrator() {
 fn without_a_majority_the_orchestrator_decides() {
     let h = Harness::new();
     let wf = h.open();
+    distinct_accounts(&h);
     push_reviews(&h, documentation_rounds());
     team_votes(&h, ["accept", "revise", "person"]);
     settle_reply(&h, "accept", "The documentation can follow.");
@@ -1346,6 +1366,7 @@ fn without_a_majority_the_orchestrator_decides() {
     // Two accepts of three, but one is invalid: not a majority of all members.
     let h = Harness::new();
     let wf = h.open();
+    distinct_accounts(&h);
     push_reviews(&h, documentation_rounds());
     vote_reply(&h, "accept", "Fine.", json!({}));
     vote_reply(
@@ -1372,13 +1393,14 @@ fn without_a_majority_the_orchestrator_decides() {
     // The reviewer's vote came from another account: it is not the reviewer's.
     let h = Harness::new();
     let wf = h.open();
+    distinct_accounts(&h);
     push_reviews(&h, documentation_rounds());
     vote_reply(&h, "accept", "Fine.", json!({}));
     vote_reply(&h, "revise", "Not yet.", json!({}));
     chat_reply(
         &h,
         json!({"vote": "accept", "reason": "Fine."}),
-        "someone-else",
+        Some(("someone-else", "reviewer-model")),
     );
     settle_reply(&h, "accept", "Good enough.");
     common::assert_ended(&start_from_chat(&wf));
@@ -1394,6 +1416,7 @@ fn without_a_majority_the_orchestrator_decides() {
 fn a_safety_issue_is_protected() {
     let h = Harness::new();
     let wf = h.open();
+    distinct_accounts(&h);
     push_reviews(
         &h,
         (0..3)
@@ -1435,6 +1458,7 @@ fn a_safety_issue_is_protected() {
 fn a_revise_above_the_dial_asks_the_person_first() {
     let h = Harness::new();
     let wf = h.open();
+    distinct_accounts(&h);
     set_dial(&wf, 20);
     push_reviews(&h, roombook_rounds());
     team_votes(&h, ["revise", "revise", "revise"]);
@@ -1469,6 +1493,7 @@ fn a_revise_above_the_dial_asks_the_person_first() {
 fn settle_hands_the_plan_to_the_person_with_its_reason() {
     let h = Harness::new();
     let wf = h.open();
+    distinct_accounts(&h);
     push_reviews(&h, roombook_rounds());
     team_votes(&h, ["accept", "revise", "revise"]);
     settle_reply(
@@ -1501,6 +1526,7 @@ fn settle_hands_the_plan_to_the_person_with_its_reason() {
 
     let h = Harness::new();
     let wf = h.open();
+    distinct_accounts(&h);
     push_reviews(&h, documentation_rounds());
     team_votes(&h, ["person", "person", "accept"]);
     let s = start_from_chat(&wf);
@@ -1527,6 +1553,7 @@ fn settle_hands_the_plan_to_the_person_with_its_reason() {
 fn refused_and_unreadable_answers_go_to_the_person_by_rule() {
     let h = Harness::new();
     let wf = h.open();
+    distinct_accounts(&h);
     push_reviews(
         &h,
         (0..4)
@@ -1574,6 +1601,7 @@ fn refused_and_unreadable_answers_go_to_the_person_by_rule() {
     // No scripted answer at all: neither the votes nor the Orchestrator's reply count.
     let h = Harness::new();
     let wf = h.open();
+    distinct_accounts(&h);
     push_reviews(&h, roombook_rounds());
     let s = start_from_chat(&wf);
     let task = pending_task(&wf, s["workflow_id"].as_str().unwrap());
@@ -1596,6 +1624,7 @@ fn refused_and_unreadable_answers_go_to_the_person_by_rule() {
 fn approving_a_gated_revise_grants_exactly_that_round() {
     let h = Harness::new();
     let wf = h.open();
+    distinct_accounts(&h);
     set_dial(&wf, 20);
     push_reviews(&h, roombook_rounds());
     h.agent.push(
@@ -1721,6 +1750,7 @@ fn the_acceptance_gate_checks_the_settle_action_again() {
     // Not lowered: both are within the dial, and the stricter action is still the one recorded.
     let h = Harness::new();
     let wf = h.open();
+    distinct_accounts(&h);
     set_dial(&wf, 95);
     push_reviews(&h, roombook_rounds());
     team_votes(&h, ["accept", "accept", "accept"]);
@@ -1744,6 +1774,7 @@ fn the_acceptance_gate_checks_the_settle_action_again() {
 fn sending_a_gated_accept_back_keeps_the_open_issues() {
     let h = Harness::new();
     let wf = h.open();
+    distinct_accounts(&h);
     push_reviews(&h, roombook_rounds());
     h.agent.push(K::Review, review("approve", vec![]));
     team_votes(&h, ["accept", "accept", "accept"]);
@@ -1766,6 +1797,119 @@ fn sending_a_gated_accept_back_keeps_the_open_issues() {
     assert!(
         fourth.contains("Fix the clock-change rule first."),
         "{fourth}"
+    );
+}
+
+/// One account and model is one voter, however many seats it holds: two seats on one
+/// identity cannot outvote the third, and one identity alone never makes a majority.
+#[test]
+fn seats_that_share_an_account_and_model_are_one_voter() {
+    // The Orchestrator and the planner on one account and model; the reviewer on another.
+    let h = Harness::new();
+    let wf = h.open();
+    h.agent.set_route(K::Plan, "acct-a", "opus");
+    h.agent.set_route(K::Review, "acct-b", "gpt");
+    push_reviews(&h, documentation_rounds());
+    chat_reply(
+        &h,
+        json!({"vote": "accept", "reason": "Fine."}),
+        Some(("acct-a", "opus")),
+    );
+    vote_reply(&h, "accept", "Fine.", json!({}));
+    vote_reply(&h, "revise", "Not yet.", json!({}));
+    settle_reply(&h, "revise", "One more round.");
+    start_from_chat(&wf);
+    let e = &settled(&h)[0];
+    assert_eq!(
+        (&e["decided_by"], &e["identities"], &e["valid_identities"]),
+        (&json!("orchestrator_no_majority"), &json!(2), &json!(2))
+    );
+    assert_eq!(
+        e["votes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["voter"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!(0), json!(0), json!(1)]
+    );
+    assert!(!e.to_string().contains("acct-"), "no account names");
+
+    // Everyone on one account and model: unanimous, but a single voter.
+    let h = Harness::new();
+    let wf = h.open();
+    h.agent.set_route(K::Plan, "solo", "m");
+    h.agent.set_route(K::Review, "solo", "m");
+    push_reviews(&h, documentation_rounds());
+    chat_reply(
+        &h,
+        json!({"vote": "accept", "reason": "Fine."}),
+        Some(("solo", "m")),
+    );
+    vote_reply(&h, "accept", "Fine.", json!({}));
+    vote_reply(&h, "accept", "Fine.", json!({}));
+    settle_reply(&h, "accept", "The documentation can follow.");
+    common::assert_ended(&start_from_chat(&wf));
+    let e = &settled(&h)[0];
+    assert_eq!(
+        (&e["decided_by"], &e["identities"], &e["valid_votes"]),
+        (&json!("orchestrator_no_majority"), &json!(1), &json!(3))
+    );
+    assert_eq!(settle_turns(&h).len(), 1, "the Orchestrator decided");
+
+    // The reviewer on the planner's account and model, and they disagree: that voter has
+    // no vote, so the Orchestrator's accept alone is not a majority.
+    let h = Harness::new();
+    let wf = h.open();
+    push_reviews(&h, documentation_rounds());
+    team_votes(&h, ["accept", "revise", "accept"]);
+    settle_reply(&h, "revise", "One more round.");
+    start_from_chat(&wf);
+    let e = &settled(&h)[0];
+    assert_eq!(
+        (&e["decided_by"], &e["identities"], &e["valid_identities"]),
+        (&json!("orchestrator_no_majority"), &json!(2), &json!(1))
+    );
+}
+
+/// A vote answered on the pinned account but another model is not the member's vote.
+#[test]
+fn a_vote_from_another_model_is_not_counted() {
+    let h = Harness::new();
+    let wf = h.open();
+    distinct_accounts(&h);
+    push_reviews(&h, documentation_rounds());
+    vote_reply(&h, "accept", "Fine.", json!({}));
+    vote_reply(&h, "accept", "Fine.", json!({}));
+    chat_reply(
+        &h,
+        json!({"vote": "accept", "reason": "Fine."}),
+        Some(("reviewer-acct", "a-smaller-model")),
+    );
+    common::assert_ended(&start_from_chat(&wf));
+    let e = &settled(&h)[0];
+    assert_eq!(e["votes"][2]["valid"], false);
+    // Two of three distinct voters still agree: the invalid vote counts as a dissent.
+    assert_eq!(e["decided_by"], "majority");
+}
+
+/// A lost vote (its turn failed) never lowers the bar: it counts like a dissent, so the
+/// remaining two seats decide only when they agree.
+#[test]
+fn a_lost_vote_does_not_hand_the_majority_to_the_others() {
+    let h = Harness::new();
+    let wf = h.open();
+    distinct_accounts(&h);
+    push_reviews(&h, documentation_rounds());
+    vote_reply(&h, "accept", "Fine.", json!({}));
+    vote_reply(&h, "revise", "Not yet.", json!({}));
+    h.chat.push_failure(); // the reviewer's vote turn fails
+    settle_reply(&h, "accept", "Good enough.");
+    common::assert_ended(&start_from_chat(&wf));
+    let e = &settled(&h)[0];
+    assert_eq!(
+        (&e["decided_by"], &e["members"], &e["valid_votes"]),
+        (&json!("orchestrator_no_majority"), &json!(3), &json!(2))
     );
 }
 

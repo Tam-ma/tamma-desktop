@@ -641,10 +641,29 @@ fn route_of(output: &Value) -> Option<tamma_providers::hub::ModelPin> {
     let instance_id = output["provider_instance_id"]
         .as_str()
         .filter(|s| !s.is_empty())?;
+    // A vote is pinned to an account and model: without a recorded model, no route.
+    let model = output["model"].as_str().filter(|s| !s.is_empty())?;
     Some(tamma_providers::hub::ModelPin {
         instance_id: instance_id.to_owned(),
-        model: output["model"].as_str().unwrap_or_default().to_owned(),
+        model: model.to_owned(),
     })
+}
+
+/// A settle chat turn's answer and who answered it.
+struct SettleTurn {
+    text: String,
+    instance_id: Option<String>,
+    model: Option<String>,
+}
+
+impl SettleTurn {
+    /// Answered on exactly `pin`'s account and model.
+    fn answered_on(&self, pin: &tamma_providers::hub::ModelPin) -> bool {
+        self.instance_id
+            .as_deref()
+            .is_some_and(|i| i.eq_ignore_ascii_case(&pin.instance_id))
+            && self.model.as_deref() == Some(pin.model.as_str())
+    }
 }
 
 fn team_routes(
@@ -653,6 +672,7 @@ fn team_routes(
     round: u32,
     reviewer_count: u32,
     document_id: &str,
+    subject: &Value,
 ) -> Result<TeamRoutes> {
     // The produce turn that made this document: the op is linked to it once it was stored.
     let author = conn
@@ -679,7 +699,7 @@ fn team_routes(
                 continue;
             };
             let accepted = out.get("body").filter(|b| b.is_object()).is_some_and(|b| {
-                b["subject"]["id"] == document_id
+                b["subject"] == *subject
                     && validate_body(DocumentTypeKey::Review, b, &ReferenceSets::default()).ok
             });
             if accepted {
@@ -2333,14 +2353,14 @@ impl Workflows {
             None,
         )?;
         Ok(match turn {
-            Some((text, _)) => settle::read(&text, options),
+            Some(t) => settle::read(&t.text, options),
             None => settle::Answer::rule(true, "The settle turn failed."),
         })
     }
 
-    /// One journaled settle chat turn with no tools: the committed `(text, account)` when
-    /// `op_id` already ran, else a new turn on `pin` (strict: no other account or model may
-    /// answer) or the Orchestrator's routing. `None` when the turn failed.
+    /// One journaled settle chat turn with no tools: the committed answer when `op_id` already
+    /// ran, else a new turn on `pin` (strict: no other account or model may answer) or the
+    /// Orchestrator's routing. `None` when the turn failed.
     fn settle_chat(
         &self,
         ctx: &StageCtx,
@@ -2349,12 +2369,13 @@ impl Workflows {
         turn_key: &str,
         prompt: impl FnOnce() -> String,
         pin: Option<tamma_providers::hub::ModelPin>,
-    ) -> Result<Option<(String, Option<String>)>> {
+    ) -> Result<Option<SettleTurn>> {
         if let Some(out) = self.read(|c| op_output(c, op_id))? {
-            return Ok(Some((
-                out["text"].as_str().unwrap_or_default().to_owned(),
-                out["instance_id"].as_str().map(str::to_owned),
-            )));
+            return Ok(Some(SettleTurn {
+                text: out["text"].as_str().unwrap_or_default().to_owned(),
+                instance_id: out["instance_id"].as_str().map(str::to_owned),
+                model: out["model"].as_str().map(str::to_owned),
+            }));
         }
         let now = self.now();
         self.tx(|tx| op_dispatch(tx, op_id, &run.run_id, "settle", &now))?;
@@ -2382,16 +2403,22 @@ impl Workflows {
                  WHERE op_id = ?1",
                 params![
                     op_id,
-                    serde_json::to_string(
-                        &json!({"text": reply.text, "instance_id": reply.provider_instance_id})
-                    )?,
+                    serde_json::to_string(&json!({
+                        "text": reply.text,
+                        "instance_id": reply.provider_instance_id,
+                        "model": reply.model,
+                    }))?,
                     reply.provider_instance_id,
                     now
                 ],
             )?;
             Ok(())
         })?;
-        Ok(Some((reply.text, reply.provider_instance_id)))
+        Ok(Some(SettleTurn {
+            text: reply.text,
+            instance_id: reply.provider_instance_id,
+            model: reply.model,
+        }))
     }
 
     /// The team's settle: the Orchestrator, the author and each reviewer vote, each in its
@@ -2413,6 +2440,11 @@ impl Workflows {
     ) -> Result<(settle::Answer, &'static str, Value)> {
         let open = settle::open_issues(review);
         let request = settle_request(ctx, spec);
+        let subject = Subject {
+            kind: "document".into(),
+            id: doc.envelope.document_id.clone(),
+            revision: doc.envelope.revision.to_string(),
+        };
         let routes = self.read(|c| {
             team_routes(
                 c,
@@ -2420,6 +2452,7 @@ impl Workflows {
                 run.round,
                 spec.reviewers,
                 &doc.envelope.document_id,
+                &subject.to_value(),
             )
         })?;
         let mut members: Vec<(String, Option<Option<tamma_providers::hub::ModelPin>>)> =
@@ -2437,7 +2470,7 @@ impl Workflows {
                 ));
                 continue;
             };
-            let expected = pin.as_ref().map(|p| p.instance_id.clone());
+            let expected = pin.clone();
             let turn = self.settle_chat(
                 ctx,
                 run,
@@ -2458,22 +2491,32 @@ impl Workflows {
             )?;
             votes.push(match turn {
                 None => settle::Vote::invalid(&slot, "The vote turn failed."),
-                // A pinned member's vote answered by another account is not its vote.
-                Some((_, instance)) if expected.is_some() && instance != expected => {
-                    settle::Vote::invalid(&slot, "Another account answered this vote.")
+                // A pinned member's vote answered by another account or model is not its vote.
+                Some(t) if expected.as_ref().is_some_and(|p| !t.answered_on(p)) => {
+                    settle::Vote::invalid(&slot, "Another account or model answered this vote.")
                 }
-                Some((text, _)) => settle::read_vote(&slot, &text, options, &open),
+                Some(t) => {
+                    let mut vote = settle::read_vote(&slot, &t.text, options, &open);
+                    // Who answered: seats of one account and model are one voter.
+                    vote.identity = t.instance_id.zip(t.model);
+                    vote
+                }
             });
         }
         let (flag_slots, flag_ids) = settle::red_flags(&open, &votes);
-        let review_flag = open.iter().any(|i| settle::protected(i));
+        // Fail closed: a review whose issues are not readable is a red flag too.
+        let review_flag = settle::risk(review) == settle::Risk::Protected;
         let result = settle::tally(&votes, review_flag || !flag_slots.is_empty());
+        let (voter_of, voters) = settle::voters(&votes);
+        let counted = |seat: usize| voters[voter_of[seat]];
         let (answer, by) = match result {
             settle::Tally::Majority(choice) => {
+                // The reasons of the seats whose voter's vote made the majority.
                 let reason = votes
                     .iter()
-                    .filter(|v| v.choice == Some(choice) && !v.invalid)
-                    .map(|v| format!("{}: {}", v.slot, v.reason))
+                    .enumerate()
+                    .filter(|(seat, _)| counted(*seat) == Some(choice))
+                    .map(|(_, v)| format!("{}: {}", v.slot, v.reason))
                     .collect::<Vec<_>>()
                     .join(" ");
                 (
@@ -2506,9 +2549,15 @@ impl Workflows {
             }
         };
         let record = json!({
-            "votes": votes.iter().map(settle::Vote::record).collect::<Vec<_>>(),
+            "votes": votes
+                .iter()
+                .zip(&voter_of)
+                .map(|(v, n)| v.record(*n))
+                .collect::<Vec<_>>(),
             "members": votes.len(),
             "valid_votes": votes.iter().filter(|v| !v.invalid).count(),
+            "identities": voters.len(),
+            "valid_identities": voters.iter().flatten().count(),
             "review_red_flag": review_flag,
             "red_flag_slots": flag_slots,
             "red_flag_issue_ids": flag_ids,
@@ -3471,6 +3520,23 @@ mod tests {
             None,
             out("rev-4", review("doc")),
         );
+        // Reviewer 5: the same document at another revision; reviewer 6: no model recorded.
+        let mut stale = review("doc");
+        stale["subject"]["revision"] = json!("2");
+        op(
+            "run:review:r2:doc:4",
+            "review",
+            "done",
+            None,
+            out("rev-5", stale),
+        );
+        op(
+            "run:review:r2:doc:5",
+            "review",
+            "done",
+            None,
+            json!({"provider_instance_id": "rev-6", "body": review("doc")}),
+        );
         // An earlier round's turn does not count.
         op(
             "run:review:r1:doc:2",
@@ -3479,7 +3545,8 @@ mod tests {
             None,
             out("old", review("doc")),
         );
-        let routes = team_routes(&conn, "run", 2, 4, "doc").unwrap();
+        let subject = json!({"kind": "document", "id": "doc", "revision": "1"});
+        let routes = team_routes(&conn, "run", 2, 6, "doc", &subject).unwrap();
         assert_eq!(routes.author.unwrap().instance_id, "author-acct");
         let ids: Vec<Option<String>> = routes
             .reviewers
@@ -3491,6 +3558,8 @@ mod tests {
             vec![
                 Some("rev-1".to_owned()),
                 Some("rev-2-repair".to_owned()),
+                None,
+                None,
                 None,
                 None
             ]

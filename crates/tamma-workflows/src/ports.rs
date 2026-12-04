@@ -608,6 +608,9 @@ pub enum Scripted {
 /// case to each planned task).
 #[derive(Debug, Default)]
 pub struct ScriptedAgent {
+    /// The account and model each document type's turns run on (default `scripted` /
+    /// `scripted-model`).
+    routes: Mutex<HashMap<DocumentTypeKey, (String, String)>>,
     queues: Mutex<HashMap<DocumentTypeKey, VecDeque<Scripted>>>,
     calls: Mutex<Vec<AgentRequest>>,
     reviewer_independence: Mutex<Option<String>>,
@@ -626,6 +629,11 @@ impl ScriptedAgent {
 
     pub fn push(&self, key: DocumentTypeKey, s: Scripted) {
         lock(&self.queues).entry(key).or_default().push_back(s);
+    }
+
+    /// Runs `key`'s turns on `instance_id` and `model`.
+    pub fn set_route(&self, key: DocumentTypeKey, instance_id: &str, model: &str) {
+        lock(&self.routes).insert(key, (instance_id.to_owned(), model.to_owned()));
     }
 
     pub fn push_body(&self, key: DocumentTypeKey, body: Value) {
@@ -727,6 +735,10 @@ impl Agent for ScriptedAgent {
     }
     fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError> {
         lock(&self.calls).push(req.clone());
+        let route = lock(&self.routes)
+            .get(&req.document_type)
+            .cloned()
+            .unwrap_or_else(|| ("scripted".into(), "scripted-model".into()));
         let next = lock(&self.queues)
             .get_mut(&req.document_type)
             .and_then(VecDeque::pop_front);
@@ -759,10 +771,10 @@ impl Agent for ScriptedAgent {
             provider: None,
             body,
             raw,
-            provider_instance_id: Some("scripted".into()),
+            provider_instance_id: Some(route.0),
             native_thread_id: Some(format!("scripted-{}", req.op_id)),
             output_tokens: 16,
-            model: Some("scripted-model".into()),
+            model: Some(route.1),
             reviewer_independence: if req.review_authors.is_empty() {
                 None
             } else {
@@ -1570,6 +1582,9 @@ pub struct ChatReply {
     pub provider_instance_id: Option<String>,
     #[serde(default)]
     pub output_tokens: u64,
+    /// The model that answered (the hub's selected route), when known.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 /// The orchestrator's model.
@@ -1667,6 +1682,7 @@ impl ChatModel for HubChat {
             text = format!("{note}\n\n{text}");
         }
         Ok(ChatReply {
+            model: v["selected"]["model"].as_str().map(str::to_owned),
             text,
             tool_calls,
             provider_instance_id: v["selected"]["instance_id"].as_str().map(str::to_owned),
@@ -1683,6 +1699,7 @@ pub struct LocalChat;
 impl ChatModel for LocalChat {
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
         Ok(ChatReply {
+            model: None,
             text: format!(
                 "No provider account is configured, so I can't reason about \"{}\" yet. I recorded it; the status, inbox and workflow tools still work.",
                 req.text.chars().take(80).collect::<String>()
@@ -1697,7 +1714,7 @@ impl ChatModel for LocalChat {
 /// Deterministic test double: queued replies, then a fixed acknowledgement.
 #[derive(Debug, Default)]
 pub struct ScriptedChat {
-    queue: Mutex<VecDeque<ChatReply>>,
+    queue: Mutex<VecDeque<Result<ChatReply, PortError>>>,
     calls: Mutex<Vec<ChatRequest>>,
 }
 
@@ -1707,7 +1724,14 @@ impl ScriptedChat {
     }
 
     pub fn push(&self, reply: ChatReply) {
-        lock(&self.queue).push_back(reply);
+        lock(&self.queue).push_back(Ok(reply));
+    }
+
+    /// The next reply in turn fails, as a provider turn that did not complete.
+    pub fn push_failure(&self) {
+        lock(&self.queue).push_back(Err(PortError::retryable(
+            "The provider did not complete the reply.",
+        )));
     }
 
     pub fn calls(&self) -> Vec<ChatRequest> {
@@ -1716,14 +1740,28 @@ impl ScriptedChat {
 }
 
 impl ChatModel for ScriptedChat {
+    /// A queued reply, else an acknowledgement. Like the hub, a reply that does not say who
+    /// answered was answered by the pinned account and model, else by `scripted` /
+    /// `scripted-chat`.
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
         lock(&self.calls).push(req.clone());
-        Ok(lock(&self.queue).pop_front().unwrap_or_else(|| ChatReply {
-            text: format!("Acknowledged: {}", req.text),
-            tool_calls: Vec::new(),
-            provider_instance_id: Some("scripted".into()),
-            output_tokens: 8,
-        }))
+        let mut reply = lock(&self.queue)
+            .pop_front()
+            .transpose()?
+            .unwrap_or_else(|| ChatReply {
+                model: None,
+                text: format!("Acknowledged: {}", req.text),
+                tool_calls: Vec::new(),
+                provider_instance_id: None,
+                output_tokens: 8,
+            });
+        let (instance, model) = req.model.as_ref().map_or_else(
+            || ("scripted".to_owned(), "scripted-chat".to_owned()),
+            |p| (p.instance_id.clone(), p.model.clone()),
+        );
+        reply.provider_instance_id.get_or_insert(instance);
+        reply.model.get_or_insert(model);
+        Ok(reply)
     }
 }
 

@@ -518,6 +518,7 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
         ),
     ] {
         fx.chat.push(ChatReply {
+            model: None,
             text: String::new(),
             tool_calls: vec![ToolCall {
                 tool: tool.into(),
@@ -637,6 +638,7 @@ async fn a_benchmark_kit_approves_a_start_but_never_presets_a_test_command() {
     call(&mut setup, "governance.dial.set", json!({"value":100})).await;
     let propose = |fx: &Fx| {
         fx.chat.push(ChatReply {
+            model: None,
             text: String::new(),
             tool_calls: vec![ToolCall {
                 tool: "workflow.start".into(),

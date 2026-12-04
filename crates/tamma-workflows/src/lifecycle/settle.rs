@@ -461,7 +461,12 @@ pub(crate) struct Vote {
     /// The member's reason, or the rule's message; for the Orchestrator and the person only.
     pub reason: String,
     pub invalid: bool,
+    /// The account and model that answered; `None` when not known.
+    pub identity: Option<Identity>,
 }
+
+/// An account (instance id, compared without case) and model.
+pub(crate) type Identity = (String, String);
 
 impl Vote {
     /// No valid vote from `slot`, with the rule's message.
@@ -473,19 +478,53 @@ impl Vote {
             objections: Vec::new(),
             reason: reason.to_owned(),
             invalid: true,
+            identity: None,
         }
     }
 
-    /// What the event keeps: no reason.
-    pub(crate) fn record(&self) -> Value {
+    /// What the event keeps: no reason and no account. `voter` numbers the distinct
+    /// identities, so seats that share one show the same number.
+    pub(crate) fn record(&self, voter: usize) -> Value {
         json!({
             "slot": self.slot,
             "vote": self.choice.map(Choice::as_str),
             "valid": !self.invalid,
             "red_flag": self.red_flag,
             "objections": self.objections,
+            "voter": voter,
         })
     }
+}
+
+/// One voter per distinct identity, in the order first seen: each seat's voter index, and
+/// each voter's vote. Seats that share an account and model are one voter, whose vote counts
+/// only when all of its seats cast the same valid vote. A seat with no known identity is a
+/// voter of its own, with no vote.
+pub(crate) fn voters(votes: &[Vote]) -> (Vec<usize>, Vec<Option<Choice>>) {
+    let mut keys: Vec<Option<Identity>> = Vec::new();
+    let mut choices: Vec<Option<Choice>> = Vec::new();
+    let mut index = Vec::new();
+    for v in votes {
+        let key = v
+            .identity
+            .as_ref()
+            .map(|(i, m)| (i.to_ascii_lowercase(), m.clone()));
+        let choice = if v.invalid { None } else { v.choice };
+        match keys.iter().position(|k| k.is_some() && *k == key) {
+            Some(at) => {
+                if choices[at] != choice {
+                    choices[at] = None;
+                }
+                index.push(at);
+            }
+            None => {
+                index.push(keys.len());
+                choices.push(if key.is_some() { choice } else { None });
+                keys.push(key);
+            }
+        }
+    }
+    (index, choices)
 }
 
 /// The rule's message for an unreadable vote.
@@ -519,7 +558,11 @@ pub(crate) fn read_vote(slot: &str, text: &str, options: Options, open: &[&Value
         Some(Value::Bool(b)) => *b,
         Some(_) => return invalid(),
     };
-    let open_ids: Vec<&str> = open.iter().filter_map(|i| i["id"].as_str()).collect();
+    let open_ids: Vec<&str> = open
+        .iter()
+        .filter_map(|i| i["id"].as_str())
+        .filter(|id| !id.trim().is_empty())
+        .collect();
     let mut objections: Vec<String> = Vec::new();
     match v.get("objections") {
         None | Some(Value::Null) => {}
@@ -547,6 +590,7 @@ pub(crate) fn read_vote(slot: &str, text: &str, options: Options, open: &[&Value
         objections,
         reason,
         invalid: false,
+        identity: None,
     }
 }
 
@@ -571,7 +615,7 @@ pub(crate) enum Tally {
 pub(crate) fn red_flags(open: &[&Value], votes: &[Vote]) -> (Vec<String>, Vec<String>) {
     let mut ids: Vec<String> = Vec::new();
     let mut add = |id: &str| {
-        if !ids.iter().any(|i| i == id) {
+        if !id.trim().is_empty() && !ids.iter().any(|i| i == id) {
             ids.push(id.to_owned());
         }
     };
@@ -588,18 +632,20 @@ pub(crate) fn red_flags(open: &[&Value], votes: &[Vote]) -> (Vec<String>, Vec<St
     (slots, ids)
 }
 
-/// The team's result: any red flag, or no strict majority of all members (a tie, too few
-/// valid votes), goes to the Orchestrator.
+/// The team's result: any red flag goes to the Orchestrator. Otherwise a strict majority of
+/// all distinct voters ([`voters`]) decides; fewer than two voters with a valid vote, a tie or
+/// a split goes to the Orchestrator.
 pub(crate) fn tally(votes: &[Vote], red_flag: bool) -> Tally {
     if red_flag {
         return Tally::Orchestrator(Fallback::RedFlag);
     }
+    let (_, voters) = voters(votes);
+    if voters.iter().flatten().count() < 2 {
+        return Tally::Orchestrator(Fallback::NoMajority);
+    }
     for choice in [Choice::Accept, Choice::Revise, Choice::Person] {
-        let n = votes
-            .iter()
-            .filter(|v| !v.invalid && v.choice == Some(choice))
-            .count();
-        if n * 2 > votes.len() {
+        let n = voters.iter().filter(|v| **v == Some(choice)).count();
+        if n * 2 > voters.len() {
             return Tally::Majority(choice);
         }
     }
@@ -817,7 +863,88 @@ mod tests {
             },
             reason: "r".into(),
             invalid: choice.is_none(),
+            identity: Some((format!("acct-{slot}"), "m".into())),
         }
+    }
+
+    fn on(mut v: Vote, account: &str, model: &str) -> Vote {
+        v.identity = Some((account.into(), model.into()));
+        v
+    }
+
+    #[test]
+    fn one_identity_is_one_voter() {
+        use Choice::*;
+        // The Orchestrator and the planner on one account and model: one voter. They agree,
+        // so it is one accept against the reviewer's revise: a tie of two, no majority.
+        let shared = [
+            on(vote("orchestrator", Some(Accept), false), "acct-a", "opus"),
+            on(vote("author", Some(Accept), false), "ACCT-A", "opus"),
+            on(vote("reviewer-1", Some(Revise), false), "acct-b", "gpt"),
+        ];
+        assert_eq!(voters(&shared).0, vec![0, 0, 1]);
+        assert_eq!(
+            tally(&shared, false),
+            Tally::Orchestrator(Fallback::NoMajority)
+        );
+        // Same account, another model: two voters.
+        let models = [
+            on(vote("orchestrator", Some(Accept), false), "acct-a", "opus"),
+            on(vote("author", Some(Accept), false), "acct-a", "sonnet"),
+            on(vote("reviewer-1", Some(Revise), false), "acct-b", "gpt"),
+        ];
+        assert_eq!(tally(&models, false), Tally::Majority(Accept));
+        // One account and model for everyone: a single voter is never a majority.
+        let single = [
+            on(vote("orchestrator", Some(Accept), false), "solo", "m"),
+            on(vote("author", Some(Accept), false), "solo", "m"),
+            on(vote("reviewer-1", Some(Accept), false), "solo", "m"),
+        ];
+        assert_eq!(voters(&single).1, vec![Some(Accept)]);
+        assert_eq!(
+            tally(&single, false),
+            Tally::Orchestrator(Fallback::NoMajority)
+        );
+        // Seats of one identity that disagree: that voter has no vote.
+        let split = [
+            on(vote("orchestrator", Some(Accept), false), "acct-o", "m"),
+            on(vote("author", Some(Accept), false), "acct-a", "m"),
+            on(vote("reviewer-1", Some(Revise), false), "acct-a", "m"),
+            on(vote("reviewer-2", Some(Accept), false), "acct-c", "m"),
+        ];
+        assert_eq!(voters(&split).1, vec![Some(Accept), None, Some(Accept)]);
+        assert_eq!(tally(&split, false), Tally::Majority(Accept));
+        // An unknown identity is its own voter with no vote.
+        let mut unknown = vote("reviewer-1", Some(Accept), false);
+        unknown.identity = None;
+        let mut also = vote("reviewer-2", Some(Accept), false);
+        also.identity = None;
+        let votes = [vote("orchestrator", Some(Accept), false), unknown, also];
+        assert_eq!(voters(&votes).1, vec![Some(Accept), None, None]);
+        assert_eq!(
+            tally(&votes, false),
+            Tally::Orchestrator(Fallback::NoMajority)
+        );
+    }
+
+    #[test]
+    fn empty_issue_ids_are_never_objection_or_red_flag_ids() {
+        let issues = [
+            json!({"id": "", "severity": "major", "category": "security"}),
+            json!({"id": "  ", "severity": "major", "category": "test"}),
+        ];
+        let open: Vec<&Value> = issues.iter().collect();
+        let (_, ids) = red_flags(&open, &[]);
+        assert!(ids.is_empty());
+        // The review red flag still holds: the open security major is protected.
+        assert_eq!(risk(&json!({"issues": issues})), Risk::Protected);
+        let v = read_vote(
+            "author",
+            "{\"vote\":\"accept\",\"reason\":\"x\",\"objections\":[\"\"]}",
+            options(0),
+            &open,
+        );
+        assert!(v.invalid);
     }
 
     #[test]
