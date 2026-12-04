@@ -326,7 +326,18 @@ pub(crate) struct NewTask {
 /// `engine::close_reviewer_question`).
 pub(crate) const REVIEWER_TASK: &str = "reviewer";
 
-fn options_for(kind: &str, escalated: bool) -> Value {
+fn options_for(kind: &str, escalated: bool, subject: &Value) -> Value {
+    if subject["kind"] == crate::done_gates::NOT_DONE {
+        let confirm = subject["needs_confirmation"] == true;
+        let mut options = vec![
+            json!({"id": "request_revision", "label": "Check again", "votes": 0, "recommended": !confirm}),
+            json!({"id": "reject", "label": "Stop run", "votes": 0, "recommended": false}),
+        ];
+        if confirm {
+            options.insert(0, json!({"id": "accept", "label": "Confirm and re-check", "votes": 0, "recommended": true}));
+        }
+        return json!(options);
+    }
     if kind == "governance_change" || kind == crate::orc::peer::PEER_GATE {
         return json!([
             {"id": "accept", "label": "Allow", "votes": 0, "recommended": false},
@@ -476,10 +487,10 @@ pub(crate) fn create_task(
         "decisionId": task_id,
         "projectId": t.project_id,
         "title": t.title,
-        "summary": t.summary,
+        "summary": if t.subject["kind"] == crate::done_gates::NOT_DONE { &t.title } else { &t.summary },
         "url": "",
         "severity": severity,
-        "options": if t.kind == crate::orc::agent::HELP_GATE { help_options(&t.subject) } else { options_for(t.kind, is_escalated) },
+        "options": if t.kind == crate::orc::agent::HELP_GATE { help_options(&t.subject) } else { options_for(t.kind, is_escalated, &t.subject) },
         "source": "task",
         "taskKind": t.kind,
         "revision": 1,
@@ -678,7 +689,7 @@ impl Workflows {
             let tasks: Vec<Value> = rows
                 .collect::<rusqlite::Result<Vec<_>>>()?
                 .into_iter()
-                .map(|t| {
+                .map(|t| -> Result<Value> {
                     let created = time::OffsetDateTime::parse(
                         &t.created_at,
                         &time::format_description::well_known::Rfc3339,
@@ -695,11 +706,21 @@ impl Workflows {
                         // The commands to confirm, for the person (never in an event).
                         v["subject"]["candidates"] = self.test_command_candidates(c, &t);
                     }
+                    if t.subject["kind"] == crate::done_gates::NOT_DONE {
+                        let subject = &mut v["subject"];
+                        if subject["needs_confirmation"].is_null() {
+                            subject["needs_confirmation"] = json!(get_bookmark(c, &t.bookmark_id)?
+                                .is_some_and(|bm| crate::done_gates::needs_command_confirmation(
+                                    &bm.request
+                                )));
+                        }
+                        v["options"] = options_for(&t.kind, true, subject);
+                    }
                     v["age_ms"] = json!((now_ms - created).max(0));
                     v["actionable"] = json!(t.state == "pending");
-                    v
+                    Ok(v)
                 })
-                .collect();
+                .collect::<Result<_>>()?;
             let pending: i64 = c.query_row(
                 "SELECT COUNT(*) FROM tasks WHERE state = 'pending'",
                 [],
@@ -759,6 +780,19 @@ impl Workflows {
             // to settle: never an agent's, Tamma's or a schedule's.
             crate::open_points::check_answer(tx, &task.bookmark_id, principal)?;
             crate::deps::check_human_answer(tx, &task.bookmark_id, principal)?;
+            let bookmark = get_bookmark(tx, &task.bookmark_id)?;
+            let not_done = bookmark.as_ref().filter(|bm| {
+                bm.gate == "user_escalation" && bm.subject_id == crate::done_gates::NOT_DONE
+            });
+            let confirm_commands = not_done.is_some() && p.response == TaskResponse::Accept;
+            if confirm_commands {
+                if !not_done.is_some_and(|bm| crate::done_gates::needs_command_confirmation(&bm.request)) {
+                    return Err(WorkflowError::invalid("No commands need confirmation. Choose Check again or Stop run."));
+                }
+                if !crate::done_gates::by_person(principal) {
+                    return Err(WorkflowError::invalid("Only a person can confirm commands."));
+                }
+            }
             match p.response {
                 TaskResponse::RequestRevision if task.kind == "governance_change" => {
                     return Err(WorkflowError::invalid("governance change requests can only be allowed (accept) or denied (reject)"));
@@ -771,7 +805,7 @@ impl Workflows {
                 {
                     return Err(WorkflowError::invalid("peer message requests can only be allowed (accept) or denied (reject)"));
                 }
-                TaskResponse::RequestRevision if p.feedback.as_deref().is_none_or(|f| f.trim().is_empty()) => {
+                TaskResponse::RequestRevision if not_done.is_none() && p.feedback.as_deref().is_none_or(|f| f.trim().is_empty()) => {
                     return Err(WorkflowError::invalid("request_revision requires nonempty feedback"));
                 }
                 TaskResponse::Accept if task.kind == "clarification" && p.answers.as_ref().and_then(Value::as_array).is_none_or(Vec::is_empty) => {
@@ -958,7 +992,7 @@ impl Workflows {
                 receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
                 return Ok((response, None, false));
             }
-            let decision = json!({
+            let mut decision = json!({
                 "decision": p.response.as_str(),
                 "feedback": p.feedback,
                 "reason": p.reason,
@@ -967,6 +1001,9 @@ impl Workflows {
                 "by": principal,
                 "task_revision": task.revision,
             });
+            if confirm_commands {
+                decision["confirm_commands"] = json!(true);
+            }
             let changed = tx.execute(
                 "UPDATE tasks SET state = 'resolved', revision = revision + 1, response = ?3,
                     resolved_by = ?4, updated_at = ?5
@@ -1013,7 +1050,7 @@ impl Workflows {
                 receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
                 return Ok((response, None, false));
             }
-            if let Some(bm) = get_bookmark(tx, &task.bookmark_id)? {
+            if let Some(bm) = bookmark {
                 if bm.gate == "user_escalation" {
                     if let Some(orig_bm_id) = bm.request["escalated_from_bookmark_id"].as_str() {
                         tx.execute(
@@ -1031,9 +1068,21 @@ impl Workflows {
                         crate::engine::emit_resumed_event(tx, &wf, principal)?;
                         // "Check again" on a run held as not done: its issue intake follows the
                         // run again, as `workflow.resume` does.
-                        if bm.subject_id == crate::done_gates::NOT_DONE
-                            && p.response == TaskResponse::RequestRevision
-                        {
+                        if bm.subject_id == crate::done_gates::NOT_DONE && matches!(
+                            p.response, TaskResponse::RequestRevision | TaskResponse::Accept
+                        ) {
+                            let retest = confirm_commands
+                                || (crate::done_gates::needs_command_confirmation(&bm.request)
+                                    && p.feedback.as_deref().is_some_and(crate::done_gates::confirms_commands))
+                                || bm.request["failed_checks"].as_array().is_some_and(|checks| {
+                                    checks.iter().any(|c| matches!(c.as_str(), Some("tests_on_base" | "tests_on_head")))
+                                });
+                            let sql = if retest {
+                                "UPDATE workflows SET outputs = json_remove(outputs, '$.completion_check', '$.completion_test_cache') WHERE workflow_id = ?1"
+                            } else {
+                                "UPDATE workflows SET outputs = json_remove(outputs, '$.completion_check') WHERE workflow_id = ?1"
+                            };
+                            tx.execute(sql, [&task.workflow_id])?;
                             crate::intake::follow_resumed_run(tx, &task.workflow_id, &now)?;
                         }
                     }

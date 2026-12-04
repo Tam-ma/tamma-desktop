@@ -139,13 +139,27 @@ fn files_of(
 ) -> Result<BTreeMap<String, String>> {
     let mut files = BTreeMap::new();
     files.insert("README.txt".to_owned(), README.to_owned());
+    let head = wf.graph[..wf.stage_index.min(wf.graph.len())]
+        .iter()
+        .rev()
+        .find_map(|stage| match stage {
+            crate::engine::StageDef::Implement { stage_id, .. } => {
+                wf.outputs.get(stage_id)?.get("head")?.as_str()
+            }
+            _ => None,
+        });
+    let current = |value: &Value| head.is_none_or(|head| value["revision"] == head);
     for (stage, v) in &wf.outputs {
-        if stage == "done_evidence" {
+        if stage == "done_evidence" || (stage == "premerge_check" && !current(v)) {
             continue;
         }
         commands_in(&part(stage), v, 3, &mut files);
     }
-    if let Some(done) = wf.outputs.get("done_evidence").filter(|d| !d.is_null()) {
+    if let Some(done) = wf
+        .outputs
+        .get("done_evidence")
+        .filter(|d| !d.is_null() && current(d))
+    {
         files.insert(
             "done-evidence.json".to_owned(),
             serde_json::to_string_pretty(done)?,

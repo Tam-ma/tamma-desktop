@@ -351,6 +351,57 @@ pub(crate) fn addressed_comments(review: &Value, summary: &Value) -> Vec<Value> 
         .collect()
 }
 
+/// Older diff reviews have only the settle event and the stage advancement. Plan reviews
+/// settle the plan document, so its acceptance receipt must belong to that same settle gate.
+fn accepted_settlements(conn: &Connection, wf: &WorkflowRow) -> Result<BTreeMap<String, Value>> {
+    let mut stmt = conn.prepare(
+        "SELECT s.payload, b.consumed_by FROM outbox s
+         LEFT JOIN bookmarks b ON b.workflow_id = ?1 AND b.gate = 'accept'
+           AND json_extract(b.request, '$.review_id') = json_extract(s.payload, '$.review_id')
+           AND json_extract(b.request, '$.settle_action') = json_extract(s.payload, '$.action')
+           AND json_extract(b.response, '$.decision') = 'accept'
+         WHERE s.event_type = 'DOCUMENT.REVIEW.SETTLED'
+           AND json_extract(s.payload, '$.workflow_id') = ?1
+           AND json_extract(s.payload, '$.decision') = 'accept'
+           AND (
+             (json_extract(s.payload, '$.document_type') = 'review'
+               AND (json_extract(s.payload, '$.needs_person') = 0 OR b.bookmark_id IS NOT NULL)
+               AND EXISTS (SELECT 1 FROM outbox done
+                 WHERE done.event_type = 'WORKFLOW.STAGE.COMPLETED'
+                   AND json_extract(done.payload, '$.workflow_id') = ?1
+                   AND json_extract(done.payload, '$.document_id') = json_extract(s.payload, '$.review_id')))
+             OR
+             (json_extract(s.payload, '$.document_type') = 'plan'
+               AND EXISTS (SELECT 1 FROM outbox done
+                 WHERE done.event_type = 'DOCUMENT.ACCEPT.RECORDED'
+                   AND json_extract(done.payload, '$.bookmark_id') = b.bookmark_id
+                   AND json_extract(done.payload, '$.document_id') = json_extract(s.payload, '$.document_id')))
+           )",
+    )?;
+    let rows = stmt.query_map([&wf.workflow_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+    })?;
+    let mut accepted = BTreeMap::new();
+    for row in rows {
+        let (payload, by) = row?;
+        let mut settlement: Value = serde_json::from_str(&payload)?;
+        settlement["accepted_by"] = json!(by);
+        if let Some(id) = settlement["review_id"].as_str() {
+            accepted.insert(id.to_owned(), settlement);
+        }
+    }
+    for stage in wf.outputs.values() {
+        if let Some(settled) = stage["settled_reviews"].as_object() {
+            accepted.extend(
+                settled
+                    .iter()
+                    .map(|(id, value)| (id.clone(), value.clone())),
+            );
+        }
+    }
+    Ok(accepted)
+}
+
 pub(crate) fn read(conn: &Connection, wf: &WorkflowRow) -> Result<Value> {
     let mut stmt = conn.prepare("SELECT envelope FROM documents WHERE workflow_id=?1 AND document_type IN ('review','plan') ORDER BY ord")?;
     let rows = stmt.query_map([&wf.workflow_id], |r| r.get::<_, String>(0))?;
@@ -359,6 +410,7 @@ pub(crate) fn read(conn: &Connection, wf: &WorkflowRow) -> Result<Value> {
         docs.push(serde_json::from_str::<DocumentEnvelope>(&row?)?);
     }
     let step_titles = collect_step_titles(&docs);
+    let settlements = accepted_settlements(conn, wf)?;
 
     let mut operations = conn.prepare("SELECT o.output FROM lifecycle_ops o JOIN lifecycle_runs r USING(run_id)
         WHERE r.workflow_id=?1 AND o.status='done' AND
@@ -451,10 +503,23 @@ pub(crate) fn read(conn: &Connection, wf: &WorkflowRow) -> Result<Value> {
             .map(|s| json!(humanize_plan_text(s, &step_titles)))
             .unwrap_or_else(|| review.body["summary"].clone());
         let issues = humanize_issues(&review.body["issues"], &step_titles);
-        history.push(json!({"kind":if plan.is_some() {"plan"} else {"diff"}, "document_id":review.document_id,
+        let mut round = json!({"kind":if plan.is_some() {"plan"} else {"diff"}, "document_id":review.document_id,
             "subject_id":subject["id"],"verdict":review.body["verdict"],"summary":summary,"issues":issues,
             "reviewers":reviewers,"responses":responses,"changes":changes,
-            "revision_requested":revision_requested}));
+            "revision_requested":revision_requested});
+        if let Some(settlement) = settlements.get(&review.document_id) {
+            round["settled"] = json!("accept");
+            round["settled_by"] = json!(settlement["accepted_by"]
+                .as_str()
+                .or_else(|| settlement["decided_by"].as_str()));
+            if let Some(reason) = settlement["reason"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+            {
+                round["settled_reason"] = json!(reason);
+            }
+        }
+        history.push(round);
     }
     Ok(json!(history))
 }

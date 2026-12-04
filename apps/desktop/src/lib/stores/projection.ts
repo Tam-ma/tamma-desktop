@@ -835,7 +835,7 @@ function decision(state: DaemonState, id: string): LawhDecision | undefined {
   return state.decisions.find((d) => d.id === id);
 }
 
-function options(v: unknown): DecisionOption[] {
+export function decisionOptions(v: unknown): DecisionOption[] {
   if (!Array.isArray(v)) return [];
   return v.flatMap((o): DecisionOption[] => {
     if (typeof o !== "object" || o === null) return [];
@@ -1395,6 +1395,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const taskKind = oneOf(p["taskKind"], ["acceptance", "clarification", "action", "escalation", "governance_change", "reviewer", "help", "test_command"] as const);
       const rev = num(p, "revision");
       const subject = p["subject"] && typeof p["subject"] === "object" && !Array.isArray(p["subject"]) ? (p["subject"] as Payload) : null;
+      const notDone = subject?.["kind"] === "not_done";
       const doc = p["document"] && typeof p["document"] === "object" && !Array.isArray(p["document"]) ? (p["document"] as Payload) : null;
       const docId =
         (doc ? str(doc, "id") : null) ??
@@ -1421,11 +1422,14 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         severity: oneOf(p["severity"], ["normal", "always_escalate"] as const) ?? "normal",
         // A reviewer question saved by an earlier version may still offer "Add an account";
         // reviews never need a second account now, so that choice is dropped.
-        options: options(p["options"]).filter((o) => !(taskKind === "reviewer" && o.id === "add_account")),
+        options: decisionOptions(p["options"])
+          .filter((o) => !(taskKind === "reviewer" && o.id === "add_account"))
+          .filter((o) => !notDone || o.id !== "accept" || subject?.["needs_confirmation"] === true),
         myVote: existing?.myVote ?? null,
         lockedOption: existing?.lockedOption ?? null,
         source: isTask ? "task" : (existing?.source ?? "lawh"),
         ...(taskKind ? { taskKind } : existing?.taskKind ? { taskKind: existing.taskKind } : {}),
+        ...(notDone ? { notDone } : {}),
         ...(isTask ? { taskRevision: rev !== null && rev >= 1 ? Math.trunc(rev) : (existing?.taskRevision ?? 1) } : {}),
         ...(workflowId ? { workflowId } : {}),
         ...(docId ? { documentId: docId } : {}),
@@ -1769,6 +1773,15 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           stageId,
           status: "done",
         });
+        // A settle proposal can precede the final acceptance gate. Read the history again
+        // when the review stage actually advances.
+        const reviewKind = stageId === "plan" ? "plan" : stageId === "diff_review" ? "diff" : null;
+        if (reviewKind) {
+          const row = state.threads[run.projectId]?.find((item) =>
+            item.kind === "review" && item.workflowId === run.workflowId && item.reviewKind === reviewKind,
+          );
+          if (row?.kind === "review") row.version = ev.event_id;
+        }
       }
       syncProjectWorkflowStatus(state, run.projectId);
       return;

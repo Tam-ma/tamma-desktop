@@ -81,6 +81,13 @@
   );
   const needsFeedback = $derived(isTask && (isMultiVoter ? selected === "request_revision" : pendingOption === "request_revision"));
   const project = $derived(daemon.state.projects.find((p) => p.id === decision.projectId)?.name ?? decision.projectId);
+  const reviewKind = $derived(decision.documentType === "plan" ? "plan" : "diff");
+  const reviewVersion = $derived.by(() => {
+    const row = daemon.state.threads[decision.projectId]?.find((item) =>
+      item.kind === "review" && item.workflowId === decision.workflowId && item.reviewKind === reviewKind,
+    );
+    return row?.kind === "review" ? row.version : "";
+  });
   const headerLabel = $derived(formatDecisionHeader(decision, project));
   const displayTitle = $derived(plainDecisionTitle(decision.title, decision));
   const escalation = $derived(decision.escalation);
@@ -113,7 +120,7 @@
       !blockedByCliDaemon &&
       pendingChoice !== null &&
       ackSatisfied &&
-      (!needsFeedback || feedback.trim().length > 0) &&
+      (!needsFeedback || decision.notDone || feedback.trim().length > 0) &&
       !busy,
   );
   const flags = $derived(reversible.flagsOf(decision.id));
@@ -310,7 +317,7 @@
   {:else if decision.commitPush}<p class="mt-2 text-xs text-muted" data-testid="commit-push-note">{i18n.t(decision.commitPushOnly ? "commitPush.approvePushNote" : "commitPush.approveNote")}</p>{/if}
   {#if decision.documentBody || decision.documentId}
     {#if decision.workflowId && (decision.documentType === "plan" || decision.documentType === "review")}
-      <ReviewThread workflowId={decision.workflowId} kind={decision.documentType === "plan" ? "plan" : "diff"} documentId={decision.documentId} />
+      <ReviewThread workflowId={decision.workflowId} kind={reviewKind} version={reviewVersion} documentId={decision.documentId} />
     {/if}
     <DocumentPreview {decision} hideVerdict={!!verdict} projectName={project} maxHeight={compact ? "14rem" : "22rem"} />
   {/if}

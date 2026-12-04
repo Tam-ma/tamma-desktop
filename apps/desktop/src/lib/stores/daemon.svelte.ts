@@ -38,7 +38,7 @@ import {
   type FastDecisionSettings,
 } from "../decisions/fast-decisions";
 import { appendChatTurnEvents, settleCommittedTurn, type ChatStream } from "./chat-stream";
-import { asStudioConfig, plainDecisionSummary, plainDecisionTitle, pushThread } from "./projection";
+import { asStudioConfig, decisionOptions, plainDecisionSummary, plainDecisionTitle, pushThread } from "./projection";
 import { readEscalation } from "../lawh/escalation";
 import { i18n } from "../i18n/i18n.svelte";
 import { normalizeValidation } from "../config/layers";
@@ -1273,6 +1273,7 @@ export class DaemonStore {
     const response = obj(o["response"]);
     const decidedOption = sOrNull(response["decision"]);
     const subject = obj(o["subject"]);
+    const notDone = subject["kind"] === "not_done" || existing?.notDone === true;
     const docId = subject["kind"] === "document" ? sOrNull(subject["id"]) : sOrNull(subject["document_id"]);
     const isEscalated = taskKind === "escalation" || sOrNull(subject["escalated_from"]) !== null || existing?.escalated === true;
     const revision = Math.max(1, Math.trunc(n(o["revision"], existing?.taskRevision ?? 1)));
@@ -1290,7 +1291,9 @@ export class DaemonStore {
           ]
         : null;
     const options =
-      existing?.options.length
+      notDone && Array.isArray(o["options"])
+        ? decisionOptions(o["options"])
+        : existing?.options.length
         ? existing.options
         : helpOptions
           ? helpOptions
@@ -1353,6 +1356,7 @@ export class DaemonStore {
       lockedOption: state !== "pending" ? (decidedOption ?? existing?.lockedOption ?? null) : null,
       source: "task",
       ...(taskKind ? { taskKind } : {}),
+      ...(notDone ? { notDone } : {}),
       taskRevision: revision,
       ...(isEscalated ? { escalated: true } : {}),
       ...(taskKind === "escalation" ? { escalation: readEscalation(rawTitle, subject, o["reason"], existing?.escalation) } : {}),

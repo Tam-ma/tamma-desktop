@@ -764,7 +764,7 @@ impl From<StageOutcome> for Step {
 /// Result of diff review settle inside [`Workflows::apply_diff_verdict`].
 enum DiffSettleStep {
     /// Accepted (self-accepted or person-accepted at the acceptance gate); proceed past diff review.
-    Accept,
+    Accept(Value),
     /// Revisit implementation with updated budget counters (if any).
     Revise {
         settle_rounds: Option<u32>,
@@ -3839,6 +3839,15 @@ impl Workflows {
                         outputs.insert(crate::ux_design::STAGE_ID.into(), record);
                     }
                     if let Some(o) = output.clone() {
+                        if matches!(stage, StageDef::Implement { .. }) {
+                            // The fixer could read the old evidence, but the next review is of
+                            // the new commit. The premerge gate will check it before delivery.
+                            for key in ["premerge_check", "done_evidence"] {
+                                if outputs.get(key).is_some_and(|v| v["revision"] != o["head"]) {
+                                    outputs.remove(key);
+                                }
+                            }
+                        }
                         outputs.insert(stage.id().to_owned(), o);
                     }
                     if stage.id() == "merge" {
@@ -4009,7 +4018,7 @@ impl Workflows {
         let review_rounds = round.saturating_sub(review_budget_from);
         let mut next_settle_rounds: Option<u32> = None;
         let mut next_budget_from: Option<u64> = None;
-        let mut settled_accept = false;
+        let mut settled_accept = None;
         if needs_changes && review_rounds >= u64::from(self.cfg.limits.max_rounds) {
             if settle_mode.is_none() {
                 if let Some(step) = self.review_escalation(wf, src, round, &mut review, None)? {
@@ -4026,7 +4035,7 @@ impl Workflows {
                     &mut review,
                     round,
                 )? {
-                    DiffSettleStep::Accept => settled_accept = true,
+                    DiffSettleStep::Accept(settlement) => settled_accept = Some(settlement),
                     DiffSettleStep::Revise {
                         settle_rounds,
                         budget_from,
@@ -4038,7 +4047,7 @@ impl Workflows {
                 }
             }
         }
-        if !needs_changes || settled_accept {
+        if !needs_changes || settled_accept.is_some() {
             let mut visual_blocker: Option<String> = None;
             if let Some(raw_vv) = wf.outputs.get("visual_verify") {
                 if let Ok(mut vv) = serde_json::from_value::<crate::visual_verify::VisualVerifyResult>(
@@ -4225,7 +4234,7 @@ impl Workflows {
                                 next_budget_from = budget_from;
                             }
                             DiffSettleStep::Stop(step) => return Ok(step),
-                            DiffSettleStep::Accept => {
+                            DiffSettleStep::Accept(_) => {
                                 if let Some(step) =
                                     self.review_escalation(wf, src, round, &mut review, None)?
                                 {
@@ -4238,8 +4247,10 @@ impl Workflows {
             } else {
                 return Ok(Step::Done {
                     capture: None,
+                    output: settled_accept.map(
+                        |settlement| json!({"settled_reviews": {document_id.clone(): settlement}}),
+                    ),
                     document_id: Some(document_id),
-                    output: None,
                 });
             }
         }
@@ -4615,7 +4626,12 @@ impl Workflows {
                 }
                 let response = bm.response.unwrap_or_default();
                 match response["decision"].as_str() {
-                    Some("accept") => Ok(DiffSettleStep::Accept),
+                    Some("accept") => Ok(DiffSettleStep::Accept(json!({
+                        "decision": "accept",
+                        "decided_by": settled_state["decided_by"],
+                        "reason": settled_state["reason"],
+                        "accepted_by": bm.consumed_by,
+                    }))),
                     Some("request_revision") => {
                         if let Some(feedback) = response["feedback"]
                             .as_str()
@@ -5069,7 +5085,7 @@ impl Workflows {
             out.push((
                 InputKind::ReviewHistory,
                 crate::inputs::safe_id(id),
-                "The review this change answers: fix every blocking and major issue (given as data):"
+                "The review this change answers (given as data). Fix every blocking and major issue. In the final self-review notes, include one line per issue: `<issueId> - fixed: <how>` or `<issueId> - out of scope: <why>`."
                     .to_owned(),
                 fenced(
                     "tamma-review",
@@ -6769,9 +6785,12 @@ impl Workflows {
                 state["green"] = json!({"summary": summary, "devrun_id": run_id});
                 // The run's own last test and lint output (it ended verified): the diff
                 // review and the completion check read them as the change's checks.
-                let facts = self
-                    .read(|c| crate::devruns::store::data(c, &run_id))?
-                    .facts;
+                let (facts, run_authors) = self.read(|c| {
+                    Ok((
+                        crate::devruns::store::data(c, &run_id)?.facts,
+                        crate::devruns::authors(c, &run_id)?,
+                    ))
+                })?;
                 let tail = |t: &str| {
                     let start = t.len().saturating_sub(8 * 1024);
                     let start = (start..t.len())
@@ -6801,17 +6820,85 @@ impl Workflows {
                     .as_array()
                     .cloned()
                     .unwrap_or_default();
-                for (id, model) in self.read(|c| crate::devruns::authors(c, &run_id))? {
+                for (id, model) in &run_authors {
                     let entry = json!({"provider_instance_id": id, "model": model});
                     if !authors.contains(&entry) {
                         authors.push(entry);
                     }
                 }
                 state["devrun_authors"] = json!(authors);
+                let review_id = state["pending_review_id"].clone();
                 if let Some(feedback) = state
                     .as_object_mut()
                     .and_then(|s| s.remove("pending_review"))
                 {
+                    let self_review = self.read(|c| {
+                        crate::devruns::store::latest_doc(
+                            c,
+                            &run_id,
+                            crate::devruns::coding::SELF_REVIEW,
+                            Some(crate::devruns::receipt::DocKind::Summary.as_str()),
+                        )
+                    })?;
+                    let notes = self_review
+                        .as_ref()
+                        .map(|d| d.body.as_str())
+                        .into_iter()
+                        .chain(facts.notes.as_deref())
+                        .filter(|s| !s.trim().is_empty())
+                        .collect::<Vec<_>>();
+                    let mut addressed = crate::review_history::addressed_comments(
+                        &feedback,
+                        &json!(notes.join("\n")),
+                    );
+                    let brief = notes
+                        .iter()
+                        .flat_map(|s| s.lines())
+                        .map(str::trim)
+                        .find(|line| {
+                            !line.is_empty()
+                                && !line.contains(" - fixed:")
+                                && !line.contains(" - out of scope:")
+                        })
+                        .unwrap_or(summary);
+                    let brief: String = brief.chars().take(300).collect();
+                    // A completed revision can report verification without a reply by ID.
+                    // Preserve that context without claiming the individual issue is fixed.
+                    if facts.tests_passed == Some(true)
+                        && state["green"]["test"].is_object()
+                        && facts.lint_passed != Some(false)
+                    {
+                        for id in feedback["issues"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|i| i["id"].as_str())
+                        {
+                            if !addressed.iter().any(|reply| reply["issueId"] == id) {
+                                addressed.push(json!({
+                                    "issueId": id,
+                                    "response": format!("Coding revision {run_id} passed verification. Check this issue against the diff. Revision notes: {brief}"),
+                                }));
+                            }
+                        }
+                    }
+                    let author = facts.authors.last().or_else(|| run_authors.last());
+                    let mut verification = state["green"].clone();
+                    verification["summary"] = json!(brief);
+                    verification["passed"] = json!(true);
+                    let fix = json!({
+                        "review_id": review_id,
+                        "devrun_id": run_id,
+                        "addressedComments": addressed,
+                        "passed": true,
+                        "provider_instance_id": author.map(|(id, _)| id),
+                        "model": author.map(|(_, model)| model),
+                        "verification": verification,
+                    });
+                    record_fix_entry(state, &fix, fix.clone());
+                    if let Some(state) = state.as_object_mut() {
+                        state.remove("pending_review_id");
+                    }
                     state["previous_review"] = feedback;
                 }
                 self.save_stage_state(&wf.workflow_id, stage_id, state)?;
