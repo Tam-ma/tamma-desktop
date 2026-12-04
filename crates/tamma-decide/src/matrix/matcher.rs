@@ -13,6 +13,7 @@ use super::command_map::{
     build_command_shape, ArgKind, CommandMap, CommandShape, FormGuard, FormValidationHost,
     MapRejectionReason, SegmentMapOutcome,
 };
+use super::plat_path;
 use super::{
     is_r3_fallback_action, log_fallback_hit, ActionAffects, ActionCost, ActionMatrix, ActionScope,
     ActionUndo, FallbackHit, LevelResolver, LevelSource, MatchedBy, MatrixAction, ShippedLevels,
@@ -139,8 +140,10 @@ const MAX_PACKED_REFS_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_PATH_COMPONENTS: usize = 128;
 
+/// `dunce` canonicalization: the same as `std::fs::canonicalize` on Unix; on Windows a
+/// plain drive or UNC spelling instead of `\\?\`, so it compares with typed paths.
 fn canonicalize_if_exists(path: PathBuf) -> PathBuf {
-    std::fs::canonicalize(&path).unwrap_or(path)
+    tamma_core::paths::canonicalize(&path).unwrap_or(path)
 }
 
 /// Local matching context (paths, confirmed commands, sandbox state, and facts).
@@ -344,7 +347,7 @@ impl MatchContext {
                 return hit.clone();
             }
         }
-        let res = std::fs::canonicalize(path).ok();
+        let res = tamma_core::paths::canonicalize(path).ok();
         if let Ok(mut s) = self.eval_state.lock() {
             s.canon_cache.insert(path.to_path_buf(), res.clone());
         }
@@ -618,6 +621,16 @@ pub fn classify_call_with_map(
     .unwrap_or_else(|_| unknown_classification(1))
 }
 
+/// The command as Windows reads its backslashes, when that differs from a POSIX shell's
+/// reading. Always `None` off Windows, where `\` is never a path separator.
+fn windows_literal_reading(command: &str) -> Option<String> {
+    if cfg!(windows) {
+        tamma_core::win_path::literal_backslash_reading(command)
+    } else {
+        None
+    }
+}
+
 fn classify_call_with_inner(
     matrix: &ActionMatrix,
     ctx: &MatchContext,
@@ -628,7 +641,30 @@ fn classify_call_with_inner(
     let eval_ctx = ctx.prepare_for_classification();
     let ctx = &eval_ctx;
     let mut result = match call {
-        ToolCall::Bash { command } => classify_bash(matrix, ctx, command, map, resolver),
+        ToolCall::Bash { command } => {
+            let cls = classify_bash(matrix, ctx, command, map, resolver);
+            // Windows: Git Bash drops an unquoted `\` that cmd, PowerShell and native
+            // programs keep (`C:\x` is `C:x` to one, `C:\x` to the others). Tamma can't tell
+            // which shell runs the command, so both readings are classified and the stricter
+            // one stands.
+            match windows_literal_reading(command) {
+                Some(literal) => {
+                    let other_ctx = ctx.prepare_for_classification();
+                    let other = classify_bash(matrix, &other_ctx, &literal, map, resolver);
+                    // At the same level a locked action (Tamma's own state) outranks one a
+                    // person may unlock.
+                    let locked = |c: &Classification| {
+                        matrix.action_by_id(&c.action_id).is_some_and(|a| a.locked)
+                    };
+                    if (other.level, locked(&other)) > (cls.level, locked(&cls)) {
+                        other
+                    } else {
+                        cls
+                    }
+                }
+                None => cls,
+            }
+        }
         ToolCall::Read { path } => classify_read(matrix, ctx, path, resolver),
         ToolCall::Edit { path } => classify_edit(matrix, ctx, path, resolver),
         ToolCall::WebFetch { url, has_body } => {
@@ -1505,8 +1541,25 @@ fn resolve_logical_path(raw: &str, cwd: Option<&Path>, home: Option<&Path>) -> R
     } else {
         p.to_path_buf()
     };
+    #[allow(unused_mut)]
+    let mut path = normalize_path(&joined);
+    // Windows: one spelling for every form of the path, or outside when it can't be placed
+    // (`C:x`, `\\.\`, `\\?\` with `..`, a rooted `\x`, an unresolved short name). A stream
+    // (`.env:x`) is matched as its file and is never inside the run.
+    // A working folder that is not a Windows path (a test's `/repo`) keeps `Path`'s rules.
+    #[cfg(windows)]
+    if !unplaceable {
+        match plat_path::place(&expanded_raw, cwd) {
+            Some((placed, stream)) => {
+                path = placed;
+                unplaceable = stream;
+            }
+            None if cwd.is_none_or(plat_path::is_windows_path) => unplaceable = true,
+            None => {}
+        }
+    }
     ResolvedPath {
-        path: normalize_path(&joined),
+        path,
         raw_joined: joined,
         unplaceable,
         expanded_raw,
@@ -1889,6 +1942,9 @@ fn resolve_logical_paths_ctx(
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
+    if let Some(p) = plat_path::normalized(path) {
+        return p;
+    }
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
@@ -1922,14 +1978,10 @@ fn escapes_root_via_symlink(
     //    if any component on disk is a symlink whose target lies outside `canon_root` (e.g.
     //    `odocs/../secret.txt` where `odocs -> <outside>`), the kernel resolves the symlink first
     //    and escapes `root`. Skipping the `root` prefix avoids false positives on `/var -> /private/var`.
-    let rel_and_base = raw_joined
-        .strip_prefix(root)
-        .ok()
+    let rel_and_base = plat_path::strip_raw_prefix(raw_joined, root)
         .map(|rel| (root, rel))
         .or_else(|| {
-            raw_joined
-                .strip_prefix(&canon_root)
-                .ok()
+            plat_path::strip_raw_prefix(raw_joined, &canon_root)
                 .map(|rel| (canon_root.as_path(), rel))
         });
     if let Some((base, rel)) = rel_and_base {
@@ -1938,7 +1990,7 @@ fn escapes_root_via_symlink(
             prefix.push(comp.as_os_str());
             if matches!(comp, Component::Normal(_)) && ctx.cached_is_symlink(&prefix) {
                 match ctx.cached_canonicalize(&prefix) {
-                    Some(canon) if !canon.starts_with(&canon_root) => return true,
+                    Some(canon) if !plat_path::within(&canon, &canon_root) => return true,
                     None => {
                         // Broken symlink: check its raw target conservatively.
                         if let Ok(target) = std::fs::read_link(&prefix) {
@@ -1949,8 +2001,8 @@ fn escapes_root_via_symlink(
                             } else {
                                 normalize_path(&target)
                             };
-                            if !resolved_target.starts_with(&canon_root)
-                                && !resolved_target.starts_with(root)
+                            if !plat_path::within(&resolved_target, &canon_root)
+                                && !plat_path::within(&resolved_target, root)
                             {
                                 return true;
                             }
@@ -1967,7 +2019,7 @@ fn escapes_root_via_symlink(
         let mut probe = Some(candidate);
         while let Some(cur) = probe {
             if let Some(canon) = ctx.cached_canonicalize(cur) {
-                if !canon.starts_with(&canon_root) {
+                if !plat_path::within(&canon, &canon_root) {
                     return true;
                 }
                 break;
@@ -1985,14 +2037,14 @@ fn path_traverses_created_link(raw_joined: &Path, normalized: &Path, links: &[Pa
         return false;
     }
     for link in links {
-        if normalized == link || normalized.starts_with(link) {
+        if plat_path::within(normalized, link) {
             return true;
         }
         // Also walk prefixes of `raw_joined` before `..` collapse (`link/../foo`).
         let mut prefix = PathBuf::new();
         for comp in raw_joined.components() {
             prefix.push(comp.as_os_str());
-            if normalize_path(&prefix) == *link {
+            if plat_path::same(&normalize_path(&prefix), link) {
                 return true;
             }
         }
@@ -2068,7 +2120,7 @@ fn infer_path_scope(resolved: &ResolvedPath, ctx: &MatchContext) -> Option<&'sta
     let scratch_root = ctx.scratch_root.as_deref().map(normalize_path);
 
     if let Some(ref sr) = scratch_root {
-        if resolved.path.starts_with(sr) {
+        if plat_path::within(&resolved.path, sr) {
             if escapes_root_via_symlink(&resolved.raw_joined, &resolved.path, sr, ctx) {
                 return Some("outside");
             }
@@ -2093,7 +2145,7 @@ fn infer_path_scope(resolved: &ResolvedPath, ctx: &MatchContext) -> Option<&'sta
         }
     }
     if let Some(ref rr) = run_root {
-        if resolved.path.starts_with(rr) {
+        if plat_path::within(&resolved.path, rr) {
             if escapes_root_via_symlink(&resolved.raw_joined, &resolved.path, rr, ctx) {
                 return Some("outside");
             }
@@ -2101,7 +2153,7 @@ fn infer_path_scope(resolved: &ResolvedPath, ctx: &MatchContext) -> Option<&'sta
         }
     }
     if let Some(ref pr) = project_root {
-        if resolved.path.starts_with(pr) {
+        if plat_path::within(&resolved.path, pr) {
             if escapes_root_via_symlink(&resolved.raw_joined, &resolved.path, pr, ctx) {
                 return Some("outside");
             }
@@ -2128,14 +2180,17 @@ fn lexically_in_read_root(resolved: &ResolvedPath, ctx: &MatchContext) -> Option
         let rr = normalize_path(raw_rr);
         if run_root
             .as_deref()
-            .is_some_and(|run| run.starts_with(&rr) || rr.starts_with(run))
+            .is_some_and(|run| plat_path::within(run, &rr) || plat_path::within(&rr, run))
         {
             continue;
         }
-        if state_root.as_deref().is_some_and(|sr| sr.starts_with(&rr)) {
+        if state_root
+            .as_deref()
+            .is_some_and(|sr| plat_path::within(sr, &rr))
+        {
             continue;
         }
-        if resolved.path.starts_with(&rr) {
+        if plat_path::within(&resolved.path, &rr) {
             return Some(rr);
         }
     }
@@ -2184,7 +2239,8 @@ fn read_root_for_path(resolved: &ResolvedPath, ctx: &MatchContext) -> Option<Pat
         return None;
     }
     if let Some(canon) = canonicalize_with_suffix(&resolved.raw_joined, ctx) {
-        if !normalize_path(&canon).starts_with(&rr) || is_hardlinked_or_special_file(&canon) {
+        if !plat_path::within(&normalize_path(&canon), &rr) || is_hardlinked_or_special_file(&canon)
+        {
             return None;
         }
     }
@@ -2211,7 +2267,7 @@ fn targets_repo_data(resolved: &ResolvedPath, ctx: &MatchContext) -> bool {
     if resolved
         .path
         .components()
-        .any(|c| matches!(c, Component::Normal(s) if s == ".git"))
+        .any(|c| matches!(c, Component::Normal(s) if plat_path::part_is(s, ".git")))
     {
         return true;
     }
@@ -2219,7 +2275,7 @@ fn targets_repo_data(resolved: &ResolvedPath, ctx: &MatchContext) -> bool {
         return false;
     }
     if let Some(ref sr) = ctx.scratch_root.as_deref().map(normalize_path) {
-        if &resolved.path == sr {
+        if plat_path::same(&resolved.path, sr) {
             return true;
         }
     }
@@ -2232,18 +2288,18 @@ fn targets_repo_data(resolved: &ResolvedPath, ctx: &MatchContext) -> bool {
     let run_root = ctx.run_root.as_deref().map(normalize_path);
     let project_root = ctx.project_root.as_deref().map(normalize_path);
     if let Some(ref rr) = run_root {
-        if &resolved.path == rr {
+        if plat_path::same(&resolved.path, rr) {
             return true;
         }
         if let Some(ref pr) = project_root {
-            if &resolved.path == pr
-                || (resolved.path.starts_with(pr) && rr.starts_with(&resolved.path))
+            if plat_path::same(&resolved.path, pr)
+                || (plat_path::within(&resolved.path, pr) && plat_path::within(rr, &resolved.path))
             {
                 return true;
             }
         }
     } else if let Some(ref pr) = project_root {
-        if &resolved.path == pr {
+        if plat_path::same(&resolved.path, pr) {
             return true;
         }
     }
@@ -2292,8 +2348,8 @@ fn protected_rule_matches_folded(
             .flatten()
             .chain(ctx.read_roots.iter().map(PathBuf::as_path))
         {
-            if let Ok(rel) = resolved.path.strip_prefix(normalize_path(root)) {
-                subjects.push(rel.to_string_lossy().replace('\\', "/"));
+            if let Some(rel) = plat_path::below(&resolved.path, &normalize_path(root)) {
+                subjects.push(rel);
             }
         }
         if pat.starts_with("**/") {
@@ -2305,58 +2361,78 @@ fn protected_rule_matches_folded(
         .any(|s| path_glob_match(&pat, &s.to_lowercase()))
 }
 
+fn windows_drive_prefix(path: &str) -> bool {
+    matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
+}
+
+/// The filename a protective rule should also consider. This spelling never establishes scope.
+fn windows_file_name_for_protection(name: &str) -> &str {
+    name.split(':')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches(['.', ' '])
+}
+
+fn windows_protection_spelling(path: &str) -> &str {
+    let name_at = path
+        .rfind(['/', '\\'])
+        .map_or_else(|| if windows_drive_prefix(path) { 2 } else { 0 }, |i| i + 1);
+    let end = name_at + windows_file_name_for_protection(&path[name_at..]).len();
+    &path[..end]
+}
+
 fn path_rule_matches(
     pattern: &str,
     raw_path: &str,
     resolved: &ResolvedPath,
     ctx: &MatchContext,
+    always_human: bool,
 ) -> bool {
-    let resolved_slash = resolved.path.to_string_lossy().replace('\\', "/");
-    let raw_slash = raw_path.trim().replace('\\', "/");
-    let expanded_slash = resolved.expanded_raw.replace('\\', "/");
+    // Windows names differ only in ASCII case: rules match folded text there.
+    let protected_spelling = |path| {
+        if cfg!(windows) && always_human {
+            windows_protection_spelling(path)
+        } else {
+            path
+        }
+    };
+    let spelling = |path| plat_path::fold(&protected_spelling(path).replace('\\', "/"));
+    let resolved_text = resolved.path.to_string_lossy();
+    let resolved_slash = spelling(&resolved_text);
+    let raw_slash = spelling(raw_path.trim());
+    let expanded_slash = spelling(&resolved.expanded_raw);
 
     // Relative path inside run_root or project_root (for rules like `Edit(.claude/**)`, `Read(**/.env)`).
-    let rel_to_run = if resolved.unplaceable {
-        None
-    } else {
-        ctx.run_root.as_deref().map(normalize_path).and_then(|rr| {
-            resolved
-                .path
-                .strip_prefix(&rr)
-                .ok()
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-        })
+    let relative_to = |root: Option<&Path>| {
+        if resolved.unplaceable && !(cfg!(windows) && always_human) {
+            return None;
+        }
+        let root = normalize_path(root?);
+        let path = if cfg!(windows) && always_human {
+            Path::new(protected_spelling(&resolved_text))
+        } else {
+            &resolved.path
+        };
+        plat_path::below(path, &root).map(|p| plat_path::fold(&p))
     };
-    let rel_to_project = if resolved.unplaceable {
-        None
-    } else {
-        ctx.project_root
-            .as_deref()
-            .map(normalize_path)
-            .and_then(|pr| {
-                resolved
-                    .path
-                    .strip_prefix(&pr)
-                    .ok()
-                    .map(|p| p.to_string_lossy().replace('\\', "/"))
-            })
-    };
+    let rel_to_run = relative_to(ctx.run_root.as_deref());
+    let rel_to_project = relative_to(ctx.project_root.as_deref());
 
-    let mut pat = pattern.trim().replace('\\', "/");
+    let mut pat = plat_path::fold(&pattern.trim().replace('\\', "/"));
 
     // Expand `${run.scratch}` / `${project.root}`.
     if pat.contains("${run.scratch}") {
         let Some(ref sr) = ctx.scratch_root else {
             return false;
         };
-        let sr_s = normalize_path(sr).to_string_lossy().replace('\\', "/");
+        let sr_s = plat_path::fold(&normalize_path(sr).to_string_lossy().replace('\\', "/"));
         pat = pat.replace("${run.scratch}", &sr_s);
     }
     if pat.contains("${project.root}") {
         let Some(pr) = ctx.project_root.as_ref().or(ctx.run_root.as_ref()) else {
             return false;
         };
-        let pr_s = normalize_path(pr).to_string_lossy().replace('\\', "/");
+        let pr_s = plat_path::fold(&normalize_path(pr).to_string_lossy().replace('\\', "/"));
         pat = pat.replace("${project.root}", &pr_s);
     }
 
@@ -2385,7 +2461,8 @@ fn path_rule_matches(
             }
         }
         if let Some(ref home) = ctx.home_dir {
-            let home_s = normalize_path(home).to_string_lossy().replace('\\', "/");
+            let home_s =
+                plat_path::fold(&normalize_path(home).to_string_lossy().replace('\\', "/"));
             let expanded_pat = format!("{}/{}", home_s.trim_end_matches('/'), rest);
             if path_glob_match(&expanded_pat, &resolved_slash) {
                 return true;
@@ -2393,7 +2470,12 @@ fn path_rule_matches(
         }
         // Also match `/Users/<any>/<rest>` and `/home/<any>/<rest>` so paths like
         // `/Users/$USER/.aws/credentials` still hit `Read(~/.aws/**)`.
-        for user_home_prefix in ["/Users/*/", "/home/*/"] {
+        let home_prefixes: &[&str] = if cfg!(windows) {
+            &["/users/*/", "/home/*/", "?:/users/*/"]
+        } else {
+            &["/Users/*/", "/home/*/"]
+        };
+        for user_home_prefix in home_prefixes {
             let any_home_pat = format!("{user_home_prefix}{rest}");
             if path_glob_match(&any_home_pat, &resolved_slash)
                 || path_glob_match(&any_home_pat, &raw_slash)
@@ -2408,6 +2490,9 @@ fn path_rule_matches(
     // Absolute pattern (e.g. expanded `${project.root}/**`).
     if pat.starts_with('/') {
         return path_glob_match(&pat, &resolved_slash);
+    }
+    if cfg!(windows) && windows_drive_prefix(&pat) && pat.as_bytes().get(2) == Some(&b'/') {
+        return (!resolved.unplaceable || always_human) && path_glob_match(&pat, &resolved_slash);
     }
 
     // Relative pattern: test against relative paths (run_root / project_root) and raw path.
@@ -2512,7 +2597,7 @@ fn classify_read_single(
             )
             || canon_resolved
                 .as_ref()
-                .is_some_and(|(_, cr)| !cr.path.starts_with(&rr));
+                .is_some_and(|(_, cr)| !plat_path::within(&cr.path, &rr));
         let bad_file = is_hardlinked_or_special_file(&resolved.raw_joined)
             || canon_resolved
                 .as_ref()
@@ -2536,13 +2621,14 @@ fn classify_read_single(
                 && inner.contains(".env");
             let skip_canon_env =
                 action.id == "fs.read.secrets" && canon_is_env_example && inner.contains(".env");
+            let always_human = action.level >= ALWAYS_HUMAN;
             let raw_matched = !skip_raw_env
-                && (path_rule_matches(inner, raw_path, resolved, ctx)
+                && (path_rule_matches(inner, raw_path, resolved, ctx, always_human)
                     || (action.level >= PROTECTED_FOLD_LEVEL
                         && protected_rule_matches_folded(inner, raw_path, resolved, ctx)));
             let canon_matched = !skip_canon_env
                 && canon_resolved.as_ref().is_some_and(|(cs, cr)| {
-                    path_rule_matches(inner, cs, cr, ctx)
+                    path_rule_matches(inner, cs, cr, ctx, always_human)
                         || (action.level >= PROTECTED_FOLD_LEVEL
                             && protected_rule_matches_folded(inner, cs, cr, ctx))
                 });
@@ -2648,8 +2734,8 @@ fn path_is_inside_state_root(
         return false;
     };
     let norm_sr = normalize_path(sr);
-    let in_state = resolved.path.starts_with(&norm_sr)
-        || canon_resolved.is_some_and(|cr| cr.path.starts_with(&norm_sr));
+    let in_state = plat_path::within(&resolved.path, &norm_sr)
+        || canon_resolved.is_some_and(|cr| plat_path::within(&cr.path, &norm_sr));
     if !in_state {
         return false;
     }
@@ -2657,10 +2743,10 @@ fn path_is_inside_state_root(
     // `<state>/worktrees/scratch/<wt>`). Paths that stay strictly inside it without
     // escaping via symlink are the run's own scratch, not protected daemon state.
     if let Some(scratch) = ctx.scratch_root.as_deref().map(normalize_path) {
-        if scratch.starts_with(&norm_sr)
-            && scratch != norm_sr
-            && resolved.path.starts_with(&scratch)
-            && canon_resolved.is_none_or(|cr| cr.path.starts_with(&scratch))
+        if plat_path::within(&scratch, &norm_sr)
+            && !plat_path::same(&scratch, &norm_sr)
+            && plat_path::within(&resolved.path, &scratch)
+            && canon_resolved.is_none_or(|cr| plat_path::within(&cr.path, &scratch))
             && !escapes_root_via_symlink(&resolved.raw_joined, &resolved.path, &scratch, ctx)
         {
             return false;
@@ -2673,7 +2759,7 @@ fn path_targets_git_metadata(resolved: &ResolvedPath) -> bool {
     resolved
         .path
         .components()
-        .any(|c| matches!(c, Component::Normal(s) if s == ".git"))
+        .any(|c| matches!(c, Component::Normal(s) if plat_path::part_is(s, ".git")))
 }
 
 fn classify_edit_single(
@@ -2761,10 +2847,11 @@ fn classify_edit_single(
             if scope_is_outside && action.level < ALWAYS_HUMAN && !inner.starts_with("~/") {
                 continue;
             }
-            let rule_matched = path_rule_matches(inner, raw_path, resolved, ctx)
+            let always_human = action.level >= ALWAYS_HUMAN;
+            let rule_matched = path_rule_matches(inner, raw_path, resolved, ctx, always_human)
                 || canon_resolved
                     .as_ref()
-                    .is_some_and(|(cs, cr)| path_rule_matches(inner, cs, cr, ctx))
+                    .is_some_and(|(cs, cr)| path_rule_matches(inner, cs, cr, ctx, always_human))
                 || action.level >= PROTECTED_FOLD_LEVEL
                     && (protected_rule_matches_folded(inner, raw_path, resolved, ctx)
                         || canon_resolved.as_ref().is_some_and(|(cs, cr)| {
@@ -4786,8 +4873,9 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
             i += 1 + n;
             continue;
         }
-        // Check unquoted redirection operators (longest match first).
-        let rest = &segment[i..];
+        // Check unquoted redirection operators (longest match first). Inside a letter outside
+        // ASCII (after `\` took one byte of it) no operator can start.
+        let rest = segment.get(i..).unwrap_or("");
         if let Some(op) = match_redirect_op(rest, !has_token) {
             flush(
                 &mut out,
@@ -7733,7 +7821,7 @@ fn try_apply_dir_change(
             .project_root
             .as_deref()
             .or(current_ctx.run_root.as_deref())
-            .is_some_and(|root| resolved.path.starts_with(normalize_path(root)));
+            .is_some_and(|root| plat_path::within(&resolved.path, &normalize_path(root)));
     if resolved.unplaceable || escaped_via_symlink {
         pin_outside(current_ctx);
     } else {
@@ -9873,6 +9961,11 @@ pub fn scan_search_dir_for_protection(
 /// recursive search/archive walks, `git show <rev>:path`, and git-index checks.
 fn is_sensitive_file_path(path: &Path) -> bool {
     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        let name = if cfg!(windows) {
+            windows_file_name_for_protection(name)
+        } else {
+            name
+        };
         if is_env_example_file(name) {
             return false;
         }
@@ -9990,8 +10083,12 @@ fn walk_single_root_for_sensitive_files(
                 );
             }
             let dir_norm = normalize_path(dir);
-            if run_root_norm.as_deref() == Some(dir_norm.as_path())
-                || read_root_norm.as_deref() == Some(dir_norm.as_path())
+            if run_root_norm
+                .as_deref()
+                .is_some_and(|root| plat_path::same(root, &dir_norm))
+                || read_root_norm
+                    .as_deref()
+                    .is_some_and(|root| plat_path::same(root, &dir_norm))
             {
                 break;
             }
@@ -15221,6 +15318,11 @@ fn git_remote_as_local_path(remote: &str) -> Option<&str> {
         let p = p.strip_prefix("localhost").unwrap_or(p);
         return Some(p);
     }
+    // Git on Windows reads a drive (`C:\x`, `C:/x`, even `C:x`) or a backslash (`\\host\share`)
+    // as a folder, not a host.
+    if cfg!(windows) && windows_local_remote(remote) {
+        return Some(remote);
+    }
     if remote.contains("://") || remote.contains(':') {
         return None;
     }
@@ -15232,6 +15334,17 @@ fn git_remote_as_local_path(remote: &str) -> Option<&str> {
         return Some(remote);
     }
     None
+}
+
+/// A remote Git for Windows takes as a local folder: a drive letter and a colon, or any `\`
+/// before a `://` (git's own test: `has_dos_drive_prefix`, and `\` is a separator there).
+fn windows_local_remote(remote: &str) -> bool {
+    let b = remote.as_bytes();
+    let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    let backslash = remote
+        .find('\\')
+        .is_some_and(|at| remote.find("://").is_none_or(|scheme| at < scheme));
+    drive || backslash
 }
 
 /// M11: Extracts `<repository>` positional operand(s) for `git fetch`, `git pull`, and
@@ -17784,6 +17897,88 @@ mod tests {
     }
 
     #[test]
+    fn windows_protection_spelling_keeps_drive_prefixes() {
+        for (raw, expected) in [
+            ("/c/run/server.pem. ", "/c/run/server.pem"),
+            (r"C:\run\server.pem.:$DATA", r"C:\run\server.pem"),
+            ("C:server.pem:stream", "C:server.pem"),
+            (
+                r"\\?\C:\run\.cursor\hooks.json:stream",
+                r"\\?\C:\run\.cursor\hooks.json",
+            ),
+        ] {
+            assert_eq!(windows_protection_spelling(raw), expected);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_path_rules_match_drive_absolute_and_user_home_patterns() {
+        let ctx = MatchContext::for_run(r"C:\Repo").with_project_root(r"C:\Repo");
+        let path = resolve_logical_path(r"Src\FILE.rs", Some(Path::new(r"c:\repo")), None);
+        assert!(path_rule_matches(
+            "${project.root}/src/**",
+            r"Src\FILE.rs",
+            &path,
+            &ctx,
+            false
+        ));
+        for raw in [
+            r"D:\Users\dev\private\file.txt",
+            concat!("/Us", "ers/dev/private/file.txt"),
+        ] {
+            let path = resolve_logical_path(raw, None, None);
+            assert!(path_rule_matches("~/private/**", raw, &path, &ctx, true));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_read_roots_respect_case_varied_containment_and_exclusions() {
+        let read_root = PathBuf::from(r"C:\Original");
+        let run_root = PathBuf::from(r"C:\Worktree");
+        let ctx = MatchContext {
+            run_root: Some(run_root),
+            read_roots: vec![read_root.clone()],
+            ..MatchContext::default()
+        };
+        let file = resolve_logical_path("c:/ORIGINAL/src/file.rs", None, None);
+        assert_eq!(lexically_in_read_root(&file, &ctx), Some(read_root));
+
+        let outside = resolve_logical_path("c:/Original-copy/src/file.rs", None, None);
+        assert!(lexically_in_read_root(&outside, &ctx).is_none());
+
+        let overlapping_run = MatchContext {
+            run_root: Some(PathBuf::from(r"C:\ORIGINAL\worktree")),
+            ..ctx.clone()
+        };
+        assert!(lexically_in_read_root(&file, &overlapping_run).is_none());
+
+        let overlapping_state = MatchContext {
+            state_root: Some(PathBuf::from(r"c:\ORIGINAL\state")),
+            ..ctx
+        };
+        assert!(lexically_in_read_root(&file, &overlapping_state).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_created_links_and_scratch_root_are_case_insensitive() {
+        let ctx = MatchContext::for_run(r"C:\run").with_scratch_root(r"C:\Scratch");
+        let scratch = resolve_logical_path(r"c:\SCRATCH", None, None);
+        assert!(targets_repo_data(&scratch, &ctx));
+        let links = [PathBuf::from(r"C:\run\Link")];
+        for raw in [r"c:\RUN\LINK\file.txt", r"c:\RUN\LINK\..\file.txt"] {
+            let path = resolve_logical_path(raw, None, None);
+            assert!(path_traverses_created_link(
+                &path.raw_joined,
+                &path.path,
+                &links
+            ));
+        }
+    }
+
+    #[test]
     fn table_driven_common_commands_match_v2_actions_and_levels() {
         let m = shipped_matrix();
         let map = crate::matrix::command_map_fixtures::everyday_fixture_map(m);
@@ -18531,5 +18726,80 @@ mod tests {
             !serialized.contains(canary),
             "R3 fallback log must never contain concrete text: {serialized}"
         );
+    }
+
+    /// Git for Windows reads a drive or a backslash as a folder, not a host. The rule runs
+    /// only on Windows; the string test runs everywhere.
+    #[test]
+    fn windows_drive_and_backslash_remotes_are_folders() {
+        for r in [
+            r"C:\other\repo",
+            "C:/other/repo",
+            "c:repo",
+            r"\\host\share\repo",
+            r"..\other",
+            r"url.C:\x",
+        ] {
+            assert!(windows_local_remote(r), "{r}");
+        }
+        for r in [
+            "origin",
+            "https://github.com/acme/b.git",
+            "git@github.com:acme/b.git",
+            "host:repo",
+            r"https://host/a\b",
+        ] {
+            assert!(!windows_local_remote(r), "{r}");
+        }
+    }
+
+    #[test]
+    fn an_escaped_letter_outside_ascii_is_one_letter() {
+        for seg in [r"cat \é", r"cat \\é", "cat \\\u{1F600}x", r"cat a\é\"] {
+            let toks = split_tokens_with_redirects(seg);
+            assert!(toks.len() >= 2, "{seg}: {}", toks.len());
+        }
+        for seg in [r"cat \é <(x) > o", "cat \"\\é\" <(x)", r"cat \é"] {
+            let _ = strip_process_substitutions(seg);
+        }
+        let toks = split_tokens_with_redirects(r"cat \é > out");
+        assert_eq!(toks.last().map(|t| t.text.as_str()), Some("out"));
+    }
+
+    /// A `\` before a letter outside ASCII never splits that letter, in any shell shape, as
+    /// written or in Windows' literal reading.
+    #[test]
+    fn escapes_before_letters_outside_ascii_never_crash_the_classifier() {
+        let ctx = MatchContext::for_run("/workspace/worktrees/run-1")
+            .with_cwd("/workspace/worktrees/run-1");
+        let words = ["\\é", "\\\u{1F600}", "a\\Ã\\b", "\\\\é"];
+        let shapes = [
+            "cat {}",
+            "cat \"{}\"",
+            "cat $\"{}\"",
+            "cat $'{}'",
+            "echo x > {}",
+            "cat <(cat {}) > out",
+            "f() {{ cat {}; }}; f",
+            "cat {} | grep x",
+            "x=$(cat {}) && echo $x",
+        ];
+        for word in words {
+            for shape in shapes {
+                let cmd = shape.replace("{}", word);
+                for c in std::iter::once(cmd.clone())
+                    .chain(tamma_core::win_path::literal_backslash_reading(&cmd))
+                {
+                    let call = ToolCall::Bash { command: c };
+                    let _ = classify_call_with_map(
+                        shipped_matrix(),
+                        &ctx,
+                        &call,
+                        CommandMap::builtin_ref(),
+                        &ShippedLevels,
+                    );
+                }
+            }
+        }
     }
 }

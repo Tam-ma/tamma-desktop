@@ -118,12 +118,23 @@ pub(crate) fn flatten(command: &str, scratch: Option<&Path>, cwd: Option<&Path>)
     flatten_toks(&lex(command)?, scratch, cwd)
 }
 
+/// A folder as a shell word may hold it. On Windows `\` becomes `/` (the same path there,
+/// and one the shell reads the same way in every quoting); elsewhere it is unchanged.
+fn shell_spelling(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    if cfg!(windows) {
+        s.replace('\\', "/")
+    } else {
+        s.into_owned()
+    }
+}
+
 fn flatten_toks(toks: &[Tok], scratch: Option<&Path>, cwd: Option<&Path>) -> Option<Flat> {
     let mut st = State {
         vars: BTreeMap::new(),
         tmp_overridden: false,
-        scratch: scratch.map(|p| p.to_string_lossy().into_owned()),
-        cwd: cwd.map(|p| p.to_string_lossy().into_owned()),
+        scratch: scratch.map(shell_spelling),
+        cwd: cwd.map(shell_spelling),
         temp_seq: 0,
         out_len: 0,
         cond: 0,
@@ -2363,6 +2374,17 @@ mod tests {
 
     fn f(s: &str) -> Option<String> {
         flatten(s, Some(Path::new("/run/tmp")), Some(Path::new("/run/wt"))).map(|f| f.joined())
+    }
+
+    #[test]
+    fn an_escaped_letter_outside_ascii_stays_whole() {
+        for cmd in [
+            "x=1; cat $x\\é",
+            "cat \\é$HOME",
+            "x=1; echo \"$x\\\u{1F600}\"",
+        ] {
+            let _ = f(cmd);
+        }
     }
 
     #[test]
