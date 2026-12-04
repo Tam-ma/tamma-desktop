@@ -265,12 +265,19 @@ fn run_checks(a: &ProbeArgs) -> Result<(), Check> {
     Ok(())
 }
 
-/// The backend's own confinement step, run before the checks. No backend needs one yet; a
-/// backend that passes `--backend-arg` adds its step here (Linux: Landlock, seccomp).
+/// The backend's own confinement step, run before the checks. Linux applies Landlock and
+/// seccomp here and checks they took (`linux::confine`). Elsewhere no backend passes
+/// `--backend-arg`.
 fn self_confine(backend_args: &[OsString]) -> Result<(), ()> {
     if backend_args.is_empty() {
-        Ok(())
-    } else {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::confine::self_confine(backend_args).map_err(|_| ())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
         // Unknown backend arguments: fail closed.
         Err(())
     }

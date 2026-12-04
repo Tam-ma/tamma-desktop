@@ -15,6 +15,8 @@
   import { daemon } from "../../../stores/daemon.svelte";
   import Icon from "../../primitives/Icon.svelte";
   import AddProviderInstanceWizardSteps from "./AddProviderInstanceWizardSteps.svelte";
+  import ToolNotFound from "./ToolNotFound.svelte";
+  import { invoke } from "@tauri-apps/api/core";
   import {
     accountFolderErrorMessage,
     getProviderIdentityDraft,
@@ -217,6 +219,19 @@
       }
     } finally {
       probingBinary = false;
+    }
+  }
+
+  /** "Choose the file…": the person picks the program; it is checked like a typed path. */
+  async function chooseBinaryFile(): Promise<void> {
+    error = null;
+    try {
+      const path = await invoke<string | null>("pick_tool_binary");
+      if (!path) return;
+      patchDraft({ binaryPath: path });
+      await probeSelected(path);
+    } catch (e) {
+      error = toTransportError(e).message;
     }
   }
 
@@ -491,8 +506,10 @@
                       Checking {selectedMeta.defaultBinary}…
                     {:else if activeDetection?.installed}
                       {selectedMeta.label} detected{activeDetection.version ? ` (v${activeDetection.version})` : ""}
+                    {:else if activeDetection?.appInstalled}
+                      {i18n.t("provider.tool.cliMissing", { tool: activeDetection.binaryName })}
                     {:else if activeDetection}
-                      {selectedMeta.defaultBinary} not found on PATH
+                      {i18n.t("provider.tool.notFoundNamed", { tool: activeDetection.binaryName })}
                     {:else}
                       {selectedMeta.label} CLI
                     {/if}
@@ -510,7 +527,16 @@
               </div>
               {#if activeDetection?.binaryPath}
                 <p class="truncate font-mono text-2xs text-muted">{activeDetection.binaryPath}</p>
+                {#if activeDetection.otherAppCopy}
+                  <p class="text-xs text-warn" data-testid="wizard-other-app-copy">{i18n.t("provider.tool.otherAppCopy")}</p>
+                {/if}
               {:else if activeDetection && !activeDetection.installed}
+                <ToolNotFound
+                  detection={activeDetection}
+                  toolLabel={selectedMeta.shortLabel}
+                  disabled={daemonOffline || probingBinary}
+                  onChooseFile={() => void chooseBinaryFile()}
+                />
                 <p class="text-xs text-muted">
                   {#if selectedMeta.installHint}
                     {i18n.t("providers.installAgent")}<code class="mt-1 block break-all select-all">{selectedMeta.installHint}</code>

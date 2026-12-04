@@ -123,7 +123,7 @@ fn an_untrusted_probe_is_refused() {
     );
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 #[test]
 fn no_backend_yet_means_unavailable() {
     let d = dirs();

@@ -21,6 +21,8 @@ pub enum BackendKind {
     Seatbelt,
     /// Linux bubblewrap with Landlock and seccomp.
     LinuxBwrap,
+    /// Linux Landlock and seccomp without bubblewrap (no user namespaces).
+    LinuxLandlock,
     /// Windows restricted token or AppContainer.
     Windows,
 }
@@ -30,6 +32,7 @@ impl BackendKind {
         match self {
             BackendKind::Seatbelt => "seatbelt",
             BackendKind::LinuxBwrap => "linux_bwrap",
+            BackendKind::LinuxLandlock => "linux_landlock",
             BackendKind::Windows => "windows",
         }
     }
@@ -160,20 +163,34 @@ pub trait Backend: Send + Sync + fmt::Debug {
     fn release(&self, _policy: &Policy) {}
 }
 
-/// The backend for this OS, or why there is none.
+/// The backend for this OS, or why there is none. On Linux this is the best level; see
+/// [`platform_backends`] for the fallbacks.
 pub fn platform_backend() -> Result<std::sync::Arc<dyn Backend>, Unavailable> {
+    platform_backends()
+        .into_iter()
+        .next()
+        .ok_or(Unavailable::UnsupportedOs)
+}
+
+/// This OS's backends, best first. `Sandbox::start` keeps the first that passes the
+/// self-test (Linux: bwrap, then Landlock and seccomp alone).
+pub fn platform_backends() -> Vec<std::sync::Arc<dyn Backend>> {
     #[cfg(target_os = "macos")]
     {
-        Ok(std::sync::Arc::new(crate::macos::Seatbelt::system()))
+        vec![std::sync::Arc::new(crate::macos::Seatbelt::system())]
     }
     #[cfg(windows)]
     {
-        Ok(std::sync::Arc::new(crate::windows::AppContainer::new(
+        vec![std::sync::Arc::new(crate::windows::AppContainer::new(
             crate::windows::ProfileMode::Registered,
-        )))
+        ))]
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(target_os = "linux")]
     {
-        Err(Unavailable::UnsupportedOs)
+        crate::linux::LinuxBwrap::candidates()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        Vec::new()
     }
 }

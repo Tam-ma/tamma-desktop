@@ -319,6 +319,14 @@ pub(crate) fn request_only_action(method: &str) -> Option<&'static str> {
     match method {
         "governance.dial.request" => Some("request automation level changes"),
         "brain.auth.set_session" => Some("store a Tamma AI sign-in"),
+        // Signing in spends the sign-in service's refresh token in the keychain; signing out
+        // deletes it. Devices are the person's to link and unlink.
+        "brain.login.start" => Some("sign in to Tamma AI"),
+        "brain.login.cancel" => Some("cancel a Tamma AI sign-in"),
+        "brain.logout" => Some("sign out of Tamma AI"),
+        "brain.auth.clear_session" => Some("clear the Tamma AI sign-in"),
+        "brain.device.register" => Some("link this device to Tamma AI"),
+        "brain.device.revoke" => Some("unlink a Tamma AI device"),
         "brain.auth.enroll_test_seat" => Some("enroll a Tamma AI test seat"),
         "workflow.start" => Some("start work directly"),
         "schedule.create" => Some("schedule work"),
@@ -1658,6 +1666,64 @@ mod tests {
             err.message,
             "cannot verify caller identity to enroll a Tamma AI test seat"
         );
+    }
+
+    #[tokio::test]
+    async fn agents_cannot_sign_in_out_or_change_tamma_ai_devices_but_a_person_can() {
+        let dir = tempfile::Builder::new().prefix("gs").tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+        let store = tamma_store::Store::open(&root, Default::default()).unwrap();
+        let state = ServerState::new(
+            store,
+            root,
+            tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::from_secs(5),
+        );
+        let me = std::process::id();
+        let peer = Peer {
+            principal: tamma_core::PrincipalId::local_user("test"),
+            pid: Some(me),
+            consent_surface: false,
+            user_session: UserSessionKind::None,
+        };
+        let methods = [
+            "brain.login.start",
+            "brain.login.cancel",
+            "brain.logout",
+            "brain.auth.clear_session",
+            "brain.device.register",
+            "brain.device.revoke",
+        ];
+        let raw = json!({});
+        // A person's own client (`tamma ai login`) needs no Desktop session.
+        for method in methods {
+            assert!(
+                enforce_if_required(&state, &peer, method, Some(&raw))
+                    .await
+                    .is_ok(),
+                "{method}"
+            );
+        }
+        let _guard = state.agent_pids.register(me);
+        for user_session in [UserSessionKind::None, UserSessionKind::DesktopCapability] {
+            let agent = Peer {
+                user_session,
+                ..peer.clone()
+            };
+            for method in methods {
+                let err = enforce_if_required(&state, &agent, method, Some(&raw))
+                    .await
+                    .expect_err("an agent must not sign in, sign out or change devices");
+                assert_eq!(
+                    err.data.as_ref().and_then(|d| d["code"].as_str()),
+                    Some(CODE_AGENT_FORBIDDEN),
+                    "{method}"
+                );
+            }
+        }
+        // Reading the sign-in stays open.
+        assert!(request_only_action("brain.login.status").is_none());
+        assert!(request_only_action("brain.status").is_none());
     }
 
     #[tokio::test]
