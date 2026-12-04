@@ -54,10 +54,10 @@ fn credential_names_and_fields() {
     for name in ["Accept", "Content-Type", "User-Agent"] {
         assert!(!credential_name(name), "{name}");
     }
-    assert!(credential_field("password=hunter22"));
-    assert!(credential_field(r#"{"api_key": "abc"}"#));
-    assert!(!credential_field(r#"{"api_key": null}"#));
-    assert!(!credential_field("name=dev&page=2"));
+    assert!(credential_field("password=hunter22", &[]));
+    assert!(credential_field(r#"{"api_key": "abc"}"#, &[]));
+    assert!(!credential_field(r#"{"api_key": null}"#, &[]));
+    assert!(!credential_field("name=dev&page=2", &[]));
 }
 
 #[test]

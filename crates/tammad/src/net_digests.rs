@@ -108,40 +108,30 @@ impl NetDigests {
             .ok()
             .flatten()
             .and_then(|v| serde_json::from_str::<DigestFile>(&v).ok());
-        let pending = self
-            .pending
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-            .unwrap_or_default();
+        let mut loading = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(pending) = loading.take() else {
+            return;
+        };
         if let Some(file) = stored {
-            if self.digests.reset_from(&file) {
-                for (kind, value) in &pending {
-                    self.digests.register(*kind, value);
-                }
-            }
+            self.digests.reset_from_and_register(
+                &file,
+                pending.iter().map(|(kind, value)| (*kind, value.as_str())),
+            );
         }
         self.save();
     }
 
     /// Keeps the HMAC of `value`; saves the list when it is new.
     pub(crate) fn register(&self, kind: DigestKind, value: &str) {
-        {
-            let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        // The load, replay and keychain writes share this lock with registration.
+        // This also prevents an older snapshot being saved after a newer one.
+        let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        if self.digests.register(kind, value) {
             if let Some(list) = pending.as_mut() {
-                if list.len() < 4096 {
-                    list.push((kind, Zeroizing::new(value.to_owned())));
-                }
+                list.push((kind, Zeroizing::new(value.to_owned())));
+            } else {
+                self.save();
             }
-        }
-        if self.digests.register(kind, value)
-            && self
-                .pending
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .is_none()
-        {
-            self.save();
         }
     }
 
@@ -328,6 +318,65 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reread.lookup("laterperson"), Some(DigestKind::Username));
+    }
+
+    #[test]
+    fn registrations_during_load_are_replayed_and_saved_with_the_stored_key() {
+        #[derive(Debug)]
+        struct LoadingVault {
+            memory: MemoryVault,
+            entered: std::sync::Barrier,
+            resume: std::sync::Barrier,
+        }
+
+        impl DigestVault for LoadingVault {
+            fn load(&self) -> Result<Option<Zeroizing<String>>, ()> {
+                self.entered.wait();
+                self.resume.wait();
+                self.memory.load()
+            }
+
+            fn save(&self, value: &str) -> Result<(), ()> {
+                self.memory.save(value)
+            }
+        }
+
+        let vault = Arc::new(LoadingVault {
+            memory: MemoryVault::default(),
+            entered: std::sync::Barrier::new(2),
+            resume: std::sync::Barrier::new(2),
+        });
+        let earlier = Digests::with_key([5; 32]);
+        earlier.register(DigestKind::Username, "earlier-user");
+        vault
+            .save(&serde_json::to_string(&earlier.to_file()).unwrap())
+            .unwrap();
+        let live = NetDigests::new(vault.clone());
+        std::thread::scope(|threads| {
+            threads.spawn(|| live.load());
+            vault.entered.wait();
+            live.register(DigestKind::Username, "during-load");
+            vault.resume.wait();
+            for index in 0..32 {
+                threads.spawn({
+                    let live = &live;
+                    move || live.register(DigestKind::Username, &format!("test-user-{index}"))
+                });
+            }
+        });
+
+        let saved = vault.memory.load().unwrap().unwrap();
+        let file: DigestFile = serde_json::from_str(&saved).unwrap();
+        assert_eq!(file.key, hex::encode([5u8; 32]));
+        let saved = Digests::from_file(&file).unwrap();
+        for user in ["earlier-user", "during-load"] {
+            assert_eq!(saved.lookup(user), Some(DigestKind::Username), "{user}");
+        }
+        for index in 0..32 {
+            let user = format!("test-user-{index}");
+            assert_eq!(live.digests().lookup(&user), Some(DigestKind::Username));
+            assert_eq!(saved.lookup(&user), Some(DigestKind::Username));
+        }
     }
 
     #[test]

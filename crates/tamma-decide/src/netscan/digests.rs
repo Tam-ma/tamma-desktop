@@ -99,8 +99,12 @@ impl std::fmt::Debug for DigestEntry {
 /// The key and HMACs in memory. Shared by every check; registering a value later (a secret
 /// saved or read for a launch) takes effect for the next check.
 pub struct Digests {
-    key: RwLock<[u8; 32]>,
-    entries: RwLock<HashMap<[u8; 32], DigestKind>>,
+    state: RwLock<DigestState>,
+}
+
+struct DigestState {
+    key: [u8; 32],
+    entries: HashMap<[u8; 32], DigestKind>,
 }
 
 impl std::fmt::Debug for Digests {
@@ -121,8 +125,10 @@ impl Digests {
 
     pub fn with_key(key: [u8; 32]) -> Self {
         Self {
-            key: RwLock::new(key),
-            entries: RwLock::new(HashMap::new()),
+            state: RwLock::new(DigestState {
+                key,
+                entries: HashMap::new(),
+            }),
         }
     }
 
@@ -130,38 +136,51 @@ impl Digests {
     /// start-up). HMACs made with the old key are dropped: register their values again.
     /// Returns false (and changes nothing) when the stored key is not 32 hex bytes.
     pub fn reset_from(&self, file: &DigestFile) -> bool {
+        self.reset_from_and_register(file, std::iter::empty())
+    }
+
+    /// Replays registrations against the stored key before publishing the new state.
+    pub fn reset_from_and_register<'a>(
+        &self,
+        file: &DigestFile,
+        registrations: impl IntoIterator<Item = (DigestKind, &'a str)>,
+    ) -> bool {
         let Some(loaded) = Self::from_file(file) else {
             return false;
         };
-        let key = *loaded.key.read().unwrap_or_else(|p| p.into_inner());
-        let entries = std::mem::take(&mut *loaded.write());
-        *self.key.write().unwrap_or_else(|p| p.into_inner()) = key;
-        *self.write() = entries;
+        for (kind, value) in registrations {
+            loaded.register(kind, value);
+        }
+        let state = loaded.state.into_inner().unwrap_or_else(|p| p.into_inner());
+        *self.state.write().unwrap_or_else(|p| p.into_inner()) = state;
         true
     }
 
     /// Reads the stored form. `None` when the key is not 32 hex bytes; bad entries are skipped.
     pub fn from_file(file: &DigestFile) -> Option<Self> {
-        let key: [u8; 32] = hex::decode(&file.key).ok()?.try_into().ok()?;
-        let me = Self::with_key(key);
-        {
-            let mut map = me.write();
-            for e in &file.entries {
-                if let Some(mac) = hex::decode(&e.mac)
-                    .ok()
-                    .and_then(|m| <[u8; 32]>::try_from(m).ok())
-                {
-                    map.insert(mac, e.kind);
-                }
-            }
-        }
-        Some(me)
+        Some(Self {
+            state: RwLock::new(Self::decode_file(file)?),
+        })
+    }
+
+    fn decode_file(file: &DigestFile) -> Option<DigestState> {
+        let key = hex::decode(&file.key).ok()?.try_into().ok()?;
+        let entries = file
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                let mac = hex::decode(&entry.mac).ok()?.try_into().ok()?;
+                Some((mac, entry.kind))
+            })
+            .collect();
+        Some(DigestState { key, entries })
     }
 
     /// The stored form, to save in the keychain.
     pub fn to_file(&self) -> DigestFile {
-        let mut entries: Vec<DigestEntry> = self
-            .read()
+        let state = self.state.read().unwrap_or_else(|p| p.into_inner());
+        let mut entries: Vec<DigestEntry> = state
+            .entries
             .iter()
             .map(|(mac, kind)| DigestEntry {
                 kind: *kind,
@@ -170,13 +189,17 @@ impl Digests {
             .collect();
         entries.sort_by(|a, b| a.mac.cmp(&b.mac));
         DigestFile {
-            key: hex::encode(*self.key.read().unwrap_or_else(|p| p.into_inner())),
+            key: hex::encode(state.key),
             entries,
         }
     }
 
     pub fn len(&self) -> usize {
-        self.read().len()
+        self.state
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .entries
+            .len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -195,14 +218,14 @@ impl Digests {
         } else {
             v.to_owned()
         };
-        let mac = self.mac(&normalized);
-        let mut map = self.write();
+        let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
+        let mac = Self::mac(&state.key, &normalized);
         // A secret wins over an identity value with the same HMAC.
-        match map.get(&mac) {
+        match state.entries.get(&mac) {
             Some(existing) if *existing == kind => false,
             Some(DigestKind::TammaToken) => false,
             _ => {
-                map.insert(mac, kind);
+                state.entries.insert(mac, kind);
                 true
             }
         }
@@ -214,35 +237,30 @@ impl Digests {
         if w.len() < 4 {
             return None;
         }
-        let map = self.read();
-        if map.is_empty() {
+        let state = self.state.read().unwrap_or_else(|p| p.into_inner());
+        if state.entries.is_empty() {
             return None;
         }
-        if let Some(kind) = map.get(&self.mac(w)) {
+        if let Some(kind) = state.entries.get(&Self::mac(&state.key, w)) {
             return Some(*kind);
         }
         let lower = w.to_lowercase();
         if lower != w {
-            if let Some(kind) = map.get(&self.mac(&lower)).filter(|k| k.folds_case()) {
+            if let Some(kind) = state
+                .entries
+                .get(&Self::mac(&state.key, &lower))
+                .filter(|k| k.folds_case())
+            {
                 return Some(*kind);
             }
         }
         None
     }
 
-    fn mac(&self, value: &str) -> [u8; 32] {
-        let key = *self.key.read().unwrap_or_else(|p| p.into_inner());
-        let mut m = <HmacSha256 as Mac>::new_from_slice(&key).expect("HMAC takes any key");
-        m.update(value.as_bytes());
-        m.finalize().into_bytes().into()
-    }
-
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<[u8; 32], DigestKind>> {
-        self.entries.read().unwrap_or_else(|p| p.into_inner())
-    }
-
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<[u8; 32], DigestKind>> {
-        self.entries.write().unwrap_or_else(|p| p.into_inner())
+    fn mac(key: &[u8; 32], value: &str) -> [u8; 32] {
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("HMAC takes any key");
+        mac.update(value.as_bytes());
+        mac.finalize().into_bytes().into()
     }
 }
 
@@ -267,6 +285,32 @@ mod tests {
         assert!(!format!("{d:?}{:?}", d.to_file()).contains(&hex::encode([7u8; 32])));
         let back = Digests::from_file(&d.to_file()).unwrap();
         assert_eq!(back.lookup("dev@example.test"), Some(DigestKind::GitEmail));
+    }
+
+    #[test]
+    fn lookup_and_snapshots_use_one_key_during_concurrent_resets() {
+        let first = Digests::with_key([1; 32]);
+        let second = Digests::with_key([2; 32]);
+        for digests in [&first, &second] {
+            assert!(digests.register(DigestKind::Username, "shared-user"));
+        }
+        let files = [first.to_file(), second.to_file()];
+        let live = Digests::from_file(&files[0]).unwrap();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                start.wait();
+                for file in files.iter().cycle().take(500) {
+                    assert!(live.reset_from(file));
+                }
+            });
+            start.wait();
+            for _ in 0..500 {
+                assert_eq!(live.lookup("shared-user"), Some(DigestKind::Username));
+                let snapshot = live.to_file();
+                assert!(files.contains(&snapshot));
+            }
+        });
     }
 
     #[test]

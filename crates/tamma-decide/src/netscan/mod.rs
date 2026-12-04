@@ -89,6 +89,7 @@ pub const SCAN_CODES: &[&str] = &[
     // Typed values.
     "dynamic",
     "credential_header",
+    "credential_option",
     "credential_field",
     "basic_auth",
     "high_entropy",
@@ -241,6 +242,7 @@ pub struct Target {
     /// Lowercase host; `None` when it cannot be read (a variable, a glob, an odd scheme).
     pub host: Option<String>,
     pub port: Option<u16>,
+    pub https: bool,
     /// A dotted DNS name with a letter TLD that is not a local suffix.
     pub public: bool,
     /// Flagged kinds found in the URL itself (user info, path, query).
@@ -265,6 +267,8 @@ pub struct Scan {
     /// file, follows a redirect or changes where the request goes. Only then may the scan's
     /// action replace the command map's; otherwise it can only raise it.
     pub complete: bool,
+    /// Options or configuration can add or change recipients beyond the URLs we read.
+    destination_uncertain: bool,
     pub targets: Vec<Target>,
     /// Formats found in typed values.
     formats: Vec<&'static SecretFormat>,
@@ -374,51 +378,17 @@ pub struct RcPaths {
 }
 
 impl RcPaths {
-    /// The files under `home`; `$CURL_HOME`, `$XDG_CONFIG_HOME` and `$WGETRC` count only when
-    /// `home` is this process's own home (so a test's fake HOME is never mixed with the real one).
+    /// Checks the same startup config locations as the destination classifier.
     pub fn for_home(home: Option<&Path>, xdg_config_home: Option<&Path>) -> Self {
-        let mut me = Self::default();
-        if let Some(dir) = xdg_config_home {
-            me.curlrc.extend([dir.join("curlrc"), dir.join(".curlrc")]);
-            me.wgetrc.push(dir.join("wgetrc"));
+        use crate::matrix::local_hosts::{curlrc_paths, wgetrc_paths, SYSTEM_WGETRC_PATHS};
+        Self {
+            curlrc: curlrc_paths(home, xdg_config_home),
+            wgetrc: wgetrc_paths(home, xdg_config_home, SYSTEM_WGETRC_PATHS),
+            netrc: home
+                .map(|home| vec![home.join(".netrc"), home.join("_netrc")])
+                .unwrap_or_default(),
         }
-        let Some(home) = home else {
-            return me;
-        };
-        let real_home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-            .is_some_and(|h| same_dir(&h, home));
-        let env = |k: &str| {
-            real_home
-                .then(|| std::env::var_os(k))
-                .flatten()
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        };
-        if let Some(dir) = env("CURL_HOME") {
-            me.curlrc.push(dir.join(".curlrc"));
-        }
-        me.curlrc.extend([
-            home.join(".config/curlrc"),
-            home.join(".config/.curlrc"),
-            home.join(".curlrc"),
-        ]);
-        me.wgetrc.push(home.join(".config/wgetrc"));
-        me.curlrc.push(home.join("_curlrc"));
-        match env("WGETRC") {
-            Some(f) => me.wgetrc.push(f),
-            None => me.wgetrc.push(home.join(".wgetrc")),
-        }
-        me.netrc.push(home.join(".netrc"));
-        me.netrc.push(home.join("_netrc"));
-        me
     }
-}
-
-fn same_dir(a: &Path, b: &Path) -> bool {
-    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    canon(a) == canon(b)
 }
 
 /// Whether a file is there (or cannot be told: fail closed).
@@ -447,6 +417,7 @@ pub fn scan(argv: &[String], policy: &NetPolicy, rc: &RcPaths) -> Option<Scan> {
         scan: Scan {
             tool,
             complete: true,
+            destination_uncertain: false,
             targets: Vec::new(),
             formats: Vec::new(),
             sent_kinds: BTreeSet::new(),
@@ -462,6 +433,7 @@ pub fn scan(argv: &[String], policy: &NetPolicy, rc: &RcPaths) -> Option<Scan> {
         wget_spider: false,
         data_kinds: BTreeSet::new(),
         data_formats: Vec::new(),
+        query_kinds: BTreeSet::new(),
     };
     // Tamma's own tokens count anywhere, whatever the word is.
     for w in &argv[1..] {
@@ -479,13 +451,14 @@ pub fn scan(argv: &[String], policy: &NetPolicy, rc: &RcPaths) -> Option<Scan> {
     if s.get_mode {
         let kinds = std::mem::take(&mut s.data_kinds);
         let fmts = std::mem::take(&mut s.data_formats);
-        for t in &mut s.scan.targets {
-            t.in_url.extend(kinds.iter().copied());
-            t.formats_in_url.extend(fmts.iter().copied());
-        }
+        s.query_kinds.extend(kinds);
+        s.query_kinds.extend(fmts.iter().map(|f| f.id));
     } else {
         s.scan.sent_kinds.extend(s.data_kinds.iter().copied());
         s.scan.formats.extend(s.data_formats.iter().copied());
+    }
+    for t in &mut s.scan.targets {
+        t.in_url.extend(s.query_kinds.iter().copied());
     }
     dedup_formats(&mut s.scan.formats);
     Some(s.scan)
@@ -510,6 +483,7 @@ struct Scanner<'a> {
     /// Flags found in request data (a body, or the query with `-G`).
     data_kinds: BTreeSet<&'static str>,
     data_formats: Vec<&'static SecretFormat>,
+    query_kinds: BTreeSet<&'static str>,
 }
 
 /// What a typed value is.
@@ -550,7 +524,10 @@ impl Scanner<'_> {
     /// Checks a typed value. `@file`/`<file` was handled by the caller.
     fn typed(&mut self, value: &str, what: Sent) {
         if has_dynamic(value) {
-            self.scan.dynamic = self.scan.dynamic.saturating_add(1);
+            self.dynamic();
+            if what == Sent::Data {
+                self.data_kinds.insert("dynamic");
+            }
         }
         let (kinds, fmts) = self.flags_in(value, what, false);
         if what == Sent::Data {
@@ -597,17 +574,47 @@ impl Scanner<'_> {
             }
         }
         if !url_path && what != Sent::Cookie {
+            let spans = if fmts.is_empty() {
+                Vec::new()
+            } else {
+                formats::format_spans(&decoded)
+            };
             if what == Sent::Header {
                 if let Some((name, rest)) = decoded.split_once(':') {
                     let rest = rest.trim();
-                    if credential_name(name.trim()) && !rest.is_empty() && fmts.is_empty() {
-                        kinds.insert("credential_header");
+                    if credential_name(name.trim()) && !rest.is_empty() {
+                        let value =
+                            rest.split_once(char::is_whitespace)
+                                .map_or(rest, |(scheme, value)| {
+                                    if ["bearer", "token", "basic", "digest", "negotiate"]
+                                        .iter()
+                                        .any(|name| scheme.eq_ignore_ascii_case(name))
+                                    {
+                                        value.trim()
+                                    } else {
+                                        rest
+                                    }
+                                });
+                        let start = decoded.trim_end().len() - value.len();
+                        if !spans.contains(&(start..start + value.len())) {
+                            kinds.insert("credential_header");
+                        }
                     }
                 }
-            } else if fmts.is_empty() && credential_field(&decoded) {
+            } else if credential_field(&decoded, &spans) {
                 kinds.insert("credential_field");
             }
-            if fmts.is_empty() && words.iter().any(|w| high_entropy(w)) {
+            let mut unrecognized = String::new();
+            let mut start = 0;
+            for span in spans {
+                if span.start >= start {
+                    unrecognized.push_str(&decoded[start..span.start]);
+                    unrecognized.push(' ');
+                }
+                start = start.max(span.end);
+            }
+            unrecognized.push_str(&decoded[start..]);
+            if words_of(&unrecognized).iter().any(|w| high_entropy(w)) {
                 kinds.insert("high_entropy");
             }
         }
@@ -627,6 +634,11 @@ impl Scanner<'_> {
         self.scan.complete = false;
     }
 
+    fn unknown_destination(&mut self) {
+        self.incomplete();
+        self.scan.destination_uncertain = true;
+    }
+
     /// A value read from a file or a variable: unknown, possibly secret.
     fn dynamic(&mut self) {
         self.scan.dynamic = self.scan.dynamic.saturating_add(1);
@@ -642,12 +654,19 @@ impl Scanner<'_> {
             )
         {
             self.ride("curlrc");
+            self.unknown_destination();
         }
         let mut i = 0;
         while i < args.len() {
             let a = args[i].as_str();
             i += 1;
-            if a == "--" || a == "-" {
+            if a == "--" {
+                for url in &args[i..] {
+                    self.target(url);
+                }
+                break;
+            }
+            if a == "-" {
                 self.incomplete();
                 continue;
             }
@@ -750,6 +769,7 @@ impl Scanner<'_> {
                 self.scan.body = true;
                 if v.starts_with('@') {
                     self.dynamic();
+                    self.data_kinds.insert("dynamic");
                     self.incomplete();
                 } else {
                     self.typed(v, Sent::Data);
@@ -763,9 +783,9 @@ impl Scanner<'_> {
                 self.scan.body = true;
                 // `name@file`, `@file`, `name<file`… read a file.
                 let content = v.split_once('=').map(|(_, c)| c).unwrap_or(v);
-                let name_part = v.split_once('=').map_or(v, |(n, _)| n);
-                if v.starts_with('@') || (!v.contains('=') && name_part.contains('@')) {
+                if !crate::matrix::local_hosts::curl_urlencode_data_is_safe(v) {
                     self.dynamic();
+                    self.data_kinds.insert("dynamic");
                     self.incomplete();
                 } else {
                     self.typed(content, Sent::Data);
@@ -775,7 +795,13 @@ impl Scanner<'_> {
             Eff::Form => {
                 self.scan.body = true;
                 let content = v.split_once('=').map(|(_, c)| c).unwrap_or(v);
-                if content.starts_with('@') || content.starts_with('<') {
+                if content.starts_with(['@', '<'])
+                    || content.split(';').skip(1).any(|part| {
+                        part.split_once('=').is_some_and(|(_, value)| {
+                            value.trim_start_matches([' ', '"', '\'']).starts_with('@')
+                        })
+                    })
+                {
                     self.dynamic();
                     self.incomplete();
                 } else {
@@ -798,6 +824,10 @@ impl Scanner<'_> {
                 self.typed(v, Sent::Plain);
                 self.scan.sent_kinds.insert("credential_header");
             }
+            Eff::Credential => {
+                self.typed(v, Sent::Plain);
+                self.scan.sent_kinds.insert("credential_option");
+            }
             Eff::Sent => self.typed(v, Sent::Plain),
             Eff::Cookie => {
                 self.ride("cookie");
@@ -807,6 +837,11 @@ impl Scanner<'_> {
                     // A cookie file (jar): read from disk.
                     self.incomplete();
                 }
+            }
+            Eff::CookieFile => {
+                self.ride("cookie");
+                self.dynamic();
+                self.incomplete();
             }
             Eff::NetrcFile => {
                 self.ride("netrc");
@@ -819,13 +854,27 @@ impl Scanner<'_> {
             Eff::Negotiate => self.ride("negotiate"),
             Eff::Config => {
                 self.ride("config_file");
-                self.incomplete();
+                self.unknown_destination();
             }
             Eff::Url => self.target(v),
+            Eff::UrlQuery => {
+                let raw = v.strip_prefix('+');
+                if has_dynamic(v)
+                    || (raw.is_none()
+                        && !crate::matrix::local_hosts::curl_urlencode_data_is_safe(v))
+                {
+                    self.dynamic();
+                    self.query_kinds.insert("dynamic");
+                    self.incomplete();
+                }
+                let (kinds, formats) = self.flags_in(raw.unwrap_or(v), Sent::Data, false);
+                self.query_kinds.extend(kinds);
+                self.query_kinds.extend(formats.iter().map(|f| f.id));
+            }
             Eff::Variable => {
-                // `--variable` can read the environment or a file into the request.
+                // Variables can read a file or the environment and expand into options, including URLs.
                 self.dynamic();
-                self.incomplete();
+                self.unknown_destination();
             }
             Eff::Incomplete => {
                 self.incomplete();
@@ -858,23 +907,17 @@ impl Scanner<'_> {
                     self.incomplete();
                 }
             }
-            Eff::DataFile | Eff::InputFile => {
+            Eff::DataFile => {
+                self.scan.body = true;
                 self.dynamic();
                 self.incomplete();
             }
+            Eff::InputFile => self.incomplete(),
         }
     }
 
     fn wget(&mut self, args: &[String], rc: &RcPaths) {
-        let no_config = args.iter().any(|a| a == "--no-config");
-        if !no_config
-            && crate::matrix::local_hosts::rc_paths_have_dangerous_directives(
-                &rc.wgetrc,
-                crate::matrix::local_hosts::wgetrc_text_is_dangerous,
-            )
-        {
-            self.ride("wgetrc");
-        }
+        let mut no_config = false;
         // wget reads `~/.netrc` by itself.
         if rc.netrc.iter().any(|p| present(p)) {
             self.ride("netrc");
@@ -886,8 +929,10 @@ impl Scanner<'_> {
             let a = args[i].as_str();
             i += 1;
             if a == "--" {
-                self.incomplete();
-                continue;
+                for url in &args[i..] {
+                    self.target(url);
+                }
+                break;
             }
             if let Some(long) = a.strip_prefix("--") {
                 let (name, attached) = match long.split_once('=') {
@@ -919,10 +964,16 @@ impl Scanner<'_> {
                         if attached.is_some() {
                             self.incomplete();
                         }
+                        if name == "no-config" && attached.is_none() {
+                            no_config = true;
+                        }
                         self.wget_flag(eff);
                     }
                     None => {
-                        self.unknown_option();
+                        self.unknown_destination();
+                        // GNU Wget accepts unambiguous long-option prefixes, including
+                        // credentials and file arguments. Unknown options cannot lower a request.
+                        self.dynamic();
                         if let Some(v) = attached {
                             self.typed(v, Sent::Plain);
                         }
@@ -973,6 +1024,15 @@ impl Scanner<'_> {
             }
             self.target(a);
         }
+        if !no_config
+            && crate::matrix::local_hosts::rc_paths_have_dangerous_directives(
+                &rc.wgetrc,
+                crate::matrix::local_hosts::wgetrc_text_is_dangerous,
+            )
+        {
+            self.ride("wgetrc");
+            self.unknown_destination();
+        }
         // wget saves to a file unless told otherwise, and follows redirects (re-sending its
         // headers) unless `--max-redirect=0`.
         if !to_stdout && !self.wget_spider {
@@ -1012,6 +1072,7 @@ impl Scanner<'_> {
                 self.scan.targets.push(Target {
                     host: None,
                     port: None,
+                    https: false,
                     public: false,
                     in_url: BTreeSet::new(),
                     formats_in_url: Vec::new(),
@@ -1040,8 +1101,10 @@ enum Eff {
     User,
     ProxyUser,
     Bearer,
+    Credential,
     Sent,
     Cookie,
+    CookieFile,
     Netrc,
     NetrcFile,
     Cert,
@@ -1049,6 +1112,7 @@ enum Eff {
     Config,
     Get,
     Url,
+    UrlQuery,
     Variable,
     DumpHeader,
     Output,
@@ -1085,7 +1149,8 @@ fn curl_short(c: char) -> Option<(bool, Eff)> {
         'w' => (true, WriteOut),
         'D' => (true, DumpHeader),
         'o' => (true, Output),
-        'c' | 'x' | 'T' | 'C' | 'z' | 't' | 'P' | 'Q' => (true, Incomplete),
+        'T' => (true, DataFile),
+        'c' | 'x' | 'C' | 'z' | 't' | 'P' | 'Q' => (true, Incomplete),
         _ => return None,
     })
 }
@@ -1136,12 +1201,14 @@ fn curl_long(name: &str) -> Option<(bool, Eff)> {
         "head" => (false, Head),
         "get" => (false, Get),
         "netrc" | "netrc-optional" => (false, Netrc),
-        "negotiate" | "ntlm" | "ntlm-wb" => (false, Negotiate),
+        "negotiate" | "ntlm" | "ntlm-wb" | "proxy-negotiate" | "proxy-ntlm" | "socks5-gssapi" => {
+            (false, Negotiate)
+        }
         "location" | "location-trusted" | "remote-name" | "remote-name-all"
         | "remote-header-name" | "insecure" | "proxy-insecure" | "create-dirs" | "list-only"
-        | "proxytunnel" | "proxy-anyauth" | "proxy-basic" | "proxy-digest" | "proxy-negotiate"
-        | "proxy-ntlm" | "socks5-gssapi" | "trace-time" | "metalink" | "unix-socket-path"
-        | "doh-insecure" | "append" | "ftp-pasv" | "use-ascii" => (false, Incomplete),
+        | "proxytunnel" | "proxy-anyauth" | "proxy-basic" | "proxy-digest" | "trace-time"
+        | "metalink" | "unix-socket-path" | "doh-insecure" | "append" | "ftp-pasv"
+        | "use-ascii" => (false, Incomplete),
         "request" => (true, Method),
         "header" => (true, Header),
         "proxy-header" => (true, ProxyHeader),
@@ -1153,6 +1220,8 @@ fn curl_long(name: &str) -> Option<(bool, Eff)> {
         "user" => (true, User),
         "proxy-user" => (true, ProxyUser),
         "oauth2-bearer" => (true, Bearer),
+        "pass" | "proxy-pass" | "tlsuser" | "tlspassword" | "proxy-tlsuser"
+        | "proxy-tlspassword" => (true, Credential),
         "user-agent" | "referer" => (true, Sent),
         "cookie" => (true, Cookie),
         "netrc-file" => (true, NetrcFile),
@@ -1160,9 +1229,10 @@ fn curl_long(name: &str) -> Option<(bool, Eff)> {
         "delegation" => (true, Negotiate),
         "config" => (true, Config),
         "url" => (true, Url),
-        "variable" | "expand-url" | "expand-data" | "expand-header" | "expand-output" => {
-            (true, Variable)
-        }
+        "url-query" => (true, UrlQuery),
+        "upload-file" => (true, DataFile),
+        "variable" => (true, Variable),
+        name if name.starts_with("expand-") => (true, Variable),
         "write-out" => (true, WriteOut),
         "max-time"
         | "connect-timeout"
@@ -1192,7 +1262,6 @@ fn curl_long(name: &str) -> Option<(bool, Eff)> {
         | "preproxy"
         | "resolve"
         | "connect-to"
-        | "upload-file"
         | "output-dir"
         | "trace"
         | "trace-ascii"
@@ -1291,10 +1360,12 @@ fn wget_long(name: &str) -> Option<(bool, Eff)> {
         "method" => (true, Method),
         "post-data" | "body-data" => (true, Data),
         "post-file" | "body-file" => (true, DataFile),
-        "user" | "password" | "http-user" | "http-password" => (true, User),
+        "user" | "password" | "http-user" | "http-password" | "ftp-user" | "ftp-password" => {
+            (true, User)
+        }
         "proxy-user" | "proxy-password" => (true, ProxyUser),
         "user-agent" | "referer" => (true, Sent),
-        "load-cookies" => (true, Cookie),
+        "load-cookies" => (true, CookieFile),
         "certificate" | "private-key" => (true, Cert),
         "config" | "execute" => (true, Config),
         "input-file" => (true, InputFile),
@@ -1310,19 +1381,18 @@ fn wget_long(name: &str) -> Option<(bool, Eff)> {
 
 /// Parses one URL as curl reads it (no scheme means `http://`).
 fn parse_target(raw: &str, s: &mut Scanner<'_>) -> Target {
+    let (scheme, rest, standard_slashes) = crate::matrix::local_hosts::strip_curl_scheme(raw);
+    let https = scheme.as_deref() == Some("https");
+    let http = matches!(scheme.as_deref(), None | Some("http" | "https"));
     let mut t = Target {
         host: None,
         port: None,
+        https,
         public: false,
         in_url: BTreeSet::new(),
         formats_in_url: Vec::new(),
     };
-    let (scheme, rest) = match raw.split_once("://") {
-        Some((sch, rest)) => (sch.to_ascii_lowercase(), rest),
-        None => ("http".to_owned(), raw),
-    };
-    if !matches!(scheme.as_str(), "http" | "https") {
-        // `file://`, `ftp://`, `dict://`, `gopher://`…: the file and URL rules decide.
+    if !http || !standard_slashes {
         s.incomplete();
     }
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
@@ -1365,17 +1435,26 @@ fn parse_target(raw: &str, s: &mut Scanner<'_>) -> Target {
             }
         },
     };
+    let encoded_host = host.as_ref().is_some_and(|h| h.contains('%'));
+    if encoded_host {
+        s.incomplete();
+    }
     let host = host
-        .map(|h| h.trim_end_matches('.').to_owned())
+        .map(|h| {
+            percent_decode(&h)
+                .trim_end_matches('.')
+                .to_ascii_lowercase()
+        })
         .filter(|h| {
             !h.is_empty()
-                && !h.contains(['$', '`', '{', '}', '%', '*', '?', '\\'])
+                && !h.contains(['$', '`', '{', '}', '%', '*', '?', '\\', '/', '#', '@'])
                 && (h.starts_with('[') || !h.contains(['[', ']']))
         });
     if host.is_none() {
         s.incomplete();
     }
-    t.public = host.as_deref().is_some_and(public_dns_name);
+    t.public =
+        http && standard_slashes && !encoded_host && host.as_deref().is_some_and(public_dns_name);
     t.host = host;
     t.port = port;
     // The path, query and fragment: formats and HMACs anywhere; names and entropy in the query.
@@ -1480,7 +1559,7 @@ pub fn decide(
             consider(LEVEL_REFUSED, "net.request.caller_blocked", class);
         }
         if lists.unavailable || in_list(&lists.warned) {
-            if typed || ride {
+            if typed || ride || !t.in_url.is_empty() {
                 // A later attempt to send flagged data to a site that asked for caller info.
                 consider(LEVEL_REFUSED, "net.request.caller_blocked", class);
             }
@@ -1489,13 +1568,14 @@ pub fn decide(
         if !t.in_url.is_empty() {
             consider(101, "net.request.secret_in_url", class);
         }
-        let public_unapproved = public && !tamma_host && !approved && host.is_some();
+        let trusted_transport = public && t.https && !tamma_host && !scan.destination_uncertain;
+        let grantable_target = trusted_transport && !approved;
         if ride {
-            if (approved || host.is_some_and(formats::host_is_known)) && public && !tamma_host {
+            if trusted_transport && (approved || host.is_some_and(formats::host_is_known)) {
                 consider(55, "net.request.secret.known", class);
             } else {
                 consider(101, "net.request.credentials.ambient", class);
-                if public_unapproved {
+                if grantable_target {
                     grantable.extend(t.host_key());
                 }
             }
@@ -1507,13 +1587,13 @@ pub fn decide(
                     Owner::Tamma => false,
                 });
             let only_formats = scan.sent_kinds.is_empty() && scan.dynamic == 0;
-            if approved && public && !tamma_host {
+            if approved && trusted_transport {
                 consider(55, "net.request.secret.known", HostClass::Approved);
-            } else if formats_fit && only_formats && public {
+            } else if formats_fit && only_formats && trusted_transport {
                 consider(55, "net.request.secret.known", HostClass::Known);
             } else {
                 consider(101, "net.request.secret.unknown", class);
-                if public_unapproved {
+                if grantable_target {
                     grantable.extend(t.host_key());
                 }
             }
@@ -1673,7 +1753,7 @@ fn credential_name(name: &str) -> bool {
 }
 
 /// A `name=value` or `"name": "value"` field whose name says credential.
-fn credential_field(text: &str) -> bool {
+fn credential_field(text: &str, formats: &[std::ops::Range<usize>]) -> bool {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| {
         regex::Regex::new(
@@ -1683,8 +1763,11 @@ fn credential_field(text: &str) -> bool {
     });
     re.captures_iter(text).any(|c| {
         c.get(1).is_some_and(|v| {
-            let v = v.as_str();
-            !v.is_empty() && !matches!(v.to_ascii_lowercase().as_str(), "null" | "true" | "false")
+            !formats.contains(&v.range())
+                && !matches!(
+                    v.as_str().to_ascii_lowercase().as_str(),
+                    "null" | "true" | "false"
+                )
         })
     })
 }

@@ -599,10 +599,10 @@ fn codex_review_regressions_pr_a() {
 
     // 7. `wget -i`/`--input-file` and run-server redirect guard (wget without `--max-redirect=0`).
     for cmd in [
-        "wget -i urls.txt",
-        "wget --input-file=urls.txt",
-        "wget --max-redirect=0 -i urls.txt",
-        "wget http://127.0.0.1:8792/health",
+        "wget --no-config -i urls.txt",
+        "wget --no-config --input-file=urls.txt",
+        "wget --no-config --max-redirect=0 -i urls.txt",
+        "wget --no-config http://127.0.0.1:8792/health",
     ] {
         let cls = classify(&ctx, cmd);
         assert_eq!(

@@ -13,6 +13,7 @@
   const projects = $derived(daemon.state.projects.filter((p) => !p.scratch));
   let projectId = $state<string>(untrack(() => daemon.state.activeProjectId ?? ""));
   let hosts = $state<NetHosts>({ approved: [], listed: [] });
+  const approvedSecrets = $derived(hosts.approved.filter((host) => host.kind === "secret"));
   let loading = $state(false);
   let busy = $state(false);
   let error = $state<string | null>(null);
@@ -83,17 +84,17 @@
       </select>
     </label>
 
-    {#if loading && hosts.approved.length === 0 && hosts.listed.length === 0}
+    {#if loading && approvedSecrets.length === 0 && hosts.listed.length === 0}
       <p class="px-1 text-xs text-muted" role="status">{i18n.t("netHosts.loading")}</p>
     {/if}
 
     <section class="card p-4" aria-label={i18n.t("netHosts.approved")} data-testid="net-hosts-approved">
       <h3 class="mb-1 text-[13px] font-medium">{i18n.t("netHosts.approved")}</h3>
-      {#if hosts.approved.length === 0}
+      {#if approvedSecrets.length === 0}
         <p class="text-xs text-muted">{i18n.t("netHosts.noApproved")}</p>
       {/if}
       <ul class="divide-y divide-line">
-        {#each hosts.approved as h (h.entryId)}
+        {#each approvedSecrets as h (h.entryId)}
           <li class="flex items-center justify-between gap-3 py-2" data-testid="net-hosts-approved-row">
             <span class="min-w-0 flex-1 truncate font-mono text-xs" dir="ltr">{hostLabel(h)}</span>
             <button type="button" class="btn btn-sm" disabled={busy} aria-label={i18n.t("netHosts.revokeFor", { host: hostLabel(h) })} data-testid="net-hosts-revoke" onclick={() => void act({ op: "governance_hosts_revoke", project_id: projectId, entry_id: h.entryId })}>

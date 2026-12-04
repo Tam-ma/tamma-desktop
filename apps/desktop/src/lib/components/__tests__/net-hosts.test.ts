@@ -133,7 +133,10 @@ describe("secret scan hosts", () => {
   it("Settings lists, revokes and clears a project's sites", async () => {
     daemon.state.projects = [{ id: "p1", name: "Shop" } as (typeof daemon.state.projects)[number]];
     const lists = {
-      approved: [{ entry_id: "ah-1", kind: "secret", host: "api.vendor.example", port: null }],
+      approved: [
+        { entry_id: "ah-1", kind: "secret", host: "api.vendor.example", port: null },
+        { entry_id: "ah-2", kind: "lan", host: "server.local", port: 8080 },
+      ],
       listed: [{ entry_id: "ci-1", host: "login.vendor.example", list: "block", reason: "auth_challenge", asks: 3 }],
     };
     const request = vi.spyOn(daemon, "request").mockImplementation(async (_cmd, args) => {
@@ -142,6 +145,7 @@ describe("secret scan hosts", () => {
     });
     render(NetHostsPanel);
     expect(await screen.findByText("api.vendor.example")).toBeInTheDocument();
+    expect(screen.queryByText("server.local:8080")).not.toBeInTheDocument();
     expect(screen.getByTestId("net-hosts-list")).toHaveTextContent(i18n.t("netHosts.list.block"));
     await userEvent.click(screen.getByRole("button", { name: i18n.t("netHosts.revokeFor", { host: "api.vendor.example" }) }));
     await userEvent.click(screen.getByRole("button", { name: i18n.t("netHosts.clearFor", { host: "login.vendor.example" }) }));

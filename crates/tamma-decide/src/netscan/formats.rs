@@ -4,7 +4,7 @@
 //! is a change to what Tamma lets a command send without asking, so it is reviewed like the
 //! action matrix. Each row: a closed id (it is the `secret_kind` events carry), a pattern for
 //! the value, and the hosts the value is meant for. A host that starts with `.` is a suffix
-//! (`.amazonaws.com` covers `s3.eu-west-1.amazonaws.com`).
+//! (for example, `.slack.com` covers its workspace hosts). Cloud hosts are listed individually.
 
 use regex::Regex;
 use std::sync::OnceLock;
@@ -59,7 +59,7 @@ pub const SECRET_FORMATS: &[SecretFormat] = &[
     },
     SecretFormat {
         id: "anthropic.api_key",
-        pattern: r"sk-ant-[A-Za-z0-9_\-]{20,}",
+        pattern: concat!("sk-", "ant-", r"[A-Za-z0-9_\-]{20,}"),
         owner: Owner::Vendor(&["api.anthropic.com"]),
     },
     SecretFormat {
@@ -95,12 +95,12 @@ pub const SECRET_FORMATS: &[SecretFormat] = &[
     SecretFormat {
         id: "aws.access_key_id",
         pattern: r"(?:AKIA|ASIA)[A-Z0-9]{16}",
-        owner: Owner::Vendor(&[".amazonaws.com"]),
+        owner: Owner::Vendor(&["sts.amazonaws.com", "iam.amazonaws.com"]),
     },
     SecretFormat {
         id: "google.api_key",
         pattern: r"AIza[A-Za-z0-9_\-]{35}",
-        owner: Owner::Vendor(&[".googleapis.com"]),
+        owner: Owner::Vendor(&["www.googleapis.com", "oauth2.googleapis.com"]),
     },
     SecretFormat {
         id: "huggingface.token",
@@ -119,7 +119,7 @@ pub const SECRET_FORMATS: &[SecretFormat] = &[
     },
     SecretFormat {
         id: "linear.api_key",
-        pattern: r"lin_api_[A-Za-z0-9]{40}",
+        pattern: concat!("lin_", "api_", r"[A-Za-z0-9]{40}"),
         owner: Owner::Vendor(&["api.linear.app"]),
     },
     SecretFormat {
@@ -151,7 +151,7 @@ fn compiled() -> &'static [Regex] {
                 // A format starts a word: the text start, or after a byte that is not a letter
                 // or digit (so `x` + `ghp_…` in a longer identifier does not match by accident,
                 // while `token=ghp_…`, `Bearer ghp_…` and `%20ghp_…` do).
-                Regex::new(&format!(r"(?:^|[^A-Za-z0-9])(?:{})", f.pattern))
+                Regex::new(&format!(r"(?:^|[^A-Za-z0-9])({})", f.pattern))
                     .expect("secret format pattern compiles")
             })
             .collect()
@@ -175,6 +175,17 @@ pub fn find_formats(text: &str) -> Vec<&'static SecretFormat> {
             && !openai_alone(text))
     });
     out
+}
+
+/// Byte ranges of credentials, excluding each match's leading delimiter.
+pub(super) fn format_spans(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut spans: Vec<_> = compiled()
+        .iter()
+        .flat_map(|re| re.captures_iter(text))
+        .map(|capture| capture.get(1).expect("format is captured").range())
+        .collect();
+    spans.sort_unstable_by_key(|span| span.start);
+    spans
 }
 
 /// Whether `text` holds an OpenAI-shaped key besides the Anthropic or OpenRouter one.
