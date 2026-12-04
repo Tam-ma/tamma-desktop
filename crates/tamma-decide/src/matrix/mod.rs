@@ -11,6 +11,7 @@ pub mod git_write;
 pub mod local_hosts;
 mod matcher;
 mod normalize;
+mod plat_path;
 
 pub use normalize::{DataHeredocs, PlainStage};
 

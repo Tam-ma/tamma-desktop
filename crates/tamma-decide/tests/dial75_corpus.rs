@@ -86,7 +86,9 @@ fn corpus(name: &str) -> Vec<String> {
 /// command names, as the real run's did.
 fn run_for(cmds: &[String]) -> Run {
     let tmp = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    // `dunce`: a plain `C:\…` on Windows, so `{wt}/src/a.js` names a file there (after
+    // `\\?\` a `/` is part of a name).
+    let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
     let worktree = base.join("run/worktree");
     let scratch = base.join("run/tmp");
     let home = base.join("home");
@@ -117,7 +119,9 @@ fn run_for(cmds: &[String]) -> Run {
     };
     for c in cmds {
         for tok in c.split(sep).map(|t| t.trim_end_matches(':')) {
+            // Windows drops a trailing dot from a name, so git could not add the file.
             let named = !tok.is_empty()
+                && !(cfg!(windows) && tok.ends_with('.'))
                 && !tok.starts_with(['/', '-', '.', '~', '$', '*'])
                 && !tok.contains("..")
                 && !tok.contains(['*', '$'])

@@ -992,6 +992,12 @@ mod tests {
         req("Bash", json!({ "command": c.into() }))
     }
 
+    /// A path as an agent spells it in a command: `/` between parts (the same path on
+    /// Windows, and one every shell there reads the same way).
+    fn slashed(p: &Path) -> String {
+        p.to_string_lossy().replace('\\', "/")
+    }
+
     fn read(p: &Path) -> ApprovalRequest {
         req("Read", json!({"file_path": p.to_string_lossy()}))
     }
@@ -1021,7 +1027,8 @@ mod tests {
         let (base, head, wt) = (r.base, r.head, &r.wt);
         let policy = policy_for(&r, 75);
         let file = r.evidence.join("checks/implement-test.txt");
-        let (e, f) = (r.evidence.display(), file.display());
+        // Spelled with `/`: an unquoted Windows path is never a read in scope (#315).
+        let (e, f) = (slashed(&r.evidence), slashed(&file));
         let g = NO_PROGRAMS;
         let allowed = [
             read(&file),
