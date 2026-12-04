@@ -17709,4 +17709,29 @@ mod tests {
             "R3 fallback log must never contain concrete text: {serialized}"
         );
     }
+
+    /// Git for Windows reads a drive or a backslash as a folder, not a host. The rule runs
+    /// only on Windows; the string test runs everywhere.
+    #[test]
+    fn windows_drive_and_backslash_remotes_are_folders() {
+        for r in [
+            r"C:\other\repo",
+            "C:/other/repo",
+            "c:repo",
+            r"\\host\share\repo",
+            r"..\other",
+            r"url.C:\x",
+        ] {
+            assert!(windows_local_remote(r), "{r}");
+        }
+        for r in [
+            "origin",
+            "https://github.com/acme/b.git",
+            "git@github.com:acme/b.git",
+            "host:repo",
+            r"https://host/a\b",
+        ] {
+            assert!(!windows_local_remote(r), "{r}");
+        }
+    }
 }
