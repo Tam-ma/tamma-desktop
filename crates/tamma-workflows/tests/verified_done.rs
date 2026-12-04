@@ -55,6 +55,7 @@ impl ChatModel for ClaimsDone {
         let Some((_, raw)) = req.prompt.split_once("Evidence:\n") else {
             // An Orchestrator turn: it tries to start the work again.
             return Ok(ChatReply {
+                model: None,
                 text: "Starting it again.".into(),
                 tool_calls: vec![tamma_workflows::ports::ToolCall {
                     tool: "workflow.start".into(),
@@ -73,6 +74,7 @@ impl ChatModel for ClaimsDone {
             .collect();
         let tasks = vec![true; ev["plan_tasks"].as_array().map_or(0, Vec::len)];
         Ok(ChatReply {
+            model: None,
             text: json!({"landing_goal": "local_merge", "sources": groups, "tasks": tasks})
                 .to_string(),
             tool_calls: vec![],

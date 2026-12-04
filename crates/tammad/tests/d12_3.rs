@@ -41,6 +41,7 @@ impl ChatModel for Chat {
             })
         };
         Ok(ChatReply {
+            model: None,
             text: if tool.is_none() {
                 "Done.".into()
             } else {

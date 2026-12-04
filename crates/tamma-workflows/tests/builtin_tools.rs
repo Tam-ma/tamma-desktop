@@ -1023,6 +1023,7 @@ fn tamma_calls_its_tools_from_chat_through_the_same_gateway() {
     // Dial 0 < tracker.read (level 3) so the first call asks for approval.
     dial(&wf, 0);
     h.chat.push(ChatReply {
+        model: None,
         text: String::new(),
         tool_calls: vec![ToolCall {
             tool: "issue.read".into(),
@@ -1046,6 +1047,7 @@ fn tamma_calls_its_tools_from_chat_through_the_same_gateway() {
 
     dial(&wf, 100);
     h.chat.push(ChatReply {
+        model: None,
         text: String::new(),
         tool_calls: vec![ToolCall {
             tool: "issue.read".into(),

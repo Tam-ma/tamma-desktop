@@ -184,6 +184,7 @@ fn start_call(test_command: bool) -> ChatReply {
         args["test_command"] = json!(["true"]);
     }
     ChatReply {
+        model: None,
         text: "Starting it again with the cause fixed.".into(),
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),
@@ -323,6 +324,7 @@ fn a_restarted_run_keeps_the_persons_request() {
         triggers(&h).last().unwrap().0.clone()
     };
     h.chat.push(ChatReply {
+        model: None,
         text: "Triaging it first.".into(),
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),

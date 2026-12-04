@@ -973,6 +973,9 @@ struct EpisodeInput<'a> {
     /// When the current account ran out, offer the next one instead of switching
     /// ([`QuotaSwitch::Offer`]).
     offer_switch: bool,
+    /// A strict pin ([`TurnSpec::strict_pin`] with a model): the one-entry pinned chain is
+    /// authoritative; no other chain or role policy adds to it or filters it.
+    strict: bool,
 }
 
 struct StateOracle<'a> {
@@ -1592,13 +1595,15 @@ impl HubState {
         fallback: Option<&ProviderChain>,
         review_authors: &[String],
         review_author_models: &[String],
+        strict: bool,
     ) -> Result<ProviderChain, HubError> {
-        let mut chain = self
-            .chains
-            .resolve(request)
-            .or(fallback)
-            .cloned()
-            .ok_or_else(no_ready_provider)?;
+        // A strict pin's one-entry chain is the whole chain: no role's chain replaces it.
+        let resolved = if strict {
+            fallback
+        } else {
+            self.chains.resolve(request).or(fallback)
+        };
+        let mut chain = resolved.cloned().ok_or_else(no_ready_provider)?;
         for entry in &mut chain.entries {
             if entry.model.is_empty() {
                 if let Some(model) = self
@@ -1682,6 +1687,7 @@ impl HubState {
             inp.fallback,
             inp.review_authors,
             inp.review_author_models,
+            inp.strict,
         )?;
         // A pinned turn runs on its model first; the configured order follows it as fallback.
         let manual = match inp.pin {
@@ -1743,7 +1749,19 @@ impl HubState {
             excluded: inp.budget_excluded,
             unenforcing: inp.unenforcing,
         };
-        let plain = evaluate(&self.chains, &chain, inp.request, &oracle, None);
+        // A strict pin is not filtered by any role's policy: the pinned entry is the turn.
+        let unscoped;
+        let eval_request = if inp.strict {
+            unscoped = RoutingRequest {
+                role: None,
+                task_type: None,
+                ..inp.request.clone()
+            };
+            &unscoped
+        } else {
+            inp.request
+        };
+        let plain = evaluate(&self.chains, &chain, eval_request, &oracle, None);
         let policy = &chain.policy;
         let auto = matches!(
             policy.mode,
@@ -2026,7 +2044,8 @@ impl HubState {
                 manual_model: false,
                 suspended: None,
             });
-        if let Some((_, model)) = inp.manual {
+        // An explicit model (a manual switch or a pin) is kept: model sizing leaves it alone.
+        if let Some((_, model)) = manual {
             route.manual_model = model.is_some();
         } else if route.request != *inp.request || matches!(outcome, Outcome::Switched(_)) {
             route.manual_model = false;
@@ -4410,6 +4429,7 @@ impl ProviderHub {
                 unenforcing: None,
                 pin: None,
                 offer_switch: false,
+                strict: false,
             };
             let Ok(e) = inner.state.episode(now, &inp) else {
                 continue;
@@ -5337,6 +5357,7 @@ impl ProviderHub {
             unenforcing: None,
             pin: None,
             offer_switch: false,
+            strict: false,
         };
         // Dry run first: the switch happens only when routing still moves to the offered account.
         let mut copy: HubState = serde_json::from_slice(&serde_json::to_vec(&inner.state)?)?;
@@ -5395,6 +5416,7 @@ impl ProviderHub {
                 unenforcing: None,
                 pin: None,
                 offer_switch: false,
+                strict: false,
             },
         )?;
         let mut v = e.view();
@@ -5478,6 +5500,7 @@ impl ProviderHub {
                 unenforcing: None,
                 pin: None,
                 offer_switch: false,
+                strict: false,
             },
         )?;
         inner.pending_model_hints.remove(&wf);
@@ -5631,8 +5654,10 @@ impl ProviderHub {
         };
         let unenforcing = self.restriction_gate(&spec, &req, fallback.as_ref())?;
         let offer = self.offers_switch(&spec);
-        // A fast decision's model sizing never swaps a reviewer back onto the author's model.
-        let hint = if is_review(&spec) {
+        let strict = spec.strict_pin && spec.model.is_some();
+        // A fast decision's model sizing never swaps a reviewer back onto the author's model,
+        // nor a pinned turn off the model it was pinned to.
+        let hint = if is_review(&spec) || spec.strict_pin || spec.model.is_some() {
             None
         } else {
             self.model_hint(&spec.workflow_id, &req, &task, false)
@@ -5652,6 +5677,7 @@ impl ProviderHub {
                     fallback.as_ref(),
                     &spec.review_authors,
                     &spec.review_author_models,
+                    strict,
                 )
                 .map_or(1, |c| c.entries.len() + 2)
         };
@@ -5684,6 +5710,7 @@ impl ProviderHub {
                             unenforcing: unenforcing.as_ref(),
                             pin: $pin,
                             offer_switch: offer,
+                            strict,
                         }
                     };
                 }
@@ -6100,6 +6127,7 @@ impl ProviderHub {
                 };
                 HubError::invalid(e.message).with_data(json!({ "reason": reason }))
             })?;
+        let strict = spec.strict_pin && spec.model.is_some();
         let (instances, candidate_ids) = {
             let inner = self.lock();
             let candidate_ids: Vec<String> = inner
@@ -6109,18 +6137,20 @@ impl ProviderHub {
                     fallback,
                     &spec.review_authors,
                     &spec.review_author_models,
+                    strict,
                 )
                 .map(|c| {
                     let studio_policy = req
                         .role
                         .as_ref()
+                        .filter(|_| !strict)
                         .and_then(|role| inner.state.chains.chains.get(&format!("desktop-{role}")))
                         .and_then(|ch| ch.policy.role_models.as_ref());
                     c.entries
                         .into_iter()
                         .filter(|e| {
-                            let role_ok =
-                                [&req.role, &req.task_type]
+                            let role_ok = strict
+                                || [&req.role, &req.task_type]
                                     .into_iter()
                                     .flatten()
                                     .all(|role| {
