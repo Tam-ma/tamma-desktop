@@ -17,8 +17,10 @@ use serde_json::{json, Value};
 use super::receipt::{DocKind, DocSummary, Status, StepReceipt};
 use super::stages::{self, DevTurn, PromptInputs};
 use super::store::{self, phase, status, DevRunRow, Facts, LocalDoc, NewRun};
-use super::trusted;
-use super::{coding, debug, DevAdvance, DevBackend, DevDecision, Kind, LocalBackend, StartSpec};
+use super::{
+    coding, debug, test_report, trusted, DevAdvance, DevBackend, DevDecision, Kind, LocalBackend,
+    StartSpec,
+};
 use crate::docs::parse;
 use crate::engine::load_workflow;
 use crate::error::{Result, WorkflowError};
@@ -31,8 +33,6 @@ use crate::service::{lock, new_id, receipt_lookup, receipt_store, Workflows};
 
 /// Longest answer or note kept (characters).
 const MAX_ANSWER_CHARS: usize = 8_000;
-/// Longest test output kept for prompts and hand-offs (bytes, cut on a character boundary).
-const MAX_OUTPUT: usize = 8 * 1024;
 /// Who answers a coding run's `needs_debug` wait: Desktop, from the debug run it started.
 pub(crate) const HANDOFF: &str = "debug_handoff";
 /// A hand-off whose coding run no longer waits for it.
@@ -265,17 +265,6 @@ fn head(text: &str, max: usize) -> String {
         "{}\n…[the rest of the diff is cut; run git diff to see it]",
         &text[..end]
     )
-}
-
-fn tail(text: &str) -> String {
-    if text.len() <= MAX_OUTPUT {
-        return text.to_owned();
-    }
-    let mut start = text.len() - MAX_OUTPUT;
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    text[start..].to_owned()
 }
 
 /// Whether the work run a dev run works for was cancelled (a failed work run can be resumed,
@@ -760,8 +749,18 @@ impl Workflows {
             }
             // A cancel that came while this driver ran: its waiter wakes now that it stopped.
             let wake = lock(&self.devrun_wake_on_exit).remove(run_id);
+            let deferred = lock(&self.deferred_cleanups)
+                .remove(run_id)
+                .unwrap_or_default();
             self.drive_done.notify_all();
             drop(driving);
+            for (wf_id, full_cancel) in deferred {
+                if full_cancel {
+                    self.cancel_cleanup(&wf_id);
+                } else {
+                    let _ = self.cleanup_or_defer_run_temp(&wf_id);
+                }
+            }
             if let Some((work, parent)) = wake {
                 self.devrun_after(After::Wake { work, parent });
             }
@@ -1054,10 +1053,12 @@ impl Workflows {
     }
 
     /// The approval policy of a stage turn: the work run's (the dial, its confirmed commands
-    /// and the project's pinned checks, #256), with edits only for stages that edit.
+    /// and the project's pinned checks, #256), with edits only for stages that edit, and a real
+    /// per-run private temp folder (`scratch_dir`) even for standalone dev runs.
     fn devrun_policy(
         &self,
         work: Option<&crate::engine::WorkflowRow>,
+        run_id: &str,
         edits: bool,
     ) -> Result<tamma_providers::approvals::ReadPolicy> {
         let mut policy = match work {
@@ -1068,6 +1069,9 @@ impl Workflows {
                 ..Default::default()
             },
         };
+        if policy.scratch_dir.is_none() {
+            policy.scratch_dir = self.run_temp_dir(run_id).ok();
+        }
         policy.worktree_edits = edits;
         Ok(policy)
     }
@@ -1338,12 +1342,19 @@ impl Workflows {
             work: work_text,
         };
         let edits = stages::edits(kind, &stage);
-        let approval_policy = self.devrun_policy(work.as_ref(), edits)?;
+        let approval_policy = self.devrun_policy(work.as_ref(), &row.run_id, edits)?;
         let mut prompt = stages::prompt(kind, &stage, role_prompt.as_deref(), &brief, &inp);
         if let Some(note) = crate::evidence::note(&approval_policy) {
             prompt.push_str("\n\n");
             prompt.push_str(&note);
         }
+        if let Some(note) = crate::evidence::temp_dir_note(&approval_policy) {
+            prompt.push_str("\n\n");
+            prompt.push_str(&note);
+        }
+        let env_note = approval_policy.environment_facts_note(Some(&root));
+        prompt.push_str("\n\n");
+        prompt.push_str(&env_note);
         let turn = DevTurn {
             op_id,
             workflow_id: work_id,
@@ -1430,6 +1441,8 @@ impl Workflows {
         match kind {
             _ if stopped => {}
             Kind::Coding => self.measure_coding(
+                &row.run_id,
+                row.step_seq,
                 &stage,
                 &root,
                 git.as_ref(),
@@ -1438,6 +1451,8 @@ impl Workflows {
                 &mut parsed.documents,
             ),
             Kind::Debug => self.measure_debug(
+                &row.run_id,
+                row.step_seq,
                 &stage,
                 &root,
                 git.as_ref(),
@@ -1536,6 +1551,8 @@ impl Workflows {
     #[allow(clippy::too_many_arguments)]
     fn measure_coding(
         &self,
+        run_id: &str,
+        step_seq: u32,
         stage: &str,
         root: &Path,
         git: Option<&tamma_git::Git>,
@@ -1594,10 +1611,11 @@ impl Workflows {
                 }
                 let output = after
                     .as_ref()
-                    .map(|o| o.output_tail.as_str())
+                    .map(crate::ports::CommandOutcome::full_text)
                     .unwrap_or_default();
+                let marked_refs: Vec<&str> = marked_files.iter().map(|p| p.as_str()).collect();
                 let output_names_red_file =
-                    marked_files.iter().any(|p| output.contains(p.as_str()));
+                    trusted::output_names_missing_code_file(output, &marked_refs);
                 let after_failing = after
                     .as_ref()
                     .map(trusted::failing_tests)
@@ -1634,7 +1652,12 @@ impl Workflows {
                 facts.tests_written = rc.tests_written;
                 facts.tests_failed = rc.tests_failed;
                 if let Some(out) = after {
-                    let report = tail(&out.output_tail);
+                    let report = test_report::build_and_save(
+                        root,
+                        git,
+                        &test_report::test_output_filename(run_id, stage, step_seq),
+                        out.full_text(),
+                    );
                     facts.last_test_output = Some(report.clone());
                     if !report.trim().is_empty() {
                         docs.retain(|(k, _)| *k != DocKind::TestReport);
@@ -1649,7 +1672,14 @@ impl Workflows {
                     .is_some_and(crate::ports::CommandOutcome::passed);
                 let output = run
                     .as_ref()
-                    .map(|o| tail(&o.output_tail))
+                    .map(|o| {
+                        test_report::build_and_save(
+                            root,
+                            git,
+                            &test_report::test_output_filename(run_id, stage, step_seq),
+                            o.full_text(),
+                        )
+                    })
                     .unwrap_or_default();
                 facts.last_test_output = Some(output.clone());
                 facts.tests_passed = Some(passed);
@@ -1669,10 +1699,16 @@ impl Workflows {
                         stages::set_check(receipt, facts, stage, "tests", passed, &output);
                         if let Some(lint) = self.run_tests(root, facts.lint_command.as_ref()) {
                             let ok = lint.passed();
-                            facts.last_lint_output = Some(tail(&lint.output_tail));
+                            let lint_report = test_report::build_and_save(
+                                root,
+                                git,
+                                &test_report::lint_output_filename(run_id, stage, step_seq),
+                                lint.full_text(),
+                            );
+                            facts.last_lint_output = Some(lint_report);
                             facts.lint_passed = Some(ok);
                             receipt.lint_passed = Some(ok);
-                            stages::set_check(receipt, facts, stage, "lint", ok, &lint.output_tail);
+                            stages::set_check(receipt, facts, stage, "lint", ok, lint.full_text());
                         }
                         if !output.trim().is_empty() {
                             docs.retain(|(k, _)| *k != DocKind::TestReport);
@@ -1689,6 +1725,8 @@ impl Workflows {
     #[allow(clippy::too_many_arguments)]
     fn measure_debug(
         &self,
+        run_id: &str,
+        step_seq: u32,
         stage: &str,
         root: &Path,
         git: Option<&tamma_git::Git>,
@@ -1707,7 +1745,12 @@ impl Workflows {
             receipt.status = Status::Blocked;
         }
         if let Some(o) = &run {
-            facts.last_test_output = Some(tail(&o.output_tail));
+            facts.last_test_output = Some(test_report::build_and_save(
+                root,
+                git,
+                &test_report::test_output_filename(run_id, stage, step_seq),
+                o.full_text(),
+            ));
         }
         let base = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
         let diff = git
@@ -1721,7 +1764,12 @@ impl Workflows {
             }
         } else {
             if let Some(lint) = self.run_tests(root, facts.lint_command.as_ref()) {
-                facts.last_lint_output = Some(tail(&lint.output_tail));
+                facts.last_lint_output = Some(test_report::build_and_save(
+                    root,
+                    git,
+                    &test_report::lint_output_filename(run_id, stage, step_seq),
+                    lint.full_text(),
+                ));
                 receipt.lint_passed = Some(lint.passed());
             }
             let d = receipt.debug.get_or_insert_with(Default::default);
@@ -1742,7 +1790,7 @@ impl Workflows {
         advance.decision = closed_decision(advance.decision);
         let now_ms = self.now_ms();
         let now = self.now();
-        let after = self.tx(|tx| {
+        let (after, is_done) = self.tx(|tx| {
             let mut row = store::load(tx, run_id)?;
             let kind = kind_of(&row);
             if row.status != status::ACTIVE {
@@ -1751,14 +1799,17 @@ impl Workflows {
                         row.bookmark_token = None;
                         store::save(tx, &row)?;
                     }
-                    return Ok(After::Nothing);
+                    return Ok((After::Nothing, false));
                 }
                 if row.bookmark_token.as_deref() == Some(advance.token.as_str()) {
-                    return Ok(After::Nothing);
+                    return Ok((After::Nothing, false));
                 }
                 row.bookmark_token = Some(advance.token.clone());
                 store::save(tx, &row)?;
-                return Ok(After::CancelRemote(row.run_id.clone(), kind, row.engine.clone(), advance.token.clone()));
+                return Ok((
+                    After::CancelRemote(row.run_id.clone(), kind, row.engine.clone(), advance.token.clone()),
+                    false,
+                ));
             }
             let mut data = store::data(tx, run_id)?;
             row.pending_choice = None;
@@ -1877,8 +1928,11 @@ impl Workflows {
             }
             store::save(tx, &row)?;
             store::save_facts(tx, run_id, &data.facts)?;
-            Ok(after)
+            Ok((after, row.phase == phase::DONE))
         })?;
+        if is_done {
+            self.remove_run_temp_dir(run_id);
+        }
         self.devrun_after(after);
         Ok(())
     }
@@ -2170,6 +2224,7 @@ impl Workflows {
         if let (Some((workflow, kind)), Some(agent)) = (turns, self.cfg.ports.dev_agent.as_ref()) {
             agent.cancel_turns(&workflow, kind);
         }
+        let _ = self.cleanup_or_defer_run_temp(run_id);
         for child in &children {
             self.devrun_cancel_run(child, by, false, false)?;
         }

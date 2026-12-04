@@ -264,6 +264,35 @@ export function formatCommandArgv(v: unknown): string | null {
   return parts.length > 0 ? parts.join(" ") : null;
 }
 
+const FLOW_KIND_TITLES: Record<string, string> = {
+  "adl.issue-to-pr": "Fix and merge",
+  "adl.plan": "Research and plan",
+  "adl.triage": "Triage an issue",
+  "adl.repo-hygiene": "Repository check",
+  "tamma-ai.issue-to-pr": "issue-to-pr",
+  "tamma-ai.bugfix-fast": "bugfix-fast",
+  "tamma-ai.parallel-feature": "parallel-feature",
+};
+
+/** Maps a closed workflow definition id to a plain label. */
+export function plainFlowKind(kind: string | null): string | null {
+  if (!kind) return null;
+  return plainFlowTitle(FLOW_KIND_TITLES[kind] ?? null);
+}
+
+/** Formats a local `orc_start_proposal` IPC payload into lines for the start proposal card. */
+export function formatStartProposalDetails(raw: unknown): string[] {
+  if (typeof raw !== "object" || raw === null) return [];
+  const p = raw as Payload;
+  const flowLabel = plainFlowKind(str(p, "flow_kind")) ?? plainFlowTitle(str(p, "flow_title"));
+  const details = [flowLabel, str(p, "title"), str(p, "brief")].filter((v): v is string => v !== null);
+  const testCmd = formatCommandArgv(p["test_command"]);
+  if (testCmd) details.push(`Test: ${testCmd}`);
+  const lintCmd = formatCommandArgv(p["lint_command"]);
+  if (lintCmd) details.push(`Lint: ${lintCmd}`);
+  return details;
+}
+
 /** Normalizes legacy persisted titles/summaries so replayed events also read plainly. */
 export function plainFlowTitle(title: string | null): string | null {
   const playbook = title === "issue-to-pr" ? "tammaAi.issueToPr"
@@ -930,17 +959,10 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!projectId) return;
       const proposalId = str(p, "proposalId");
       const pending = ev.type === "ORC.TOOL.APPROVAL_REQUIRED";
-      const proposal = (p["proposal"] ?? {}) as Payload;
-      const repoPath = str(proposal, "repo_path");
-      if (repoPath) ensureProject(state, projectId).repoPath = repoPath;
-      const lint = proposal["lint_command"] ?? (proposal["input"] as Payload | undefined)?.["lint_command"];
-      const details = [plainFlowTitle(str(p, "flowTitle")), str(proposal, "title"), str(proposal, "brief")].filter(
-        (v): v is string => v !== null,
-      );
-      const testCmd = formatCommandArgv(proposal["test_command"]);
-      if (testCmd) details.push(`Test: ${testCmd}`);
-      const lintCmd = formatCommandArgv(lint);
-      if (lintCmd) details.push(`Lint: ${lintCmd}`);
+      // Events carry ids and closed codes only (never paths, commands, or free text);
+      // OrcRow fetches proposal details through the local-only `orc_start_proposal` IPC.
+      const flowLabel = plainFlowKind(str(p, "flowKind")) ?? plainFlowTitle(str(p, "flowTitle"));
+      const details = flowLabel ? [flowLabel] : [];
       const labels: Record<string, string> = {
         // A held built-in tool call has no start proposal: it waits for the person's OK.
         "ORC.TOOL.APPROVAL_REQUIRED": proposalId ? "Ready to start" : "Needs your OK",

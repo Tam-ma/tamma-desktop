@@ -55,6 +55,7 @@ impl CommandRunner for TextRunner {
             exit_code: Some(code),
             timed_out: false,
             output_tail: text,
+            full_output: None,
         }
     }
 }
@@ -335,7 +336,11 @@ fn coding_runs_test_first_and_trusts_the_runner_not_the_model() {
             call.prompt
         );
     }
-    assert!(!f.agent.calls()[0].prompt.contains("run folder"));
+    // Design asks for notes in `document`, not written to `design.md` in the run folder.
+    assert!(!f.agent.calls()[0].prompt.contains("design.md"));
+    assert!(!f.agent.calls()[0]
+        .prompt
+        .contains("Keep the notes in the run folder"));
     assert!(red.approval_policy.worktree_edits);
     assert!(!f.agent.calls()[0].approval_policy.worktree_edits);
     // The work run moved past implement with the run's change.
@@ -2361,4 +2366,244 @@ fn a_failed_call_is_said_once_as_stalled_and_the_next_call_that_goes_through_ste
     design_ok(&f.agent);
     wf.devrun_drive(&id).unwrap();
     assert!(f.h.events_of("DEVRUN.RUN.STEPPED").len() > stepped);
+}
+
+#[test]
+fn large_red_node_test_output_keeps_failures_and_readable_git_clean_full_file() {
+    use tamma_providers::approvals::ReadPolicy;
+    use tamma_providers::driver::ApprovalRequest;
+    use tamma_workflows::devruns::test_report::MAX_REPORT_BYTES;
+
+    let f = fx();
+    let wf = f.open();
+
+    // Baseline: 500 passing tests in Node spec format.
+    let baseline = "✔ existing_suite (12.0ms)\nℹ tests 500\nℹ suites 1\nℹ pass 500\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 120.0\n";
+    // Red: 2 newly added failing tests appear near the TOP of >32 KB of output, followed by
+    // 500 passing tests that would completely push the failures out of a raw 8 KB tail.
+    let mut red_out =
+        String::from("HEAD_TABBY: node --test test/currency.test.js\n▶ currency formatting\n");
+    red_out.push_str(
+        "  ✖ ac1_formats_negative_eur (2.45ms)\n    AssertionError [ERR_ASSERTION]: Expected '-€12.34' but received '€-12.34'\n        at TestContext.<anonymous> (file:///repo/test/currency.test.js:42:10)\n",
+    );
+    red_out.push_str(
+        "  ✖ ac2_rejects_unknown_currency (0.91ms)\n    AssertionError [ERR_ASSERTION]: Missing expected rejection for code XYZ\n        at TestContext.<anonymous> (file:///repo/test/currency.test.js:68:10)\n",
+    );
+    red_out.push_str("✖ currency formatting (4.10ms)\n▶ existing suite\n");
+    for i in 0..500 {
+        red_out.push_str(&format!(
+            "  ✔ existing_currency_test_case_{i:04}_with_verbose_output_padding (0.31ms)\n"
+        ));
+    }
+    red_out.push_str(
+        "✔ existing suite (190.0ms)\nℹ tests 502\nℹ suites 2\nℹ pass 500\nℹ fail 2\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 195.4\n",
+    );
+    assert!(red_out.len() > 32 * 1024);
+
+    let green_out = "ℹ tests 502\nℹ suites 2\nℹ pass 502\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 180.0\n";
+    f.runner.push(0, baseline);
+    f.runner.push(1, &red_out);
+    for _ in 0..4 {
+        f.runner.push(0, green_out);
+    }
+
+    let node_red_test = "import test from 'node:test';\n\
+        test('ac1_formats_negative_eur', () => { assert.strictEqual(fmt(-12.34, 'EUR'), '-€12.34'); });\n\
+        test('ac2_rejects_unknown_currency', () => { assert.throws(() => fmt(1, 'XYZ')); });\n";
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({
+            "status": "succeeded",
+            "document": "Design: format negative EUR with leading minus and reject unknown codes.",
+            "checks": ok_checks_coding(coding::DESIGN),
+        }),
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({
+            "status": "succeeded",
+            "fail_reason": "assertion",
+            "checks": ok_checks_coding(coding::RED),
+        }),
+        &[("tests/currency.test.js", node_red_test)],
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({
+            "status": "succeeded",
+            "checks": ok_checks_coding(coding::GREEN),
+        }),
+        &[(
+            "src/currency.js",
+            "export function fmt(v, c) { return `${v} ${c}`; }\n",
+        )],
+    );
+    for stage in [coding::REFACTOR, coding::VERIFY] {
+        f.agent.on(
+            Kind::Coding,
+            stage,
+            json!({"status": "succeeded", "checks": ok_checks_coding(stage)}),
+        );
+    }
+    f.agent.on(
+        Kind::Coding,
+        coding::SELF_REVIEW,
+        json!({
+            "status": "succeeded",
+            "review_approved": true,
+            "document": "Self-review ok.",
+            "checks": ok_checks_coding(coding::SELF_REVIEW),
+        }),
+    );
+
+    let work = f.start(&wf, "Tabby currency", json!({"labels": ["tamma:feature"]}));
+    let run = run_of(&wf, "coding");
+    assert_eq!(run["status"], "completed");
+    assert_eq!(run["summary"]["tests_written"], 2);
+    assert_eq!(run["summary"]["tests_failed"], 2);
+
+    // Inspect the red test_report document stored locally.
+    let run_id = run["run_id"].as_str().unwrap();
+    let detail = get(&wf, run_id);
+    let red_doc = detail["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["kind"] == "test_report" && d["stage"] == "red")
+        .expect("red test_report document");
+    let red_step_seq = red_doc["step_seq"].as_u64().unwrap() as u32;
+    let expected_rel = format!(
+        ".run-output/{}",
+        tamma_workflows::devruns::test_report::test_output_filename(run_id, "red", red_step_seq)
+    );
+    let red_body = red_doc["body"].as_str().unwrap();
+    assert!(
+        red_body.len() <= MAX_REPORT_BYTES,
+        "red report exceeded bound: {} > {}",
+        red_body.len(),
+        MAX_REPORT_BYTES
+    );
+    assert!(red_body.contains(&expected_rel), "{red_body}");
+    assert!(red_body.contains("ac1_formats_negative_eur"), "{red_body}");
+    assert!(
+        red_body.contains("Expected '-€12.34' but received '€-12.34'"),
+        "{red_body}"
+    );
+    assert!(
+        red_body.contains("ac2_rejects_unknown_currency"),
+        "{red_body}"
+    );
+    assert!(
+        red_body.contains("Missing expected rejection for code XYZ"),
+        "{red_body}"
+    );
+    assert!(red_body.contains("HEAD_TABBY: node --test"), "{red_body}");
+    assert!(red_body.contains("ℹ fail 2"), "{red_body}");
+
+    // The green stage prompt received the bounded report with both failing test names + file path.
+    let green_call = f
+        .agent
+        .calls()
+        .into_iter()
+        .find(|c| c.stage == coding::GREEN)
+        .expect("green turn");
+    assert!(green_call.prompt.contains("ac1_formats_negative_eur"));
+    assert!(green_call.prompt.contains("ac2_rejects_unknown_currency"));
+    assert!(green_call.prompt.contains(&expected_rel));
+
+    // The full untruncated >32 KB output file exists inside the run's worktree.
+    let wt = green_call.cwd.as_deref().expect("worktree cwd");
+    let full_file = wt.join(&expected_rel);
+    assert_eq!(std::fs::read_to_string(&full_file).unwrap(), red_out);
+
+    // At dial 75, the agent is allowed to read/search/inspect the full-output file inside the
+    // worktree without hitting `governance.change` (not even when grepping for `reject`).
+    let policy_75 = ReadPolicy {
+        dial: 75,
+        ..green_call.approval_policy.clone()
+    };
+    let req = |tool: &str, input: Value| -> ApprovalRequest {
+        serde_json::from_value(json!({"request_id": "r", "tool_name": tool, "input": input}))
+            .unwrap()
+    };
+    for r in [
+        req("Read", json!({"file_path": &expected_rel})),
+        req("Read", json!({"file_path": full_file.to_string_lossy()})),
+        req(
+            "Grep",
+            json!({"pattern": "AssertionError", "path": &expected_rel}),
+        ),
+        req("Bash", json!({"command": format!("cat {expected_rel}")})),
+        req(
+            "Bash",
+            json!({"command": format!("grep -n reject {expected_rel}")}),
+        ),
+        req(
+            "Bash",
+            json!({"command": format!("head -n 40 {expected_rel}")}),
+        ),
+        req(
+            "Bash",
+            json!({"command": format!("tail -n 40 {expected_rel}")}),
+        ),
+    ] {
+        assert!(
+            policy_75.allows(Some(wt), &r),
+            "dial 75 should allow {:?}: {:?}",
+            r.tool_name,
+            r.input
+        );
+        assert!(
+            !policy_75.refused(Some(wt), &r),
+            "must not be refused as governance.change: {:?}",
+            r.input
+        );
+    }
+
+    // `.run-output` stays untracked/ignored by git and never appears in `git status` or the
+    // sealed commit diff.
+    let git = f.h.workspace.as_ref().unwrap().git();
+    let status = git
+        .cmd(wt)
+        .args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+        ])
+        .run()
+        .unwrap();
+    let status_text = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        !status_text.contains(".run-output"),
+        "git status must not list .run-output: {status_text:?}"
+    );
+    let st = wf.workflow_status(json!({"workflow_id": work})).unwrap();
+    let changed_files = st["outputs"]["implement"]["changed_files"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !changed_files
+            .iter()
+            .any(|p| p.as_str().is_some_and(|s| s.contains(".run-output"))),
+        "sealed changed_files polluted with .run-output: {changed_files:?}"
+    );
+
+    // Privacy / event contract: no raw test output, local file path, or host path leaks into
+    // emitted events.
+    assert_no_leaks(
+        &f.h,
+        &[
+            "ac1_formats_negative_eur",
+            "Expected '-€12.34'",
+            "HEAD_TABBY",
+            ".run-output",
+            &wt.display().to_string(),
+        ],
+    );
 }

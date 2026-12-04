@@ -773,9 +773,20 @@ pub fn resolve_git(env: &[(String, String)], excluded: &[PathBuf]) -> Option<Pat
     let mut found = crate::providers::resolve_executable_in_env("git", env, is_windows);
     if found.is_none() && is_windows {
         for var in ["ProgramFiles", "ProgramW6432"] {
-            if let Some((_, base)) = env.iter().find(|(k, _)| k.eq_ignore_ascii_case(var)) {
-                let candidate = PathBuf::from(base).join("Git").join("cmd").join("git.exe");
-                if candidate.is_file() {
+            // Only a local folder, checked like every tool (nobody else can change it).
+            let base = env
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(var))
+                .and_then(|(_, v)| tamma_core::tool_path::local_folder(v));
+            if let Some(base) = base {
+                let candidate = base.join("Git").join("cmd").join("git.exe");
+                let excluded = tamma_core::tool_path::excluded_roots();
+                if candidate.is_file()
+                    && candidate
+                        .parent()
+                        .is_some_and(|d| tamma_core::tool_path::usable_entry(d, &excluded))
+                    && tamma_core::tool_path::usable_program(&candidate)
+                {
                     found = Some(candidate);
                     break;
                 }
@@ -783,7 +794,7 @@ pub fn resolve_git(env: &[(String, String)], excluded: &[PathBuf]) -> Option<Pat
         }
     }
     found.filter(|git| {
-        git.is_absolute()
+        tamma_core::tool_path::is_local_absolute(git)
             && !crate::providers::is_windows_batch_shim(git)
             && !tamma_core::tool_path::inside_any(git, excluded)
     })
@@ -873,6 +884,8 @@ fn git_command(git: &Path, env: &[(String, String)], args: &[String]) -> Command
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(crate::providers::WINDOWS_CREATE_NO_WINDOW);
+        // Programs git starts by name are never taken from the working folder.
+        cmd.env(tamma_core::tool_path::NO_CWD_EXE_SEARCH, "1");
     }
     cmd
 }

@@ -136,6 +136,17 @@ export class DemoTransport implements Transport {
     switch (command) {
       case "gh_cli_status":
         return { available: false, loggedIn: false, login: null, host: "github.com" };
+      case "detect_system_tools": {
+        const req = (args as CommandArgs<"detect_system_tools"> | undefined)?.tools;
+        const ids = req && req.length > 0 ? req : ["git", "node", "npm", "gh"];
+        return ids.map((id) => ({
+          id,
+          binaryName: id === "python" ? "python3" : id,
+          installed: true,
+          binaryPath: `/usr/bin/${id === "python" ? "python3" : id}`,
+          checkedAtMs: Date.now(),
+        }));
+      }
       case "cli_install_status":
         return {
           platform: "macos",

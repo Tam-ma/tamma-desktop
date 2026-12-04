@@ -21,6 +21,8 @@ pub enum BackendKind {
     Seatbelt,
     /// Linux bubblewrap with Landlock and seccomp.
     LinuxBwrap,
+    /// Linux Landlock and seccomp without bubblewrap (no user namespaces).
+    LinuxLandlock,
     /// Windows restricted token or AppContainer.
     Windows,
 }
@@ -30,6 +32,7 @@ impl BackendKind {
         match self {
             BackendKind::Seatbelt => "seatbelt",
             BackendKind::LinuxBwrap => "linux_bwrap",
+            BackendKind::LinuxLandlock => "linux_landlock",
             BackendKind::Windows => "windows",
         }
     }
@@ -154,16 +157,40 @@ pub trait Backend: Send + Sync + fmt::Debug {
     /// backend that needs a variable inside passes it as an argument (`bwrap --setenv`).
     /// stdout must reach the caller unchanged: the probe's report is its first line.
     fn wrap(&self, policy: &Policy, probe: ProbeLaunch) -> Result<Command, Unavailable>;
+
+    /// Removes what the backend set up for `policy`'s run, once its commands have ended. The
+    /// self-test calls it for its own throwaway run. Default: nothing to remove.
+    fn release(&self, _policy: &Policy) {}
 }
 
-/// The backend for this OS, or why there is none.
+/// The backend for this OS, or why there is none. On Linux this is the best level; see
+/// [`platform_backends`] for the fallbacks.
 pub fn platform_backend() -> Result<std::sync::Arc<dyn Backend>, Unavailable> {
+    platform_backends()
+        .into_iter()
+        .next()
+        .ok_or(Unavailable::UnsupportedOs)
+}
+
+/// This OS's backends, best first. `Sandbox::start` keeps the first that passes the
+/// self-test (Linux: bwrap, then Landlock and seccomp alone).
+pub fn platform_backends() -> Vec<std::sync::Arc<dyn Backend>> {
     #[cfg(target_os = "macos")]
     {
-        Ok(std::sync::Arc::new(crate::macos::Seatbelt::system()))
+        vec![std::sync::Arc::new(crate::macos::Seatbelt::system())]
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     {
-        Err(Unavailable::UnsupportedOs)
+        vec![std::sync::Arc::new(crate::windows::AppContainer::new(
+            crate::windows::ProfileMode::Registered,
+        ))]
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::LinuxBwrap::candidates()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        Vec::new()
     }
 }
