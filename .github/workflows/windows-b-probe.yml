@@ -1,0 +1,36 @@
+# Temporary probe for the Windows category-B fixes. Lives only on t3/windows-b-probe.
+name: Windows B probe
+on:
+  push:
+    branches: [t3/windows-b-probe]
+permissions:
+  contents: read
+concurrency:
+  group: windows-b-probe
+  cancel-in-progress: true
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run node and python from per-user folders
+        shell: pwsh
+        run: |
+          foreach ($tool in 'node', 'python') {
+            $from = Split-Path (Get-Command $tool).Source
+            if ($from -like "$env:USERPROFILE*") { continue }
+            $to = Join-Path $env:LOCALAPPDATA "Tamma CI\$tool"
+            Copy-Item $from $to -Recurse
+            $to >> $env:GITHUB_PATH
+          }
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Test
+        run: cargo nextest run --locked -p tamma-decide -p tamma-providers -p tamma-workflows --profile ci --no-fail-fast
