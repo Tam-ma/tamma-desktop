@@ -1557,7 +1557,7 @@ async fn paid_without_test_command(
     .await
     .unwrap();
     rank_an_account(&mut c).await;
-    (mock, d, c, std::fs::canonicalize(ws).unwrap())
+    (mock, d, c, tamma_core::paths::canonicalize(ws).unwrap())
 }
 
 fn with(mut params: Value, key: &str, value: Value) -> Value {
