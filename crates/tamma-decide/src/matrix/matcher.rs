@@ -3881,7 +3881,10 @@ fn strip_process_substitutions(segment: &str) -> String {
         let b = bytes[i];
         if let Some(q) = quote {
             if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
-                out.push_str(&segment[i..i + 2]);
+                // Byte by byte, like every other byte here: `\` may come before a letter
+                // outside ASCII.
+                out.push(b as char);
+                out.push(bytes[i + 1] as char);
                 i += 2;
                 continue;
             }
@@ -3906,7 +3909,8 @@ fn strip_process_substitutions(segment: &str) -> String {
             continue;
         }
         if b == b'\\' && i + 1 < bytes.len() {
-            out.push_str(&segment[i..i + 2]);
+            out.push(b as char);
+            out.push(bytes[i + 1] as char);
             i += 2;
             continue;
         }
@@ -4447,8 +4451,9 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
             i += 2;
             continue;
         }
-        // Check unquoted redirection operators (longest match first).
-        let rest = &segment[i..];
+        // Check unquoted redirection operators (longest match first). Inside a letter outside
+        // ASCII (after `\` took one byte of it) no operator can start.
+        let rest = segment.get(i..).unwrap_or("");
         if let Some(op) = match_redirect_op(rest, !has_token) {
             flush(
                 &mut out,
@@ -17708,5 +17713,80 @@ mod tests {
             !serialized.contains(canary),
             "R3 fallback log must never contain concrete text: {serialized}"
         );
+    }
+
+    /// Git for Windows reads a drive or a backslash as a folder, not a host. The rule runs
+    /// only on Windows; the string test runs everywhere.
+    #[test]
+    fn windows_drive_and_backslash_remotes_are_folders() {
+        for r in [
+            r"C:\other\repo",
+            "C:/other/repo",
+            "c:repo",
+            r"\\host\share\repo",
+            r"..\other",
+            r"url.C:\x",
+        ] {
+            assert!(windows_local_remote(r), "{r}");
+        }
+        for r in [
+            "origin",
+            "https://github.com/acme/b.git",
+            "git@github.com:acme/b.git",
+            "host:repo",
+            r"https://host/a\b",
+        ] {
+            assert!(!windows_local_remote(r), "{r}");
+        }
+    }
+
+    #[test]
+    fn an_escaped_letter_outside_ascii_is_one_letter() {
+        for seg in [r"cat \é", r"cat \\é", "cat \\\u{1F600}x", r"cat a\é\"] {
+            let toks = split_tokens_with_redirects(seg);
+            assert!(toks.len() >= 2, "{seg}: {}", toks.len());
+        }
+        for seg in [r"cat \é <(x) > o", "cat \"\\é\" <(x)", r"cat \é"] {
+            let _ = strip_process_substitutions(seg);
+        }
+        let toks = split_tokens_with_redirects(r"cat \é > out");
+        assert_eq!(toks.last().map(|t| t.text.as_str()), Some("out"));
+    }
+
+    /// A `\` before a letter outside ASCII never splits that letter, in any shell shape, as
+    /// written or in Windows' literal reading.
+    #[test]
+    fn escapes_before_letters_outside_ascii_never_crash_the_classifier() {
+        let ctx = MatchContext::for_run("/workspace/worktrees/run-1")
+            .with_cwd("/workspace/worktrees/run-1");
+        let words = ["\\é", "\\\u{1F600}", "a\\Ã\\b", "\\\\é"];
+        let shapes = [
+            "cat {}",
+            "cat \"{}\"",
+            "cat $\"{}\"",
+            "cat $'{}'",
+            "echo x > {}",
+            "cat <(cat {}) > out",
+            "f() {{ cat {}; }}; f",
+            "cat {} | grep x",
+            "x=$(cat {}) && echo $x",
+        ];
+        for word in words {
+            for shape in shapes {
+                let cmd = shape.replace("{}", word);
+                for c in std::iter::once(cmd.clone())
+                    .chain(tamma_core::win_path::literal_backslash_reading(&cmd))
+                {
+                    let call = ToolCall::Bash { command: c };
+                    let _ = classify_call_with_map(
+                        shipped_matrix(),
+                        &ctx,
+                        &call,
+                        CommandMap::builtin_ref(),
+                        &ShippedLevels,
+                    );
+                }
+            }
+        }
     }
 }
