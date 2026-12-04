@@ -593,6 +593,64 @@ fn demote_repeats(review: &mut Value, ids: &[String]) -> HashSet<String> {
     demoted
 }
 
+/// The accounts and models of a team: the author of `document_id` and each reviewer of
+/// it in this run (the last turn of each).
+struct TeamRoutes {
+    author: Option<tamma_providers::hub::ModelPin>,
+    reviewers: HashMap<usize, tamma_providers::hub::ModelPin>,
+}
+
+fn route_of(output: &Value) -> Option<tamma_providers::hub::ModelPin> {
+    let instance_id = output["provider_instance_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())?;
+    Some(tamma_providers::hub::ModelPin {
+        instance_id: instance_id.to_owned(),
+        model: output["model"].as_str().unwrap_or_default().to_owned(),
+    })
+}
+
+fn team_routes(conn: &Connection, run: &Run, document_id: &str) -> Result<TeamRoutes> {
+    let author = conn
+        .query_row(
+            "SELECT output FROM lifecycle_ops
+             WHERE run_id = ?1 AND kind = 'produce' AND status = 'done' AND document_id = ?2
+             ORDER BY rowid DESC LIMIT 1",
+            params![run.run_id, document_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|o| serde_json::from_str::<Value>(&o).ok())
+        .and_then(|o| route_of(&o));
+    // Review turns are `<run>:review:r<round>:<document>:<index>`, a repair adds `:repeat`.
+    let prefix = format!("{}:review:", run.run_id);
+    let mut stmt = conn.prepare(
+        "SELECT op_id, output FROM lifecycle_ops
+         WHERE run_id = ?1 AND kind = 'review' AND status = 'done'
+           AND json_extract(output, '$.body.subject.id') = ?2
+         ORDER BY rowid",
+    )?;
+    let rows = stmt.query_map(params![run.run_id, document_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let mut reviewers = HashMap::new();
+    for row in rows {
+        let (op_id, output) = row?;
+        let index = op_id
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(":repeat").or(Some(rest)))
+            .and_then(|rest| rest.rsplit(':').next())
+            .and_then(|i| i.parse::<usize>().ok());
+        let route = serde_json::from_str::<Value>(&output)
+            .ok()
+            .and_then(|o| route_of(&o));
+        if let (Some(index), Some(route)) = (index, route) {
+            reviewers.insert(index + 1, route);
+        }
+    }
+    Ok(TeamRoutes { author, reviewers })
+}
+
 /// Each earlier review of the document's lineage, oldest first: its verdict and open
 /// blocking and major issues as `{id, severity, category}`, and how many of the previous
 /// review's open issues it no longer lists.
@@ -2006,11 +2064,20 @@ impl Workflows {
             ))
         })?;
         let options = settle::options(&review, run.context.settle_rounds);
+        let mut team: Option<(Vec<settle::Vote>, bool)> = None;
         let (answer, by) = match spec.settle {
             Some(Settle::Orchestrator) if options.any() => (
-                self.settle_turn(ctx, spec, &run, &doc, &review, &history, options)?,
+                self.settle_turn(
+                    ctx, spec, &run, &doc, &review, &history, options, None, None,
+                )?,
                 "orchestrator",
             ),
+            Some(Settle::Team) if options.any() => {
+                let (answer, votes, quorum) =
+                    self.settle_team(ctx, spec, &run, &doc, &review, &history, options)?;
+                team = Some((votes, quorum));
+                (answer, "team")
+            }
             Some(_) => (
                 settle::Answer::person(
                     false,
@@ -2031,12 +2098,7 @@ impl Workflows {
         let open = settle::open_issues(&review);
         let now = self.now();
         self.tx(|tx| {
-            emit_doc(
-                tx,
-                settle::EVENT,
-                &doc.envelope,
-                doc.state,
-                json!({
+            let mut record = json!({
                     "stage_id": spec.stage_id,
                     "review_id": review_id,
                     "round": run.round,
@@ -2052,8 +2114,12 @@ impl Workflows {
                     "open_count": open.len(),
                     "protected_count": open.iter().filter(|i| settle::protected(i)).count(),
                     "open_issues": settle::issue_refs(&open),
-                }),
-            )?;
+            });
+            if let Some((votes, quorum)) = &team {
+                record["votes"] = votes.iter().map(settle::Vote::record).collect();
+                record["quorum"] = json!(quorum);
+            }
+            emit_doc(tx, settle::EVENT, &doc.envelope, doc.state, record)?;
             run.context.settled = Some(json!({
                 "round": run.round,
                 "decision": answer.choice.as_str(),
@@ -2108,8 +2174,9 @@ impl Workflows {
         Ok(None)
     }
 
-    /// The Orchestrator's settle turn, journaled like every model turn: a committed answer
-    /// is never asked again. A failed turn is the person's.
+    /// The Orchestrator's settle turn (`member` `None`) or one team member's vote, on the
+    /// member's own account and model (`pin`). Journaled like every model turn: a committed
+    /// answer is never asked again. A failed turn is the person's.
     #[allow(clippy::too_many_arguments)]
     fn settle_turn(
         &self,
@@ -2120,8 +2187,13 @@ impl Workflows {
         review: &Value,
         history: &[Value],
         options: settle::Options,
+        member: Option<&str>,
+        pin: Option<tamma_providers::hub::ModelPin>,
     ) -> Result<settle::Answer> {
-        let op_id = format!("{}:settle:r{}", run.run_id, run.round);
+        let op_id = match member {
+            None => format!("{}:settle:r{}", run.run_id, run.round),
+            Some(m) => format!("{}:settle:r{}:{m}", run.run_id, run.round),
+        };
         if let Some(out) = self.read(|c| op_output(c, &op_id))? {
             return Ok(settle::read(
                 out["text"].as_str().unwrap_or_default(),
@@ -2135,6 +2207,7 @@ impl Workflows {
         }
         let open = settle::open_issues(review);
         let prompt = settle::prompt(
+            member,
             spec.document_type.name(),
             &request,
             &doc.envelope.body,
@@ -2153,9 +2226,12 @@ impl Workflows {
             prompt,
             allowed_tools: Some(Vec::new()),
             // Its own turn key: the project's chat key may hold an Orchestrator turn.
-            workflow_id: Some(format!("{}:settle", ctx.workflow_id)),
+            workflow_id: Some(match member {
+                None => format!("{}:settle", ctx.workflow_id),
+                Some(m) => format!("{}:settle:{m}", ctx.workflow_id),
+            }),
             run_id: Some(ctx.workflow_id.clone()),
-            model: None,
+            model: pin,
             options: None,
         });
         let Ok(reply) = reply else {
@@ -2176,6 +2252,64 @@ impl Workflows {
             Ok(())
         })?;
         Ok(settle::read(&reply.text, options))
+    }
+
+    /// The team's settle: the Orchestrator, the author and each reviewer vote, each on its
+    /// own route; [`settle::tally`] decides. A member whose route is not known has no vote,
+    /// so there is no quorum and the person decides.
+    #[allow(clippy::too_many_arguments)]
+    fn settle_team(
+        &self,
+        ctx: &StageCtx,
+        spec: &StageSpec,
+        run: &Run,
+        doc: &StoredDocument,
+        review: &Value,
+        history: &[Value],
+        options: settle::Options,
+    ) -> Result<(settle::Answer, Vec<settle::Vote>, bool)> {
+        let routes = self.read(|c| team_routes(c, run, &doc.envelope.document_id))?;
+        let mut members: Vec<(String, Option<Option<tamma_providers::hub::ModelPin>>)> =
+            vec![("orchestrator".into(), Some(None))];
+        members.push((spec.role.clone(), routes.author.map(Some)));
+        for i in 0..spec.reviewers.max(1) as usize {
+            members.push((
+                format!("reviewer-{}", i + 1),
+                routes.reviewers.get(&(i + 1)).cloned().map(Some),
+            ));
+        }
+        let mut votes = Vec::new();
+        for (member, route) in members {
+            let answer = match route {
+                Some(pin) => self.settle_turn(
+                    ctx,
+                    spec,
+                    run,
+                    doc,
+                    review,
+                    history,
+                    options,
+                    Some(&member),
+                    pin,
+                )?,
+                None => settle::Answer::person(true, "No route is known for this member."),
+            };
+            votes.push(settle::Vote { member, answer });
+        }
+        let (choice, quorum) = settle::tally(&votes, options);
+        let reason = votes
+            .iter()
+            .map(|v| format!("{}: {}", v.member, v.answer.reason))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let answer = settle::Answer {
+            choice,
+            reason,
+            accept_refused: votes.iter().any(|v| v.answer.accept_refused),
+            invalid: !quorum,
+            objections: Vec::new(),
+        };
+        Ok((answer, votes, quorum))
     }
 
     /// Opens the mandatory acceptance gate (always — even at dial 100), then lets the resident

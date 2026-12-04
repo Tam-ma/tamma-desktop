@@ -1206,3 +1206,171 @@ fn every_stage_with_a_review_cap_declares_its_settler() {
     }
     assert!(capped > 0, "the catalog has reviewed stages");
 }
+
+// --- Team settle: the coding run's plan stage is settled by its team -------------------------
+
+/// A coding run (its plan stage declares the team) in a fresh Git repository.
+fn start_coding_run(h: &Harness, repo: &std::path::Path) -> (tamma_workflows::Workflows, String) {
+    let wf = h.open();
+    let s = wf
+        .workflow_start(
+            json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-1", "project_id": "proj",
+                   "repo_path": repo.to_string_lossy(), "test_command": ["cargo", "test"],
+                   "input": {"original_request": REQUEST}}),
+            "local:test",
+        )
+        .unwrap();
+    let id = s["workflow_id"].as_str().unwrap().to_owned();
+    (wf, id)
+}
+
+fn vote_reply(h: &Harness, vote: &str, reason: &str, objections: &[&str]) {
+    h.chat.push(tamma_workflows::ports::ChatReply {
+        text: json!({"vote": vote, "reason": reason, "objections": objections}).to_string(),
+        tool_calls: Vec::new(),
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 8,
+    });
+}
+
+fn documentation_rounds() -> Vec<Vec<Value>> {
+    (0..3)
+        .map(|n| {
+            vec![issue_of(
+                &format!("DOCS_{n}"),
+                "major",
+                "documentation",
+                "The spec page is not updated.",
+            )]
+        })
+        .collect()
+}
+
+/// Every member votes accept with no objection: the plan is accepted. Each member votes on
+/// its own turn key, the author and the reviewer on their own account and model.
+#[test]
+fn the_team_accepts_only_when_every_member_does() {
+    let (h, repo) = Harness::new().with_git();
+    push_reviews(&h, documentation_rounds());
+    for _ in 0..3 {
+        vote_reply(&h, "accept", "Only documentation follow-ups remain.", &[]);
+    }
+    let (_wf, _id) = start_coding_run(&h, &repo);
+    let e = &settled(&h)[0];
+    assert_eq!(
+        (&e["decision"], &e["mode"], &e["by"], &e["quorum"]),
+        (
+            &json!("accept"),
+            &json!("team"),
+            &json!("team"),
+            &json!(true)
+        )
+    );
+    let members: Vec<&str> = e["votes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["member"].as_str().unwrap())
+        .collect();
+    assert_eq!(members, ["orchestrator", "planner", "reviewer-1"]);
+    assert!(
+        !e.to_string().contains("follow-ups remain"),
+        "no reasons in the event"
+    );
+    let turns = settle_turns_of(&h);
+    assert_eq!(turns.len(), 3);
+    assert!(
+        turns[0].model.is_none(),
+        "the Orchestrator follows its own routing"
+    );
+    for t in &turns[1..] {
+        let pin = t.model.as_ref().expect("a member votes on its own route");
+        assert_eq!(
+            (pin.instance_id.as_str(), pin.model.as_str()),
+            ("scripted", "scripted-model")
+        );
+        assert!(t.prompt.contains("of this run's team"), "{}", t.prompt);
+    }
+    assert_eq!(calls_of(&h, K::Plan).len(), 3, "no extra revision");
+    assert!(
+        !calls_of(&h, K::TestSpec).is_empty(),
+        "the run went on past the plan"
+    );
+}
+
+/// One objection blocks accept: the plan gets the extra revision.
+#[test]
+fn one_objection_sends_the_plan_back_for_the_extra_round() {
+    let (h, repo) = Harness::new().with_git();
+    push_reviews(&h, documentation_rounds());
+    h.agent.push(K::Review, review("approve", vec![]));
+    vote_reply(&h, "accept", "Fine.", &[]);
+    vote_reply(&h, "accept", "Fine.", &[]);
+    vote_reply(&h, "accept", "The spec page matters here.", &["DOCS_2"]);
+    let (_wf, _id) = start_coding_run(&h, &repo);
+    let e = &settled(&h)[0];
+    assert_eq!(e["decision"], "revise");
+    assert_eq!(e["votes"][2]["objections"], json!(["DOCS_2"]));
+    assert_eq!(calls_of(&h, K::Plan).len(), 4, "the extra revision");
+}
+
+/// A vote for the person, or a missing vote, goes to the person; so does a unanimous accept
+/// while a correctness major is open.
+#[test]
+fn the_team_fails_closed_to_the_person() {
+    // One member asks for the person.
+    let (h, repo) = Harness::new().with_git();
+    push_reviews(&h, documentation_rounds());
+    vote_reply(&h, "accept", "Fine.", &[]);
+    vote_reply(&h, "person", "The person should weigh the docs.", &[]);
+    vote_reply(&h, "revise", "One more.", &[]);
+    let (wf, id) = start_coding_run(&h, &repo);
+    let task = pending_task(&wf, &id);
+    assert_eq!(task["reason"], "RoundsExhausted");
+    assert!(task["summary"]
+        .as_str()
+        .unwrap()
+        .contains("planner: The person should weigh"));
+    assert_eq!(settled(&h)[0]["quorum"], true);
+
+    // The reviewer's vote is unreadable: no quorum.
+    let (h, repo) = Harness::new().with_git();
+    push_reviews(&h, documentation_rounds());
+    vote_reply(&h, "accept", "Fine.", &[]);
+    vote_reply(&h, "accept", "Fine.", &[]);
+    let (wf, id) = start_coding_run(&h, &repo);
+    assert_eq!(pending_task(&wf, &id)["reason"], "RoundsExhausted");
+    let e = &settled(&h)[0];
+    assert_eq!(
+        (&e["decision"], &e["quorum"]),
+        (&json!("person"), &json!(false))
+    );
+    assert_eq!(e["votes"][2]["invalid"], true);
+
+    // Correctness majors open: a unanimous accept is refused.
+    let (h, repo) = Harness::new().with_git();
+    push_reviews(&h, roombook_rounds());
+    for _ in 0..3 {
+        vote_reply(&h, "accept", "Good enough.", &[]);
+    }
+    let (wf, id) = start_coding_run(&h, &repo);
+    assert_eq!(pending_task(&wf, &id)["reason"], "RoundsExhausted");
+    let e = &settled(&h)[0];
+    assert_eq!(
+        (&e["decision"], &e["accept_refused"], &e["accept_allowed"]),
+        (&json!("person"), &json!(true), &json!(false))
+    );
+}
+
+/// The settle turns of a team (one turn key per member).
+fn settle_turns_of(h: &Harness) -> Vec<tamma_workflows::ports::ChatRequest> {
+    h.chat
+        .calls()
+        .into_iter()
+        .filter(|c| {
+            c.workflow_id
+                .as_deref()
+                .is_some_and(|w| w.contains(":settle"))
+        })
+        .collect()
+}

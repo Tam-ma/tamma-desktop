@@ -364,17 +364,14 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
         &["research"],
         0,
     );
-    let plan = settled(
-        lc(
-            "plan",
-            K::Plan,
-            "planner",
-            "plan-work",
-            "Plan the change as ordered, testable tasks.",
-            &["research", "ambiguity"],
-            1,
-        ),
-        Settle::Orchestrator,
+    let plan = lc(
+        "plan",
+        K::Plan,
+        "planner",
+        "plan-work",
+        "Plan the change as ordered, testable tasks.",
+        &["research", "ambiguity"],
+        1,
     );
     let test_spec = lc(
         "test_spec",
@@ -406,7 +403,8 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             stages: vec![
                 research.clone(),
                 ambiguity.clone(),
-                plan.clone(),
+                // A plan that code is built from: the run's team settles it.
+                settled(plan.clone(), Settle::Team),
                 test_spec,
                 StageDef::Implement { stage_id: "implement".into(), plan_stage: "plan".into(), test_spec_stage: "test_spec".into() },
                 StageDef::VisualVerify {
@@ -428,7 +426,8 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             version: 1,
             title: "Research and plan".into(),
             description: "Research → ambiguity → reviewed plan (read-only).".into(),
-            stages: vec![research, ambiguity, plan],
+            // A read-only plan: the Orchestrator settles it.
+            stages: vec![research, ambiguity, settled(plan, Settle::Orchestrator)],
             deliverable_stage: Some("plan".into()),
         },
         WorkflowDefinition {
