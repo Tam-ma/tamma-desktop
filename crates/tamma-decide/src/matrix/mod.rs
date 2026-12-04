@@ -808,7 +808,7 @@ mod tests {
         assert_eq!(m.dial.max, 100);
         assert_eq!(m.dial.default, 75);
         assert_eq!(m.dial.never, 101);
-        assert_eq!(m.actions.len(), 272);
+        assert_eq!(m.actions.len(), 279);
         assert_eq!(m.plumbing.len(), 6);
         assert_eq!(m.facts.len(), 35);
 

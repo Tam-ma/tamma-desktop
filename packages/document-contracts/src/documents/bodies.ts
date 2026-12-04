@@ -231,6 +231,7 @@ export const ReviewBody = z
           category: z.enum([
             "correctness",
             "security",
+            "safety",
             "performance",
             "maintainability",
             "style",

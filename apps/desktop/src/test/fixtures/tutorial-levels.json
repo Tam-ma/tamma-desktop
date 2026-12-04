@@ -325,6 +325,12 @@
       "locked": false
     },
     {
+      "about": "Give a reviewed document one more revision round after its review rounds ran out.",
+      "id": "review.settle.revise",
+      "level": 30,
+      "locked": false
+    },
+    {
       "about": "Start a sub-agent or a review panel.",
       "id": "agent.delegate",
       "level": 35,
@@ -589,6 +595,12 @@
       "locked": false
     },
     {
+      "about": "Accept a document whose review rounds ran out when only minor or nit issues are open.",
+      "id": "review.settle.accept_minor",
+      "level": 45,
+      "locked": false
+    },
+    {
       "about": "Plan and write CI/CD pipeline changes. The file edits are `fs.write.ci`.",
       "id": "agent.configure_cicd",
       "level": 50,
@@ -627,6 +639,12 @@
     {
       "about": "The orchestrator changes approach inside the agreed scope.",
       "id": "orc.unblock.replan",
+      "level": 50,
+      "locked": false
+    },
+    {
+      "about": "Accept a code diff whose review rounds ran out when only minor or nit issues are open.",
+      "id": "review.settle.diff.accept_minor",
       "level": 50,
       "locked": false
     },
@@ -811,6 +829,12 @@
       "locked": false
     },
     {
+      "about": "Accept a document whose review rounds ran out while blocking or major issues are open, none of them security, safety or correctness.",
+      "id": "review.settle.accept_major",
+      "level": 60,
+      "locked": false
+    },
+    {
       "about": "Upgrade a dependency by a major version, or change framework.",
       "id": "deps.upgrade.major",
       "level": 65,
@@ -945,6 +969,12 @@
     {
       "about": "The orchestrator chooses between valid options on the user's behalf.",
       "id": "orc.answer.preference",
+      "level": 70,
+      "locked": false
+    },
+    {
+      "about": "Accept a code diff whose review rounds ran out while blocking or major issues are open, none of them security, safety or correctness.",
+      "id": "review.settle.diff.accept_major",
       "level": 70,
       "locked": false
     },
@@ -1279,6 +1309,12 @@
       "locked": false
     },
     {
+      "about": "Accept a document whose review rounds ran out while a security, safety or correctness issue (or one of unknown category) is open.",
+      "id": "review.settle.accept_protected",
+      "level": 90,
+      "locked": false
+    },
+    {
       "about": "Change, skip-mark or delete an existing test or check so the run gets through.",
       "id": "checks.weaken",
       "level": 95,
@@ -1353,6 +1389,12 @@
     {
       "about": "An agent messages a Tamma on another computer.",
       "id": "peer.message.remote",
+      "level": 95,
+      "locked": false
+    },
+    {
+      "about": "Accept a code diff whose review rounds ran out while a security, safety or correctness issue (or one of unknown category) is open.",
+      "id": "review.settle.diff.accept_protected",
       "level": 95,
       "locked": false
     },

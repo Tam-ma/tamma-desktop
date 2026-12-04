@@ -1144,6 +1144,15 @@ when     = { "request.body" = "none" }
 traits   = { group = "code-read", scope = "public", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only", "network"] }
 
 [[action]]
+id       = "review.settle.revise"
+level    = 30
+about    = "Give a reviewed document one more revision round after its review rounds ran out."
+examples = ["the team settles the plan review: one more revision"]
+match    = ["stage(settle.revise)"]
+traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "nobody", cost = "low", flags = ["mutating"] }
+note     = "New. At most one extra round per review budget; it only spends one more model round on the run's own document."
+
+[[action]]
 id       = "agent.delegate"
 level    = 35
 about    = "Start a sub-agent or a review panel."
@@ -1576,6 +1585,15 @@ command_map = true
 traits   = { group = "command-execution", scope = "run", undo = "easy", affects = "nobody", cost = "medium", flags = ["command"] }
 
 [[action]]
+id       = "review.settle.accept_minor"
+level    = 45
+about    = "Accept a document whose review rounds ran out when only minor or nit issues are open."
+examples = ["the team settles the plan review: accept with minor follow-ups"]
+match    = ["stage(settle.accept-minor)"]
+traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "team", cost = "none", flags = ["mutating"] }
+note     = "New. The same level as accepting a plan (doc.accept.plan): nothing the reviewer blocks on is left."
+
+[[action]]
 id       = "agent.configure_cicd"
 level    = 50
 about    = "Plan and write CI/CD pipeline changes. The file edits are `fs.write.ci`."
@@ -1644,6 +1662,15 @@ match    = []
 judged   = true                 # picked by the engine or orchestrator from context, or a tool fallback
 traits   = { group = "planning-and-analysis", scope = "tamma", undo = "easy", affects = "nobody", cost = "low", flags = ["mutating"] }
 note     = "Orchestrator judgement."
+
+[[action]]
+id       = "review.settle.diff.accept_minor"
+level    = 50
+about    = "Accept a code diff whose review rounds ran out when only minor or nit issues are open."
+examples = ["the team settles the diff review: accept with minor follow-ups"]
+match    = ["stage(settle.diff.accept-minor)"]
+traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "team", cost = "none", flags = ["mutating"] }
+note     = "New. Above plan settle accept_minor (45) because an accepted diff advances toward push, PR and merge."
 
 [[action]]
 id       = "tracker.issue.rank"
@@ -1953,6 +1980,15 @@ traits   = { group = "issue-tracking", scope = "team", undo = "easy", affects = 
 aliases  = ["effect:tracker.project.update"]
 
 [[action]]
+id       = "review.settle.accept_major"
+level    = 60
+about    = "Accept a document whose review rounds ran out while blocking or major issues are open, none of them security, safety or correctness."
+examples = ["the team settles the plan review: accept with test and documentation follow-ups"]
+match    = ["stage(settle.accept-major)"]
+traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "team", cost = "none", flags = ["mutating"] }
+note     = "New. Above plain acceptance because the reviewer still objects; the open issues stay as follow-ups."
+
+[[action]]
 id       = "deps.upgrade.major"
 level    = 65
 about    = "Upgrade a dependency by a major version, or change framework."
@@ -2200,6 +2236,15 @@ match    = []
 judged   = true                 # picked by the engine or orchestrator from context, or a tool fallback
 traits   = { group = "planning-and-analysis", scope = "tamma", undo = "hard", affects = "user", cost = "none", flags = ["mutating"] }
 note     = "Orchestrator judgement."
+
+[[action]]
+id       = "review.settle.diff.accept_major"
+level    = 70
+about    = "Accept a code diff whose review rounds ran out while blocking or major issues are open, none of them security, safety or correctness."
+examples = ["the team settles the diff review: accept with test and documentation follow-ups"]
+match    = ["stage(settle.diff.accept-major)"]
+traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "team", cost = "none", flags = ["mutating"] }
+note     = "New. Above plan settle accept_major (60), git.push (60) and forge.pr.create (65) because unfixed major findings move toward delivery."
 
 [[action]]
 id       = "tracker.iteration.apply_plan"
@@ -2797,6 +2842,15 @@ aliases  = ["effect:tracker.project.delete"]
 renamed_from = "tracker.delete"       # id in the v1 proposal
 
 [[action]]
+id       = "review.settle.accept_protected"
+level    = 90
+about    = "Accept a document whose review rounds ran out while a security, safety or correctness issue (or one of unknown category) is open."
+examples = ["the team settles the plan review: accept with a correctness issue open"]
+match    = ["stage(settle.accept-protected)"]
+traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "team", cost = "none", flags = ["mutating"] }
+note     = "New. Work would be built on a known defect; asks at the default dial (75)."
+
+[[action]]
 id       = "checks.weaken"
 level    = 95
 about    = "Change, skip-mark or delete an existing test or check so the run gets through."
@@ -2964,6 +3018,15 @@ when     = { "target.computer" = "other" }
 traits   = { group = "external-comms", scope = "public", undo = "none", affects = "user", cost = "none", flags = ["mutating", "network"] }
 carved_from = ["agent-action:peer.message"]
 note     = "Always-ask in code today. Moved: it is a message that cannot be unsent, like `message.send.outside`."
+
+[[action]]
+id       = "review.settle.diff.accept_protected"
+level    = 95
+about    = "Accept a code diff whose review rounds ran out while a security, safety or correctness issue (or one of unknown category) is open."
+examples = ["the team settles the diff review: accept with a correctness issue open"]
+match    = ["stage(settle.diff.accept-protected)"]
+traits   = { group = "review-and-acceptance", scope = "tamma", undo = "hard", affects = "team", cost = "none", flags = ["mutating"] }
+note     = "New. Above plan settle accept_protected (90) and aligned with forge.pr.merge.default (95): ships a known defect toward delivery; asks below 95."
 
 [[action]]
 id       = "shell.run.elevated"

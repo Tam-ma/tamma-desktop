@@ -1033,6 +1033,7 @@ impl tamma_workflows::ports::ChatModel for CompletionReview {
         }
         let tasks = vec![true; ev["plan_tasks"].as_array().map_or(0, Vec::len)];
         Ok(tamma_workflows::ports::ChatReply {
+            model: None,
             text: json!({"landing_goal": "local_merge", "sources": groups, "tasks": tasks})
                 .to_string(),
             tool_calls: vec![],
