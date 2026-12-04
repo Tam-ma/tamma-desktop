@@ -937,6 +937,228 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
     out
 }
 
+/// Canonicalizes the longest existing ancestor of `path` and re-appends the remaining suffix,
+/// so non-existent paths under platform symlinks/mounts (e.g. macOS `/var -> /private/var` or
+/// `/home -> /System/Volumes/Data/home`) compare consistently with `walk_kernel_path`.
+fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
+    let norm = normalize_lexical_path(path);
+    if let Ok(canon) = std::fs::canonicalize(&norm) {
+        return canon;
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = norm.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut canon) = std::fs::canonicalize(parent) {
+            for seg in tail.into_iter().rev() {
+                canon.push(seg);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    norm
+}
+
+/// Validates that `candidate` has a plain normal-component relative path under `state_root`
+/// matching `predicate`, contains no `..` components, has no symlinks on any component strictly
+/// below `state_root`, and (when present on disk) canonicalizes directly to the expected path
+/// under `canonical(state_root)` without symlink aliasing.
+fn is_strict_managed_subdir_under_state_root(
+    candidate: &Path,
+    state_root: &Path,
+    predicate: impl FnOnce(&[&std::ffi::OsStr]) -> bool,
+) -> bool {
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+    let norm_sr = normalize_lexical_path(state_root);
+    let canon_sr = canonicalize_existing_prefix(state_root);
+    let norm_cand = normalize_lexical_path(candidate);
+    let Some(rel) = norm_cand
+        .strip_prefix(&norm_sr)
+        .ok()
+        .or_else(|| norm_cand.strip_prefix(&canon_sr).ok())
+    else {
+        return false;
+    };
+    let mut segs: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(s) if !s.is_empty() => segs.push(s),
+            _ => return false,
+        }
+    }
+    if !predicate(&segs) {
+        return false;
+    }
+    // Reject any symlink component strictly below `state_root` (both lexical and canonical bases).
+    for base in [norm_sr.as_path(), canon_sr.as_path()] {
+        let mut probe = base.to_path_buf();
+        for seg in &segs {
+            probe.push(seg);
+            if std::fs::symlink_metadata(&probe).is_ok_and(|m| m.file_type().is_symlink()) {
+                return false;
+            }
+        }
+    }
+    // When `candidate` exists on disk, require canonicalization to land on the exact expected
+    // path under `canon_sr` (catches symlinked parents or aliasing).
+    if std::fs::symlink_metadata(candidate).is_ok() {
+        let Ok(canon_cand) = std::fs::canonicalize(candidate) else {
+            return false;
+        };
+        if canon_cand != canon_sr.join(rel) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_plain_managed_segment(seg: &std::ffi::OsStr) -> bool {
+    seg.to_str()
+        .is_some_and(|s| !s.is_empty() && !s.starts_with('.'))
+}
+
+/// Returns `true` only when `run_root` is a non-symlink-aliased per-run managed worktree folder
+/// strictly inside `state_root`:
+/// - `<state_root>/worktrees/<id>` (single-segment test/managed layout), or
+/// - `<state_root>/worktrees/<repo_id>/<workflow_id>` (production `tamma-git` layout).
+///
+/// Rejects `state_root` itself, `<state_root>/worktrees`, `<state_root>/worktrees/scratch`,
+/// `<state_root>/worktrees/registry.json`, dot-prefixed entries (`.tmp`), and any other
+/// subdirectory of `state_root` (such as `workflows`, `accounts`, `config`).
+pub(crate) fn is_managed_run_root_under_state_root(run_root: &Path, state_root: &Path) -> bool {
+    is_strict_managed_subdir_under_state_root(run_root, state_root, |segs| {
+        if segs.first().and_then(|s| s.to_str()) != Some("worktrees") {
+            return false;
+        }
+        let Some(first_id) = segs.get(1).and_then(|s| s.to_str()) else {
+            return false;
+        };
+        if !is_plain_managed_segment(segs[1]) || matches!(first_id, "scratch" | "registry.json") {
+            return false;
+        }
+        match segs.len() {
+            2 => true,
+            3 => is_plain_managed_segment(segs[2]),
+            _ => false,
+        }
+    })
+}
+
+/// Returns `true` only when `scratch_root` is a non-symlink-aliased per-run private temp folder
+/// strictly inside `state_root`:
+/// - `<state_root>/worktrees/scratch/<worktree_id>`, or
+/// - `<state_root>/workflows/runs/<run_id>/tmp`.
+pub(crate) fn is_managed_scratch_root_under_state_root(
+    scratch_root: &Path,
+    state_root: &Path,
+) -> bool {
+    is_strict_managed_subdir_under_state_root(scratch_root, state_root, |segs| match segs.len() {
+        3 => {
+            segs[0].to_str() == Some("worktrees")
+                && segs[1].to_str() == Some("scratch")
+                && is_plain_managed_segment(segs[2])
+        }
+        4 => {
+            segs[0].to_str() == Some("workflows")
+                && segs[1].to_str() == Some("runs")
+                && is_plain_managed_segment(segs[2])
+                && segs[3].to_str() == Some("tmp")
+        }
+        _ => false,
+    })
+}
+
+const MAX_UNIX_SOCKET_SYMLINK_DEPTH: usize = 16;
+
+struct ResolvedUnixSocket {
+    lexical: PathBuf,
+    kernel: PathBuf,
+    /// `(link_path, resolved_target)` for every symlink traversed during kernel-faithful walk.
+    visited_symlinks: Vec<(PathBuf, PathBuf)>,
+    resolution_failed: bool,
+}
+
+/// Walks `path` component by component the way the OS kernel does: resolves symlinks on disk
+/// *before* applying any following `..` component (never collapses `..` lexically before symlink
+/// resolution). Records every symlink encountered (including dangling symlinks via `read_link`).
+fn walk_kernel_path(
+    path: &Path,
+    depth: usize,
+    visited_symlinks: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<PathBuf, ()> {
+    if depth > MAX_UNIX_SOCKET_SYMLINK_DEPTH {
+        return Err(());
+    }
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !cur.pop() {
+                    cur.push(comp.as_os_str());
+                } else if let Ok(canon) = std::fs::canonicalize(&cur) {
+                    cur = canon;
+                }
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        let link_path = cur.clone();
+                        let target = std::fs::read_link(&cur).map_err(|_| ())?;
+                        let next_path = if target.is_absolute() {
+                            target
+                        } else if let Some(parent) = cur.parent() {
+                            parent.join(&target)
+                        } else {
+                            target
+                        };
+                        let resolved = walk_kernel_path(&next_path, depth + 1, visited_symlinks)?;
+                        visited_symlinks.push((link_path, resolved.clone()));
+                        cur = resolved;
+                    }
+                    Ok(_) => {
+                        if let Ok(canon) = std::fs::canonicalize(&cur) {
+                            cur = canon;
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+    Ok(cur)
+}
+
+fn resolve_unix_socket_path(raw_joined: &Path) -> ResolvedUnixSocket {
+    let lexical = normalize_lexical_path(raw_joined);
+    let mut visited_symlinks = Vec::new();
+    match walk_kernel_path(raw_joined, 0, &mut visited_symlinks) {
+        Ok(kernel) => ResolvedUnixSocket {
+            lexical,
+            kernel,
+            visited_symlinks,
+            resolution_failed: false,
+        },
+        Err(()) => ResolvedUnixSocket {
+            kernel: lexical.clone(),
+            lexical,
+            visited_symlinks,
+            resolution_failed: true,
+        },
+    }
+}
+
 /// Classifies a Unix domain socket target (design §3):
 /// - abstract sockets -> `Unidentified` (90);
 /// - socket under Tamma's `state_root` -> `Tamma` (101, locked);
@@ -965,67 +1187,109 @@ pub fn classify_unix_socket(
     } else {
         PathBuf::from(raw_path)
     };
-    let lexical = normalize_lexical_path(&if expanded.is_absolute() {
+    let raw_joined = if expanded.is_absolute() {
         expanded
     } else if let Some(rr) = run_root {
         rr.join(expanded)
     } else {
         expanded
-    });
-    let canonical = std::fs::canonicalize(&lexical).unwrap_or_else(|_| lexical.clone());
+    };
+    let resolved = resolve_unix_socket_path(&raw_joined);
 
-    // Check Tamma IPC socket under `state_root` first (locked 101), carving out paths that stay
-    // strictly inside the run's own worktree (`run_root`) or scratch folder (`scratch_root`)
-    // when those live under `<state_root>/worktrees/...`.
+    // Check Tamma IPC socket under `state_root` first (locked 101). Only carve out paths that
+    // stay strictly inside a validated managed per-run worktree (`run_root`) or scratch folder
+    // (`scratch_root`) under `state_root` with no intermediate symlink escaping outside that root.
     if let Some(ref sr) = tamma.state_root {
         let norm_sr = normalize_lexical_path(sr);
-        let canon_sr = std::fs::canonicalize(sr).unwrap_or_else(|_| norm_sr.clone());
-        if lexical.starts_with(&norm_sr) || canonical.starts_with(&canon_sr) {
-            let in_run_or_scratch = [run_root, scratch_root]
-                .into_iter()
-                .flatten()
-                .any(|allowed| {
-                    let norm_a = normalize_lexical_path(allowed);
-                    let canon_a = std::fs::canonicalize(allowed).unwrap_or_else(|_| norm_a.clone());
-                    norm_a.starts_with(&norm_sr)
-                        && norm_a != norm_sr
-                        && canon_a.starts_with(&canon_sr)
-                        && canon_a != canon_sr
-                        && lexical.starts_with(&norm_a)
-                        && canonical.starts_with(&canon_a)
-                        && !lexical
-                            .symlink_metadata()
-                            .is_ok_and(|m| m.file_type().is_symlink())
-                });
-            if !in_run_or_scratch {
+        let canon_sr = canonicalize_existing_prefix(sr);
+        let in_state = |p: &Path| p.starts_with(&norm_sr) || p.starts_with(&canon_sr);
+        let touches_state = in_state(&resolved.lexical)
+            || in_state(&resolved.kernel)
+            || resolved
+                .visited_symlinks
+                .iter()
+                .any(|(_, target)| in_state(target));
+        if touches_state {
+            if resolved.resolution_failed {
+                return (LocalServiceClass::Tamma, Some("tamma"));
+            }
+            let managed_roots: Vec<(PathBuf, PathBuf)> = [
+                run_root.filter(|rr| is_managed_run_root_under_state_root(rr, sr)),
+                scratch_root.filter(|sc| is_managed_scratch_root_under_state_root(sc, sr)),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|allowed| {
+                let norm_a = normalize_lexical_path(allowed);
+                let canon_a = canonicalize_existing_prefix(allowed);
+                (norm_a, canon_a)
+            })
+            .collect();
+            let inside_managed_root = |p: &Path| {
+                managed_roots
+                    .iter()
+                    .any(|(norm_a, canon_a)| p.starts_with(norm_a) || p.starts_with(canon_a))
+            };
+            let kernel_safe = !in_state(&resolved.kernel)
+                || managed_roots
+                    .iter()
+                    .any(|(_, canon_a)| resolved.kernel.starts_with(canon_a));
+            let lexical_safe =
+                !in_state(&resolved.lexical) || inside_managed_root(&resolved.lexical);
+            let symlinks_safe = resolved
+                .visited_symlinks
+                .iter()
+                .all(|(_, target)| !in_state(target) || inside_managed_root(target));
+            if !(kernel_safe && lexical_safe && symlinks_safe) {
                 return (LocalServiceClass::Tamma, Some("tamma"));
             }
         }
     }
 
-    // Check control sockets on both lexical and canonical paths (catches symlinks to docker.sock).
-    if let Some(entry) = match_control_socket(&lexical, home_dir)
-        .or_else(|| match_control_socket(&canonical, home_dir))
+    // Check control sockets on lexical, kernel-resolved, and every intermediate symlink target
+    // (catches symlinks and `<symlink>/../docker.sock` traversals).
+    let canon_home = home_dir.and_then(|h| std::fs::canonicalize(h).ok());
+    let check_control = |p: &Path| {
+        match_control_socket(p, home_dir).or_else(|| {
+            canon_home
+                .as_deref()
+                .and_then(|h| match_control_socket(p, Some(h)))
+        })
+    };
+    if let Some(entry) = check_control(&resolved.lexical)
+        .or_else(|| check_control(&resolved.kernel))
+        .or_else(|| {
+            resolved
+                .visited_symlinks
+                .iter()
+                .find_map(|(_, target)| check_control(target))
+        })
     {
         return (LocalServiceClass::Control, Some(entry.id));
     }
 
-    // Run-owned socket strictly inside run folder or scratch folder.
+    // Run-owned socket strictly inside run folder or scratch folder, with no symlink escape.
     if verified_run_owned
-        && !canonical
+        && !resolved.resolution_failed
+        && !resolved
+            .kernel
             .components()
             .any(|c| matches!(c, Component::ParentDir))
     {
-        let in_run = run_root.is_some_and(|rr| {
-            let norm_rr = normalize_lexical_path(rr);
-            let canon_rr = std::fs::canonicalize(rr).unwrap_or(norm_rr);
-            canonical.starts_with(&canon_rr)
-        });
-        let in_scratch = scratch_root.is_some_and(|sr| {
-            let norm_sr = normalize_lexical_path(sr);
-            let canon_sr = std::fs::canonicalize(sr).unwrap_or(norm_sr);
-            canonical.starts_with(&canon_sr)
-        });
+        let root_contains_without_escape = |root: &Path| {
+            let norm_r = normalize_lexical_path(root);
+            let canon_r = canonicalize_existing_prefix(root);
+            if !resolved.kernel.starts_with(&canon_r) {
+                return false;
+            }
+            resolved.visited_symlinks.iter().all(|(link_path, target)| {
+                let link_below_root =
+                    link_path.starts_with(&norm_r) || link_path.starts_with(&canon_r);
+                !link_below_root || target.starts_with(&canon_r)
+            })
+        };
+        let in_run = run_root.is_some_and(root_contains_without_escape);
+        let in_scratch = scratch_root.is_some_and(root_contains_without_escape);
         if in_run || in_scratch {
             return (LocalServiceClass::Run, None);
         }
@@ -1363,6 +1627,269 @@ mod tests {
                 true
             ),
             (LocalServiceClass::Unidentified, None)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_on_disk_symlinks_dotdot_and_managed_root_carveout() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let state_root = base.join("state");
+        let state_sub = state_root.join("sub");
+        let workflows_dir = state_root.join("workflows");
+        let worktrees_dir = state_root.join("worktrees");
+        let managed_wt = worktrees_dir.join("wt-1");
+        let managed_nested_wt = worktrees_dir.join("repo-1").join("wf-1");
+        let managed_scratch = worktrees_dir.join("scratch").join("wt-1");
+        let run_tmp_scratch = workflows_dir.join("runs").join("run-1").join("tmp");
+        let external_wt = base.join("external-wt");
+        let docker_parent = base.join("docker-host");
+        let docker_sub = docker_parent.join("sub");
+
+        for dir in [
+            &state_sub,
+            &workflows_dir,
+            &managed_wt,
+            &managed_nested_wt,
+            &managed_scratch,
+            &run_tmp_scratch,
+            &external_wt,
+            &docker_sub,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        // Create real files standing in for sockets on disk.
+        let daemon_sock = state_root.join("daemon.sock");
+        std::fs::write(&daemon_sock, b"").unwrap();
+        let wt_sock = managed_wt.join("app.sock");
+        std::fs::write(&wt_sock, b"").unwrap();
+        let nested_wt_sock = managed_nested_wt.join("app.sock");
+        std::fs::write(&nested_wt_sock, b"").unwrap();
+        let scratch_sock = managed_scratch.join("app.sock");
+        std::fs::write(&scratch_sock, b"").unwrap();
+        let run_tmp_sock = run_tmp_scratch.join("app.sock");
+        std::fs::write(&run_tmp_sock, b"").unwrap();
+        std::fs::write(docker_parent.join("docker.sock"), b"").unwrap();
+
+        let tamma = TammaEndpoints {
+            ports: Vec::new(),
+            state_root: Some(state_root.clone()),
+        };
+
+        // 1. Symlink + `..` traversal from an external worktree into `state_root`:
+        //    `<external-wt>/to_state_sub/../daemon.sock` collapses lexically to
+        //    `<external-wt>/daemon.sock`, while the kernel resolves `to_state_sub` first ->
+        //    `<state_root>/daemon.sock` -> MUST stay locked `Tamma` (101) (both existing and
+        //    non-existent target!).
+        symlink(&state_sub, external_wt.join("to_state_sub")).unwrap();
+        assert_eq!(
+            classify_unix_socket(
+                "to_state_sub/../daemon.sock",
+                false,
+                Some(&external_wt),
+                None,
+                None,
+                &tamma,
+                true,
+            ),
+            (LocalServiceClass::Tamma, Some("tamma")),
+            "existing daemon.sock via symlink + .. must stay Tamma (101)"
+        );
+        assert_eq!(
+            classify_unix_socket(
+                "to_state_sub/../future.sock",
+                false,
+                Some(&external_wt),
+                None,
+                None,
+                &tamma,
+                true,
+            ),
+            (LocalServiceClass::Tamma, Some("tamma")),
+            "non-existent target in state_root via symlink + .. must stay Tamma (101)"
+        );
+
+        // 2. Symlink + `..` traversal from a managed worktree inside `state_root`:
+        //    `<managed_wt>/escape/../daemon.sock` -> MUST stay locked `Tamma` (101).
+        symlink(&state_sub, managed_wt.join("escape")).unwrap();
+        assert_eq!(
+            classify_unix_socket(
+                "escape/../daemon.sock",
+                false,
+                Some(&managed_wt),
+                Some(&managed_scratch),
+                None,
+                &tamma,
+                true,
+            ),
+            (LocalServiceClass::Tamma, Some("tamma")),
+        );
+        // Intermediate symlink escaping into `state_root/sub` and climbing back into `managed_wt`
+        // MUST still fail closed to `Tamma` (101).
+        assert_eq!(
+            classify_unix_socket(
+                "escape/../worktrees/wt-1/app.sock",
+                false,
+                Some(&managed_wt),
+                Some(&managed_scratch),
+                None,
+                &tamma,
+                true,
+            ),
+            (LocalServiceClass::Tamma, Some("tamma")),
+        );
+
+        // 3. Dangling symlink + `..` pointing into `state_root` -> MUST stay locked `Tamma` (101).
+        symlink(
+            state_root.join("missing-dir"),
+            managed_wt.join("dangling_state"),
+        )
+        .unwrap();
+        assert_eq!(
+            classify_unix_socket(
+                "dangling_state/../daemon.sock",
+                false,
+                Some(&managed_wt),
+                Some(&managed_scratch),
+                None,
+                &tamma,
+                true,
+            ),
+            (LocalServiceClass::Tamma, Some("tamma")),
+        );
+
+        // 4. Symlink loop inside managed worktree fails closed to `Tamma` (101).
+        symlink(managed_wt.join("loop_b"), managed_wt.join("loop_a")).unwrap();
+        symlink(managed_wt.join("loop_a"), managed_wt.join("loop_b")).unwrap();
+        assert_eq!(
+            classify_unix_socket(
+                "loop_a/app.sock",
+                false,
+                Some(&managed_wt),
+                Some(&managed_scratch),
+                None,
+                &tamma,
+                true,
+            ),
+            (LocalServiceClass::Tamma, Some("tamma")),
+        );
+
+        // 5. Symlink + `..` targeting docker.sock -> Control (101), not Run or Tamma.
+        symlink(&docker_sub, managed_wt.join("to_docker_sub")).unwrap();
+        assert_eq!(
+            classify_unix_socket(
+                "to_docker_sub/../docker.sock",
+                false,
+                Some(&managed_wt),
+                Some(&managed_scratch),
+                None,
+                &tamma,
+                true,
+            ),
+            (LocalServiceClass::Control, Some("docker")),
+        );
+
+        // 6. Invalid `run_root` under `state_root` MUST NOT be carved out:
+        //    - `state_root` itself
+        //    - `state_root/worktrees`
+        //    - `state_root/worktrees/scratch`
+        //    - `state_root/workflows`
+        //    - symlinked `state_root/worktrees/evil_link -> state_root/workflows`
+        //    - symlinked `state_root/worktrees/alias_wt -> state_root/worktrees/wt-1`
+        let evil_link = worktrees_dir.join("evil_link");
+        symlink(&workflows_dir, &evil_link).unwrap();
+        let alias_wt = worktrees_dir.join("alias_wt");
+        symlink(&managed_wt, &alias_wt).unwrap();
+        for bad_root in [
+            state_root.as_path(),
+            worktrees_dir.as_path(),
+            worktrees_dir.join("scratch").as_path(),
+            workflows_dir.as_path(),
+            evil_link.as_path(),
+            alias_wt.as_path(),
+        ] {
+            assert!(
+                !is_managed_run_root_under_state_root(bad_root, &state_root),
+                "bad run_root {} must never be carved out",
+                bad_root.display()
+            );
+            assert_eq!(
+                classify_unix_socket("app.sock", false, Some(bad_root), None, None, &tamma, true,),
+                (LocalServiceClass::Tamma, Some("tamma")),
+                "bad run_root {} must stay locked Tamma (101)",
+                bad_root.display()
+            );
+        }
+
+        // 7. Valid real on-disk sockets in managed worktree (`worktrees/<id>` and
+        //    `worktrees/<repo>/<wf>`) and managed scratch (`worktrees/scratch/<id>` and
+        //    `workflows/runs/<id>/tmp`) classify as `Run`.
+        assert!(is_managed_run_root_under_state_root(
+            &managed_wt,
+            &state_root
+        ));
+        assert!(is_managed_run_root_under_state_root(
+            &managed_nested_wt,
+            &state_root
+        ));
+        assert!(is_managed_scratch_root_under_state_root(
+            &managed_scratch,
+            &state_root
+        ));
+        assert!(is_managed_scratch_root_under_state_root(
+            &run_tmp_scratch,
+            &state_root
+        ));
+        assert_eq!(
+            classify_unix_socket(
+                "app.sock",
+                false,
+                Some(&managed_wt),
+                Some(&managed_scratch),
+                None,
+                &tamma,
+                true,
+            ),
+            (LocalServiceClass::Run, None),
+        );
+        assert_eq!(
+            classify_unix_socket(
+                "app.sock",
+                false,
+                Some(&managed_nested_wt),
+                Some(&managed_scratch),
+                None,
+                &tamma,
+                true,
+            ),
+            (LocalServiceClass::Run, None),
+        );
+        assert_eq!(
+            classify_unix_socket(
+                scratch_sock.to_str().unwrap(),
+                false,
+                Some(&managed_wt),
+                Some(&managed_scratch),
+                None,
+                &tamma,
+                true,
+            ),
+            (LocalServiceClass::Run, None),
+        );
+        assert_eq!(
+            classify_unix_socket(
+                run_tmp_sock.to_str().unwrap(),
+                false,
+                Some(&external_wt),
+                Some(&run_tmp_scratch),
+                None,
+                &tamma,
+                true,
+            ),
+            (LocalServiceClass::Run, None),
         );
     }
 }

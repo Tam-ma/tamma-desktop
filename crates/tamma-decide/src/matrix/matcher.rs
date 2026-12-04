@@ -2546,18 +2546,21 @@ fn path_is_inside_state_root(
     if !in_state {
         return false;
     }
-    // The run's own worktree (`run_root`) and private temp folder (`scratch_root`) may live
-    // under Tamma's state root (e.g., `<state>/worktrees/<wt>` and
-    // `<state>/worktrees/scratch/<wt>`). Paths that stay strictly inside either without escaping
-    // via symlink are the run's own workspace/scratch, not protected daemon state.
-    for allowed in [ctx.run_root.as_deref(), ctx.scratch_root.as_deref()]
-        .into_iter()
-        .flatten()
-    {
+    // Only carve out a validated managed per-run worktree (`run_root`) or private temp folder
+    // (`scratch_root`) strictly inside `state_root` (never `state_root` itself,
+    // `<state_root>/worktrees`, another protected state subdir, or a symlink-aliased root),
+    // and only when the target path itself stays strictly inside it without symlink escape.
+    let managed_run = ctx
+        .run_root
+        .as_deref()
+        .filter(|rr| super::risky_services::is_managed_run_root_under_state_root(rr, sr));
+    let managed_scratch = ctx
+        .scratch_root
+        .as_deref()
+        .filter(|sc| super::risky_services::is_managed_scratch_root_under_state_root(sc, sr));
+    for allowed in [managed_run, managed_scratch].into_iter().flatten() {
         let norm_allowed = normalize_path(allowed);
-        if norm_allowed.starts_with(&norm_sr)
-            && norm_allowed != norm_sr
-            && resolved.path.starts_with(&norm_allowed)
+        if resolved.path.starts_with(&norm_allowed)
             && canon_resolved.is_none_or(|cr| cr.path.starts_with(&norm_allowed))
             && !escapes_root_via_symlink(&resolved.raw_joined, &resolved.path, &norm_allowed, ctx)
         {

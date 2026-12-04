@@ -381,3 +381,44 @@ fn tmp_traversal_escapes_and_secrets_stay_blocked_even_when_private_tmp_mounted(
     let (id, level) = classify_bash(&sandboxed, "TMPDIR=/etc; cat \"$TMPDIR/hosts\"");
     assert!(level >= 85, "TMPDIR override must ask, got {id} ({level})");
 }
+
+#[test]
+fn state_root_carveout_accepts_managed_worktree_only() {
+    let f = Fixture::new();
+    let worktrees_dir = f.state_root.join("worktrees");
+    let workflows_dir = f.state_root.join("workflows");
+    std::fs::create_dir_all(&workflows_dir).unwrap();
+    std::fs::write(worktrees_dir.join("registry.json"), "{}\n").unwrap();
+    std::fs::write(workflows_dir.join("workflows.sqlite"), "db\n").unwrap();
+
+    // Valid managed worktree `<state_root>/worktrees/wt-1`: edits inside it are ordinary writes.
+    let wt_ctx = f.ctx(false, false);
+    assert_eq!(
+        classify_edit(&wt_ctx, f.wt.join("index.js").to_str().unwrap()),
+        ("fs.write".into(), 25)
+    );
+    // Protected daemon state outside `wt-1` stays locked at 101.
+    assert_eq!(
+        classify_edit(&wt_ctx, f.state_root.join("tamma.db").to_str().unwrap()),
+        ("fs.write.agent_permissions".into(), 101)
+    );
+
+    // Invalid `run_root` values (`state_root`, `state_root/worktrees`, `state_root/workflows`)
+    // MUST NOT carve out daemon state: writes stay locked at `fs.write.agent_permissions` (101).
+    for (bad_root, target) in [
+        (&f.state_root, f.state_root.join("tamma.db")),
+        (&worktrees_dir, worktrees_dir.join("registry.json")),
+        (&workflows_dir, workflows_dir.join("workflows.sqlite")),
+    ] {
+        let bad_ctx = MatchContext::for_run(bad_root)
+            .with_state_root(&f.state_root)
+            .with_log_fallbacks(false);
+        assert_eq!(
+            classify_edit(&bad_ctx, target.to_str().unwrap()),
+            ("fs.write.agent_permissions".into(), 101),
+            "bad run_root {} must never exempt {}",
+            bad_root.display(),
+            target.display()
+        );
+    }
+}
