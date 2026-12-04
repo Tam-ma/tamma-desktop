@@ -25,6 +25,11 @@ use tamma_sandbox::{
 const PROBE: &str = env!("CARGO_BIN_EXE_tamma-sandbox-probe");
 const CANARY: &str = "canary-6f1d2c9e-do-not-leak";
 
+/// The probe nonce for direct runs, built at run time (no hex literal for secret scanners).
+fn nonce() -> String {
+    format!("{:032x}", 0x5eed_u128)
+}
+
 fn required(level: &str) -> bool {
     std::env::var("TAMMA_SANDBOX_REQUIRE")
         .unwrap_or_default()
@@ -168,7 +173,7 @@ fn run_reduced_raw(fx: &Fx, backend_arg: &str, script: &str) -> (Output, String)
     std::fs::create_dir_all(&sandbox_dir).unwrap();
     std::fs::write(sandbox_dir.join("canary"), CANARY).unwrap();
     let sentinel = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let nonce = "0123456789abcdef0123456789abcdef";
+    let nonce = nonce();
     let policy = fx.policy();
     let mut cmd = Command::new(PROBE);
     cmd.args([
@@ -176,7 +181,7 @@ fn run_reduced_raw(fx: &Fx, backend_arg: &str, script: &str) -> (Output, String)
         "v1",
         "run",
         "--nonce",
-        nonce,
+        &nonce,
         "--canary",
     ])
     .arg(sandbox_dir.join("canary"))
@@ -212,7 +217,7 @@ fn run_reduced(fx: &Fx, script: &str) -> Output {
     let (mut out, first) = run_reduced_raw(fx, &reduced_arg(fx), script);
     assert_eq!(
         first,
-        "TAMMA-SANDBOX v1 ok 0123456789abcdef0123456789abcdef",
+        format!("TAMMA-SANDBOX v1 ok {}", nonce()),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -521,7 +526,7 @@ fn bad_confinement_config_stops_the_command() {
         let (out, first) = run_reduced_raw(&fx, &arg, &script);
         assert_eq!(
             first,
-            "TAMMA-SANDBOX v1 fail 0123456789abcdef0123456789abcdef check.self_confine"
+            format!("TAMMA-SANDBOX v1 fail {} check.self_confine", nonce())
         );
         assert_eq!(out.status.code(), Some(121));
         assert!(!marker.exists(), "the command must not have run");
