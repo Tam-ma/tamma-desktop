@@ -930,6 +930,7 @@ impl AcpDriver {
                 } else {
                     exec.decide(&req)
                 };
+                let decision = crate::approvals::narrow_session_grant(&req, decision);
                 conn.respond(id, acp_permission_outcome(&options, &decision));
             }
             "fs/read_text_file" => {

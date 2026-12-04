@@ -450,7 +450,7 @@ fn low_osascript_git_switch_echo_sed_and_quoted_heredocs() {
         ],
     );
     table(
-        "echo, printf, true, :, read-only sed stay low; heredocs floor at 85 (round 7 A')",
+        "echo, printf, true, :, read-only sed stay low; a heredoc is its command (dial-75 A5)",
         &[
             ("echo hi", "fs.read", 1),
             ("printf '%s\\n' hi", "fs.read", 1),
@@ -460,11 +460,12 @@ fn low_osascript_git_switch_echo_sed_and_quoted_heredocs() {
             // sed is intentionally omitted from the initial command map -> 85; outside still -> 90.
             ("sed -n 1p src/x.rs", "shell.run", 85),
             ("sed -n 1p ~/.zshrc", "fs.read.outside", 90),
-            ("cat <<'EOF' > src/a.rs\nfn main() {}\nEOF", "shell.run", 85),
+            // A5: a quoted heredoc is data, so the part is the redirect's write in the folder.
+            ("cat <<'EOF' > src/a.rs\nfn main() {}\nEOF", "fs.write", 25),
             (
                 "cat > src/a.rs <<\"EOF\"\nfn main() {}\nEOF",
-                "shell.run",
-                85,
+                "fs.write",
+                25,
             ),
         ],
     );
