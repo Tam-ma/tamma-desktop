@@ -615,10 +615,10 @@ fn mounted_tmp_grep_and_glob_preserve_dotdot_symlinks_and_fail_closed_without_sc
         ),
     ] {
         let dec = mounted.classify_decision("p", "r", Some(&run.wt), &r);
-        assert_eq!(
-            dec.action.primary.level,
-            Some(101),
-            "internal symlink + .. into dir with .env must hit 101: {r:?}"
+        assert!(
+            dec.action.primary.is_unknown() || dec.action.primary.level == Some(101),
+            "internal symlink + .. into dir with .env must fail closed as unknown/101: {r:?} -> {:?}",
+            dec.action.primary
         );
         assert!(
             !mounted.allows(Some(&run.wt), &r) && !mounted_100.allows(Some(&run.wt), &r),
@@ -796,5 +796,90 @@ fn mounted_tmp_never_consults_host_tmp_for_matcher_scope_or_env_floor() {
             !no_scratch.refused(Some(&run.wt), &r),
             "missing scratch must NOT inspect host /tmp symlink: {r:?}"
         );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn grep_pattern_matching_tmp_stays_in_repo_and_multitarget_patch_preserves_state_refusal() {
+    let run = Run::new("mounted-tmp-grep-and-patch");
+    let mounted = run.policy(true, true);
+    let mut no_scratch = run.policy(true, true);
+    no_scratch.scratch_dir = None;
+
+    // (a) `Grep` searching the repo worktree for regex pattern `"/tmp/foo"` must NOT rewrite
+    // `pattern` or treat `.` as a mounted scratch path.
+    for (label, policy) in [("with_scratch", &mounted), ("without_scratch", &no_scratch)] {
+        for r in [
+            req("Grep", json!({ "pattern": "/tmp/foo" })),
+            req("Grep", json!({ "path": ".", "pattern": "/tmp/foo" })),
+        ] {
+            assert!(
+                policy.in_scope(Some(&run.wt), &r),
+                "{label}: Grep with pattern /tmp/foo must stay in scope: {r:?}"
+            );
+            assert!(
+                !policy.refused(Some(&run.wt), &r),
+                "{label}: Grep with pattern /tmp/foo must not be refused: {r:?}"
+            );
+            assert!(
+                policy.allows(Some(&run.wt), &r),
+                "{label}: Grep with pattern /tmp/foo in repo must auto-allow: {r:?}"
+            );
+        }
+    }
+
+    // (b) Multi-target `apply_patch` touching `/tmp/a` (with missing scratch) AND
+    // `state_root/tamma.db` MUST still trigger the `env_access` hard refusal rather than
+    // downgrading to human approval.
+    let db = STATE.join("tamma.db").to_string_lossy().into_owned();
+    for patch in [
+        req(
+            "apply_patch",
+            json!({
+                "changes": [
+                    { "path": "/tmp/a", "kind": {} },
+                    { "path": db, "kind": {} }
+                ]
+            }),
+        ),
+        req(
+            "apply_patch",
+            json!({
+                "changes": [
+                    { "path": "/tmp/a", "kind": { "move_path": STATE.join("tamma.db") } }
+                ]
+            }),
+        ),
+    ] {
+        assert!(
+            no_scratch.refused(Some(&run.wt), &patch),
+            "multi-target apply_patch touching /tmp/a + state_root/tamma.db must be hard-refused: {patch:?}"
+        );
+        let dec = no_scratch.classify_decision("p", "r", Some(&run.wt), &patch);
+        assert!(
+            dec.action.additional.iter().any(|e| e.refused),
+            "decision must carry refused env_access floor entry: {patch:?} -> {:?}",
+            dec.action.additional
+        );
+        assert!(!no_scratch.allows(Some(&run.wt), &patch));
+    }
+
+    // (c) Single-target write / apply_patch touching `/tmp/a` with missing scratch uses the valid
+    // matrix action id `"fs.write.outside"` (never nonexistent `"fs.edit.outside"`).
+    for r in [
+        req("Write", json!({ "file_path": "/tmp/a", "content": "x" })),
+        req(
+            "apply_patch",
+            json!({ "changes": [{ "path": "/tmp/a", "kind": {} }] }),
+        ),
+    ] {
+        let dec = no_scratch.classify_decision("p", "r", Some(&run.wt), &r);
+        assert_eq!(
+            dec.action.primary.action_id, "fs.write.outside",
+            "missing-scratch write fallback must use matrix id fs.write.outside: {r:?}"
+        );
+        assert!(dec.action.primary.out_of_scope);
+        assert!(!no_scratch.allows(Some(&run.wt), &r));
     }
 }

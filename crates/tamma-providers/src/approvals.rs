@@ -237,13 +237,16 @@ impl ReadPolicy {
             req,
             eff_sandbox,
         );
-        let (eff_req, translated_mounted_tmp, missing_mounted_scratch) = match &rewritten_tmp {
-            MountedTmpRequest::PassThrough(r) => (*r, false, false),
-            MountedTmpRequest::Translated(r) => (r, true, false),
-            MountedTmpRequest::MissingScratch => (req, false, true),
-        };
+        let (eff_req, translated_mounted_tmp, missing_mounted_scratch, remaining_on_missing) =
+            match &rewritten_tmp {
+                MountedTmpRequest::PassThrough(r) => (*r, false, false, None),
+                MountedTmpRequest::Translated(r) => (r, true, false, None),
+                MountedTmpRequest::MissingScratch { remaining } => {
+                    (req, false, true, remaining.as_ref())
+                }
+            };
         let in_scope =
-            || !missing_mounted_scratch && self.scope_kind(root, req) != ScopeKind::OutOfScope;
+            || !missing_mounted_scratch && self.scope_kind(root, eff_req) != ScopeKind::OutOfScope;
         let tool_kind = ToolKind::classify(&req.tool_name);
         let operation = classify_tool_operation(tool_kind, eff_req);
         let mut match_ctx = match (&canonical_root, &validated_cwd) {
@@ -386,7 +389,7 @@ impl ReadPolicy {
             // an unknown tool (a person decides).
             "Grep" | "Glob"
                 if !missing_mounted_scratch
-                    && self.scope_kind(root, req) == ScopeKind::ReadOnly =>
+                    && self.scope_kind(root, eff_req) == ScopeKind::ReadOnly =>
             {
                 let from = eff_req.input["path"].as_str().unwrap_or(".");
                 let tmp_climbs_out = !translated_mounted_tmp
@@ -541,17 +544,9 @@ impl ReadPolicy {
             }
             "apply_patch" => {
                 let mut protected_dep = false;
-                let mut cls = if missing_mounted_scratch {
-                    classify_call(
-                        matrix,
-                        &match_ctx,
-                        &ToolCall::ActionId {
-                            id: "fs.write.outside".into(),
-                        },
-                    )
-                } else {
+                let collect_calls = |patch_req: &ApprovalRequest, protected_dep: &mut bool| {
                     let mut calls = Vec::new();
-                    if let Some(changes) = eff_req.input["changes"].as_array() {
+                    if let Some(changes) = patch_req.input["changes"].as_array() {
                         for change in changes {
                             if let Some(p) = change["path"].as_str() {
                                 if canonical_root
@@ -559,7 +554,7 @@ impl ReadPolicy {
                                     .zip(validated_cwd.as_ref())
                                     .is_some_and(|(r, cwd)| targets_protected_dep_path(r, cwd, p))
                                 {
-                                    protected_dep = true;
+                                    *protected_dep = true;
                                 }
                                 calls.push(ToolCall::Edit { path: p.to_owned() });
                             }
@@ -572,7 +567,7 @@ impl ReadPolicy {
                                             targets_protected_dep_path(r, cwd, target)
                                         })
                                     {
-                                        protected_dep = true;
+                                        *protected_dep = true;
                                     }
                                     calls.push(ToolCall::Edit {
                                         path: target.to_owned(),
@@ -581,6 +576,28 @@ impl ReadPolicy {
                             }
                         }
                     }
+                    calls
+                };
+                let mut cls = if missing_mounted_scratch {
+                    let mut c = classify_call(
+                        matrix,
+                        &match_ctx,
+                        &ToolCall::ActionId {
+                            id: "fs.write.outside".into(),
+                        },
+                    );
+                    if let Some(rem) = remaining_on_missing {
+                        let calls = collect_calls(rem, &mut protected_dep);
+                        if !calls.is_empty() {
+                            let rem_cls = classify_step(matrix, &match_ctx, &calls);
+                            if rem_cls.level > c.level {
+                                c = rem_cls;
+                            }
+                        }
+                    }
+                    c
+                } else {
+                    let calls = collect_calls(eff_req, &mut protected_dep);
                     if calls.is_empty() {
                         classify_call(
                             matrix,
@@ -750,23 +767,24 @@ impl ReadPolicy {
         // 5i: the environment access floor rides next to the action and only ever raises it.
         // Never pass raw `/tmp/...` to `env_access` when mounted `/tmp` has no validated scratch;
         // when translated, `eff_req` points into `scratch/<raw_rel>` so host `/tmp` is never read
-        // and any scratch symlink into Tamma's state root triggers a hard refusal.
-        let floor = if missing_mounted_scratch {
-            None
+        // and any scratch symlink into Tamma's state root triggers a hard refusal. On a multi-target
+        // `apply_patch` with `MissingScratch`, still evaluate all remaining non-`/tmp` targets so
+        // hard refusals on other paths (e.g. `state_root/tamma.db`) are never suppressed.
+        let floor_target = if missing_mounted_scratch {
+            remaining_on_missing
         } else {
+            Some(eff_req)
+        };
+        let floor = floor_target.and_then(|target| {
             crate::env_access::floor_entry(
                 root,
-                eff_req,
-                &self.floor_roots(root, req),
+                target,
+                &self.floor_roots(root, target),
                 scratch.as_deref(),
                 eff_sandbox,
             )
-        };
-        let outside = if missing_mounted_scratch {
-            None
-        } else {
-            self.outside_project(root, eff_req)
-        };
+        });
+        let outside = floor_target.and_then(|target| self.outside_project(root, target));
         let effective_level = entry.level.map_or(ALWAYS_HUMAN, |level| {
             level
                 .max(floor.as_ref().and_then(|f| f.level).unwrap_or(0))
@@ -839,15 +857,15 @@ impl ReadPolicy {
             eff_sandbox,
         ) {
             MountedTmpRequest::PassThrough(r) => {
-                crate::env_access::denied(root, r, &self.floor_roots(root, req), scratch.as_deref())
+                crate::env_access::denied(root, r, &self.floor_roots(root, r), scratch.as_deref())
             }
-            MountedTmpRequest::Translated(r) => crate::env_access::denied(
-                root,
-                &r,
-                &self.floor_roots(root, req),
-                scratch.as_deref(),
-            ),
-            MountedTmpRequest::MissingScratch => false,
+            MountedTmpRequest::Translated(r) => {
+                crate::env_access::denied(root, &r, &self.floor_roots(root, &r), scratch.as_deref())
+            }
+            MountedTmpRequest::MissingScratch { remaining: Some(r) } => {
+                crate::env_access::denied(root, &r, &self.floor_roots(root, &r), scratch.as_deref())
+            }
+            MountedTmpRequest::MissingScratch { remaining: None } => false,
         }
     }
 
@@ -914,18 +932,18 @@ impl ReadPolicy {
             MountedTmpRequest::PassThrough(r) => crate::env_access::floor_entry(
                 root,
                 r,
-                &self.floor_roots(root, req),
+                &self.floor_roots(root, r),
                 scratch.as_deref(),
                 eff_sandbox,
             ),
             MountedTmpRequest::Translated(r) => crate::env_access::floor_entry(
                 root,
                 &r,
-                &self.floor_roots(root, req),
+                &self.floor_roots(root, &r),
                 scratch.as_deref(),
                 eff_sandbox,
             ),
-            MountedTmpRequest::MissingScratch => return true,
+            MountedTmpRequest::MissingScratch { .. } => return true,
         };
         floor.is_some_and(|f| {
             f.refused || f.is_always_human() || f.level.is_none_or(|level| level > self.dial)
@@ -1178,29 +1196,25 @@ impl ReadPolicy {
                         }
                         MountedTmpRequest::Translated(cloned)
                     }
-                    Some(Err(())) => MountedTmpRequest::MissingScratch,
+                    Some(Err(())) => MountedTmpRequest::MissingScratch { remaining: None },
                     None => MountedTmpRequest::PassThrough(req),
                 }
             }
             "Grep" | "Glob" => {
-                let mut cloned: Option<ApprovalRequest> = None;
-                for key in ["path", "glob", "pattern"] {
-                    let Some(raw) = req.input[key].as_str() else {
-                        continue;
-                    };
-                    match map_path(raw) {
-                        Some(Ok(mapped)) => {
-                            let target = cloned.get_or_insert_with(|| req.clone());
-                            if let Some(obj) = target.input.as_object_mut() {
-                                obj.insert(key.into(), serde_json::Value::String(mapped));
-                            }
+                // Only rewrite the search directory (`path`), never the regex `pattern` or `glob`
+                // filter string (e.g. searching the repo for literal text `"/tmp/foo"`).
+                let Some(raw) = req.input["path"].as_str() else {
+                    return MountedTmpRequest::PassThrough(req);
+                };
+                match map_path(raw) {
+                    Some(Ok(mapped)) => {
+                        let mut cloned = req.clone();
+                        if let Some(obj) = cloned.input.as_object_mut() {
+                            obj.insert("path".into(), serde_json::Value::String(mapped));
                         }
-                        Some(Err(())) => return MountedTmpRequest::MissingScratch,
-                        None => {}
+                        MountedTmpRequest::Translated(cloned)
                     }
-                }
-                match cloned {
-                    Some(c) => MountedTmpRequest::Translated(c),
+                    Some(Err(())) => MountedTmpRequest::MissingScratch { remaining: None },
                     None => MountedTmpRequest::PassThrough(req),
                 }
             }
@@ -1208,47 +1222,83 @@ impl ReadPolicy {
                 let Some(changes) = req.input["changes"].as_array() else {
                     return MountedTmpRequest::PassThrough(req);
                 };
-                let mut cloned: Option<ApprovalRequest> = None;
-                for (idx, change) in changes.iter().enumerate() {
+                let mut translated = false;
+                let mut saw_missing_scratch = false;
+                let mut out_changes: Vec<serde_json::Value> = Vec::with_capacity(changes.len());
+                for change in changes {
+                    let mut entry = change.clone();
+                    let mut has_path = false;
                     if let Some(raw) = change["path"].as_str() {
                         match map_path(raw) {
                             Some(Ok(mapped)) => {
-                                let target = cloned.get_or_insert_with(|| req.clone());
-                                if let Some(entry) = target.input["changes"]
-                                    .as_array_mut()
-                                    .and_then(|arr| arr.get_mut(idx))
-                                    .and_then(serde_json::Value::as_object_mut)
-                                {
-                                    entry.insert("path".into(), serde_json::Value::String(mapped));
+                                if let Some(obj) = entry.as_object_mut() {
+                                    obj.insert("path".into(), serde_json::Value::String(mapped));
+                                }
+                                translated = true;
+                                has_path = true;
+                            }
+                            Some(Err(())) => {
+                                saw_missing_scratch = true;
+                                if let Some(obj) = entry.as_object_mut() {
+                                    obj.remove("path");
                                 }
                             }
-                            Some(Err(())) => return MountedTmpRequest::MissingScratch,
-                            None => {}
+                            None => {
+                                has_path = true;
+                            }
                         }
                     }
                     for key in ["move_path", "movePath"] {
                         if let Some(raw) = change["kind"][key].as_str() {
                             match map_path(raw) {
                                 Some(Ok(mapped)) => {
-                                    let target = cloned.get_or_insert_with(|| req.clone());
-                                    if let Some(kind) = target.input["changes"]
-                                        .as_array_mut()
-                                        .and_then(|arr| arr.get_mut(idx))
-                                        .and_then(|c| c.get_mut("kind"))
+                                    if let Some(kind) = entry
+                                        .get_mut("kind")
                                         .and_then(serde_json::Value::as_object_mut)
                                     {
                                         kind.insert(key.into(), serde_json::Value::String(mapped));
                                     }
+                                    translated = true;
+                                    has_path = true;
                                 }
-                                Some(Err(())) => return MountedTmpRequest::MissingScratch,
-                                None => {}
+                                Some(Err(())) => {
+                                    saw_missing_scratch = true;
+                                    if let Some(kind) = entry
+                                        .get_mut("kind")
+                                        .and_then(serde_json::Value::as_object_mut)
+                                    {
+                                        kind.remove(key);
+                                    }
+                                }
+                                None => {
+                                    has_path = true;
+                                }
                             }
                         }
                     }
+                    if has_path {
+                        out_changes.push(entry);
+                    }
                 }
-                match cloned {
-                    Some(c) => MountedTmpRequest::Translated(c),
-                    None => MountedTmpRequest::PassThrough(req),
+                if saw_missing_scratch {
+                    let remaining = if out_changes.is_empty() {
+                        None
+                    } else {
+                        let mut rem = req.clone();
+                        if let Some(obj) = rem.input.as_object_mut() {
+                            obj.insert("changes".into(), serde_json::Value::Array(out_changes));
+                        }
+                        Some(rem)
+                    };
+                    MountedTmpRequest::MissingScratch { remaining }
+                } else if translated {
+                    let mut cloned = req.clone();
+                    if let Some(obj) = cloned.input.as_object_mut() {
+                        obj.insert("changes".into(), serde_json::Value::Array(out_changes));
+                    }
+                    MountedTmpRequest::Translated(cloned)
+                } else {
+                    MountedTmpRequest::PassThrough(req)
                 }
             }
             _ => MountedTmpRequest::PassThrough(req),
@@ -2847,7 +2897,7 @@ fn diff_is_index_free(args: &[&str]) -> bool {
 enum MountedTmpRequest<'a> {
     PassThrough(&'a ApprovalRequest),
     Translated(ApprovalRequest),
-    MissingScratch,
+    MissingScratch { remaining: Option<ApprovalRequest> },
 }
 
 /// True when `arg` already lexically targets the run folder, its scratch folder, a read root, or
