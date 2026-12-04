@@ -1100,13 +1100,7 @@ fn settle_grants_one_more_revision_and_the_plan_converges() {
         ),
         (&json!(true), &json!([]), &json!(3), &json!(3))
     );
-    assert_eq!(
-        e["red_flag_issue_ids"],
-        json!([
-            "move-ignore-all-selected-bookings",
-            "move-overnight-conflict-across-clock-change"
-        ])
-    );
+    assert_eq!(e["red_flag_issue_ids"], json!(["issue-1", "issue-2"]));
     assert_eq!(
         e["votes"][2],
         json!({"slot": "reviewer-1", "vote": "revise", "valid": true, "red_flag": false, "objections": [], "voter": 2})
@@ -1325,9 +1319,9 @@ fn a_members_red_flag_hands_the_decision_to_the_orchestrator() {
             &e["red_flag_slots"],
             &e["red_flag_issue_ids"]
         ),
-        (&json!(false), &json!(["reviewer-1"]), &json!(["DOCS_2"]))
+        (&json!(false), &json!(["reviewer-1"]), &json!(["issue-1"]))
     );
-    assert_eq!(e["votes"][0]["objections"], json!(["DOCS_2"]));
+    assert_eq!(e["votes"][0]["objections"], json!(["issue-1"]));
     assert_eq!(e["votes"][0]["red_flag"], false);
     assert!(!e.to_string().contains("deliverable"), "no reasons");
 
@@ -1448,7 +1442,7 @@ fn a_safety_issue_is_protected() {
             &json!(true)
         )
     );
-    assert_eq!(e["red_flag_issue_ids"], json!(["SAFE_2"]));
+    assert_eq!(e["red_flag_issue_ids"], json!(["issue-1"]));
     let task = pending_task(&wf, s["workflow_id"].as_str().unwrap());
     assert_eq!(task["kind"], "acceptance");
 }
@@ -1922,15 +1916,15 @@ fn every_stage_with_a_review_cap_declares_its_settler() {
     let mut capped = 0;
     for def in catalog() {
         for stage in &def.stages {
-            if let StageDef::Lifecycle { spec, .. } = stage {
-                assert!(
-                    spec.settle_declared(),
-                    "{} stage {} has a review cap but no settle declaration",
-                    def.id,
-                    spec.stage_id
-                );
-                if spec.reviewers > 0 {
-                    capped += 1;
+            assert!(
+                stage.settle_declared(),
+                "{} stage {} has a review cap but no settle declaration",
+                def.id,
+                stage.id()
+            );
+            if stage.has_review_cap() {
+                capped += 1;
+                if let StageDef::Lifecycle { spec, .. } = stage {
                     assert_eq!(
                         spec.settle,
                         Some(Settle::Team),
@@ -1942,5 +1936,8 @@ fn every_stage_with_a_review_cap_declares_its_settler() {
             }
         }
     }
-    assert!(capped >= 2, "both flows' plan stages are reviewed");
+    assert!(
+        capped >= 3,
+        "both flows' plan stages and the diff review stage are reviewed"
+    );
 }
