@@ -6160,7 +6160,7 @@ impl ProviderHub {
                     }
                     return Ok(v);
                 }
-                Err(err) => {
+                Err(mut err) => {
                     let rotate = self.settle_failure(
                         inner,
                         &spec,
@@ -6171,6 +6171,9 @@ impl ProviderHub {
                         empty_no_work,
                         tool_activity,
                     )?;
+                    if tool_activity {
+                        err.outcome_uncertain = true;
+                    }
                     attempts.push(json!({"instance_id": dispatch.selection.instance_id, "outcome": "failed", "error": err}));
                     if !rotate {
                         let quota = (err.kind == ErrorKind::QuotaExhausted).then(|| {
@@ -6189,7 +6192,7 @@ impl ProviderHub {
                             "error": err,
                             "selected": dispatch.selection,
                             "attempts": attempts,
-                            "reconcile_required": err.outcome_uncertain,
+                            "reconcile_required": err.outcome_uncertain || tool_activity,
                             "quota": quota,
                         }));
                     }

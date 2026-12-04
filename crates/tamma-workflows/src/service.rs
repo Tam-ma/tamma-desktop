@@ -857,6 +857,9 @@ impl Workflows {
             if let Err(e) = self.backoff_tick() {
                 tracing::warn!(error = %e, "backoff recovery tick failed");
             }
+            if let Err(e) = self.rearm_pending_backoffs() {
+                tracing::warn!(error = %e, "re-arming pending backoff wakes failed");
+            }
             for wf in self.running_workflows()? {
                 match self.drive(&wf) {
                     Ok(status) => {

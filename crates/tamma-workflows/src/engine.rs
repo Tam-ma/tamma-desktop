@@ -935,21 +935,32 @@ const MAX_FIX_HISTORY: usize = 10;
 /// while keeping a compact deduped `(provider_instance_id, model)` list in `state["fix_authors"]`
 /// so reviewer independence never forgets earlier authors across review or test fix waves.
 fn record_fix_entry(state: &mut Value, fix: &Value, entry: Value) {
-    if let Some(pid) = fix["provider_instance_id"].as_str() {
-        let model = fix["model"].as_str().unwrap_or_default();
-        let mut fix_authors = state["fix_authors"].as_array().cloned().unwrap_or_default();
-        let seen = fix_authors.iter().any(|existing| {
-            existing["provider_instance_id"]
-                .as_str()
-                .is_some_and(|p| p.eq_ignore_ascii_case(pid))
-                && existing["model"].as_str().unwrap_or_default() == model
-        });
-        if !seen {
-            fix_authors.push(json!({"provider_instance_id": pid, "model": model}));
-            state["fix_authors"] = json!(fix_authors);
+    let mut fix_authors = state["fix_authors"].as_array().cloned().unwrap_or_default();
+    let mut authors_changed = false;
+    let mut record_author = |item: &Value| {
+        if let Some(pid) = item["provider_instance_id"].as_str() {
+            let model = item["model"].as_str().unwrap_or_default();
+            let seen = fix_authors.iter().any(|existing| {
+                existing["provider_instance_id"]
+                    .as_str()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(pid))
+                    && existing["model"].as_str().unwrap_or_default() == model
+            });
+            if !seen {
+                fix_authors.push(json!({"provider_instance_id": pid, "model": model}));
+                authors_changed = true;
+            }
         }
-    }
+    };
     let mut fixes = state["fixes"].as_array().cloned().unwrap_or_default();
+    // Backfill historical authors from any pre-existing `fixes` entries before trimming.
+    for existing in &fixes {
+        record_author(existing);
+    }
+    record_author(fix);
+    if authors_changed {
+        state["fix_authors"] = json!(fix_authors);
+    }
     fixes.push(entry);
     if fixes.len() > MAX_FIX_HISTORY {
         let drop_n = fixes.len() - MAX_FIX_HISTORY;
@@ -2834,6 +2845,62 @@ impl Workflows {
             resumed.push(run_id);
         }
         Ok(resumed)
+    }
+
+    /// Re-arms delayed wakes during daemon restart recovery for any workflows in `cloud_backoff`
+    /// or active devruns in `unknown_instance` backoff whose `retry_after_ms` is still in the
+    /// future, so they wake on schedule after a restart.
+    pub(crate) fn rearm_pending_backoffs(&self) -> Result<()> {
+        let now_ms = self.now_ms();
+        let wf_pending: Vec<(String, u64)> = self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT workflow_id, generation, escalation FROM workflows
+                 WHERE status = 'waiting' AND json_extract(escalation, '$.cloud_backoff') IS NOT NULL",
+            )?;
+            let rows: Vec<(String, i64, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut out = Vec::new();
+            for (id, generation, esc) in rows {
+                let backoff = serde_json::from_str::<Value>(&esc)
+                    .map(|v| v["cloud_backoff"].clone())
+                    .unwrap_or(Value::Null);
+                if backoff["generation"].as_i64() != Some(generation) {
+                    continue;
+                }
+                if let Some(until) = backoff["retry_after_ms"].as_i64().filter(|&u| now_ms < u) {
+                    out.push((id, u64::try_from(until.saturating_sub(now_ms)).unwrap_or(0)));
+                }
+            }
+            Ok(out)
+        })?;
+        for (id, delay_ms) in wf_pending {
+            self.kick_after(&id, delay_ms);
+        }
+        let devrun_pending: Vec<(String, u64)> = self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT run_id FROM dev_runs WHERE status = 'active' AND phase = 'start'",
+            )?;
+            let rows: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut out = Vec::new();
+            for run_id in rows {
+                if let Ok(data) = crate::devruns::store::data(c, &run_id) {
+                    if let Some(until) = data.facts.retry_after_ms.filter(|&u| now_ms < u) {
+                        out.push((
+                            run_id,
+                            u64::try_from(until.saturating_sub(now_ms)).unwrap_or(0),
+                        ));
+                    }
+                }
+            }
+            Ok(out)
+        })?;
+        for (run_id, delay_ms) in devrun_pending {
+            self.kick_after(&run_id, delay_ms);
+        }
+        Ok(())
     }
 
     fn fail_workflow(&self, wf: &WorkflowRow, e: &WorkflowError) -> Result<()> {

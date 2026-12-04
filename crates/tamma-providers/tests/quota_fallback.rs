@@ -591,6 +591,8 @@ fn error_after_tool_activity_never_rotates_to_fallback_account() {
         )
         .unwrap();
     assert_eq!(r["status"], "failed", "{r}");
+    assert_eq!(r["reconcile_required"], true, "{r}");
+    assert_eq!(r["error"]["outcome_uncertain"], true, "{r}");
     assert_eq!(rig.turns("a"), 1);
     assert_eq!(
         rig.turns("b"),

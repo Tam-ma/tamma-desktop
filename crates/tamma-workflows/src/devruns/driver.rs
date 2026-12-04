@@ -841,11 +841,9 @@ impl Workflows {
                 phase::START => {
                     let ctx = self.read(|c| wire_context(c, &row))?;
                     let data = self.read(|c| store::data(c, &row.run_id))?;
-                    if data
-                        .facts
-                        .retry_after_ms
-                        .is_some_and(|until| now_ms < until)
-                    {
+                    if let Some(until) = data.facts.retry_after_ms.filter(|&u| now_ms < u) {
+                        let delay_ms = u64::try_from(until.saturating_sub(now_ms)).unwrap_or(0);
+                        self.kick_after(&row.run_id, delay_ms);
                         return Ok(row.status);
                     }
                     let start_key = if data.facts.restart_seq == 0 {
