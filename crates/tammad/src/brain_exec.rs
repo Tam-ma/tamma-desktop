@@ -22,6 +22,10 @@ use serde_json::Value;
 use tamma_brain_client::protocol::{DocumentKind, ExactCall, Role};
 use tamma_brain_client::{Artifact, CallOutcome, CallStatus, ExactCallExecutor, StepContext};
 use tamma_providers::driver::{valid_tool_name, MAX_ALLOWED_TOOLS};
+
+/// The note a `git_action` the staged-secret guard stopped carries: the contract's outcome
+/// (`docs/spec/REPO-HYGIENE-CONTRACT.md`), never a name.
+const BLOCKED_SECRET: &str = "blocked-secret";
 use tamma_providers::hub::{TurnSpec, RESTRICTIONS_UNENFORCED};
 use tamma_providers::ProviderHub;
 use zeroize::Zeroizing;
@@ -703,8 +707,17 @@ Return a JSON object with:
                     ..Default::default()
                 }
             }
-            Err(_) => {
+            Err(e) => {
                 delivery.approved = false;
+                // The merge would bring in a secret file: stopped before it started.
+                if e.is_blocked_secret() {
+                    return CallOutcome {
+                        status: CallStatus::Blocked,
+                        changed: Some(false),
+                        note: Some(BLOCKED_SECRET.into()),
+                        ..Default::default()
+                    };
+                }
                 CallOutcome {
                     status: CallStatus::Failed,
                     changed: Some(false),
@@ -738,10 +751,13 @@ Return a JSON object with:
                     return CallOutcome::blocked("git_action.requires_approval");
                 }
                 if let Some(change) = &delivery.change {
-                    if w.cloud_deliver(wf, change, || ctx.cancel.is_cancelled())
-                        .unwrap_or(false)
-                    {
-                        return CallOutcome::default();
+                    match w.cloud_deliver(wf, change, || ctx.cancel.is_cancelled()) {
+                        Ok(true) => return CallOutcome::default(),
+                        // The push range holds a secret file: nothing was sent.
+                        Err(e) if e.is_blocked_secret() => {
+                            return CallOutcome::blocked(BLOCKED_SECRET)
+                        }
+                        _ => {}
                     }
                 }
             } else if self.allowed(
@@ -752,12 +768,17 @@ Return a JSON object with:
             {
                 delivery.approved = false;
                 delivery.verified = false;
-                delivery.change = w
-                    .cloud_commit(
-                        wf,
-                        &format!("commit-{}-{}", ctx.run_id, ctx.directive.step_seq),
-                    )
-                    .ok();
+                let committed = w.cloud_commit(
+                    wf,
+                    &format!("commit-{}-{}", ctx.run_id, ctx.directive.step_seq),
+                );
+                // A secret file in what the commit records: nothing is committed, and Brain
+                // reads the contract's `blocked-secret`.
+                if committed.as_ref().is_err_and(|e| e.is_blocked_secret()) {
+                    delivery.change = None;
+                    return CallOutcome::blocked(BLOCKED_SECRET);
+                }
+                delivery.change = committed.ok();
                 if delivery.change.is_some() {
                     return CallOutcome::default();
                 }

@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use crate::error::{GitError, Result};
-use crate::runner::{command_error, is_full_oid};
+use crate::runner::{command_error, is_full_oid, Git};
 use crate::Workspace;
 
 /// Result of syncing a managed worktree's branch with its base branch.
@@ -42,16 +42,17 @@ impl Workspace {
         let rec = self.active(worktree_id)?;
         let _guard = self.lock_record(&rec);
         let rec = self.active(worktree_id)?;
+        let git = self.guarded_git(&rec)?;
         let branch = rec
             .branch
             .as_deref()
             .ok_or_else(|| GitError::Conflict("worktree has no managed branch".into()))?;
         let wt = &rec.worktree_path;
-        self.ensure_on_branch(wt, branch)?;
-        if self.git.head(wt)?.as_deref() == Some(head) {
+        Self::ensure_on_branch(&git, wt, branch)?;
+        if git.head(wt)?.as_deref() == Some(head) {
             return Ok(());
         }
-        let current = self.snapshot(wt)?;
+        let current = self.snapshot_with_git(&git, wt)?;
         if current.conflicted || !current.skipped.is_empty() || current.tree != expected_tree {
             return Err(GitError::Conflict(
                 "worktree no longer matches the sealed commit".into(),
@@ -60,12 +61,10 @@ impl Workspace {
         let parent = current
             .head
             .ok_or_else(|| GitError::Conflict("worktree has no HEAD".into()))?;
-        self.git
-            .cmd(wt)
+        git.cmd(wt)
             .args(["update-ref", "--end-of-options", branch, head, &parent])
             .run()?;
-        self.git
-            .cmd(wt)
+        git.cmd(wt)
             .args(["read-tree", "--end-of-options", head])
             .run()?;
         self.record_head(&rec.worktree_id, head)
@@ -76,20 +75,22 @@ impl Workspace {
     ///
     /// Runs strictly inside the managed worktree (never the user's root checkout). On a merge
     /// conflict, runs `git merge --abort` so the worktree is left clean and returns
-    /// [`BranchSyncOutcome::Conflict`].
+    /// [`BranchSyncOutcome::Conflict`]. A secret file in any commit the merge would bring in stops
+    /// it before it starts ([`GitError::SecretBlocked`]). Every command runs with
+    /// [`Workspace::guarded_git`]: no hook, no filter, the worktree's settings as recorded.
     pub fn sync_branch(&self, worktree_id: &str) -> Result<BranchSyncOutcome> {
         let rec = self.active(worktree_id)?;
         let _guard = self.lock_record(&rec);
         let rec = self.active(worktree_id)?;
+        let git = self.guarded_git(&rec)?;
         let branch = rec
             .branch
             .as_deref()
             .ok_or_else(|| GitError::Conflict("worktree has no managed branch".into()))?;
         let wt = &rec.worktree_path;
-        self.ensure_on_branch(wt, branch)?;
+        Self::ensure_on_branch(&git, wt, branch)?;
 
-        let head_before = self
-            .git
+        let head_before = git
             .head(wt)?
             .ok_or_else(|| GitError::Conflict("worktree has no HEAD".into()))?;
 
@@ -97,7 +98,7 @@ impl Workspace {
             .resolved_base_ref
             .as_deref()
             .unwrap_or(&rec.requested_base_ref);
-        let target_oid = self.fetch_and_resolve_base(wt, base_ref)?;
+        let target_oid = self.fetch_and_resolve_base(&git, wt, base_ref)?;
 
         if self.git.is_ancestor(wt, &target_oid, &head_before)? {
             let tree = self.resolve_tree(wt, &head_before)?;
@@ -110,10 +111,16 @@ impl Workspace {
             });
         }
 
-        let mut cmd = self.git.cmd(wt);
-        if self.git.configured_identity(wt)?.is_some() {
+        // Every commit the merge brings in goes through the staged-secret guard first, commit
+        // by commit (a secret committed and deleted again too).
+        crate::hygiene::guard(
+            &crate::hygiene::range_changes(&git, wt, Some(&head_before), &target_oid)?,
+            crate::hygiene::Guarded::Commit,
+        )?;
+        let mut cmd = git.cmd(wt);
+        if git.configured_identity(wt)?.is_some() {
             cmd = cmd.repository_identity()?;
-        } else if !self.git.has_identity(wt)? {
+        } else if !git.has_identity(wt)? {
             cmd = cmd.checkpoint_identity();
         }
         let merged = cmd
@@ -146,31 +153,28 @@ impl Workspace {
             });
         }
 
-        let has_unmerged = !self
-            .git
+        let has_unmerged = !git
             .cmd(wt)
             .args(["ls-files", "--unmerged", "-z"])
             .run()?
             .stdout
             .is_empty();
-        let has_merge_head = self
-            .git
+        let has_merge_head = git
             .cmd(wt)
             .args(["rev-parse", "--verify", "--quiet", "MERGE_HEAD"])
             .run_allow_fail()?
             .success();
 
         if has_merge_head || has_unmerged {
-            self.git.cmd(wt).args(["merge", "--abort"]).run()?;
+            git.cmd(wt).args(["merge", "--abort"]).run()?;
             return Ok(BranchSyncOutcome::Conflict { head: head_before });
         }
 
         Err(command_error(&["merge"], &merged))
     }
 
-    fn ensure_on_branch(&self, wt: &Path, expected_branch: &str) -> Result<()> {
-        let current = self
-            .git
+    fn ensure_on_branch(git: &Git, wt: &Path, expected_branch: &str) -> Result<()> {
+        let current = git
             .cmd(wt)
             .args(["symbolic-ref", "--quiet", "HEAD"])
             .run_allow_fail()?;
@@ -194,7 +198,8 @@ impl Workspace {
         })
     }
 
-    fn fetch_and_resolve_base(&self, wt: &Path, base_ref: &str) -> Result<String> {
+    /// `git` runs the fetch (a sync's is [`Workspace::guarded_git`]).
+    fn fetch_and_resolve_base(&self, git: &Git, wt: &Path, base_ref: &str) -> Result<String> {
         let normalized = if base_ref.starts_with("refs/") {
             base_ref.to_owned()
         } else {
@@ -214,14 +219,14 @@ impl Workspace {
             };
             // Best-effort fetch: if offline, missing credentials, or the remote is unreachable,
             // fall back to the existing remote-tracking ref and only fail if nothing resolves.
-            let _ = self.fetch_remote_branch(wt, remote, remote_branch);
+            let _ = self.fetch_remote_branch(git, wt, remote, remote_branch);
             return self.resolve_oid(wt, &normalized);
         }
 
         if let Some(local_branch) = normalized.strip_prefix("refs/heads/") {
             if let Some((remote, remote_branch)) = self.remote_for_branch(wt, local_branch)? {
                 let remote_ref = format!("refs/remotes/{remote}/{remote_branch}");
-                let _ = self.fetch_remote_branch(wt, &remote, &remote_branch);
+                let _ = self.fetch_remote_branch(git, wt, &remote, &remote_branch);
                 let remote_oid = self.resolve_oid(wt, &remote_ref).ok();
                 let local_oid = self.resolve_oid(wt, &normalized).ok();
                 return match (remote_oid, local_oid) {
@@ -280,6 +285,7 @@ impl Workspace {
 
     pub(crate) fn fetch_remote_branch(
         &self,
+        git: &Git,
         wt: &Path,
         remote: &str,
         remote_branch: &str,
@@ -297,8 +303,7 @@ impl Workspace {
         let refspec = format!("+refs/heads/{remote_branch}:refs/remotes/{remote}/{remote_branch}");
         let repo = crate::repo_lock::RepoIdentity::discover(&self.git, wt)?;
         let _fetching = self.fetch_locks.lock(&repo);
-        self.git
-            .cmd(wt)
+        git.cmd(wt)
             .args(["fetch", "--no-tags", "--", remote, &refspec])
             .run()?;
         Ok(())
