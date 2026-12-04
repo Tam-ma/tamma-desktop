@@ -26,9 +26,9 @@ fn code(e: &tammad::ClientError) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .current_dir(dir)
+fn git_cmd(dir: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir)
         .args(args)
         .env("GIT_AUTHOR_NAME", "Test")
         .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
@@ -36,15 +36,39 @@ fn git(dir: &Path, args: &[&str]) {
         .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env_remove("GIT_DIR")
-        .env_remove("GIT_INDEX_FILE")
-        .output()
-        .unwrap();
+        .env_remove("GIT_INDEX_FILE");
+    cmd
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = git_cmd(dir, args).output().unwrap();
     assert!(
         out.status.success(),
         "git {} failed ({})",
         args[0],
         out.status
     );
+}
+
+/// The daemon and fixture Git commands must see the same private Git config. A child
+/// process lets us set it without mutating the test harness's shared environment.
+fn isolated(test: &str) -> bool {
+    const TEST_ENV: &str = "TAMMA_SECRET_HOOK_TEST";
+    if std::env::var(TEST_ENV).as_deref() == Ok(test) {
+        return true;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("gitconfig");
+    std::fs::write(&empty, "").unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test])
+        .env(TEST_ENV, test)
+        .env("GIT_CONFIG_GLOBAL", empty)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .status()
+        .unwrap();
+    assert!(status.success(), "isolated hook test failed");
+    false
 }
 
 struct Fx {
@@ -65,7 +89,11 @@ impl Fx {
         let other = base.join("not-a-project");
         for dir in [&repo, &other] {
             std::fs::create_dir_all(dir).unwrap();
-            git(dir, &["init", "-q", "-b", "main"]);
+            git(dir, &["init", "-q", "-b", "main", "--template="]);
+            let unset = git_cmd(dir, &["config", "--local", "--unset-all", "core.hooksPath"])
+                .output()
+                .unwrap();
+            assert!(unset.status.success() || unset.status.code() == Some(5));
             git(dir, &["config", "user.name", "Test"]);
             git(dir, &["config", "user.email", "test@example.invalid"]);
             std::fs::write(dir.join("README.md"), "hi\n").unwrap();
@@ -74,7 +102,9 @@ impl Fx {
         }
         std::fs::write(repo.join(CANARY_FILE), "key\n").unwrap();
         git(&repo, &["add", "--", CANARY_FILE]);
-        let cli = base.join("Tamma").join("tamma");
+        let cli = base
+            .join("Tamma")
+            .join(if cfg!(windows) { "tamma.exe" } else { "tamma" });
         std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
         std::fs::write(&cli, "stand-in").unwrap();
         Fx {
@@ -165,6 +195,9 @@ fn log_text(root: &Path) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_project_gets_the_check_and_only_the_person_turns_it_off() {
+    if !isolated("a_project_gets_the_check_and_only_the_person_turns_it_off") {
+        return;
+    }
     let home = Home::new();
     let fx = Fx::new();
     let daemon = start(&home, &fx).await;
@@ -177,7 +210,8 @@ async fn a_project_gets_the_check_and_only_the_person_turns_it_off() {
     wait_for("the hook", || fx.hook().is_file()).await;
     let text = std::fs::read_to_string(fx.hook()).unwrap();
     assert!(text.contains(" hook pre-commit"));
-    assert!(text.contains(fx.cli.to_str().unwrap()));
+    let literal = tamma_git::secret_hook::cli_literal(&fx.cli, cfg!(windows)).unwrap();
+    assert!(text.contains(&literal));
     let s = settled(&mut desktop, &project).await;
     assert_eq!(s["state"], "installed");
     assert_eq!(s["enabled"], true);
@@ -251,6 +285,7 @@ async fn a_project_gets_the_check_and_only_the_person_turns_it_off() {
 
     // Bad input.
     for params in [
+        json!({"project_id": project}),
         json!({"project_id": project, "enabled": "no"}),
         json!({"project_id": project, "enabled": true, "path": "/x"}),
         json!({"project_id": "nope", "enabled": true}),
@@ -298,6 +333,9 @@ async fn a_project_gets_the_check_and_only_the_person_turns_it_off() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_hook_says_why() {
+    if !isolated("a_refused_hook_says_why") {
+        return;
+    }
     let home = Home::new();
     let fx = Fx::new();
     git(&fx.repo, &["config", "core.hooksPath", ".husky/_"]);
@@ -313,5 +351,91 @@ async fn a_refused_hook_says_why() {
     assert_eq!(s["reason"], "hooks-path-husky");
     assert!(!fx.hook().exists());
     assert!(!fx.repo.join(".husky").exists());
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registered_worktrees_share_the_hook_until_the_last_enabled_project_is_removed() {
+    if !isolated("registered_worktrees_share_the_hook_until_the_last_enabled_project_is_removed") {
+        return;
+    }
+    let home = Home::new();
+    let fx = Fx::new();
+    let worktree = fx.repo.parent().unwrap().join("linked");
+    git(
+        &fx.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "linked",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    let daemon = start(&home, &fx).await;
+    let mut desktop = client(&daemon).await;
+    let mut ids = Vec::new();
+    for path in [&fx.repo, &worktree] {
+        let added = desktop
+            .call("project.add", json!({"path": path}))
+            .await
+            .unwrap();
+        ids.push(added["project_id"].as_str().unwrap().to_owned());
+    }
+    let [main, linked] = ids.as_slice() else {
+        panic!("expected two projects")
+    };
+    assert_ne!(main, linked);
+    assert_eq!(settled(&mut desktop, main).await["state"], "installed");
+    assert_eq!(settled(&mut desktop, linked).await["state"], "installed");
+
+    let answer = desktop
+        .call(
+            "project.secret_hook.set",
+            json!({"project_id": linked, "enabled": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer["projects"][linked]["state"], "installed");
+    let answer = desktop
+        .call("secret_hook.set", json!({"enabled": false}))
+        .await
+        .unwrap();
+    assert_eq!(answer["projects"][main]["state"], "off");
+    assert_eq!(answer["projects"][linked]["state"], "installed");
+    assert!(fx.hook().is_file());
+    daemon.shutdown().await;
+
+    let daemon = start(&home, &fx).await;
+    let mut desktop = client(&daemon).await;
+    let answer = desktop
+        .call(
+            "project.secret_hook.set",
+            json!({"project_id": main, "enabled": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer["projects"][main]["state"], "installed");
+    desktop
+        .call("project.remove", json!({"project_id": linked}))
+        .await
+        .unwrap();
+    let answer = desktop
+        .call(
+            "project.secret_hook.set",
+            json!({"project_id": main, "enabled": true}),
+        )
+        .await
+        .unwrap();
+    assert!(answer["projects"][linked].is_null());
+    assert_eq!(answer["projects"][main]["state"], "installed");
+    assert!(fx.hook().is_file());
+    desktop
+        .call("project.remove", json!({"project_id": main}))
+        .await
+        .unwrap();
+    wait_for("the shared hook to go", || !fx.hook().exists()).await;
+    assert!(status(&mut desktop, main).await.is_null());
     daemon.shutdown().await;
 }

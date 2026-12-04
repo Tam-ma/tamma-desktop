@@ -276,7 +276,8 @@ impl DaemonConfig {
             hold_lock_after_drain: false,
             health: crate::telemetry::HealthConfig::default(),
             inject_tamma_mcp: true,
-            secret_hook_cli: resolve_tamma_cli(None, std::env::current_exe().ok()),
+            secret_hook_cli: tamma_git::secret_hook::BundledCli::current()
+                .map(tamma_git::secret_hook::BundledCli::into_path),
             sandbox_probe: default_sandbox_probe(),
             sandbox_home: default_sandbox_home(),
             brain: tamma_brain_client::BrainConfig::for_state_root(state_root.path()),

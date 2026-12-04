@@ -63,6 +63,9 @@ pub struct HookBaseline {
     pub hooks_dir: Option<String>,
     /// Hook name → digest.
     pub hooks: BTreeMap<String, String>,
+    /// Verified managed pre-commit form. Retains only the user's digest for a chained hook.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_pre_commit: Option<String>,
     /// The checkout's git folders and guarded settings ([`crate::repo_guard`]).
     #[serde(default)]
     pub repo: Option<crate::repo_guard::RepoState>,
@@ -119,20 +122,35 @@ pub fn git_dirs(git: &Git, checkout: &Path) -> Result<Vec<PathBuf>> {
 /// The hook programs in `dir`: every entry but `*.sample` and dot files, by name, with a digest
 /// of its content and whether it may be run. A missing folder has none. Links are never
 /// followed; a folder is read [`MAX_HOOK_DEPTH`] deep and [`MAX_HOOK_ENTRIES`] wide at most.
-fn hook_files(checkout: &Path, dir: &Path) -> BTreeMap<String, String> {
+#[derive(Default)]
+struct HookFiles {
+    digests: BTreeMap<String, String>,
+    managed_pre_commit: Option<String>,
+}
+
+const MANAGED_ONLY: &str = "managed";
+
+fn hook_files(
+    checkout: &Path,
+    dir: &Path,
+    git_dirs: &[PathBuf],
+    cli: Option<&crate::secret_hook::BundledCli>,
+) -> HookFiles {
     fn walk(
         dir: &Path,
         prefix: &str,
         depth: usize,
         budget: &mut usize,
-        out: &mut BTreeMap<String, String>,
+        trusted: Option<(&crate::secret_hook::BundledCli, &[&Path])>,
+        out: &mut HookFiles,
     ) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
         for entry in entries.flatten() {
             if *budget == 0 {
-                out.insert(format!("{prefix}…"), UNVERIFIABLE.into());
+                out.digests
+                    .insert(format!("{prefix}…"), UNVERIFIABLE.into());
                 return;
             }
             *budget -= 1;
@@ -145,14 +163,26 @@ fn hook_files(checkout: &Path, dir: &Path) -> BTreeMap<String, String> {
                 // Husky's own runner files live one level down (`_/h`): compare those too.
                 Ok(t) if t.is_dir() => {
                     if depth + 1 < MAX_HOOK_DEPTH {
-                        walk(&entry.path(), &format!("{key}/"), depth + 1, budget, out);
+                        walk(
+                            &entry.path(),
+                            &format!("{key}/"),
+                            depth + 1,
+                            budget,
+                            None,
+                            out,
+                        );
                     } else {
-                        out.insert(key, UNVERIFIABLE.into());
+                        out.digests.insert(key, UNVERIFIABLE.into());
                     }
                 }
                 _ => {
-                    let digest = file_digest(&entry.path()).unwrap_or_else(unreadable);
-                    out.insert(key, digest);
+                    let pre_commit = trusted.filter(|_| key == "pre-commit");
+                    let (digest, managed) = file_digest(&entry.path(), pre_commit)
+                        .unwrap_or_else(|| (unreadable(), None));
+                    if managed.is_some() {
+                        out.managed_pre_commit = managed;
+                    }
+                    out.digests.insert(key, digest);
                 }
             }
         }
@@ -174,14 +204,27 @@ fn hook_files(checkout: &Path, dir: &Path) -> BTreeMap<String, String> {
         let digest = match std::fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_dir() => continue,
             Ok(meta) if meta.is_symlink() => link_digest(&path).unwrap_or_else(unreadable),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return HookFiles::default(),
             _ => unreadable(),
         };
-        return BTreeMap::from([(String::new(), digest)]);
+        return HookFiles {
+            digests: BTreeMap::from([(String::new(), digest)]),
+            ..HookFiles::default()
+        };
     }
-    let mut out = BTreeMap::new();
+    let mut out = HookFiles::default();
     let mut budget = MAX_HOOK_ENTRIES;
-    walk(&path, "", 0, &mut budget, &mut out);
+    let excluded: Vec<_> = std::iter::once(checkout)
+        .chain(git_dirs.iter().map(PathBuf::as_path))
+        .collect();
+    let trusted = cli
+        .filter(|_| {
+            git_dirs
+                .last()
+                .is_some_and(|common| dir == common.join("hooks"))
+        })
+        .map(|cli| (cli, excluded.as_slice()));
+    walk(&path, "", 0, &mut budget, trusted, &mut out);
     out
 }
 
@@ -227,16 +270,32 @@ fn link_digest(path: &Path) -> Option<String> {
 
 /// A hook program's digest. A link counts by where it points (never what is there); a secret
 /// file name is never opened.
-fn file_digest(path: &Path) -> Option<String> {
+fn file_digest(
+    path: &Path,
+    trusted: Option<(&crate::secret_hook::BundledCli, &[&Path])>,
+) -> Option<(String, Option<String>)> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() {
-        return link_digest(path);
+        return link_digest(path).map(|d| (d, None));
     }
     if !meta.is_file() || meta.len() > MAX_SETUP_BYTES || secret_name(path) {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
-    Some(format!("{}{}", text_digest(&bytes), exec_mark(&meta)))
+    let with_mode = |bytes: &[u8]| format!("{}{}", text_digest(bytes), exec_mark(&meta));
+    let raw = with_mode(&bytes);
+    let managed = trusted
+        .filter(|_| crate::secret_hook::executable_hook(&meta))
+        .and_then(|(cli, excluded)| cli.recognize(&bytes, excluded))
+        .map(|kind| match kind {
+            crate::secret_hook::ManagedHook::Created => MANAGED_ONLY.into(),
+            crate::secret_hook::ManagedHook::Chained(range) => {
+                let mut user = bytes;
+                user.drain(range);
+                with_mode(&user)
+            }
+        });
+    Some((raw, managed))
 }
 
 #[cfg(unix)]
@@ -340,12 +399,26 @@ fn list(git: &Git, checkout: &Path, args: &[&str]) -> Result<Vec<String>> {
 /// What [`verify`] compares later: the hook programs in `checkout`'s hooks folder now, and
 /// the commit it is at. Taken when an agent's checkout is made.
 pub fn baseline(git: &Git, checkout: &Path) -> Result<HookBaseline> {
+    baseline_with_cli(
+        git,
+        checkout,
+        crate::secret_hook::BundledCli::current().as_ref(),
+    )
+}
+
+fn baseline_with_cli(
+    git: &Git,
+    checkout: &Path,
+    cli: Option<&crate::secret_hook::BundledCli>,
+) -> Result<HookBaseline> {
     let checkout = &tamma_core::paths::canonicalize(checkout)?;
     let dir = hooks_dir(git, checkout)?;
+    let hooks = hook_files(checkout, &dir, &git_dirs(git, checkout)?, cli);
     Ok(HookBaseline {
         base: crate::hygiene::head_commit(git, checkout)?,
         hooks_dir: Some(dir.to_string_lossy().into_owned()),
-        hooks: hook_files(checkout, &dir),
+        hooks: hooks.digests,
+        managed_pre_commit: hooks.managed_pre_commit,
         repo: Some(crate::repo_guard::snapshot(git, checkout)?),
     })
 }
@@ -396,10 +469,26 @@ pub fn check(
     baseline: Option<&HookBaseline>,
     original: Option<&Path>,
 ) -> Result<HookCheck> {
+    check_with_cli(
+        git,
+        checkout,
+        baseline,
+        original,
+        crate::secret_hook::BundledCli::current().as_ref(),
+    )
+}
+
+fn check_with_cli(
+    git: &Git,
+    checkout: &Path,
+    baseline: Option<&HookBaseline>,
+    original: Option<&Path>,
+    cli: Option<&crate::secret_hook::BundledCli>,
+) -> Result<HookCheck> {
     let top = tamma_core::paths::canonicalize(checkout)?;
     let dir = hooks_dir(git, &top)?;
     let dir_text = dir.to_string_lossy().into_owned();
-    let now = hook_files(&top, &dir);
+    let now = hook_files(&top, &dir, &git_dirs(git, &top)?, cli);
     let hooks_rel = dir
         .strip_prefix(&top)
         .ok()
@@ -483,24 +572,49 @@ pub fn check(
         (None, Some(o)) => {
             let o = tamma_core::paths::canonicalize(o)?;
             let other = hooks_dir(git, &o)?;
-            (other != dir).then(|| hook_files(&o, &other))
+            if other != dir {
+                Some(hook_files(&o, &other, &git_dirs(git, &o)?, cli))
+            } else {
+                None
+            }
         }
         _ => None,
     };
-    for (name, digest) in &now {
+    let before = recorded
+        .map(|b| (&b.hooks, b.managed_pre_commit.as_deref()))
+        .or_else(|| {
+            original_hooks
+                .as_ref()
+                .map(|h| (&h.digests, h.managed_pre_commit.as_deref()))
+        });
+    for (name, digest) in &now.digests {
         state.insert(shown(name), digest.clone());
         if tracked.contains(&shown(name)) {
             continue;
         }
         let unchanged = !name.is_empty()
-            && match (recorded, &original_hooks) {
-                (Some(b), _) => same(b.hooks.get(name).map(String::as_str), Some(digest)),
-                (None, Some(theirs)) => same(theirs.get(name).map(String::as_str), Some(digest)),
-                (None, None) => false,
-            };
+            && before.is_some_and(|(hooks, old_managed)| {
+                let previous = hooks.get(name).map(String::as_str);
+                same(previous, Some(digest))
+                    || (name == "pre-commit"
+                        && now.managed_pre_commit.as_deref().is_some_and(|new| {
+                            Some(new) == old_managed
+                                || if new == MANAGED_ONLY {
+                                    previous.is_none()
+                                } else {
+                                    previous == Some(new)
+                                }
+                        }))
+            });
         if !unchanged {
             changed.insert(shown(name), digest.clone());
         }
+    }
+    if before.is_some_and(|(hooks, _)| hooks.contains_key("pre-commit"))
+        && !now.digests.contains_key("pre-commit")
+        && !tracked.contains(&shown("pre-commit"))
+    {
+        changed.insert(shown("pre-commit"), "missing".into());
     }
 
     let mut all = format!("{dir_text}\0");
@@ -511,7 +625,7 @@ pub fn check(
         all.push('\0');
     }
     Ok(HookCheck {
-        present: !now.is_empty(),
+        present: !now.digests.is_empty(),
         changed: changed.into_keys().collect(),
         digest: sha(all.as_bytes()),
     })
@@ -566,5 +680,79 @@ mod tests {
     fn line_endings_do_not_count() {
         assert_eq!(text_digest(b"a\r\nb\r\n"), text_digest(b"a\nb\n"));
         assert_ne!(text_digest(b"a\nb\n"), text_digest(b"a\nc\n"));
+    }
+
+    #[test]
+    fn managed_install_and_cli_moves_preserve_the_user_hook_baseline(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use crate::secret_hook::{self, BundledCli, InstallOutcome};
+
+        let temp = tempfile::tempdir()?;
+        let root = tamma_core::paths::canonicalize(temp.path())?;
+        let repo = root.join("repo");
+        std::fs::create_dir(&repo)?;
+        let git = Git::system()?;
+        git.cmd(&repo).args(["init", "-q", "--template="]).run()?;
+        let bundled = |folder: &str| -> std::io::Result<PathBuf> {
+            let dir = root.join(folder);
+            std::fs::create_dir(&dir)?;
+            let path = dir.join(if cfg!(windows) { "tamma.exe" } else { "tamma" });
+            std::fs::write(&path, b"fixture")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+            }
+            Ok(path)
+        };
+        let old_path = bundled("old")?;
+        let new_path = bundled("new")?;
+        let old = BundledCli::beside(&old_path).ok_or("old fixture was not recognized")?;
+        let new = BundledCli::beside(&new_path).ok_or("new fixture was not recognized")?;
+
+        for user in [None, Some(b"#!/bin/sh\necho lint\n".as_slice())] {
+            let path = secret_hook::hook_path(&git, &repo)?;
+            if let Some(bytes) = user {
+                std::fs::write(&path, bytes)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+                }
+            }
+            let before = baseline_with_cli(&git, &repo, Some(&old))?;
+            let InstallOutcome::Installed(record) =
+                secret_hook::install(&git, &repo, &old_path, None)?
+            else {
+                return Err("fixture installation failed".into());
+            };
+            assert!(
+                check_with_cli(&git, &repo, Some(&before), None, Some(&old))?
+                    .changed
+                    .is_empty()
+            );
+            let before_move = baseline_with_cli(&git, &repo, Some(&old))?;
+            let InstallOutcome::Installed(record) =
+                secret_hook::install(&git, &repo, &new_path, Some(&record))?
+            else {
+                return Err("fixture move failed".into());
+            };
+            assert!(
+                check_with_cli(&git, &repo, Some(&before_move), None, Some(&new))?
+                    .changed
+                    .is_empty()
+            );
+            let clean = std::fs::read(&path)?;
+            let mut edited = clean.clone();
+            edited.extend(b"echo changed\n");
+            std::fs::write(&path, edited)?;
+            assert_eq!(
+                check_with_cli(&git, &repo, Some(&before_move), None, Some(&new))?.changed,
+                ["hooks/pre-commit"]
+            );
+            std::fs::write(&path, clean)?;
+            secret_hook::remove(&record)?;
+        }
+        Ok(())
     }
 }

@@ -3498,6 +3498,7 @@ dependencies = [
  "tamma-connectors",
  "tamma-core",
  "tamma-decide",
+ "tamma-git",
  "tamma-sensitive-paths",
  "tempfile",
  "thiserror 2.0.21",

@@ -114,7 +114,6 @@ pub(crate) async fn dispatch(
         "project.add" | "project.remove" | "project.git_init"
     );
     let method = method.to_owned();
-    let hook_method = method.clone();
     let principal = peer.principal.as_str().to_owned();
     let is_add = method == "project.add";
     let removed = (method == "project.remove")
@@ -126,7 +125,6 @@ pub(crate) async fn dispatch(
         .flatten();
     let principal_for_check = principal.clone();
     let principal_for_forget = principal.clone();
-    let removed_for_hooks = removed.clone();
     let raw = raw.unwrap_or(Value::Null);
     match tokio::task::spawn_blocking(move || svc.call(&method, &principal, raw)).await {
         Ok(r) => {
@@ -164,13 +162,8 @@ pub(crate) async fn dispatch(
                 }
             }
             // The pre-commit secret check: in a new (or newly Git) project, out of a removed one.
-            if let (Ok(result), true) = (&r, changes_hooks) {
-                super::secret_hooks::after_project_change(
-                    state,
-                    &hook_method,
-                    result,
-                    removed_for_hooks,
-                );
+            if r.is_ok() && changes_hooks {
+                super::secret_hooks::sync_projects(state);
             }
             // A project added or removed: bind or unbind its GitHub repository for updates.
             if r.is_ok() && changes_projects {

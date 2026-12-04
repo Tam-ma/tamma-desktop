@@ -200,6 +200,8 @@ fn bash_and_env_shebangs_chain_and_a_shebang_without_newline_comes_back_exactly(
         b"#!/bin/bash",
     ] {
         std::fs::write(&hook, theirs).unwrap();
+        #[cfg(unix)]
+        set_mode(&hook, 0o700);
         let record = installed(fx.install(None));
         assert_eq!(record.mode, HookMode::Chained);
         assert_eq!(record.added_newline, !theirs.ends_with(b"\n"));
@@ -237,6 +239,8 @@ fn other_hooks_are_refused_with_a_reason_and_left_alone() {
     ];
     for (bytes, refusal) in cases {
         std::fs::write(&hook, bytes).unwrap();
+        #[cfg(unix)]
+        set_mode(&hook, 0o700);
         assert_eq!(
             fx.install(None),
             InstallOutcome::Refused(refusal),
@@ -245,6 +249,22 @@ fn other_hooks_are_refused_with_a_reason_and_left_alone() {
         );
         assert_eq!(std::fs::read(&hook).unwrap(), bytes);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_existing_non_executable_hook_is_refused_without_changing_it() {
+    let fx = Fx::new();
+    let hook = fx.hook();
+    let user = b"#!/bin/sh\nexit 0\n";
+    std::fs::write(&hook, user).unwrap();
+    set_mode(&hook, 0o644);
+    assert_eq!(
+        fx.install(None),
+        InstallOutcome::Refused(Refusal::NotExecutable)
+    );
+    assert_eq!(std::fs::read(&hook).unwrap(), user);
+    assert_eq!(mode(&hook), 0o644);
 }
 
 #[test]

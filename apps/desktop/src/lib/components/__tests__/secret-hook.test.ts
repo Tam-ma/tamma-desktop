@@ -98,6 +98,24 @@ describe("pre-commit secret check in Projects", () => {
     expect(screen.queryByTestId("secret-hook-row-notes")).toBeNull();
   });
 
+  it("refreshes a newly initialized project's hook while installation finishes", async () => {
+    const notes = { ...project("notes", "Notes"), git: false };
+    daemon.state.projects = [notes];
+    const noteHook: Hook = { project: null, state: "no-git", reason: null };
+    hooks["notes"] = noteHook;
+    render(ProjectsSection, { show: "projects" });
+    const makeGit = await screen.findByTestId("project-git-init-notes");
+    await waitFor(() => expect(sent).toContainEqual({ op: "secret_hook_status" }));
+    const reads = () => sent.filter((op) => op.op === "secret_hook_status").length;
+    const previous = reads();
+
+    await userEvent.click(makeGit);
+    await waitFor(() => expect(reads()).toBeGreaterThan(previous));
+    expect(screen.getByTestId("secret-hook-state-notes").textContent).toBe("Not a Git repo");
+    noteHook.state = "installed";
+    await waitFor(() => expect(screen.getByTestId("secret-hook-state-notes").textContent).toBe("On"), { timeout: 2500 });
+  });
+
   it("turns the check off for every project, and one project back on by itself", async () => {
     daemon.state.projects = [project("shop", "Shop")];
     render(ProjectsSection, { show: "projects" });

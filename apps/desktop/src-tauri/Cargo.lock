@@ -5187,6 +5187,7 @@ dependencies = [
  "shlex",
  "tamma-connectors",
  "tamma-core",
+ "tamma-git",
  "tamma-sensitive-paths",
  "thiserror 2.0.21",
  "time",

@@ -44,6 +44,8 @@ const REASONS: Record<string, MessageKey> = {
   lefthook: "secretHook.reason.lefthook",
   "not-shell": "secretHook.reason.notShell",
   "not-a-file": "secretHook.reason.notAFile",
+  "not-executable": "secretHook.reason.notExecutable",
+  "managed-block-changed": "secretHook.reason.managedBlockChanged",
   "not-repo-top": "secretHook.reason.notRepoTop",
   "cli-unavailable": "secretHook.reason.cliUnavailable",
 };

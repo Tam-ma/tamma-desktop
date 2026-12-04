@@ -118,6 +118,8 @@
   let hooksBusy = $state(false);
   let hooksGeneration = 0;
   let hooksRetry: ReturnType<typeof setTimeout> | undefined;
+  const hookProjects = $derived(projects.filter((p) => p.registered)
+    .map((p) => `${p.id}\0${p.git}`).join("\n"));
   async function loadHooks(retries = 5) {
     const generation = ++hooksGeneration;
     clearTimeout(hooksRetry);
@@ -126,7 +128,10 @@
       if (generation !== hooksGeneration) return;
       hooks = next;
       hooksError = "";
-      const pending = registeredIds.split("\n").filter(Boolean).some((id) => !next.projects[id]?.state);
+      const pending = projects.some((p) => {
+        const state = next.projects[p.id]?.state;
+        return p.registered && (!state || (p.git === true && state === "no-git"));
+      });
       if (pending && retries > 0) hooksRetry = setTimeout(() => void loadHooks(retries - 1), 1000);
     } catch (e) {
       if (generation === hooksGeneration) hooksError = message(e);
@@ -134,7 +139,7 @@
   }
   $effect(() => {
     if (show === "worktrees" || daemon.connection.phase !== "connected") return;
-    void registeredIds;
+    void hookProjects;
     untrack(() => void loadHooks());
     return () => clearTimeout(hooksRetry);
   });

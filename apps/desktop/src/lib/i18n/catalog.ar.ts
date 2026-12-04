@@ -1717,6 +1717,8 @@ export const ar: Record<MessageKey, string> = {
   "secretHook.reason.lefthook": "خطاف pre-commit لديك يولّده lefthook، وسيحذف فحص Tamma، لذا تركه Tamma كما هو.",
   "secretHook.reason.notShell": "خطاف pre-commit لديك ليس سكربت shell، لذا تركه Tamma كما هو.",
   "secretHook.reason.notAFile": "يشير خطاف pre-commit أو مجلده إلى موقع آخر، أو أن نوع الملف غير متوقّع.",
+  "secretHook.reason.notExecutable": "ملف خطاف pre-commit غير قابل للتنفيذ، لذا يتجاوزه Git.",
+  "secretHook.reason.managedBlockChanged": "تغيّر الجزء المحدّد باسم Tamma في خطاف pre-commit ويحتاج إلى انتباهك.",
   "secretHook.reason.notRepoTop": "هذا المجلد ليس المجلد الأعلى لمستودعه.",
   "secretHook.reason.cliUnavailable": "لم يُعثر على أداة سطر الأوامر الخاصة بـ Tamma بجوار التطبيق.",
   "commitPush.title": "إيداع الوكيل",

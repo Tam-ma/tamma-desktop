@@ -30,7 +30,7 @@
 //! Tamma wrote ([`HookRecord::digest`]). Otherwise only the marked block is cut, and every
 //! other byte stays.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -104,6 +104,10 @@ pub enum Refusal {
     NotShell,
     /// The hook is a symlink or not a regular file.
     NotAFile,
+    /// The person left the hook non-executable.
+    NotExecutable,
+    /// The marked block does not match a hook Tamma wrote.
+    ManagedBlockChanged,
     /// The folder isn't its repository's top folder, or is a bare repository.
     NotRepoTop,
     /// The bundled `tamma` binary wasn't found, or its path can't be written into a hook.
@@ -120,6 +124,8 @@ impl Refusal {
             Refusal::Lefthook => "lefthook",
             Refusal::NotShell => "not-shell",
             Refusal::NotAFile => "not-a-file",
+            Refusal::NotExecutable => "not-executable",
+            Refusal::ManagedBlockChanged => "managed-block-changed",
             Refusal::NotRepoTop => "not-repo-top",
             Refusal::CliUnavailable => "cli-unavailable",
         }
@@ -217,6 +223,95 @@ pub fn block(literal: &str, created: bool) -> String {
 /// The whole hook file Tamma creates.
 pub fn created_script(literal: &str) -> String {
     format!("{CREATED_SHEBANG}{}", block(literal, true))
+}
+
+/// The bundled CLI, found relative to a trusted Tamma executable. Hook text never supplies
+/// the path to look up. A CLI symlink could redirect execution, so require the actual sibling.
+#[derive(Debug, Clone)]
+pub struct BundledCli {
+    path: PathBuf,
+}
+
+impl BundledCli {
+    pub fn current() -> Option<Self> {
+        Self::beside(&std::env::current_exe().ok()?)
+    }
+
+    /// The caller supplies the executable of the installed application (or a test fixture).
+    pub fn beside(executable: &Path) -> Option<Self> {
+        let exe = tamma_core::paths::canonicalize(executable).ok()?;
+        let dir = exe.parent()?;
+        if !tamma_core::tool_path::usable_entry(dir, &[]) {
+            return None;
+        }
+        let path = dir.join(if cfg!(windows) { "tamma.exe" } else { "tamma" });
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        (meta.file_type().is_file()
+            && executable_hook(&meta)
+            && tamma_core::paths::canonicalize(&path).ok()? == path)
+            .then_some(Self { path })
+    }
+
+    pub fn into_path(self) -> PathBuf {
+        self.path
+    }
+
+    /// What Tamma wrote, compared byte for byte against the trusted CLI's generated script.
+    /// A chained block can only appear immediately after the interpreter line.
+    pub fn recognize(&self, bytes: &[u8], excluded: &[&Path]) -> Option<ManagedHook> {
+        if excluded.iter().any(|root| self.path.starts_with(root)) {
+            return None;
+        }
+        let literal = cli_literal(&self.path, cfg!(windows))?;
+        if bytes == created_script(&literal).as_bytes() {
+            return Some(ManagedHook::Created);
+        }
+        let start = shell_shebang(bytes)?;
+        let generated = block(&literal, false);
+        bytes
+            .get(start..)?
+            .starts_with(generated.as_bytes())
+            .then(|| ManagedHook::Chained(start..start + generated.len()))
+    }
+
+    /// Whether the common hook file is a regular, runnable, wholly Tamma-owned script.
+    pub fn is_pure_hook(&self, common: &Path, excluded: &[&Path]) -> bool {
+        let path = common.join("hooks/pre-commit");
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if !meta.file_type().is_file()
+            || !executable_hook(&meta)
+            || meta.len() > MAX_HOOK_BYTES
+            || !hook_directory_is_local(&path).unwrap_or(false)
+        {
+            return false;
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|file| file.take(MAX_HOOK_BYTES + 1).read_to_end(&mut bytes))
+            .is_ok()
+            && self.recognize(&bytes, excluded) == Some(ManagedHook::Created)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ManagedHook {
+    Created,
+    Chained(std::ops::Range<usize>),
+}
+
+pub fn executable_hook(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        true
+    }
 }
 
 /// Where Tamma's block is in `bytes`: from the start of the [`BLOCK_BEGIN`] line to the end of
@@ -377,6 +472,9 @@ pub fn install_for(
     if !meta.file_type().is_file() {
         return Ok(InstallOutcome::Refused(Refusal::NotAFile));
     }
+    if !executable_hook(&meta) {
+        return Ok(InstallOutcome::Refused(Refusal::NotExecutable));
+    }
     if meta.len() > MAX_HOOK_BYTES {
         return Ok(InstallOutcome::Refused(Refusal::NotShell));
     }
@@ -389,16 +487,14 @@ pub fn install_for(
     };
     if let Some(range) = find_block(&bytes) {
         let script = created_script(&literal);
+        let prior = prior.filter(|p| p.hook_path == hook_path);
         // Only treat the whole file as ours if it matches a script we wrote.
         let created = range.start == CREATED_SHEBANG.len()
             && bytes.starts_with(CREATED_SHEBANG.as_bytes())
             && range.end == bytes.len()
             && (bytes == script.as_bytes()
-                || prior.is_some_and(|p| {
-                    p.hook_path == hook_path
-                        && p.mode == HookMode::Created
-                        && p.digest == digest(&bytes)
-                }));
+                || prior
+                    .is_some_and(|p| p.mode == HookMode::Created && p.digest == digest(&bytes)));
         if created {
             if bytes == script.as_bytes() {
                 return Ok(InstallOutcome::Unchanged(record(
@@ -422,6 +518,12 @@ pub fn install_for(
                 new_block.as_bytes(),
                 added_newline,
             )));
+        }
+        if !prior.is_some_and(|p| match p.mode {
+            HookMode::Chained => p.digest == digest(&bytes[range.clone()]),
+            HookMode::Created => p.digest == digest(&bytes[..range.end]),
+        }) {
+            return Ok(InstallOutcome::Refused(Refusal::ManagedBlockChanged));
         }
         let mut next = Vec::with_capacity(bytes.len() + new_block.len());
         next.extend_from_slice(&bytes[..range.start]);
@@ -579,6 +681,7 @@ pub fn staged_secret_names(git: &Path, cwd: &Path) -> std::io::Result<Vec<String
     let out = std::process::Command::new(git)
         .current_dir(cwd)
         .args([
+            "--no-pager",
             "-c",
             "core.quotePath=false",
             "-c",

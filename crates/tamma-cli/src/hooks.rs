@@ -88,6 +88,7 @@ fn state_root(explicit: Option<PathBuf>) -> Result<PathBuf, CliError> {
         return Ok(root);
     }
     std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
         .or_else(|| std::env::var_os("USERPROFILE"))
         .filter(|h| !h.is_empty())
         .map(|h| PathBuf::from(h).join(".tamma"))

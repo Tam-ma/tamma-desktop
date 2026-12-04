@@ -278,11 +278,29 @@ pub struct HookInput<'a> {
 
 /// Reads the hooks git would run for `input.op` and what they run.
 pub fn resolve(input: &HookInput<'_>) -> HookReport {
+    resolve_with_cli(
+        input,
+        tamma_git::secret_hook::BundledCli::current().as_ref(),
+    )
+}
+
+#[doc(hidden)]
+pub fn resolve_with_cli(
+    input: &HookInput<'_>,
+    bundled_cli: Option<&tamma_git::secret_hook::BundledCli>,
+) -> HookReport {
+    let managed_cli = bundled_cli.filter(|_| {
+        input.git_dirs.last().is_some_and(|common| {
+            input.hooks_dir == common.join("hooks")
+                && std::fs::symlink_metadata(input.hooks_dir).is_ok_and(|m| m.is_dir())
+        })
+    });
     let canon = |p: &Path| tamma_core::paths::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let top = canon(input.top);
     let mut r = Resolver {
         top: top.clone(),
         git_dirs: input.git_dirs.iter().map(|d| canon(d)).collect(),
+        managed_cli,
         staged: input.staged,
         home: input.home.clone(),
         xdg_config: input.xdg_config.clone(),
@@ -318,7 +336,6 @@ pub fn resolve(input: &HookInput<'_>) -> HookReport {
         if r.limit_hit {
             break;
         }
-        r.report.hooks.push(hook.clone());
         let label = r.label(&file);
         let name = file
             .file_name()
@@ -384,6 +401,7 @@ fn hook_entries(dir: &Path, op: HookOp) -> Vec<(String, PathBuf)> {
 struct Resolver<'a> {
     top: PathBuf,
     git_dirs: Vec<PathBuf>,
+    managed_cli: Option<&'a tamma_git::secret_hook::BundledCli>,
     staged: &'a [String],
     home: Option<PathBuf>,
     xdg_config: Option<PathBuf>,
@@ -420,6 +438,7 @@ const SH_BUILTINS: &[&str] = &[
 /// How a read went.
 enum Got {
     Text(String),
+    Managed,
     Missing,
     Opaque(Opaque),
 }
@@ -945,6 +964,10 @@ impl Resolver<'_> {
     /// Reads `path` if it is a file inside the checkout (or, with `git`, a git folder),
     /// following no symlink out of them, within the size and count limits.
     fn read(&mut self, path: &Path, git: bool) -> Got {
+        self.read_with(path, git, false)
+    }
+
+    fn read_with(&mut self, path: &Path, git: bool, pre_commit: bool) -> Got {
         let label = self.label(path);
         self.hash.update(label.as_bytes());
         self.hash.update([0]);
@@ -963,6 +986,7 @@ impl Resolver<'_> {
                 Opaque::Unreadable
             });
         };
+        let regular = meta.file_type().is_file();
         let inside = canon.starts_with(&self.top)
             || (git && self.git_dirs.iter().any(|g| canon.starts_with(g)));
         if !inside {
@@ -995,6 +1019,22 @@ impl Resolver<'_> {
         self.hash.update([0]);
         if bytes.contains(&0) {
             return Got::Opaque(Opaque::Binary);
+        }
+        if let Some(cli) = self
+            .managed_cli
+            .filter(|_| pre_commit && regular && tamma_git::secret_hook::executable_hook(&meta))
+        {
+            use tamma_git::secret_hook::ManagedHook;
+            let excluded: Vec<_> = std::iter::once(self.top.as_path())
+                .chain(self.git_dirs.iter().map(PathBuf::as_path))
+                .collect();
+            match cli.recognize(&bytes, &excluded) {
+                Some(ManagedHook::Created) => return Got::Managed,
+                Some(ManagedHook::Chained(range)) => {
+                    bytes.drain(range);
+                }
+                None => {}
+            }
         }
         match String::from_utf8(bytes) {
             Ok(text) => Got::Text(text.replace("\r\n", "\n")),
@@ -1049,9 +1089,18 @@ impl Resolver<'_> {
     /// One hook program git would run.
     fn hook_file(&mut self, hook: &str, dir: &Path, file: &Path, label: String) {
         let via = vec![label];
-        let text = match self.read(file, true) {
+        let got = self.read_with(
+            file,
+            true,
+            hook == "pre-commit" && file.file_name().is_some_and(|n| n == "pre-commit"),
+        );
+        if matches!(got, Got::Managed) {
+            return;
+        }
+        self.report.hooks.push(hook.to_owned());
+        let text = match got {
             Got::Text(t) => t,
-            Got::Missing => return,
+            Got::Missing | Got::Managed => return,
             Got::Opaque(code) => return self.opaque(hook, &via, code),
         };
         let trimmed = text.trim_end();
@@ -1152,7 +1201,7 @@ impl Resolver<'_> {
                 });
             }
             // No script for this hook: the runner exits 0.
-            Got::Missing => {}
+            Got::Missing | Got::Managed => {}
             Got::Opaque(code) => self.opaque(hook, &via, code),
         }
     }
@@ -1705,7 +1754,7 @@ impl Resolver<'_> {
                         self.script(hook, &via, &body, Some(cwd.to_path_buf()), dir, next);
                     }
                     // Fails before running anything.
-                    Got::Missing => {}
+                    Got::Missing | Got::Managed => {}
                     Got::Opaque(code) => self.opaque(hook, &via, code),
                 }
             }
@@ -1718,7 +1767,7 @@ impl Resolver<'_> {
         loop {
             let file = dir.join("package.json");
             match self.read(&file, false) {
-                Got::Missing => {}
+                Got::Missing | Got::Managed => {}
                 Got::Text(text) => {
                     let parsed = serde_json::from_str::<serde_json::Map<String, Value>>(&text)
                         .map_err(|_| Opaque::Unsupported);
@@ -1823,7 +1872,7 @@ impl Resolver<'_> {
                     let code = match result {
                         Got::Text(_) => Opaque::Unsupported,
                         Got::Opaque(code) => code,
-                        Got::Missing => Opaque::Dynamic,
+                        Got::Missing | Got::Managed => Opaque::Dynamic,
                     };
                     self.opaque(hook, via, code);
                 } else {
@@ -1968,7 +2017,7 @@ impl Resolver<'_> {
                             self.lint_staged_config(hook, &v, &cfg, &dir, cwd, depth);
                         }
                     }
-                    Got::Missing => {}
+                    Got::Missing | Got::Managed => {}
                     Got::Opaque(code) => self.opaque(hook, via, code),
                 }
             }
@@ -1991,7 +2040,7 @@ impl Resolver<'_> {
         v.push(self.label(path));
         let text = match self.read(path, false) {
             Got::Text(t) => t,
-            Got::Missing => return,
+            Got::Missing | Got::Managed => return,
             Got::Opaque(code) => return self.opaque(hook, &v, code),
         };
         let js = [".js", ".cjs", ".mjs", ".ts", ".mts", ".cts"]
@@ -2069,7 +2118,7 @@ impl Resolver<'_> {
             v.push(self.label(&path));
             let text = match self.read(&path, false) {
                 Got::Text(t) => t,
-                Got::Missing => continue,
+                Got::Missing | Got::Managed => continue,
                 Got::Opaque(code) => {
                     self.opaque(hook, &v, code);
                     continue;
@@ -2292,7 +2341,7 @@ impl Resolver<'_> {
                         let parent = path.parent().map(Path::to_path_buf);
                         self.script(hook, &v, &body, Some(cwd.clone()), parent, depth + 1);
                     }
-                    Got::Missing => {}
+                    Got::Missing | Got::Managed => {}
                     Got::Opaque(code) => self.opaque(hook, &v, code),
                 }
             }
@@ -2313,7 +2362,7 @@ impl Resolver<'_> {
         let text = match self.read(path, false) {
             Got::Text(t) => t,
             // pre-commit without its config fails (or skips) before running anything.
-            Got::Missing => return,
+            Got::Missing | Got::Managed => return,
             Got::Opaque(code) => return self.opaque(hook, &v, code),
         };
         let Some(cfg) = yaml(&text) else {

@@ -12,12 +12,14 @@
 //! * **Privacy.** `secret_hook.status` answers states and reason codes only; the hook paths
 //!   stay in `<state root>/hooks/pre-commit.json` on this computer. Logs carry codes only.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 use tamma_core::ErrorCode;
-use tamma_git::secret_hook::{self, HookMode, InstallOutcome, Store};
+use tamma_git::secret_hook::{self, HookMode, InstallOutcome, ProjectHook, Refusal, Store};
+use tamma_git::{Git, RepoIdentity};
 
 use super::router::ServerState;
 use super::rpc::RpcError;
@@ -57,119 +59,98 @@ impl SecretHooks {
         Store::load(&self.store_path)
     }
 
-    /// Puts the hook in `project_id`'s folder, or takes it out, as its switches say.
-    pub fn sync(&self, project_id: &str, folder: &Path) -> tamma_git::Result<()> {
-        let _one = self.guard();
-        let mut store = self.load()?;
-        self.sync_one(&mut store, project_id, folder);
-        store.save(&self.store_path)
-    }
-
-    fn sync_one(&self, store: &mut Store, project_id: &str, folder: &Path) {
-        let enabled = store.effective(project_id);
-        let entry = store.projects.entry(project_id.to_owned()).or_default();
-        entry.reason = None;
-        if !enabled {
-            entry.state = Some(Self::take_out(entry).to_owned());
-            return;
-        }
-        let Some(cli) = &self.cli else {
-            entry.state = Some("refused".into());
-            entry.reason = Some(secret_hook::Refusal::CliUnavailable.code().into());
-            return;
-        };
-        let Ok(git) = tamma_git::Git::system() else {
-            entry.state = Some("no-git".into());
-            return;
-        };
-        match secret_hook::install(&git, folder, cli, entry.install.as_ref()) {
-            Ok(InstallOutcome::Installed(record) | InstallOutcome::Unchanged(record)) => {
-                // The repository moved its hook somewhere else: take the old one out.
-                if let Some(old) = entry.install.take() {
-                    if old.hook_path != record.hook_path {
-                        let _ = secret_hook::remove(&old);
-                    }
-                }
-                entry.state = Some(
-                    match record.mode {
-                        HookMode::Created => "installed",
-                        HookMode::Chained => "chained",
-                    }
-                    .into(),
-                );
-                entry.install = Some(record);
-            }
-            // What was installed earlier stays recorded, so it can still be removed.
-            Ok(InstallOutcome::Refused(refusal)) => {
-                entry.state = Some("refused".into());
-                entry.reason = Some(refusal.code().into());
-            }
-            Err(e) if e.stable_code() == Some(tamma_git::error::NOT_A_REPOSITORY_CODE) => {
-                entry.state = Some("no-git".into());
-            }
-            Err(_) => entry.state = Some("failed".into()),
-        }
-        tracing::debug!(
-            state = entry.state.as_deref().unwrap_or(""),
-            reason = entry.reason.as_deref().unwrap_or(""),
-            "pre-commit secret check synced"
-        );
-    }
-
-    /// Removes what Tamma installed; `off`, or `failed` when it couldn't (kept to try again).
-    fn take_out(entry: &mut secret_hook::ProjectHook) -> &'static str {
-        let Some(record) = &entry.install else {
-            return "off";
-        };
-        match secret_hook::remove(record) {
-            Ok(_) => {
-                entry.install = None;
-                "off"
-            }
-            Err(_) => "failed",
-        }
-    }
-
-    /// `project.remove`: the hook comes out and the project's entry is dropped.
-    pub fn forget(&self, project_id: &str) -> tamma_git::Result<()> {
-        let _one = self.guard();
-        let mut store = self.load()?;
-        let Some(mut entry) = store.projects.remove(project_id) else {
-            return Ok(());
-        };
-        if Self::take_out(&mut entry) == "failed" {
-            store.projects.insert(project_id.to_owned(), entry);
-        }
-        store.save(&self.store_path)
-    }
-
-    /// Every registered project, as the daemon opens them; entries of projects that are no
-    /// longer registered are removed.
-    pub fn sweep(&self, projects: &[(String, PathBuf)]) -> tamma_git::Result<()> {
-        let _one = self.guard();
-        let mut store = self.load()?;
-        let gone: Vec<String> = store
-            .projects
-            .keys()
-            .filter(|id| !projects.iter().any(|(p, _)| p == *id))
-            .cloned()
-            .collect();
-        for id in gone {
-            if let Some(mut entry) = store.projects.remove(&id) {
-                if Self::take_out(&mut entry) == "failed" {
-                    store.projects.insert(id, entry);
-                }
+    /// Process the current registry and the settings together. Old install records are
+    /// retained until every enabled checkout has had a chance to claim the common hook.
+    fn reconcile(&self, store: &mut Store, projects: Vec<(String, PathBuf)>) {
+        let projects: BTreeMap<_, _> = projects.into_iter().collect();
+        let mut old = BTreeMap::new();
+        let mut previous = BTreeMap::new();
+        for (id, entry) in &mut store.projects {
+            if let Some(record) = entry.install.take() {
+                previous.insert(id.clone(), record.clone());
+                old.entry(record.hook_path.clone())
+                    .or_insert((id.clone(), record));
             }
         }
+        store.projects.retain(|id, _| projects.contains_key(id));
+        let git = Git::system().ok();
+        let mut claimed = BTreeSet::new();
         for (id, folder) in projects {
-            self.sync_one(&mut store, id, folder);
+            let enabled = store.effective(&id);
+            let entry = store.projects.entry(id.clone()).or_default();
+            entry.reason = None;
+            if !enabled {
+                entry.state = Some("off".into());
+                continue;
+            }
+            let found = git.as_ref().and_then(|git| {
+                let top = tamma_core::paths::canonicalize(&folder).ok()?;
+                let repo = RepoIdentity::discover(git, &top).ok()?;
+                Some((git, top, repo))
+            });
+            let Some((git, top, identity)) = found else {
+                if let Some(record) = previous.remove(&id) {
+                    claimed.insert(record.hook_path.clone());
+                    entry.install = Some(record);
+                }
+                entry.state = Some("no-git".into());
+                continue;
+            };
+            if identity.toplevel != top {
+                if let Some(record) = previous.remove(&id) {
+                    claimed.insert(record.hook_path.clone());
+                    entry.install = Some(record);
+                }
+                Self::refuse(entry, Refusal::NotRepoTop);
+                continue;
+            }
+            let path = tamma_core::paths::simplified(&identity.common_dir).join("hooks/pre-commit");
+            claimed.insert(path.clone());
+            // A refused or failed refresh still owns the previous record for eventual removal.
+            entry.install = old.get(&path).map(|(_, record)| record.clone());
+            let Some(cli) = &self.cli else {
+                Self::refuse(entry, Refusal::CliUnavailable);
+                continue;
+            };
+            match secret_hook::install(git, &top, cli, entry.install.as_ref()) {
+                Ok(InstallOutcome::Installed(record) | InstallOutcome::Unchanged(record)) => {
+                    entry.state = Some(
+                        match record.mode {
+                            HookMode::Created => "installed",
+                            HookMode::Chained => "chained",
+                        }
+                        .into(),
+                    );
+                    entry.install = Some(record.clone());
+                    old.insert(path, (id, record));
+                }
+                Ok(InstallOutcome::Refused(reason)) => Self::refuse(entry, reason),
+                Err(_) => entry.state = Some("failed".into()),
+            }
         }
-        store.save(&self.store_path)
+        for (path, (id, record)) in old {
+            if !claimed.contains(&path) && secret_hook::remove(&record).is_err() {
+                let entry = store.projects.entry(id).or_default();
+                if entry.install.is_none() {
+                    entry.install = Some(record);
+                    entry.state = Some("failed".into());
+                }
+            }
+        }
+    }
+
+    fn refuse(entry: &mut ProjectHook, reason: Refusal) {
+        entry.state = Some("refused".into());
+        entry.reason = Some(reason.code().into());
     }
 
     /// The global switch and each project's state: codes only, never a path.
     pub fn status(&self) -> tamma_git::Result<Value> {
-        let store = self.load()?;
+        let _one = self.guard();
+        self.load().map(|store| Self::status_of(&store))
+    }
+
+    fn status_of(store: &Store) -> Value {
         let projects: serde_json::Map<String, Value> = store
             .projects
             .iter()
@@ -185,40 +166,21 @@ impl SecretHooks {
                 )
             })
             .collect();
-        Ok(json!({"enabled": store.enabled, "projects": projects}))
+        json!({"enabled": store.enabled, "projects": projects})
     }
 
-    /// The global switch; every registered project follows (unless it has its own).
-    pub fn set_global(
+    fn update(
         &self,
-        enabled: bool,
-        projects: &[(String, PathBuf)],
-    ) -> tamma_git::Result<()> {
-        {
-            let _one = self.guard();
-            let mut store = self.load()?;
-            store.enabled = enabled;
-            store.save(&self.store_path)?;
-        }
-        self.sweep(projects)
-    }
-
-    /// One project's own switch (`None` follows the global one again).
-    pub fn set_project(
-        &self,
-        project_id: &str,
-        folder: &Path,
-        enabled: Option<bool>,
-    ) -> tamma_git::Result<()> {
+        state: &ServerState,
+        change: impl FnOnce(&mut Store, &[(String, PathBuf)]) -> Result<(), RpcError>,
+    ) -> Result<Value, RpcError> {
         let _one = self.guard();
-        let mut store = self.load()?;
-        store
-            .projects
-            .entry(project_id.to_owned())
-            .or_default()
-            .enabled = enabled;
-        self.sync_one(&mut store, project_id, folder);
-        store.save(&self.store_path)
+        let projects = registered(state)?;
+        let mut store = self.load().map_err(failed)?;
+        change(&mut store, &projects)?;
+        self.reconcile(&mut store, projects);
+        store.save(&self.store_path).map_err(failed)?;
+        Ok(Self::status_of(&store))
     }
 }
 
@@ -282,9 +244,10 @@ pub(crate) async fn dispatch(
             let enabled = raw["enabled"].as_bool().ok_or_else(|| {
                 RpcError::new(ErrorCode::InvalidParams, "enabled must be true or false")
             })?;
-            let projects = registered(&state)?;
-            hooks.set_global(enabled, &projects).map_err(failed)?;
-            hooks.status().map_err(failed)
+            hooks.update(&state, |store, _| {
+                store.enabled = enabled;
+                Ok(())
+            })
         }
         "project.secret_hook.set" => {
             only_keys(&raw, &["project_id", "enabled"])?;
@@ -292,9 +255,9 @@ pub(crate) async fn dispatch(
                 .as_str()
                 .filter(|v| !v.trim().is_empty())
                 .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams, "project_id is required"))?;
-            let enabled = match &raw["enabled"] {
-                Value::Bool(b) => Some(*b),
-                Value::Null => None,
+            let enabled = match raw.get("enabled") {
+                Some(Value::Bool(b)) => Some(*b),
+                Some(Value::Null) => None,
                 _ => {
                     return Err(RpcError::new(
                         ErrorCode::InvalidParams,
@@ -302,12 +265,13 @@ pub(crate) async fn dispatch(
                     ))
                 }
             };
-            let (_, folder) = registered(&state)?
-                .into_iter()
-                .find(|(p, _)| p == id)
-                .ok_or_else(|| RpcError::new(ErrorCode::NotFound, "Unknown project"))?;
-            hooks.set_project(id, &folder, enabled).map_err(failed)?;
-            hooks.status().map_err(failed)
+            hooks.update(&state, |store, projects| {
+                if !projects.iter().any(|(project, _)| project == id) {
+                    return Err(RpcError::new(ErrorCode::NotFound, "Unknown project"));
+                }
+                store.projects.entry(id.to_owned()).or_default().enabled = enabled;
+                Ok(())
+            })
         }
         _ => Err(RpcError::new(ErrorCode::MethodNotFound, "unknown method")),
     })
@@ -315,68 +279,54 @@ pub(crate) async fn dispatch(
     .map_err(|_| RpcError::new(ErrorCode::Internal, "pre-commit check task failed"))?
 }
 
-/// After a project change: install in a new (or newly Git) project, remove from a removed one.
-pub(crate) fn after_project_change(
-    state: &Arc<ServerState>,
-    method: &str,
-    result: &Value,
-    removed: Option<String>,
-) {
-    let Some(hooks) = state.secret_hooks.clone() else {
-        return;
-    };
-    match method {
-        "project.add" | "project.git_init" => {
-            let Some(id) = result["project_id"].as_str().map(str::to_owned) else {
-                return;
-            };
-            let state = state.clone();
-            tokio::task::spawn_blocking(move || {
-                let Ok(projects) = registered(&state) else {
-                    return;
-                };
-                if let Some((_, folder)) = projects.into_iter().find(|(p, _)| *p == id) {
-                    if let Err(e) = hooks.sync(&id, &folder) {
-                        tracing::warn!(
-                            code = e.stable_code().unwrap_or("io"),
-                            "pre-commit secret check was not installed"
-                        );
-                    }
-                }
-            });
-        }
-        "project.remove" => {
-            let Some(id) = removed else {
-                return;
-            };
-            tokio::task::spawn_blocking(move || {
-                if let Err(e) = hooks.forget(&id) {
-                    tracing::warn!(
-                        code = e.stable_code().unwrap_or("io"),
-                        "pre-commit secret check was not removed"
-                    );
-                }
-            });
-        }
-        _ => {}
-    }
-}
-
-/// At start: every registered project gets (or keeps, or loses) the hook.
-pub(crate) fn open_projects(state: &Arc<ServerState>) {
+/// Reconcile all registered projects on open and after a project is added, initialized
+/// or removed. Re-read the registry under the lock so background jobs can't replay stale lists.
+pub(crate) fn sync_projects(state: &Arc<ServerState>) {
     let Some(hooks) = state.secret_hooks.clone() else {
         return;
     };
     let state = state.clone();
     tokio::task::spawn_blocking(move || {
-        let Ok(projects) = registered(&state) else {
-            return;
-        };
-        if let Err(e) = hooks.sweep(&projects) {
-            tracing::warn!(
-                code = e.stable_code().unwrap_or("io"),
-                "pre-commit secret checks were not synced"
-            );
+        if hooks.update(&state, |_, _| Ok(())).is_err() {
+            tracing::warn!("pre-commit secret checks were not synced");
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn status_waits_for_the_store_writer() -> tamma_git::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let hooks = SecretHooks::new(dir.path(), None);
+        let writing = hooks.guard();
+        std::thread::scope(|scope| {
+            let (started, ready) = mpsc::channel();
+            let (finished, result) = mpsc::channel();
+            let service = &hooks;
+            scope.spawn(move || {
+                let _ = started.send(());
+                let _ = finished.send(service.status());
+            });
+            assert!(ready.recv_timeout(Duration::from_secs(2)).is_ok());
+            let early = result.recv_timeout(Duration::from_millis(100));
+            let store = Store {
+                enabled: false,
+                ..Store::default()
+            };
+            store.save(&hooks.store_path)?;
+            drop(writing);
+            assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)));
+            if let Ok(Ok(status)) = result.recv_timeout(Duration::from_secs(2)) {
+                assert_eq!(status["enabled"], false);
+            } else {
+                panic!("status did not publish the settings after the write");
+            }
+            Ok(())
+        })
+    }
 }
