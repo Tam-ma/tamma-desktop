@@ -342,6 +342,11 @@ fn explain(r: &ResolvedThreshold) -> String {
 }
 
 impl Workflows {
+    /// Effective automation dial (respects the tutorial gate; fails closed to 0 on read error).
+    pub fn effective_dial(&self) -> u8 {
+        self.read(load_policy).map_or(DIAL_MIN, |p| p.global_dial)
+    }
+
     /// `governance.dial.get`.
     pub fn governance_dial_get(&self) -> Result<Value> {
         let (policy, tutorial) = self.read(|c| {

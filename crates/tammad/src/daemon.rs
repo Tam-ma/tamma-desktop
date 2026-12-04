@@ -553,7 +553,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     )
     .await;
     if let (Some(ws), Some(threads)) = (&server_state.workspace, &server_state.threads) {
-        install_worktree_setup(ws, threads, &store);
+        install_worktree_setup(ws, threads, server_state.workflows.as_ref(), &store);
     }
     let consent = match (&server_state.decisions, &server_state.threads) {
         (Some(service), Some(catalog)) => {
@@ -783,13 +783,24 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     })
 }
 
-/// Runs each project's `project.setup` once in every new managed worktree. The event carries
-/// the result only: no command text, paths or output (those stay in the local setup log).
+/// Runs dependency provisioning and each project's `project.setup` once in every new managed
+/// worktree. The event carries closed codes and counts only: no command text, paths, package
+/// names or output (those stay in the local setup log).
 fn install_worktree_setup(
     ws: &Arc<tamma_git::Workspace>,
     threads: &Arc<tamma_threads::Threads>,
+    workflows: Option<&Arc<tamma_workflows::Workflows>>,
     store: &Store,
 ) {
+    let dial_lookup = workflows.map(|wf| {
+        let wf = Arc::downgrade(wf);
+        Arc::new(move || wf.upgrade().map_or(0, |w| w.effective_dial()))
+            as Arc<dyn Fn() -> u8 + Send + Sync>
+    });
+    ws.set_deps_hooks(tamma_git::DepsHooks {
+        dial_lookup,
+        ..tamma_git::DepsHooks::default()
+    });
     let threads = Arc::downgrade(threads);
     let store = store.clone();
     ws.set_setup_hooks(
@@ -798,10 +809,33 @@ fn install_worktree_setup(
             None => tamma_git::SetupPlan::Skip,
         }),
         Arc::new(move |rec, status| {
+            let deps = rec
+                .deps
+                .as_ref()
+                .map(tamma_git::DepsRecord::event_summary)
+                .unwrap_or_else(|| {
+                    tamma_git::DepsRecord::not_needed(tamma_git::Ecosystem::None).event_summary()
+                });
+            let mut payload = serde_json::json!({
+                "worktree_id": rec.worktree_id,
+                "status": status,
+                "deps": deps.deps,
+                "ecosystem": deps.ecosystem,
+                "outcome": deps.outcome,
+            });
+            if let Some(action_id) = deps.action_id {
+                payload["action_id"] = serde_json::json!(action_id);
+            }
+            if let Some(action_level) = deps.action_level {
+                payload["action_level"] = serde_json::json!(action_level);
+            }
+            if deps.script_packages > 0 {
+                payload["script_packages"] = serde_json::json!(deps.script_packages);
+            }
             crate::ipc::record_event(
                 &store,
                 "WORKTREE.SETUP.RESULT",
-                serde_json::json!({"worktree_id": rec.worktree_id, "status": status}),
+                payload,
                 &[
                     ("repoId", rec.repo_id.as_str()),
                     ("workflowId", rec.workflow_id.as_str()),

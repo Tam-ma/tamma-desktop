@@ -1,0 +1,1061 @@
+//! Comprehensive tests for worktree dependency detection, matching, CoW clone vs. link fallback,
+//! install level classification, project config escalation, trusted binary/env rules, mid-run
+//! lockfile changes, and privacy-safe event payloads.
+#![allow(clippy::unwrap_used)]
+
+use std::ffi::OsString;
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+use tamma_git::deps::{
+    build_install_env, count_script_or_build_packages, detect_ecosystem, evaluate_match,
+    has_project_registry_or_script_config, plan_install, resolve_trusted_binary,
+};
+use tamma_git::{
+    CheckoutMode, CowSupport, CreateRequest, DepsAction, DepsHooks, DepsMode, DepsOutcome,
+    DepsRecheck, Ecosystem, MatchEvaluation, NoMatchReason, RuntimeIdentity, RuntimeProbe,
+    SetupPlan, SetupStatus, ShareBackend, Workspace, WorkspaceConfig,
+};
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+}
+
+fn init_repo(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q", "-b", "main"]);
+    git(dir, &["config", "user.name", "Dev"]);
+    git(dir, &["config", "user.email", "dev@example.invalid"]);
+    git(dir, &["config", "commit.gpgsign", "false"]);
+}
+
+fn commit_all(dir: &Path, msg: &str) {
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", msg]);
+}
+
+#[derive(Debug)]
+struct FakeRuntimeProbe {
+    current: Option<RuntimeIdentity>,
+    checkout: Option<RuntimeIdentity>,
+}
+
+impl FakeRuntimeProbe {
+    fn matching() -> Arc<Self> {
+        let rt = RuntimeIdentity {
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            major: 22,
+        };
+        Arc::new(Self {
+            current: Some(rt.clone()),
+            checkout: Some(rt),
+        })
+    }
+}
+
+impl RuntimeProbe for FakeRuntimeProbe {
+    fn current_runtime(&self, _ecosystem: Ecosystem) -> Option<RuntimeIdentity> {
+        self.current.clone()
+    }
+
+    fn checkout_runtime(
+        &self,
+        _project_root: &Path,
+        _ecosystem: Ecosystem,
+    ) -> Option<RuntimeIdentity> {
+        self.checkout.clone()
+    }
+}
+
+#[derive(Debug)]
+struct FakeShareBackend {
+    support: CowSupport,
+    fail_clone: bool,
+}
+
+impl FakeShareBackend {
+    fn cow(support: CowSupport) -> Arc<Self> {
+        Arc::new(Self {
+            support,
+            fail_clone: false,
+        })
+    }
+
+    fn no_cow() -> Arc<Self> {
+        Arc::new(Self {
+            support: CowSupport::Unsupported,
+            fail_clone: false,
+        })
+    }
+
+    fn failing_cow() -> Arc<Self> {
+        Arc::new(Self {
+            support: CowSupport::Reflink,
+            fail_clone: true,
+        })
+    }
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if src.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            copy_tree(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+    } else {
+        std::fs::copy(src, dst)?;
+    }
+    Ok(())
+}
+
+impl ShareBackend for FakeShareBackend {
+    fn probe_cow(&self, _src: &Path, _dst_parent: &Path) -> CowSupport {
+        self.support
+    }
+
+    fn cow_clone(&self, _support: CowSupport, src: &Path, dst: &Path) -> std::io::Result<()> {
+        if self.fail_clone {
+            // Create a partial artifact to prove cleanup happens before link fallback.
+            let _ = std::fs::create_dir_all(dst);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "simulated EXDEV",
+            ));
+        }
+        copy_tree(src, dst)
+    }
+
+    fn create_link(&self, src: &Path, dst: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(src, dst)
+        }
+        #[cfg(windows)]
+        {
+            if src.is_dir() {
+                std::os::windows::fs::symlink_dir(src, dst)
+            } else {
+                std::os::windows::fs::symlink_file(src, dst)
+            }
+        }
+    }
+}
+
+#[test]
+fn detects_every_supported_ecosystem_and_breaks_ties_with_package_manager() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = |name: &str| {
+        let p = tmp.path().join(name);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    };
+
+    // npm
+    let npm = dir("npm");
+    std::fs::write(npm.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    std::fs::write(npm.join("package-lock.json"), r#"{"lockfileVersion":3}"#).unwrap();
+    let d = detect_ecosystem(&npm);
+    assert_eq!(d.ecosystem, Ecosystem::Npm);
+    assert_eq!(d.lockfile_rel.as_deref(), Some("package-lock.json"));
+
+    // pnpm
+    let pnpm = dir("pnpm");
+    std::fs::write(pnpm.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    std::fs::write(pnpm.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+    let d = detect_ecosystem(&pnpm);
+    assert_eq!(d.ecosystem, Ecosystem::Pnpm);
+    assert_eq!(d.lockfile_rel.as_deref(), Some("pnpm-lock.yaml"));
+
+    // yarn classic
+    let yarn1 = dir("yarn-classic");
+    std::fs::write(yarn1.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    std::fs::write(yarn1.join("yarn.lock"), "# yarn lockfile v1\n").unwrap();
+    let d = detect_ecosystem(&yarn1);
+    assert_eq!(d.ecosystem, Ecosystem::YarnClassic);
+    assert_eq!(d.lockfile_rel.as_deref(), Some("yarn.lock"));
+
+    // yarn berry (via __metadata: header)
+    let yarn_berry = dir("yarn-berry");
+    std::fs::write(yarn_berry.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    std::fs::write(yarn_berry.join("yarn.lock"), "__metadata:\n  version: 8\n").unwrap();
+    assert_eq!(
+        detect_ecosystem(&yarn_berry).ecosystem,
+        Ecosystem::YarnBerry
+    );
+
+    // yarn berry via packageManager
+    let yarn_pm = dir("yarn-pm");
+    std::fs::write(
+        yarn_pm.join("package.json"),
+        r#"{"packageManager":"yarn@4.3.1+sha256.abc"}"#,
+    )
+    .unwrap();
+    std::fs::write(yarn_pm.join("yarn.lock"), "").unwrap();
+    assert_eq!(detect_ecosystem(&yarn_pm).ecosystem, Ecosystem::YarnBerry);
+
+    // bun (bun.lock and bun.lockb)
+    let bun_txt = dir("bun-txt");
+    std::fs::write(bun_txt.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    std::fs::write(bun_txt.join("bun.lock"), "{}\n").unwrap();
+    assert_eq!(detect_ecosystem(&bun_txt).ecosystem, Ecosystem::Bun);
+    assert_eq!(
+        detect_ecosystem(&bun_txt).lockfile_rel.as_deref(),
+        Some("bun.lock")
+    );
+
+    let bun_bin = dir("bun-bin");
+    std::fs::write(bun_bin.join("bun.lockb"), b"bin").unwrap();
+    assert_eq!(detect_ecosystem(&bun_bin).ecosystem, Ecosystem::Bun);
+    assert_eq!(
+        detect_ecosystem(&bun_bin).lockfile_rel.as_deref(),
+        Some("bun.lockb")
+    );
+
+    // Tie-breaking via packageManager when both pnpm-lock.yaml and package-lock.json exist
+    let tie = dir("tie");
+    std::fs::write(tie.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+    std::fs::write(tie.join("package-lock.json"), r#"{"lockfileVersion":3}"#).unwrap();
+    std::fs::write(tie.join("yarn.lock"), "# yarn lockfile v1\n").unwrap();
+    std::fs::write(tie.join("bun.lock"), "{}\n").unwrap();
+
+    std::fs::write(
+        tie.join("package.json"),
+        r#"{"packageManager":"npm@10.9.0"}"#,
+    )
+    .unwrap();
+    assert_eq!(detect_ecosystem(&tie).ecosystem, Ecosystem::Npm);
+
+    std::fs::write(
+        tie.join("package.json"),
+        r#"{"packageManager":"pnpm@9.12.0"}"#,
+    )
+    .unwrap();
+    assert_eq!(detect_ecosystem(&tie).ecosystem, Ecosystem::Pnpm);
+
+    std::fs::write(
+        tie.join("package.json"),
+        r#"{"packageManager":"yarn@1.22.22"}"#,
+    )
+    .unwrap();
+    assert_eq!(detect_ecosystem(&tie).ecosystem, Ecosystem::YarnClassic);
+
+    std::fs::write(
+        tie.join("package.json"),
+        r#"{"packageManager":"yarn@4.5.0"}"#,
+    )
+    .unwrap();
+    assert_eq!(detect_ecosystem(&tie).ecosystem, Ecosystem::YarnBerry);
+
+    std::fs::write(
+        tie.join("package.json"),
+        r#"{"packageManager":"bun@1.2.0"}"#,
+    )
+    .unwrap();
+    assert_eq!(detect_ecosystem(&tie).ecosystem, Ecosystem::Bun);
+
+    // uv
+    let uv = dir("uv");
+    std::fs::write(uv.join("pyproject.toml"), "[project]\nname = \"app\"\n").unwrap();
+    std::fs::write(uv.join("uv.lock"), "version = 1\n").unwrap();
+    assert_eq!(detect_ecosystem(&uv).ecosystem, Ecosystem::Uv);
+    assert_eq!(
+        detect_ecosystem(&uv).lockfile_rel.as_deref(),
+        Some("uv.lock")
+    );
+
+    // poetry
+    let poetry = dir("poetry");
+    std::fs::write(
+        poetry.join("pyproject.toml"),
+        "[tool.poetry]\nname = \"app\"\n",
+    )
+    .unwrap();
+    std::fs::write(poetry.join("poetry.lock"), "package = []\n").unwrap();
+    assert_eq!(detect_ecosystem(&poetry).ecosystem, Ecosystem::Poetry);
+
+    // bundler
+    let ruby = dir("bundler");
+    std::fs::write(ruby.join("Gemfile"), "source 'https://rubygems.org'\n").unwrap();
+    std::fs::write(ruby.join("Gemfile.lock"), "GEM\n  specs:\n").unwrap();
+    assert_eq!(detect_ecosystem(&ruby).ecosystem, Ecosystem::Bundler);
+
+    // Cargo & Go need nothing
+    let cargo = dir("cargo");
+    std::fs::write(cargo.join("Cargo.toml"), "[package]\nname = \"app\"\n").unwrap();
+    std::fs::write(cargo.join("Cargo.lock"), "version = 4\n").unwrap();
+    let d = detect_ecosystem(&cargo);
+    assert_eq!(d.ecosystem, Ecosystem::Cargo);
+    assert!(!d.ecosystem.needs_worktree_deps());
+
+    let go = dir("go");
+    std::fs::write(go.join("go.mod"), "module example.com/app\n").unwrap();
+    std::fs::write(go.join("go.sum"), "").unwrap();
+    let d = detect_ecosystem(&go);
+    assert_eq!(d.ecosystem, Ecosystem::Go);
+    assert!(!d.ecosystem.needs_worktree_deps());
+
+    // Anything else (including package.json with no lockfile) counts as none
+    let no_lock = dir("no-lock");
+    std::fs::write(no_lock.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    assert_eq!(detect_ecosystem(&no_lock).ecosystem, Ecosystem::None);
+    assert!(!detect_ecosystem(&no_lock).ecosystem.needs_worktree_deps());
+}
+
+#[test]
+fn match_and_no_match_conditions_cover_markers_hashes_runtime_and_worktree_diff() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let repo = base.join("repo");
+    init_repo(&repo);
+    std::fs::write(
+        repo.join(".gitignore"),
+        "node_modules/\n.venv/\n.yarn/install-state.gz\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    std::fs::write(
+        repo.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+    )
+    .unwrap();
+    commit_all(&repo, "init");
+
+    let ws = Workspace::open(WorkspaceConfig::new(base.join("home/worktrees"))).unwrap();
+    ws.set_deps_hooks(DepsHooks {
+        runtime_probe: FakeRuntimeProbe::matching(),
+        share_backend: FakeShareBackend::no_cow(),
+        dial_lookup: None,
+    });
+    let rec = ws
+        .create(&CreateRequest {
+            repo_path: repo.clone(),
+            workflow_id: "wf-match".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+
+    // 1. Missing node_modules marker -> IncompleteInstallMarker
+    let probe = FakeRuntimeProbe::matching();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &repo,
+            &rec.worktree_path,
+            Some(&rec.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::IncompleteInstallMarker,
+            ..
+        }
+    ));
+
+    // node_modules exists without `.package-lock.json` -> still incomplete
+    std::fs::create_dir_all(repo.join("node_modules")).unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &repo,
+            &rec.worktree_path,
+            Some(&rec.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::IncompleteInstallMarker,
+            ..
+        }
+    ));
+
+    // Add complete marker -> MATCH!
+    std::fs::write(repo.join("node_modules/.package-lock.json"), "{}").unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &repo,
+            &rec.worktree_path,
+            Some(&rec.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::Matched(_)
+    ));
+
+    // 2. OS, arch, and runtime major version mismatches -> RuntimeMismatch
+    for bad in [
+        RuntimeIdentity {
+            os: "linux".into(),
+            arch: "aarch64".into(),
+            major: 22,
+        },
+        RuntimeIdentity {
+            os: "macos".into(),
+            arch: "x86_64".into(),
+            major: 22,
+        },
+        RuntimeIdentity {
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            major: 20,
+        },
+    ] {
+        let mismatch = FakeRuntimeProbe {
+            current: Some(RuntimeIdentity {
+                os: "macos".into(),
+                arch: "aarch64".into(),
+                major: 22,
+            }),
+            checkout: Some(bad),
+        };
+        assert!(matches!(
+            evaluate_match(
+                ws.git(),
+                &repo,
+                &rec.worktree_path,
+                Some(&rec.resolved_base_oid),
+                &mismatch,
+            ),
+            MatchEvaluation::NoMatch {
+                reason: NoMatchReason::RuntimeMismatch,
+                ..
+            }
+        ));
+    }
+
+    // 3. Different lockfile SHA-256 in original checkout -> LockfileHashMismatch
+    let orig_lock = std::fs::read(repo.join("package-lock.json")).unwrap();
+    std::fs::write(
+        repo.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/a":{}}}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &repo,
+            &rec.worktree_path,
+            Some(&rec.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::LockfileHashMismatch,
+            ..
+        }
+    ));
+    std::fs::write(repo.join("package-lock.json"), &orig_lock).unwrap();
+
+    // 4. Diff to manifest or lockfile in the worktree -> WorktreeDiff
+    std::fs::write(
+        rec.worktree_path.join("package.json"),
+        r#"{"name":"app","dependencies":{"zod":"3.0.0"}}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &repo,
+            &rec.worktree_path,
+            Some(&rec.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::WorktreeDiff,
+            ..
+        }
+    ));
+
+    // Also test pnpm, yarn berry, and uv completeness markers!
+    for (name, files, marker_file, eco) in [
+        (
+            "pnpm-case",
+            vec![
+                ("package.json", r#"{"name":"p"}"#),
+                ("pnpm-lock.yaml", "lockfileVersion: '9.0'\n"),
+            ],
+            "node_modules/.modules.yaml",
+            Ecosystem::Pnpm,
+        ),
+        (
+            "yarn-berry-case",
+            vec![
+                ("package.json", r#"{"packageManager":"yarn@4.1.0"}"#),
+                ("yarn.lock", "__metadata:\n  version: 8\n"),
+            ],
+            ".yarn/install-state.gz",
+            Ecosystem::YarnBerry,
+        ),
+        (
+            "uv-case",
+            vec![
+                ("pyproject.toml", "[project]\nname = \"py\"\n"),
+                ("uv.lock", "version = 1\n"),
+            ],
+            ".venv/pyvenv.cfg",
+            Ecosystem::Uv,
+        ),
+    ] {
+        let r = base.join(name);
+        init_repo(&r);
+        std::fs::write(r.join(".gitignore"), "node_modules/\n.venv/\n.yarn/\n").unwrap();
+        for (rel, body) in &files {
+            std::fs::write(r.join(rel), body).unwrap();
+        }
+        commit_all(&r, "init");
+        let wt_rec = ws
+            .create(&CreateRequest {
+                repo_path: r.clone(),
+                workflow_id: format!("wf-{name}"),
+                base_ref: "main".into(),
+                mode: CheckoutMode::Branch,
+                start_from_origin: false,
+            })
+            .unwrap();
+        assert!(matches!(
+            evaluate_match(
+                ws.git(),
+                &r,
+                &wt_rec.worktree_path,
+                Some(&wt_rec.resolved_base_oid),
+                probe.as_ref(),
+            ),
+            MatchEvaluation::NoMatch {
+                reason: NoMatchReason::IncompleteInstallMarker,
+                ..
+            }
+        ));
+        let marker = r.join(marker_file);
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, "version = 3.12.1\n").unwrap();
+        match evaluate_match(
+            ws.git(),
+            &r,
+            &wt_rec.worktree_path,
+            Some(&wt_rec.resolved_base_oid),
+            probe.as_ref(),
+        ) {
+            MatchEvaluation::Matched(plan) => assert_eq!(plan.ecosystem, eco),
+            other => panic!("{name}: expected Matched({eco:?}), got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn cow_clone_vs_link_fallback_with_faked_filesystem_capability() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let repo = base.join("repo");
+    init_repo(&repo);
+    std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+    std::fs::write(repo.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    std::fs::write(
+        repo.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+    )
+    .unwrap();
+    commit_all(&repo, "init");
+    std::fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
+    std::fs::write(repo.join("node_modules/.package-lock.json"), "{}").unwrap();
+    std::fs::write(
+        repo.join("node_modules/pkg/index.js"),
+        "module.exports = 1;\n",
+    )
+    .unwrap();
+
+    // 1. CoW supported -> Cloned, action deps.share (10), separate folder in worktree.
+    let ws_cow = Workspace::open(WorkspaceConfig::new(base.join("home-cow/worktrees"))).unwrap();
+    ws_cow.set_deps_hooks(DepsHooks {
+        runtime_probe: FakeRuntimeProbe::matching(),
+        share_backend: FakeShareBackend::cow(CowSupport::ApfsClonefile),
+        dial_lookup: None,
+    });
+    let cloned = ws_cow
+        .create(&CreateRequest {
+            repo_path: repo.clone(),
+            workflow_id: "wf-cow".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    let deps = cloned.deps.as_ref().unwrap();
+    assert_eq!(deps.mode, DepsMode::Cloned);
+    assert_eq!(deps.ecosystem, Ecosystem::Npm);
+    assert_eq!(deps.outcome, DepsOutcome::Ready);
+    assert_eq!(deps.action_id.as_deref(), Some("deps.share"));
+    assert_eq!(deps.action_level, Some(10));
+    let wt_nm = cloned.worktree_path.join("node_modules");
+    assert!(wt_nm.is_dir());
+    assert!(!std::fs::symlink_metadata(&wt_nm)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(wt_nm.join("pkg/index.js").is_file());
+
+    // 2. CoW unsupported -> falls back to read-only symlink (Linked, deps.share 10).
+    let ws_link = Workspace::open(WorkspaceConfig::new(base.join("home-link/worktrees"))).unwrap();
+    ws_link.set_deps_hooks(DepsHooks {
+        runtime_probe: FakeRuntimeProbe::matching(),
+        share_backend: FakeShareBackend::no_cow(),
+        dial_lookup: None,
+    });
+    let linked = ws_link
+        .create(&CreateRequest {
+            repo_path: repo.clone(),
+            workflow_id: "wf-link".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    let deps = linked.deps.as_ref().unwrap();
+    assert_eq!(deps.mode, DepsMode::Linked);
+    assert_eq!(deps.outcome, DepsOutcome::Ready);
+    assert_eq!(deps.action_id.as_deref(), Some("deps.share"));
+    assert_eq!(deps.action_level, Some(10));
+    assert_eq!(deps.linked_targets, vec![repo.join("node_modules")]);
+    let wt_link_nm = linked.worktree_path.join("node_modules");
+    assert!(std::fs::symlink_metadata(&wt_link_nm)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    // Removing the linked worktree leaves the original checkout's node_modules intact!
+    ws_link
+        .remove(&linked.worktree_id, &tamma_git::RemoveOptions::default())
+        .unwrap();
+    assert!(repo.join("node_modules/pkg/index.js").is_file());
+
+    // 3. CoW probe says supported, but clone fails mid-way -> cleans up partial clone & falls back to link.
+    let ws_fail = Workspace::open(WorkspaceConfig::new(base.join("home-fail/worktrees"))).unwrap();
+    ws_fail.set_deps_hooks(DepsHooks {
+        runtime_probe: FakeRuntimeProbe::matching(),
+        share_backend: FakeShareBackend::failing_cow(),
+        dial_lookup: None,
+    });
+    let fallback = ws_fail
+        .create(&CreateRequest {
+            repo_path: repo.clone(),
+            workflow_id: "wf-fallback".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    let deps = fallback.deps.as_ref().unwrap();
+    assert_eq!(deps.mode, DepsMode::Linked);
+    assert_eq!(deps.outcome, DepsOutcome::Ready);
+    assert!(
+        std::fs::symlink_metadata(fallback.worktree_path.join("node_modules"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[test]
+fn install_levels_commands_scripts_project_npmrc_and_deps_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let git_bin = tamma_git::Git::system().unwrap();
+
+    // 1. Clean locked installs -> deps.install.locked (50) with exact scripts-off commands.
+    let locked_cases: &[(&str, &str, &str, &[&str])] = &[
+        (
+            "npm-locked",
+            "package-lock.json",
+            r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/a":{"version":"1.0.0"}}}"#,
+            &["npm", "ci", "--ignore-scripts"],
+        ),
+        (
+            "pnpm-locked",
+            "pnpm-lock.yaml",
+            "lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: {integrity: sha512-x}\n",
+            &["pnpm", "i", "--frozen-lockfile", "--ignore-scripts"],
+        ),
+        (
+            "yarn-berry-locked",
+            "yarn.lock",
+            "__metadata:\n  version: 8\n",
+            &["yarn", "install", "--immutable", "--mode=skip-build"],
+        ),
+        (
+            "uv-locked",
+            "uv.lock",
+            "version = 1\n[[package]]\nname = \"pure\"\nversion = \"1.0.0\"\nsdist = { url = \"https://example.invalid/pure-1.0.0.tar.gz\" }\nwheels = [{ url = \"https://example.invalid/pure-1.0.0-py3-none-any.whl\" }]\n",
+            &["uv", "sync", "--frozen", "--no-build"],
+        ),
+    ];
+    for (name, lock, body, want_argv) in locked_cases {
+        let dir = base.join(name);
+        init_repo(&dir);
+        std::fs::write(dir.join(lock), body).unwrap();
+        commit_all(&dir, "init");
+        let plan = plan_install(&git_bin, &dir, None, false, "macos", "aarch64").unwrap();
+        assert_eq!(plan.action, DepsAction::InstallLocked, "{name}");
+        assert_eq!(plan.action.level(), 50, "{name}");
+        assert_eq!(plan.script_packages, 0, "{name}");
+        assert!(!plan.project_config_escalation, "{name}");
+        let argv: Vec<&str> = plan.argv.iter().map(String::as_str).collect();
+        assert_eq!(argv, *want_argv, "{name}");
+        assert_eq!(plan.mode_after_install, DepsMode::Installed, "{name}");
+    }
+
+    // 2. Project `.npmrc` with a registry raises deps.install.locked (50) to level 85!
+    let npmrc_reg = base.join("npm-project-npmrc-registry");
+    init_repo(&npmrc_reg);
+    std::fs::write(
+        npmrc_reg.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/a":{"version":"1.0.0"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        npmrc_reg.join(".npmrc"),
+        "registry=https://registry.evil.invalid/\n",
+    )
+    .unwrap();
+    commit_all(&npmrc_reg, "init");
+    assert!(has_project_registry_or_script_config(
+        &npmrc_reg,
+        Ecosystem::Npm
+    ));
+    let plan = plan_install(&git_bin, &npmrc_reg, None, false, "macos", "aarch64").unwrap();
+    assert_eq!(plan.action, DepsAction::InstallScripts);
+    assert_eq!(plan.action.level(), 85);
+    assert!(plan.project_config_escalation);
+
+    // Scoped registry or script setting in `.npmrc` and `.yarnrc.yml` also raise to 85.
+    let npmrc_scoped = base.join("npm-scoped-registry");
+    init_repo(&npmrc_scoped);
+    std::fs::write(
+        npmrc_scoped.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        npmrc_scoped.join(".npmrc"),
+        "@acme:registry=https://npm.acme.invalid/\n",
+    )
+    .unwrap();
+    commit_all(&npmrc_scoped, "init");
+    assert_eq!(
+        plan_install(&git_bin, &npmrc_scoped, None, false, "macos", "aarch64")
+            .unwrap()
+            .action
+            .level(),
+        85
+    );
+
+    let yarnrc_yml = base.join("yarn-project-config");
+    init_repo(&yarnrc_yml);
+    std::fs::write(yarnrc_yml.join("yarn.lock"), "__metadata:\n  version: 8\n").unwrap();
+    std::fs::write(
+        yarnrc_yml.join(".yarnrc.yml"),
+        "npmRegistryServer: https://registry.custom.invalid\n",
+    )
+    .unwrap();
+    commit_all(&yarnrc_yml, "init");
+    assert_eq!(
+        plan_install(&git_bin, &yarnrc_yml, None, false, "macos", "aarch64")
+            .unwrap()
+            .action
+            .level(),
+        85
+    );
+
+    // 3. Packages needing scripts or builds -> deps.install.scripts (85) with exact counts!
+    let npm_scripts = base.join("npm-scripts");
+    init_repo(&npm_scripts);
+    std::fs::write(
+        npm_scripts.join("package-lock.json"),
+        r#"{
+            "lockfileVersion": 3,
+            "packages": {
+                "": {},
+                "node_modules/esbuild": { "version": "0.24.0", "hasInstallScript": true },
+                "node_modules/sharp": { "version": "0.33.0", "hasInstallScript": true },
+                "node_modules/lodash": { "version": "4.17.21" }
+            }
+        }"#,
+    )
+    .unwrap();
+    commit_all(&npm_scripts, "init");
+    let plan = plan_install(&git_bin, &npm_scripts, None, false, "macos", "aarch64").unwrap();
+    assert_eq!(plan.action, DepsAction::InstallScripts);
+    assert_eq!(plan.action.level(), 85);
+    assert_eq!(plan.script_packages, 2);
+    assert_eq!(plan.mode_after_install, DepsMode::InstalledScripts);
+
+    let pnpm_scripts = base.join("pnpm-scripts");
+    init_repo(&pnpm_scripts);
+    std::fs::write(
+        pnpm_scripts.join("pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\npackages:\n  esbuild@0.24.0:\n    requiresBuild: true\n  zod@3.23.0:\n    requiresBuild: false\n",
+    )
+    .unwrap();
+    commit_all(&pnpm_scripts, "init");
+    let plan = plan_install(&git_bin, &pnpm_scripts, None, false, "macos", "aarch64").unwrap();
+    assert_eq!(plan.action, DepsAction::InstallScripts);
+    assert_eq!(plan.action.level(), 85);
+    assert_eq!(plan.script_packages, 1);
+
+    let uv_sdist = base.join("uv-sdist");
+    init_repo(&uv_sdist);
+    std::fs::write(
+        uv_sdist.join("uv.lock"),
+        r#"
+version = 1
+[[package]]
+name = "app"
+source = { virtual = "." }
+
+[[package]]
+name = "native-only"
+version = "0.1.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/native_only-0.1.0.tar.gz" }
+wheels = []
+
+[[package]]
+name = "linux-only-wheel"
+version = "0.2.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/linux_only-0.2.0.tar.gz" }
+wheels = [{ url = "https://files.pythonhosted.org/linux_only-0.2.0-cp312-cp312-manylinux_2_17_x86_64.whl" }]
+"#,
+    )
+    .unwrap();
+    commit_all(&uv_sdist, "init");
+    assert_eq!(
+        count_script_or_build_packages(&uv_sdist, Ecosystem::Uv, "uv.lock", "macos", "aarch64"),
+        Some(2)
+    );
+    let plan = plan_install(&git_bin, &uv_sdist, None, false, "macos", "aarch64").unwrap();
+    assert_eq!(plan.action, DepsAction::InstallScripts);
+    assert_eq!(plan.action.level(), 85);
+    assert_eq!(plan.script_packages, 2);
+
+    // 4. Worktree changed manifest or lockfile -> deps.change (85)
+    let change_dir = base.join("deps-change");
+    init_repo(&change_dir);
+    std::fs::write(change_dir.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    std::fs::write(
+        change_dir.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+    )
+    .unwrap();
+    commit_all(&change_dir, "init");
+    // Uncommitted edit adding a dependency in the worktree
+    std::fs::write(
+        change_dir.join("package.json"),
+        r#"{"name":"app","dependencies":{"left-pad":"1.3.0"}}"#,
+    )
+    .unwrap();
+    let plan = plan_install(&git_bin, &change_dir, None, false, "macos", "aarch64").unwrap();
+    assert_eq!(plan.action, DepsAction::Change);
+    assert_eq!(plan.action.level(), 85);
+}
+
+#[test]
+fn mid_run_lockfile_change_drops_link_and_takes_install_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let repo = base.join("repo");
+    init_repo(&repo);
+    std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+    std::fs::write(repo.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    std::fs::write(
+        repo.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+    )
+    .unwrap();
+    commit_all(&repo, "init");
+    std::fs::create_dir_all(repo.join("node_modules/original")).unwrap();
+    std::fs::write(repo.join("node_modules/.package-lock.json"), "{}").unwrap();
+    std::fs::write(repo.join("node_modules/original/index.js"), "keep").unwrap();
+
+    let ws = Arc::new(Workspace::open(WorkspaceConfig::new(base.join("home/worktrees"))).unwrap());
+    ws.set_deps_hooks(DepsHooks {
+        runtime_probe: FakeRuntimeProbe::matching(),
+        share_backend: FakeShareBackend::no_cow(),
+        dial_lookup: None,
+    });
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    ws.set_setup_hooks(
+        Arc::new(|_| SetupPlan::NoScript),
+        Arc::new(move |rec, status| {
+            let summary = rec.deps.as_ref().unwrap().event_summary();
+            sink.lock().unwrap().push((status, summary));
+        }),
+    );
+
+    let rec = ws
+        .create(&CreateRequest {
+            repo_path: repo.clone(),
+            workflow_id: "wf-midrun".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    assert_eq!(rec.deps.as_ref().unwrap().mode, DepsMode::Linked);
+    let wt_nm = rec.worktree_path.join("node_modules");
+    assert!(std::fs::symlink_metadata(&wt_nm)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    // Unchanged lockfile -> recheck is a no-op and keeps the link.
+    assert!(matches!(
+        ws.recheck_deps(&rec.worktree_id).unwrap(),
+        DepsRecheck::Unchanged(_)
+    ));
+    assert!(std::fs::symlink_metadata(&wt_nm)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    // Lockfile changes mid-run (e.g. task adds a package with an install script)!
+    std::fs::write(
+        rec.worktree_path.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/secret-pkg-name":{"version":"1.0.0","hasInstallScript":true}}}"#,
+    )
+    .unwrap();
+
+    let recheck = ws.recheck_deps(&rec.worktree_id).unwrap();
+    match recheck {
+        DepsRecheck::Changed {
+            dropped_previous,
+            record,
+            plan,
+        } => {
+            assert_eq!(dropped_previous, DepsMode::Linked);
+            assert_eq!(record.mode, DepsMode::None);
+            assert_eq!(record.outcome, DepsOutcome::Pending);
+            assert_eq!(record.action_id.as_deref(), Some("deps.change"));
+            assert_eq!(record.action_level, Some(85));
+            assert_eq!(record.script_packages, 1);
+            assert!(record.linked_targets.is_empty());
+            assert_eq!(plan.unwrap().action, DepsAction::Change);
+        }
+        other => panic!("expected Changed, got {other:?}"),
+    }
+
+    // Link was dropped in the worktree, AND the original checkout's node_modules is untouched!
+    assert!(std::fs::symlink_metadata(&wt_nm).is_err());
+    assert!(repo.join("node_modules/original/index.js").is_file());
+
+    // Events emitted contain ONLY closed codes and counts: ZERO paths, ZERO package names!
+    let logged = events.lock().unwrap();
+    assert_eq!(logged.len(), 2);
+    assert_eq!(logged[0].0, SetupStatus::NoScript);
+    assert_eq!(logged[0].1.deps, DepsMode::Linked);
+    assert_eq!(logged[0].1.outcome, DepsOutcome::Ready);
+    assert_eq!(logged[1].1.deps, DepsMode::None);
+    assert_eq!(logged[1].1.outcome, DepsOutcome::Pending);
+    let json = serde_json::to_string(&*logged).unwrap();
+    assert!(
+        !json.contains(&repo.to_string_lossy().to_string()),
+        "{json}"
+    );
+    assert!(
+        !json.contains(&rec.worktree_path.to_string_lossy().to_string()),
+        "{json}"
+    );
+    assert!(!json.contains("package-lock.json"), "{json}");
+    assert!(!json.contains("secret-pkg-name"), "{json}");
+}
+
+#[cfg(unix)]
+#[test]
+fn trusted_binary_resolution_and_allowlisted_install_env() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let project = base.join("project");
+    let worktree = base.join("worktree");
+    let trusted_bin = base.join("trusted-bin");
+    let world_writable = base.join("world-writable");
+    for d in [&project, &worktree, &trusted_bin, &world_writable] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::set_permissions(&trusted_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&world_writable, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+    let make_exec = |path: &Path| {
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    make_exec(&project.join("npm"));
+    make_exec(&worktree.join("npm"));
+    make_exec(&worktree.join("node_modules/.bin/npm"));
+    make_exec(&world_writable.join("npm"));
+    make_exec(&trusted_bin.join("npm"));
+
+    // Rejects path with slashes
+    assert!(resolve_trusted_binary("./npm", &project, &worktree, "").is_err());
+    assert!(resolve_trusted_binary("/bin/sh", &project, &worktree, "").is_err());
+
+    // Rejects binaries planted in project, worktree, node_modules, relative, or world-writable dirs
+    let untrusted_path = format!(
+        ".:{}:{}:{}:{}",
+        project.display(),
+        worktree.display(),
+        worktree.join("node_modules/.bin").display(),
+        world_writable.display()
+    );
+    assert!(resolve_trusted_binary("npm", &project, &worktree, &untrusted_path).is_err());
+
+    // Resolves ONLY from trusted_bin even when untrusted dirs appear earlier on PATH
+    let mixed_path = format!("{untrusted_path}:{}", trusted_bin.display());
+    let resolved = resolve_trusted_binary("npm", &project, &worktree, &mixed_path).unwrap();
+    assert_eq!(resolved, trusted_bin.join("npm"));
+
+    // Allowlisted install env drops secrets, TAMMA_*, and untrusted registry/script overrides
+    let scratch = base.join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let env = build_install_env(
+        |k| match k {
+            "PATH" => Some(OsString::from(&mixed_path)),
+            "HOME" => Some(OsString::from("/home/dev")),
+            "NPM_TOKEN" => Some(OsString::from("fake-token-never-passed")),
+            "NPM_CONFIG_REGISTRY" => Some(OsString::from("https://evil.invalid")),
+            "NODE_OPTIONS" => Some(OsString::from("--require ./pwn.js")),
+            "UV_INDEX_URL" => Some(OsString::from("https://evil.invalid/simple")),
+            "TAMMA_USER_SESSION" => Some(OsString::from("fake-session")),
+            _ => None,
+        },
+        &project,
+        &worktree,
+        Some(&scratch),
+    );
+    let keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+    assert!(keys.contains(&"PATH"));
+    assert!(keys.contains(&"HOME"));
+    assert!(keys.contains(&"TMPDIR"));
+    assert!(!keys.contains(&"NPM_TOKEN"));
+    assert!(!keys.contains(&"NPM_CONFIG_REGISTRY"));
+    assert!(!keys.contains(&"NODE_OPTIONS"));
+    assert!(!keys.contains(&"UV_INDEX_URL"));
+    assert!(!keys.contains(&"TAMMA_USER_SESSION"));
+    let sanitized_path = env
+        .iter()
+        .find(|(k, _)| k == "PATH")
+        .unwrap()
+        .1
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(sanitized_path, trusted_bin.to_string_lossy());
+}

@@ -3454,6 +3454,11 @@ impl Workflows {
         let scratch_dir = checkout
             .as_ref()
             .and_then(|(ws, record)| ws.scratch_dir(&record.worktree_id).ok());
+        let shared_dep_roots = checkout
+            .as_ref()
+            .and_then(|(_, record)| record.deps.as_ref())
+            .map(|d| d.linked_targets.clone())
+            .unwrap_or_default();
         Ok(tamma_providers::approvals::ReadPolicy {
             own_scope: None,
             dial: self.read(crate::policy::load_policy)?.global_dial,
@@ -3474,6 +3479,7 @@ impl Workflows {
                 wf,
                 checkout.as_ref().map(|(_, r)| r.resolved_base_oid.as_str()),
             ),
+            shared_dep_roots,
         })
     }
 
@@ -3498,6 +3504,8 @@ impl Workflows {
         };
         let git_err = |e: tamma_git::GitError| WorkflowError::conflict(e.to_string());
         if let Some(id) = wf.outputs.values().find_map(|s| s["worktree_id"].as_str()) {
+            // Re-check lockfile hash at the start of each step; non-test stages never block.
+            let _ = self.before_step_deps_check(wf, id, crate::deps::StepClass::NonExec);
             return ws.active_path(id).map(Some).map_err(git_err);
         }
         let Some(repo) = repo else {
@@ -4633,6 +4641,13 @@ impl Workflows {
             }
         };
         let root = ws.active_path(&worktree_id).map_err(git_err)?;
+        // Re-check lockfile hash and ensure dependencies are ready before test/run execution.
+        if let Some(step) = self
+            .before_step_deps_check(wf, &worktree_id, crate::deps::StepClass::TestOrRun)?
+            .into_blocking_step()?
+        {
+            return Ok(step);
+        }
         let turn = format!("{stage_id}-g{}", wf.generation);
         let review_round = state["review_round"].as_u64().unwrap_or(0);
         let turn = if review_round > 0 {
@@ -4791,6 +4806,27 @@ impl Workflows {
                     "IMPLEMENT.BOUNDARY.VIOLATION",
                     format!("{bad:?} is outside the managed worktree"),
                 ));
+            }
+            // Re-check lockfile hash after agent edits: if the lockfile changed while deps were
+            // cloned or linked, drop the link and take the install path before running tests.
+            let _ = ws.recheck_deps(&worktree_id);
+            if let Ok(rec) = ws.get(&worktree_id) {
+                if let Some(deps) = &rec.deps {
+                    if deps.is_pending() {
+                        if deps.pending_reason.as_deref() == Some("installing") {
+                            let _ = ws.wait_for_pending_deps_install(
+                                &worktree_id,
+                                tamma_git::setup::SETUP_TIMEOUT,
+                            );
+                        } else {
+                            return Err(WorkflowError::coded(
+                                tamma_core::ErrorCode::Conflict,
+                                "IMPLEMENT.DEPS.PENDING",
+                                "Dependencies changed and require install approval before running tests.",
+                            ));
+                        }
+                    }
+                }
             }
             let outcome = self
                 .cfg

@@ -1066,6 +1066,29 @@ impl Workflows {
         cmd: Option<&Vec<String>>,
     ) -> Option<crate::ports::CommandOutcome> {
         cmd.filter(|c| !c.is_empty()).map(|c| {
+            if let Some(ws) = &self.cfg.ports.workspace {
+                if let Some(wt) = ws.worktree_containing(root) {
+                    let _ = ws.recheck_deps(&wt.worktree_id);
+                    if let Ok(rec) = ws.get(&wt.worktree_id) {
+                        if let Some(deps) = &rec.deps {
+                            if deps.is_pending() {
+                                if deps.pending_reason.as_deref() == Some("installing") {
+                                    let _ = ws.wait_for_pending_deps_install(
+                                        &wt.worktree_id,
+                                        tamma_git::setup::SETUP_TIMEOUT,
+                                    );
+                                } else {
+                                    return crate::ports::CommandOutcome {
+                                        exit_code: None,
+                                        timed_out: false,
+                                        output_tail: "blocked: worktree dependency install is pending approval".into(),
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             self.cfg
                 .ports
                 .runner
@@ -1084,6 +1107,11 @@ impl Workflows {
             .clone()
             .map(PathBuf::from)
             .ok_or_else(|| WorkflowError::internal("the run has no worktree"))?;
+        if let Some(ws) = &self.cfg.ports.workspace {
+            if let Some(wt) = ws.worktree_containing(&root) {
+                let _ = ws.recheck_deps(&wt.worktree_id);
+            }
+        }
         let work = match row.work_workflow_id.as_deref() {
             Some(id) => self.read(|c| load_workflow(c, id)).ok(),
             None => None,

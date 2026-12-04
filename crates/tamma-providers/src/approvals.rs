@@ -81,6 +81,12 @@ pub struct ReadPolicy {
     /// and the change under review, as full ids (a short id could be a ref someone made).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revisions: Vec<String>,
+    /// Canonical dependency directories in the original checkout that this worktree links to
+    /// read-only (e.g., `<project_root>/node_modules` or `<project_root>/.venv`). Allows
+    /// confirmed test commands to invoke dependency binaries through the link (`test.run` 30)
+    /// while writes through the link still resolve outside the run folder (`fs.write.outside` 101).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_dep_roots: Vec<PathBuf>,
 }
 
 impl ReadPolicy {
@@ -624,7 +630,7 @@ impl ReadPolicy {
         };
         for argv in self.commands.iter().chain(declared.iter()) {
             let words: Vec<&str> = argv.iter().map(String::as_str).collect();
-            if !Self::configured_command(root, &words)
+            if !self.configured_command_in(root, &words)
                 || self.pinned_check(root, argv) == Some(false)
             {
                 continue;
@@ -767,7 +773,7 @@ impl ReadPolicy {
                 let configured = plain
                     && stage == 0
                     && active.iter().all(|dir| dir == root)
-                    && Self::configured_command(root, &words)
+                    && self.configured_command_in(root, &words)
                     && match self.pinned_check(root, &argv) {
                         // A pinned check runs only as pinned: changed, it asks even when a
                         // person confirmed its argv.
@@ -1026,7 +1032,15 @@ impl ReadPolicy {
         }
     }
 
-    fn configured_command(root: &Path, words: &[&str]) -> bool {
+    fn configured_command_in(&self, root: &Path, words: &[&str]) -> bool {
+        Self::configured_command_with_deps(root, words, &self.shared_dep_roots)
+    }
+
+    fn configured_command_with_deps(
+        root: &Path,
+        words: &[&str],
+        shared_dep_roots: &[PathBuf],
+    ) -> bool {
         !words.is_empty()
             && !is_tamma_binary(words[0])
             && !matches!(
@@ -1057,8 +1071,40 @@ impl ReadPolicy {
                 let path = root.join(word);
                 !word.contains('/') && !path.exists() && !path.is_symlink()
                     || contained(root, root, word)
+                    || is_shared_dep_bin(root, shared_dep_roots, word)
             })
     }
+}
+
+/// True when `word` names an executable inside a worktree's read-only shared dependency link
+/// (`node_modules/.bin/...`, `.venv/bin/...`, `.venv/Scripts/...`, `vendor/bundle/...`) whose
+/// canonical target stays strictly inside one of the Tamma-managed `shared_dep_roots`.
+fn is_shared_dep_bin(root: &Path, shared_dep_roots: &[PathBuf], word: &str) -> bool {
+    if shared_dep_roots.is_empty() {
+        return false;
+    }
+    let normalized = word.replace('\\', "/");
+    let stripped = normalized.strip_prefix("./").unwrap_or(&normalized);
+    if stripped.starts_with('/')
+        || Path::new(stripped)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+    let is_dep_bin = stripped.starts_with("node_modules/.bin/")
+        || stripped.starts_with(".venv/bin/")
+        || stripped.starts_with(".venv/Scripts/")
+        || stripped.starts_with("vendor/bundle/");
+    if !is_dep_bin {
+        return false;
+    }
+    let Ok(real) = tamma_core::paths::canonicalize(root.join(stripped)) else {
+        return false;
+    };
+    shared_dep_roots.iter().any(|dep_root| {
+        tamma_core::paths::canonicalize(dep_root).is_ok_and(|cr| real.starts_with(&cr))
+    })
 }
 
 /// Returns `true` when `token` names the `tamma` CLI or `tammad` daemon binary (bare name,
@@ -4497,5 +4543,91 @@ mod review_pr320_round4 {
         let src = repo.root.join("src/a.rs");
         assert!(policy.session_grant_applies(root, &read(&src.to_string_lossy())));
         assert!(policy.session_grant_applies(root, &bash("ls")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_deps_writes_are_fs_write_outside_101_and_dep_bins_are_test_run_30() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let checkout = base.join("checkout");
+        let worktree = base.join("worktree");
+        let outside = base.join("outside-file");
+        std::fs::create_dir_all(checkout.join("node_modules/.bin")).unwrap();
+        std::fs::create_dir_all(checkout.join("node_modules/vitest")).unwrap();
+        std::fs::create_dir_all(checkout.join(".venv/bin")).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(&outside, "secret").unwrap();
+        std::fs::write(checkout.join("node_modules/vitest/index.js"), "ok").unwrap();
+        std::fs::write(checkout.join("node_modules/.bin/vitest"), "#!/bin/sh\n").unwrap();
+        std::fs::write(checkout.join(".venv/bin/pytest"), "#!/bin/sh\n").unwrap();
+        // A planted escaping symlink inside node_modules/.bin must fail closed.
+        std::os::unix::fs::symlink(&outside, checkout.join("node_modules/.bin/evil")).unwrap();
+
+        // Read-only symlinks in the worktree pointing to the original checkout's deps.
+        std::os::unix::fs::symlink(checkout.join("node_modules"), worktree.join("node_modules"))
+            .unwrap();
+        std::os::unix::fs::symlink(checkout.join(".venv"), worktree.join(".venv")).unwrap();
+
+        let policy = ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            commands: vec![
+                vec!["./node_modules/.bin/vitest".into()],
+                vec![".venv/bin/pytest".into()],
+                vec!["./node_modules/.bin/evil".into()],
+            ],
+            shared_dep_roots: vec![checkout.join("node_modules"), checkout.join(".venv")],
+            ..ReadPolicy::default()
+        };
+
+        // 1. Writes through the read-only link resolve outside the run folder -> fs.write.outside (101).
+        let edit_req = req(
+            "Edit",
+            json!({ "file_path": "node_modules/vitest/index.js" }),
+        );
+        let edit_dec = policy.classify_decision("p", "r", Some(&worktree), &edit_req);
+        assert_eq!(edit_dec.action.primary.action_id, "fs.write.outside");
+        assert_eq!(edit_dec.action.primary.level, Some(101));
+        assert!(edit_dec.action.primary.out_of_scope);
+        assert!(!policy.allows(Some(&worktree), &edit_req));
+
+        let redir_req = bash("echo x > node_modules/vitest/index.js");
+        let redir_dec = policy.classify_decision("p", "r", Some(&worktree), &redir_req);
+        assert_eq!(redir_dec.action.primary.action_id, "fs.write.outside");
+        assert_eq!(redir_dec.action.primary.level, Some(101));
+        assert!(!policy.allows(Some(&worktree), &redir_req));
+
+        // 2. Running a dependency's program through the link counts like locally installed deps (`test.run` 30).
+        for cmd in ["./node_modules/.bin/vitest", ".venv/bin/pytest"] {
+            let run_req = bash(cmd);
+            let run_dec = policy.classify_decision("p", "r", Some(&worktree), &run_req);
+            assert_eq!(run_dec.action.primary.action_id, "test.run", "{cmd}");
+            assert_eq!(run_dec.action.primary.level, Some(30), "{cmd}");
+            assert!(!run_dec.action.primary.out_of_scope, "{cmd}");
+            assert!(policy.allows(Some(&worktree), &run_req), "{cmd}");
+        }
+
+        // 3. A symlink escaping shared_dep_roots fails closed (never matches test.run).
+        let evil_req = bash("./node_modules/.bin/evil");
+        let evil_dec = policy.classify_decision("p", "r", Some(&worktree), &evil_req);
+        assert_ne!(evil_dec.action.primary.action_id, "test.run");
+        assert!(!policy.allows(Some(&worktree), &evil_req));
+
+        // 4. Running a dependency's program through a CoW clone (real folder in worktree) is also test.run (30).
+        let cloned_wt = base.join("cloned-worktree");
+        std::fs::create_dir_all(cloned_wt.join("node_modules/.bin")).unwrap();
+        std::fs::write(cloned_wt.join("node_modules/.bin/vitest"), "#!/bin/sh\n").unwrap();
+        let clone_policy = ReadPolicy {
+            dial: 30,
+            worktree_edits: true,
+            commands: vec![vec!["./node_modules/.bin/vitest".into()]],
+            ..ReadPolicy::default()
+        };
+        let clone_req = bash("./node_modules/.bin/vitest");
+        let clone_dec = clone_policy.classify_decision("p", "r", Some(&cloned_wt), &clone_req);
+        assert_eq!(clone_dec.action.primary.action_id, "test.run");
+        assert_eq!(clone_dec.action.primary.level, Some(30));
+        assert!(clone_policy.allows(Some(&cloned_wt), &clone_req));
     }
 }

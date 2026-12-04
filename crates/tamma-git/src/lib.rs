@@ -17,6 +17,7 @@
 
 pub mod attribution;
 pub mod checkpoint;
+pub mod deps;
 pub mod diff;
 pub mod error;
 pub mod hygiene;
@@ -35,6 +36,11 @@ use std::sync::{Mutex, OnceLock};
 
 pub use attribution::{Attribution, AttributionStatus};
 pub use checkpoint::{IncomingBoundary, IntegrationMode, Snapshot, TurnCheckpoint};
+pub use deps::{
+    CowSupport, DepsAction, DepsEventSummary, DepsHooks, DepsInstallPlan, DepsMode, DepsOutcome,
+    DepsRecheck, DepsRecord, DetectedProject, Ecosystem, MatchEvaluation, NoMatchReason,
+    RuntimeIdentity, RuntimeProbe, ShareBackend, SharePlan, SystemRuntimeProbe, SystemShareBackend,
+};
 pub use diff::{DiffCursor, DiffPage, DiffRequest, FileDiff, Hunk, RowKind};
 pub use error::{GitError, RestoreRefusal, Result};
 pub use reconcile::ReconcileReport;
@@ -108,6 +114,9 @@ pub struct Workspace {
     manifest: Mutex<Manifest>,
     setup: OnceLock<setup::SetupHooks>,
     running_setups: Mutex<std::collections::HashMap<String, std::process::Child>>,
+    deps_hooks: Mutex<deps::DepsHooks>,
+    running_deps_installs: Mutex<std::collections::HashMap<String, std::process::Child>>,
+    deps_done: std::sync::Arc<(Mutex<()>, std::sync::Condvar)>,
 }
 
 impl Workspace {
@@ -135,6 +144,9 @@ impl Workspace {
             manifest: Mutex::new(manifest),
             setup: OnceLock::new(),
             running_setups: Mutex::default(),
+            deps_hooks: Mutex::new(deps::DepsHooks::default()),
+            running_deps_installs: Mutex::default(),
+            deps_done: std::sync::Arc::new((Mutex::new(()), std::sync::Condvar::new())),
         })
     }
 

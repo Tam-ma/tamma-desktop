@@ -1,0 +1,395 @@
+//! Workflow-level tests for worktree dependency governance:
+//! - Action matrix entries (`deps.share` 10, `deps.install.locked` 50, `deps.install.scripts` 85, `deps.change` 85).
+//! - Pending installs block ONLY test/run steps (`StepClass::TestOrRun`), never read/plan/edit steps (`StepClass::NonExec`).
+//! - One Needs-you approval card covers the whole install and displays the script package count (no paths or package names).
+//! - Agents cannot answer their own dependency install cards.
+//! - Mid-run lockfile changes drop links and switch to the install path.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+
+use serde_json::json;
+use tamma_git::{
+    CheckoutMode, CowSupport, CreateRequest, DepsHooks, DepsMode, DepsOutcome, Ecosystem,
+    RuntimeIdentity, RuntimeProbe, ShareBackend,
+};
+use tamma_workflows::deps::{install_card_copy, DepsGate, StepClass};
+use tamma_workflows::engine::WorkflowRow;
+use tamma_workflows::governance::{
+    resolve_threshold, shipped_catalog, shipped_matrix, AutonomyPolicy, Decision,
+};
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+}
+
+#[derive(Debug)]
+struct MatchingProbe;
+
+impl RuntimeProbe for MatchingProbe {
+    fn current_runtime(&self, _ecosystem: Ecosystem) -> Option<RuntimeIdentity> {
+        Some(RuntimeIdentity {
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            major: 22,
+        })
+    }
+
+    fn checkout_runtime(
+        &self,
+        _project_root: &Path,
+        _ecosystem: Ecosystem,
+    ) -> Option<RuntimeIdentity> {
+        self.current_runtime(_ecosystem)
+    }
+}
+
+#[derive(Debug)]
+struct LinkOnlyBackend;
+
+impl ShareBackend for LinkOnlyBackend {
+    fn probe_cow(&self, _src: &Path, _dst_parent: &Path) -> CowSupport {
+        CowSupport::Unsupported
+    }
+
+    fn cow_clone(&self, _support: CowSupport, _src: &Path, _dst: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "link only",
+        ))
+    }
+
+    fn create_link(&self, src: &Path, dst: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(src, dst)
+        }
+        #[cfg(windows)]
+        {
+            if src.is_dir() {
+                std::os::windows::fs::symlink_dir(src, dst)
+            } else {
+                std::os::windows::fs::symlink_file(src, dst)
+            }
+        }
+    }
+}
+
+#[test]
+fn matrix_contains_all_new_deps_actions_at_approved_levels() {
+    let m = shipped_matrix();
+    let cat = shipped_catalog();
+    let policy = AutonomyPolicy::default();
+
+    for (id, level) in [
+        ("deps.share", 10u8),
+        ("deps.install.locked", 50u8),
+        ("deps.install.scripts", 85u8),
+        ("deps.change", 85u8),
+    ] {
+        let act = m.action_by_id(id).unwrap_or_else(|| panic!("missing {id}"));
+        assert_eq!(act.level, level, "{id}");
+        assert_eq!(act.app, "deps", "{id}");
+        assert!(!act.verb.is_empty(), "{id}");
+        assert_eq!(act.verb.len(), act.where_.len(), "{id}");
+
+        let below = resolve_threshold(cat, &policy, id, level - 1);
+        assert_eq!(below.decision, Decision::Human, "{id} below {level}");
+        let at = resolve_threshold(cat, &policy, id, level);
+        assert_eq!(at.decision, Decision::Automated, "{id} at {level}");
+    }
+}
+
+#[test]
+fn pending_install_blocks_only_test_and_run_steps_and_shows_script_count_on_card() {
+    let (h, repo) = common::Harness::new().with_git();
+    std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+    std::fs::write(repo.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    // No node_modules in original checkout -> no match; 3 packages have install scripts -> level 85.
+    std::fs::write(
+        repo.join("package-lock.json"),
+        r#"{
+            "lockfileVersion": 3,
+            "packages": {
+                "": {},
+                "node_modules/secret-script-pkg-a": { "version": "1.0.0", "hasInstallScript": true },
+                "node_modules/secret-script-pkg-b": { "version": "1.0.0", "hasInstallScript": true },
+                "node_modules/secret-script-pkg-c": { "version": "1.0.0", "hasInstallScript": true }
+            }
+        }"#,
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(
+        &repo,
+        &["commit", "-q", "--no-verify", "-m", "add lockfile"],
+    );
+
+    let ws = h.workspace.clone().unwrap();
+    ws.set_deps_hooks(DepsHooks {
+        runtime_probe: Arc::new(MatchingProbe),
+        share_backend: Arc::new(LinkOnlyBackend),
+        dial_lookup: None,
+    });
+
+    let rec = ws
+        .create(&CreateRequest {
+            repo_path: repo.clone(),
+            workflow_id: "wf-pending-gate".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    let deps = rec.deps.as_ref().unwrap();
+    assert_eq!(deps.outcome, DepsOutcome::Pending);
+    assert_eq!(deps.action_id.as_deref(), Some("deps.install.scripts"));
+    assert_eq!(deps.action_level, Some(85));
+    assert_eq!(deps.script_packages, 3);
+
+    let (title, summary, reason) = install_card_copy(deps);
+    assert!(!title.is_empty());
+    assert!(
+        summary.contains("3 packages have install scripts"),
+        "{summary}"
+    );
+    assert!(reason.contains("3 package(s)"), "{reason}");
+    for text in [&title, &summary, &reason] {
+        assert!(!text.contains("secret-script-pkg-a"), "{text}");
+        assert!(
+            !text.contains(&repo.to_string_lossy().to_string()),
+            "{text}"
+        );
+    }
+
+    let wf_svc = h.open();
+    // Create a minimal workflow row in DB so task/bookmark foreign keys work identically to production.
+    let started = wf_svc
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "issue_id": "ISS-1",
+                "project_id": "proj-1",
+                "repo_path": repo.to_string_lossy(),
+                "dry_run": true,
+            }),
+            "local-uid:1000",
+        )
+        .unwrap();
+    let wf_id = started["workflow_id"].as_str().unwrap().to_owned();
+    let wf_row = WorkflowRow {
+        workflow_id: wf_id.clone(),
+        definition_id: "adl.plan".into(),
+        definition_version: 1,
+        issue_id: "ISS-1".into(),
+        project_id: "proj-1".into(),
+        correlation_id: "corr-1".into(),
+        status: "running".into(),
+        generation: 0,
+        stage_index: 0,
+        dry_run: false,
+        params: json!({"repo_path": repo}),
+        graph: Vec::new(),
+        accepted: Default::default(),
+        outputs: Default::default(),
+        escalation: None,
+        occurrence_id: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    // Non-exec steps (research, plan, design, review, edit) MUST NOT be blocked by pending install!
+    assert_eq!(
+        wf_svc
+            .before_step_deps_check(&wf_row, &rec.worktree_id, StepClass::NonExec)
+            .unwrap(),
+        DepsGate::Proceed
+    );
+
+    // Test/run step MUST block and open ONE approval card covering the whole install.
+    let gate = wf_svc
+        .before_step_deps_check(&wf_row, &rec.worktree_id, StepClass::TestOrRun)
+        .unwrap();
+    let task_id = match gate {
+        DepsGate::Wait { task_id, .. } => task_id,
+        other => panic!("expected Wait, got {other:?}"),
+    };
+    // Calling again is idempotent (still one card, not duplicated).
+    let gate2 = wf_svc
+        .before_step_deps_check(&wf_row, &rec.worktree_id, StepClass::TestOrRun)
+        .unwrap();
+    assert!(matches!(gate2, DepsGate::Wait { task_id: ref id, .. } if id == &task_id));
+
+    let inbox = wf_svc.task_inbox(json!({"workflow_id": wf_id})).unwrap();
+    let tasks = inbox["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1);
+    let card = &tasks[0];
+    assert_eq!(card["action_key"], "deps.install.scripts");
+    assert_eq!(card["subject"]["script_packages"], 3);
+    assert_eq!(card["subject"]["ecosystem"], "npm");
+    assert!(card["summary"]
+        .as_str()
+        .unwrap()
+        .contains("3 packages have install scripts"));
+    let card_json = card.to_string();
+    assert!(!card_json.contains("secret-script-pkg-a"), "{card_json}");
+    assert!(
+        !card_json.contains(&repo.to_string_lossy().to_string()),
+        "{card_json}"
+    );
+
+    // An agent principal CANNOT answer the dependency install card.
+    let agent_attempt = wf_svc.task_respond(
+        json!({
+            "command_id": uuid::Uuid::now_v7().to_string(),
+            "task_id": task_id,
+            "expected_revision": 1,
+            "response": "accept",
+            "wait": false,
+        }),
+        "agent:implementer",
+    );
+    assert!(agent_attempt.is_err());
+
+    // A person declining the card marks deps skipped and blocks the test/run step cleanly.
+    wf_svc
+        .task_respond(
+            json!({
+                "command_id": uuid::Uuid::now_v7().to_string(),
+                "task_id": task_id,
+                "expected_revision": 1,
+                "response": "reject",
+                "wait": false,
+            }),
+            "local-uid:1000",
+        )
+        .unwrap();
+    assert_eq!(
+        wf_svc
+            .before_step_deps_check(&wf_row, &rec.worktree_id, StepClass::TestOrRun)
+            .unwrap(),
+        DepsGate::Declined
+    );
+    assert_eq!(
+        ws.get(&rec.worktree_id).unwrap().deps.unwrap().outcome,
+        DepsOutcome::Skipped
+    );
+}
+
+#[test]
+fn mid_run_lockfile_change_drops_link_without_blocking_non_exec_then_blocks_test_step() {
+    let (h, repo) = common::Harness::new().with_git();
+    std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+    std::fs::write(repo.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    std::fs::write(
+        repo.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(
+        &repo,
+        &["commit", "-q", "--no-verify", "-m", "add lockfile"],
+    );
+    std::fs::create_dir_all(repo.join("node_modules")).unwrap();
+    std::fs::write(repo.join("node_modules/.package-lock.json"), "{}").unwrap();
+
+    let ws = h.workspace.clone().unwrap();
+    ws.set_deps_hooks(DepsHooks {
+        runtime_probe: Arc::new(MatchingProbe),
+        share_backend: Arc::new(LinkOnlyBackend),
+        dial_lookup: None,
+    });
+
+    let rec = ws
+        .create(&CreateRequest {
+            repo_path: repo.clone(),
+            workflow_id: "wf-midrun-wf".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    assert_eq!(rec.deps.as_ref().unwrap().mode, DepsMode::Linked);
+
+    let wf_svc = h.open();
+    let started = wf_svc
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "issue_id": "ISS-2",
+                "project_id": "proj-1",
+                "repo_path": repo.to_string_lossy(),
+                "dry_run": true,
+            }),
+            "local-uid:1000",
+        )
+        .unwrap();
+    let wf_id = started["workflow_id"].as_str().unwrap().to_owned();
+    let wf_row = WorkflowRow {
+        workflow_id: wf_id,
+        definition_id: "adl.plan".into(),
+        definition_version: 1,
+        issue_id: "ISS-2".into(),
+        project_id: "proj-1".into(),
+        correlation_id: "corr-2".into(),
+        status: "running".into(),
+        generation: 0,
+        stage_index: 0,
+        dry_run: false,
+        params: json!({"repo_path": repo}),
+        graph: Vec::new(),
+        accepted: Default::default(),
+        outputs: Default::default(),
+        escalation: None,
+        occurrence_id: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+
+    // Initially linked -> TestOrRun proceeds immediately.
+    assert_eq!(
+        wf_svc
+            .before_step_deps_check(&wf_row, &rec.worktree_id, StepClass::TestOrRun)
+            .unwrap(),
+        DepsGate::Proceed
+    );
+
+    // Mid-run lockfile edit!
+    std::fs::write(
+        rec.worktree_path.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/newpkg":{"version":"2.0.0"}}}"#,
+    )
+    .unwrap();
+
+    // Start of a NonExec step re-checks lockfile, drops the link, transitions to Pending (deps.change 85),
+    // and STILL lets the NonExec step proceed!
+    assert_eq!(
+        wf_svc
+            .before_step_deps_check(&wf_row, &rec.worktree_id, StepClass::NonExec)
+            .unwrap(),
+        DepsGate::Proceed
+    );
+    assert!(std::fs::symlink_metadata(rec.worktree_path.join("node_modules")).is_err());
+    let after = ws.get(&rec.worktree_id).unwrap().deps.unwrap();
+    assert_eq!(after.outcome, DepsOutcome::Pending);
+    assert_eq!(after.action_id.as_deref(), Some("deps.change"));
+    assert_eq!(after.action_level, Some(85));
+
+    // The next TestOrRun step IS blocked until the install is approved!
+    assert!(matches!(
+        wf_svc
+            .before_step_deps_check(&wf_row, &rec.worktree_id, StepClass::TestOrRun)
+            .unwrap(),
+        DepsGate::Wait { .. }
+    ));
+}
