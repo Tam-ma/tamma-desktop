@@ -801,6 +801,19 @@ aliases  = [
 note     = "Cloud 40. The verdict is a draft; accepting it is `doc.accept.review`."
 
 [[action]]
+id       = "deps.share"
+level    = 10
+about    = "Share matching dependencies from the project checkout into the run worktree by copy-on-write clone or read-only link."
+examples = ["clone node_modules from the project checkout", "link .venv from the project checkout"]
+match    = []
+judged   = true                 # picked by worktree setup when the lockfile and environment match
+traits   = { group = "command-execution", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "deps"
+verb     = ["read", "write"]
+where    = ["in", "in"]
+note     = "No network and no install scripts. Writes through a link resolve outside the run folder (`fs.write.outside`)."
+
+[[action]]
 id       = "agent.assess.person"
 level    = 15
 about    = "Write questions for a person, or judge a person's answers."
@@ -1997,6 +2010,18 @@ traits   = { group = "command-execution", scope = "machine", undo = "hard", affe
 app      = "db"
 verb     = ["write"]
 where    = ["out"]
+[[action]]
+id       = "deps.install.locked"
+level    = 50
+about    = "Install locked dependencies in the run worktree with install scripts and builds turned off, using only the user's or default registry."
+examples = ["npm ci --ignore-scripts", "pnpm i --frozen-lockfile --ignore-scripts", "uv sync --frozen --no-build", "yarn install --immutable --mode=skip-build"]
+match    = []
+judged   = true                 # picked by worktree dependency setup when no matching install can be shared
+traits   = { group = "command-execution", scope = "run", undo = "easy", affects = "nobody", cost = "low", flags = ["command", "network"] }
+app      = "deps"
+verb     = ["read", "write"]
+where    = ["remote", "in"]
+note     = "A project `.npmrc`/`.yarnrc` registry or script setting, or packages needing scripts/builds, raises this to `deps.install.scripts` (85)."
 
 [[action]]
 id       = "fs.delete.untracked"
@@ -3096,6 +3121,31 @@ app      = "deploy"
 verb     = ["write"]
 where    = ["remote"]
 aliases  = ["effect:deploy.staging"]
+
+[[action]]
+id       = "deps.change"
+level    = 85
+about    = "Add, remove or upgrade a project dependency."
+examples = ["add a package to the lockfile", "upgrade a dependency in the worktree"]
+match    = []
+judged   = true                 # picked when a run changes the manifest or lockfile
+traits   = { group = "command-execution", scope = "run", undo = "easy", affects = "nobody", cost = "low", flags = ["command", "network"] }
+app      = "deps"
+verb     = ["read", "write", "execute"]
+where    = ["remote", "in", "in"]
+
+[[action]]
+id       = "deps.install.scripts"
+level    = 85
+about    = "Install locked dependencies when packages run install scripts or native builds, or when a project config sets a registry or script."
+examples = ["npm ci (packages with install scripts)", "uv sync --frozen (Python sdist builds)"]
+match    = []
+judged   = true                 # picked by worktree dependency setup until the OS sandbox (#316) lands
+traits   = { group = "command-execution", scope = "run", undo = "easy", affects = "nobody", cost = "low", flags = ["command", "network"] }
+app      = "deps"
+verb     = ["read", "write", "execute"]
+where    = ["remote", "in", "in"]
+note     = "One ask covers the whole install; the card shows how many packages have scripts."
 
 [[action]]
 id       = "env.config.change"

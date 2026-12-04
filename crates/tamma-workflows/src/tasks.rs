@@ -739,9 +739,10 @@ impl Workflows {
                 receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
                 return Ok((response, None, false));
             }
-            // An open point in the requirements is the person's to settle: never an agent's,
-            // Tamma's or a schedule's.
+            // An open point in the requirements or a worktree dependency install is the person's
+            // to settle: never an agent's, Tamma's or a schedule's.
             crate::open_points::check_answer(tx, &task.bookmark_id, principal)?;
+            crate::deps::check_human_answer(tx, &task.bookmark_id, principal)?;
             match p.response {
                 TaskResponse::RequestRevision if task.kind == "governance_change" => {
                     return Err(WorkflowError::invalid("governance change requests can only be allowed (accept) or denied (reject)"));
