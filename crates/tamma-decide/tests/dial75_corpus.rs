@@ -555,3 +555,42 @@ fn exit_status_reads_do_not_hide_a_write() {
 
     assert!(bash(&run, &ctx, "echo x > \"$OUT\"").level > 75);
 }
+
+#[test]
+fn probe_time_literal() {
+    let (mut first, mut second, mut n_lit) = (
+        std::time::Duration::ZERO,
+        std::time::Duration::ZERO,
+        0,
+    );
+    let mut worst = Vec::new();
+    for name in FIXTURES {
+        let cmds = corpus(name);
+        let t = std::time::Instant::now();
+        let run = run_for(&cmds);
+        let ctx = run.ctx();
+        eprintln!("SETUP {name} {:?}", t.elapsed());
+        for (i, cmd) in cmds.iter().enumerate() {
+            let t = std::time::Instant::now();
+            let _ = bash(&run, &ctx, cmd);
+            let a = t.elapsed();
+            first += a;
+            let lit = tamma_core::win_path::literal_backslash_reading(cmd);
+            if lit.is_some() {
+                n_lit += 1;
+            }
+            let t = std::time::Instant::now();
+            if let Some(l) = lit {
+                let _ = bash(&run, &ctx, &l);
+            }
+            second += t.elapsed();
+            worst.push((a, format!("{name}#{i}")));
+        }
+    }
+    worst.sort();
+    worst.reverse();
+    eprintln!("TIMES whole={first:?} literal_extra_upper_bound={second:?} literal_cmds={n_lit}");
+    for w in worst.iter().take(10) {
+        eprintln!("SLOWCMD {w:?}");
+    }
+}
