@@ -2699,6 +2699,7 @@ struct StrippedCommand {
     extra_scripts: Vec<String>,
     env_assignments: Vec<(String, String)>,
     saw_nohup: bool,
+    stripped_wrapper: bool,
     chdir_override: Option<String>,
 }
 
@@ -2713,6 +2714,27 @@ fn split_env_assignment(word: &str) -> Option<(&str, &str)> {
 
 fn is_env_assignment(word: &str) -> bool {
     split_env_assignment(word).is_some()
+}
+
+/// Whether `k=v` is a safe command-scoped `IFS` prefix directly on the `read` builtin
+/// (e.g. `IFS=: read f l rest` or `IFS= read -r line`).
+///
+/// In POSIX `sh`/`dash`/`bash`/`zsh`, `read` is a regular builtin (not a special builtin), so a
+/// command-scoped `IFS=...` prefix applies only to that `read` call and does not mutate the shell's
+/// `IFS` for later commands. Standalone `IFS=:`, `IFS=: <other_cmd>`, and wrapper forms like
+/// `IFS=: env read` remain disallowed.
+fn is_safe_read_ifs_prefix(
+    cmd0: &str,
+    raw_argv0_full: &str,
+    stripped_wrapper: bool,
+    name: &str,
+    val: &str,
+) -> bool {
+    cmd0 == "read"
+        && raw_argv0_full == "read"
+        && !stripped_wrapper
+        && name == "IFS"
+        && !val.contains(['$', '`', '\n', '\r', '\0'])
 }
 
 /// Short allowlist of display/locale/logging environment variables that cannot redirect execution,
@@ -2942,6 +2964,7 @@ fn strip_wrappers_argv(
             extra_scripts: Vec::new(),
             env_assignments: Vec::new(),
             saw_nohup: false,
+            stripped_wrapper: false,
             chdir_override: None,
         };
     }
@@ -2953,6 +2976,7 @@ fn strip_wrappers_argv(
     let mut i = 0;
     let mut elevated = false;
     let mut saw_nohup = false;
+    let mut stripped_wrapper = false;
     let mut env_assignments: Vec<(String, String)> = Vec::new();
     let mut extra_scripts: Vec<String> = Vec::new();
     let mut wrapper_opaque = false;
@@ -2989,6 +3013,7 @@ fn strip_wrappers_argv(
                 let mut sub = strip_wrappers_argv(matrix, inner_tokens, None);
                 sub.elevated = true;
                 sub.saw_nohup |= saw_nohup;
+                sub.stripped_wrapper = true;
                 sub.opaque |= wrapper_opaque;
                 sub.env_assignments.extend(env_assignments);
                 sub.extra_scripts.extend(extra_scripts);
@@ -3001,6 +3026,7 @@ fn strip_wrappers_argv(
 
         if elevate_set.contains(base) {
             elevated = true;
+            stripped_wrapper = true;
             i += 1;
             if base == "runas" {
                 // Windows `runas /user:admin /noprofile <cmd>` uses `/flag` syntax.
@@ -3114,6 +3140,7 @@ fn strip_wrappers_argv(
                 if probe >= argv.len() {
                     break;
                 }
+                stripped_wrapper = true;
                 env_assignments.extend(local_envs);
                 i = probe;
                 continue;
@@ -3135,6 +3162,7 @@ fn strip_wrappers_argv(
                 if probe >= argv.len() {
                     break;
                 }
+                stripped_wrapper = true;
                 i = probe;
                 continue;
             }
@@ -3150,6 +3178,7 @@ fn strip_wrappers_argv(
             {
                 break;
             }
+            stripped_wrapper = true;
             i += 1;
             while i < argv.len() && argv[i].starts_with('-') {
                 let flag = argv[i].as_str();
@@ -3248,6 +3277,7 @@ fn strip_wrappers_argv(
         extra_scripts,
         env_assignments,
         saw_nohup,
+        stripped_wrapper,
         chdir_override,
     }
 }
@@ -10825,10 +10855,10 @@ fn skip_sed_addresses(script: &str, mut i: usize) -> usize {
 }
 
 /// Inspects `awk` program text for output redirections (`> "file"` / `>> "file"`) and
-/// dangerous side-effect constructs (`system(`, `| "`, `getline <`).
+/// dangerous side-effect constructs (`system(`, `| "`, `getline <`, `-f`, `-i`, `-l`, etc.).
 fn inspect_awk_program(argv: &[String]) -> (Vec<String>, bool) {
     let mut after_dd = false;
-    let mut has_prog_file = false;
+    let mut has_unsafe_opt = false;
     let mut program: Option<&str> = None;
     let mut i = 1usize;
     while i < argv.len() {
@@ -10839,31 +10869,57 @@ fn inspect_awk_program(argv: &[String]) -> (Vec<String>, bool) {
             continue;
         }
         if !after_dd && arg.starts_with('-') {
-            if matches!(arg, "-f" | "--file") {
-                has_prog_file = true;
+            if arg == "-F" {
+                if argv.get(i + 1).is_none() {
+                    has_unsafe_opt = true;
+                    break;
+                }
                 i += 2;
                 continue;
             }
-            if arg.starts_with("--file=") {
-                has_prog_file = true;
+            if arg.starts_with("-F") {
                 i += 1;
                 continue;
             }
-            if matches!(arg, "-F" | "-v") {
+            if arg == "-v" {
+                let Some(val) = argv.get(i + 1) else {
+                    has_unsafe_opt = true;
+                    break;
+                };
+                if super::command_map::awk_var_assign_name_ok(val).is_none() {
+                    has_unsafe_opt = true;
+                }
                 i += 2;
                 continue;
             }
-            i += 1;
+            if let Some(rest) = arg.strip_prefix("-v") {
+                if super::command_map::awk_var_assign_name_ok(rest).is_none() {
+                    has_unsafe_opt = true;
+                }
+                i += 1;
+                continue;
+            }
+            // Any other option (`-f`/`--file`, `-i`/`--include`, `-l`/`--load`, `-e`, etc.)
+            // may execute external scripts, edit files in place, or load extensions.
+            has_unsafe_opt = true;
+            if matches!(
+                arg,
+                "-f" | "--file" | "-i" | "--include" | "-l" | "--load" | "-e"
+            ) {
+                i += 2;
+            } else {
+                i += 1;
+            }
             continue;
         }
-        if !has_prog_file && program.is_none() {
+        if !has_unsafe_opt && program.is_none() {
             program = Some(arg);
         }
         break;
     }
 
     let mut write_targets = Vec::new();
-    let mut is_opaque_or_mutating = has_prog_file;
+    let mut is_opaque_or_mutating = has_unsafe_opt;
     if let Some(prog) = program {
         // The full program check (system with any spacing, pipes, print redirections to any
         // target, getline, comments), not only the literal shapes below.
@@ -11124,15 +11180,12 @@ impl FormValidationHost for MatcherFormHost<'_> {
                 self.validate_path_in_project(value, true, false, read_only)
                     && is_unambiguous_existing_worktree_path(value, self.eff_ctx)
             }
-            ArgKind::Int => {
-                !value.is_empty() && value.len() <= 12 && value.bytes().all(|b| b.is_ascii_digit())
-            }
+            ArgKind::Int => super::command_map::is_non_neg_int(value),
             ArgKind::PositiveInt => {
-                !value.is_empty()
-                    && value.len() <= 12
-                    && value.bytes().all(|b| b.is_ascii_digit())
+                super::command_map::is_non_neg_int(value)
                     && value.parse::<u64>().is_ok_and(|n| n >= 1)
             }
+            ArgKind::NonNegDecimal => super::command_map::is_non_neg_decimal(value),
             ArgKind::Literal { value: expected } => value == expected,
             ArgKind::LiteralOneOf { values } => values.iter().any(|v| v == value),
             ArgKind::RevHeadRelative => is_head_relative_rev(value),
@@ -11206,11 +11259,42 @@ impl FormValidationHost for MatcherFormHost<'_> {
             ArgKind::NonEmptyText => !value.is_empty(),
             ArgKind::SedScript => super::command_map::sed_script_is_safe(value),
             ArgKind::AwkProgram => super::command_map::awk_program_is_safe(value),
+            ArgKind::AwkVarAssign => {
+                let Some((_, val)) = super::command_map::awk_var_assign_name_ok(value) else {
+                    return false;
+                };
+                if val.contains(['$', '`']) {
+                    return false;
+                }
+                if !val.is_empty() {
+                    // Reject sensitive filenames even when bare (e.g. `-v f=.env`).
+                    let rcls = classify_read(self.matrix, self.eff_ctx, val, &ShippedLevels);
+                    if rcls.action_id == "fs.read.secrets" {
+                        return false;
+                    }
+                    // Any path-like value must resolve inside the run folder.
+                    if val.contains('/')
+                        || val.contains('\\')
+                        || val.contains("..")
+                        || val.starts_with('~')
+                    {
+                        return self.validate_path_in_project(val, false, false, false);
+                    }
+                }
+                true
+            }
             ArgKind::BareName => super::command_map::bare_name_ok(value),
             ArgKind::PathOrStdio => {
                 value == "-"
                     || value == "/dev/null"
                     || self.validate_path_in_project(value, false, false, read_only)
+            }
+            ArgKind::AwkFileOperand => {
+                !super::command_map::is_awk_operand_assignment(value)
+                    && !super::command_map::is_unanchored_awk_glob(value)
+                    && (value == "-"
+                        || value == "/dev/null"
+                        || self.validate_path_in_project(value, false, false, read_only))
             }
             ArgKind::EmptyText => value.is_empty(),
             ArgKind::RevColonPath => value.split_once(':').is_some_and(|(rev, path)| {
@@ -11376,10 +11460,16 @@ fn classify_bash_segment(
     let raw_argv0_full = stripped.argv.first().map(String::as_str).unwrap_or("");
     let raw_cmd0_pre = raw_argv0_full.rsplit(['/', '\\']).next().unwrap_or("");
     let shadowed_by_def = !raw_cmd0_pre.is_empty() && defined_names.contains(raw_cmd0_pre);
-    let has_non_harmless_env = stripped
-        .env_assignments
-        .iter()
-        .any(|(k, _)| !is_harmless_env_var(k));
+    let has_non_harmless_env = stripped.env_assignments.iter().any(|(k, v)| {
+        !is_harmless_env_var(k)
+            && !is_safe_read_ifs_prefix(
+                raw_cmd0_pre,
+                raw_argv0_full,
+                stripped.stripped_wrapper,
+                k,
+                v,
+            )
+    });
     let has_redirections = !parsed.output_targets.is_empty()
         || !parsed.input_targets.is_empty()
         || parsed.here_string.is_some();
@@ -11757,14 +11847,17 @@ fn classify_bash_segment(
     };
 
     // Evaluate env variable prefixes (`VAR=val cmd`, `env VAR=val cmd`, `sudo VAR=val cmd`).
-    if let Some(env_cls) = evaluate_env_assignments(
-        matrix,
-        ctx,
-        &stripped.env_assignments,
-        stripped.elevated,
-        resolver,
-        depth,
-    ) {
+    let eval_envs: Vec<(String, String)> = stripped
+        .env_assignments
+        .iter()
+        .filter(|(k, v)| {
+            !is_safe_read_ifs_prefix(cmd0, raw_argv0_full, stripped.stripped_wrapper, k, v)
+        })
+        .cloned()
+        .collect();
+    if let Some(env_cls) =
+        evaluate_env_assignments(matrix, ctx, &eval_envs, stripped.elevated, resolver, depth)
+    {
         consider(env_cls);
     }
 
