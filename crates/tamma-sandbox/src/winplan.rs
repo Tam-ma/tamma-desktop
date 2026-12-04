@@ -4,41 +4,11 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-/// The AppContainer name prefix for runs.
-pub const RUN_PREFIX: &str = "Tamma.Run.";
-/// The AppContainer name prefix for the startup self-test.
-pub const PROBE_PREFIX: &str = "Tamma.Probe.";
-
-/// Environment names the backend always sets itself (case-insensitive).
-pub const LOCATION_VARS: [&str; 8] = [
-    "TEMP",
-    "TMP",
-    "HOME",
-    "USERPROFILE",
-    "APPDATA",
-    "LOCALAPPDATA",
-    "XDG_CONFIG_HOME",
-    "XDG_CACHE_HOME",
-];
-
-/// `Tamma.Run.<id>`: AppContainer names are at most 64 characters of letters, digits, `.`,
-/// `-` and `_`. The id must already fit; nothing is hashed or truncated, so two runs never
-/// share a container.
-pub fn container_name(prefix: &str, id: &str) -> Result<String, &'static str> {
-    if id.is_empty() {
-        return Err("container_id_empty");
-    }
-    if !id
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Err("container_id_chars");
-    }
-    let name = format!("{prefix}{id}");
-    if name.len() > 64 {
-        return Err("container_id_long");
-    }
-    Ok(name)
+/// The AppContainer name of a run: `Tamma.Run.<volume serial>-<file index>` of the run folder.
+/// The file id names the folder itself (not one of its spellings), stays the same for the run's
+/// whole life and needs no hashing; a recreated folder gets a new id and a new container.
+pub fn container_name(volume_serial: u32, file_index: u64) -> String {
+    format!("Tamma.Run.{volume_serial:08x}-{file_index:016x}")
 }
 
 /// Appends one argument quoted the way `CommandLineToArgvW` and the MSVC runtime read it back.
@@ -103,66 +73,6 @@ pub fn command_line(program: &[u16], args: &[Vec<u16>]) -> Result<Vec<u16>, &'st
     Ok(out)
 }
 
-fn ascii_upper(s: &[u16]) -> Vec<u16> {
-    s.iter()
-        .map(|&c| {
-            if (b'a' as u16..=b'z' as u16).contains(&c) {
-                c - 32
-            } else {
-                c
-            }
-        })
-        .collect()
-}
-
-/// The `CREATE_UNICODE_ENVIRONMENT` block: `NAME=value\0…\0`, sorted case-insensitively.
-/// `locations` win over `vars` for the [`LOCATION_VARS`] names, which are dropped from `vars`.
-/// Later duplicates in `vars` replace earlier ones.
-pub fn environment_block(
-    vars: &[(Vec<u16>, Vec<u16>)],
-    locations: &[(Vec<u16>, Vec<u16>)],
-) -> Result<Vec<u16>, &'static str> {
-    let location_names: Vec<Vec<u16>> = LOCATION_VARS
-        .iter()
-        .map(|n| n.encode_utf16().collect())
-        .collect();
-    let mut merged: Vec<(Vec<u16>, Vec<u16>, Vec<u16>)> = Vec::new();
-    let mut put = |name: &[u16], value: &[u16]| -> Result<(), &'static str> {
-        if name.is_empty() || name.contains(&0) || value.contains(&0) {
-            return Err("env_nul_or_empty");
-        }
-        if name.contains(&(b'=' as u16)) {
-            return Err("env_name_equals");
-        }
-        let key = ascii_upper(name);
-        merged.retain(|(k, _, _)| *k != key);
-        merged.push((key, name.to_vec(), value.to_vec()));
-        Ok(())
-    };
-    for (name, value) in vars {
-        if location_names.contains(&ascii_upper(name)) {
-            continue;
-        }
-        put(name, value)?;
-    }
-    for (name, value) in locations {
-        put(name, value)?;
-    }
-    merged.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut out = Vec::new();
-    for (_, name, value) in merged {
-        out.extend_from_slice(&name);
-        out.push(b'=' as u16);
-        out.extend_from_slice(&value);
-        out.push(0);
-    }
-    if out.is_empty() {
-        out.push(0);
-    }
-    out.push(0);
-    Ok(out)
-}
-
 /// A Windows path folded for comparison: `\\?\` dropped, `/` as `\`, lower case, no trailing
 /// separator. `None` for anything that is not a plain absolute drive path (UNC shares, device
 /// paths, relative paths, `.`/`..` components).
@@ -205,11 +115,11 @@ pub fn is_within(inner: &str, outer: &str) -> bool {
 
 /// Which folders a grant may land on.
 ///
-/// A target must be strictly inside one of `allowed_roots` (Tamma's worktrees root: run
-/// worktrees and their scratch folders), and must never be a protected folder or an ancestor of
-/// one: the person's profile, `%APPDATA%`, `%LOCALAPPDATA%`, Program Files, Windows, and Tamma's
-/// own data folder (`~\.tamma`). Targets inside a protected folder are refused too, unless they
-/// are inside an allowed root (the worktrees root itself lives in `~\.tamma`).
+/// A target must be strictly inside one of `allowed_roots` (Tamma's state root, which holds the
+/// run worktrees and their scratch folders), and must never be a protected folder or an ancestor
+/// of one: the person's profile, `%APPDATA%`, `%LOCALAPPDATA%`, Program Files, Windows, and
+/// Tamma's sandbox canary. Being *inside* a protected folder is fine (the state root lives in
+/// the profile); covering one is not.
 #[derive(Debug, Clone, Default)]
 pub struct GrantGuard {
     allowed_roots: Vec<String>,
@@ -249,8 +159,6 @@ impl GrantGuard {
                 return Err("grant_covers_protected");
             }
         }
-        // An allowed root inside a protected folder is fine (worktrees in `~\.tamma`), but a
-        // protected folder nested inside the allowed root is not reachable: covered above.
         if folded.split('\\').any(|c| c == ".ssh" || c == ".gnupg") {
             return Err("grant_secret_folder");
         }
@@ -274,22 +182,14 @@ mod tests {
     }
 
     #[test]
-    fn container_names_are_bounded_and_plain() {
-        assert_eq!(
-            container_name(RUN_PREFIX, "0d1e-22_x").as_deref(),
-            Ok("Tamma.Run.0d1e-22_x")
-        );
-        assert_eq!(
-            container_name(RUN_PREFIX, "550e8400-e29b-41d4-a716-446655440000").map(|n| n.len()),
-            Ok(46)
-        );
-        assert_eq!(container_name(RUN_PREFIX, ""), Err("container_id_empty"));
-        assert_eq!(container_name(RUN_PREFIX, "a/b"), Err("container_id_chars"));
-        assert_eq!(container_name(RUN_PREFIX, "a.b"), Err("container_id_chars"));
-        assert_eq!(
-            container_name(RUN_PREFIX, &"x".repeat(60)),
-            Err("container_id_long")
-        );
+    fn container_names_fit_the_appcontainer_limits() {
+        let name = container_name(0x1234_abcd, 0x0001_0000_0000_002a);
+        assert_eq!(name, "Tamma.Run.1234abcd-000100000000002a");
+        assert!(name.len() <= 64);
+        assert!(name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'));
+        assert_eq!(container_name(u32::MAX, u64::MAX).len(), 35);
     }
 
     #[test]
@@ -326,32 +226,6 @@ mod tests {
             command_line(&w(r"C:\x.exe"), &[vec![b'a' as u16, 0]]),
             Err("command_nul")
         );
-    }
-
-    #[test]
-    fn environment_blocks_sort_dedupe_and_pin_locations() {
-        let vars = vec![
-            (w("Path"), w(r"C:\Windows\System32")),
-            (w("TEMP"), w(r"C:\elsewhere")),
-            (w("userprofile"), w(r"D:\Profiles\dev")),
-            (w("ZED"), w("1")),
-            (w("zed"), w("2")),
-        ];
-        let locs = vec![
-            (w("TEMP"), w(r"D:\scratch\tmp")),
-            (w("USERPROFILE"), w(r"D:\scratch\home")),
-        ];
-        let block = environment_block(&vars, &locs).expect("block");
-        let text = String::from_utf16(&block).expect("utf16");
-        assert_eq!(
-            text,
-            "Path=C:\\Windows\\System32\0TEMP=D:\\scratch\\tmp\0USERPROFILE=D:\\scratch\\home\0zed=2\0\0"
-        );
-        assert_eq!(
-            environment_block(&[(w("A=B"), w("1"))], &[]),
-            Err("env_name_equals")
-        );
-        assert_eq!(environment_block(&[], &[]).expect("empty"), vec![0, 0]);
     }
 
     #[test]

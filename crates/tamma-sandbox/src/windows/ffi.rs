@@ -8,7 +8,27 @@ use std::os::windows::io::{FromRawHandle, OwnedHandle};
 
 use windows_sys::Win32::Foundation::{GetLastError, HANDLE, INVALID_HANDLE_VALUE};
 
-use crate::SandboxError;
+/// A failed Win32 call: a closed operation name and the OS error number. Never a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OsError {
+    pub op: &'static str,
+    pub code: u32,
+}
+
+impl OsError {
+    pub(crate) fn new(op: &'static str) -> Self {
+        OsError { op, code: 0 }
+    }
+}
+
+impl From<std::io::Error> for OsError {
+    fn from(e: std::io::Error) -> Self {
+        OsError {
+            op: "io",
+            code: e.raw_os_error().map_or(0, |c| c as u32),
+        }
+    }
+}
 
 /// UTF-16 without a terminator.
 pub(crate) fn wide(s: &OsStr) -> Vec<u16> {
@@ -16,20 +36,20 @@ pub(crate) fn wide(s: &OsStr) -> Vec<u16> {
 }
 
 /// UTF-16 with a NUL terminator; refuses inner NULs.
-pub(crate) fn wide_z(s: &OsStr) -> Result<Vec<u16>, SandboxError> {
+pub(crate) fn wide_z(s: &OsStr) -> Result<Vec<u16>, OsError> {
     let mut v = wide(s);
     if v.contains(&0) {
-        return Err(SandboxError::Refused("path_nul"));
+        return Err(OsError::new("path_nul"));
     }
     v.push(0);
     Ok(v)
 }
 
-/// The calling thread's last Win32 error as a [`SandboxError::Os`].
-pub(crate) fn last_error(op: &'static str) -> SandboxError {
+/// The calling thread's last Win32 error.
+pub(crate) fn last_error(op: &'static str) -> OsError {
     // SAFETY: reads thread-local state only.
     let code = unsafe { GetLastError() };
-    SandboxError::Os { op, code }
+    OsError { op, code }
 }
 
 /// Takes ownership of a handle a Win32 call just returned. `None` for NULL and

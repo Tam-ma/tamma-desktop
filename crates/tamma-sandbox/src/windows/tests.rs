@@ -1,282 +1,221 @@
-//! Windows-only tests. They create real AppContainer processes, Job Objects and ACEs inside
-//! temporary folders. They never touch the registry: AppContainer SIDs are derived
-//! ([`ProfileMode::Derived`]), never registered.
+//! Windows-only unit tests: real AppContainer processes, Job Objects and ACEs inside temporary
+//! folders. They never touch the registry: SIDs are derived ([`ProfileMode::Derived`]).
 
 #![allow(clippy::unwrap_used)]
 
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+use windows_sys::Win32::Security::{CONTAINER_INHERIT_ACE, INHERITED_ACE, OBJECT_INHERIT_ACE};
 use windows_sys::Win32::System::JobObjects::{
     JobObjectBasicAccountingInformation, QueryInformationJobObject,
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
 };
-use windows_sys::Win32::System::Threading::WaitForSingleObject;
+use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
+use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 
+use super::ffi::{wide, wide_z};
+use super::job::Job;
+use super::sid::{ContainerSid, ProfileMode};
 use super::*;
 
 struct Fixture {
     _tmp: tempfile::TempDir,
-    /// The allowed root (stands in for Tamma's worktrees root).
-    root: PathBuf,
+    home: PathBuf,
+    state: PathBuf,
     run: PathBuf,
     scratch: PathBuf,
-    /// A sibling of the allowed root: never granted.
     outside: PathBuf,
 }
 
 fn fixture() -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let base = std::fs::canonicalize(tmp.path()).unwrap();
-    let root = base.join("worktrees");
-    let run = root.join("run-1");
-    let scratch = root.join("scratch").join("run-1");
-    let outside = base.join("elsewhere");
+    let home = base.join("home");
+    let state = home.join(".tamma");
+    let run = state.join("worktrees").join("run-1");
+    let scratch = state.join("worktrees").join("scratch").join("run-1");
+    let outside = home.join("other-project");
     for d in [&run, &scratch, &outside] {
         std::fs::create_dir_all(d).unwrap();
     }
     Fixture {
         _tmp: tmp,
-        root,
+        home,
+        state,
         run,
         scratch,
         outside,
     }
 }
 
-fn backend(f: &Fixture) -> WindowsBackend {
-    WindowsBackend::new(BackendConfig {
-        allowed_roots: vec![f.root.clone()],
-        protected: Vec::new(),
-        profile_mode: ProfileMode::Derived,
-    })
+fn sid_for(f: &Fixture) -> ContainerSid {
+    ContainerSid::open(&run_container_name(&f.run).unwrap(), ProfileMode::Derived).unwrap()
 }
 
-fn policy(f: &Fixture) -> Policy {
-    Policy {
-        run_dir: f.run.clone(),
-        scratch_dir: f.scratch.clone(),
+fn fold(p: &Path) -> String {
+    p.to_str().and_then(winplan::fold_path).unwrap()
+}
+
+fn system32() -> PathBuf {
+    PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32")
+}
+
+/// Runs `cmd /d /s /c line` in the container with no standard handles; returns the exit code.
+fn cmd(sid: &ContainerSid, cwd: &Path, line: &str) -> u32 {
+    let job = Job::new().unwrap();
+    let (code, _) = cmd_in_job(sid, &job, cwd, line, true);
+    code.unwrap()
+}
+
+fn cmd_in_job(
+    sid: &ContainerSid,
+    job: &Job,
+    cwd: &Path,
+    line: &str,
+    wait: bool,
+) -> (Option<u32>, std::os::windows::io::OwnedHandle) {
+    let program = system32().join("cmd.exe");
+    let args: Vec<Vec<u16>> = ["/d", "/s", "/c", line]
+        .iter()
+        .map(|a| a.encode_utf16().collect())
+        .collect();
+    let command_line = winplan::command_line(&wide(program.as_os_str()), &args).unwrap();
+    let process = spawn::create(
+        sid,
+        job,
+        &wide_z(program.as_os_str()).unwrap(),
+        command_line,
+        &wide_z(plain(cwd).as_os_str()).unwrap(),
+        [std::ptr::null_mut(); 3],
+    )
+    .unwrap();
+    if !wait {
+        return (None, process);
     }
-}
-
-fn sys() -> PathBuf {
-    system_dir().unwrap()
-}
-
-fn cmd_in(run: &WindowsRun, cwd: &Path, line: &str) -> Output {
-    let command = Command {
-        program: sys().join("cmd.exe"),
-        args: os_args(&["/d", "/s", "/c", line]),
-        env: Vec::new(),
-        cwd: cwd.to_path_buf(),
-    };
-    run.spawn(&command)
-        .unwrap()
-        .wait_with_output(Duration::from_secs(30))
-        .unwrap()
-}
-
-fn container_sid_aces(run: &WindowsRun, path: &Path) -> Vec<(u32, u32)> {
-    let sid = run.container.as_ref().unwrap();
-    acl::container_aces(path, sid.psid()).unwrap()
+    let waited = unsafe { WaitForSingleObject(process.as_raw_handle(), 30_000) };
+    assert_eq!(waited, WAIT_OBJECT_0);
+    let mut code = 0u32;
+    assert_ne!(
+        unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) },
+        0
+    );
+    (Some(code), process)
 }
 
 fn make_junction(link: &Path, target: &Path) {
-    let status = std::process::Command::new(sys().join("cmd.exe"))
+    let out = std::process::Command::new(system32().join("cmd.exe"))
         .args(["/d", "/c", "mklink", "/J"])
         .arg(plain(link))
         .arg(plain(target))
         .output()
         .unwrap();
-    assert!(status.status.success(), "mklink /J failed");
+    assert!(out.status.success(), "mklink /J failed");
 }
 
+const DIR: u32 = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+
 #[test]
-fn grants_cover_the_run_tree_but_never_links_or_hard_links_and_cleanup_removes_them() {
+fn grants_cover_the_run_tree_but_never_links_or_hard_links_and_revoke_removes_them() {
     let f = fixture();
     std::fs::create_dir_all(f.run.join("src").join("deep")).unwrap();
     std::fs::write(f.run.join("src").join("deep").join("a.txt"), "a").unwrap();
+    std::fs::write(f.run.join(".git"), "gitdir: elsewhere").unwrap();
     std::fs::write(f.outside.join("shared.txt"), "s").unwrap();
     std::fs::hard_link(f.outside.join("shared.txt"), f.run.join("linked.txt")).unwrap();
     make_junction(&f.run.join("escape"), &f.outside);
 
-    let b = backend(&f);
-    let run = b.prepare("t-grants", &policy(&f)).unwrap();
-    let dir_flags = OBJECT_INHERIT | CONTAINER_INHERIT;
+    let sid = sid_for(&f);
+    let zones = vec![fold(&f.run.join(".git"))];
+    acl::apply(&f.run, sid.psid(), &zones).unwrap();
+    let aces = |p: &Path| acl::our_aces(p, sid.psid()).unwrap();
+
     assert_eq!(
-        container_sid_aces(&run, &f.run),
-        vec![(acl::MODIFY, dir_flags)]
+        aces(&f.run),
+        vec![(ACCESS_ALLOWED_ACE_TYPE, DIR, acl::ALLOW)]
     );
     assert_eq!(
-        container_sid_aces(&run, &f.scratch),
-        vec![(acl::MODIFY, dir_flags)]
+        aces(&f.run.join("src").join("deep")),
+        acl::wanted(false, true)
     );
     assert_eq!(
-        container_sid_aces(&run, &f.run.join("src").join("deep")),
-        vec![(acl::MODIFY, dir_flags)]
+        aces(&f.run.join("src").join("deep").join("a.txt")),
+        vec![(ACCESS_ALLOWED_ACE_TYPE, 0, acl::ALLOW)]
     );
+    // The deny zone: deny first, then allow.
     assert_eq!(
-        container_sid_aces(&run, &f.run.join("src").join("deep").join("a.txt")),
-        vec![(acl::MODIFY, 0)]
+        aces(&f.run.join(".git")),
+        vec![
+            (ACCESS_DENIED_ACE_TYPE, 0, acl::DENY),
+            (ACCESS_ALLOWED_ACE_TYPE, 0, acl::ALLOW)
+        ]
     );
     // The junction's target and the hard-linked file are outside the run: untouched.
-    assert!(container_sid_aces(&run, &f.outside).is_empty());
-    assert!(container_sid_aces(&run, &f.outside.join("shared.txt")).is_empty());
-    assert!(container_sid_aces(&run, &f.run.join("linked.txt")).is_empty());
+    assert!(aces(&f.outside).is_empty());
+    assert!(aces(&f.outside.join("shared.txt")).is_empty());
+    assert!(aces(&f.run.join("linked.txt")).is_empty());
     // Nothing above the run either.
-    assert!(container_sid_aces(&run, &f.root).is_empty());
+    assert!(aces(f.run.parent().unwrap()).is_empty());
+    // Granting again changes nothing.
+    let again = acl::apply(&f.run, sid.psid(), &zones).unwrap();
+    assert_eq!(again.changed, 0);
 
-    // A file the sandbox creates inherits the grant; cleanup removes that too.
-    let out = cmd_in(&run, &f.run, "echo made>made.txt");
-    assert_eq!(out.exit_code, Some(0));
-    let sid = ContainerSid::open("Tamma.Run.t-grants", ProfileMode::Derived).unwrap();
-    assert!(!acl::container_aces(&f.run.join("made.txt"), sid.psid())
-        .unwrap()
-        .is_empty());
-
-    run.cleanup().unwrap();
+    // A file the container makes inherits the grant; revoking removes that too.
+    assert_eq!(cmd(&sid, &f.run, "echo made>made.txt"), 0);
+    assert_eq!(
+        aces(&f.run.join("made.txt")),
+        vec![(ACCESS_ALLOWED_ACE_TYPE, INHERITED_ACE, acl::ALLOW)]
+    );
+    acl::revoke(&f.run, sid.psid()).unwrap();
     for p in [
         f.run.clone(),
-        f.scratch.clone(),
+        f.run.join(".git"),
         f.run.join("src").join("deep").join("a.txt"),
         f.run.join("made.txt"),
     ] {
-        assert!(acl::container_aces(&p, sid.psid()).unwrap().is_empty());
+        assert!(aces(&p).is_empty());
     }
 }
 
-const OBJECT_INHERIT: u32 = windows_sys::Win32::Security::OBJECT_INHERIT_ACE;
-const CONTAINER_INHERIT: u32 = windows_sys::Win32::Security::CONTAINER_INHERIT_ACE;
-
 #[test]
-fn grants_are_refused_outside_the_allowed_root() {
+fn the_container_writes_only_its_run_and_cannot_touch_a_deny_zone() {
     let f = fixture();
-    let b = backend(&f);
-    let outside_policy = Policy {
-        run_dir: f.outside.clone(),
-        scratch_dir: f.scratch.clone(),
-    };
-    let err = b.prepare("t-outside", &outside_policy).unwrap_err();
-    assert!(matches!(
-        err,
-        SandboxError::Refused("grant_outside_allowed_root")
-    ));
-    let root_policy = Policy {
-        run_dir: f.root.clone(),
-        scratch_dir: f.scratch.clone(),
-    };
-    assert!(matches!(
-        b.prepare("t-root", &root_policy).unwrap_err(),
-        SandboxError::Refused("grant_outside_allowed_root")
-    ));
-    // A junction inside the root that points outside resolves to its target and is refused.
-    make_junction(&f.root.join("sneaky"), &f.outside);
-    let junction_policy = Policy {
-        run_dir: f.root.join("sneaky"),
-        scratch_dir: f.scratch.clone(),
-    };
-    assert!(matches!(
-        b.prepare("t-junction", &junction_policy).unwrap_err(),
-        SandboxError::Refused("grant_outside_allowed_root")
-    ));
-    let sid = ContainerSid::open("Tamma.Run.t-outside", ProfileMode::Derived).unwrap();
-    assert!(acl::container_aces(&f.outside, sid.psid())
-        .unwrap()
-        .is_empty());
-    // A bad run id never reaches Windows.
-    assert!(matches!(
-        b.prepare("../x", &policy(&f)).unwrap_err(),
-        SandboxError::Refused("container_id_chars")
-    ));
-}
+    std::fs::write(f.run.join(".git"), "gitdir: elsewhere").unwrap();
+    std::fs::write(f.outside.join("notes.txt"), "tamma-test-notes").unwrap();
+    let sid = sid_for(&f);
+    acl::apply(&f.run, sid.psid(), &[fold(&f.run.join(".git"))]).unwrap();
 
-#[test]
-fn children_run_in_the_app_container_and_cannot_leave_the_run_folder() {
-    let f = fixture();
-    std::fs::write(f.outside.join("canary.txt"), "tamma-test-canary").unwrap();
-    let b = backend(&f);
-    let run = b.prepare("t-confined", &policy(&f)).unwrap();
-
-    let out = cmd_in(&run, &f.run, "echo inside>ok.txt");
-    assert_eq!(out.exit_code, Some(0));
+    assert_eq!(cmd(&sid, &f.run, "echo inside>ok.txt"), 0);
     assert!(std::fs::read_to_string(f.run.join("ok.txt"))
         .unwrap()
         .contains("inside"));
+    // Ordinary files can be deleted (DELETE comes from the file's own ACE).
+    assert_eq!(cmd(&sid, &f.run, "del ok.txt"), 0);
+    assert!(!f.run.join("ok.txt").exists());
 
-    // `run` is `<base>\worktrees\run-1`; `outside` is `<base>\elsewhere`.
-    let target = f.outside.join("w.txt");
-    let _ = cmd_in(&run, &f.run, r"echo x>..\..\elsewhere\w.txt");
-    assert!(!target.exists(), "wrote outside the run folder");
-
-    let out = cmd_in(&run, &f.run, r"type ..\..\elsewhere\canary.txt");
-    assert!(!String::from_utf8_lossy(&out.stdout).contains("tamma-test-canary"));
-    // The same read inside the run works, so the line above really ran.
-    std::fs::write(f.run.join("mine.txt"), "tamma-test-mine").unwrap();
-    let out = cmd_in(&run, &f.run, "type mine.txt");
-    assert!(String::from_utf8_lossy(&out.stdout).contains("tamma-test-mine"));
-
-    // Location variables point into the scratch folder.
-    let out = cmd_in(&run, &f.run, "echo %TEMP%^|%USERPROFILE%^|%APPDATA%");
-    let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
-    let scratch = f.scratch.to_string_lossy().to_lowercase();
-    let scratch = scratch.trim_start_matches(r"\\?\");
-    assert_eq!(text.matches(scratch).count(), 3, "{text}");
-
-    // Not self-tested yet: confined but not verified.
-    let child = run
-        .spawn(&Command {
-            program: sys().join("cmd.exe"),
-            args: os_args(&["/d", "/c", "exit 0"]),
-            env: Vec::new(),
-            cwd: f.run.clone(),
-        })
-        .unwrap();
-    assert_eq!(
-        child.confinement(),
-        Confinement::Unverified(UnverifiedReason::NotSelfTested)
+    // `run` is `<home>\.tamma\worktrees\run-1`; `outside` is `<home>\other-project`.
+    let _ = cmd(&sid, &f.run, r"echo x>..\..\..\other-project\w.txt");
+    assert!(!f.outside.join("w.txt").exists(), "wrote outside the run");
+    let _ = cmd(
+        &sid,
+        &f.run,
+        r"copy /y ..\..\..\other-project\notes.txt stolen.txt",
     );
-    drop(child);
-    run.cleanup().unwrap();
-}
+    assert!(!f.run.join("stolen.txt").exists(), "read outside the run");
 
-#[test]
-fn spawn_refuses_a_cwd_outside_the_run_and_batch_programs() {
-    let f = fixture();
-    let b = backend(&f);
-    let run = b.prepare("t-refuse", &policy(&f)).unwrap();
-    let err = run
-        .spawn(&Command {
-            program: sys().join("cmd.exe"),
-            args: Vec::new(),
-            env: Vec::new(),
-            cwd: f.outside.clone(),
-        })
-        .unwrap_err();
-    assert!(matches!(err, SandboxError::Refused("cwd_outside_run")));
-    std::fs::write(f.run.join("x.cmd"), "@echo off").unwrap();
-    let err = run
-        .spawn(&Command {
-            program: f.run.join("x.cmd"),
-            args: Vec::new(),
-            env: Vec::new(),
-            cwd: f.run.clone(),
-        })
-        .unwrap_err();
-    assert!(matches!(err, SandboxError::Refused("program_batch")));
-    let err = run
-        .spawn(&Command {
-            program: PathBuf::from("cmd.exe"),
-            args: Vec::new(),
-            env: Vec::new(),
-            cwd: f.run.clone(),
-        })
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        SandboxError::Refused("program_not_absolute_file")
-    ));
+    // `.git` can be read but not written, replaced, renamed or deleted.
+    assert_eq!(cmd(&sid, &f.run, "type .git"), 0);
+    let _ = cmd(&sid, &f.run, "echo x>>.git");
+    let _ = cmd(&sid, &f.run, "del /f .git");
+    let _ = cmd(&sid, &f.run, "ren .git moved");
+    let _ = cmd(&sid, &f.run, "echo x>new& move /y new .git");
+    assert_eq!(
+        std::fs::read_to_string(f.run.join(".git")).unwrap(),
+        "gitdir: elsewhere"
+    );
+    assert!(!f.run.join("moved").exists());
+    acl::revoke(&f.run, sid.psid()).unwrap();
 }
 
 fn active_processes(job: &Job) -> u32 {
@@ -295,194 +234,124 @@ fn active_processes(job: &Job) -> u32 {
 }
 
 #[test]
-fn grandchildren_stay_in_the_job_and_dropping_the_child_kills_the_tree() {
+fn children_pass_the_per_spawn_check_stay_in_the_job_and_die_with_it() {
     let f = fixture();
-    let b = backend(&f);
-    let run = b.prepare("t-job", &policy(&f)).unwrap();
-    let child = run
-        .spawn(&Command {
-            program: sys().join("cmd.exe"),
-            args: os_args(&[
-                "/d",
-                "/s",
-                "/c",
-                "cmd /d /c for /l %i in (1,1,2000000000) do @rem",
-            ]),
-            env: Vec::new(),
-            cwd: f.run.clone(),
-        })
-        .unwrap();
+    let sid = sid_for(&f);
+    acl::apply(&f.run, sid.psid(), &[]).unwrap();
+    let job = Job::new().unwrap();
+    let (_, process) = cmd_in_job(
+        &sid,
+        &job,
+        &f.run,
+        "cmd /d /c for /l %i in (1,1,2000000000) do @rem",
+        false,
+    );
+    // The check passes again on the running child.
+    spawn::check(&sid, &process, &job).unwrap();
+    // Another container's SID does not, nor another job.
+    let other =
+        ContainerSid::open("Tamma.Run.00000000-0000000000000001", ProfileMode::Derived).unwrap();
+    assert_eq!(
+        spawn::check(&other, &process, &job).unwrap_err().op,
+        "check_wrong_container"
+    );
+    let other_job = Job::new().unwrap();
+    assert_eq!(
+        spawn::check(&sid, &process, &other_job).unwrap_err().op,
+        "check_not_in_job"
+    );
     let mut seen = 0;
     for _ in 0..100 {
-        seen = active_processes(&child.job);
+        seen = active_processes(&job);
         if seen >= 2 {
             break;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(seen >= 2, "the grandchild is not in the job");
-    let process = child.process.try_clone().unwrap();
-    drop(child);
+    drop(job);
     let waited = unsafe { WaitForSingleObject(process.as_raw_handle(), 10_000) };
     assert_eq!(waited, WAIT_OBJECT_0, "the child outlived its job");
-    run.cleanup().unwrap();
+    acl::revoke(&f.run, sid.psid()).unwrap();
 }
 
 #[test]
-fn cleanup_kills_running_children_first() {
+fn grant_targets_must_be_strictly_inside_the_state_root() {
     let f = fixture();
-    let b = backend(&f);
-    let run = b.prepare("t-cleanup", &policy(&f)).unwrap();
-    let child = run
-        .spawn(&Command {
-            program: sys().join("cmd.exe"),
-            args: os_args(&["/d", "/s", "/c", "for /l %i in (1,1,2000000000) do @rem"]),
-            env: Vec::new(),
-            cwd: f.run.clone(),
-        })
-        .unwrap();
-    run.cleanup().unwrap();
+    let ok = checked_targets(&f.state, &f.home, &f.run, &f.scratch).unwrap();
+    assert_eq!(ok.0, std::fs::canonicalize(&f.run).unwrap());
     assert_eq!(
-        child.wait_timeout(Duration::from_secs(10)).unwrap(),
-        Some(1)
+        checked_targets(&f.state, &f.home, &f.outside, &f.scratch),
+        Err("grant_outside_allowed_root")
     );
-}
-
-#[test]
-fn leftover_grants_are_revoked_after_a_crash() {
-    let f = fixture();
-    let b = backend(&f);
-    let run = b.prepare("t-leftover", &policy(&f)).unwrap();
-    // Simulates a crash: no cleanup runs.
-    std::mem::forget(run);
-    let sid = ContainerSid::open("Tamma.Run.t-leftover", ProfileMode::Derived).unwrap();
-    assert!(!acl::container_aces(&f.run, sid.psid()).unwrap().is_empty());
-    b.revoke_leftovers("t-leftover", &policy(&f)).unwrap();
-    assert!(acl::container_aces(&f.run, sid.psid()).unwrap().is_empty());
-    assert!(acl::container_aces(&f.scratch, sid.psid())
-        .unwrap()
-        .is_empty());
-}
-
-#[test]
-fn the_restricted_fallback_runs_low_integrity_and_is_never_verified() {
-    let f = fixture();
-    let b = backend(&f);
-    let run = b
-        .prepare_named(
-            "",
-            &policy(&f),
-            Isolation::RestrictedLowIntegrity,
-            Confinement::Unverified(UnverifiedReason::FallbackIsolation),
-        )
-        .unwrap();
-    let out = cmd_in(&run, &f.run, "echo low>low.txt");
-    assert_eq!(out.exit_code, Some(0));
-    assert!(f.run.join("low.txt").exists());
-    let child = run
-        .spawn(&Command {
-            program: sys().join("cmd.exe"),
-            args: os_args(&["/d", "/c", "exit 0"]),
-            env: Vec::new(),
-            cwd: f.run.clone(),
-        })
-        .unwrap();
     assert_eq!(
-        child.confinement(),
-        Confinement::Unverified(UnverifiedReason::FallbackIsolation)
+        checked_targets(&f.state, &f.home, &f.state, &f.scratch),
+        Err("grant_outside_allowed_root")
     );
-    drop(child);
-    run.cleanup().unwrap();
-    // The run folder is still ours to write after the label is gone.
-    std::fs::write(f.run.join("after.txt"), "ok").unwrap();
+    // Tamma's sandbox folder holds the canary: never granted.
+    std::fs::create_dir_all(f.state.join("sandbox")).unwrap();
+    std::fs::write(f.state.join("sandbox").join("canary"), "c").unwrap();
+    assert_eq!(
+        checked_targets(&f.state, &f.home, &f.state.join("sandbox"), &f.scratch),
+        Err("grant_covers_protected")
+    );
+    // A junction inside the state root that points outside resolves to its target.
+    make_junction(&f.state.join("sneaky"), &f.outside);
+    assert_eq!(
+        checked_targets(&f.state, &f.home, &f.state.join("sneaky"), &f.scratch),
+        Err("grant_outside_allowed_root")
+    );
 }
 
-/// Node.js and Git for Windows where the installers put them (and where CI has them).
-fn program_files_tools() -> Vec<PathBuf> {
-    let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
-    let Some(pf) = pf else { return Vec::new() };
-    [
-        pf.join("nodejs").join("node.exe"),
-        pf.join("Git").join("cmd").join("git.exe"),
-    ]
-    .into_iter()
-    .filter(|p| p.is_file())
-    .collect()
+fn os(items: &[&str]) -> Vec<std::ffi::OsString> {
+    items.iter().map(|s| (*s).into()).collect()
 }
 
 #[test]
-fn the_self_test_blocks_files_and_reports_honestly() {
-    let f = fixture();
-    let b = backend(&f);
-    let tools = program_files_tools();
-    let report = b.self_test(&f.root.join("scratch"), &tools);
-    let codes: Vec<String> = report
-        .checks
-        .iter()
-        .map(|(c, ok)| format!("{}={ok}", c.code()))
-        .collect();
-    eprintln!(
-        "self-test: isolation={} confinement={} tools={} blocked={} [{}]",
-        report.isolation.code(),
-        report.confinement.code(),
-        tools.len(),
-        report.tools_blocked,
-        codes.join(" ")
-    );
-    for check in [
-        ProbeCheck::ContainerRuns,
-        ProbeCheck::RunFolderWritable,
-        ProbeCheck::InsideReadable,
-        ProbeCheck::WriteOutsideBlocked,
-        ProbeCheck::CanaryReadBlocked,
-    ] {
-        assert_eq!(report.passed(check), Some(true), "{}", check.code());
-    }
-    let all = report.checks.iter().all(|(_, ok)| *ok);
-    assert_eq!(report.confinement.is_verified(), all);
-    assert_eq!(b.confinement(), report.confinement);
-    if report.isolation == Isolation::AppContainer {
-        assert_eq!(report.tools_blocked, 0);
-    } else {
-        assert_eq!(
-            report.confinement,
-            Confinement::Unverified(UnverifiedReason::FallbackIsolation)
-        );
-    }
-    // The probe folder is gone, and nothing was left on the scratch root.
-    let left: Vec<_> = std::fs::read_dir(f.root.join("scratch"))
-        .unwrap()
-        .filter_map(Result::ok)
-        .filter(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .starts_with("sandbox-probe-")
-        })
-        .collect();
-    assert!(left.is_empty());
-}
-
-#[test]
-fn a_verified_backend_hands_verified_children_and_a_failed_one_does_not() {
-    let f = fixture();
-    let b = backend(&f);
-    let report = b.self_test(&f.root.join("scratch"), &[]);
-    let run = b.prepare("t-verified", &policy(&f)).unwrap();
-    let child = run
-        .spawn(&Command {
-            program: sys().join("cmd.exe"),
-            args: os_args(&["/d", "/c", "exit 0"]),
-            env: Vec::new(),
-            cwd: f.run.clone(),
-        })
-        .unwrap();
-    assert_eq!(child.confinement(), report.confinement);
-    drop(child);
-    run.cleanup().unwrap();
-
-    // A self-test whose probe folder is outside the allowed root can't grant: nothing runs, so
-    // nothing is verified.
-    let failed = b.self_test(&f.outside, &[]);
-    assert!(!failed.confinement.is_verified());
-    assert!(!b.confinement().is_verified());
+fn the_launcher_only_starts_the_probe_in_a_checking_mode() {
+    let head = [
+        "--profile",
+        "derived",
+        "--state-root",
+        r"D:\Profiles\dev\.tamma",
+        "--home",
+        r"D:\Profiles\dev",
+        "--run-root",
+        r"D:\Profiles\dev\.tamma\worktrees\run-1",
+        "--scratch",
+        r"D:\Profiles\dev\.tamma\worktrees\scratch\run-1",
+        "--deny-write",
+        r"D:\Profiles\dev\.tamma\worktrees\run-1\.git",
+        "--",
+    ];
+    let with = |tail: &[&str]| {
+        let mut v = head.to_vec();
+        v.extend_from_slice(tail);
+        launcher::parse(&os(&v))
+    };
+    let good = with(&[
+        r"C:\Tamma\tammad.exe",
+        MARKER,
+        VERSION,
+        "run",
+        "--nonce",
+        "x",
+    ])
+    .unwrap();
+    assert_eq!(good.profile, ProfileMode::Derived);
+    assert_eq!(good.deny_write.len(), 1);
+    assert!(with(&[r"C:\Tamma\tammad.exe", MARKER, VERSION, "noop"]).is_some());
+    // Never itself again, never another program, never a relative path.
+    assert!(with(&[r"C:\Tamma\tammad.exe", MARKER, VERSION, LAUNCH]).is_none());
+    assert!(with(&[r"C:\Windows\System32\cmd.exe", "/c", "echo", "hi"]).is_none());
+    assert!(with(&["tammad.exe", MARKER, VERSION, "run"]).is_none());
+    // Relative folders and unknown flags are refused.
+    let mut rel = os(&head);
+    rel[7] = r"worktrees\run-1".into();
+    rel.extend(os(&[r"C:\Tamma\tammad.exe", MARKER, VERSION, "run"]));
+    assert!(launcher::parse(&rel).is_none());
+    let mut extra = os(&["--surprise", "1"]);
+    extra.extend(os(&head));
+    extra.extend(os(&[r"C:\Tamma\tammad.exe", MARKER, VERSION, "run"]));
+    assert!(launcher::parse(&extra).is_none());
 }

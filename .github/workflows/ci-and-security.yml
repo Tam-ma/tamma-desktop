@@ -263,9 +263,27 @@ jobs:
       - run: cargo test --locked -p tamma-providers --lib detect::tests::windows
       # A Desktop-launched daemon stops with its app on Windows (real binary, real parent).
       - run: cargo test --locked -p tammad --test process_windows
-      # OS sandbox (#316): real AppContainer processes, Job Objects and ACEs in temp folders.
+      # The command sandbox's AppContainer backend (#316): real AppContainer processes, Job
+      # Objects and ACEs in temp folders; derived SIDs, so nothing is written to the registry.
       - run: cargo clippy --locked -p tamma-sandbox --all-targets -- -D warnings
       - run: cargo test --locked -p tamma-sandbox -- --nocapture
+
+  sandbox-macos:
+    name: Command Sandbox (macOS)
+    needs: changes
+    # macOS on PRs only when Rust (platform) code changed; always on main.
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # Seatbelt end to end: self-test, confined spawns, the per-spawn report (#316).
+      - run: cargo clippy --locked -p tamma-sandbox --all-targets -- -D warnings
+      - run: cargo test --locked -p tamma-sandbox
 
   # apps/desktop/src-tauri is its own Cargo project (not a workspace member).
   # Two static jobs (not a matrix) so the Windows check is always created and

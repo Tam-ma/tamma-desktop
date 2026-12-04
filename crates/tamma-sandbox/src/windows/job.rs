@@ -13,8 +13,7 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::SystemServices::JOB_OBJECT_UILIMIT_ALL;
 
-use super::ffi::{last_error, own};
-use crate::SandboxError;
+use super::ffi::{last_error, own, OsError};
 
 /// One anonymous job per spawned command. Closing the last handle kills every process in it.
 ///
@@ -26,7 +25,7 @@ use crate::SandboxError;
 pub(crate) struct Job(OwnedHandle);
 
 impl Job {
-    pub(crate) fn new() -> Result<Self, SandboxError> {
+    pub(crate) fn new() -> Result<Self, OsError> {
         // SAFETY: anonymous job with the default security descriptor.
         let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         let job = Job(own(raw).ok_or_else(|| last_error("create_job"))?);
@@ -70,7 +69,7 @@ impl Job {
     }
 
     /// `IsProcessInJob` for this job.
-    pub(crate) fn contains(&self, process: HANDLE) -> Result<bool, SandboxError> {
+    pub(crate) fn contains(&self, process: HANDLE) -> Result<bool, OsError> {
         let mut inside = 0;
         // SAFETY: valid process and job handles.
         if unsafe { IsProcessInJob(process, self.raw(), &mut inside) } == 0 {

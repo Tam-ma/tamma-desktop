@@ -1,16 +1,14 @@
-//! Creating a sandboxed process: suspended, in its job from the first instruction, with only its
-//! three stdio handles inherited; checked; then resumed.
+//! Creating the AppContainer process: suspended, in its job from the first instruction, with only
+//! the given standard handles inherited; checked; then resumed.
 
 #![allow(unsafe_code)]
 
-use std::fs::File;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 
-use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE};
 use windows_sys::Win32::Security::SECURITY_CAPABILITIES;
-use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
-    CreateProcessAsUserW, CreateProcessW, DeleteProcThreadAttributeList,
+    CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess,
     InitializeProcThreadAttributeList, ResumeThread, TerminateProcess, UpdateProcThreadAttribute,
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
     LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
@@ -18,60 +16,10 @@ use windows_sys::Win32::System::Threading::{
     STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 
-use super::ffi::{last_error, own, AlignedBuf};
+use super::ffi::{last_error, own, AlignedBuf, OsError};
 use super::job::Job;
 use super::sid::ContainerSid;
-use super::token::{ChildToken, LOW_RID};
-use crate::SandboxError;
-
-/// Who the child runs as.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Identity<'a> {
-    /// An AppContainer with this SID and no capabilities.
-    Container(&'a ContainerSid),
-    /// The restricted low-integrity fallback token.
-    Token(&'a OwnedHandle),
-}
-
-/// A created, checked and resumed process.
-#[derive(Debug)]
-pub(crate) struct Created {
-    pub(crate) process: OwnedHandle,
-    pub(crate) pid: u32,
-    pub(crate) stdout: File,
-    pub(crate) stderr: File,
-}
-
-/// A pipe: `(parent end, child end)`. Only the child end is inheritable.
-fn pipe(child_reads: bool) -> Result<(OwnedHandle, OwnedHandle), SandboxError> {
-    let mut r: HANDLE = std::ptr::null_mut();
-    let mut w: HANDLE = std::ptr::null_mut();
-    // SAFETY: out-pointers; non-inheritable handles by default.
-    if unsafe { CreatePipe(&mut r, &mut w, std::ptr::null(), 0) } == 0 {
-        return Err(last_error("create_pipe"));
-    }
-    let r = own(r).ok_or(SandboxError::Os {
-        op: "create_pipe",
-        code: 0,
-    })?;
-    let w = own(w).ok_or(SandboxError::Os {
-        op: "create_pipe",
-        code: 0,
-    })?;
-    let (parent, child) = if child_reads { (w, r) } else { (r, w) };
-    // SAFETY: a handle we own.
-    if unsafe {
-        SetHandleInformation(
-            child.as_raw_handle(),
-            HANDLE_FLAG_INHERIT,
-            HANDLE_FLAG_INHERIT,
-        )
-    } == 0
-    {
-        return Err(last_error("pipe_inherit"));
-    }
-    Ok((parent, child))
-}
+use super::token::ChildToken;
 
 /// An initialized `PROC_THREAD_ATTRIBUTE_LIST`, deleted on drop.
 struct AttrList {
@@ -79,7 +27,7 @@ struct AttrList {
 }
 
 impl AttrList {
-    fn new(count: u32) -> Result<Self, SandboxError> {
+    fn new(count: u32) -> Result<Self, OsError> {
         let mut size = 0usize;
         // SAFETY: size query; fails with ERROR_INSUFFICIENT_BUFFER by design.
         unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), count, 0, &mut size) };
@@ -106,7 +54,7 @@ impl AttrList {
         attribute: u32,
         value: *const core::ffi::c_void,
         size: usize,
-    ) -> Result<(), SandboxError> {
+    ) -> Result<(), OsError> {
         if UpdateProcThreadAttribute(
             self.ptr(),
             0,
@@ -130,6 +78,25 @@ impl Drop for AttrList {
     }
 }
 
+/// An inheritable duplicate of `h` for the child (closed in the parent once it is created).
+fn inheritable(h: HANDLE) -> Result<OwnedHandle, OsError> {
+    let mut dup: HANDLE = std::ptr::null_mut();
+    // SAFETY: duplicates within this process; `dup` is ours to close.
+    let ok = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            h,
+            GetCurrentProcess(),
+            &mut dup,
+            0,
+            1,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    own(if ok == 0 { std::ptr::null_mut() } else { dup })
+        .ok_or_else(|| last_error("duplicate_std_handle"))
+}
+
 /// Kills a suspended child that failed a check, before it ran a single instruction of its own.
 fn kill(process: &OwnedHandle, job: &Job) {
     job.terminate();
@@ -137,83 +104,72 @@ fn kill(process: &OwnedHandle, job: &Job) {
     unsafe { TerminateProcess(process.as_raw_handle(), 1) };
 }
 
-/// The per-spawn check. AppContainer: `TokenIsAppContainer`, the expected container SID and no
-/// capabilities. Fallback: Low integrity. Both: `IsProcessInJob` for this run's job.
-fn check(identity: Identity<'_>, process: &OwnedHandle, job: &Job) -> Result<(), SandboxError> {
+/// Why the per-spawn check refused a child. Closed codes.
+pub(crate) fn check(sid: &ContainerSid, process: &OwnedHandle, job: &Job) -> Result<(), OsError> {
     if !job.contains(process.as_raw_handle())? {
-        return Err(SandboxError::CheckFailed("not_in_job"));
+        return Err(OsError::new("check_not_in_job"));
     }
     let token = ChildToken::open(process.as_raw_handle())?;
-    match identity {
-        Identity::Container(sid) => {
-            if !token.is_app_container()? {
-                return Err(SandboxError::CheckFailed("not_app_container"));
-            }
-            if !token.app_container_sid_is(|s| sid.equals(s))? {
-                return Err(SandboxError::CheckFailed("wrong_container"));
-            }
-            if token.capability_count()? != 0 {
-                return Err(SandboxError::CheckFailed("has_capabilities"));
-            }
-        }
-        Identity::Token(_) => {
-            if token.integrity_rid()? > LOW_RID {
-                return Err(SandboxError::CheckFailed("not_low_integrity"));
-            }
-        }
+    if !token.is_app_container()? {
+        return Err(OsError::new("check_not_app_container"));
+    }
+    if !token.app_container_sid_is(|s| sid.equals(s))? {
+        return Err(OsError::new("check_wrong_container"));
+    }
+    if token.capability_count()? != 0 {
+        return Err(OsError::new("check_has_capabilities"));
     }
     Ok(())
 }
 
-/// Creates the process suspended, places it in `job` at creation, checks it, and resumes it.
-/// A child that fails the check is killed before it runs.
+/// Creates `application` (NUL-terminated) in the AppContainer `sid` with no capabilities,
+/// suspended and inside `job` from creation; runs the per-spawn [`check`]; resumes it.
+/// `std_handles` (stdin, stdout, stderr; null for none) are the only handles it inherits.
+/// The environment is the caller's own. A child that fails the check is killed before it runs.
 pub(crate) fn create(
-    identity: Identity<'_>,
+    sid: &ContainerSid,
     job: &Job,
     application: &[u16],
     mut command_line: Vec<u16>,
-    environment: &[u16],
     cwd: &[u16],
-) -> Result<Created, SandboxError> {
-    let (stdin_parent, stdin_child) = pipe(true)?;
-    let (stdout_parent, stdout_child) = pipe(false)?;
-    let (stderr_parent, stderr_child) = pipe(false)?;
-    // The child sees end-of-file on stdin.
-    drop(stdin_parent);
-
-    let inherit: [HANDLE; 3] = [
-        stdin_child.as_raw_handle(),
-        stdout_child.as_raw_handle(),
-        stderr_child.as_raw_handle(),
-    ];
+    std_handles: [HANDLE; 3],
+) -> Result<OwnedHandle, OsError> {
+    let mut owned: Vec<OwnedHandle> = Vec::new();
+    let mut stdio: [HANDLE; 3] = [std::ptr::null_mut(); 3];
+    for (slot, &h) in stdio.iter_mut().zip(std_handles.iter()) {
+        if !h.is_null() && h != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            let dup = inheritable(h)?;
+            *slot = dup.as_raw_handle();
+            owned.push(dup);
+        }
+    }
+    let inherit: Vec<HANDLE> = owned.iter().map(|h| h.as_raw_handle()).collect();
     let jobs: [HANDLE; 1] = [job.raw()];
-    let mut caps = SECURITY_CAPABILITIES {
-        AppContainerSid: std::ptr::null_mut(),
+    let caps = SECURITY_CAPABILITIES {
+        AppContainerSid: sid.psid(),
         Capabilities: std::ptr::null_mut(),
         CapabilityCount: 0,
         Reserved: 0,
     };
 
-    let container = matches!(identity, Identity::Container(_));
-    let mut attrs = AttrList::new(if container { 3 } else { 2 })?;
-    // SAFETY: `inherit`, `jobs` and `caps` live until after CreateProcess* returns.
+    let mut attrs = AttrList::new(if inherit.is_empty() { 2 } else { 3 })?;
+    // SAFETY: `inherit`, `jobs` and `caps` live until after CreateProcessW returns.
     unsafe {
         attrs.set(
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-            inherit.as_ptr().cast(),
-            size_of_val(&inherit),
+            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+            (&caps as *const SECURITY_CAPABILITIES).cast(),
+            size_of::<SECURITY_CAPABILITIES>(),
         )?;
         attrs.set(
             PROC_THREAD_ATTRIBUTE_JOB_LIST,
             jobs.as_ptr().cast(),
             size_of_val(&jobs),
         )?;
-        if let Identity::Container(sid) = identity {
-            caps.AppContainerSid = sid.psid();
+        if !inherit.is_empty() {
             attrs.set(
-                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-                (&caps as *const SECURITY_CAPABILITIES).cast(),
-                size_of::<SECURITY_CAPABILITIES>(),
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                inherit.as_ptr().cast(),
+                size_of::<HANDLE>() * inherit.len(),
             )?;
         }
     }
@@ -221,9 +177,9 @@ pub(crate) fn create(
     let mut si = STARTUPINFOEXW::default();
     si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    si.StartupInfo.hStdInput = inherit[0];
-    si.StartupInfo.hStdOutput = inherit[1];
-    si.StartupInfo.hStdError = inherit[2];
+    si.StartupInfo.hStdInput = stdio[0];
+    si.StartupInfo.hStdOutput = stdio[1];
+    si.StartupInfo.hStdError = stdio[2];
     si.lpAttributeList = attrs.ptr();
 
     let flags = EXTENDED_STARTUPINFO_PRESENT
@@ -232,58 +188,38 @@ pub(crate) fn create(
         | CREATE_NO_WINDOW;
     let mut pi = PROCESS_INFORMATION::default();
     // SAFETY: every pointer is valid for the call; `command_line` is a mutable NUL-terminated
-    // buffer; handle inheritance is limited to `inherit` by the HANDLE_LIST attribute.
+    // buffer; inheritance is limited to `inherit` by the HANDLE_LIST attribute (and is off
+    // entirely when there is nothing to inherit).
     let ok = unsafe {
-        match identity {
-            Identity::Container(_) => CreateProcessW(
-                application.as_ptr(),
-                command_line.as_mut_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                1,
-                flags,
-                environment.as_ptr().cast(),
-                cwd.as_ptr(),
-                &si.StartupInfo,
-                &mut pi,
-            ),
-            Identity::Token(token) => CreateProcessAsUserW(
-                token.as_raw_handle(),
-                application.as_ptr(),
-                command_line.as_mut_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                1,
-                flags,
-                environment.as_ptr().cast(),
-                cwd.as_ptr(),
-                &si.StartupInfo,
-                &mut pi,
-            ),
-        }
+        CreateProcessW(
+            application.as_ptr(),
+            command_line.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            i32::from(!inherit.is_empty()),
+            flags,
+            std::ptr::null(),
+            cwd.as_ptr(),
+            &si.StartupInfo,
+            &mut pi,
+        )
     };
     if ok == 0 {
         return Err(last_error("create_process"));
     }
     drop(attrs);
     // The child has its own copies now.
-    drop((stdin_child, stdout_child, stderr_child));
-    let process = own(pi.hProcess).ok_or(SandboxError::Os {
-        op: "create_process",
-        code: 0,
-    })?;
+    drop(owned);
+    let process = own(pi.hProcess).ok_or(OsError::new("create_process_handle"))?;
     let thread = own(pi.hThread);
 
-    if let Err(e) = check(identity, &process, job) {
+    if let Err(e) = check(sid, &process, job) {
         kill(&process, job);
         return Err(e);
     }
     let Some(thread) = thread else {
         kill(&process, job);
-        return Err(SandboxError::Os {
-            op: "create_process_thread",
-            code: 0,
-        });
+        return Err(OsError::new("create_process_thread"));
     };
     // SAFETY: the suspended main thread we own.
     if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
@@ -291,10 +227,5 @@ pub(crate) fn create(
         kill(&process, job);
         return Err(e);
     }
-    Ok(Created {
-        process,
-        pid: pi.dwProcessId,
-        stdout: File::from(stdout_parent),
-        stderr: File::from(stderr_parent),
-    })
+    Ok(process)
 }

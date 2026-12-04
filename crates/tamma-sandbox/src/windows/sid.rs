@@ -10,8 +10,7 @@ use windows_sys::Win32::Security::Isolation::{
 };
 use windows_sys::Win32::Security::{EqualSid, PSID};
 
-use super::ffi::wide_z;
-use crate::SandboxError;
+use super::ffi::{wide_z, OsError};
 
 /// `HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)`.
 const HRESULT_ALREADY_EXISTS: i32 = 0x8007_00B7_u32 as i32;
@@ -43,7 +42,7 @@ unsafe impl Send for ContainerSid {}
 unsafe impl Sync for ContainerSid {}
 
 impl ContainerSid {
-    pub(crate) fn open(name: &str, mode: ProfileMode) -> Result<Self, SandboxError> {
+    pub(crate) fn open(name: &str, mode: ProfileMode) -> Result<Self, OsError> {
         let name_w = wide_z(OsStr::new(name))?;
         let mut sid: PSID = std::ptr::null_mut();
         let mut registered = false;
@@ -65,7 +64,7 @@ impl ContainerSid {
             if hr >= 0 {
                 registered = true;
             } else if hr != HRESULT_ALREADY_EXISTS {
-                return Err(SandboxError::Os {
+                return Err(OsError {
                     op: "create_appcontainer_profile",
                     code: hr as u32,
                 });
@@ -79,7 +78,7 @@ impl ContainerSid {
             let hr =
                 unsafe { DeriveAppContainerSidFromAppContainerName(name_w.as_ptr(), &mut sid) };
             if hr < 0 || sid.is_null() {
-                return Err(SandboxError::Os {
+                return Err(OsError {
                     op: "derive_appcontainer_sid",
                     code: hr as u32,
                 });
@@ -94,7 +93,7 @@ impl ContainerSid {
 
     /// The SID of a run that may have been left behind, without creating anything: derived
     /// from the name, and (in `Registered` mode) its profile deleted on drop.
-    pub(crate) fn for_cleanup(name: &str, mode: ProfileMode) -> Result<Self, SandboxError> {
+    pub(crate) fn for_cleanup(name: &str, mode: ProfileMode) -> Result<Self, OsError> {
         let mut sid = Self::open(name, ProfileMode::Derived)?;
         sid.registered = mode == ProfileMode::Registered;
         Ok(sid)
@@ -107,6 +106,24 @@ impl ContainerSid {
     pub(crate) fn equals(&self, other: PSID) -> bool {
         // SAFETY: both are valid SIDs for the duration of the call.
         !other.is_null() && unsafe { EqualSid(self.sid, other) } != 0
+    }
+}
+
+impl ProfileMode {
+    /// The launcher argument.
+    pub fn code(self) -> &'static str {
+        match self {
+            ProfileMode::Registered => "registered",
+            ProfileMode::Derived => "derived",
+        }
+    }
+
+    pub(crate) fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "registered" => Some(ProfileMode::Registered),
+            "derived" => Some(ProfileMode::Derived),
+            _ => None,
+        }
     }
 }
 
