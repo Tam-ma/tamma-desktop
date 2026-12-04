@@ -5140,6 +5140,7 @@ dependencies = [
  "hex",
  "nix 0.28.0",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
