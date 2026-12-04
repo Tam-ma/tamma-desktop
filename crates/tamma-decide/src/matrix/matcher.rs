@@ -1643,7 +1643,12 @@ fn join_raw_preserving_parent_dirs(base: &Path, rel: &Path) -> PathBuf {
     if let Some(base_s) = base.to_str() {
         if base_s.starts_with(r"\\?\") {
             let stripped = plat_path::strip_verbatim_prefix_str(base_s);
-            let mut out = PathBuf::from(stripped.as_ref());
+            let sb = stripped.as_bytes();
+            let mut out = if sb.len() == 2 && sb[0].is_ascii_alphabetic() && sb[1] == b':' {
+                PathBuf::from(format!(r"{stripped}\"))
+            } else {
+                PathBuf::from(stripped.as_ref())
+            };
             for comp in rel.components() {
                 out.push(comp.as_os_str());
             }
@@ -18394,7 +18399,12 @@ mod tests {
     fn join_raw_preserving_parent_dirs_keeps_parent_dir_on_verbatim_bases() {
         let long_seg = "a".repeat(270);
         let long_base = format!(r"\\?\C:\{long_seg}\run");
-        for base in [r"\\?\C:\run", r"\\?\UNC\server\share\run", &long_base] {
+        for base in [
+            r"\\?\C:\run",
+            r"\\?\UNC\server\share\run",
+            r"\\?\C:",
+            &long_base,
+        ] {
             let rel = PathBuf::from("link").join("..").join("secret.txt");
             let joined = join_raw_preserving_parent_dirs(Path::new(base), &rel);
             assert!(
@@ -18410,6 +18420,23 @@ mod tests {
                 joined.display()
             );
         }
+        // Bare verbatim drive root `\\?\C:` must produce rooted `C:\...`, never drive-relative `C:...`.
+        let bare_drive_joined = join_raw_preserving_parent_dirs(
+            Path::new(r"\\?\C:"),
+            &PathBuf::from("sub").join("..").join("x"),
+        );
+        assert!(
+            bare_drive_joined.to_string_lossy().starts_with(r"C:\"),
+            "bare verbatim drive root must stay rooted with C:\\: {}",
+            bare_drive_joined.display()
+        );
+        assert!(
+            bare_drive_joined
+                .components()
+                .any(|c| matches!(c, Component::ParentDir)),
+            "bare verbatim drive root join must preserve Component::ParentDir: {}",
+            bare_drive_joined.display()
+        );
     }
 
     #[cfg(windows)]
