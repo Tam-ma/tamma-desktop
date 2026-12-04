@@ -118,10 +118,12 @@ pub enum ArgKind {
     GitPathInRepo,
     /// `GitPathInRepo` + exists on disk + not an ambiguous hex SHA, `HEAD`-like rev, or git ref.
     ExistingWorktreePath,
-    /// Non-negative ASCII integer (`0..`).
+    /// Non-negative ASCII integer (`0..`, up to 12 digits).
     Int,
     /// Strictly positive ASCII integer (`1..`).
     PositiveInt,
+    /// Strictly bounded non-negative ASCII decimal (`^[0-9]{1,8}(\.[0-9]{1,8})?$`), e.g. `read -t`.
+    NonNegDecimal,
     /// Exact literal token equality.
     Literal { value: String },
     /// Exact literal match against a small allowlisted set.
@@ -157,6 +159,9 @@ pub enum ArgKind {
     BareName,
     /// `-` (standard input or output), `/dev/null`, or a `PathInProject`.
     PathOrStdio,
+    /// `PathOrStdio` for AWK file operands: rejects POSIX AWK `name=value` variable assignment
+    /// operands (requiring `./foo=bar` if a filename literally contains `=`).
+    AwkFileOperand,
     /// Exactly the empty string (the BSD `sed -i ''` backup suffix).
     EmptyText,
     /// `REV:PATH` for `git show`: a head-relative or plain revision and a `GitPathInRepo`.
@@ -696,12 +701,19 @@ impl FormValidationHost for LexicalHost {
             | ArgKind::GitPathInRepo
             | ArgKind::ExistingWorktreePath => lexical_path_ok(value),
             ArgKind::PathOrStdio => value == "-" || value == "/dev/null" || lexical_path_ok(value),
+            ArgKind::AwkFileOperand => {
+                !is_awk_operand_assignment(value)
+                    && (value == "-" || value == "/dev/null" || lexical_path_ok(value))
+            }
             ArgKind::EmptyText => value.is_empty(),
             ArgKind::RevColonPath => value
                 .split_once(':')
                 .is_some_and(|(r, p)| !r.is_empty() && !r.starts_with('-') && lexical_path_ok(p)),
-            ArgKind::Int => !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()),
-            ArgKind::PositiveInt => value.parse::<u64>().is_ok_and(|n| n >= 1),
+            ArgKind::Int => is_non_neg_int(value),
+            ArgKind::PositiveInt => {
+                is_non_neg_int(value) && value.parse::<u64>().is_ok_and(|n| n >= 1)
+            }
+            ArgKind::NonNegDecimal => is_non_neg_decimal(value),
             ArgKind::Literal { value: v } => v == value,
             ArgKind::LiteralOneOf { values } => values.iter().any(|v| v == value),
             ArgKind::SedScript => sed_script_is_safe(value),
@@ -1066,6 +1078,40 @@ pub fn awk_var_assign_name_ok(value: &str) -> Option<(&str, &str)> {
     Some((name, val))
 }
 
+/// Strictly bounded non-negative ASCII integer (`^[0-9]{1,12}$`).
+pub fn is_non_neg_int(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 12 && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Strictly bounded non-negative ASCII decimal literal (`^[0-9]{1,8}(\.[0-9]{1,8})?$`).
+/// Used for `read -t` so zsh's `matheval` cannot evaluate arbitrary expressions or mutate state.
+pub fn is_non_neg_decimal(value: &str) -> bool {
+    match value.split_once('.') {
+        Some((int_part, frac_part)) => {
+            (1..=8).contains(&int_part.len())
+                && (1..=8).contains(&frac_part.len())
+                && int_part.bytes().all(|b| b.is_ascii_digit())
+                && frac_part.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => (1..=8).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_digit()),
+    }
+}
+
+/// True when an AWK file operand has the POSIX AWK `name=value` variable assignment shape
+/// (`[A-Za-z_][A-Za-z0-9_]*=...`). POSIX AWK interprets such operands as variable assignments
+/// rather than filenames; a filename containing `=` must be written with a path prefix such as
+/// `./foo=bar`.
+pub fn is_awk_operand_assignment(value: &str) -> bool {
+    let Some((name, _)) = value.split_once('=') else {
+        return false;
+    };
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 /// Load-time lexical check for `ArgKind::AwkVarAssign` (`examples` in `command-map-v1.toml`).
 fn awk_var_assign_lexical_ok(value: &str) -> bool {
     let Some((_, val)) = awk_var_assign_name_ok(value) else {
@@ -1276,13 +1322,28 @@ fn awk_tokens(prog: &str) -> Option<Vec<AwkTok>> {
     Some(out)
 }
 
+/// Maximum nesting depth allowed across AWK pure-function calls, parenthesized expressions,
+/// and unary `!` operators (prevents stack overflow on deeply nested adversarial inputs).
+const MAX_AWK_EXPR_DEPTH: usize = 32;
+
 /// A recursive-descent reading of the read-only awk grammar over [`awk_tokens`].
 struct AwkParser {
     toks: Vec<AwkTok>,
     at: usize,
+    depth: usize,
 }
 
 impl AwkParser {
+    fn nested(&mut self, f: impl FnOnce(&mut Self) -> bool) -> bool {
+        if self.depth >= MAX_AWK_EXPR_DEPTH {
+            return false;
+        }
+        self.depth += 1;
+        let ok = f(self);
+        self.depth -= 1;
+        ok
+    }
+
     fn peek(&self) -> Option<&AwkTok> {
         self.toks.get(self.at)
     }
@@ -1307,7 +1368,7 @@ impl AwkParser {
             if self.eat(&AwkTok::RParen) {
                 return true;
             }
-            return self.operand() && self.eat(&AwkTok::RParen);
+            return self.nested(|p| p.operand()) && self.eat(&AwkTok::RParen);
         }
         if self.eat(&AwkTok::PureFn) {
             if !self.eat(&AwkTok::LParen) {
@@ -1316,15 +1377,15 @@ impl AwkParser {
             if self.eat(&AwkTok::RParen) {
                 return true;
             }
-            loop {
-                if !self.operand() {
+            return self.nested(|p| loop {
+                if !p.operand() {
                     return false;
                 }
-                if self.eat(&AwkTok::Comma) {
+                if p.eat(&AwkTok::Comma) {
                     continue;
                 }
-                return self.eat(&AwkTok::RParen);
-            }
+                return p.eat(&AwkTok::RParen);
+            });
         }
         false
     }
@@ -1332,10 +1393,10 @@ impl AwkParser {
     /// `operand [cmp operand]`, `operand ~ /re/`, `/re/`, `!term`, `(expr)`.
     fn term(&mut self) -> bool {
         if self.eat(&AwkTok::Not) {
-            return self.term();
+            return self.nested(|p| p.term());
         }
         if self.eat(&AwkTok::LParen) {
-            return self.expr() && self.eat(&AwkTok::RParen);
+            return self.nested(|p| p.expr()) && self.eat(&AwkTok::RParen);
         }
         if self.eat(&AwkTok::Regex) {
             return true;
@@ -1461,7 +1522,11 @@ pub fn awk_program_is_safe(prog: &str) -> bool {
     let Some(toks) = awk_tokens(prog) else {
         return false;
     };
-    let mut p = AwkParser { toks, at: 0 };
+    let mut p = AwkParser {
+        toks,
+        at: 0,
+        depth: 0,
+    };
     p.program() && p.at == p.toks.len()
 }
 

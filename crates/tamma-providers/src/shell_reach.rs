@@ -553,7 +553,10 @@ const SHELLS: &[&str] = &[
     "sh", "ash", "hush", "bash", "zsh", "dash", "ksh", "mksh", "fish", "csh", "tcsh",
 ];
 
-/// Variables that change how the shell reads what follows, or what `~` and `cd` mean.
+/// Variables that change how the shell reads what follows, runs hooks, or what `~` and `cd` mean.
+/// (`handle_read` additionally validates every target variable through the shared shell-aware
+/// `tamma_decide::matrix::is_safe_local_var_name`, which rejects `PATH`, lowercase zsh `path`,
+/// `fpath`, `module_path`, `ld_*`, `dyld_*`, etc.)
 const SHELL_STATE: &[&str] = &[
     "home",
     "ifs",
@@ -566,6 +569,15 @@ const SHELL_STATE: &[&str] = &[
     "pwd",
     "shellopts",
     "bashopts",
+    "zdotdir",
+    "nullcmd",
+    "readnullcmd",
+    "precmd_functions",
+    "preexec_functions",
+    "chpwd_functions",
+    "periodic_functions",
+    "zshexit_functions",
+    "zshaddhistory_functions",
 ];
 
 fn base_name(program: &str) -> &str {
@@ -806,7 +818,14 @@ pub(crate) fn awk_runs(args: &[String]) -> bool {
             }
             return true;
         }
-        return !tamma_decide::matrix::awk_program_is_safe(&a);
+        if !tamma_decide::matrix::awk_program_is_safe(&a) {
+            return true;
+        }
+        // POSIX AWK interprets `name=value` in the file operand list as a variable assignment
+        // (bypassing `-v`'s special-variable guard). Require `./foo=bar` for literal `=` paths.
+        return args[i + 1..]
+            .iter()
+            .any(|op| tamma_decide::matrix::is_awk_operand_assignment(&unliteral(op)));
     }
     false
 }
@@ -1843,10 +1862,12 @@ impl Walk<'_> {
     }
 
     /// Handles `read` (optionally with a command-scoped `IFS=...` prefix directly on `read`):
-    /// validates safe options (`-r`, `-s`, `-p`/`-t`/`-n`/`-d` with argument) and local target
-    /// variable names (never `SHELL_STATE`), and unbinds every target variable from `self.vars` so
-    /// later commands that open a file via `$var` still fail closed (`Reach::Ask`) while pure
-    /// print-only loop bodies (`while IFS=: read f l; do echo "$f:$l"; done`) stay `Reach::Clear`.
+    /// validates safe options (`-r`, `-s`, `-t <decimal>`, `-n`/`-N <int>`, `-d <delim>` — never
+    /// shell-specific `-p`/`-k`/`-a` or arbitrary `matheval` text on `-t`) and shell-aware local
+    /// target variable names (via `tamma_decide::matrix::is_safe_local_var_name`), and unbinds
+    /// every target variable from `self.vars` so later commands that open a file via `$var` still
+    /// fail closed (`Reach::Ask`) while pure print-only loop bodies
+    /// (`while IFS=: read f l; do echo "$f:$l"; done`) stay `Reach::Clear`.
     fn handle_read(&mut self, ifs_assigns: &[(&str, &str)], args: &[String]) {
         for &(_, val) in ifs_assigns {
             if self.expand(val).is_none() {
@@ -1866,22 +1887,61 @@ impl Walk<'_> {
                     return self.unfollowed(args);
                 }
                 if short.chars().all(|c| matches!(c, 'r' | 's')) {
+                    if self.expand(a).is_none() {
+                        return self.unfollowed(args);
+                    }
                     i += 1;
                     continue;
                 }
-                if matches!(short, "p" | "t" | "n" | "d") {
+                if matches!(short, "t" | "n" | "N" | "d") {
                     let Some(val) = args.get(i + 1) else {
                         return self.unfollowed(args);
                     };
-                    if self.expand(val).is_none() {
+                    let Some(expanded) = self.expand(val) else {
+                        return self.unfollowed(args);
+                    };
+                    let ok = !expanded.is_empty()
+                        && expanded.iter().all(|v| {
+                            let uv = unliteral(v);
+                            match short {
+                                "t" => tamma_decide::matrix::is_non_neg_decimal(&uv),
+                                "n" | "N" => tamma_decide::matrix::is_non_neg_int(&uv),
+                                "d" => !uv.is_empty(),
+                                _ => false,
+                            }
+                        });
+                    if !ok {
                         return self.unfollowed(args);
                     }
                     self.arg(val, Use::Print, false);
                     i += 2;
                     continue;
                 }
-                if short.starts_with(['p', 't', 'n', 'd']) {
-                    if self.expand(a).is_none() {
+                if let Some((opt, rest)) = short
+                    .chars()
+                    .next()
+                    .filter(|c| matches!(c, 't' | 'n' | 'N' | 'd'))
+                    .map(|c| (c, &short[c.len_utf8()..]))
+                {
+                    let Some(expanded) = self.expand(a) else {
+                        return self.unfollowed(args);
+                    };
+                    let ok = !rest.is_empty()
+                        && !expanded.is_empty()
+                        && expanded.iter().all(|v| {
+                            let uv = unliteral(v);
+                            let Some(val) = uv.strip_prefix('-').and_then(|s| s.strip_prefix(opt))
+                            else {
+                                return false;
+                            };
+                            match opt {
+                                't' => tamma_decide::matrix::is_non_neg_decimal(val),
+                                'n' | 'N' => tamma_decide::matrix::is_non_neg_int(val),
+                                'd' => !val.is_empty(),
+                                _ => false,
+                            }
+                        });
+                    if !ok {
                         return self.unfollowed(args);
                     }
                     self.arg(a, Use::Print, false);
@@ -1890,11 +1950,16 @@ impl Walk<'_> {
                 }
                 return self.unfollowed(args);
             }
-            let key = plain.to_ascii_lowercase();
-            if !is_name(&plain) || SHELL_STATE.contains(&key.as_str()) {
+            let Some(expanded) = self.expand(a) else {
+                return self.unfollowed(args);
+            };
+            if expanded.len() != 1 || unliteral(&expanded[0]) != plain {
                 return self.unfollowed(args);
             }
-            vars.push(key);
+            if !tamma_decide::matrix::is_safe_local_var_name(&plain) {
+                return self.unfollowed(args);
+            }
+            vars.push(plain.to_ascii_lowercase());
             i += 1;
         }
         if vars.is_empty() {
@@ -3185,6 +3250,7 @@ mod tests {
             "awk -vx=1 '{print x}' src/a.txt",
             "awk '/^failing tests:/{f=1} f' src/a.txt",
             "awk 'length > 100 {print FILENAME\": \"FNR\": \"$0}' test/a.js",
+            "awk '{print $1}' ./foo=bar",
             "for f in test/*.js test/support/*.js; do awk -v f=$f 'length($0)>100 {print f\":\"NR\": \"$0}' $f; done",
         ] {
             assert_eq!(check(cmd, WT), Reach::Clear, "{cmd}");
@@ -3199,6 +3265,9 @@ mod tests {
             "awk -v f=$UNKNOWN '{print f}' src/a.txt",
             "awk -v ENVIRON=1 '{print}' src/a.txt",
             "awk -v ARGV=1 '{print}' src/a.txt",
+            "awk '{print}' FS=: src/a.txt",
+            "awk '{print}' ARGC=0",
+            "awk '{print}' ENVIRON=1 src/a.txt",
             "awk -f script.awk src/a.txt",
             "awk -i inplace '{print}' src/a.txt",
             "awk -l filefuncs '{print}' src/a.txt",
@@ -3218,6 +3287,8 @@ mod tests {
             "echo a:b | while IFS=: read f l rest; do echo \"== $f:$l\"; done",
             "cat src/a.txt | while IFS= read -r line; do echo \"$line\"; done",
             "npm run lint 2>&1 | grep max-len | while IFS=: read f l rest; do echo \"== $f:$l\"; done",
+            "echo a:b | while IFS=: read -r -t 0.5 -n 10 f l; do echo \"$f:$l\"; done",
+            "echo a:b | while IFS=: read -t5 -N4 f l; do echo \"$f:$l\"; done",
         ] {
             assert_eq!(check(cmd, WT), Reach::Clear, "{cmd}");
         }
@@ -3229,7 +3300,21 @@ mod tests {
             "IFS=: cat src/a.txt",
             "IFS=$X read f",
             "while IFS=: read HOME; do echo \"$HOME\"; done",
+            "while IFS=: read path rest; do echo \"$path:$rest\"; done",
+            "while IFS=: read fpath; do echo \"$fpath\"; done",
+            "while IFS=: read module_path; do echo \"$module_path\"; done",
+            "while IFS=: read status; do echo \"$status\"; done",
+            "while IFS=: read precmd_functions; do echo \"$precmd_functions\"; done",
+            "while IFS=: read ld_preload; do echo \"$ld_preload\"; done",
             "while IFS=: read -a arr; do echo \"$arr\"; done",
+            "read -t 'a[$(id)]' x",
+            "read -t 'PATH=0' x",
+            "read -tPATH=0 x",
+            "t='PATH=0'; read -t \"$t\" x",
+            "read -n '1+1' x",
+            "read -N '1+1' x",
+            "read -k 1 x",
+            "read -p prompt x",
         ] {
             assert_eq!(check(cmd, WT), Reach::Ask, "{cmd}");
         }

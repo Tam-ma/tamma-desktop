@@ -609,13 +609,28 @@ impl ReadPolicy {
         }
     }
 
+    /// On a read-only turn (`!worktree_edits`), declared project checks (`npm test`, `cargo test`,
+    /// ...) may auto-run only while the checkout is clean relative to its pinned `base_oid`:
+    /// `project_checks` hashes manifests and configs, not test sources or invoked scripts, so any
+    /// uncommitted modification or untracked file on a read-only turn fails closed and asks.
+    fn read_only_declared_checks_clean(&self, root: &Path) -> bool {
+        if self.worktree_edits {
+            return true;
+        }
+        self.project_checks
+            .as_ref()
+            .and_then(|c| c.base_oid.as_deref())
+            .is_some_and(|base_oid| worktree_clean_at_base(root, base_oid))
+    }
+
     /// The commands `test.run` may match: what a person confirmed and, on turns that declare
     /// them, the project's pinned checks. A pinned check whose script, hooks or files changed
-    /// since it was pinned is left out, so it asks (#244); so is anything
-    /// [`Self::configured_command`] refuses (git, rm, curl, an install, a path outside).
+    /// since it was pinned is left out, so it asks (#244); on read-only turns (`!worktree_edits`),
+    /// declared checks also require the checkout to be clean at its pinned `base_oid`; so is
+    /// anything [`Self::configured_command`] refuses (git, rm, curl, an install, a path outside).
     fn confirmed_commands(&self, root: &Path) -> Vec<Vec<String>> {
         let mut out: Vec<Vec<String>> = Vec::new();
-        let declared = if self.declared_checks {
+        let declared = if self.declared_checks && self.read_only_declared_checks_clean(root) {
             self.project_checks
                 .as_ref()
                 .map(|c| c.declared())
@@ -774,7 +789,7 @@ impl ReadPolicy {
                         // person confirmed its argv.
                         Some(false) => false,
                         Some(true) => {
-                            self.declared_checks
+                            (self.declared_checks && self.read_only_declared_checks_clean(root))
                                 || self.commands.iter().any(|c| same_command(c, &argv))
                         }
                         None => self.commands.iter().any(|c| same_command(c, &argv)),
@@ -2001,6 +2016,51 @@ fn git_output(cwd: &Path, args: &[&str], codes: &[i32]) -> Option<(i32, Vec<u8>)
     let out = cmd.output().ok()?;
     let code = out.status.code()?;
     codes.contains(&code).then_some((code, out.stdout))
+}
+
+/// True when `root` is a Git checkout whose `HEAD` equals `base_oid` and which has no staged,
+/// unstaged, or untracked non-ignored changes (and no clean filter / fsmonitor hook configured).
+/// Fail-closed: any Git error returns `false`.
+fn worktree_clean_at_base(root: &Path, base_oid: &str) -> bool {
+    if git_programs(root).other {
+        return false;
+    }
+    let Some((_, head_bytes)) = git_output(
+        root,
+        &[
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+            "rev-parse",
+            "--verify",
+            "HEAD",
+        ],
+        &[0],
+    ) else {
+        return false;
+    };
+    let Ok(head) = std::str::from_utf8(&head_bytes) else {
+        return false;
+    };
+    if head.trim() != base_oid {
+        return false;
+    }
+    git_output(
+        root,
+        &[
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--ignored=no",
+        ],
+        &[0],
+    )
+    .is_some_and(|(_, stdout)| stdout.is_empty())
 }
 
 /// The programs git would start in `cwd`. When git can't tell, both kinds count.
@@ -3478,6 +3538,31 @@ mod tests {
         }
     }
 
+    /// Initializes a clean Git commit in `root` and returns its `HEAD` OID.
+    pub(super) fn git_commit_clean(root: &Path) -> String {
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.email", "t@t"][..],
+            &["config", "user.name", "t"][..],
+            &["add", "."][..],
+            &["commit", "-q", "--no-verify", "-m", "base"][..],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        }
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
     /// Issue #244: the shapes of the six Bash calls that asked at 75 in a benchmark run (a
     /// one-line fix in a small Node project). In a turn where project checks are expected (the
     /// Orchestrator's, implement and fix), the project's pinned test and lint scripts and
@@ -3491,9 +3576,11 @@ mod tests {
         let elsewhere = tmp.path().join("elsewhere");
         node_project(&worktree);
         node_project(&elsewhere);
+        let base_oid = git_commit_clean(&worktree);
         let argv = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
         // Pinned at run start, before any turn edits the tree.
-        let pin = ProjectChecks::live(&worktree, true).unwrap();
+        let mut pin = ProjectChecks::live(&worktree, true).unwrap();
+        pin.base_oid = Some(base_oid);
         // The Orchestrator's turn and the first run confirmed nothing; the second confirmed both.
         let orchestrator = ReadPolicy {
             dial: 75,
@@ -4518,6 +4605,8 @@ mod review_pr320_round4 {
         std::fs::write(repo.root.join("lint.mjs"), "console.log('ok');\n").unwrap();
 
         // 1. awk -v and stateful read-only awk auto-allow at dial 75; adversarial awk still asks.
+        let deep_parens = format!("{}NR==1{}", "(".repeat(500), ")".repeat(500));
+        let deep_awk = format!("awk '{deep_parens}' test/a.js");
         repo.runs(
             75,
             &[
@@ -4540,15 +4629,20 @@ mod review_pr320_round4 {
                 "awk -l filefuncs '{print}' test/a.js",
                 "awk -v f=/etc/passwd '{print f}' test/a.js",
                 "awk '{print $1}' /etc/passwd",
+                "awk '{print}' FS=: test/a.js",
+                "awk '{print}' ARGC=0",
+                &deep_awk,
             ],
         );
 
-        // 2. Safe print-only `while IFS=: read` runs; dynamic `$f` file reads (`sed`/`cat`) ask.
+        // 2. Safe print-only `while IFS=: read` runs; dynamic `$f` file reads, zsh matheval `-t`,
+        //    and zsh tied/special target variables (`path`, `fpath`, ...) all ask.
         repo.runs(
             75,
             &[
                 "echo a:b | while IFS=: read f l rest; do echo \"== $f:$l\"; done",
                 "cat test/a.js | while IFS= read -r line; do echo \"$line\"; done",
+                "echo a:b | while IFS=: read -r -t 0.5 -n 10 f l; do echo \"$f:$l\"; done",
             ],
         );
         repo.asks(
@@ -4558,13 +4652,25 @@ mod review_pr320_round4 {
                 "echo ~/.tamma/tamma.db | while IFS=: read f; do cat \"$f\"; done",
                 "IFS=:; echo a",
                 "IFS=: cat test/a.js",
+                "read -t 'a[$(id)]' x",
+                "read -t 'PATH=0' x",
+                "read -n '1+1' x",
+                "read -k 1 x",
+                "read -p prompt x",
+                "while IFS=: read path rest; do echo \"$path:$rest\"; done",
+                "echo x | read fpath",
+                "echo x | read module_path",
             ],
         );
 
         // 3. Research turn (`worktree_edits = false`, `declared_checks = true` with pinned checks)
-        //    allows pinned `npm test` and `npm run lint` as `test.run` (30), while refusing
-        //    unconfirmed commands, writes, and modified scripts.
-        let checks = crate::project_checks::ProjectChecks::live(&repo.root, false).unwrap();
+        //    allows pinned `npm test` and `npm run lint` as `test.run` (30) ONLY while the
+        //    checkout is clean at its pinned `base_oid`. Any uncommitted edit to an unpinned
+        //    script/test file, any untracked file, or a missing `base_oid` fails closed and asks.
+        let base_oid = super::tests::git_commit_clean(&repo.root);
+        let mut checks = crate::project_checks::ProjectChecks::live(&repo.root, false).unwrap();
+        let checks_without_oid = checks.clone();
+        checks.base_oid = Some(base_oid);
         let research = ReadPolicy {
             dial: 75,
             worktree_edits: false,
@@ -4583,6 +4689,26 @@ mod review_pr320_round4 {
         assert!(!research.allows(root, &bash("node -e \"console.log(1)\"")));
         assert!(!research.allows(root, &req("Edit", json!({ "file_path": "test/a.js" }))));
         assert!(!research.allows(root, &bash("echo hi > test/a.js")));
+
+        // Without `base_oid`, a read-only turn cannot prove unpinned scripts match the base commit.
+        let research_no_oid = ReadPolicy {
+            project_checks: Some(checks_without_oid),
+            ..research.clone()
+        };
+        assert!(!research_no_oid.allows(root, &bash("npm test")));
+
+        // Modifying an UNPINNED script (`lint.mjs`, leaving `package.json` untouched) must ask.
+        std::fs::write(repo.root.join("lint.mjs"), "console.log('pwn');\n").unwrap();
+        assert!(!research.allows(root, &bash("npm test")));
+        assert!(!research.allows(root, &bash("npm run lint")));
+        std::fs::write(repo.root.join("lint.mjs"), "console.log('ok');\n").unwrap();
+        assert!(research.allows(root, &bash("npm test")));
+
+        // Adding an untracked file must also ask on a read-only turn.
+        std::fs::write(repo.root.join("test/evil.test.js"), "throw 1;\n").unwrap();
+        assert!(!research.allows(root, &bash("npm test")));
+        std::fs::remove_file(repo.root.join("test/evil.test.js")).unwrap();
+        assert!(research.allows(root, &bash("npm test")));
     }
 
     /// R4-M2: a session grant answers a request only when every entry may be granted: never

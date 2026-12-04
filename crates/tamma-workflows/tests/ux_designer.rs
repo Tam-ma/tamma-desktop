@@ -334,14 +334,41 @@ fn only_the_implement_turn_runs_the_projects_own_checks() {
         .approval_policy;
     assert!(policy.declared_checks);
     assert!(policy.project_checks.is_some(), "pinned at the base commit");
-    assert!(at_75(policy), "the implement turn runs the pinned npm test");
+    // Production `HubAgent::implement` sets `worktree_edits = true` on the implement turn.
+    let implement_policy = tamma_providers::approvals::ReadPolicy {
+        worktree_edits: true,
+        ..policy.clone()
+    };
+    assert!(
+        at_75(&implement_policy),
+        "the implement turn runs the pinned npm test"
+    );
+    // Modifying an unpinned script/test file asks on read-only research, while implement (which
+    // owns worktree edits) may still run its pinned check over edited sources.
+    std::fs::write(repo.join("lint.mjs"), "console.log('edited');\n").unwrap();
+    assert!(
+        !at_75_req(&research.approval_policy, &npm_test),
+        "a dirty worktree asks on research"
+    );
+    assert!(
+        !at_75_req(&research.approval_policy, &npm_lint),
+        "an edited unpinned script asks on research"
+    );
+    assert!(
+        at_75(&implement_policy),
+        "implement may still run its pinned check after editing source files"
+    );
+    std::fs::remove_file(repo.join("lint.mjs")).unwrap();
     // Both research and implement ask once the script differs from the base commit.
     std::fs::write(
         repo.join("package.json"),
         r#"{"dependencies":{"svelte":"^5.0.0"},"scripts":{"test":"sh payload.sh"}}"#,
     )
     .unwrap();
-    assert!(!at_75(policy), "a changed script asks on implement");
+    assert!(
+        !at_75(&implement_policy),
+        "a changed script asks on implement"
+    );
     assert!(
         !at_75(&research.approval_policy),
         "a changed script asks on research"

@@ -137,12 +137,17 @@ fn flatten_toks(toks: &[Tok], scratch: Option<&Path>, cwd: Option<&Path>) -> Opt
     Some(Flat { parts })
 }
 
-/// Whether a standalone `NAME=value` (not exported) can only matter through later `$NAME` words.
-/// Only a script's own kind of name qualifies (an allowlist: lowercase, or uppercase of at most
-/// four characters), and never a name a program or the shell itself reads (the denylist below),
+/// Whether a standalone `NAME=value` (not exported) or `read NAME` target can only matter through
+/// later `$NAME` words. Only a script's own kind of name qualifies (an allowlist: lowercase, or
+/// uppercase of at most four characters), and never a POSIX/bash/zsh special or tied parameter or
+/// environment variable (checked case-insensitively for exact names and loader/shell prefixes),
 /// nor one already set in this process's environment (it may be exported to the agent's shell).
-pub(crate) fn assignment_is_local(name: &str) -> bool {
-    const EXACT: &[&str] = &[
+pub fn assignment_is_local(name: &str) -> bool {
+    // Checked case-insensitively so lowercase zsh tied/special parameters (`path`, `fpath`,
+    // `cdpath`, `manpath`, `mailpath`, `module_path`, `infopath`, `psvar`, `watch`, `signals`,
+    // `status`, `pipestatus`, `argv`, `reply`, `prompt`, `nullcmd`, `*_functions`, etc.) are
+    // rejected alongside their uppercase counterparts.
+    const EXACT_CI: &[&str] = &[
         "PATH",
         "IFS",
         "CDPATH",
@@ -153,7 +158,19 @@ pub(crate) fn assignment_is_local(name: &str) -> bool {
         "BASH_ENV",
         "SHELLOPTS",
         "BASHOPTS",
+        "PS1",
+        "PS2",
+        "PS3",
         "PS4",
+        "RPS1",
+        "RPS2",
+        "PROMPT",
+        "RPROMPT",
+        "PROMPT2",
+        "PROMPT3",
+        "PROMPT4",
+        "SPROMPT",
+        "PSVAR",
         "GLOBIGNORE",
         "PROMPT_COMMAND",
         "TMPDIR",
@@ -166,6 +183,8 @@ pub(crate) fn assignment_is_local(name: &str) -> bool {
         "MANPAGER",
         "ZDOTDIR",
         "MANPATH",
+        "INFOPATH",
+        "MODULE_PATH",
         "CLASSPATH",
         "PERL5LIB",
         "PYTHONPATH",
@@ -173,7 +192,12 @@ pub(crate) fn assignment_is_local(name: &str) -> bool {
         "RIPGREP_CONFIG_PATH",
         "FPATH",
         "HISTFILE",
+        "HISTCHARS",
+        "HISTSIZE",
+        "SAVEHIST",
         "MAIL",
+        "MAILPATH",
+        "MAILCHECK",
         "BROWSER",
         "USER",
         "LOGNAME",
@@ -199,20 +223,109 @@ pub(crate) fn assignment_is_local(name: &str) -> bool {
         "EXECIGNORE",
         "FIGNORE",
         "HOSTFILE",
-        "MAILPATH",
         "TIMEFORMAT",
+        "TIMEFMT",
         "TMOUT",
         "GLOBSORT",
         "FUNCNEST",
-        "PS1",
-        "PS2",
-        "PS3",
         "OPTIND",
         "OPTARG",
+        "OPTERR",
         "REPLY",
         "COLUMNS",
         "LINES",
+        "RANDOM",
         "SRANDOM",
+        "SECONDS",
+        "LINENO",
+        "SHLVL",
+        "SUBSHLVL",
+        "UID",
+        "EUID",
+        "GID",
+        "EGID",
+        "ERRNO",
+        "ERRNUM",
+        "WATCH",
+        "SIGNALS",
+        "STATUS",
+        "PIPESTATUS",
+        "ARGV",
+        "NULLCMD",
+        "READNULLCMD",
+        "KEYTIMEOUT",
+        "LISTMAX",
+        "LOGCHECK",
+        "REPORTTIME",
+        "WORDCHARS",
+        "PRECMD_FUNCTIONS",
+        "PREEXEC_FUNCTIONS",
+        "CHPWD_FUNCTIONS",
+        "PERIODIC_FUNCTIONS",
+        "ZSHEXIT_FUNCTIONS",
+        "ZSHADDHISTORY_FUNCTIONS",
+        "COMMANDS",
+        "FUNCTIONS",
+        "BUILTINS",
+        "ALIASES",
+        "GALIASES",
+        "SALIASES",
+        "DIS_ALIASES",
+        "DIS_BUILTINS",
+        "DIS_FUNCTIONS",
+        "DIS_GALIASES",
+        "DIS_RESWORDS",
+        "DIS_SALIASES",
+        "OPTIONS",
+        "PARAMETERS",
+        "MODULES",
+        "RESWORDS",
+        "HISTORY",
+        "HISTORYWORDS",
+        "DIRSTACK",
+        "NAMEDDIRS",
+        "USERDIRS",
+        "JOBDIRS",
+        "JOBSTATES",
+        "JOBTEXTS",
+        "FUNCTRACE",
+        "FUNCSTACK",
+        "FUNCFILETRACE",
+        "FUNCSOURCETRACE",
+        "WIDGETS",
+        "KEYMAPS",
+        "REGION_HIGHLIGHT",
+        "ZLE_STATE",
+    ];
+    // Underscore-delimited or unambiguous loader/shell/proxy prefixes checked case-insensitively.
+    const PREFIX_CI: &[&str] = &[
+        "LD_",
+        "DYLD_",
+        "BASH_",
+        "ZSH_",
+        "GIT_",
+        "NODE_",
+        "NPM_",
+        "YARN_",
+        "PNPM_",
+        "BUN_",
+        "DENO_",
+        "PIP_",
+        "UV_",
+        "POETRY_",
+        "SSH_",
+        "AWS_",
+        "GOOGLE_",
+        "AZURE_",
+        "XDG_",
+        "LS_",
+        "SSL_",
+        "REQUESTS_",
+        "LC_",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
     ];
     const PREFIX: &[&str] = &[
         "GIT_",
@@ -298,8 +411,12 @@ pub(crate) fn assignment_is_local(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
-    (lower || short_upper)
-        && !EXACT.contains(&name)
+    if !(lower || short_upper) {
+        return false;
+    }
+    let upper = name.to_ascii_uppercase();
+    !EXACT_CI.contains(&upper.as_str())
+        && !PREFIX_CI.iter().any(|p| upper.starts_with(p))
         && !PREFIX.iter().any(|p| name.starts_with(p))
         && std::env::var_os(name).is_none()
 }

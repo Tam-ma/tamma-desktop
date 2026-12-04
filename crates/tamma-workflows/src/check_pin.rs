@@ -33,7 +33,7 @@ pub(crate) fn at_commit(git: &tamma_git::Git, cwd: &Path, oid: &str) -> Option<P
         }
         paths.push(path.to_owned());
     }
-    ProjectChecks::from_files(paths, |path| {
+    let mut pin = ProjectChecks::from_files(paths, |path| {
         if links.contains(path) {
             return Some(format!("\0link at the base commit:{path}").into_bytes());
         }
@@ -43,7 +43,34 @@ pub(crate) fn at_commit(git: &tamma_git::Git, cwd: &Path, oid: &str) -> Option<P
             .ok()
             .filter(|out| out.success())
             .map(|out| out.stdout)
-    })
+    })?;
+    pin.base_oid = Some(oid.to_owned());
+    Some(pin)
+}
+
+/// True when `cwd` is on `base_oid` with no staged, unstaged, or untracked non-ignored changes.
+/// Fail-closed: any Git error returns `false`.
+pub(crate) fn is_clean_at_base(git: &tamma_git::Git, cwd: &Path, base_oid: &str) -> bool {
+    let Ok(Some(head)) = git.head(cwd) else {
+        return false;
+    };
+    if head != base_oid {
+        return false;
+    }
+    git.cmd(cwd)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--ignored=no",
+        ])
+        .run_allow_fail()
+        .ok()
+        .is_some_and(|out| out.success() && out.stdout.is_empty())
 }
 
 /// The checks pinned at the run's base commit, for its stage turns.

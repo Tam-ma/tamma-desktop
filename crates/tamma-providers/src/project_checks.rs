@@ -35,6 +35,11 @@ pub const MAX_PINNED_FILES: usize = 500;
 /// What a project's checks run, as pinned.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectChecks {
+    /// Commit OID this pin was captured from (when pinned from Git). Read-only turns
+    /// (`worktree_edits == false`) require the checkout to remain clean at `base_oid` before
+    /// auto-running declared checks, since test/script sources outside manifests are not hashed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_oid: Option<String>,
     /// The package manager the pinned lockfiles name, when the pinned tree had a
     /// `package.json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

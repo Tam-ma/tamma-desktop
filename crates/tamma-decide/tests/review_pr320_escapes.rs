@@ -1062,6 +1062,30 @@ fn r4_2_awk_argv_and_other_names_ask() {
             "awk '{ print $1 }' /etc/passwd",
             "awk '{ length = 1 }' src/a.js",
             "awk 'substr > 1 { print }' src/a.js",
+            // POSIX AWK positional `name=value` operands bypass `-v` guards: must ask.
+            "awk '{print}' FS=: src/a.js",
+            "awk '{print}' ARGC=0",
+            "awk '{print}' ENVIRON=1 src/a.js",
+            "awk '{print}' x=1 src/a.js",
+        ],
+    );
+    // Deeply nested AWK expressions must fail closed (depth budget) without stack overflow.
+    let deep_parens = format!("{}NR==1{}", "(".repeat(500), ")".repeat(500));
+    let deep_length = format!("{} $0 {}", "length(".repeat(500), ")".repeat(500));
+    let deep_fn = format!("{} $0 {}", "tolower(".repeat(500), ")".repeat(500));
+    let deep_not = format!("{}f", "!".repeat(500));
+    for prog in [&deep_parens, &deep_length, &deep_fn, &deep_not] {
+        assert!(
+            !tamma_decide::matrix::awk_program_is_safe(prog),
+            "deeply nested awk expression must fail closed"
+        );
+    }
+    asks(
+        &run,
+        &ctx,
+        &[
+            &format!("awk '{deep_parens}' src/a.js"),
+            &format!("awk '{{ print {deep_length} }}' src/a.js"),
         ],
     );
     runs(
@@ -1081,6 +1105,7 @@ fn r4_2_awk_argv_and_other_names_ask() {
             "awk -v f=src/a.js 'length($0)>100 {print f\":\"NR\": \"$0}' src/a.js",
             "awk 'length > 100 {print FILENAME\": \"FNR\": \"$0}' src/a.js",
             "awk '/^failing tests:/{f=1} f' src/a.js",
+            "awk '{print $1}' ./foo=bar",
             "for f in src/*.js; do awk -v f=$f 'length($0)>100 {print f\":\"NR\": \"$0}' $f; done",
         ],
     );
@@ -1100,6 +1125,7 @@ fn safe_while_ifs_read_and_dynamic_file_read_guards() {
             "echo a:b | while IFS=: read f l rest; do echo \"== $f:$l\"; done",
             "cat src/a.js | while IFS= read -r line; do echo \"$line\"; done",
             "echo a:b | IFS=: read -r f l",
+            "echo a:b | IFS=: read -r -t 0.5 -n 10 f l",
         ],
     );
     asks(
@@ -1111,10 +1137,40 @@ fn safe_while_ifs_read_and_dynamic_file_read_guards() {
             "IFS=: cat src/a.js",
             "IFS=: env read f",
             "IFS=$X read f",
-            // Reading into shell-state variables.
+            // Reading into POSIX/bash/zsh special & tied variables (including lowercase zsh params).
             "echo x | IFS=: read PATH",
             "echo x | IFS=: read IFS",
             "echo x | IFS=: read HOME",
+            "while IFS=: read path rest; do echo \"$path:$rest\"; done",
+            "echo x | read fpath",
+            "echo x | read cdpath",
+            "echo x | read manpath",
+            "echo x | read mailpath",
+            "echo x | read module_path",
+            "echo x | read infopath",
+            "echo x | read psvar",
+            "echo x | read watch",
+            "echo x | read signals",
+            "echo x | read status",
+            "echo x | read pipestatus",
+            "echo x | read argv",
+            "echo x | read reply",
+            "echo x | read optind",
+            "echo x | read optarg",
+            "echo x | read ld_preload",
+            "echo x | read dyld_insert_libraries",
+            "echo x | read precmd_functions",
+            "path=/tmp/evil; echo ok",
+            // Zsh `read -t` matheval / non-decimal / non-int / shell-specific read options.
+            "read -t 'a[$(id)]' x",
+            "read -t 'PATH=0' x",
+            "read -t '1+1' x",
+            "read -t -1 x",
+            "read -t .5 x",
+            "read -n '1+1' x",
+            "read -N '1+1' x",
+            "read -k 1 x",
+            "read -p PATH x",
             // Dynamic file read and dynamic sed script in loop body (ask #7): must stay guarded
             // without a verified OS sandbox (#316).
             "echo src/a.js:1:x | while IFS=: read f l rest; do echo \"== $f:$l\"; sed -n \"${l}p\" $f; done",

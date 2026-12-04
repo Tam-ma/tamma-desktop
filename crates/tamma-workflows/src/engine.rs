@@ -3327,11 +3327,30 @@ impl Workflows {
                         ctx.turn_integrity = Some(snapshot);
                     }
                     if spec.role == "researcher" && review_of.is_none() {
-                        // Research stays read-only (`worktree_edits = false`) but may run the
+                        // Research stays read-only (`worktree_edits = false`) and may run the
                         // project's pinned checks (`npm test`, `npm run lint`, etc.) within the
-                        // dial; unconfirmed commands and changed scripts still ask.
-                        ctx.approval_policy.declared_checks =
-                            ctx.approval_policy.project_checks.is_some();
+                        // dial only while the checkout is clean relative to its starting base
+                        // commit; unconfirmed commands, changed scripts, and any uncommitted edits
+                        // to unpinned test/script files still ask.
+                        let clean_base = self
+                            .cfg
+                            .ports
+                            .workspace
+                            .as_deref()
+                            .and_then(|ws| Some((ws, existing_checkout(ws, wf).ok().flatten()?)))
+                            .is_some_and(|(ws, record)| {
+                                crate::check_pin::is_clean_at_base(
+                                    ws.git(),
+                                    &record.worktree_path,
+                                    &record.resolved_base_oid,
+                                )
+                            });
+                        ctx.approval_policy.declared_checks = clean_base
+                            && ctx
+                                .approval_policy
+                                .project_checks
+                                .as_ref()
+                                .is_some_and(|c| c.base_oid.is_some());
                     }
                     if spec.role == crate::ux_design::ROLE {
                         ctx.approval_policy.commands.clear();

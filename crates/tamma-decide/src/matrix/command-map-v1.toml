@@ -1178,12 +1178,12 @@ allow_short_clusters = true
 double_dash = "forbidden"
 options = [
   { names = ["-r", "-s"], arity = "flag" },
-  { names = ["-p"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
-  { names = ["-t", "-n"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-t"], arity = "separate_or_attached", value_kind = { kind = "non_neg_decimal" } },
+  { names = ["-n", "-N"], arity = "separate_or_attached", value_kind = { kind = "int" } },
   { names = ["-d"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
 ]
 positionals = { any = [{ kind = { kind = "local_var_name" }, repeat = { type = "zero_or_more" } }] }
-examples = { match = ["read -r line"], not_match = ["read PATH", "read -r IFS", "read CDPATH", "read TMPDIR"] }
+examples = { match = ["read -r line", "read -r -t 5 line", "read -t 0.5 -n 10 line"], not_match = ["read PATH", "read -r IFS", "read CDPATH", "read TMPDIR", "read path", "read fpath", "read -t 'a[$(id)]' x", "read -t PATH=0 x", "read -n 1+1 x", "read -k 1 x", "read -p prompt x"] }
 
 [[form]]
 id = "seq.numbers"
@@ -1325,8 +1325,8 @@ options = [
   { names = ["-F"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
   { names = ["-v"], arity = "separate_or_attached", value_kind = { kind = "awk_var_assign" } },
 ]
-positionals = { any = [{ kind = { kind = "awk_program" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_or_stdio" }, repeat = { type = "zero_or_more" } }] }
-examples = { match = ["awk '{print $1}' data.csv", "awk -F, 'NR<=2' data.csv", "awk -v x=1 '{print x}' data.csv", "awk -v f=src/app.js 'length($0)>100 {print f\":\"NR\": \"$0}' src/app.js", "awk 'length > 100 {print FILENAME\": \"FNR\": \"$0}' src/app.js", "awk '/^ERROR/{f=1} f' data.csv"], not_match = ["awk '{system(\"ls\")}'", "awk '{print > \"out\"}'", "awk '{print >> \"out\"}'", "awk '{print $1 | \"sh\"}'", "awk '{getline}' data.csv", "awk 'BEGIN { ARGV[1] = \"..\" } { print }' data.csv", "awk 'BEGIN { print ENVIRON[\"HOME\"] }' data.csv", "awk 'BEGIN { print PROCINFO[\"pid\"] }' data.csv", "awk '/[/]/ { print $1 > $1 }' data.csv", "awk -v ENVIRON=1 '{print}' data.csv", "awk -v f=/etc/passwd '{print f}' data.csv", "awk -f script.awk data.csv", "awk -i inplace '{print}' data.csv", "awk -l filefuncs '{print}' data.csv"] }
+positionals = { any = [{ kind = { kind = "awk_program" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "awk_file_operand" }, repeat = { type = "zero_or_more" } }] }
+examples = { match = ["awk '{print $1}' data.csv", "awk -F, 'NR<=2' data.csv", "awk -v x=1 '{print x}' data.csv", "awk -v f=src/app.js 'length($0)>100 {print f\":\"NR\": \"$0}' src/app.js", "awk 'length > 100 {print FILENAME\": \"FNR\": \"$0}' src/app.js", "awk '/^ERROR/{f=1} f' data.csv", "awk '{print $1}' ./foo=bar"], not_match = ["awk '{system(\"ls\")}'", "awk '{print > \"out\"}'", "awk '{print >> \"out\"}'", "awk '{print $1 | \"sh\"}'", "awk '{getline}' data.csv", "awk 'BEGIN { ARGV[1] = \"..\" } { print }' data.csv", "awk 'BEGIN { print ENVIRON[\"HOME\"] }' data.csv", "awk 'BEGIN { print PROCINFO[\"pid\"] }' data.csv", "awk '/[/]/ { print $1 > $1 }' data.csv", "awk -v ENVIRON=1 '{print}' data.csv", "awk -v f=/etc/passwd '{print f}' data.csv", "awk '{print}' FS=: data.csv", "awk '{print}' ARGC=0", "awk '{print}' ENVIRON=1 data.csv", "awk -f script.awk data.csv", "awk -i inplace '{print}' data.csv", "awk -l filefuncs '{print}' data.csv"] }
 
 [[form]]
 id = "sed.read"

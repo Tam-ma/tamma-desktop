@@ -10777,15 +10777,12 @@ impl FormValidationHost for MatcherFormHost<'_> {
                 self.validate_path_in_project(value, true, false)
                     && is_unambiguous_existing_worktree_path(value, self.eff_ctx)
             }
-            ArgKind::Int => {
-                !value.is_empty() && value.len() <= 12 && value.bytes().all(|b| b.is_ascii_digit())
-            }
+            ArgKind::Int => super::command_map::is_non_neg_int(value),
             ArgKind::PositiveInt => {
-                !value.is_empty()
-                    && value.len() <= 12
-                    && value.bytes().all(|b| b.is_ascii_digit())
+                super::command_map::is_non_neg_int(value)
                     && value.parse::<u64>().is_ok_and(|n| n >= 1)
             }
+            ArgKind::NonNegDecimal => super::command_map::is_non_neg_decimal(value),
             ArgKind::Literal { value: expected } => value == expected,
             ArgKind::LiteralOneOf { values } => values.iter().any(|v| v == value),
             ArgKind::RevHeadRelative => is_head_relative_rev(value),
@@ -10888,6 +10885,12 @@ impl FormValidationHost for MatcherFormHost<'_> {
                 value == "-"
                     || value == "/dev/null"
                     || self.validate_path_in_project(value, false, false)
+            }
+            ArgKind::AwkFileOperand => {
+                !super::command_map::is_awk_operand_assignment(value)
+                    && (value == "-"
+                        || value == "/dev/null"
+                        || self.validate_path_in_project(value, false, false))
             }
             ArgKind::EmptyText => value.is_empty(),
             ArgKind::RevColonPath => value.split_once(':').is_some_and(|(rev, path)| {
