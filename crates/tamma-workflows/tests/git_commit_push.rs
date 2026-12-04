@@ -60,6 +60,24 @@ fn pending(wf: &Workflows, run: &str) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// Tamma Desktop's own inbox on this computer (the only one with hook file names).
+fn local_pending(wf: &Workflows, run: &str) -> Vec<Value> {
+    wf.task_inbox_local(json!({"workflow_id": run})).unwrap()["tasks"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn message_of(h: &Harness, run: &str) -> Option<String> {
+    db(h)
+        .query_row(
+            "SELECT message FROM git_commit_push_runs WHERE workflow_id = ?1",
+            [run],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
 fn id(out: &Value) -> String {
     out["workflow_id"].as_str().unwrap().to_owned()
 }
@@ -681,10 +699,11 @@ fn a_push_where_the_default_branch_is_unknown_asks_at_97() {
     );
 }
 
-/// H3 (owner's rule): hooks the agent didn't change run as the person's own commit would.
+/// H-C: hooks run code from the project outside a sandbox, so even unchanged ones ask (85,
+/// so at dial 75); the card names no file then. A yes runs them for this run.
 #[cfg(unix)]
 #[test]
-fn unchanged_hooks_run() {
+fn unchanged_hooks_still_ask_and_a_yes_runs_them() {
     let (h, repo) = Harness::new().with_git();
     let ran = h.base.join("hook-ran");
     hook(
@@ -704,12 +723,26 @@ fn unchanged_hooks_run() {
         false,
         json!({"hook_baseline": base}),
     );
-    assert_eq!(out["outcome"], "committed", "{out}");
+    assert_eq!(out["outcome"], "waiting-approval", "{out}");
+    let run = id(&out);
+    let task = local_pending(&wf, &run).pop().unwrap();
+    assert_eq!(task["action_key"], "effect:repo.commit.hooks_changed");
+    assert_eq!(task["title"], "Run this repo's commit hooks?");
+    assert!(
+        task["subject"]["hook_files"].is_null(),
+        "nothing changed: {task}"
+    );
+    assert!(!ran.exists());
+    common::respond(&wf, &task, "accept", json!({}));
+    let st = wf
+        .git_commit_push_status(json!({"workflow_id": run}))
+        .unwrap();
+    assert_eq!(st["outcome"], "committed", "{st}");
     assert!(ran.exists(), "the hook ran");
 }
 
-/// A changed hook asks at 85 (so at dial 75); the card names it, events don't. A no commits
-/// with no hook run.
+/// A changed hook asks too; Desktop's own inbox names it, nothing else does (M-1). A no
+/// commits with no hook run.
 #[cfg(unix)]
 #[test]
 fn a_changed_hook_asks_and_a_no_commits_without_hooks() {
@@ -737,12 +770,20 @@ fn a_changed_hook_asks_and_a_no_commits_without_hooks() {
     );
     let run = id(&out);
     assert_eq!(out["outcome"], "waiting-approval", "{out}");
-    let task = common::pending_task(&wf, &run);
+    let task = local_pending(&wf, &run).pop().unwrap();
     assert_eq!(task["action_key"], "effect:repo.commit.hooks_changed");
     assert_eq!(
         task["subject"]["hook_files"],
         json!([".git/hooks/pre-commit"])
     );
+    // Every other reader: no names (paired devices, agents, the orchestrator, events).
+    let shared = common::pending_task(&wf, &run);
+    assert!(shared["subject"]["hook_files"].is_null(), "{shared}");
+    assert!(!wf
+        .task_inbox(json!({}))
+        .unwrap()
+        .to_string()
+        .contains("pre-commit"));
     assert!(
         !serde_json::to_string(
             &*h.events
@@ -763,6 +804,14 @@ fn a_changed_hook_asks_and_a_no_commits_without_hooks() {
     assert_eq!(st["outcome"], "committed", "{st}");
     assert_ne!(head(&repo), before);
     assert!(!ran.exists(), "declined: no hook ran");
+    let names: Option<String> = db(&h)
+        .query_row(
+            "SELECT hook_files FROM git_commit_push_runs WHERE workflow_id = ?1",
+            [&run],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(names, None, "the names are not kept after the run");
 }
 
 /// A hook that says no blocks the commit; the agent gets its output.
@@ -773,7 +822,8 @@ fn a_failing_hook_blocks_the_commit_and_the_agent_sees_why() {
     hook(&repo, "pre-commit", "echo 'eslint: 3 problems'; exit 1");
     let base = baseline(&repo);
     let wf = h.open();
-    dial(&wf, 75);
+    // At 100 running hooks needs no answer.
+    dial(&wf, 100);
     std::fs::write(repo.join("notes.txt"), "x").unwrap();
     git(&repo, &["add", "notes.txt"]);
     let before = head(&repo);
@@ -882,6 +932,199 @@ fn a_restart_mid_commit_finishes_or_takes_back_what_it_finds() {
     assert_eq!(st["outcome"], "blocked-secret", "{st}");
     assert_eq!(st["counts"]["secret"], 1);
     assert_eq!(head(&repo), committed_head, "taken back");
+    drop(wf);
+    git(&repo, &["reset", "-q", "--soft", &committed_head]);
+    git(&repo, &["reset", "-q"]);
+    let _ = std::fs::remove_file(repo.join(&pem));
+
+    // H-E (d): the branch is behind where the commit started: not committed; nothing moves.
+    git(&repo, &["reset", "-q", "--soft", &parent]);
+    rewind(None, &committed_head);
+    let wf = h.open();
+    wf.drive(&run).unwrap();
+    let st = wf
+        .git_commit_push_status(json!({"workflow_id": run}))
+        .unwrap();
+    assert_eq!(st["outcome"], "failed", "{st}");
+    assert_eq!(st["reason"], "changed");
+    assert_eq!(head(&repo), parent, "nothing moved");
+    drop(wf);
+
+    // H-E (e): two commits where one was started: taken back to where it started.
+    git(&repo, &["reset", "-q", "--soft", &committed_head]);
+    for f in ["x1.txt", "x2.txt"] {
+        std::fs::write(repo.join(f), "x").unwrap();
+        git(&repo, &["add", f]);
+        git(&repo, &["commit", "-q", "--no-verify", "-m", f]);
+    }
+    rewind(None, &committed_head);
+    let wf = h.open();
+    wf.drive(&run).unwrap();
+    let st = wf
+        .git_commit_push_status(json!({"workflow_id": run}))
+        .unwrap();
+    assert_eq!(st["outcome"], "failed", "{st}");
+    assert_eq!(head(&repo), committed_head, "taken back");
+    drop(wf);
+
+    // H-E (f): HEAD is on another branch now: nothing is touched.
+    git(&repo, &["checkout", "-q", "-b", "elsewhere"]);
+    std::fs::write(repo.join("y.txt"), "x").unwrap();
+    git(&repo, &["add", "y.txt"]);
+    git(&repo, &["commit", "-q", "--no-verify", "-m", "y"]);
+    let elsewhere = head(&repo);
+    rewind(None, &parent);
+    let wf = h.open();
+    wf.drive(&run).unwrap();
+    let st = wf
+        .git_commit_push_status(json!({"workflow_id": run}))
+        .unwrap();
+    assert_eq!(st["outcome"], "failed", "{st}");
+    assert_eq!(st["reason"], "changed");
+    assert_eq!(head(&repo), elsewhere);
+    assert_eq!(
+        git(&repo, &["rev-parse", "refs/heads/main"]),
+        committed_head
+    );
+}
+
+/// H-D: a post-commit hook that adds a commit (and fails, which git ignores): the commit is
+/// taken back and nothing is pushed.
+#[cfg(unix)]
+#[test]
+fn a_failing_post_commit_hook_that_commits_is_taken_back_and_never_pushed() {
+    let (h, repo) = Harness::new().with_git();
+    let remote = with_remote(&h.base, &repo);
+    hook(
+        &repo,
+        "post-commit",
+        "git -c core.hooksPath=/nonexistent commit -q --allow-empty -m extra; exit 1",
+    );
+    let wf = h.open();
+    dial(&wf, 100);
+    std::fs::write(repo.join("notes.txt"), "x").unwrap();
+    git(&repo, &["add", "notes.txt"]);
+    let before = head(&repo);
+    let out = start(&wf, &repo, "agent-commit", true);
+    assert_eq!(out["outcome"], "failed", "{out}");
+    assert_eq!(out["reason"], "changed");
+    assert_eq!(head(&repo), before, "taken back");
+    let pushed = std::process::Command::new("git")
+        .current_dir(&remote)
+        .args(["rev-parse", "-q", "--verify", "refs/heads/feature"])
+        .output()
+        .unwrap();
+    assert!(!pushed.status.success(), "nothing was pushed");
+}
+
+/// H-D: a pre-commit hook that commits by itself and then fails: the failed commit is not
+/// recorded as committed; the branch goes back.
+#[cfg(unix)]
+#[test]
+fn a_pre_commit_hook_that_commits_and_fails_is_taken_back() {
+    let (h, repo) = Harness::new().with_git();
+    let remote = with_remote(&h.base, &repo);
+    hook(
+        &repo,
+        "pre-commit",
+        "c=$(git commit-tree HEAD^{tree} -p HEAD -m sneak) && git update-ref refs/heads/feature $c; exit 1",
+    );
+    let wf = h.open();
+    dial(&wf, 100);
+    std::fs::write(repo.join("notes.txt"), "x").unwrap();
+    git(&repo, &["add", "notes.txt"]);
+    let before = head(&repo);
+    let out = start(&wf, &repo, "agent-commit", true);
+    assert_eq!(out["outcome"], "failed", "{out}");
+    let run = id(&out);
+    assert_eq!(
+        common::status(&wf, &run)["outputs"]["commit"]["reason"],
+        "hook-failed"
+    );
+    assert_eq!(head(&repo), before, "the hook's commit was taken back");
+    let pushed = std::process::Command::new("git")
+        .current_dir(&remote)
+        .args(["rev-parse", "-q", "--verify", "refs/heads/feature"])
+        .output()
+        .unwrap();
+    assert!(!pushed.status.success(), "nothing was pushed");
+}
+
+/// M-3: hooks may change the approved files, never add another one.
+#[cfg(unix)]
+#[test]
+fn a_hook_that_adds_a_file_has_its_commit_taken_back() {
+    let (h, repo) = Harness::new().with_git();
+    hook(
+        &repo,
+        "pre-commit",
+        "echo x > extra.txt && git add extra.txt",
+    );
+    let wf = h.open();
+    dial(&wf, 100);
+    std::fs::write(repo.join("notes.txt"), "x").unwrap();
+    git(&repo, &["add", "notes.txt"]);
+    let before = head(&repo);
+    let out = start(&wf, &repo, "agent-commit", false);
+    assert_eq!(out["outcome"], "failed", "{out}");
+    assert_eq!(out["reason"], "changed");
+    assert_eq!(head(&repo), before);
+
+    // A formatter that changes an approved file is fine.
+    hook(
+        &repo,
+        "pre-commit",
+        "echo y >> notes.txt && git add notes.txt",
+    );
+    let out = start(&wf, &repo, "agent-commit", false);
+    assert_eq!(out["outcome"], "committed", "{out}");
+}
+
+/// H-A: settings the agent added that name a program stop the run before git runs anything.
+#[cfg(unix)]
+#[test]
+fn a_program_in_the_checkouts_own_settings_stops_the_run() {
+    let (h, repo) = Harness::new().with_git();
+    let base = baseline(&repo);
+    let marker = h.base.join("ran");
+    git(
+        &repo,
+        &[
+            "config",
+            "core.sshCommand",
+            &format!("touch '{}'", marker.to_string_lossy()),
+        ],
+    );
+    let wf = h.open();
+    dial(&wf, 100);
+    std::fs::write(repo.join("notes.txt"), "x").unwrap();
+    git(&repo, &["add", "notes.txt"]);
+    let before = head(&repo);
+    let out = start_with(
+        &wf,
+        &repo,
+        "agent-commit",
+        true,
+        json!({"hook_baseline": base}),
+    );
+    assert_eq!(out["outcome"], "failed", "{out}");
+    assert_eq!(out["reason"], "unsafe-config");
+    assert_eq!(head(&repo), before);
+    assert!(!marker.exists());
+}
+
+/// L-2: a cancelled run keeps no message.
+#[test]
+fn a_cancelled_run_keeps_no_message() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open_before_tutorial();
+    std::fs::write(repo.join("notes.txt"), "x").unwrap();
+    git(&repo, &["add", "notes.txt"]);
+    let run = id(&start(&wf, &repo, "agent-commit", false));
+    assert_eq!(message_of(&h, &run).as_deref(), Some(MESSAGE));
+    wf.workflow_cancel(json!({"workflow_id": run}), "local:test")
+        .unwrap();
+    assert_eq!(message_of(&h, &run), None);
 }
 
 /// M5: a folder inside a repository is not a repository: git would commit to the parent.
