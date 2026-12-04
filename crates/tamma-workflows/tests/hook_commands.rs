@@ -32,7 +32,7 @@ fn git(repo: &Path, args: &[&str]) {
 
 fn repo() -> Repo {
     let tmp = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
     let path = base.join("repo");
     std::fs::create_dir_all(&path).unwrap();
     git(&path, &["init", "-q", "-b", "main"]);

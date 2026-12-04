@@ -36,11 +36,23 @@ tamma-decide = { workspace = true, features = ["test-fixtures"] }
 tamma-store.workspace = true
 tempfile.workspace = true
 
-[lints]
-workspace = true
+# Only the audited `cfg(target_os = "macos")` libproc probe (`run_ports::macos_libproc`)
+# calls Darwin FFI (`proc_listallpids`, `proc_pidinfo`, `proc_pidfdinfo`, `proc_pidpath`).
+# `src/lib.rs` enforces `#![deny(unsafe_code)]`, so every other module remains unsafe-free.
+[lints.rust]
+unsafe_code = "allow"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
 
 [target."cfg(unix)".dependencies]
 nix = { workspace = true, features = ["user"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 
 [target."cfg(windows)".dependencies]
 junction = "2.1.0"

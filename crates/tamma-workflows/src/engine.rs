@@ -625,6 +625,10 @@ pub(crate) struct CodingLive {
 /// (the message itself stays in the store).
 pub(crate) const CODING_STALLED_CALL_FAILED: &str = "call_failed";
 
+/// The closed reason a stalled coding run gives when worktree dependency install approval is
+/// required (`IMPLEMENT.DEPS.PENDING`) before running tests.
+pub(crate) const CODING_STALLED_DEPS_PENDING: &str = "deps_pending";
+
 /// The work run's coding (or debug) run while one is active, as status readers see it: which
 /// step it is on, whether it works on its own now, whether it stalled, whether it asks the
 /// person something, and how many tool approvals its turns wait on a person for. Ids, step
@@ -647,9 +651,21 @@ fn coding_view(c: &Connection, wf: &WorkflowRow, live: &CodingLive) -> Result<Op
         && runs
             .iter()
             .any(|r| r.last_error.is_some() && !live.driving.contains(&r.run_id));
+    let current_facts = stalled
+        .then(|| crate::devruns::store::data(c, &current.run_id).ok())
+        .flatten()
+        .map(|d| d.facts);
+    let stalled_deps_pending = current_facts
+        .as_ref()
+        .is_some_and(|f| f.last_error_code.as_deref() == Some("IMPLEMENT.DEPS.PENDING"));
+    let stalled_reason = stalled.then_some(if stalled_deps_pending {
+        CODING_STALLED_DEPS_PENDING
+    } else {
+        CODING_STALLED_CALL_FAILED
+    });
     let approvals = live.approvals;
     let kind = crate::devruns::Kind::parse(&current.kind).unwrap_or(crate::devruns::Kind::Coding);
-    Ok(Some(json!({
+    let mut out = json!({
         "run_id": current.run_id,
         "kind": current.kind,
         "step": current.stage,
@@ -658,8 +674,22 @@ fn coding_view(c: &Connection, wf: &WorkflowRow, live: &CodingLive) -> Result<Op
         "waiting_for_person": waiting_for_person,
         "pending_approvals": approvals,
         "stalled": stalled,
-        "stalled_reason": stalled.then_some(CODING_STALLED_CALL_FAILED),
-    })))
+        "stalled_reason": stalled_reason,
+    });
+    if stalled_deps_pending {
+        if let (Some(obj), Some(facts)) = (out.as_object_mut(), current_facts.as_ref()) {
+            if let Some(code) = &facts.last_error_code {
+                obj.insert("last_error_code".into(), json!(code));
+            }
+            if let Some(data) = crate::devruns::driver::allowlisted_error_data(
+                facts.last_error_code.as_deref(),
+                facts.last_error_data.as_ref(),
+            ) {
+                obj.insert("last_error_data".into(), data);
+            }
+        }
+    }
+    Ok(Some(out))
 }
 
 /// What a waiting run waits on: `person` (a task or card, a coding run's question, or a tool
@@ -4259,6 +4289,34 @@ impl Workflows {
         }
     }
 
+    /// The canonical path of the project's original checkout for a managed worktree, resolved
+    /// strictly from Tamma's worktree registry and Git's worktree records. Fails closed (`None`)
+    /// if it cannot be canonicalized, or if it resolves inside or contains the worktree or any
+    /// known Tamma state root.
+    pub(crate) fn original_checkout_for(
+        &self,
+        ws: &tamma_git::Workspace,
+        record: &tamma_git::WorktreeRecord,
+    ) -> Option<PathBuf> {
+        let orig = ws.original_checkout(&record.worktree_id, self.cfg.state_root.as_deref())?;
+        let mut guards: Vec<PathBuf> = Vec::new();
+        if let Some(sr) = tamma_decide::env_floor::state_root().filter(|p| p.is_absolute()) {
+            guards.push(sr);
+        }
+        if let Some(sr) = &self.cfg.state_root {
+            guards.push(sr.clone());
+        }
+        guards.push(self.cfg.dir.clone());
+        for guard in guards {
+            let sr = tamma_core::paths::canonicalize(&guard)
+                .unwrap_or_else(|_| tamma_core::paths::simplified(&guard).to_path_buf());
+            if orig.starts_with(&sr) || sr.starts_with(&orig) {
+                return None;
+            }
+        }
+        Some(orig)
+    }
+
     /// A stage turn's approval policy: the dial, the person's confirmed commands, and the
     /// project's checks pinned at the run's base commit, so a confirmed check whose script an
     /// agent changed asks. Only the research, implement, and fix turns declare the pinned checks
@@ -4283,6 +4341,28 @@ impl Workflows {
             .as_ref()
             .and_then(|(ws, record)| ws.scratch_dir(&record.worktree_id).ok())
             .or_else(|| self.run_temp_dir(&wf.workflow_id).ok());
+        // The run's own records (rewritten from the store for this turn) and, for a worktree
+        // run, the project's original checkout (read only).
+        let evidence_dir = self.refresh_evidence(wf);
+        let mut read_roots: Vec<PathBuf> = evidence_dir.iter().cloned().collect();
+        if let Some(orig) = checkout
+            .as_ref()
+            .and_then(|(ws, record)| self.original_checkout_for(ws, record))
+        {
+            if !read_roots.contains(&orig) {
+                read_roots.push(orig);
+            }
+        }
+        let shared_dep_roots = checkout
+            .as_ref()
+            .and_then(|(_, record)| record.deps.as_ref())
+            .map(|d| d.linked_targets.clone())
+            .unwrap_or_default();
+        let dep_bin_pins = checkout
+            .as_ref()
+            .and_then(|(_, record)| record.deps.as_ref())
+            .map(|d| d.dep_bin_pins.clone())
+            .unwrap_or_default();
         Ok(tamma_providers::approvals::ReadPolicy {
             own_scope: None,
             dial: self.read(crate::policy::load_policy)?.global_dial,
@@ -4300,12 +4380,14 @@ impl Workflows {
             // Only true when the active OS sandbox mounts a per-run private `/tmp` (Linux mount
             // namespace); macOS Seatbelt leaves this false so literal `/tmp` stays outside.
             private_tmp_mounted: false,
-            // The run's own records, rewritten from the store for this turn, and its commits.
-            read_roots: self.refresh_evidence(wf).into_iter().collect(),
+            evidence_dir,
+            read_roots,
             revisions: crate::evidence::revisions(
                 wf,
                 checkout.as_ref().map(|(_, r)| r.resolved_base_oid.as_str()),
             ),
+            shared_dep_roots,
+            dep_bin_pins,
             ..Default::default()
         })
     }
@@ -4338,6 +4420,9 @@ impl Workflows {
         };
         let git_err = |e: tamma_git::GitError| WorkflowError::conflict(e.to_string());
         if let Some(id) = wf.outputs.values().find_map(|s| s["worktree_id"].as_str()) {
+            // Re-check lockfile/config hashes at the start of each step; non-test stages never
+            // block on pending installs, but cleanup/integrity errors fail closed.
+            let _ = self.before_step_deps_check(wf, id, crate::deps::StepClass::NonExec)?;
             return ws.active_path(id).map(Some).map_err(git_err);
         }
         let Some(repo) = repo else {
@@ -5514,6 +5599,13 @@ impl Workflows {
             }
         };
         let root = ws.active_path(&worktree_id).map_err(git_err)?;
+        // Re-check lockfile hash and ensure dependencies are ready before test/run execution.
+        if let Some(step) = self
+            .before_step_deps_check(wf, &worktree_id, crate::deps::StepClass::TestOrRun)?
+            .into_blocking_step()?
+        {
+            return Ok(step);
+        }
         let turn = format!("{stage_id}-g{}", wf.generation);
         let review_round = state["review_round"].as_u64().unwrap_or(0);
         let turn = if review_round > 0 {
@@ -5676,20 +5768,60 @@ impl Workflows {
                     format!("{bad:?} is outside the managed worktree"),
                 ));
             }
+            // Re-check dependency inputs and gate immediately before running tests/linters.
+            // Propagates failures, timeouts, declines, and pending approvals (never runs tests
+            // after provisioning failed or drifted).
+            match self.before_step_deps_check(
+                wf,
+                &worktree_id,
+                crate::deps::StepClass::TestOrRun,
+            )? {
+                crate::deps::DepsGate::Proceed => {}
+                crate::deps::DepsGate::Wait { .. } => {
+                    return Err(WorkflowError::coded(
+                        tamma_core::ErrorCode::Conflict,
+                        "IMPLEMENT.DEPS.PENDING",
+                        "Dependencies changed and require install approval before running tests.",
+                    ));
+                }
+                crate::deps::DepsGate::Declined => {
+                    return Err(WorkflowError::coded(
+                        tamma_core::ErrorCode::Conflict,
+                        "IMPLEMENT.DEPS.DECLINED",
+                        "Worktree dependency install was declined before running tests.",
+                    ));
+                }
+                crate::deps::DepsGate::Failed(msg) => {
+                    return Err(WorkflowError::coded(
+                        tamma_core::ErrorCode::Conflict,
+                        "IMPLEMENT.DEPS.FAILED",
+                        msg,
+                    ));
+                }
+            }
+            self.ensure_deps_ready_for_exec(&worktree_id)?;
             let outcome = self
                 .cfg
                 .ports
                 .runner
                 .run(&root, &argv, self.cfg.limits.test_timeout);
-            let lint_result = lint
-                .as_ref()
-                .filter(|_| phase != ImplementPhase::Red && outcome.passed())
-                .map(|cmd| {
-                    self.cfg
-                        .ports
-                        .runner
-                        .run(&root, cmd, self.cfg.limits.test_timeout)
-                });
+            let lint_result = if phase != ImplementPhase::Red && outcome.passed() {
+                match lint.as_ref() {
+                    Some(cmd) => {
+                        // Re-check deps immediately before lint in case tests mutated inputs.
+                        self.ensure_deps_ready_for_exec(&worktree_id)?;
+                        Some(
+                            self.cfg
+                                .ports
+                                .runner
+                                .run(&root, cmd, self.cfg.limits.test_timeout),
+                        )
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
             let passed = outcome.passed() && lint_result.as_ref().is_none_or(|r| r.passed());
             if report.derived {
                 let snapshot = ws.snapshot(&root).map_err(git_err)?;

@@ -278,7 +278,7 @@ pub struct HookInput<'a> {
 
 /// Reads the hooks git would run for `input.op` and what they run.
 pub fn resolve(input: &HookInput<'_>) -> HookReport {
-    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let canon = |p: &Path| tamma_core::paths::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let top = canon(input.top);
     let mut r = Resolver {
         top: top.clone(),
@@ -956,7 +956,7 @@ impl Resolver<'_> {
             }
             Err(_) => return Got::Opaque(Opaque::Unreadable),
         };
-        let Ok(canon) = std::fs::canonicalize(path) else {
+        let Ok(canon) = tamma_core::paths::canonicalize(path) else {
             return Got::Opaque(if meta.file_type().is_symlink() {
                 Opaque::Outside
             } else {
@@ -1106,7 +1106,7 @@ impl Resolver<'_> {
         p.is_absolute()
             && !p.components().any(|c| matches!(c, Component::ParentDir))
             && !inside(p)
-            && std::fs::canonicalize(p).map_or(true, |c| !inside(&c))
+            && tamma_core::paths::canonicalize(p).map_or(true, |c| !inside(&c))
             && p.file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.starts_with("python"))
@@ -1438,7 +1438,7 @@ impl Resolver<'_> {
         match (part.argv.as_slice(), part.dynamic.as_slice()) {
             ([_, dir], [_, false]) if !dir.starts_with(['-', '~']) => {
                 let next = join_inside(&self.top, cwd, dir)?;
-                let canon = std::fs::canonicalize(&next).ok()?;
+                let canon = tamma_core::paths::canonicalize(&next).ok()?;
                 (canon.starts_with(&self.top) && canon.is_dir()).then_some(canon)
             }
             _ => None,
@@ -1579,7 +1579,7 @@ impl Resolver<'_> {
         );
         self.hash.update([0, u8::from(there)]);
         if there {
-            if let Ok(canon) = std::fs::canonicalize(candidate) {
+            if let Ok(canon) = tamma_core::paths::canonicalize(candidate) {
                 if canon.starts_with(&self.top) {
                     let label = self.label(&canon);
                     self.hash.update(label.as_bytes());
@@ -2206,7 +2206,7 @@ impl Resolver<'_> {
     /// A lefthook `root`: a folder inside the checkout (`None` otherwise).
     fn lefthook_root(&self, root: &str) -> Option<PathBuf> {
         let joined = join_inside(&self.top, &self.top, root)?;
-        match std::fs::canonicalize(&joined) {
+        match tamma_core::paths::canonicalize(&joined) {
             Ok(canon) => canon.starts_with(&self.top).then_some(canon),
             // Not there: lefthook fails to start it.
             Err(_) => Some(joined),

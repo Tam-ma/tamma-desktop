@@ -53,12 +53,116 @@ pub enum CheckoutMode {
     Detached,
 }
 
+/// On-disk directory identity pinned at worktree registration so replacing a recorded path
+/// with a symlink or a different directory fails closed before Git is queried.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirPin {
+    /// Canonical, symlink-free path captured at registration.
+    pub path: PathBuf,
+    /// Unix device id (`st_dev`), pinned when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev: Option<u64>,
+    /// Unix inode number (`st_ino`), pinned when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ino: Option<u64>,
+}
+
+impl DirPin {
+    /// Captures the canonical, symlink-free directory identity of `path`, or `None` if `path`
+    /// cannot be canonicalized to an existing non-symlink directory.
+    pub fn capture(path: &Path) -> Option<Self> {
+        let canon = tamma_core::paths::canonicalize(path).ok()?;
+        if !has_no_symlink_components(&canon) {
+            return None;
+        }
+        let meta = std::fs::symlink_metadata(&canon).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return None;
+        }
+        let (dev, ino) = dir_dev_ino(&meta);
+        Some(Self {
+            path: canon,
+            dev,
+            ino,
+        })
+    }
+
+    /// Re-verifies that the pinned directory still exists at the exact same canonical,
+    /// symlink-free path with the same on-disk identity (`dev`/`ino` on Unix).
+    pub fn verify(&self) -> Option<PathBuf> {
+        if !has_no_symlink_components(&self.path) {
+            return None;
+        }
+        let meta = std::fs::symlink_metadata(&self.path).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return None;
+        }
+        let canon = tamma_core::paths::canonicalize(&self.path).ok()?;
+        if canon != self.path {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            let (dev, ino) = dir_dev_ino(&meta);
+            if let (Some(want_dev), Some(want_ino)) = (self.dev, self.ino) {
+                if dev != Some(want_dev) || ino != Some(want_ino) {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
+        Some(self.path.clone())
+    }
+}
+
+#[cfg(unix)]
+fn dir_dev_ino(meta: &std::fs::Metadata) -> (Option<u64>, Option<u64>) {
+    use std::os::unix::fs::MetadataExt;
+    (Some(meta.dev()), Some(meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn dir_dev_ino(_meta: &std::fs::Metadata) -> (Option<u64>, Option<u64>) {
+    (None, None)
+}
+
+/// True when `path` is absolute, normalized (no `.` or `..`), and every prefix exists without
+/// traversing any symlink.
+pub(crate) fn has_no_symlink_components(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Prefix(p) => cur.push(p.as_os_str()),
+            std::path::Component::RootDir => cur.push(comp.as_os_str()),
+            std::path::Component::Normal(seg) => {
+                cur.push(seg);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) if !meta.file_type().is_symlink() => {}
+                    _ => return false,
+                }
+            }
+            std::path::Component::CurDir | std::path::Component::ParentDir => return false,
+        }
+    }
+    true
+}
+
 /// One managed worktree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeRecord {
     pub worktree_id: String,
     pub repo_id: String,
     pub repo_common_dir: PathBuf,
+    /// Pinned on-disk identity of `repo_common_dir` captured at registration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub common_dir_pin: Option<DirPin>,
+    /// Pinned on-disk identity of the original (main) checkout captured at registration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_checkout_pin: Option<DirPin>,
     pub workflow_id: String,
     pub worktree_path: PathBuf,
     pub mode: CheckoutMode,
@@ -83,6 +187,9 @@ pub struct WorktreeRecord {
     /// Result of the project setup command (absent when no setup hook is installed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup: Option<crate::setup::SetupStatus>,
+    /// Result of worktree dependency provisioning (cloned, linked, installed, pending, or none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deps: Option<crate::deps::DepsRecord>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
