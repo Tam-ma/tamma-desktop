@@ -2620,17 +2620,14 @@ impl ApprovalReview {
     }
 }
 
-/// Resolves non-literal hostnames referenced by `curl`/`wget` segments in `command` within a
-/// strict time budget (150 ms total, max 4 unique hosts) so public-looking DNS names resolving to
-/// metadata (101) or LAN/loopback (90) are upgraded at decision time without blocking offline.
-fn resolve_http_hostnames_bounded(command: &str) -> Vec<(String, Vec<std::net::IpAddr>)> {
+/// Extracts up to 4 unique non-literal hostnames from `curl`/`wget` segments in `command` for
+/// decision-time DNS resolution, preserving any trailing dot so system resolvers do not append
+/// search suffixes to an explicit FQDN.
+fn extract_http_dns_query_hosts(command: &str) -> Vec<String> {
     use std::collections::BTreeSet;
-    use std::net::{IpAddr, ToSocketAddrs as _};
-    use std::time::{Duration, Instant};
     use tamma_decide::matrix::local_hosts::{analyze_curl, analyze_wget, UrlHostClass};
 
     const MAX_HOSTS: usize = 4;
-    const DNS_BUDGET: Duration = Duration::from_millis(150);
 
     let mut hosts: BTreeSet<String> = BTreeSet::new();
     for raw_argv in tamma_decide::matrix::shell_part_argvs(command)
@@ -2657,11 +2654,14 @@ fn resolve_http_hostnames_bounded(command: &str) -> Vec<(String, Vec<std::net::I
             if !matches!(u.host_class, UrlHostClass::Public | UrlHostClass::Lan) {
                 continue;
             }
-            let normalized = u.host.trim_end_matches('.').to_ascii_lowercase();
-            if normalized.is_empty() || normalized == "localhost" {
+            // Preserve the raw host (including any trailing `.`) for DNS lookup so glibc/system
+            // resolvers treat FQDNs as rooted rather than applying search domains.
+            let query_host = u.host.to_ascii_lowercase();
+            let trimmed = query_host.trim_end_matches('.');
+            if trimmed.is_empty() || trimmed == "localhost" {
                 continue;
             }
-            hosts.insert(normalized);
+            hosts.insert(query_host);
             if hosts.len() >= MAX_HOSTS {
                 break;
             }
@@ -2670,13 +2670,24 @@ fn resolve_http_hostnames_bounded(command: &str) -> Vec<(String, Vec<std::net::I
             break;
         }
     }
+    hosts.into_iter().collect()
+}
 
-    if hosts.is_empty() {
+/// Resolves non-literal hostnames referenced by `curl`/`wget` segments in `command` within a
+/// strict time budget (150 ms total, max 4 unique hosts) so public-looking DNS names resolving to
+/// metadata (101) or LAN/loopback (90) are upgraded at decision time without blocking offline.
+fn resolve_http_hostnames_bounded(command: &str) -> Vec<(String, Vec<std::net::IpAddr>)> {
+    use std::net::{IpAddr, ToSocketAddrs as _};
+    use std::time::{Duration, Instant};
+
+    const DNS_BUDGET: Duration = Duration::from_millis(150);
+
+    let host_list = extract_http_dns_query_hosts(command);
+    if host_list.is_empty() {
         return Vec::new();
     }
 
     let (tx, rx) = std::sync::mpsc::channel::<(String, Vec<IpAddr>)>();
-    let host_list: Vec<String> = hosts.into_iter().collect();
     let expected = host_list.len();
     let _ = std::thread::Builder::new()
         .name("tamma-dns-check".to_owned())
@@ -4599,5 +4610,25 @@ mod review_pr320_round4 {
         let src = repo.root.join("src/a.rs");
         assert!(policy.session_grant_applies(root, &read(&src.to_string_lossy())));
         assert!(policy.session_grant_applies(root, &bash("ls")));
+    }
+
+    #[test]
+    fn http_dns_query_preserves_trailing_dot_and_skips_localhost() {
+        assert_eq!(
+            extract_http_dns_query_hosts("curl -s https://Evil.Example.COM./"),
+            vec!["evil.example.com.".to_owned()]
+        );
+        assert_eq!(
+            extract_http_dns_query_hosts(
+                "curl -s https://localhost./ && curl -s http://127.0.0.1/"
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            extract_http_dns_query_hosts(
+                "curl -s https://api.example.com/ && wget https://api.example.com./"
+            ),
+            vec!["api.example.com".to_owned(), "api.example.com.".to_owned(),]
+        );
     }
 }

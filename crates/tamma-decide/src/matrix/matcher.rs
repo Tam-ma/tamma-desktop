@@ -377,7 +377,12 @@ impl MatchContext {
             .trim()
             .trim_end_matches('.')
             .to_ascii_lowercase();
-        self.resolved_hosts.insert(key, ips.into_iter().collect());
+        let entry = self.resolved_hosts.entry(key).or_default();
+        for ip in ips {
+            if !entry.contains(&ip) {
+                entry.push(ip);
+            }
+        }
         self
     }
 

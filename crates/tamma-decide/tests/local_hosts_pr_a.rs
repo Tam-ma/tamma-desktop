@@ -422,6 +422,51 @@ fn codex_review_regressions_pr_a() {
         (rc_disabled.action_id.as_str(), rc_disabled.level),
         ("net.request.local", 35)
     );
+    // `$XDG_CONFIG_HOME/curlrc` (without leading dot) also fails closed unless `-q` / `--disable`.
+    std::fs::remove_file(xdg.join(".curlrc")).unwrap();
+    std::fs::write(xdg.join("curlrc"), "location\n").unwrap();
+    let xdg_nodot_blocked = classify(&clean_rc_ctx, "curl -s http://127.0.0.1:8792/health");
+    assert_eq!(
+        (
+            xdg_nodot_blocked.action_id.as_str(),
+            xdg_nodot_blocked.level
+        ),
+        ("net.request.internal", 90)
+    );
+    let xdg_nodot_disabled = classify(
+        &clean_rc_ctx,
+        "curl --disable -s http://127.0.0.1:8792/health",
+    );
+    assert_eq!(
+        (
+            xdg_nodot_disabled.action_id.as_str(),
+            xdg_nodot_disabled.level
+        ),
+        ("net.request.local", 35)
+    );
+    std::fs::remove_file(xdg.join("curlrc")).unwrap();
+    // `$HOME/.config/curlrc` (without leading dot) also fails closed when `XDG_CONFIG_HOME` is unset.
+    let home_config_dir = home.join(".config");
+    std::fs::create_dir_all(&home_config_dir).unwrap();
+    std::fs::write(
+        home_config_dir.join("curlrc"),
+        "proxy = http://127.0.0.1:8080\n",
+    )
+    .unwrap();
+    let home_only_ctx = MatchContext::for_run("/home/dev/project")
+        .with_cwd("/home/dev/project")
+        .with_home_dir(&home)
+        .with_run_listeners([RunListenerTarget::V4(Ipv4Addr::LOCALHOST, 8792)])
+        .with_log_fallbacks(false);
+    let home_nodot_blocked = classify(&home_only_ctx, "curl -s http://127.0.0.1:8792/health");
+    assert_eq!(
+        (
+            home_nodot_blocked.action_id.as_str(),
+            home_nodot_blocked.level
+        ),
+        ("net.request.internal", 90)
+    );
+    std::fs::remove_file(home_config_dir.join("curlrc")).unwrap();
     // Unrecognized directive in `$XDG_CONFIG_HOME/wgetrc` fails closed unless `--no-config`.
     std::fs::write(xdg.join("wgetrc"), "some_future_wget_opt = on\n").unwrap();
     let wget_rc_blocked = classify(
@@ -490,6 +535,22 @@ fn codex_review_regressions_pr_a() {
     assert_eq!(
         (cls_lo.action_id.as_str(), cls_lo.level),
         ("net.request.internal", 90)
+    );
+    // Registering both dotted and undotted forms merges IPs instead of clobbering stricter results.
+    let merged_dns = ctx
+        .clone()
+        .with_resolved_host(
+            "dual.example.com",
+            [IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))],
+        )
+        .with_resolved_host(
+            "dual.example.com.",
+            [IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+        );
+    let cls_merged = classify(&merged_dns, "curl -s https://dual.example.com./");
+    assert_eq!(
+        (cls_merged.action_id.as_str(), cls_merged.level),
+        ("net.request.metadata", 101)
     );
 
     // 5. Run ownership matches exact `(address / family, port)` — never port alone!
