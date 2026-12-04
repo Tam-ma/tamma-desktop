@@ -15,6 +15,9 @@
 
 pub(crate) mod clarity;
 pub(crate) mod review_triage;
+pub(crate) mod settle;
+
+pub use settle::Settle;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -59,6 +62,11 @@ pub struct StageSpec {
     pub subject: Option<Subject>,
     #[serde(default)]
     pub refs: ReferenceSets,
+    /// Who decides when the review rounds run out and the reviewer still asks for changes
+    /// ([`settle`]). Every stage with a review cap declares it; without it (a stage recorded
+    /// before settle existed) the stage goes to the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle: Option<Settle>,
 }
 
 pub(crate) trait TurnIntegrity: std::fmt::Debug + Send + Sync {
@@ -145,6 +153,8 @@ enum Phase {
     Produce,
     Review,
     Accept,
+    /// The review rounds ran out: the stage's settler decides ([`settle`]).
+    Settle,
     AwaitDecision,
     Done,
     Rejected,
@@ -156,6 +166,7 @@ impl Phase {
             Phase::Produce => "produce",
             Phase::Review => "review",
             Phase::Accept => "accept",
+            Phase::Settle => "settle",
             Phase::AwaitDecision => "await_decision",
             Phase::Done => "done",
             Phase::Rejected => "rejected",
@@ -167,6 +178,7 @@ impl Phase {
             "produce" => Phase::Produce,
             "review" => Phase::Review,
             "accept" => Phase::Accept,
+            "settle" => Phase::Settle,
             "await_decision" => Phase::AwaitDecision,
             "done" => Phase::Done,
             "rejected" => Phase::Rejected,
@@ -214,6 +226,13 @@ struct RunContext {
     /// after the budget ran out starts a new one; the reviewer's open issues stay.
     #[serde(default, skip_serializing_if = "is_zero")]
     review_budget_from: u32,
+    /// Extra revision rounds a settle granted in this review budget (at most
+    /// [`settle::EXTRA_ROUNDS`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    settle_rounds: u32,
+    /// The last settle decision: round, decision, who decided and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settled: Option<Value>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -572,6 +591,37 @@ fn demote_repeats(review: &mut Value, ids: &[String]) -> HashSet<String> {
         demoted.insert(id);
     }
     demoted
+}
+
+/// Each earlier review of the document's lineage, oldest first: its verdict and open
+/// blocking and major issues as `{id, severity, category}`, and how many of the previous
+/// review's open issues it no longer lists.
+fn settle_history(conn: &Connection, workflow_id: &str, lineage_id: &str) -> Result<Vec<Value>> {
+    let mut stmt = conn.prepare(
+        "SELECT envelope FROM documents WHERE workflow_id = ?1 AND document_type = 'review'
+           AND json_extract(envelope, '$.body.subject.id') IN
+               (SELECT document_id FROM documents WHERE lineage_id = ?2)
+         ORDER BY ord",
+    )?;
+    let rows = stmt.query_map(params![workflow_id, lineage_id], |r| r.get::<_, String>(0))?;
+    let mut history = Vec::new();
+    let mut previous: HashSet<String> = HashSet::new();
+    for row in rows {
+        let body = serde_json::from_str::<Value>(&row?)?["body"].take();
+        let open = settle::open_issues(&body);
+        let ids: HashSet<String> = open
+            .iter()
+            .filter_map(|i| i["id"].as_str().map(str::to_owned))
+            .collect();
+        history.push(json!({
+            "review": history.len() + 1,
+            "verdict": body["verdict"],
+            "open": settle::issue_refs(&open),
+            "closed_since_previous": previous.difference(&ids).count(),
+        }));
+        previous = ids;
+    }
+    Ok(history)
 }
 
 /// One review note per issue (`id [severity] description → proposed action`), or the summary
@@ -965,6 +1015,7 @@ impl Workflows {
                 Phase::Produce => self.step_produce(ctx, spec, run)?,
                 Phase::Review => self.step_review(ctx, spec, run)?,
                 Phase::Accept => self.step_accept(ctx, spec, run)?,
+                Phase::Settle => self.step_settle(ctx, spec, run)?,
                 Phase::AwaitDecision => self.step_await(ctx, spec, run)?,
                 Phase::Done => Some(StageOutcome::Accepted {
                     document_id: run.current_document_id.clone().ok_or_else(|| {
@@ -1880,6 +1931,11 @@ impl Workflows {
                         .saturating_sub(run.context.review_budget_from)
                         .saturating_sub(run.context.needs_person_rounds);
                     if review_rounds >= self.cfg.limits.max_rounds {
+                        // The stage's settler decides whether it is good enough.
+                        if spec.settle.is_some() {
+                            run.phase = Phase::Settle;
+                            return save_run(tx, &run, None, &now);
+                        }
                         return self.escalate(
                             tx,
                             ctx,
@@ -1923,6 +1979,203 @@ impl Workflows {
         })?;
         self.cfg.faults.hit("lifecycle.review.after_commit")?;
         Ok(None)
+    }
+
+    /// The review rounds ran out and the reviewer still asks for changes: the stage's
+    /// declared settler decides between accept, one more revision and the person, within
+    /// what [`settle::options`] allows. Anything else goes to the person.
+    fn step_settle(
+        &self,
+        ctx: &StageCtx,
+        spec: &StageSpec,
+        mut run: Run,
+    ) -> Result<Option<StageOutcome>> {
+        let doc_id = run
+            .current_document_id
+            .clone()
+            .ok_or_else(|| WorkflowError::internal("settle phase without a document"))?;
+        let review_id = run
+            .last_review_id
+            .clone()
+            .ok_or_else(|| WorkflowError::internal("settle phase without a review"))?;
+        let (doc, review, history) = self.read(|c| {
+            Ok((
+                require_document(c, &doc_id)?,
+                require_document(c, &review_id)?.envelope.body,
+                settle_history(c, &ctx.workflow_id, &run.lineage_id)?,
+            ))
+        })?;
+        let options = settle::options(&review, run.context.settle_rounds);
+        let (answer, by) = match spec.settle {
+            Some(Settle::Orchestrator) if options.any() => (
+                self.settle_turn(ctx, spec, &run, &doc, &review, &history, options)?,
+                "orchestrator",
+            ),
+            Some(_) => (
+                settle::Answer::person(
+                    false,
+                    if settle::open_issues(&review).is_empty() {
+                        "The reviewer still asks for changes and the extra revision round is spent."
+                    } else {
+                        "A security, safety or correctness issue is still open and the extra revision round is spent."
+                    },
+                ),
+                "rule",
+            ),
+            None => (
+                settle::Answer::person(false, "This stage declares no settler."),
+                "rule",
+            ),
+        };
+        let mode = spec.settle.map_or("none", Settle::as_str);
+        let open = settle::open_issues(&review);
+        let now = self.now();
+        self.tx(|tx| {
+            emit_doc(
+                tx,
+                settle::EVENT,
+                &doc.envelope,
+                doc.state,
+                json!({
+                    "stage_id": spec.stage_id,
+                    "review_id": review_id,
+                    "round": run.round,
+                    "mode": mode,
+                    "by": by,
+                    "decision": answer.choice.as_str(),
+                    "accept_allowed": options.accept,
+                    "revise_allowed": options.revise,
+                    "accept_refused": answer.accept_refused,
+                    "invalid_answer": answer.invalid,
+                    "extra_rounds_used": run.context.settle_rounds,
+                    "extra_rounds_max": settle::EXTRA_ROUNDS,
+                    "open_count": open.len(),
+                    "protected_count": open.iter().filter(|i| settle::protected(i)).count(),
+                    "open_issues": settle::issue_refs(&open),
+                }),
+            )?;
+            run.context.settled = Some(json!({
+                "round": run.round,
+                "decision": answer.choice.as_str(),
+                "by": by,
+                "reason": answer.reason,
+            }));
+            match answer.choice {
+                settle::Choice::Accept => {
+                    set_state(
+                        tx,
+                        &doc_id,
+                        DocumentState::Reviewed,
+                        "review settled: accepted with follow-ups",
+                        None,
+                        &now,
+                    )?;
+                    emit_doc(
+                        tx,
+                        "DOCUMENT.REVIEW.APPROVED",
+                        &doc.envelope,
+                        DocumentState::Reviewed,
+                        json!({"review_id": review_id, "settled": true}),
+                    )?;
+                    run.phase = Phase::Accept;
+                    save_run(tx, &run, None, &now)
+                }
+                settle::Choice::Revise => {
+                    run.context.settle_rounds += 1;
+                    run.round += 1;
+                    run.context.previous = Some(doc.envelope.body.clone());
+                    run.context.notes = review_issue_notes(&review);
+                    if run.context.notes.is_empty() {
+                        run.context.notes.push(String::new());
+                    }
+                    run.phase = Phase::Produce;
+                    save_run(tx, &run, None, &now)
+                }
+                settle::Choice::Person => self.escalate(
+                    tx,
+                    ctx,
+                    spec,
+                    &mut run,
+                    LifecycleOutcome::RoundsExhausted,
+                    json!({
+                        "review_id": review_id,
+                        "settle": {"mode": mode, "by": by, "reason": answer.reason},
+                    }),
+                    &now,
+                ),
+            }
+        })?;
+        Ok(None)
+    }
+
+    /// The Orchestrator's settle turn, journaled like every model turn: a committed answer
+    /// is never asked again. A failed turn is the person's.
+    #[allow(clippy::too_many_arguments)]
+    fn settle_turn(
+        &self,
+        ctx: &StageCtx,
+        spec: &StageSpec,
+        run: &Run,
+        doc: &StoredDocument,
+        review: &Value,
+        history: &[Value],
+        options: settle::Options,
+    ) -> Result<settle::Answer> {
+        let op_id = format!("{}:settle:r{}", run.run_id, run.round);
+        if let Some(out) = self.read(|c| op_output(c, &op_id))? {
+            return Ok(settle::read(
+                out["text"].as_str().unwrap_or_default(),
+                options,
+            ));
+        }
+        let mut request = spec.brief.clone();
+        for line in &ctx.brief_extra {
+            request.push('\n');
+            request.push_str(line);
+        }
+        let open = settle::open_issues(review);
+        let prompt = settle::prompt(
+            spec.document_type.name(),
+            &request,
+            &doc.envelope.body,
+            history,
+            &open,
+            options,
+        );
+        let now = self.now();
+        self.tx(|tx| op_dispatch(tx, &op_id, &run.run_id, "settle", &now))?;
+        let reply = self.cfg.ports.chat.reply(&crate::ports::ChatRequest {
+            message_id: op_id.clone(),
+            project_id: ctx.project_id.clone(),
+            cwd: None,
+            approval_policy: Default::default(),
+            text: "Settle the review".into(),
+            prompt,
+            allowed_tools: Some(Vec::new()),
+            // Its own turn key: the project's chat key may hold an Orchestrator turn.
+            workflow_id: Some(format!("{}:settle", ctx.workflow_id)),
+            run_id: Some(ctx.workflow_id.clone()),
+            model: None,
+            options: None,
+        });
+        let Ok(reply) = reply else {
+            return Ok(settle::Answer::person(true, "The settle turn failed."));
+        };
+        let now = self.now();
+        self.tx(|tx| {
+            tx.execute(
+                "UPDATE lifecycle_ops SET status = 'done', output = ?2, provider = ?3, updated_at = ?4
+                 WHERE op_id = ?1",
+                params![
+                    op_id,
+                    serde_json::to_string(&json!({"text": reply.text}))?,
+                    reply.provider_instance_id,
+                    now
+                ],
+            )?;
+            Ok(())
+        })?;
+        Ok(settle::read(&reply.text, options))
     }
 
     /// Opens the mandatory acceptance gate (always — even at dial 100), then lets the resident
@@ -2421,6 +2674,7 @@ impl Workflows {
                         run.context.notes = notes;
                         run.context.review_budget_from = run.round;
                         run.context.needs_person_rounds = 0;
+                        run.context.settle_rounds = 0;
                     } else {
                         run.context.notes = feedback.clone().into_iter().collect();
                     }
@@ -2610,6 +2864,12 @@ impl Workflows {
                     Some(question) if outcome == LifecycleOutcome::NeedsPerson => format!(
                         "Stage {} asks: {question} Answer it to run the stage again, or reject.",
                         spec.stage_id
+                    ),
+                    _ if evidence["settle"].is_object() => format!(
+                        "Stage {}: the review rounds ran out and the {} handed it to you. {} Request a revision or reject.",
+                        spec.stage_id,
+                        evidence["settle"]["mode"].as_str().unwrap_or("orchestrator"),
+                        evidence["settle"]["reason"].as_str().unwrap_or_default()
                     ),
                     _ => format!(
                         "Stage {} stopped with {}; request a revision or reject.",

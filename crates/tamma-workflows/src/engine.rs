@@ -20,7 +20,7 @@ use crate::documents::{DocumentTypeKey, LifecycleOutcome, ReferenceSets};
 use crate::error::{Result, WorkflowError};
 use crate::events::ev;
 use crate::governance::Decision;
-use crate::lifecycle::{StageCtx, StageOutcome, StageSpec};
+use crate::lifecycle::{Settle, StageCtx, StageOutcome, StageSpec};
 use crate::ports::{contained, EffectRequest, ImplementPhase, ImplementRequest, Subject};
 use crate::service::{lock, new_id, receipt_lookup, receipt_store, stable_id, Workflows};
 use crate::tasks::{cancel_tasks, create_task, get_bookmark, open_bookmark, Gate, NewTask};
@@ -329,9 +329,18 @@ fn lc(
             reviewers,
             subject: None,
             refs: ReferenceSets::default(),
+            settle: None,
         }),
         review_of: None,
     }
+}
+
+/// `stage` with its declared settler: who decides when its review rounds run out.
+fn settled(mut stage: StageDef, by: Settle) -> StageDef {
+    if let StageDef::Lifecycle { spec, .. } = &mut stage {
+        spec.settle = Some(by);
+    }
+    stage
 }
 
 /// The shipped ADL catalog.
@@ -355,14 +364,17 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
         &["research"],
         0,
     );
-    let plan = lc(
-        "plan",
-        K::Plan,
-        "planner",
-        "plan-work",
-        "Plan the change as ordered, testable tasks.",
-        &["research", "ambiguity"],
-        1,
+    let plan = settled(
+        lc(
+            "plan",
+            K::Plan,
+            "planner",
+            "plan-work",
+            "Plan the change as ordered, testable tasks.",
+            &["research", "ambiguity"],
+            1,
+        ),
+        Settle::Orchestrator,
     );
     let test_spec = lc(
         "test_spec",
@@ -4881,6 +4893,7 @@ impl Workflows {
                     reviewers: 0,
                     subject: None,
                     refs: ReferenceSets::default(),
+                    settle: None,
                 };
                 let mut ctx = self.stage_ctx(wf, &spec.input_stages, Vec::new())?;
                 ctx.cwd = Some(root.clone());
