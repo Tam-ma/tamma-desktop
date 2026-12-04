@@ -8,6 +8,7 @@ pub mod command_map;
 pub mod command_map_fixtures;
 mod matcher;
 mod normalize;
+mod plat_path;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;
