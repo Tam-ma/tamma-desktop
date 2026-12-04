@@ -2009,22 +2009,23 @@ mod tests {
         let seen = dir.path().join("turn.seen");
         let meta = write_private_file(&seen, b"", 0o600).unwrap();
         let orig_id = marker_identity(&meta);
+        let nonce = random_hex(32).unwrap();
 
         // Writing with exact `(dev, ino)` succeeds and reader verifies exact `(dev, ino)`.
-        write_verified_seen_marker(&seen, orig_id, "nonce-abc").unwrap();
-        assert!(verify_seen_marker_file(&seen, Some(orig_id), "nonce-abc"));
+        write_verified_seen_marker(&seen, orig_id, &nonce).unwrap();
+        assert!(verify_seen_marker_file(&seen, Some(orig_id), &nonce));
 
         // Replacing with a new `0o600` file carrying the same nonce fails `(dev, ino)` check on
         // BOTH reader and writer.
         let repl = dir.path().join("repl.seen");
-        write_private_file(&repl, b"nonce-abc", 0o600).unwrap();
+        write_private_file(&repl, nonce.as_bytes(), 0o600).unwrap();
         std::fs::rename(&repl, &seen).unwrap();
         assert!(
-            !verify_seen_marker_file(&seen, Some(orig_id), "nonce-abc"),
+            !verify_seen_marker_file(&seen, Some(orig_id), &nonce),
             "reader must reject seen_marker with replaced inode"
         );
         assert!(
-            write_verified_seen_marker(&seen, orig_id, "nonce-abc").is_err(),
+            write_verified_seen_marker(&seen, orig_id, &nonce).is_err(),
             "writer must reject seen_marker with replaced inode"
         );
     }
@@ -2097,11 +2098,13 @@ mod tests {
         let ctl = Arc::new(TurnSandboxController::new());
 
         // Simulate attempt 1 armed.
+        let nonce_1 = random_hex(32).unwrap();
+        let nonce_2 = random_hex(32).unwrap();
         {
             let mut inner = ctl.lock();
             inner.attempt_gen = 1;
             inner.seen_marker = Some(seen.clone());
-            inner.seen_nonce = Some("nonce-1".to_owned());
+            inner.seen_nonce = Some(nonce_1);
             ctl.active.store(true, Ordering::SeqCst);
         }
         let (gen1, _p, _id, _n) = ctl.snapshot_seen_poll().expect("attempt 1 snapshot");
@@ -2113,7 +2116,7 @@ mod tests {
             let mut inner = ctl.lock();
             inner.attempt_gen = inner.attempt_gen.wrapping_add(1);
             inner.seen_marker = Some(seen);
-            inner.seen_nonce = Some("nonce-2".to_owned());
+            inner.seen_nonce = Some(nonce_2);
             ctl.active.store(true, Ordering::SeqCst);
         }
 

@@ -5888,7 +5888,10 @@ impl ProviderHub {
                     .approval_policy
                     .scratch_dir
                     .as_deref()
-                    .filter(|d| d.is_absolute() && d.is_dir())
+                    .filter(|d| {
+                        d.is_absolute()
+                            && std::fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_dir())
+                    })
                     .map(PathBuf::from);
                 if let Some(dir) = &scratch_dir {
                     ctx.env = ctx.env.with_scratch_dir(dir);

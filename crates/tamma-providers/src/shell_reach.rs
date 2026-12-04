@@ -3373,14 +3373,15 @@ mod tests {
             reach_for(cmd, Some(Path::new(cwd)), &fence, false, false, verified)
         };
 
-        // Opaque inline code, heredocs, awk -v, dynamic loops: Ask when unsandboxed, Clear when
+        // Opaque inline code, heredocs, opaque awk, dynamic loops: Ask when unsandboxed, Clear when
         // verified sandbox enforces the state-root fence.
         for cmd in [
             "python3 - <<'EOF'\nprint(1)\nEOF",
             r#"python3 -c "print(1)""#,
             r#"node -e "console.log(1)""#,
             "cat >> test/a.test.js <<'EOF'\ntest()\nEOF",
-            "awk -v f=src/a.js '{print f}' src/a.js",
+            "awk 'BEGIN { getline x < f }' src/a.js",
+            "awk -v f=\"$UNKNOWN\" '{print f}' src/a.js",
             "npm run lint | while IFS=: read f l rest; do sed -n \"${l}p\" $f; done",
         ] {
             assert_eq!(eval(cmd, WT, false), Reach::Ask, "unsandboxed: {cmd}");
