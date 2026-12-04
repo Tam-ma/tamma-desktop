@@ -428,7 +428,8 @@ mod tests {
 
     #[test]
     fn resolves_windows_node_and_git_from_program_files() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir =
+            tempfile::tempdir_in(tamma_core::tool_path::neutral_temp_root().unwrap()).unwrap();
         let node_dir = dir.path().join("nodejs");
         let git_dir = dir.path().join("Git").join("cmd");
         std::fs::create_dir_all(&node_dir).unwrap();
@@ -446,7 +447,7 @@ mod tests {
         ];
         assert_eq!(
             resolve_system_tool_in_env("node", &env, &[], true, false),
-            Some(node_exe)
+            Some(node_exe.clone())
         );
         assert_eq!(
             resolve_system_tool_in_env("npm", &env, &[], true, false),
@@ -455,6 +456,13 @@ mod tests {
         assert_eq!(
             resolve_system_tool_in_env("git", &env, &[], true, false),
             Some(git_exe)
+        );
+
+        let excluded = vec![dir.path().to_path_buf()];
+        assert!(is_excluded(&node_exe, &excluded));
+        assert_eq!(
+            resolve_system_tool_in_env("node", &env, &excluded, true, false),
+            None
         );
     }
 }
