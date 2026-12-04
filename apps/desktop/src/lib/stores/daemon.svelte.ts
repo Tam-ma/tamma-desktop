@@ -1316,6 +1316,7 @@ export class DaemonStore {
       ...(existing?.repoHygiene ? { repoHygiene: true } : {}),
       ...(commitPush || existing?.commitPush ? { commitPush: true } : {}),
       ...((commitPush && subject["id"] === "hooks") || existing?.commitPushHooks ? { commitPushHooks: true } : {}),
+      ...((commitPush && subject["commit"] === false) || existing?.commitPushOnly ? { commitPushOnly: true } : {}),
       ...(hookFiles ? { hookFiles } : existing?.hookFiles ? { hookFiles: existing.hookFiles } : {}),
     };
   }

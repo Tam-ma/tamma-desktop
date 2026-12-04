@@ -1280,6 +1280,11 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           : existing?.commitPushHooks
             ? { commitPushHooks: true }
             : {}),
+        ...(subject && str(subject, "kind") === "git-commit-push" && subject["commit"] === false
+          ? { commitPushOnly: true }
+          : existing?.commitPushOnly
+            ? { commitPushOnly: true }
+            : {}),
         ...(existing?.hookFiles ? { hookFiles: existing.hookFiles } : {}),
         ...(p["escalated"] === true || taskKind === "escalation" || existing?.escalated ? { escalated: true } : {}),
         ...(taskKind === "clarification" && clarificationQuestions(subject).length

@@ -1,0 +1,303 @@
+//! What an agent's checkout may make git run (`git-commit-push`).
+//!
+//! Git starts programs its settings name: an SSH command, a credential helper, a signing
+//! program, a remote's upload-pack or receive-pack, a proxy, filter drivers, and more. An agent
+//! that can write its checkout's own settings (`.git/config`, `config.worktree`, a file they
+//! include), or point the checkout at another git folder (`.git` as a file naming one), could
+//! have Tamma run any of them outside a sandbox, before anyone is asked. So before a commit or
+//! a network command, [`guard`] checks:
+//!
+//! * the checkout's git folder and common git folder are the ones recorded when the agent's
+//!   checkout was made ([`RepoState`]); without a record, the plain layout: `<checkout>/.git` a
+//!   real folder, or a linked worktree of the original checkout;
+//! * no [`guarded`] setting is in the repository's or the worktree's own settings, unless the
+//!   record holds the same values (the person's own setup, from before the agent's run).
+//!
+//! Anything else fails (fail closed). The git it returns starts every command with
+//! [`SAFE_OPTIONS`] and every filter driver switched off. The person's own global and system
+//! settings stay in effect.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{GitError, Result};
+use crate::runner::{split_nul, Git};
+
+/// `-c` options for every guarded command: only the usual transports (no `ext::`, no
+/// `<helper>::` remote helpers), no `git://` proxy, no alternate-refs command.
+pub const SAFE_OPTIONS: &[&str] = &[
+    "-c",
+    "protocol.allow=never",
+    "-c",
+    "protocol.https.allow=always",
+    "-c",
+    "protocol.http.allow=always",
+    "-c",
+    "protocol.ssh.allow=always",
+    "-c",
+    "protocol.git.allow=always",
+    "-c",
+    "protocol.file.allow=always",
+    "-c",
+    "protocol.ext.allow=never",
+    "-c",
+    "core.gitProxy=",
+    "-c",
+    "core.alternateRefsCommand=",
+];
+
+/// The checkout's git folders and guarded settings when the agent's checkout was made.
+/// Local only (kept with the hook baseline in the threads database).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoState {
+    pub git_dir: String,
+    pub common_dir: String,
+    /// Guarded settings in the repository's and worktree's own settings: key → values.
+    #[serde(default)]
+    pub settings: BTreeMap<String, Vec<String>>,
+}
+
+/// Whether `key` (as `git config --list` prints it) names a program git may start, or changes
+/// which repository, worktree or settings git uses.
+pub fn guarded(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    let section = key.split('.').next().unwrap_or_default();
+    let name = key.rsplit('.').next().unwrap_or_default();
+    let has_sub = key.matches('.').count() >= 2;
+    match section {
+        "core" => matches!(
+            name,
+            "sshcommand"
+                | "gitproxy"
+                | "hookspath"
+                | "worktree"
+                | "alternaterefscommand"
+                | "askpass"
+        ),
+        "credential" => name == "helper",
+        "gpg" => matches!(name, "program" | "defaultkeycommand"),
+        "commit" | "push" | "tag" => name == "gpgsign",
+        "remote" => has_sub && matches!(name, "uploadpack" | "receivepack" | "vcs"),
+        "protocol" => name == "allow",
+        "filter" | "include" | "includeif" => true,
+        "diff" => has_sub && matches!(name, "command" | "textconv"),
+        "merge" => has_sub && name == "driver",
+        "uploadpack" => name == "packobjectshook",
+        _ => false,
+    }
+}
+
+/// A guarded setting whose value starts nothing: signing switched off, a transport refused.
+fn harmless(key: &str, value: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    let value = value.trim().to_ascii_lowercase();
+    (key.ends_with(".gpgsign") && matches!(value.as_str(), "false" | "no" | "off" | "0"))
+        || (key.starts_with("protocol.") && key.ends_with(".allow") && value == "never")
+}
+
+/// The checkout's git folder and common git folder, canonical.
+fn dirs(git: &Git, checkout: &Path) -> Result<(PathBuf, PathBuf)> {
+    let out = git
+        .cmd(checkout)
+        .args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+        ])
+        .run()?
+        .text();
+    let mut lines = out.lines().map(str::trim);
+    let (Some(git_dir), Some(common)) = (lines.next(), lines.next()) else {
+        return Err(GitError::Conflict("unexpected git output".into()));
+    };
+    Ok((
+        std::fs::canonicalize(git_dir)?,
+        std::fs::canonicalize(common)?,
+    ))
+}
+
+/// Guarded settings in the repository's and worktree's own settings (and the files they
+/// include). Reading settings never starts a program.
+fn own_settings(git: &Git, checkout: &Path) -> Result<BTreeMap<String, Vec<String>>> {
+    let out = git
+        .cmd(checkout)
+        .args(["config", "--list", "--show-scope", "-z"])
+        .run()?;
+    let mut settings: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut records = split_nul(&out.stdout);
+    while let Some(scope) = records.next() {
+        if scope.is_empty() {
+            continue;
+        }
+        let Some(entry) = records.next() else {
+            return Err(GitError::Conflict("unexpected git output".into()));
+        };
+        let entry = String::from_utf8_lossy(entry);
+        let (key, value) = entry.split_once('\n').unwrap_or((&entry, ""));
+        if matches!(scope, b"local" | b"worktree") && guarded(key) && !harmless(key, value) {
+            settings
+                .entry(key.to_ascii_lowercase())
+                .or_default()
+                .push(value.to_owned());
+        }
+    }
+    Ok(settings)
+}
+
+/// The record [`guard`] compares against, taken when an agent's checkout is made.
+pub fn snapshot(git: &Git, checkout: &Path) -> Result<RepoState> {
+    let (git_dir, common_dir) = dirs(git, checkout)?;
+    Ok(RepoState {
+        git_dir: git_dir.to_string_lossy().into_owned(),
+        common_dir: common_dir.to_string_lossy().into_owned(),
+        settings: own_settings(git, checkout)?,
+    })
+}
+
+fn same(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// A real folder, not a link to one.
+fn real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+/// `-c` options that switch off every filter driver set in any scope.
+fn filters_off(git: &Git, checkout: &Path) -> Result<Vec<String>> {
+    let out = git
+        .cmd(checkout)
+        .args(["config", "-z", "--name-only", "--get-regexp", r"^filter\."])
+        .run_allow_fail()?;
+    // Exit code 1: no filter settings at all.
+    if !matches!(out.code, Some(0 | 1)) {
+        return Err(GitError::Conflict("the settings could not be read".into()));
+    }
+    let mut drivers: Vec<String> = split_nul(&out.stdout)
+        .filter_map(|key| {
+            let key = String::from_utf8_lossy(key).trim().to_owned();
+            let rest = key.strip_prefix("filter.")?;
+            let (driver, _) = rest.rsplit_once('.')?;
+            (!driver.is_empty()).then(|| driver.to_owned())
+        })
+        .collect();
+    drivers.sort();
+    drivers.dedup();
+    let mut args = Vec::new();
+    for driver in drivers {
+        for (setting, value) in [
+            ("clean", ""),
+            ("smudge", ""),
+            ("process", ""),
+            ("required", "false"),
+        ] {
+            args.push("-c".to_owned());
+            args.push(format!("filter.{driver}.{setting}={value}"));
+        }
+    }
+    Ok(args)
+}
+
+/// Checks `checkout` (see the module docs) and returns the git to run its commands with.
+/// `original` is the person's checkout the agent's was made from; `recorded` is what was
+/// recorded then. Errors name no path.
+pub fn guard(
+    git: &Git,
+    checkout: &Path,
+    original: Option<&Path>,
+    recorded: Option<&RepoState>,
+) -> Result<Git> {
+    let moved =
+        || GitError::Conflict("the checkout's git folder is not the one it was made with".into());
+    let (git_dir, common_dir) = dirs(git, checkout)?;
+    match recorded {
+        Some(r) => {
+            if git_dir != Path::new(&r.git_dir) || common_dir != Path::new(&r.common_dir) {
+                return Err(moved());
+            }
+        }
+        None => {
+            let shared = original.is_none_or(|o| same(o, checkout));
+            let ok = if shared {
+                let dot = checkout.join(".git");
+                real_dir(&dot) && same(&dot, &git_dir) && git_dir == common_dir
+            } else {
+                let theirs = original.map(|o| o.join(".git")).unwrap_or_default();
+                real_dir(&theirs)
+                    && same(&theirs, &common_dir)
+                    && git_dir.parent() == Some(&common_dir.join("worktrees"))
+            };
+            if !ok {
+                return Err(moved());
+            }
+        }
+    }
+    let empty = BTreeMap::new();
+    let allowed = recorded.map_or(&empty, |r| &r.settings);
+    for (key, values) in own_settings(git, checkout)? {
+        if allowed.get(&key) != Some(&values) {
+            return Err(GitError::Conflict(
+                "the checkout's own git settings name a program to run".into(),
+            ));
+        }
+    }
+    let filters = filters_off(git, checkout)?;
+    Ok(git.with_defaults(SAFE_OPTIONS.iter().map(|s| s.to_string()).chain(filters)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{guarded, harmless};
+
+    #[test]
+    fn settings_that_switch_something_off_are_harmless() {
+        assert!(harmless("commit.gpgsign", "false"));
+        assert!(harmless("protocol.ext.allow", "never"));
+        assert!(!harmless("commit.gpgsign", "true"));
+        assert!(!harmless("protocol.ext.allow", "always"));
+        assert!(!harmless("core.sshcommand", "false"));
+    }
+
+    #[test]
+    fn guarded_settings() {
+        for k in [
+            "core.sshCommand",
+            "credential.helper",
+            "credential.https://x.example.helper",
+            "gpg.program",
+            "gpg.ssh.program",
+            "commit.gpgSign",
+            "push.gpgSign",
+            "remote.origin.uploadpack",
+            "remote.origin.receivepack",
+            "core.gitProxy",
+            "protocol.ext.allow",
+            "protocol.allow",
+            "filter.lfs.clean",
+            "include.path",
+            "includeIf.gitdir:/x.path",
+            "core.hooksPath",
+            "core.worktree",
+        ] {
+            assert!(guarded(k), "{k}");
+        }
+        for k in [
+            "user.name",
+            "remote.origin.url",
+            "remote.origin.fetch",
+            "core.bare",
+            "core.filemode",
+            "diff.renames",
+            "merge.ff",
+            "branch.main.remote",
+        ] {
+            assert!(!guarded(k), "{k}");
+        }
+    }
+}
