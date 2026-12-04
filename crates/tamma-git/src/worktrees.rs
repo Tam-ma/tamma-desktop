@@ -1367,6 +1367,64 @@ impl Workspace {
             .run()?;
         Ok(parse_worktree_porcelain(&out.stdout))
     }
+
+    /// The canonical path of the original (main) checkout that owns managed worktree
+    /// `worktree_id`, resolved strictly from Tamma's registry and Git's own worktree records.
+    ///
+    /// Returns `None` (fails closed) when the record is missing or not active, the checkout
+    /// cannot be canonicalized, is bare or prunable, does not share the record's repository
+    /// common directory, resolves inside or contains the worktree or managed worktrees root,
+    /// or resolves inside or contains `state_root`.
+    pub fn original_checkout(
+        &self,
+        worktree_id: &str,
+        state_root: Option<&Path>,
+    ) -> Option<PathBuf> {
+        let rec = self.read(|m| m.worktree(worktree_id).cloned())?;
+        if rec.ownership_state != Ownership::Active {
+            return None;
+        }
+        let wt = tamma_core::paths::canonicalize(&rec.worktree_path).ok()?;
+        let ws_root = tamma_core::paths::canonicalize(&self.layout.root).ok()?;
+        let entries = self.git_worktrees(&rec.repo_common_dir).ok()?;
+        let main = entries.first()?;
+        if main.bare || main.prunable.is_some() {
+            return None;
+        }
+        let orig = tamma_core::paths::canonicalize(&main.path).ok()?;
+        if !orig.is_dir() {
+            return None;
+        }
+        let identity = RepoIdentity::discover(&self.git, &orig).ok()?;
+        if !same_path(&identity.common_dir, &rec.repo_common_dir) || identity.toplevel != orig {
+            return None;
+        }
+        if orig.starts_with(&wt)
+            || wt.starts_with(&orig)
+            || orig.starts_with(&ws_root)
+            || ws_root.starts_with(&orig)
+        {
+            return None;
+        }
+        if let Some(sr) = state_root {
+            let sr_canon = tamma_core::paths::canonicalize(sr)
+                .unwrap_or_else(|_| tamma_core::paths::simplified(sr).to_path_buf());
+            if orig.starts_with(&sr_canon) || sr_canon.starts_with(&orig) {
+                return None;
+            }
+        }
+        Some(orig)
+    }
+
+    /// [`Self::original_checkout`] for the active managed worktree containing `path`.
+    pub fn original_checkout_for_path(
+        &self,
+        path: &Path,
+        state_root: Option<&Path>,
+    ) -> Option<PathBuf> {
+        let rec = self.worktree_containing(path)?;
+        self.original_checkout(&rec.worktree_id, state_root)
+    }
 }
 
 /// Sums regular file sizes under `root`, skipping any `.git` entry and never following symlinks.

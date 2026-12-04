@@ -2086,6 +2086,14 @@ impl Workflows {
         ) {
             approval_policy.project_checks = crate::check_pin::at_head(ws.git(), path);
             approval_policy.declared_checks = approval_policy.project_checks.is_some();
+            if let Some(orig) = ws
+                .worktree_containing(path)
+                .and_then(|rec| self.original_checkout_for(ws, &rec))
+            {
+                if !approval_policy.read_roots.contains(&orig) {
+                    approval_policy.read_roots.push(orig);
+                }
+            }
         }
         let mut req = ChatRequest {
             approval_policy,

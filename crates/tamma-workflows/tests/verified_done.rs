@@ -942,17 +942,26 @@ fn the_done_evidence_is_readable_by_the_runs_agents_and_stays_here() {
         checks.iter().any(|c| c.contains("test result:")),
         "{checks:?}"
     );
-    // The fix turn had the folder as a read root, and its prompt says where it is.
+    // The fix turn had the evidence folder and original checkout as read roots, and its prompt
+    // says where the evidence folder is.
+    let canonical_repo = tamma_core::paths::canonicalize(&repo).unwrap();
     let fixes = fix_turns(&h);
     assert_eq!(fixes.len(), 1);
     assert_eq!(
         fixes[0].approval_policy.read_roots,
-        std::slice::from_ref(&dir)
+        vec![dir.clone(), canonical_repo.clone()]
     );
     assert!(fixes[0]
         .render_prompt()
         .contains(&dir.display().to_string()));
-    nothing_leaks(&h, &[&dir.display().to_string(), "/runs/"]);
+    nothing_leaks(
+        &h,
+        &[
+            &dir.display().to_string(),
+            &canonical_repo.display().to_string(),
+            "/runs/",
+        ],
+    );
 }
 
 #[test]

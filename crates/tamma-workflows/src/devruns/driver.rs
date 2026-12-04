@@ -1046,15 +1046,30 @@ impl Workflows {
     fn devrun_policy(
         &self,
         work: Option<&crate::engine::WorkflowRow>,
+        root: &Path,
         edits: bool,
     ) -> Result<tamma_providers::approvals::ReadPolicy> {
         let mut policy = match work {
             Some(wf) if edits => self.implement_policy(wf)?,
             Some(wf) => self.approval_policy(wf)?,
-            None => tamma_providers::approvals::ReadPolicy {
-                dial: self.read(crate::policy::load_policy)?.global_dial,
-                ..Default::default()
-            },
+            None => {
+                let read_roots = self
+                    .cfg
+                    .ports
+                    .workspace
+                    .as_deref()
+                    .and_then(|ws| {
+                        ws.worktree_containing(root)
+                            .and_then(|rec| self.original_checkout_for(ws, &rec))
+                    })
+                    .into_iter()
+                    .collect();
+                tamma_providers::approvals::ReadPolicy {
+                    dial: self.read(crate::policy::load_policy)?.global_dial,
+                    read_roots,
+                    ..Default::default()
+                }
+            }
         };
         policy.worktree_edits = edits;
         Ok(policy)
@@ -1326,7 +1341,7 @@ impl Workflows {
             work: work_text,
         };
         let edits = stages::edits(kind, &stage);
-        let approval_policy = self.devrun_policy(work.as_ref(), edits)?;
+        let approval_policy = self.devrun_policy(work.as_ref(), &root, edits)?;
         let mut prompt = stages::prompt(kind, &stage, role_prompt.as_deref(), &brief, &inp);
         if let Some(note) = crate::evidence::note(&approval_policy) {
             prompt.push_str("\n\n");

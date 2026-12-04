@@ -1148,3 +1148,68 @@ fn prune_still_removes_branches_with_the_old_prefix() {
     assert!(!rec.worktree_path.exists());
     assert!(git(&fx.repo, &["branch", "--list", "tamma/wf/*"]).is_empty());
 }
+
+#[test]
+fn original_checkout_resolves_for_active_worktrees_and_fails_closed() {
+    let fx = Fx::new();
+    let ws = fx.workspace();
+    let state_root = fx.base.join("home");
+    let rec = ws
+        .create(&CreateRequest {
+            repo_path: fx.repo.clone(),
+            workflow_id: "orig-1".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    let canonical_repo = tamma_core::paths::canonicalize(&fx.repo).unwrap();
+
+    // Active managed worktree resolves its canonical original checkout.
+    assert_eq!(
+        ws.original_checkout(&rec.worktree_id, Some(&state_root)),
+        Some(canonical_repo.clone())
+    );
+    assert_eq!(
+        ws.original_checkout_for_path(&rec.worktree_path, Some(&state_root)),
+        Some(canonical_repo.clone())
+    );
+    // An in-place checkout (not a managed worktree) returns None.
+    assert_eq!(
+        ws.original_checkout_for_path(&fx.repo, Some(&state_root)),
+        None
+    );
+    // Unknown worktree id fails closed.
+    assert_eq!(ws.original_checkout("unknown-id", Some(&state_root)), None);
+
+    // If the original checkout sits inside state_root, fail closed.
+    let parent_as_state = fx.base.clone();
+    assert_eq!(
+        ws.original_checkout(&rec.worktree_id, Some(&parent_as_state)),
+        None
+    );
+    // If state_root sits inside the original checkout, fail closed.
+    let state_inside_repo = fx.repo.join(".tamma-state");
+    std::fs::create_dir_all(&state_inside_repo).unwrap();
+    assert_eq!(
+        ws.original_checkout(&rec.worktree_id, Some(&state_inside_repo)),
+        None
+    );
+    std::fs::remove_dir(&state_inside_repo).unwrap();
+
+    // A stacked worktree created from another managed worktree still resolves the original
+    // main checkout (never the parent worktree inside state_root).
+    let stacked = ws
+        .create(&CreateRequest {
+            repo_path: rec.worktree_path.clone(),
+            workflow_id: "orig-stacked".into(),
+            base_ref: "HEAD".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    assert_eq!(
+        ws.original_checkout(&stacked.worktree_id, Some(&state_root)),
+        Some(canonical_repo)
+    );
+}

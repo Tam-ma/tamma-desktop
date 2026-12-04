@@ -150,6 +150,9 @@ pub struct MatchContext {
     pub run_root: Option<PathBuf>,
     pub project_root: Option<PathBuf>,
     pub scratch_root: Option<PathBuf>,
+    /// Canonical folders the turn may read (but never write, delete, or execute from),
+    /// such as the run's evidence folder or a worktree run's original checkout.
+    pub read_roots: Vec<PathBuf>,
     pub state_root: Option<PathBuf>,
     pub cwd: Option<PathBuf>,
     pub home_dir: Option<PathBuf>,
@@ -182,6 +185,7 @@ impl Default for MatchContext {
             run_root: None,
             project_root: None,
             scratch_root: None,
+            read_roots: Vec::new(),
             state_root: None,
             cwd: None,
             home_dir: default_home_dir().map(canonicalize_if_exists),
@@ -220,6 +224,11 @@ impl MatchContext {
 
     pub fn with_scratch_root(mut self, scratch_root: impl Into<PathBuf>) -> Self {
         self.scratch_root = Some(canonicalize_if_exists(scratch_root.into()));
+        self
+    }
+
+    pub fn with_read_roots(mut self, read_roots: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.read_roots = read_roots.into_iter().map(canonicalize_if_exists).collect();
         self
     }
 
@@ -274,6 +283,11 @@ impl MatchContext {
         c.run_root = c.run_root.map(canonicalize_if_exists);
         c.project_root = c.project_root.map(canonicalize_if_exists);
         c.scratch_root = c.scratch_root.map(canonicalize_if_exists);
+        c.read_roots = c
+            .read_roots
+            .into_iter()
+            .map(canonicalize_if_exists)
+            .collect();
         c.state_root = c.state_root.map(canonicalize_if_exists);
         c.cwd = c.cwd.map(canonicalize_if_exists);
         c.home_dir = c.home_dir.map(canonicalize_if_exists);
@@ -1970,6 +1984,57 @@ fn infer_path_scope(resolved: &ResolvedPath, ctx: &MatchContext) -> Option<&'sta
     None
 }
 
+/// Returns the matching read root when `resolved` sits inside one of `ctx.read_roots` without
+/// escaping it via a symlink or traversing a command-created link.
+///
+/// Read roots that are relative, hold or equal `run_root`, or hold or equal `state_root` are
+/// ignored (fail closed).
+fn read_root_for_path(resolved: &ResolvedPath, ctx: &MatchContext) -> Option<PathBuf> {
+    if ctx.read_roots.is_empty()
+        || resolved.unplaceable
+        || path_traverses_created_link(&resolved.raw_joined, &resolved.path, &ctx.created_links)
+    {
+        return None;
+    }
+    let run_root = ctx.run_root.as_deref().map(normalize_path);
+    let state_root = ctx.state_root.as_deref().map(normalize_path);
+    for raw_rr in &ctx.read_roots {
+        if !raw_rr.is_absolute() {
+            continue;
+        }
+        let rr = normalize_path(raw_rr);
+        if run_root
+            .as_deref()
+            .is_some_and(|run| run.starts_with(&rr) || rr.starts_with(run))
+        {
+            continue;
+        }
+        if state_root.as_deref().is_some_and(|sr| sr.starts_with(&rr)) {
+            continue;
+        }
+        if resolved.path.starts_with(&rr)
+            && !escapes_root_via_symlink(&resolved.raw_joined, &resolved.path, &rr, ctx)
+        {
+            return Some(rr);
+        }
+    }
+    None
+}
+
+fn is_in_read_root(resolved: &ResolvedPath, ctx: &MatchContext) -> bool {
+    read_root_for_path(resolved, ctx).is_some()
+}
+
+fn read_root_for_dir(dir: &Path, ctx: &MatchContext) -> Option<PathBuf> {
+    let resolved = ResolvedPath {
+        path: normalize_path(dir),
+        raw_joined: dir.to_path_buf(),
+        unplaceable: false,
+        expanded_raw: dir.to_string_lossy().into_owned(),
+    };
+    read_root_for_path(&resolved, ctx)
+}
+
 /// Returns true if deleting `resolved` would destroy the repository's `.git` directory or wipe
 /// the run/project root folder itself (`rm -rf .`, `rm -rf ./`, `rm -rf $PWD`, `rm -rf ./.git`).
 fn targets_repo_data(resolved: &ResolvedPath, ctx: &MatchContext) -> bool {
@@ -2044,6 +2109,7 @@ fn protected_rule_matches_folded(
         for root in [ctx.run_root.as_deref(), ctx.project_root.as_deref()]
             .into_iter()
             .flatten()
+            .chain(ctx.read_roots.iter().map(PathBuf::as_path))
         {
             if let Ok(rel) = resolved.path.strip_prefix(normalize_path(root)) {
                 subjects.push(rel.to_string_lossy().replace('\\', "/"));
@@ -2193,6 +2259,11 @@ fn classify_read_single(
     let mut facts = ctx.facts.clone();
     if !facts.contains_key("path.scope") {
         if let Some(scope) = infer_path_scope(resolved, ctx) {
+            let scope = if scope == "outside" && is_in_read_root(resolved, ctx) {
+                "project"
+            } else {
+                scope
+            };
             facts.set("path.scope", scope);
         }
     }
@@ -2379,6 +2450,11 @@ fn classify_edit_single(
     let mut facts = ctx.facts.clone();
     if !facts.contains_key("path.scope") {
         if let Some(scope) = infer_path_scope(resolved, ctx) {
+            let scope = if scope == "outside" && is_in_read_root(resolved, ctx) {
+                "project"
+            } else {
+                scope
+            };
             facts.set("path.scope", scope);
         }
     }
@@ -7416,6 +7492,7 @@ struct PeeledGit {
     cwd_override: Option<PathBuf>,
     git_dir_outside: bool,
     explicit_dir_outside: bool,
+    explicit_dir_in_read_root: bool,
     inline_scripts: Vec<String>,
     dangerous_config: bool,
     hook_config: bool,
@@ -7549,6 +7626,7 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
     let mut cwd_override: Option<PathBuf> = None;
     let mut git_dir_outside = false;
     let mut explicit_dir_outside = false;
+    let mut explicit_dir_in_read_root = false;
     let mut inline_scripts = Vec::new();
     let mut worktree_overrides = Vec::new();
     let mut dangerous_config = false;
@@ -7568,6 +7646,44 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
                 }
             }
             (chosen, outside)
+        };
+
+    enum GitChdirScope {
+        Run,
+        ReadRoot,
+        Outside,
+    }
+    let check_chdir =
+        |dir: &str, base_cwd: Option<&Path>, ctx: &MatchContext| -> (PathBuf, GitChdirScope) {
+            let resolved = resolve_logical_paths_ctx(dir, base_cwd, ctx);
+            if resolved.is_empty() {
+                return (
+                    PathBuf::from("/__tamma_outside_unknown__"),
+                    GitChdirScope::Outside,
+                );
+            }
+            let mut scope = GitChdirScope::Run;
+            let mut chosen = PathBuf::from("/__tamma_outside_unknown__");
+            for r in resolved {
+                if r.unplaceable {
+                    return (
+                        PathBuf::from("/__tamma_outside_unknown__"),
+                        GitChdirScope::Outside,
+                    );
+                }
+                if infer_path_scope(&r, ctx) == Some("run") {
+                    chosen = r.path;
+                } else if is_in_read_root(&r, ctx) {
+                    chosen = r.path;
+                    scope = GitChdirScope::ReadRoot;
+                } else {
+                    return (
+                        PathBuf::from("/__tamma_outside_unknown__"),
+                        GitChdirScope::Outside,
+                    );
+                }
+            }
+            (chosen, scope)
         };
 
     while i < argv.len() {
@@ -7691,11 +7807,15 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
                     .as_deref()
                     .or(ctx.cwd.as_deref())
                     .or(ctx.run_root.as_deref());
-                let (p, is_out) = check_dir_outside(dir, cwd, ctx);
+                let (p, scope) = check_chdir(dir, cwd, ctx);
                 cwd_override = Some(p);
-                if is_out {
-                    explicit_dir_outside = true;
+                match scope {
+                    GitChdirScope::Run => {}
+                    GitChdirScope::ReadRoot => explicit_dir_in_read_root = true,
+                    GitChdirScope::Outside => explicit_dir_outside = true,
                 }
+            } else {
+                explicit_dir_outside = true;
             }
             i += 2;
             continue;
@@ -7762,6 +7882,7 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
         cwd_override,
         git_dir_outside,
         explicit_dir_outside,
+        explicit_dir_in_read_root,
         inline_scripts,
         dangerous_config,
         hook_config,
@@ -9099,9 +9220,10 @@ fn walk_for_escaping_symlinks(
                     return best;
                 }
             }
-            // Only walk directory trees that currently sit inside `run`; paths already outside
-            // `run` are already escalated by `classify_read` and need not be traversed on disk.
-            if infer_path_scope(&r, ctx) != Some("run") {
+            // Only walk directory trees that currently sit inside `run` or a read root; paths
+            // already outside both are already escalated by `classify_read` and need not be
+            // traversed on disk.
+            if infer_path_scope(&r, ctx) != Some("run") && !is_in_read_root(&r, ctx) {
                 continue;
             }
             let Ok(meta) = std::fs::metadata(&r.raw_joined) else {
@@ -9881,8 +10003,11 @@ fn walk_recursive_search_targets(
                     ));
                 }
             }
-            // M7: Walk every root whose scope isn't `outside` (covers both `run` and `project` roots).
-            if !matches!(infer_path_scope(&r, ctx), Some("run" | "project")) {
+            // M7: Walk every root whose scope isn't `outside` (covers `run`, `project`, and
+            // `read_roots` so recursive searches of a read root still catch secrets there).
+            if !matches!(infer_path_scope(&r, ctx), Some("run" | "project"))
+                && !is_in_read_root(&r, ctx)
+            {
                 continue;
             }
             let Ok(meta) = std::fs::metadata(&r.raw_joined) else {
@@ -10629,7 +10754,14 @@ struct MatcherFormHost<'a> {
 }
 
 impl MatcherFormHost<'_> {
-    fn repo_top_for_cwd(&self) -> Option<PathBuf> {
+    fn repo_top_for_cwd(&self, allow_read_roots: bool) -> Option<PathBuf> {
+        if allow_read_roots {
+            if let Some(cwd) = self.eff_ctx.cwd.as_deref() {
+                if let Some(rr) = read_root_for_dir(cwd, self.eff_ctx) {
+                    return Some(rr);
+                }
+            }
+        }
         self.eff_ctx.run_root.clone()
     }
 
@@ -10638,6 +10770,7 @@ impl MatcherFormHost<'_> {
         value: &str,
         check_repo_climb: bool,
         allow_repo_git_config: bool,
+        allow_read_roots: bool,
     ) -> bool {
         if value.is_empty() || self.eff_ctx.is_path_budget_exceeded() {
             return false;
@@ -10648,7 +10781,8 @@ impl MatcherFormHost<'_> {
             .as_deref()
             .or(self.eff_ctx.run_root.as_deref());
         if check_repo_climb {
-            if let (Some(eff_cwd), Some(repo_top)) = (cwd, self.repo_top_for_cwd()) {
+            if let (Some(eff_cwd), Some(repo_top)) = (cwd, self.repo_top_for_cwd(allow_read_roots))
+            {
                 if path_climbs_above_root(eff_cwd, value, &repo_top, self.eff_ctx) {
                     return false;
                 }
@@ -10664,7 +10798,9 @@ impl MatcherFormHost<'_> {
             .as_deref()
             .map(|r| normalize_path(&r.join(".git/config")));
         for rp in &resolved_list {
-            if rp.unplaceable || infer_path_scope(rp, self.eff_ctx) != Some("run") {
+            let in_allowed = infer_path_scope(rp, self.eff_ctx) == Some("run")
+                || (allow_read_roots && is_in_read_root(rp, self.eff_ctx));
+            if rp.unplaceable || !in_allowed {
                 return false;
             }
             let canon_rp = canonicalize_with_suffix(&rp.raw_joined, self.eff_ctx).map(|canon| {
@@ -10697,14 +10833,14 @@ impl MatcherFormHost<'_> {
 }
 
 impl FormValidationHost for MatcherFormHost<'_> {
-    fn validate_arg(&self, kind: &ArgKind, value: &str) -> bool {
+    fn validate_arg(&self, kind: &ArgKind, value: &str, read_only: bool) -> bool {
         match kind {
-            ArgKind::PathInProject => self.validate_path_in_project(value, false, false),
+            ArgKind::PathInProject => self.validate_path_in_project(value, false, false, read_only),
             ArgKind::GitConfigFileInProject => {
-                !value.starts_with('-') && self.validate_path_in_project(value, false, true)
+                !value.starts_with('-') && self.validate_path_in_project(value, false, true, false)
             }
             ArgKind::PathInProjectNotRepoRoot => {
-                if !self.validate_path_in_project(value, false, false) {
+                if !self.validate_path_in_project(value, false, false, false) {
                     return false;
                 }
                 let cwd = self
@@ -10716,9 +10852,9 @@ impl FormValidationHost for MatcherFormHost<'_> {
                     .iter()
                     .all(|rp| !targets_repo_data(rp, self.eff_ctx))
             }
-            ArgKind::GitPathInRepo => self.validate_path_in_project(value, true, false),
+            ArgKind::GitPathInRepo => self.validate_path_in_project(value, true, false, read_only),
             ArgKind::ExistingWorktreePath => {
-                self.validate_path_in_project(value, true, false)
+                self.validate_path_in_project(value, true, false, read_only)
                     && is_unambiguous_existing_worktree_path(value, self.eff_ctx)
             }
             ArgKind::Int => {
@@ -10742,7 +10878,7 @@ impl FormValidationHost for MatcherFormHost<'_> {
                         .cwd
                         .as_deref()
                         .or(self.eff_ctx.run_root.as_deref()),
-                    self.repo_top_for_cwd(),
+                    self.repo_top_for_cwd(read_only),
                 ) {
                     if path_climbs_above_root(eff_cwd, value, &repo_top, self.eff_ctx) {
                         return false;
@@ -10807,7 +10943,7 @@ impl FormValidationHost for MatcherFormHost<'_> {
             ArgKind::PathOrStdio => {
                 value == "-"
                     || value == "/dev/null"
-                    || self.validate_path_in_project(value, false, false)
+                    || self.validate_path_in_project(value, false, false, read_only)
             }
             ArgKind::EmptyText => value.is_empty(),
             ArgKind::RevColonPath => value.split_once(':').is_some_and(|(rev, path)| {
@@ -10818,7 +10954,7 @@ impl FormValidationHost for MatcherFormHost<'_> {
                         b.is_ascii_alphanumeric()
                             || matches!(b, b'_' | b'/' | b'-' | b'.' | b'~' | b'^' | b'@')
                     })
-                    && self.validate_path_in_project(path, true, false)
+                    && self.validate_path_in_project(path, true, false, read_only)
             }),
             ArgKind::LoopbackUrlRunPort => super::command_map::loopback_http_port(value)
                 .is_some_and(|port| self.eff_ctx.run_ports.contains(&port)),
@@ -10828,7 +10964,13 @@ impl FormValidationHost for MatcherFormHost<'_> {
         }
     }
 
-    fn check_guard(&self, guard: FormGuard, argv: &[String], positionals: &[&str]) -> bool {
+    fn check_guard(
+        &self,
+        guard: FormGuard,
+        argv: &[String],
+        positionals: &[&str],
+        read_only: bool,
+    ) -> bool {
         match guard {
             FormGuard::RequiresSameRepo => {
                 let Some(run_root) = self.eff_ctx.run_root.as_deref() else {
@@ -10841,7 +10983,12 @@ impl FormValidationHost for MatcherFormHost<'_> {
                 let eff_dir = self.eff_ctx.cwd.as_deref().unwrap_or(run_root);
                 let eff_repo = resolve_git_repo_for_dir(eff_dir, self.eff_ctx);
                 match (&run_repo, &eff_repo) {
-                    (Some(rr), Some(er)) => rr.git_dir == er.git_dir,
+                    (Some(rr), Some(er)) => {
+                        rr.git_dir == er.git_dir
+                            || (read_only
+                                && read_root_for_dir(eff_dir, self.eff_ctx).is_some()
+                                && rr.common_dir == er.common_dir)
+                    }
                     (None, None) => true,
                     _ => false,
                 }
@@ -11156,6 +11303,7 @@ fn classify_bash_segment(
             || !pg.inline_scripts.is_empty()
             || pg.git_dir_outside
             || pg.explicit_dir_outside
+            || (pg.explicit_dir_in_read_root && !is_git_readonly_subcommand(argv))
     });
     let opt_inject = !is_confirmed_project_command
         && args_may_inject_option(
@@ -11691,18 +11839,6 @@ fn classify_bash_segment(
 
         // Outside git repository / work-tree detection via `-C`, `--work-tree`, `--git-dir`,
         // `GIT_DIR`/`GIT_WORK_TREE`/`GIT_COMMON_DIR`/`GIT_INDEX_FILE`, or current `cwd`.
-        let git_cwd_outside = eff_ctx.cwd.as_deref().is_some_and(|c| {
-            let cwd_res = ResolvedPath {
-                path: normalize_path(c),
-                raw_joined: c.to_path_buf(),
-                unplaceable: false,
-                expanded_raw: c.to_string_lossy().into_owned(),
-            };
-            matches!(
-                infer_path_scope(&cwd_res, eff_ctx),
-                Some("outside") | Some("project")
-            )
-        });
         let git_env_dir_outside = stripped.env_assignments.iter().any(|(k, v)| {
             matches!(
                 k.as_str(),
@@ -11714,7 +11850,31 @@ fn classify_bash_segment(
                         || matches!(infer_path_scope(r, ctx), Some("outside") | Some("project"))
                 })
         });
-        if (pg.git_dir_outside || pg.explicit_dir_outside || git_cwd_outside || git_env_dir_outside)
+        let git_cwd_outside = eff_ctx.cwd.as_deref().is_some_and(|c| {
+            let cwd_res = ResolvedPath {
+                path: normalize_path(c),
+                raw_joined: c.to_path_buf(),
+                unplaceable: false,
+                expanded_raw: c.to_string_lossy().into_owned(),
+            };
+            let allowed_read_root_chdir = pg.explicit_dir_in_read_root
+                && !pg.git_dir_outside
+                && !pg.explicit_dir_outside
+                && !git_env_dir_outside
+                && is_git_readonly_subcommand(argv)
+                && is_in_read_root(&cwd_res, eff_ctx);
+            !allowed_read_root_chdir
+                && matches!(
+                    infer_path_scope(&cwd_res, eff_ctx),
+                    Some("outside") | Some("project")
+                )
+        });
+        let git_read_root_write = pg.explicit_dir_in_read_root && !is_git_readonly_subcommand(argv);
+        if (pg.git_dir_outside
+            || pg.explicit_dir_outside
+            || git_read_root_write
+            || git_cwd_outside
+            || git_env_dir_outside)
             && argv.len() >= 2
         {
             let target_action_id = if is_git_readonly_subcommand(argv) {
@@ -12397,6 +12557,19 @@ fn classify_bash_segment(
         }
         if hits_repo_data && worst_scope != Some("outside") {
             if let Some(act) = matrix.action_by_id("fs.delete.repo_data") {
+                consider(build_classification(
+                    matrix,
+                    act,
+                    resolver,
+                    MatchedBy::Rule,
+                    0,
+                    1,
+                    stripped.elevated,
+                    stripped.opaque,
+                ));
+            }
+        } else if worst_scope == Some("outside") {
+            if let Some(act) = matrix.action_by_id("fs.delete.outside") {
                 consider(build_classification(
                     matrix,
                     act,
@@ -14162,7 +14335,11 @@ fn git_diff_is_effective_no_index(argv: &[String], ctx: &MatchContext) -> bool {
         return false;
     }
     let cwd = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
-    let repo_root = ctx.run_root.as_deref().or(ctx.project_root.as_deref());
+    let read_root_cwd = cwd.and_then(|c| read_root_for_dir(c, ctx));
+    let repo_root = read_root_cwd
+        .as_deref()
+        .or(ctx.run_root.as_deref())
+        .or(ctx.project_root.as_deref());
     for op in &ops {
         if let (Some(c), Some(rr)) = (cwd, repo_root) {
             if path_climbs_above_root(c, op, rr, ctx) {
@@ -14170,7 +14347,9 @@ fn git_diff_is_effective_no_index(argv: &[String], ctx: &MatchContext) -> bool {
             }
         }
         for r in resolve_logical_paths_ctx(op, cwd, ctx) {
-            if r.unplaceable || infer_path_scope(&r, ctx) != Some("run") {
+            let in_allowed = infer_path_scope(&r, ctx) == Some("run")
+                || (read_root_cwd.is_some() && is_in_read_root(&r, ctx));
+            if r.unplaceable || !in_allowed {
                 return true;
             }
         }

@@ -373,9 +373,24 @@ pub fn revisions(wf: &WorkflowRow, base: Option<&str>) -> Vec<String> {
     out
 }
 
+/// True when `path` has the layout of a run's own evidence folder (`…/runs/<id>/evidence`).
+fn is_evidence_dir(path: &Path) -> bool {
+    path.file_name() == Some(std::ffi::OsStr::new("evidence"))
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|id| id.to_str())
+            .is_some_and(plain)
+        && path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            == Some(std::ffi::OsStr::new("runs"))
+}
+
 /// What a turn is told about the run's records (`None` without a folder).
 pub fn note(policy: &tamma_providers::approvals::ReadPolicy) -> Option<String> {
-    let dir = policy.read_roots.first()?;
+    let dir = policy.read_roots.iter().find(|p| is_evidence_dir(p))?;
     Some(format!(
         "Tamma's own records for this run are in {} (read only): the test and lint output Tamma ran itself, the coding and debug reports, and the done checks' evidence. Read them with your file-read or search tool, or with cat, ls, head, tail or grep (in a shell command, put the path in single quotes). They are what Tamma measured, not what a step reported. To read the run's commits, give git diff, git show and git log --no-ext-diff --no-textconv and full commit ids (git log takes one range, base..head), with any paths after --.",
         dir.display()
@@ -440,6 +455,17 @@ impl Workflows {
             .as_ref()
             .and_then(|ws| crate::engine::existing_checkout(ws, &wf).ok().flatten());
         revisions(&wf, record.as_ref().map(|r| r.resolved_base_oid.as_str()))
+    }
+
+    /// The canonical path of the project's original checkout for a workflow's active worktree,
+    /// or `None` when the run is not in a managed worktree or fails closed.
+    pub fn run_original_checkout(&self, workflow_id: &str) -> Option<PathBuf> {
+        let wf = self
+            .read(|c| crate::engine::load_workflow(c, workflow_id))
+            .ok()?;
+        let ws = self.cfg.ports.workspace.as_ref()?;
+        let record = crate::engine::existing_checkout(ws, &wf).ok().flatten()?;
+        self.original_checkout_for(ws, &record)
     }
 
     /// Keeps one output Tamma measured during a Tamma AI step (`live/<name>.txt`) for the
@@ -651,5 +677,24 @@ mod tests {
         ] {
             assert!(kept.contains_key(key), "{key}");
         }
+    }
+
+    #[test]
+    fn evidence_note_selects_only_evidence_folder_not_original_checkout() {
+        let orig = PathBuf::from("/home/dev/project");
+        let only_orig = tamma_providers::approvals::ReadPolicy {
+            read_roots: vec![orig.clone()],
+            ..Default::default()
+        };
+        assert!(note(&only_orig).is_none());
+
+        let ev = PathBuf::from("/home/dev/.tamma/workflows/runs/wf-1/evidence");
+        let both = tamma_providers::approvals::ReadPolicy {
+            read_roots: vec![orig, ev.clone()],
+            ..Default::default()
+        };
+        let text = note(&both).expect("evidence note");
+        assert!(text.contains(&ev.display().to_string()));
+        assert!(!text.contains("/home/dev/project"));
     }
 }

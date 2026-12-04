@@ -257,16 +257,27 @@ Return a JSON object with:
 - "issues": array of every unaddressed issue or comment (empty array [] only when there are none), each with {"id": string, "severity": "blocking" | "major" | "minor", "description": string}."#,
             );
         }
-        // The run's own records and its commits, from the run as stored now (not the row this
-        // executor started with): what the step may read besides the worktree.
-        let (evidence, revisions) = match (self.workflows.upgrade(), self.workflow.as_ref()) {
-            (Some(w), Some(wf)) => (
-                w.run_evidence(&wf.workflow_id),
-                w.run_revisions(&wf.workflow_id),
-            ),
-            _ => (None, Vec::new()),
-        };
-        let access = read_access(evidence, revisions, delivery.change.as_ref());
+        // The run's own records, its commits, and (when running in a managed worktree) the
+        // project's original checkout, from the run as stored now (not the row this executor
+        // started with): what the step may read besides the worktree.
+        let in_worktree = self.worktree.get().is_some();
+        let (evidence, original_checkout, revisions) =
+            match (self.workflows.upgrade(), self.workflow.as_ref()) {
+                (Some(w), Some(wf)) => (
+                    w.run_evidence(&wf.workflow_id),
+                    in_worktree
+                        .then(|| w.run_original_checkout(&wf.workflow_id))
+                        .flatten(),
+                    w.run_revisions(&wf.workflow_id),
+                ),
+                _ => (None, None, Vec::new()),
+            };
+        let access = read_access(
+            evidence,
+            original_checkout,
+            revisions,
+            delivery.change.as_ref(),
+        );
         if let Some(note) = tamma_workflows::evidence::note(&access) {
             input.push_str("\n\n");
             input.push_str(&note);
@@ -1448,10 +1459,12 @@ fn within_bounds(
         && !policy.floor_holds(scope, request)
 }
 
-/// What a Tamma AI step may read besides its worktree: the run's evidence folder and the
-/// run's commits, with the change's base and head.
+/// What a Tamma AI step may read besides its worktree: the run's evidence folder, the
+/// project's original checkout (when running in a worktree), and the run's commits, with the
+/// change's base and head.
 fn read_access(
     evidence: Option<std::path::PathBuf>,
+    original_checkout: Option<std::path::PathBuf>,
     mut revisions: Vec<String>,
     change: Option<&Value>,
 ) -> tamma_providers::approvals::ReadPolicy {
@@ -1462,8 +1475,14 @@ fn read_access(
             }
         }
     }
+    let mut read_roots: Vec<std::path::PathBuf> = evidence.into_iter().collect();
+    if let Some(orig) = original_checkout {
+        if !read_roots.contains(&orig) {
+            read_roots.push(orig);
+        }
+    }
     tamma_providers::approvals::ReadPolicy {
-        read_roots: evidence.into_iter().collect(),
+        read_roots,
         revisions,
         ..Default::default()
     }
@@ -1529,7 +1548,7 @@ mod tests {
         );
         let g = "--no-ext-diff --no-textconv";
         let change = serde_json::json!({"base_oid": b, "head": h});
-        let policy = super::read_access(Some(evidence.clone()), Vec::new(), Some(&change));
+        let policy = super::read_access(Some(evidence.clone()), None, Vec::new(), Some(&change));
         let req = |tool: &str, input: Value| ApprovalRequest {
             request_id: "r".into(),
             tool_name: tool.into(),
@@ -1601,7 +1620,7 @@ mod tests {
         assert!(!policy.refused(Some(above), &search));
         assert!(!super::within_bounds(&policy, Some(above), &search));
         // Without a run there is nothing to read beyond the worktree.
-        let bare = super::read_access(None, Vec::new(), None);
+        let bare = super::read_access(None, None, Vec::new(), None);
         assert!(!super::within_bounds(
             &bare,
             Some(&wt),

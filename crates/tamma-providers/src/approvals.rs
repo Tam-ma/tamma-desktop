@@ -73,8 +73,9 @@ pub struct ReadPolicy {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sandbox_verified: bool,
     /// Folders the turn may read but never write, besides its root: the run's own evidence
-    /// folder under Tamma's data home (the checks Tamma ran, the run's reports). A folder that
-    /// holds the turn's root is ignored.
+    /// folder under Tamma's data home (the checks Tamma ran, the run's reports) and, for a
+    /// worktree run, the project's original checkout. A folder that holds or sits inside the
+    /// turn's root is ignored.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_roots: Vec<PathBuf>,
     /// Commits `git diff`, `git log` and `git show` may name besides `HEAD`: the run's base
@@ -155,11 +156,16 @@ impl ReadPolicy {
         let tool_kind = ToolKind::classify(&req.tool_name);
         let operation = classify_tool_operation(tool_kind, req);
 
+        let readable_roots = canonical_root
+            .as_ref()
+            .map(|r| self.readable_roots(r))
+            .unwrap_or_default();
         let match_ctx = match (&canonical_root, &validated_cwd) {
             (Some(r), Some(cwd)) => MatchContext::for_run(r).with_cwd(cwd),
             (Some(r), None) => MatchContext::for_run(r),
             _ => MatchContext::default(),
         }
+        .with_read_roots(readable_roots)
         .with_test_commands(self.commands.clone())
         .with_sandbox_verified(self.sandbox_verified);
 
@@ -177,23 +183,9 @@ impl ReadPolicy {
                     }
                     _ => raw_path.to_owned(),
                 };
-                // A read inside one of the run's read roots is the run's own (like its scratch
-                // folder); anything else keeps the project and outside levels.
-                let read_root = canonical_root.as_ref().and_then(|r| {
-                    self.readable_roots(r)
-                        .into_iter()
-                        .find(|rr| Path::new(&resolved_arg).starts_with(rr))
-                });
-                let cls = match read_root {
-                    Some(rr) => classify_call(
-                        matrix,
-                        &match_ctx.clone().with_scratch_root(rr),
-                        &ToolCall::Read { path: resolved_arg },
-                    ),
-                    None => {
-                        classify_call(matrix, &match_ctx, &ToolCall::Read { path: resolved_arg })
-                    }
-                };
+                // A read inside one of the run's read roots is classified like a read inside
+                // the run folder; secrets and symlink escapes still raise in the v2 matcher.
+                let cls = classify_call(matrix, &match_ctx, &ToolCall::Read { path: resolved_arg });
                 let mut abs = AbstractContext::from_classification(&cls);
                 // Outside-project reads (90) and toolchain reads (20) are governed by their
                 // own v2 levels (Decision 13 & v2-3), while missing root still fails closed.
@@ -216,16 +208,7 @@ impl ReadPolicy {
                     .and_then(|cwd| tamma_core::paths::canonicalize(cwd.join(from)).ok())
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let read_root = canonical_root.as_ref().and_then(|r| {
-                    self.readable_roots(r)
-                        .into_iter()
-                        .find(|rr| Path::new(&dir).starts_with(rr))
-                });
-                let ctx = match read_root {
-                    Some(rr) => match_ctx.clone().with_scratch_root(rr),
-                    None => match_ctx.clone(),
-                };
-                let cls = classify_call(matrix, &ctx, &ToolCall::Read { path: dir });
+                let cls = classify_call(matrix, &match_ctx, &ToolCall::Read { path: dir });
                 (
                     ActionEntry::known(&cls.action_id, &cls.about, cls.level),
                     AbstractContext::from_classification(&cls),
@@ -657,13 +640,20 @@ impl ReadPolicy {
             .and_then(|d| tamma_core::paths::canonicalize(d).ok())
     }
 
-    /// Where a shell request runs: the run folder, its scratch folder, the confirmed commands
-    /// and, when the command names a loopback address, the ports the run's own processes
-    /// listen on (B8).
-    fn shell_context(&self, root: &Path, cwd: &Path, command: &str) -> MatchContext {
+    /// Where a shell request runs: the run folder, its scratch folder, its read roots, the
+    /// confirmed commands and, when the command names a loopback address, the ports the run's own
+    /// processes listen on (B8).
+    fn shell_context(
+        &self,
+        root: &Path,
+        cwd: &Path,
+        command: &str,
+        roots: &[PathBuf],
+    ) -> MatchContext {
         let scratch = self.scratch();
         let mut ctx = MatchContext::for_run(root)
             .with_cwd(cwd)
+            .with_read_roots(roots.iter().cloned())
             .with_test_commands(self.confirmed_commands(root))
             .with_sandbox_verified(self.sandbox_verified);
         if let Some(s) = &scratch {
@@ -814,8 +804,8 @@ impl ReadPolicy {
         command: &str,
         posix: bool,
     ) -> (Classification, bool) {
-        let ctx = self.shell_context(root, cwd, command);
         let roots = self.readable_roots(root);
+        let ctx = self.shell_context(root, cwd, command, &roots);
         let cls = self.classify_shell(&ctx, command);
         let out = ambiguous_backslash(command) || self.git_out_of_scope(root, cwd, command, &roots);
         if out {
@@ -838,6 +828,7 @@ impl ReadPolicy {
                 id: "fs.read".into(),
             },
         );
+        let git_dirs = git_target_dirs(root, cwd, command, &roots);
         let mut index_secret = None;
         let mut lowerable = |p: &tamma_decide::matrix::PartDecision| {
             if p.level <= read.level {
@@ -854,7 +845,9 @@ impl ReadPolicy {
             let git_read = p.command == "git"
                 && matches!(p.subcommand.as_deref(), Some("diff" | "log" | "show"))
                 && !*index_secret.get_or_insert_with(|| {
-                    tamma_decide::matrix::git_index_may_hold_secrets(cwd, &ctx)
+                    git_dirs
+                        .iter()
+                        .any(|d| tamma_decide::matrix::git_index_may_hold_secrets(d, &ctx))
                 });
             placed && (outside_read || git_read)
         };
@@ -884,6 +877,9 @@ impl ReadPolicy {
     /// diff or text conversion program it does not turn off with `--no-ext-diff
     /// --no-textconv`. A `git diff`, `log` or `show` naming a commit other than `HEAD` needs
     /// #315's check: the run's own commits as full ids, with both flags.
+    ///
+    /// `-C <dir>` is allowed when `<dir>` resolves cleanly inside `root` or (for read-only
+    /// subcommands of the same repository) inside one of `roots`.
     fn git_out_of_scope(&self, root: &Path, cwd: &Path, command: &str, roots: &[PathBuf]) -> bool {
         let Some(argvs) = shell_part_argvs(command) else {
             return false;
@@ -897,22 +893,41 @@ impl ReadPolicy {
             else {
                 return false;
             };
-            let programs = extra.git_programs(cwd);
-            if programs.other {
-                return true;
-            }
-            // A global option other than turning the pager or locks off (`-c`, `-C`,
-            // `--git-dir`, `--exec-path`, ...) changes what git reads or runs: out of scope.
+            // Global options other than turning the pager/locks off or `-C <scoped_dir>`
+            // (`-c`, `--git-dir`, `--exec-path`, ...) change what git reads or runs: out of scope.
+            let mut eff_cwd = cwd.to_path_buf();
+            let mut eff_root: &Path = root;
+            let mut in_read_root = false;
             let mut rest = words[at + 1..].iter().copied();
             let sub = loop {
                 match rest.next() {
                     Some("--no-pager" | "-P" | "--no-optional-locks" | "--literal-pathspecs") => {}
+                    Some("-C") => {
+                        let Some(dir) = rest.next() else {
+                            return true;
+                        };
+                        let Some((next_cwd, next_root, is_rr)) =
+                            git_chdir_target(root, roots, &eff_cwd, dir)
+                        else {
+                            return true;
+                        };
+                        eff_cwd = next_cwd;
+                        eff_root = next_root;
+                        in_read_root = is_rr;
+                    }
                     Some(w) if w.starts_with('-') => return true,
                     Some(w) => break w,
                     None => return false,
                 }
             };
+            let programs = extra.git_programs(&eff_cwd);
+            if programs.other {
+                return true;
+            }
             let args: Vec<&str> = rest.collect();
+            if in_read_root && (!GIT_READS.contains(&sub) || !same_git_common_dir(root, &eff_cwd)) {
+                return true;
+            }
             if programs.config_program && !GIT_READS.contains(&sub) {
                 return true;
             }
@@ -935,8 +950,8 @@ impl ReadPolicy {
                 return true;
             }
             matches!(sub, "diff" | "log" | "show")
-                && names_revision(&args, cwd)
-                && !extra.git_read(sub, &args, root, cwd)
+                && names_revision(&args, &eff_cwd)
+                && !extra.git_read(sub, &args, eff_root, &eff_cwd)
         })
     }
 
@@ -985,24 +1000,44 @@ impl ReadPolicy {
         Some(review)
     }
 
-    /// The read roots a turn may use: real folders with no link anywhere in their path, that
-    /// do not hold the turn's root, and that hold only plain files (each with one name) and
-    /// folders. A root with anything else in it (a link, a second name for some other file,
-    /// a device) is left out whole, so nothing reached through it is read.
+    /// The read roots a turn may use: real canonical folders with no link anywhere in their
+    /// path, that neither hold nor sit inside the turn's root and do not hold the state root.
+    ///
+    /// A read root inside Tamma's own state root (such as the run's evidence folder) must also
+    /// pass [`clean_tree`] (plain single-name files and folders only, no links), so nothing
+    /// planted there can reach the rest of Tamma's state. A read root outside the state root
+    /// (such as the project's original checkout for a worktree run) is a real repository whose
+    /// individual reads and recursive walks enforce symlinks, secrets and the state-root floor.
     ///
     /// Each root comes back in the canonical spelling every other path here is compared in.
     /// On Windows a root may be given in the `\\?\C:\…` form `std::fs::canonicalize` returns;
     /// it is the same folder as `C:\…`, so both spellings are kept as that one folder. Any
     /// other difference from the canonical path (a link, `..`, a short name) drops the root.
     fn readable_roots(&self, root: &Path) -> Vec<PathBuf> {
+        let state = tamma_decide::env_floor::state_root()
+            .filter(|s| s.is_absolute())
+            .map(|s| {
+                tamma_core::paths::canonicalize(&s)
+                    .unwrap_or_else(|_| tamma_core::paths::simplified(&s).to_path_buf())
+            });
         self.read_roots
             .iter()
             .filter(|r| r.is_absolute())
             .filter_map(|r| {
                 let real = tamma_core::paths::canonicalize(r).ok()?;
-                (real == tamma_core::paths::simplified(r)).then_some(real)
+                (real == tamma_core::paths::simplified(r) && real.is_dir()).then_some(real)
             })
-            .filter(|r| clean_tree(r) && !root.starts_with(r))
+            .filter(|r| {
+                if root.starts_with(r) || r.starts_with(root) {
+                    return false;
+                }
+                match &state {
+                    Some(s) if s.starts_with(r) => false,
+                    Some(s) if r.starts_with(s) => clean_tree(r),
+                    None => clean_tree(r),
+                    Some(_) => true,
+                }
+            })
             .collect()
     }
 
@@ -2312,6 +2347,85 @@ fn scoped_path(root: &Path, cwd: &Path, arg: &str) -> Option<std::path::PathBuf>
         .filter(|path| path.starts_with(root))
 }
 
+/// Resolves a `git -C <dir>` target inside `root` or one of `roots` (canonical existing dir).
+/// Returns `(resolved_dir, target_root, in_read_root)`.
+fn git_chdir_target<'a>(
+    root: &'a Path,
+    roots: &'a [PathBuf],
+    cwd: &Path,
+    arg: &str,
+) -> Option<(PathBuf, &'a Path, bool)> {
+    if let Some(p) = scoped_path(root, cwd, arg).filter(|p| p.is_dir()) {
+        return Some((p, root, false));
+    }
+    for r in roots {
+        if let Some(p) = scoped_path(r, cwd, arg).filter(|p| p.is_dir()) {
+            return Some((p, r.as_path(), true));
+        }
+    }
+    None
+}
+
+/// Canonical git common dir for `dir`, or `None` when `dir` is not inside a git repository.
+fn git_common_dir(dir: &Path) -> Option<PathBuf> {
+    let (_, stdout) = git_output(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        &[0],
+    )?;
+    let raw = String::from_utf8_lossy(&stdout).trim().to_owned();
+    if raw.is_empty() {
+        return None;
+    }
+    tamma_core::paths::canonicalize(raw).ok()
+}
+
+/// True when `a` and `b` belong to the same git repository (share their canonical common dir).
+fn same_git_common_dir(a: &Path, b: &Path) -> bool {
+    match (git_common_dir(a), git_common_dir(b)) {
+        (Some(ca), Some(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Every directory a git subcommand in `command` inspects (always includes `cwd`, plus any
+/// `-C <dir>` target inside `root` or `roots`).
+fn git_target_dirs(root: &Path, cwd: &Path, command: &str, roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs = vec![cwd.to_path_buf()];
+    let Some(argvs) = shell_part_argvs(command) else {
+        return dirs;
+    };
+    for argv in &argvs {
+        let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let Some(at) = words
+            .iter()
+            .position(|w| *w == "git" || w.ends_with("/git"))
+        else {
+            continue;
+        };
+        let mut eff_cwd = cwd.to_path_buf();
+        let mut rest = words[at + 1..].iter().copied();
+        while let Some(w) = rest.next() {
+            match w {
+                "--no-pager" | "-P" | "--no-optional-locks" | "--literal-pathspecs" => {}
+                "-C" => {
+                    let Some(dir) = rest.next() else { break };
+                    let Some((next_cwd, _, _)) = git_chdir_target(root, roots, &eff_cwd, dir)
+                    else {
+                        break;
+                    };
+                    eff_cwd = next_cwd;
+                }
+                _ => break,
+            }
+        }
+        if !dirs.contains(&eff_cwd) {
+            dirs.push(eff_cwd);
+        }
+    }
+    dirs
+}
+
 fn read_command(words: &[&str], root: &Path, cwd: &Path, extra: &Readable<'_>) -> bool {
     let Some((&program, args)) = words.split_first() else {
         return false;
@@ -2363,34 +2477,71 @@ fn read_command(words: &[&str], root: &Path, cwd: &Path, extra: &Readable<'_>) -
             }
             (paths, &[])
         }
-        "git" => match args {
-            // Everyday reads of the worktree, as before: no revision but `HEAD`, paths inside
-            // the root. They run only while git here starts no external diff or text
-            // conversion program.
-            [sub @ ("show" | "log" | "diff"), rest @ ..] if plain_git(sub, rest, root, cwd) => {
-                let programs = extra.git_programs(cwd);
-                return !programs.other && (diff_programs_off(rest) || !programs.diff);
+        "git" => {
+            let mut eff_cwd = cwd.to_path_buf();
+            let mut eff_root: &Path = root;
+            let mut in_read_root = false;
+            let mut idx = 0;
+            while idx < args.len() {
+                match args[idx] {
+                    "--no-pager" | "-P" | "--no-optional-locks" | "--literal-pathspecs" => {
+                        idx += 1;
+                    }
+                    "-C" => {
+                        let Some(dir) = args.get(idx + 1).copied() else {
+                            return false;
+                        };
+                        let Some((next_cwd, next_root, is_rr)) =
+                            git_chdir_target(root, extra.roots, &eff_cwd, dir)
+                        else {
+                            return false;
+                        };
+                        eff_cwd = next_cwd;
+                        eff_root = next_root;
+                        in_read_root = is_rr;
+                        idx += 2;
+                    }
+                    w if w.starts_with('-') => return false,
+                    _ => break,
+                }
             }
-            // The run's own commits: a reviewer reads the change against its base.
-            [sub @ ("show" | "log" | "diff"), rest @ ..] => {
-                return extra.git_read(sub, rest, root, cwd);
+            if in_read_root && !same_git_common_dir(root, &eff_cwd) {
+                return false;
             }
-            ["status", ..] if extra.git_programs(cwd).other => return false,
-            ["status", rest @ ..] => (
-                rest,
-                &[
-                    "--short",
-                    "--stat",
-                    "--oneline",
-                    "--name-only",
-                    "--porcelain",
-                    "--cached",
-                    "--staged",
-                    "--",
-                ],
-            ),
-            _ => return false,
-        },
+            match &args[idx..] {
+                // Everyday reads of the worktree (or its original checkout), as before: no
+                // revision but `HEAD`, paths inside the target root. They run only while git
+                // here starts no external diff or text conversion program.
+                [sub @ ("show" | "log" | "diff"), rest @ ..]
+                    if plain_git(sub, rest, eff_root, &eff_cwd) =>
+                {
+                    let programs = extra.git_programs(&eff_cwd);
+                    return !programs.other && (diff_programs_off(rest) || !programs.diff);
+                }
+                // The run's own commits: a reviewer reads the change against its base.
+                [sub @ ("show" | "log" | "diff"), rest @ ..] => {
+                    return extra.git_read(sub, rest, eff_root, &eff_cwd);
+                }
+                ["status", ..] if extra.git_programs(&eff_cwd).other => return false,
+                ["status", rest @ ..] => {
+                    let status_flags = [
+                        "--short",
+                        "--stat",
+                        "--oneline",
+                        "--name-only",
+                        "--porcelain",
+                        "--cached",
+                        "--staged",
+                        "--",
+                    ];
+                    return rest.iter().all(|a| {
+                        status_flags.contains(a)
+                            || (!a.starts_with('-') && contained(eff_root, &eff_cwd, a))
+                    });
+                }
+                _ => return false,
+            }
+        }
         _ => return false,
     };
     args.iter()
@@ -4497,5 +4648,241 @@ mod review_pr320_round4 {
         let src = repo.root.join("src/a.rs");
         assert!(policy.session_grant_applies(root, &read(&src.to_string_lossy())));
         assert!(policy.session_grant_applies(root, &bash("ls")));
+    }
+
+    #[test]
+    fn original_checkout_read_root_allows_reads_and_blocks_writes_exec_secrets_and_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let orig = base.join("orig-checkout");
+        let wt = base.join("wt");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(orig.join("src")).unwrap();
+        std::fs::create_dir_all(orig.join("node_modules/.bin")).unwrap();
+        std::fs::create_dir_all(orig.join("bin")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        std::fs::write(orig.join("src/a.rs"), "// TODO\nfn main() {}\n").unwrap();
+        std::fs::write(orig.join("src/app.js"), "console.log('hi');\n").unwrap();
+        std::fs::write(orig.join("script.sh"), "#!/bin/sh\necho hi\n").unwrap();
+        std::fs::write(orig.join("script.py"), "print('hi')\n").unwrap();
+        std::fs::write(orig.join("node_modules/.bin/tsc"), "#!/bin/sh\necho tsc\n").unwrap();
+        std::fs::write(orig.join("bin/tool"), "#!/bin/sh\necho tool\n").unwrap();
+        std::fs::write(orig.join(".env.example"), "API_KEY=example\n").unwrap();
+        std::fs::write(outside.join("secret.txt"), "nope\n").unwrap();
+
+        git(&orig, &["init", "-q", "-b", "main"]);
+        git(&orig, &["add", "-A"]);
+        git(&orig, &["commit", "-qm", "base"]);
+        git(
+            &orig,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "tamma/test-orig",
+                wt.to_str().unwrap(),
+            ],
+        );
+
+        // Local untracked secret in original checkout.
+        std::fs::write(orig.join(".env"), "SECRET=topsecret\n").unwrap();
+        std::fs::write(orig.join(".env.local"), "TOKEN=abc\n").unwrap();
+
+        // An internal symlink inside orig (like node_modules/.bin -> ../pkg/cli.js) does NOT
+        // disqualify orig as a read root, while an escaping symlink never widens access.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                orig.join("src/app.js"),
+                orig.join("node_modules/.bin/internal-link"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&outside, orig.join("escape-outside")).unwrap();
+            std::os::unix::fs::symlink(Path::new("/etc"), orig.join("escape-etc")).unwrap();
+            if let Some(home) = crate::env_access::home() {
+                std::os::unix::fs::symlink(home, orig.join("escape-home")).unwrap();
+            }
+        }
+
+        let policy_at = |dial: u8, edits: bool, sandbox_verified: bool| ReadPolicy {
+            dial,
+            worktree_edits: edits,
+            sandbox_verified,
+            read_roots: vec![orig.clone()],
+            ..Default::default()
+        };
+
+        let orig_s = orig.to_string_lossy();
+        let read_req = |p: &Path| req("Read", json!({ "file_path": p.to_string_lossy() }));
+        let write_req = |p: &Path| {
+            req(
+                "Write",
+                json!({ "file_path": p.to_string_lossy(), "content": "x" }),
+            )
+        };
+        let edit_req = |p: &Path| {
+            req(
+                "Edit",
+                json!({ "file_path": p.to_string_lossy(), "old_string": "a", "new_string": "b" }),
+            )
+        };
+
+        // 1. Reads in original checkout are allowed at the read level (dial 1) and dial 75.
+        for dial in [1, 75] {
+            let p = policy_at(dial, false, false);
+            for r in [
+                read_req(&orig.join("src/a.rs")),
+                read_req(&orig.join(".env.example")),
+                req(
+                    "Grep",
+                    json!({ "pattern": "TODO", "path": orig.join("src").to_string_lossy() }),
+                ),
+                req(
+                    "Glob",
+                    json!({ "pattern": "*.rs", "path": orig.join("src").to_string_lossy() }),
+                ),
+                bash(&format!("cat '{orig_s}/src/a.rs'")),
+                bash(&format!("rg TODO '{orig_s}/src'")),
+                bash(&format!("ls '{orig_s}'")),
+                bash(&format!("ls -la '{orig_s}/src'")),
+                bash(&format!("git -C '{orig_s}' log --oneline -n 5")),
+                bash(&format!("git -C '{orig_s}' show --stat HEAD")),
+                bash(&format!("git -C '{orig_s}' show HEAD")),
+                bash(&format!("git -C '{orig_s}' diff")),
+                bash(&format!("git -C '{orig_s}' diff --stat")),
+                bash(&format!("git -C '{orig_s}' status")),
+            ] {
+                assert!(
+                    p.allows(Some(&wt), &r),
+                    "expected read allowed at dial {dial}: {:?}",
+                    r.input
+                );
+            }
+        }
+
+        // 2. Writes in original checkout stay outside-the-run-folder writes and ask even at 100.
+        let p_write_100 = policy_at(100, true, true);
+        for r in [
+            write_req(&orig.join("src/a.rs")),
+            edit_req(&orig.join("src/a.rs")),
+            req(
+                "apply_patch",
+                json!({ "changes": [{ "path": orig.join("src/a.rs").to_string_lossy() }] }),
+            ),
+            bash(&format!("echo x > '{orig_s}/src/a.rs'")),
+            bash(&format!("cp src/a.rs '{orig_s}/src/a.rs'")),
+            bash(&format!("rm '{orig_s}/src/a.rs'")),
+            bash(&format!("git -C '{orig_s}' checkout -- src/a.rs")),
+            bash(&format!("git -C '{orig_s}' commit --allow-empty -m x")),
+            bash(&format!("git -C '{orig_s}' diff --output='{orig_s}/x'")),
+        ] {
+            assert!(
+                !p_write_100.allows(Some(&wt), &r),
+                "write in orig must ask even at 100: {:?}",
+                r.input
+            );
+            assert!(
+                !p_write_100.in_scope(Some(&wt), &r),
+                "write in orig must be out of scope: {:?}",
+                r.input
+            );
+        }
+
+        // 3. Running programs from original checkout stays outside execution and asks at dial 75
+        //    (even with sandbox_verified = true).
+        for sandbox in [false, true] {
+            let p = policy_at(75, true, sandbox);
+            for cmd in [
+                format!("'{orig_s}/script.sh'"),
+                format!("'{orig_s}/node_modules/.bin/tsc'"),
+                format!("'{orig_s}/bin/tool'"),
+                format!("sh '{orig_s}/script.sh'"),
+                format!("node '{orig_s}/src/app.js'"),
+                format!("python3 '{orig_s}/script.py'"),
+            ] {
+                let r = bash(&cmd);
+                assert!(
+                    !p.allows(Some(&wt), &r),
+                    "exec in orig must ask (sandbox={sandbox}): {cmd}"
+                );
+                assert!(
+                    !p.in_scope(Some(&wt), &r),
+                    "exec in orig must be out of scope: {cmd}"
+                );
+            }
+        }
+
+        // 4. `.env` and `.env.local` in original checkout stay secret reads (101) and ask at 100.
+        for r in [
+            read_req(&orig.join(".env")),
+            read_req(&orig.join(".env.local")),
+            bash(&format!("cat '{orig_s}/.env'")),
+            bash(&format!("rg SECRET '{orig_s}/.env'")),
+            bash(&format!("git -C '{orig_s}' show HEAD:.env")),
+        ] {
+            let d = p_write_100.classify_decision("p", "r", Some(&wt), &r);
+            assert_eq!(
+                d.action.primary.action_id, "fs.read.secrets",
+                "expected fs.read.secrets for {:?}",
+                r.input
+            );
+            assert!(!p_write_100.allows(Some(&wt), &r));
+            assert!(!p_write_100.session_grant_applies(Some(&wt), &r));
+        }
+
+        // 5. Symlinks from original checkout to outside (`/etc`, `$HOME`, sibling dir) never widen.
+        #[cfg(unix)]
+        {
+            let p75 = policy_at(75, true, false);
+            let mut escapes = vec![
+                read_req(&orig.join("escape-outside/secret.txt")),
+                read_req(&orig.join("escape-etc/hosts")),
+                req(
+                    "Grep",
+                    json!({ "pattern": "nope", "path": orig.join("escape-outside").to_string_lossy() }),
+                ),
+                bash(&format!("cat '{orig_s}/escape-outside/secret.txt'")),
+                bash(&format!("cat '{orig_s}/escape-etc/hosts'")),
+                bash(&format!("ls '{orig_s}/escape-outside'")),
+                bash(&format!("grep -R nope '{orig_s}'")),
+                bash(&format!("git -C '{orig_s}/escape-outside' log")),
+            ];
+            if orig.join("escape-home").exists() {
+                escapes.push(bash(&format!("ls '{orig_s}/escape-home'")));
+            }
+            for r in escapes {
+                assert!(
+                    !p75.allows(Some(&wt), &r),
+                    "symlink escape from orig must ask: {:?}",
+                    r.input
+                );
+            }
+        }
+
+        // 6. Without orig in read_roots (in-place / bare policy), reading orig still asks.
+        let bare = ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            ..Default::default()
+        };
+        assert!(!bare.allows(Some(&wt), &read_req(&orig.join("src/a.rs"))));
+        assert!(!bare.allows(Some(&wt), &bash(&format!("cat '{orig_s}/src/a.rs'"))));
+        assert!(!bare.allows(
+            Some(&wt),
+            &bash(&format!("git -C '{orig_s}' log --oneline"))
+        ));
+
+        // 7. A git config diff.external in orig still requires --no-ext-diff --no-textconv.
+        git(&orig, &["config", "diff.external", "/bin/echo"]);
+        let p75 = policy_at(75, false, false);
+        assert!(!p75.allows(Some(&wt), &bash(&format!("git -C '{orig_s}' diff"))));
+        assert!(p75.allows(
+            Some(&wt),
+            &bash(&format!(
+                "git -C '{orig_s}' diff --no-ext-diff --no-textconv"
+            ))
+        ));
     }
 }
