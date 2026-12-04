@@ -491,3 +491,49 @@ fn empty_output_zero_work_turn_fails_over_immediately_to_next_account() {
     assert_eq!(rig.turns("a"), 1);
     assert_eq!(rig.turns("codex-b"), 1);
 }
+
+#[test]
+fn empty_output_never_replays_unrestricted_tool_using_turn() {
+    let rig = Rig::new();
+    rig.hub
+        .register(spec(json!({
+            "instance_id": "codex-b",
+            "driver": "codex",
+            "models": ["m"],
+        })))
+        .unwrap();
+    rig.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "coding-multi",
+            "scope": {"role": "coder"},
+            "entries": [
+                {"instance_id": "a", "model": "m"},
+                {"instance_id": "codex-b", "model": "m"}
+            ],
+        }})))
+        .unwrap();
+    // An unrestricted coder turn may have edited files via tools without printing text.
+    rig.factory.account("a").next_turn(
+        serde_json::from_value(json!({
+            "output": "",
+            "usage": {"input_tokens": 120, "output_tokens": 0, "reasoning_tokens": 0}
+        }))
+        .unwrap(),
+    );
+    let r = rig
+        .hub
+        .run_turn(spec(json!({
+            "role": "coder",
+            "workflow_id": "wf-no-tool-replay",
+            "input": "Apply the patch.",
+        })))
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["selected"]["instance_id"], "a", "{r}");
+    assert_eq!(rig.turns("a"), 1);
+    assert_eq!(
+        rig.turns("codex-b"),
+        0,
+        "unrestricted tool-capable turn must NEVER be replayed on another account"
+    );
+}

@@ -1015,6 +1015,7 @@ fn ambiguity_assessment_states_threshold_never_asks_and_routes_escalate_to_clari
 #[derive(Debug)]
 struct RecoveryDevBackend {
     start_calls: AtomicUsize,
+    start_keys: Mutex<Vec<String>>,
     next_calls: AtomicUsize,
     respond_answers: Mutex<Vec<Option<String>>>,
 }
@@ -1023,6 +1024,7 @@ impl RecoveryDevBackend {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             start_calls: AtomicUsize::new(0),
+            start_keys: Mutex::new(Vec::new()),
             next_calls: AtomicUsize::new(0),
             respond_answers: Mutex::new(Vec::new()),
         })
@@ -1044,11 +1046,12 @@ impl DevBackend for RecoveryDevBackend {
 
     fn start(
         &self,
-        _run_id: &str,
+        run_id: &str,
         _ctx: &RunContext,
         _spec: &StartSpec,
         _now_ms: i64,
     ) -> Result<DevAdvance> {
+        self.start_keys.lock().unwrap().push(run_id.to_owned());
         let n = self.start_calls.fetch_add(1, Ordering::SeqCst);
         let tok = format!("tok-start-{n}");
         if n == 0 {
@@ -1195,8 +1198,14 @@ fn devrun_unknown_instance_restarts_cleanly_and_forwards_escalation_answer() {
     wf.devrun_drive(&run_id).unwrap();
 
     // After `unknown_instance` on step 1, driver restarted from phase::START (start_calls == 2)
-    // and landed on the `escalation` wait with no deadline (`expires_at_ms: None`).
+    // with a fresh continuation idempotency key (`{run_id}:c1`) and landed on the `escalation`
+    // wait with no deadline (`expires_at_ms: None`).
     assert_eq!(backend.start_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *backend.start_keys.lock().unwrap(),
+        vec![run_id.clone(), format!("{run_id}:c1")],
+        "devrun unknown_instance recovery must pass a fresh continuation key"
+    );
     let r = wf.devruns_get(json!({"run_id": run_id})).unwrap();
     assert_eq!(r["status"], "active", "{r}");
     assert_eq!(r["wait"]["kind"], "escalation", "{r}");
@@ -1646,4 +1655,122 @@ fn revised_start_proposal_supersedes_earlier_pending_proposal() {
         )
         .unwrap();
     assert!(started["workflow_id"].is_string(), "{started}");
+}
+
+// ---------------------------------------------------------------------------------------
+// 18. Persistent `unknown_instance` applies backoff in cloud and devruns (no hot-spin)
+
+#[test]
+fn cloud_persistent_expired_backs_off_instead_of_hot_spinning() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    let planner = Arc::new(MockCloudPlanner {
+        starts: AtomicUsize::new(0),
+        statuses: Mutex::new(VecDeque::from([
+            "expired".to_owned(),
+            "expired".to_owned(),
+            "expired".to_owned(),
+            "expired".to_owned(),
+        ])),
+        continuations_seen: Mutex::new(Vec::new()),
+    });
+    wf.set_cloud_planner(planner.clone());
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "tamma-ai.issue-to-pr",
+                "issue_id": "WUD-18",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "brief": "Cloud persistent 404 backoff.",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let id = started["workflow_id"].as_str().unwrap();
+    // Initial start + 1 immediate restart; second immediate expired enters backoff (`waiting`).
+    assert_eq!(started["status"], "waiting", "{started}");
+    assert_eq!(planner.starts.load(Ordering::SeqCst), 2);
+    assert!(
+        started["outputs"]["issue-to-pr"]["retry_after_ms"].is_i64(),
+        "backoff deadline must be persisted: {started}"
+    );
+
+    // Driving again BEFORE the backoff deadline must NOT call cloud.start again.
+    wf.drive(id).unwrap();
+    assert_eq!(planner.starts.load(Ordering::SeqCst), 2);
+
+    // Advancing the clock past `retry_after_ms` allows the next continuation attempt.
+    h.clock.advance(5_000);
+    wf.drive(id).unwrap();
+    assert_eq!(planner.starts.load(Ordering::SeqCst), 3);
+}
+
+// ---------------------------------------------------------------------------------------
+// 19. Transient empty-output review error enters repair loop instead of failing workflow
+
+#[derive(Debug)]
+struct EmptyErrThenOkReviewAgent {
+    fail_reviews: Mutex<usize>,
+    inner: Arc<dyn Agent>,
+}
+
+impl Agent for EmptyErrThenOkReviewAgent {
+    fn run(&self, req: &AgentRequest) -> std::result::Result<AgentOutput, PortError> {
+        if req.document_type == K::Review {
+            let mut rem = self.fail_reviews.lock().unwrap();
+            if *rem > 0 {
+                *rem -= 1;
+                return Err(PortError::retryable("provider completed with empty output"));
+            }
+        }
+        self.inner.run(req)
+    }
+}
+
+#[test]
+fn review_empty_output_provider_error_retries_via_repair_loop() {
+    let (h, repo) = Harness::new().with_git();
+    let mut cfg = h.config();
+    cfg.ports.agent = Arc::new(EmptyErrThenOkReviewAgent {
+        fail_reviews: Mutex::new(1),
+        inner: h.agent.clone(),
+    });
+    let events = h.events.clone();
+    let wf = common::open_after_tutorial(
+        cfg,
+        Arc::new(move |e| {
+            events.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "issue_id": "WUD-19",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_ended(&started);
+    let review_calls = h
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.document_type == K::Review)
+        .count();
+    assert_eq!(
+        review_calls, 1,
+        "repaired review succeeded after initial empty-output error"
+    );
 }

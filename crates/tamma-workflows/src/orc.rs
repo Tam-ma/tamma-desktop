@@ -1730,34 +1730,86 @@ impl Workflows {
         let project = raw["project_id"]
             .as_str()
             .ok_or_else(|| WorkflowError::invalid("Missing project"))?;
-        let args = self.read(|c| {
-            if crate::policy::decide(c, "platform-task:workflow.control")?.decision == Decision::Denied {
+        // Atomically claim the proposal (`recorded` -> `approving`) before starting the workflow
+        // so a concurrent newer proposal cannot supersede it mid-approval and start a stale run.
+        let (args, claimed): (Value, bool) = self.tx(|tx| {
+            if crate::policy::decide(tx, "platform-task:workflow.control")?.decision
+                == Decision::Denied
+            {
                 return Err(WorkflowError::invalid("Starting work is disabled."));
             }
-            let (body, state): (String, String) = c.query_row(
+            let (body, state): (String, String) = tx.query_row(
                 "SELECT body, state FROM orc_messages WHERE message_id=?1 AND project_id=?2 AND kind='start.proposal'",
                 [id, project],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            if state == "superseded" {
-                return Err(WorkflowError::conflict(
-                    "This start proposal was superseded by a newer proposal.",
-                ));
-            }
-            Ok(serde_json::from_str(&body)?)
+            let claimed = match state.as_str() {
+                "superseded" => {
+                    return Err(WorkflowError::conflict(
+                        "This start proposal was superseded by a newer proposal.",
+                    ));
+                }
+                "approving" => {
+                    return Err(WorkflowError::conflict(
+                        "This start proposal is already being approved.",
+                    ));
+                }
+                "approved" => false,
+                "recorded" => {
+                    let updated = tx.execute(
+                        "UPDATE orc_messages SET state='approving'
+                         WHERE message_id=?1 AND project_id=?2 AND kind='start.proposal' AND state='recorded'",
+                        [id, project],
+                    )?;
+                    if updated != 1 {
+                        return Err(WorkflowError::conflict(
+                            "This start proposal is no longer pending approval.",
+                        ));
+                    }
+                    true
+                }
+                other => {
+                    return Err(WorkflowError::conflict(format!(
+                        "This start proposal cannot be approved (state: {other})."
+                    )));
+                }
+            };
+            Ok((serde_json::from_str(&body)?, claimed))
         })?;
-        let result = self.start_with_approved_lint(args, principal)?;
-        let playbook = result["definition_id"]
-            .as_str()
-            .and_then(|id| id.strip_prefix("tamma-ai."));
-        self.tx(|tx| {
-            let changed = tx.execute("UPDATE orc_messages SET state='approved' WHERE message_id=?1 AND state='recorded'", [id])?;
-            if changed == 1 {
-                ev("ORC.TOOL.COMPLETED",json!({"projectId":project,"tool":"workflow.start","proposalId":id,"flowTitle":playbook,"workflowId":result["workflow_id"]}))
-                    .tag("projectId",project).emit(tx)?;
+        let result = match self.start_with_approved_lint(args, principal) {
+            Ok(res) => res,
+            Err(e) => {
+                if claimed {
+                    let _ = self.tx(|tx| {
+                        tx.execute(
+                            "UPDATE orc_messages SET state='recorded'
+                             WHERE message_id=?1 AND project_id=?2 AND kind='start.proposal' AND state='approving'",
+                            [id, project],
+                        )?;
+                        Ok(())
+                    });
+                }
+                return Err(e);
             }
-            Ok(())
-        })?;
+        };
+        if claimed {
+            let playbook = result["definition_id"]
+                .as_str()
+                .and_then(|id| id.strip_prefix("tamma-ai."));
+            self.tx(|tx| {
+                let changed = tx.execute(
+                    "UPDATE orc_messages SET state='approved'
+                     WHERE message_id=?1 AND project_id=?2 AND kind='start.proposal' AND state='approving'",
+                    [id, project],
+                )?;
+                if changed == 1 {
+                    ev("ORC.TOOL.COMPLETED", json!({"projectId": project, "tool": "workflow.start", "proposalId": id, "flowTitle": playbook, "workflowId": result["workflow_id"]}))
+                        .tag("projectId", project)
+                        .emit(tx)?;
+                }
+                Ok(())
+            })?;
+        }
         Ok(result)
     }
 

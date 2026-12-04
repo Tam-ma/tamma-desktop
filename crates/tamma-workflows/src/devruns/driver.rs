@@ -840,8 +840,27 @@ impl Workflows {
             let call = match row.phase.as_str() {
                 phase::START => {
                     let ctx = self.read(|c| wire_context(c, &row))?;
-                    let labels = self.read(|c| Ok(store::data(c, &row.run_id)?.labels))?;
-                    backend.start(&row.run_id, &ctx, &StartSpec { labels }, now_ms)
+                    let data = self.read(|c| store::data(c, &row.run_id))?;
+                    if data
+                        .facts
+                        .retry_after_ms
+                        .is_some_and(|until| now_ms < until)
+                    {
+                        return Ok(row.status);
+                    }
+                    let start_key = if data.facts.restart_seq == 0 {
+                        row.run_id.clone()
+                    } else {
+                        format!("{}:c{}", row.run_id, data.facts.restart_seq)
+                    };
+                    backend.start(
+                        &start_key,
+                        &ctx,
+                        &StartSpec {
+                            labels: data.labels,
+                        },
+                        now_ms,
+                    )
                 }
                 phase::STEP => {
                     let receipt: StepReceipt = match &row.pending_receipt {
@@ -2027,6 +2046,8 @@ impl Workflows {
             let mut after = After::Nothing;
             match advance.decision {
                 DevDecision::Execute { stage_id, step_seq, brief, round } => {
+                    data.facts.consecutive_unknown_instance = 0;
+                    data.facts.retry_after_ms = None;
                     let moved = stage_id != row.stage || step_seq != row.step_seq;
                     if row.engine == "local" {
                         data.facts.brief = brief;
@@ -2051,6 +2072,8 @@ impl Workflows {
                     }
                 }
                 DevDecision::Await(mut w) => {
+                    data.facts.consecutive_unknown_instance = 0;
+                    data.facts.retry_after_ms = None;
                     let fresh = row.wait.as_ref().map(|x| x.wait_id.as_str()) != Some(w.wait_id.as_str());
                     for q in &mut w.questions {
                         if let Some(l) = data.facts.questions.iter().find(|l| l.id == q.id) {
@@ -2080,6 +2103,8 @@ impl Workflows {
                     }
                 }
                 DevDecision::Complete { body } => {
+                    data.facts.consecutive_unknown_instance = 0;
+                    data.facts.retry_after_ms = None;
                     row.status = status::COMPLETED.into();
                     row.phase = phase::DONE.into();
                     row.waiting_for = "none".into();
@@ -2140,13 +2165,30 @@ impl Workflows {
                     let cancelled = code == "cancelled";
                     if !cancelled && code == "unknown_instance" && row.engine != "local" {
                         // Remote cell pruned the run past retention: restart cleanly from local
-                        // persisted state while preserving the person's answer and facts.
+                        // persisted state using a fresh continuation idempotency key while
+                        // preserving the person's answer and facts. Repeated consecutive 404s
+                        // apply bounded exponential backoff so a failing server cannot hot-spin.
                         if let Some(ans) = row.pending_answer.take().filter(|a| !a.trim().is_empty()) {
                             if !data.facts.answers.contains(&ans) {
                                 data.facts.answers.push(ans);
                             }
                         }
+                        data.facts.restart_seq = data.facts.restart_seq.saturating_add(1);
+                        data.facts.consecutive_unknown_instance =
+                            data.facts.consecutive_unknown_instance.saturating_add(1);
+                        if data.facts.consecutive_unknown_instance >= 2 {
+                            let shift = (data.facts.consecutive_unknown_instance - 2).min(8);
+                            let backoff_ms = (1_000_i64 << shift).min(300_000);
+                            data.facts.retry_after_ms = Some(now_ms.saturating_add(backoff_ms));
+                            row.last_error = Some(
+                                "Remote run expired repeatedly; waiting before restarting."
+                                    .into(),
+                            );
+                        } else {
+                            data.facts.retry_after_ms = None;
+                        }
                         row.phase = phase::START.into();
+                        row.remote_run_id = None;
                         row.bookmark_token = None;
                         row.waiting_for = "none".into();
                         row.wait = None;

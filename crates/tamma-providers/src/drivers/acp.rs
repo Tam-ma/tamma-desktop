@@ -1208,6 +1208,7 @@ impl AcpDriver {
                 usage_reported: Some(st.reported()),
                 usage_from_session_log: false,
                 single_request: false,
+                tool_activity: false,
             };
             if !st.reported().any() {
                 self.fill_from_session_log(

@@ -1554,7 +1554,12 @@ impl Workflows {
                     }),
                 )?;
                 run.repair_attempt += 1;
-                run.context.previous = body.clone();
+                // Keep only the single latest invalid draft (bounded at 64 KiB) and at most 25
+                // violations so repeated repair attempts never accumulate unbounded state.
+                run.context.previous = body.clone().filter(|b| {
+                    serde_json::to_string(b).is_ok_and(|s| s.len() <= 65_536)
+                });
+                report.violations.truncate(25);
                 run.context.violations = report.violations;
                 save_run(tx, &run, None, &now)?;
                 return Ok(false);
@@ -1845,14 +1850,40 @@ impl Workflows {
             };
             let req_template = req.clone();
             let retry = (!answered.is_empty()).then(|| req.clone());
-            let mut out = self.call_agent(
+            let is_retryable_review_err = |e: &WorkflowError| -> bool {
+                let code = e.stable_code();
+                if matches!(
+                    code,
+                    Some(
+                        crate::ports::WAITING_FOR_LIMITS
+                            | crate::ports::DAEMON_STOPPING
+                            | "FAULT.INJECTED"
+                    )
+                ) {
+                    return false;
+                }
+                if e.message.to_ascii_lowercase().contains("empty output") {
+                    return true;
+                }
+                let retryable_flag = e
+                    .data
+                    .as_ref()
+                    .and_then(|d| d["retryable"].as_bool())
+                    .unwrap_or(false);
+                retryable_flag || matches!(code, Some("unavailable" | "rate_limited"))
+            };
+            let mut out = match self.call_agent(
                 &op_id,
                 &run.run_id,
                 "review",
                 req,
                 None,
                 Some((&turn_set, &turn_available)),
-            )?;
+            ) {
+                Ok(o) => o,
+                Err(e) if is_retryable_review_err(&e) => json!({}),
+                Err(e) => return Err(e),
+            };
             let valid_body = |out: &Value| -> Option<Value> {
                 let mut b = out.get("body").filter(|b| b.is_object()).cloned()?;
                 let valid = validate_body(DocumentTypeKey::Review, &b, &ReferenceSets::default())
@@ -1889,14 +1920,18 @@ impl Workflows {
                     ),
                     true,
                 )];
-                let repaired = self.call_agent(
+                let repaired = match self.call_agent(
                     &again.op_id.clone(),
                     &run.run_id,
                     "review",
                     again,
                     None,
                     Some((&turn_set, &turn_available)),
-                )?;
+                ) {
+                    Ok(o) => o,
+                    Err(e) if is_retryable_review_err(&e) => json!({}),
+                    Err(e) => return Err(e),
+                };
                 if let Some(b) = valid_body(&repaired) {
                     body = Some(b);
                     out = repaired;

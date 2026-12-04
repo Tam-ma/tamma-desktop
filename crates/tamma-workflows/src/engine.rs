@@ -2156,6 +2156,7 @@ impl Workflows {
                 .read(|c| load_workflow(c, workflow_id))
                 .map(|w| w.status);
         };
+        let mut transient_retries = 0u32;
         loop {
             let wf = self.read(|c| load_workflow(c, workflow_id))?;
             if !matches!(wf.status.as_str(), "running" | "waiting" | "escalated") {
@@ -2166,7 +2167,10 @@ impl Workflows {
                     if matches!(status.as_str(), "waiting" | "escalated")
                         && !claim.finish(true) => {}
                 Ok(Some(status)) => return Ok(status),
-                Ok(None) => self.cfg.faults.hit("workflow.stage.after_commit")?,
+                Ok(None) => {
+                    transient_retries = 0;
+                    self.cfg.faults.hit("workflow.stage.after_commit")?;
+                }
                 Err(e) if e.stable_code() == Some("FAULT.INJECTED") => return Err(e),
                 // The daemon is stopping mid-step: the run stays as it is and goes on after
                 // the restart.
@@ -2188,6 +2192,20 @@ impl Workflows {
                         Some("waiting") if !claim.finish(true) => continue,
                         Some("waiting") => return Ok("waiting".into()),
                         _ => {}
+                    }
+                    let is_transient = e
+                        .data
+                        .as_ref()
+                        .and_then(|d| d["retryable"].as_bool())
+                        .unwrap_or(false)
+                        || matches!(e.stable_code(), Some("unavailable" | "rate_limited"))
+                        || e.message.to_ascii_lowercase().contains("empty output");
+                    if is_transient && transient_retries < 2 {
+                        transient_retries += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            100 * u64::from(transient_retries),
+                        ));
+                        continue;
                     }
                     self.fail_workflow(&wf, &e)?;
                     return self.read(|c| Ok(load_workflow(c, workflow_id)?.status));
@@ -4917,6 +4935,24 @@ impl Workflows {
                 id
             }
         };
+        let mut consecutive_restarts = wf
+            .outputs
+            .get(playbook)
+            .and_then(|v| v["consecutive_restarts"].as_u64())
+            .unwrap_or(0) as u32;
+        if let Some(until) = wf
+            .outputs
+            .get(playbook)
+            .and_then(|v| v["retry_after_ms"].as_i64())
+        {
+            if self.now_ms() < until {
+                return Ok(Step::Waiting {
+                    bookmark_id: id,
+                    kind: "cloud_backoff".into(),
+                });
+            }
+        }
+        let mut restarts_this_drive = 0u32;
         loop {
             let active = self.read(|c| {
                 Ok(matches!(
@@ -4942,6 +4978,8 @@ impl Workflows {
                 }
                 "escalated" => return Ok(Step::CloudEscalated { run_id: id }),
                 "running" | "awaiting_children" | "awaiting_human" => {
+                    consecutive_restarts = 0;
+                    restarts_this_drive = 0;
                     std::thread::sleep(std::time::Duration::from_millis(250))
                 }
                 "cancelled" => {
@@ -4951,23 +4989,49 @@ impl Workflows {
                 }
                 _ => {
                     // Unfinished or retention-expired cloud run: continue automatically in a
-                    // fresh cycle on the existing local workflow state and worktree.
+                    // fresh cycle on the existing local workflow state and worktree, applying
+                    // bounded exponential backoff if repeated restarts fail immediately.
+                    consecutive_restarts = consecutive_restarts.saturating_add(1);
                     let mut latest = self.read(|c| load_workflow(c, &wf.workflow_id))?;
-                    let continuations = latest
+                    let prev_continuations = latest
                         .outputs
                         .get(playbook)
                         .and_then(|v| v["continuations"].as_u64())
-                        .unwrap_or(0)
-                        + 1;
+                        .unwrap_or(0);
+                    if restarts_this_drive >= 1 {
+                        let shift = consecutive_restarts.saturating_sub(2).min(8);
+                        let backoff_ms = (1_000_i64 << shift).min(300_000);
+                        let retry_after_ms = self.now_ms().saturating_add(backoff_ms);
+                        self.save_stage_state(
+                            &wf.workflow_id,
+                            playbook,
+                            &json!({
+                                "run_id": id,
+                                "continuations": prev_continuations,
+                                "consecutive_restarts": consecutive_restarts,
+                                "retry_after_ms": retry_after_ms,
+                            }),
+                        )?;
+                        return Ok(Step::Waiting {
+                            bookmark_id: id,
+                            kind: "cloud_backoff".into(),
+                        });
+                    }
+                    let continuations = prev_continuations + 1;
                     latest.outputs.insert(
                         playbook.to_owned(),
                         json!({"run_id": id, "continuations": continuations}),
                     );
                     let next_id = cloud.start(&latest, playbook)?;
+                    restarts_this_drive += 1;
                     self.save_stage_state(
                         &wf.workflow_id,
                         playbook,
-                        &json!({"run_id": next_id, "continuations": continuations}),
+                        &json!({
+                            "run_id": next_id,
+                            "continuations": continuations,
+                            "consecutive_restarts": consecutive_restarts,
+                        }),
                     )?;
                     id = next_id;
                 }
@@ -6192,10 +6256,32 @@ impl Workflows {
                 state["last_failure"] = fix["output_tail"].clone();
                 state["last_failure_check"] = fix["failed_check"].clone();
                 state["fix_attempt"] = json!(attempt + 1);
+                // Keep a compact deduped author record across all fix waves while bounding
+                // persisted `fixes` verification payloads to the last 10 entries.
+                const MAX_FIX_HISTORY: usize = 10;
+                if let Some(pid) = fix["provider_instance_id"].as_str() {
+                    let model = fix["model"].as_str().unwrap_or_default();
+                    let mut fix_authors =
+                        state["fix_authors"].as_array().cloned().unwrap_or_default();
+                    let seen = fix_authors.iter().any(|entry| {
+                        entry["provider_instance_id"]
+                            .as_str()
+                            .is_some_and(|p| p.eq_ignore_ascii_case(pid))
+                            && entry["model"].as_str().unwrap_or_default() == model
+                    });
+                    if !seen {
+                        fix_authors.push(json!({"provider_instance_id": pid, "model": model}));
+                        state["fix_authors"] = json!(fix_authors);
+                    }
+                }
                 let mut fixes = state["fixes"].as_array().cloned().unwrap_or_default();
                 fixes.push(
                     json!({"diagnosis_id": diagnosis_id, "passed": fix["passed"], "provider_instance_id": fix["provider_instance_id"], "model": fix["model"], "verification": fix}),
                 );
+                if fixes.len() > MAX_FIX_HISTORY {
+                    let drop_n = fixes.len() - MAX_FIX_HISTORY;
+                    fixes.drain(..drop_n);
+                }
                 state["fixes"] = json!(fixes);
                 self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
             }
@@ -6217,6 +6303,7 @@ impl Workflows {
         for step in [&state["red"], &state["green"]]
             .into_iter()
             .chain(state["fixes"].as_array().into_iter().flatten())
+            .chain(state["fix_authors"].as_array().into_iter().flatten())
             .chain(state["devrun_authors"].as_array().into_iter().flatten())
         {
             // One account that wrote with two models is two authors: neither model reviews.

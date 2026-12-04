@@ -1168,6 +1168,7 @@ fn drive(
                 usage_reported: None,
                 usage_from_session_log: false,
                 single_request: false,
+                tool_activity: false,
             })
         }
         Some(Err(e)) => Err(e),

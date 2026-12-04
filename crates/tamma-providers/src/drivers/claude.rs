@@ -781,6 +781,7 @@ fn merge_outcome(prev: TurnOutcome, next: TurnOutcome) -> TurnOutcome {
         },
         usage_from_session_log: false,
         single_request: false,
+        tool_activity: prev.tool_activity || next.tool_activity,
     }
 }
 

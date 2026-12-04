@@ -6076,17 +6076,18 @@ impl ProviderHub {
             })
             .map_err(|e| stopped_only_by_tamma(e, exec));
 
-            let tool_activity = exec.is_some_and(TurnExecutionContext::take_tool_activity);
-            let text_expected = is_review(&spec)
-                || spec.allowed_tools.as_deref() == Some(&[])
-                || exec.is_some()
-                || max_rounds > 3;
-            let empty_no_work = text_expected
+            // Only fail over on empty zero-work output for strictly tool-disabled turns or
+            // read-only review turns where we have positive proof that no tool activity ran.
+            // Never replay a turn that may have executed side-effecting tools.
+            let tool_activity = exec.is_some_and(TurnExecutionContext::take_tool_activity)
+                || matches!(&result, Ok(o) if o.tool_activity);
+            let safe_to_replay = spec.allowed_tools.as_deref() == Some(&[]) || is_review(&spec);
+            let empty_no_work = safe_to_replay
+                && !tool_activity
                 && matches!(
                     &result,
                     Ok(outcome)
                         if outcome.output.trim().is_empty()
-                            && !tool_activity
                             && outcome.usage.output_tokens == 0
                             && outcome.usage.reasoning_tokens == 0
                 );

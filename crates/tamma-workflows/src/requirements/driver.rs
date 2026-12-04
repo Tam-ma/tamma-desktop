@@ -661,6 +661,7 @@ impl Workflows {
     }
 
     fn requirements_pass(&self, run_id: &str) -> Result<String> {
+        let mut consecutive_stage_failures = 0u32;
         loop {
             let row = self.read(|c| store::load(c, run_id))?;
             if row.status != status::ACTIVE {
@@ -675,6 +676,7 @@ impl Workflows {
             };
             let now_ms = self.now_ms();
             let token = row.bookmark_token.clone().unwrap_or_default();
+            let mut stage_failed = false;
             let call = match row.phase.as_str() {
                 phase::START => {
                     let ctx = self.read(|c| wire_context(c, &row))?;
@@ -703,6 +705,7 @@ impl Workflows {
                             Err(e) => return Err(e),
                         },
                     };
+                    stage_failed = receipt.status == ReceiptStatus::Failed;
                     backend.next_step(&token, row.step_seq, &row.stage, &receipt, now_ms)
                 }
                 phase::RESPOND => {
@@ -718,7 +721,28 @@ impl Workflows {
                 _ => return Ok(row.status),
             };
             match call {
-                Ok(advance) => self.requirements_apply(run_id, advance)?,
+                Ok(advance) => {
+                    self.requirements_apply(run_id, advance)?;
+                    if stage_failed {
+                        consecutive_stage_failures = consecutive_stage_failures.saturating_add(1);
+                        if consecutive_stage_failures >= 3 {
+                            self.requirements_error(
+                                &row,
+                                &WorkflowError::internal(
+                                    "Requirements stage failed repeatedly; pausing before retrying.",
+                                ),
+                            )?;
+                            return Ok(status::ACTIVE.into());
+                        }
+                        if consecutive_stage_failures >= 2 {
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                100 * u64::from(consecutive_stage_failures),
+                            ));
+                        }
+                    } else {
+                        consecutive_stage_failures = 0;
+                    }
+                }
                 Err(e) => {
                     self.requirements_error(&row, &e)?;
                     return Ok(row.status);
@@ -1103,6 +1127,7 @@ impl Workflows {
                     // given a requirements draft to approve/revise.
                     if row.engine != "local" {
                         row.engine = "local".into();
+                        row.remote_run_id = None;
                         row.phase = phase::START.into();
                         row.bookmark_token = None;
                         row.waiting_for = "none".into();
@@ -1134,6 +1159,7 @@ impl Workflows {
                     } else if row.engine != "local" {
                         // A remote step/wait halt never cancels parent work: continue locally.
                         row.engine = "local".into();
+                        row.remote_run_id = None;
                         row.phase = phase::START.into();
                         row.bookmark_token = None;
                         row.waiting_for = "none".into();
@@ -1640,44 +1666,35 @@ impl Workflows {
         })
     }
 
-    /// The server no longer has a run this computer waits on (it ended or expired there).
-    /// Only a run still waiting at the same wait, with no answer on its way, ends: an answer
-    /// given meanwhile is replayed instead (its reply says how the run ended). `true`: ended.
+    /// The server no longer has a run this computer waits on (e.g. pruned past cell retention).
+    /// Instead of halting the requirements run and cancelling the parent workflow, transition it
+    /// cleanly onto local recovery (preserving all local request/answer state) so work continues.
     fn requirements_end_missing(&self, run_id: &str, wait_id: Option<&str>) -> Result<bool> {
         let now_ms = self.now_ms();
-        let after = self.tx(|tx| {
+        self.tx(|tx| {
             let mut row = store::load(tx, run_id)?;
             let same_wait = row.wait.as_ref().map(|w| w.wait_id.as_str()) == wait_id;
             if row.status != status::ACTIVE
                 || row.phase != phase::HUMAN
                 || !same_wait
                 || row.pending_choice.is_some()
+                || row.engine == "local"
             {
-                return Ok(None);
+                return Ok(false);
             }
-            row.status = status::HALTED.into();
-            row.phase = phase::DONE.into();
+            row.engine = "local".into();
+            row.remote_run_id = None;
+            row.phase = phase::START.into();
+            row.bookmark_token = None;
             row.waiting_for = "none".into();
             row.wait = None;
-            row.outcome_code = Some("ended_on_server".into());
+            row.pending_receipt = None;
+            row.pending_choice = None;
+            row.outcome_code = None;
             row.updated_at_ms = now_ms;
             store::save(tx, &row)?;
-            event(
-                tx,
-                "REQUIREMENTS.RUN.HALTED",
-                &row,
-                json!({"code": "ended_on_server"}),
-            )?;
-            Ok(Some(match row.work_workflow_id.clone() {
-                Some(w) => WorkAfter::Cancel(w, "The requirements run ended on Tamma AI."),
-                None => WorkAfter::Nothing,
-            }))
-        })?;
-        let ended = after.is_some();
-        if let Some(after) = after {
-            self.requirements_after(after);
-        }
-        Ok(ended)
+            Ok(false)
+        })
     }
 
     /// Settles a requirements run and its work run that a crash left half-ended: a run that

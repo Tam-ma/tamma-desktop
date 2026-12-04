@@ -424,7 +424,7 @@ impl State {
                 question: w.question.clone(),
                 options: w.options.clone(),
                 questions: Vec::new(),
-                expires_at_ms: Some(w.expires_at_ms),
+                expires_at_ms: (w.expires_at_ms > 0).then_some(w.expires_at_ms),
             });
         }
         match self.stage.as_str() {
@@ -823,9 +823,8 @@ impl State {
     fn needs_debug_wait(mut self, prefix: &str) -> State {
         self.wait_seq += 1;
         self.stage = GREEN.into();
-        let expires_at_ms = self
-            .now_ms
-            .saturating_add(i64::try_from(self.wait_secs.saturating_mul(1000)).unwrap_or(i64::MAX));
+        // `0` means no deadline (consistent with server `await_human` contract).
+        let expires_at_ms = 0;
         self.pending = Some(PendingWait {
             wait_id: format!("wait-{GREEN}-{}", self.wait_seq),
             kind: "escalation".into(),

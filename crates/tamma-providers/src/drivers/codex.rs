@@ -772,8 +772,12 @@ pub(crate) fn add_usage(a: TokenUsage, b: TokenUsage) -> TokenUsage {
 /// Emits the terminal event for `result`.
 pub(crate) fn finish_turn(
     exec: &TurnExecutionContext,
-    result: Result<TurnOutcome, ProviderError>,
+    mut result: Result<TurnOutcome, ProviderError>,
 ) -> Result<TurnOutcome, ProviderError> {
+    let saw_tools = exec.take_tool_activity();
+    if let Ok(o) = &mut result {
+        o.tool_activity |= saw_tools;
+    }
     match &result {
         Ok(o) => exec.sink.on_event(TurnEvent::TurnCompleted(o.clone())),
         Err(e) => exec.sink.on_event(TurnEvent::TurnFailed(e.clone())),
@@ -1671,6 +1675,7 @@ impl CodexDriver {
             usage_reported: Some(st.usage_reported),
             usage_from_session_log: false,
             single_request: false,
+            tool_activity: false,
         });
         let reusable = conn.alive();
         (result, reusable)

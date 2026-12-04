@@ -786,6 +786,10 @@ pub struct TurnOutcome {
     /// The turn was exactly one model request (its prompt size is known per request).
     #[serde(default)]
     pub single_request: bool,
+    /// True if any tool or command activity was observed during the turn (including drivers that
+    /// manage their own internal execution context such as non-streaming ACP).
+    #[serde(default)]
+    pub tool_activity: bool,
 }
 
 /// Confirmed reset-credit redemption outcomes.
@@ -1711,6 +1715,7 @@ mod streaming_tests {
                 usage_reported: None,
                 usage_from_session_log: false,
                 single_request: false,
+                tool_activity: false,
             })
         }
     }

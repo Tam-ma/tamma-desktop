@@ -111,7 +111,10 @@ export function normalizeBrainWaits(v: unknown): BrainWait[] {
           .filter((x) => WORKFLOW_ID_RE.test(x.id))
           .slice(0, 8),
         actionKey: sOrNull(o["action_key"]),
-        expiresAtMs: nOrNull(o["expires_at_ms"]),
+        expiresAtMs: (() => {
+          const rawExpires = nOrNull(o["expires_at_ms"]);
+          return rawExpires !== null && rawExpires > 0 ? rawExpires : null;
+        })(),
       },
     ];
   });
