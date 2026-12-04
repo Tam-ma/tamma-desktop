@@ -379,6 +379,7 @@ pub(crate) fn state_root_reach(
     place: Place<'_>,
     state_root: &Path,
     read_roots: &[PathBuf],
+    scratch_dir: Option<&Path>,
     sandbox_verified: bool,
 ) -> Reach {
     let home_dir = home();
@@ -387,6 +388,7 @@ pub(crate) fn state_root_reach(
         place,
         state_root,
         read_roots,
+        scratch_dir,
         sandbox_verified,
         home_dir.as_deref(),
     )
@@ -397,6 +399,7 @@ fn state_root_reach_with_home(
     place: Place<'_>,
     state_root: &Path,
     read_roots: &[PathBuf],
+    scratch_dir: Option<&Path>,
     sandbox_verified: bool,
     home_real: Option<&Path>,
 ) -> Reach {
@@ -442,10 +445,23 @@ fn state_root_reach_with_home(
         }
     }
     let inside_active = |p: &PathBuf| active_roots.iter().any(|r| p.starts_with(r) && p != r);
-    // The run's own folder when it lives inside the active state root (a worktree or scratch
-    // folder).
-    let own = place.project.map(landing).filter(inside_active);
-    // What a read may name under the active root: the run's own folder and its read roots.
+    // The run's own writable folders when they live inside the active state root (its worktree
+    // and its private scratch/temp folder).
+    let valid_scratch = scratch_dir
+        .filter(|d| d.is_absolute())
+        .filter(|d| std::fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_dir()));
+    let mut own: Vec<PathBuf> = place
+        .project
+        .map(landing)
+        .filter(inside_active)
+        .into_iter()
+        .collect();
+    if let Some(s) = valid_scratch.map(landing).filter(inside_active) {
+        if !own.contains(&s) {
+            own.push(s);
+        }
+    }
+    // What a read may name under the active root: the run's own folders and its read roots.
     let named: Vec<PathBuf> = own
         .iter()
         .cloned()
@@ -504,7 +520,7 @@ fn state_root_reach_with_home(
         ) {
             return Reach::Refuse;
         }
-        let tmp = shell_tmp();
+        let tmp = valid_scratch.map(landing).or_else(shell_tmp);
         let fence = Fence {
             roots: &roots,
             own: &own_paths,
@@ -531,11 +547,7 @@ fn state_root_reach_with_home(
     let name = req.tool_name.to_ascii_lowercase();
     let read = READ_TOOLS.contains(&name.as_str());
     let search = matches!(name.as_str(), "grep" | "glob" | "search");
-    let allowed = if read {
-        own_paths
-    } else {
-        spelled(own.as_slice())
-    };
+    let allowed = if read { own_paths } else { spelled(&own) };
     let base = place.cwd.or(place.project);
     let labels = roots
         .iter()
@@ -767,6 +779,7 @@ fn verdict(
     root: Option<&Path>,
     req: &ApprovalRequest,
     read_roots: &[PathBuf],
+    scratch_dir: Option<&Path>,
     sandbox_verified: bool,
 ) -> Option<Verdict> {
     let (project, cwd) = place_paths(root, req);
@@ -778,7 +791,7 @@ fn verdict(
     let reach = env_floor::state_root()
         .filter(|s| s.is_absolute())
         .map_or(Reach::Ask, |s| {
-            state_root_reach(req, place, &s, read_roots, sandbox_verified)
+            state_root_reach(req, place, &s, read_roots, scratch_dir, sandbox_verified)
         });
     if reach == Reach::Refuse {
         return Some(Verdict::StateRoot);
@@ -797,9 +810,10 @@ pub(crate) fn floor_entry(
     root: Option<&Path>,
     req: &ApprovalRequest,
     read_roots: &[PathBuf],
+    scratch_dir: Option<&Path>,
     sandbox_verified: bool,
 ) -> Option<ActionEntry> {
-    match verdict(root, req, read_roots, sandbox_verified)? {
+    match verdict(root, req, read_roots, scratch_dir, sandbox_verified)? {
         Verdict::StateRoot => Some(
             ActionEntry::always_human("governance.change", "Change Tamma's own settings")
                 .with_refused(true, Some(DecisionReason::new(ReasonCode::PolicyDisabled))),
@@ -815,9 +829,14 @@ pub(crate) fn floor_entry(
 }
 
 /// True when this request is refused outright (no person can allow it).
-pub(crate) fn denied(root: Option<&Path>, req: &ApprovalRequest, read_roots: &[PathBuf]) -> bool {
+pub(crate) fn denied(
+    root: Option<&Path>,
+    req: &ApprovalRequest,
+    read_roots: &[PathBuf],
+    scratch_dir: Option<&Path>,
+) -> bool {
     matches!(
-        verdict(root, req, read_roots, false),
+        verdict(root, req, read_roots, scratch_dir, false),
         Some(Verdict::StateRoot | Verdict::Floor(_, Floor::Never))
     )
 }
@@ -1594,7 +1613,7 @@ mod tests {
         };
         let store = read(&missing.join("workflows.sqlite"));
         assert_eq!(
-            state_root_reach(&store, place, &root, &[], false),
+            state_root_reach(&store, place, &root, &[], None, false),
             Reach::Refuse
         );
     }
@@ -1910,6 +1929,7 @@ mod tests {
                     place,
                     &custom_state,
                     &read_roots,
+                    None,
                     verified,
                 ),
                 Reach::Clear
@@ -1923,6 +1943,7 @@ mod tests {
                     place,
                     &custom_state,
                     &read_roots,
+                    None,
                     verified,
                 ),
                 Reach::Clear
@@ -1967,7 +1988,7 @@ mod tests {
                 ),
             ] {
                 assert_eq!(
-                    state_root_reach(&r, place, &custom_state, &read_roots, verified),
+                    state_root_reach(&r, place, &custom_state, &read_roots, None, verified),
                     Reach::Refuse,
                     "verified={verified} req={:?}",
                     r.input
@@ -2003,6 +2024,7 @@ mod tests {
                     place,
                     &active_upper,
                     &read_roots,
+                    None,
                     verified,
                     Some(fake_home),
                 ),
@@ -2017,6 +2039,7 @@ mod tests {
                     place,
                     &active_upper,
                     &read_roots,
+                    None,
                     verified,
                     Some(fake_home),
                 ),
@@ -2054,6 +2077,7 @@ mod tests {
                         place,
                         &active_upper,
                         &read_roots,
+                        None,
                         verified,
                         Some(fake_home),
                     ),
@@ -2126,6 +2150,7 @@ mod tests {
                         place,
                         &real_state,
                         &read_roots,
+                        None,
                         verified,
                         Some(&real_home),
                     ),
@@ -2149,6 +2174,7 @@ mod tests {
                         place,
                         &real_state,
                         &read_roots,
+                        None,
                         verified,
                         Some(&real_home),
                     ),
