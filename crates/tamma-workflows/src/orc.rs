@@ -2207,8 +2207,45 @@ impl Workflows {
             self.cfg.ports.workspace.as_deref(),
             workdir.as_ref().and_then(|w| w.path.as_deref()),
         ) {
-            approval_policy.project_checks = crate::check_pin::at_head(ws.git(), path);
-            approval_policy.declared_checks = approval_policy.project_checks.is_some();
+            let mut pin = crate::check_pin::at_head(ws.git(), path);
+            let baseline = pin
+                .as_ref()
+                .and_then(|p| p.base_oid.as_deref())
+                .and_then(|oid| crate::check_pin::clean_ignored_baseline(path, oid));
+            if let (Some(p), Some(b)) = (pin.as_mut(), baseline) {
+                p.ignored_baseline = Some(b);
+                approval_policy.declared_checks = true;
+            } else {
+                approval_policy.declared_checks = false;
+            }
+            approval_policy.project_checks = pin;
+        }
+        // Real per-turn private temp folder (`0700`), cleaned up when the turn ends.
+        struct FallbackTurnTemp {
+            dir: std::path::PathBuf,
+            id: String,
+        }
+        impl Drop for FallbackTurnTemp {
+            fn drop(&mut self) {
+                crate::evidence::remove_run_temp_dir(&self.dir, &self.id);
+            }
+        }
+        let mut _fallback_temp: Option<FallbackTurnTemp> = None;
+        approval_policy.scratch_dir = workdir
+            .as_ref()
+            .and_then(|w| w.scratch_dir.clone())
+            .or_else(|| {
+                let id = format!("orc-{}", uuid::Uuid::now_v7());
+                let path = crate::evidence::ensure_run_temp_dir(&self.cfg.dir, &id).ok()?;
+                _fallback_temp = Some(FallbackTurnTemp {
+                    dir: self.cfg.dir.clone(),
+                    id,
+                });
+                Some(path)
+            });
+        if let Some(note) = crate::evidence::temp_dir_note(&approval_policy) {
+            prompt.push('\n');
+            prompt.push_str(&note);
         }
         let env_note = approval_policy
             .environment_facts_note(workdir.as_ref().and_then(|w| w.path.as_deref()));

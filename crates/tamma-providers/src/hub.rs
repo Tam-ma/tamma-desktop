@@ -5862,12 +5862,10 @@ impl ProviderHub {
                 ctx.cwd = cwd.clone();
                 // A4: the run's scratch folder is the agent's temporary folder, so its temp
                 // files stay in the run's data; the real `/tmp` stays outside the run.
-                if let Some(dir) = spec
-                    .approval_policy
-                    .scratch_dir
-                    .as_deref()
-                    .filter(|d| d.is_absolute() && d.is_dir())
-                {
+                if let Some(dir) = spec.approval_policy.scratch_dir.as_deref().filter(|d| {
+                    d.is_absolute()
+                        && std::fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_dir())
+                }) {
                     ctx.env = ctx.env.with_scratch_dir(dir);
                 }
                 if let Some(e) = exec {
