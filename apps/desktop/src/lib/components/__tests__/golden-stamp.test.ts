@@ -360,7 +360,7 @@ describe("Tam golden completion stamp", () => {
     render(OrcThread);
     const card = screen.getByTestId("run-completion-card");
     expect(within(card).queryByTestId("tam-stamp")).toBeNull();
-    expect(card).toHaveTextContent("Not finished: 2 pagination tests are still failing");
+    expect(card).toHaveTextContent("Still in progress — 2 pagination tests are still failing");
     const rerunBtn = within(card).getByRole("button", { name: "Re-run tests" });
     expect(rerunBtn).toBeInTheDocument();
 
@@ -498,7 +498,7 @@ describe("Tam golden completion stamp", () => {
       const view = render(OrcThread);
       const card = screen.getByTestId("run-completion-card");
       expect(within(card).queryByTestId("tam-stamp"), c.id).toBeNull();
-      expect(card, c.id).toHaveTextContent(`Not finished: ${c.reason}`);
+      expect(card, c.id).toHaveTextContent(`Still in progress — ${c.reason}`);
       expect(within(card).getByRole("button", { name: c.nextStep.label }), c.id).toBeInTheDocument();
       view.unmount();
     }
@@ -542,7 +542,7 @@ describe("Tam golden completion stamp", () => {
     render(OrcThread);
     const card = screen.getByTestId("run-completion-card");
     expect(within(card).queryByTestId("tam-stamp")).toBeNull();
-    expect(card).toHaveTextContent("Not finished: Still requested: Keep the RangeError");
+    expect(card).toHaveTextContent("Still in progress — Still requested: Keep the RangeError");
     expect(card).toHaveTextContent("You asked for: Fix pageCount(25,10) to return three pages ✓ · Keep the RangeError ○");
     expect(within(card).getByRole("button", { name: "Continue" })).toBeInTheDocument();
   });
@@ -703,11 +703,11 @@ describe("Tam golden completion stamp", () => {
     const unfinishedAi = render(TammaAiPanel);
     const unfinishedCard = screen.getByTestId("tamma-ai-run-status");
     const unfinishedChip = within(unfinishedCard).getByTestId("tamma-ai-run-state");
-    expect(unfinishedChip).toHaveTextContent("Not done: landed");
+    expect(unfinishedChip).toHaveTextContent("Checks need attention — landed");
     expect(unfinishedChip).toHaveAttribute("data-status", "not_done");
     expect(unfinishedChip).not.toHaveTextContent("Completed");
     expect(within(unfinishedCard).queryByTestId("tam-stamp")).toBeNull();
-    expect(unfinishedCard).toHaveTextContent("Not finished: No project-bound merge or pull request receipt.");
+    expect(unfinishedCard).toHaveTextContent("Still in progress — No project-bound merge or pull request receipt.");
     unfinishedAi.unmount();
 
     // A completed run whose work waits on its branch shows "Ready to merge", not "Completed".
@@ -750,7 +750,7 @@ describe("Tam golden completion stamp", () => {
     const historyChip = within(historyCard).getByTestId("tamma-ai-run-state");
     expect(historyChip).toHaveTextContent("Not checked yet");
     expect(historyChip).not.toHaveTextContent("Completed");
-    expect(historyChip).not.toHaveTextContent("Not done");
+    expect(historyChip).not.toHaveTextContent("Still in progress");
     expect(within(historyCard).queryByTestId("tam-stamp")).toBeNull();
     expect(within(historyCard).queryByTestId("run-completion-card")).toBeNull();
     historyView.unmount();
@@ -836,7 +836,7 @@ describe("Status and account-switch wording cleanup", () => {
     expect(errReason.textContent).not.toContain("Extra stack line");
     // Dock status dots use Sentence case.
     expect(within(tablist).getByRole("img", { name: "Working" })).toBeInTheDocument();
-    expect(within(tablist).getByRole("img", { name: "Error" })).toBeInTheDocument();
+    expect(within(tablist).getByRole("img", { name: "Needs attention" })).toBeInTheDocument();
     dock.unmount();
 
     // Errored dock row without a structured failure still shows a plain one-line reason.
@@ -854,7 +854,7 @@ describe("Status and account-switch wording cleanup", () => {
     ];
     const bareDock = render(SubThreadDock);
     const bareReason = within(screen.getByRole("tablist")).getByTestId("dock-error-reason");
-    expect(bareReason).toHaveTextContent("Step stopped with an error");
+    expect(bareReason).toHaveTextContent("This step needs attention");
     bareDock.unmount();
 
     // Message statuses use consistent Sentence case.

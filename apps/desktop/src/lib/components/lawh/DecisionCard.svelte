@@ -19,6 +19,7 @@
   import { i18n } from "../../i18n/i18n.svelte";
   import type { DecisionOption, LawhDecision } from "../../ipc/types";
   import { decisionDetailRows, formatDecisionHeader } from "../../lawh/document-view";
+  import { escalationReason, escalationSummary, escalationText } from "../../lawh/escalation";
   import { reversible, snoozePresets, type PerformOptions, type ReversibleKind } from "../../reversible/actions.svelte";
   import { daemon } from "../../stores/daemon.svelte";
   import { plainDecisionSummary, plainDecisionTitle } from "../../stores/projection";
@@ -82,7 +83,11 @@
   const project = $derived(daemon.state.projects.find((p) => p.id === decision.projectId)?.name ?? decision.projectId);
   const headerLabel = $derived(formatDecisionHeader(decision, project));
   const displayTitle = $derived(plainDecisionTitle(decision.title, decision));
-  const displaySummary = $derived(plainDecisionSummary(decision.summary));
+  const escalation = $derived(decision.escalation);
+  const displaySummary = $derived(escalation ? escalationSummary(decision.summary, escalation) : plainDecisionSummary(decision.summary));
+  const reason = $derived(escalation ? escalationReason(escalation) : "");
+  const question = $derived(escalation?.question ? escalationText(escalation.question) : "");
+  const replying = $derived(Boolean(escalation?.question) && pendingOption === "request_revision");
   let showHygiene = $state(false);
   const verdict = $derived(typeof decision.documentBody?.["verdict"] === "string" ? decision.documentBody["verdict"].trim().replaceAll("_", " ") : "");
   const detailRows = $derived(decisionDetailRows(decision));
@@ -255,7 +260,26 @@
     {#if verdict}<span class="chip text-muted" data-testid="decision-verdict">{verdict}</span>{/if}
   </div>
   {#if decision.context}<p class="mt-1 text-2xs text-muted" data-testid="decision-context"><Icon name="info" size={11} class="me-1 inline" />{decision.context}</p>{/if}
-  {#if displaySummary && (!compact || isTask)}<CollapsibleSummary text={displaySummary} class="mt-1 text-muted" />{/if}
+  {#if escalation}
+    {#if displaySummary}<p class="mt-1 whitespace-pre-wrap break-words text-muted" data-testid="decision-escalation-summary">{displaySummary}</p>{/if}
+    {#if reason && reason !== displaySummary}<p class="mt-1 whitespace-pre-wrap break-words text-muted" data-testid="decision-escalation-reason">{reason}</p>{/if}
+    {#if question && displaySummary !== question}
+      <p class="mt-1 whitespace-pre-wrap break-words font-medium">{question}</p>
+    {/if}
+    {#if escalation.issues.length}
+      <h4 class="mt-2 font-semibold">{i18n.t("decision.escalation.openIssues")}</h4>
+      <ul class="mt-1 list-disc space-y-1 ps-4 text-muted" data-testid="decision-escalation-issues">
+        {#each escalation.issues as issue (issue)}
+          <li class="whitespace-pre-wrap break-words">{escalationText(issue)}</li>
+        {/each}
+      </ul>
+    {/if}
+    {#if escalation.reviewKind && decision.workflowId && decision.documentType !== "plan" && decision.documentType !== "review"}
+      <ReviewThread workflowId={decision.workflowId} kind={escalation.reviewKind} documentId={escalation.reviewId ?? decision.documentId} />
+    {/if}
+  {:else if displaySummary && (!compact || isTask)}
+    <CollapsibleSummary text={displaySummary} class="mt-1 text-muted" />
+  {/if}
   {#if decision.repoHygiene && decision.workflowId}
     <button type="button" class="btn btn-sm mt-2" data-testid="repo-hygiene-show" onclick={() => (showHygiene = !showHygiene)}>{i18n.t(showHygiene ? "hygiene.hideChanges" : "hygiene.showChanges")}</button>
     {#if showHygiene}<RepoHygieneChanges workflowId={decision.workflowId} />{/if}
@@ -539,6 +563,8 @@
             >
               {busy && submittingId === o.id
                 ? i18n.t("decision.recording")
+                : escalation?.question && o.id === "request_revision"
+                  ? i18n.t("decision.escalation.reply")
                 : questions.length && o.id === "request_revision"
                   ? i18n.t("decision.clarifyReply")
                   : o.label}
@@ -549,11 +575,11 @@
           <div class="mt-2.5 rounded-lg border border-line bg-surface-2 p-2.5" data-testid="decision-confirm">
             {#if needsFeedback}
               <label class="flex flex-col gap-1 text-2xs text-muted">
-                <span>{i18n.t("decision.feedbackLabel")}</span>
+                <span>{i18n.t(replying ? "decision.escalation.answer" : "decision.feedbackLabel")}</span>
                 <textarea
                   rows="2"
                   class="field h-auto w-full resize-y py-1.5 text-xs"
-                  placeholder={i18n.t("decision.feedbackPlaceholder")}
+                  placeholder={replying ? undefined : i18n.t("decision.feedbackPlaceholder")}
                   bind:value={feedback}
                   disabled={busy}
                   data-testid="decision-feedback"
@@ -582,7 +608,7 @@
                 data-testid="decision-confirm-submit"
                 onclick={() => void submit(pendingChoice.id)}
               >
-                {busy ? i18n.t("decision.recording") : i18n.t("decision.confirmAction")}
+                {busy ? i18n.t("decision.recording") : i18n.t(replying ? "decision.escalation.send" : "decision.confirmAction")}
               </button>
             </div>
           </div>

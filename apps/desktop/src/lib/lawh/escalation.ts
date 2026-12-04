@@ -1,0 +1,90 @@
+import type { MessageKey } from "../i18n/catalog.en";
+import { i18n } from "../i18n/i18n.svelte";
+import { arr, obj, sOrNull } from "../ipc/daemon-ops";
+import type { ReviewKind } from "../ipc/types";
+
+const REASON_KEYS = new Map<string, MessageKey>([
+  ["ReviewUndecidable", "decision.escalation.reviewUndecidable"],
+  ["BudgetExhausted", "decision.escalation.budgetExhausted"],
+  ["RoundsExhausted", "decision.escalation.roundsExhausted"],
+  ["ValidationExhausted", "decision.escalation.validationExhausted"],
+  ["AmbiguityAboveThreshold", "decision.escalation.ambiguity"],
+  ["NeedsPerson", "decision.escalation.needsPerson"],
+]);
+
+export interface EscalationContext {
+  reasonCode: string | null;
+  reason: string | null;
+  question: string | null;
+  issues: string[];
+  reviews: { valid: number; expected: number } | null;
+  reviewKind: ReviewKind | null;
+  reviewId: string | null;
+}
+
+const legacyTitle = /^Escalated:\s*(.+?)(?:\s+\(([A-Za-z][A-Za-z0-9_]*)\))?$/i;
+const text = (value: unknown): string | null => sOrNull(value)?.trim() || null;
+
+export function escalationTitle(title: string): string {
+  const match = legacyTitle.exec(title.trim());
+  if (!match) return title;
+  const stage = match[1]!;
+  if (match[2] || /^Plan$/i.test(stage)) return i18n.t("decision.escalation.title", { stage });
+  return stage.charAt(0).toUpperCase() + stage.slice(1);
+}
+
+export function readEscalation(title: string, subject: unknown, reason?: unknown, previous?: EscalationContext): EscalationContext {
+  const fields = obj(subject);
+  const evidence = obj(fields["evidence"]);
+  const settle = obj(fields["settle"] ?? evidence["settle"]);
+  const match = legacyTitle.exec(title.trim());
+  const stage = text(fields["stage_id"]) ?? match?.[1] ?? text(fields["id"]);
+  const taskReason = text(reason);
+  const reasonCode = text(evidence["outcome"]) ?? match?.[2] ?? taskReason ?? previous?.reasonCode ?? null;
+  const details = [
+    ...arr(fields["issues"]), ...arr(evidence["issues"]), ...arr(evidence["violations"]),
+    ...[fields["open_disagreement"], evidence["open_disagreement"]].flatMap((value) => Array.isArray(value) ? value : [value]),
+  ];
+  const issues = details.flatMap((value) => {
+    const issue = obj(value);
+    const description = text(value) ?? text(issue["description"]) ?? text(issue["message"]) ?? text(issue["summary"]);
+    const action = text(issue["proposedAction"]) ?? text(issue["proposed_action"]);
+    return description ? [action && action !== description ? `${description}\n${action}` : description] : [];
+  });
+  const valid = evidence["valid_reviews"];
+  const expected = evidence["reviewers"];
+  const reviews = typeof valid === "number" && typeof expected === "number" && valid >= 0 && expected > 0 && valid <= expected
+    ? { valid, expected }
+    : previous?.reviews ?? null;
+  return {
+    reasonCode,
+    reason: text(settle["reason"]) ?? text(evidence["reason"]) ?? text(fields["last_failure"]) ?? text(evidence["summary"]) ??
+      (taskReason && /\s/.test(taskReason) ? taskReason : previous?.reason ?? null),
+    question: text(evidence["question"]) ?? text(fields["question"]) ?? previous?.question ?? null,
+    issues: issues.length ? [...new Set(issues)] : previous?.issues ?? [],
+    reviews,
+    reviewKind: stage?.toLowerCase() === "plan" ? "plan"
+      : fields["review_rounds"] !== undefined || stage?.toLowerCase() === "review" ? "diff" : previous?.reviewKind ?? null,
+    reviewId: text(evidence["review_id"]) ?? text(fields["review_id"]) ?? previous?.reviewId ?? null,
+  };
+}
+
+export function escalationReason(context: EscalationContext): string {
+  if (context.reason) return escalationText(context.reason);
+  if (context.reviews) return i18n.t("decision.escalation.reviewCount", context.reviews);
+  const key = context.reasonCode && REASON_KEYS.get(context.reasonCode);
+  return key ? i18n.t(key) : "";
+}
+
+export function escalationText(value: string): string {
+  return value.replace(/\b(?:ReviewUndecidable|BudgetExhausted|RoundsExhausted|ValidationExhausted|AmbiguityAboveThreshold|NeedsPerson)\b/g,
+    (code) => i18n.t(REASON_KEYS.get(code)!));
+}
+
+export function escalationSummary(summary: string, context: EscalationContext): string {
+  if (context.question && (!summary.trim() || /^Stage .+? asks:/i.test(summary))) return escalationText(context.question);
+  if (!summary.trim() || /^Stage .+? stopped with \w+; request a revision or reject\.$/i.test(summary.trim())) {
+    return escalationReason(context) || i18n.t("decision.escalation.needsPerson");
+  }
+  return escalationText(summary.replace(/Answer it to run the stage again, or reject\./i, ""));
+}

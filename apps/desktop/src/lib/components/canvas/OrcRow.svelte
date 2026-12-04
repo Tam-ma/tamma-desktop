@@ -1,6 +1,7 @@
 <script lang="ts">
   import { startFailureMessage } from "../../ipc/transport";
   import { i18n } from "../../i18n/i18n.svelte";
+  import { escalationSummary } from "../../lawh/escalation";
   import ReviewThread from "../review/ReviewThread.svelte";
   import Icon from "../primitives/Icon.svelte";
   import MarkdownText from "../primitives/MarkdownText.svelte";
@@ -162,7 +163,7 @@
           {runChipText(liveRun, liveApprovals)}
         </span>
         {#each liveStages as st (st.stageId)}
-          <span class="chip !h-5 text-2xs">{st.title} · {st.status}</span>
+          <span class="chip !h-5 text-2xs">{st.title} · {formatStatusLabel(st.status)}</span>
         {/each}
       </div>
       {#if liveRun.status === "waiting" && liveRun.waitingForLimits}
@@ -179,7 +180,7 @@
         </p>
       {/if}
     {/if}
-    {#if item.proposalId || item.runId}<button class="btn btn-sm" disabled={busy || (Boolean(item.proposalId) && !canApproveProposal)} onclick={openAction} data-testid="orc-row-action">{item.proposalId ? "Approve and start" : "View run"}</button>{/if}
+    {#if item.proposalId || item.runId}<button class="btn btn-sm" disabled={busy || (Boolean(item.proposalId) && !canApproveProposal)} onclick={openAction} data-testid="orc-row-action">{item.proposalId ? "Approve and start" : i18n.t("activity.viewRequest")}</button>{/if}
     {#if actionText}<p class="whitespace-pre-wrap">{actionText}</p>{/if}
   </div>
 {:else if item.kind === "divider"}
@@ -222,7 +223,11 @@
     <div class="flex items-center gap-3 rounded-card border border-line bg-surface px-3.5 py-2.5 text-[13px]">
       <Icon name={item.severity === "always_escalate" ? "alert" : "flag"} size={15} class="shrink-0 {item.severity === 'always_escalate' ? 'text-danger' : 'text-warn'}" />
       <div class="min-w-0 flex-1">
-        {plainDecisionTitle(item.title, decision)}
+        {plainDecisionTitle(decision?.escalation ? decision.title : item.title, decision)}
+        {#if decision?.escalation}
+          {@const summary = escalationSummary(decision.summary, decision.escalation)}
+          {#if summary}<p class="mt-1 line-clamp-3 whitespace-pre-wrap text-xs text-muted">{summary}</p>{/if}
+        {/if}
         {#if decision?.workflowId && (decision.documentType === "plan" || decision.documentType === "review")}
           <ReviewThread workflowId={decision.workflowId} kind={decision.documentType === "plan" ? "plan" : "diff"} documentId={decision.documentId} />
         {/if}

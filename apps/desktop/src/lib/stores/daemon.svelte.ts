@@ -39,6 +39,7 @@ import {
 } from "../decisions/fast-decisions";
 import { appendChatTurnEvents, settleCommittedTurn, type ChatStream } from "./chat-stream";
 import { asStudioConfig, plainDecisionSummary, plainDecisionTitle, pushThread } from "./projection";
+import { readEscalation } from "../lawh/escalation";
 import { i18n } from "../i18n/i18n.svelte";
 import { normalizeValidation } from "../config/layers";
 import { modelChoices, type ModelChoice } from "../config/settings-routing";
@@ -441,11 +442,13 @@ export class DaemonStore {
     let hydratePending = false;
     let refreshLawh = false;
     const testCommandWorkflows = new Set<string>();
+    const escalationWorkflows = new Set<string>();
     const hydratePeerProjects = new Set<string>();
     for (const effect of effects) {
       if (effect.type === "device_pairing_requested") hydratePending = true;
       if (effect.type === "lawh.refresh") refreshLawh = true;
       if (effect.type === "tasks.refresh") for (const id of effect.workflowIds) testCommandWorkflows.add(id);
+      if (effect.type === "tasks.refreshEscalations") for (const id of effect.workflowIds) escalationWorkflows.add(id);
       if (effect.type === "peer.hydrate") hydratePeerProjects.add(effect.projectId);
       for (const l of this.listeners) l(effect);
     }
@@ -457,6 +460,9 @@ export class DaemonStore {
     }
     if (refreshLawh && this.transport) void this.refreshDecisions().catch(() => {});
     if (this.transport) for (const id of testCommandWorkflows) void this.loadTestCommandCandidates(id);
+    if (this.transport) for (const workflowId of escalationWorkflows) {
+      if (!testCommandWorkflows.has(workflowId)) void this.refreshTasks({ state: "pending", workflowId }).catch(() => {});
+    }
     if (hydratePeerProjects.size > 0 && this.transport) {
       for (const projectId of hydratePeerProjects) {
         void this.hydratePeerMessages(projectId).catch(() => {});
@@ -1267,7 +1273,7 @@ export class DaemonStore {
     const response = obj(o["response"]);
     const decidedOption = sOrNull(response["decision"]);
     const subject = obj(o["subject"]);
-    const docId = subject["kind"] === "document" ? sOrNull(subject["id"]) : null;
+    const docId = subject["kind"] === "document" ? sOrNull(subject["id"]) : sOrNull(subject["document_id"]);
     const isEscalated = taskKind === "escalation" || sOrNull(subject["escalated_from"]) !== null || existing?.escalated === true;
     const revision = Math.max(1, Math.trunc(n(o["revision"], existing?.taskRevision ?? 1)));
     const questions = taskKind === "clarification" ? clarificationQuestions(subject) : [];
@@ -1349,6 +1355,7 @@ export class DaemonStore {
       ...(taskKind ? { taskKind } : {}),
       taskRevision: revision,
       ...(isEscalated ? { escalated: true } : {}),
+      ...(taskKind === "escalation" ? { escalation: readEscalation(rawTitle, subject, o["reason"], existing?.escalation) } : {}),
       ...(sOrNull(o["workflow_id"]) ? { workflowId: s(o["workflow_id"]) } : existing?.workflowId ? { workflowId: existing.workflowId } : {}),
       ...(docId ? { documentId: docId } : existing?.documentId ? { documentId: existing.documentId } : {}),
       ...(existing?.documentType ? { documentType: existing.documentType } : {}),
