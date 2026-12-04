@@ -30,6 +30,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use crate::auth_flow::auth_paths;
 use crate::device::{access_hash, b64d, b64e, key_thumbprint, now_ms, DpopClaims};
 use crate::mock::{read_request, Request, SeatLedger, Seen};
+use crate::mock_issuer::IssuerLink;
 use crate::protocol::{SeatTier, DEVICE_KEY_HEADER, DPOP_HEADER};
 
 /// Mock portal behaviour.
@@ -123,6 +124,16 @@ struct AuthState {
     refresh_failures: VecDeque<(u16, String)>,
     /// The next this many `token/refresh` calls are carried out but never answered.
     lost_refresh_answers: usize,
+    /// The sign-in service the portal names in `sign-in/config` (none: the portal flow only).
+    issuer: Option<IssuerLink>,
+    /// Access-token ids already traded for a seat (each is used once).
+    used_jtis: HashSet<String>,
+    /// `properties.id` of every person whose access token was traded, in order.
+    exchanged_users: Vec<String>,
+    /// Denial reasons for the next exchanges.
+    exchange_denials: VecDeque<String>,
+    /// Error answers `(status, error)` for the next exchanges, after the token is used.
+    exchange_failures: VecDeque<(u16, String)>,
     /// Test-seat enrollment codes: code → used.
     enrollment_codes: HashMap<String, bool>,
     /// `token/refresh` calls that carried a key proof (customers' included).
@@ -384,6 +395,27 @@ impl MockAuthServer {
         self.with(|s| s.seen.clone()).unwrap_or_default()
     }
 
+    /// Names `link`'s sign-in service in `sign-in/config` and accepts its access tokens at
+    /// `device/oidc/exchange`.
+    pub fn use_issuer(&self, link: IssuerLink) {
+        self.with(|s| s.issuer = Some(link));
+    }
+
+    /// The next exchange is denied with `reason`.
+    pub fn deny_next_exchange(&self, reason: &str) {
+        self.with(|s| s.exchange_denials.push_back(reason.to_owned()));
+    }
+
+    /// The next exchange answers `status` with `{ "error": error }`, like the portal.
+    pub fn fail_next_exchange(&self, status: u16, error: &str) {
+        self.with(|s| s.exchange_failures.push_back((status, error.to_owned())));
+    }
+
+    /// `properties.id` of every person whose access token was traded for a seat.
+    pub fn exchanged_users(&self) -> Vec<String> {
+        self.with(|s| s.exchanged_users.clone()).unwrap_or_default()
+    }
+
     pub fn count(&self, path: &str) -> usize {
         self.seen().iter().filter(|s| s.path == path).count()
     }
@@ -527,6 +559,21 @@ fn key_proof(
 }
 
 fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
+    if req.path == auth_paths::SIGN_IN_CONFIG {
+        if req.method != "GET" {
+            return fail(405, "METHOD_NOT_ALLOWED");
+        }
+        let Ok(st) = ctx.state.lock() else {
+            return fail(500, "INTERNAL");
+        };
+        return match &st.issuer {
+            Some(l) => (
+                200,
+                json!({"oidc": {"issuer": l.issuer, "client_id": l.client_id, "display_name": "your Tamma ID", "loopback": false}}),
+            ),
+            None => (200, json!({"oidc": null})),
+        };
+    }
     if req.method != "POST" {
         return fail(404, "NOT_FOUND");
     }
@@ -681,6 +728,40 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
             }
             out["seat_jwt"] = json!(seat);
             out["refresh_token"] = json!(rot);
+            (200, out)
+        }
+        auth_paths::OIDC_EXCHANGE => {
+            let Some(link) = st.issuer.clone() else {
+                return fail(404, "NOT_FOUND");
+            };
+            let (user, jti) = match link.verify(field(&body, "access_token")) {
+                Ok(v) => v,
+                Err(_) => return fail(401, "invalid_token"),
+            };
+            if !st.used_jtis.insert(jti) {
+                return fail(401, "token_used");
+            }
+            if st.revoked_devices.contains(&device_id) {
+                return (200, json!({"status": "denied", "reason": "device_revoked"}));
+            }
+            if let Some((status, error)) = st.exchange_failures.pop_front() {
+                return (status, json!({ "error": error }));
+            }
+            if let Some(reason) = st.exchange_denials.pop_front() {
+                return (200, json!({"status": "denied", "reason": reason}));
+            }
+            st.labels.push(body["label"].as_str().map(str::to_owned));
+            st.device_ids.push(device_id.clone());
+            st.exchanged_users.push(user.id);
+            let (seat, rot, mut out) = mint(ctx, &mut st, &device_id, &thumb, None);
+            out["status"] = json!("approved");
+            out["seat_jwt"] = json!(seat);
+            out["refresh_token"] = json!(rot);
+            if out["brain_url"].is_null() {
+                if let Some(o) = out.as_object_mut() {
+                    o.remove("brain_url");
+                }
+            }
             (200, out)
         }
         auth_paths::TEST_SEAT_ENROLL => {
