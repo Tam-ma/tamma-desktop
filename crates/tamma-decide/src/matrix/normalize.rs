@@ -2030,6 +2030,31 @@ fn substitute(value: &Value, in_double: bool) -> Option<String> {
     }
 }
 
+/// Index of the script operand after a shell's `-c` flag and any following options.
+pub(crate) fn c_script_operand<T: AsRef<str>>(
+    args: impl IntoIterator<Item = Option<T>>,
+) -> Option<usize> {
+    let mut args = args.into_iter().enumerate();
+    while let Some((i, arg)) = args.next() {
+        let Some(arg) = arg.as_ref().map(AsRef::as_ref) else {
+            return Some(i);
+        };
+        if arg == "--" {
+            return args.next().map(|(index, _)| index);
+        }
+        if matches!(arg, "-o" | "+o" | "-O" | "+O") {
+            args.next()?;
+            continue;
+        }
+        if !arg.strip_prefix(['-', '+']).is_some_and(|flags| {
+            !flags.is_empty() && flags.bytes().all(|b| b.is_ascii_alphabetic())
+        }) {
+            return Some(i);
+        }
+    }
+    None
+}
+
 /// The script of `-c SCRIPT` when every option before it is a plain flag cluster (`-c`, `-lc`,
 /// `-ec`, `-xc`, `-euc`) and the script is a literal word.
 fn literal_c_script(args: &[&str]) -> Option<String> {
@@ -2044,7 +2069,9 @@ fn literal_c_script(args: &[&str]) -> Option<String> {
             return None;
         }
         if flags.contains('c') {
-            return literal(args.get(i + 1)?);
+            let rest = args.get(i + 1..)?;
+            let script = c_script_operand(rest.iter().map(|arg| literal(arg)))?;
+            return literal(rest[script]);
         }
         i += 1;
     }

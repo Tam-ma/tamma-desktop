@@ -9,6 +9,7 @@
 //!
 //! [`shell_git_writes`]: super::shell_git_writes
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 /// The matrix action for a commit an agent makes in its shell.
@@ -48,13 +49,45 @@ impl GitWriteKind {
     }
 }
 
+/// Identify Git and its directly invoked builtins, including Windows executable names.
+pub fn is_git_executable(program: &str) -> bool {
+    git_entry(program).is_some()
+}
+
+fn git_entry(program: &str) -> Option<Option<String>> {
+    let name = program.rsplit(['/', '\\']).next()?;
+    let name = name
+        .rsplit_once('.')
+        .filter(|(_, ext)| ext.eq_ignore_ascii_case("exe"))
+        .map_or(name, |(base, _)| base);
+    if name.eq_ignore_ascii_case("git") {
+        return Some(None);
+    }
+    let (prefix, sub) = name.split_at_checked(4)?;
+    if !prefix.eq_ignore_ascii_case("git-") {
+        return None;
+    }
+    let sub = sub.to_ascii_lowercase();
+    is_git_builtin(&sub).then_some(Some(sub))
+}
+
+/// Give the main executable and its directly invoked builtins one common argv shape.
+pub fn git_argv(argv: &[String]) -> Option<Cow<'_, [String]>> {
+    match git_entry(argv.first()?)? {
+        None => Some(Cow::Borrowed(argv)),
+        Some(sub) => {
+            let mut words = Vec::with_capacity(argv.len() + 1);
+            words.extend(["git".to_owned(), sub]);
+            words.extend_from_slice(&argv[1..]);
+            Some(Cow::Owned(words))
+        }
+    }
+}
+
 /// What `argv` (`git`, its subcommand, then the subcommand's words, with git's own global
 /// options already peeled) does to history, if it commits or pushes.
 pub fn git_write_kind(argv: &[String]) -> Option<GitWriteKind> {
-    let cmd0 = argv.first()?.rsplit(['/', '\\']).next()?;
-    if cmd0 != "git" && cmd0 != "git.exe" {
-        return None;
-    }
+    let argv = git_argv(argv)?;
     let sub = argv.get(1)?.as_str();
     let rest = &argv[2..];
     let has = |names: &[&str]| rest.iter().any(|a| names.contains(&a.as_str()));
@@ -76,6 +109,21 @@ pub fn git_write_kind(argv: &[String]) -> Option<GitWriteKind> {
         },
         "push" | "send-pack" | "http-push" => Some(GitWriteKind::Push),
         "subtree" if has(&["push"]) => Some(GitWriteKind::Push),
+        "notes" => {
+            let mut args = rest.iter();
+            while let Some(arg) = args.next() {
+                if arg == "--ref" {
+                    args.next();
+                } else if !arg.starts_with('-') {
+                    return matches!(
+                        arg.as_str(),
+                        "add" | "append" | "edit" | "copy" | "remove" | "prune" | "merge"
+                    )
+                    .then_some(GitWriteKind::CommitPlumbing);
+                }
+            }
+            None
+        }
         _ => None,
     }
 }
@@ -94,7 +142,7 @@ pub struct ShellGitWrite {
     /// The subcommand's own words (after `git <subcommand>`), for a push's remote and refspecs.
     pub args: Vec<String>,
     /// An earlier part of the same command may change what this one records or sends: anything
-    /// but `cd`, `echo`/`printf`/`true`/`pwd` with no redirect, git reads, `git add`/`rm`/`mv`
+    /// but `cd`, `echo`/`printf`/`true`/`pwd` with no redirect, git reads, plain `git add`
     /// and pushes checked here. A check before the command runs can't see what a previous commit
     /// or other write to history does, so it fails closed.
     pub after_other_work: bool,
@@ -102,29 +150,23 @@ pub struct ShellGitWrite {
 
 /// Git subcommands that change no ref and stage nothing a full-worktree check misses.
 pub(crate) fn keeps_refs(argv: &[String]) -> bool {
-    matches!(
-        argv.get(1).map(String::as_str),
-        Some(
-            "status"
-                | "diff"
-                | "log"
-                | "show"
-                | "add"
-                | "rm"
-                | "mv"
-                | "fetch"
-                | "ls-files"
-                | "rev-parse"
-                | "remote"
-                | "config"
-        )
-    ) && !(argv.get(1).map(String::as_str) == Some("remote")
-        && argv.get(2).is_some_and(|a| a != "-v" && a != "get-url"))
-        && !(argv.get(1).map(String::as_str) == Some("config")
-            && !argv
-                .iter()
-                .skip(2)
-                .any(|a| a == "--get" || a == "--list" || a == "-l"))
+    match argv.get(1).map(String::as_str) {
+        Some("status" | "diff" | "log" | "show" | "ls-files" | "rev-parse") => true,
+        Some("add") => !argv[2..].iter().take_while(|arg| *arg != "--").any(|arg| {
+            arg.starts_with("--for")
+                || arg
+                    .strip_prefix('-')
+                    .is_some_and(|flags| !flags.starts_with('-') && flags.contains('f'))
+        }),
+        Some("remote") => argv
+            .get(2)
+            .is_none_or(|arg| matches!(arg.as_str(), "-v" | "get-url")),
+        Some("config") => matches!(
+            argv.get(2).map(String::as_str),
+            Some("--get" | "--list" | "-l")
+        ),
+        _ => false,
+    }
 }
 
 /// Git's own subcommands. Git never lets an alias replace one, so only another word can be an
@@ -274,10 +316,7 @@ fn dynamic(word: &str) -> bool {
 /// Peels git's global options off `argv` (`git …`). Returns the folder git runs in (`base` with
 /// every `-C` applied) and `git <subcommand> …`. The folder is `None` when an option can't be
 /// read, redirects the repository or hides the subcommand (an alias): the caller fails closed.
-pub(crate) fn peel_for_check(
-    argv: &[String],
-    base: Option<PathBuf>,
-) -> (Option<PathBuf>, Vec<String>) {
+pub fn peel_for_check(argv: &[String], base: Option<PathBuf>) -> (Option<PathBuf>, Vec<String>) {
     let mut dir = base;
     let mut readable = true;
     let mut i = 1;
@@ -321,7 +360,12 @@ pub(crate) fn peel_for_check(
         }
         i += if matches!(
             arg,
-            "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+            "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--config-env"
+                | "--attr-source"
+                | "--super-prefix"
         ) {
             2
         } else {
@@ -368,6 +412,7 @@ mod tests {
             ("git am --continue", Some(GitWriteKind::Commit)),
             ("git am 0001.patch", Some(GitWriteKind::CommitPlumbing)),
             ("git am --abort", None),
+            ("git notes show", None),
             (
                 "git commit-tree abc -p HEAD -m x",
                 Some(GitWriteKind::CommitPlumbing),

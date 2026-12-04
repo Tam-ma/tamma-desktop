@@ -39,7 +39,7 @@ struct Repo {
 /// A checkout on `feature` with one pushed commit, and a bare remote whose default is `main`.
 fn repo() -> Repo {
     let tmp = tempfile::tempdir().unwrap();
-    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
     let dir = base.join("wt");
     let remote = base.join("remote.git");
     std::fs::create_dir_all(&dir).unwrap();
@@ -70,35 +70,40 @@ fn an_allowed_shell_commit_with_a_staged_env_file_is_blocked() {
         "git -C . commit -m x",
         "git -c user.name=x commit -m x",
         "bash -c 'git commit -m x'",
+        "bash -c -- 'git commit -m x'",
+        "sh -c -e 'git commit -m x'",
+        "env EXAMPLE=1 bash -c -- 'git commit -m x'",
+        "env EXAMPLE=1 sh -c -e 'git commit -m x'",
+        "GIT.EXE --no-advice --no-lazy-fetch commit -m x",
+        "GIT-COMMIT.EXE -m x",
     ] {
-        assert_eq!(
+        assert!(matches!(
             check(cmd, Some(&r.dir)),
-            Err(Blocked::SecretStaged(1)),
-            "{cmd}"
-        );
+            Err(Blocked::SecretStaged(1))
+        ));
     }
     // Unstaging and ignoring it clears the commit.
     git(&r.dir, &["rm", "-q", "--cached", ".env"]);
     std::fs::write(r.dir.join(".gitignore"), "ignored.env\n.env\n").unwrap();
     git(&r.dir, &["add", ".gitignore"]);
-    assert_eq!(check("git commit -m 'ignore env'", Some(&r.dir)), Ok(()));
+    assert!(check("git commit -m 'ignore env'", Some(&r.dir)).is_ok());
 }
 
 #[test]
 fn add_all_then_commit_counts_untracked_files_that_are_not_ignored() {
     let r = repo();
     std::fs::write(r.dir.join("app.js"), "1\n").unwrap();
-    assert_eq!(check("git add -A && git commit -m x", Some(&r.dir)), Ok(()));
+    assert!(check("git add -A && git commit -m x", Some(&r.dir)).is_ok());
     // An ignored secret file never reaches a commit.
     std::fs::write(r.dir.join("ignored.env"), "TOKEN=x\n").unwrap();
-    assert_eq!(check("git add -A && git commit -m x", Some(&r.dir)), Ok(()));
+    assert!(check("git add -A && git commit -m x", Some(&r.dir)).is_ok());
     // One that isn't ignored would be staged by `git add -A` before the commit.
     std::fs::create_dir_all(r.dir.join("config")).unwrap();
     std::fs::write(r.dir.join("config/.env.production"), "TOKEN=x\n").unwrap();
-    assert_eq!(
+    assert!(matches!(
         check("git add -A && git commit -m x", Some(&r.dir)),
         Err(Blocked::SecretStaged(1))
-    );
+    ));
 }
 
 #[test]
@@ -113,7 +118,7 @@ fn a_push_whose_commits_add_a_secret_file_is_blocked() {
         "git push origin HEAD",
         "git push origin feature:refs/heads/feature",
     ] {
-        assert_eq!(check(cmd, Some(&r.dir)), Ok(()), "{cmd}");
+        assert!(check(cmd, Some(&r.dir)).is_ok());
     }
     std::fs::write(r.dir.join("id_rsa"), "key\n").unwrap();
     git(&r.dir, &["add", "id_rsa"]);
@@ -126,11 +131,10 @@ fn a_push_whose_commits_add_a_secret_file_is_blocked() {
         "git push origin HEAD:main",
         "git -C . push origin feature",
     ] {
-        assert_eq!(
+        assert!(matches!(
             check(cmd, Some(&r.dir)),
-            Err(Blocked::SecretPushed(1)),
-            "{cmd}"
-        );
+            Err(Blocked::SecretPushed(1))
+        ));
     }
     // Commits the remote already has are not sent again.
     Command::new("git")
@@ -139,7 +143,85 @@ fn a_push_whose_commits_add_a_secret_file_is_blocked() {
         .status()
         .unwrap();
     assert!(r.remote.join("refs/heads/feature").exists() || r.remote.join("packed-refs").exists());
-    assert_eq!(check("git push origin feature", Some(&r.dir)), Ok(()));
+    assert!(check("git push origin feature", Some(&r.dir)).is_ok());
+}
+
+#[test]
+fn a_commit_started_in_a_subdirectory_checks_the_entire_checkout() {
+    let r = repo();
+    std::fs::create_dir(r.dir.join("app")).unwrap();
+    git(&r.dir, &["config", "diff.relative", "true"]);
+    std::fs::write(r.dir.join(".env"), "fixture\n").unwrap();
+    assert!(matches!(
+        check("cd app && git add -A && git commit -m x", Some(&r.dir)),
+        Err(Blocked::SecretStaged(1))
+    ));
+
+    git(&r.dir, &["add", ".env"]);
+    git(&r.dir, &["commit", "-qm", "fixture base"]);
+    std::fs::write(r.dir.join(".env"), "changed fixture\n").unwrap();
+    assert!(matches!(
+        check("git -C app commit -am x", Some(&r.dir)),
+        Err(Blocked::SecretStaged(1))
+    ));
+}
+
+#[test]
+fn approved_checks_fail_closed_on_history_grafts() {
+    let r = repo();
+    let grafts = r.dir.join(".git/info/grafts");
+    std::fs::write(&grafts, "").unwrap();
+    assert!(check("git push origin feature", Some(&r.dir)).is_ok());
+    std::fs::write(grafts, "fixture\n").unwrap();
+    for command in ["git commit -m x", "git push origin feature"] {
+        assert!(matches!(
+            check(command, Some(&r.dir)),
+            Err(Blocked::CheckFailed)
+        ));
+    }
+}
+
+#[test]
+fn push_checks_use_the_effective_push_configuration() {
+    let r = repo();
+    for (key, value) in [
+        ("push.followTags", "false"),
+        ("push.recurseSubmodules", "no"),
+        ("remote.origin.mirror", "false"),
+    ] {
+        git(&r.dir, &["config", key, value]);
+    }
+    assert!(check("git push origin", Some(&r.dir)).is_ok());
+    git(&r.dir, &["config", "push.default", "matching"]);
+    git(&r.dir, &["config", "remote.origin.push", ":"]);
+    git(&r.dir, &["config", "remote.pushDefault", "other"]);
+    assert!(check("git push origin feature", Some(&r.dir)).is_ok());
+    for command in ["git push", "git push origin"] {
+        assert!(matches!(
+            check(command, Some(&r.dir)),
+            Err(Blocked::CheckFailed)
+        ));
+    }
+    for (key, value) in [
+        ("push.followTags", "true"),
+        ("push.recurseSubmodules", "on-demand"),
+        ("remote.origin.mirror", "true"),
+    ] {
+        git(&r.dir, &["config", key, value]);
+        assert!(matches!(
+            check("git push origin feature", Some(&r.dir)),
+            Err(Blocked::CheckFailed)
+        ));
+        git(&r.dir, &["config", "--unset", key]);
+    }
+}
+
+#[test]
+fn a_null_request_cwd_uses_the_turn_root() {
+    let r = repo();
+    let mut req = bash("git commit -m x");
+    req.input["cwd"] = serde_json::Value::Null;
+    assert!(check_request(Some(&r.dir), &req).is_ok());
 }
 
 #[test]
@@ -148,23 +230,29 @@ fn a_checkout_setting_that_names_a_program_stops_the_push_check() {
     std::fs::write(r.dir.join("app.js"), "1\n").unwrap();
     git(&r.dir, &["add", "app.js"]);
     git(&r.dir, &["commit", "-qm", "app"]);
-    assert_eq!(check("git push", Some(&r.dir)), Ok(()));
+    assert!(check("git push", Some(&r.dir)).is_ok());
     // The check's `ls-remote` runs outside the agent's sandbox, so it never starts a program
     // the checkout's own settings name (here one that would leave a mark if it ran).
-    let mark = r.dir.join("ran");
+    let mark = r.dir.join("ran marker");
     git(
         &r.dir,
         &[
             "config",
             "core.sshCommand",
-            &format!("touch {}", mark.display()),
+            &format!(
+                "touch {}",
+                shlex::try_quote(&mark.to_string_lossy()).unwrap()
+            ),
         ],
     );
     git(
         &r.dir,
         &["remote", "set-url", "origin", "ssh://example.invalid/x.git"],
     );
-    assert_eq!(check("git push", Some(&r.dir)), Err(Blocked::CheckFailed));
+    assert!(matches!(
+        check("git push", Some(&r.dir)),
+        Err(Blocked::CheckFailed)
+    ));
     assert!(!mark.exists());
     // A commit check asks no remote: it still runs, with filter drivers off.
     git(
@@ -172,12 +260,15 @@ fn a_checkout_setting_that_names_a_program_stops_the_push_check() {
         &[
             "config",
             "filter.x.clean",
-            &format!("touch {}", mark.display()),
+            &format!(
+                "touch {}",
+                shlex::try_quote(&mark.to_string_lossy()).unwrap()
+            ),
         ],
     );
     std::fs::write(r.dir.join(".gitattributes"), "*.js filter=x\n").unwrap();
     std::fs::write(r.dir.join("app.js"), "2\n").unwrap();
-    assert_eq!(check("git commit -am x", Some(&r.dir)), Ok(()));
+    assert!(check("git commit -am x", Some(&r.dir)).is_ok());
     assert!(!mark.exists());
 }
 
@@ -189,6 +280,25 @@ fn what_the_check_cannot_read_fails_closed() {
         "env GIT_INDEX_FILE=/tmp/idx git commit -m x",
         "git --git-dir=.git commit -m x",
         "git -c alias.ci=commit ci -m x",
+        "git -c core.worktree=other add -A && git commit -m x",
+        "git rm .gitignore && git commit -m x",
+        "git mv a b && git commit -m x",
+        "git fetch origin main:feature && git push origin feature",
+        "git add -Af . && git commit -m x",
+        "git add --force . && git commit -m x",
+        "(cd other && true) && git commit -m x",
+        "true || cd other; git commit -m x",
+        "if true; then cd other; else cd alternate; fi; git commit -m x",
+        "cd symlink && cd .. && git commit -m x",
+        "env -C sub -C nested git commit -m x",
+        "git --attr-source HEAD commit -m x",
+        "git --attr-source=HEAD commit -m x",
+        "git --super-prefix dir/ commit -m x",
+        "git --ambiguous status commit -m x",
+        "echo 'GIT-COMMIT.EXE -m x' | sh",
+        "echo commit | xargs git",
+        "git push origin :",
+        "git notes --ref review copy one two",
         "git commit-tree HEAD^{tree} -m x",
         "git update-ref refs/heads/feature HEAD",
         "git stash create",
@@ -209,43 +319,52 @@ fn what_the_check_cannot_read_fails_closed() {
         "git push origin $BRANCH",
         "env HOME=/tmp/other git push",
     ] {
-        assert_eq!(check(cmd, Some(&r.dir)), Err(Blocked::Unreadable), "{cmd}");
+        assert!(matches!(check(cmd, Some(&r.dir)), Err(Blocked::Unreadable)));
     }
     // No folder: any commit fails closed; other commands are left alone.
-    assert_eq!(check("git commit -m x", None), Err(Blocked::Unreadable));
-    assert_eq!(check("ls", None), Ok(()));
+    assert!(matches!(
+        check("git commit -m x", None),
+        Err(Blocked::Unreadable)
+    ));
+    assert!(check("ls", None).is_ok());
     // No remote it can reach: the push check can't run.
     git(
         &r.dir,
         &["remote", "set-url", "origin", "/nonexistent/remote.git"],
     );
-    assert_eq!(check("git push", Some(&r.dir)), Err(Blocked::CheckFailed));
+    assert!(matches!(
+        check("git push", Some(&r.dir)),
+        Err(Blocked::CheckFailed)
+    ));
     // Not a repository.
     let plain = tempfile::tempdir().unwrap();
-    assert_eq!(
+    assert!(matches!(
         check("git commit -m x", Some(plain.path())),
         Err(Blocked::CheckFailed)
-    );
+    ));
 }
 
 #[test]
 fn an_alias_from_git_config_is_looked_up() {
     let r = repo();
     // No alias: an add-on program, which this check leaves alone like any other program.
-    assert_eq!(check("git frobnicate", Some(&r.dir)), Ok(()));
+    assert!(check("git frobnicate", Some(&r.dir)).is_ok());
     git(&r.dir, &["config", "alias.ci", "commit"]);
-    assert_eq!(check("git ci -m x", Some(&r.dir)), Err(Blocked::Unreadable));
-    assert_eq!(
+    assert!(matches!(
+        check("git ci -m x", Some(&r.dir)),
+        Err(Blocked::Unreadable)
+    ));
+    assert!(matches!(
         check("git config alias.sv commit && git sv -m x", Some(&r.dir)),
         Err(Blocked::Unreadable)
-    );
+    ));
 }
 
 #[test]
 fn other_commands_are_untouched() {
     let r = repo();
     for cmd in ["ls", "git status", "git diff && git log -1", "npm test"] {
-        assert_eq!(check(cmd, Some(&r.dir)), Ok(()), "{cmd}");
+        assert!(check(cmd, Some(&r.dir)).is_ok());
     }
 }
 
@@ -276,10 +395,10 @@ fn the_check_reads_git_commands_across_shell_request_shapes() {
             tool_use_id: None,
             suggestions: None,
         };
-        assert_eq!(
+        assert!(matches!(
             check_request(Some(&r.dir), &req),
             Err(Blocked::SecretStaged(1))
-        );
+        ));
         let ApprovalDecision::Deny { reason } = steer(ApprovalDecision::deny("declined"), &req)
         else {
             panic!("expected refusal");
@@ -293,20 +412,17 @@ fn a_refusal_names_the_checked_tools() {
     for cmd in ["git commit -m x", "git push", "git -C app commit -m x"] {
         let ApprovalDecision::Deny { reason } = steer(ApprovalDecision::deny("no"), &bash(cmd))
         else {
-            panic!("{cmd}");
+            panic!("expected refusal");
         };
         assert!(reason.starts_with("no. "));
         assert!(reason.contains("tamma_git_commit"));
         assert!(reason.contains("tamma_git_push"));
     }
-    assert_eq!(
+    assert!(matches!(
         steer(ApprovalDecision::deny("no"), &bash("ls")),
-        ApprovalDecision::deny("no")
-    );
-    assert_eq!(
-        steer(ApprovalDecision::AllowOnce, &bash("git commit -m x")),
-        ApprovalDecision::AllowOnce
-    );
+        ApprovalDecision::Deny { reason } if reason == "no"
+    ));
+    assert!(steer(ApprovalDecision::AllowOnce, &bash("git commit -m x")).is_allow());
     for b in [
         Blocked::SecretStaged(2),
         Blocked::SecretPushed(1),
@@ -314,11 +430,8 @@ fn a_refusal_names_the_checked_tools() {
         Blocked::CheckFailed,
     ] {
         let m = b.message();
-        assert!(
-            m.contains("tamma_git_commit") && m.contains("tamma_git_push"),
-            "{m}"
-        );
-        assert!(!m.contains('/'), "no paths: {m}");
+        assert!(m.contains("tamma_git_commit") && m.contains("tamma_git_push"));
+        assert!(!m.contains('/'), "the refusal should contain no paths");
     }
 }
 
@@ -327,11 +440,14 @@ fn a_request_cwd_outside_the_turn_folder_fails_closed() {
     let r = repo();
     let mut req = bash("git commit -m x");
     req.input["cwd"] = json!("../elsewhere");
-    assert_eq!(check_request(Some(&r.dir), &req), Err(Blocked::Unreadable));
+    assert!(matches!(
+        check_request(Some(&r.dir), &req),
+        Err(Blocked::Unreadable)
+    ));
     std::fs::write(r.dir.join(".env"), "TOKEN=x\n").unwrap();
     git(&r.dir, &["add", ".env"]);
-    assert_eq!(
+    assert!(matches!(
         check_request(Some(&r.dir), &bash("git commit -m x")),
         Err(Blocked::SecretStaged(1))
-    );
+    ));
 }

@@ -18,7 +18,9 @@ struct Run {
 
 fn run() -> Run {
     let tmp = tempfile::tempdir().unwrap();
-    let worktree = std::fs::canonicalize(tmp.path()).unwrap().join("wt");
+    let worktree = tamma_core::paths::canonicalize(tmp.path())
+        .unwrap()
+        .join("wt");
     std::fs::create_dir_all(worktree.join("app")).unwrap();
     let ok = std::process::Command::new("git")
         .args(["init", "-q", "-b", "feature"])
@@ -76,6 +78,23 @@ fn every_commit_form_asks_at_101() {
         "git update-ref refs/heads/feature abc123",
         "git commit-tree HEAD^{tree} -m x | xargs git update-ref refs/heads/feature",
         "git.exe -C app commit -m x",
+        "GIT.EXE -C app commit -m x",
+        "GIT-COMMIT.EXE -m x",
+        "/usr/lib/git-core/git-commit-tree HEAD^{tree} -m x",
+        "git-update-ref refs/heads/feature abc123",
+        "git-stash create",
+        "git --no-advice --no-lazy-fetch commit -m x",
+        "git --attr-source HEAD commit -m x",
+        "git --attr-source=HEAD commit -m x",
+        "git --super-prefix dir/ commit -m x",
+        "git notes add -m x",
+        "git notes --ref=review append -m x",
+        "git notes --ref review edit",
+        "git notes copy one two",
+        "bash -c -- 'git commit -m x'",
+        "sh -c -e 'git commit -m x'",
+        "env EXAMPLE=1 bash -c -- 'git commit -m x'",
+        "env EXAMPLE=1 sh -c -e 'git commit -m x'",
         "git stash",
         "git stash -u",
         "git stash push -q -- app",
@@ -137,6 +156,8 @@ fn every_push_form_asks_at_101() {
         "git -C app push",
         "git push origin v1.0.0",
         "git push origin --tags",
+        "GIT-PUSH.EXE origin feature",
+        "git-send-pack origin feature",
         "git send-pack origin feature",
         "git commit -m x && git push",
         "bash -c 'git push'",
@@ -166,6 +187,7 @@ fn the_older_escalations_keep_their_actions() {
         ("git push --no-verify", "checks.skip.local"),
         ("git push --force origin feature", "git.push.force.shared"),
         ("git push -f", "git.push.force.shared"),
+        ("GIT-PUSH.EXE -f", "git.push.force.shared"),
         ("git push origin +feature", "git.push.force.shared"),
         (
             "git push --force-with-lease origin feature",
@@ -232,7 +254,7 @@ fn the_approval_check_finds_each_write_and_its_folder() {
         ),
         (
             "bash -c 'cd app && git commit -m x'",
-            vec![(Commit, app.clone(), false)],
+            vec![(Commit, None, false)],
         ),
         (
             "git add -A && git commit -m x && git push",

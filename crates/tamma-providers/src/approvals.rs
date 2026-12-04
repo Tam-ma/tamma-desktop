@@ -14,7 +14,8 @@ use tamma_decide::{
         ALWAYS_HUMAN,
     },
     matrix::{
-        classify_call, classify_call_with_map, classify_step, git_write::GitWriteKind,
+        classify_call, classify_call_with_map, classify_step,
+        git_write::{git_argv, peel_for_check, GitWriteKind},
         is_sensitive_path, scan_search_dir_for_protection, shell_part_argvs, shell_plain_list,
         shell_without_data_heredocs, shipped_matrix, ActionVerb, ActionWhere, Classification,
         CommandMap, MatchContext, PartDecision, ShippedLevels, ToolCall, SHELL_OPAQUE,
@@ -4455,27 +4456,27 @@ fn classify_tool_operation(tool_kind: ToolKind, req: &ApprovalRequest) -> ToolOp
             .take_while(|(i, w)| (*i == 0 && *w == "env") || is_env_assignment(w))
             .count();
         words.drain(..lead);
-        match words.first().map(String::as_str) {
-            Some("git" | "git.exe") => {
-                let argv = peel_git_globals(&words);
-                if let Some(kind) = tamma_decide::matrix::git_write::git_write_kind(&argv) {
-                    return match kind {
-                        GitWriteKind::Commit
-                        | GitWriteKind::CommitPlumbing
-                        | GitWriteKind::Alias => ToolOperation::GitCommit,
-                        GitWriteKind::Push => ToolOperation::GitPush,
-                    };
-                }
-                match argv.get(1).map(String::as_str) {
-                    Some("diff") => ToolOperation::GitDiff,
-                    Some("status") => ToolOperation::GitStatus,
-                    Some("log") => ToolOperation::GitLog,
-                    Some("show") => ToolOperation::GitShow,
-                    Some("reset") => ToolOperation::GitReset,
-                    Some("clean") => ToolOperation::GitClean,
-                    _ => ToolOperation::GitOther,
-                }
+        if let Some(git_words) = git_argv(&words) {
+            let (_, argv) = peel_for_check(&git_words, None);
+            if let Some(kind) = tamma_decide::matrix::git_write::git_write_kind(&argv) {
+                return match kind {
+                    GitWriteKind::Commit | GitWriteKind::CommitPlumbing | GitWriteKind::Alias => {
+                        ToolOperation::GitCommit
+                    }
+                    GitWriteKind::Push => ToolOperation::GitPush,
+                };
             }
+            return match argv.get(1).map(String::as_str) {
+                Some("diff") => ToolOperation::GitDiff,
+                Some("status") => ToolOperation::GitStatus,
+                Some("log") => ToolOperation::GitLog,
+                Some("show") => ToolOperation::GitShow,
+                Some("reset") => ToolOperation::GitReset,
+                Some("clean") => ToolOperation::GitClean,
+                _ => ToolOperation::GitOther,
+            };
+        }
+        match words.first().map(String::as_str) {
             Some("ls") => ToolOperation::FsList,
             Some("cat" | "head" | "tail") => ToolOperation::FsRead,
             Some("find" | "grep" | "rg") => ToolOperation::FsSearch,
@@ -4486,27 +4487,6 @@ fn classify_tool_operation(tool_kind: ToolKind, req: &ApprovalRequest) -> ToolOp
     } else {
         ToolOperation::ToolRequest
     }
-}
-
-/// `git` and its subcommand's words, with git's own options before the subcommand (`-C dir`,
-/// `-c k=v`, `--no-pager`, …) left out.
-fn peel_git_globals(words: &[String]) -> Vec<String> {
-    let mut i = 1;
-    while let Some(w) = words.get(i) {
-        if matches!(
-            w.as_str(),
-            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace"
-        ) {
-            i += 2;
-        } else if w.starts_with('-') {
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    let mut out = vec!["git".to_owned()];
-    out.extend(words.iter().skip(i).cloned());
-    out
 }
 
 impl ApprovalReview {
@@ -4729,6 +4709,9 @@ mod tests {
         };
         for cmd in [
             "git commit -m x",
+            "GIT.EXE --attr-source HEAD commit -m x",
+            "git-commit.exe -m x",
+            "git notes --ref review add -m x",
             "git -C app commit -m x",
             "git -c user.name=x commit -m x",
             "env GIT_DIR=.git git commit -m x",
@@ -4742,6 +4725,7 @@ mod tests {
         }
         for cmd in [
             "git push",
+            "GIT-PUSH.EXE origin x",
             "git -C app push origin x",
             "git send-pack origin x",
         ] {

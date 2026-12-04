@@ -705,6 +705,27 @@ struct RegistryApprovals {
     clock: Arc<crate::driver::PersonWaitClock>,
 }
 
+impl RegistryApprovals {
+    fn check_shell_git(
+        &self,
+        req: &ApprovalRequest,
+        decision: ApprovalDecision,
+    ) -> ApprovalDecision {
+        match crate::shell_git_guard::check_request(self.turn.cwd.as_deref(), req) {
+            Ok(()) => decision,
+            Err(blocked) => {
+                let denied = ApprovalDecision::deny(blocked.message());
+                // Closed code and counts only: no names, paths or command.
+                self.turn.push(json!({
+                    "type": "approval_resolved", "request_id": req.request_id,
+                    "decision": denied, "cause": "secret_check", "code": blocked.code(),
+                }));
+                denied
+            }
+        }
+    }
+}
+
 impl ApprovalHandler for RegistryApprovals {
     fn session_grant_applies(&self, req: &ApprovalRequest) -> bool {
         if crate::shell_git_guard::commits_or_pushes(req) {
@@ -720,10 +741,7 @@ impl ApprovalHandler for RegistryApprovals {
         match self.turn.approval(req, Some(self.timeout), true) {
             // Even with a lowered level, a shell commit or push runs only after the check.
             Disposition::Run => {
-                return match crate::shell_git_guard::check_request(self.turn.cwd.as_deref(), req) {
-                    Ok(()) => ApprovalDecision::AllowOnce,
-                    Err(blocked) => ApprovalDecision::deny(blocked.message()),
-                };
+                return self.check_shell_git(req, ApprovalDecision::AllowOnce);
             }
             Disposition::Refuse => {
                 let cwd = self.turn.cwd.as_deref();
@@ -780,18 +798,7 @@ impl ApprovalHandler for RegistryApprovals {
         // as tamma_git_commit / tamma_git_push (repo-hygiene PR 5); a refusal of one tells the
         // agent to use those tools.
         let decision = if decision.is_allow() {
-            match crate::shell_git_guard::check_request(self.turn.cwd.as_deref(), req) {
-                Ok(()) => decision,
-                Err(blocked) => {
-                    let denied = ApprovalDecision::deny(blocked.message());
-                    // Closed code and counts only: no names, paths or command.
-                    self.turn.push(json!({
-                        "type": "approval_resolved", "request_id": req.request_id,
-                        "decision": denied, "cause": "secret_check", "code": blocked.code(),
-                    }));
-                    denied
-                }
-            }
+            self.check_shell_git(req, decision)
         } else {
             crate::shell_git_guard::steer(decision, req)
         };
@@ -1587,7 +1594,7 @@ mod tests {
     #[test]
     fn an_allowed_shell_commit_with_a_staged_secret_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = std::fs::canonicalize(tmp.path()).unwrap();
+        let dir = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         let git = |args: &[&str]| {
             let ok = std::process::Command::new("git")
                 .args([
@@ -1656,6 +1663,44 @@ mod tests {
                         && e.event["code"] == "secret_staged"));
             }
         }
+
+        let registry = Arc::new(ActiveTurnRegistry::new(Arc::new(|_| {})));
+        let start: TurnStartSpec =
+            serde_json::from_value(json!({"workflow_id":"w", "input":"test"})).unwrap();
+        let mut spec = start.turn_spec();
+        spec.cwd = Some(dir);
+        spec.approval_policy.dial = 75;
+        let (turn, exec) = registry
+            .register(
+                Arc::new(tamma_decide::RulesEngine),
+                &spec,
+                None,
+                true,
+                Duration::from_secs(1),
+                None,
+                None,
+            )
+            .unwrap();
+        // The ordinary approval sees the read-only command. Preflight also inspects the shell
+        // metadata, which some harnesses use to carry commands.
+        let req: ApprovalRequest = serde_json::from_value(json!({
+            "tool_name": "Bash", "request_id": "auto",
+            "input": {
+                "command": "git status",
+                "metadata": {"command": "git commit -m x"},
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            turn.approval(&req, Some(Duration::from_secs(1)), false),
+            Disposition::Run
+        );
+        assert!(!exec.decide(&req).is_allow());
+        assert!(turn.lock().events.iter().any(|event| {
+            event.event["request_id"] == "auto"
+                && event.event["cause"] == "secret_check"
+                && event.event["code"] == "secret_staged"
+        }));
     }
 
     #[test]

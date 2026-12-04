@@ -19,11 +19,13 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use tamma_decide::matrix::git_write::{GitWriteKind, ShellGitWrite, SHELL_GIT_STEER};
+use tamma_decide::matrix::git_write::{
+    is_git_executable, GitWriteKind, ShellGitWrite, SHELL_GIT_STEER,
+};
 use tamma_decide::matrix::shell_git_writes;
 use tamma_git::hygiene::{self as hy, CheckOutcome};
 use tamma_git::repo_guard;
-use tamma_git::Git;
+use tamma_git::{Git, RepoIdentity};
 
 use crate::driver::{ApprovalDecision, ApprovalRequest};
 
@@ -109,7 +111,7 @@ pub fn check_request(root: Option<&Path>, req: &ApprovalRequest) -> Result<(), B
     let cwd = root
         .and_then(|r| tamma_core::paths::canonicalize(r).ok())
         .and_then(|root| match req.input.get("cwd") {
-            None => Some(root),
+            None | Some(serde_json::Value::Null) => Some(root),
             Some(v) => v.as_str().and_then(|s| inside(&root, s)),
         });
     check(&command, cwd.as_deref())
@@ -182,7 +184,9 @@ fn check_write(git: &Git, w: &ShellGitWrite) -> Result<(), Blocked> {
                 return Err(Blocked::Unreadable);
             }
             let git = repo_guard::for_checks(git, dir, false).map_err(|_| Blocked::CheckFailed)?;
-            let set = hy::commit_candidates(&git, dir).map_err(|_| Blocked::CheckFailed)?;
+            let repo = RepoIdentity::discover(&git, dir).map_err(|_| Blocked::CheckFailed)?;
+            let set =
+                hy::commit_candidates(&git, &repo.toplevel).map_err(|_| Blocked::CheckFailed)?;
             let (report, _) = set.check(CheckOutcome::SecretStaged);
             match report.counts.secret {
                 0 => Ok(()),
@@ -274,8 +278,8 @@ fn push_targets(args: &[String]) -> Option<Vec<Target>> {
             return None;
         }
         let (src, dest) = match spec.split_once(':') {
+            Some((_, dest)) if dest.trim().is_empty() => return None,
             Some(("", _)) => continue,
-            Some((_, "")) => return None,
             Some((src, dest)) => (
                 src,
                 Some(if dest.starts_with("refs/") {
@@ -295,7 +299,7 @@ fn push_targets(args: &[String]) -> Option<Vec<Target>> {
 fn names_git(command: &str) -> bool {
     command
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'))
-        .any(|w| w == "git" || w == "git.exe")
+        .any(is_git_executable)
 }
 
 #[cfg(test)]

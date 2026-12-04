@@ -2953,6 +2953,7 @@ struct StrippedCommand {
     saw_nohup: bool,
     stripped_wrapper: bool,
     chdir_override: Option<String>,
+    repeated_chdir: bool,
 }
 
 fn split_env_assignment(word: &str) -> Option<(&str, &str)> {
@@ -3218,6 +3219,7 @@ fn strip_wrappers_argv(
             saw_nohup: false,
             stripped_wrapper: false,
             chdir_override: None,
+            repeated_chdir: false,
         };
     }
 
@@ -3233,6 +3235,7 @@ fn strip_wrappers_argv(
     let mut extra_scripts: Vec<String> = Vec::new();
     let mut wrapper_opaque = false;
     let mut chdir_override: Option<String> = None;
+    let mut repeated_chdir = false;
 
     while i < argv.len() {
         let word = argv[i].as_str();
@@ -3269,6 +3272,8 @@ fn strip_wrappers_argv(
                 sub.opaque |= wrapper_opaque;
                 sub.env_assignments.extend(env_assignments);
                 sub.extra_scripts.extend(extra_scripts);
+                sub.repeated_chdir |=
+                    repeated_chdir || (chdir_override.is_some() && sub.chdir_override.is_some());
                 if sub.chdir_override.is_none() {
                     sub.chdir_override = chdir_override;
                 }
@@ -3349,7 +3354,7 @@ fn strip_wrappers_argv(
                     }
                     if matches!(flag, "-C" | "--chdir") {
                         if let Some(dir) = argv.get(probe) {
-                            chdir_override = Some(dir.clone());
+                            repeated_chdir |= chdir_override.replace(dir.clone()).is_some();
                             probe += 1;
                         }
                         continue;
@@ -3358,7 +3363,7 @@ fn strip_wrappers_argv(
                         .strip_prefix("--chdir=")
                         .or_else(|| flag.strip_prefix("-C").filter(|r| !r.is_empty()))
                     {
-                        chdir_override = Some(dir.to_owned());
+                        repeated_chdir |= chdir_override.replace(dir.to_owned()).is_some();
                         continue;
                     }
                     if flag == "-P" && probe < argv.len() {
@@ -3490,16 +3495,18 @@ fn strip_wrappers_argv(
             let mut j = 1usize;
             while j < rest.len() {
                 let arg = rest[j].as_str();
-                if arg == "--" {
+                if !arg.starts_with(['-', '+']) || matches!(arg, "-" | "--") {
                     break;
                 }
-                if matches!(arg, "-o" | "+o") {
+                if matches!(arg, "-o" | "+o" | "-O" | "+O") {
                     j += 2;
                     continue;
                 }
                 if short_flag_contains(arg, 'c') {
                     opaque = true;
-                    opaque_inner_script = rest.get(j + 1).cloned();
+                    let args = &rest[j + 1..];
+                    opaque_inner_script = super::normalize::c_script_operand(args.iter().map(Some))
+                        .map(|index| args[index].clone());
                     break;
                 }
                 j += 1;
@@ -3531,6 +3538,7 @@ fn strip_wrappers_argv(
         saw_nohup,
         stripped_wrapper,
         chdir_override,
+        repeated_chdir,
     }
 }
 
@@ -5379,24 +5387,43 @@ fn collect_shell_git_writes(
     out: &mut Vec<ShellGitWrite>,
 ) -> Option<()> {
     use super::git_write::{
-        git_write_kind, inert_program, is_git_builtin, keeps_refs, peel_for_check,
+        git_argv, git_write_kind, inert_program, is_git_builtin, keeps_refs, peel_for_check,
     };
     if depth > MAX_SHELL_RECURSION || command.len() > MAX_BASH_SCRIPT_BYTES {
         return None;
     }
     let matrix = super::shipped_matrix();
     let flat = super::normalize::flatten(command, None, cwd.as_deref())?;
+    // A flattened cd can come from a conditional, subshell or nested shell. Only the same
+    // literal cd in a simple, top-level list can set the directory for later commands.
+    let literal_cds = flat
+        .parts
+        .iter()
+        .any(|part| literal_cd_target(&part.text).is_some())
+        .then(|| super::normalize::plain_list(command))
+        .flatten()
+        .filter(|stages| {
+            stages.len() == flat.parts.len()
+                && stages
+                    .iter()
+                    .all(|stage| matches!(stage.sep, "" | ";" | "&&"))
+        });
     let mut here = cwd;
-    for p in &flat.parts {
+    for (index, p) in flat.parts.iter().enumerate() {
         if let Some(dir) = literal_cd_target(&p.text) {
-            here = match (dir, here) {
-                (Some(d), Some(base)) => Some(if Path::new(&d).is_absolute() {
-                    PathBuf::from(d)
-                } else {
-                    base.join(d)
-                }),
-                _ => None,
-            };
+            let top_level = literal_cds.as_ref().is_some_and(|stages| {
+                let stage = &stages[index];
+                stage.redirs.is_empty()
+                    && literal_cd_target(&stage.words.join(" ")) == Some(dir.clone())
+            });
+            here = here.zip(dir).and_then(|(base, dir)| {
+                (top_level
+                    && !dir.contains(['`', '?', '[', ']'])
+                    && !Path::new(&dir)
+                        .components()
+                        .any(|c| c == std::path::Component::ParentDir))
+                .then(|| base.join(dir))
+            });
             continue;
         }
         let parsed = parse_segment_redirects(&p.text);
@@ -5411,6 +5438,9 @@ fn collect_shell_git_writes(
             .iter()
             .any(|(k, _)| super::git_write::redirects_git(k))
         {
+            dir = None;
+        }
+        if stripped.repeated_chdir {
             dir = None;
         }
         if let Some(d) = &stripped.chdir_override {
@@ -5431,16 +5461,23 @@ fn collect_shell_git_writes(
             .first()
             .map(|f| f.rsplit(['/', '\\']).next().unwrap_or(f))
             .unwrap_or("");
-        if cmd0 != "git" && cmd0 != "git.exe" {
+        let Some(git_words) = git_argv(&stripped.argv) else {
+            let wrapper = cmd0.to_ascii_lowercase();
+            let wrapper = wrapper.strip_suffix(".exe").unwrap_or(&wrapper);
+            if (is_shell_binary(wrapper) || matches!(wrapper, "xargs" | "eval"))
+                && stripped.opaque_inner_script.is_none()
+            {
+                return None;
+            }
             if !cmd0.is_empty() && (writes_file || stripped.opaque || !inert_program(cmd0)) {
                 *other_work = true;
             }
             continue;
-        }
-        let (git_dir, argv) = peel_for_check(&stripped.argv, dir);
+        };
+        let (git_dir, argv) = peel_for_check(&git_words, dir);
         // An alias from `-c alias.*` can turn any subcommand into a commit or push.
-        let globals = stripped.argv.len().saturating_sub(argv.len());
-        let alias = stripped.argv[1..=globals.min(stripped.argv.len() - 1)]
+        let globals = git_words.len().saturating_sub(argv.len());
+        let alias = git_words[1..=globals.min(git_words.len() - 1)]
             .iter()
             .any(|a| {
                 a.to_ascii_lowercase()
@@ -5455,7 +5492,10 @@ fn collect_shell_git_writes(
                 GitWriteKind::Alias
             }
             None => {
-                if writes_file || !keeps_refs(&argv) {
+                if sub.is_empty() || (git_dir.is_none() && sub != "add") {
+                    return None;
+                }
+                if writes_file || git_dir.is_none() || git_dir != here || !keeps_refs(&argv) {
                     *other_work = true;
                 }
                 continue;
@@ -8413,7 +8453,10 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
             i += 1;
             continue;
         }
-        if matches!(arg, "--work-tree" | "--namespace" | "--super-prefix") {
+        if matches!(
+            arg,
+            "--work-tree" | "--namespace" | "--super-prefix" | "--attr-source"
+        ) {
             if arg == "--work-tree" {
                 // H12: `--work-tree` overrides the repository working tree -> 90 (or 101 if outside + mutating).
                 dangerous_config = true;
@@ -8429,7 +8472,7 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
                 } else {
                     hook_config = true;
                 }
-            } else if arg == "--namespace" {
+            } else if matches!(arg, "--namespace" | "--attr-source" | "--super-prefix") {
                 dangerous_config = true;
             }
             i += 2;
@@ -8468,7 +8511,11 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
             i += 1;
             continue;
         }
-        if arg.starts_with("--namespace=") || arg == "--bare" {
+        if arg.starts_with("--namespace=")
+            || arg.starts_with("--attr-source=")
+            || arg.starts_with("--super-prefix=")
+            || arg == "--bare"
+        {
             dangerous_config = true;
             i += 1;
             continue;
@@ -8478,23 +8525,23 @@ fn peel_git_global_options(argv: &[String], ctx: &MatchContext) -> PeeledGit {
             i += 1;
             continue;
         }
-        if arg.starts_with("--super-prefix=")
-            || matches!(
-                arg,
-                "--no-pager"
-                    | "-p"
-                    | "--paginate"
-                    | "-P"
-                    | "--no-replace-objects"
-                    | "--literal-pathspecs"
-                    | "--glob-pathspecs"
-                    | "--noglob-pathspecs"
-                    | "--icase-pathspecs"
-                    | "--html-path"
-                    | "--man-path"
-                    | "--info-path"
-            )
-        {
+        if matches!(
+            arg,
+            "--no-pager"
+                | "-p"
+                | "--paginate"
+                | "-P"
+                | "--no-replace-objects"
+                | "--literal-pathspecs"
+                | "--glob-pathspecs"
+                | "--noglob-pathspecs"
+                | "--icase-pathspecs"
+                | "--html-path"
+                | "--man-path"
+                | "--info-path"
+                | "--no-advice"
+                | "--no-lazy-fetch"
+        ) {
             i += 1;
             continue;
         }
@@ -11989,19 +12036,19 @@ fn classify_bash_segment(
     let base_eff_ctx = env_chdir_ctx_owned.as_ref().unwrap_or(ctx);
 
     // Peel `git` global options (`-c`, `-C`, `--no-pager`, `--git-dir`, etc.) before matching & facts.
-    let (effective_argv, effective_ctx_owned, peeled_git) = if matches!(raw_cmd0, "git" | "git.exe")
-    {
-        let peeled = peel_git_global_options(&stripped.argv, base_eff_ctx);
-        let ov_ctx = peeled.cwd_override.clone().map(|dir| {
-            let mut c = base_eff_ctx.clone();
-            c.cwd = Some(dir);
-            c
-        });
-        let argv = peeled.argv.clone();
-        (argv, ov_ctx, Some(peeled))
-    } else {
-        (stripped.argv.clone(), None, None)
-    };
+    let (effective_argv, effective_ctx_owned, peeled_git) =
+        if let Some(git_words) = super::git_write::git_argv(&stripped.argv) {
+            let peeled = peel_git_global_options(&git_words, base_eff_ctx);
+            let ov_ctx = peeled.cwd_override.clone().map(|dir| {
+                let mut c = base_eff_ctx.clone();
+                c.cwd = Some(dir);
+                c
+            });
+            let argv = peeled.argv.clone();
+            (argv, ov_ctx, Some(peeled))
+        } else {
+            (stripped.argv.clone(), None, None)
+        };
     let eff_ctx = effective_ctx_owned.as_ref().unwrap_or(base_eff_ctx);
     let inner_normalized = join_argv_with_basename(&effective_argv);
     let inner = inner_normalized.as_str();
@@ -13606,7 +13653,10 @@ fn classify_bash_segment(
         && !is_git_push_force;
     let is_git_push_delete = is_git_push
         && argv.iter().skip(2).any(|a| {
-            a == "--delete" || a == "-d" || short_flag_contains(a, 'd') || a.starts_with(':')
+            a == "--delete"
+                || a == "-d"
+                || short_flag_contains(a, 'd')
+                || (a.starts_with(':') && a.len() > 1)
         });
     let is_git_commit = cmd0 == "git" && argv.get(1).map(String::as_str) == Some("commit");
     let is_git_commit_no_verify = is_git_commit && git_commit_has_no_verify(argv);

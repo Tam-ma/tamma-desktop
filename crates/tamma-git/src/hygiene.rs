@@ -673,6 +673,7 @@ pub fn commit_candidates(git: &Git, repo: &Path) -> Result<ChangeSet> {
             "--no-renames",
             "--no-abbrev",
             "--no-ext-diff",
+            "--no-relative",
             "--ignore-submodules=none",
         ])
         .run()?;
@@ -783,13 +784,20 @@ pub fn first_parent(git: &Git, repo: &Path, commit: &str) -> Result<Option<Strin
 }
 
 fn config_get(git: &Git, repo: &Path, key: &str) -> Result<Option<String>> {
+    config_setting(git, repo, key, &[])
+}
+
+fn config_setting(git: &Git, repo: &Path, key: &str, options: &[&str]) -> Result<Option<String>> {
     let out = cmd(git, repo)
-        .args(["config", "--get", key])
+        .args(["config", "--get"])
+        .args(options.iter().copied())
+        .args([key])
         .run_allow_fail()?;
-    Ok(out
-        .success()
-        .then(|| out.text().trim().to_owned())
-        .filter(|s| !s.is_empty()))
+    match out.code {
+        Some(0) => Ok(Some(out.text().trim().to_owned())),
+        Some(1) => Ok(None),
+        _ => Err(GitError::Conflict("the settings could not be read".into())),
+    }
 }
 
 fn safe_name(s: &str) -> bool {
@@ -1012,17 +1020,7 @@ pub fn push_target_for(
     dest: Option<&str>,
     empty_hooks: &Path,
 ) -> Result<PushTarget> {
-    // Git may take extra refspecs or a different remote from configuration.
-    if !config_values(
-        git,
-        repo,
-        r"^(remote\..*\.(push|mirror)|branch\..*\.pushremote|remote\.pushdefault|push\.(followtags|recursesubmodules))$",
-    )?
-    .is_empty()
-        || config_get(git, repo, "push.default")?.is_some_and(|v| v != "simple")
-    {
-        return Err(GitError::Conflict("a push Tamma can't check".into()));
-    }
+    let implicit_refspec = src.is_none();
     let src = src.unwrap_or("HEAD");
     if !safe_name(src) || dest.is_some_and(|d| !safe_name(d) || !d.starts_with("refs/")) {
         return Err(GitError::Conflict("a push Tamma can't check".into()));
@@ -1032,11 +1030,39 @@ pub fn push_target_for(
     } else {
         src.strip_prefix("refs/heads/").unwrap_or(src).to_owned()
     };
+    let unsupported = || GitError::Conflict("a push Tamma can't check".into());
     let remote = match remote {
         Some(r) => r.to_owned(),
-        None => config_get(git, repo, &format!("branch.{branch}.remote"))?
-            .unwrap_or_else(|| "origin".into()),
+        None => {
+            if config_get(git, repo, "remote.pushDefault")?.is_some()
+                || config_get(git, repo, &format!("branch.{branch}.pushRemote"))?.is_some()
+            {
+                return Err(unsupported());
+            }
+            config_get(git, repo, &format!("branch.{branch}.remote"))?
+                .unwrap_or_else(|| "origin".into())
+        }
     };
+    // Explicit refspecs override push.default and the remote's implicit refspecs. Mirror,
+    // followed tags and recursion can still widen an explicit push.
+    let enabled = |key| {
+        config_setting(git, repo, key, &["--type=bool"])
+            .map(|setting| setting.is_some_and(|v| v != "false"))
+    };
+    if (implicit_refspec
+        && (config_get(git, repo, "push.default")?.is_some_and(|v| v != "simple")
+            || config_get(git, repo, &format!("remote.{remote}.push"))?.is_some()))
+        || enabled("push.followTags")?
+        || enabled(&format!("remote.{remote}.mirror"))?
+        || config_get(git, repo, "push.recurseSubmodules")?.is_some_and(|value| {
+            !matches!(
+                value.to_ascii_lowercase().as_str(),
+                "no" | "false" | "off" | "0"
+            )
+        })
+    {
+        return Err(unsupported());
+    }
     let url = remote_push_url(git, repo, &remote)?;
     let dest = match dest {
         Some(d) => d.to_owned(),
@@ -1385,6 +1411,9 @@ pub fn push(
 /// Whether git would reach `url` as a folder on this computer (`file://`, or a path: no
 /// `scheme://` and no `host:` before the first `/`).
 fn is_local_url(url: &str) -> bool {
+    if url.starts_with(r"\\?\") || url.starts_with("//?/") {
+        return true;
+    }
     if let Some((scheme, _)) = url.split_once("://") {
         let mut bytes = scheme.bytes();
         if bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
@@ -1436,6 +1465,8 @@ mod transport_tests {
         for path in ["/tmp/a://b.git", "./origin.git", "file:///tmp/repo.git"] {
             assert!(is_local_url(path), "{path}");
         }
+        assert!(is_local_url(r"\\?\C:\test repo\remote.git"));
+        assert!(is_local_url("//?/C:/test repo/remote.git"));
         for url in [
             "https://example.invalid/repo",
             "git+ssh://host/repo",
