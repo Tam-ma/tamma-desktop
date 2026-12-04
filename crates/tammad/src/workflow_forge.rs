@@ -228,7 +228,7 @@ impl Forge for WorkflowForge {
                 .run()
                 .map_err(git_error)?
                 .text();
-            let current = ws.snapshot(&wt).map_err(git_error)?;
+            let current = ws.snapshot_with_git(&guarded, &wt).map_err(git_error)?;
             let checkpoint = ws
                 .checkpoints(wt_id)
                 .into_iter()
@@ -272,9 +272,6 @@ impl Forge for WorkflowForge {
             }
             Ok(())
         };
-        if req.action_key == "effect:forge.pr.merge" {
-            advance_branch()?;
-        }
         let pr_prev = req
             .previous
             .as_ref()
@@ -292,6 +289,7 @@ impl Forge for WorkflowForge {
                 ws.land_local(repo, base, head).map(|l| (l, None))
             }
             .map_err(git_error)?;
+            advance_branch()?;
             let mut out = json!({"worktree_id":wt_id, "worktree_path":wt, "merged": landing == Landing::Merged, "mode": "local", "base": base, "head": head});
             if let Some(root) = root {
                 out["root_fast_forward"] = root.to_json();
@@ -328,6 +326,7 @@ impl Forge for WorkflowForge {
             }
         }
         if is_pr_merge {
+            advance_branch()?;
             let Some((svc, slug, account)) = binding else {
                 return Err(PortError::fatal(
                     "GitHub binding is required to merge a pull request",
@@ -659,6 +658,65 @@ mod tests {
         assert_eq!(
             git.head(&wt).unwrap().as_deref(),
             Some(fx.head_oid.as_str())
+        );
+    }
+
+    #[test]
+    fn a_blocked_local_merge_keeps_the_run_branch_and_index() {
+        let fx = setup_pr_mode();
+        let git = fx.ws.git();
+        let wt = fx.ws.active_path(&fx.wt_id).unwrap();
+        git.cmd(&fx.repo)
+            .args(["remote", "remove", "origin"])
+            .run()
+            .unwrap();
+        std::fs::write(wt.join(".env"), "test fixture").unwrap();
+        git.cmd(&wt).args(["add", ".env"]).run().unwrap();
+        git.cmd(&wt)
+            .args(["commit", "-qm", "fixture addition"])
+            .run()
+            .unwrap();
+        git.cmd(&wt).args(["rm", ".env"]).run().unwrap();
+        std::fs::write(wt.join("reviewed.txt"), "reviewed change").unwrap();
+        git.cmd(&wt).args(["add", "reviewed.txt"]).run().unwrap();
+        git.cmd(&wt)
+            .args(["commit", "-qm", "fixture removal and change"])
+            .run()
+            .unwrap();
+        let candidate = git.head(&wt).unwrap().unwrap();
+        git.cmd(&wt)
+            .args(["reset", "--mixed", &fx.head_oid])
+            .run()
+            .unwrap();
+        let cp = fx.ws.checkpoint_begin(&fx.wt_id, "run", "turn").unwrap();
+        let sealed = fx.ws.checkpoint_end(&cp.checkpoint_id).unwrap();
+        let index = sealed.after.unwrap().index_tree.unwrap();
+        let err = fx
+            .forge
+            .perform(&EffectRequest {
+                repo_path: Some(fx.repo.clone()),
+                project_id: "proj-1".into(),
+                base_branch: Some("refs/heads/main".into()),
+                worktree_id: Some(fx.wt_id.clone()),
+                effect_key: "wf-pr-1:merge:g1".into(),
+                action_key: "effect:forge.pr.merge".into(),
+                workflow_id: "wf-pr-1".into(),
+                branch: Some(fx.branch.clone()),
+                head: Some(candidate),
+                title: "Ship feature".into(),
+                previous: Some(json!({"mode": "local"})),
+                merge_allowed: false,
+            })
+            .unwrap_err();
+        assert_eq!(err.reason.as_deref(), Some("REPO.BLOCKED_SECRET"));
+        assert_eq!(
+            git.head(&wt).unwrap().as_deref(),
+            Some(fx.head_oid.as_str())
+        );
+        assert_eq!(git.cmd(&wt).arg("write-tree").run().unwrap().text(), index);
+        assert_eq!(
+            git.head(&fx.repo).unwrap().as_deref(),
+            Some(fx.base_oid.as_str())
         );
     }
 

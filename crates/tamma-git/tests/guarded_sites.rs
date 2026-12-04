@@ -261,6 +261,7 @@ fn an_integration_never_brings_in_a_secret() {
         .ws
         .checkpoint_begin(&rec.worktree_id, "integrate", "turn-1")
         .unwrap();
+    let pins = git(wt, &["for-each-ref", "refs/tamma/cp/"]);
     let err = fx
         .ws
         .integrate(
@@ -272,6 +273,7 @@ fn an_integration_never_brings_in_a_secret() {
     assert_blocked(&err, "hygiene-check");
     assert_eq!(git(wt, &["rev-parse", "HEAD"]), head, "nothing merged");
     assert!(!wt.join("id_rsa").exists());
+    assert_eq!(git(wt, &["for-each-ref", "refs/tamma/cp/"]), pins);
 }
 
 /// Hooks in the repository's shared hooks folder that leave a mark when any of them runs.
@@ -436,11 +438,75 @@ fn a_local_landing_never_moves_a_branch_over_a_secret() {
     // `main` is the root's branch: the root would fast-forward.
     let err = fx
         .ws
+        .land_local(&fx.repo, "refs/heads/main", &tip)
+        .unwrap_err();
+    assert_blocked(&err, "hygiene-check");
+    let err = fx
+        .ws
         .land_local_into_root(&fx.repo, "refs/heads/main", &tip)
         .unwrap_err();
     assert_blocked(&err, "hygiene-check");
     assert_eq!(git(&fx.repo, &["rev-parse", "main"]), main);
     assert!(!fx.repo.join("ok.txt").exists(), "the root is untouched");
+}
+
+#[test]
+fn a_ref_only_landing_skips_reference_transaction_hooks() {
+    let fx = Fx::new();
+    git(&fx.repo, &["branch", "release"]);
+    git(
+        &fx.repo,
+        &["commit", "-q", "--allow-empty", "-m", "advance"],
+    );
+    let tip = git(&fx.repo, &["rev-parse", "HEAD"]);
+    let marker = plant_hooks(&fx);
+
+    assert_eq!(
+        fx.ws.land_local(&fx.repo, "release", &tip).unwrap(),
+        tamma_git::Landing::Merged
+    );
+    assert_eq!(git(&fx.repo, &["rev-parse", "release"]), tip);
+    assert!(!marker.exists());
+}
+
+#[test]
+fn checkpoint_pins_and_materialization_skip_reference_transaction_hooks() {
+    let fx = Fx::new();
+    let rec = fx.child("checkpoint");
+    let wt = &rec.worktree_path;
+    git(
+        &fx.repo,
+        &["commit", "-q", "--allow-empty", "-m", "advance"],
+    );
+    let marker = plant_hooks(&fx);
+
+    let cp = fx
+        .ws
+        .checkpoint_begin(&rec.worktree_id, "run", "turn")
+        .unwrap();
+    fx.ws
+        .integrate(&cp.checkpoint_id, "refs/heads/main", IntegrationMode::Merge)
+        .unwrap();
+    let cp = fx.ws.checkpoint_end(&cp.checkpoint_id).unwrap();
+    let snap = cp.after.as_ref().unwrap();
+    let candidate = git(
+        wt,
+        &[
+            "commit-tree",
+            &snap.tree,
+            "-p",
+            snap.head.as_deref().unwrap(),
+            "-m",
+            "reviewed",
+        ],
+    );
+    fx.ws.pin_reviewed(&cp, &candidate).unwrap();
+    fx.ws
+        .materialize_commit(&rec.worktree_id, &candidate, &snap.tree)
+        .unwrap();
+
+    assert_eq!(git(wt, &["rev-parse", "HEAD"]), candidate);
+    assert!(!marker.exists());
 }
 
 #[test]
@@ -510,6 +576,11 @@ fn a_filter_planted_after_the_fork_stops_merge_back_and_sync() {
     let fx = Fx::new();
     let rec = fx.child("filter");
     let wt = &rec.worktree_path;
+    let cp = fx
+        .ws
+        .checkpoint_begin(&rec.worktree_id, "run", "turn")
+        .unwrap();
+    let snap = &cp.before;
     let marker = fx.root.join("filter-ran");
     std::fs::write(wt.join(".gitattributes"), "*.rs filter=evil\n").unwrap();
     std::fs::write(wt.join("app.rs"), "fn main() {}\n").unwrap();
@@ -532,5 +603,20 @@ fn a_filter_planted_after_the_fork_stops_merge_back_and_sync() {
     assert_eq!(git(wt, &["rev-parse", "HEAD"]), head, "nothing committed");
     assert_eq!(git(&fx.repo, &["rev-parse", "main"]), main);
     assert!(fx.ws.sync_branch(&rec.worktree_id).is_err());
+    assert!(fx.ws.snapshot(wt).is_err());
+    assert!(fx
+        .ws
+        .integrate(&cp.checkpoint_id, "refs/heads/main", IntegrationMode::Merge)
+        .is_err());
+    assert!(fx.ws.checkpoint_end(&cp.checkpoint_id).is_err());
+    assert!(fx.ws.pin_reviewed(&cp, &head).is_err());
+    assert!(fx
+        .ws
+        .materialize_commit(&rec.worktree_id, &snap.commit, &snap.tree)
+        .is_err());
+    assert_eq!(
+        fx.ws.checkpoint(&cp.checkpoint_id).unwrap().pin_refs(),
+        cp.pin_refs()
+    );
     assert!(!marker.exists(), "the filter ran");
 }

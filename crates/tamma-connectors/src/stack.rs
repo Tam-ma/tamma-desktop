@@ -152,6 +152,16 @@ pub fn restack_leg(
     new_base: &str,
 ) -> Result<Restacked> {
     validate_branch(branch)?;
+    let git = git.with_defaults(tamma_git::repo_guard::SAFE_OPTIONS);
+    if tamma_git::repo_guard::own_checkout_drivers(&git, repo)? {
+        return Err(ConnectorError::invalid(
+            "repository settings name a checkout filter or merge driver",
+        ));
+    }
+    use tamma_git::hygiene::{guard, range_changes, Guarded};
+    for (from, to) in [(old_base, expected_tip), (expected_tip, new_base)] {
+        guard(&range_changes(&git, repo, Some(from), to)?, Guarded::Commit)?;
+    }
     std::fs::create_dir_all(scratch)?;
     let tmp: PathBuf = scratch.join(format!("restack-{}", uuid::Uuid::new_v4().simple()));
     // No hook runs (the checkout's `post-checkout`, `pre-rebase`, `post-rewrite`, … are the
@@ -164,12 +174,7 @@ pub fn restack_leg(
     }
     let mut hooks_off = std::ffi::OsString::from("core.hooksPath=");
     hooks_off.push(no_hooks.join("none").as_os_str());
-    let git = &git.with_defaults(
-        tamma_git::repo_guard::SAFE_OPTIONS
-            .iter()
-            .map(std::ffi::OsString::from)
-            .chain([std::ffi::OsString::from("-c"), hooks_off]),
-    );
+    let git = &git.with_defaults([std::ffi::OsString::from("-c"), hooks_off]);
     git.cmd(repo)
         .args(["worktree", "add", "--detach", "--end-of-options"])
         .arg(&tmp)
@@ -208,6 +213,7 @@ pub fn restack_leg(
             "rebase",
             "--no-autostash",
             "--no-verify",
+            "--no-gpg-sign",
             "--onto",
             new_base,
             old_base,
@@ -251,6 +257,12 @@ pub fn restack_leg(
             return Err(e.into());
         }
     };
+    if let Err(err) = range_changes(git, &tmp, Some(new_base), &new_tip)
+        .and_then(|set| guard(&set, Guarded::Commit))
+    {
+        cleanup(git);
+        return Err(err.into());
+    }
     let moved = git
         .cmd(repo)
         .args(["update-ref", "-m", "tamma: restack", "--end-of-options"])

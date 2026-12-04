@@ -273,6 +273,10 @@ impl Workspace {
     ) -> Result<(Landing, Option<RootUpdate>)> {
         let short = base.strip_prefix("refs/heads/").unwrap_or(base);
         let full = format!("refs/heads/{short}");
+        let git = self
+            .git
+            .with_defaults(crate::repo_guard::SAFE_OPTIONS)
+            .with_defaults(self.no_hooks_option()?);
         let holders: Vec<GitWorktreeEntry> = self
             .git_worktrees(repo)?
             .into_iter()
@@ -282,13 +286,12 @@ impl Workspace {
             })
             .collect();
         if !holders.is_empty() {
+            let tip = git.resolve_commit(repo, &full)?.oid;
+            Self::guard_landing(&git, repo, &tip, new)?;
             if !into_root {
                 return Ok((Landing::ReadyToMerge, None));
             }
             let root = RepoIdentity::discover(&self.git, repo)?.toplevel;
-            // Everything the branch gains goes through the staged-secret guard first.
-            let tip = self.git.resolve_commit(&root, &full)?.oid;
-            self.guard_landing(&root, &tip, new)?;
             let update = match holders.as_slice() {
                 [only] if same_path(&only.path, &root) => {
                     self.fast_forward_root(&root, &full, new)?
@@ -301,16 +304,15 @@ impl Workspace {
             };
             return Ok((landing, Some(update)));
         }
-        let old = self.git.resolve_commit(repo, &full)?.oid;
-        if !self.git.is_ancestor(repo, &old, new)? {
+        let old = git.resolve_commit(repo, &full)?.oid;
+        if !git.is_ancestor(repo, &old, new)? {
             return Err(GitError::Conflict(format!(
                 "{short} moved on and cannot fast-forward to this work"
             )));
         }
         if old != new {
-            self.guard_landing(repo, &old, new)?;
-            self.git
-                .cmd(repo)
+            Self::guard_landing(&git, repo, &old, new)?;
+            git.cmd(repo)
                 .args(["update-ref", "--end-of-options", &full, new, &old])
                 .run()?;
         }
@@ -320,9 +322,9 @@ impl Workspace {
     /// The staged-secret guard over every commit in `old..new`, commit by commit, before a
     /// branch is moved to `new`: a secret file stops the landing with
     /// [`GitError::SecretBlocked`].
-    fn guard_landing(&self, repo: &Path, old: &str, new: &str) -> Result<()> {
+    fn guard_landing(git: &Git, repo: &Path, old: &str, new: &str) -> Result<()> {
         hygiene::guard(
-            &hygiene::range_changes(&self.git, repo, Some(old), new)?,
+            &hygiene::range_changes(git, repo, Some(old), new)?,
             hygiene::Guarded::Commit,
         )?;
         Ok(())

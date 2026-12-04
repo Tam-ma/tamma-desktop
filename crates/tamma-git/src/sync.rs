@@ -42,16 +42,17 @@ impl Workspace {
         let rec = self.active(worktree_id)?;
         let _guard = self.lock_record(&rec);
         let rec = self.active(worktree_id)?;
+        let git = self.guarded_git(&rec)?;
         let branch = rec
             .branch
             .as_deref()
             .ok_or_else(|| GitError::Conflict("worktree has no managed branch".into()))?;
         let wt = &rec.worktree_path;
-        self.ensure_on_branch(wt, branch)?;
-        if self.git.head(wt)?.as_deref() == Some(head) {
+        Self::ensure_on_branch(&git, wt, branch)?;
+        if git.head(wt)?.as_deref() == Some(head) {
             return Ok(());
         }
-        let current = self.snapshot(wt)?;
+        let current = self.snapshot_with_git(&git, wt)?;
         if current.conflicted || !current.skipped.is_empty() || current.tree != expected_tree {
             return Err(GitError::Conflict(
                 "worktree no longer matches the sealed commit".into(),
@@ -60,12 +61,10 @@ impl Workspace {
         let parent = current
             .head
             .ok_or_else(|| GitError::Conflict("worktree has no HEAD".into()))?;
-        self.git
-            .cmd(wt)
+        git.cmd(wt)
             .args(["update-ref", "--end-of-options", branch, head, &parent])
             .run()?;
-        self.git
-            .cmd(wt)
+        git.cmd(wt)
             .args(["read-tree", "--end-of-options", head])
             .run()?;
         self.record_head(&rec.worktree_id, head)
@@ -83,15 +82,15 @@ impl Workspace {
         let rec = self.active(worktree_id)?;
         let _guard = self.lock_record(&rec);
         let rec = self.active(worktree_id)?;
+        let git = self.guarded_git(&rec)?;
         let branch = rec
             .branch
             .as_deref()
             .ok_or_else(|| GitError::Conflict("worktree has no managed branch".into()))?;
         let wt = &rec.worktree_path;
-        self.ensure_on_branch(wt, branch)?;
+        Self::ensure_on_branch(&git, wt, branch)?;
 
-        let head_before = self
-            .git
+        let head_before = git
             .head(wt)?
             .ok_or_else(|| GitError::Conflict("worktree has no HEAD".into()))?;
 
@@ -99,8 +98,6 @@ impl Workspace {
             .resolved_base_ref
             .as_deref()
             .unwrap_or(&rec.requested_base_ref);
-        // Every command from here: the worktree's settings as recorded, no filter, no hook.
-        let git = self.guarded_git(&rec)?;
         let target_oid = self.fetch_and_resolve_base(&git, wt, base_ref)?;
 
         if self.git.is_ancestor(wt, &target_oid, &head_before)? {
@@ -176,9 +173,8 @@ impl Workspace {
         Err(command_error(&["merge"], &merged))
     }
 
-    fn ensure_on_branch(&self, wt: &Path, expected_branch: &str) -> Result<()> {
-        let current = self
-            .git
+    fn ensure_on_branch(git: &Git, wt: &Path, expected_branch: &str) -> Result<()> {
+        let current = git
             .cmd(wt)
             .args(["symbolic-ref", "--quiet", "HEAD"])
             .run_allow_fail()?;

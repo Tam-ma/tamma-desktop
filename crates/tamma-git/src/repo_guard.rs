@@ -174,6 +174,13 @@ pub fn own_filters(git: &Git, checkout: &Path) -> Result<bool> {
         .any(|k| k.starts_with("filter.")))
 }
 
+/// Whether repository settings name a program that could run while checking out or merging files.
+pub fn own_checkout_drivers(git: &Git, checkout: &Path) -> Result<bool> {
+    Ok(own_settings(git, checkout)?.keys().any(|key| {
+        key.starts_with("filter.") || (key.starts_with("merge.") && key.ends_with(".driver"))
+    }))
+}
+
 /// The record [`guard`] compares against, taken when an agent's checkout is made.
 pub fn snapshot(git: &Git, checkout: &Path) -> Result<RepoState> {
     let (git_dir, common_dir) = dirs(git, checkout)?;
