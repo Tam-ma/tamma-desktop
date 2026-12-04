@@ -299,11 +299,13 @@ fn unclassifiable_curl_and_wget_options_hit_internal_90() {
         ("net.request.local", 35)
     );
 
-    // wget with --max-redirect=0 and write flags -> net.request.send (85).
+    // wget with --no-config, --max-redirect=0, and write flags -> net.request.send (85).
+    // (`--no-config` isolates the test from system-wide `/etc/wgetrc` files that ship active
+    // default directives on Ubuntu/Debian runners.)
     for cmd in [
-        "wget --max-redirect=0 --post-data='a=1' https://example.com/",
-        "wget --max-redirect=0 --body-data='a=1' https://example.com/",
-        "wget --max-redirect=0 --method=DELETE https://example.com/",
+        "wget --no-config --max-redirect=0 --post-data='a=1' https://example.com/",
+        "wget --no-config --max-redirect=0 --body-data='a=1' https://example.com/",
+        "wget --no-config --max-redirect=0 --method=DELETE https://example.com/",
     ] {
         let cls = classify(&ctx, cmd);
         assert_eq!(
