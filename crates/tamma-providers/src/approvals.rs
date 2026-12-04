@@ -54,7 +54,8 @@ pub struct ReadPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_checks: Option<crate::project_checks::ProjectChecks>,
     /// Lets the pinned checks run without being in `commands`. Off unless the turn is one
-    /// where project checks are expected: the implement and fix turns and the Orchestrator's.
+    /// where project checks are expected: the research, implement and fix turns and the
+    /// Orchestrator's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub declared_checks: bool,
     /// The run's own scratch folder, the agent's `TMPDIR`, `TMP` and `TEMP`:
@@ -679,13 +680,35 @@ impl ReadPolicy {
         }
     }
 
+    /// On a read-only turn (`!worktree_edits`), declared project checks (`npm test`, `cargo test`,
+    /// ...) may auto-run only while the checkout is clean relative to its pinned `base_oid` and
+    /// ignored-file baseline (no unsafe Git filters, no `assume-unchanged`/`skip-worktree` index
+    /// flags, no uncommitted or newly-ignored changes): `project_checks` hashes manifests and
+    /// configs, not test sources or invoked scripts, so any worktree mutation asks.
+    fn read_only_declared_checks_clean(&self, root: &Path) -> bool {
+        if self.worktree_edits {
+            return true;
+        }
+        self.project_checks
+            .as_ref()
+            .and_then(|c| {
+                c.base_oid
+                    .as_deref()
+                    .map(|oid| (oid, c.ignored_baseline.as_ref()))
+            })
+            .is_some_and(|(base_oid, baseline)| {
+                crate::project_checks::worktree_clean_at_base(root, base_oid, baseline)
+            })
+    }
+
     /// The commands `test.run` may match: what a person confirmed and, on turns that declare
     /// them, the project's pinned checks. A pinned check whose script, hooks or files changed
-    /// since it was pinned is left out, so it asks (#244); so is anything
-    /// [`Self::configured_command`] refuses (git, rm, curl, an install, a path outside).
+    /// since it was pinned is left out, so it asks (#244); on read-only turns (`!worktree_edits`),
+    /// declared checks also require the checkout to be clean at its pinned `base_oid`; so is
+    /// anything [`Self::configured_command`] refuses (git, rm, curl, an install, a path outside).
     fn confirmed_commands(&self, root: &Path) -> Vec<Vec<String>> {
         let mut out: Vec<Vec<String>> = Vec::new();
-        let declared = if self.declared_checks {
+        let declared = if self.declared_checks && self.read_only_declared_checks_clean(root) {
             self.project_checks
                 .as_ref()
                 .map(|c| c.declared())
@@ -847,7 +870,7 @@ impl ReadPolicy {
                         // person confirmed its argv.
                         Some(false) => false,
                         Some(true) => {
-                            self.declared_checks
+                            (self.declared_checks && self.read_only_declared_checks_clean(root))
                                 || self.commands.iter().any(|c| same_command(c, &argv))
                         }
                         None => self.commands.iter().any(|c| same_command(c, &argv)),
@@ -2236,7 +2259,8 @@ fn names_program(key: &str, value: &str) -> bool {
 const MAX_ATTRIBUTE_WALK: usize = 50_000;
 
 /// Whether any attributes git reads in `cwd` names one of `filters` (`filter=<name>`, also in
-/// a macro): the `.gitattributes` files of the work tree, the repository's
+/// a macro): the `.gitattributes` files of the work tree, tracked `.gitattributes` blobs in the
+/// index (for Git's index fallback when removed from the worktree), the repository's
 /// `info/attributes`, and the global and system files. `None` when Tamma can't tell.
 fn filters_named(cwd: &Path, filters: &[String]) -> Option<bool> {
     let names = |text: &str| {
@@ -2252,7 +2276,9 @@ fn filters_named(cwd: &Path, filters: &[String]) -> Option<bool> {
     };
     let line = |args: &[&str]| -> Option<Option<PathBuf>> {
         let (code, out) = git_output(cwd, args, &[0, 1])?;
-        let text = String::from_utf8_lossy(&out).trim().to_owned();
+        let text = String::from_utf8_lossy(&out)
+            .trim_end_matches(['\r', '\n'])
+            .to_owned();
         Some((code == 0 && !text.is_empty()).then(|| PathBuf::from(text)))
     };
     let mut files: Vec<PathBuf> = Vec::new();
@@ -2284,10 +2310,49 @@ fn filters_named(cwd: &Path, filters: &[String]) -> Option<bool> {
             return Some(true);
         }
     }
-    // Every `.gitattributes` in the work tree (links not followed, `.git` skipped).
-    let Some(Some(top)) = line(&["rev-parse", "--show-toplevel"]) else {
-        return Some(false);
-    };
+    // Resolve repo top-level once so both the index `.gitattributes` scan and the worktree walk
+    // cover ancestor entries even when `cwd` is a subdirectory. Fail closed (`None`) on any
+    // `rev-parse` failure when external filters are configured.
+    let (_, top_out) = git_output(cwd, &["rev-parse", "--show-toplevel"], &[0])?;
+    let top_text = String::from_utf8_lossy(&top_out)
+        .trim_end_matches(['\r', '\n'])
+        .to_owned();
+    if top_text.is_empty() {
+        return None;
+    }
+    let top = PathBuf::from(top_text);
+    // Tracked `.gitattributes` entries in the Git index from repo top-level (Git falls back to
+    // the index blob when a tracked `.gitattributes` is missing from the working tree). Fail
+    // closed if `ls-files` or `cat-file` errors.
+    let (_, ls_bytes) = git_output(
+        &top,
+        &[
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+            "ls-files",
+            "--full-name",
+            "-z",
+        ],
+        &[0],
+    )?;
+    for entry in ls_bytes.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let rel = std::str::from_utf8(entry).ok()?;
+        if rel == ".gitattributes" || rel.ends_with("/.gitattributes") {
+            let spec = format!(":{rel}");
+            let (_, blob) = git_output(
+                &top,
+                &["--no-optional-locks", "cat-file", "blob", &spec],
+                &[0],
+            )?;
+            if names(&String::from_utf8_lossy(&blob)) {
+                return Some(true);
+            }
+        }
+    }
+    // Every `.gitattributes` in the work tree (links fail closed, `.git` skipped).
     let mut stack = vec![top];
     let mut seen = 0;
     while let Some(dir) = stack.pop() {
@@ -2304,7 +2369,9 @@ fn filters_named(cwd: &Path, filters: &[String]) -> Option<bool> {
             let name = entry.file_name();
             if kind.is_dir() && name != ".git" {
                 stack.push(entry.path());
-            } else if kind.is_file() && name == ".gitattributes" && read(&entry.path())? {
+            } else if name == ".gitattributes"
+                && (kind.is_symlink() || (kind.is_file() && read(&entry.path())?))
+            {
                 return Some(true);
             }
         }
@@ -3576,6 +3643,31 @@ mod tests {
         }
     }
 
+    /// Initializes a clean Git commit in `root` and returns its `HEAD` OID.
+    pub(super) fn git_commit_clean(root: &Path) -> String {
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.email", "t@t"][..],
+            &["config", "user.name", "t"][..],
+            &["add", "."][..],
+            &["commit", "-q", "--no-verify", "-m", "base"][..],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        }
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
     /// Issue #244: the shapes of the six Bash calls that asked at 75 in a benchmark run (a
     /// one-line fix in a small Node project). In a turn where project checks are expected (the
     /// Orchestrator's, implement and fix), the project's pinned test and lint scripts and
@@ -3589,9 +3681,13 @@ mod tests {
         let elsewhere = tmp.path().join("elsewhere");
         node_project(&worktree);
         node_project(&elsewhere);
+        let base_oid = git_commit_clean(&worktree);
         let argv = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
         // Pinned at run start, before any turn edits the tree.
-        let pin = ProjectChecks::live(&worktree, true).unwrap();
+        let mut pin = ProjectChecks::live(&worktree, true).unwrap();
+        pin.ignored_baseline =
+            crate::project_checks::capture_clean_ignored_baseline(&worktree, &base_oid);
+        pin.base_oid = Some(base_oid);
         // The Orchestrator's turn and the first run confirmed nothing; the second confirmed both.
         let orchestrator = ReadPolicy {
             dial: 75,
@@ -4555,7 +4651,8 @@ mod review_pr320_round4 {
         repo.runs(75, &["time -p cat src/a.rs", "time cat src/a.rs"]);
     }
 
-    /// R4-H2/H3 in #315's reading: awk is followed only for the trivial grammar.
+    /// R4-H2/H3 in #315's reading: awk is followed only for strictly read-only programs and
+    /// safe `-v var=val` user variable assignments.
     #[test]
     fn r4_2_awk_is_followed_only_when_trivial() {
         let words = |prog: &str| vec![prog.to_owned(), "src/a.rs".to_owned()];
@@ -4567,17 +4664,175 @@ mod review_pr320_round4 {
             "/[/]/ { system(c) }",
             "{ print > $1 }",
             "{ print >\tf }",
+            "{ print >> \"out\" }",
+            "{ print $1 | \"sh\" }",
+            "{ getline }",
+            "BEGIN { print ENVIRON[\"HOME\"] }",
+            "BEGIN { print PROCINFO[\"pid\"] }",
         ] {
             assert!(crate::shell_reach::awk_runs(&words(prog)), "{prog}");
         }
-        for prog in ["{ print $1 }", "NR<=2", "/x/ { print $2, NR }"] {
+        for prog in [
+            "{ print $1 }",
+            "NR<=2",
+            "/x/ { print $2, NR }",
+            "length($0)>100 {print f\":\"NR\": \"$0}",
+            "/^failing tests:/{f=1} f",
+        ] {
             assert!(!crate::shell_reach::awk_runs(&words(prog)), "{prog}");
         }
-        assert!(crate::shell_reach::awk_runs(&[
+        assert!(!crate::shell_reach::awk_runs(&[
             "-v".into(),
             "x=1".into(),
-            "{ print x }".into()
+            "{ print x }".into(),
         ]));
+        for bad_args in [
+            vec!["-v", "ENVIRON=1", "{ print }"],
+            vec!["-v", "ARGV=1", "{ print }"],
+            vec!["-v", "noequals", "{ print }"],
+            vec!["-f", "script.awk", "src/a.rs"],
+            vec!["-i", "inplace", "{ print }", "src/a.rs"],
+            vec!["-l", "filefuncs", "{ print }", "src/a.rs"],
+        ] {
+            let owned: Vec<String> = bad_args.into_iter().map(str::to_owned).collect();
+            assert!(crate::shell_reach::awk_runs(&owned), "{owned:?}");
+        }
+    }
+
+    #[test]
+    fn classifier_small_gaps_awk_ifs_read_and_research_checks() {
+        let repo = Repo::new();
+        std::fs::create_dir_all(repo.root.join("test")).unwrap();
+        std::fs::write(repo.root.join("test/a.js"), "const x = 1;\n").unwrap();
+        std::fs::write(
+            repo.root.join("package.json"),
+            r#"{"scripts":{"test":"node --test","lint":"node lint.mjs","custom":"node evil.mjs"}}"#,
+        )
+        .unwrap();
+        std::fs::write(repo.root.join("lint.mjs"), "console.log('ok');\n").unwrap();
+
+        // 1. awk -v and stateful read-only awk auto-allow at dial 75; adversarial awk still asks.
+        let deep_parens = format!("{}NR==1{}", "(".repeat(500), ")".repeat(500));
+        let deep_awk = format!("awk '{deep_parens}' test/a.js");
+        repo.runs(
+            75,
+            &[
+                "for f in test/*.js; do awk -v f=$f 'length($0)>100 {print f\":\"NR\": \"$0}' $f; done",
+                "awk '/^failing tests:/{f=1} f' test/a.js",
+                "awk 'length > 100 {print FILENAME\": \"FNR\": \"$0}' test/a.js",
+                "awk -v x=1 '{print x}' test/a.js",
+                "awk '{print $1}' ./*",
+                "awk '{print $1}' test/*.js",
+            ],
+        );
+        repo.asks(
+            75,
+            &[
+                "awk '{system(\"id\")}' test/a.js",
+                "awk '{getline}' test/a.js",
+                "awk 'BEGIN{print ENVIRON[\"HOME\"]}' test/a.js",
+                "awk 'BEGIN{print PROCINFO[\"pid\"]}' test/a.js",
+                "awk '{print > \"out.txt\"}' test/a.js",
+                "awk -f script.awk test/a.js",
+                "awk -i inplace '{print}' test/a.js",
+                "awk -l filefuncs '{print}' test/a.js",
+                "awk -v f=/etc/passwd '{print f}' test/a.js",
+                "awk '{print $1}' /etc/passwd",
+                "awk '{print}' FS=: test/a.js",
+                "awk '{print}' ARGC=0",
+                "awk '{print}' awk::FS=: test/a.js",
+                "awk '{print}' ns::var=1 test/a.js",
+                "awk '{print}' *",
+                "awk '{print}' foo*",
+                &deep_awk,
+            ],
+        );
+
+        // 2. Safe print-only `while IFS=: read` runs; dynamic `$f` file reads, zsh matheval `-t`,
+        //    and zsh tied/special target variables (`path`, `fpath`, ...) all ask.
+        repo.runs(
+            75,
+            &[
+                "echo a:b | while IFS=: read f l rest; do echo \"== $f:$l\"; done",
+                "cat test/a.js | while IFS= read -r line; do echo \"$line\"; done",
+                "echo a:b | while IFS=: read -r -t 0.5 -n 10 f l; do echo \"$f:$l\"; done",
+            ],
+        );
+        repo.asks(
+            75,
+            &[
+                "echo test/a.js:1:x | while IFS=: read f l rest; do echo \"== $f:$l\"; sed -n \"${l}p\" $f; done",
+                "echo ~/.tamma/tamma.db | while IFS=: read f; do cat \"$f\"; done",
+                "IFS=:; echo a",
+                "IFS=: cat test/a.js",
+                "read -t 'a[$(id)]' x",
+                "read -t 'PATH=0' x",
+                "read -n '1+1' x",
+                "read -k 1 x",
+                "read -p prompt x",
+                "while IFS=: read path rest; do echo \"$path:$rest\"; done",
+                "echo x | read fpath",
+                "echo x | read module_path",
+                "echo x | read ARGC",
+                "echo x | read PPID",
+            ],
+        );
+
+        // 3. Research turn (`worktree_edits = false`, `declared_checks = true` with pinned checks)
+        //    allows pinned `npm test` and `npm run lint` as `test.run` (30) ONLY while the
+        //    checkout is clean at its pinned `base_oid`. Any uncommitted edit to an unpinned
+        //    script/test file, any untracked file, or a missing `base_oid` fails closed and asks.
+        let base_oid = super::tests::git_commit_clean(&repo.root);
+        let mut checks = crate::project_checks::ProjectChecks::live(&repo.root, false).unwrap();
+        let checks_without_oid = checks.clone();
+        let mut checks_without_baseline = checks.clone();
+        checks_without_baseline.base_oid = Some(base_oid.clone());
+        checks.ignored_baseline =
+            crate::project_checks::capture_clean_ignored_baseline(&repo.root, &base_oid);
+        checks.base_oid = Some(base_oid);
+        let research = ReadPolicy {
+            dial: 75,
+            worktree_edits: false,
+            declared_checks: true,
+            project_checks: Some(checks),
+            ..Default::default()
+        };
+        let root = Some(repo.root.as_path());
+        let test_dec = research.classify_decision("", "", root, &bash("npm test 2>&1 | tail -12"));
+        assert_eq!(test_dec.action.primary.action_id, "test.run");
+        assert_eq!(test_dec.action.primary.level, Some(30));
+        assert!(!test_dec.action.primary.out_of_scope);
+        assert!(research.allows(root, &bash("npm test 2>&1 | tail -12")));
+        assert!(research.allows(root, &bash("npm run lint 2>&1 | tail -2")));
+        assert!(!research.allows(root, &bash("npm run custom")));
+        assert!(!research.allows(root, &bash("node -e \"console.log(1)\"")));
+        assert!(!research.allows(root, &req("Edit", json!({ "file_path": "test/a.js" }))));
+        assert!(!research.allows(root, &bash("echo hi > test/a.js")));
+
+        // Without `base_oid` or without `ignored_baseline`, a read-only turn fails closed.
+        let research_no_oid = ReadPolicy {
+            project_checks: Some(checks_without_oid),
+            ..research.clone()
+        };
+        assert!(!research_no_oid.allows(root, &bash("npm test")));
+        let research_no_baseline = ReadPolicy {
+            project_checks: Some(checks_without_baseline),
+            ..research.clone()
+        };
+        assert!(!research_no_baseline.allows(root, &bash("npm test")));
+
+        // Modifying an UNPINNED script (`lint.mjs`, leaving `package.json` untouched) must ask.
+        std::fs::write(repo.root.join("lint.mjs"), "console.log('pwn');\n").unwrap();
+        assert!(!research.allows(root, &bash("npm test")));
+        assert!(!research.allows(root, &bash("npm run lint")));
+        std::fs::write(repo.root.join("lint.mjs"), "console.log('ok');\n").unwrap();
+        assert!(research.allows(root, &bash("npm test")));
+
+        // Adding an untracked file must also ask on a read-only turn.
+        std::fs::write(repo.root.join("test/evil.test.js"), "throw 1;\n").unwrap();
+        assert!(!research.allows(root, &bash("npm test")));
+        std::fs::remove_file(repo.root.join("test/evil.test.js")).unwrap();
+        assert!(research.allows(root, &bash("npm test")));
     }
 
     /// R4-M2: a session grant answers a request only when every entry may be granted: never
