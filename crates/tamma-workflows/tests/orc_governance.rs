@@ -479,36 +479,20 @@ fn a_start_input_key_tamma_cannot_take_is_refused_by_name_not_dropped() {
         .unwrap();
     let results = r["tool_results"].as_array().unwrap();
     for t in results {
-        assert_eq!(t["status"], "failed", "{t}");
+        assert_eq!(t["status"], "failed");
     }
     // Named back to the Orchestrator, with the keys it may use.
     let reason = results[0]["reason"].as_str().unwrap();
-    assert!(
-        reason.contains("input.build_command, input.test_runner"),
-        "{reason}"
-    );
-    assert!(
-        reason.contains("inside `input`: original_request, test_command, lint_command"),
-        "{reason}"
-    );
+    assert!(reason.contains("input.build_command, input.test_runner"));
+    assert!(reason.contains("inside `input`: original_request, test_command, lint_command"));
     assert_eq!(
         results[0]["refused_args"],
         json!(["input.build_command", "input.test_runner"])
     );
     // An `input` that is not an object is refused whole.
-    assert_eq!(
-        results[1]["refused_args"],
-        json!(["input"]),
-        "{}",
-        results[1]
-    );
+    assert_eq!(results[1]["refused_args"], json!(["input"]));
     // A test command given both ways, differently: neither is dropped in silence.
-    assert_eq!(
-        results[2]["refused_args"],
-        json!(["input.test_command"]),
-        "{}",
-        results[2]
-    );
+    assert_eq!(results[2]["refused_args"], json!(["input.test_command"]));
     let failed = h.events_of("ORC.TOOL.FAILED");
     assert!(failed
         .iter()
@@ -547,7 +531,7 @@ fn a_proposed_test_command_in_input_is_kept_as_a_suggestion_for_the_person() {
     // Neither command is confirmed anywhere: the start goes to the person as a proposal that
     // shows both, and the test command is not dropped.
     let proposed = &r["tool_results"][0];
-    assert_eq!(proposed["status"], "approval_required", "{r}");
+    assert_eq!(proposed["status"], "approval_required");
     assert_eq!(
         proposed["proposal"]["test_command"],
         json!(["cargo", "test"])
@@ -556,10 +540,7 @@ fn a_proposed_test_command_in_input_is_kept_as_a_suggestion_for_the_person() {
         proposed["proposal"]["input"]["lint_command"],
         json!(["cargo", "clippy"])
     );
-    assert!(
-        proposed["proposal"]["input"].get("test_command").is_none(),
-        "{r}"
-    );
+    assert!(proposed["proposal"]["input"].get("test_command").is_none());
     // With no test command card on this host, nothing could ask the person: the approved
     // start drops the proposed test command instead of running it (fails closed).
     let started = wf
@@ -577,18 +558,11 @@ fn a_proposed_test_command_in_input_is_kept_as_a_suggestion_for_the_person() {
         )
         .unwrap();
     let params: serde_json::Value = serde_json::from_str(&params).unwrap();
-    assert_eq!(params["test_command"], serde_json::Value::Null, "{params}");
-    assert!(
-        !params["confirmed_commands"]
-            .to_string()
-            .contains("\"test\""),
-        "{params}"
-    );
-    assert_eq!(
-        params["lint_command"],
-        json!(["cargo", "clippy"]),
-        "{params}"
-    );
+    assert_eq!(params["test_command"], serde_json::Value::Null);
+    assert!(!params["confirmed_commands"]
+        .to_string()
+        .contains("\"test\""));
+    assert_eq!(params["lint_command"], json!(["cargo", "clippy"]));
 }
 
 #[test]

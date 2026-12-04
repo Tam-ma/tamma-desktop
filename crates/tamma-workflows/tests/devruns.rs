@@ -2188,8 +2188,8 @@ fn wait_view(wf: &Workflows, work: &str) -> Value {
         .cloned()
         .unwrap();
     // `workflow.list` (and so the `tamma_workflow_status` tool) says the same.
-    assert_eq!(listed["waiting_on"], s["waiting_on"], "{listed}");
-    assert_eq!(listed["coding"], s["coding"], "{listed}");
+    assert_eq!(listed["waiting_on"], s["waiting_on"]);
+    assert_eq!(listed["coding"], s["coding"]);
     json!({"status": s["status"], "waiting_on": s["waiting_on"], "coding": s["coding"], "pending_tasks": s["pending_tasks"]})
 }
 
@@ -2210,15 +2210,15 @@ fn a_work_run_busy_coding_says_so_and_a_pending_approval_says_it_waits_on_the_pe
 
     // The work run's status stays `waiting` (its gate is the coding run), and says what on.
     let v = wait_view(&wf, &work);
-    assert_eq!(v["status"], "waiting", "{v}");
-    assert_eq!(v["waiting_on"], "coding", "{v}");
-    assert_eq!(v["pending_tasks"], json!([]), "{v}");
+    assert_eq!(v["status"], "waiting");
+    assert_eq!(v["waiting_on"], "coding");
+    assert_eq!(v["pending_tasks"], json!([]));
     let waiting = f.h.events_of("WORKFLOW.RUN.WAITING");
     let event = waiting.last().unwrap();
-    assert_eq!(event["gate"], "devrun", "{event}");
-    assert_eq!(event["waiting_on"], "coding", "{event}");
-    assert_eq!(event["coding"]["kind"], "coding", "{event}");
-    assert!(event["coding"]["step"].is_string(), "{event}");
+    assert_eq!(event["gate"], "devrun");
+    assert_eq!(event["waiting_on"], "coding");
+    assert_eq!(event["coding"]["kind"], "coding");
+    assert!(event["coding"]["step"].is_string());
 
     let driver = {
         let (wf, id) = (wf.clone(), run_id.clone());
@@ -2231,22 +2231,22 @@ fn a_work_run_busy_coding_says_so_and_a_pending_approval_says_it_waits_on_the_pe
     }
     // Busy on red: running, nothing asked of the person.
     let v = wait_view(&wf, &work);
-    assert_eq!(v["waiting_on"], "coding", "{v}");
-    assert_eq!(v["coding"]["run_id"], run_id.as_str(), "{v}");
-    assert_eq!(v["coding"]["kind"], "coding", "{v}");
-    assert_eq!(v["coding"]["step"], coding::RED, "{v}");
-    assert_eq!(v["coding"]["running"], true, "{v}");
-    assert_eq!(v["coding"]["waiting_for_person"], false, "{v}");
-    assert_eq!(v["coding"]["pending_approvals"], 0, "{v}");
+    assert_eq!(v["waiting_on"], "coding");
+    assert_eq!(v["coding"]["run_id"], run_id.as_str());
+    assert_eq!(v["coding"]["kind"], "coding");
+    assert_eq!(v["coding"]["step"], coding::RED);
+    assert_eq!(v["coding"]["running"], true);
+    assert_eq!(v["coding"]["waiting_for_person"], false);
+    assert_eq!(v["coding"]["pending_approvals"], 0);
 
     // The red turn asks a person to approve a tool call: now the run waits on the person.
     f.agent.set_pending_approvals(1);
     let v = wait_view(&wf, &work);
-    assert_eq!(v["status"], "waiting", "{v}");
-    assert_eq!(v["waiting_on"], "person", "{v}");
-    assert_eq!(v["coding"]["step"], coding::RED, "{v}");
-    assert_eq!(v["coding"]["running"], false, "{v}");
-    assert_eq!(v["coding"]["pending_approvals"], 1, "{v}");
+    assert_eq!(v["status"], "waiting");
+    assert_eq!(v["waiting_on"], "person");
+    assert_eq!(v["coding"]["step"], coding::RED);
+    assert_eq!(v["coding"]["running"], false);
+    assert_eq!(v["coding"]["pending_approvals"], 1);
 
     // Answered: coding again; then the run finishes and nothing is reported for it.
     f.agent.set_pending_approvals(0);
@@ -2254,8 +2254,8 @@ fn a_work_run_busy_coding_says_so_and_a_pending_approval_says_it_waits_on_the_pe
     f.agent.release();
     assert_eq!(driver.join().unwrap().unwrap(), "completed");
     let v = wait_view(&wf, &work);
-    assert_eq!(v["coding"], Value::Null, "{v}");
-    assert_eq!(v["waiting_on"], Value::Null, "{v}");
+    assert_eq!(v["coding"], Value::Null);
+    assert_eq!(v["waiting_on"], Value::Null);
     // The work run goes on from its coding run, and says so.
     wf.drive(&work).unwrap();
     assert!(f
@@ -2287,13 +2287,13 @@ fn a_coding_run_stopped_on_a_failed_call_is_reported_stalled_not_coding() {
     )
     .unwrap();
     let v = wait_view(&wf, &work);
-    assert_eq!(v["waiting_on"], "stalled", "{v}");
-    assert_eq!(v["coding"]["running"], false, "{v}");
-    assert_eq!(v["coding"]["stalled"], true, "{v}");
-    assert_eq!(v["coding"]["stalled_reason"], "call_failed", "{v}");
+    assert_eq!(v["waiting_on"], "stalled");
+    assert_eq!(v["coding"]["running"], false);
+    assert_eq!(v["coding"]["stalled"], true);
+    assert_eq!(v["coding"]["stalled_reason"], "call_failed");
     // The error's text stays in the store.
     let full = wf.workflow_status(json!({"workflow_id": work})).unwrap();
-    assert!(!full.to_string().contains("/srv/private"), "{full}");
+    assert!(!full.to_string().contains("/srv/private"));
     // Cleared by the next call that goes through: coding again.
     conn.execute(
         "UPDATE dev_runs SET last_error = NULL WHERE run_id = ?1",

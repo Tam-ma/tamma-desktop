@@ -632,13 +632,13 @@ fn a_proposed_test_command_starts_on_its_own_only_when_it_is_the_persons_current
     let (h, repo) = Harness::new().with_git();
     let (wf, chat) = open_with_folder(&h, &confirmed_project(&["node", "--test"], true), &repo);
     let r = propose(&chat, &wf, json!({"test_command": ["node", "--test"]}));
-    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["status"], "completed");
 
     // What it runs changed since it was confirmed: a proposal for the person, not a start.
     let (h, repo) = Harness::new().with_git();
     let (wf, chat) = open_with_folder(&h, &confirmed_project(&["node", "--test"], false), &repo);
     let r = propose(&chat, &wf, json!({"test_command": ["node", "--test"]}));
-    assert_eq!(r["status"], "approval_required", "{r}");
+    assert_eq!(r["status"], "approval_required");
 
     // Confirmed in another slot only (the lint command), never the person's test answer.
     let (h, repo) = Harness::new().with_git();
@@ -646,7 +646,7 @@ fn a_proposed_test_command_starts_on_its_own_only_when_it_is_the_persons_current
     project.config.lock().unwrap()["confirmed_commands"] = json!([["npm", "run", "lint"]]);
     let (wf, chat) = open_with_folder(&h, &project, &repo);
     let r = propose(&chat, &wf, json!({"test_command": ["npm", "run", "lint"]}));
-    assert_eq!(r["status"], "approval_required", "{r}");
+    assert_eq!(r["status"], "approval_required");
 }
 
 #[test]
@@ -654,7 +654,7 @@ fn a_proposed_test_command_never_replaces_the_persons_answer_before_the_card() {
     let (h, repo) = Harness::new().with_git();
     let (wf, chat) = open_with_folder(&h, &confirmed_project(&["node", "--test"], true), &repo);
     let r = propose(&chat, &wf, json!({"test_command": ["make", "test"]}));
-    assert_eq!(r["status"], "approval_required", "{r}");
+    assert_eq!(r["status"], "approval_required");
     let started = wf
         .orc_approve_start(
             json!({"proposal_id": r["proposal_id"], "project_id": "shop"}),
@@ -664,17 +664,14 @@ fn a_proposed_test_command_never_replaces_the_persons_answer_before_the_card() {
     let id = started["workflow_id"].as_str().unwrap().to_owned();
     let (a, b) = (json!(["node", "--test"]), json!(["make", "test"]));
     let commands = confirmed_commands(&h, &id);
-    assert!(
-        commands.contains(&a) && !commands.contains(&b),
-        "{commands:?}"
-    );
+    assert!(commands.contains(&a) && !commands.contains(&b));
     wf.drive(&id).unwrap();
     let calls = h.agent.calls();
     assert!(!calls.is_empty());
     for call in calls {
         let policy = json!(call.approval_policy.commands);
         let policy = policy.as_array().unwrap();
-        assert!(policy.contains(&a) && !policy.contains(&b), "{policy:?}");
+        assert!(policy.contains(&a) && !policy.contains(&b));
     }
 }
 
@@ -690,7 +687,7 @@ fn a_test_command_tamma_proposes_only_fills_in_the_card_for_the_person() {
         json!({"test_command": ["node", "--test"], "lint_command": ["npm", "run", "lint"]}),
     );
     let proposed = &r;
-    assert_eq!(proposed["status"], "approval_required", "{r}");
+    assert_eq!(proposed["status"], "approval_required");
     let started = wf
         .orc_approve_start(
             json!({"proposal_id": proposed["proposal_id"], "project_id": "shop"}),
@@ -710,15 +707,14 @@ fn a_test_command_tamma_proposes_only_fills_in_the_card_for_the_person() {
                 .as_array()
                 .unwrap()
                 .contains(&node),
-            "{:?} ran with the proposed command confirmed",
-            call.document_type
+            "a stage ran with the proposed command confirmed"
         );
     }
     // The run waits on the card, which offers the proposed command first, for the person to
     // confirm or change.
     let s = status(&wf, &id);
-    assert_eq!(s["status"], "waiting", "{s}");
-    assert_eq!(s["waiting_on"], "person", "{s}");
+    assert_eq!(s["status"], "waiting");
+    assert_eq!(s["waiting_on"], "person");
     let task = card(&wf);
     assert_eq!(task["subject"]["candidates"][0], json!(["node", "--test"]));
     assert!(project.stored().is_empty(), "nothing answered the card");
@@ -734,7 +730,7 @@ fn a_test_command_tamma_proposes_only_fills_in_the_card_for_the_person() {
     for e in h.events.lock().unwrap().iter() {
         if e.event_type.starts_with("TEST_COMMAND.") || e.event_type.starts_with("WORKFLOW.") {
             let raw = serde_json::to_string(&e.payload).unwrap();
-            assert!(!raw.contains("--test"), "{}: {raw}", e.event_type);
+            assert!(!raw.contains("--test"), "an event carried the test command");
         }
     }
 }

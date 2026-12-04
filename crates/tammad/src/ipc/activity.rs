@@ -2767,8 +2767,8 @@ mod tests {
         .unwrap();
         assert_eq!(coding.title, "Run is coding");
         assert_eq!(coding.category, ActivityCategory::Run);
-        let detail = coding.detail.unwrap();
-        assert!(detail.ends_with(" · Writing failing tests"), "{detail}");
+        // A fixed expected text; nothing from the item is printed on failure.
+        assert!(coding.detail.as_deref() == Some("Step: Implementation · Writing failing tests"));
         // A step the label table does not know is shown as plain coding, never as given.
         let odd = project_event(
             &mut context,
