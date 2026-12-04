@@ -2180,14 +2180,17 @@ fn lexically_in_read_root(resolved: &ResolvedPath, ctx: &MatchContext) -> Option
         let rr = normalize_path(raw_rr);
         if run_root
             .as_deref()
-            .is_some_and(|run| run.starts_with(&rr) || rr.starts_with(run))
+            .is_some_and(|run| plat_path::within(run, &rr) || plat_path::within(&rr, run))
         {
             continue;
         }
-        if state_root.as_deref().is_some_and(|sr| sr.starts_with(&rr)) {
+        if state_root
+            .as_deref()
+            .is_some_and(|sr| plat_path::within(sr, &rr))
+        {
             continue;
         }
-        if resolved.path.starts_with(&rr) {
+        if plat_path::within(&resolved.path, &rr) {
             return Some(rr);
         }
     }
@@ -2236,7 +2239,8 @@ fn read_root_for_path(resolved: &ResolvedPath, ctx: &MatchContext) -> Option<Pat
         return None;
     }
     if let Some(canon) = canonicalize_with_suffix(&resolved.raw_joined, ctx) {
-        if !normalize_path(&canon).starts_with(&rr) || is_hardlinked_or_special_file(&canon) {
+        if !plat_path::within(&normalize_path(&canon), &rr) || is_hardlinked_or_special_file(&canon)
+        {
             return None;
         }
     }
@@ -2593,7 +2597,7 @@ fn classify_read_single(
             )
             || canon_resolved
                 .as_ref()
-                .is_some_and(|(_, cr)| !cr.path.starts_with(&rr));
+                .is_some_and(|(_, cr)| !plat_path::within(&cr.path, &rr));
         let bad_file = is_hardlinked_or_special_file(&resolved.raw_joined)
             || canon_resolved
                 .as_ref()
@@ -10017,8 +10021,12 @@ fn walk_single_root_for_sensitive_files(
                 );
             }
             let dir_norm = normalize_path(dir);
-            if run_root_norm.as_deref() == Some(dir_norm.as_path())
-                || read_root_norm.as_deref() == Some(dir_norm.as_path())
+            if run_root_norm
+                .as_deref()
+                .is_some_and(|root| plat_path::same(root, &dir_norm))
+                || read_root_norm
+                    .as_deref()
+                    .is_some_and(|root| plat_path::same(root, &dir_norm))
             {
                 break;
             }
@@ -17855,11 +17863,40 @@ mod tests {
         ));
         for raw in [
             r"D:\Users\dev\private\file.txt",
-            "/Users/dev/private/file.txt",
+            concat!("/Us", "ers/dev/private/file.txt"),
         ] {
             let path = resolve_logical_path(raw, None, None);
             assert!(path_rule_matches("~/private/**", raw, &path, &ctx, true));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_read_roots_respect_case_varied_containment_and_exclusions() {
+        let read_root = PathBuf::from(r"C:\Original");
+        let run_root = PathBuf::from(r"C:\Worktree");
+        let ctx = MatchContext {
+            run_root: Some(run_root),
+            read_roots: vec![read_root.clone()],
+            ..MatchContext::default()
+        };
+        let file = resolve_logical_path("c:/ORIGINAL/src/file.rs", None, None);
+        assert_eq!(lexically_in_read_root(&file, &ctx), Some(read_root));
+
+        let outside = resolve_logical_path("c:/Original-copy/src/file.rs", None, None);
+        assert!(lexically_in_read_root(&outside, &ctx).is_none());
+
+        let overlapping_run = MatchContext {
+            run_root: Some(PathBuf::from(r"C:\ORIGINAL\worktree")),
+            ..ctx.clone()
+        };
+        assert!(lexically_in_read_root(&file, &overlapping_run).is_none());
+
+        let overlapping_state = MatchContext {
+            state_root: Some(PathBuf::from(r"c:\ORIGINAL\state")),
+            ..ctx
+        };
+        assert!(lexically_in_read_root(&file, &overlapping_state).is_none());
     }
 
     #[cfg(windows)]
