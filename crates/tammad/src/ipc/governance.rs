@@ -184,6 +184,8 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "governance.tutorial.complete" => Some("finish the automation tutorial"),
         "task.respond" => Some("respond to approval tasks"),
         "orc.approve_start" => Some("approve workflow starts"),
+        // Local only: the start proposal carries the project folder path and proposed commands.
+        "orc.start_proposal" => Some("see a start proposal's commands and folder"),
         "repo.hygiene.run" => Some("run a repository check"),
         "repo.hygiene.proposal" => Some("see a repository check's file list"),
         "repo.hygiene.keep" | "repo.hygiene.replaced" => Some("change a repository check"),
@@ -856,6 +858,7 @@ mod tests {
             "governance.tutorial.complete",
             "task.respond",
             "orc.approve_start",
+            "orc.start_proposal",
             "provider.turn.approval.respond",
             "thread.respond",
             "config.set_local",
@@ -1700,6 +1703,10 @@ mod tests {
             ("config.set_local", test.clone()),
             ("orc.approve_start", json!({"project_id": "p1"})),
             (
+                "orc.start_proposal",
+                json!({"project_id": "p1", "proposal_id": "m-1"}),
+            ),
+            (
                 "orc.approve_start",
                 json!({"project_id": "p1", "proposal_id": ""}),
             ),
@@ -1767,7 +1774,11 @@ mod tests {
         // An agent never may, even holding a Desktop session: it must not approve its own
         // proposal or confirm the command it proposed.
         let _guard = state.agent_pids.register(me);
-        for (method, params) in [("orc.approve_start", &start), ("config.set_local", &test)] {
+        for (method, params) in [
+            ("orc.approve_start", &start),
+            ("orc.start_proposal", &start),
+            ("config.set_local", &test),
+        ] {
             for session in [UserSessionKind::None, UserSessionKind::DesktopCapability] {
                 let err = enforce_if_required(&state, &peer(session), method, Some(params))
                     .await

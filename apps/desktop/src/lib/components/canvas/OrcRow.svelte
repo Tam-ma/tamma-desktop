@@ -9,7 +9,8 @@
   import { usage } from "../../stores/usage.svelte";
   import type { WorkflowRunState } from "../../ipc/types";
   import TryAgainButton from "../usage/TryAgainButton.svelte";
-  import { limitsWaitNow, limitsWaitText, plainDecisionTitle } from "../../stores/projection";
+  import { obj, s } from "../../ipc/daemon-ops";
+  import { formatStartProposalDetails, limitsWaitNow, limitsWaitText, plainDecisionTitle } from "../../stores/projection";
   import { rolesPrompt } from "../../stores/rolesPrompt.svelte";
   import { ui } from "../../stores/ui.svelte";
   import { formatStatusLabel } from "../../workflows/completion";
@@ -53,6 +54,33 @@
     }
     finally { busy = false; }
   }
+
+  let proposalDetails = $state<string[] | null>(null);
+  const shownDetails = $derived(item.kind === "activity" ? (proposalDetails ?? item.details) : []);
+  $effect(() => {
+    if (item.kind !== "activity" || !item.proposalId) {
+      proposalDetails = null;
+      return;
+    }
+    const projectId = item.projectId;
+    const proposalId = item.proposalId;
+    proposalDetails = null;
+    void daemon.call({ op: "orc_start_proposal", project_id: projectId, proposal_id: proposalId }).then(
+      (raw) => {
+        if (item.kind !== "activity" || item.proposalId !== proposalId || item.projectId !== projectId) return;
+        const details = formatStartProposalDetails(raw);
+        if (details.length) proposalDetails = details;
+        const repoPath = s(obj(raw)["repo_path"]);
+        if (repoPath) {
+          const project = daemon.state.projects.find((p) => p.id === projectId);
+          if (project && !project.repoPath) project.repoPath = repoPath;
+        }
+      },
+      () => {
+        // Keep the event's closed flow label when the daemon is offline or the proposal is gone.
+      },
+    );
+  });
 </script>
 
 {#if item.kind === "review"}
@@ -62,7 +90,7 @@
 {:else if item.kind === "activity"}
   <div class="thread-col py-1 text-xs text-muted">
     {item.label}
-    {#if item.details.length}<p class="whitespace-pre-wrap">{item.details.join("\n")}</p>{/if}
+    {#if shownDetails.length}<p class="whitespace-pre-wrap" data-testid="orc-proposal-details">{shownDetails.join("\n")}</p>{/if}
     {#if liveRun}
       <div class="mt-1 flex flex-wrap items-center gap-1.5" data-testid="activity-run-stages">
         <span

@@ -9,6 +9,7 @@ import { initialDaemonState } from "../../stores/reducer";
 import { ui } from "../../stores/ui.svelte";
 import { formatProviderAccountLabel } from "../../usage/model";
 import Composer from "../canvas/Composer.svelte";
+import OrcRow from "../canvas/OrcRow.svelte";
 import DecisionCard from "../lawh/DecisionCard.svelte";
 import RightPane from "../right/RightPane.svelte";
 
@@ -79,8 +80,8 @@ describe("v0.1.7 copy polish", () => {
     expect(state.subThreads.find(t => t.workflowId === "wf1")).toMatchObject({projectId: "shop", title: label, status: "running"});
   });
 
-  it("formats start card commands cleanly, uses plain copy, and maps legacy stage/review titles", () => {
-    const state = initialDaemonState();
+  it("fetches start card details via local IPC, ignores any event proposal payload, and maps legacy stage/review titles", async () => {
+    const state = daemon.state;
     applyStoredEvents(
       state,
       [
@@ -88,13 +89,12 @@ describe("v0.1.7 copy polish", () => {
         ev("ORC.TOOL.APPROVAL_REQUIRED", {
           projectId: "shop",
           proposalId: "prop-1",
-          flowTitle: "Issue to merged PR",
+          flowKind: "adl.issue-to-pr",
+          // Even if a legacy/unexpected event carries a proposal object, projection must ignore it.
           proposal: {
-            title: "Fix pageCount",
-            brief: "Round up partial pages",
-            repo_path: "/work/demo/shop-utils",
-            test_command: ["npm", "run", "test"],
-            input: { lint_command: ["npm", "run", "lint"] },
+            title: "Should not read from event",
+            repo_path: "/home/dev/leaked-from-event",
+            test_command: ["echo", "leaked"],
           },
         }),
         ev("SUBTHREAD.SPAWN.RECORDED", {
@@ -129,15 +129,42 @@ describe("v0.1.7 copy polish", () => {
     expect(startRow?.kind).toBe("activity");
     if (startRow?.kind === "activity") {
       expect(startRow.label).toBe("Ready to start");
-      expect(startRow.details).toContain("Fix and merge");
-      expect(startRow.details).toContain("Test: npm run test");
-      expect(startRow.details).toContain("Lint: npm run lint");
-      expect(startRow.details.join(" ")).not.toContain('["npm"');
-      expect(startRow.details.join(" ")).not.toContain("/work/demo/shop-utils");
+      expect(startRow.details).toEqual(["Fix and merge"]);
+      expect(startRow.details.join(" ")).not.toContain("leaked");
     }
-    expect(state.projects.find((p) => p.id === "shop")?.repoPath).toBe("/work/demo/shop-utils");
+    expect(state.projects.find((p) => p.id === "shop")?.repoPath).toBeUndefined();
     expect(state.subThreads[0]?.title).toBe("Clarity check");
     expect(state.decisions[0]?.summary).toBe("Check the reviewer's verdict and decide whether work should continue.");
+
+    const spy = vi.spyOn(daemon, "call").mockResolvedValue({
+      proposal_id: "prop-1",
+      project_id: "shop",
+      state: "recorded",
+      flow_kind: "adl.issue-to-pr",
+      flow_title: "Fix and merge",
+      title: "Fix pageCount",
+      brief: "Round up partial pages",
+      repo_path: "/home/dev/shop-utils",
+      test_command: ["npm", "run", "test"],
+      lint_command: ["npm", "run", "lint"],
+    });
+    if (startRow) render(OrcRow, { props: { item: startRow } });
+    await waitFor(() => {
+      const text = screen.getByTestId("orc-proposal-details").textContent ?? "";
+      expect(text).toContain("Fix and merge");
+      expect(text).toContain("Fix pageCount");
+      expect(text).toContain("Round up partial pages");
+      expect(text).toContain("Test: npm run test");
+      expect(text).toContain("Lint: npm run lint");
+      expect(text).not.toContain('["npm"');
+      expect(text).not.toContain("/home/dev/shop-utils");
+    });
+    expect(spy).toHaveBeenCalledWith({
+      op: "orc_start_proposal",
+      project_id: "shop",
+      proposal_id: "prop-1",
+    });
+    expect(state.projects.find((p) => p.id === "shop")?.repoPath).toBe("/home/dev/shop-utils");
   });
 
   it("shows project + plain subject on DecisionCard and hides raw task/worktree ids in Details", async () => {

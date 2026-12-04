@@ -557,6 +557,55 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
         .unwrap()
         .is_empty());
     let approve = json!({"proposal_id":proposal["proposal_id"],"project_id":"shop"});
+    // Local Desktop session can read the start proposal's folder path and proposed commands.
+    let details = call(&mut c, "orc.start_proposal", approve.clone()).await;
+    assert_eq!(details["proposal_id"], proposal["proposal_id"]);
+    assert_eq!(details["project_id"], "shop");
+    assert_eq!(details["state"], "recorded");
+    assert_eq!(details["flow_kind"], "adl.issue-to-pr");
+    assert_eq!(details["flow_title"], "Fix and merge");
+    assert_eq!(details["repo_path"], json!(folder));
+    assert_eq!(details["test_command"], json!(["npm", "test"]));
+    assert_eq!(details["lint_command"], json!(["npm", "run", "lint"]));
+    // An ordinary local peer without the Desktop capability session is refused.
+    let mut untrusted = tammad::Client::connect_and_hello(daemon.endpoint(), "untrusted-local")
+        .await
+        .unwrap();
+    let err = untrusted
+        .call("orc.start_proposal", approve.clone())
+        .await
+        .expect_err("non-desktop peer cannot read start proposal details");
+    assert_eq!(
+        err.rpc()
+            .and_then(|r| r.data.as_ref())
+            .and_then(|d| d["code"].as_str()),
+        Some(tammad::CODE_USER_SESSION_REQUIRED)
+    );
+    // The stored `ORC.TOOL.APPROVAL_REQUIRED` event carries only ids and closed codes.
+    let stored = call(
+        &mut c,
+        "events.replay",
+        json!({"after_seq": "0", "limit": 200}),
+    )
+    .await;
+    let approval_ev = stored["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["type"] == "ORC.TOOL.APPROVAL_REQUIRED")
+        .expect("ORC.TOOL.APPROVAL_REQUIRED in store");
+    assert_eq!(
+        approval_ev["payload"]["proposalId"],
+        proposal["proposal_id"]
+    );
+    assert_eq!(approval_ev["payload"]["flowKind"], "adl.issue-to-pr");
+    assert!(approval_ev["payload"].get("proposal").is_none());
+    let raw_ev = approval_ev["payload"].to_string();
+    assert!(
+        !raw_ev.contains(&folder.to_string_lossy().to_string()),
+        "{raw_ev}"
+    );
+    assert!(!raw_ev.contains("npm"), "{raw_ev}");
     let started = call(&mut c, "orc.approve_start", approve.clone()).await;
     assert_eq!(started["project_id"], "shop");
     // The public status deliberately omits execution parameters. Verify what the engine persisted.
