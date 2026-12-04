@@ -10,6 +10,7 @@
 #![cfg(windows)]
 #![allow(clippy::unwrap_used)]
 
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -124,8 +125,18 @@ fn cmd(sb: &Sandbox, p: &Policy, line: &str) -> (i32, String) {
         .unwrap();
     c.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
     c.env("PATH", system32());
-    c.stderr(Stdio::piped());
-    let child = c.spawn().expect("verified spawn");
+    // A failed spawn may exit before handing back the child. Keep its launcher diagnostic.
+    let mut diagnostic = tempfile::tempfile().unwrap();
+    c.stderr(Stdio::from(diagnostic.try_clone().unwrap()));
+    let child = c.spawn().unwrap_or_else(|err| {
+        diagnostic.seek(SeekFrom::Start(0)).unwrap();
+        let mut stderr = Vec::new();
+        diagnostic.take(4096).read_to_end(&mut stderr).unwrap();
+        panic!(
+            "verified spawn for {line:?}: {err:?}; stderr: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+    });
     assert_eq!(child.receipt().backend(), BackendKind::Windows);
     let out = child.wait_with_output().unwrap();
     (

@@ -215,10 +215,9 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// How long a spawn waits for another spawn of the same run to finish setting up.
 const SETUP_WAIT_MS: u32 = 120_000;
 
-/// Fails unless `path` is a real entry (never a link) of the expected kind.
-fn check_real(path: &Path, dir: bool) -> Result<(), OsError> {
-    let m = std::fs::symlink_metadata(path).map_err(OsError::from)?;
-    if is_reparse(&m) {
+/// Rejects reparse points and, when required, entries other than directories.
+fn check_real(m: &std::fs::Metadata, dir: bool) -> Result<(), OsError> {
+    if is_reparse(m) {
         return Err(OsError::new("zone_is_link"));
     }
     if dir && !m.is_dir() {
@@ -235,23 +234,36 @@ fn real_dir(dir: &Path) -> Result<(), OsError> {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e.into()),
     }
-    check_real(dir, true)
+    check_real(
+        &std::fs::symlink_metadata(dir).map_err(OsError::from)?,
+        true,
+    )
 }
 
-/// Holds the place of a missing deny-write path the container could otherwise create (a fresh
-/// `.git`): an empty file the container can't change. An existing entry is kept; either way it
-/// must not be a link.
-fn placeholder(path: &Path) -> Result<(), OsError> {
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-    {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e.into()),
-    }
-    check_real(path, false)
+/// Keeps an existing deny-zone file or directory, or reserves a missing path with an empty file.
+fn ensure_zone(path: &Path) -> Result<(), OsError> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // On Windows a file create can fail with access denied on an existing directory.
+            // Only use it for missing paths and recheck in case Git created the entry first.
+            let created = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path);
+            std::fs::symlink_metadata(path).map_err(|err| {
+                created.err().map_or_else(
+                    || OsError::from(err),
+                    |err| OsError {
+                        op: "create_zone_placeholder",
+                        ..OsError::from(err)
+                    },
+                )
+            })?
+        }
+        Err(err) => return Err(err.into()),
+    };
+    check_real(&metadata, false)
 }
 
 fn sha256_of(path: &Path) -> Result<[u8; 32], OsError> {
@@ -342,7 +354,7 @@ pub(crate) fn prepare(a: &LaunchArgs) -> Result<Prepared, OsError> {
             return Err(OsError::new("deny_write_shape"));
         };
         let path = parent.join(leaf);
-        placeholder(&path)?;
+        ensure_zone(&path)?;
         zones.push(path);
     }
     let plan = acl::Plan::new(&[&run_root, &scratch], &zones)?;
