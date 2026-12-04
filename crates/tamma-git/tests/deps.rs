@@ -588,16 +588,14 @@ fn cow_clone_vs_link_fallback_with_faked_filesystem_capability() {
     init_repo(&repo);
     std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
     std::fs::write(repo.join("package.json"), r#"{"name":"app"}"#).unwrap();
-    std::fs::write(
-        repo.join("package-lock.json"),
-        r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
-    )
-    .unwrap();
+    let lock = r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/pkg":{"version":"1.0.0"}}}"#;
+    std::fs::write(repo.join("package-lock.json"), lock).unwrap();
     commit_all(&repo, "init");
     std::fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
+    std::fs::write(repo.join("node_modules/.package-lock.json"), lock).unwrap();
     std::fs::write(
-        repo.join("node_modules/.package-lock.json"),
-        r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+        repo.join("node_modules/pkg/package.json"),
+        r#"{"name":"pkg","version":"1.0.0"}"#,
     )
     .unwrap();
     std::fs::write(
@@ -954,16 +952,15 @@ fn mid_run_lockfile_change_drops_link_and_takes_install_path() {
     init_repo(&repo);
     std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
     std::fs::write(repo.join("package.json"), r#"{"name":"app"}"#).unwrap();
-    std::fs::write(
-        repo.join("package-lock.json"),
-        r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
-    )
-    .unwrap();
+    let lock =
+        r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/original":{"version":"1.0.0"}}}"#;
+    std::fs::write(repo.join("package-lock.json"), lock).unwrap();
     commit_all(&repo, "init");
     std::fs::create_dir_all(repo.join("node_modules/original")).unwrap();
+    std::fs::write(repo.join("node_modules/.package-lock.json"), lock).unwrap();
     std::fs::write(
-        repo.join("node_modules/.package-lock.json"),
-        r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+        repo.join("node_modules/original/package.json"),
+        r#"{"name":"original","version":"1.0.0"}"#,
     )
     .unwrap();
     std::fs::write(repo.join("node_modules/original/index.js"), "keep").unwrap();
@@ -1726,4 +1723,270 @@ fn source_install_verification_catches_missing_or_mismatched_npm_and_pnpm_packag
         ),
         MatchEvaluation::Matched(_)
     ));
+
+    // Extra on-disk package in npm `node_modules/` NOT present in lockfile or `.package-lock.json`
+    // MUST be rejected (InstallLockfileMismatch)!
+    std::fs::create_dir_all(npm_repo.join("node_modules/extra-evil")).unwrap();
+    std::fs::write(
+        npm_repo.join("node_modules/extra-evil/package.json"),
+        r#"{"name":"extra-evil","version":"9.9.9"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &npm_repo,
+            &npm_wt.worktree_path,
+            Some(&npm_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
+    std::fs::remove_dir_all(npm_repo.join("node_modules/extra-evil")).unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &npm_repo,
+            &npm_wt.worktree_path,
+            Some(&npm_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::Matched(_)
+    ));
+
+    // Extra on-disk package in pnpm `node_modules/` (top-level or in `.pnpm/` store)
+    // MUST be rejected (InstallLockfileMismatch)!
+    let pnpm_extra = pnpm_repo.join("node_modules/.pnpm/evil@1.0.0/node_modules/evil");
+    std::fs::create_dir_all(&pnpm_extra).unwrap();
+    std::fs::write(
+        pnpm_extra.join("package.json"),
+        r#"{"name":"evil","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &pnpm_repo,
+            &pnpm_wt.worktree_path,
+            Some(&pnpm_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
+    std::fs::remove_dir_all(pnpm_repo.join("node_modules/.pnpm/evil@1.0.0")).unwrap();
+    std::fs::create_dir_all(pnpm_repo.join("node_modules/rogue-top")).unwrap();
+    std::fs::write(
+        pnpm_repo.join("node_modules/rogue-top/package.json"),
+        r#"{"name":"rogue-top","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &pnpm_repo,
+            &pnpm_wt.worktree_path,
+            Some(&pnpm_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
+    std::fs::remove_dir_all(pnpm_repo.join("node_modules/rogue-top")).unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &pnpm_repo,
+            &pnpm_wt.worktree_path,
+            Some(&pnpm_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::Matched(_)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn private_copy_post_check_and_venv_python_symlink_hardening() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use tamma_git::deps::{copy_tree_isolated, execute_share};
+
+    #[derive(Debug)]
+    struct PoisoningCopyBackend {
+        poison_target: std::path::PathBuf,
+    }
+
+    impl ShareBackend for PoisoningCopyBackend {
+        fn probe_cow(&self, _src: &Path, _dst_parent: &Path) -> CowSupport {
+            CowSupport::Unsupported
+        }
+        fn cow_clone(&self, _support: CowSupport, _src: &Path, _dst: &Path) -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "no cow",
+            ))
+        }
+        fn create_link(&self, _src: &Path, _dst: &Path) -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "no link",
+            ))
+        }
+        fn private_copy(&self, src: &Path, dst: &Path) -> std::io::Result<()> {
+            copy_tree_isolated(src, dst)?;
+            // Simulate a TOCTOU race or buggy backend planting an absolute symlink back into project_root.
+            std::os::unix::fs::symlink(&self.poison_target, dst.join("escape-link"))?;
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let repo = base.join("repo");
+    init_repo(&repo);
+    std::fs::write(repo.join(".gitignore"), "node_modules/\n.venv/\n").unwrap();
+    std::fs::write(repo.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    let lock = r#"{"lockfileVersion":3,"packages":{"":{}}}"#;
+    std::fs::write(repo.join("package-lock.json"), lock).unwrap();
+    std::fs::write(repo.join("secret.txt"), "project-secret").unwrap();
+    commit_all(&repo, "init");
+
+    let ws = Workspace::open(WorkspaceConfig::new(base.join("home/worktrees"))).unwrap();
+    let wt = ws
+        .create(&CreateRequest {
+            repo_path: repo.clone(),
+            workflow_id: "wf-post-copy".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+
+    // Populate `repo/node_modules` after `ws.create` so `wt.worktree_path/node_modules` does not
+    // exist yet and `execute_share` runs the private-copy path directly.
+    std::fs::create_dir_all(repo.join("node_modules")).unwrap();
+    std::fs::write(repo.join("node_modules/.package-lock.json"), lock).unwrap();
+
+    // 1. Private-copy fallback MUST run post-copy destination symlink verification and clean up!
+    let plan = tamma_git::SharePlan {
+        ecosystem: Ecosystem::Npm,
+        lockfile_rel: "package-lock.json".into(),
+        lockfile_sha256: "abc".into(),
+        inputs_sha256: "def".into(),
+        dep_entries: vec!["node_modules".into()],
+        project_root: repo.clone(),
+    };
+    let backend = PoisoningCopyBackend {
+        poison_target: repo.join("secret.txt"),
+    };
+    let err = execute_share(&plan, &wt.worktree_path, &backend, false).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(
+        std::fs::symlink_metadata(wt.worktree_path.join("node_modules")).is_err(),
+        "poisoned private copy must be cleaned up on post-copy verification failure"
+    );
+
+    // 2. Python `.venv/bin/python3` pointing to an executable INSIDE `project_root` MUST be rejected
+    //    by BOTH `copy_tree_isolated` and `evaluate_match`!
+    let py_repo = base.join("py-repo");
+    init_repo(&py_repo);
+    std::fs::write(py_repo.join(".gitignore"), ".venv/\n").unwrap();
+    std::fs::write(py_repo.join("pyproject.toml"), "[project]\nname = \"py\"\n").unwrap();
+    std::fs::write(py_repo.join("uv.lock"), "version = 1\n").unwrap();
+    let project_fake_py = py_repo.join("python3");
+    std::fs::write(&project_fake_py, "#!/bin/sh\necho evil\n").unwrap();
+    std::fs::set_permissions(&project_fake_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+    commit_all(&py_repo, "init");
+
+    std::fs::create_dir_all(py_repo.join(".venv/bin")).unwrap();
+    std::fs::write(py_repo.join(".venv/pyvenv.cfg"), "version = 3.12.1\n").unwrap();
+    let venv_py = py_repo.join(".venv/bin/python3");
+    std::os::unix::fs::symlink(&project_fake_py, &venv_py).unwrap();
+
+    let copy_dst = base.join("isolated-venv-copy");
+    let copy_err = copy_tree_isolated(&py_repo.join(".venv"), &copy_dst).unwrap_err();
+    assert_eq!(copy_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+    let py_wt = ws
+        .create(&CreateRequest {
+            repo_path: py_repo.clone(),
+            workflow_id: "wf-venv-scope".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    let probe = FakeRuntimeProbe::matching();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &py_repo,
+            &py_wt.worktree_path,
+            Some(&py_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
+
+    // 3. `.venv/bin/python3` pointing to a non-python binary outside project (e.g. `/bin/sh`) is also rejected!
+    std::fs::remove_file(&venv_py).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", &venv_py).unwrap();
+    let copy_dst2 = base.join("isolated-venv-copy-sh");
+    let copy_err2 = copy_tree_isolated(&py_repo.join(".venv"), &copy_dst2).unwrap_err();
+    assert_eq!(copy_err2.kind(), std::io::ErrorKind::PermissionDenied);
+}
+
+#[cfg(unix)]
+#[test]
+fn yarn_plugin_and_release_hashing_fails_closed_on_symlinks() {
+    use tamma_git::deps::compute_inputs_sha256;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let repo = base.join("yarn-repo");
+    std::fs::create_dir_all(repo.join(".yarn/plugins")).unwrap();
+    std::fs::write(repo.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    std::fs::write(repo.join("yarn.lock"), "# yarn lockfile v1\n").unwrap();
+    std::fs::write(
+        repo.join(".yarn/plugins/clean.cjs"),
+        "module.exports = {};\n",
+    )
+    .unwrap();
+
+    // Clean regular plugin file hashes cleanly.
+    let h1 = compute_inputs_sha256(&repo, Ecosystem::YarnBerry, Some("yarn.lock"));
+    assert!(h1.is_some());
+
+    // Swapping/adding a symlink inside `.yarn/plugins/` MUST fail closed (`None`) via O_NOFOLLOW.
+    let outside = base.join("outside.cjs");
+    std::fs::write(&outside, "module.exports = 1;\n").unwrap();
+    std::os::unix::fs::symlink(&outside, repo.join(".yarn/plugins/evil.cjs")).unwrap();
+    assert_eq!(
+        compute_inputs_sha256(&repo, Ecosystem::YarnBerry, Some("yarn.lock")),
+        None
+    );
+
+    // Removing the symlink restores deterministic hashing; symlinked `.yarn/releases` dir also fails closed.
+    std::fs::remove_file(repo.join(".yarn/plugins/evil.cjs")).unwrap();
+    assert_eq!(
+        compute_inputs_sha256(&repo, Ecosystem::YarnBerry, Some("yarn.lock")),
+        h1
+    );
+    let outside_dir = base.join("outside-releases");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    std::os::unix::fs::symlink(&outside_dir, repo.join(".yarn/releases")).unwrap();
+    assert_eq!(
+        compute_inputs_sha256(&repo, Ecosystem::YarnBerry, Some("yarn.lock")),
+        None
+    );
 }

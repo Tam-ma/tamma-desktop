@@ -582,3 +582,141 @@ fn approval_bound_to_full_plan_and_policy_overrides_and_failed_deps_block_exec()
         DepsGate::Failed(_)
     ));
 }
+
+#[test]
+fn devrun_propagates_deps_pending_instead_of_swallowing_into_failed_test() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tamma_workflows::devruns::stages::ScriptedDevAgent;
+    use tamma_workflows::devruns::{coding, DevStart, Kind};
+    use tamma_workflows::ports::{CommandOutcome, CommandRunner};
+
+    #[derive(Debug)]
+    struct CountingRunner(AtomicUsize);
+
+    impl CommandRunner for CountingRunner {
+        fn run(
+            &self,
+            _cwd: &Path,
+            _argv: &[String],
+            _timeout: std::time::Duration,
+        ) -> CommandOutcome {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            CommandOutcome {
+                exit_code: Some(0),
+                timed_out: false,
+                output_tail: "test result: ok. 1 passed; 0 failed; 0 ignored".into(),
+            }
+        }
+    }
+
+    let (mut h, repo) = common::Harness::new().with_git();
+    std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+    std::fs::write(repo.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    // Initially clean matching lockfile & installed node_modules -> Ready (Cloned) so baseline
+    // tests run cleanly, then the RED turn mutates `package-lock.json` mid-turn so
+    // `measure_coding -> run_tests` hits `IMPLEMENT.DEPS.PENDING`!
+    let clean_lock = r#"{"lockfileVersion":3,"packages":{"":{}}}"#;
+    std::fs::write(repo.join("package-lock.json"), clean_lock).unwrap();
+    git(&repo, &["add", "-A"]);
+    git(
+        &repo,
+        &["commit", "-q", "--no-verify", "-m", "init clean npm repo"],
+    );
+    std::fs::create_dir_all(repo.join("node_modules")).unwrap();
+    std::fs::write(repo.join("node_modules/.package-lock.json"), clean_lock).unwrap();
+
+    let ws = h.workspace.clone().unwrap();
+    ws.set_deps_hooks(DepsHooks {
+        runtime_probe: Arc::new(MatchingProbe),
+        share_backend: Arc::new(LinkOnlyBackend),
+        policy_allows: None,
+        sandbox_write_confined: false,
+    });
+    let rec = ws
+        .create(&CreateRequest {
+            repo_path: repo.clone(),
+            workflow_id: "wf-devrun-deps".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    assert_eq!(rec.deps.as_ref().unwrap().outcome, DepsOutcome::Ready);
+
+    let agent = ScriptedDevAgent::new();
+    let ok_checks = |stage: &str| {
+        json!(coding::required_checks(stage)
+            .iter()
+            .map(|id| json!({"id": id, "status": "done", "evidence": "ok"}))
+            .collect::<Vec<_>>())
+    };
+    agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: add greet helper.", "checks": ok_checks(coding::DESIGN)}),
+    );
+    // During RED, the agent modifies `package-lock.json` to add a new dependency!
+    agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "document": "Red test added.", "checks": ok_checks(coding::RED)}),
+        &[(
+            "package-lock.json",
+            r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/native-addon":{"version":"1.0.0","hasInstallScript":true}}}"#,
+        )],
+    );
+    let runner = Arc::new(CountingRunner(AtomicUsize::new(0)));
+    h.dev_agent = Some(agent);
+    h.test_runner = Some(runner.clone());
+    let wf_svc = h.open();
+    // Dial 75 < level 85 -> `deps.change` requires human approval!
+    wf_svc
+        .governance_dial_set(json!({ "value": 75 }), "local-uid:1000")
+        .unwrap();
+
+    let run_id = wf_svc
+        .devrun_start(&DevStart {
+            kind: Kind::Coding,
+            project_id: "proj-1".into(),
+            thread_id: Some("thread-1".into()),
+            work_workflow_id: String::new(),
+            work_stage: String::new(),
+            parent_run_id: None,
+            request: "Add greet helper".into(),
+            labels: vec![],
+            worktree: rec.worktree_path.clone(),
+            origin: "test".into(),
+            request_id: None,
+            test_command: Some(vec!["npm".into(), "test".into()]),
+            lint_command: None,
+            base_oid: Some(rec.resolved_base_oid.clone()),
+        })
+        .unwrap();
+
+    // Drive the coding run: design advances to `red`; baseline `run_tests` runs once while deps
+    // are Ready; RED turn mutates `package-lock.json`; `measure_coding -> run_tests` MUST
+    // propagate `IMPLEMENT.DEPS.PENDING` instead of running tests or recording a failed receipt!
+    wf_svc.devrun_drive(&run_id).unwrap();
+
+    // Only the baseline test run executed (1); post-RED `run_tests` was gated before execution!
+    assert_eq!(runner.0.load(Ordering::SeqCst), 1);
+
+    let list = wf_svc
+        .devruns_list(json!({ "project_id": "proj-1", "open_only": true }))
+        .unwrap();
+    let runs = list["runs"].as_array().unwrap();
+    let run = runs
+        .iter()
+        .find(|r| r["run_id"].as_str() == Some(run_id.as_str()))
+        .expect("devrun in list");
+    // Stayed at `red` (did NOT advance/record a failed test receipt) and surfaced structured error!
+    assert_eq!(run["stage"].as_str(), Some("red"));
+    assert_eq!(run["status"].as_str(), Some("active"));
+    let last_error = run["last_error"]
+        .as_str()
+        .expect("devrun must record IMPLEMENT.DEPS.PENDING in last_error");
+    assert!(
+        last_error.contains("deps.change") && last_error.contains("level 85"),
+        "expected structured dep approval details in last_error, got: {last_error}"
+    );
+}

@@ -1093,17 +1093,37 @@ impl Workflows {
                 crate::deps::DepsGate::Wait {
                     task_id,
                     bookmark_id,
-                } => Err(WorkflowError::coded(
-                    tamma_core::ErrorCode::Conflict,
-                    "IMPLEMENT.DEPS.PENDING",
-                    "Worktree dependencies require install approval before running tests.",
-                )
-                .with_data(json!({
-                    "reason": "IMPLEMENT.DEPS.PENDING",
-                    "worktree_id": wt.worktree_id,
-                    "task_id": task_id,
-                    "bookmark_id": bookmark_id,
-                }))),
+                } => {
+                    let live_deps = ws.get(&wt.worktree_id).ok().and_then(|r| r.deps);
+                    let mut payload = json!({
+                        "reason": "IMPLEMENT.DEPS.PENDING",
+                        "worktree_id": wt.worktree_id,
+                        "task_id": task_id,
+                        "bookmark_id": bookmark_id,
+                    });
+                    if let Some(d) = live_deps {
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert("ecosystem".into(), json!(d.ecosystem));
+                            if let Some(aid) = d.action_id {
+                                obj.insert("action_id".into(), json!(aid));
+                            }
+                            if let Some(lvl) = d.action_level {
+                                obj.insert("action_level".into(), json!(lvl));
+                            }
+                            obj.insert("script_packages".into(), json!(d.script_packages));
+                            obj.insert(
+                                "project_config_escalation".into(),
+                                json!(d.project_config_escalation),
+                            );
+                        }
+                    }
+                    Err(WorkflowError::coded(
+                        tamma_core::ErrorCode::Conflict,
+                        "IMPLEMENT.DEPS.PENDING",
+                        "Worktree dependencies require install approval before running tests.",
+                    )
+                    .with_data(payload))
+                }
                 crate::deps::DepsGate::Declined => Err(WorkflowError::coded(
                     tamma_core::ErrorCode::Conflict,
                     "IMPLEMENT.DEPS.DECLINED",
@@ -1125,22 +1145,16 @@ impl Workflows {
         work: Option<&crate::engine::WorkflowRow>,
         root: &Path,
         cmd: Option<&Vec<String>>,
-    ) -> Option<crate::ports::CommandOutcome> {
-        cmd.filter(|c| !c.is_empty()).map(|c| {
-            if let Err(err) = self.gate_devrun_deps(work, root) {
-                let timed_out = err.data.as_ref().and_then(|d| d["reason"].as_str())
-                    == Some("IMPLEMENT.DEPS.TIMEOUT");
-                return crate::ports::CommandOutcome {
-                    exit_code: None,
-                    timed_out,
-                    output_tail: format!("blocked: {err}"),
-                };
-            }
-            self.cfg
-                .ports
-                .runner
-                .run(root, c, self.cfg.limits.test_timeout)
-        })
+    ) -> Result<Option<crate::ports::CommandOutcome>> {
+        let Some(c) = cmd.filter(|c| !c.is_empty()) else {
+            return Ok(None);
+        };
+        self.gate_devrun_deps(work, root)?;
+        Ok(Some(self.cfg.ports.runner.run(
+            root,
+            c,
+            self.cfg.limits.test_timeout,
+        )))
     }
 
     /// Runs the current stage here and records its receipt before it is sent, so a retry
@@ -1173,10 +1187,7 @@ impl Workflows {
         let git = self.cfg.ports.workspace.as_ref().map(|ws| ws.git().clone());
         // Red counts against the tests before red: measured once, before the first red turn.
         if kind == Kind::Coding && stage == coding::RED && facts.baseline.is_none() {
-            if facts.test_command.as_ref().is_some_and(|c| !c.is_empty()) {
-                self.gate_devrun_deps(work.as_ref(), &root)?;
-            }
-            let before = self.run_tests(work.as_ref(), &root, facts.test_command.as_ref());
+            let before = self.run_tests(work.as_ref(), &root, facts.test_command.as_ref())?;
             facts.baseline = Some(
                 before
                     .as_ref()
@@ -1509,7 +1520,7 @@ impl Workflows {
                 &mut facts,
                 &mut receipt,
                 &mut parsed.documents,
-            ),
+            )?,
             Kind::Debug => self.measure_debug(
                 work.as_ref(),
                 &stage,
@@ -1518,7 +1529,7 @@ impl Workflows {
                 &mut facts,
                 &mut receipt,
                 &mut parsed.documents,
-            ),
+            )?,
         }
         let now_ms = self.now_ms();
         self.tx(|tx| {
@@ -1617,13 +1628,13 @@ impl Workflows {
         facts: &mut Facts,
         receipt: &mut StepReceipt,
         docs: &mut Vec<(DocKind, String)>,
-    ) {
+    ) -> Result<()> {
         let red_hash = |facts: &Facts| {
             (!facts.red_files.is_empty()).then(|| trusted::red_tests_sha256(root, &facts.red_files))
         };
         match stage {
             coding::RED => {
-                let after = self.run_tests(work, root, facts.test_command.as_ref());
+                let after = self.run_tests(work, root, facts.test_command.as_ref())?;
                 let counts = after
                     .as_ref()
                     .map(trusted::parse_counts)
@@ -1718,7 +1729,7 @@ impl Workflows {
                 }
             }
             coding::GREEN | coding::REFACTOR | coding::VERIFY | coding::SELF_REVIEW => {
-                let run = self.run_tests(work, root, facts.test_command.as_ref());
+                let run = self.run_tests(work, root, facts.test_command.as_ref())?;
                 let passed = run
                     .as_ref()
                     .is_some_and(crate::ports::CommandOutcome::passed);
@@ -1742,7 +1753,8 @@ impl Workflows {
                     }
                     coding::VERIFY => {
                         stages::set_check(receipt, facts, stage, "tests", passed, &output);
-                        if let Some(lint) = self.run_tests(work, root, facts.lint_command.as_ref())
+                        if let Some(lint) =
+                            self.run_tests(work, root, facts.lint_command.as_ref())?
                         {
                             let ok = lint.passed();
                             facts.last_lint_output = Some(tail(&lint.output_tail));
@@ -1760,6 +1772,7 @@ impl Workflows {
             }
             _ => {}
         }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1772,13 +1785,13 @@ impl Workflows {
         facts: &mut Facts,
         receipt: &mut StepReceipt,
         docs: &mut Vec<(DocKind, String)>,
-    ) {
+    ) -> Result<()> {
         if !matches!(stage, debug::FIX | debug::VERIFY) {
-            return;
+            return Ok(());
         }
         // Only Desktop's own test run counts: the model's claim never does. With no test
         // command to run there is no evidence, and the step is blocked.
-        let run = self.run_tests(work, root, facts.test_command.as_ref());
+        let run = self.run_tests(work, root, facts.test_command.as_ref())?;
         receipt.tests_passed = run.as_ref().map(crate::ports::CommandOutcome::passed);
         if run.is_none() {
             receipt.status = Status::Blocked;
@@ -1797,7 +1810,7 @@ impl Workflows {
                 docs.push((DocKind::Patch, diff));
             }
         } else {
-            if let Some(lint) = self.run_tests(work, root, facts.lint_command.as_ref()) {
+            if let Some(lint) = self.run_tests(work, root, facts.lint_command.as_ref())? {
                 facts.last_lint_output = Some(tail(&lint.output_tail));
                 receipt.lint_passed = Some(lint.passed());
             }
@@ -1811,6 +1824,7 @@ impl Workflows {
             d.masking = Some(masking.clone());
             facts.masking = masking;
         }
+        Ok(())
     }
 
     /// Records one backend answer: the token, the new stage or wait, or the run's end.

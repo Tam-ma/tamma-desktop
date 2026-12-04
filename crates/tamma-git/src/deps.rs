@@ -340,6 +340,10 @@ pub struct DepsRecord {
     /// Why a pending install is waiting (`"installing"` | `"awaiting_approval"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_reason: Option<String>,
+    /// Monotonic generation ID of the active background install, checked atomically inside
+    /// `Workspace::mutate` so a stale watcher can never mark a newer install of the same plan Ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_gen: Option<u64>,
 }
 
 impl DepsRecord {
@@ -1318,6 +1322,88 @@ fn lockfile_newer_than_marker(root: &Path, lockfile_rel: &str, marker_rel: &str)
     lt > mt + std::time::Duration::from_secs(1)
 }
 
+/// Enumerates all non-dot package entries on disk under `node_modules/` (top-level, `@scope/*`,
+/// and nested `node_modules/` subdirectories) as npm lockfile package keys (`node_modules/...`).
+/// Returns `None` on I/O error, non-UTF-8 entry name, symlinked scope/nested `node_modules`, or
+/// entry-count overflow (fail closed).
+fn collect_npm_installed_package_keys(project_root: &Path) -> Option<Vec<String>> {
+    let canonical_nm = contained_dir(project_root, "node_modules")?;
+    let mut keys = Vec::new();
+    let mut stack = vec![(canonical_nm, "node_modules".to_owned())];
+    let mut visited = 0usize;
+
+    while let Some((nm_dir, rel_prefix)) = stack.pop() {
+        let entries = std::fs::read_dir(&nm_dir).ok()?;
+        for entry in entries {
+            visited += 1;
+            if visited > MAX_DEP_VERIFY_ENTRIES {
+                return None;
+            }
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            if name.starts_with('@') {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return None;
+                }
+                let scoped = std::fs::read_dir(&path).ok()?;
+                for sc in scoped {
+                    visited += 1;
+                    if visited > MAX_DEP_VERIFY_ENTRIES {
+                        return None;
+                    }
+                    let sc = sc.ok()?;
+                    let sc_name = sc.file_name().into_string().ok()?;
+                    let sc_path = sc.path();
+                    let sc_meta = std::fs::symlink_metadata(&sc_path).ok()?;
+                    if sc_name.starts_with('.') {
+                        if sc_meta.is_dir() || sc_meta.file_type().is_symlink() {
+                            return None;
+                        }
+                        continue;
+                    }
+                    let pkg_key = format!("{rel_prefix}/{name}/{sc_name}");
+                    keys.push(pkg_key.clone());
+                    if sc_meta.is_dir() && !sc_meta.file_type().is_symlink() {
+                        let nested = sc_path.join("node_modules");
+                        match std::fs::symlink_metadata(&nested) {
+                            Ok(nm_meta) => {
+                                if nm_meta.file_type().is_symlink() || !nm_meta.is_dir() {
+                                    return None;
+                                }
+                                stack.push((nested, format!("{pkg_key}/node_modules")));
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(_) => return None,
+                        }
+                    }
+                }
+            } else {
+                let pkg_key = format!("{rel_prefix}/{name}");
+                keys.push(pkg_key.clone());
+                if meta.is_dir() && !meta.file_type().is_symlink() {
+                    let nested = path.join("node_modules");
+                    match std::fs::symlink_metadata(&nested) {
+                        Ok(nm_meta) => {
+                            if nm_meta.file_type().is_symlink() || !nm_meta.is_dir() {
+                                return None;
+                            }
+                            stack.push((nested, format!("{pkg_key}/node_modules")));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(_) => return None,
+                    }
+                }
+            }
+        }
+    }
+    Some(keys)
+}
+
 fn verify_npm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str) -> bool {
     let Some(lock_bytes) = read_contained_file(project_root, lockfile_rel, MAX_LOCKFILE_BYTES)
     else {
@@ -1347,6 +1433,9 @@ fn verify_npm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str) 
             return false;
         }
     }
+    let Some(on_disk_keys) = collect_npm_installed_package_keys(project_root) else {
+        return false;
+    };
     if let Some(lock_pkgs) = lock_obj
         .get("packages")
         .and_then(serde_json::Value::as_object)
@@ -1360,6 +1449,13 @@ fn verify_npm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str) 
         // Reject any extra stale package in `node_modules/.package-lock.json` that is not in `package-lock.json`.
         for marker_key in marker_pkgs.keys() {
             if !marker_key.is_empty() && !lock_pkgs.contains_key(marker_key) {
+                return false;
+            }
+        }
+        // Reject any extra on-disk package in `node_modules/` (top-level, scoped, or nested)
+        // that is not accounted for by `package-lock.json`.
+        for disk_key in &on_disk_keys {
+            if !lock_pkgs.contains_key(disk_key) {
                 return false;
             }
         }
@@ -1412,6 +1508,8 @@ fn verify_npm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str) 
                 }
             }
         }
+    } else if !on_disk_keys.is_empty() {
+        return false;
     }
     !lockfile_newer_than_marker(
         project_root,
@@ -1471,53 +1569,132 @@ fn read_installed_pkg_version_inside(allowed_root: &Path, pkg_json: &Path) -> Op
     val.get("version")?.as_str().map(str::to_owned)
 }
 
-/// Scans `node_modules/.pnpm/*/node_modules/<pkg>/package.json` (and hoisted `node_modules/<pkg>`)
-/// to collect installed `(package_name, version)` pairs inside `canonical_nm`.
-fn index_pnpm_installed_packages(canonical_nm: &Path) -> HashSet<(String, String)> {
+/// Strictly scans `node_modules/` (top-level & `@scope/*`), `node_modules/.pnpm/node_modules/`,
+/// and `node_modules/.pnpm/<store_entry>/node_modules/` to collect installed `(package_name, version)`
+/// pairs inside `canonical_nm`.
+/// Fails closed (`None`) on I/O errors, entry-count overflow, non-dot regular files in `node_modules`,
+/// non-package directories lacking a readable `package.json` inside `canonical_nm` (unless listed in
+/// `allowed_local_names`), or unexpected directories in `.pnpm/` lacking a `node_modules` directory.
+fn scan_pnpm_installed_packages(
+    canonical_nm: &Path,
+    allowed_local_names: &HashSet<String>,
+) -> Option<HashSet<(String, String)>> {
     let mut installed = HashSet::new();
-    let mut collect_from_nm_dir = |nm_dir: &Path| {
-        let Ok(entries) = std::fs::read_dir(nm_dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if name_str.starts_with('.') {
+    let mut visited = 0usize;
+
+    let collect_from_nm_dir = |nm_dir: &Path,
+                               visited: &mut usize,
+                               installed: &mut HashSet<(String, String)>|
+     -> Option<()> {
+        let entries = std::fs::read_dir(nm_dir).ok()?;
+        for entry in entries {
+            *visited += 1;
+            if *visited > MAX_DEP_VERIFY_ENTRIES {
+                return None;
+            }
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            if name.starts_with('.') {
                 continue;
             }
-            if name_str.starts_with('@') {
-                if let Ok(scoped) = std::fs::read_dir(entry.path()) {
-                    for sc in scoped.flatten() {
-                        let pkg_name = format!("{name_str}/{}", sc.file_name().to_string_lossy());
-                        if let Some(ver) = read_installed_pkg_version_inside(
-                            canonical_nm,
-                            &sc.path().join("package.json"),
-                        ) {
-                            installed.insert((pkg_name, ver));
-                        }
-                    }
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            if name.starts_with('@') {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return None;
                 }
-            } else if let Some(ver) =
-                read_installed_pkg_version_inside(canonical_nm, &entry.path().join("package.json"))
-            {
-                installed.insert((name_str.into_owned(), ver));
+                let scoped = std::fs::read_dir(&path).ok()?;
+                for sc in scoped {
+                    *visited += 1;
+                    if *visited > MAX_DEP_VERIFY_ENTRIES {
+                        return None;
+                    }
+                    let sc = sc.ok()?;
+                    let sc_name = sc.file_name().into_string().ok()?;
+                    let sc_path = sc.path();
+                    let sc_meta = std::fs::symlink_metadata(&sc_path).ok()?;
+                    if sc_name.starts_with('.') {
+                        if sc_meta.is_dir() || sc_meta.file_type().is_symlink() {
+                            return None;
+                        }
+                        continue;
+                    }
+                    let pkg_name = format!("{name}/{sc_name}");
+                    if allowed_local_names.contains(&pkg_name) {
+                        continue;
+                    }
+                    let ver = read_installed_pkg_version_inside(
+                        canonical_nm,
+                        &sc_path.join("package.json"),
+                    )?;
+                    installed.insert((pkg_name, ver));
+                }
+            } else {
+                if !meta.is_dir() && !meta.file_type().is_symlink() {
+                    return None;
+                }
+                if allowed_local_names.contains(&name) {
+                    continue;
+                }
+                let ver =
+                    read_installed_pkg_version_inside(canonical_nm, &path.join("package.json"))?;
+                installed.insert((name, ver));
             }
         }
+        Some(())
     };
 
-    // 1. Hoisted / direct packages under `node_modules/`
-    collect_from_nm_dir(canonical_nm);
-    // 2. Virtual store packages under `node_modules/.pnpm/<entry>/node_modules/`
+    // 1. Direct / hoisted packages under `node_modules/`
+    collect_from_nm_dir(canonical_nm, &mut visited, &mut installed)?;
+    // 2. Virtual store packages under `node_modules/.pnpm/`
     let store_dir = canonical_nm.join(".pnpm");
-    if let Ok(store_entries) = std::fs::read_dir(&store_dir) {
-        for se in store_entries.flatten() {
-            let inner_nm = se.path().join("node_modules");
-            if inner_nm.is_dir() {
-                collect_from_nm_dir(&inner_nm);
+    match std::fs::symlink_metadata(&store_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return None;
+            }
+            for se in std::fs::read_dir(&store_dir).ok()? {
+                visited += 1;
+                if visited > MAX_DEP_VERIFY_ENTRIES {
+                    return None;
+                }
+                let se = se.ok()?;
+                let se_name = se.file_name().into_string().ok()?;
+                if se_name.starts_with('.') {
+                    continue;
+                }
+                let se_path = se.path();
+                let se_meta = std::fs::symlink_metadata(&se_path).ok()?;
+                if se_meta.file_type().is_symlink() {
+                    return None;
+                }
+                if se_meta.is_file() {
+                    // pnpm stores its lockfile snapshot at `node_modules/.pnpm/lock.yaml`.
+                    if se_name == "lock.yaml" {
+                        continue;
+                    }
+                    return None;
+                }
+                if !se_meta.is_dir() {
+                    return None;
+                }
+                if se_name == "node_modules" {
+                    // Hoisted virtual store directory `node_modules/.pnpm/node_modules/`.
+                    collect_from_nm_dir(&se_path, &mut visited, &mut installed)?;
+                } else {
+                    let inner_nm = se_path.join("node_modules");
+                    let inner_meta = std::fs::symlink_metadata(&inner_nm).ok()?;
+                    if inner_meta.file_type().is_symlink() || !inner_meta.is_dir() {
+                        return None;
+                    }
+                    collect_from_nm_dir(&inner_nm, &mut visited, &mut installed)?;
+                }
             }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
     }
-    installed
+    Some(installed)
 }
 
 fn verify_pnpm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str) -> bool {
@@ -1557,8 +1734,10 @@ fn verify_pnpm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str)
         return false;
     };
 
-    // Collect required non-optional packages from `packages:` in `pnpm-lock.yaml`.
+    // Collect required non-optional packages AND all allowed packages (including optional ones)
+    // from `packages:` (and pnpm v9 `snapshots:`) in `pnpm-lock.yaml`.
     let mut expected_pkgs: Vec<(String, String)> = Vec::new();
+    let mut allowed_pkgs: HashSet<(String, String)> = HashSet::new();
     if let Some(lock_pkgs) = lock
         .get("packages")
         .and_then(serde_yaml_ng::Value::as_mapping)
@@ -1567,64 +1746,119 @@ fn verify_pnpm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str)
             let Some(key_str) = k.as_str() else {
                 return false;
             };
+            let Some(parsed) = parse_pnpm_package_key(key_str) else {
+                return false; // fail closed on unrecognized package key
+            };
+            allowed_pkgs.insert(parsed.clone());
             let is_optional = v.get("optional").and_then(serde_yaml_ng::Value::as_bool)
                 == Some(true)
                 || v.get("os").is_some()
                 || v.get("cpu").is_some();
-            if is_optional {
-                continue;
+            if !is_optional {
+                expected_pkgs.push(parsed);
             }
-            let Some(parsed) = parse_pnpm_package_key(key_str) else {
-                return false; // fail closed on unrecognized package key
+        }
+    }
+    if let Some(snapshots) = lock
+        .get("snapshots")
+        .and_then(serde_yaml_ng::Value::as_mapping)
+    {
+        for (k, _) in snapshots {
+            let Some(key_str) = k.as_str() else {
+                return false;
             };
-            expected_pkgs.push(parsed);
+            if let Some(parsed) = parse_pnpm_package_key(key_str) {
+                allowed_pkgs.insert(parsed);
+            }
         }
     }
 
-    // Collect direct dependencies from `importers['.']` or top-level `dependencies`/`devDependencies`.
+    // Collect direct dependencies from `importers['.']` (or top-level `dependencies`/`devDependencies`),
+    // plus any local/workspace link names across importers.
     let mut direct_deps: Vec<(String, String)> = Vec::new();
-    let root_importer = lock
-        .get("importers")
-        .and_then(|im| im.get("."))
-        .unwrap_or(&lock);
-    for section in ["dependencies", "devDependencies"] {
-        if let Some(map) = root_importer
-            .get(section)
-            .and_then(serde_yaml_ng::Value::as_mapping)
-        {
-            for (k, v) in map {
-                let Some(name) = k.as_str() else { continue };
-                let raw_ver = v
-                    .as_str()
-                    .or_else(|| v.get("version").and_then(serde_yaml_ng::Value::as_str));
-                let Some(ver) = raw_ver else { continue };
-                if ver.starts_with("link:")
-                    || ver.starts_with("workspace:")
-                    || ver.starts_with("file:")
-                {
-                    continue;
-                }
-                let clean_ver = ver.split('(').next().unwrap_or(ver);
-                if !clean_ver.is_empty() {
-                    direct_deps.push((name.to_owned(), clean_ver.to_owned()));
+    let mut allowed_local_names: HashSet<String> = HashSet::new();
+    let collect_importer_deps = |importer: &serde_yaml_ng::Value,
+                                 record_direct: bool,
+                                 direct: &mut Vec<(String, String)>,
+                                 allowed: &mut HashSet<(String, String)>,
+                                 locals: &mut HashSet<String>| {
+        for (section, is_optional) in [
+            ("dependencies", false),
+            ("devDependencies", false),
+            ("optionalDependencies", true),
+        ] {
+            if let Some(map) = importer
+                .get(section)
+                .and_then(serde_yaml_ng::Value::as_mapping)
+            {
+                for (k, v) in map {
+                    let Some(name) = k.as_str() else { continue };
+                    let raw_ver = v
+                        .as_str()
+                        .or_else(|| v.get("version").and_then(serde_yaml_ng::Value::as_str));
+                    let Some(ver) = raw_ver else { continue };
+                    if ver.starts_with("link:")
+                        || ver.starts_with("workspace:")
+                        || ver.starts_with("file:")
+                    {
+                        locals.insert(name.to_owned());
+                        continue;
+                    }
+                    let clean_ver = ver.split('(').next().unwrap_or(ver);
+                    if !clean_ver.is_empty() {
+                        allowed.insert((name.to_owned(), clean_ver.to_owned()));
+                        if record_direct && !is_optional {
+                            direct.push((name.to_owned(), clean_ver.to_owned()));
+                        }
+                    }
                 }
             }
         }
+    };
+    if let Some(importers) = lock
+        .get("importers")
+        .and_then(serde_yaml_ng::Value::as_mapping)
+    {
+        for (imp_key, imp_val) in importers {
+            let is_root = imp_key.as_str() == Some(".");
+            collect_importer_deps(
+                imp_val,
+                is_root,
+                &mut direct_deps,
+                &mut allowed_pkgs,
+                &mut allowed_local_names,
+            );
+        }
+    } else {
+        collect_importer_deps(
+            &lock,
+            true,
+            &mut direct_deps,
+            &mut allowed_pkgs,
+            &mut allowed_local_names,
+        );
     }
 
-    if !expected_pkgs.is_empty() || !direct_deps.is_empty() {
-        let installed = index_pnpm_installed_packages(&canonical_nm);
-        for (name, ver) in &expected_pkgs {
-            if !installed.contains(&(name.clone(), ver.clone())) {
-                return false;
-            }
+    // Always scan on-disk `node_modules/` and `.pnpm/` even when the lockfile declares zero packages,
+    // rejecting any unexpected extra package on disk!
+    let Some(installed) = scan_pnpm_installed_packages(&canonical_nm, &allowed_local_names) else {
+        return false;
+    };
+    for pkg in &installed {
+        if !allowed_pkgs.contains(pkg) {
+            return false;
         }
-        for (name, ver) in &direct_deps {
-            let direct_pkg_json = canonical_nm.join(name).join("package.json");
-            let actual = read_installed_pkg_version_inside(&canonical_nm, &direct_pkg_json);
-            if actual.as_deref() != Some(ver.as_str()) {
-                return false;
-            }
+    }
+    for (name, ver) in &expected_pkgs {
+        if !installed.contains(&(name.clone(), ver.clone())) {
+            return false;
+        }
+    }
+    for (name, ver) in &direct_deps {
+        let direct_pkg_json = canonical_nm.join(name).join("package.json");
+        let actual = read_installed_pkg_version_inside(&canonical_nm, &direct_pkg_json);
+        if actual.as_deref() != Some(ver.as_str()) {
+            return false;
         }
     }
 
@@ -1874,6 +2108,59 @@ fn tree_has_no_escaping_symlinks(
     true
 }
 
+fn is_allowed_venv_python_symlink(
+    forbidden_roots: &[&Path],
+    entry_root: &Path,
+    link_path: &Path,
+    target: &Path,
+    resolved: &Path,
+) -> bool {
+    if !target.is_absolute() || resolved.starts_with(entry_root) {
+        return false;
+    }
+    for root in forbidden_roots {
+        if resolved.starts_with(root) {
+            return false;
+        }
+    }
+    let Ok(rel) = link_path.strip_prefix(entry_root) else {
+        return false;
+    };
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    let Some(link_name) = rel_str
+        .strip_prefix("bin/")
+        .or_else(|| rel_str.strip_prefix("Scripts/"))
+    else {
+        return false;
+    };
+    // Only direct children of `.venv/bin/` or `.venv/Scripts/` named `python*`.
+    if link_name.contains('/') || !link_name.to_ascii_lowercase().starts_with("python") {
+        return false;
+    }
+    let Some(target_name) = resolved.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !target_name.to_ascii_lowercase().starts_with("python") {
+        return false;
+    }
+    let Ok(meta) = std::fs::metadata(resolved) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    !resolved
+        .parent()
+        .is_some_and(tamma_core::tool_path::writable_by_others)
+}
+
 fn is_allowed_dep_symlink(
     canonical_project: &Path,
     entry_root: &Path,
@@ -1898,21 +2185,16 @@ fn is_allowed_dep_symlink(
     if resolved.starts_with(canonical_project) || resolved.starts_with(entry_root) {
         return false;
     }
-    // Python `.venv/bin/python*` legitimately symlinks to the host's trusted Python binary.
+    // Python `.venv/bin/python*` legitimately symlinks to the host's trusted Python interpreter binary
+    // strictly outside `canonical_project`.
     if allow_venv_python_links {
-        let rel = link_path.strip_prefix(entry_root).ok();
-        let in_venv_bin = rel.is_some_and(|r| {
-            let s = r.to_string_lossy().replace('\\', "/");
-            (s.starts_with("bin/python") || s.starts_with("Scripts/python")) && target.is_absolute()
-        });
-        if in_venv_bin
-            && resolved.is_file()
-            && !resolved
-                .parent()
-                .is_some_and(tamma_core::tool_path::writable_by_others)
-        {
-            return true;
-        }
+        return is_allowed_venv_python_symlink(
+            &[canonical_project],
+            entry_root,
+            link_path,
+            &target,
+            &resolved,
+        );
     }
     false
 }
@@ -1945,16 +2227,26 @@ pub trait ShareBackend: Send + Sync + std::fmt::Debug {
 
 /// Recursively copies `src` to `dst` into an isolated private tree (regular files are copied by
 /// bytes, never hardlinked; internal relative symlinks are preserved; escaping symlinks fail
-/// closed unless they are `.venv/bin/python*` pointing to a trusted system runtime).
+/// closed unless they are `.venv/bin/python*` pointing to a trusted system runtime outside the
+/// parent project directory).
 pub fn copy_tree_isolated(src: &Path, dst: &Path) -> std::io::Result<()> {
     let src_root = tamma_core::paths::canonicalize(src)?;
+    let forbidden_parent = src_root.parent().map(Path::to_path_buf);
     let allow_venv_python = src_root.file_name().is_some_and(|n| n == ".venv");
     let mut visited = 0usize;
-    copy_tree_isolated_inner(&src_root, &src_root, dst, allow_venv_python, &mut visited)
+    copy_tree_isolated_inner(
+        &src_root,
+        forbidden_parent.as_deref(),
+        &src_root,
+        dst,
+        allow_venv_python,
+        &mut visited,
+    )
 }
 
 fn copy_tree_isolated_inner(
     src_root: &Path,
+    forbidden_parent: Option<&Path>,
     src: &Path,
     dst: &Path,
     allow_venv_python: bool,
@@ -1971,17 +2263,13 @@ fn copy_tree_isolated_inner(
         let target = std::fs::read_link(src)?;
         let resolved = tamma_core::paths::canonicalize(src)?;
         let relative_inside_src = !target.is_absolute() && resolved.starts_with(src_root);
-        let allowed_python = !resolved.starts_with(src_root)
-            && allow_venv_python
-            && src.strip_prefix(src_root).is_ok_and(|r| {
-                let s = r.to_string_lossy().replace('\\', "/");
-                (s.starts_with("bin/python") || s.starts_with("Scripts/python"))
-                    && target.is_absolute()
-                    && resolved.is_file()
-                    && !resolved
-                        .parent()
-                        .is_some_and(tamma_core::tool_path::writable_by_others)
-            });
+        let allowed_python = allow_venv_python && {
+            let mut forbidden: Vec<&Path> = vec![src_root];
+            if let Some(parent) = forbidden_parent {
+                forbidden.push(parent);
+            }
+            is_allowed_venv_python_symlink(&forbidden, src_root, src, &target, &resolved)
+        };
         if !relative_inside_src && !allowed_python {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -2008,6 +2296,7 @@ fn copy_tree_isolated_inner(
             let entry = entry?;
             copy_tree_isolated_inner(
                 src_root,
+                forbidden_parent,
                 &entry.path(),
                 &dst.join(entry.file_name()),
                 allow_venv_python,
@@ -2562,6 +2851,7 @@ pub fn execute_share(
             linked_targets: Vec::new(),
             dep_bin_pins,
             pending_reason: None,
+            install_gen: None,
         });
     }
 
@@ -2576,7 +2866,21 @@ pub fn execute_share(
     //    - Sandboxed (`sandbox_write_confined`): read-only links (`DepsMode::Linked`).
     if !sandbox_write_confined {
         for (rel, src, dst) in &to_provision {
-            if let Err(copy_err) = backend.private_copy(src, dst) {
+            let copy_res = backend.private_copy(src, dst).and_then(|()| {
+                // Re-verify the copied tree holds no absolute or escaping symlinks pointing back
+                // into `canonical_project` (closes TOCTOU window during copy and catches unsafe
+                // symlinks produced by any custom backend).
+                if !tree_has_no_escaping_symlinks(&canonical_project, dst, rel)
+                    || !tree_has_no_escaping_symlinks(&canonical_wt, dst, rel)
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "copied dependency tree contains absolute or escaping symlink",
+                    ));
+                }
+                Ok(())
+            });
+            if let Err(copy_err) = copy_res {
                 let mut cleanup_err = remove_worktree_dep_entry(&canonical_wt, rel).err();
                 for r in &created {
                     if let Err(ce) = remove_worktree_dep_entry(&canonical_wt, r) {
@@ -2621,6 +2925,7 @@ pub fn execute_share(
             linked_targets: Vec::new(),
             dep_bin_pins,
             pending_reason: None,
+            install_gen: None,
         });
     }
 
@@ -2665,6 +2970,7 @@ pub fn execute_share(
         linked_targets,
         dep_bin_pins,
         pending_reason: None,
+        install_gen: None,
     })
 }
 
@@ -3418,6 +3724,178 @@ pub fn compute_inputs_sha256(
 /// Recursively hashes all directory entries and regular-file contents inside `canonical_root/dir_rel`
 /// in deterministic sorted order. Fails closed (`None`) if any ancestor or descendant is a symlink
 /// or non-regular/unreadable file.
+///
+/// On Unix, every directory step and file open is directory-FD anchored with `O_NOFOLLOW` and
+/// verified via `fstat` (`S_IFREG`) on the opened descriptor, eliminating symlink-swap races.
+#[cfg(unix)]
+fn hash_contained_dir_tree(
+    hasher: &mut Sha256,
+    canonical_root: &Path,
+    dir_rel: &str,
+) -> Option<()> {
+    use nix::dir::Dir;
+    use nix::errno::Errno;
+    use nix::fcntl::OFlag;
+    use nix::sys::stat::Mode;
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let mut parts: Vec<CString> = Vec::new();
+    for comp in Path::new(dir_rel).components() {
+        match comp {
+            Component::Normal(p) => {
+                parts.push(CString::new(p.as_bytes()).ok()?);
+            }
+            _ => return None,
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+
+    let open_dir_flags =
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let mut cur_dir = Dir::open(canonical_root, open_dir_flags, Mode::empty()).ok()?;
+    for part in &parts {
+        match Dir::openat(
+            Some(cur_dir.as_raw_fd()),
+            part.as_c_str(),
+            open_dir_flags,
+            Mode::empty(),
+        ) {
+            Ok(next) => cur_dir = next,
+            Err(Errno::ENOENT) => {
+                hasher.update(b"ABSENT\0");
+                return Some(());
+            }
+            // Symlink (`ELOOP`), non-dir (`ENOTDIR`), permission error, etc. -> fail closed.
+            Err(_) => return None,
+        }
+    }
+    hasher.update(b"DIR\0");
+    let mut visited = 0usize;
+    hash_dir_fd_recursive(hasher, &mut cur_dir, "", &mut visited)
+}
+
+#[cfg(unix)]
+fn hash_dir_fd_recursive(
+    hasher: &mut Sha256,
+    dir: &mut nix::dir::Dir,
+    prefix: &str,
+    visited: &mut usize,
+) -> Option<()> {
+    use nix::dir::Dir;
+    use nix::errno::Errno;
+    use nix::fcntl::{AtFlags, OFlag};
+    use nix::sys::stat::{fstat, fstatat, Mode, SFlag};
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, RawFd};
+
+    struct OwnedRawFd(RawFd);
+    impl Drop for OwnedRawFd {
+        fn drop(&mut self) {
+            let _ = nix::unistd::close(self.0);
+        }
+    }
+
+    const MAX_HASH_ENTRIES: usize = 10_000;
+    let dir_fd = dir.as_raw_fd();
+    let mut entries: Vec<(String, CString)> = Vec::new();
+    for entry in dir.iter() {
+        let entry = entry.ok()?;
+        let raw = entry.file_name();
+        if raw.to_bytes() == b"." || raw.to_bytes() == b".." {
+            continue;
+        }
+        let name = raw.to_str().ok()?.to_owned();
+        entries.push((name, raw.to_owned()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let open_dir_flags =
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let open_file_flags =
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK;
+
+    for (name, cname) in entries {
+        *visited += 1;
+        if *visited > MAX_HASH_ENTRIES {
+            return None;
+        }
+        let rel = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let st = fstatat(Some(dir_fd), cname.as_c_str(), AtFlags::AT_SYMLINK_NOFOLLOW).ok()?;
+        let ftype = SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT;
+        if ftype == SFlag::S_IFDIR {
+            let mut child_dir = Dir::openat(
+                Some(dir_fd),
+                cname.as_c_str(),
+                open_dir_flags,
+                Mode::empty(),
+            )
+            .ok()?;
+            hasher.update(b"D:");
+            hasher.update(rel.as_bytes());
+            hasher.update(b"\0");
+            hash_dir_fd_recursive(hasher, &mut child_dir, &rel, visited)?;
+        } else if ftype == SFlag::S_IFREG {
+            let raw_fd = nix::fcntl::openat(
+                Some(dir_fd),
+                cname.as_c_str(),
+                open_file_flags,
+                Mode::empty(),
+            )
+            .ok()?;
+            let fd = OwnedRawFd(raw_fd);
+            // Verify the opened descriptor itself is a regular file within the byte cap.
+            let fst = fstat(fd.0).ok()?;
+            let opened_type = SFlag::from_bits_truncate(fst.st_mode) & SFlag::S_IFMT;
+            if opened_type != SFlag::S_IFREG
+                || fst.st_size < 0
+                || (fst.st_size as u64) > MAX_LOCKFILE_BYTES
+            {
+                return None;
+            }
+            let mut file_hasher = Sha256::new();
+            let mut buf = [0u8; 8192];
+            let mut total = 0u64;
+            loop {
+                match nix::unistd::read(fd.0, &mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        total += n as u64;
+                        if total > MAX_LOCKFILE_BYTES {
+                            return None;
+                        }
+                        file_hasher.update(&buf[..n]);
+                    }
+                    Err(Errno::EINTR) => continue,
+                    Err(_) => return None,
+                }
+            }
+            hasher.update(b"F:");
+            hasher.update(rel.as_bytes());
+            hasher.update(b":");
+            hasher.update(total.to_le_bytes());
+            hasher.update(b":");
+            hasher.update(file_hasher.finalize());
+            hasher.update(b"\0");
+        } else {
+            // Symlink, FIFO, socket, or device node -> fail closed.
+            return None;
+        }
+    }
+    Some(())
+}
+
+/// Recursively hashes all directory entries and regular-file contents inside `canonical_root/dir_rel`
+/// in deterministic sorted order. Fails closed (`None`) if any ancestor or descendant is a symlink
+/// or non-regular/unreadable file.
+#[cfg(not(unix))]
 fn hash_contained_dir_tree(
     hasher: &mut Sha256,
     canonical_root: &Path,
@@ -3448,6 +3926,7 @@ fn hash_contained_dir_tree(
     hash_dir_recursive(hasher, canonical_root, &real_dir, &real_dir, &mut visited)
 }
 
+#[cfg(not(unix))]
 fn hash_dir_recursive(
     hasher: &mut Sha256,
     canonical_root: &Path,

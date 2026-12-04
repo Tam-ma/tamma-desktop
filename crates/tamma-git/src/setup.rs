@@ -330,13 +330,12 @@ impl Workspace {
                     let _ = self.set_deps_record(&rec.worktree_id, record);
                     return;
                 };
-                let record = self.apply_install_plan(
+                let _ = self.apply_install_plan(
                     rec,
                     &canonical_project,
                     &plan,
                     policy_allows.as_deref(),
                 );
-                let _ = self.set_deps_record(&rec.worktree_id, record);
             }
         }
     }
@@ -360,6 +359,7 @@ impl Workspace {
             linked_targets: Vec::new(),
             dep_bin_pins: std::collections::BTreeMap::new(),
             pending_reason: Some("awaiting_approval".into()),
+            install_gen: None,
         }
     }
 
@@ -369,17 +369,19 @@ impl Workspace {
         project_root: &Path,
         plan: &DepsInstallPlan,
         policy_allows: Option<&(dyn Fn(&str) -> bool + Send + Sync)>,
-    ) -> DepsRecord {
+    ) -> Result<DepsRecord> {
         let mut record = Self::pending_record_from_plan(project_root, plan);
 
         let auto_allowed = policy_allows.is_some_and(|allows| allows(plan.action.action_id()));
         if !auto_allowed {
-            return record;
+            self.set_deps_record(&rec.worktree_id, record.clone())?;
+            return Ok(record);
         }
 
         // Only spawn asynchronously when we have a Weak<Workspace> handle to watch and enforce timeout.
         let Some(hooks) = self.setup.get() else {
-            return record;
+            self.set_deps_record(&rec.worktree_id, record.clone())?;
+            return Ok(record);
         };
         match self.spawn_deps_install(rec, project_root, plan) {
             Ok(child) => {
@@ -391,6 +393,27 @@ impl Workspace {
                     kill_tree(&mut prev_child);
                 }
                 record.pending_reason = Some("installing".into());
+                record.install_gen = Some(gen_id);
+                // Persist `install_gen` BEFORE spawning the watcher so a fast completion can never
+                // race ahead of `set_deps_record`, and a trailing write can never clobber `Ready`.
+                if let Err(err) = self.set_deps_record(&rec.worktree_id, record.clone()) {
+                    let removed = {
+                        let mut running = self.running_deps_installs();
+                        if running
+                            .get(&rec.worktree_id)
+                            .is_some_and(|(g, _)| *g == gen_id)
+                        {
+                            running.remove(&rec.worktree_id).map(|(_, c)| c)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(mut child) = removed {
+                        kill_tree(&mut child);
+                    }
+                    self.notify_deps_done();
+                    return Err(err);
+                }
                 let ws = hooks.ws.clone();
                 let id = rec.worktree_id.clone();
                 let expected_digest = plan.plan_digest.clone();
@@ -418,6 +441,8 @@ impl Workspace {
                     self.notify_deps_done();
                     record.outcome = DepsOutcome::Failed;
                     record.pending_reason = None;
+                    record.install_gen = None;
+                    self.set_deps_record(&rec.worktree_id, record.clone())?;
                 }
             }
             Err(_) => {
@@ -428,9 +453,11 @@ impl Workspace {
                 );
                 record.outcome = DepsOutcome::Failed;
                 record.pending_reason = None;
+                record.install_gen = None;
+                self.set_deps_record(&rec.worktree_id, record.clone())?;
             }
         }
-        record
+        Ok(record)
     }
 
     /// Re-checks the worktree's lockfile, manifest, and ecosystem config/hook hashes at the start
@@ -562,8 +589,8 @@ impl Workspace {
             });
         };
 
-        let record = self.apply_install_plan(&rec, &project_root, &plan, policy_allows.as_deref());
-        self.set_deps_record(worktree_id, record.clone())?;
+        let record =
+            self.apply_install_plan(&rec, &project_root, &plan, policy_allows.as_deref())?;
         self.emit_deps_event(worktree_id);
         Ok(DepsRecheck::Changed {
             dropped_previous: prev_mode,
@@ -655,6 +682,7 @@ impl Workspace {
             linked_targets: Vec::new(),
             dep_bin_pins: std::collections::BTreeMap::new(),
             pending_reason: None,
+            install_gen: None,
         };
 
         match self.spawn_deps_install(&rec, &project_root, &plan) {
@@ -707,6 +735,7 @@ impl Workspace {
         let mut deps = rec.deps.unwrap_or_default();
         deps.outcome = DepsOutcome::Skipped;
         deps.pending_reason = None;
+        deps.install_gen = None;
         self.set_deps_record(worktree_id, deps.clone())?;
         self.emit_deps_event(worktree_id);
         self.notify_deps_done();
@@ -1029,18 +1058,41 @@ fn watch_deps_install(
         &format!("\n[tamma] deps install {outcome}\n"),
         false,
     );
-    // Atomically update the worktree record ONLY if it still matches the exact `plan_digest`
-    // and `"installing"` state this watcher started for, preventing a stale completion from
-    // overwriting a newer pending plan.
+    let updated = finalize_deps_install_record(
+        &ws,
+        &id,
+        gen_id,
+        &expected_plan_digest,
+        mode_after_install,
+        &outcome,
+    );
+    if updated {
+        ws.emit_deps_event(&id);
+    }
+    ws.notify_deps_done();
+}
+
+/// Atomically transitions a worktree's `DepsRecord` out of `"installing"` ONLY if it still
+/// matches the exact `(gen_id, expected_plan_digest, "installing")` tuple that this watcher
+/// started for. Prevents a stale watcher from marking a newer install of the same plan as `Ready`.
+fn finalize_deps_install_record(
+    ws: &Workspace,
+    id: &str,
+    gen_id: u64,
+    expected_plan_digest: &str,
+    mode_after_install: DepsMode,
+    outcome: &Outcome,
+) -> bool {
     let mut updated = false;
     let _ = ws.mutate(|m| {
-        let Some(rec) = m.worktree_mut(&id) else {
+        let Some(rec) = m.worktree_mut(id) else {
             return Ok(());
         };
         let Some(deps) = rec.deps.as_mut() else {
             return Ok(());
         };
-        if deps.plan_digest.as_deref() != Some(expected_plan_digest.as_str())
+        if deps.install_gen != Some(gen_id)
+            || deps.plan_digest.as_deref() != Some(expected_plan_digest)
             || deps.pending_reason.as_deref() != Some("installing")
         {
             return Ok(());
@@ -1057,23 +1109,23 @@ fn watch_deps_install(
                 deps.outcome = DepsOutcome::Ready;
                 deps.dep_bin_pins = deps::compute_dep_bin_pins(&rec.worktree_path);
                 deps.pending_reason = None;
+                deps.install_gen = None;
             } else {
                 // Inputs drifted during background install: never mark Ready!
                 deps.outcome = DepsOutcome::Pending;
                 deps.pending_reason = Some("awaiting_approval".into());
+                deps.install_gen = None;
             }
         } else {
             deps.outcome = DepsOutcome::Failed;
             deps.pending_reason = None;
+            deps.install_gen = None;
         }
         rec.updated_at = tamma_core::now_rfc3339();
         updated = true;
         Ok(())
     });
-    if updated {
-        ws.emit_deps_event(&id);
-    }
-    ws.notify_deps_done();
+    updated
 }
 
 fn kill_tree(child: &mut Child) {
@@ -1145,5 +1197,113 @@ mod tests {
         );
         let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(names, ["PATH", "NPM_REGISTRY_FOR_TEST"]);
+    }
+
+    #[test]
+    fn stale_watcher_gen_cannot_overwrite_newer_install_of_same_plan() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = std::fs::canonicalize(tmp.path()).expect("canonicalize");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        let git = crate::Git::system().expect("git");
+        let run_git = |args: &[&str]| {
+            let out = git.cmd(&repo).args(args).run().expect("git cmd");
+            assert_eq!(out.code, Some(0), "git {args:?} failed");
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@example.invalid"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(repo.join("package.json"), r#"{"name":"app"}"#).expect("write pkg");
+        std::fs::write(
+            repo.join("package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+        )
+        .expect("write lock");
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let ws = Workspace::open(crate::WorkspaceConfig::new(base.join("home/worktrees")))
+            .expect("open ws");
+        let rec = ws
+            .create(&crate::CreateRequest {
+                repo_path: repo,
+                workflow_id: "wf-gen-race".into(),
+                base_ref: "main".into(),
+                mode: crate::CheckoutMode::Branch,
+                start_from_origin: false,
+            })
+            .expect("create wt");
+
+        let inputs_sha = deps::compute_inputs_sha256(
+            &rec.worktree_path,
+            Ecosystem::Npm,
+            Some("package-lock.json"),
+        )
+        .expect("inputs sha");
+        let same_digest = "same-plan-digest-for-gen-race";
+        ws.set_deps_record(
+            &rec.worktree_id,
+            DepsRecord {
+                mode: DepsMode::None,
+                ecosystem: Ecosystem::Npm,
+                outcome: DepsOutcome::Pending,
+                lockfile_rel: Some("package-lock.json".into()),
+                inputs_sha256: Some(inputs_sha),
+                plan_digest: Some(same_digest.into()),
+                pending_reason: Some("installing".into()),
+                install_gen: Some(2),
+                ..DepsRecord::default()
+            },
+        )
+        .expect("set deps");
+
+        #[cfg(unix)]
+        let ok_status = {
+            use std::os::unix::process::ExitStatusExt as _;
+            std::process::ExitStatus::from_raw(0)
+        };
+        #[cfg(windows)]
+        let ok_status = {
+            use std::os::windows::process::ExitStatusExt as _;
+            std::process::ExitStatus::from_raw(0)
+        };
+        let ok_outcome = Outcome::Exited(ok_status);
+
+        // Stale watcher (gen 1) finishing for the SAME plan_digest must NOT overwrite gen 2!
+        assert!(!finalize_deps_install_record(
+            &ws,
+            &rec.worktree_id,
+            1,
+            same_digest,
+            DepsMode::Installed,
+            &ok_outcome,
+        ));
+        let after_stale = ws
+            .get(&rec.worktree_id)
+            .expect("get wt")
+            .deps
+            .expect("deps");
+        assert_eq!(after_stale.outcome, DepsOutcome::Pending);
+        assert_eq!(after_stale.pending_reason.as_deref(), Some("installing"));
+        assert_eq!(after_stale.install_gen, Some(2));
+
+        // Current watcher (gen 2) transitions to Ready and clears install_gen.
+        assert!(finalize_deps_install_record(
+            &ws,
+            &rec.worktree_id,
+            2,
+            same_digest,
+            DepsMode::Installed,
+            &ok_outcome,
+        ));
+        let after_current = ws
+            .get(&rec.worktree_id)
+            .expect("get wt")
+            .deps
+            .expect("deps");
+        assert_eq!(after_current.outcome, DepsOutcome::Ready);
+        assert_eq!(after_current.mode, DepsMode::Installed);
+        assert_eq!(after_current.pending_reason, None);
+        assert_eq!(after_current.install_gen, None);
     }
 }
