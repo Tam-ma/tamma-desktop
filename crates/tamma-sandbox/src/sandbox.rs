@@ -435,9 +435,9 @@ pub(crate) fn nonce() -> Result<String, Unavailable> {
 }
 
 /// The probe must be an absolute regular file, owned by this user or root and writable by
-/// nobody else, in folders nobody else can write (a shared folder only with the sticky bit,
-/// and never the probe's own folder): a probe anyone could replace would make the checks
-/// meaningless.
+/// nobody else, under folders that are all owned by this user or root and that nobody else
+/// can use to swap it (see [`folder_trusted`]): a probe anyone could replace would make the
+/// checks meaningless.
 fn trusted_probe(path: &Path) -> Result<PathBuf, Unavailable> {
     if !path.is_absolute() {
         return Err(Unavailable::ProbeUntrusted);
@@ -451,23 +451,57 @@ fn trusted_probe(path: &Path) -> Result<PathBuf, Unavailable> {
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let me = nix::unistd::geteuid().as_raw();
-        let trusted_owner = |uid: u32| uid == me || uid == 0;
-        if !trusted_owner(meta.uid()) || meta.permissions().mode() & 0o022 != 0 {
+        if !(meta.uid() == me || meta.uid() == 0) || meta.permissions().mode() & 0o022 != 0 {
             return Err(Unavailable::ProbeUntrusted);
         }
         let parent = real.parent().ok_or(Unavailable::ProbeUntrusted)?;
         for (i, dir) in parent.ancestors().enumerate() {
             let m = std::fs::metadata(dir).map_err(|_| Unavailable::ProbeUntrusted)?;
-            let mode = m.permissions().mode();
-            let shared = mode & 0o022 != 0;
-            let sticky = mode & 0o1000 != 0;
-            let own_folder = i == 0;
-            if (own_folder && (shared || !trusted_owner(m.uid()))) || (shared && !sticky) {
+            let folder = Folder {
+                uid: m.uid(),
+                gid: m.gid(),
+                mode: m.permissions().mode(),
+            };
+            if !folder_trusted(folder, i == 0, me) {
                 return Err(Unavailable::ProbeUntrusted);
             }
         }
     }
     Ok(real)
+}
+
+/// Owner, group and mode of one folder above the probe.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+struct Folder {
+    uid: u32,
+    gid: u32,
+    mode: u32,
+}
+
+/// Whether a folder above the probe is safe. Every folder must be owned by this user or root.
+/// The probe's own folder must not be writable by group or others. A folder higher up may be
+/// shared only with the sticky bit, or (macOS) when root owns it with group `wheel` or `admin`,
+/// as `/Applications` (`root:admin`, `0775`) is on every Mac.
+#[cfg(unix)]
+fn folder_trusted(f: Folder, own_folder: bool, me: u32) -> bool {
+    if !(f.uid == me || f.uid == 0) {
+        return false;
+    }
+    let group_w = f.mode & 0o020 != 0;
+    let other_w = f.mode & 0o002 != 0;
+    let sticky = f.mode & 0o1000 != 0;
+    if own_folder {
+        return !group_w && !other_w;
+    }
+    if other_w && !sticky {
+        return false;
+    }
+    if group_w && !sticky {
+        let admin_owned = cfg!(target_os = "macos") && f.uid == 0 && (f.gid == 0 || f.gid == 80);
+        return admin_owned;
+    }
+    true
 }
 
 /// The state root must be ours and not writable by group or others.
@@ -499,7 +533,7 @@ fn private_dir(dir: &Path) -> Result<(), Unavailable> {
                 if m.uid() != nix::unistd::geteuid().as_raw() {
                     return Err(Unavailable::StateDir);
                 }
-                if m.permissions().mode() & 0o077 != 0 {
+                if m.permissions().mode() & 0o777 != 0o700 {
                     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
                         .map_err(|_| Unavailable::StateDir)?;
                 }
@@ -533,7 +567,7 @@ fn ensure_canary(path: &Path) -> Result<(), Unavailable> {
                 if m.uid() != nix::unistd::geteuid().as_raw() || m.nlink() != 1 {
                     return Err(Unavailable::StateDir);
                 }
-                if m.permissions().mode() & 0o077 != 0 {
+                if m.permissions().mode() & 0o777 != 0o600 {
                     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
                         .map_err(|_| Unavailable::StateDir)?;
                 }
@@ -725,6 +759,63 @@ mod tests {
         assert!(sb
             .command(&f.policy, Path::new("/bin/true"), [""; 0])
             .is_err());
+    }
+
+    #[test]
+    fn folder_rules_for_the_probe() {
+        let me = 501;
+        let f = |uid, gid, mode| Folder { uid, gid, mode };
+        // The probe's own folder: ours or root's, writable by nobody else.
+        assert!(folder_trusted(f(me, 20, 0o755), true, me));
+        assert!(folder_trusted(f(0, 0, 0o755), true, me));
+        assert!(!folder_trusted(f(me, 20, 0o775), true, me));
+        assert!(!folder_trusted(f(0, 80, 0o775), true, me));
+        assert!(!folder_trusted(f(1234, 20, 0o755), true, me));
+        // Higher up: owned by us or root, at every level.
+        assert!(!folder_trusted(f(1234, 20, 0o755), false, me));
+        assert!(folder_trusted(f(0, 0, 0o1777), false, me));
+        assert!(!folder_trusted(f(0, 0, 0o777), false, me));
+        assert!(!folder_trusted(f(me, 20, 0o775), false, me));
+        // `/Applications` on every Mac: root:admin 0775.
+        assert_eq!(
+            folder_trusted(f(0, 80, 0o775), false, me),
+            cfg!(target_os = "macos")
+        );
+        assert_eq!(
+            folder_trusted(f(0, 0, 0o775), false, me),
+            cfg!(target_os = "macos")
+        );
+        assert!(!folder_trusted(f(0, 20, 0o775), false, me));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_probe_under_applications_would_be_trusted() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let me = nix::unistd::geteuid().as_raw();
+        for dir in Path::new("/Applications").ancestors() {
+            let m = std::fs::metadata(dir).unwrap();
+            let folder = Folder {
+                uid: m.uid(),
+                gid: m.gid(),
+                mode: m.permissions().mode(),
+            };
+            assert!(folder_trusted(folder, false, me), "{}", dir.display());
+        }
+    }
+
+    #[test]
+    fn owner_only_bits_are_restored_exactly() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture();
+        let sb = sandbox(&f, "true".into(), Duration::from_secs(5));
+        std::fs::set_permissions(&sb.dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        std::fs::set_permissions(&sb.canary, std::fs::Permissions::from_mode(0o400)).unwrap();
+        private_dir(&sb.dir).unwrap();
+        ensure_canary(&sb.canary).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&sb.dir), 0o700);
+        assert_eq!(mode(&sb.canary), 0o600);
     }
 
     #[test]

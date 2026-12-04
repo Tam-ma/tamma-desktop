@@ -316,11 +316,10 @@ impl PolicyBuilder {
             let conflicts = deny_read.iter().any(|d| match d {
                 Deny::Path(p) => {
                     // Holding a denied path would re-allow it (the run beats the deny rules).
-                    p.starts_with(root)
-                        || (root.starts_with(p) && !(in_state && state_root.starts_with(p)))
+                    within(p, root) || (within(root, p) && !(in_state && within(&state_root, p)))
                 }
                 Deny::Prefix(p) => {
-                    path_has_text_prefix(p, root)
+                    within(p, root)
                         || (path_has_text_prefix(root, p)
                             && !(in_state && path_has_text_prefix(&state_root, p)))
                 }
@@ -360,7 +359,7 @@ impl PolicyBuilder {
             let denied = f.is_dir()
                 || f.starts_with(&state_root)
                 || deny_read.iter().any(|d| match d {
-                    Deny::Path(p) => f.starts_with(p),
+                    Deny::Path(p) => within(&f, p),
                     Deny::Prefix(p) => path_has_text_prefix(&f, p),
                     Deny::Name(n) => f.components().any(|c| match c.as_os_str().to_str() {
                         Some(c) => name_matches(c, n),
@@ -395,7 +394,7 @@ impl PolicyBuilder {
 /// Whether a file or folder name matches a [`Deny::Name`] rule. Case-insensitive where the
 /// file system usually is (macOS, Windows).
 pub(crate) fn name_matches(component: &str, name: &str) -> bool {
-    if cfg!(any(target_os = "macos", windows)) {
+    if case_insensitive_fs() {
         component.to_lowercase().starts_with(&name.to_lowercase())
     } else {
         component.starts_with(name)
@@ -461,10 +460,44 @@ fn canonical_dir(p: &Path) -> Result<PathBuf, PolicyError> {
 }
 
 /// Whether `path`'s text starts with `prefix`'s text (not only at a component boundary).
+/// Ignores letter case where the file system usually does (macOS, Windows).
 pub(crate) fn path_has_text_prefix(path: &Path, prefix: &Path) -> bool {
+    if case_insensitive_fs() {
+        match (path.to_str(), prefix.to_str()) {
+            (Some(a), Some(b)) => return a.to_lowercase().starts_with(&b.to_lowercase()),
+            // Not text: treat as matching, so the check fails closed.
+            _ => return true,
+        }
+    }
     path.as_os_str()
         .as_encoded_bytes()
         .starts_with(prefix.as_os_str().as_encoded_bytes())
+}
+
+/// Whether `path` is `base` or inside it, by whole components. Ignores letter case where the
+/// file system usually does (macOS, Windows).
+pub(crate) fn within(path: &Path, base: &Path) -> bool {
+    if !case_insensitive_fs() {
+        return path.starts_with(base);
+    }
+    let mut p = path.components();
+    for b in base.components() {
+        let Some(c) = p.next() else {
+            return false;
+        };
+        let same = match (c.as_os_str().to_str(), b.as_os_str().to_str()) {
+            (Some(x), Some(y)) => x.to_lowercase() == y.to_lowercase(),
+            _ => c == b,
+        };
+        if !same {
+            return false;
+        }
+    }
+    true
+}
+
+fn case_insensitive_fs() -> bool {
+    cfg!(any(target_os = "macos", windows))
 }
 
 /// The environment every confined command gets, set over the caller's.

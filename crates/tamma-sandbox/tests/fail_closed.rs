@@ -348,3 +348,30 @@ fn a_toolchain_folder_that_leads_to_home_is_left_out() {
     let home = std::fs::canonicalize(&d.home).unwrap();
     assert!(p.read_roots().iter().all(|r| !home.starts_with(r)));
 }
+
+#[test]
+fn short_names_are_not_mistaken_for_denied_prefixes() {
+    let d = dirs();
+    // `~/.c` is a prefix of `~/.claude`'s text but holds nothing denied.
+    let root = d.home.join(".c");
+    std::fs::create_dir_all(&root).unwrap();
+    assert!(
+        Policy::builder(Purpose::AgentCommand, paths(&d, &root, &d.scratch))
+            .build()
+            .is_ok()
+    );
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[test]
+fn denied_prefixes_ignore_letter_case() {
+    let d = dirs();
+    let root = d.home.join(".Claude-work").join("x");
+    std::fs::create_dir_all(&root).unwrap();
+    assert_eq!(
+        Policy::builder(Purpose::AgentCommand, paths(&d, &root, &d.scratch))
+            .build()
+            .err(),
+        Some(PolicyError::RootInDenied)
+    );
+}
