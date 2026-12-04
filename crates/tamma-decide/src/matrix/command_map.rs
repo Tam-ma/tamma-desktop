@@ -160,6 +160,9 @@ pub enum ArgKind {
     /// An `http://` URL on a loopback address (127.0.0.0/8, `::1`, `localhost`) whose port a
     /// process started by this run listens on.
     LoopbackUrlRunPort,
+    /// Any canonical `http://` URL on a loopback address (127.x.x.x, `[::1]`, `localhost`) with
+    /// no userinfo and no curl globbing; gated by `local.service` via `when`.
+    LoopbackHttpUrl,
     /// An `http(s)://` URL on a public host name: no user info, and not a loopback, private,
     /// link-local or single-label host. See [`public_http_url`].
     PublicHttpUrl,
@@ -703,7 +706,9 @@ impl FormValidationHost for LexicalHost {
             ArgKind::SedScript => sed_script_is_safe(value),
             ArgKind::AwkProgram => awk_program_is_safe(value),
             ArgKind::BareName => bare_name_ok(value),
-            ArgKind::LoopbackUrlRunPort => loopback_http_port(value).is_some(),
+            ArgKind::LoopbackUrlRunPort | ArgKind::LoopbackHttpUrl => {
+                loopback_http_port(value).is_some()
+            }
             ArgKind::PublicHttpUrl => public_http_url(value),
             ArgKind::InlineData => !value.starts_with('@'),
             ArgKind::LocalVarName => super::normalize::assignment_is_local(value),
@@ -1209,44 +1214,21 @@ pub fn awk_program_is_safe(prog: &str) -> bool {
     p.program() && p.at == p.toks.len()
 }
 
-/// The port of an `http://` URL on a loopback host (`127.0.0.0/8`, `[::1]`, `localhost`), or
-/// `None` for any other URL. A LAN or private address is never loopback.
+/// The port of an `http://` URL on a canonical loopback host (`127.x.x.x` dotted-quad, `[::1]`,
+/// `localhost`), or `None` for any other URL. A LAN, private, or obfuscated IP is never accepted.
+/// URL globbing without `-g`/`--globoff` is rejected by `local_hosts::analyze_curl`.
 pub(crate) fn loopback_http_port(value: &str) -> Option<u16> {
-    // curl reads a URL with no scheme as `http://`.
-    let rest = match value.strip_prefix("http://") {
-        Some(rest) => rest,
-        None if !value.contains("://") => value,
-        None => return None,
-    };
-    let authority = rest.split(['/', '?', '#']).next()?;
-    if authority.contains('@') {
-        return None;
-    }
-    let (host, port) = if let Some(h) = authority.strip_prefix('[') {
-        let (h, p) = h.split_once(']')?;
-        (h.to_owned(), p.strip_prefix(':').unwrap_or(""))
+    let parsed = super::local_hosts::parse_url_target(value);
+    if !parsed.non_http_scheme && parsed.canonical_loopback {
+        parsed.port
     } else {
-        match authority.rsplit_once(':') {
-            Some((h, p)) => (h.to_owned(), p),
-            None => (authority.to_owned(), ""),
-        }
-    };
-    let loopback = host.eq_ignore_ascii_case("localhost")
-        || host == "::1"
-        || host
-            .parse::<std::net::Ipv4Addr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    if !loopback {
-        return None;
+        None
     }
-    if port.is_empty() {
-        return Some(80);
-    }
-    port.parse::<u16>().ok()
 }
 
-/// Whether `value` is an `http(s)://` URL on a public host: a dotted DNS name that is not
-/// `localhost`, `*.local`, `*.internal` or `*.localhost`, or a public IP literal; no user info.
+/// Whether `value` is an `http(s)://` URL on a public host name: a dotted DNS name that is not
+/// `localhost`, `*.local`, `*.internal`, `*.lan`, `*.home.arpa`, metadata, rebinding, or an IP
+/// literal; no user info and no curl globbing.
 pub(crate) fn public_http_url(value: &str) -> bool {
     let Some(rest) = value
         .strip_prefix("https://")
@@ -1254,41 +1236,20 @@ pub(crate) fn public_http_url(value: &str) -> bool {
     else {
         return false;
     };
+    if super::local_hosts::url_has_curl_glob(value) {
+        return false;
+    }
     let Some(authority) = rest.split(['/', '?', '#']).next() else {
         return false;
     };
-    // No user info, and no IPv6 literal (not checked here).
     if authority.is_empty() || authority.contains('@') || authority.starts_with('[') {
         return false;
     }
-    let host = authority
-        .rsplit_once(':')
-        .map_or(authority, |(h, p)| {
-            if p.bytes().all(|b| b.is_ascii_digit()) {
-                h
-            } else {
-                authority
-            }
-        })
-        .to_ascii_lowercase();
-    // A host name only: its last label is letters. Every numeric spelling of an address
-    // (`127.1`, `0177.0.0.1`, `0x7f.1`, `10.1`, `169.254.43518`, a plain public IPv4) is refused,
-    // since curl reads short, octal and hex forms as loopback, private or metadata addresses.
-    let tld_ok = host
-        .rsplit('.')
-        .next()
-        .is_some_and(|l| l.len() >= 2 && l.bytes().all(|b| b.is_ascii_alphabetic()));
-    tld_ok
-        && host.contains('.')
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-        && !host.ends_with(".local")
-        && !host.ends_with(".localhost")
-        && !host.ends_with(".internal")
-        && !host.ends_with(".lan")
-        && !host.ends_with(".home.arpa")
-        && host != "localhost"
+    let parsed = super::local_hosts::parse_url_target(value);
+    !parsed.non_http_scheme
+        && parsed.host_class == super::local_hosts::UrlHostClass::Public
+        && parsed.literal_ip.is_none()
+        && parsed.port.is_some()
 }
 
 fn validate_and_compile_form(

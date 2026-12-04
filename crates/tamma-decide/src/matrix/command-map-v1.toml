@@ -1738,21 +1738,84 @@ examples = { match = ["npm install --no-audit"], not_match = ["npm install left-
 id = "curl.local"
 command = "curl"
 action_id = "net.request.local"
-verb = ["read", "write"]
-where = ["in", "in"]
+verb = ["read"]
+where = ["in"]
 allow_short_clusters = true
 options = [
-  { names = ["-s", "-S", "-i", "-I", "-f", "-v", "-N", "--silent", "--show-error", "--include", "--head", "--fail", "--fail-with-body", "--compressed"], arity = "flag" },
+  { names = ["-s", "-S", "-i", "-I", "-f", "-v", "-N", "-g", "--silent", "--show-error", "--include", "--head", "--fail", "--fail-with-body", "--compressed", "--globoff"], arity = "flag" },
+  { names = ["-o", "-D", "--output", "--dump-header"], arity = "separate_or_attached", value_kind = { kind = "path_or_stdio" } },
+  { names = ["-X"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["GET", "HEAD", "get", "head"] }, cluster_tail = true },
+  { names = ["--request"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["GET", "HEAD", "get", "head"] } },
+  { names = ["-m", "-A"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
+  { names = ["-w", "-H"], arity = "separate_or_attached", value_kind = { kind = "inline_data" }, cluster_tail = true },
+  { names = ["--max-time", "--connect-timeout", "--user-agent"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--write-out", "--header"], arity = "separate_or_attached", value_kind = { kind = "inline_data" } },
+  { names = ["--retry"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+]
+positionals = { any = [{ kind = { kind = "loopback_http_url" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["curl -s http://127.0.0.1:8792/api/health", "curl -sI http://localhost:8792/", "curl -X GET http://127.0.0.1:8792/api/health"], not_match = ["curl -s -XPOST http://localhost:8792/api/x -d '{}'", "curl -s -d 'a=1' http://127.0.0.1:8792/", "curl -s http://192.168.1.5:8792/", "curl -w @fmt.txt http://127.0.0.1:8792/", "curl -H @hdrs.txt http://127.0.0.1:8792/", "curl -L http://127.0.0.1:8792/"] }
+
+[[form]]
+id = "curl.local.project"
+command = "curl"
+action_id = "net.request.local.project"
+verb = ["read"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-s", "-S", "-i", "-I", "-f", "-v", "-N", "-g", "--silent", "--show-error", "--include", "--head", "--fail", "--fail-with-body", "--compressed", "--globoff"], arity = "flag" },
+  { names = ["-o", "-D", "--output", "--dump-header"], arity = "separate_or_attached", value_kind = { kind = "path_or_stdio" } },
+  { names = ["-X"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["GET", "HEAD", "get", "head"] }, cluster_tail = true },
+  { names = ["--request"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["GET", "HEAD", "get", "head"] } },
+  { names = ["-m", "-A"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
+  { names = ["-w", "-H"], arity = "separate_or_attached", value_kind = { kind = "inline_data" }, cluster_tail = true },
+  { names = ["--max-time", "--connect-timeout", "--user-agent"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--write-out", "--header"], arity = "separate_or_attached", value_kind = { kind = "inline_data" } },
+  { names = ["--retry"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+]
+positionals = { any = [{ kind = { kind = "loopback_http_url" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["curl -s http://127.0.0.1:3000/api/health"], not_match = ["curl -s -X POST http://127.0.0.1:3000/", "curl -L http://127.0.0.1:3000/"] }
+
+[[form]]
+id = "curl.local.other"
+command = "curl"
+action_id = "net.request.local.other"
+verb = ["read"]
+where = ["out"]
+allow_short_clusters = true
+options = [
+  { names = ["-s", "-S", "-i", "-I", "-f", "-v", "-N", "-g", "--silent", "--show-error", "--include", "--head", "--fail", "--fail-with-body", "--compressed", "--globoff"], arity = "flag" },
+  { names = ["-o", "-D", "--output", "--dump-header"], arity = "separate_or_attached", value_kind = { kind = "path_or_stdio" } },
+  { names = ["-X"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["GET", "HEAD", "get", "head"] }, cluster_tail = true },
+  { names = ["--request"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["GET", "HEAD", "get", "head"] } },
+  { names = ["-m", "-A"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
+  { names = ["-w", "-H"], arity = "separate_or_attached", value_kind = { kind = "inline_data" }, cluster_tail = true },
+  { names = ["--max-time", "--connect-timeout", "--user-agent"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--write-out", "--header"], arity = "separate_or_attached", value_kind = { kind = "inline_data" } },
+  { names = ["--retry"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+]
+positionals = { any = [{ kind = { kind = "loopback_http_url" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["curl -s http://127.0.0.1:4000/status"], not_match = ["curl -s -X POST http://127.0.0.1:4000/", "curl -L http://127.0.0.1:4000/"] }
+
+[[form]]
+id = "curl.local.write"
+command = "curl"
+action_id = "net.request.local.write"
+verb = ["write"]
+where = ["in"]
+allow_short_clusters = true
+options = [
+  { names = ["-s", "-S", "-i", "-I", "-f", "-v", "-N", "-g", "-G", "--silent", "--show-error", "--include", "--head", "--fail", "--fail-with-body", "--compressed", "--globoff", "--get"], arity = "flag" },
   { names = ["-o", "-D", "--output", "--dump-header"], arity = "separate_or_attached", value_kind = { kind = "path_or_stdio" } },
   { names = ["-X", "-m", "-A"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
   { names = ["-w", "-H"], arity = "separate_or_attached", value_kind = { kind = "inline_data" }, cluster_tail = true },
   { names = ["--request", "--max-time", "--connect-timeout", "--user-agent"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
   { names = ["--write-out", "--header"], arity = "separate_or_attached", value_kind = { kind = "inline_data" } },
-  { names = ["-d", "--data", "--data-binary", "--data-raw", "--json"], arity = "separate_or_attached", value_kind = { kind = "inline_data" } },
+  { names = ["-d", "--data", "--data-ascii", "--data-binary", "--data-raw", "--data-urlencode", "--json"], arity = "separate_or_attached", value_kind = { kind = "inline_data" } },
   { names = ["--retry"], arity = "separate_or_attached", value_kind = { kind = "int" } },
 ]
-positionals = { any = [{ kind = { kind = "loopback_url_run_port" }, repeat = { type = "one_or_more" } }] }
-examples = { match = ["curl -s http://127.0.0.1:8792/api/health", "curl -s -XPOST http://localhost:8792/api/x -d '{}'"], not_match = ["curl -s http://192.168.1.5:8792/", "curl -d @secrets.txt http://127.0.0.1:8792/", "curl -w @fmt.txt http://127.0.0.1:8792/", "curl -H @hdrs.txt http://127.0.0.1:8792/", "curl -L http://127.0.0.1:8792/"] }
+positionals = { any = [{ kind = { kind = "loopback_http_url" }, repeat = { type = "one_or_more" } }] }
+examples = { match = ["curl -s -XPOST http://localhost:8792/api/x -d '{}'", "curl -X DELETE http://127.0.0.1:8792/api/items/1", "curl --json '{\"a\":1}' http://127.0.0.1:8792/api/x"], not_match = ["curl -s http://192.168.1.5:8792/", "curl -d @secrets.txt http://127.0.0.1:8792/", "curl -w @fmt.txt http://127.0.0.1:8792/", "curl -L http://127.0.0.1:8792/"] }
 
 [[form]]
 id = "curl.get.public"

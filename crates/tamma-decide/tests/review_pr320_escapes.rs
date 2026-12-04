@@ -882,7 +882,6 @@ fn r3_6_public_curl_asks_until_the_secret_scan() {
     let run = Run::new();
     for cmd in [
         "curl -s https://example.com/",
-        "curl -s https://169.254.169.254.nip.io/",
         "curl https://api.github.com/user?token=x",
     ] {
         let cls = run.bash(cmd);
@@ -899,6 +898,12 @@ fn r3_6_public_curl_asks_until_the_secret_scan() {
             cls.part_decisions
         );
     }
+    // Rebinding domain embedding cloud metadata is now caught directly as `net.request.metadata` (101).
+    let meta = run.bash("curl -s https://169.254.169.254.nip.io/");
+    assert_eq!(
+        (meta.action_id.as_str(), meta.level),
+        ("net.request.metadata", 101)
+    );
     let tool = classify_call(
         shipped_matrix(),
         &run.ctx(),
