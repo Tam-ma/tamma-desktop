@@ -1214,3 +1214,65 @@ fn hooks_at_or_below_the_dial_run_without_asking() {
     let out = start(&wf, &repo, "agent-commit", false);
     assert_eq!(out["outcome"], "committed", "{out}");
 }
+
+/// Sets the hooks action's own level, keeping the rest of the policy.
+fn set_hooks_level(h: &Harness, min: u8) {
+    let conn = db(h);
+    let body: String = conn
+        .query_row("SELECT body FROM policy WHERE id = 1", [], |r| r.get(0))
+        .unwrap();
+    let mut policy: tamma_workflows::governance::AutonomyPolicy =
+        serde_json::from_str(&body).unwrap();
+    policy
+        .action_assignments
+        .push(tamma_workflows::governance::ActionAssignment {
+            action_key: "repo.commit.hooks_changed".into(),
+            min_autonomy: Some(min),
+            enabled: None,
+        });
+    conn.execute(
+        "UPDATE policy SET body = ?1 WHERE id = 1",
+        [serde_json::to_string(&policy).unwrap()],
+    )
+    .unwrap();
+}
+
+/// Hooks at 101 (shell Tamma can't read) ask a person even when the hooks action is set to
+/// run by itself at every dial (H2). Hooks below 101 follow that level.
+#[cfg(unix)]
+#[test]
+fn an_always_human_hook_asks_whatever_the_actions_level() {
+    let (h, repo) = Harness::new().with_git();
+    let ran = repo.join("hook-ran");
+    hook(
+        &repo,
+        "pre-commit",
+        "case x in\n  *) echo hi > hook-ran ;;\nesac",
+    );
+    let wf = h.open();
+    dial(&wf, 100);
+    set_hooks_level(&h, 1);
+    std::fs::write(repo.join("notes.txt"), "x").unwrap();
+    git(&repo, &["add", "notes.txt"]);
+    let out = start(&wf, &repo, "agent-commit", false);
+    assert_eq!(out["outcome"], "waiting-approval", "{out}");
+    let task = common::pending_task(&wf, &id(&out));
+    assert_eq!(task["action_key"], "effect:repo.commit.hooks_changed");
+    assert_eq!(task["subject"]["hook_level"], 101);
+    assert!(!ran.exists());
+
+    // The same setting lets an 85 hook run by itself.
+    let (h, repo) = Harness::new().with_git();
+    hook(
+        &repo,
+        "pre-commit",
+        "eslint --version >/dev/null 2>&1 || true",
+    );
+    let wf = h.open();
+    dial(&wf, 50);
+    set_hooks_level(&h, 1);
+    std::fs::write(repo.join("notes.txt"), "x").unwrap();
+    git(&repo, &["add", "notes.txt"]);
+    let out = start(&wf, &repo, "agent-commit", false);
+    assert_eq!(out["outcome"], "committed", "{out}");
+}

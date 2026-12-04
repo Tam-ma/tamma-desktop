@@ -123,19 +123,38 @@ pub(crate) fn decide(conn: &Connection, action_key: &str) -> Result<ResolvedThre
 
 /// [`decide`] with `action_key` at `level` instead of its shipped level (an action whose level
 /// is worked out from what it would do). Every other rule is the action's own: the person's
-/// level or switch for it or its group, a locked action, the tutorial.
+/// level or switch for it or its group, a locked action, the tutorial. A `level` of
+/// [`ALWAYS_HUMAN`] always asks a person, whatever level the person set for the action or its
+/// group.
 pub(crate) fn decide_at_level(
     conn: &Connection,
     action_key: &str,
     level: u8,
 ) -> Result<ResolvedThreshold> {
-    let Some(id) = tamma_decide::matrix::shipped_matrix()
+    let resolved = match tamma_decide::matrix::shipped_matrix()
         .canonical_action_id(action_key)
         .map(str::to_owned)
-    else {
-        return decide(conn, action_key);
+    {
+        Some(id) => decide_with_resolver(conn, action_key, &AtLevel { id, level })?,
+        None => decide(conn, action_key)?,
     };
-    decide_with_resolver(conn, action_key, &AtLevel { id, level })
+    Ok(keep_always_human(resolved, level))
+}
+
+/// `r` with the [`ALWAYS_HUMAN`] floor kept when `level` is at it.
+fn keep_always_human(mut r: ResolvedThreshold, level: u8) -> ResolvedThreshold {
+    if level < ALWAYS_HUMAN || r.min_autonomy >= ALWAYS_HUMAN {
+        return r;
+    }
+    r.min_autonomy = ALWAYS_HUMAN;
+    r.always_escalate = true;
+    r.automated = false;
+    r.decision = if r.enabled && r.escalatable {
+        Decision::Human
+    } else {
+        Decision::Denied
+    };
+    r
 }
 
 /// One action at a given level; every other action at its shipped level.

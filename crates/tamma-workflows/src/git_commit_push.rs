@@ -364,7 +364,11 @@ fn hook_report(co: &Checkout, op: HookOp, staged: &[String]) -> Option<HookRepor
         git_dirs: &git_dirs,
         op,
         staged,
-        home: std::env::var_os("HOME").map(PathBuf::from),
+        // An unknown home folder makes husky's startup files opaque.
+        home: std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from),
         xdg_config: std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
         // Until the agent sandbox (#316) is verified, nothing runs in one.
         sandbox_verified: false,

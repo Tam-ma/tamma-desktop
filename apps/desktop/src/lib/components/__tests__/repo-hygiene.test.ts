@@ -203,7 +203,7 @@ describe("repository check in Projects", () => {
     expect(loaded.hookLevel).toBe(85);
     expect(loaded.commitPushHooks).toBe(true);
     render(DecisionCard, { props: { decision: loaded } });
-    expect(screen.getByTestId("commit-push-hooks").textContent).toContain("decline to commit without running any hook");
+    expect(screen.getByTestId("commit-push-hooks").textContent).toContain("decline to go ahead with the commit or push without running any hook");
     expect(screen.getByTestId("commit-push-hook-commands").textContent).toContain("eslint --fix staged-file");
     expect(screen.getByTestId("commit-push-hook-commands").textContent).toContain("Level 85");
     expect(screen.getByTestId("commit-push-hook-opaque").textContent).toContain("1");
