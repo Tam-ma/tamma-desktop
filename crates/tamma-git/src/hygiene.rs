@@ -17,7 +17,7 @@ pub use tamma_sensitive_paths::Category;
 use tamma_sensitive_paths::{classify, collapse_root};
 
 use crate::error::{GitError, Result};
-use crate::runner::{split_nul, Git, GitCmd};
+use crate::runner::{split_nul, Git, GitCmd, HookEnv};
 
 /// Every hygiene `git` call. Paths are literal: `routes/[id]/.env` must not match
 /// `routes/i/.env` as a glob.
@@ -670,14 +670,34 @@ pub fn committed(git: &Git, repo: &Path, from: Option<&str>, to: &str) -> Result
         "--no-abbrev",
         "--no-commit-id",
     ]);
-    c = match from {
-        Some(from) => c.args(["--end-of-options", from, to]),
-        None => c.args(["--root", "--end-of-options", to]),
+    // Without `from`, against the empty tree: `--root` alone would compare a merge commit
+    // with nothing, and a tree with nothing to compare it to.
+    let empty;
+    let from = match from {
+        Some(from) => from,
+        None => {
+            empty = empty_tree(git, repo)?;
+            empty.as_str()
+        }
     };
+    c = c.args(["--end-of-options", from, to]);
     let out = c.run()?;
     let mut entries = Vec::new();
     parse_raw(&out.stdout, &mut entries)?;
     Ok(ChangeSet { entries })
+}
+
+/// The empty tree's id in this repository's hash.
+fn empty_tree(git: &Git, repo: &Path) -> Result<String> {
+    let oid = cmd(git, repo)
+        .args(["hash-object", "-t", "tree", "--stdin"])
+        .stdin(Vec::new())
+        .run()?
+        .text();
+    if !is_oid(&oid) {
+        return Err(GitError::Conflict("unexpected git output".into()));
+    }
+    Ok(oid)
 }
 
 /// The commits in `from..to` (everything reachable from `to` when `from` is `None`), newest
@@ -776,7 +796,7 @@ pub fn current_branch(git: &Git, repo: &Path) -> Result<String> {
 pub struct PushTarget {
     /// A remote `git remote` lists.
     pub remote: String,
-    /// Its push URL(s), one per line.
+    /// Its push URL: the only one it has (a remote with more fails).
     pub url: String,
     /// The local branch (`main`).
     pub branch: String,
@@ -812,11 +832,40 @@ impl PushTarget {
     }
 }
 
+/// `remote`'s one push URL (`get-url --push --all`). None, more than one, a `<helper>::`
+/// URL (a program) or one that starts with a dash fails.
+pub fn push_url(git: &Git, repo: &Path, remote: &str) -> Result<String> {
+    let urls = cmd(git, repo)
+        .args(["remote", "get-url", "--push", "--all", "--", remote])
+        .run()?
+        .text();
+    let urls: Vec<&str> = urls
+        .lines()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .collect();
+    let [url] = urls.as_slice() else {
+        return Err(GitError::Conflict(
+            "the remote has no push URL, or more than one".into(),
+        ));
+    };
+    let url = (*url).to_owned();
+    // A remote helper (`<transport>::<address>`) is a program; a leading dash is an option.
+    let before_slash = url.split('/').next().unwrap_or_default();
+    if url.starts_with('-') || before_slash.contains("::") {
+        return Err(GitError::Conflict(
+            "the remote's push URL is not usable".into(),
+        ));
+    }
+    Ok(url)
+}
+
 /// The current branch, its remote (`branch.<name>.remote`, else `origin`, and only a remote
-/// `git remote` lists) and the remote branch of the same name. The remote is asked which
-/// branch is its default and what it holds now (`ls-remote`): no local tracking ref is
-/// trusted, since anything in the checkout can write one. A detached `HEAD`, an unknown
-/// remote or a remote that can't be reached fails.
+/// `git remote` lists), that remote's one push URL and the branch of the same name there. The
+/// push URL itself is asked which branch is its default and what it holds now (`ls-remote`):
+/// no local tracking ref is trusted, since anything in the checkout can write one, and a fetch
+/// URL may be another repository. A detached `HEAD`, an unknown remote, a remote with more than
+/// one push URL, a `<helper>::` URL or a remote that can't be reached fails.
 pub fn push_target(git: &Git, repo: &Path) -> Result<PushTarget> {
     let branch = current_branch(git, repo)?;
     let remote = config_get(git, repo, &format!("branch.{branch}.remote"))?
@@ -828,13 +877,7 @@ pub fn push_target(git: &Git, repo: &Path) -> Result<PushTarget> {
     if !remotes.lines().any(|r| r.trim() == remote) {
         return Err(GitError::NotFound("a remote to push to".into()));
     }
-    let url = cmd(git, repo)
-        .args(["remote", "get-url", "--push", &remote])
-        .run()?
-        .text();
-    if url.trim().is_empty() {
-        return Err(GitError::NotFound("a remote to push to".into()));
-    }
+    let url = push_url(git, repo, &remote)?;
     // As `push.default=simple`: always the branch of the same name. A branch started from
     // `origin/main` tracks `main`, and following that would push a feature onto `main`.
     let dest = format!("refs/heads/{branch}");
@@ -845,7 +888,15 @@ pub fn push_target(git: &Git, repo: &Path) -> Result<PushTarget> {
         .trim()
         .to_owned();
     let listed = cmd(git, repo)
-        .args(["ls-remote", "--symref", &remote, "HEAD", &dest])
+        .args([
+            "ls-remote",
+            "--symref",
+            "--upload-pack=git-upload-pack",
+            "--",
+            &url,
+            "HEAD",
+            &dest,
+        ])
         .timeout(std::time::Duration::from_secs(60))
         .run()?
         .text();
@@ -964,8 +1015,9 @@ pub fn changes_of(git: &Git, repo: &Path, commits: &[String]) -> Result<ChangeSe
 /// Whether a commit or a push runs the project's hooks.
 #[derive(Debug, Clone, Copy)]
 pub enum Hooks<'a> {
-    /// As the person's own `git commit` would, with Tamma's variables and secret-looking ones
-    /// out of the environment and [`HOOK_TIMEOUT`].
+    /// As the person's own `git commit` would, with only an allowlisted environment
+    /// ([`HookEnv`]: no Tamma or agent variables, and the SSH agent only for a push) and
+    /// [`HOOK_TIMEOUT`].
     Run,
     /// None run: `core.hooksPath` points at `empty_dir` (an empty folder Tamma owns) and
     /// `--no-verify` is passed.
@@ -981,9 +1033,12 @@ pub enum Ran<T> {
     Failed(String),
 }
 
-fn with_hooks<'a>(git: &'a Git, repo: &Path, hooks: Hooks<'_>) -> GitCmd<'a> {
+fn with_hooks<'a>(git: &'a Git, repo: &Path, hooks: Hooks<'_>, env: HookEnv) -> GitCmd<'a> {
     match hooks {
-        Hooks::Run => cmd(git, repo).hook_env().timeout(HOOK_TIMEOUT),
+        Hooks::Run => cmd(git, repo)
+            .hook_env(env)
+            .timeout(HOOK_TIMEOUT)
+            .keep_stderr(MAX_RUN_OUTPUT),
         Hooks::Off { empty_dir } => cmd(git, repo).arg("-c").arg({
             let mut v = std::ffi::OsString::from("core.hooksPath=");
             v.push(empty_dir.as_os_str());
@@ -1030,7 +1085,7 @@ pub fn commit_index_as(
     hooks: Hooks<'_>,
     checkpoint_identity: bool,
 ) -> Result<Ran<String>> {
-    let mut c = with_hooks(git, repo, hooks);
+    let mut c = with_hooks(git, repo, hooks, HookEnv::Commit);
     if checkpoint_identity {
         c = c.checkpoint_identity();
     }
@@ -1067,53 +1122,83 @@ pub fn head_commit(git: &Git, repo: &Path) -> Result<Option<String>> {
         .filter(|s| !s.is_empty()))
 }
 
-/// Takes back a commit Tamma made (`new`), if `HEAD` still points at it: the branch returns
-/// to `old` and the index keeps the staged files, as `git reset --soft` would. No hook runs.
+/// Takes back commits on `branch` (`refs/heads/<branch>`, never `HEAD`), if it still points
+/// at `new`: it returns to `old` and the index keeps what is staged, as `git reset --soft`
+/// would. No hook runs.
 pub fn undo_commit(
     git: &Git,
     repo: &Path,
+    branch: &str,
     new: &str,
     old: Option<&str>,
     empty_hooks: &Path,
 ) -> Result<()> {
+    if !safe_name(branch) {
+        return Err(GitError::Conflict("HEAD is not on a branch".into()));
+    }
+    let name = format!("refs/heads/{branch}");
     let c = with_hooks(
         git,
         repo,
         Hooks::Off {
             empty_dir: empty_hooks,
         },
+        HookEnv::Commit,
     )
     .args(["update-ref", "-m", "tamma: take back a blocked commit"]);
     match old {
-        Some(old) => c.args(["HEAD", old, new]).run()?,
-        None => c.args(["-d", "HEAD", new]).run()?,
+        Some(old) => c.args([name.as_str(), old, new]).run()?,
+        None => c.args(["-d", name.as_str(), new]).run()?,
     };
     Ok(())
 }
 
-/// Pushes exactly `target.tip` to `target.dest` on `target.remote`. Never forces, never pushes
-/// submodules or tags along with it.
+/// Pushes exactly `target.tip` to `target.dest` at `target.url` (the push URL checked, not
+/// whatever the remote's settings say by then). Never forces, never pushes submodules or tags
+/// along with it. After it, the remote's tracking branch shows the push when the remote keeps
+/// the usual ones.
 pub fn push(git: &Git, repo: &Path, target: &PushTarget, hooks: Hooks<'_>) -> Result<Ran<()>> {
-    let mut c = with_hooks(git, repo, hooks).args([
+    let mut c = with_hooks(git, repo, hooks, HookEnv::Push).args([
         "push",
         "--porcelain",
         "--recurse-submodules=no",
         "--no-follow-tags",
+        "--receive-pack=git-receive-pack",
     ]);
     if matches!(hooks, Hooks::Off { .. }) {
         c = c.arg("--no-verify");
     }
     let out = c
         .args([
-            target.remote.as_str(),
+            "--",
+            target.url.as_str(),
             &format!("{}:{}", target.tip, target.dest),
         ])
         .run_allow_fail()?;
-    Ok(if out.success() {
-        Ran::Done(())
-    } else {
-        Ran::Failed(run_output(&out))
-    })
+    if !out.success() {
+        return Ok(Ran::Failed(run_output(&out)));
+    }
+    let usual = format!("+refs/heads/*:refs/remotes/{}/*", target.remote);
+    let fetch = cmd(git, repo)
+        .args([
+            "config",
+            "--get-all",
+            &format!("remote.{}.fetch", target.remote),
+        ])
+        .run_allow_fail()?
+        .text();
+    if fetch.lines().any(|l| l.trim() == usual) {
+        let _ = cmd(git, repo)
+            .args([
+                "update-ref",
+                "-m",
+                "tamma: pushed",
+                &format!("refs/remotes/{}/{}", target.remote, target.branch),
+                &target.tip,
+            ])
+            .run();
+    }
+    Ok(Ran::Done(()))
 }
 
 // ---- The same guard where Tamma itself commits, merges or pushes. ----
@@ -1208,24 +1293,4 @@ pub fn pending(git: &Git, repo: &Path) -> Result<ChangeSet> {
 pub fn range_changes(git: &Git, repo: &Path, from: Option<&str>, to: &str) -> Result<ChangeSet> {
     let commits = commits_between(git, repo, from, to)?;
     changes_of(git, repo, &commits)
-}
-
-/// The paths a merge (or a fast-forward) of `incoming` into `head` brings in: what `incoming`
-/// changed since their merge base, or all of it when they share none (or there is no `head`).
-pub fn merge_adds(git: &Git, repo: &Path, head: Option<&str>, incoming: &str) -> Result<ChangeSet> {
-    let base = match head {
-        None => None,
-        Some(head) => {
-            let out = cmd(git, repo)
-                .args(["merge-base", "--end-of-options", head, incoming])
-                .run_allow_fail()?;
-            match out.code {
-                Some(0) => Some(out.text().trim().to_owned()).filter(|s| !s.is_empty()),
-                // No common history.
-                Some(1) if out.stdout.is_empty() => None,
-                _ => return Err(crate::runner::command_error(&["merge-base"], &out)),
-            }
-        }
-    };
-    committed(git, repo, base.as_deref(), incoming)
 }

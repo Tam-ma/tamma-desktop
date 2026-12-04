@@ -13,6 +13,9 @@
 //! * [`diff`] — bounded, paged, normalized turn diff hunks shared by unified and split views.
 //! * [`restore`] — guarded rollback that refuses before writing.
 //! * [`hygiene`] — a name-only scan for files that should not be in git (never opens a file).
+//! * [`repo_guard`] — what an agent's checkout may make git run (its git folders and own
+//!   settings), for `git-commit-push`.
+//! * [`hook_setup`] — the project's hooks, and whether an agent changed them.
 //! * [`init`] — `git init` in a folder the person asked to make a repository (never on its own).
 
 pub mod attribution;
@@ -24,6 +27,7 @@ pub mod hygiene;
 pub mod init;
 pub mod reconcile;
 pub mod registry;
+pub mod repo_guard;
 pub mod repo_lock;
 pub mod restore;
 pub mod runner;

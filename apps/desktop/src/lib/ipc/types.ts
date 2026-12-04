@@ -585,8 +585,10 @@ export interface LawhDecision {
   repoHygiene?: boolean;
   /** An agent's commit or push that waits for the person (after the staged-secret check). */
   commitPush?: boolean;
-  /** That question is whether to run commit hooks the agent changed. */
+  /** That question is whether to run the repo's hooks for the agent (they run outside a sandbox). */
   commitPushHooks?: boolean;
+  /** An agent's push with nothing to commit (the check covered the commits to push). */
+  commitPushOnly?: boolean;
   /** The changed hook files, by name: read from the task inbox, never carried in events. */
   hookFiles?: string[];
   /** Document body rendered directly inside the decision view. */
