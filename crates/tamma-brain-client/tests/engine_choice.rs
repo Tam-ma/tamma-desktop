@@ -429,6 +429,22 @@ async fn free_seat_loaded_via_set_session_reports_entitlement_from_jwt_claim() {
         let st = svc.set_session(params).await.unwrap();
         assert_eq!(st["tamma_ai_entitled"], expected_entitled, "{claims}: {st}");
     }
+
+    // A 4-segment token with `seat_tier: "pro"` and `tamma_ai_enabled: false` must NOT be
+    // treated as entitled (even if the caller passes a `seat_tier: "pro"` hint).
+    let four_seg = format!(
+        "{}.extra",
+        bearer_with_claims(r#"{"seat_tier":"pro","tamma_ai_enabled":false}"#)
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let svc = BrainService::open(BrainConfig::new(dir.path().join("brain")), Arc::new(Ok)).unwrap();
+    let params: SetSessionParams = serde_json::from_value(json!({
+        "seat_jwt": four_seg,
+        "seat_tier": "pro"
+    }))
+    .unwrap();
+    let st = svc.set_session(params).await.unwrap();
+    assert_eq!(st["tamma_ai_entitled"], false, "{st}");
 }
 
 #[tokio::test]

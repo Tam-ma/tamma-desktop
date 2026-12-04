@@ -701,24 +701,9 @@ impl SessionStore {
     }
 }
 
-/// Reads the **unverified** `seat_tier` claim from a compact JWT, for display only (the Brain
-/// verifies the real entitlement on every request).
-pub fn unverified_seat_tier(bearer: &str) -> Option<crate::protocol::SeatTier> {
-    let payload = bearer.split('.').nth(1)?;
-    if payload.len() > MAX_BEARER_CHARS {
-        return None;
-    }
-    let bytes = Zeroizing::new(b64d(payload)?);
-    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    crate::protocol::SeatTier::parse(v.get("seat_tier")?.as_str()?)
-}
-
-/// Reads the **unverified** `tamma_ai_enabled` claim from a compact 3-segment JWT, for display
-/// and local gating only (the Brain verifies the real entitlement on every request).
-///
-/// Returns `Some(false)` (fail closed) if the `tamma_ai_enabled` key is present with a
-/// non-boolean value, and `None` when the token is not a 3-segment JWT or omits the claim.
-pub fn unverified_tamma_ai_enabled(bearer: &str) -> Option<bool> {
+/// Decodes the **unverified** JSON payload object of a compact 3-segment JWT (`h.p.s` with
+/// non-empty segments). Returns `None` for any other shape or non-object payload.
+fn decode_unverified_jwt_payload(bearer: &str) -> Option<serde_json::Value> {
     let mut parts = bearer.split('.');
     let (Some(header), Some(payload), Some(sig), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -731,6 +716,26 @@ pub fn unverified_tamma_ai_enabled(bearer: &str) -> Option<bool> {
     }
     let bytes = Zeroizing::new(b64d(payload)?);
     let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    v.is_object().then_some(v)
+}
+
+/// Reads the **unverified** `seat_tier` claim from a compact 3-segment JWT, for display only
+/// (the Brain verifies the real entitlement on every request).
+pub fn unverified_seat_tier(bearer: &str) -> Option<crate::protocol::SeatTier> {
+    let v = decode_unverified_jwt_payload(bearer)?;
+    crate::protocol::SeatTier::parse(v.get("seat_tier")?.as_str()?)
+}
+
+/// Reads the **unverified** `tamma_ai_enabled` claim from a compact 3-segment JWT, for display
+/// and local gating only (the Brain verifies the real entitlement on every request).
+///
+/// Returns `Some(false)` (fail closed) if the `tamma_ai_enabled` key is present with a
+/// non-boolean value or if a dotted token is not a valid 3-segment JWT object, and `None`
+/// when a valid 3-segment JWT omits the claim (or the bearer is a non-JWT opaque string).
+pub fn unverified_tamma_ai_enabled(bearer: &str) -> Option<bool> {
+    let Some(v) = decode_unverified_jwt_payload(bearer) else {
+        return bearer.contains('.').then_some(false);
+    };
     v.get("tamma_ai_enabled")
         .map(|val| val.as_bool().unwrap_or(false))
 }
@@ -1161,17 +1166,27 @@ mod tests {
                 "{non_bool}"
             );
         }
-        // Only exact 3-segment JWTs with non-empty parts are accepted.
-        let payload = b64e(br#"{"seat_tier":"free","tamma_ai_enabled":true}"#);
+        // Only exact 3-segment JWTs with non-empty parts are accepted. Malformed dotted tokens
+        // fail closed in `unverified_tamma_ai_enabled` and yield `None` in `unverified_seat_tier`.
+        assert_eq!(unverified_tamma_ai_enabled("not-a-jwt"), None);
+        assert_eq!(unverified_seat_tier("not-a-jwt"), None);
+        let payload = b64e(br#"{"seat_tier":"pro","tamma_ai_enabled":false}"#);
+        let enabled_payload = b64e(br#"{"seat_tier":"pro","tamma_ai_enabled":true}"#);
         for malformed in [
-            "not-a-jwt".to_owned(),
-            format!("h.{payload}"),
+            format!("h.{enabled_payload}"),
             format!("h.{payload}.s.extra"),
-            format!(".{payload}.s"),
-            format!("h.{payload}."),
+            format!("h.{enabled_payload}.s.extra"),
+            format!(".{enabled_payload}.s"),
+            format!("h.{enabled_payload}."),
             "h..s".to_owned(),
+            format!("h.{}.s", b64e(b"123")),
         ] {
-            assert_eq!(unverified_tamma_ai_enabled(&malformed), None, "{malformed}");
+            assert_eq!(
+                unverified_tamma_ai_enabled(&malformed),
+                Some(false),
+                "{malformed}"
+            );
+            assert_eq!(unverified_seat_tier(&malformed), None, "{malformed}");
         }
     }
 }

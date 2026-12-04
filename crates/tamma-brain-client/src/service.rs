@@ -459,7 +459,10 @@ impl BrainService {
     /// When the stored session is next due for a background refresh.
     pub(crate) fn refresh_plan(&self) -> crate::seat_refresh::Plan {
         use crate::seat_refresh::Plan;
-        if self.cfg.borrowed_seat || !self.planning_enabled().unwrap_or(false) {
+        if self.cfg.borrowed_seat
+            || !self.planning_enabled().unwrap_or(false)
+            || !self.store.workflow_consent().unwrap_or(false)
+        {
             return Plan::Idle;
         }
         if self.session.refreshing() {
@@ -671,6 +674,7 @@ impl BrainService {
     /// `brain.workflow_consent` (local state only; no network I/O).
     pub fn accept_workflow_consent(&self) -> BrainResult<Value> {
         self.store.accept_workflow_consent()?;
+        self.seat_changed();
         Ok(json!({"accepted": true}))
     }
 

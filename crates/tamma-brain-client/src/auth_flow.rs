@@ -740,7 +740,7 @@ impl SeatAuth {
     /// when the stored seat is due ([`SeatSession::needs_refresh`]), re-checked under the lock.
     pub(crate) async fn refresh_ahead(&self) -> BrainResult<RefreshAhead> {
         let guard = self.lock().await;
-        if !self.store.settings()?.tamma_ai_enabled {
+        if !self.store.settings()?.tamma_ai_enabled || !self.store.workflow_consent()? {
             return Ok(RefreshAhead::Disabled);
         }
         let s = self.load()?;
