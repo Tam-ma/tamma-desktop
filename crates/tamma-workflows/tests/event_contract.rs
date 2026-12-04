@@ -262,6 +262,7 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
 
     // D4-4 orc.
     h.chat.push(ChatReply {
+        model: None,
         text: "ok".into(),
         tool_calls: vec![
             ToolCall {
@@ -424,6 +425,7 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     )));
     let handoff = |project: &str, tool: &str, args: Value| {
         h.chat.push(ChatReply {
+            model: None,
             text: "ok".into(),
             tool_calls: vec![ToolCall {
                 tool: tool.into(),

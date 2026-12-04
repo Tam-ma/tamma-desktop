@@ -331,6 +331,12 @@
       "locked": false
     },
     {
+      "about": "Give a reviewed document one more revision round after its review rounds ran out.",
+      "id": "review.settle.revise",
+      "level": 30,
+      "locked": false
+    },
+    {
       "about": "Start a sub-agent or a review panel.",
       "id": "agent.delegate",
       "level": 35,
@@ -601,6 +607,12 @@
       "locked": false
     },
     {
+      "about": "Accept a document whose review rounds ran out when only minor or nit issues are open.",
+      "id": "review.settle.accept_minor",
+      "level": 45,
+      "locked": false
+    },
+    {
       "about": "Plan and write CI/CD pipeline changes. The file edits are `fs.write.ci`.",
       "id": "agent.configure_cicd",
       "level": 50,
@@ -825,6 +837,12 @@
     {
       "about": "Change a tracker project's name, description or settings.",
       "id": "tracker.project.update",
+      "level": 60,
+      "locked": false
+    },
+    {
+      "about": "Accept a document whose review rounds ran out while blocking or major issues are open, none of them security, safety or correctness.",
+      "id": "review.settle.accept_major",
       "level": 60,
       "locked": false
     },
@@ -1299,6 +1317,12 @@
     {
       "about": "Delete an empty tracker project. The tracker refuses while it holds items.",
       "id": "tracker.project.delete",
+      "level": 90,
+      "locked": false
+    },
+    {
+      "about": "Accept a document whose review rounds ran out while a security, safety or correctness issue (or one of unknown category) is open.",
+      "id": "review.settle.accept_protected",
       "level": 90,
       "locked": false
     },

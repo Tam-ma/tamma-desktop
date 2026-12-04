@@ -20,7 +20,7 @@ use crate::documents::{DocumentTypeKey, LifecycleOutcome, ReferenceSets};
 use crate::error::{Result, WorkflowError};
 use crate::events::ev;
 use crate::governance::Decision;
-use crate::lifecycle::{StageCtx, StageOutcome, StageSpec};
+use crate::lifecycle::{Settle, StageCtx, StageOutcome, StageSpec};
 use crate::ports::{contained, EffectRequest, ImplementPhase, ImplementRequest, Subject};
 use crate::service::{lock, new_id, receipt_lookup, receipt_store, stable_id, Workflows};
 use crate::tasks::{cancel_tasks, create_task, get_bookmark, open_bookmark, Gate, NewTask};
@@ -332,8 +332,46 @@ fn lc(
             reviewers,
             subject: None,
             refs: ReferenceSets::default(),
+            settle: None,
         }),
         review_of: None,
+    }
+}
+
+/// `stage` with its declared settler: who decides when its review rounds run out. Only a
+/// lifecycle stage has review rounds; anything else is a mistake in the catalog.
+fn settled(mut stage: StageDef, by: Settle) -> StageDef {
+    match &mut stage {
+        StageDef::Lifecycle { spec, .. } => spec.settle = Some(by),
+        other => panic!("settled() takes a lifecycle stage, not {other:?}"),
+    }
+    stage
+}
+
+/// A stage with a review cap that declares no settler cannot start.
+pub(crate) fn require_settle_declared(spec: &StageSpec) -> Result<()> {
+    if spec.settle_declared() {
+        return Ok(());
+    }
+    Err(WorkflowError::internal(format!(
+        "stage {} has a review cap but declares no settler",
+        spec.stage_id
+    )))
+}
+
+/// The debugger's diagnosis stage for a failed local test run (`n`-th attempt).
+fn diagnose_spec(stage_id: &str, n: u32, plan_stage: &str, test_spec_stage: &str) -> StageSpec {
+    StageSpec {
+        stage_id: format!("{stage_id}-diagnose-{n}"),
+        document_type: DocumentTypeKey::Diagnosis,
+        role: "debugger".into(),
+        action: "diagnose-failure".into(),
+        brief: "Diagnose the failing local test run and rank hypotheses.".into(),
+        input_stages: vec![plan_stage.to_owned(), test_spec_stage.to_owned()],
+        reviewers: 0,
+        subject: None,
+        refs: ReferenceSets::default(),
+        settle: None,
     }
 }
 
@@ -358,14 +396,19 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
         &["research"],
         0,
     );
-    let plan = lc(
-        "plan",
-        K::Plan,
-        "planner",
-        "plan-work",
-        "Plan the change as ordered, testable tasks.",
-        &["research", "ambiguity"],
-        1,
+    let plan = settled(
+        lc(
+            "plan",
+            K::Plan,
+            "planner",
+            "plan-work",
+            "Plan the change as ordered, testable tasks.",
+            &["research", "ambiguity"],
+            1,
+        ),
+        // Every flow's reviewed stages settle as a team: a majority unless there is a red
+        // flag, then the Orchestrator.
+        Settle::Team,
     );
     let test_spec = lc(
         "test_spec",
@@ -1162,6 +1205,12 @@ impl Workflows {
             repo_path.as_deref(),
         )
         .skip_record();
+        // Every stage with a review cap says who settles it; a run never starts without.
+        for stage in &stages {
+            if let StageDef::Lifecycle { spec, .. } = stage {
+                require_settle_declared(spec)?;
+            }
+        }
         let mut initial_outputs = serde_json::Map::new();
         if let Some(record) = &design_skip {
             initial_outputs.insert(crate::ux_design::STAGE_ID.into(), record.clone());
@@ -4877,17 +4926,8 @@ impl Workflows {
                 let n = attempt
                     + 1
                     + 10 * u32::try_from(state["escalations"].as_u64().unwrap_or(0)).unwrap_or(0);
-                let spec = StageSpec {
-                    stage_id: format!("{stage_id}-diagnose-{n}"),
-                    document_type: DocumentTypeKey::Diagnosis,
-                    role: "debugger".into(),
-                    action: "diagnose-failure".into(),
-                    brief: "Diagnose the failing local test run and rank hypotheses.".into(),
-                    input_stages: vec![plan_stage.to_owned(), test_spec_stage.to_owned()],
-                    reviewers: 0,
-                    subject: None,
-                    refs: ReferenceSets::default(),
-                };
+                let spec = diagnose_spec(stage_id, n, plan_stage, test_spec_stage);
+                require_settle_declared(&spec)?;
                 let mut ctx = self.stage_ctx(wf, &spec.input_stages, Vec::new())?;
                 ctx.cwd = Some(root.clone());
                 // The failed run, labelled by the check that failed, and what the earlier
@@ -5842,6 +5882,53 @@ impl Workflows {
             wf_event(tx, "WORKFLOW.EFFECT.COMPLETED", wf, "running", json!({"stage_id": stage_id, "action_key": action_key, "effect_key": effect_key, "reconciled": row.is_some(), "local_merge_base": if result["mode"] == "local" && result["merged"] == true {result["base"].as_str()} else {None}, "root_fast_forward": result.get("root_fast_forward")}))
         })?;
         self.finish_effect(result)
+    }
+}
+
+#[cfg(test)]
+mod settle_declarations {
+    use super::*;
+
+    /// Every stage a run can get with a review cap declares its settler: the catalog, the
+    /// design stage a run may add, and the diagnosis stage a failed test run adds.
+    #[test]
+    fn every_reviewed_stage_declares_its_settler() {
+        let mut specs: Vec<StageSpec> = catalog()
+            .into_iter()
+            .flat_map(|d| d.stages)
+            .chain([crate::ux_design::stage()])
+            .filter_map(|s| match s {
+                StageDef::Lifecycle { spec, .. } => Some(*spec),
+                _ => None,
+            })
+            .collect();
+        specs.push(diagnose_spec("implement", 1, "plan", "test_spec"));
+        assert!(specs.iter().any(|s| s.reviewers > 0));
+        for spec in &specs {
+            assert!(
+                require_settle_declared(spec).is_ok(),
+                "{} has a review cap and no settler",
+                spec.stage_id
+            );
+        }
+        let mut missing = specs
+            .into_iter()
+            .find(|s| s.reviewers > 0)
+            .expect("a reviewed stage");
+        missing.settle = None;
+        assert!(require_settle_declared(&missing).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "settled() takes a lifecycle stage")]
+    fn settled_refuses_a_stage_without_review_rounds() {
+        settled(
+            StageDef::Effect {
+                stage_id: "push".into(),
+                action_key: "effect:git.push".into(),
+            },
+            Settle::Orchestrator,
+        );
     }
 }
 
