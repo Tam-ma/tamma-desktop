@@ -345,7 +345,7 @@ fn lex_with(src: &str, comments: bool) -> Option<Vec<Tok>> {
     let b = src.as_bytes();
     let mut i = 0;
     let mut toks = Vec::new();
-    let mut pending: Vec<(usize, String, bool)> = Vec::new();
+    let mut pending: Vec<(usize, String, bool, bool)> = Vec::new();
     let mut at_word_start = true;
     while i < b.len() {
         let c = b[i];
@@ -373,8 +373,8 @@ fn lex_with(src: &str, comments: bool) -> Option<Vec<Tok>> {
                 i += 1;
                 toks.push(Tok::Newline);
                 at_word_start = true;
-                for (idx, delim, strip) in std::mem::take(&mut pending) {
-                    let (body, next) = read_heredoc(src, i, &delim, strip)?;
+                for (idx, delim, strip, quoted) in std::mem::take(&mut pending) {
+                    let (body, next) = read_heredoc(src, i, &delim, strip, quoted)?;
                     if let Tok::Heredoc {
                         body: slot, span, ..
                     } = &mut toks[idx]
@@ -448,7 +448,7 @@ fn lex_with(src: &str, comments: bool) -> Option<Vec<Tok>> {
                     }
                     let (w, next) = read_word(src, i)?;
                     let (delim, quoted) = heredoc_delim(&w)?;
-                    pending.push((toks.len(), delim, strip));
+                    pending.push((toks.len(), delim, strip, quoted));
                     toks.push(Tok::Heredoc {
                         quoted,
                         body: String::new(),
@@ -513,24 +513,64 @@ fn lex_with(src: &str, comments: bool) -> Option<Vec<Tok>> {
     Some(toks)
 }
 
-/// A heredoc delimiter word: its text without quotes, and whether it was quoted.
+/// A heredoc delimiter word: its text after the shell's quote removal, and whether any of it
+/// was quoted. The shell ends the body at a line that is exactly this text, so it must be
+/// read exactly as the shell reads it (#376 review): `<<'EO"F'` ends at `EO"F`, not `EOF`.
+///
+/// - `'…'`: every character up to the next `'` is itself.
+/// - `\c` outside quotes: `c` itself.
+/// - `"…"`: every character up to the next `"` is itself; a `\`, `$` or backquote inside
+///   (an escape or an expansion) is refused.
+/// - Anything else is itself.
+///
+/// A delimiter with a line break, a carriage return, `$`, a backquote, a parenthesis or a NUL anywhere,
+/// or an empty one, is refused: the script is then not read here and fails closed.
 fn heredoc_delim(word: &str) -> Option<(String, bool)> {
-    if word.is_empty() {
-        return None;
+    let mut delim = String::new();
+    let mut quoted = false;
+    let mut chars = word.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                quoted = true;
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        c => delim.push(c),
+                    }
+                }
+            }
+            '"' => {
+                quoted = true;
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' | '$' | '`' => return None,
+                        c => delim.push(c),
+                    }
+                }
+            }
+            '\\' => {
+                quoted = true;
+                delim.push(chars.next()?);
+            }
+            c => delim.push(c),
+        }
     }
-    let quoted = word.contains(['\'', '"', '\\']);
-    let delim: String = word
-        .chars()
-        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
-        .collect();
-    if delim.is_empty() || delim.contains(['$', '`', '(', ')']) {
+    if delim.is_empty() || delim.contains(['$', '`', '(', ')', '\n', '\r', '\0']) {
         return None;
     }
     Some((delim, quoted))
 }
 
 /// Reads the heredoc body that starts at `start`, up to the line that is exactly `delim`.
-fn read_heredoc(src: &str, start: usize, delim: &str, strip: bool) -> Option<(String, usize)> {
+fn read_heredoc(
+    src: &str,
+    start: usize,
+    delim: &str,
+    strip: bool,
+    quoted: bool,
+) -> Option<(String, usize)> {
     let mut pos = start;
     let mut body = String::new();
     loop {
@@ -544,10 +584,20 @@ fn read_heredoc(src: &str, start: usize, delim: &str, strip: bool) -> Option<(St
         } else {
             line
         };
-        if cmp.trim_end_matches('\r') == delim {
+        // A carriage return makes the end line differ by shell (bash keeps it as text, so
+        // `EOF\r` does not end the body): not read here.
+        if cmp.contains(['\r', '\0']) {
+            return None;
+        }
+        if cmp == delim {
             return Some((body, (end + 1).min(src.len())));
         }
         if end >= src.len() {
+            return None;
+        }
+        // An unquoted body can join a continued line before testing the delimiter.
+        // Leave that form unread so physical and logical end lines cannot disagree.
+        if !quoted && line.bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 1 {
             return None;
         }
         body.push_str(line);
@@ -632,7 +682,7 @@ fn skip_double(src: &str, mut i: usize) -> Option<usize> {
 fn skip_paren(src: &str, mut i: usize) -> Option<usize> {
     let b = src.as_bytes();
     let mut depth = 1;
-    let mut pending: Vec<(String, bool)> = Vec::new();
+    let mut pending: Vec<(String, bool, bool)> = Vec::new();
     while i < b.len() {
         match b[i] {
             b'\\' => i += 1,
@@ -660,15 +710,15 @@ fn skip_paren(src: &str, mut i: usize) -> Option<usize> {
                     i += 1;
                 }
                 let (w, next) = read_word(src, i)?;
-                let (delim, _) = heredoc_delim(&w)?;
-                pending.push((delim, strip));
+                let (delim, quoted) = heredoc_delim(&w)?;
+                pending.push((delim, strip, quoted));
                 i = next;
                 continue;
             }
             b'\n' if !pending.is_empty() => {
                 let mut pos = i + 1;
-                for (delim, strip) in std::mem::take(&mut pending) {
-                    let (_, next) = read_heredoc(src, pos, &delim, strip)?;
+                for (delim, strip, quoted) in std::mem::take(&mut pending) {
+                    let (_, next) = read_heredoc(src, pos, &delim, strip, quoted)?;
                     pos = next;
                 }
                 i = pos;
@@ -1029,8 +1079,13 @@ impl State {
             } else if c == b'"' && !in_single {
                 in_double = !in_double;
             } else if c == b'\\' && !in_single && i + 1 < b.len() {
-                out.push_str(&word[i..i + 2]);
-                i += 2;
+                // The escaped character is kept whole: it may be several bytes (`\é`).
+                let n = word
+                    .get(i + 1..)
+                    .and_then(|s| s.chars().next())
+                    .map_or(1, char::len_utf8);
+                out.push_str(word.get(i..i + 1 + n).unwrap_or_default());
+                i += 1 + n;
                 continue;
             } else if c == b'$' && !in_single && b.get(i + 1) == Some(&b'(') {
                 if let Some(end) = skip_paren(word, i + 2) {
@@ -1852,6 +1907,9 @@ fn ends_command(t: &Tok) -> bool {
 /// - Its output is not piped: `cat <<EOF | sh` runs the body.
 /// - It is the command's only heredoc, with no here-string.
 /// - The body expands nothing: its delimiter is quoted, or it has no `$`, backquote or `\`.
+/// - It is at the top level of the script, outside any group, subshell, `if`, loop or other
+///   compound command ([`top_level`]): `(cat <<EOF) | sh` and `if …; then cat <<EOF …; fi | sh`
+///   pipe the body on from outside the simple command.
 fn data_heredoc(toks: &[Tok], h: usize) -> bool {
     let Some(Tok::Heredoc { quoted, body, .. }) = toks.get(h) else {
         return false;
@@ -1891,6 +1949,10 @@ fn data_heredoc(toks: &[Tok], h: usize) -> bool {
     if heredocs != 1 {
         return false;
     }
+    // A word spelled with `$'…'` escapes stays unknown, as in [`State::simple`].
+    if words.iter().any(|w| w.contains("$'")) {
+        return false;
+    }
     let Some(words) = words
         .iter()
         .map(|w| literal(w))
@@ -1905,6 +1967,59 @@ fn data_heredoc(toks: &[Tok], h: usize) -> bool {
             .all(|w| matches!(w.as_str(), "-a" | "--append") || !w.starts_with('-')),
         _ => false,
     }
+}
+
+/// For each token, whether it sits at the top level of the script: outside every `( … )`,
+/// `{ … }`, `if … fi`, `for`/`while`/`until`/`select … done` and `case … esac`. Openers count
+/// wherever they appear (an `if` read as an argument only makes later text look nested, which
+/// fails closed); closers count only where a command starts. An unmatched closer leaves
+/// the rest of the script ineligible for heredoc removal.
+fn top_level(toks: &[Tok]) -> Vec<bool> {
+    let mut out = Vec::with_capacity(toks.len());
+    let mut closes = Vec::new();
+    let mut broken = false;
+    let mut cmd_start = true;
+    for t in toks {
+        match t {
+            Tok::Open => {
+                closes.push(")");
+                cmd_start = true;
+            }
+            Tok::Close => {
+                broken |= closes.pop() != Some(")");
+                cmd_start = false;
+            }
+            Tok::Op(_) | Tok::Newline => cmd_start = true,
+            Tok::Word(w) => {
+                match w.as_str() {
+                    "{" => closes.push("}"),
+                    "if" => closes.push("fi"),
+                    "for" | "while" | "until" | "select" => closes.push("done"),
+                    "case" => closes.push("esac"),
+                    "}" | "fi" | "done" | "esac" if cmd_start => {
+                        broken |= closes.pop() != Some(w.as_str());
+                    }
+                    _ => {}
+                }
+                cmd_start = cmd_start
+                    && matches!(
+                        w.as_str(),
+                        "{" | "!"
+                            | "then"
+                            | "else"
+                            | "elif"
+                            | "do"
+                            | "if"
+                            | "while"
+                            | "until"
+                            | "time"
+                    );
+            }
+            _ => cmd_start = false,
+        }
+        out.push(closes.is_empty() && !broken);
+    }
+    out
 }
 
 /// A script with its data heredocs ([`data_heredoc`]) taken out.
@@ -1927,9 +2042,10 @@ pub(crate) fn without_data_heredocs(command: &str) -> Option<DataHeredocs> {
     flatten_toks(&toks, None, None)?;
     let mut cuts: Vec<(usize, usize, bool)> = Vec::new();
     let mut bodies = Vec::new();
+    let top = top_level(&toks);
     for (h, t) in toks.iter().enumerate() {
         if let Tok::Heredoc { op, span, body, .. } = t {
-            if data_heredoc(&toks, h) {
+            if top[h] && data_heredoc(&toks, h) {
                 cuts.push((op.0, op.1, true));
                 cuts.push((span.0, span.1, false));
                 bodies.push(body.clone());
@@ -1967,7 +2083,9 @@ pub struct PlainStage {
 /// The script as a plain list of simple commands joined by `;`, `&&`, `||` and `|`, with each
 /// command's redirections after its words. `None` for anything else: a line break, a comment,
 /// a group, subshell or other compound command, a heredoc or here-string, `&`, a redirection
-/// before a word, or a list the shell refuses.
+/// before a word, or a list the shell refuses. A backslash-newline after a space or tab is a
+/// line continuation the shell removes, so it only joins words; any other one leaves the text
+/// unread, as in [`lex`].
 pub(crate) fn plain_list(command: &str) -> Option<Vec<PlainStage>> {
     const KEYWORDS: &[&str] = &[
         "!", "{", "}", "[[", "]]", "if", "then", "else", "elif", "fi", "for", "select", "while",
@@ -2182,6 +2300,155 @@ mod tests {
         ] {
             assert!(data(cmd).is_none(), "{cmd}");
         }
+    }
+
+    /// #376 review (Critical): a heredoc ends at a line that is its delimiter after the shell's
+    /// quote removal, so a quote or backslash inside the delimiter word is part of it.
+    #[test]
+    fn heredoc_delimiters_are_read_as_the_shell_reads_them() {
+        for (word, delim) in [
+            ("EOF", "EOF"),
+            ("'EOF'", "EOF"),
+            ("\"EOF\"", "EOF"),
+            ("\\EOF", "EOF"),
+            ("'EO\"F'", "EO\"F"),
+            ("\"EO'F\"", "EO'F"),
+            ("'EO\\F'", "EO\\F"),
+            ("\\\\EOF", "\\EOF"),
+            ("\\\"EOF\\\"", "\"EOF\""),
+            ("E'O'F", "EOF"),
+            ("'E O'F", "E OF"),
+        ] {
+            assert_eq!(
+                heredoc_delim(word),
+                Some((delim.to_owned(), word != "EOF")),
+                "{word}"
+            );
+        }
+        for word in [
+            "\"EO\\tF\"",
+            "\"a$b\"",
+            "\"a`b`\"",
+            "$X",
+            "'unclosed",
+            "\"unclosed",
+            "\\",
+            "''",
+            "'E\nF'",
+            "'E\rF'",
+            "a(b)",
+        ] {
+            assert_eq!(heredoc_delim(word), None, "{word:?}");
+        }
+    }
+
+    /// The commands after the real end line are read as commands, never cut as body.
+    #[test]
+    fn a_command_after_the_real_end_line_is_never_body() {
+        for cmd in [
+            "cat > a <<'EO\"F'\nEO\"F\necho after-heredoc\nEOF",
+            "cat > a <<\"EO'F\"\nEO'F\necho after-heredoc\nEOF",
+            "cat > a <<'EO\\F'\nEO\\F\necho after-heredoc\nEOF",
+            "cat > a <<\\\\EOF\n\\EOF\necho after-heredoc\nEOF",
+            "cat > a <<\\\"EOF\\\"\n\"EOF\"\necho after-heredoc\nEOF",
+        ] {
+            let parts = f(cmd).unwrap_or_else(|| panic!("unread: {cmd}"));
+            assert!(parts.contains("echo after-heredoc"), "{cmd}: {parts}");
+            let d = without_data_heredocs(cmd).unwrap();
+            assert!(d.text.contains("echo after-heredoc"), "{cmd}: {}", d.text);
+            assert!(
+                d.bodies.iter().all(|b| !b.contains("after-heredoc")),
+                "{cmd}"
+            );
+        }
+        // On the command line itself, and after the end line.
+        for cmd in [
+            "cat > a.txt <<'EOF'; echo after-heredoc\nx\nEOF",
+            "cat > a.txt <<'EOF'\nx\nEOF\necho after-heredoc",
+        ] {
+            let d = without_data_heredocs(cmd).unwrap();
+            assert_eq!(d.bodies, vec!["x\n".to_owned()], "{cmd}");
+            assert!(d.text.contains("echo after-heredoc"), "{cmd}");
+        }
+        // A carriage return on the end line is not read here (bash keeps it as text).
+        assert!(data("cat > a <<'EOF'\nx\nEOF\r\necho after-heredoc\nEOF").is_none());
+        assert!(data("cat > a <<'EOF'\nx\r\nEOF").is_none());
+    }
+
+    #[test]
+    fn unquoted_here_document_with_a_continued_body_line_is_unread() {
+        assert!(data(concat!("cat > a <<EOF\nplain ", "\\\n", "text\nEOF")).is_none());
+    }
+
+    /// `<<-` strips leading tabs, never spaces, from the end line.
+    #[test]
+    fn dash_heredocs_end_only_at_a_tab_indented_line() {
+        assert_eq!(
+            data("cat > a <<-'EOF'\n\tx\n\tEOF\nls").unwrap(),
+            ("cat > a  \nls".to_owned(), 1)
+        );
+        assert!(data("cat > a <<-'EOF'\n  x\n  EOF").is_none());
+        let d =
+            without_data_heredocs("cat > a <<-'EOF'\n  EOF\necho after-heredoc\n\tEOF").unwrap();
+        assert!(
+            d.bodies[0].contains("after-heredoc"),
+            "all of it is body to bash"
+        );
+        assert!(!d.text.contains("after-heredoc"));
+    }
+
+    /// #376 review (High): a heredoc inside a group, subshell, `if` or loop is never data:
+    /// the compound command may pipe it on.
+    #[test]
+    fn heredocs_inside_compound_commands_stay() {
+        for cmd in [
+            "(cat <<'EOF') | sh\nls\nEOF",
+            "true && cat <<'EOF' | bash\nls\nEOF",
+            "( cat > a <<'EOF' )\nx\nEOF",
+            "{\ncat <<'EOF'\nls\nEOF\n} | sh",
+            "{ cat <<'EOF'\nls\nEOF\n} | sh",
+            "if true; then\ncat <<'EOF'\nls\nEOF\nfi | sh",
+            "if true; then\ncat <<'EOF'\nls\nEOF\nfi | tee x.sh",
+            "for f in a; do cat <<'EOF'\nls\nEOF\ndone | sh",
+            "while true; do cat <<'EOF'\nls\nEOF\ndone | sh",
+            "until false; do cat > a <<'EOF'\nls\nEOF\ndone",
+            "echo fi; if true; then cat <<'EOF'\nls\nEOF\nfi | sh",
+        ] {
+            assert_eq!(data(cmd).map_or(0, |(_, n)| n), 0, "{cmd}");
+        }
+        // After a compound command closes, the top level is back.
+        assert_eq!(
+            data("if true; then ls; fi\ncat > a <<'EOF'\nx\nEOF").map(|(_, n)| n),
+            Some(1)
+        );
+        assert_eq!(
+            data("(ls)\ncat > a <<'EOF'\nx\nEOF").map(|(_, n)| n),
+            Some(1)
+        );
+    }
+
+    /// Programs other than plain `cat`/`tee` read a heredoc as input they may run.
+    #[test]
+    fn wrapped_and_escaped_programs_stay() {
+        for cmd in [
+            "env sh <<'EOF'\nls\nEOF",
+            "env cat > a <<'EOF'\nx\nEOF",
+            "$'cat' > a <<'EOF'\nx\nEOF",
+            "$'\\x63at' > a <<'EOF'\nx\nEOF",
+            "tee $'a' <<'EOF'\nx\nEOF",
+        ] {
+            assert_eq!(data(cmd).map_or(0, |(_, n)| n), 0, "{cmd}");
+        }
+    }
+
+    /// #376 review (High): an escaped multi-byte character is kept whole, never sliced.
+    #[test]
+    fn escaped_multibyte_characters_are_kept_whole() {
+        assert_eq!(f("echo \\é").unwrap(), "echo 'é'");
+        assert_eq!(f("grep \"\\—\" f").unwrap(), "grep '\\—' f");
+        assert_eq!(f("cat a\\ é.txt").unwrap(), "cat 'a é.txt'");
+        assert!(without_data_heredocs("echo \\é && cat > a <<'EOF'\n\\é\nEOF").is_some());
+        assert!(plain_list("echo \\é").is_some());
     }
 
     #[test]

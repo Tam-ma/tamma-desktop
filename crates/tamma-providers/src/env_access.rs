@@ -109,7 +109,12 @@ pub(crate) fn command_of(req: &ApprovalRequest) -> Option<String> {
         parts.push(req.input.to_string());
     }
     let mut text = parts.join("\n");
-    text.truncate(MAX_TEXT.min(text.len()));
+    // Cut on a character boundary: `truncate` panics inside a multi-byte character.
+    let mut cut = MAX_TEXT.min(text.len());
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text.truncate(cut);
     Some(text)
 }
 

@@ -4655,13 +4655,14 @@ mod heredoc_data_353 {
             repo.primary(cmd),
             ("governance.change".to_owned(), Some(101))
         );
-        if let Some(state) = tamma_decide::env_floor::state_root().filter(|s| s.is_absolute()) {
-            let cmd = format!(
-                "cat > {} <<'EOF'\nx\nEOF",
-                state.join("environments.json").display()
-            );
-            assert!(Repo::policy(100).refused(Some(&repo.root), &bash(&cmd)));
-        }
+        let state = tamma_decide::env_floor::state_root()
+            .filter(|s| s.is_absolute())
+            .expect("tests run with a state root");
+        let cmd = format!(
+            "cat > {} <<'EOF'\nx\nEOF",
+            state.join("environments.json").display()
+        );
+        assert!(Repo::policy(100).refused(Some(&repo.root), &bash(&cmd)));
         // A body that spells out a Tamma governance command keeps 101 whatever the target.
         for cmd in [
             "cat > notes.txt <<'EOF'\ntamma dial 100\nEOF",
@@ -4705,6 +4706,104 @@ mod heredoc_data_353 {
         let expanded = "cat > src/b.js <<EOF\nconst s = 'a\\nb';\nEOF";
         assert!(!repo.runs(75, expanded));
         assert!(!repo.runs(75, r"cat src\a.js"));
+    }
+
+    /// The parts the matcher decided, by program.
+    fn part_programs(repo: &Repo, cmd: &str) -> Vec<String> {
+        Repo::policy(75)
+            .classify_decision("", "", Some(&repo.root), &bash(cmd))
+            .action
+            .parts
+            .into_iter()
+            .map(|p| p.command)
+            .collect()
+    }
+
+    /// #376 review (Critical): a quote or backslash in the delimiter word is part of the end
+    /// line. A command after the real end line is read and decided, never cut as body.
+    #[test]
+    fn a_command_after_a_quoted_delimiter_is_read() {
+        let repo = Repo::new();
+        for cmd in [
+            "cat > a.txt <<'EO\"F'\nEO\"F\nsh -c 'echo after-heredoc'\nEOF",
+            "cat > a.txt <<\"EO'F\"\nEO'F\nsh -c 'echo after-heredoc'\nEOF",
+            "cat > a.txt <<'EO\\F'\nEO\\F\nsh -c 'echo after-heredoc'\nEOF",
+            "cat > a.txt <<\\\\EOF\n\\EOF\nsh -c 'echo after-heredoc'\nEOF",
+            "cat > a.txt <<'EOF'; sh -c 'echo after-heredoc'\nx\nEOF",
+            "cat > a.txt <<'EOF'\nx\nEOF\nsh -c 'echo after-heredoc'",
+            "cat > a.txt <<-'EOF'\n\tx\n\tEOF\nsh -c 'echo after-heredoc'",
+        ] {
+            let programs = part_programs(&repo, cmd);
+            assert!(programs.iter().any(|p| p == "sh"), "{cmd}: {programs:?}");
+            for dial in [25, 75] {
+                assert!(!repo.runs(dial, cmd), "{cmd} at {dial}");
+            }
+        }
+        // A carriage return on the end line, or an end line indented with spaces for `<<-`:
+        // not read, so it fails closed.
+        for cmd in [
+            "cat > a.txt <<'EOF'\nx\nEOF\r\nsh -c 'echo after-heredoc'\nEOF",
+            "cat > a.txt <<-'EOF'\n  x\n  EOF\nsh -c 'echo after-heredoc'",
+        ] {
+            assert!(!repo.runs(100, cmd), "{cmd}");
+        }
+        // Tab-indented `<<-` data still runs like the same write through Edit.
+        assert!(repo.runs(75, "cat > src/c.js <<-'EOF'\n\tconst a = 1;\n\tEOF"));
+    }
+
+    /// #376 review (High): a heredoc inside a group, subshell, `if` or loop is code when the
+    /// compound command pipes it on, so it stays: governance reads its body, and it asks.
+    #[test]
+    fn heredocs_in_compound_commands_are_not_data() {
+        let repo = Repo::new();
+        for body in ["echo hi", "eval \"$x\""] {
+            for cmd in [
+                format!("(cat <<'EOF') | sh\n{body}\nEOF"),
+                format!("true && cat <<'EOF' | bash\n{body}\nEOF"),
+                format!("{{\ncat <<'EOF'\n{body}\nEOF\n}} | sh"),
+                format!("if true; then\ncat <<'EOF'\n{body}\nEOF\nfi | sh"),
+                format!("if true; then\ncat <<'EOF'\n{body}\nEOF\nfi | tee x.sh"),
+                format!("for f in a; do cat <<'EOF'\n{body}\nEOF\ndone | bash"),
+                format!("env sh <<'EOF'\n{body}\nEOF"),
+            ] {
+                assert!(!repo.runs(75, &cmd), "{cmd}");
+                if body.contains("eval") {
+                    assert!(is_governance_command(&cmd), "{cmd}");
+                }
+            }
+        }
+    }
+
+    /// #376 review (High): escaped multi-byte characters never panic a reader, with or
+    /// without the matcher's `catch_unwind`.
+    #[test]
+    fn escaped_multibyte_text_is_read_without_panicking() {
+        let repo = Repo::new();
+        for cmd in [
+            "echo \\é",
+            "grep \"\\—\" src/a.js",
+            "cat src/a\\ é.js",
+            "echo \\é && cat >> src/a.js <<'EOF'\n\\é\nEOF",
+            "printf '%s' \"\\é\" > src/é.txt 2>&1",
+        ] {
+            assert!(!is_governance_command(cmd), "{cmd}");
+            let _ = repo.runs(75, cmd);
+            let _ = repo.primary(cmd);
+            let _ = without_data_heredocs(cmd);
+        }
+        assert_eq!(
+            shell_part_argvs("cat \\é.txt"),
+            Some(vec![vec!["cat".to_owned(), "é.txt".to_owned()]])
+        );
+        assert_eq!(
+            shell_part_argvs("echo \"\\é\" > é.txt"),
+            Some(vec![vec!["echo".to_owned(), "\\é".to_owned()]])
+        );
+        // The floor's command text is cut on a character boundary.
+        let long = format!("a{}", "é".repeat(140_000));
+        let text = crate::env_access::command_of(&bash(&long)).unwrap();
+        assert!(text.len() <= 256 * 1024 && long.starts_with(&text));
+        let _ = repo.runs(75, &long);
     }
 
     /// #315's read check splits commands with #320's normalizer and keeps its own plain-text
