@@ -41,6 +41,10 @@ Anything else fails closed: no `Sandbox`, or a spawn error, and `sandbox_verifie
     is not covered. Its target is judged where it really is: a target under a deny rule is
     covered there, and a target outside the read roots is not mounted at all. This matches
     Seatbelt, which resolves paths before it checks them.
+  - **The trade-off.** Covering a link would cover its target: `.env -> /usr/bin/sh` in a
+    toolchain would hide the shell from every command. So a `.env*` link whose target has
+    an ordinary name, inside a mounted read root, stays readable through the link. Only
+    the link's name matches the rule, not the file. macOS behaves the same way.
 - **Probe step.** Before its checks, the probe applies Landlock (best effort; the mounts are
   the main wall) and seccomp.
 - **Terminals.** `/dev` is bwrap's own, with a fresh `devpts`, so the command can't reach the
@@ -62,7 +66,9 @@ This level is for machines without bwrap or without unprivileged user namespaces
 - **Seccomp, extra rules at this level.**
   - `socket()`, `connect()` and `bind()` are blocked. Without a network namespace, a Unix
     socket such as Docker's or D-Bus's would be a way out.
-  - `socketpair()` works only for stream and seqpacket pairs. Datagram pairs are refused.
+  - `socketpair()` works only for Unix stream and seqpacket pairs. Every other type is
+    refused, including `SOCK_RAW`, which a Unix socket quietly turns into a datagram
+    socket.
   - System V IPC and POSIX message queues (`mq_*`) are blocked.
 - **Terminals.** `/dev` is the host's, so only `null`, `zero`, `full`, `random` and
   `urandom` are open to the command. `/dev/tty`, `/dev/ptmx` and `/dev/pts` are not.
@@ -96,6 +102,7 @@ These calls fail with `EPERM`:
 - **Terminal:** the `TIOCSTI` and `TIOCLINUX` ioctls.
 - **Sockets at the full level:** any family other than Unix, IPv4, IPv6 and netlink. These
   four only reach the sandbox's own network namespace.
+- **Socket pairs:** any family other than Unix.
 
 There are three more filters and rules:
 
@@ -145,7 +152,11 @@ Two more steps protect the command from what the host hands it:
   (`GCONV_PATH`, `GLIBC_TUNABLES`, `LOCPATH` and the like) would load code into bwrap or the
   probe before anything is confined. The verifier renames them to
   `TAMMA_SANDBOX_DEFERRED_<name>`. The probe gives them their names back just before it
-  becomes the command. After that come #363's own checks, under the same limits. The probe must fail to
+  becomes the command.
+  - The verifier drops any `TAMMA_SANDBOX_DEFERRED_*` variable the caller set.
+  - The probe removes every prefixed variable and restores only loader variables. So the
+    prefix can't carry anything else past the policy's environment, such as `TMPDIR` or
+    `GIT_CONFIG_GLOBAL`. After that come #363's own checks, under the same limits. The probe must fail to
 read the canary in `<state>/sandbox/`, fail to write next to it, and fail to reach the
 verifier's loopback sentinel port. Only then does it write `ok <nonce>` and `exec` the
 command, which inherits everything.

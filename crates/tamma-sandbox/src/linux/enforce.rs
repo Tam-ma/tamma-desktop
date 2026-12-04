@@ -300,23 +300,37 @@ pub fn deny_filter(level: Level) -> Result<BpfProgram, EnforceError> {
         ],
     );
 
-    match level {
-        // No network namespace: no sockets at all (a Unix socket path like a Docker or
-        // D-Bus socket would be a way out), and no `connect` or `bind` on anything.
-        // `socketpair` stays allowed for streams only: a datagram pair could still
-        // `sendto` a Unix socket path (journald, syslog) on kernels before 6.12.
-        // No IPC namespace either: no System V IPC and no POSIX message queues, so the
-        // user's other shared memory, queues and semaphores are out of reach.
-        Level::Reduced => {
-            rules.insert(
-                libc::SYS_socketpair,
-                vec![rule(vec![cond(
+    // `socketpair` is for Unix pairs only (no other family makes pairs anyway).
+    let mut socketpair_rules = vec![rule(vec![cond(
+        0,
+        SeccompCmpArgLen::Dword,
+        SeccompCmpOp::Ne,
+        libc::AF_UNIX as u64,
+    )?])?];
+    if level == Level::Reduced {
+        // Stream and seqpacket pairs only: a datagram pair could still `sendto` a Unix
+        // socket path (journald, syslog) on kernels before 6.12, and Unix `SOCK_RAW`
+        // quietly becomes `SOCK_DGRAM`. So every other type value is refused (an allow-list:
+        // seccomp can only compare masked values for equality).
+        for t in 0..=SOCK_TYPE_MASK {
+            if t != libc::SOCK_STREAM as u64 && t != libc::SOCK_SEQPACKET as u64 {
+                socketpair_rules.push(rule(vec![cond(
                     1,
                     SeccompCmpArgLen::Dword,
                     SeccompCmpOp::MaskedEq(SOCK_TYPE_MASK),
-                    libc::SOCK_DGRAM as u64,
-                )?])?],
-            );
+                    t,
+                )?])?);
+            }
+        }
+    }
+    rules.insert(libc::SYS_socketpair, socketpair_rules);
+
+    match level {
+        // No network namespace: no sockets at all (a Unix socket path like a Docker or
+        // D-Bus socket would be a way out), and no `connect` or `bind` on anything.
+        // No IPC namespace either: no System V IPC and no POSIX message queues, so the
+        // user's other shared memory, queues and semaphores are out of reach.
+        Level::Reduced => {
             for nr in [
                 libc::SYS_socket,
                 libc::SYS_connect,

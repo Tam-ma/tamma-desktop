@@ -536,23 +536,70 @@ fn env_links_in_a_read_root_neither_leak_nor_break_the_spawn() {
 fn loader_variables_reach_only_the_command() {
     // `LD_SHOW_AUXV` makes every dynamically linked program print to stdout as it loads.
     // Had bwrap or the probe loaded with it, that would come before the report line and the
-    // spawn would fail; the command still gets it.
+    // spawn would fail; the command still gets it, under its own name only.
     let fx = Fx::new();
     let Some(sb) = full_sandbox(&fx) else { return };
     let mut cmd = sb
         .command(
             &fx.policy(),
             Path::new("/bin/sh"),
-            ["-c", "echo \"[$LD_SHOW_AUXV]\""],
+            ["-c", "env; echo \"[$LD_SHOW_AUXV]\""],
         )
         .unwrap();
     cmd.current_dir(&fx.run)
         .env("LD_SHOW_AUXV", "1")
         .stderr(Stdio::piped());
     let out = cmd.spawn().expect("spawn").wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let text = stdout(&out);
     assert!(text.contains("AT_"), "the command didn't get it: {text}");
+    assert!(text.contains("\nLD_SHOW_AUXV=1\n"), "{text}");
     assert!(text.ends_with("[1]\n"), "{text}");
+    assert!(!text.contains("TAMMA_SANDBOX_DEFERRED_"), "{text}");
+}
+
+#[test]
+fn the_deferred_prefix_cannot_override_the_policy_environment() {
+    let fx = Fx::new();
+    let Some(sb) = full_sandbox(&fx) else { return };
+    let policy = fx.policy();
+    let want = |name: &str| {
+        policy
+            .env()
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+            .unwrap()
+    };
+    let mut cmd = sb
+        .command(
+            &policy,
+            Path::new("/bin/sh"),
+            ["-c", "echo \"$TMPDIR|$GIT_CONFIG_GLOBAL\"; env"],
+        )
+        .unwrap();
+    cmd.current_dir(&fx.run)
+        .env("TAMMA_SANDBOX_DEFERRED_TMPDIR", "/smuggled")
+        .env("TAMMA_SANDBOX_DEFERRED_GIT_CONFIG_GLOBAL", "/smuggled")
+        .env("TAMMA_SANDBOX_DEFERRED_", "/smuggled")
+        .stderr(Stdio::piped());
+    let out = cmd.spawn().expect("spawn").wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    let first = text.lines().next().unwrap();
+    assert_eq!(
+        first,
+        format!("{}|{}", want("TMPDIR"), want("GIT_CONFIG_GLOBAL"))
+    );
+    assert!(!text.contains("smuggled"), "{text}");
     assert!(!text.contains("TAMMA_SANDBOX_DEFERRED_"), "{text}");
 }
 
@@ -578,12 +625,16 @@ fn the_reduced_level_has_no_terminals_or_datagram_pairs() {
         concat!(
             "for d in /dev/tty /dev/ptmx; do (: < $d) 2>/dev/null && echo open $d; done; ",
             "python3 -c 'import socket as s\n",
-            "for t in (1, 2, 5):\n",
-            "    try: s.socketpair(s.AF_UNIX, t); print(\"pair\", t)\n",
-            "    except OSError: print(\"no\", t)'",
+            "f = s.SOCK_NONBLOCK | s.SOCK_CLOEXEC\n",
+            "for t in (1, 2, 3, 4, 5, 10, 2 | f, 3 | f, 1 | f, 5 | f):\n",
+            "    try: s.socketpair(s.AF_UNIX, t); print(\"pair\", t & 15)\n",
+            "    except OSError: print(\"no\", t & 15)'",
         ),
     ));
-    assert_eq!(out, "pair 1\nno 2\npair 5\n");
+    assert_eq!(
+        out,
+        "pair 1\nno 2\nno 3\nno 4\npair 5\nno 10\nno 2\nno 3\npair 1\npair 5\n"
+    );
 }
 
 #[test]

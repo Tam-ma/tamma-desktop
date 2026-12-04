@@ -59,18 +59,30 @@ pub fn is_loader_env(name: &OsStr) -> bool {
     b.starts_with(b"LD_") || LOADER_ENV.iter().any(|n| n.as_bytes() == b)
 }
 
-/// The command's environment changes: every deferred variable gets its name back, and no
-/// loader variable passes under its own name (only the caller's, via the prefix).
+/// The command's environment changes: every deferred variable is removed, and the loader
+/// variables among them get their names back. Nothing else can travel this way, so the
+/// prefix can't be used to override the policy's environment.
 fn restore_deferred_env(cmd: &mut std::process::Command) {
     for (key, value) in std::env::vars_os() {
-        let bytes = key.as_encoded_bytes();
-        if let Some(name) = bytes.strip_prefix(DEFERRED_ENV_PREFIX.as_bytes()) {
-            cmd.env_remove(&key);
-            if let Ok(name) = std::str::from_utf8(name) {
+        if let Some((key, name)) = deferred_name(&key) {
+            cmd.env_remove(key);
+            if let Some(name) = name {
                 cmd.env(name, value);
             }
         }
     }
+}
+
+/// For a deferred variable's key: the key, and the loader variable it stands for (`None`
+/// when the rest is empty, not UTF-8 or not a loader variable).
+fn deferred_name(key: &OsStr) -> Option<(&OsStr, Option<&str>)> {
+    let rest = key
+        .as_encoded_bytes()
+        .strip_prefix(DEFERRED_ENV_PREFIX.as_bytes())?;
+    let name = std::str::from_utf8(rest)
+        .ok()
+        .filter(|n| !n.is_empty() && is_loader_env(OsStr::new(n)));
+    Some((key, name))
 }
 
 /// One limit the probe checks from inside. Closed codes.
@@ -372,6 +384,26 @@ mod tests {
 
     fn test_nonce() -> String {
         crate::sandbox::nonce().unwrap()
+    }
+
+    #[test]
+    fn only_loader_variables_come_back_from_the_prefix() {
+        fn back(k: &str) -> Option<Option<&str>> {
+            deferred_name(OsStr::new(k)).map(|(_, n)| n)
+        }
+        assert_eq!(
+            back("TAMMA_SANDBOX_DEFERRED_LD_PRELOAD"),
+            Some(Some("LD_PRELOAD"))
+        );
+        for smuggled in [
+            "TAMMA_SANDBOX_DEFERRED_",
+            "TAMMA_SANDBOX_DEFERRED_TMPDIR",
+            "TAMMA_SANDBOX_DEFERRED_GIT_CONFIG_GLOBAL",
+            "TAMMA_SANDBOX_DEFERRED_NO_PROXY",
+        ] {
+            assert_eq!(back(smuggled), Some(None), "{smuggled}");
+        }
+        assert_eq!(back("LD_PRELOAD"), None);
     }
 
     #[test]

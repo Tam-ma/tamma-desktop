@@ -244,6 +244,19 @@ impl SandboxedCommand {
         for (k, v) in &self.policy_env {
             self.command.env(k, v);
         }
+        // Only the verifier puts variables under the deferred prefix.
+        let smuggled: Vec<OsString> = self
+            .command
+            .get_envs()
+            .map(|(k, _)| k.to_owned())
+            .filter(|k| {
+                k.as_encoded_bytes()
+                    .starts_with(probe::DEFERRED_ENV_PREFIX.as_bytes())
+            })
+            .collect();
+        for k in smuggled {
+            self.command.env_remove(k);
+        }
         // Loader variables would load code into the sandbox tool or the probe before
         // anything is confined. They travel under a prefix; the probe restores them right
         // before it becomes the command.
