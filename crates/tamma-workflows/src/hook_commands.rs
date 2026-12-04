@@ -767,6 +767,7 @@ fn plain_script(text: &str) -> bool {
 fn yaml_has_refs(text: &str) -> bool {
     // The indentation of the line a block scalar (`|`, `>`) started on.
     let mut block: Option<usize> = None;
+    let mut quote = None;
     for raw in text.lines() {
         let line = raw.trim_start_matches([' ', '\t']);
         let indent = raw.len() - line.len();
@@ -776,7 +777,7 @@ fn yaml_has_refs(text: &str) -> bool {
             }
             block = None;
         }
-        let (has_ref, block_header) = yaml_line(line);
+        let (has_ref, block_header) = yaml_line(line, &mut quote);
         if has_ref {
             return true;
         }
@@ -784,26 +785,25 @@ fn yaml_has_refs(text: &str) -> bool {
             block = Some(indent);
         }
     }
-    false
+    quote.is_some()
 }
 
-/// Scan a line for a node reference or a block scalar header outside quotes and comments.
-fn yaml_line(line: &str) -> (bool, bool) {
+/// Scan a line for a node reference or a block scalar header, carrying quote state across lines.
+fn yaml_line(line: &str, quote: &mut Option<u8>) -> (bool, bool) {
     let b = line.as_bytes();
     let space = |i: usize| b.get(i).is_none_or(|c| *c == b' ' || *c == b'\t');
     let mut i = 0;
-    let mut start = true;
-    let mut quote: Option<u8> = None;
+    let mut start = quote.is_none();
     while i < b.len() {
         let c = b[i];
-        if let Some(q) = quote {
+        if let Some(q) = *quote {
             if q == b'"' && c == b'\\' {
                 i += 1;
             } else if c == q {
                 if q == b'\'' && b.get(i + 1) == Some(&b'\'') {
                     i += 1;
                 } else {
-                    quote = None;
+                    *quote = None;
                 }
             }
             i += 1;
@@ -835,7 +835,7 @@ fn yaml_line(line: &str) -> (bool, bool) {
                     continue;
                 }
                 b'"' | b'\'' => {
-                    quote = Some(c);
+                    *quote = Some(c);
                     start = false;
                 }
                 _ => start = false,
@@ -845,7 +845,12 @@ fn yaml_line(line: &str) -> (bool, bool) {
         }
         match c {
             b'#' if space(i.wrapping_sub(1)) => break,
-            b':' if space(i + 1) => start = true,
+            b':' if space(i + 1)
+                || matches!(b.get(i + 1), Some(b'&' | b'*'))
+                || matches!(b.get(i.wrapping_sub(1)), Some(b'"' | b'\'' | b']' | b'}')) =>
+            {
+                start = true;
+            }
             b',' | b'[' | b'{' => start = true,
             _ => {}
         }
@@ -2993,6 +2998,8 @@ mod tests {
             "- &a x\n- *a\n",
             "k: !!str &a x\n",
             "k: [1, *a]\n",
+            "[\"first line\n  \", &a item, *a]\n",
+            "{\"a\":&a item, \"b\":*a}\n",
             "settings: # |\n  value: &anchor []\n  copy: *anchor\n",
             "settings:\n  # >\n  value: &anchor []\n  copy: *anchor\n",
             "settings:\n  - run: |\n      echo ok\n    value: &anchor []\n    copy: *anchor\n",
