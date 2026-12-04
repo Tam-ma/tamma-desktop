@@ -66,6 +66,7 @@ export const en = {
   "tool.install.cmd.xcodeTools": "Apple Command Line Tools",
   "tool.install.cmd.homebrew": "Homebrew",
   "tool.install.cmd.winget": "WinGet",
+  "tool.install.cmd.corepack": "Corepack",
   "tool.install.cmd.npm": "npm",
   "tool.install.cmd.debianUbuntu": "Debian / Ubuntu",
   "tool.install.cmd.fedora": "Fedora",

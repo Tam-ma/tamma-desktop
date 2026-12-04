@@ -137,12 +137,7 @@ fn allowed_path(path: PathBuf, excluded: &[PathBuf]) -> Option<PathBuf> {
         return None;
     }
     let real = std::fs::canonicalize(&path).ok()?;
-    if !tamma_core::tool_path::is_local_absolute(&real)
-        || is_excluded(&real, excluded)
-        || !real
-            .parent()
-            .is_some_and(|d| tamma_core::tool_path::usable_entry(d, excluded))
-    {
+    if !tamma_core::tool_path::is_local_absolute(&real) || is_excluded(&real, excluded) {
         return None;
     }
     Some(path)
@@ -632,6 +627,50 @@ mod tests {
         assert_eq!(
             resolve_system_tool_in_env("node", &env, &excluded, false, false),
             Some(valid)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allows_global_npm_symlink_into_lib_node_modules() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir =
+            tempfile::tempdir_in(tamma_core::tool_path::neutral_temp_root().unwrap()).unwrap();
+        let bin = dir.path().join("bin");
+        let npm_cli_dir = dir
+            .path()
+            .join("lib")
+            .join("node_modules")
+            .join("npm")
+            .join("bin");
+        for d in [&bin, &npm_cli_dir] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let target = npm_cli_dir.join("npm-cli.js");
+        std::fs::write(&target, "#!/usr/bin/env node\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let link = bin.join("npm");
+        symlink("../lib/node_modules/npm/bin/npm-cli.js", &link).unwrap();
+
+        let env = vec![
+            ("PATH".into(), bin.display().to_string()),
+            ("HOME".into(), dir.path().display().to_string()),
+        ];
+        let excluded = vec![
+            PathBuf::from("/usr"),
+            PathBuf::from("/bin"),
+            PathBuf::from("/opt"),
+            PathBuf::from("/sbin"),
+            PathBuf::from("/nix"),
+            dir.path().join(".tamma"),
+        ];
+        assert_eq!(
+            resolve_system_tool_in_env("npm", &env, &excluded, false, false),
+            Some(link)
         );
     }
 }

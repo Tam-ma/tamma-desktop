@@ -7,7 +7,7 @@
  * - Node/npm checks in the provider wizard (AddProviderInstanceDialog) and run completion (RunCompletionCard)
  * - Arabic localization and the invariant that nothing auto-runs.
  */
-import { cleanup, render, screen, waitFor, within } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ar } from "../../i18n/catalog.ar";
@@ -387,11 +387,49 @@ describe("non-provider missing-tool install surfaces", () => {
     expect(writeText).toHaveBeenCalledWith("brew install git");
     await waitFor(() => expect(status).toHaveTextContent("Copied brew install git to clipboard."));
 
+    // Clicking the same command again clears and re-writes the live region so screen readers re-announce.
+    const seenTexts: string[] = [];
+    const observer = new MutationObserver(() => {
+      seenTexts.push(status.textContent ?? "");
+    });
+    observer.observe(status, { childList: true, characterData: true, subtree: true });
+    await userEvent.click(brewBtn);
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(seenTexts).toContain(""));
+    await waitFor(() => expect(seenTexts.at(-1)).toBe("Copied brew install git to clipboard."));
+    observer.disconnect();
+
     writeText.mockRejectedValueOnce(new Error("denied"));
     await userEvent.click(xcodeBtn);
     await waitFor(() =>
       expect(status).toHaveTextContent("Couldn't copy xcode-select --install. Select the command above to copy it manually."),
     );
+  });
+
+  it("clears the live-region status when the copy feedback timer resets", async () => {
+    vi.useFakeTimers();
+    try {
+      const writeText = vi.fn<(text: string) => Promise<void>>(async () => {});
+      Object.defineProperty(navigator, "clipboard", {
+        value: { writeText },
+        configurable: true,
+      });
+
+      render(ToolInstallHelp, { props: { tool: "git", os: "macos" } });
+      const brewBtn = screen.getByRole("button", {
+        name: "Copy Git install command: brew install git",
+      });
+      const status = screen.getByTestId("tool-install-copy-status-git");
+
+      await fireEvent.click(brewBtn);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(status).toHaveTextContent("Copied brew install git to clipboard.");
+
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(status.textContent?.trim()).toBe("");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("renders Arabic labels while keeping install commands LTR", () => {

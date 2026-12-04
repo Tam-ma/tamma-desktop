@@ -202,20 +202,23 @@ export const SYSTEM_TOOL_INSTALLS: Readonly<Record<SystemToolId, SystemToolInsta
       macos: {
         docsUrl: "https://yarnpkg.com/getting-started/install",
         commands: [
-          { command: "brew install yarn", labelKey: "tool.install.cmd.homebrew" },
-          { command: "npm install -g yarn", labelKey: "tool.install.cmd.npm" },
+          { command: "npm install -g corepack && corepack enable", labelKey: "tool.install.cmd.corepack" },
         ],
       },
       windows: {
         docsUrl: "https://yarnpkg.com/getting-started/install",
         commands: [
-          { command: "npm install -g yarn", labelKey: "tool.install.cmd.npm" },
+          { command: "npm install -g corepack && corepack enable", labelKey: "tool.install.cmd.corepack" },
         ],
       },
       linux: {
         docsUrl: "https://yarnpkg.com/getting-started/install",
         commands: [
-          { command: "npm install -g yarn", labelKey: "tool.install.cmd.npm", textOnly: true },
+          {
+            command: "npm install -g corepack && corepack enable",
+            labelKey: "tool.install.cmd.corepack",
+            textOnly: true,
+          },
         ],
       },
     },

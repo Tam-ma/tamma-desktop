@@ -7,6 +7,7 @@
   Never runs an install command on its own.
 -->
 <script lang="ts">
+  import { tick } from "svelte";
   import { i18n } from "../../i18n/i18n.svelte";
   import { copyText } from "../../shell/handoff";
   import { openExternal } from "../../shell/open-external";
@@ -51,6 +52,14 @@
   let copyStatus = $state<string | null>(null);
   let copyFailed = $state(false);
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  let copySeq = 0;
+
+  $effect(() => () => {
+    if (copyTimer !== null) {
+      clearTimeout(copyTimer);
+      copyTimer = null;
+    }
+  });
 
   async function openDocs(): Promise<void> {
     if (!info) return;
@@ -63,11 +72,16 @@
   }
 
   async function copyCommand(command: string): Promise<void> {
+    const seq = ++copySeq;
     if (copyTimer !== null) {
       clearTimeout(copyTimer);
       copyTimer = null;
     }
+    copyStatus = null;
+    copyFailed = false;
+    await tick();
     const ok = await copyText(command);
+    if (seq !== copySeq) return;
     if (!ok) {
       copiedCommand = null;
       copyFailed = true;
@@ -78,7 +92,10 @@
     copyFailed = false;
     copyStatus = i18n.t("tool.install.copiedStatus", { command });
     copyTimer = setTimeout(() => {
-      if (copiedCommand === command) copiedCommand = null;
+      if (seq === copySeq && copiedCommand === command) {
+        copiedCommand = null;
+        copyStatus = null;
+      }
       copyTimer = null;
     }, 1500);
   }

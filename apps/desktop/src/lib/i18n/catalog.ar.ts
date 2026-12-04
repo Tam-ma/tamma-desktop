@@ -67,6 +67,7 @@ export const ar: Record<MessageKey, string> = {
   "tool.install.cmd.xcodeTools": "أدوات سطر الأوامر من Apple",
   "tool.install.cmd.homebrew": "عبر Homebrew",
   "tool.install.cmd.winget": "عبر WinGet",
+  "tool.install.cmd.corepack": "عبر Corepack",
   "tool.install.cmd.npm": "عبر npm",
   "tool.install.cmd.debianUbuntu": "ديبيان / أوبونتو",
   "tool.install.cmd.fedora": "فيدورا",
