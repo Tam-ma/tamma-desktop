@@ -4864,12 +4864,16 @@ mod review_pr320_round4 {
         )
         .unwrap();
         std::fs::write(repo.root.join("script.js"), "console.log(1);\n").unwrap();
+        let base_oid = super::tests::git_commit_clean(&repo.root);
         let outside_dir = tempfile::tempdir().unwrap();
         let outside_file = tamma_core::paths::canonicalize(outside_dir.path())
             .unwrap()
             .join("notes.txt");
         std::fs::write(&outside_file, "outside\n").unwrap();
-        let pin = ProjectChecks::live(&repo.root, true).unwrap();
+        let mut pin = ProjectChecks::live(&repo.root, true).unwrap();
+        pin.ignored_baseline =
+            crate::project_checks::capture_clean_ignored_baseline(&repo.root, &base_oid);
+        pin.base_oid = Some(base_oid);
 
         let in_file = repo.root.join("src/a.rs");
         let samples: &[(&str, ApprovalRequest)] = &[
