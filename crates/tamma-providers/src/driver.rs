@@ -59,6 +59,9 @@ impl ErrorKind {
 pub enum ReasonCode {
     /// A separate Antigravity account whose own sign-in could not be confirmed before a prompt.
     AgySignInUnconfirmed,
+    /// On Windows, a message with a line break can't go through the tool's `.cmd` file
+    /// ([`crate::detect::MULTILINE_THROUGH_BATCH`]).
+    MultilineThroughBatchShim,
     /// A code from a newer build.
     #[serde(other)]
     Other,
@@ -68,6 +71,7 @@ impl ReasonCode {
     pub fn as_str(self) -> &'static str {
         match self {
             ReasonCode::AgySignInUnconfirmed => "agy_sign_in_unconfirmed",
+            ReasonCode::MultilineThroughBatchShim => "multiline_through_batch_shim",
             ReasonCode::Other => "other",
         }
     }
@@ -1274,6 +1278,9 @@ pub struct TurnExecutionContext {
     pub approval_timeout: Duration,
     /// The turn's time waiting for a person, which its time limit leaves out (capped).
     person_wait: Arc<PersonWaitClock>,
+    /// Effective `XDG_CONFIG_HOME` passed to the child process via `LaunchEnv` (so approval
+    /// checks inspect `$XDG_CONFIG_HOME/.curlrc` and `$XDG_CONFIG_HOME/wgetrc`).
+    xdg_config_home: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl Debug for TurnExecutionContext {
@@ -1348,6 +1355,19 @@ impl TurnExecutionContext {
             durable_steer: None,
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
             person_wait: Arc::default(),
+            xdg_config_home: Arc::default(),
+        }
+    }
+
+    pub fn with_xdg_config_home_slot(mut self, slot: Arc<Mutex<Option<PathBuf>>>) -> Self {
+        self.xdg_config_home = slot;
+        self
+    }
+
+    /// Records the child's effective `XDG_CONFIG_HOME` from `LaunchEnv` before running a turn.
+    pub fn record_xdg_config_home(&self, value: Option<&str>) {
+        if let Ok(mut guard) = self.xdg_config_home.lock() {
+            *guard = value.filter(|v| !v.is_empty()).map(PathBuf::from);
         }
     }
 

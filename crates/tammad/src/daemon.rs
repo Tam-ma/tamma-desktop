@@ -553,7 +553,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     )
     .await;
     if let (Some(ws), Some(threads)) = (&server_state.workspace, &server_state.threads) {
-        install_worktree_setup(ws, threads, &store);
+        install_worktree_setup(ws, threads, server_state.workflows.as_ref(), &store);
     }
     let consent = match (&server_state.decisions, &server_state.threads) {
         (Some(service), Some(catalog)) => {
@@ -726,10 +726,12 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         )));
     }
     server_state.health = Arc::new(crate::telemetry::HealthEngine::new(config.health.clone()));
+    // Project folders in the spelling config keys, git and tools use: on Windows a plain drive
+    // path, not `\\?\C:\…` (dunce; `std::fs::canonicalize` everywhere else).
     server_state.workspace_roots = config
         .workspace_roots
         .iter()
-        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .filter_map(|p| tamma_core::paths::canonicalize(p).ok())
         .collect();
     let state = Arc::new(server_state);
     if let Some(host) = &state.saqr {
@@ -783,13 +785,29 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     })
 }
 
-/// Runs each project's `project.setup` once in every new managed worktree. The event carries
-/// the result only: no command text, paths or output (those stay in the local setup log).
+/// Runs dependency provisioning and each project's `project.setup` once in every new managed
+/// worktree. The event carries closed codes and counts only: no command text, paths, package
+/// names or output (those stay in the local setup log).
 fn install_worktree_setup(
     ws: &Arc<tamma_git::Workspace>,
     threads: &Arc<tamma_threads::Threads>,
+    workflows: Option<&Arc<tamma_workflows::Workflows>>,
     store: &Store,
 ) {
+    let policy_allows = workflows.map(|wf| {
+        let wf = Arc::downgrade(wf);
+        Arc::new(move |action_id: &str| {
+            wf.upgrade()
+                .is_some_and(|w| w.action_auto_allowed(action_id))
+        }) as Arc<dyn Fn(&str) -> bool + Send + Sync>
+    });
+    ws.set_deps_hooks(tamma_git::DepsHooks {
+        policy_allows,
+        // Keep `sandbox_write_confined = false` until every workflow/test runner executes inside
+        // a verified OS write sandbox preventing writes through symlinks into the original checkout.
+        sandbox_write_confined: false,
+        ..tamma_git::DepsHooks::default()
+    });
     let threads = Arc::downgrade(threads);
     let store = store.clone();
     ws.set_setup_hooks(
@@ -798,10 +816,33 @@ fn install_worktree_setup(
             None => tamma_git::SetupPlan::Skip,
         }),
         Arc::new(move |rec, status| {
+            let deps = rec
+                .deps
+                .as_ref()
+                .map(tamma_git::DepsRecord::event_summary)
+                .unwrap_or_else(|| {
+                    tamma_git::DepsRecord::not_needed(tamma_git::Ecosystem::None).event_summary()
+                });
+            let mut payload = serde_json::json!({
+                "worktree_id": rec.worktree_id,
+                "status": status,
+                "deps": deps.deps,
+                "ecosystem": deps.ecosystem,
+                "outcome": deps.outcome,
+            });
+            if let Some(action_id) = deps.action_id {
+                payload["action_id"] = serde_json::json!(action_id);
+            }
+            if let Some(action_level) = deps.action_level {
+                payload["action_level"] = serde_json::json!(action_level);
+            }
+            if deps.script_packages > 0 {
+                payload["script_packages"] = serde_json::json!(deps.script_packages);
+            }
             crate::ipc::record_event(
                 &store,
                 "WORKTREE.SETUP.RESULT",
-                serde_json::json!({"worktree_id": rec.worktree_id, "status": status}),
+                payload,
                 &[
                     ("repoId", rec.repo_id.as_str()),
                     ("workflowId", rec.workflow_id.as_str()),
@@ -1246,7 +1287,7 @@ async fn open_brain(
         config
             .workspace_roots
             .iter()
-            .find_map(|p| std::fs::canonicalize(p).ok()),
+            .find_map(|p| tamma_core::paths::canonicalize(p).ok()),
         state
             .workflows
             .as_ref()
@@ -1262,6 +1303,17 @@ async fn open_brain(
         .await
     {
         Ok(Ok(svc)) => {
+            // The sign-in service's refresh token lives in the OS keychain; a test binary keeps
+            // it in memory.
+            let vault: Arc<dyn tamma_brain_client::IssuerVault> =
+                if tamma_core::os_keychain::is_test_harness() {
+                    Arc::new(tamma_brain_client::MemoryVault::default())
+                } else {
+                    Arc::new(crate::sign_in_keychain::SignInKeychain::for_state_root(
+                        config.state_root.path(),
+                    ))
+                };
+            svc.set_issuer_vault(vault);
             let workflows = state
                 .workflows
                 .as_ref()
@@ -1271,7 +1323,7 @@ async fn open_brain(
             let workspace_root = config
                 .workspace_roots
                 .iter()
-                .find_map(|p| std::fs::canonicalize(p).ok());
+                .find_map(|p| tamma_core::paths::canonicalize(p).ok());
             let projects = state.threads.as_ref().map(Arc::downgrade);
             let engines = workflows.clone();
             let svc = svc.with_engine_observer(Arc::new(move |used| {
@@ -1299,7 +1351,7 @@ async fn open_brain(
                                 let projects = projects.as_ref()?.upgrade()?;
                                 projects.sole_project_path().ok()?.map(PathBuf::from)
                             })
-                            .and_then(|p| std::fs::canonicalize(p).ok());
+                            .and_then(|p| tamma_core::paths::canonicalize(p).ok());
                         if let Err(e) =
                             workflows.standalone_completion(id, status, folder.as_deref())
                         {

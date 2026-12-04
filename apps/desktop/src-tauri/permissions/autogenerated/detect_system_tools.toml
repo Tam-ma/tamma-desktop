@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-detect-system-tools"
+description = "Enables the detect_system_tools command without any pre-configured scope."
+commands.allow = ["detect_system_tools"]
+
+[[permission]]
+identifier = "deny-detect-system-tools"
+description = "Denies the detect_system_tools command without any pre-configured scope."
+commands.deny = ["detect_system_tools"]

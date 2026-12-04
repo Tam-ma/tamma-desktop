@@ -55,6 +55,7 @@ impl CommandRunner for TextRunner {
             exit_code: Some(code),
             timed_out: false,
             output_tail: text,
+            full_output: None,
         }
     }
 }
@@ -335,7 +336,11 @@ fn coding_runs_test_first_and_trusts_the_runner_not_the_model() {
             call.prompt
         );
     }
-    assert!(!f.agent.calls()[0].prompt.contains("run folder"));
+    // Design asks for notes in `document`, not written to `design.md` in the run folder.
+    assert!(!f.agent.calls()[0].prompt.contains("design.md"));
+    assert!(!f.agent.calls()[0]
+        .prompt
+        .contains("Keep the notes in the run folder"));
     assert!(red.approval_policy.worktree_edits);
     assert!(!f.agent.calls()[0].approval_policy.worktree_edits);
     // The work run moved past implement with the run's change.
@@ -890,6 +895,7 @@ fn requirements_that_mark_the_cause_unknown_start_a_debug_run() {
     cfg.ports.requirements = Arc::new(Model);
     cfg.requirements.gate_work = true;
     let wf = Workflows::open(cfg, Arc::new(|_| Ok(()))).unwrap();
+    wf.confirm_caller_test_commands_for_tests();
     f.h.seed_finished_tutorial();
     wf.governance_dial_set(json!({"value": 90}), "local:test")
         .unwrap();
@@ -2173,4 +2179,431 @@ fn a_step_stopped_after_its_work_run_ended_is_not_run_again() {
     assert_eq!(driver.join().unwrap().unwrap(), "cancelled");
     assert_eq!(design_prompts(&f.agent).len(), 1);
     assert_eq!(get(&wf, &id)["status"], "cancelled");
+}
+
+// ---------------------------------------------------------------------------------------
+// What a work run waits on while its coding run works: the coding run, not the person.
+
+fn wait_view(wf: &Workflows, work: &str) -> Value {
+    let s = wf.workflow_status(json!({"workflow_id": work})).unwrap();
+    let listed = wf.workflow_list(json!({})).unwrap()["workflows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workflow_id"] == work)
+        .cloned()
+        .unwrap();
+    // `workflow.list` (and so the `tamma_workflow_status` tool) says the same.
+    assert_eq!(listed["waiting_on"], s["waiting_on"]);
+    assert_eq!(listed["coding"], s["coding"]);
+    json!({"status": s["status"], "waiting_on": s["waiting_on"], "coding": s["coding"], "pending_tasks": s["pending_tasks"]})
+}
+
+#[test]
+fn a_work_run_busy_coding_says_so_and_a_pending_approval_says_it_waits_on_the_person() {
+    let f = fx();
+    let wf = Arc::new(f.open());
+    // Coding runs are driven in the background, as in the daemon.
+    wf.set_kicker(Arc::new(|_: String| {}));
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    f.agent.hold(coding::RED);
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let run = run_of(&wf, "coding");
+    let run_id = run["run_id"].as_str().unwrap().to_owned();
+
+    // The work run's status stays `waiting` (its gate is the coding run), and says what on.
+    let v = wait_view(&wf, &work);
+    assert_eq!(v["status"], "waiting");
+    assert_eq!(v["waiting_on"], "coding");
+    assert_eq!(v["pending_tasks"], json!([]));
+    let waiting = f.h.events_of("WORKFLOW.RUN.WAITING");
+    let event = waiting.last().unwrap();
+    assert_eq!(event["gate"], "devrun");
+    assert_eq!(event["waiting_on"], "coding");
+    assert_eq!(event["coding"]["kind"], "coding");
+    assert!(event["coding"]["step"].is_string());
+
+    let driver = {
+        let (wf, id) = (wf.clone(), run_id.clone());
+        std::thread::spawn(move || wf.devrun_drive(&id))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !f.agent.holding() {
+        assert!(std::time::Instant::now() < deadline, "red never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Busy on red: running, nothing asked of the person.
+    let v = wait_view(&wf, &work);
+    assert_eq!(v["waiting_on"], "coding");
+    assert_eq!(v["coding"]["run_id"], run_id.as_str());
+    assert_eq!(v["coding"]["kind"], "coding");
+    assert_eq!(v["coding"]["step"], coding::RED);
+    assert_eq!(v["coding"]["running"], true);
+    assert_eq!(v["coding"]["waiting_for_person"], false);
+    assert_eq!(v["coding"]["pending_approvals"], 0);
+
+    // The red turn asks a person to approve a tool call: now the run waits on the person.
+    f.agent.set_pending_approvals(1);
+    let v = wait_view(&wf, &work);
+    assert_eq!(v["status"], "waiting");
+    assert_eq!(v["waiting_on"], "person");
+    assert_eq!(v["coding"]["step"], coding::RED);
+    assert_eq!(v["coding"]["running"], false);
+    assert_eq!(v["coding"]["pending_approvals"], 1);
+
+    // Answered: coding again; then the run finishes and nothing is reported for it.
+    f.agent.set_pending_approvals(0);
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "coding");
+    f.agent.release();
+    assert_eq!(driver.join().unwrap().unwrap(), "completed");
+    let v = wait_view(&wf, &work);
+    assert_eq!(v["coding"], Value::Null);
+    assert_eq!(v["waiting_on"], Value::Null);
+    // The work run goes on from its coding run, and says so.
+    wf.drive(&work).unwrap();
+    assert!(f
+        .h
+        .events_of("WORKFLOW.RUN.RESUMED")
+        .iter()
+        .any(|e| e["resumed_by"] == "devrun"));
+    assert_past_implement(&wf, &work);
+    // The events and the status carry ids, steps and counts only.
+    assert_no_leaks(&f.h, &[SECRET_TASK]);
+}
+
+#[test]
+fn a_coding_run_stopped_on_a_failed_call_is_reported_stalled_not_coding() {
+    let f = fx();
+    let wf = Arc::new(f.open());
+    // Nothing drives the coding run in the background here.
+    wf.set_kicker(Arc::new(|_: String| {}));
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let run_id = run_of(&wf, "coding")["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "coding");
+    // A call failed (a backend that went away): the run stays active with its error.
+    let conn =
+        rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let secret = "backend at /srv/private failed";
+    conn.execute(
+        "UPDATE dev_runs SET last_error = ?2 WHERE run_id = ?1",
+        [&run_id, secret],
+    )
+    .unwrap();
+    let v = wait_view(&wf, &work);
+    assert_eq!(v["waiting_on"], "stalled");
+    assert_eq!(v["coding"]["running"], false);
+    assert_eq!(v["coding"]["stalled"], true);
+    assert_eq!(v["coding"]["stalled_reason"], "call_failed");
+    // The error's text stays in the store.
+    let full = wf.workflow_status(json!({"workflow_id": work})).unwrap();
+    assert!(!full.to_string().contains("/srv/private"));
+    // Cleared by the next call that goes through: coding again.
+    conn.execute(
+        "UPDATE dev_runs SET last_error = NULL WHERE run_id = ?1",
+        [&run_id],
+    )
+    .unwrap();
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "coding");
+}
+
+#[test]
+fn resuming_a_work_run_starts_its_stalled_coding_run_again() {
+    let f = fx();
+    let wf = Arc::new(f.open());
+    let kicked = Arc::new(Mutex::new(Vec::<String>::new()));
+    {
+        let kicked = kicked.clone();
+        wf.set_kicker(Arc::new(move |id: String| kicked.lock().unwrap().push(id)));
+    }
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let run_id = run_of(&wf, "coding")["run_id"].as_str().unwrap().to_owned();
+    // A run that is not stalled is left to its driver.
+    kicked.lock().unwrap().clear();
+    wf.workflow_resume(json!({"workflow_id": work}), "local:test")
+        .unwrap();
+    assert!(!kicked.lock().unwrap().contains(&run_id));
+    // A call failed and nothing drives the run any more: resume starts it again.
+    let conn =
+        rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    conn.execute(
+        "UPDATE dev_runs SET last_error = 'call failed' WHERE run_id = ?1",
+        [&run_id],
+    )
+    .unwrap();
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "stalled");
+    wf.workflow_resume(json!({"workflow_id": work}), "local:test")
+        .unwrap();
+    assert!(kicked.lock().unwrap().contains(&run_id));
+}
+
+#[test]
+fn a_failed_call_is_said_once_as_stalled_and_the_next_call_that_goes_through_steps_it_on() {
+    let f = fx();
+    let wf = f.open();
+    f.agent.fail(
+        Kind::Coding,
+        coding::DESIGN,
+        tamma_workflows::ports::PortError::retryable("no account at /srv/private is free"),
+    );
+    f.agent.fail(
+        Kind::Coding,
+        coding::DESIGN,
+        tamma_workflows::ports::PortError::retryable("no account at /srv/private is free"),
+    );
+    let id = start_coding(&f, &wf);
+    wf.devrun_drive(&id).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "active");
+    let stalled = f.h.events_of("DEVRUN.RUN.STALLED");
+    assert_eq!(stalled.len(), 1);
+    assert_eq!(stalled[0]["runId"], id.as_str());
+    assert_eq!(stalled[0]["reasonCode"], "call_failed");
+    assert!(!stalled[0].to_string().contains("/srv/private"));
+    let stepped = f.h.events_of("DEVRUN.RUN.STEPPED").len();
+    design_ok(&f.agent);
+    wf.devrun_drive(&id).unwrap();
+    assert!(f.h.events_of("DEVRUN.RUN.STEPPED").len() > stepped);
+}
+
+#[test]
+fn large_red_node_test_output_keeps_failures_and_readable_git_clean_full_file() {
+    use tamma_providers::approvals::ReadPolicy;
+    use tamma_providers::driver::ApprovalRequest;
+    use tamma_workflows::devruns::test_report::MAX_REPORT_BYTES;
+
+    let f = fx();
+    let wf = f.open();
+
+    // Baseline: 500 passing tests in Node spec format.
+    let baseline = "✔ existing_suite (12.0ms)\nℹ tests 500\nℹ suites 1\nℹ pass 500\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 120.0\n";
+    // Red: 2 newly added failing tests appear near the TOP of >32 KB of output, followed by
+    // 500 passing tests that would completely push the failures out of a raw 8 KB tail.
+    let mut red_out =
+        String::from("HEAD_TABBY: node --test test/currency.test.js\n▶ currency formatting\n");
+    red_out.push_str(
+        "  ✖ ac1_formats_negative_eur (2.45ms)\n    AssertionError [ERR_ASSERTION]: Expected '-€12.34' but received '€-12.34'\n        at TestContext.<anonymous> (file:///repo/test/currency.test.js:42:10)\n",
+    );
+    red_out.push_str(
+        "  ✖ ac2_rejects_unknown_currency (0.91ms)\n    AssertionError [ERR_ASSERTION]: Missing expected rejection for code XYZ\n        at TestContext.<anonymous> (file:///repo/test/currency.test.js:68:10)\n",
+    );
+    red_out.push_str("✖ currency formatting (4.10ms)\n▶ existing suite\n");
+    for i in 0..500 {
+        red_out.push_str(&format!(
+            "  ✔ existing_currency_test_case_{i:04}_with_verbose_output_padding (0.31ms)\n"
+        ));
+    }
+    red_out.push_str(
+        "✔ existing suite (190.0ms)\nℹ tests 502\nℹ suites 2\nℹ pass 500\nℹ fail 2\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 195.4\n",
+    );
+    assert!(red_out.len() > 32 * 1024);
+
+    let green_out = "ℹ tests 502\nℹ suites 2\nℹ pass 502\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 180.0\n";
+    f.runner.push(0, baseline);
+    f.runner.push(1, &red_out);
+    for _ in 0..4 {
+        f.runner.push(0, green_out);
+    }
+
+    let node_red_test = "import test from 'node:test';\n\
+        test('ac1_formats_negative_eur', () => { assert.strictEqual(fmt(-12.34, 'EUR'), '-€12.34'); });\n\
+        test('ac2_rejects_unknown_currency', () => { assert.throws(() => fmt(1, 'XYZ')); });\n";
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({
+            "status": "succeeded",
+            "document": "Design: format negative EUR with leading minus and reject unknown codes.",
+            "checks": ok_checks_coding(coding::DESIGN),
+        }),
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({
+            "status": "succeeded",
+            "fail_reason": "assertion",
+            "checks": ok_checks_coding(coding::RED),
+        }),
+        &[("tests/currency.test.js", node_red_test)],
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({
+            "status": "succeeded",
+            "checks": ok_checks_coding(coding::GREEN),
+        }),
+        &[(
+            "src/currency.js",
+            "export function fmt(v, c) { return `${v} ${c}`; }\n",
+        )],
+    );
+    for stage in [coding::REFACTOR, coding::VERIFY] {
+        f.agent.on(
+            Kind::Coding,
+            stage,
+            json!({"status": "succeeded", "checks": ok_checks_coding(stage)}),
+        );
+    }
+    f.agent.on(
+        Kind::Coding,
+        coding::SELF_REVIEW,
+        json!({
+            "status": "succeeded",
+            "review_approved": true,
+            "document": "Self-review ok.",
+            "checks": ok_checks_coding(coding::SELF_REVIEW),
+        }),
+    );
+
+    let work = f.start(&wf, "Tabby currency", json!({"labels": ["tamma:feature"]}));
+    let run = run_of(&wf, "coding");
+    assert_eq!(run["status"], "completed");
+    assert_eq!(run["summary"]["tests_written"], 2);
+    assert_eq!(run["summary"]["tests_failed"], 2);
+
+    // Inspect the red test_report document stored locally.
+    let run_id = run["run_id"].as_str().unwrap();
+    let detail = get(&wf, run_id);
+    let red_doc = detail["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["kind"] == "test_report" && d["stage"] == "red")
+        .expect("red test_report document");
+    let red_step_seq = red_doc["step_seq"].as_u64().unwrap() as u32;
+    let expected_rel = format!(
+        ".run-output/{}",
+        tamma_workflows::devruns::test_report::test_output_filename(run_id, "red", red_step_seq)
+    );
+    let red_body = red_doc["body"].as_str().unwrap();
+    assert!(
+        red_body.len() <= MAX_REPORT_BYTES,
+        "red report exceeded bound: {} > {}",
+        red_body.len(),
+        MAX_REPORT_BYTES
+    );
+    assert!(red_body.contains(&expected_rel), "{red_body}");
+    assert!(red_body.contains("ac1_formats_negative_eur"), "{red_body}");
+    assert!(
+        red_body.contains("Expected '-€12.34' but received '€-12.34'"),
+        "{red_body}"
+    );
+    assert!(
+        red_body.contains("ac2_rejects_unknown_currency"),
+        "{red_body}"
+    );
+    assert!(
+        red_body.contains("Missing expected rejection for code XYZ"),
+        "{red_body}"
+    );
+    assert!(red_body.contains("HEAD_TABBY: node --test"), "{red_body}");
+    assert!(red_body.contains("ℹ fail 2"), "{red_body}");
+
+    // The green stage prompt received the bounded report with both failing test names + file path.
+    let green_call = f
+        .agent
+        .calls()
+        .into_iter()
+        .find(|c| c.stage == coding::GREEN)
+        .expect("green turn");
+    assert!(green_call.prompt.contains("ac1_formats_negative_eur"));
+    assert!(green_call.prompt.contains("ac2_rejects_unknown_currency"));
+    assert!(green_call.prompt.contains(&expected_rel));
+
+    // The full untruncated >32 KB output file exists inside the run's worktree.
+    let wt = green_call.cwd.as_deref().expect("worktree cwd");
+    let full_file = wt.join(&expected_rel);
+    assert_eq!(std::fs::read_to_string(&full_file).unwrap(), red_out);
+
+    // At dial 75, the agent is allowed to read/search/inspect the full-output file inside the
+    // worktree without hitting `governance.change` (not even when grepping for `reject`).
+    let policy_75 = ReadPolicy {
+        dial: 75,
+        ..green_call.approval_policy.clone()
+    };
+    let req = |tool: &str, input: Value| -> ApprovalRequest {
+        serde_json::from_value(json!({"request_id": "r", "tool_name": tool, "input": input}))
+            .unwrap()
+    };
+    for r in [
+        req("Read", json!({"file_path": &expected_rel})),
+        req("Read", json!({"file_path": full_file.to_string_lossy()})),
+        req(
+            "Grep",
+            json!({"pattern": "AssertionError", "path": &expected_rel}),
+        ),
+        req("Bash", json!({"command": format!("cat {expected_rel}")})),
+        req(
+            "Bash",
+            json!({"command": format!("grep -n reject {expected_rel}")}),
+        ),
+        req(
+            "Bash",
+            json!({"command": format!("head -n 40 {expected_rel}")}),
+        ),
+        req(
+            "Bash",
+            json!({"command": format!("tail -n 40 {expected_rel}")}),
+        ),
+    ] {
+        assert!(
+            policy_75.allows(Some(wt), &r),
+            "dial 75 should allow {:?}: {:?}",
+            r.tool_name,
+            r.input
+        );
+        assert!(
+            !policy_75.refused(Some(wt), &r),
+            "must not be refused as governance.change: {:?}",
+            r.input
+        );
+    }
+
+    // `.run-output` stays untracked/ignored by git and never appears in `git status` or the
+    // sealed commit diff.
+    let git = f.h.workspace.as_ref().unwrap().git();
+    let status = git
+        .cmd(wt)
+        .args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+        ])
+        .run()
+        .unwrap();
+    let status_text = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        !status_text.contains(".run-output"),
+        "git status must not list .run-output: {status_text:?}"
+    );
+    let st = wf.workflow_status(json!({"workflow_id": work})).unwrap();
+    let changed_files = st["outputs"]["implement"]["changed_files"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !changed_files
+            .iter()
+            .any(|p| p.as_str().is_some_and(|s| s.contains(".run-output"))),
+        "sealed changed_files polluted with .run-output: {changed_files:?}"
+    );
+
+    // Privacy / event contract: no raw test output, local file path, or host path leaks into
+    // emitted events.
+    assert_no_leaks(
+        &f.h,
+        &[
+            "ac1_formats_negative_eur",
+            "Expected '-€12.34'",
+            "HEAD_TABBY",
+            ".run-output",
+            &wt.display().to_string(),
+        ],
+    );
 }

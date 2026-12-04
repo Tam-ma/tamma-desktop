@@ -130,7 +130,7 @@ pub(crate) fn run_bounded(
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    let mut cmd = crate::detect::build_command_no_window(program, args, &env_vec);
+    let mut cmd = crate::detect::build_command_no_window(program, args, &env_vec)?;
     cmd.env_clear()
         .envs(ctx.env.vars())
         .env(tamma_core::AGENT_SESSION_ENV, "1")
@@ -650,7 +650,9 @@ impl ProviderDriver for HarnessDriver {
             .ok_or_else(|| ProviderError::unsupported("no harness entrypoint configured"))?;
         let args = self.turn_args(req)?;
         let captured = run_bounded(&program, &args, ctx, self.spec.turn_timeout).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
+            if let Some(refused) = crate::detect::refused_launch(&e) {
+                refused
+            } else if e.kind() == std::io::ErrorKind::NotFound {
                 ProviderError::new(
                     ErrorKind::Unavailable,
                     format!("`{program}` is not installed"),

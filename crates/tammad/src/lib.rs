@@ -29,6 +29,8 @@ pub mod tool_path;
 pub mod win_env;
 #[cfg(windows)]
 pub mod win_short_path;
+#[cfg(windows)]
+pub mod win_std_handles;
 mod workflow_forge;
 mod workflow_issues;
 
@@ -54,3 +56,4 @@ pub use decisions::CODE_KEYCHAIN_UNAVAILABLE;
 mod keychain_acl;
 mod os_store;
 mod provider_keychain;
+mod sign_in_keychain;

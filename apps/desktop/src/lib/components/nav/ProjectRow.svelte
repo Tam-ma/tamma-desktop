@@ -8,11 +8,14 @@
   let { project }: { project: Project } = $props();
   const active = $derived(daemon.state.activeProjectId === project.id && ui.view === "orc");
   const hasUnreadAgent = $derived(daemon.hasUnreadAgentMessages(project.id));
+  // A tool approval waiting on you for one of the project's turns (a coding run's, say) is a
+  // decision waiting, whatever its run shows.
+  const status = $derived(daemon.approvals.some((a) => a.projectId === project.id) ? "waiting_decision" : project.status);
   const tone = $derived(
-    project.status === "running" ? "running" : project.status === "waiting_decision" ? "waiting" : "idle",
+    status === "running" ? "running" : status === "waiting_decision" ? "waiting" : "idle",
   );
   const statusLabel = $derived(
-    project.status === "running" ? "Running" : project.status === "waiting_decision" ? "Waiting on decision" : "Idle",
+    status === "running" ? "Running" : status === "waiting_decision" ? "Waiting on decision" : "Idle",
   );
   let error = $state<string | null>(null);
   let busy = $state(false);

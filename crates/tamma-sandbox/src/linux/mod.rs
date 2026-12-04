@@ -1,0 +1,556 @@
+//! Linux backend: bubblewrap for namespaces and mounts, plus Landlock and seccomp, which the
+//! probe applies to itself (`probe::self_confine` → [`confine::self_confine`]). See
+//! `docs/architecture/SANDBOX-LINUX.md`.
+//!
+//! Two levels:
+//!
+//! - [`Level::Full`] ([`BackendKind::LinuxBwrap`]): `/usr/bin/bwrap` makes new user, mount,
+//!   pid, network, IPC, UTS and cgroup namespaces. Only the policy's read roots (read-only),
+//!   the probe, and the run and scratch folders (writable) are mounted; the deny rules that
+//!   fall inside a read root are covered with an empty file or folder; the run's `.git` is
+//!   mounted read-only; `/` is read-only. The probe then adds Landlock (best effort, a second
+//!   wall) and seccomp.
+//! - [`Level::Reduced`] ([`BackendKind::LinuxLandlock`]): no bwrap or no user namespaces.
+//!   The probe applies Landlock (ABI 3 or newer, required) as an allow-list and seccomp,
+//!   which here also blocks every `socket()` call and System V IPC. Landlock can't take a
+//!   path back below an allowed folder, so this level refuses any policy that needs that
+//!   (`sandbox.policy_not_expressible`), including the run's read-only `.git`.
+//!
+//! Network: neither level can let only the run's loopback ports through yet (that needs the
+//! run-port proxy forwarded into the namespace), so a policy with ports or a proxy is refused.
+
+pub mod confine;
+mod enforce;
+
+use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use serde::{Deserialize, Serialize};
+
+use crate::backend::{Backend, BackendKind, ProbeLaunch, Unavailable};
+use crate::policy::{path_has_text_prefix, Deny, Policy};
+use confine::{ConfineConfig, Namespaces};
+
+pub use enforce::landlock_supported;
+
+/// The only bwrap used: never one found through `PATH`, a project or `~/.tamma`.
+pub const BWRAP_PATH: &str = "/usr/bin/bwrap";
+
+/// The Linux confinement level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    /// bwrap namespaces and mounts, plus Landlock (best effort) and seccomp.
+    Full,
+    /// Landlock (ABI 3+, required) and seccomp only.
+    Reduced,
+}
+
+/// Device files a command may read and write.
+const DEV_FILES: &[&str] = &[
+    "/dev/null",
+    "/dev/zero",
+    "/dev/full",
+    "/dev/random",
+    "/dev/urandom",
+    "/dev/tty",
+    "/dev/ptmx",
+    "/dev/pts",
+];
+
+/// Device files at the reduced level, where /dev is the host's: no terminals.
+const DEV_FILES_REDUCED: &[&str] = &[
+    "/dev/null",
+    "/dev/zero",
+    "/dev/full",
+    "/dev/random",
+    "/dev/urandom",
+];
+
+/// `/proc` at the reduced level, where there is no pid namespace: the command's own process
+/// folder (`/proc/self` resolves to the probe, whose pid the command keeps) and machine-wide
+/// information. Other processes' folders stay closed, so their command lines can't be read.
+const PROC_REDUCED: &[&str] = &[
+    "/proc/self",
+    "/proc/cpuinfo",
+    "/proc/meminfo",
+    "/proc/stat",
+    "/proc/loadavg",
+    "/proc/uptime",
+    "/proc/version",
+    "/proc/filesystems",
+    "/proc/sys/kernel",
+    "/proc/sys/vm",
+];
+
+/// `/sys` at the reduced level: CPU count and cgroup limits only.
+const SYS_REDUCED: &[&str] = &["/sys/devices/system/cpu", "/sys/fs/cgroup"];
+
+/// Top-level links that merged-`/usr` systems have (`/bin -> usr/bin`). The policy keeps
+/// canonical read roots, so the links are recreated inside the sandbox.
+const TOP_LINKS: &[&str] = &["/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32"];
+
+/// Kernel file systems: never scanned for names, and mounted fresh at the full level.
+const VIRTUAL_ROOTS: &[&str] = &["/proc", "/sys", "/dev"];
+
+/// The most entries a name scan may visit in one root. Past this the rule can't be
+/// enforced, so the policy is refused.
+const SCAN_LIMIT: usize = 5_000_000;
+
+/// The Linux backend at one level.
+#[derive(Debug, Clone)]
+pub struct LinuxBwrap {
+    level: Level,
+    bwrap: PathBuf,
+}
+
+impl LinuxBwrap {
+    /// The full level with `/usr/bin/bwrap`.
+    pub fn full() -> Self {
+        Self {
+            level: Level::Full,
+            bwrap: PathBuf::from(BWRAP_PATH),
+        }
+    }
+
+    /// The reduced level (Landlock and seccomp only).
+    pub fn reduced() -> Self {
+        Self {
+            level: Level::Reduced,
+            bwrap: PathBuf::from(BWRAP_PATH),
+        }
+    }
+
+    pub fn level(&self) -> Level {
+        self.level
+    }
+
+    /// The levels to try on this machine, best first. `Sandbox::start` keeps the first that
+    /// passes the self-test.
+    pub fn candidates() -> Vec<Arc<dyn Backend>> {
+        vec![Arc::new(Self::full()), Arc::new(Self::reduced())]
+    }
+}
+
+impl Backend for LinuxBwrap {
+    fn kind(&self) -> BackendKind {
+        match self.level {
+            Level::Full => BackendKind::LinuxBwrap,
+            Level::Reduced => BackendKind::LinuxLandlock,
+        }
+    }
+
+    fn check_available(&self) -> Result<(), Unavailable> {
+        if !matches!(std::env::consts::ARCH, "x86_64" | "aarch64") {
+            return Err(Unavailable::UnsupportedOs);
+        }
+        match self.level {
+            Level::Full => trusted_bwrap(&self.bwrap).map(|_| ()),
+            Level::Reduced if landlock_supported() => Ok(()),
+            Level::Reduced => Err(Unavailable::ToolMissing),
+        }
+    }
+
+    fn wrap(&self, policy: &Policy, mut probe: ProbeLaunch) -> Result<Command, Unavailable> {
+        // Loopback to the run's ports needs the proxy forwarded into the namespace; until
+        // then any port is a rule this backend can't keep.
+        if !policy.network().allowed_ports().is_empty() {
+            return Err(Unavailable::PolicyNotExpressible);
+        }
+        let plan = Plan::new(policy)?;
+        let probe_path = probe.program().to_path_buf();
+        // A link where a write-denied path should be would make bwrap mount whatever it
+        // points to (a credential over its mask, or `~/.ssh`): refuse it.
+        for d in policy.deny_write() {
+            if is_link(d) {
+                return Err(Unavailable::PolicyNotExpressible);
+            }
+        }
+        if self.level == Level::Reduced
+            && (!plan.masks.is_empty() || !policy.deny_write().is_empty())
+        {
+            return Err(Unavailable::PolicyNotExpressible);
+        }
+        let config = plan.confine_config(self.level, policy, &probe_path);
+        let json = serde_json::to_string(&config).map_err(|_| Unavailable::PolicyInvalid)?;
+        probe.push_backend_arg(json);
+        match self.level {
+            Level::Full => {
+                let bwrap = trusted_bwrap(&self.bwrap)?;
+                let mut cmd = Command::new(bwrap);
+                cmd.args(plan.bwrap_args(policy, &probe_path)?)
+                    .arg(&probe_path)
+                    .args(probe.args());
+                Ok(cmd)
+            }
+            Level::Reduced => {
+                let mut cmd = Command::new(&probe_path);
+                cmd.args(probe.args());
+                Ok(cmd)
+            }
+        }
+    }
+}
+
+/// The probe's Landlock and seccomp config for `policy` at `level`, as `wrap` passes it.
+/// Public so the reduced level's mechanism can be tested directly, since that level refuses
+/// the default policies (see the module docs).
+pub fn confine_config(
+    level: Level,
+    policy: &Policy,
+    probe: &Path,
+) -> Result<ConfineConfig, Unavailable> {
+    Ok(Plan::new(policy)?.confine_config(level, policy, probe))
+}
+
+/// What a policy turns into on Linux.
+#[derive(Debug, Default)]
+struct Plan {
+    /// Read roots to mount or allow (not inside a denied path).
+    roots: Vec<PathBuf>,
+    /// Denied paths inside a read root, to cover (full level) or refuse (reduced).
+    masks: Vec<PathBuf>,
+}
+
+impl Plan {
+    fn new(policy: &Policy) -> Result<Self, Unavailable> {
+        let free = |p: &Path| {
+            !p.starts_with(policy.run_root())
+                && !p.starts_with(policy.scratch())
+                && !policy.write_files().iter().any(|f| f == p)
+        };
+        // Denied paths both as written and where they really are (a link to a denied
+        // folder is denied where it points).
+        let mut denied: Vec<PathBuf> = Vec::new();
+        let mut prefixes: Vec<&Path> = Vec::new();
+        for rule in policy.deny_read() {
+            match rule {
+                Deny::Path(p) => {
+                    denied.push(p.clone());
+                    denied.push(resolve(p));
+                }
+                Deny::Prefix(p) => {
+                    prefixes.push(p);
+                    let (Some(parent), Some(stem)) = (p.parent(), p.file_name()) else {
+                        continue;
+                    };
+                    let stem = stem.as_encoded_bytes();
+                    // Names only: nothing in the matching folders is opened.
+                    if let Ok(entries) = std::fs::read_dir(parent) {
+                        for e in entries.flatten() {
+                            if e.file_name().as_encoded_bytes().starts_with(stem) {
+                                denied.push(e.path());
+                                denied.push(resolve(&e.path()));
+                            }
+                        }
+                    }
+                }
+                Deny::Name(_) => {}
+            }
+        }
+        // A read root inside a denied path is left out: the deny rule wins. The prefix is
+        // checked on the text too, in case its folder could not be listed.
+        let mut roots: Vec<PathBuf> = policy
+            .read_roots()
+            .iter()
+            .filter(|r| !denied.iter().any(|d| r.starts_with(d)))
+            .filter(|r| !prefixes.iter().any(|p| path_has_text_prefix(r, p)))
+            .cloned()
+            .collect();
+        // A root inside another root is already there (merged /usr: /usr and /usr/bin).
+        roots.sort();
+        roots.dedup();
+        let mut outer: Vec<PathBuf> = Vec::new();
+        for r in roots {
+            if !outer.iter().any(|o| r.starts_with(o)) {
+                outer.push(r);
+            }
+        }
+        let roots = outer;
+
+        let inside_root = |p: &Path| roots.iter().any(|r| p.starts_with(r) && p != r);
+        // Masks are real files and folders only: a link (dangling or not) is judged where
+        // it points, which is either masked itself, outside the mounts, or allowed.
+        let real = |p: &Path| {
+            p.symlink_metadata()
+                .is_ok_and(|m| !m.file_type().is_symlink())
+        };
+        let mut masks: Vec<PathBuf> = denied
+            .into_iter()
+            .filter(|d| real(d) && inside_root(d) && free(d))
+            .collect();
+        for rule in policy.deny_read() {
+            if let Deny::Name(name) = rule {
+                for root in &roots {
+                    if VIRTUAL_ROOTS.iter().any(|v| root.starts_with(v)) {
+                        continue;
+                    }
+                    let found = scan_names(root, name).ok_or(Unavailable::PolicyNotExpressible)?;
+                    masks.extend(found.iter().filter(|p| free(p)).cloned());
+                }
+            }
+        }
+        masks.sort();
+        masks.dedup();
+        // A mask inside another mask is already covered.
+        let mut kept: Vec<PathBuf> = Vec::new();
+        for m in masks {
+            if !kept.iter().any(|k| m.starts_with(k)) {
+                kept.push(m);
+            }
+        }
+        Ok(Self { roots, masks: kept })
+    }
+
+    fn confine_config(&self, level: Level, policy: &Policy, probe: &Path) -> ConfineConfig {
+        let mut read: Vec<PathBuf> = match level {
+            Level::Full => self.roots.clone(),
+            Level::Reduced => self
+                .roots
+                .iter()
+                .filter(|r| !VIRTUAL_ROOTS.iter().any(|v| r.starts_with(v)))
+                .cloned()
+                .chain(PROC_REDUCED.iter().chain(SYS_REDUCED).map(PathBuf::from))
+                .filter(|p| p.exists())
+                .collect(),
+        };
+        if level == Level::Full {
+            // Always mounted fresh at the full level (see `bwrap_args`).
+            read.extend(["/proc", "/dev"].map(PathBuf::from));
+        }
+        read.push(probe.to_path_buf());
+        let mut write = vec![
+            policy.run_root().to_path_buf(),
+            policy.scratch().to_path_buf(),
+        ];
+        write.extend(policy.write_files().iter().cloned());
+        let dev: &[&str] = match level {
+            // A private /dev with its own devpts, and no controlling terminal
+            // (`--new-session`).
+            Level::Full => DEV_FILES,
+            // The host's /dev: no terminals at all, or the command could read or type into
+            // the person's other terminals.
+            Level::Reduced => DEV_FILES_REDUCED,
+        };
+        ConfineConfig {
+            level,
+            read,
+            write,
+            dev: dev.iter().map(PathBuf::from).collect(),
+            host_ns: Namespaces::current(),
+            // Filters this process already has are inherited and count too.
+            min_filters: host_seccomp_filters() + enforce::filter_count(),
+        }
+    }
+
+    /// The bwrap arguments up to `--` (inclusive). The probe program follows. Refuses when a
+    /// path it would mount on is a link, since bwrap would follow it.
+    fn bwrap_args(&self, policy: &Policy, probe: &Path) -> Result<Vec<PathBuf>, Unavailable> {
+        let binds = [probe, policy.run_root(), policy.scratch()];
+        let extra = policy.write_files().iter().map(PathBuf::as_path);
+        if binds.into_iter().chain(extra).any(is_link) {
+            return Err(Unavailable::PolicyNotExpressible);
+        }
+        let mut a: Vec<PathBuf> = Vec::new();
+        let mut add = |items: &[&Path]| a.extend(items.iter().map(|p| p.to_path_buf()));
+        let s = Path::new;
+        // `--new-session`: no controlling terminal, so the host's terminal can't be read
+        // or typed into through /dev/tty.
+        add(&[
+            s("--unshare-all"),
+            s("--cap-drop"),
+            s("ALL"),
+            s("--new-session"),
+        ]);
+        for root in &self.roots {
+            if VIRTUAL_ROOTS.iter().any(|v| root.starts_with(v)) {
+                continue;
+            }
+            add(&[s("--ro-bind"), root, root]);
+        }
+        add(&[s("--proc"), s("/proc"), s("--dev"), s("/dev")]);
+        if self.roots.iter().any(|r| r == Path::new("/sys")) {
+            add(&[s("--ro-bind"), s("/sys"), s("/sys")]);
+        }
+        for link in TOP_LINKS {
+            let link = Path::new(link);
+            if !is_link(link) {
+                continue;
+            }
+            let (Ok(target), Ok(real)) = (std::fs::read_link(link), std::fs::canonicalize(link))
+            else {
+                continue;
+            };
+            if self.roots.iter().any(|r| real.starts_with(r)) {
+                add(&[s("--symlink"), &target, link]);
+            }
+        }
+        add(&[s("--ro-bind"), probe, probe]);
+        add(&[s("--bind"), policy.run_root(), policy.run_root()]);
+        add(&[s("--bind"), policy.scratch(), policy.scratch()]);
+        for f in policy.write_files() {
+            add(&[s("--bind"), f, f]);
+        }
+        for m in &self.masks {
+            match m.symlink_metadata() {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(Unavailable::PolicyNotExpressible)
+                }
+                Ok(meta) if meta.is_dir() => add(&[s("--tmpfs"), m, s("--remount-ro"), m]),
+                Ok(_) => add(&[s("--ro-bind"), s("/dev/null"), m]),
+                // Gone since the plan: nothing left to hide.
+                Err(_) => {}
+            }
+        }
+        for d in policy.deny_write() {
+            match d.symlink_metadata() {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(Unavailable::PolicyNotExpressible)
+                }
+                Ok(_) => add(&[s("--ro-bind"), d, d]),
+                // Nothing there yet: an empty read-only folder keeps it from being made.
+                // bwrap creates the (empty) mount point in the run folder.
+                Err(_) => add(&[s("--tmpfs"), d, s("--remount-ro"), d]),
+            }
+        }
+        add(&[s("--remount-ro"), s("/"), s("--")]);
+        Ok(a)
+    }
+}
+
+/// `true` when `p` itself is a symbolic link.
+fn is_link(p: &Path) -> bool {
+    p.symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// `Seccomp_filters` of this process (inherited by every child). 0 when unknown.
+fn host_seccomp_filters() -> u32 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    confine::parse_proc_status(&status).2
+}
+
+/// The real path of `p` when it exists (a link to a denied folder is denied where it
+/// points), else `p`.
+fn resolve(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+type ScanCache = Mutex<HashMap<(PathBuf, String), Arc<Vec<PathBuf>>>>;
+
+/// Every file or folder below `root` whose name starts with `prefix`. Never follows links,
+/// and a link with a matching name is not a match (what it points to is judged on its own).
+/// Roots only root can change are scanned once per process; the rest on every spawn.
+/// `None` when the root is too big to scan.
+fn scan_names(root: &Path, prefix: &str) -> Option<Arc<Vec<PathBuf>>> {
+    static CACHE: OnceLock<ScanCache> = OnceLock::new();
+    let system = std::fs::metadata(root).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0);
+    let key = (root.to_path_buf(), prefix.to_owned());
+    if system {
+        if let Ok(cache) = CACHE.get_or_init(Default::default).lock() {
+            if let Some(hit) = cache.get(&key) {
+                return Some(hit.clone());
+            }
+        }
+    }
+    let found = Arc::new(walk_names(root, prefix.as_bytes())?);
+    if system {
+        if let Ok(mut cache) = CACHE.get_or_init(Default::default).lock() {
+            cache.insert(key, found.clone());
+        }
+    }
+    Some(found)
+}
+
+fn walk_names(root: &Path, prefix: &[u8]) -> Option<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            seen += 1;
+            if seen > SCAN_LIMIT {
+                return None;
+            }
+            // The entry's own type: links are not followed.
+            let Ok(kind) = e.file_type() else {
+                continue;
+            };
+            let path = e.path();
+            if e.file_name().as_encoded_bytes().starts_with(prefix) {
+                if !kind.is_symlink() {
+                    out.push(path);
+                }
+                continue;
+            }
+            if kind.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// bwrap must be a root-owned regular file at its fixed system path, not writable by group
+/// or others, in root-owned folders nobody else can write to.
+pub fn trusted_bwrap(path: &Path) -> Result<PathBuf, Unavailable> {
+    let real = std::fs::canonicalize(path).map_err(|_| Unavailable::ToolMissing)?;
+    let locked = |m: &std::fs::Metadata| m.uid() == 0 && m.mode() & 0o022 == 0;
+    let meta = std::fs::metadata(&real).map_err(|_| Unavailable::ToolMissing)?;
+    if !meta.is_file() || !locked(&meta) {
+        return Err(Unavailable::ToolMissing);
+    }
+    // The folders on the way to the path as given and to its real location.
+    let parents_ok = path
+        .ancestors()
+        .skip(1)
+        .chain(real.ancestors().skip(1))
+        .all(|d| std::fs::metadata(d).is_ok_and(|m| m.is_dir() && locked(&m)));
+    if !parents_ok {
+        return Err(Unavailable::ToolMissing);
+    }
+    Ok(real)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn name_scan_finds_prefixes_without_following_links() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canon");
+        std::fs::create_dir_all(root.join("a/b/.env.d")).expect("mkdir");
+        std::fs::write(root.join("a/.env"), "x").expect("write");
+        std::fs::write(root.join("a/b/.env.d/inner"), "x").expect("write");
+        std::fs::write(root.join("a/b/env"), "x").expect("write");
+        std::os::unix::fs::symlink("/", root.join("a/up")).expect("link");
+        // Links named like a secret are not masks (dangling or not).
+        std::os::unix::fs::symlink("/nonexistent", root.join("a/.env.dangling")).expect("link");
+        std::os::unix::fs::symlink(root.join("a/b/env"), root.join("a/.env.link")).expect("link");
+        let mut found = walk_names(&root, b".env").expect("scan");
+        found.sort();
+        assert_eq!(found, vec![root.join("a/.env"), root.join("a/b/.env.d")]);
+    }
+
+    #[test]
+    fn a_missing_or_user_owned_bwrap_is_not_trusted() {
+        assert_eq!(
+            trusted_bwrap(Path::new("/nonexistent/bwrap")),
+            Err(Unavailable::ToolMissing)
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake = dir.path().join("bwrap");
+        std::fs::write(&fake, "#!/bin/sh\n").expect("write");
+        // Owned by the test user, not root (tests never run as root).
+        if std::fs::metadata(&fake).is_ok_and(|m| m.uid() != 0) {
+            assert_eq!(trusted_bwrap(&fake), Err(Unavailable::ToolMissing));
+        }
+    }
+}

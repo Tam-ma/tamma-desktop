@@ -19,6 +19,7 @@ pub mod homes;
 pub mod origin;
 pub mod os_keychain;
 pub mod paths;
+pub mod private_dir;
 pub mod protocol;
 pub mod redact;
 pub mod seq;

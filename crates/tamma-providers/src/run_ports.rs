@@ -6,11 +6,15 @@
 //! person started, a LAN address) is not the run's. Listing fails closed: no tool, an error, an
 //! unsupported platform, or a lookup past its time budget gives no ports, so the request asks.
 
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::process::Command;
+
+use tamma_decide::matrix::RunListenerTarget;
 
 /// Fixed system locations only: never a tool found through `PATH` or the project.
 #[cfg(unix)]
@@ -25,32 +29,38 @@ pub fn mentions_loopback(command: &str) -> bool {
 
 /// The last lookup, reused for a second: one approval asks for the ports several times.
 #[cfg(unix)]
-type Recent = Option<(PathBuf, Option<PathBuf>, std::time::Instant, Vec<u16>)>;
+type Recent = Option<(
+    PathBuf,
+    Option<PathBuf>,
+    std::time::Instant,
+    Vec<RunListenerTarget>,
+)>;
 #[cfg(unix)]
 static RECENT: std::sync::Mutex<Recent> = std::sync::Mutex::new(None);
 
-/// TCP ports that processes started by this daemon listen on, from inside `root` or `scratch`.
-pub fn listening(root: &Path, scratch: Option<&Path>) -> Vec<u16> {
+/// Exact loopback `(address / family, port)` targets that processes started by this daemon
+/// exclusively listen on, from inside `root` or `scratch`.
+pub fn listening_targets(root: &Path, scratch: Option<&Path>) -> Vec<RunListenerTarget> {
     #[cfg(unix)]
     {
         let fresh = std::time::Duration::from_secs(1);
         if let Ok(guard) = RECENT.lock() {
-            if let Some((r, s, at, ports)) = guard.as_ref() {
+            if let Some((r, s, at, targets)) = guard.as_ref() {
                 if r == root && s.as_deref() == scratch && at.elapsed() < fresh {
-                    return ports.clone();
+                    return targets.clone();
                 }
             }
         }
-        let ports = listening_unix(root, scratch);
+        let targets = listening_unix(root, scratch);
         if let Ok(mut guard) = RECENT.lock() {
             *guard = Some((
                 root.to_path_buf(),
                 scratch.map(Path::to_path_buf),
                 std::time::Instant::now(),
-                ports.clone(),
+                targets.clone(),
             ));
         }
-        ports
+        targets
     }
     #[cfg(not(unix))]
     {
@@ -106,8 +116,36 @@ fn output_by(mut cmd: Command, deadline: std::time::Instant) -> Option<Vec<u8>> 
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundAddr {
+    V4(Ipv4Addr),
+    V6(Ipv6Addr),
+    AnyV4,
+    AnyV6,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+impl BoundAddr {
+    fn accepts_v4(self, target: Ipv4Addr) -> bool {
+        match self {
+            Self::V4(ip) => ip == target,
+            Self::AnyV4 | Self::AnyV6 => true,
+            Self::V6(_) => false,
+        }
+    }
+
+    fn accepts_v6(self, target: Ipv6Addr) -> bool {
+        match self {
+            Self::V6(ip) => ip == target,
+            Self::AnyV6 => true,
+            Self::V4(_) | Self::AnyV4 => false,
+        }
+    }
+}
+
 #[cfg(unix)]
-fn listening_unix(root: &Path, scratch: Option<&Path>) -> Vec<u16> {
+fn listening_unix(root: &Path, scratch: Option<&Path>) -> Vec<RunListenerTarget> {
     let Some(lsof) = tool(LSOF) else {
         return Vec::new();
     };
@@ -118,23 +156,74 @@ fn listening_unix(root: &Path, scratch: Option<&Path>) -> Vec<u16> {
         return Vec::new();
     };
     let me = std::process::id();
-    let mut ports = Vec::new();
-    for (pid, port) in parse_listeners(&String::from_utf8_lossy(&out)) {
-        if ports.contains(&port) {
-            continue;
-        }
-        if descends_from(pid, me, deadline)
+    let entries = parse_listeners(&String::from_utf8_lossy(&out));
+    let mut owned_pids: BTreeSet<u32> = BTreeSet::new();
+    let mut checked_pids: BTreeSet<u32> = BTreeSet::new();
+    for &(pid, _, _) in &entries {
+        if checked_pids.insert(pid)
+            && descends_from(pid, me, deadline)
             && cwd_of(lsof, pid, deadline).is_some_and(|c| inside(&c, root, scratch))
         {
-            ports.push(port);
+            owned_pids.insert(pid);
         }
     }
-    ports
+    targets_from_listeners(&entries, |pid| owned_pids.contains(&pid))
 }
 
-/// `(pid, port)` pairs from `lsof -F pn` output: a `p<pid>` line, then `n<addr>:<port>` lines.
 #[cfg_attr(not(unix), allow(dead_code))]
-fn parse_listeners(text: &str) -> Vec<(u32, u16)> {
+fn targets_from_listeners(
+    entries: &[(u32, BoundAddr, u16)],
+    is_run_pid: impl Fn(u32) -> bool,
+) -> Vec<RunListenerTarget> {
+    let mut ports: BTreeSet<u16> = BTreeSet::new();
+    let mut v4_addrs: BTreeSet<(Ipv4Addr, u16)> = BTreeSet::new();
+    for &(_, addr, port) in entries {
+        ports.insert(port);
+        if let BoundAddr::V4(ip) = addr {
+            v4_addrs.insert((ip, port));
+        } else {
+            v4_addrs.insert((Ipv4Addr::LOCALHOST, port));
+        }
+    }
+
+    let mut targets = Vec::new();
+    for &(ip, port) in &v4_addrs {
+        let matching: Vec<u32> = entries
+            .iter()
+            .filter(|(_, a, p)| *p == port && a.accepts_v4(ip))
+            .map(|(pid, _, _)| *pid)
+            .collect();
+        if !matching.is_empty() && matching.iter().all(|&pid| is_run_pid(pid)) {
+            targets.push(RunListenerTarget::V4(ip, port));
+        }
+    }
+    for &port in &ports {
+        let matching_v6: Vec<u32> = entries
+            .iter()
+            .filter(|(_, a, p)| *p == port && a.accepts_v6(Ipv6Addr::LOCALHOST))
+            .map(|(pid, _, _)| *pid)
+            .collect();
+        if !matching_v6.is_empty() && matching_v6.iter().all(|&pid| is_run_pid(pid)) {
+            targets.push(RunListenerTarget::V6(Ipv6Addr::LOCALHOST, port));
+        }
+        let matching_localhost: Vec<u32> = entries
+            .iter()
+            .filter(|(_, a, p)| {
+                *p == port
+                    && (a.accepts_v4(Ipv4Addr::LOCALHOST) || a.accepts_v6(Ipv6Addr::LOCALHOST))
+            })
+            .map(|(pid, _, _)| *pid)
+            .collect();
+        if !matching_localhost.is_empty() && matching_localhost.iter().all(|&pid| is_run_pid(pid)) {
+            targets.push(RunListenerTarget::Localhost(port));
+        }
+    }
+    targets
+}
+
+/// `(pid, bound_addr, port)` entries from `lsof -F pn` output: a `p<pid>` line, then `n<addr>:<port>` lines.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn parse_listeners(text: &str) -> Vec<(u32, BoundAddr, u16)> {
     let mut pid = None;
     let mut out = Vec::new();
     for line in text.lines() {
@@ -144,10 +233,34 @@ fn parse_listeners(text: &str) -> Vec<(u32, u16)> {
             let Some((host, port)) = addr.rsplit_once(':') else {
                 continue;
             };
-            let loopback = matches!(host, "127.0.0.1" | "[::1]" | "localhost" | "*" | "[::]")
-                || host.starts_with("127.");
-            if let (true, Ok(port)) = (loopback, port.parse::<u16>()) {
-                out.push((pid, port));
+            let Ok(port) = port.parse::<u16>() else {
+                continue;
+            };
+            let bound = match host {
+                "*" => Some(BoundAddr::AnyV4),
+                "[::]" | "[::0]" => Some(BoundAddr::AnyV6),
+                "localhost" => Some(BoundAddr::V4(Ipv4Addr::LOCALHOST)),
+                _ if host.starts_with('[') && host.ends_with(']') => host[1..host.len() - 1]
+                    .parse::<Ipv6Addr>()
+                    .ok()
+                    .filter(|ip| ip.is_loopback() || ip.is_unspecified())
+                    .map(|ip| {
+                        if ip.is_unspecified() {
+                            BoundAddr::AnyV6
+                        } else {
+                            BoundAddr::V6(ip)
+                        }
+                    }),
+                _ => host.parse::<IpAddr>().ok().and_then(|ip| match ip {
+                    IpAddr::V4(v4) if v4.is_unspecified() => Some(BoundAddr::AnyV4),
+                    IpAddr::V4(v4) if v4.is_loopback() => Some(BoundAddr::V4(v4)),
+                    IpAddr::V6(v6) if v6.is_unspecified() => Some(BoundAddr::AnyV6),
+                    IpAddr::V6(v6) if v6.is_loopback() => Some(BoundAddr::V6(v6)),
+                    _ => None,
+                }),
+            };
+            if let Some(bound) = bound {
+                out.push((pid, bound, port));
             }
         }
     }
@@ -205,8 +318,18 @@ mod tests {
         let text = "p10\nn127.0.0.1:8787\nn192.168.1.5:9000\np11\nn[::1]:3199\nn*:4000\n";
         assert_eq!(
             parse_listeners(text),
-            vec![(10, 8787), (11, 3199), (11, 4000)]
+            vec![
+                (10, BoundAddr::V4(Ipv4Addr::LOCALHOST), 8787),
+                (11, BoundAddr::V6(Ipv6Addr::LOCALHOST), 3199),
+                (11, BoundAddr::AnyV4, 4000),
+            ]
         );
+        // Split dual-stack: PID 10 (run) on 127.0.0.1:3000, PID 99 (other) on [::1]:3000.
+        let split = parse_listeners("p10\nn127.0.0.1:3000\np99\nn[::1]:3000\n");
+        let targets = targets_from_listeners(&split, |pid| pid == 10);
+        assert!(targets.contains(&RunListenerTarget::V4(Ipv4Addr::LOCALHOST, 3000)));
+        assert!(!targets.contains(&RunListenerTarget::V6(Ipv6Addr::LOCALHOST, 3000)));
+        assert!(!targets.contains(&RunListenerTarget::Localhost(3000)));
     }
 
     /// A lookup that hangs (a stalled `lsof`) is cut off at its deadline: the approval does not

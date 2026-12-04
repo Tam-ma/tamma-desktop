@@ -151,3 +151,138 @@ async fn desktop_answers_debug_questions_and_other_clients_cannot() {
     assert_eq!(detail["status"], "cancelled");
     daemon.shutdown().await;
 }
+
+#[derive(Debug)]
+struct BlockingDevAgent {
+    entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl tamma_workflows::devruns::stages::DevAgent for BlockingDevAgent {
+    fn turn(
+        &self,
+        _turn: &tamma_workflows::devruns::stages::DevTurn,
+    ) -> Result<tamma_workflows::devruns::stages::DevReply, tamma_workflows::ports::PortError> {
+        if let Some(tx) = self.entered.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = self.release.lock().unwrap().take() {
+            let _ = rx.recv_timeout(Duration::from_secs(15));
+        }
+        Ok(tamma_workflows::devruns::stages::DevReply {
+            raw: json!({
+                "status": "succeeded",
+                "document": "Export crashes.",
+                "environment": "local",
+                "verdict": "clarify",
+                "questions": [{"text": "Which format crashes?", "options": ["CSV", "PDF"]}]
+            })
+            .to_string(),
+            ..Default::default()
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_activity_counts_active_devrun_while_parent_workflow_waits() {
+    let home = Home::new();
+    home.seed_finished_tutorial();
+    let repo = home.dir.path().join("shop");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("README.md"), "shop\n").unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.invalid"]);
+    git(&repo, &["add", "-A"]);
+    git(
+        &repo,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "init"],
+    );
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let agent = std::sync::Arc::new(BlockingDevAgent {
+        entered: std::sync::Mutex::new(Some(entered_tx)),
+        release: std::sync::Mutex::new(Some(release_rx)),
+    });
+
+    let mut cfg = home.config();
+    cfg.workflows.devruns.enabled = true;
+    cfg.workflow_ports_injected = true;
+    cfg.workflows.ports.agent = ScriptedAgent::new();
+    cfg.workflows.ports.runner = ScriptedRunner::new();
+    cfg.workflows.ports.dev_agent = Some(agent);
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut c = client(&daemon).await;
+    c.call("governance.dial.set", json!({"value": 90}))
+        .await
+        .unwrap();
+    confirm_test_command(&mut c, &repo, &["cargo", "test"]).await;
+
+    let started = c
+        .call(
+            "workflow.start",
+            json!({"definition_id": "adl.issue-to-pr", "project_id": "shop", "issue_id": "ISSUE-2",
+                "title": "Fix crash on export", "brief": "Export crashes", "wait": false,
+                "repo_path": repo.to_string_lossy(), "test_command": ["cargo", "test"],
+                "input": {"cause_unknown": true}}),
+        )
+        .await
+        .unwrap();
+    let workflow_id = started["workflow_id"].as_str().unwrap().to_owned();
+
+    // Wait until the debug run's turn is actually executing in-flight.
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(30)).unwrap())
+        .await
+        .unwrap();
+
+    // Wait until the parent workflow has transitioned to `waiting` (gate = `devrun`).
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let status = c
+                .call("workflow.status", json!({"workflow_id": workflow_id}))
+                .await
+                .unwrap();
+            if status["status"] == "waiting" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Even though the parent workflow is `waiting`, the active devrun turn is mid-flight,
+    // so `daemon.activity` must report 1 (triggering QuitDialog instead of silent shutdown).
+    let activity = c.call("daemon.activity", json!({})).await.unwrap();
+    assert_eq!(activity, json!(1));
+
+    // Release the turn so the debug run pauses waiting for the person (`phase = 'human'`).
+    let _ = release_tx.send(());
+    let run = debug_run(&mut c).await;
+    assert_eq!(run["waiting_for_you"], true);
+    let activity = c.call("daemon.activity", json!({})).await.unwrap();
+    assert_eq!(activity, json!(0));
+
+    // After cancellation and once the woken parent workflow settles to rejected, activity is 0.
+    c.call("devruns.cancel", json!({"run_id": run["run_id"]}))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let status = c
+                .call("workflow.status", json!({"workflow_id": workflow_id}))
+                .await
+                .unwrap();
+            if status["status"] == "rejected" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let activity = c.call("daemon.activity", json!({})).await.unwrap();
+    assert_eq!(activity, json!(0));
+    daemon.shutdown().await;
+}
