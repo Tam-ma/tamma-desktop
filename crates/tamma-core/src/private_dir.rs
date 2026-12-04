@@ -574,18 +574,22 @@ mod non_unix {
 
     fn ensure_real_child(parent_canon: &Path, seg: &str, must_be_new: bool) -> io::Result<PathBuf> {
         let dir = parent_canon.join(seg);
-        match std::fs::symlink_metadata(&dir) {
-            Ok(meta) if !must_be_new && meta.file_type().is_dir() => {}
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "private temp path component is not a real directory",
-                ));
+        if must_be_new {
+            std::fs::DirBuilder::new().create(&dir)?;
+        } else {
+            match std::fs::symlink_metadata(&dir) {
+                Ok(meta) if meta.file_type().is_dir() => {}
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "private temp path component is not a real directory",
+                    ));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    std::fs::DirBuilder::new().create(&dir)?;
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                std::fs::DirBuilder::new().create(&dir)?;
-            }
-            Err(e) => return Err(e),
         }
         let canon = crate::paths::canonicalize(&dir)?;
         if canon != dir {
