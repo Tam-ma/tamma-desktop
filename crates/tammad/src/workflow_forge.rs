@@ -216,45 +216,52 @@ impl Forge for WorkflowForge {
                 .and_then(|set| tamma_git::hygiene::guard(&set, tamma_git::hygiene::Guarded::Push))
                 .map_err(git_error)?;
         }
-        if matches!(
+        let parent = if matches!(
             req.action_key.as_str(),
             "effect:git.push" | "effect:forge.pr.merge"
-        ) {
-            // Advance from the sealed checkout only if its worktree and index still match review.
-            // Advance only that branch, using compare-and-swap, then align its index.
-            if git.head(&wt).map_err(git_error)?.as_deref() != Some(head) {
-                let tree = git
-                    .cmd(&wt)
-                    .args(["rev-parse", &format!("{head}^{{tree}}")])
-                    .run()
-                    .map_err(git_error)?
-                    .text();
-                let current = ws.snapshot(&wt).map_err(git_error)?;
-                let checkpoint = ws
-                    .checkpoints(wt_id)
-                    .into_iter()
-                    .filter_map(|cp| cp.after)
-                    .find(|snap| {
-                        snap.tree == tree
-                            && snap.head == current.head
-                            && snap.index_tree == current.index_tree
-                    });
-                if current.tree != tree
-                    || current.conflicted
-                    || !current.skipped.is_empty()
-                    || checkpoint.is_none()
-                {
-                    return Err(PortError::fatal(format!(
-                        "The checkout changed after review. Your work is at {}.",
-                        wt.display()
-                    )));
-                }
-                let parent = current
+        ) && guarded.head(&wt).map_err(git_error)?.as_deref() != Some(head)
+        {
+            // Validate the sealed checkout before publishing its pinned commit.
+            let tree = guarded
+                .cmd(&wt)
+                .args(["rev-parse", &format!("{head}^{{tree}}")])
+                .run()
+                .map_err(git_error)?
+                .text();
+            let current = ws.snapshot(&wt).map_err(git_error)?;
+            let checkpoint = ws
+                .checkpoints(wt_id)
+                .into_iter()
+                .filter_map(|cp| cp.after)
+                .find(|snap| {
+                    snap.tree == tree
+                        && snap.head == current.head
+                        && snap.index_tree == current.index_tree
+                });
+            if current.tree != tree
+                || current.conflicted
+                || !current.skipped.is_empty()
+                || checkpoint.is_none()
+            {
+                return Err(PortError::fatal(format!(
+                    "The checkout changed after review. Your work is at {}.",
+                    wt.display()
+                )));
+            }
+            Some(
+                current
                     .head
-                    .ok_or_else(|| PortError::fatal("Missing worktree HEAD"))?;
+                    .ok_or_else(|| PortError::fatal("Missing worktree HEAD"))?,
+            )
+        } else {
+            None
+        };
+        let advance_branch = || -> Result<(), PortError> {
+            // Advance only the run branch, using compare-and-swap, then align its index.
+            if let Some(parent) = parent.as_deref() {
                 guarded
                     .cmd(&wt)
-                    .args(["update-ref", branch, head, &parent])
+                    .args(["update-ref", branch, head, parent])
                     .run()
                     .map_err(git_error)?;
                 guarded
@@ -263,6 +270,10 @@ impl Forge for WorkflowForge {
                     .run()
                     .map_err(git_error)?;
             }
+            Ok(())
+        };
+        if req.action_key == "effect:forge.pr.merge" {
+            advance_branch()?;
         }
         let pr_prev = req
             .previous
@@ -385,6 +396,9 @@ impl Forge for WorkflowForge {
             }));
         }
         let Some((svc, slug, account)) = binding else {
+            if req.action_key == "effect:git.push" {
+                advance_branch()?;
+            }
             return Ok(
                 json!({"mode": "local", "skipped": req.action_key, "reason": "no GitHub origin with a project-bound GitHub account", "head": head}),
             );
@@ -393,6 +407,9 @@ impl Forge for WorkflowForge {
             "effect:git.push" => {
                 svc.push_workflow_branch(&account, &slug, &guarded, &wt, branch, head, base)
                     .map_err(connector_error)?;
+                // The connector checks the advertised range, which can differ from the
+                // local base range. A blocked push leaves the run branch at its old tip.
+                advance_branch()?;
                 Ok(
                     json!({"mode": "github", "repo":slug, "account_id":account, "pushed": branch, "head": head}),
                 )
@@ -430,6 +447,7 @@ impl Forge for WorkflowForge {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use tamma_connectors::http::{HttpRequest, HttpResponse, HttpTransport, TransportError};
     use tamma_connectors::testing::FakeProviders;
     use tamma_connectors::vault::MemoryVault;
     use tamma_connectors::{ConnectorsConfig, Decision, Governance};
@@ -454,6 +472,29 @@ mod tests {
         branch: String,
         base_oid: String,
         head_oid: String,
+    }
+
+    #[derive(Debug)]
+    struct ForgeTransport {
+        fake: Arc<FakeProviders>,
+        advertised_base: String,
+    }
+
+    impl HttpTransport for ForgeTransport {
+        fn send(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError> {
+            if req.url.ends_with("/info/refs?service=git-receive-pack") {
+                let line = format!("{} refs/heads/main\n", self.advertised_base);
+                return Ok(HttpResponse::new(
+                    200,
+                    format!("{:04x}{line}0000", line.len() + 4).into_bytes(),
+                ));
+            }
+            assert!(
+                !req.url.ends_with("/git-receive-pack"),
+                "blocked push sent a pack"
+            );
+            self.fake.send(req)
+        }
     }
 
     fn setup_pr_mode() -> PrModeFixture {
@@ -517,7 +558,10 @@ mod tests {
         fake.gh_set_branch("acme/app", &short_branch, &head_oid);
 
         let mut cfg = ConnectorsConfig::new(dir.path().join("connectors"));
-        cfg.transport = fake.clone();
+        cfg.transport = Arc::new(ForgeTransport {
+            fake: fake.clone(),
+            advertised_base: base_oid.clone(),
+        });
         cfg.vault = Some(Arc::new(MemoryVault::new()));
         cfg.governance = Arc::new(AllowAll);
         let svc = Arc::new(Connectors::open(cfg, tamma_connectors::null_sink()).unwrap());
@@ -557,6 +601,65 @@ mod tests {
             base_oid,
             head_oid,
         }
+    }
+
+    #[test]
+    fn a_push_blocked_against_the_advertised_base_keeps_the_run_branch() {
+        let fx = setup_pr_mode();
+        let git = fx.ws.git();
+        let wt = fx.ws.active_path(&fx.wt_id).unwrap();
+        let checkpoint = fx.ws.checkpoint_begin(&fx.wt_id, "run", "turn").unwrap();
+        let snap = fx
+            .ws
+            .checkpoint_end(&checkpoint.checkpoint_id)
+            .unwrap()
+            .after
+            .unwrap();
+        let secret = fx.repo.join(".env");
+        std::fs::write(&secret, "test fixture").unwrap();
+        git.cmd(&fx.repo).args(["add", ".env"]).run().unwrap();
+        git.cmd(&fx.repo)
+            .args(["commit", "-qm", "fixture addition"])
+            .run()
+            .unwrap();
+        git.cmd(&fx.repo).args(["rm", ".env"]).run().unwrap();
+        git.cmd(&fx.repo)
+            .args(["commit", "-qm", "fixture removal"])
+            .run()
+            .unwrap();
+        let main = git.head(&fx.repo).unwrap().unwrap();
+        let candidate = git
+            .cmd(&wt)
+            .args(["commit-tree", &snap.tree, "-p", &main, "-m", "reviewed"])
+            .run()
+            .unwrap()
+            .text();
+
+        let err = fx
+            .forge
+            .perform(&EffectRequest {
+                repo_path: Some(fx.repo.clone()),
+                project_id: "proj-1".into(),
+                base_branch: Some("refs/heads/main".into()),
+                worktree_id: Some(fx.wt_id.clone()),
+                effect_key: "wf-pr-1:push:g1".into(),
+                action_key: "effect:git.push".into(),
+                workflow_id: "wf-pr-1".into(),
+                branch: Some(fx.branch.clone()),
+                head: Some(candidate),
+                title: "Ship feature".into(),
+                previous: None,
+                merge_allowed: false,
+            })
+            .unwrap_err();
+        assert_eq!(err.reason.as_deref(), Some("REPO.BLOCKED_SECRET"));
+        let data = err.data.unwrap();
+        assert_eq!(data["step_id"], "push");
+        assert!(!data.to_string().contains(".env"));
+        assert_eq!(
+            git.head(&wt).unwrap().as_deref(),
+            Some(fx.head_oid.as_str())
+        );
     }
 
     #[test]
