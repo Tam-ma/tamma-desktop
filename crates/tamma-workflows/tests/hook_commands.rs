@@ -234,7 +234,7 @@ fn pre_commits_own_hook_is_read_through_its_config() {
 }
 
 #[test]
-fn npm_run_x_where_x_is_curl_gives_curls_level() {
+fn npm_hook_keeps_both_launcher_and_curl_levels() {
     let r = repo();
     r.hook("npm run x");
     r.write(
@@ -248,11 +248,17 @@ fn npm_run_x_where_x_is_curl_gives_curls_level() {
             commands(&rep),
             ["npm run x", "curl -s https://example.com/x"]
         );
+        let launcher = r.level_of("npm run x", sandbox);
         let curl = r.level_of("curl -s https://example.com/x", sandbox);
-        assert_eq!(rep.level(), curl, "the hook is at curl's level");
+        assert_eq!(rep.commands[0].level, launcher);
+        assert_eq!(rep.commands[1].action_id, "web.fetch");
+        assert_eq!(rep.commands[1].level, curl);
+        assert_eq!(
+            rep.level(),
+            launcher.max(curl),
+            "the hook keeps the higher level"
+        );
     }
-    // In a verified sandbox `npm run` alone is lower: the level comes from what x runs.
-    assert!(r.level_of("npm run x", true) < r.level_of("curl -s https://example.com/x", true));
     let rep = r.report(true);
     assert_eq!(rep.commands[1].via[1], "npm run x");
     assert_eq!(rep.commands[1].via[2], "package.json: x");
