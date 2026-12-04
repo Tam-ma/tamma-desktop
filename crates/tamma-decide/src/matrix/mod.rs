@@ -28,6 +28,7 @@ pub use command_map::{
     BUILTIN_COMMAND_MAP_TOML, COMMAND_MAP_DOMAIN, COMMAND_MAP_KIND, COMMAND_MAP_SCHEMA_VERSION,
     MAX_COMMAND_MAP_BYTES, MAX_COMMAND_MAP_FORMS, PROD_COMMAND_MAP_KEYS,
 };
+pub use local_hosts::RunListenerTarget;
 pub use matcher::{
     check_shell_command, classify_call, classify_call_with, classify_call_with_map, classify_step,
     classify_step_with, classify_step_with_map, git_index_may_hold_secrets, shell_part_argvs,

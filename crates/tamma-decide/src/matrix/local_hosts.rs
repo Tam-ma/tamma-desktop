@@ -5,6 +5,7 @@
 //! malformed input.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
 
 /// Closed classification of a target URL's host (`url.host` matrix fact).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -138,6 +139,65 @@ pub struct HttpCommandAnalysis {
     pub unix_socket: Option<UnixSocketTarget>,
     /// For `wget`: whether `--max-redirect=0` (effective last value `0`) was specified.
     pub wget_max_redirect_zero: bool,
+    /// For `curl`: whether `-q` / `--disable` was passed as the very first argument (`argv[1]`),
+    /// which is the only way curl skips loading `~/.curlrc`.
+    pub curl_disabled_rc: bool,
+    /// For `wget`: whether `--no-config` was passed so `~/.wgetrc` is skipped.
+    pub wget_no_config: bool,
+}
+
+/// An exact loopback `(address / family, port)` target verified as exclusively owned by the
+/// current run across all listeners that could accept traffic to that target.
+///
+/// Never matches across families (`127.0.0.1:3000` never credits `[::1]:3000` or `localhost:3000`)
+/// or across distinct loopback addresses (`127.0.0.1:3000` never credits `127.0.0.2:3000`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RunListenerTarget {
+    /// Exact IPv4 loopback address + port (e.g. `127.0.0.1:8792`).
+    V4(Ipv4Addr, u16),
+    /// Exact IPv6 loopback address + port (e.g. `[::1]:8792`).
+    V6(Ipv6Addr, u16),
+    /// `localhost:<port>` verified across BOTH IPv4 (`127.0.0.1`) and IPv6 (`[::1]`) listeners.
+    Localhost(u16),
+}
+
+impl RunListenerTarget {
+    /// Returns `true` only when `u` targets the exact loopback address/family and port verified
+    /// by `self`.
+    pub fn matches_url(&self, u: &ParsedUrlTarget) -> bool {
+        if !u.canonical_loopback {
+            return false;
+        }
+        match (*self, u.literal_ip, u.port) {
+            (Self::V4(addr, port), Some(IpAddr::V4(u_addr)), Some(u_port)) => {
+                addr == u_addr && port == u_port
+            }
+            (Self::V6(addr, port), Some(IpAddr::V6(u_addr)), Some(u_port)) => {
+                addr == u_addr && port == u_port
+            }
+            (Self::Localhost(port), None, Some(u_port)) => {
+                u.host.eq_ignore_ascii_case("localhost") && port == u_port
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Returns `true` if a `curl -w` / `--write-out` format string is safe inline output:
+/// never reads a file (`@file`) and never writes a file via curl 8.3+ `%output{filename}`.
+pub fn curl_write_out_is_safe(value: &str) -> bool {
+    !value.starts_with('@') && !value.to_ascii_lowercase().contains("%output")
+}
+
+/// Returns `true` if a `curl --data-urlencode` value is strictly inline data and never reads a
+/// file. Curl's grammar reads a file for `@filename` and `name@filename` (any `@` occurring
+/// before the first `=`, or anywhere when no `=` is present), as well as leading `<`.
+pub fn curl_urlencode_data_is_safe(value: &str) -> bool {
+    if value.starts_with('@') || value.starts_with('<') {
+        return false;
+    }
+    let before_eq = value.split_once('=').map_or(value, |(lhs, _)| lhs);
+    !before_eq.contains('@')
 }
 
 impl HttpCommandAnalysis {
@@ -620,13 +680,94 @@ pub fn classify_host(raw_host: &str) -> (UrlHostClass, Option<IpAddr>, Option<Ip
     (UrlHostClass::Public, None, None, false)
 }
 
+/// Splits an optional RFC 3986 scheme prefix as curl parses it, including single-slash
+/// (`http:/169.254.169.254`) and 3+-slash (`http:///169.254.169.254`) forms.
+///
+/// Returns `(scheme_lowercase, rest_after_scheme_and_slashes, has_standard_double_slash)`.
+/// Bare `host:port` targets (such as `localhost:8792/api`) return `(None, raw, true)`.
+fn strip_curl_scheme(raw: &str) -> (Option<String>, &str, bool) {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_alphabetic() {
+        return (None, raw, true);
+    }
+    let mut colon = None;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b':' {
+            colon = Some(idx);
+            break;
+        }
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
+            break;
+        }
+    }
+    let Some(cidx) = colon else {
+        return (None, raw, true);
+    };
+    let scheme_raw = &raw[..cidx];
+    let after_colon = &raw[cidx + 1..];
+    let scheme_lower = scheme_raw.to_ascii_lowercase();
+
+    if let Some(after_two) = after_colon.strip_prefix("//") {
+        if after_two.starts_with('/') {
+            return (Some(scheme_lower), after_two.trim_start_matches('/'), false);
+        }
+        return (Some(scheme_lower), after_two, true);
+    }
+    if after_colon.starts_with('/') {
+        return (
+            Some(scheme_lower),
+            after_colon.trim_start_matches('/'),
+            false,
+        );
+    }
+    // Distinguish `host:port` (e.g. `localhost:8792/api`) from slashless schemes like
+    // `http:169.254.169.254` or `file:etc/passwd`.
+    let seg = after_colon.split(['/', '?', '#']).next().unwrap_or("");
+    if !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()) {
+        return (None, raw, true);
+    }
+    if matches!(
+        scheme_lower.as_str(),
+        "http"
+            | "https"
+            | "file"
+            | "ftp"
+            | "ftps"
+            | "gopher"
+            | "gophers"
+            | "dict"
+            | "ldap"
+            | "ldaps"
+            | "sftp"
+            | "scp"
+            | "telnet"
+            | "smtp"
+            | "smtps"
+            | "imap"
+            | "imaps"
+            | "pop3"
+            | "pop3s"
+            | "tftp"
+            | "rtsp"
+            | "smb"
+            | "smbs"
+            | "ws"
+            | "wss"
+            | "data"
+            | "javascript"
+    ) {
+        return (Some(scheme_lower), after_colon, false);
+    }
+    (None, raw, true)
+}
+
 /// Checks whether a URL string uses curl globbing syntax (`{`/`}`, or `[`/`]` outside the leading
 /// IPv6 bracketed host in the authority).
 pub fn url_has_curl_glob(raw: &str) -> bool {
     if raw.contains('{') || raw.contains('}') {
         return true;
     }
-    let after_scheme = raw.split_once("://").map_or(raw, |(_, rest)| rest);
+    let (_, after_scheme, _) = strip_curl_scheme(raw);
     let rest_after_ipv6 = if let Some(after_open) = after_scheme.strip_prefix('[') {
         match after_open.split_once(']') {
             // Only treat `[...]` as an IPv6 literal if the bracketed contents actually parse
@@ -643,11 +784,7 @@ pub fn url_has_curl_glob(raw: &str) -> bool {
 /// Parses one URL argument as `curl` or `wget` sees it.
 pub fn parse_url_target(raw: &str) -> ParsedUrlTarget {
     let has_curl_glob = url_has_curl_glob(raw);
-    let (scheme, rest) = if let Some((s, r)) = raw.split_once("://") {
-        (Some(s.to_ascii_lowercase()), r)
-    } else {
-        (None, raw)
-    };
+    let (scheme, rest, has_standard_double_slash) = strip_curl_scheme(raw);
 
     let (non_http_scheme, default_port) = match scheme.as_deref() {
         None | Some("http") => (false, 80u16),
@@ -717,9 +854,14 @@ pub fn parse_url_target(raw: &str) -> ParsedUrlTarget {
         canonical_loopback = false;
     }
 
-    // Canonical loopback for lowering requires http:// (or default http://), no userinfo,
-    // and valid port. Globbing characters in path/query are handled separately via `-g`/`--globoff`.
-    if has_userinfo || scheme.as_deref() == Some("https") || port.is_none() {
+    // Canonical loopback for lowering requires standard `http://` (or default http), no userinfo,
+    // and valid port. Odd-slash forms (`http:/...`, `http:///...`) are never lowered as canonical
+    // loopback while still classifying metadata/internal targets accurately.
+    if has_userinfo
+        || !has_standard_double_slash
+        || scheme.as_deref() == Some("https")
+        || port.is_none()
+    {
         canonical_loopback = false;
     }
 
@@ -873,12 +1015,206 @@ fn curl_long_opt_takes_arg(opt: &str) -> bool {
     )
 }
 
+/// Maximum rc file size inspected before failing closed (1 MiB).
+const MAX_RC_BYTES: u64 = 1024 * 1024;
+
+/// Returns `true` if a `.curlrc` file's text sets any directive that can redirect, proxy, use a
+/// Unix socket, load another config, alter method/body, write files, or inject URLs.
+pub fn curlrc_text_is_dangerous(text: &str) -> bool {
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let token = line
+            .split(|c: char| c.is_ascii_whitespace() || c == '=' || c == ':')
+            .next()
+            .unwrap_or("");
+        if token.is_empty() {
+            continue;
+        }
+        if let Some(short) = token.strip_prefix('-').filter(|s| !s.starts_with('-')) {
+            if short.chars().any(|c| {
+                matches!(
+                    c,
+                    'K' | 'x'
+                        | 'L'
+                        | 'X'
+                        | 'd'
+                        | 'F'
+                        | 'T'
+                        | 'w'
+                        | 'o'
+                        | 'D'
+                        | 'H'
+                        | 'O'
+                        | 'J'
+                        | 'n'
+                        | ':'
+                )
+            }) {
+                return true;
+            }
+            continue;
+        }
+        let name = token.trim_start_matches('-').to_ascii_lowercase();
+        let dangerous = matches!(
+            name.as_str(),
+            "unix-socket"
+                | "abstract-unix-socket"
+                | "connect-to"
+                | "resolve"
+                | "proxy"
+                | "preproxy"
+                | "noproxy"
+                | "config"
+                | "interface"
+                | "doh-url"
+                | "next"
+                | "url"
+                | "request"
+                | "json"
+                | "upload-file"
+                | "write-out"
+                | "output"
+                | "output-dir"
+                | "dump-header"
+                | "header"
+                | "remote-name"
+                | "remote-name-all"
+                | "remote-header-name"
+                | "netrc"
+                | "netrc-file"
+                | "netrc-optional"
+                | "variable"
+                | "proto"
+                | "proto-default"
+                | "proto-redir"
+        ) || name.starts_with("dns-")
+            || name.starts_with("proxy-")
+            || name.starts_with("socks")
+            || name.starts_with("data")
+            || name.starts_with("form")
+            || name.starts_with("location");
+        if dangerous {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks curl's startup config locations (`$XDG_CONFIG_HOME/.curlrc`, `$HOME/.config/.curlrc`,
+/// `$HOME/.curlrc`, `$HOME/_curlrc`). Fails closed (`true`) if any present file is unreadable,
+/// oversized, not a regular file, or sets a dangerous directive.
+pub fn curlrc_has_dangerous_directives(
+    home_dir: Option<&Path>,
+    xdg_config_home: Option<&Path>,
+) -> bool {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(xdg) = xdg_config_home {
+        candidates.push(xdg.join(".curlrc"));
+    }
+    if let Some(home) = home_dir {
+        candidates.push(home.join(".config").join(".curlrc"));
+        candidates.push(home.join(".curlrc"));
+        candidates.push(home.join("_curlrc"));
+    }
+    for path in candidates {
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return true,
+            Ok(_) => {
+                let Ok(meta) = std::fs::metadata(&path) else {
+                    return true;
+                };
+                if !meta.is_file() || meta.len() > MAX_RC_BYTES {
+                    return true;
+                }
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    return true;
+                };
+                if curlrc_text_is_dangerous(&text) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if a `.wgetrc` file's text sets any proxy, redirect, input-file, body, method,
+/// or recursive/span-hosts directive.
+pub fn wgetrc_text_is_dangerous(text: &str) -> bool {
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let key = line
+            .split(|c: char| c.is_ascii_whitespace() || c == '=')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .replace('-', "_");
+        if matches!(
+            key.as_str(),
+            "http_proxy"
+                | "https_proxy"
+                | "ftp_proxy"
+                | "all_proxy"
+                | "no_proxy"
+                | "use_proxy"
+                | "max_redirect"
+                | "input"
+                | "post_data"
+                | "post_file"
+                | "body_data"
+                | "body_file"
+                | "method"
+                | "span_hosts"
+                | "recursive"
+                | "mirror"
+                | "output_document"
+                | "execute"
+                | "config"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks `$HOME/.wgetrc` for dangerous directives, failing closed if present and unreadable.
+pub fn wgetrc_has_dangerous_directives(home_dir: Option<&Path>) -> bool {
+    let Some(home) = home_dir else {
+        return false;
+    };
+    let path = home.join(".wgetrc");
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+        Ok(_) => {
+            let Ok(meta) = std::fs::metadata(&path) else {
+                return true;
+            };
+            if !meta.is_file() || meta.len() > MAX_RC_BYTES {
+                return true;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                return true;
+            };
+            wgetrc_text_is_dangerous(&text)
+        }
+    }
+}
+
 /// Analyzes a `curl` argv (with `argv[0]` as `"curl"`) and optional command env prefix.
 pub fn analyze_curl(argv: &[String], env_assignments: &[(String, String)]) -> HttpCommandAnalysis {
     let mut last_x: Option<String> = None;
     let mut dangling_x = false;
     let mut has_data = false;
     let mut globoff = false;
+    let curl_disabled_rc = matches!(argv.get(1).map(String::as_str), Some("-q" | "--disable"));
     let mut unclassifiable = env_assignments
         .iter()
         .any(|(k, _)| is_unclassifiable_curl_env(k));
@@ -967,8 +1303,27 @@ pub fn analyze_curl(argv: &[String], env_assignments: &[(String, String)]) -> Ht
                         dangling_x = true;
                     }
                 }
-                "--data" | "--data-ascii" | "--data-binary" | "--data-raw" | "--data-urlencode"
-                | "--json" | "--form" | "--form-string" | "--upload-file" => {
+                "--write-out" => {
+                    let val = take_val(&mut i, inline_val);
+                    if !val.as_deref().is_some_and(curl_write_out_is_safe) {
+                        unclassifiable = true;
+                    }
+                }
+                "--data-urlencode" => {
+                    has_data = true;
+                    let val = take_val(&mut i, inline_val);
+                    if !val.as_deref().is_some_and(curl_urlencode_data_is_safe) {
+                        unclassifiable = true;
+                    }
+                }
+                "--data" | "--data-ascii" | "--data-binary" | "--json" => {
+                    has_data = true;
+                    let val = take_val(&mut i, inline_val);
+                    if val.as_deref().is_none_or(|v| v.starts_with('@')) {
+                        unclassifiable = true;
+                    }
+                }
+                "--data-raw" | "--form" | "--form-string" | "--upload-file" => {
                     has_data = true;
                     let _ = take_val(&mut i, inline_val);
                 }
@@ -1016,7 +1371,38 @@ pub fn analyze_curl(argv: &[String], env_assignments: &[(String, String)]) -> Ht
                     }
                     break;
                 }
-                'd' | 'F' | 'T' => {
+                'w' => {
+                    let rest: String = chars[ci + 1..].iter().collect();
+                    let val = if !rest.is_empty() {
+                        Some(rest)
+                    } else if i + 1 < argv.len() {
+                        i += 1;
+                        Some(argv[i].clone())
+                    } else {
+                        None
+                    };
+                    if !val.as_deref().is_some_and(curl_write_out_is_safe) {
+                        unclassifiable = true;
+                    }
+                    break;
+                }
+                'd' => {
+                    has_data = true;
+                    let rest: String = chars[ci + 1..].iter().collect();
+                    let val = if !rest.is_empty() {
+                        Some(rest)
+                    } else if i + 1 < argv.len() {
+                        i += 1;
+                        Some(argv[i].clone())
+                    } else {
+                        None
+                    };
+                    if val.as_deref().is_none_or(|v| v.starts_with('@')) {
+                        unclassifiable = true;
+                    }
+                    break;
+                }
+                'F' | 'T' => {
                     has_data = true;
                     if ci + 1 >= chars.len() && i + 1 < argv.len() {
                         i += 1;
@@ -1077,6 +1463,8 @@ pub fn analyze_curl(argv: &[String], env_assignments: &[(String, String)]) -> Ht
         urls,
         unix_socket,
         wget_max_redirect_zero: false,
+        curl_disabled_rc,
+        wget_no_config: false,
     }
 }
 
@@ -1167,6 +1555,7 @@ pub fn analyze_wget(argv: &[String], env_assignments: &[(String, String)]) -> Ht
     let mut has_recursive_or_mirror = false;
     let mut has_span_hosts = false;
     let mut last_max_redirect: Option<String> = None;
+    let mut wget_no_config = false;
     let mut unclassifiable = env_assignments
         .iter()
         .any(|(k, _)| is_unclassifiable_wget_env(k));
@@ -1205,7 +1594,8 @@ pub fn analyze_wget(argv: &[String], env_assignments: &[(String, String)]) -> Ht
             };
 
             match name.as_str() {
-                "--execute" | "--config" => {
+                "--no-config" => wget_no_config = true,
+                "--execute" | "--config" | "--input-file" => {
                     unclassifiable = true;
                     let _ = take_val(&mut i, inline_val);
                 }
@@ -1242,7 +1632,7 @@ pub fn analyze_wget(argv: &[String], env_assignments: &[(String, String)]) -> Ht
         while ci < chars.len() {
             let ch = chars[ci];
             match ch {
-                'e' => {
+                'e' | 'i' => {
                     unclassifiable = true;
                     if ci + 1 >= chars.len() && i + 1 < argv.len() {
                         i += 1;
@@ -1290,6 +1680,8 @@ pub fn analyze_wget(argv: &[String], env_assignments: &[(String, String)]) -> Ht
         urls,
         unix_socket: None,
         wget_max_redirect_zero: last_max_redirect.as_deref() == Some("0"),
+        curl_disabled_rc: false,
+        wget_no_config,
     }
 }
 

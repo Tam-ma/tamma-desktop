@@ -674,7 +674,7 @@ impl ReadPolicy {
             ctx = ctx.with_scratch_root(s);
         }
         if crate::run_ports::mentions_loopback(command) {
-            ctx = ctx.with_run_ports(crate::run_ports::listening_for_anchor(
+            ctx = ctx.with_run_listeners(crate::run_ports::listening_targets_for_anchor(
                 root,
                 scratch.as_deref(),
                 self.agent_anchor,

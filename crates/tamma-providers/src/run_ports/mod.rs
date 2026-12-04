@@ -597,6 +597,103 @@ pub fn path_inside(dir: &Path, root: &Path, scratch: Option<&Path>) -> bool {
     false
 }
 
+/// Computes exact loopback `(address / family, port)` targets owned exclusively by `anchor`
+/// (descends from `anchor` with start-time verification, started at or after `anchor.start_time`,
+/// and `cwd` inside `root` or `scratch`) under the all-listeners & dual-stack rule.
+pub fn run_owned_targets_with(
+    probe: &dyn ListenerProbe,
+    snapshot: &ProbeSnapshot,
+    root: &Path,
+    scratch: Option<&Path>,
+    anchor: ProcessAnchor,
+) -> Vec<tamma_decide::matrix::RunListenerTarget> {
+    use tamma_decide::matrix::RunListenerTarget;
+
+    if snapshot.result != IdentResult::Ok {
+        return Vec::new();
+    }
+
+    let is_run_rec = |rec: &ListenerRecord| -> bool {
+        let Some(ref proc_info) = rec.process else {
+            return false;
+        };
+        let Some(ref cwd) = proc_info.cwd else {
+            return false;
+        };
+        if let (Some(a_start), Some(l_start)) = (anchor.start_time, proc_info.start_time) {
+            if l_start < a_start {
+                return false;
+            }
+        }
+        path_inside(cwd, root, scratch)
+            && descends_from_anchor(rec.pid, anchor, snapshot, probe, NATIVE_PROBE_BUDGET)
+    };
+
+    let mut ports: BTreeSet<u16> = BTreeSet::new();
+    let mut v4_targets: BTreeSet<(Ipv4Addr, u16)> = BTreeSet::new();
+    for l in &snapshot.listeners {
+        match l.local_addr {
+            IpAddr::V4(v4) if v4.is_loopback() => {
+                ports.insert(l.port);
+                v4_targets.insert((v4, l.port));
+            }
+            IpAddr::V4(v4) if v4.is_unspecified() => {
+                ports.insert(l.port);
+                v4_targets.insert((Ipv4Addr::LOCALHOST, l.port));
+            }
+            IpAddr::V6(v6) if v6.is_loopback() => {
+                ports.insert(l.port);
+            }
+            IpAddr::V6(v6) if v6.is_unspecified() => {
+                ports.insert(l.port);
+                v4_targets.insert((Ipv4Addr::LOCALHOST, l.port));
+            }
+            _ => {}
+        }
+    }
+
+    let mut owned = Vec::new();
+    for (v4, port) in v4_targets {
+        let lookup = listeners_for_target(snapshot, TargetAddr::V4(v4), port);
+        if lookup.result == IdentResult::Ok
+            && !lookup.listeners.is_empty()
+            && lookup.listeners.iter().all(is_run_rec)
+        {
+            owned.push(RunListenerTarget::V4(v4, port));
+        }
+    }
+    for port in ports {
+        let v6_lookup = listeners_for_target(snapshot, TargetAddr::V6(Ipv6Addr::LOCALHOST), port);
+        if v6_lookup.result == IdentResult::Ok
+            && !v6_lookup.listeners.is_empty()
+            && v6_lookup.listeners.iter().all(is_run_rec)
+        {
+            owned.push(RunListenerTarget::V6(Ipv6Addr::LOCALHOST, port));
+        }
+        let lo_lookup = listeners_for_target(snapshot, TargetAddr::Localhost, port);
+        if lo_lookup.result == IdentResult::Ok
+            && !lo_lookup.listeners.is_empty()
+            && lo_lookup.listeners.iter().all(is_run_rec)
+        {
+            owned.push(RunListenerTarget::Localhost(port));
+        }
+    }
+    owned
+}
+
+/// Exact loopback `(address / family, port)` targets that processes descending from `anchor`
+/// (or this daemon when `anchor` is `None`) exclusively listen on from inside `root` or `scratch`,
+/// using the cached OS probe snapshot.
+pub fn listening_targets_for_anchor(
+    root: &Path,
+    scratch: Option<&Path>,
+    anchor: Option<ProcessAnchor>,
+) -> Vec<tamma_decide::matrix::RunListenerTarget> {
+    let snap = cached_os_snapshot();
+    let eff_anchor = anchor.unwrap_or_else(ProcessAnchor::current_process);
+    run_owned_targets_with(&OsListenerProbe, &snap, root, scratch, eff_anchor)
+}
+
 /// Computes loopback TCP ports owned exclusively by `anchor` (descends from `anchor` with
 /// start-time verification, started at or after `anchor.start_time`, and `cwd` inside `root` or
 /// `scratch`) under the all-listeners & dual-stack rule.
@@ -810,6 +907,31 @@ mod tests {
         let lookup = listeners_for_target(&snap, TargetAddr::V4(Ipv4Addr::LOCALHOST), 3000);
         assert_eq!(lookup.result, IdentResult::Ok);
         assert_eq!(lookup.listeners.len(), 2);
+
+        // Split loopback: run owns 127.0.0.1:3002, unrelated owns [::1]:3002 and 127.0.0.2:3002.
+        // Only `V4(127.0.0.1, 3002)` qualifies — never `[::1]`, `127.0.0.2`, or `localhost`!
+        let split_probe = FakeProbe::new(IdentBackend::Libproc)
+            .with_process(proc_info(100, 1, 1000, "/usr/bin/agent", "/home/dev/run"))
+            .with_process(proc_info(200, 100, 1500, "/usr/bin/node", "/home/dev/run"))
+            .with_process(proc_info(999, 1, 500, "/usr/bin/other", "/home/dev/other"))
+            .with_listener(IpAddr::V4(Ipv4Addr::LOCALHOST), 3002, 200)
+            .with_listener(IpAddr::V6(Ipv6Addr::LOCALHOST), 3002, 999)
+            .with_listener(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 3002, 999);
+        let split_snap = split_probe.snapshot(NATIVE_PROBE_BUDGET);
+        let targets = run_owned_targets_with(
+            &split_probe,
+            &split_snap,
+            Path::new("/home/dev/run"),
+            None,
+            anchor,
+        );
+        assert_eq!(
+            targets,
+            vec![tamma_decide::matrix::RunListenerTarget::V4(
+                Ipv4Addr::LOCALHOST,
+                3002
+            )]
+        );
     }
 
     #[test]
