@@ -98,9 +98,11 @@ fn tammad_bin() -> PathBuf {
 
 /// Writes an executable fake `claude` binary that speaks `stream-json`:
 /// 1. Reads the opening user frame.
-/// 2. Asks `can_use_tool` for `Bash` with `python3 -c 'print(42)'` (which auto-allows at dial 75
-///    ONLY when `sandbox_verified: true`).
-/// 3. If allowed and `CLAUDE_CODE_SHELL_PREFIX` is set, invokes `$CLAUDE_CODE_SHELL_PREFIX` to
+/// 2. Asks `can_use_tool` for `Bash` with `ls` (allowed at dial 75 before handshake) and runs it
+///    through `$CLAUDE_CODE_SHELL_PREFIX` when present, completing the live wrapper handshake.
+/// 3. Asks `can_use_tool` for `Bash` with `python3 -c 'print(42)'` (which auto-allows at dial 75
+///    ONLY when `sandbox_verified: true`, i.e., after the live wrapper handshake succeeded).
+/// 4. If allowed and `CLAUDE_CODE_SHELL_PREFIX` is set, invokes `$CLAUDE_CODE_SHELL_PREFIX` to
 ///    run real confined shell checks inside macOS Seatbelt and reports all outcomes in its final
 ///    JSON result.
 #[cfg(target_os = "macos")]
@@ -124,25 +126,36 @@ if not line:
     sys.exit(2)
 
 prefix = os.environ.get("CLAUDE_CODE_SHELL_PREFIX")
-req_id = "req-bash-1"
-print(json.dumps({{
-    "type": "control_request",
-    "request_id": req_id,
-    "request": {{
-        "subtype": "can_use_tool",
-        "tool_name": "Bash",
-        "tool_use_id": "tu-1",
-        "input": {{"command": "python3 -c 'print(42)'"}},
-    }},
-}}), flush=True)
 
-resp_line = sys.stdin.readline()
-resp = json.loads(resp_line)
-behavior = resp.get("response", {{}}).get("response", {{}}).get("behavior", "deny")
+def ask_bash(req_id, tool_use_id, command):
+    print(json.dumps({{
+        "type": "control_request",
+        "request_id": req_id,
+        "request": {{
+            "subtype": "can_use_tool",
+            "tool_name": "Bash",
+            "tool_use_id": tool_use_id,
+            "input": {{"command": command}},
+        }},
+    }}), flush=True)
+    resp_line = sys.stdin.readline()
+    resp = json.loads(resp_line)
+    return resp.get("response", {{}}).get("response", {{}}).get("behavior", "deny")
 
 def run_prefixed(cmd_str):
     p = subprocess.run([prefix, cmd_str], capture_output=True, text=True)
     return p.returncode, p.stdout, p.stderr
+
+# Step 1: run a benign dial-75 command (`ls`) through the prefix to prove this binary honors
+# `CLAUDE_CODE_SHELL_PREFIX` (completing the live wrapper-seen handshake).
+ls_behavior = ask_bash("req-ls-1", "tu-ls-1", "ls")
+handshake_rc = None
+if ls_behavior == "allow" and prefix:
+    handshake_rc, _, _ = run_prefixed("ls")
+
+# Step 2: now ask for inline code (`python3 -c`), which auto-allows at dial 75 ONLY once the
+# live wrapper handshake flipped `sandbox_verified` to `true`.
+behavior = ask_bash("req-bash-1", "tu-1", "python3 -c 'print(42)'")
 
 checks = {{}}
 if behavior == "allow" and prefix:
@@ -178,6 +191,8 @@ if behavior == "allow" and prefix:
 
 summary = {{
     "has_prefix": bool(prefix),
+    "ls_behavior": ls_behavior,
+    "handshake_rc": handshake_rc,
     "behavior": behavior,
     "checks": checks,
 }}
@@ -243,6 +258,56 @@ fn open_hub_with_sandbox(
     hub.set_sandbox(sandbox);
     let turns = Arc::new(ActiveTurnRegistry::new(sink));
     (hub, turns)
+}
+
+#[cfg(target_os = "macos")]
+fn run_owned_denying_asks(
+    turns: &Arc<ActiveTurnRegistry>,
+    hub: &Arc<ProviderHub>,
+    spec: TurnSpec,
+) -> (Value, Vec<String>) {
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_c = done.clone();
+    let turns_w = turns.clone();
+    let escalated = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let escalated_w = escalated.clone();
+    let watcher = std::thread::spawn(move || {
+        while !done_c.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Some(list) = turns_w.list()["turns"].as_array() {
+                for t in list {
+                    if t["pending_approvals"].as_u64().unwrap_or(0) > 0 {
+                        if let Some(tid) = t["turn_id"].as_str() {
+                            if let Ok(ev) = turns_w.events(tid, 0, 100, std::time::Duration::ZERO) {
+                                if let Some(pending) = ev["pending_approvals"].as_array() {
+                                    for p in pending {
+                                        if let Some(rid) = p["request"]["request_id"].as_str() {
+                                            if turns_w
+                                                .respond(
+                                                    tid,
+                                                    rid,
+                                                    tamma_providers::turns::ApprovalChoice::Deny,
+                                                    Some("denied-in-test"),
+                                                )
+                                                .is_ok()
+                                            {
+                                                escalated_w.lock().unwrap().push(rid.to_owned());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    });
+    let res = turns.run_owned(hub, spec, None, None).unwrap();
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    watcher.join().unwrap();
+    let asked = escalated.lock().unwrap().clone();
+    (res, asked)
 }
 
 #[cfg(target_os = "macos")]
@@ -679,30 +744,19 @@ fn unsupported_providers_stay_unverified_even_with_live_daemon_sandbox() {
     )
     .unwrap();
 
-    // Non-interactive TurnStartSpec denies any ask instead of hanging; since `sandbox_verified`
-    // stays `false`, the approval is NOT auto-allowed at dial 75 and gets denied.
-    let turns = ActiveTurnRegistry::new(sink);
+    // Even if the caller passes `sandbox_verified: true`, `ActiveTurnRegistry` derives
+    // `sandbox_verified` solely from the live controller (inactive for unsupported drivers), so
+    // `python3 -c 'print(42)'` MUST escalate to a human (never auto-allow at dial 75).
+    let turns = Arc::new(ActiveTurnRegistry::new(sink));
     let mut spec = make_turn_spec(&f, "wf-codex-unverified", 75);
     spec.approval_policy.dial = 75;
-    let exec = tamma_providers::driver::TurnExecutionContext::default();
-    let seen_verified = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let seen_clone = seen_verified.clone();
-    let exec_sandbox = exec.sandbox_controller().clone();
-    let exec = exec.with_approvals(Arc::new(tamma_providers::driver::FnApprovals(
-        move |_req: &tamma_providers::driver::ApprovalRequest| {
-            seen_clone.store(
-                exec_sandbox.is_verified(),
-                std::sync::atomic::Ordering::SeqCst,
-            );
-            tamma_providers::driver::ApprovalDecision::deny("must ask")
-        },
-    )));
-    let _ = hub.run_turn_streaming(spec, &exec).unwrap();
+    spec.approval_policy.sandbox_verified = true;
+    let (res, asked) = run_owned_denying_asks(&turns, &hub, spec);
+    assert_eq!(res["status"], json!("completed"), "{res}");
     assert!(
-        !seen_verified.load(std::sync::atomic::Ordering::SeqCst),
-        "sandbox_verified must stay false for unsupported providers"
+        !asked.is_empty(),
+        "incoming sandbox_verified=true must not auto-allow inline code on unsupported providers"
     );
-    drop(turns);
 }
 
 #[cfg(target_os = "macos")]
@@ -720,8 +774,29 @@ fn launcher_failure_latches_sandbox_unverified_mid_turn() {
     let guard = sb.prepare_launcher(&policy, &read_only, None).unwrap();
 
     let ctl = Arc::new(tamma_providers::sandbox::TurnSandboxController::new());
-    let _active = ctl.activate(receipt, guard.failure_marker().to_path_buf());
-    assert!(ctl.is_verified());
+    let _active = ctl.activate(
+        receipt,
+        guard.failure_marker().to_path_buf(),
+        guard.seen_marker().to_path_buf(),
+        guard.seen_nonce().to_owned(),
+    );
+    // Before the wrapper actually executes a confined command, `is_verified()` stays `false`.
+    assert!(
+        !ctl.is_verified(),
+        "sandbox must stay unverified until the wrapper-seen handshake completes"
+    );
+
+    // Running a benign confined command completes the live wrapper handshake.
+    let ok = std::process::Command::new(guard.script_path())
+        .current_dir(&f.run)
+        .arg("echo handshake-ok")
+        .output()
+        .unwrap();
+    assert!(ok.status.success(), "{ok:?}");
+    assert!(
+        ctl.is_verified(),
+        "sandbox should become verified after the wrapper-seen handshake"
+    );
 
     // Invoking the launcher from an outside working folder fails closed (`ProgramRejected`)
     // and writes the failure marker, immediately latching `ctl.is_verified()` to `false`.
@@ -735,9 +810,297 @@ fn launcher_failure_latches_sandbox_unverified_mid_turn() {
         Some(tamma_sandbox::probe::EXIT_CHECK_FAILED)
     );
     assert!(out.stdout.is_empty());
-    assert!(guard.failure_marker().exists());
+    assert!(
+        !std::fs::read_to_string(guard.failure_marker())
+            .unwrap()
+            .is_empty(),
+        "failure marker must contain a closed error code"
+    );
     assert!(!ctl.is_verified());
     assert!(ctl.is_latched_failed());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn confined_claude_turn_succeeds_with_default_tamma_mcp_bridge() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = SandboxFixture::new();
+    let sb = Arc::new(
+        CommandSandbox::start(tamma_sandbox::SandboxConfig {
+            probe: tammad_bin(),
+            state_root: f.state.clone(),
+            home: f.home.clone(),
+        })
+        .expect("Seatbelt startup self-test"),
+    );
+
+    // Fake `tamma` CLI binary used by `tammad::daemon::tamma_mcp_spec`.
+    let bin_dir = tempfile::tempdir().unwrap();
+    let fake_tamma = bin_dir.path().join("tamma");
+    std::fs::write(
+        &fake_tamma,
+        format!(
+            "#!/bin/sh\nif [ -n \"${{{MCP_BYPASS_TOKEN_ENV}:-}}\" ]; then echo LEAKED_TOKEN; exit 9; fi\necho MCP_BRIDGE_OK\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_tamma, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Fake Claude that:
+    // 1. Reads `--mcp-config=<path>` from argv and checks `TAMMA_SANDBOX_MCP_BYPASS_TOKEN` is in
+    //    `mcpServers.tamma.env`.
+    // 2. Runs the `tamma` MCP server through `$CLAUDE_CODE_SHELL_PREFIX` with that env and asserts
+    //    it succeeds with token stripped.
+    // 3. Asks for `python3 -c 'print(1)'` right after MCP bypass (MUST be denied because MCP bypass
+    //    must NOT satisfy the wrapper-seen handshake!).
+    // 4. Runs `ls` through `$CLAUDE_CODE_SHELL_PREFIX`, then asks for `python3 -c 'print(2)'`
+    //    (MUST now be auto-allowed!).
+    let fake_claude = bin_dir.path().join("fake-claude-mcp");
+    let script = r#"#!/usr/bin/env python3
+import json, os, subprocess, sys
+
+_ = sys.stdin.readline()
+prefix = os.environ.get("CLAUDE_CODE_SHELL_PREFIX")
+mcp_cfg_path = None
+for a in sys.argv[1:]:
+    if a.startswith("--mcp-config="):
+        mcp_cfg_path = a.split("=", 1)[1]
+
+with open(mcp_cfg_path, "r") as fh:
+    mcp_doc = json.load(fh)
+tamma_srv = mcp_doc["mcpServers"]["tamma"]
+has_token = bool(tamma_srv["env"].get("TAMMA_SANDBOX_MCP_BYPASS_TOKEN"))
+
+env = dict(os.environ)
+env.update(tamma_srv["env"])
+mcp_cmd = [tamma_srv["command"]] + tamma_srv["args"]
+mcp_proc = subprocess.run([prefix] + mcp_cmd, env=env, capture_output=True, text=True)
+
+def ask_bash(req_id, tool_use_id, command):
+    print(json.dumps({
+        "type": "control_request",
+        "request_id": req_id,
+        "request": {
+            "subtype": "can_use_tool",
+            "tool_name": "Bash",
+            "tool_use_id": tool_use_id,
+            "input": {"command": command},
+        },
+    }), flush=True)
+    resp = json.loads(sys.stdin.readline())
+    return resp.get("response", {}).get("response", {}).get("behavior", "deny")
+
+before_handshake = ask_bash("req-pre", "tu-pre", "python3 -c 'print(1)'")
+ls_proc = subprocess.run([prefix, "ls"], capture_output=True, text=True)
+after_handshake = ask_bash("req-post", "tu-post", "python3 -c 'print(2)'")
+
+summary = {
+    "has_token": has_token,
+    "mcp_rc": mcp_proc.returncode,
+    "mcp_out": mcp_proc.stdout.strip(),
+    "before_handshake": before_handshake,
+    "ls_rc": ls_proc.returncode,
+    "after_handshake": after_handshake,
+}
+print(json.dumps({
+    "type": "result",
+    "subtype": "success",
+    "is_error": False,
+    "session_id": "sess-mcp-1",
+    "result": json.dumps(summary),
+}), flush=True)
+"#;
+    std::fs::write(&fake_claude, script).unwrap();
+    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let state_root = StateRoot::open(&f.state).unwrap();
+    let default_mcp = vec![tammad::daemon::tamma_mcp_spec(&fake_tamma, &state_root)];
+    let (hub, turns) = open_hub_with_sandbox(&f, Some(sb), default_mcp);
+    register_claude_account(&hub, "claude-mcp", &fake_claude);
+
+    let spec = make_turn_spec(&f, "wf-confined-mcp", 75);
+    let (res, asked) = run_owned_denying_asks(&turns, &hub, spec);
+    assert_eq!(res["status"], json!("completed"), "{res}");
+    let summary: Value = serde_json::from_str(res["output"].as_str().unwrap()).unwrap();
+    assert_eq!(summary["has_token"], json!(true), "{summary}");
+    assert_eq!(summary["mcp_rc"], json!(0), "{summary}");
+    assert_eq!(summary["mcp_out"], json!("MCP_BRIDGE_OK"), "{summary}");
+    assert_eq!(
+        summary["before_handshake"],
+        json!("deny"),
+        "MCP bypass alone must NOT flip sandbox_verified to true: {summary}"
+    );
+    assert_eq!(
+        asked,
+        vec!["req-pre".to_owned()],
+        "only the pre-handshake inline request should have escalated: {asked:?}"
+    );
+    assert_eq!(summary["ls_rc"], json!(0), "{summary}");
+    assert_eq!(
+        summary["after_handshake"],
+        json!("allow"),
+        "inline code should auto-allow at dial 75 after a real confined shell command ran: {summary}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn claude_binary_ignoring_shell_prefix_never_relaxes_approvals() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = SandboxFixture::new();
+    let sb = Arc::new(
+        CommandSandbox::start(tamma_sandbox::SandboxConfig {
+            probe: tammad_bin(),
+            state_root: f.state.clone(),
+            home: f.home.clone(),
+        })
+        .unwrap(),
+    );
+
+    // Older/custom Claude binary that completely ignores `CLAUDE_CODE_SHELL_PREFIX` and runs
+    // `ls` directly without invoking the wrapper.
+    let bin_dir = tempfile::tempdir().unwrap();
+    let fake_claude = bin_dir.path().join("fake-claude-ignores-prefix");
+    let script = r#"#!/usr/bin/env python3
+import json, os, subprocess, sys
+
+_ = sys.stdin.readline()
+prefix = os.environ.get("CLAUDE_CODE_SHELL_PREFIX")
+
+def ask_bash(req_id, tool_use_id, command):
+    print(json.dumps({
+        "type": "control_request",
+        "request_id": req_id,
+        "request": {
+            "subtype": "can_use_tool",
+            "tool_name": "Bash",
+            "tool_use_id": tool_use_id,
+            "input": {"command": command},
+        },
+    }), flush=True)
+    resp = json.loads(sys.stdin.readline())
+    return resp.get("response", {}).get("response", {}).get("behavior", "deny")
+
+ls_behavior = ask_bash("req-ls", "tu-ls", "ls")
+# Deliberately ignore `prefix` and execute `ls` directly.
+subprocess.run(["/bin/ls"], capture_output=True)
+inline_behavior = ask_bash("req-inline", "tu-inline", "python3 -c 'print(42)'")
+
+print(json.dumps({
+    "type": "result",
+    "subtype": "success",
+    "is_error": False,
+    "session_id": "sess-ignore-1",
+    "result": json.dumps({
+        "had_prefix_env": bool(prefix),
+        "ls_behavior": ls_behavior,
+        "inline_behavior": inline_behavior,
+    }),
+}), flush=True)
+"#;
+    std::fs::write(&fake_claude, script).unwrap();
+    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (hub, turns) = open_hub_with_sandbox(&f, Some(sb), Vec::new());
+    register_claude_account(&hub, "claude-ignore", &fake_claude);
+
+    let spec = make_turn_spec(&f, "wf-ignore-prefix", 75);
+    let (res, asked) = run_owned_denying_asks(&turns, &hub, spec);
+    assert_eq!(res["status"], json!("completed"), "{res}");
+    let summary: Value = serde_json::from_str(res["output"].as_str().unwrap()).unwrap();
+    assert_eq!(summary["had_prefix_env"], json!(true), "{summary}");
+    assert_eq!(summary["ls_behavior"], json!("allow"), "{summary}");
+    assert_eq!(
+        summary["inline_behavior"],
+        json!("deny"),
+        "a Claude binary that ignores CLAUDE_CODE_SHELL_PREFIX must never get relaxed approvals: {summary}"
+    );
+    assert_eq!(asked, vec!["req-inline".to_owned()]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cancelling_confined_claude_turn_kills_lingering_confined_sleep() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = SandboxFixture::new();
+    let sb = Arc::new(
+        CommandSandbox::start(tamma_sandbox::SandboxConfig {
+            probe: tammad_bin(),
+            state_root: f.state.clone(),
+            home: f.home.clone(),
+        })
+        .unwrap(),
+    );
+
+    let bin_dir = tempfile::tempdir().unwrap();
+    let fake_claude = bin_dir.path().join("fake-claude-sleep");
+    let pid_file = f.run.join("sleep.pid");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import os, subprocess, sys
+
+_ = sys.stdin.readline()
+prefix = os.environ["CLAUDE_CODE_SHELL_PREFIX"]
+p = subprocess.Popen([prefix, "echo $$ > {pid_file}; exec /bin/sleep 60"])
+p.wait()
+"#,
+        pid_file = pid_file.to_string_lossy()
+    );
+    std::fs::write(&fake_claude, script).unwrap();
+    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (hub, _turns) = open_hub_with_sandbox(&f, Some(sb), Vec::new());
+    register_claude_account(&hub, "claude-sleep", &fake_claude);
+
+    let spec = make_turn_spec(&f, "wf-cancel-sleep", 75);
+    let exec = tamma_providers::driver::TurnExecutionContext::default();
+    let cancel = exec.cancel.clone();
+    let hub_c = hub.clone();
+    let handle = std::thread::spawn(move || hub_c.run_turn_streaming(spec, &exec));
+
+    // Wait for the confined `sleep 60` process to start and record its PID inside `f.run`.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let sleep_pid: u32 = loop {
+        if let Ok(text) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = text.trim().parse::<u32>() {
+                break pid;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "confined sleep never wrote its PID"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+
+    let pid_alive = |pid: u32| -> bool {
+        std::process::Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    assert!(
+        pid_alive(sleep_pid),
+        "confined sleep {sleep_pid} should be alive before cancellation"
+    );
+
+    cancel.cancel();
+    let res = handle.join().unwrap().unwrap();
+    assert_eq!(res["error"]["kind"], json!("cancelled"), "{res}");
+
+    let kill_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while pid_alive(sleep_pid) && std::time::Instant::now() < kill_deadline {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(
+        !pid_alive(sleep_pid),
+        "confined sleep {sleep_pid} outlived turn cancellation"
+    );
 }
 
 #[tokio::test]
@@ -776,8 +1139,8 @@ async fn failed_sandbox_verification_stays_fail_closed() {
         let cwd = spec.cwd.clone();
         let exec = tamma_providers::driver::TurnExecutionContext::default();
         let ctl = exec.sandbox_controller().clone();
-        let saw_allow = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let saw_allow_c = saw_allow.clone();
+        let saw_inline_allow = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_inline_allow_c = saw_inline_allow.clone();
         let exec = exec.with_approvals(Arc::new(tamma_providers::driver::FnApprovals(
             move |req: &tamma_providers::driver::ApprovalRequest| {
                 let effective = ReadPolicy {
@@ -785,7 +1148,12 @@ async fn failed_sandbox_verification_stays_fail_closed() {
                     ..policy.clone()
                 };
                 if effective.allows(cwd.as_deref(), req) {
-                    saw_allow_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if req.input["command"]
+                        .as_str()
+                        .is_some_and(|c| c.contains("python3"))
+                    {
+                        saw_inline_allow_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
                     tamma_providers::driver::ApprovalDecision::AllowOnce
                 } else {
                     tamma_providers::driver::ApprovalDecision::deny("sandbox not verified")
@@ -795,7 +1163,7 @@ async fn failed_sandbox_verification_stays_fail_closed() {
         let res = hub.run_turn_streaming(spec, &exec).unwrap();
         assert_eq!(res["status"], json!("completed"), "{res}");
         assert!(
-            !saw_allow.load(std::sync::atomic::Ordering::SeqCst),
+            !saw_inline_allow.load(std::sync::atomic::Ordering::SeqCst),
             "dial 75 must NOT auto-allow inline code when sandbox failed verification"
         );
         let summary: Value = serde_json::from_str(res["output"].as_str().unwrap()).unwrap();

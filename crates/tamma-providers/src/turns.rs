@@ -364,13 +364,10 @@ impl LiveTurn {
         &'a self,
         confirmed_checks: Option<&crate::project_checks::ProjectChecks>,
     ) -> std::borrow::Cow<'a, crate::approvals::ReadPolicy> {
-        let latched_failed = self.sandbox.is_latched_failed();
-        let live_verified = self.sandbox.is_verified();
-        let sandbox_verified = if latched_failed {
-            false
-        } else {
-            self.policy.sandbox_verified || live_verified
-        };
+        // `sandbox_verified` is derived solely from the live `TurnSandboxController`; an
+        // incoming `policy.sandbox_verified = true` can never override an inactive controller,
+        // failed verification, or unsupported driver.
+        let sandbox_verified = !self.sandbox.is_latched_failed() && self.sandbox.is_verified();
         if confirmed_checks.is_none() && sandbox_verified == self.policy.sandbox_verified {
             std::borrow::Cow::Borrowed(&self.policy)
         } else {
@@ -2159,6 +2156,49 @@ mod tests {
         assert_eq!(
             cards.lock().unwrap()[1]["check_changes"][0]["before"],
             "node --test && sh payload.sh"
+        );
+    }
+
+    #[test]
+    fn incoming_sandbox_verified_true_cannot_override_inactive_controller() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let registry = ActiveTurnRegistry::new(Arc::new(|_| {}));
+        let mut spec = serde_json::from_value::<TurnStartSpec>(
+            json!({"workflow_id": "wf-no-sb", "role": "implementer", "input": "run"}),
+        )
+        .unwrap()
+        .turn_spec();
+        spec.cwd = Some(root);
+        // Even if a caller supplies `sandbox_verified: true`, `LiveTurn::effective_policy` must
+        // derive `sandbox_verified` solely from the live `TurnSandboxController` (inactive -> false).
+        spec.approval_policy = crate::approvals::ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            sandbox_verified: true,
+            ..Default::default()
+        };
+        let (_turn, exec) = registry
+            .register(
+                Arc::new(tamma_decide::RulesEngine),
+                &spec,
+                None,
+                false,
+                Duration::from_secs(1),
+                None,
+                None,
+            )
+            .unwrap();
+        let req = ApprovalRequest {
+            request_id: "r-inline".into(),
+            tool_name: "Bash".into(),
+            input: json!({"command": "python3 -c 'print(1)'"}),
+            tool_use_id: None,
+            suggestions: None,
+        };
+        assert!(
+            !exec.decide(&req).is_allow(),
+            "inactive sandbox controller must override incoming sandbox_verified=true to false"
         );
     }
 }
