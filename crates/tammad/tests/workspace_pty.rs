@@ -42,7 +42,9 @@ fn git(dir: &Path, args: &[&str]) -> String {
 /// A repository with `main` at one commit.
 fn repo() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
-    let repo = std::fs::canonicalize(dir.path()).unwrap().join("repo");
+    let repo = tamma_core::paths::canonicalize(dir.path())
+        .unwrap()
+        .join("repo");
     std::fs::create_dir(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
     git(&repo, &["config", "user.name", "Test"]);
@@ -615,7 +617,13 @@ async fn worktree_setup_result_and_terminal_env() {
         .unwrap();
     assert_eq!(
         setup["payload"],
-        json!({"worktree_id": id, "status": "no-script"})
+        json!({
+            "worktree_id": id,
+            "status": "no-script",
+            "deps": "none",
+            "ecosystem": "none",
+            "outcome": "not_needed",
+        })
     );
 
     let t = c
@@ -736,6 +744,82 @@ async fn worktree_list_reports_status_and_project_links() {
         .unwrap();
     assert_eq!(still_ok["dirty"], true);
     assert_eq!(still_ok["ahead"], 1);
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn worktree_setup_result_event_reports_deps_without_paths_or_package_names() {
+    let home = Home::new();
+    let (_r, repo) = repo();
+    std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+    std::fs::write(repo.join("package.json"), r#"{"name":"private-app-name"}"#).unwrap();
+    std::fs::write(
+        repo.join("package-lock.json"),
+        r#"{
+            "lockfileVersion": 3,
+            "packages": {
+                "": {},
+                "node_modules/super-secret-pkg-name": { "version": "1.0.0", "hasInstallScript": true }
+            }
+        }"#,
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "add lockfile"]);
+
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+    let wt = c
+        .call(
+            "worktree.create",
+            json!({"repo_path": repo, "workflow_id": "wf-deps-event", "base_ref": "main"}),
+        )
+        .await
+        .unwrap();
+    let id = wt["worktree"]["worktree_id"].as_str().unwrap().to_owned();
+    let wt_path = wt["worktree"]["worktree_path"].as_str().unwrap().to_owned();
+
+    let page = c
+        .call("events.replay", json!({"after_seq": "0", "limit": 128}))
+        .await
+        .unwrap();
+    let setup = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["type"] == "WORKTREE.SETUP.RESULT" && e["payload"]["worktree_id"] == id)
+        .cloned()
+        .unwrap();
+
+    assert_eq!(setup["payload"]["deps"], "none");
+    assert_eq!(setup["payload"]["ecosystem"], "npm");
+    assert_eq!(setup["payload"]["outcome"], "pending");
+    assert_eq!(setup["payload"]["action_id"], "deps.install.scripts");
+    assert_eq!(setup["payload"]["action_level"], 85);
+    assert_eq!(setup["payload"]["script_packages"], 1);
+
+    let serialized = setup.to_string();
+    assert!(
+        !serialized.contains(&repo.to_string_lossy().to_string()),
+        "event leaked repo path: {serialized}"
+    );
+    assert!(
+        !serialized.contains(&wt_path),
+        "event leaked worktree path: {serialized}"
+    );
+    assert!(
+        !serialized.contains("package-lock.json"),
+        "event leaked lockfile filename: {serialized}"
+    );
+    assert!(
+        !serialized.contains("super-secret-pkg-name"),
+        "event leaked package name: {serialized}"
+    );
+    assert!(
+        !serialized.contains("private-app-name"),
+        "event leaked app name: {serialized}"
+    );
 
     daemon.shutdown().await;
 }

@@ -15,7 +15,12 @@ const CANARY: &str = "CANARY_HYG_7Q";
 const MESSAGE: &str = "Add the parser MSG_CANARY_9Z";
 
 fn start(wf: &Workflows, repo: &Path, trigger: &str, push: bool) -> Value {
-    start_with(wf, repo, trigger, push, json!({}))
+    let extra = if push || trigger == "agent-push" {
+        json!({"hook_baseline": baseline(repo)})
+    } else {
+        json!({})
+    };
+    start_with(wf, repo, trigger, push, extra)
 }
 
 /// [`start`] with more of the tool call's input (`hook_baseline`, `original_path`).

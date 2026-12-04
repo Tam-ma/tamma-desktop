@@ -1297,7 +1297,7 @@ fn only_a_root_thread_without_a_base_starts_from_origin() {
 }
 
 fn same_dir(a: &str, b: &std::path::Path) -> bool {
-    std::fs::canonicalize(a).unwrap() == std::fs::canonicalize(b).unwrap()
+    tamma_core::paths::canonicalize(a).unwrap() == tamma_core::paths::canonicalize(b).unwrap()
 }
 
 #[test]
@@ -1566,6 +1566,65 @@ fn a_parent_whose_checkout_is_not_ready_cannot_delegate() {
             "{isolation}"
         );
     }
+}
+
+#[test]
+fn a_delegated_worktree_keeps_the_roots_git_settings_baseline() {
+    use tamma_git::{hook_setup::HookBaseline, repo_guard};
+
+    let fx = Fx::new();
+    let t = fx.threads();
+    let git = fx.workspace.git();
+    git.cmd(&fx.repo)
+        .args(["config", "http.sslVerify", "true"])
+        .run()
+        .unwrap();
+    let root = ok(
+        &t,
+        "thread.create",
+        json!({"title": "Work", "role": "orc", "project_id": "payments", "repo_path": fx.repo_str()}),
+    );
+    git.cmd(&fx.repo)
+        .args([
+            "config",
+            "remote.example.url",
+            "https://example.invalid/repo.git",
+        ])
+        .run()
+        .unwrap();
+    let child = ok(
+        &t,
+        "thread.delegate",
+        json!({"parent_thread_id": root["thread_id"], "role": "developer", "task": "Child", "isolation": "worktree"}),
+    );
+    let child = &child["thread"];
+    let checkout = std::path::Path::new(child["worktree_path"].as_str().unwrap());
+    let db = rusqlite::Connection::open(fx.home.join("threads/threads.sqlite")).unwrap();
+    let read = |thread: &Value| {
+        let raw: String = db
+            .query_row(
+                "SELECT baseline FROM thread_hook_baselines WHERE thread_id = ?1",
+                [thread["thread_id"].as_str().unwrap()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        serde_json::from_str::<HookBaseline>(&raw)
+            .unwrap()
+            .repo
+            .unwrap()
+    };
+    let root = read(&root);
+    let child = read(child);
+    assert_eq!(child.common_dir, root.common_dir);
+    assert_ne!(child.git_dir, root.git_dir);
+    assert_eq!(child.settings, root.settings);
+    assert!(child.settings.contains_key("http.sslverify"));
+    assert!(repo_guard::guard(git, checkout, Some(&fx.repo), Some(&child)).is_err());
+    git.cmd(&fx.repo)
+        .args(["config", "--unset", "remote.example.url"])
+        .run()
+        .unwrap();
+    assert!(repo_guard::guard(git, checkout, Some(&fx.repo), Some(&child)).is_ok());
 }
 
 #[test]

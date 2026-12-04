@@ -32,6 +32,8 @@ fn init_repo_with_origin(root: &Path) -> (PathBuf, PathBuf) {
     let repo = root.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-b", "main"]);
+    // Files keep the bytes the test wrote, whatever the machine's core.autocrlf.
+    git(&repo, &["config", "core.autocrlf", "false"]);
     git(&repo, &["config", "user.name", "Test User"]);
     git(&repo, &["config", "user.email", "test@example.com"]);
     std::fs::write(repo.join("shared.txt"), "initial\n").unwrap();
@@ -231,6 +233,8 @@ fn sync_branch_works_in_local_only_repo_without_remote() {
     let repo = tmp.path().join("local-repo");
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-b", "main"]);
+    // Files keep the bytes the test wrote, whatever the machine's core.autocrlf.
+    git(&repo, &["config", "core.autocrlf", "false"]);
     git(&repo, &["config", "user.name", "Test User"]);
     git(&repo, &["config", "user.email", "test@example.com"]);
     std::fs::write(repo.join("shared.txt"), "v1\n").unwrap();

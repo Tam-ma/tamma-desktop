@@ -313,11 +313,14 @@ struct LiveTurn {
     workflow_id: String,
     started_at_ms: i64,
     control: TurnControl,
+    agent_anchor: crate::run_ports::TurnAnchorSlot,
     state: Mutex<TurnState>,
     changed: Condvar,
     /// Dropped once the turn finishes, releasing whatever the notifier holds (e.g. the
     /// starting connection's outbound queue).
     notify: Mutex<Option<TurnNotifier>>,
+    /// Effective `XDG_CONFIG_HOME` passed to the child process via `LaunchEnv`.
+    xdg_config_home: Arc<Mutex<Option<std::path::PathBuf>>>,
     store: EventSink,
 }
 
@@ -378,13 +381,22 @@ impl LiveTurn {
             if state.status != LiveTurnStatus::Running || self.control.is_cancelled() {
                 return Disposition::Refuse;
             }
-            let policy = match &state.confirmed_checks {
-                Some(checks) => std::borrow::Cow::Owned(crate::approvals::ReadPolicy {
-                    project_checks: Some(checks.clone()),
-                    ..self.policy.clone()
-                }),
-                None => std::borrow::Cow::Borrowed(&self.policy),
-            };
+            let agent_anchor = self.agent_anchor.get();
+            let xdg = self.xdg_config_home.lock().ok().and_then(|g| g.clone());
+            let policy =
+                if state.confirmed_checks.is_some() || agent_anchor.is_some() || xdg.is_some() {
+                    std::borrow::Cow::Owned(crate::approvals::ReadPolicy {
+                        project_checks: state
+                            .confirmed_checks
+                            .clone()
+                            .or_else(|| self.policy.project_checks.clone()),
+                        agent_anchor: agent_anchor.or(self.policy.agent_anchor),
+                        xdg_config_home: xdg.or_else(|| self.policy.xdg_config_home.clone()),
+                        ..self.policy.clone()
+                    })
+                } else {
+                    std::borrow::Cow::Borrowed(&self.policy)
+                };
             let slot = state
                 .reviews
                 .entry(req.request_id.clone())
@@ -1023,6 +1035,9 @@ impl ActiveTurnRegistry {
             .unwrap_or_default();
         let turn_id = uuid::Uuid::now_v7().to_string();
 
+        let agent_anchor = crate::run_ports::TurnAnchorSlot::new();
+        let xdg_slot: Arc<Mutex<Option<std::path::PathBuf>>> =
+            Arc::new(Mutex::new(spec.approval_policy.xdg_config_home.clone()));
         let turn = Arc::new(LiveTurn {
             decisions,
             cwd: spec.cwd.clone(),
@@ -1035,6 +1050,7 @@ impl ActiveTurnRegistry {
             sub_thread_id: sub_thread_id.map(str::to_owned),
             started_at_ms: now_ms(),
             control: control.clone(),
+            agent_anchor: agent_anchor.clone(),
             state: Mutex::new(TurnState {
                 reviews: HashMap::new(),
                 readonly_auto_allowed: BTreeMap::new(),
@@ -1052,6 +1068,7 @@ impl ActiveTurnRegistry {
             }),
             changed: Condvar::new(),
             notify: Mutex::new(notify),
+            xdg_config_home: xdg_slot.clone(),
             store: self.store.clone(),
         });
         let sink = RegistrySink {
@@ -1062,6 +1079,8 @@ impl ActiveTurnRegistry {
         let mut exec = TurnExecutionContext::new(Arc::new(sink))
             .with_control(control)
             .with_person_wait(clock.clone())
+            .with_agent_anchor(agent_anchor)
+            .with_xdg_config_home_slot(xdg_slot)
             // The registry's own bound fires first so the resolution is recorded.
             .with_approval_timeout(timeout + Duration::from_secs(2));
         if interactive {

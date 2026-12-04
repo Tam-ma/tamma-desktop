@@ -230,14 +230,32 @@ impl Threads {
                 Err(_) => return,
             },
         };
-        let Ok(baseline) = tamma_git::hook_setup::baseline(&git, checkout) else {
-            return;
-        };
-        let Ok(text) = serde_json::to_string(&baseline) else {
+        let Ok(mut baseline) = tamma_git::hook_setup::baseline(&git, checkout) else {
             return;
         };
         let original = original.map(|o| o.to_string_lossy().into_owned());
         let _ = self.tx(|tx| {
+            let row = load_thread(tx, thread_id)?;
+            if let Some(repo) = baseline.repo.as_mut().filter(|_| row.parent_thread_id.is_some()) {
+                // Linked worktrees share repository config. A new child records
+                // its own Git directories and inherits the root's allowed values.
+                let root: Option<String> = tx
+                    .query_row(
+                        "SELECT baseline FROM thread_hook_baselines WHERE thread_id = ?1",
+                        [&row.root_thread_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                repo.settings = root
+                    .and_then(|text| serde_json::from_str::<tamma_git::hook_setup::HookBaseline>(&text).ok())
+                    .and_then(|base| base.repo)
+                    .filter(|root| root.common_dir == repo.common_dir)
+                    .map(|root| root.settings)
+                    .unwrap_or_default();
+            }
+            let Ok(text) = serde_json::to_string(&baseline) else {
+                return Ok(());
+            };
             tx.execute(
                 "INSERT OR IGNORE INTO thread_hook_baselines (thread_id, original_path, baseline, created_at)
                  VALUES (?1, ?2, ?3, ?4)",

@@ -497,6 +497,10 @@ mod tests {
     }
 
     fn setup_pr_mode() -> PrModeFixture {
+        setup_forge_fixture(true)
+    }
+
+    fn setup_forge_fixture(with_origin: bool) -> PrModeFixture {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
@@ -519,10 +523,12 @@ mod tests {
             .args(["config", "commit.gpgsign", "false"])
             .run()
             .unwrap();
-        git.cmd(&repo)
-            .args(["remote", "add", "origin", "https://github.com/acme/app.git"])
-            .run()
-            .unwrap();
+        if with_origin {
+            git.cmd(&repo)
+                .args(["remote", "add", "origin", "https://github.com/acme/app.git"])
+                .run()
+                .unwrap();
+        }
         std::fs::write(repo.join("README.md"), "base\n").unwrap();
         git.cmd(&repo).args(["add", "-A"]).run().unwrap();
         git.cmd(&repo)
@@ -663,13 +669,9 @@ mod tests {
 
     #[test]
     fn a_blocked_local_merge_keeps_the_run_branch_and_index() {
-        let fx = setup_pr_mode();
+        let fx = setup_forge_fixture(false);
         let git = fx.ws.git();
         let wt = fx.ws.active_path(&fx.wt_id).unwrap();
-        git.cmd(&fx.repo)
-            .args(["remote", "remove", "origin"])
-            .run()
-            .unwrap();
         std::fs::write(wt.join(".env"), "test fixture").unwrap();
         git.cmd(&wt).args(["add", ".env"]).run().unwrap();
         git.cmd(&wt)

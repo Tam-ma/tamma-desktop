@@ -38,7 +38,7 @@ pub struct Harness {
 impl Harness {
     pub fn new() -> Harness {
         let tmp = tempfile::tempdir().unwrap();
-        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         Harness {
             tmp,
             base,
@@ -67,6 +67,8 @@ impl Harness {
         let repo = self.base.join("repo");
         std::fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "-q", "-b", "main"]);
+        // Files keep the bytes the test wrote, whatever the machine's core.autocrlf.
+        git(&repo, &["config", "core.autocrlf", "false"]);
         git(&repo, &["config", "user.name", "Test"]);
         git(&repo, &["config", "user.email", "test@example.invalid"]);
         git(&repo, &["config", "commit.gpgsign", "false"]);
@@ -87,6 +89,7 @@ impl Harness {
             self.base.join("state").join("workflows"),
             agent_pids.clone(),
         );
+        cfg.state_root = Some(self.base.join("state"));
         cfg.ports = Ports {
             agent: self.agent.clone(),
             implementer: self.implementer.clone(),

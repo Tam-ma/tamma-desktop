@@ -396,6 +396,37 @@ fn summary(row: &DevRunRow, facts: &Facts, children: &[DevRunRow]) -> Value {
     }
 }
 
+/// Allowlisted closed keys persisted on `Facts.last_error_data` and emitted on
+/// `DEVRUN.RUN.STALLED` when a devrun stalls on `IMPLEMENT.DEPS.PENDING`. Raw or unallowlisted
+/// error payload fields are stripped before persistence so `devruns.list`, `devruns.get`, and
+/// events never leak paths, package names, or arbitrary error payloads.
+const DEPS_PENDING_DATA_ALLOWLIST: &[&str] = &[
+    "code",
+    "reason",
+    "worktree_id",
+    "task_id",
+    "bookmark_id",
+    "ecosystem",
+    "action_id",
+    "action_level",
+    "script_packages",
+    "project_config_escalation",
+];
+
+pub(crate) fn allowlisted_error_data(code: Option<&str>, data: Option<&Value>) -> Option<Value> {
+    if code != Some("IMPLEMENT.DEPS.PENDING") {
+        return None;
+    }
+    let src = data.and_then(Value::as_object)?;
+    let mut filtered = serde_json::Map::new();
+    for &key in DEPS_PENDING_DATA_ALLOWLIST {
+        if let Some(val) = src.get(key) {
+            filtered.insert(key.to_owned(), val.clone());
+        }
+    }
+    (!filtered.is_empty()).then_some(Value::Object(filtered))
+}
+
 /// The view of a run the Desktop list and thread show.
 fn view(conn: &Connection, row: &DevRunRow) -> Result<Value> {
     let kind = kind_of(row);
@@ -417,6 +448,17 @@ fn view(conn: &Connection, row: &DevRunRow) -> Result<Value> {
     let facts = store::data(conn, &row.run_id)
         .map(|d| d.facts)
         .unwrap_or_default();
+    if row.last_error.is_some() {
+        if let Some(code) = &facts.last_error_code {
+            v["last_error_code"] = json!(code);
+        }
+        if let Some(err_data) = allowlisted_error_data(
+            facts.last_error_code.as_deref(),
+            facts.last_error_data.as_ref(),
+        ) {
+            v["last_error_data"] = err_data;
+        }
+    }
     let children = store::children(conn, &row.run_id)?;
     v["summary"] = summary(row, &facts, &children);
     if let Some(work) = row.work_workflow_id.as_deref() {
@@ -888,25 +930,50 @@ impl Workflows {
     }
 
     fn devrun_error(&self, row: &DevRunRow, e: &WorkflowError) -> Result<()> {
-        tracing::warn!(run_id = %row.run_id, code = e.stable_code().unwrap_or("unknown"), "devrun call failed");
+        let code = e.stable_code().map(str::to_owned);
+        let is_deps_pending = code.as_deref() == Some("IMPLEMENT.DEPS.PENDING");
+        let filtered_data = allowlisted_error_data(code.as_deref(), e.data.as_ref());
+        tracing::warn!(run_id = %row.run_id, code = code.as_deref().unwrap_or("unknown"), "devrun call failed");
         let message = tamma_core::redact::sanitize(&e.message, 300);
         let now_ms = self.now_ms();
         self.tx(|tx| {
-            // Said once, when the run first stops on a failed call (a fixed reason code; the
-            // error's text stays in the store). The next call that goes through steps it on.
+            // Said once, when the run first stops on a failed call (or when transitioning to
+            // `IMPLEMENT.DEPS.PENDING`). The error's message stays in the store; closed code and
+            // allowlisted structured approval details are filtered BEFORE persistence and preserved
+            // on both the devrun status and `DEVRUN.RUN.STALLED`.
             let was_stalled = store::load(tx, &row.run_id)?.last_error.is_some();
+            let mut local = store::data(tx, &row.run_id)?;
+            let code_changed = local.facts.last_error_code != code;
+            local.facts.last_error_code = code.clone();
+            local.facts.last_error_data = filtered_data.clone();
+            store::save_facts(tx, &row.run_id, &local.facts)?;
             tx.execute(
                 "UPDATE dev_runs SET last_error = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
                 params![row.run_id, message, now_ms],
             )?;
-            if !was_stalled {
+            if !was_stalled || (is_deps_pending && code_changed) {
                 let now = store::load(tx, &row.run_id)?;
-                event(
-                    tx,
-                    "DEVRUN.RUN.STALLED",
-                    &now,
-                    json!({"reasonCode": crate::engine::CODING_STALLED_CALL_FAILED}),
-                )?;
+                let mut payload = if is_deps_pending {
+                    json!({
+                        "reasonCode": crate::engine::CODING_STALLED_DEPS_PENDING,
+                        "errorCode": "IMPLEMENT.DEPS.PENDING",
+                    })
+                } else {
+                    json!({"reasonCode": crate::engine::CODING_STALLED_CALL_FAILED})
+                };
+                if is_deps_pending {
+                    if let (Some(obj), Some(src)) = (
+                        payload.as_object_mut(),
+                        filtered_data.as_ref().and_then(Value::as_object),
+                    ) {
+                        for (key, val) in src {
+                            if key != "code" && key != "reason" {
+                                obj.insert(key.clone(), val.clone());
+                            }
+                        }
+                    }
+                }
+                event(tx, "DEVRUN.RUN.STALLED", &now, payload)?;
             }
             Ok(())
         })
@@ -1058,16 +1125,31 @@ impl Workflows {
     fn devrun_policy(
         &self,
         work: Option<&crate::engine::WorkflowRow>,
+        root: &Path,
         run_id: &str,
         edits: bool,
     ) -> Result<tamma_providers::approvals::ReadPolicy> {
         let mut policy = match work {
             Some(wf) if edits => self.implement_policy(wf)?,
             Some(wf) => self.approval_policy(wf)?,
-            None => tamma_providers::approvals::ReadPolicy {
-                dial: self.read(crate::policy::load_policy)?.global_dial,
-                ..Default::default()
-            },
+            None => {
+                let read_roots = self
+                    .cfg
+                    .ports
+                    .workspace
+                    .as_deref()
+                    .and_then(|ws| {
+                        ws.worktree_containing(root)
+                            .and_then(|rec| self.original_checkout_for(ws, &rec))
+                    })
+                    .into_iter()
+                    .collect();
+                tamma_providers::approvals::ReadPolicy {
+                    dial: self.read(crate::policy::load_policy)?.global_dial,
+                    read_roots,
+                    ..Default::default()
+                }
+            }
         };
         if policy.scratch_dir.is_none() {
             policy.scratch_dir = self.run_temp_dir(run_id).ok();
@@ -1076,17 +1158,90 @@ impl Workflows {
         Ok(policy)
     }
 
+    fn gate_devrun_deps(
+        &self,
+        work: Option<&crate::engine::WorkflowRow>,
+        root: &Path,
+    ) -> Result<()> {
+        let Some(ws) = &self.cfg.ports.workspace else {
+            return Ok(());
+        };
+        let Some(wt) = ws.worktree_containing(root) else {
+            return Ok(());
+        };
+        if let Some(wf) = work {
+            match self.before_step_deps_check(
+                wf,
+                &wt.worktree_id,
+                crate::deps::StepClass::TestOrRun,
+            )? {
+                crate::deps::DepsGate::Proceed => self.ensure_deps_ready_for_exec(&wt.worktree_id),
+                crate::deps::DepsGate::Wait {
+                    task_id,
+                    bookmark_id,
+                } => {
+                    let live_deps = ws.get(&wt.worktree_id).ok().and_then(|r| r.deps);
+                    let mut payload = json!({
+                        "code": "IMPLEMENT.DEPS.PENDING",
+                        "reason": "IMPLEMENT.DEPS.PENDING",
+                        "worktree_id": wt.worktree_id,
+                        "task_id": task_id,
+                        "bookmark_id": bookmark_id,
+                    });
+                    if let Some(d) = live_deps {
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert("ecosystem".into(), json!(d.ecosystem));
+                            if let Some(aid) = d.action_id {
+                                obj.insert("action_id".into(), json!(aid));
+                            }
+                            if let Some(lvl) = d.action_level {
+                                obj.insert("action_level".into(), json!(lvl));
+                            }
+                            obj.insert("script_packages".into(), json!(d.script_packages));
+                            obj.insert(
+                                "project_config_escalation".into(),
+                                json!(d.project_config_escalation),
+                            );
+                        }
+                    }
+                    Err(WorkflowError::coded(
+                        tamma_core::ErrorCode::Conflict,
+                        "IMPLEMENT.DEPS.PENDING",
+                        "Worktree dependencies require install approval before running tests.",
+                    )
+                    .with_data(payload))
+                }
+                crate::deps::DepsGate::Declined => Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    "IMPLEMENT.DEPS.DECLINED",
+                    "Worktree dependency install was declined before running tests.",
+                )),
+                crate::deps::DepsGate::Failed(msg) => Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    "IMPLEMENT.DEPS.FAILED",
+                    msg,
+                )),
+            }
+        } else {
+            self.ensure_deps_ready_or_auto_install(&wt.worktree_id)
+        }
+    }
+
     fn run_tests(
         &self,
+        work: Option<&crate::engine::WorkflowRow>,
         root: &Path,
         cmd: Option<&Vec<String>>,
-    ) -> Option<crate::ports::CommandOutcome> {
-        cmd.filter(|c| !c.is_empty()).map(|c| {
-            self.cfg
-                .ports
-                .runner
-                .run(root, c, self.cfg.limits.test_timeout)
-        })
+    ) -> Result<Option<crate::ports::CommandOutcome>> {
+        let Some(c) = cmd.filter(|c| !c.is_empty()) else {
+            return Ok(None);
+        };
+        self.gate_devrun_deps(work, root)?;
+        Ok(Some(self.cfg.ports.runner.run(
+            root,
+            c,
+            self.cfg.limits.test_timeout,
+        )))
     }
 
     /// Runs the current stage here and records its receipt before it is sent, so a retry
@@ -1100,6 +1255,17 @@ impl Workflows {
             .clone()
             .map(PathBuf::from)
             .ok_or_else(|| WorkflowError::internal("the run has no worktree"))?;
+        if let Some(ws) = &self.cfg.ports.workspace {
+            if let Some(wt) = ws.worktree_containing(&root) {
+                ws.recheck_deps(&wt.worktree_id).map_err(|e| {
+                    WorkflowError::coded(
+                        tamma_core::ErrorCode::Conflict,
+                        "IMPLEMENT.DEPS.FAILED",
+                        e.to_string(),
+                    )
+                })?;
+            }
+        }
         let work = match row.work_workflow_id.as_deref() {
             Some(id) => self.read(|c| load_workflow(c, id)).ok(),
             None => None,
@@ -1108,7 +1274,7 @@ impl Workflows {
         let git = self.cfg.ports.workspace.as_ref().map(|ws| ws.git().clone());
         // Red counts against the tests before red: measured once, before the first red turn.
         if kind == Kind::Coding && stage == coding::RED && facts.baseline.is_none() {
-            let before = self.run_tests(&root, facts.test_command.as_ref());
+            let before = self.run_tests(work.as_ref(), &root, facts.test_command.as_ref())?;
             facts.baseline = Some(
                 before
                     .as_ref()
@@ -1342,7 +1508,7 @@ impl Workflows {
             work: work_text,
         };
         let edits = stages::edits(kind, &stage);
-        let approval_policy = self.devrun_policy(work.as_ref(), &row.run_id, edits)?;
+        let approval_policy = self.devrun_policy(work.as_ref(), &root, &row.run_id, edits)?;
         let mut prompt = stages::prompt(kind, &stage, role_prompt.as_deref(), &brief, &inp);
         if let Some(note) = crate::evidence::note(&approval_policy) {
             prompt.push_str("\n\n");
@@ -1441,6 +1607,7 @@ impl Workflows {
         match kind {
             _ if stopped => {}
             Kind::Coding => self.measure_coding(
+                work.as_ref(),
                 &row.run_id,
                 row.step_seq,
                 &stage,
@@ -1449,8 +1616,9 @@ impl Workflows {
                 &mut facts,
                 &mut receipt,
                 &mut parsed.documents,
-            ),
+            )?,
             Kind::Debug => self.measure_debug(
+                work.as_ref(),
                 &row.run_id,
                 row.step_seq,
                 &stage,
@@ -1459,7 +1627,7 @@ impl Workflows {
                 &mut facts,
                 &mut receipt,
                 &mut parsed.documents,
-            ),
+            )?,
         }
         let now_ms = self.now_ms();
         self.tx(|tx| {
@@ -1551,6 +1719,7 @@ impl Workflows {
     #[allow(clippy::too_many_arguments)]
     fn measure_coding(
         &self,
+        work: Option<&crate::engine::WorkflowRow>,
         run_id: &str,
         step_seq: u32,
         stage: &str,
@@ -1559,13 +1728,13 @@ impl Workflows {
         facts: &mut Facts,
         receipt: &mut StepReceipt,
         docs: &mut Vec<(DocKind, String)>,
-    ) {
+    ) -> Result<()> {
         let red_hash = |facts: &Facts| {
             (!facts.red_files.is_empty()).then(|| trusted::red_tests_sha256(root, &facts.red_files))
         };
         match stage {
             coding::RED => {
-                let after = self.run_tests(root, facts.test_command.as_ref());
+                let after = self.run_tests(work, root, facts.test_command.as_ref())?;
                 let counts = after
                     .as_ref()
                     .map(trusted::parse_counts)
@@ -1666,7 +1835,7 @@ impl Workflows {
                 }
             }
             coding::GREEN | coding::REFACTOR | coding::VERIFY | coding::SELF_REVIEW => {
-                let run = self.run_tests(root, facts.test_command.as_ref());
+                let run = self.run_tests(work, root, facts.test_command.as_ref())?;
                 let passed = run
                     .as_ref()
                     .is_some_and(crate::ports::CommandOutcome::passed);
@@ -1697,7 +1866,9 @@ impl Workflows {
                     }
                     coding::VERIFY => {
                         stages::set_check(receipt, facts, stage, "tests", passed, &output);
-                        if let Some(lint) = self.run_tests(root, facts.lint_command.as_ref()) {
+                        if let Some(lint) =
+                            self.run_tests(work, root, facts.lint_command.as_ref())?
+                        {
                             let ok = lint.passed();
                             let lint_report = test_report::build_and_save(
                                 root,
@@ -1720,11 +1891,13 @@ impl Workflows {
             }
             _ => {}
         }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
     fn measure_debug(
         &self,
+        work: Option<&crate::engine::WorkflowRow>,
         run_id: &str,
         step_seq: u32,
         stage: &str,
@@ -1733,13 +1906,13 @@ impl Workflows {
         facts: &mut Facts,
         receipt: &mut StepReceipt,
         docs: &mut Vec<(DocKind, String)>,
-    ) {
+    ) -> Result<()> {
         if !matches!(stage, debug::FIX | debug::VERIFY) {
-            return;
+            return Ok(());
         }
         // Only Desktop's own test run counts: the model's claim never does. With no test
         // command to run there is no evidence, and the step is blocked.
-        let run = self.run_tests(root, facts.test_command.as_ref());
+        let run = self.run_tests(work, root, facts.test_command.as_ref())?;
         receipt.tests_passed = run.as_ref().map(crate::ports::CommandOutcome::passed);
         if run.is_none() {
             receipt.status = Status::Blocked;
@@ -1763,7 +1936,7 @@ impl Workflows {
                 docs.push((DocKind::Patch, diff));
             }
         } else {
-            if let Some(lint) = self.run_tests(root, facts.lint_command.as_ref()) {
+            if let Some(lint) = self.run_tests(work, root, facts.lint_command.as_ref())? {
                 facts.last_lint_output = Some(test_report::build_and_save(
                     root,
                     git,
@@ -1782,6 +1955,7 @@ impl Workflows {
             d.masking = Some(masking.clone());
             facts.masking = masking;
         }
+        Ok(())
     }
 
     /// Records one backend answer: the token, the new stage or wait, or the run's end.
@@ -1823,6 +1997,8 @@ impl Workflows {
             row.pending_receipt = None;
             // A run that had stopped on a failed call goes on: said even on the same step.
             let recovered = row.last_error.take().is_some();
+            data.facts.last_error_code = None;
+            data.facts.last_error_data = None;
             row.updated_at_ms = now_ms;
             let wake = After::Wake {
                 work: row.work_workflow_id.clone().filter(|_| row.parent_run_id.is_none()),
@@ -2457,5 +2633,35 @@ mod tests {
             closed_decision(DevDecision::Halt { code: "a b".into(), message: String::new() }),
             DevDecision::Halt { ref code, .. } if code == "halted"
         ));
+    }
+
+    #[test]
+    fn allowlisted_error_data_strips_raw_fields_and_non_deps_pending_codes() {
+        let raw = json!({
+            "code": "IMPLEMENT.DEPS.PENDING",
+            "reason": "IMPLEMENT.DEPS.PENDING",
+            "worktree_id": "wt-1",
+            "ecosystem": "npm",
+            "action_id": "deps.change",
+            "action_level": 85,
+            "script_packages": 2,
+            "secret_path": "/srv/private/repo",
+            "package_name": "evil-secret-pkg",
+        });
+        let filtered = allowlisted_error_data(Some("IMPLEMENT.DEPS.PENDING"), Some(&raw)).unwrap();
+        let obj = filtered.as_object().unwrap();
+        assert_eq!(obj.get("worktree_id"), Some(&json!("wt-1")));
+        assert_eq!(obj.get("action_id"), Some(&json!("deps.change")));
+        assert_eq!(obj.get("action_level"), Some(&json!(85)));
+        assert_eq!(obj.get("script_packages"), Some(&json!(2)));
+        assert!(!obj.contains_key("secret_path"));
+        assert!(!obj.contains_key("package_name"));
+
+        // Non-IMPLEMENT.DEPS.PENDING errors never persist raw error data.
+        assert_eq!(
+            allowlisted_error_data(Some("DEVRUN.AGENT.UNAVAILABLE"), Some(&raw)),
+            None
+        );
+        assert_eq!(allowlisted_error_data(None, Some(&raw)), None);
     }
 }

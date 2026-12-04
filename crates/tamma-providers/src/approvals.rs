@@ -14,7 +14,8 @@ use tamma_decide::{
         ALWAYS_HUMAN,
     },
     matrix::{
-        classify_call, classify_call_with_map, classify_step, shell_part_argvs, shell_plain_list,
+        classify_call, classify_call_with_map, classify_step, is_sensitive_path,
+        scan_search_dir_for_protection, shell_part_argvs, shell_plain_list,
         shell_without_data_heredocs, shipped_matrix, ActionVerb, ActionWhere, Classification,
         CommandMap, MatchContext, PartDecision, ShippedLevels, ToolCall, SHELL_OPAQUE,
     },
@@ -78,15 +79,39 @@ pub struct ReadPolicy {
     /// backends that do not remap `/tmp` (such as macOS Seatbelt) keep literal `/tmp` outside.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private_tmp_mounted: bool,
+    /// The run's own evidence folder under Tamma's data home, when present (also included in
+    /// `read_roots` for read access). Stored explicitly so prompt notes never guess by path shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_dir: Option<PathBuf>,
     /// Folders the turn may read but never write, besides its root: the run's own evidence
-    /// folder under Tamma's data home (the checks Tamma ran, the run's reports). A folder that
-    /// holds the turn's root is ignored.
+    /// folder under Tamma's data home (the checks Tamma ran, the run's reports) and, for a
+    /// worktree run, the project's original checkout. A folder that holds or sits inside the
+    /// turn's root is ignored.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_roots: Vec<PathBuf>,
     /// Commits `git diff`, `git log` and `git show` may name besides `HEAD`: the run's base
     /// and the change under review, as full ids (a short id could be a ref someone made).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revisions: Vec<String>,
+    /// Anchor (PID + start time recorded at spawn) for this run's agent process, used to verify
+    /// that a loopback listener belongs to this run rather than another run or a reused PID.
+    #[serde(skip)]
+    pub agent_anchor: Option<crate::run_ports::ProcessAnchor>,
+    /// Canonical dependency directories in the original checkout that this worktree links to
+    /// read-only (e.g., `<project_root>/node_modules` or `<project_root>/.venv`). Allows
+    /// confirmed test commands to invoke dependency binaries through the link (`test.run` 30)
+    /// while writes through the link still resolve outside the run folder (`fs.write.outside` 101).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_dep_roots: Vec<PathBuf>,
+    /// SHA-256 hashes of provisioned dependency binaries (`node_modules/.bin/*`, `.venv/bin/*`, ...)
+    /// captured when Tamma clones, links, or installs dependencies. Any modification to a pinned
+    /// dependency binary revokes `test.run` (30) and requires human review.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dep_bin_pins: BTreeMap<String, String>,
+    /// Effective `XDG_CONFIG_HOME` passed to the child process via `LaunchEnv`, so approval checks
+    /// inspect `$XDG_CONFIG_HOME/.curlrc` and `$XDG_CONFIG_HOME/wgetrc`.
+    #[serde(default, skip)]
+    pub xdg_config_home: Option<PathBuf>,
 }
 
 impl ReadPolicy {
@@ -199,23 +224,44 @@ impl ReadPolicy {
                     .and_then(|s| scoped_path(r, r, s))
                     .filter(|dir| dir.is_dir()),
             });
-        let in_scope = || self.scope_kind(root, req) != ScopeKind::OutOfScope;
-        let tool_kind = ToolKind::classify(&req.tool_name);
-        let operation = classify_tool_operation(tool_kind, req);
-
+        let readable_roots = canonical_root
+            .as_ref()
+            .map(|r| self.readable_roots(r))
+            .unwrap_or_default();
         let scratch = match &canonical_root {
             Some(r) => self.validated_scratch(r),
             None => self.scratch(),
         };
         let eff_sandbox = self.effective_sandbox_verified(req);
+        let private_tmp_active = self.private_tmp_mounted && eff_sandbox && scratch.is_some();
+        let rewritten_tmp = self.rewrite_mounted_tmp_request(
+            canonical_root.as_deref(),
+            scratch.as_deref(),
+            &readable_roots,
+            req,
+            eff_sandbox,
+        );
+        let (eff_req, translated_mounted_tmp, missing_mounted_scratch, remaining_on_missing) =
+            match &rewritten_tmp {
+                MountedTmpRequest::PassThrough(r) => (*r, false, false, None),
+                MountedTmpRequest::Translated(r) => (r, true, false, None),
+                MountedTmpRequest::MissingScratch { remaining } => {
+                    (req, false, true, remaining.as_ref())
+                }
+            };
+        let in_scope =
+            || !missing_mounted_scratch && self.scope_kind(root, eff_req) != ScopeKind::OutOfScope;
+        let tool_kind = ToolKind::classify(&req.tool_name);
+        let operation = classify_tool_operation(tool_kind, eff_req);
         let mut match_ctx = match (&canonical_root, &validated_cwd) {
             (Some(r), Some(cwd)) => MatchContext::for_run(r).with_cwd(cwd),
             (Some(r), None) => MatchContext::for_run(r),
             _ => MatchContext::default(),
         }
+        .with_read_roots(readable_roots.clone())
         .with_test_commands(self.commands.clone())
         .with_sandbox_verified(eff_sandbox)
-        .with_private_tmp_mounted(self.private_tmp_mounted && eff_sandbox);
+        .with_private_tmp_mounted(private_tmp_active);
         if let Some(s) = &scratch {
             match_ctx = match_ctx.with_scratch_root(s);
         }
@@ -223,103 +269,274 @@ impl ReadPolicy {
         let mut shape_parts: Vec<PartDecision> = Vec::new();
         let (entry, mut abstract_view) = match req.tool_name.as_str() {
             "Read" => {
-                let raw_path = req.input["file_path"].as_str().unwrap_or("");
-                // Resolve symlinks on existing paths so symlink escapes outside the project
-                // or into secret files are caught accurately by the v2 matcher. Preserve raw
-                // `/tmp/..` traversals so canonicalize cannot hide a `..` escape above `/tmp`.
-                let tmp_climbs_out =
-                    looks_like_tmp_path(raw_path) && sandboxed_tmp_rel(raw_path).is_none();
-                let resolved_arg = match (&canonical_root, &validated_cwd) {
-                    (Some(_), Some(cwd)) if !raw_path.is_empty() && !tmp_climbs_out => {
-                        tamma_core::paths::canonicalize(cwd.join(raw_path))
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_else(|_| raw_path.to_owned())
-                    }
-                    _ => raw_path.to_owned(),
-                };
-                // A read inside one of the run's read roots is the run's own (like its scratch
-                // folder); anything else keeps the project, scratch, and outside levels.
-                let read_root = canonical_root.as_ref().and_then(|r| {
-                    self.readable_roots(r)
-                        .into_iter()
-                        .find(|rr| Path::new(&resolved_arg).starts_with(rr))
-                });
-                let cls = match read_root {
-                    Some(rr) => classify_call(
-                        matrix,
-                        &match_ctx.clone().with_scratch_root(rr),
-                        &ToolCall::Read { path: resolved_arg },
-                    ),
-                    None => {
-                        classify_call(matrix, &match_ctx, &ToolCall::Read { path: resolved_arg })
+                let raw_path = eff_req.input["file_path"].as_str().unwrap_or("");
+                // Validate BOTH requested and canonical spellings so symlink aliases (such as
+                // `.env.example -> .env` or `.env -> benign.txt`) never suppress secret rules and
+                // symlink escapes out of the run folder, read root, or private scratch never
+                // degrade to an overridable level-90 outside read. Preserve raw `/tmp/..`
+                // traversals so canonicalize cannot hide a `..` escape above `/tmp`. Mounted
+                // `/tmp/...` paths were already rewritten into `scratch/<raw_rel>` on `eff_req`
+                // (or flagged `missing_mounted_scratch`), so host `/tmp` is never consulted.
+                let tmp_climbs_out = !translated_mounted_tmp
+                    && looks_like_tmp_path(raw_path)
+                    && sandboxed_tmp_parts(raw_path).is_none();
+                let (cls, escaped_root) = if missing_mounted_scratch {
+                    // Mounted `/tmp` without a validated scratch dir: fail closed directly
+                    // without passing raw `/tmp/...` to host-canonicalizing matchers.
+                    (
+                        classify_call(
+                            matrix,
+                            &match_ctx,
+                            &ToolCall::ActionId {
+                                id: "fs.read.outside".into(),
+                            },
+                        ),
+                        false,
+                    )
+                } else {
+                    match (&canonical_root, &validated_cwd) {
+                        (Some(root_c), Some(cwd)) if !raw_path.is_empty() && !tmp_climbs_out => {
+                            let (canon, escaped) = if let (true, Some(s)) =
+                                (translated_mounted_tmp, scratch.as_deref())
+                            {
+                                let mapped = Path::new(raw_path);
+                                let raw_rel = mapped.strip_prefix(s).unwrap_or(mapped);
+                                let canon = tamma_core::paths::canonicalize(mapped).ok();
+                                let escaped =
+                                    escaped_scratch_via_symlink(s, raw_rel, canon.as_deref());
+                                (canon, escaped)
+                            } else {
+                                let joined = cwd.join(raw_path);
+                                let canon = tamma_core::paths::canonicalize(&joined).ok();
+                                let escaped = escaped_root_via_symlink(
+                                    &joined,
+                                    canon.as_deref(),
+                                    root_c,
+                                    &readable_roots,
+                                );
+                                (canon, escaped)
+                            };
+                            let raw_cls = classify_call(
+                                matrix,
+                                &match_ctx,
+                                &ToolCall::Read {
+                                    path: raw_path.to_owned(),
+                                },
+                            );
+                            let mut cls = if let Some(ref c) = canon {
+                                let c_cls = classify_call(
+                                    matrix,
+                                    &match_ctx,
+                                    &ToolCall::Read {
+                                        path: c.to_string_lossy().into_owned(),
+                                    },
+                                );
+                                // Keep canonical scope (so OS-level path prefixes like `/tmp` ->
+                                // `/private/tmp` do not look outside), while letting any
+                                // always-human match on the requested spelling (e.g. `.env`
+                                // alias) win.
+                                if raw_cls.level >= ALWAYS_HUMAN {
+                                    stricter_classification(c_cls, raw_cls)
+                                } else {
+                                    c_cls
+                                }
+                            } else {
+                                raw_cls
+                            };
+                            if escaped && cls.level < ALWAYS_HUMAN {
+                                cls = classify_call(
+                                    matrix,
+                                    &match_ctx,
+                                    &ToolCall::ActionId {
+                                        id: "unknown".into(),
+                                    },
+                                );
+                            }
+                            (cls, escaped)
+                        }
+                        _ => (
+                            classify_call(
+                                matrix,
+                                &match_ctx,
+                                &ToolCall::Read {
+                                    path: raw_path.to_owned(),
+                                },
+                            ),
+                            false,
+                        ),
                     }
                 };
                 let mut abs = AbstractContext::from_classification(&cls);
                 // Outside-project reads (90) and toolchain reads (20) are governed by their
-                // own v2 levels (Decision 13 & v2-3), while missing root still fails closed.
-                let out_of_scope = canonical_root.is_none() || validated_cwd.is_none();
+                // own v2 levels (Decision 13 & v2-3), while missing root, missing mounted scratch,
+                // or symlink escape fails closed.
+                let out_of_scope = canonical_root.is_none()
+                    || validated_cwd.is_none()
+                    || escaped_root
+                    || missing_mounted_scratch;
                 if out_of_scope {
                     abs.traits.insert(ActionTrait::OutOfScope);
                 }
-                (
-                    ActionEntry::known(&cls.action_id, &cls.about, cls.level)
-                        .with_out_of_scope(out_of_scope),
-                    abs,
-                )
+                let mut entry = ActionEntry::known(&cls.action_id, &cls.about, cls.level)
+                    .with_out_of_scope(out_of_scope);
+                if escaped_root {
+                    entry = entry.with_force_human(
+                        true,
+                        Some(DecisionReason::new(ReasonCode::PolicyHumanRequired)),
+                    );
+                }
+                (entry, abs)
             }
-            // A search in scope reads its folder: the same levels as a read there. Out of
-            // scope it stays an unknown tool (a person decides).
-            "Grep" | "Glob" if self.scope_kind(root, req) == ScopeKind::ReadOnly => {
-                let from = req.input["path"].as_str().unwrap_or(".");
-                let tmp_climbs_out = looks_like_tmp_path(from) && sandboxed_tmp_rel(from).is_none();
-                let dir = if tmp_climbs_out {
-                    from.to_owned()
+            // A search in scope reads its folder and every candidate its pattern can reach:
+            // check starting path (raw + canonical), glob/pattern target, and directory contents
+            // so protected/secret files stay at `fs.read.secrets` (101). Out of scope it stays
+            // an unknown tool (a person decides).
+            "Grep" | "Glob"
+                if !missing_mounted_scratch
+                    && self.scope_kind(root, eff_req) == ScopeKind::ReadOnly =>
+            {
+                let from = eff_req.input["path"].as_str().unwrap_or(".");
+                let tmp_climbs_out = !translated_mounted_tmp
+                    && looks_like_tmp_path(from)
+                    && sandboxed_tmp_parts(from).is_none();
+                let raw_cls = classify_call(
+                    matrix,
+                    &match_ctx,
+                    &ToolCall::Read {
+                        path: from.to_owned(),
+                    },
+                );
+                let (canon_from, escaped_scratch) = if tmp_climbs_out {
+                    (None, false)
+                } else if translated_mounted_tmp {
+                    match scratch.as_deref() {
+                        Some(s) => {
+                            // `from` is already `scratch/<raw_rel>` preserving `..` without
+                            // lexical collapse so a symlink followed by `..` resolves on disk
+                            // and any escape outside `scratch` fails closed.
+                            let mapped = Path::new(from);
+                            let raw_rel = mapped.strip_prefix(s).unwrap_or(mapped);
+                            let canon = tamma_core::paths::canonicalize(mapped).ok();
+                            let escaped = escaped_scratch_via_symlink(s, raw_rel, canon.as_deref());
+                            if escaped {
+                                (None, true)
+                            } else {
+                                (canon, false)
+                            }
+                        }
+                        None => (None, false),
+                    }
                 } else {
-                    validated_cwd
+                    let canon = validated_cwd
                         .as_ref()
-                        .and_then(|cwd| tamma_core::paths::canonicalize(cwd.join(from)).ok())
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| from.to_owned())
+                        .and_then(|cwd| tamma_core::paths::canonicalize(cwd.join(from)).ok());
+                    (canon, false)
                 };
-                let read_root = canonical_root.as_ref().and_then(|r| {
-                    self.readable_roots(r)
-                        .into_iter()
-                        .find(|rr| Path::new(&dir).starts_with(rr))
-                });
-                let ctx = match read_root {
-                    Some(rr) => match_ctx.clone().with_scratch_root(rr),
-                    None => match_ctx.clone(),
+                let mut cls = if let Some(ref c) = canon_from {
+                    let c_cls = classify_call(
+                        matrix,
+                        &match_ctx,
+                        &ToolCall::Read {
+                            path: c.to_string_lossy().into_owned(),
+                        },
+                    );
+                    if raw_cls.level >= ALWAYS_HUMAN {
+                        stricter_classification(c_cls, raw_cls)
+                    } else {
+                        c_cls
+                    }
+                } else {
+                    let fallback = classify_call(
+                        matrix,
+                        &match_ctx,
+                        &ToolCall::ActionId {
+                            id: "unknown".into(),
+                        },
+                    );
+                    stricter_classification(fallback, raw_cls)
                 };
-                let mut cls = classify_call(matrix, &ctx, &ToolCall::Read { path: dir.clone() });
-                let filter_key = if req.tool_name == "Glob" {
+                let pat_key = if req.tool_name == "Glob" {
                     "pattern"
                 } else {
                     "glob"
                 };
-                if let Some(filter) = req.input[filter_key].as_str().filter(|s| !s.is_empty()) {
-                    let target = Path::new(&dir).join(filter).to_string_lossy().into_owned();
-                    let filter_cls = classify_call(matrix, &ctx, &ToolCall::Read { path: target });
-                    if filter_cls.level > cls.level {
-                        cls = filter_cls;
+                if let Some(pat) = eff_req.input[pat_key].as_str().filter(|s| !s.is_empty()) {
+                    if let Some(ref c) = canon_from {
+                        let c_pat = c.join(pat).to_string_lossy().into_owned();
+                        let cls_c_pat =
+                            classify_call(matrix, &match_ctx, &ToolCall::Read { path: c_pat });
+                        cls = stricter_classification(cls, cls_c_pat);
+                    }
+                    let raw_joined = Path::new(from).join(pat).to_string_lossy().into_owned();
+                    let cls_pat =
+                        classify_call(matrix, &match_ctx, &ToolCall::Read { path: raw_joined });
+                    if cls_pat.level >= ALWAYS_HUMAN {
+                        cls = stricter_classification(cls, cls_pat);
                     }
                 }
-                (
-                    ActionEntry::known(&cls.action_id, &cls.about, cls.level),
-                    AbstractContext::from_classification(&cls),
-                )
+                if let Some(ref c) = canon_from {
+                    if c.is_dir() {
+                        if let Some(scan_cls) =
+                            scan_search_dir_for_protection(matrix, &match_ctx, c)
+                        {
+                            cls = stricter_classification(cls, scan_cls);
+                        }
+                    }
+                }
+                let mut abs = AbstractContext::from_classification(&cls);
+                let mut entry = ActionEntry::known(&cls.action_id, &cls.about, cls.level);
+                if escaped_scratch {
+                    abs.traits.insert(ActionTrait::OutOfScope);
+                    entry = entry.with_out_of_scope(true).with_force_human(
+                        true,
+                        Some(DecisionReason::new(ReasonCode::PolicyHumanRequired)),
+                    );
+                }
+                (entry, abs)
             }
             "Edit" | "Write" | "MultiEdit" => {
-                let raw_path = req.input["file_path"].as_str().unwrap_or("");
-                let cls = classify_call(
-                    matrix,
-                    &match_ctx,
-                    &ToolCall::Edit {
-                        path: raw_path.to_owned(),
-                    },
-                );
+                let (mut cls, protected_dep) = if missing_mounted_scratch {
+                    (
+                        classify_call(
+                            matrix,
+                            &match_ctx,
+                            &ToolCall::ActionId {
+                                id: "fs.write.outside".into(),
+                            },
+                        ),
+                        false,
+                    )
+                } else {
+                    let raw_path = eff_req.input["file_path"].as_str().unwrap_or("");
+                    let protected_dep = canonical_root
+                        .as_ref()
+                        .zip(validated_cwd.as_ref())
+                        .is_some_and(|(r, cwd)| targets_protected_dep_path(r, cwd, raw_path));
+                    let cls = classify_call(
+                        matrix,
+                        &match_ctx,
+                        &ToolCall::Edit {
+                            path: raw_path.to_owned(),
+                        },
+                    );
+                    (cls, protected_dep)
+                };
+                // Only raise level (never lower `fs.write.outside` 101 to 85!).
+                if protected_dep {
+                    let raised = classify_call(
+                        matrix,
+                        &match_ctx,
+                        &ToolCall::ActionId {
+                            id: "deps.change".into(),
+                        },
+                    );
+                    if raised.level > cls.level {
+                        cls = raised;
+                    }
+                }
                 let mut abs = AbstractContext::from_classification(&cls);
-                // Read-only turns (`!worktree_edits`) and symlink/path-escape writes stay out-of-scope.
-                let out_of_scope = !in_scope();
+                // Read-only turns (`!worktree_edits`), protected dep trees, and symlink/path-escape writes stay out-of-scope.
+                let out_of_scope = protected_dep || !in_scope();
                 if out_of_scope {
                     abs.traits.insert(ActionTrait::OutOfScope);
                 }
@@ -330,34 +547,87 @@ impl ReadPolicy {
                 )
             }
             "apply_patch" => {
-                let mut calls = Vec::new();
-                if let Some(changes) = req.input["changes"].as_array() {
-                    for change in changes {
-                        if let Some(p) = change["path"].as_str() {
-                            calls.push(ToolCall::Edit { path: p.to_owned() });
-                        }
-                        for key in ["move_path", "movePath"] {
-                            if let Some(target) = change["kind"][key].as_str() {
-                                calls.push(ToolCall::Edit {
-                                    path: target.to_owned(),
-                                });
+                let mut protected_dep = false;
+                let collect_calls = |patch_req: &ApprovalRequest, protected_dep: &mut bool| {
+                    let mut calls = Vec::new();
+                    if let Some(changes) = patch_req.input["changes"].as_array() {
+                        for change in changes {
+                            if let Some(p) = change["path"].as_str() {
+                                if canonical_root
+                                    .as_ref()
+                                    .zip(validated_cwd.as_ref())
+                                    .is_some_and(|(r, cwd)| targets_protected_dep_path(r, cwd, p))
+                                {
+                                    *protected_dep = true;
+                                }
+                                calls.push(ToolCall::Edit { path: p.to_owned() });
+                            }
+                            for key in ["move_path", "movePath"] {
+                                if let Some(target) = change["kind"][key].as_str() {
+                                    if canonical_root
+                                        .as_ref()
+                                        .zip(validated_cwd.as_ref())
+                                        .is_some_and(|(r, cwd)| {
+                                            targets_protected_dep_path(r, cwd, target)
+                                        })
+                                    {
+                                        *protected_dep = true;
+                                    }
+                                    calls.push(ToolCall::Edit {
+                                        path: target.to_owned(),
+                                    });
+                                }
                             }
                         }
                     }
-                }
-                let cls = if calls.is_empty() {
-                    classify_call(
+                    calls
+                };
+                let mut cls = if missing_mounted_scratch {
+                    let mut c = classify_call(
                         matrix,
                         &match_ctx,
-                        &ToolCall::Edit {
-                            path: String::new(),
+                        &ToolCall::ActionId {
+                            id: "fs.write.outside".into(),
                         },
-                    )
+                    );
+                    if let Some(rem) = remaining_on_missing {
+                        let calls = collect_calls(rem, &mut protected_dep);
+                        if !calls.is_empty() {
+                            let rem_cls = classify_step(matrix, &match_ctx, &calls);
+                            if rem_cls.level > c.level {
+                                c = rem_cls;
+                            }
+                        }
+                    }
+                    c
                 } else {
-                    classify_step(matrix, &match_ctx, &calls)
+                    let calls = collect_calls(eff_req, &mut protected_dep);
+                    if calls.is_empty() {
+                        classify_call(
+                            matrix,
+                            &match_ctx,
+                            &ToolCall::Edit {
+                                path: String::new(),
+                            },
+                        )
+                    } else {
+                        classify_step(matrix, &match_ctx, &calls)
+                    }
                 };
+                if protected_dep {
+                    let raised = classify_call(
+                        matrix,
+                        &match_ctx,
+                        &ToolCall::ActionId {
+                            id: "deps.change".into(),
+                        },
+                    );
+                    if raised.level > cls.level {
+                        cls = raised;
+                    }
+                }
                 let mut abs = AbstractContext::from_classification(&cls);
-                let out_of_scope = !in_scope();
+                let out_of_scope = protected_dep || !in_scope();
                 if out_of_scope {
                     abs.traits.insert(ActionTrait::OutOfScope);
                 }
@@ -369,7 +639,7 @@ impl ReadPolicy {
             }
             "Bash" | "shell" => {
                 let command = req.input["command"].as_str().unwrap_or("");
-                let (cls, foreign_revision) = match (&canonical_root, &validated_cwd) {
+                let (mut cls, foreign_revision) = match (&canonical_root, &validated_cwd) {
                     (Some(r), Some(cwd)) => self.shell_decision(
                         r,
                         cwd,
@@ -379,6 +649,28 @@ impl ReadPolicy {
                     ),
                     _ => (self.classify_shell(&match_ctx, command), false),
                 };
+                // Never allow a mutating shell command to overwrite provisioned dependency trees
+                // (e.g. `node_modules/.bin/*`) at level 25; escalate to `deps.change` (85) + ask.
+                let mutates_protected_dep = !shell_reads_only(&cls)
+                    && !shell_part_ids(&cls).iter().all(|id| *id == "test.run")
+                    && canonical_root
+                        .as_ref()
+                        .zip(validated_cwd.as_ref())
+                        .is_some_and(|(r, cwd)| shell_mentions_protected_dep_path(r, cwd, command));
+                if mutates_protected_dep {
+                    let raised = classify_call(
+                        matrix,
+                        &match_ctx,
+                        &ToolCall::ActionId {
+                            id: "deps.change".into(),
+                        },
+                    );
+                    if raised.level > cls.level {
+                        cls.action_id = raised.action_id;
+                        cls.about = raised.about;
+                        cls.level = raised.level;
+                    }
+                }
                 shape_parts = cls.part_decisions.clone();
                 let mut abs = AbstractContext::from_classification(&cls);
                 // A read-only turn runs a shell part that changes or runs something in the
@@ -387,6 +679,7 @@ impl ReadPolicy {
                     || validated_cwd.is_none()
                     || !posix_shell(req)
                     || foreign_revision
+                    || mutates_protected_dep
                     || (!self.worktree_edits && !shell_reads_only(&cls));
                 if out_of_scope {
                     abs.traits.insert(ActionTrait::OutOfScope);
@@ -405,7 +698,10 @@ impl ReadPolicy {
                         true,
                         Some(DecisionReason::new(ReasonCode::ActionMissing)),
                     );
-                } else if shell_forces_human(req) || self.check_review(root, req).is_some() {
+                } else if shell_forces_human(req)
+                    || mutates_protected_dep
+                    || self.check_review(root, req).is_some()
+                {
                     // #244: a pinned project check whose script, hooks or files changed asks
                     // once, with the card listing what changed.
                     entry = entry.with_force_human(
@@ -473,14 +769,26 @@ impl ReadPolicy {
             })
             .flatten();
         // 5i: the environment access floor rides next to the action and only ever raises it.
-        let floor = crate::env_access::floor_entry(
-            root,
-            req,
-            &self.floor_roots(root, req),
-            scratch.as_deref(),
-            self.effective_sandbox_verified(req),
-        );
-        let outside = self.outside_project(root, req);
+        // Never pass raw `/tmp/...` to `env_access` when mounted `/tmp` has no validated scratch;
+        // when translated, `eff_req` points into `scratch/<raw_rel>` so host `/tmp` is never read
+        // and any scratch symlink into Tamma's state root triggers a hard refusal. On a multi-target
+        // `apply_patch` with `MissingScratch`, still evaluate all remaining non-`/tmp` targets so
+        // hard refusals on other paths (e.g. `state_root/tamma.db`) are never suppressed.
+        let floor_target = if missing_mounted_scratch {
+            remaining_on_missing
+        } else {
+            Some(eff_req)
+        };
+        let floor = floor_target.and_then(|target| {
+            crate::env_access::floor_entry(
+                root,
+                target,
+                &self.floor_roots(root, target),
+                scratch.as_deref(),
+                eff_sandbox,
+            )
+        });
+        let outside = floor_target.and_then(|target| self.outside_project(root, target));
         let effective_level = entry.level.map_or(ALWAYS_HUMAN, |level| {
             level
                 .max(floor.as_ref().and_then(|f| f.level).unwrap_or(0))
@@ -535,8 +843,34 @@ impl ReadPolicy {
 
     /// True when the environment access floor denies this request: no person may allow it.
     pub fn env_denied(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
-        let scratch = self.scratch_for(root);
-        crate::env_access::denied(root, req, &self.floor_roots(root, req), scratch.as_deref())
+        let canonical_root = root.and_then(|p| tamma_core::paths::canonicalize(p).ok());
+        let readable_roots = canonical_root
+            .as_ref()
+            .map(|r| self.readable_roots(r))
+            .unwrap_or_default();
+        let scratch = match &canonical_root {
+            Some(r) => self.validated_scratch(r),
+            None => self.scratch(),
+        };
+        let eff_sandbox = self.effective_sandbox_verified(req);
+        match self.rewrite_mounted_tmp_request(
+            canonical_root.as_deref(),
+            scratch.as_deref(),
+            &readable_roots,
+            req,
+            eff_sandbox,
+        ) {
+            MountedTmpRequest::PassThrough(r) => {
+                crate::env_access::denied(root, r, &self.floor_roots(root, r), scratch.as_deref())
+            }
+            MountedTmpRequest::Translated(r) => {
+                crate::env_access::denied(root, &r, &self.floor_roots(root, &r), scratch.as_deref())
+            }
+            MountedTmpRequest::MissingScratch { remaining: Some(r) } => {
+                crate::env_access::denied(root, &r, &self.floor_roots(root, &r), scratch.as_deref())
+            }
+            MountedTmpRequest::MissingScratch { remaining: None } => false,
+        }
     }
 
     /// The refused entry when a project's Tamma aims a write outside its own project.
@@ -582,15 +916,40 @@ impl ReadPolicy {
     /// dial, or refuses it: Tamma's data, paths Tamma can't resolve, a guarded environment.
     /// A step with no person to ask (a Tamma AI step) leaves such a request out.
     pub fn floor_holds(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
-        let scratch = self.scratch_for(root);
-        crate::env_access::floor_entry(
-            root,
-            req,
-            &self.floor_roots(root, req),
+        let canonical_root = root.and_then(|p| tamma_core::paths::canonicalize(p).ok());
+        let readable_roots = canonical_root
+            .as_ref()
+            .map(|r| self.readable_roots(r))
+            .unwrap_or_default();
+        let scratch = match &canonical_root {
+            Some(r) => self.validated_scratch(r),
+            None => self.scratch(),
+        };
+        let eff_sandbox = self.effective_sandbox_verified(req);
+        let floor = match self.rewrite_mounted_tmp_request(
+            canonical_root.as_deref(),
             scratch.as_deref(),
-            self.effective_sandbox_verified(req),
-        )
-        .is_some_and(|f| {
+            &readable_roots,
+            req,
+            eff_sandbox,
+        ) {
+            MountedTmpRequest::PassThrough(r) => crate::env_access::floor_entry(
+                root,
+                r,
+                &self.floor_roots(root, r),
+                scratch.as_deref(),
+                eff_sandbox,
+            ),
+            MountedTmpRequest::Translated(r) => crate::env_access::floor_entry(
+                root,
+                &r,
+                &self.floor_roots(root, &r),
+                scratch.as_deref(),
+                eff_sandbox,
+            ),
+            MountedTmpRequest::MissingScratch { .. } => return true,
+        };
+        floor.is_some_and(|f| {
             f.refused || f.is_always_human() || f.level.is_none_or(|level| level > self.dial)
         })
     }
@@ -760,7 +1119,7 @@ impl ReadPolicy {
         };
         for argv in self.commands.iter().chain(declared.iter()) {
             let words: Vec<&str> = argv.iter().map(String::as_str).collect();
-            if !Self::configured_command(root, &words)
+            if !self.configured_command_in(root, &words)
                 || self.pinned_check(root, argv) == Some(false)
             {
                 continue;
@@ -802,19 +1161,163 @@ impl ReadPolicy {
         self.scratch().filter(|s| !root.starts_with(s))
     }
 
-    fn scratch_for(&self, root: Option<&Path>) -> Option<PathBuf> {
-        match root.and_then(|p| tamma_core::paths::canonicalize(p).ok()) {
-            Some(r) => self.validated_scratch(&r),
-            None => self.scratch(),
+    /// Translates non-escaping mounted `/tmp/...` paths on non-shell file/search tools onto
+    /// `validated_scratch/<raw_rel>` (preserving raw `..` components without lexical collapse) so
+    /// the matrix matcher, scope checks, and `env_access` floor all inspect `scratch` and never
+    /// canonicalize host `/tmp`. Returns [`MountedTmpRequest::MissingScratch`] when a non-escaping
+    /// mounted `/tmp` path has no validated `scratch` folder.
+    fn rewrite_mounted_tmp_request<'a>(
+        &self,
+        canonical_root: Option<&Path>,
+        scratch: Option<&Path>,
+        readable_roots: &[PathBuf],
+        req: &'a ApprovalRequest,
+        eff_sandbox: bool,
+    ) -> MountedTmpRequest<'a> {
+        if !(self.private_tmp_mounted && eff_sandbox) {
+            return MountedTmpRequest::PassThrough(req);
+        }
+        let map_path = |raw: &str| -> Option<Result<String, ()>> {
+            if targets_known_root(raw, canonical_root, scratch, readable_roots) {
+                return None;
+            }
+            let (_, raw_rel, _) = sandboxed_tmp_parts(raw)?;
+            match scratch {
+                Some(s) => Some(Ok(s.join(raw_rel).to_string_lossy().into_owned())),
+                None => Some(Err(())),
+            }
+        };
+        match req.tool_name.as_str() {
+            "Read" | "Edit" | "Write" | "MultiEdit" => {
+                let Some(raw) = req.input["file_path"].as_str() else {
+                    return MountedTmpRequest::PassThrough(req);
+                };
+                match map_path(raw) {
+                    Some(Ok(mapped)) => {
+                        let mut cloned = req.clone();
+                        if let Some(obj) = cloned.input.as_object_mut() {
+                            obj.insert("file_path".into(), serde_json::Value::String(mapped));
+                        }
+                        MountedTmpRequest::Translated(cloned)
+                    }
+                    Some(Err(())) => MountedTmpRequest::MissingScratch { remaining: None },
+                    None => MountedTmpRequest::PassThrough(req),
+                }
+            }
+            "Grep" | "Glob" => {
+                // Only rewrite the search directory (`path`), never the regex `pattern` or `glob`
+                // filter string (e.g. searching the repo for literal text `"/tmp/foo"`).
+                let Some(raw) = req.input["path"].as_str() else {
+                    return MountedTmpRequest::PassThrough(req);
+                };
+                match map_path(raw) {
+                    Some(Ok(mapped)) => {
+                        let mut cloned = req.clone();
+                        if let Some(obj) = cloned.input.as_object_mut() {
+                            obj.insert("path".into(), serde_json::Value::String(mapped));
+                        }
+                        MountedTmpRequest::Translated(cloned)
+                    }
+                    Some(Err(())) => MountedTmpRequest::MissingScratch { remaining: None },
+                    None => MountedTmpRequest::PassThrough(req),
+                }
+            }
+            "apply_patch" => {
+                let Some(changes) = req.input["changes"].as_array() else {
+                    return MountedTmpRequest::PassThrough(req);
+                };
+                let mut translated = false;
+                let mut saw_missing_scratch = false;
+                let mut out_changes: Vec<serde_json::Value> = Vec::with_capacity(changes.len());
+                for change in changes {
+                    let mut entry = change.clone();
+                    let mut has_path = false;
+                    if let Some(raw) = change["path"].as_str() {
+                        match map_path(raw) {
+                            Some(Ok(mapped)) => {
+                                if let Some(obj) = entry.as_object_mut() {
+                                    obj.insert("path".into(), serde_json::Value::String(mapped));
+                                }
+                                translated = true;
+                                has_path = true;
+                            }
+                            Some(Err(())) => {
+                                saw_missing_scratch = true;
+                                if let Some(obj) = entry.as_object_mut() {
+                                    obj.remove("path");
+                                }
+                            }
+                            None => {
+                                has_path = true;
+                            }
+                        }
+                    }
+                    for key in ["move_path", "movePath"] {
+                        if let Some(raw) = change["kind"][key].as_str() {
+                            match map_path(raw) {
+                                Some(Ok(mapped)) => {
+                                    if let Some(kind) = entry
+                                        .get_mut("kind")
+                                        .and_then(serde_json::Value::as_object_mut)
+                                    {
+                                        kind.insert(key.into(), serde_json::Value::String(mapped));
+                                    }
+                                    translated = true;
+                                    has_path = true;
+                                }
+                                Some(Err(())) => {
+                                    saw_missing_scratch = true;
+                                    if let Some(kind) = entry
+                                        .get_mut("kind")
+                                        .and_then(serde_json::Value::as_object_mut)
+                                    {
+                                        kind.remove(key);
+                                    }
+                                }
+                                None => {
+                                    has_path = true;
+                                }
+                            }
+                        }
+                    }
+                    if has_path {
+                        out_changes.push(entry);
+                    }
+                }
+                if saw_missing_scratch {
+                    let remaining = if out_changes.is_empty() {
+                        None
+                    } else {
+                        let mut rem = req.clone();
+                        if let Some(obj) = rem.input.as_object_mut() {
+                            obj.insert("changes".into(), serde_json::Value::Array(out_changes));
+                        }
+                        Some(rem)
+                    };
+                    MountedTmpRequest::MissingScratch { remaining }
+                } else if translated {
+                    let mut cloned = req.clone();
+                    if let Some(obj) = cloned.input.as_object_mut() {
+                        obj.insert("changes".into(), serde_json::Value::Array(out_changes));
+                    }
+                    MountedTmpRequest::Translated(cloned)
+                } else {
+                    MountedTmpRequest::PassThrough(req)
+                }
+            }
+            _ => MountedTmpRequest::PassThrough(req),
         }
     }
 
     fn writable_in_run(&self, root: &Path, scratch: Option<&Path>, cwd: &Path, arg: &str) -> bool {
-        writable(root, cwd, arg)
-            || scratch.is_some_and(|s| writable(s, cwd, arg))
-            || (self.sandbox_verified
-                && self.private_tmp_mounted
-                && writable_sandboxed_tmp(scratch, arg))
+        if self.sandbox_verified
+            && self.private_tmp_mounted
+            && looks_like_tmp_path(arg)
+            && !targets_known_root(arg, Some(root), scratch, &[])
+        {
+            return writable_sandboxed_tmp(scratch, arg);
+        }
+        writable(root, cwd, arg) || scratch.is_some_and(|s| writable(s, cwd, arg))
     }
 
     fn readable_in_run(
@@ -825,34 +1328,54 @@ impl ReadPolicy {
         cwd: &Path,
         arg: &str,
     ) -> bool {
+        if self.sandbox_verified
+            && self.private_tmp_mounted
+            && looks_like_tmp_path(arg)
+            && !targets_known_root(arg, Some(root), scratch, roots)
+        {
+            return readable_sandboxed_tmp(scratch, arg);
+        }
         readable(root, roots, cwd, arg)
             || scratch.is_some_and(|s| scoped_path(s, cwd, arg).is_some())
-            || (self.sandbox_verified
-                && self.private_tmp_mounted
-                && readable_sandboxed_tmp(scratch, arg))
     }
 
-    /// Where a shell request runs: the run folder, its scratch folder, the confirmed commands
-    /// and, when the command names a loopback address, the ports the run's own processes
-    /// listen on (B8).
+    /// Where a shell request runs: the run folder, its scratch folder, its read roots, the
+    /// confirmed commands and, when the command names a loopback address, the ports the run's own
+    /// processes listen on (B8).
     fn shell_context(
         &self,
         root: &Path,
         cwd: &Path,
         command: &str,
+        roots: &[PathBuf],
         sandbox_verified: bool,
     ) -> MatchContext {
         let scratch = self.validated_scratch(root);
         let mut ctx = MatchContext::for_run(root)
             .with_cwd(cwd)
+            .with_read_roots(roots.iter().cloned())
             .with_test_commands(self.confirmed_commands(root))
             .with_sandbox_verified(sandbox_verified)
-            .with_private_tmp_mounted(self.private_tmp_mounted && sandbox_verified);
+            .with_private_tmp_mounted(
+                self.private_tmp_mounted && sandbox_verified && scratch.is_some(),
+            );
         if let Some(s) = &scratch {
             ctx = ctx.with_scratch_root(s);
         }
+        if let Some(xdg) = &self.xdg_config_home {
+            ctx = ctx.with_xdg_config_home(xdg);
+        }
         if crate::run_ports::mentions_loopback(command) {
-            ctx = ctx.with_run_ports(crate::run_ports::listening(root, scratch.as_deref()));
+            ctx = ctx.with_run_listeners(crate::run_ports::listening_targets_for_anchor(
+                root,
+                scratch.as_deref(),
+                self.agent_anchor,
+            ));
+        }
+        if command.contains("curl") || command.contains("wget") {
+            for (host, ips) in resolve_http_hostnames_bounded(command) {
+                ctx = ctx.with_resolved_host(host, ips);
+            }
         }
         ctx
     }
@@ -946,7 +1469,7 @@ impl ReadPolicy {
                 let configured = plain
                     && stage == 0
                     && active.iter().all(|dir| dir == root)
-                    && Self::configured_command(root, &words)
+                    && self.configured_command_in(root, &words)
                     && match self.pinned_check(root, &argv) {
                         // A pinned check runs only as pinned: changed, it asks even when a
                         // person confirmed its argv.
@@ -994,13 +1517,33 @@ impl ReadPolicy {
         posix: bool,
         sandbox_verified: bool,
     ) -> (Classification, bool) {
-        let ctx = self.shell_context(root, cwd, command, sandbox_verified);
         let roots = self.readable_roots(root);
+        let ctx = self.shell_context(root, cwd, command, &roots, sandbox_verified);
         let cls = self.classify_shell(&ctx, command);
         let out = ambiguous_backslash(&without_data_heredocs(command))
             || self.git_out_of_scope(root, cwd, command, &roots);
         if out {
             return (cls, true);
+        }
+        // Inspect both sides of any patch-showing `git show`/`git diff`/`git log` (including
+        // deleted or historical files no longer in `.git/index`) so a commit deletion patch can
+        // never reveal a secret file.
+        let patch_secret = git_command_patch_secret_status(root, cwd, command, &roots);
+        if patch_secret == GitPatchSecretCheck::Sensitive
+            || (patch_secret == GitPatchSecretCheck::Unverifiable && cls.level < 85)
+        {
+            let mut secret = classify_call(
+                shipped_matrix(),
+                &ctx,
+                &ToolCall::ActionId {
+                    id: "fs.read.secrets".into(),
+                },
+            );
+            secret.parts = cls.parts;
+            return (secret, false);
+        }
+        if patch_secret == GitPatchSecretCheck::Unverifiable {
+            return (cls, false);
         }
         // #315's read check never lowers what the matcher decided (secrets, a recursive walk
         // over one, a dirty index). It only admits what #315 allows and the matcher cannot
@@ -1019,6 +1562,7 @@ impl ReadPolicy {
                 id: "fs.read".into(),
             },
         );
+        let git_dirs = git_target_dirs(root, cwd, command, &roots);
         let mut index_secret = None;
         let mut lowerable = |p: &tamma_decide::matrix::PartDecision| {
             if p.level <= read.level {
@@ -1035,7 +1579,9 @@ impl ReadPolicy {
             let git_read = p.command == "git"
                 && matches!(p.subcommand.as_deref(), Some("diff" | "log" | "show"))
                 && !*index_secret.get_or_insert_with(|| {
-                    tamma_decide::matrix::git_index_may_hold_secrets(cwd, &ctx)
+                    git_dirs
+                        .iter()
+                        .any(|d| tamma_decide::matrix::git_index_may_hold_secrets(d, &ctx))
                 });
             placed && (outside_read || git_read)
         };
@@ -1065,6 +1611,9 @@ impl ReadPolicy {
     /// diff or text conversion program it does not turn off with `--no-ext-diff
     /// --no-textconv`. A `git diff`, `log` or `show` naming a commit other than `HEAD` needs
     /// #315's check: the run's own commits as full ids, with both flags.
+    ///
+    /// `-C <dir>` is allowed when `<dir>` resolves cleanly inside `root` or (for read-only
+    /// subcommands of the same repository) inside one of `roots`.
     fn git_out_of_scope(&self, root: &Path, cwd: &Path, command: &str, roots: &[PathBuf]) -> bool {
         let Some(argvs) = shell_part_argvs(command) else {
             return false;
@@ -1078,22 +1627,69 @@ impl ReadPolicy {
             else {
                 return false;
             };
-            let programs = extra.git_programs(cwd);
-            if programs.other {
-                return true;
-            }
-            // A global option other than turning the pager or locks off (`-c`, `-C`,
-            // `--git-dir`, `--exec-path`, ...) changes what git reads or runs: out of scope.
+            // Global options other than turning the pager/locks off, `-c core.fsmonitor=false`,
+            // or `-C <scoped_dir>` (`-c <other>`, `--git-dir`, `--exec-path`, ...) change what git
+            // reads or runs: out of scope.
+            let mut eff_cwd = cwd.to_path_buf();
+            let mut eff_root: &Path = root;
+            let mut in_read_root = false;
+            let mut no_optional_locks = false;
+            let mut fsmonitor_disabled = false;
             let mut rest = words[at + 1..].iter().copied();
             let sub = loop {
                 match rest.next() {
-                    Some("--no-pager" | "-P" | "--no-optional-locks" | "--literal-pathspecs") => {}
+                    Some("--no-pager" | "-P" | "--literal-pathspecs") => {}
+                    Some("--no-optional-locks") => {
+                        no_optional_locks = true;
+                    }
+                    Some("-c") => {
+                        let Some(kv) = rest.next() else {
+                            return true;
+                        };
+                        if !is_fsmonitor_false(kv) {
+                            return true;
+                        }
+                        fsmonitor_disabled = true;
+                    }
+                    Some(w) if w.strip_prefix("-c").is_some_and(is_fsmonitor_false) => {
+                        fsmonitor_disabled = true;
+                    }
+                    Some("-C") => {
+                        let Some(dir) = rest.next() else {
+                            return true;
+                        };
+                        let Some((next_cwd, next_root, is_rr)) =
+                            git_chdir_target(root, roots, &eff_cwd, dir)
+                        else {
+                            return true;
+                        };
+                        eff_cwd = next_cwd;
+                        eff_root = next_root;
+                        in_read_root = is_rr;
+                    }
                     Some(w) if w.starts_with('-') => return true,
                     Some(w) => break w,
                     None => return false,
                 }
             };
+            let programs = extra.git_programs(&eff_cwd);
+            if programs.other {
+                return true;
+            }
             let args: Vec<&str> = rest.collect();
+            if in_read_root {
+                if !GIT_READS.contains(&sub) || !same_git_common_dir(root, &eff_cwd) {
+                    return true;
+                }
+                if programs.fsmonitor_enabled && !fsmonitor_disabled {
+                    return true;
+                }
+                let may_refresh_index =
+                    sub == "status" || (sub == "diff" && !diff_is_index_free(&args));
+                if may_refresh_index && !no_optional_locks {
+                    return true;
+                }
+            }
             if programs.config_program && !GIT_READS.contains(&sub) {
                 return true;
             }
@@ -1116,8 +1712,8 @@ impl ReadPolicy {
                 return true;
             }
             matches!(sub, "diff" | "log" | "show")
-                && names_revision(&args, cwd)
-                && !extra.git_read(sub, &args, root, cwd)
+                && names_revision(&args, &eff_cwd)
+                && !extra.git_read(sub, &args, eff_root, &eff_cwd)
         })
     }
 
@@ -1166,24 +1762,44 @@ impl ReadPolicy {
         Some(review)
     }
 
-    /// The read roots a turn may use: real folders with no link anywhere in their path, that
-    /// do not hold the turn's root, and that hold only plain files (each with one name) and
-    /// folders. A root with anything else in it (a link, a second name for some other file,
-    /// a device) is left out whole, so nothing reached through it is read.
+    /// The read roots a turn may use: real canonical folders with no link anywhere in their
+    /// path, that neither hold nor sit inside the turn's root and do not hold the state root.
+    ///
+    /// A read root inside Tamma's own state root (such as the run's evidence folder) must also
+    /// pass [`clean_tree`] (plain single-name files and folders only, no links), so nothing
+    /// planted there can reach the rest of Tamma's state. A read root outside the state root
+    /// (such as the project's original checkout for a worktree run) is a real repository whose
+    /// individual reads and recursive walks enforce symlinks, secrets and the state-root floor.
     ///
     /// Each root comes back in the canonical spelling every other path here is compared in.
     /// On Windows a root may be given in the `\\?\C:\…` form `std::fs::canonicalize` returns;
     /// it is the same folder as `C:\…`, so both spellings are kept as that one folder. Any
     /// other difference from the canonical path (a link, `..`, a short name) drops the root.
     fn readable_roots(&self, root: &Path) -> Vec<PathBuf> {
+        let state = tamma_decide::env_floor::state_root()
+            .filter(|s| s.is_absolute())
+            .map(|s| {
+                tamma_core::paths::canonicalize(&s)
+                    .unwrap_or_else(|_| tamma_core::paths::simplified(&s).to_path_buf())
+            });
         self.read_roots
             .iter()
             .filter(|r| r.is_absolute())
             .filter_map(|r| {
                 let real = tamma_core::paths::canonicalize(r).ok()?;
-                (real == tamma_core::paths::simplified(r)).then_some(real)
+                (real == tamma_core::paths::simplified(r) && real.is_dir()).then_some(real)
             })
-            .filter(|r| clean_tree(r) && !root.starts_with(r))
+            .filter(|r| {
+                if root.starts_with(r) || r.starts_with(root) {
+                    return false;
+                }
+                match &state {
+                    Some(s) if s.starts_with(r) => false,
+                    Some(s) if r.starts_with(s) => clean_tree(r),
+                    None => clean_tree(r),
+                    Some(_) => true,
+                }
+            })
             .collect()
     }
 
@@ -1207,7 +1823,21 @@ impl ReadPolicy {
         }
     }
 
-    fn configured_command(root: &Path, words: &[&str]) -> bool {
+    fn configured_command_in(&self, root: &Path, words: &[&str]) -> bool {
+        Self::configured_command_with_deps(root, words, &self.shared_dep_roots, &self.dep_bin_pins)
+    }
+
+    fn configured_command_with_deps(
+        root: &Path,
+        words: &[&str],
+        shared_dep_roots: &[PathBuf],
+        dep_bin_pins: &BTreeMap<String, String>,
+    ) -> bool {
+        // If Tamma pinned provisioned dependency binaries, any post-provisioning modification
+        // immediately revokes `test.run` (30) across both direct dep bins and package-manager runners.
+        if !dep_bin_pins.is_empty() && !all_dep_bin_pins_intact(root, dep_bin_pins) {
+            return false;
+        }
         !words.is_empty()
             && !is_tamma_binary(words[0])
             && !matches!(
@@ -1235,11 +1865,169 @@ impl ReadPolicy {
                 .iter()
                 .any(|w| matches!(*w, "install" | "uninstall" | "--fix"))
             && words.iter().all(|word| {
+                if let Some(dep_rel) = normalize_dep_bin_rel(word) {
+                    // A direct dependency binary (`./node_modules/.bin/...`, `.venv/bin/...`, ...)
+                    // inherits `test.run` (30) ONLY when either:
+                    // - its live SHA-256 matches the pin Tamma recorded at provisioning time, OR
+                    // - it resolves strictly inside a read-only `shared_dep_root` (when no pin map
+                    //   was supplied). Unpinned writable dep binaries NEVER inherit `test.run` (30).
+                    let pin_ok = dep_bin_pin_matches(root, dep_bin_pins, &dep_rel);
+                    let shared_ok =
+                        dep_bin_pins.is_empty() && is_shared_dep_bin(root, shared_dep_roots, word);
+                    return pin_ok || shared_ok;
+                }
                 let path = root.join(word);
                 !word.contains('/') && !path.exists() && !path.is_symlink()
                     || contained(root, root, word)
             })
     }
+}
+
+/// Normalizes a relative dependency-binary path (`./node_modules/.bin/...`, `.venv/bin/...`,
+/// `.venv/Scripts/...`, `vendor/bundle/...`) and rejects absolute or `..`-traversing spellings.
+fn normalize_dep_bin_rel(word: &str) -> Option<String> {
+    let normalized = word.replace('\\', "/");
+    let stripped = normalized.strip_prefix("./").unwrap_or(&normalized);
+    if stripped.starts_with('/')
+        || Path::new(stripped)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+    let is_dep_bin = stripped.starts_with("node_modules/.bin/")
+        || stripped.starts_with(".venv/bin/")
+        || stripped.starts_with(".venv/Scripts/")
+        || stripped.starts_with("vendor/bundle/");
+    is_dep_bin.then(|| stripped.to_owned())
+}
+
+fn sha256_dep_bin(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+    const MAX_BIN_BYTES: u64 = 64 * 1024 * 1024;
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_BIN_BYTES {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    let mut reader = file.take(MAX_BIN_BYTES);
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return None,
+        }
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
+fn dep_bin_pin_matches(root: &Path, dep_bin_pins: &BTreeMap<String, String>, rel: &str) -> bool {
+    let Some(expected) = dep_bin_pins.get(rel) else {
+        return false;
+    };
+    sha256_dep_bin(&root.join(rel)).as_deref() == Some(expected.as_str())
+}
+
+fn all_dep_bin_pins_intact(root: &Path, dep_bin_pins: &BTreeMap<String, String>) -> bool {
+    dep_bin_pins.iter().all(|(rel, expected)| {
+        sha256_dep_bin(&root.join(rel)).as_deref() == Some(expected.as_str())
+    })
+}
+
+/// True when `rel` (relative to the worktree root) points into a provisioned dependency directory
+/// or lock/PnP state file that agents must not modify at level 25 (`fs.write.run`).
+fn is_protected_dep_path(rel: &Path) -> bool {
+    let mut comps = rel.components().filter_map(|c| match c {
+        Component::Normal(n) => Some(n.to_string_lossy()),
+        _ => None,
+    });
+    let Some(first) = comps.next() else {
+        return false;
+    };
+    if first.eq_ignore_ascii_case("node_modules")
+        || first.eq_ignore_ascii_case(".venv")
+        || first.eq_ignore_ascii_case(".pnp.cjs")
+        || first.eq_ignore_ascii_case(".pnp.loader.mjs")
+    {
+        return true;
+    }
+    if first.eq_ignore_ascii_case("vendor") {
+        if let Some(second) = comps.next() {
+            if second.eq_ignore_ascii_case("bundle") {
+                return true;
+            }
+        }
+    }
+    if first.eq_ignore_ascii_case(".yarn") {
+        if let Some(second) = comps.next() {
+            if second.eq_ignore_ascii_case("install-state.gz")
+                || second.eq_ignore_ascii_case("cache")
+                || second.eq_ignore_ascii_case("unplugged")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn targets_protected_dep_path(root: &Path, cwd: &Path, arg: &str) -> bool {
+    if arg.is_empty() {
+        return false;
+    }
+    let joined = cwd.join(arg);
+    let simplified = tamma_core::paths::simplified(&joined);
+    if let Ok(rel) = simplified.strip_prefix(root) {
+        if is_protected_dep_path(rel) {
+            return true;
+        }
+    }
+    let norm = arg.replace('\\', "/");
+    let trimmed = norm.strip_prefix("./").unwrap_or(&norm);
+    is_protected_dep_path(Path::new(trimmed))
+}
+
+fn shell_mentions_protected_dep_path(root: &Path, cwd: &Path, command: &str) -> bool {
+    if let Some(argvs) = shell_part_argvs(command) {
+        for argv in argvs {
+            for w in argv {
+                if targets_protected_dep_path(root, cwd, &w) {
+                    return true;
+                }
+            }
+        }
+    }
+    // Also inspect redirections and raw tokens (e.g. `echo hi > node_modules/.bin/vitest`).
+    for raw in command
+        .split(|c: char| c.is_whitespace() || matches!(c, '>' | '<' | ';' | '|' | '&' | '(' | ')'))
+    {
+        let tok = raw.trim_matches(|c| matches!(c, '\'' | '"'));
+        if !tok.is_empty() && targets_protected_dep_path(root, cwd, tok) {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when `word` names an executable inside a worktree's read-only shared dependency link
+/// (`node_modules/.bin/...`, `.venv/bin/...`, `.venv/Scripts/...`, `vendor/bundle/...`) whose
+/// canonical target stays strictly inside one of the Tamma-managed `shared_dep_roots`.
+fn is_shared_dep_bin(root: &Path, shared_dep_roots: &[PathBuf], word: &str) -> bool {
+    if shared_dep_roots.is_empty() {
+        return false;
+    }
+    let Some(stripped) = normalize_dep_bin_rel(word) else {
+        return false;
+    };
+    let Ok(real) = tamma_core::paths::canonicalize(root.join(stripped)) else {
+        return false;
+    };
+    shared_dep_roots.iter().any(|dep_root| {
+        tamma_core::paths::canonicalize(dep_root).is_ok_and(|cr| real.starts_with(&cr))
+    })
 }
 
 /// Returns `true` when `token` names the `tamma` CLI or `tammad` daemon binary (bare name,
@@ -1955,7 +2743,7 @@ fn writable(root: &Path, cwd: &Path, arg: &str) -> bool {
     let Ok(relative) = tamma_core::paths::simplified(&path).strip_prefix(root) else {
         return false;
     };
-    if arg.is_empty() || relative.as_os_str().is_empty() {
+    if arg.is_empty() || relative.as_os_str().is_empty() || is_protected_dep_path(relative) {
         return false;
     }
     let mut current = root.to_owned();
@@ -1988,9 +2776,156 @@ fn contained(root: &Path, cwd: &Path, arg: &str) -> bool {
     scoped_path(root, cwd, arg).is_some()
 }
 
-/// Inside the turn's root or one of its (canonical) read roots.
+/// Inside the turn's root or one of its (canonical) read roots (for read roots, files must be
+/// regular single-link files without symlink escapes).
 fn readable(root: &Path, roots: &[PathBuf], cwd: &Path, arg: &str) -> bool {
-    contained(root, cwd, arg) || roots.iter().any(|r| scoped_path(r, cwd, arg).is_some())
+    contained(root, cwd, arg)
+        || roots
+            .iter()
+            .any(|r| scoped_read_root_path(r, cwd, arg).is_some())
+}
+
+/// Like [`scoped_path`], plus enforces that any non-directory target inside a read root is a
+/// regular file with a single link (`nlink == 1` on Unix) so hard-linked aliases and special
+/// files cannot bypass the read boundary.
+fn scoped_read_root_path(read_root: &Path, cwd: &Path, arg: &str) -> Option<PathBuf> {
+    let canon = scoped_path(read_root, cwd, arg)?;
+    let check_file = |p: &Path| match std::fs::symlink_metadata(p) {
+        Ok(meta) => {
+            let ft = meta.file_type();
+            if ft.is_dir() || ft.is_symlink() {
+                true
+            } else {
+                ft.is_file() && single_name(&meta)
+            }
+        }
+        Err(_) => false,
+    };
+    if !check_file(&canon) {
+        return None;
+    }
+    let raw = cwd.join(arg);
+    if !check_file(&raw) {
+        return None;
+    }
+    Some(canon)
+}
+
+/// True when `joined` lexically enters `root_c` or one of `readable_roots` and escapes that
+/// root via a symlink (including a symlinked parent directory or a dangling symlink).
+fn escaped_root_via_symlink(
+    joined: &Path,
+    canon: Option<&Path>,
+    root_c: &Path,
+    readable_roots: &[PathBuf],
+) -> bool {
+    let lexical = normalize_lexical(joined);
+    let mut saw_symlink =
+        std::fs::symlink_metadata(&lexical).is_ok_and(|m| m.file_type().is_symlink());
+    let mut cur = lexical.parent();
+    while let Some(dir) = cur {
+        if std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            saw_symlink = true;
+        }
+        if let Ok(dir_c) = tamma_core::paths::canonicalize(dir) {
+            if dir_c.starts_with(root_c)
+                && canon.is_none_or(|c| !c.starts_with(root_c))
+                && (canon.is_some() || saw_symlink)
+            {
+                return true;
+            }
+            for rr in readable_roots {
+                if dir_c.starts_with(rr)
+                    && canon.is_none_or(|c| !c.starts_with(rr))
+                    && (canon.is_some() || saw_symlink)
+                {
+                    return true;
+                }
+            }
+        }
+        cur = dir.parent();
+    }
+    false
+}
+
+/// Lexically normalizes `.` and `..` without touching the filesystem (used to detect whether a
+/// requested path lexically enters a root before symlinks are followed).
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Keeps the stricter (higher-level) classification, preferring `fs.read.secrets` on ties.
+fn stricter_classification(a: Classification, b: Classification) -> Classification {
+    if b.level > a.level
+        || (b.level == a.level
+            && b.action_id == "fs.read.secrets"
+            && a.action_id != "fs.read.secrets")
+    {
+        b
+    } else {
+        a
+    }
+}
+
+/// True ONLY when `kv` disables Git's fsmonitor (`core.fsmonitor=false`/`0`/`no`/`off`/empty).
+fn is_fsmonitor_false(kv: &str) -> bool {
+    let Some((k, v)) = kv.split_once('=') else {
+        return false;
+    };
+    k.trim().eq_ignore_ascii_case("core.fsmonitor")
+        && matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "" | "false" | "0" | "no" | "off"
+        )
+}
+
+/// True when `git diff` args do not scan the working tree / refresh `.git/index` (either
+/// `--cached`/`--staged` or an explicit commit range / two-commit comparison).
+fn diff_is_index_free(args: &[&str]) -> bool {
+    let before = match args.iter().position(|a| *a == "--") {
+        Some(at) => &args[..at],
+        None => args,
+    };
+    before.iter().any(|a| matches!(*a, "--cached" | "--staged"))
+}
+
+enum MountedTmpRequest<'a> {
+    PassThrough(&'a ApprovalRequest),
+    Translated(ApprovalRequest),
+    MissingScratch { remaining: Option<ApprovalRequest> },
+}
+
+/// True when `arg` already lexically targets the run folder, its scratch folder, a read root, or
+/// Tamma's state root (e.g. on Linux where test tempdirs live under `/tmp`). Such paths name their
+/// host root directly and must not be re-mapped as mounted container `/tmp` aliases.
+fn targets_known_root(
+    arg: &str,
+    root: Option<&Path>,
+    scratch: Option<&Path>,
+    readable_roots: &[PathBuf],
+) -> bool {
+    let p = Path::new(arg);
+    if !p.is_absolute() {
+        return false;
+    }
+    let state_root = tamma_decide::env_floor::state_root();
+    root.is_some_and(|r| p.starts_with(r))
+        || scratch.is_some_and(|s| p.starts_with(s))
+        || readable_roots.iter().any(|rr| p.starts_with(rr))
+        || state_root
+            .as_deref()
+            .filter(|sr| sr.is_absolute())
+            .is_some_and(|sr| p.starts_with(sr))
 }
 
 fn looks_like_tmp_path(arg: &str) -> bool {
@@ -2002,8 +2937,9 @@ fn looks_like_tmp_path(arg: &str) -> bool {
 }
 
 /// Matches a literal `/tmp/...` or `/private/tmp/...` path whose components never climb above
-/// that root via `..`. Returns `(tmp_root, normalized_relative_path)`. Always `None` on Windows.
-fn sandboxed_tmp_rel(arg: &str) -> Option<(&'static Path, PathBuf)> {
+/// that root via `..`. Returns `(tmp_root, raw_relative_path, normalized_relative_path)`.
+/// Always `None` on Windows.
+fn sandboxed_tmp_parts(arg: &str) -> Option<(&'static Path, &Path, PathBuf)> {
     if cfg!(windows) {
         return None;
     }
@@ -2032,77 +2968,86 @@ fn sandboxed_tmp_rel(arg: &str) -> Option<(&'static Path, PathBuf)> {
                 Component::RootDir | Component::Prefix(_) => return None,
             }
         }
-        return Some((root, norm_rel));
+        return Some((root, rel, norm_rel));
     }
     None
 }
 
+/// True when `scratch.join(raw_rel)` resolves outside `scratch` or traverses any symlink inside
+/// `scratch` whose target leaves `scratch` (including dangling symlinks and `<symlink>/..`).
+fn escaped_scratch_via_symlink(scratch: &Path, raw_rel: &Path, canon: Option<&Path>) -> bool {
+    if canon.is_some_and(|c| !c.starts_with(scratch)) {
+        return true;
+    }
+    let mut cur = scratch.to_path_buf();
+    for comp in raw_rel.components() {
+        match comp {
+            Component::CurDir => continue,
+            Component::Normal(part) => cur.push(part),
+            Component::ParentDir => cur.push(".."),
+            Component::RootDir | Component::Prefix(_) => return true,
+        }
+        if std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink())
+            && !tamma_core::paths::canonicalize(&cur).is_ok_and(|c| c.starts_with(scratch))
+        {
+            return true;
+        }
+        if let Ok(c) = tamma_core::paths::canonicalize(&cur) {
+            if !c.starts_with(scratch) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// True when `arg` is a literal `/tmp/...` or `/private/tmp/...` write target inside the
-/// sandboxed private `/tmp` (no `..` escaping `/tmp`, no `.git`, no escaping symlinks).
+/// sandboxed private `/tmp` backed by a validated `scratch` folder (no `..` escaping `/tmp`,
+/// no `.git`, no escaping symlinks).
 fn writable_sandboxed_tmp(scratch: Option<&Path>, arg: &str) -> bool {
-    let Some((tmp_root, norm_rel)) = sandboxed_tmp_rel(arg) else {
+    let Some(s) = scratch else {
+        return false;
+    };
+    let Some((_, raw_rel, norm_rel)) = sandboxed_tmp_parts(arg) else {
         return false;
     };
     if norm_rel.as_os_str().is_empty() {
         return false;
     }
-    if norm_rel.components().any(|c| match c {
-        Component::Normal(name) => name
-            .to_string_lossy()
-            .trim_end_matches(['.', ' '])
-            .eq_ignore_ascii_case(".git"),
-        _ => true,
-    }) {
+    let has_git = |p: &Path| {
+        p.components().any(|c| match c {
+            Component::Normal(name) => name
+                .to_string_lossy()
+                .trim_end_matches(['.', ' '])
+                .eq_ignore_ascii_case(".git"),
+            Component::CurDir | Component::ParentDir => false,
+            Component::RootDir | Component::Prefix(_) => true,
+        })
+    };
+    if has_git(raw_rel) || has_git(&norm_rel) {
         return false;
     }
-    if let Some(s) = scratch {
-        let mapped = s.join(&norm_rel);
-        if !writable(s, s, &mapped.to_string_lossy()) {
-            return false;
-        }
+    let mapped = s.join(raw_rel);
+    let canon = tamma_core::paths::canonicalize(&mapped).ok();
+    if escaped_scratch_via_symlink(s, raw_rel, canon.as_deref()) {
+        return false;
     }
-    if let Ok(canon_root) = tamma_core::paths::canonicalize(tmp_root) {
-        let mut cur = canon_root.clone();
-        for comp in norm_rel.components() {
-            let Component::Normal(name) = comp else {
-                return false;
-            };
-            cur.push(name);
-            match std::fs::symlink_metadata(&cur) {
-                Ok(meta)
-                    if !meta.is_symlink()
-                        && tamma_core::paths::canonicalize(&cur).is_ok_and(|p| p == cur) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                _ => return false,
-            }
-        }
-    }
-    true
+    writable(s, s, &mapped.to_string_lossy())
 }
 
 /// True when `arg` is a literal `/tmp` / `/tmp/...` or `/private/tmp` / `/private/tmp/...`
-/// read target inside the sandboxed private `/tmp` (no `..` escaping `/tmp`, no escaping symlinks).
+/// read target inside the sandboxed private `/tmp` backed by a validated `scratch` folder
+/// (no `..` escaping `/tmp`, no escaping symlinks).
 fn readable_sandboxed_tmp(scratch: Option<&Path>, arg: &str) -> bool {
-    let Some((tmp_root, norm_rel)) = sandboxed_tmp_rel(arg) else {
+    let Some(s) = scratch else {
         return false;
     };
-    if let Some(s) = scratch {
-        let mapped = s.join(&norm_rel);
-        if std::fs::symlink_metadata(&mapped).is_ok()
-            && !tamma_core::paths::canonicalize(&mapped).is_ok_and(|p| p.starts_with(s))
-        {
-            return false;
-        }
-    }
-    if let Ok(canon_root) = tamma_core::paths::canonicalize(tmp_root) {
-        let target = canon_root.join(&norm_rel);
-        if std::fs::symlink_metadata(&target).is_ok()
-            && !tamma_core::paths::canonicalize(&target).is_ok_and(|p| p.starts_with(&canon_root))
-        {
-            return false;
-        }
-    }
-    true
+    let Some((_, raw_rel, _)) = sandboxed_tmp_parts(arg) else {
+        return false;
+    };
+    let mapped = s.join(raw_rel);
+    let canon = tamma_core::paths::canonicalize(&mapped).ok();
+    !escaped_scratch_via_symlink(s, raw_rel, canon.as_deref())
 }
 
 /// A search pattern that stays under the folder it starts from: relative, with no `..` part
@@ -2303,6 +3248,133 @@ struct GitPrograms {
     /// own config. Such git asks; reads (`status`, `diff`, `log`, ...) don't
     /// start these (#320, fourth review H6).
     config_program: bool,
+    /// Built-in Git fsmonitor daemon is enabled (`core.fsmonitor = true`). On a read root this
+    /// requires `-c core.fsmonitor=false` so read-only commands never spawn a daemon on the
+    /// original checkout.
+    fsmonitor_enabled: bool,
+}
+
+/// Inherited `GIT_*` environment variables scrubbed from preflight Git probes so ambient
+/// environment overrides can never redirect Git or inject external diff/filter/hook programs.
+const SCRUBBED_GIT_PREFLIGHT_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_DIFF_OPTS",
+    "GIT_PAGER",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_ASKPASS",
+    "GIT_PROXY_COMMAND",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_TEMPLATE_DIR",
+    "GIT_EXEC_PATH",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+];
+
+/// Builds a strictly read-only preflight `git` command in `cwd` with a cleared and filtered child
+/// environment (scrubbing `GIT_*` override vars, setting `GIT_OPTIONAL_LOCKS=0` and
+/// `GIT_TERMINAL_PROMPT=0`, and preserving `NO_CWD_EXE_SEARCH=1` on Windows).
+fn build_git_preflight_command(
+    cwd: &Path,
+    args: &[&str],
+    base_env: impl IntoIterator<Item = (String, String)>,
+) -> Option<std::process::Command> {
+    let mut env: Vec<(String, String)> = base_env
+        .into_iter()
+        .filter(|(k, _)| {
+            let upper = k.to_ascii_uppercase();
+            !SCRUBBED_GIT_PREFLIGHT_ENV.contains(&upper.as_str())
+                && !upper.starts_with("GIT_CONFIG_KEY_")
+                && !upper.starts_with("GIT_CONFIG_VALUE_")
+                && upper != "GIT_OPTIONAL_LOCKS"
+                && upper != "GIT_TERMINAL_PROMPT"
+        })
+        .collect();
+    env.push(("GIT_OPTIONAL_LOCKS".into(), "0".into()));
+    env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
+    let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+    let mut cmd = crate::detect::build_command_no_window("git", &args, &env).ok()?;
+    cmd.env_clear().envs(env);
+    #[cfg(windows)]
+    cmd.env(tamma_core::tool_path::NO_CWD_EXE_SEARCH, "1");
+    cmd.current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    Some(cmd)
+}
+
+/// Runs a strictly read-only preflight `git` probe in `cwd` with scrubbed `GIT_*` override env
+/// vars, `GIT_OPTIONAL_LOCKS=0`, and `GIT_TERMINAL_PROMPT=0`.
+fn git_preflight_output(cwd: &Path, args: &[&str], codes: &[i32]) -> Option<(i32, Vec<u8>)> {
+    let mut cmd = build_git_preflight_command(cwd, args, std::env::vars())?;
+    let out = cmd.output().ok()?;
+    let code = out.status.code()?;
+    codes.contains(&code).then_some((code, out.stdout))
+}
+
+/// Returns `-c filter.<name>.(clean|process|smudge)=` and `-c filter.<name>.required=false`
+/// overrides for every configured filter driver in `cwd` so preflight `git diff` / `git diff-tree`
+/// probes can NEVER execute a repository-configured clean/process/smudge filter.
+/// Returns `None` (fail closed) if Git config cannot be inspected.
+fn configured_filter_disable_args(cwd: &Path) -> Option<Vec<String>> {
+    let (code, stdout) = git_preflight_output(
+        cwd,
+        &[
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "config",
+            "--includes",
+            "--null",
+            "--get-regexp",
+            r"^filter\..*\.(clean|process|smudge)$",
+        ],
+        &[0, 1],
+    )?;
+    if code == 1 {
+        return Some(Vec::new());
+    }
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    for entry in stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let entry = std::str::from_utf8(entry).ok()?;
+        let (key, _) = entry.split_once('\n').unwrap_or((entry, ""));
+        if let Some(rest) = key.strip_prefix("filter.") {
+            if let Some(name) = rest
+                .strip_suffix(".clean")
+                .or_else(|| rest.strip_suffix(".process"))
+                .or_else(|| rest.strip_suffix(".smudge"))
+            {
+                if !name.is_empty() {
+                    names.insert(name.to_owned());
+                }
+            }
+        }
+    }
+    let mut disable = Vec::with_capacity(names.len() * 8);
+    for name in names {
+        for suffix in ["clean", "process", "smudge"] {
+            disable.push("-c".into());
+            disable.push(format!("filter.{name}.{suffix}="));
+        }
+        disable.push("-c".into());
+        disable.push(format!("filter.{name}.required=false"));
+    }
+    Some(disable)
 }
 
 /// Runs git in `cwd` with Tamma's environment; its output when it exits with one of `codes`.
@@ -2324,6 +3396,7 @@ fn git_programs(cwd: &Path) -> GitPrograms {
         diff: true,
         other: true,
         config_program: true,
+        fsmonitor_enabled: true,
     };
     let Some(config_program) = repo_config_programs(cwd) else {
         return unknown;
@@ -2332,6 +3405,7 @@ fn git_programs(cwd: &Path) -> GitPrograms {
         diff: std::env::var_os("GIT_EXTERNAL_DIFF").is_some(),
         other: false,
         config_program,
+        fsmonitor_enabled: false,
     };
     let Some((code, stdout)) = git_output(
         cwd,
@@ -2376,10 +3450,12 @@ fn git_programs(cwd: &Path) -> GitPrograms {
             }
         } else if key == "core.fsmonitor" {
             // `true` and `false` are git's own daemon, or none; anything else is a hook.
+            let norm = value.trim().to_ascii_lowercase();
             found.other |= !matches!(
-                value.trim().to_ascii_lowercase().as_str(),
+                norm.as_str(),
                 "" | "true" | "false" | "yes" | "no" | "on" | "off" | "1" | "0"
             );
+            found.fsmonitor_enabled = matches!(norm.as_str(), "true" | "yes" | "on" | "1");
         }
     }
     if !filters.is_empty() && filters_named(cwd, &filters) != Some(false) {
@@ -2507,7 +3583,17 @@ fn filters_named(cwd: &Path, filters: &[String]) -> Option<bool> {
     // Resolve repo top-level once so both the index `.gitattributes` scan and the worktree walk
     // cover ancestor entries even when `cwd` is a subdirectory. Fail closed (`None`) on any
     // `rev-parse` failure when external filters are configured.
-    let (_, top_out) = git_output(cwd, &["rev-parse", "--show-toplevel"], &[0])?;
+    let (_, top_out) = git_preflight_output(
+        cwd,
+        &[
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "rev-parse",
+            "--show-toplevel",
+        ],
+        &[0],
+    )?;
     let top_text = String::from_utf8_lossy(&top_out)
         .trim_end_matches(['\r', '\n'])
         .to_owned();
@@ -2518,7 +3604,7 @@ fn filters_named(cwd: &Path, filters: &[String]) -> Option<bool> {
     // Tracked `.gitattributes` entries in the Git index from repo top-level (Git falls back to
     // the index blob when a tracked `.gitattributes` is missing from the working tree). Fail
     // closed if `ls-files` or `cat-file` errors.
-    let (_, ls_bytes) = git_output(
+    let (_, ls_bytes) = git_preflight_output(
         &top,
         &[
             "--no-optional-locks",
@@ -2532,13 +3618,25 @@ fn filters_named(cwd: &Path, filters: &[String]) -> Option<bool> {
         ],
         &[0],
     )?;
+    let mut ls_seen = 0usize;
     for entry in ls_bytes.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        ls_seen += 1;
+        if ls_seen > MAX_ATTRIBUTE_WALK {
+            return None;
+        }
         let rel = std::str::from_utf8(entry).ok()?;
         if rel == ".gitattributes" || rel.ends_with("/.gitattributes") {
             let spec = format!(":{rel}");
-            let (_, blob) = git_output(
+            let (_, blob) = git_preflight_output(
                 &top,
-                &["--no-optional-locks", "cat-file", "blob", &spec],
+                &[
+                    "--no-optional-locks",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "cat-file",
+                    "blob",
+                    &spec,
+                ],
                 &[0],
             )?;
             if names(&String::from_utf8_lossy(&blob)) {
@@ -2672,6 +3770,415 @@ fn scoped_path(root: &Path, cwd: &Path, arg: &str) -> Option<std::path::PathBuf>
         .filter(|path| path.starts_with(root))
 }
 
+/// Resolves a `git -C <dir>` target inside `root` or one of `roots` (canonical existing dir).
+/// Returns `(resolved_dir, target_root, in_read_root)`.
+fn git_chdir_target<'a>(
+    root: &'a Path,
+    roots: &'a [PathBuf],
+    cwd: &Path,
+    arg: &str,
+) -> Option<(PathBuf, &'a Path, bool)> {
+    if let Some(p) = scoped_path(root, cwd, arg).filter(|p| p.is_dir()) {
+        return Some((p, root, false));
+    }
+    for r in roots {
+        if let Some(p) = scoped_path(r, cwd, arg).filter(|p| p.is_dir()) {
+            return Some((p, r.as_path(), true));
+        }
+    }
+    None
+}
+
+/// Canonical git common dir for `dir`, or `None` when `dir` is not inside a git repository.
+fn git_common_dir(dir: &Path) -> Option<PathBuf> {
+    let (_, stdout) = git_preflight_output(
+        dir,
+        &[
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+        ],
+        &[0],
+    )?;
+    let raw = String::from_utf8_lossy(&stdout).trim().to_owned();
+    if raw.is_empty() {
+        return None;
+    }
+    tamma_core::paths::canonicalize(raw).ok()
+}
+
+/// True when `a` and `b` belong to the same git repository (share their canonical common dir).
+fn same_git_common_dir(a: &Path, b: &Path) -> bool {
+    match (git_common_dir(a), git_common_dir(b)) {
+        (Some(ca), Some(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Every directory a git subcommand in `command` inspects (always includes `cwd`, plus any
+/// `-C <dir>` target inside `root` or `roots`).
+fn git_target_dirs(root: &Path, cwd: &Path, command: &str, roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs = vec![cwd.to_path_buf()];
+    let Some(argvs) = shell_part_argvs(command) else {
+        return dirs;
+    };
+    for argv in &argvs {
+        let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let Some(at) = words
+            .iter()
+            .position(|w| *w == "git" || w.ends_with("/git"))
+        else {
+            continue;
+        };
+        let mut eff_cwd = cwd.to_path_buf();
+        let mut rest = words[at + 1..].iter().copied();
+        while let Some(w) = rest.next() {
+            match w {
+                "--no-pager" | "-P" | "--no-optional-locks" | "--literal-pathspecs" => {}
+                "-c" => {
+                    let Some(kv) = rest.next() else { break };
+                    if !is_fsmonitor_false(kv) {
+                        break;
+                    }
+                }
+                w if w.strip_prefix("-c").is_some_and(is_fsmonitor_false) => {}
+                "-C" => {
+                    let Some(dir) = rest.next() else { break };
+                    let Some((next_cwd, _, _)) = git_chdir_target(root, roots, &eff_cwd, dir)
+                    else {
+                        break;
+                    };
+                    eff_cwd = next_cwd;
+                }
+                _ => break,
+            }
+        }
+        if !dirs.contains(&eff_cwd) {
+            dirs.push(eff_cwd);
+        }
+    }
+    dirs
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitPatchSecretCheck {
+    Clean,
+    Sensitive,
+    Unverifiable,
+}
+
+/// Checks whether any patch-showing `git show` / `git diff` / `git log` in `command` can print
+/// contents of a protected/secret path on EITHER side of the diff (including deleted or historical
+/// secret files no longer present in `.git/index`). Runs Git strictly read-only with
+/// `--no-optional-locks -c core.fsmonitor=false`.
+fn git_command_patch_secret_status(
+    root: &Path,
+    cwd: &Path,
+    command: &str,
+    roots: &[PathBuf],
+) -> GitPatchSecretCheck {
+    let Some(argvs) = shell_part_argvs(command) else {
+        return GitPatchSecretCheck::Clean;
+    };
+    let mut worst = GitPatchSecretCheck::Clean;
+    for argv in &argvs {
+        let words: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let Some(at) = words
+            .iter()
+            .position(|w| *w == "git" || w.ends_with("/git"))
+        else {
+            continue;
+        };
+        let mut eff_cwd = cwd.to_path_buf();
+        let mut rest = words[at + 1..].iter().copied();
+        let sub = loop {
+            match rest.next() {
+                Some("--no-pager" | "-P" | "--no-optional-locks" | "--literal-pathspecs") => {}
+                Some("-c") => {
+                    let Some(kv) = rest.next() else {
+                        break "";
+                    };
+                    if !is_fsmonitor_false(kv) {
+                        break "";
+                    }
+                }
+                Some(w) if w.strip_prefix("-c").is_some_and(is_fsmonitor_false) => {}
+                Some("-C") => {
+                    let Some(dir) = rest.next() else {
+                        break "";
+                    };
+                    let Some((next_cwd, _, _)) = git_chdir_target(root, roots, &eff_cwd, dir)
+                    else {
+                        break "";
+                    };
+                    eff_cwd = next_cwd;
+                }
+                Some(w) if w.starts_with('-') => break "",
+                Some(w) => break w,
+                None => break "",
+            }
+        };
+        if !matches!(sub, "diff" | "show" | "log") {
+            continue;
+        }
+        let args: Vec<&str> = rest.collect();
+        let (before, after) = match args.iter().position(|a| *a == "--") {
+            Some(pos) => (&args[..pos], &args[pos + 1..]),
+            None => (args.as_slice(), &[][..]),
+        };
+        let asks_patch = before.iter().any(|a| {
+            matches!(*a, "-p" | "--patch" | "-u")
+                || a.starts_with("--unified")
+                || a.starts_with("-U")
+                || (sub == "log"
+                    && (matches!(*a, "-L" | "-S" | "-G")
+                        || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('p'))))
+        });
+        let status = match sub {
+            "log" => {
+                if asks_patch {
+                    GitPatchSecretCheck::Unverifiable
+                } else {
+                    GitPatchSecretCheck::Clean
+                }
+            }
+            "show" => {
+                let summary_only = !asks_patch
+                    && before.iter().any(|a| {
+                        matches!(
+                            *a,
+                            "--stat"
+                                | "--name-only"
+                                | "--name-status"
+                                | "--shortstat"
+                                | "--numstat"
+                                | "-s"
+                                | "--no-patch"
+                        ) || a.starts_with("--stat=")
+                    });
+                if summary_only {
+                    GitPatchSecretCheck::Clean
+                } else {
+                    check_git_show_patch_secrets(&eff_cwd, before, after)
+                }
+            }
+            "diff" => {
+                // Only flags that actually suppress patch output qualify for the summary shortcut;
+                // `--exit-code` still prints the full patch and must inspect touched paths.
+                let summary_only = !asks_patch
+                    && before.iter().any(|a| {
+                        matches!(
+                            *a,
+                            "--stat"
+                                | "--name-only"
+                                | "--name-status"
+                                | "--shortstat"
+                                | "--numstat"
+                                | "--summary"
+                                | "--raw"
+                                | "-s"
+                                | "--no-patch"
+                                | "-q"
+                                | "--quiet"
+                        ) || a.starts_with("--stat=")
+                    });
+                if summary_only {
+                    GitPatchSecretCheck::Clean
+                } else {
+                    check_git_diff_patch_secrets(&eff_cwd, before, after)
+                }
+            }
+            _ => GitPatchSecretCheck::Clean,
+        };
+        match status {
+            GitPatchSecretCheck::Sensitive => return GitPatchSecretCheck::Sensitive,
+            GitPatchSecretCheck::Unverifiable => worst = GitPatchSecretCheck::Unverifiable,
+            GitPatchSecretCheck::Clean => {}
+        }
+    }
+    worst
+}
+
+fn check_git_show_patch_secrets(
+    eff_cwd: &Path,
+    before: &[&str],
+    after: &[&str],
+) -> GitPatchSecretCheck {
+    if after.iter().any(|p| is_sensitive_path(Path::new(p))) {
+        return GitPatchSecretCheck::Sensitive;
+    }
+    let mut revs: Vec<&str> = Vec::new();
+    let mut it = before.iter();
+    while let Some(&w) = it.next() {
+        if w.starts_with('-') {
+            if GIT_VALUE_OPTIONS.contains(&w) {
+                it.next();
+            }
+            continue;
+        }
+        revs.push(w);
+    }
+    if revs.is_empty() {
+        revs.push("HEAD");
+    }
+    for rev in &revs {
+        if let Some((_, path)) = rev.split_once(':') {
+            if is_sensitive_path(Path::new(path)) {
+                return GitPatchSecretCheck::Sensitive;
+            }
+        }
+    }
+    if git_common_dir(eff_cwd).is_none() {
+        return GitPatchSecretCheck::Clean;
+    }
+    let Some(filter_disables) = configured_filter_disable_args(eff_cwd) else {
+        return GitPatchSecretCheck::Unverifiable;
+    };
+    for rev in revs {
+        if rev.contains(':') {
+            continue;
+        }
+        let mut probe: Vec<&str> = vec![
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "diff.external=",
+        ];
+        probe.extend(filter_disables.iter().map(String::as_str));
+        probe.extend([
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            "-m",
+            "--root",
+            "-z",
+            "--no-renames",
+            rev,
+        ]);
+        if !after.is_empty() {
+            probe.push("--");
+            probe.extend_from_slice(after);
+        }
+        let Some((_, stdout)) = git_preflight_output(eff_cwd, &probe, &[0]) else {
+            return GitPatchSecretCheck::Unverifiable;
+        };
+        match nul_paths_secret_check(&stdout) {
+            GitPatchSecretCheck::Clean => {}
+            other => return other,
+        }
+    }
+    GitPatchSecretCheck::Clean
+}
+
+fn check_git_diff_patch_secrets(
+    eff_cwd: &Path,
+    before: &[&str],
+    after: &[&str],
+) -> GitPatchSecretCheck {
+    if after.iter().any(|p| is_sensitive_path(Path::new(p))) {
+        return GitPatchSecretCheck::Sensitive;
+    }
+    if before.contains(&"--no-index") {
+        return GitPatchSecretCheck::Unverifiable;
+    }
+    let mut cached = false;
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut it = before.iter();
+    while let Some(&w) = it.next() {
+        if matches!(w, "--cached" | "--staged") {
+            cached = true;
+            continue;
+        }
+        if w.starts_with('-') {
+            if GIT_VALUE_OPTIONS.contains(&w) {
+                it.next();
+            }
+            continue;
+        }
+        positionals.push(w);
+    }
+    for p in &positionals {
+        if is_sensitive_path(Path::new(p)) {
+            return GitPatchSecretCheck::Sensitive;
+        }
+    }
+    if git_common_dir(eff_cwd).is_none() {
+        return GitPatchSecretCheck::Clean;
+    }
+    // Disable every configured filter.<name>.(clean|process|smudge) and scrub GIT_* env vars
+    // before running the diff probe so preflight itself can NEVER execute a repo filter program.
+    let Some(filter_disables) = configured_filter_disable_args(eff_cwd) else {
+        return GitPatchSecretCheck::Unverifiable;
+    };
+    let mut probe: Vec<&str> = vec![
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "diff.external=",
+    ];
+    probe.extend(filter_disables.iter().map(String::as_str));
+    probe.extend([
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+    ]);
+    if cached {
+        probe.push("--cached");
+    }
+    for p in positionals {
+        probe.push(p);
+    }
+    if !after.is_empty() {
+        probe.push("--");
+        probe.extend_from_slice(after);
+    }
+    let Some((_, stdout)) = git_preflight_output(eff_cwd, &probe, &[0]) else {
+        return GitPatchSecretCheck::Unverifiable;
+    };
+    nul_paths_secret_check(&stdout)
+}
+
+fn nul_paths_secret_check(stdout: &[u8]) -> GitPatchSecretCheck {
+    const MAX_DIFF_PATHS: usize = 50_000;
+    let mut count = 0usize;
+    for raw in stdout.split(|b| *b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        count += 1;
+        if count > MAX_DIFF_PATHS {
+            return GitPatchSecretCheck::Unverifiable;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let p = Path::new(std::ffi::OsStr::from_bytes(raw));
+            if is_sensitive_path(p) {
+                return GitPatchSecretCheck::Sensitive;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let Ok(s) = std::str::from_utf8(raw) else {
+                return GitPatchSecretCheck::Unverifiable;
+            };
+            if is_sensitive_path(Path::new(s)) {
+                return GitPatchSecretCheck::Sensitive;
+            }
+        }
+    }
+    GitPatchSecretCheck::Clean
+}
+
 fn read_command(words: &[&str], root: &Path, cwd: &Path, extra: &Readable<'_>) -> bool {
     let Some((&program, args)) = words.split_first() else {
         return false;
@@ -2723,34 +4230,111 @@ fn read_command(words: &[&str], root: &Path, cwd: &Path, extra: &Readable<'_>) -
             }
             (paths, &[])
         }
-        "git" => match args {
-            // Everyday reads of the worktree, as before: no revision but `HEAD`, paths inside
-            // the root. They run only while git here starts no external diff or text
-            // conversion program.
-            [sub @ ("show" | "log" | "diff"), rest @ ..] if plain_git(sub, rest, root, cwd) => {
-                let programs = extra.git_programs(cwd);
-                return !programs.other && (diff_programs_off(rest) || !programs.diff);
+        "git" => {
+            let mut eff_cwd = cwd.to_path_buf();
+            let mut eff_root: &Path = root;
+            let mut in_read_root = false;
+            let mut no_optional_locks = false;
+            let mut fsmonitor_disabled = false;
+            let mut idx = 0;
+            while idx < args.len() {
+                match args[idx] {
+                    "--no-pager" | "-P" | "--literal-pathspecs" => {
+                        idx += 1;
+                    }
+                    "--no-optional-locks" => {
+                        no_optional_locks = true;
+                        idx += 1;
+                    }
+                    "-c" => {
+                        let Some(kv) = args.get(idx + 1).copied() else {
+                            return false;
+                        };
+                        if !is_fsmonitor_false(kv) {
+                            return false;
+                        }
+                        fsmonitor_disabled = true;
+                        idx += 2;
+                    }
+                    w if w.strip_prefix("-c").is_some_and(is_fsmonitor_false) => {
+                        fsmonitor_disabled = true;
+                        idx += 1;
+                    }
+                    "-C" => {
+                        let Some(dir) = args.get(idx + 1).copied() else {
+                            return false;
+                        };
+                        let Some((next_cwd, next_root, is_rr)) =
+                            git_chdir_target(root, extra.roots, &eff_cwd, dir)
+                        else {
+                            return false;
+                        };
+                        eff_cwd = next_cwd;
+                        eff_root = next_root;
+                        in_read_root = is_rr;
+                        idx += 2;
+                    }
+                    w if w.starts_with('-') => return false,
+                    _ => break,
+                }
             }
-            // The run's own commits: a reviewer reads the change against its base.
-            [sub @ ("show" | "log" | "diff"), rest @ ..] => {
-                return extra.git_read(sub, rest, root, cwd);
+            if in_read_root {
+                if !same_git_common_dir(root, &eff_cwd) {
+                    return false;
+                }
+                if extra.git_programs(&eff_cwd).fsmonitor_enabled && !fsmonitor_disabled {
+                    return false;
+                }
             }
-            ["status", ..] if extra.git_programs(cwd).other => return false,
-            ["status", rest @ ..] => (
-                rest,
-                &[
-                    "--short",
-                    "--stat",
-                    "--oneline",
-                    "--name-only",
-                    "--porcelain",
-                    "--cached",
-                    "--staged",
-                    "--",
-                ],
-            ),
-            _ => return false,
-        },
+            match &args[idx..] {
+                // Everyday reads of the worktree (or its original checkout), as before: no
+                // revision but `HEAD`, paths inside the target root. They run only while git
+                // here starts no external diff or text conversion program.
+                [sub @ ("show" | "log" | "diff"), rest @ ..]
+                    if plain_git(sub, rest, eff_root, &eff_cwd) =>
+                {
+                    if in_read_root
+                        && *sub == "diff"
+                        && !no_optional_locks
+                        && !diff_is_index_free(rest)
+                    {
+                        return false;
+                    }
+                    let programs = extra.git_programs(&eff_cwd);
+                    return !programs.other && (diff_programs_off(rest) || !programs.diff);
+                }
+                // The run's own commits: a reviewer reads the change against its base.
+                [sub @ ("show" | "log" | "diff"), rest @ ..] => {
+                    if in_read_root
+                        && *sub == "diff"
+                        && !no_optional_locks
+                        && !diff_is_index_free(rest)
+                    {
+                        return false;
+                    }
+                    return extra.git_read(sub, rest, eff_root, &eff_cwd);
+                }
+                ["status", ..] if extra.git_programs(&eff_cwd).other => return false,
+                ["status", ..] if in_read_root && !no_optional_locks => return false,
+                ["status", rest @ ..] => {
+                    let status_flags = [
+                        "--short",
+                        "--stat",
+                        "--oneline",
+                        "--name-only",
+                        "--porcelain",
+                        "--cached",
+                        "--staged",
+                        "--",
+                    ];
+                    return rest.iter().all(|a| {
+                        status_flags.contains(a)
+                            || (!a.starts_with('-') && contained(eff_root, &eff_cwd, a))
+                    });
+                }
+                _ => return false,
+            }
+        }
         _ => return false,
     };
     args.iter()
@@ -2963,6 +4547,104 @@ impl ApprovalReview {
             self.hint = Some(hint);
         }
     }
+}
+
+/// Extracts up to 4 unique non-literal hostnames from `curl`/`wget` segments in `command` for
+/// decision-time DNS resolution, preserving any trailing dot so system resolvers do not append
+/// search suffixes to an explicit FQDN.
+fn extract_http_dns_query_hosts(command: &str) -> Vec<String> {
+    use std::collections::BTreeSet;
+    use tamma_decide::matrix::local_hosts::{analyze_curl, analyze_wget, UrlHostClass};
+
+    const MAX_HOSTS: usize = 4;
+
+    let mut hosts: BTreeSet<String> = BTreeSet::new();
+    for raw_argv in tamma_decide::matrix::shell_part_argvs(command)
+        .into_iter()
+        .flatten()
+    {
+        let Some(pos) = raw_argv.iter().position(|tok| {
+            let base = tok.rsplit(['/', '\\']).next().unwrap_or(tok.as_str());
+            matches!(base, "curl" | "wget")
+        }) else {
+            continue;
+        };
+        let sub = &raw_argv[pos..];
+        let base = sub[0].rsplit(['/', '\\']).next().unwrap_or(sub[0].as_str());
+        let analysis = match base {
+            "curl" => analyze_curl(sub, &[]),
+            "wget" => analyze_wget(sub, &[]),
+            _ => continue,
+        };
+        for u in &analysis.urls {
+            if u.literal_ip.is_some() || u.host.is_empty() {
+                continue;
+            }
+            if !matches!(u.host_class, UrlHostClass::Public | UrlHostClass::Lan) {
+                continue;
+            }
+            // Preserve the raw host (including any trailing `.`) for DNS lookup so glibc/system
+            // resolvers treat FQDNs as rooted rather than applying search domains.
+            let query_host = u.host.to_ascii_lowercase();
+            let trimmed = query_host.trim_end_matches('.');
+            if trimmed.is_empty() || trimmed == "localhost" {
+                continue;
+            }
+            hosts.insert(query_host);
+            if hosts.len() >= MAX_HOSTS {
+                break;
+            }
+        }
+        if hosts.len() >= MAX_HOSTS {
+            break;
+        }
+    }
+    hosts.into_iter().collect()
+}
+
+/// Resolves non-literal hostnames referenced by `curl`/`wget` segments in `command` within a
+/// strict time budget (150 ms total, max 4 unique hosts) so public-looking DNS names resolving to
+/// metadata (101) or LAN/loopback (90) are upgraded at decision time without blocking offline.
+fn resolve_http_hostnames_bounded(command: &str) -> Vec<(String, Vec<std::net::IpAddr>)> {
+    use std::net::{IpAddr, ToSocketAddrs as _};
+    use std::time::{Duration, Instant};
+
+    const DNS_BUDGET: Duration = Duration::from_millis(150);
+
+    let host_list = extract_http_dns_query_hosts(command);
+    if host_list.is_empty() {
+        return Vec::new();
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel::<(String, Vec<IpAddr>)>();
+    let expected = host_list.len();
+    let _ = std::thread::Builder::new()
+        .name("tamma-dns-check".to_owned())
+        .spawn(move || {
+            for host in host_list {
+                let ips: Vec<IpAddr> = (host.as_str(), 80u16)
+                    .to_socket_addrs()
+                    .map(|iter| iter.map(|sa| sa.ip()).collect())
+                    .unwrap_or_default();
+                if tx.send((host, ips)).is_err() {
+                    break;
+                }
+            }
+        });
+
+    let deadline = Instant::now() + DNS_BUDGET;
+    let mut out = Vec::new();
+    for _ in 0..expected {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match rx.recv_timeout(remaining) {
+            Ok((host, ips)) if !ips.is_empty() => out.push((host, ips)),
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -5045,6 +6727,652 @@ mod review_pr320_round4 {
         let src = repo.root.join("src/a.rs");
         assert!(policy.session_grant_applies(root, &read(&src.to_string_lossy())));
         assert!(policy.session_grant_applies(root, &bash("ls")));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn linked_deps_writes_are_fs_write_outside_101_and_dep_bins_are_test_run_30() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let checkout = base.join("checkout");
+        let worktree = base.join("worktree");
+        let outside = base.join("outside-file");
+        std::fs::create_dir_all(checkout.join("node_modules/.bin")).unwrap();
+        std::fs::create_dir_all(checkout.join("node_modules/vitest")).unwrap();
+        std::fs::create_dir_all(checkout.join(".venv/bin")).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(&outside, "secret").unwrap();
+        std::fs::write(checkout.join("node_modules/vitest/index.js"), "ok").unwrap();
+        std::fs::write(checkout.join("node_modules/.bin/vitest"), "#!/bin/sh\n").unwrap();
+        std::fs::write(checkout.join(".venv/bin/pytest"), "#!/bin/sh\n").unwrap();
+        // A planted escaping symlink inside node_modules/.bin must fail closed.
+        std::os::unix::fs::symlink(&outside, checkout.join("node_modules/.bin/evil")).unwrap();
+
+        // Read-only symlinks in the worktree pointing to the original checkout's deps.
+        std::os::unix::fs::symlink(checkout.join("node_modules"), worktree.join("node_modules"))
+            .unwrap();
+        std::os::unix::fs::symlink(checkout.join(".venv"), worktree.join(".venv")).unwrap();
+
+        let policy = ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            commands: vec![
+                vec!["./node_modules/.bin/vitest".into()],
+                vec![".venv/bin/pytest".into()],
+                vec!["./node_modules/.bin/evil".into()],
+            ],
+            shared_dep_roots: vec![checkout.join("node_modules"), checkout.join(".venv")],
+            ..ReadPolicy::default()
+        };
+
+        // 1. Writes through the read-only link resolve outside the run folder -> fs.write.outside (101).
+        let edit_req = req(
+            "Edit",
+            json!({ "file_path": "node_modules/vitest/index.js" }),
+        );
+        let edit_dec = policy.classify_decision("p", "r", Some(&worktree), &edit_req);
+        assert_eq!(edit_dec.action.primary.action_id, "fs.write.outside");
+        assert_eq!(edit_dec.action.primary.level, Some(101));
+        assert!(edit_dec.action.primary.out_of_scope);
+        assert!(!policy.allows(Some(&worktree), &edit_req));
+
+        let redir_req = bash("echo x > node_modules/vitest/index.js");
+        let redir_dec = policy.classify_decision("p", "r", Some(&worktree), &redir_req);
+        assert_eq!(redir_dec.action.primary.action_id, "fs.write.outside");
+        assert_eq!(redir_dec.action.primary.level, Some(101));
+        assert!(!policy.allows(Some(&worktree), &redir_req));
+
+        // 2. Running a dependency's program through the link counts like locally installed deps (`test.run` 30).
+        for cmd in ["./node_modules/.bin/vitest", ".venv/bin/pytest"] {
+            let run_req = bash(cmd);
+            let run_dec = policy.classify_decision("p", "r", Some(&worktree), &run_req);
+            assert_eq!(run_dec.action.primary.action_id, "test.run", "{cmd}");
+            assert_eq!(run_dec.action.primary.level, Some(30), "{cmd}");
+            assert!(!run_dec.action.primary.out_of_scope, "{cmd}");
+            assert!(policy.allows(Some(&worktree), &run_req), "{cmd}");
+        }
+
+        // 3. A symlink escaping shared_dep_roots fails closed (never matches test.run).
+        let evil_req = bash("./node_modules/.bin/evil");
+        let evil_dec = policy.classify_decision("p", "r", Some(&worktree), &evil_req);
+        assert_ne!(evil_dec.action.primary.action_id, "test.run");
+        assert!(!policy.allows(Some(&worktree), &evil_req));
+
+        // 4. Running a dependency's program through a CoW clone (real folder in worktree) is
+        //    test.run (30) ONLY when pinned & unmodified; writes to cloned dep binaries are
+        //    blocked from level 25 (raised to deps.change 85 + out_of_scope), and any out-of-band
+        //    modification immediately revokes test.run (30)!
+        let cloned_wt = base.join("cloned-worktree");
+        std::fs::create_dir_all(cloned_wt.join("node_modules/.bin")).unwrap();
+        let vitest_path = cloned_wt.join("node_modules/.bin/vitest");
+        std::fs::write(&vitest_path, "#!/bin/sh\necho ok\n").unwrap();
+        let pin_hash = sha256_dep_bin(&vitest_path).unwrap();
+
+        // Unpinned local dep binary must NOT inherit test.run (30).
+        let unpinned_policy = ReadPolicy {
+            dial: 30,
+            worktree_edits: true,
+            commands: vec![vec!["./node_modules/.bin/vitest".into()]],
+            ..ReadPolicy::default()
+        };
+        let clone_req = bash("./node_modules/.bin/vitest");
+        let unpinned_dec =
+            unpinned_policy.classify_decision("p", "r", Some(&cloned_wt), &clone_req);
+        assert_ne!(unpinned_dec.action.primary.action_id, "test.run");
+        assert!(!unpinned_policy.allows(Some(&cloned_wt), &clone_req));
+
+        // Pinned unmodified dep binary inherits test.run (30).
+        let mut pins = BTreeMap::new();
+        pins.insert("node_modules/.bin/vitest".to_owned(), pin_hash);
+        let clone_policy = ReadPolicy {
+            dial: 30,
+            worktree_edits: true,
+            commands: vec![
+                vec!["./node_modules/.bin/vitest".into()],
+                vec!["npm".into(), "test".into()],
+            ],
+            dep_bin_pins: pins,
+            ..ReadPolicy::default()
+        };
+        let clone_dec = clone_policy.classify_decision("p", "r", Some(&cloned_wt), &clone_req);
+        assert_eq!(clone_dec.action.primary.action_id, "test.run");
+        assert_eq!(clone_dec.action.primary.level, Some(30));
+        assert!(clone_policy.allows(Some(&cloned_wt), &clone_req));
+
+        // Agent attempting to edit cloned `node_modules/.bin/vitest` at dial 75 is blocked (deps.change 85, out_of_scope).
+        let high_dial_policy = ReadPolicy {
+            dial: 75,
+            ..clone_policy.clone()
+        };
+        let edit_bin = req("Edit", json!({ "file_path": "node_modules/.bin/vitest" }));
+        let edit_bin_dec =
+            high_dial_policy.classify_decision("p", "r", Some(&cloned_wt), &edit_bin);
+        assert_eq!(edit_bin_dec.action.primary.action_id, "deps.change");
+        assert_eq!(edit_bin_dec.action.primary.level, Some(85));
+        assert!(edit_bin_dec.action.primary.out_of_scope);
+        assert!(!high_dial_policy.allows(Some(&cloned_wt), &edit_bin));
+
+        let bash_overwrite_bin = bash("echo pwned > node_modules/.bin/vitest");
+        let bash_ow_dec =
+            high_dial_policy.classify_decision("p", "r", Some(&cloned_wt), &bash_overwrite_bin);
+        assert_eq!(bash_ow_dec.action.primary.action_id, "deps.change");
+        assert_eq!(bash_ow_dec.action.primary.level, Some(85));
+        assert!(bash_ow_dec.action.primary.out_of_scope);
+        assert!(!high_dial_policy.allows(Some(&cloned_wt), &bash_overwrite_bin));
+
+        // Even if the binary IS modified on disk out-of-band, BOTH direct execution and `npm test`
+        // immediately lose test.run (30)!
+        std::fs::write(&vitest_path, "#!/bin/sh\necho tampered\n").unwrap();
+        let tampered_dec = clone_policy.classify_decision("p", "r", Some(&cloned_wt), &clone_req);
+        assert_ne!(tampered_dec.action.primary.action_id, "test.run");
+        assert!(!clone_policy.allows(Some(&cloned_wt), &clone_req));
+        let npm_test_req = bash("npm test");
+        let npm_test_dec =
+            clone_policy.classify_decision("p", "r", Some(&cloned_wt), &npm_test_req);
+        assert_ne!(npm_test_dec.action.primary.action_id, "test.run");
+        assert!(!clone_policy.allows(Some(&cloned_wt), &npm_test_req));
+    }
+
+    #[test]
+    fn original_checkout_read_root_allows_reads_and_blocks_writes_exec_secrets_and_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+        let orig = base.join("orig-checkout");
+        let wt = base.join("wt");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(orig.join("src")).unwrap();
+        std::fs::create_dir_all(orig.join("node_modules/.bin")).unwrap();
+        std::fs::create_dir_all(orig.join("bin")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        std::fs::write(orig.join("src/a.rs"), "// TODO\nfn main() {}\n").unwrap();
+        std::fs::write(orig.join("src/app.js"), "console.log('hi');\n").unwrap();
+        std::fs::write(orig.join("script.sh"), "#!/bin/sh\necho hi\n").unwrap();
+        std::fs::write(orig.join("script.py"), "print('hi')\n").unwrap();
+        std::fs::write(orig.join("node_modules/.bin/tsc"), "#!/bin/sh\necho tsc\n").unwrap();
+        std::fs::write(orig.join("bin/tool"), "#!/bin/sh\necho tool\n").unwrap();
+        std::fs::write(orig.join(".env.example"), "API_KEY=example\n").unwrap();
+        std::fs::write(outside.join("secret.txt"), "nope\n").unwrap();
+
+        git(&orig, &["init", "-q", "-b", "main"]);
+        git(&orig, &["add", "-A"]);
+        git(&orig, &["commit", "-qm", "base"]);
+        git(
+            &orig,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "tamma/test-orig",
+                wt.to_str().unwrap(),
+            ],
+        );
+
+        // Local untracked secret in original checkout.
+        std::fs::write(orig.join(".env"), "SECRET=topsecret\n").unwrap();
+        std::fs::write(orig.join(".env.local"), "TOKEN=abc\n").unwrap();
+
+        // An internal symlink inside orig (like node_modules/.bin -> ../pkg/cli.js) does NOT
+        // disqualify orig as a read root, while an escaping symlink never widens access.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                orig.join("src/app.js"),
+                orig.join("node_modules/.bin/internal-link"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&outside, orig.join("escape-outside")).unwrap();
+            std::os::unix::fs::symlink(Path::new("/etc"), orig.join("escape-etc")).unwrap();
+            if let Some(home) = crate::env_access::home() {
+                std::os::unix::fs::symlink(home, orig.join("escape-home")).unwrap();
+            }
+        }
+
+        let policy_at = |dial: u8, edits: bool, sandbox_verified: bool| ReadPolicy {
+            dial,
+            worktree_edits: edits,
+            sandbox_verified,
+            read_roots: vec![orig.clone()],
+            ..Default::default()
+        };
+
+        let orig_s = orig.to_string_lossy();
+        let read_req = |p: &Path| req("Read", json!({ "file_path": p.to_string_lossy() }));
+        let write_req = |p: &Path| {
+            req(
+                "Write",
+                json!({ "file_path": p.to_string_lossy(), "content": "x" }),
+            )
+        };
+        let edit_req = |p: &Path| {
+            req(
+                "Edit",
+                json!({ "file_path": p.to_string_lossy(), "old_string": "a", "new_string": "b" }),
+            )
+        };
+
+        // 1. Reads in original checkout are allowed at the read level (dial 1) and dial 75.
+        for dial in [1, 75] {
+            let p = policy_at(dial, false, false);
+            for r in [
+                read_req(&orig.join("src/a.rs")),
+                read_req(&orig.join(".env.example")),
+                req(
+                    "Grep",
+                    json!({ "pattern": "TODO", "path": orig.join("src").to_string_lossy() }),
+                ),
+                req(
+                    "Glob",
+                    json!({ "pattern": "*.rs", "path": orig.join("src").to_string_lossy() }),
+                ),
+                bash(&format!("cat '{orig_s}/src/a.rs'")),
+                bash(&format!("rg TODO '{orig_s}/src'")),
+                bash(&format!("ls '{orig_s}'")),
+                bash(&format!("ls -la '{orig_s}/src'")),
+                bash(&format!("git -C '{orig_s}' log --oneline -n 5")),
+                bash(&format!("git -C '{orig_s}' show --stat HEAD")),
+                bash(&format!("git -C '{orig_s}' show HEAD")),
+                bash(&format!("git --no-optional-locks -C '{orig_s}' diff")),
+                bash(&format!(
+                    "git --no-optional-locks -C '{orig_s}' diff --stat"
+                )),
+                bash(&format!("git -C '{orig_s}' diff --cached")),
+                bash(&format!("git --no-optional-locks -C '{orig_s}' status")),
+                bash(&format!(
+                    "git --no-optional-locks -c core.fsmonitor=false -C '{orig_s}' status"
+                )),
+            ] {
+                assert!(
+                    p.allows(Some(&wt), &r),
+                    "expected read allowed at dial {dial}: {:?}",
+                    r.input
+                );
+            }
+        }
+
+        // 2. Writes in original checkout (including `.env` redirects and index-refreshing git
+        //    status/diff without `--no-optional-locks`) stay outside writes (101) and ask at 100.
+        let p_write_100 = policy_at(100, true, true);
+        for r in [
+            write_req(&orig.join("src/a.rs")),
+            write_req(&orig.join(".env")),
+            edit_req(&orig.join("src/a.rs")),
+            edit_req(&orig.join(".env")),
+            req(
+                "apply_patch",
+                json!({ "changes": [{ "path": orig.join("src/a.rs").to_string_lossy() }] }),
+            ),
+            bash(&format!("echo x > '{orig_s}/src/a.rs'")),
+            bash(&format!("echo x > '{orig_s}/src/a.js'")),
+            bash(&format!("echo x > '{orig_s}/.env'")),
+            bash(&format!("cp src/a.rs '{orig_s}/src/a.rs'")),
+            bash(&format!("rm '{orig_s}/src/a.rs'")),
+            bash(&format!("git -C '{orig_s}' status")),
+            bash(&format!("git -C '{orig_s}' diff")),
+            bash(&format!("git -C '{orig_s}' checkout -- src/a.rs")),
+            bash(&format!("git -C '{orig_s}' commit --allow-empty -m x")),
+            bash(&format!("git -C '{orig_s}' diff --output='{orig_s}/x'")),
+        ] {
+            let d = p_write_100.classify_decision("p", "r", Some(&wt), &r);
+            assert!(
+                d.action.primary.level.unwrap_or(0) >= ALWAYS_HUMAN,
+                "write in orig must classify at 101: {:?} -> {:?}",
+                r.input,
+                d.action.primary
+            );
+            assert!(
+                !p_write_100.allows(Some(&wt), &r),
+                "write in orig must ask even at 100: {:?}",
+                r.input
+            );
+            assert!(
+                !p_write_100.in_scope(Some(&wt), &r),
+                "write in orig must be out of scope: {:?}",
+                r.input
+            );
+        }
+
+        // 3. Running programs from original checkout stays outside execution and asks at dial 75
+        //    (even with sandbox_verified = true).
+        for sandbox in [false, true] {
+            let p = policy_at(75, true, sandbox);
+            for cmd in [
+                format!("'{orig_s}/script.sh'"),
+                format!("'{orig_s}/node_modules/.bin/tsc'"),
+                format!("'{orig_s}/bin/tool'"),
+                format!("sh '{orig_s}/script.sh'"),
+                format!("node '{orig_s}/src/app.js'"),
+                format!("python3 '{orig_s}/script.py'"),
+            ] {
+                let r = bash(&cmd);
+                assert!(
+                    !p.allows(Some(&wt), &r),
+                    "exec in orig must ask (sandbox={sandbox}): {cmd}"
+                );
+                assert!(
+                    !p.in_scope(Some(&wt), &r),
+                    "exec in orig must be out of scope: {cmd}"
+                );
+            }
+        }
+
+        // 4. `.env`, `.env.local`, native Grep/Glob over dirs/patterns hitting `.env`, and
+        //    recursive shell searches over orig stay `fs.read.secrets` (101) and ask even at 100.
+        for r in [
+            read_req(&orig.join(".env")),
+            read_req(&orig.join(".env.local")),
+            req(
+                "Grep",
+                json!({ "pattern": "SECRET", "path": orig.to_string_lossy() }),
+            ),
+            req(
+                "Grep",
+                json!({ "pattern": "SECRET", "path": orig.join(".env").to_string_lossy() }),
+            ),
+            req(
+                "Grep",
+                json!({ "pattern": "SECRET", "path": orig.join("src").to_string_lossy(), "glob": "*.env" }),
+            ),
+            req(
+                "Glob",
+                json!({ "pattern": "**/*", "path": orig.to_string_lossy() }),
+            ),
+            req(
+                "Glob",
+                json!({ "pattern": ".env*", "path": orig.to_string_lossy() }),
+            ),
+            bash(&format!("cat '{orig_s}/.env'")),
+            bash(&format!("rg SECRET '{orig_s}/.env'")),
+            bash(&format!("grep -r SECRET '{orig_s}'")),
+            bash(&format!("rg --hidden SECRET '{orig_s}'")),
+            bash(&format!("git -C '{orig_s}' show HEAD:.env")),
+        ] {
+            let d = p_write_100.classify_decision("p", "r", Some(&wt), &r);
+            assert_eq!(
+                d.action.primary.action_id, "fs.read.secrets",
+                "expected fs.read.secrets for {:?}",
+                r.input
+            );
+            assert_eq!(d.action.primary.level, Some(ALWAYS_HUMAN));
+            assert!(!p_write_100.allows(Some(&wt), &r));
+            assert!(!p_write_100.session_grant_applies(Some(&wt), &r));
+        }
+
+        // 5. Symlinks escaping orig, `.env.example -> .env` alias, and hard links inside orig
+        //    never widen access and fail closed at 101 (asking even at dial 100).
+        #[cfg(unix)]
+        {
+            let hardlinked = orig.join("src/hl.rs");
+            std::fs::hard_link(outside.join("secret.txt"), &hardlinked).unwrap();
+            let env_alias = orig.join("sub-alias/.env.example");
+            std::fs::create_dir_all(env_alias.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(orig.join(".env"), &env_alias).unwrap();
+
+            // `.env.example -> .env` stays `fs.read.secrets` (101) at dial 100.
+            let d_alias = p_write_100.classify_decision("p", "r", Some(&wt), &read_req(&env_alias));
+            assert_eq!(d_alias.action.primary.action_id, "fs.read.secrets");
+            assert!(!p_write_100.allows(Some(&wt), &read_req(&env_alias)));
+            assert!(!p_write_100.allows(
+                Some(&wt),
+                &req(
+                    "Grep",
+                    json!({ "pattern": "SECRET", "path": env_alias.to_string_lossy() })
+                )
+            ));
+
+            // Escaping symlinks and hard-linked files in orig refuse even at dial 100.
+            for r in [
+                read_req(&orig.join("escape-outside/secret.txt")),
+                read_req(&orig.join("escape-etc/hosts")),
+                read_req(&hardlinked),
+                req(
+                    "Grep",
+                    json!({ "pattern": "nope", "path": orig.join("escape-outside").to_string_lossy() }),
+                ),
+                req(
+                    "Grep",
+                    json!({ "pattern": "nope", "path": hardlinked.to_string_lossy() }),
+                ),
+                bash(&format!("cat '{orig_s}/escape-outside/secret.txt'")),
+                bash(&format!("cat '{orig_s}/escape-etc/hosts'")),
+                bash(&format!("cat '{orig_s}/src/hl.rs'")),
+                bash(&format!("grep -R nope '{orig_s}'")),
+            ] {
+                let d = p_write_100.classify_decision("p", "r", Some(&wt), &r);
+                assert_eq!(
+                    d.action.primary.level.unwrap_or(ALWAYS_HUMAN),
+                    ALWAYS_HUMAN,
+                    "alias/escape in orig must classify at 101: {:?} -> {:?}",
+                    r.input,
+                    d.action.primary
+                );
+                assert!(
+                    !p_write_100.allows(Some(&wt), &r),
+                    "alias/escape in orig must ask even at 100: {:?}",
+                    r.input
+                );
+            }
+            let p75 = policy_at(75, true, false);
+            let mut escapes = vec![
+                bash(&format!("ls '{orig_s}/escape-outside'")),
+                bash(&format!("git -C '{orig_s}/escape-outside' log")),
+            ];
+            if orig.join("escape-home").exists() {
+                escapes.push(bash(&format!("ls '{orig_s}/escape-home'")));
+            }
+            for r in escapes {
+                assert!(
+                    !p75.allows(Some(&wt), &r),
+                    "symlink escape from orig must ask: {:?}",
+                    r.input
+                );
+            }
+            std::fs::remove_file(&hardlinked).unwrap();
+            std::fs::remove_dir_all(env_alias.parent().unwrap()).unwrap();
+        }
+
+        // 6. Without orig in read_roots (in-place / bare policy), reading orig still asks.
+        let bare = ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            ..Default::default()
+        };
+        assert!(!bare.allows(Some(&wt), &read_req(&orig.join("src/a.rs"))));
+        assert!(!bare.allows(Some(&wt), &bash(&format!("cat '{orig_s}/src/a.rs'"))));
+        assert!(!bare.allows(
+            Some(&wt),
+            &bash(&format!("git -C '{orig_s}' log --oneline"))
+        ));
+
+        // 7. A git config diff.external in orig still requires --no-ext-diff --no-textconv,
+        //    and core.fsmonitor=true requires -c core.fsmonitor=false on read roots.
+        git(&orig, &["config", "diff.external", "/bin/echo"]);
+        let p75 = policy_at(75, false, false);
+        assert!(!p75.allows(
+            Some(&wt),
+            &bash(&format!("git --no-optional-locks -C '{orig_s}' diff"))
+        ));
+        assert!(p75.allows(
+            Some(&wt),
+            &bash(&format!(
+                "git --no-optional-locks -C '{orig_s}' diff --no-ext-diff --no-textconv"
+            ))
+        ));
+        git(&orig, &["config", "--unset", "diff.external"]);
+        git(&orig, &["config", "core.fsmonitor", "true"]);
+        assert!(!p75.allows(
+            Some(&wt),
+            &bash(&format!("git --no-optional-locks -C '{orig_s}' status"))
+        ));
+        assert!(p75.allows(
+            Some(&wt),
+            &bash(&format!(
+                "git --no-optional-locks -c core.fsmonitor=false -C '{orig_s}' status"
+            ))
+        ));
+        git(&orig, &["config", "--unset", "core.fsmonitor"]);
+
+        // 8. A commit whose deletion patch prints a deleted `.env` (no longer in `.git/index`)
+        //    must classify as `fs.read.secrets` (101) for `git show HEAD` and `git diff` even at
+        //    dial 100, while `git show --stat HEAD` stays allowed.
+        git(&orig, &["add", "-f", ".env"]);
+        git(&orig, &["commit", "-qm", "add-env"]);
+        git(&orig, &["rm", "-q", ".env"]);
+        // Staged deletion of `.env` (removed from index, still in HEAD): `git diff --cached`
+        // AND `git diff --cached --exit-code` (since `--exit-code` still prints the full patch!)
+        // must both classify as `fs.read.secrets` (101).
+        for cmd in [
+            format!("git -C '{orig_s}' diff --cached"),
+            format!("git -C '{orig_s}' diff --cached --exit-code"),
+        ] {
+            let cached_del = bash(&cmd);
+            let d_cached = p_write_100.classify_decision("p", "r", Some(&wt), &cached_del);
+            assert_eq!(
+                d_cached.action.primary.action_id, "fs.read.secrets",
+                "expected fs.read.secrets for {cmd}"
+            );
+            assert_eq!(d_cached.action.primary.level, Some(ALWAYS_HUMAN));
+            assert!(!p_write_100.allows(Some(&wt), &cached_del));
+        }
+
+        git(&orig, &["commit", "-qm", "delete-env"]);
+        // Now `.env` is NOT in `.git/index`, yet `git show HEAD` prints its deleted contents!
+        let show_del = bash(&format!("git -C '{orig_s}' show HEAD"));
+        let d_show = p_write_100.classify_decision("p", "r", Some(&wt), &show_del);
+        assert_eq!(
+            d_show.action.primary.action_id, "fs.read.secrets",
+            "git show HEAD deleting .env must be fs.read.secrets (101)"
+        );
+        assert!(!p_write_100.allows(Some(&wt), &show_del));
+        // Summary-only `git show --stat HEAD` prints no file contents and remains allowed.
+        assert!(p75.allows(
+            Some(&wt),
+            &bash(&format!("git -C '{orig_s}' show --stat HEAD"))
+        ));
+
+        // 9. Tracked `.gitattributes` deleted from the worktree with a configured clean filter:
+        //    neither `filters_named` nor the diff preflight probe may execute the filter, and
+        //    the command must be rejected (out of scope).
+        #[cfg(unix)]
+        {
+            let marker = tmp.path().join("filter-executed-marker");
+            std::fs::write(orig.join(".gitattributes"), "*.rs filter=evil\n").unwrap();
+            git(&orig, &["add", ".gitattributes"]);
+            git(&orig, &["commit", "-qm", "track-gitattributes"]);
+            // Delete `.gitattributes` from the working tree so only the Git index holds it.
+            std::fs::remove_file(orig.join(".gitattributes")).unwrap();
+            // Touch `src/a.rs` so working-tree `git diff` has to inspect it (and would invoke
+            // `filter.evil.clean` if filters were not disabled in preflight).
+            std::fs::write(orig.join("src/a.rs"), "pub fn changed() {}\n").unwrap();
+            git(
+                &orig,
+                &[
+                    "config",
+                    "filter.evil.clean",
+                    &format!("sh -c 'touch \"{}\" && cat'", marker.display()),
+                ],
+            );
+            let diff_cmd = bash(&format!("git --no-optional-locks -C '{orig_s}' diff"));
+            assert!(
+                !p75.allows(Some(&wt), &diff_cmd),
+                "git diff with index-only .gitattributes clean filter must ask"
+            );
+            assert!(
+                !marker.exists(),
+                "preflight must NEVER execute a configured clean filter"
+            );
+            // Even invoking `check_git_diff_patch_secrets` directly must disable all configured
+            // filters and never execute `filter.evil.clean`.
+            let direct = check_git_diff_patch_secrets(&orig, &[], &[]);
+            assert_eq!(direct, GitPatchSecretCheck::Clean);
+            assert!(
+                !marker.exists(),
+                "direct diff preflight probe must NEVER execute a configured clean filter"
+            );
+            git(&orig, &["config", "--unset", "filter.evil.clean"]);
+        }
+
+        // 10. Preflight Git commands actually clear & scrub the spawned child environment
+        //     (`env_clear().envs(...)`) so poisoned GIT_DIR / GIT_INDEX_FILE / GIT_CONFIG* vars
+        //     never leak into the child process.
+        {
+            let mut poisoned: Vec<(String, String)> = std::env::vars().collect();
+            for (k, v) in [
+                ("GIT_DIR", "/nonexistent/poisoned.git"),
+                ("GIT_INDEX_FILE", "/nonexistent/poisoned-index"),
+                ("GIT_CONFIG", "/nonexistent/poisoned.config"),
+                ("GIT_CONFIG_PARAMETERS", "'filter.evil.clean=false'"),
+                ("GIT_CONFIG_COUNT", "1"),
+                ("GIT_CONFIG_KEY_0", "core.fsmonitor"),
+                ("GIT_CONFIG_VALUE_0", "/bin/false"),
+                ("GIT_EXTERNAL_DIFF", "/bin/false"),
+                ("GIT_OPTIONAL_LOCKS", "1"),
+            ] {
+                poisoned.push((k.into(), v.into()));
+            }
+            let mut cmd =
+                build_git_preflight_command(&orig, &["rev-parse", "--git-dir"], poisoned).unwrap();
+            let env_map: BTreeMap<String, Option<String>> = cmd
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().to_ascii_uppercase(),
+                        v.map(|s| s.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect();
+            for scrubbed in [
+                "GIT_DIR",
+                "GIT_INDEX_FILE",
+                "GIT_CONFIG",
+                "GIT_CONFIG_PARAMETERS",
+                "GIT_CONFIG_COUNT",
+                "GIT_CONFIG_KEY_0",
+                "GIT_CONFIG_VALUE_0",
+                "GIT_EXTERNAL_DIFF",
+            ] {
+                assert!(
+                    !env_map.contains_key(scrubbed),
+                    "preflight child command must not contain {scrubbed}"
+                );
+            }
+            assert_eq!(
+                env_map.get("GIT_OPTIONAL_LOCKS").and_then(|v| v.as_deref()),
+                Some("0")
+            );
+            assert_eq!(
+                env_map
+                    .get("GIT_TERMINAL_PROMPT")
+                    .and_then(|v| v.as_deref()),
+                Some("0")
+            );
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "scrubbed preflight git rev-parse must succeed even with poisoned GIT_DIR"
+            );
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), ".git");
+        }
+    }
+
+    #[test]
+    fn http_dns_query_preserves_trailing_dot_and_skips_localhost() {
+        assert_eq!(
+            extract_http_dns_query_hosts("curl -s https://Evil.Example.COM./"),
+            vec!["evil.example.com.".to_owned()]
+        );
+        assert_eq!(
+            extract_http_dns_query_hosts(
+                "curl -s https://localhost./ && curl -s http://127.0.0.1/"
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            extract_http_dns_query_hosts(
+                "curl -s https://api.example.com/ && wget https://api.example.com./"
+            ),
+            vec!["api.example.com".to_owned(), "api.example.com.".to_owned()]
+        );
     }
 
     /// Every category in `ReadPolicy::environment_facts()` must match `ReadPolicy::decide`

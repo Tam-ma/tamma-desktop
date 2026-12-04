@@ -13,6 +13,7 @@ use tamma_git::hygiene::{
 use tamma_git::repo_guard;
 use tamma_git::Git;
 
+#[track_caller]
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .current_dir(dir)
@@ -28,13 +29,8 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .env_remove("GIT_WORK_TREE")
         .output()
         .unwrap();
-    // Name only the git subcommand: the other arguments can be secret file names.
-    assert!(
-        out.status.success(),
-        "git {} failed (exit {:?})",
-        args.first().copied().unwrap_or_default(),
-        out.status.code()
-    );
+    // Git's arguments and output can contain names from the secret fixtures.
+    assert!(out.status.success(), "git fixture command failed");
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
@@ -139,6 +135,116 @@ fn a_staged_secret_is_found_by_name_and_a_staged_removal_is_not() {
         .unwrap()
         .check(CheckOutcome::SecretStaged);
     assert_eq!(report.outcome, CheckOutcome::Clean, "{report:?}");
+}
+
+#[test]
+fn object_inspection_is_stable_with_replace_refs() {
+    let fx = Fx::new().with_remote();
+    let base = git(&fx.repo, &["rev-parse", "HEAD"]);
+    write(&fx.repo, "notes.txt", "ordinary file\n");
+    git(&fx.repo, &["add", "notes.txt"]);
+    git(&fx.repo, &["commit", "-qm", "add notes"]);
+    let tip = git(&fx.repo, &["rev-parse", "HEAD"]);
+    write(&fx.repo, "README.md", "edit\n");
+    git(&fx.repo, &["add", "README.md"]);
+    let target = push_target(&fx.git, &fx.repo, &fx.empty).unwrap();
+    let staged_before = staged(&fx.git, &fx.repo).unwrap().fingerprint();
+    let committed_before = committed(&fx.git, &fx.repo, Some(&base), &tip)
+        .unwrap()
+        .fingerprint();
+    let commits_before = push_range(&fx.git, &fx.repo, &target).unwrap().commits;
+
+    git(&fx.repo, &["replace", &tip, &base]);
+
+    assert_eq!(
+        staged(&fx.git, &fx.repo).unwrap().fingerprint(),
+        staged_before
+    );
+    assert_eq!(
+        committed(&fx.git, &fx.repo, Some(&base), &tip)
+            .unwrap()
+            .fingerprint(),
+        committed_before
+    );
+    assert_eq!(
+        push_range(&fx.git, &fx.repo, &target).unwrap().commits,
+        commits_before
+    );
+}
+
+#[test]
+fn nonempty_grafts_fail_the_repository_guard() {
+    let fx = Fx::new();
+    let recorded = repo_guard::snapshot(&fx.git, &fx.repo).unwrap();
+    write(&fx.repo, ".git/info/grafts", "");
+    assert!(repo_guard::guard(&fx.git, &fx.repo, None, Some(&recorded)).is_ok());
+    write(&fx.repo, ".git/info/grafts", "# custom ancestry\n");
+    assert!(repo_guard::guard(&fx.git, &fx.repo, None, Some(&recorded)).is_err());
+}
+
+#[test]
+fn transport_changes_require_the_recorded_settings() {
+    let fx = Fx::new().with_remote();
+    let scoped = "http.https://example.invalid/Repo.sslVerify";
+    git(&fx.repo, &["config", scoped, "true"]);
+    let recorded = repo_guard::snapshot(&fx.git, &fx.repo).unwrap();
+    assert!(repo_guard::guard(&fx.git, &fx.repo, None, Some(&recorded)).is_ok());
+    git(&fx.repo, &["config", "http.sslVerify", "true"]);
+    assert!(repo_guard::guard(&fx.git, &fx.repo, None, Some(&recorded)).is_err());
+    git(&fx.repo, &["config", "--unset", "http.sslVerify"]);
+    git(&fx.repo, &["config", "--unset", scoped]);
+    git(
+        &fx.repo,
+        &[
+            "config",
+            "http.https://example.invalid/repo.sslVerify",
+            "true",
+        ],
+    );
+    assert!(repo_guard::guard(&fx.git, &fx.repo, None, Some(&recorded)).is_err());
+    git(
+        &fx.repo,
+        &[
+            "config",
+            "--unset",
+            "http.https://example.invalid/repo.sslVerify",
+        ],
+    );
+    git(&fx.repo, &["config", scoped, "true"]);
+    git(&fx.repo, &["config", "--unset", "branch.main.remote"]);
+    assert!(repo_guard::guard(&fx.git, &fx.repo, None, Some(&recorded)).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn hook_setup_does_not_walk_symlinked_hook_directories() {
+    use std::os::unix::fs::symlink;
+
+    let fx = Fx::new();
+    let external = fx.base.join("external");
+    write(&external, "pre-commit", "fixture\n");
+    let hooks = fx.repo.join(".git/hooks");
+    std::fs::remove_dir_all(&hooks).unwrap();
+    symlink(&external, &hooks).unwrap();
+    let baseline = hook_setup::baseline(&fx.git, &fx.repo).unwrap();
+    let check = hook_setup::check(&fx.git, &fx.repo, Some(&baseline), None).unwrap();
+    assert!(check.present);
+    assert_eq!(check.changed, ["core.hooksPath"]);
+    write(&external, "pre-commit", "different fixture\n");
+    assert_eq!(
+        hook_setup::check(&fx.git, &fx.repo, Some(&baseline), None)
+            .unwrap()
+            .digest,
+        check.digest
+    );
+
+    // Also inspect the path components of a configured hooks directory.
+    write(&external, "hooks/pre-commit", "nested fixture\n");
+    symlink(&external, fx.repo.join("linked")).unwrap();
+    git(&fx.repo, &["config", "core.hooksPath", "linked/hooks"]);
+    let check = hook_setup::check(&fx.git, &fx.repo, None, None).unwrap();
+    assert!(check.present);
+    assert_eq!(check.changed, ["core.hooksPath"]);
 }
 
 #[test]
@@ -358,7 +464,7 @@ fn hooks_see_only_an_allowlisted_environment_and_the_ssh_agent_only_to_push() {
     }
     assert!(env.contains("PATH=") && env.contains("HOME="), "{env}");
 
-    let target = push_target(&fx.git, &fx.repo).unwrap();
+    let target = push_target(&fx.git, &fx.repo, &fx.empty).unwrap();
     assert_eq!(
         push(&fx.git, &fx.repo, &target, Hooks::Run, &fx.empty).unwrap(),
         Ran::Done(())
@@ -379,7 +485,7 @@ fn git_is_an_absolute_path() {
 #[test]
 fn the_push_range_covers_every_commit_the_remote_lacks() {
     let fx = Fx::new().with_remote();
-    let target = push_target(&fx.git, &fx.repo).unwrap();
+    let target = push_target(&fx.git, &fx.repo, &fx.empty).unwrap();
     assert_eq!(
         (target.remote.as_str(), target.dest.as_str()),
         ("origin", "refs/heads/main")
@@ -396,7 +502,7 @@ fn the_push_range_covers_every_commit_the_remote_lacks() {
     git(&fx.repo, &["commit", "-q", "--no-verify", "-m", "oops"]);
     git(&fx.repo, &["rm", "-q", ".env"]);
     git(&fx.repo, &["commit", "-q", "--no-verify", "-m", "remove"]);
-    let target = push_target(&fx.git, &fx.repo).unwrap();
+    let target = push_target(&fx.git, &fx.repo, &fx.empty).unwrap();
     let range = push_range(&fx.git, &fx.repo, &target).unwrap();
     assert_eq!(range.commits.len(), 2);
     let (report, _) = range.changes.check(CheckOutcome::SecretTracked);
@@ -410,7 +516,7 @@ fn the_push_range_covers_every_commit_the_remote_lacks() {
     write(&fx.repo, "src/a.rs", "x");
     git(&fx.repo, &["add", "-A"]);
     git(&fx.repo, &["commit", "-q", "--no-verify", "-m", "a"]);
-    let target = push_target(&fx.git, &fx.repo).unwrap();
+    let target = push_target(&fx.git, &fx.repo, &fx.empty).unwrap();
     assert_eq!(target.dest, "refs/heads/feature");
     assert!(!target.is_default());
     let range = push_range(&fx.git, &fx.repo, &target).unwrap();
@@ -429,7 +535,7 @@ fn the_push_range_covers_every_commit_the_remote_lacks() {
         ),
         target.tip
     );
-    let target = push_target(&fx.git, &fx.repo).unwrap();
+    let target = push_target(&fx.git, &fx.repo, &fx.empty).unwrap();
     assert!(push_range(&fx.git, &fx.repo, &target)
         .unwrap()
         .commits
@@ -442,19 +548,19 @@ fn a_forged_tracking_ref_never_hides_a_commit_from_the_check() {
     write(&fx.repo, "id_rsa", "x");
     git(&fx.repo, &["add", "-A"]);
     git(&fx.repo, &["commit", "-q", "--no-verify", "-m", "key"]);
-    let secret = git(&fx.repo, &["rev-parse", "HEAD"]);
+    let fixture_commit = git(&fx.repo, &["rev-parse", "HEAD"]);
     // Anything in the checkout can write these; the remote is asked instead.
     git(
         &fx.repo,
-        &["update-ref", "refs/remotes/origin/main", &secret],
+        &["update-ref", "refs/remotes/origin/main", &fixture_commit],
     );
     git(
         &fx.repo,
-        &["update-ref", "refs/remotes/origin/forged", &secret],
+        &["update-ref", "refs/remotes/origin/forged", &fixture_commit],
     );
-    let target = push_target(&fx.git, &fx.repo).unwrap();
+    let target = push_target(&fx.git, &fx.repo, &fx.empty).unwrap();
     let range = push_range(&fx.git, &fx.repo, &target).unwrap();
-    assert_eq!(range.commits, [secret]);
+    assert_eq!(range.commits, [fixture_commit]);
     assert_eq!(
         range.changes.check(CheckOutcome::SecretTracked).0.outcome,
         CheckOutcome::SecretTracked
@@ -475,7 +581,7 @@ fn a_remote_that_does_not_name_its_default_branch_counts_as_default() {
         &["remote", "add", "origin", &remote.to_string_lossy()],
     );
     git(&fx.repo, &["checkout", "-q", "-b", "develop"]);
-    let target = push_target(&fx.git, &fx.repo).unwrap();
+    let target = push_target(&fx.git, &fx.repo, &fx.empty).unwrap();
     assert_eq!(target.default_branch, None);
     assert!(
         target.is_default(),
@@ -515,7 +621,7 @@ fn a_remote_with_two_push_urls_is_refused() {
             &other.to_string_lossy(),
         ],
     );
-    assert!(push_target(&fx.git, &fx.repo).is_err());
+    assert!(push_target(&fx.git, &fx.repo, &fx.empty).is_err());
 }
 
 /// H-B: the push URL itself is asked what it holds and which branch is its default. A fetch
@@ -526,7 +632,7 @@ fn a_fetch_url_other_than_the_push_url_hides_nothing() {
     write(&fx.repo, "id_rsa", "x");
     git(&fx.repo, &["add", "-A"]);
     git(&fx.repo, &["commit", "-q", "--no-verify", "-m", "key"]);
-    let secret = git(&fx.repo, &["rev-parse", "HEAD"]);
+    let fixture_commit = git(&fx.repo, &["rev-parse", "HEAD"]);
     // A decoy that has the commit, with `other` as its default branch.
     let decoy = fx.base.join("decoy.git");
     git(
@@ -558,12 +664,12 @@ fn a_fetch_url_other_than_the_push_url_hides_nothing() {
             &real.to_string_lossy(),
         ],
     );
-    let target = push_target(&fx.git, &fx.repo).unwrap();
+    let target = push_target(&fx.git, &fx.repo, &fx.empty).unwrap();
     assert_eq!(target.url, real.to_string_lossy());
     assert_eq!(target.default_branch.as_deref(), Some("main"));
     assert!(target.is_default(), "97, not 60");
     let range = push_range(&fx.git, &fx.repo, &target).unwrap();
-    assert_eq!(range.commits, [secret]);
+    assert_eq!(range.commits, [fixture_commit]);
 }
 
 /// H-B: a remote helper (`<transport>::<address>`) or an `ext::` URL is never used.
@@ -580,7 +686,7 @@ fn a_remote_helper_url_is_refused() {
             .args(["remote", "remove", "origin"])
             .output();
         git(&fx.repo, &["remote", "add", "origin", &url]);
-        assert!(push_target(&fx.git, &fx.repo).is_err(), "{url}");
+        assert!(push_target(&fx.git, &fx.repo, &fx.empty).is_err(), "{url}");
     }
     assert!(!marker.exists());
 }
@@ -598,12 +704,12 @@ fn only_a_listed_remote_with_a_plain_name_is_pushed_to() {
         &fx.repo,
         &["config", "branch.main.remote", &elsewhere.to_string_lossy()],
     );
-    assert!(push_target(&fx.git, &fx.repo).is_err());
+    assert!(push_target(&fx.git, &fx.repo, &fx.empty).is_err());
     // A glob in the name is refused too.
     git(&fx.repo, &["config", "branch.main.remote", "orig*"]);
-    assert!(push_target(&fx.git, &fx.repo).is_err());
+    assert!(push_target(&fx.git, &fx.repo, &fx.empty).is_err());
     git(&fx.repo, &["config", "branch.main.remote", "origin"]);
-    assert!(push_target(&fx.git, &fx.repo).is_ok());
+    assert!(push_target(&fx.git, &fx.repo, &fx.empty).is_ok());
 }
 
 #[test]
@@ -650,7 +756,7 @@ fn a_push_sends_no_tags_or_submodule_commits_with_it() {
     git(&fx.repo, &["config", "push.recurseSubmodules", "on-demand"]);
     git(&fx.repo, &["config", "push.followTags", "true"]);
 
-    let target = push_target(&fx.git, &fx.repo).unwrap();
+    let target = push_target(&fx.git, &fx.repo, &fx.empty).unwrap();
     assert_eq!(
         push(&fx.git, &fx.repo, &target, fx.off(), &fx.empty).unwrap(),
         Ran::Done(())
@@ -670,10 +776,16 @@ fn a_push_sends_no_tags_or_submodule_commits_with_it() {
 #[test]
 fn a_detached_head_or_no_remote_has_no_push_target() {
     let fx = Fx::new();
-    assert!(push_target(&fx.git, &fx.repo).is_err(), "no remote");
+    assert!(
+        push_target(&fx.git, &fx.repo, &fx.empty).is_err(),
+        "no remote"
+    );
     let fx = fx.with_remote();
     git(&fx.repo, &["checkout", "-q", "--detach"]);
-    assert!(push_target(&fx.git, &fx.repo).is_err(), "detached");
+    assert!(
+        push_target(&fx.git, &fx.repo, &fx.empty).is_err(),
+        "detached"
+    );
     assert!(current_branch(&fx.git, &fx.repo).is_err());
 }
 
@@ -1056,7 +1168,7 @@ fn a_push_url_rewritten_by_url_settings_is_refused() {
         &fx.repo,
         &["config", &format!("url.{real}.pushInsteadOf"), &decoy],
     );
-    assert!(push_target(&fx.git, &fx.repo).is_err());
+    assert!(push_target(&fx.git, &fx.repo, &fx.empty).is_err());
     assert!(repo_guard::guard(&fx.git, &fx.repo, None, None).is_err());
 
     // A rule that only rewrites the remote's own URL, to the place both commands then reach:
@@ -1071,7 +1183,7 @@ fn a_push_url_rewritten_by_url_settings_is_refused() {
             "nowhere:",
         ],
     );
-    let target = push_target(&fx.git, &fx.repo).unwrap();
+    let target = push_target(&fx.git, &fx.repo, &fx.empty).unwrap();
     assert_eq!(target.url, real);
 }
 
@@ -1098,7 +1210,7 @@ fn a_git_protocol_url_with_a_proxy_set_is_refused() {
         &fx.repo,
         &["config", "core.gitProxy", &script.to_string_lossy()],
     );
-    assert!(push_target(&fx.git, &fx.repo).is_err());
+    assert!(push_target(&fx.git, &fx.repo, &fx.empty).is_err());
     assert!(!marker.exists());
 }
 
@@ -1122,7 +1234,7 @@ fn no_hook_runs_around_a_push_unless_asked() {
         std::fs::write(&path, format!("#!/bin/sh\n{touch}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let target = push_target(&fx.git, &fx.repo).unwrap();
+    let target = push_target(&fx.git, &fx.repo, &fx.empty).unwrap();
     assert_eq!(
         push(&fx.git, &fx.repo, &target, fx.off(), &fx.empty).unwrap(),
         Ran::Done(())
@@ -1143,7 +1255,7 @@ fn no_hook_runs_around_a_push_unless_asked() {
     git(&fx.repo, &["add", "-A"]);
     git(&fx.repo, &["commit", "-q", "--no-verify", "-m", "b"]);
     assert!(!marker.exists());
-    let target = push_target(&fx.git, &fx.repo).unwrap();
+    let target = push_target(&fx.git, &fx.repo, &fx.empty).unwrap();
     assert_eq!(
         push(&fx.git, &fx.repo, &target, Hooks::Run, &fx.empty).unwrap(),
         Ran::Done(())
