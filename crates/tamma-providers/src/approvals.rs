@@ -2022,6 +2022,7 @@ fn git_programs(cwd: &Path) -> GitPrograms {
         &[
             "config",
             "--includes",
+            "--show-scope",
             "--null",
             "--get-regexp",
             r"^(diff|filter)\.|^core\.fsmonitor$",
@@ -2035,13 +2036,21 @@ fn git_programs(cwd: &Path) -> GitPrograms {
         return found;
     }
     let mut filters = Vec::new();
-    // Each entry is `key\nvalue\0` (or `key\0` with no value): a name can't hide behind a
-    // blank. Git gives the section and the name in lower case, a driver's name as written.
-    for entry in stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
-        let Ok(entry) = std::str::from_utf8(entry) else {
+    // Each entry is `scope\0key\nvalue\0` (or `scope\0key\0` with no value): a name can't
+    // hide behind a blank. Git gives the section and the name in lower case, a driver's name
+    // as written.
+    let mut fields = stdout.split(|b| *b == 0);
+    while let Some(scope) = fields.next() {
+        if scope.is_empty() {
+            continue;
+        }
+        let Some(Ok(entry)) = fields.next().map(std::str::from_utf8) else {
             return unknown;
         };
         let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+        if cfg!(windows) && git_for_windows_default(scope, key, value) {
+            continue;
+        }
         if key.starts_with("diff.") {
             found.diff |=
                 key == "diff.external" || key.ends_with(".command") || key.ends_with(".textconv");
@@ -2070,6 +2079,15 @@ fn git_programs(cwd: &Path) -> GitPrograms {
         found.other = true;
     }
     found
+}
+
+/// Git for Windows' own system setting `diff.astextplain.textconv = astextplain`: the
+/// installer writes it, with attributes that use it for Office and PDF files. It runs Git's
+/// own text conversion script, like the `git-lfs` filters above, so it does not count as a
+/// program the repository's config names. The same key from any other scope, or with any
+/// other value, still counts. Checked only on Windows.
+fn git_for_windows_default(scope: &[u8], key: &str, value: &str) -> bool {
+    scope == b"system" && key == "diff.astextplain.textconv" && value.trim() == "astextplain"
 }
 
 /// Whether the repository's own config (local and worktree files, and what they include)
@@ -4322,8 +4340,8 @@ mod review_pr320_round4 {
         for dial in [1, 75] {
             repo.asks(dial, &secrets);
         }
-        let ev = repo.evidence.join("checks.txt");
-        let ev = ev.to_string_lossy();
+        // Quoted: an unquoted Windows path is never a read in scope (#315).
+        let ev = format!("'{}'", repo.evidence.join("checks.txt").to_string_lossy());
         // `find` prints names and opens no file: the matcher decides it (`fs.read`), as it does
         // `ls -a`, with no lowering by #315's check.
         repo.runs(1, &["find . -type f", "ls -a"]);

@@ -112,7 +112,9 @@ fn run_for(cmds: &[String]) -> Run {
     };
     for c in cmds {
         for tok in c.split(sep).map(|t| t.trim_end_matches(':')) {
+            // Windows drops a trailing dot from a name, so git could not add the file.
             let named = !tok.is_empty()
+                && !(cfg!(windows) && tok.ends_with('.'))
                 && !tok.starts_with(['/', '-', '.', '~', '$', '*'])
                 && !tok.contains("..")
                 && !tok.contains(['*', '$'])

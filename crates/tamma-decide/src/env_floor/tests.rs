@@ -294,9 +294,15 @@ fn exact_forms_reach_the_named_target() {
         hits("mongosh mongodb://m.prod/app --eval 'db.users.find({a: 1})'"),
         one(A::DbRead, Db, Some("m.prod"))
     );
+    // The target is named by its full path, in the OS's own spelling.
+    let db = if cfg!(windows) {
+        r"\srv\data\app.db"
+    } else {
+        "/srv/data/app.db"
+    };
     assert_eq!(
         hits("sqlite3 /srv/data/app.db 'select 1'"),
-        one(A::DbRead, Db, Some("/srv/data/app.db"))
+        one(A::DbRead, Db, Some(db))
     );
     assert_eq!(hits("ls -la && git status"), vec![]);
 }
