@@ -1850,7 +1850,7 @@ impl Workflows {
             };
             let req_template = req.clone();
             let retry = (!answered.is_empty()).then(|| req.clone());
-            let is_retryable_review_err = |e: &WorkflowError| -> bool {
+            let is_empty_output_review_err = |e: &WorkflowError| -> bool {
                 let code = e.stable_code();
                 if matches!(
                     code,
@@ -1858,19 +1858,17 @@ impl Workflows {
                         crate::ports::WAITING_FOR_LIMITS
                             | crate::ports::DAEMON_STOPPING
                             | "FAULT.INJECTED"
+                            | "PROVIDER.OUTCOME_UNCERTAIN"
                     )
                 ) {
                     return false;
                 }
-                if e.message.to_ascii_lowercase().contains("empty output") {
-                    return true;
-                }
-                let retryable_flag = e
+                let outcome_unknown = e
                     .data
                     .as_ref()
-                    .and_then(|d| d["retryable"].as_bool())
+                    .and_then(|d| d["outcome_unknown"].as_bool())
                     .unwrap_or(false);
-                retryable_flag || matches!(code, Some("unavailable" | "rate_limited"))
+                !outcome_unknown && e.message.to_ascii_lowercase().contains("empty output")
             };
             let mut out = match self.call_agent(
                 &op_id,
@@ -1881,7 +1879,7 @@ impl Workflows {
                 Some((&turn_set, &turn_available)),
             ) {
                 Ok(o) => o,
-                Err(e) if is_retryable_review_err(&e) => json!({}),
+                Err(e) if is_empty_output_review_err(&e) => json!({}),
                 Err(e) => return Err(e),
             };
             let valid_body = |out: &Value| -> Option<Value> {
@@ -1929,7 +1927,7 @@ impl Workflows {
                     Some((&turn_set, &turn_available)),
                 ) {
                     Ok(o) => o,
-                    Err(e) if is_retryable_review_err(&e) => json!({}),
+                    Err(e) if is_empty_output_review_err(&e) => json!({}),
                     Err(e) => return Err(e),
                 };
                 if let Some(b) = valid_body(&repaired) {

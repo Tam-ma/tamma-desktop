@@ -6169,6 +6169,7 @@ impl ProviderHub {
                         now,
                         &mut budget_excluded,
                         empty_no_work,
+                        tool_activity,
                     )?;
                     attempts.push(json!({"instance_id": dispatch.selection.instance_id, "outcome": "failed", "error": err}));
                     if !rotate {
@@ -6655,6 +6656,7 @@ impl ProviderHub {
         now: i64,
         budget_excluded: &mut BTreeSet<String>,
         force_rotate: bool,
+        tool_activity: bool,
     ) -> Result<bool, HubError> {
         let inst = inner
             .state
@@ -6797,6 +6799,8 @@ impl ProviderHub {
                 | ErrorKind::Unknown => false,
             }
         };
+        // Never replay/rotate a turn onto another account after tool activity ran.
+        let rotate = rotate && !tool_activity;
         let mut events = vec![ProviderEvent::new(
             ev::TURN_FAILED,
             json!({

@@ -705,7 +705,10 @@ impl Workflows {
                             Err(e) => return Err(e),
                         },
                     };
-                    stage_failed = receipt.status == super::ReceiptStatus::Failed;
+                    stage_failed = matches!(
+                        receipt.status,
+                        super::ReceiptStatus::Failed | super::ReceiptStatus::NeedsRevision
+                    );
                     backend.next_step(&token, row.step_seq, &row.stage, &receipt, now_ms)
                 }
                 phase::RESPOND => {

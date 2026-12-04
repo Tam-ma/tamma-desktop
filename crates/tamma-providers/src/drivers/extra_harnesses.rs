@@ -1656,7 +1656,14 @@ impl ProviderDriver for ExtraHarnessDriver {
         req: &TurnRequest,
     ) -> Result<TurnOutcome, ProviderError> {
         let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
-        self.run_turn_streaming(ctx, req, &exec)
+        let mut result = self.run_turn_streaming(ctx, req, &exec);
+        let saw_tools = exec.saw_tool_activity();
+        match &mut result {
+            Ok(o) => o.tool_activity |= saw_tools,
+            Err(e) if saw_tools => e.outcome_uncertain = true,
+            Err(_) => {}
+        }
+        result
     }
 
     fn run_turn_streaming(
@@ -1692,6 +1699,11 @@ impl ProviderDriver for ExtraHarnessDriver {
             drop(prepared.mcp_file);
             r
         })();
+        let mut result = result;
+        let saw_tools = exec.saw_tool_activity();
+        if let Ok(o) = &mut result {
+            o.tool_activity |= saw_tools;
+        }
         match &result {
             Ok(o) => exec.sink.on_event(TurnEvent::TurnCompleted(o.clone())),
             Err(e) => exec.sink.on_event(TurnEvent::TurnFailed(e.clone())),

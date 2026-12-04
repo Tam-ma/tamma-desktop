@@ -486,6 +486,7 @@ impl ProviderDriver for ScriptedDriver {
         ctx: &DriverContext,
         req: &TurnRequest,
     ) -> Result<TurnOutcome, ProviderError> {
+        self.account.during_call.run();
         let mut s = self.account.lock();
         s.requests.push(req.clone());
         check_restrictions(&s.capabilities, req)?;
@@ -687,7 +688,7 @@ impl ScriptedDriver {
             usage_reported: None,
             usage_from_session_log: false,
             single_request: false,
-            tool_activity: false,
+            tool_activity: exec.saw_tool_activity(),
         };
         sink.on_event(TurnEvent::TurnCompleted(outcome.clone()));
         Ok(outcome)

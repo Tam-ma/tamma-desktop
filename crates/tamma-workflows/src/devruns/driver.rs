@@ -2003,8 +2003,9 @@ impl Workflows {
         advance.decision = closed_decision(advance.decision);
         let now_ms = self.now_ms();
         let now = self.now();
-        let (after, is_done) = self.tx(|tx| {
+        let (after, is_done, retry_delay_ms) = self.tx(|tx| {
             let mut row = store::load(tx, run_id)?;
+            let from_start = row.phase == phase::START;
             let kind = kind_of(&row);
             if row.status != status::ACTIVE {
                 if row.status != status::CANCELLED || advance.decision.is_terminal() || row.engine == "local" {
@@ -2012,16 +2013,17 @@ impl Workflows {
                         row.bookmark_token = None;
                         store::save(tx, &row)?;
                     }
-                    return Ok((After::Nothing, false));
+                    return Ok((After::Nothing, false, None));
                 }
                 if row.bookmark_token.as_deref() == Some(advance.token.as_str()) {
-                    return Ok((After::Nothing, false));
+                    return Ok((After::Nothing, false, None));
                 }
                 row.bookmark_token = Some(advance.token.clone());
                 store::save(tx, &row)?;
                 return Ok((
                     After::CancelRemote(row.run_id.clone(), kind, row.engine.clone(), advance.token.clone()),
                     false,
+                    None,
                 ));
             }
             let mut data = store::data(tx, run_id)?;
@@ -2044,9 +2046,16 @@ impl Workflows {
                 parent: row.parent_run_id.clone(),
             };
             let mut after = After::Nothing;
+            let mut retry_delay_ms: Option<u64> = None;
             match advance.decision {
                 DevDecision::Execute { stage_id, step_seq, brief, round } => {
-                    data.facts.consecutive_unknown_instance = 0;
+                    // Only clear the consecutive `unknown_instance` streak after a post-start
+                    // `next_step`/`respond` actually succeeds against the remote instance; a
+                    // replacement `START -> Execute` that immediately 404s on its first step
+                    // must keep accumulating backoff.
+                    if !from_start {
+                        data.facts.consecutive_unknown_instance = 0;
+                    }
                     data.facts.retry_after_ms = None;
                     let moved = stage_id != row.stage || step_seq != row.step_seq;
                     if row.engine == "local" {
@@ -2072,7 +2081,9 @@ impl Workflows {
                     }
                 }
                 DevDecision::Await(mut w) => {
-                    data.facts.consecutive_unknown_instance = 0;
+                    if !from_start {
+                        data.facts.consecutive_unknown_instance = 0;
+                    }
                     data.facts.retry_after_ms = None;
                     let fresh = row.wait.as_ref().map(|x| x.wait_id.as_str()) != Some(w.wait_id.as_str());
                     for q in &mut w.questions {
@@ -2180,6 +2191,7 @@ impl Workflows {
                             let shift = (data.facts.consecutive_unknown_instance - 2).min(8);
                             let backoff_ms = (1_000_i64 << shift).min(300_000);
                             data.facts.retry_after_ms = Some(now_ms.saturating_add(backoff_ms));
+                            retry_delay_ms = u64::try_from(backoff_ms).ok();
                             row.last_error = Some(
                                 "Remote run expired repeatedly; waiting before restarting."
                                     .into(),
@@ -2212,12 +2224,15 @@ impl Workflows {
             }
             store::save(tx, &row)?;
             store::save_facts(tx, run_id, &data.facts)?;
-            Ok((after, row.phase == phase::DONE))
+            Ok((after, row.phase == phase::DONE, retry_delay_ms))
         })?;
         if is_done {
             self.remove_run_temp_dir(run_id);
         }
         self.devrun_after(after);
+        if let Some(delay_ms) = retry_delay_ms {
+            self.kick_after(run_id, delay_ms);
+        }
         Ok(())
     }
 

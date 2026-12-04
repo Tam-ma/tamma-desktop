@@ -1782,8 +1782,20 @@ impl Workflows {
                 if claimed {
                     let _ = self.tx(|tx| {
                         tx.execute(
-                            "UPDATE orc_messages SET state='recorded'
-                             WHERE message_id=?1 AND project_id=?2 AND kind='start.proposal' AND state='approving'",
+                            "UPDATE orc_messages
+                             SET state = CASE
+                                 WHEN EXISTS (
+                                     SELECT 1 FROM orc_messages newer
+                                     WHERE newer.project_id = orc_messages.project_id
+                                       AND newer.kind = 'start.proposal'
+                                       AND newer.seq > orc_messages.seq
+                                 ) THEN 'superseded'
+                                 ELSE 'recorded'
+                             END
+                             WHERE message_id = ?1
+                               AND project_id = ?2
+                               AND kind = 'start.proposal'
+                               AND state = 'approving'",
                             [id, project],
                         )?;
                         Ok(())

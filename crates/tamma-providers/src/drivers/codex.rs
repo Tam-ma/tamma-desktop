@@ -774,7 +774,7 @@ pub(crate) fn finish_turn(
     exec: &TurnExecutionContext,
     mut result: Result<TurnOutcome, ProviderError>,
 ) -> Result<TurnOutcome, ProviderError> {
-    let saw_tools = exec.take_tool_activity();
+    let saw_tools = exec.saw_tool_activity();
     if let Ok(o) = &mut result {
         o.tool_activity |= saw_tools;
     }
@@ -2161,7 +2161,14 @@ impl ProviderDriver for CodexDriver {
         req: &TurnRequest,
     ) -> Result<TurnOutcome, ProviderError> {
         let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
-        self.run_turn_streaming(ctx, req, &exec)
+        let mut result = self.run_turn_streaming(ctx, req, &exec);
+        let saw_tools = exec.saw_tool_activity();
+        match &mut result {
+            Ok(o) => o.tool_activity |= saw_tools,
+            Err(e) if saw_tools => e.outcome_uncertain = true,
+            Err(_) => {}
+        }
+        result
     }
 
     fn run_turn_streaming(

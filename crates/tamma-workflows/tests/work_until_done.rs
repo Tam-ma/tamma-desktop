@@ -1674,6 +1674,11 @@ fn cloud_persistent_expired_backs_off_instead_of_hot_spinning() {
         ])),
         continuations_seen: Mutex::new(Vec::new()),
     });
+    let delayed: Arc<Mutex<Vec<(String, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let delayed_log = delayed.clone();
+    wf.set_delayed_kicker(Arc::new(move |wf_id, delay_ms| {
+        delayed_log.lock().unwrap().push((wf_id, delay_ms));
+    }));
     wf.set_cloud_planner(planner.clone());
     wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
@@ -1698,15 +1703,169 @@ fn cloud_persistent_expired_backs_off_instead_of_hot_spinning() {
         started["outputs"]["issue-to-pr"]["retry_after_ms"].is_i64(),
         "backoff deadline must be persisted: {started}"
     );
+    assert!(
+        !delayed.lock().unwrap().is_empty(),
+        "entering cloud_backoff must schedule a delayed wake"
+    );
 
-    // Driving again BEFORE the backoff deadline must NOT call cloud.start again.
+    // Before the deadline, neither `backoff_tick` nor `drive` calls `cloud.start` again.
+    assert!(wf.backoff_tick().unwrap().is_empty());
     wf.drive(id).unwrap();
     assert_eq!(planner.starts.load(Ordering::SeqCst), 2);
 
-    // Advancing the clock past `retry_after_ms` allows the next continuation attempt.
+    // Advancing the clock past `retry_after_ms` lets `backoff_tick` resume it cleanly.
     h.clock.advance(5_000);
+    let resumed = wf.backoff_tick().unwrap();
+    assert_eq!(resumed, vec![id.to_owned()]);
     wf.drive(id).unwrap();
     assert_eq!(planner.starts.load(Ordering::SeqCst), 3);
+}
+
+#[derive(Debug)]
+struct PersistentUnknownInstanceDevBackend {
+    start_calls: AtomicUsize,
+}
+
+impl DevBackend for PersistentUnknownInstanceDevBackend {
+    fn kind(&self) -> Kind {
+        Kind::Coding
+    }
+
+    fn workflow_id(&self) -> &'static str {
+        "desktop-coding"
+    }
+
+    fn engine(&self) -> &'static str {
+        "brain"
+    }
+
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn start(
+        &self,
+        _run_id: &str,
+        _ctx: &tamma_workflows::requirements::RunContext,
+        _spec: &tamma_workflows::devruns::StartSpec,
+        _now_ms: i64,
+    ) -> Result<DevAdvance> {
+        let n = self.start_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(DevAdvance {
+            token: format!("tok-start-{n}"),
+            remote_run_id: Some(format!("srv-loop-{n}")),
+            stale: false,
+            decision: DevDecision::Execute {
+                stage_id: coding::DESIGN.into(),
+                step_seq: 1,
+                brief: String::new(),
+                round: 0,
+            },
+        })
+    }
+
+    fn next_step(
+        &self,
+        _token: &str,
+        _step_seq: u32,
+        _stage_id: &str,
+        _receipt: &tamma_workflows::devruns::StepReceipt,
+        _now_ms: i64,
+    ) -> Result<DevAdvance> {
+        Ok(DevAdvance {
+            token: String::new(),
+            remote_run_id: None,
+            stale: false,
+            decision: DevDecision::Halt {
+                code: "unknown_instance".into(),
+                message: "remote instance expired".into(),
+            },
+        })
+    }
+
+    fn respond(
+        &self,
+        _token: &str,
+        _wait_id: &str,
+        _choice: &str,
+        _answer: Option<&str>,
+        _now_ms: i64,
+    ) -> Result<DevAdvance> {
+        unreachable!("respond not called in persistent unknown_instance test")
+    }
+
+    fn cancel(&self, _token: &str) -> Result<DevAdvance> {
+        Ok(DevAdvance {
+            token: "tok-cancel".into(),
+            remote_run_id: None,
+            stale: false,
+            decision: DevDecision::Halt {
+                code: "cancelled".into(),
+                message: "cancelled".into(),
+            },
+        })
+    }
+}
+
+#[test]
+fn devrun_repeated_unknown_instance_after_start_accumulates_backoff() {
+    let (mut h, repo) = Harness::new().with_git();
+    h.dev_agent = Some(ScriptedDevAgent::new());
+    h.test_runner = Some(SeqRunner::new());
+    let backend = Arc::new(PersistentUnknownInstanceDevBackend {
+        start_calls: AtomicUsize::new(0),
+    });
+    let wf = h.open();
+    let delayed: Arc<Mutex<Vec<(String, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let delayed_log = delayed.clone();
+    wf.set_delayed_kicker(Arc::new(move |id, delay_ms| {
+        delayed_log.lock().unwrap().push((id, delay_ms));
+    }));
+    wf.set_dev_brain(backend.clone());
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+
+    let run_id = wf
+        .devrun_start(&DevStart {
+            kind: Kind::Coding,
+            project_id: "proj".into(),
+            thread_id: Some("orc:proj".into()),
+            work_workflow_id: "wf-wud-loop".into(),
+            work_stage: "implement".into(),
+            parent_run_id: None,
+            request: "Ensure repeated unknown_instance backs off even after START->Execute.".into(),
+            labels: Vec::new(),
+            worktree: repo,
+            origin: "chat".into(),
+            request_id: Some("wud-loop-1".into()),
+            test_command: Some(vec!["cargo".into(), "test".into()]),
+            lint_command: None,
+            base_oid: None,
+        })
+        .unwrap();
+
+    // Start 1 -> Execute -> next_step(unknown_instance #1) -> Start 2 -> Execute ->
+    // next_step(unknown_instance #2) -> enters backoff (must NOT spin into Start 3).
+    wf.devrun_drive(&run_id).unwrap();
+    assert_eq!(backend.start_calls.load(Ordering::SeqCst), 2);
+    assert!(
+        delayed
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(id, d)| id == &run_id && *d >= 1_000),
+        "repeated unknown_instance must schedule delayed backoff wake: {:?}",
+        delayed.lock().unwrap()
+    );
+
+    // Driving before backoff expires is a no-op.
+    wf.devrun_drive(&run_id).unwrap();
+    assert_eq!(backend.start_calls.load(Ordering::SeqCst), 2);
+
+    // Advancing clock past backoff lets the next attempt run.
+    h.clock.advance(5_000);
+    wf.devrun_drive(&run_id).unwrap();
+    assert_eq!(backend.start_calls.load(Ordering::SeqCst), 3);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1772,5 +1931,59 @@ fn review_empty_output_provider_error_retries_via_repair_loop() {
     assert_eq!(
         review_calls, 1,
         "repaired review succeeded after initial empty-output error"
+    );
+}
+
+#[derive(Debug)]
+struct UncertainOutcomeAgent {
+    calls: AtomicUsize,
+}
+
+impl Agent for UncertainOutcomeAgent {
+    fn run(&self, _req: &AgentRequest) -> std::result::Result<AgentOutput, PortError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut err = PortError::retryable("provider timed out after tool call");
+        err.outcome_unknown = true;
+        err.reason = Some("PROVIDER.OUTCOME_UNCERTAIN".into());
+        Err(err)
+    }
+}
+
+#[test]
+fn outcome_unknown_error_is_never_replayed_by_drive() {
+    let (h, repo) = Harness::new().with_git();
+    let agent = Arc::new(UncertainOutcomeAgent {
+        calls: AtomicUsize::new(0),
+    });
+    let mut cfg = h.config();
+    cfg.ports.agent = agent.clone();
+    let events = h.events.clone();
+    let wf = common::open_after_tutorial(
+        cfg,
+        Arc::new(move |e| {
+            events.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "issue_id": "WUD-20",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(started["status"], "failed", "{started}");
+    assert_eq!(
+        agent.calls.load(Ordering::SeqCst),
+        1,
+        "an outcome_unknown failure must never be replayed blindly"
     );
 }

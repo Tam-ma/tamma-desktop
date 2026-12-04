@@ -537,3 +537,69 @@ fn empty_output_never_replays_unrestricted_tool_using_turn() {
         "unrestricted tool-capable turn must NEVER be replayed on another account"
     );
 }
+
+#[test]
+fn error_after_tool_activity_never_rotates_to_fallback_account() {
+    use std::sync::Arc;
+    use tamma_providers::driver::{
+        CollectingSink, ErrorKind, ProviderError, TurnEvent, TurnExecutionContext,
+    };
+
+    let rig = Rig::new();
+    rig.hub
+        .register(spec(json!({
+            "instance_id": "codex-b",
+            "driver": "codex",
+            "models": ["m"],
+        })))
+        .unwrap();
+    rig.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "coding-multi-err",
+            "scope": {"role": "coder"},
+            "entries": [
+                {"instance_id": "a", "model": "m"},
+                {"instance_id": "codex-b", "model": "m"}
+            ],
+        }})))
+        .unwrap();
+
+    // Simulate a streaming turn where a tool call ran on account `a` before an error occurred.
+    let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
+    let sink = exec.sink.clone();
+    rig.factory.account("a").during_next_call(move || {
+        sink.on_event(TurnEvent::ToolCallStarted {
+            call_id: "tool-1".into(),
+            name: "bash".into(),
+            input: json!({"cmd": "echo hi"}),
+        });
+    });
+    rig.factory.account("a").fail_next_turn(ProviderError::new(
+        ErrorKind::QuotaExhausted,
+        "hit usage limit mid-turn after tool call",
+    ));
+
+    let r = rig
+        .hub
+        .run_turn_streaming(
+            spec(json!({
+                "role": "coder",
+                "workflow_id": "wf-no-error-rotate-after-tool",
+                "input": "Edit the file.",
+            })),
+            &exec,
+        )
+        .unwrap();
+    assert_eq!(r["status"], "failed", "{r}");
+    assert_eq!(rig.turns("a"), 1);
+    assert_eq!(
+        rig.turns("b"),
+        0,
+        "failed turn after tool activity must NEVER rotate onto fallback account"
+    );
+    assert_eq!(
+        rig.turns("codex-b"),
+        0,
+        "failed turn after tool activity must NEVER rotate onto fallback account"
+    );
+}

@@ -1462,6 +1462,12 @@ impl TurnExecutionContext {
         self.tool_activity.store(false, Ordering::Relaxed);
     }
 
+    /// Returns whether any tool call event has streamed during the current attempt without
+    /// clearing the flag.
+    pub fn saw_tool_activity(&self) -> bool {
+        self.tool_activity.load(Ordering::Relaxed)
+    }
+
     /// Returns and resets whether any tool call event streamed during the last attempt.
     pub fn take_tool_activity(&self) -> bool {
         self.tool_activity.swap(false, Ordering::Relaxed)

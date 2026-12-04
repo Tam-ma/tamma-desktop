@@ -928,6 +928,36 @@ impl Drop for DriveClaim<'_> {
 /// Upper bound a synchronous caller waits for another thread's drive of the same workflow.
 const DRIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// Maximum number of full fix verification payloads retained in `state["fixes"]`.
+const MAX_FIX_HISTORY: usize = 10;
+
+/// Records a fix attempt in `state["fixes"]` (bounded to the latest `MAX_FIX_HISTORY` entries)
+/// while keeping a compact deduped `(provider_instance_id, model)` list in `state["fix_authors"]`
+/// so reviewer independence never forgets earlier authors across review or test fix waves.
+fn record_fix_entry(state: &mut Value, fix: &Value, entry: Value) {
+    if let Some(pid) = fix["provider_instance_id"].as_str() {
+        let model = fix["model"].as_str().unwrap_or_default();
+        let mut fix_authors = state["fix_authors"].as_array().cloned().unwrap_or_default();
+        let seen = fix_authors.iter().any(|existing| {
+            existing["provider_instance_id"]
+                .as_str()
+                .is_some_and(|p| p.eq_ignore_ascii_case(pid))
+                && existing["model"].as_str().unwrap_or_default() == model
+        });
+        if !seen {
+            fix_authors.push(json!({"provider_instance_id": pid, "model": model}));
+            state["fix_authors"] = json!(fix_authors);
+        }
+    }
+    let mut fixes = state["fixes"].as_array().cloned().unwrap_or_default();
+    fixes.push(entry);
+    if fixes.len() > MAX_FIX_HISTORY {
+        let drop_n = fixes.len() - MAX_FIX_HISTORY;
+        fixes.drain(..drop_n);
+    }
+    state["fixes"] = json!(fixes);
+}
+
 /// What the earlier fix attempts of an implement stage tried and whether their checks passed.
 pub(crate) fn fix_history(state: &Value) -> Option<String> {
     let lines: Vec<String> = state["fixes"]
@@ -2156,7 +2186,6 @@ impl Workflows {
                 .read(|c| load_workflow(c, workflow_id))
                 .map(|w| w.status);
         };
-        let mut transient_retries = 0u32;
         loop {
             let wf = self.read(|c| load_workflow(c, workflow_id))?;
             if !matches!(wf.status.as_str(), "running" | "waiting" | "escalated") {
@@ -2168,7 +2197,6 @@ impl Workflows {
                         && !claim.finish(true) => {}
                 Ok(Some(status)) => return Ok(status),
                 Ok(None) => {
-                    transient_retries = 0;
                     self.cfg.faults.hit("workflow.stage.after_commit")?;
                 }
                 Err(e) if e.stable_code() == Some("FAULT.INJECTED") => return Err(e),
@@ -2192,20 +2220,6 @@ impl Workflows {
                         Some("waiting") if !claim.finish(true) => continue,
                         Some("waiting") => return Ok("waiting".into()),
                         _ => {}
-                    }
-                    let is_transient = e
-                        .data
-                        .as_ref()
-                        .and_then(|d| d["retryable"].as_bool())
-                        .unwrap_or(false)
-                        || matches!(e.stable_code(), Some("unavailable" | "rate_limited"))
-                        || e.message.to_ascii_lowercase().contains("empty output");
-                    if is_transient && transient_retries < 2 {
-                        transient_retries += 1;
-                        std::thread::sleep(std::time::Duration::from_millis(
-                            100 * u64::from(transient_retries),
-                        ));
-                        continue;
                     }
                     self.fail_workflow(&wf, &e)?;
                     return self.read(|c| Ok(load_workflow(c, workflow_id)?.status));
@@ -2688,6 +2702,136 @@ impl Workflows {
                 self.kick(&id);
                 resumed.push(id);
             }
+        }
+        Ok(resumed)
+    }
+
+    /// Releases a single workflow parked in `cloud_backoff` once `retry_after_ms` has elapsed
+    /// and kicks it in the background. Returns `true` if resumed.
+    pub fn resume_cloud_backoff(&self, workflow_id: &str) -> Result<bool> {
+        let now_ms = self.now_ms();
+        let now = self.now();
+        let resumed = self.tx(|tx| {
+            let Some((generation, escalation)): Option<(i64, Option<String>)> = tx
+                .query_row(
+                    "SELECT generation, escalation FROM workflows
+                     WHERE workflow_id = ?1 AND status = 'waiting'
+                       AND json_extract(escalation, '$.cloud_backoff') IS NOT NULL",
+                    [workflow_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+            else {
+                return Ok(false);
+            };
+            let backoff = escalation
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .map(|v| v["cloud_backoff"].clone())
+                .unwrap_or(Value::Null);
+            if backoff["generation"].as_i64() != Some(generation) {
+                return Ok(false);
+            }
+            let retry_after_ms = backoff["retry_after_ms"].as_i64().unwrap_or(0);
+            if now_ms < retry_after_ms {
+                return Ok(false);
+            }
+            let changed = tx.execute(
+                "UPDATE workflows SET status = 'running', escalation = NULL, updated_at = ?3
+                 WHERE workflow_id = ?1 AND status = 'waiting' AND generation = ?2",
+                params![workflow_id, generation, now],
+            )?;
+            if changed == 1 {
+                emit_resumed_event(tx, &load_workflow(tx, workflow_id)?, "cloud_backoff")?;
+            }
+            Ok(changed == 1)
+        })?;
+        if resumed {
+            self.kick(workflow_id);
+        }
+        Ok(resumed)
+    }
+
+    /// Wakes a single workflow in `cloud_backoff` or an active devrun in `unknown_instance`
+    /// backoff once its `retry_after_ms` deadline has elapsed.
+    pub fn resume_backoff(&self, id: &str) -> Result<bool> {
+        if self.resume_cloud_backoff(id)? {
+            return Ok(true);
+        }
+        let now_ms = self.now_ms();
+        let devrun_due = self.read(|c| {
+            let active_start: Option<String> = c
+                .query_row(
+                    "SELECT run_id FROM dev_runs
+                     WHERE run_id = ?1 AND status = 'active' AND phase = 'start'",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(run_id) = active_start else {
+                return Ok(false);
+            };
+            let data = crate::devruns::store::data(c, &run_id)?;
+            Ok(data
+                .facts
+                .retry_after_ms
+                .is_some_and(|until| now_ms >= until))
+        })?;
+        if devrun_due {
+            self.kick_devrun(id);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Sweeps workflows waiting in `cloud_backoff` and active devruns waiting in
+    /// `unknown_instance` backoff whose `retry_after_ms` deadline has elapsed, resuming them
+    /// automatically. Returns the resumed workflow/devrun ids.
+    pub fn backoff_tick(&self) -> Result<Vec<String>> {
+        let now_ms = self.now_ms();
+        let wf_ids: Vec<String> = self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT workflow_id FROM workflows
+                 WHERE status = 'waiting' AND json_extract(escalation, '$.cloud_backoff') IS NOT NULL
+                 ORDER BY workflow_id",
+            )?;
+            let rows: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })?;
+        let mut resumed = Vec::new();
+        for id in wf_ids {
+            if self.resume_cloud_backoff(&id)? {
+                resumed.push(id);
+            }
+        }
+        let devrun_ids: Vec<String> = self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT run_id FROM dev_runs
+                 WHERE status = 'active' AND phase = 'start'
+                 ORDER BY run_id",
+            )?;
+            let rows: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut due = Vec::new();
+            for run_id in rows {
+                if let Ok(data) = crate::devruns::store::data(c, &run_id) {
+                    if data
+                        .facts
+                        .retry_after_ms
+                        .is_some_and(|until| now_ms >= until)
+                    {
+                        due.push(run_id);
+                    }
+                }
+            }
+            Ok(due)
+        })?;
+        for run_id in devrun_ids {
+            self.kick_devrun(&run_id);
+            resumed.push(run_id);
         }
         Ok(resumed)
     }
@@ -3655,13 +3799,41 @@ impl Workflows {
             }
             Step::Waiting { bookmark_id, kind } => {
                 let live = (kind == "devrun").then(|| self.coding_live(&wf.workflow_id));
-                self.tx(|tx| {
-                    let changed = tx.execute(
-                        "UPDATE workflows SET status = 'waiting', updated_at = ?2 WHERE workflow_id = ?1 AND status = 'running'",
-                        params![wf.workflow_id, now],
-                    )?;
+                let cloud_retry_after: Option<i64> = self.tx(|tx| {
+                    let retry_after_ms = if kind == "cloud_backoff" {
+                        load_workflow(tx, &wf.workflow_id)?
+                            .outputs
+                            .get(stage.id())
+                            .and_then(|v| v["retry_after_ms"].as_i64())
+                    } else {
+                        None
+                    };
+                    let changed = if let Some(until) = retry_after_ms {
+                        let esc = serde_json::to_string(&json!({
+                            "cloud_backoff": {
+                                "stage_id": stage.id(),
+                                "retry_after_ms": until,
+                                "generation": wf.generation,
+                            }
+                        }))?;
+                        let was_running = load_workflow(tx, &wf.workflow_id)?.status == "running";
+                        tx.execute(
+                            "UPDATE workflows SET status = 'waiting', escalation = ?2, updated_at = ?3
+                             WHERE workflow_id = ?1 AND status IN ('running', 'waiting')",
+                            params![wf.workflow_id, esc, now],
+                        )?;
+                        usize::from(was_running)
+                    } else {
+                        tx.execute(
+                            "UPDATE workflows SET status = 'waiting', updated_at = ?2 WHERE workflow_id = ?1 AND status = 'running'",
+                            params![wf.workflow_id, now],
+                        )?
+                    };
                     if changed == 1 {
                         let mut payload = json!({"stage_id": stage.id(), "bookmark_id": bookmark_id, "gate": kind});
+                        if let Some(until) = retry_after_ms {
+                            payload["retry_after_ms"] = json!(until);
+                        }
                         if let Some(live) = &live {
                             // Waiting on its own coding run is not waiting on the person: say
                             // which (the run's own waits and approvals have their own events).
@@ -3674,8 +3846,13 @@ impl Workflows {
                         wf_event(tx, "WORKFLOW.RUN.WAITING", wf, "waiting", payload)?;
                         sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", "waiting", None)?;
                     }
-                    Ok(())
+                    Ok(retry_after_ms)
                 })?;
+                if let Some(until) = cloud_retry_after {
+                    let delay_ms =
+                        u64::try_from(until.saturating_sub(self.now_ms()).max(0)).unwrap_or(0);
+                    self.kick_after(&wf.workflow_id, delay_ms);
+                }
                 Ok(Some("waiting".into()))
             }
             Step::CloudEscalated { run_id } => {
@@ -4951,6 +5128,18 @@ impl Workflows {
                     kind: "cloud_backoff".into(),
                 });
             }
+            if wf.status == "waiting" {
+                let now = self.now();
+                let _ = self.tx(|tx| {
+                    tx.execute(
+                        "UPDATE workflows SET status = 'running', escalation = NULL, updated_at = ?3
+                         WHERE workflow_id = ?1 AND status = 'waiting' AND generation = ?2
+                           AND json_extract(escalation, '$.cloud_backoff') IS NOT NULL",
+                        params![wf.workflow_id, wf.generation, now],
+                    )?;
+                    Ok(())
+                });
+            }
         }
         let mut restarts_this_drive = 0u32;
         loop {
@@ -6177,9 +6366,15 @@ impl Workflows {
                 state["passed"] = fix["passed"].clone();
                 state["last_failure"] = fix["output_tail"].clone();
                 state["last_failure_check"] = fix["failed_check"].clone();
-                let mut fixes = state["fixes"].as_array().cloned().unwrap_or_default();
-                fixes.push(json!({"review_id":state["pending_review_id"],"addressedComments":addressed,"passed":fix["passed"],"provider_instance_id":fix["provider_instance_id"], "model":fix["model"], "verification":fix}));
-                state["fixes"] = json!(fixes);
+                let review_fix_entry = json!({
+                    "review_id": state["pending_review_id"],
+                    "addressedComments": addressed,
+                    "passed": fix["passed"],
+                    "provider_instance_id": fix["provider_instance_id"],
+                    "model": fix["model"],
+                    "verification": fix,
+                });
+                record_fix_entry(&mut state, &fix, review_fix_entry);
                 self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
             }
             // 4. Diagnose → fix → verify loop across waves until passing or cancelled.
@@ -6256,33 +6451,11 @@ impl Workflows {
                 state["last_failure"] = fix["output_tail"].clone();
                 state["last_failure_check"] = fix["failed_check"].clone();
                 state["fix_attempt"] = json!(attempt + 1);
-                // Keep a compact deduped author record across all fix waves while bounding
-                // persisted `fixes` verification payloads to the last 10 entries.
-                const MAX_FIX_HISTORY: usize = 10;
-                if let Some(pid) = fix["provider_instance_id"].as_str() {
-                    let model = fix["model"].as_str().unwrap_or_default();
-                    let mut fix_authors =
-                        state["fix_authors"].as_array().cloned().unwrap_or_default();
-                    let seen = fix_authors.iter().any(|entry| {
-                        entry["provider_instance_id"]
-                            .as_str()
-                            .is_some_and(|p| p.eq_ignore_ascii_case(pid))
-                            && entry["model"].as_str().unwrap_or_default() == model
-                    });
-                    if !seen {
-                        fix_authors.push(json!({"provider_instance_id": pid, "model": model}));
-                        state["fix_authors"] = json!(fix_authors);
-                    }
-                }
-                let mut fixes = state["fixes"].as_array().cloned().unwrap_or_default();
-                fixes.push(
+                record_fix_entry(
+                    &mut state,
+                    &fix,
                     json!({"diagnosis_id": diagnosis_id, "passed": fix["passed"], "provider_instance_id": fix["provider_instance_id"], "model": fix["model"], "verification": fix}),
                 );
-                if fixes.len() > MAX_FIX_HISTORY {
-                    let drop_n = fixes.len() - MAX_FIX_HISTORY;
-                    fixes.drain(..drop_n);
-                }
-                state["fixes"] = json!(fixes);
                 self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
             }
         }

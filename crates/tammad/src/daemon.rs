@@ -1193,6 +1193,26 @@ async fn open_workflows(
                     }
                 });
             }));
+            let delay_handle = tokio::runtime::Handle::current();
+            let delay_weak = Arc::downgrade(&wf);
+            wf.set_delayed_kicker(Arc::new(move |id: String, delay_ms: u64| {
+                let weak = delay_weak.clone();
+                let blocking_handle = delay_handle.clone();
+                delay_handle.spawn(async move {
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    let _ = blocking_handle
+                        .spawn_blocking(move || {
+                            if let Some(wf) = weak.upgrade() {
+                                if let Err(e) = wf.resume_backoff(&id) {
+                                    tracing::warn!(id, error = %e, "delayed backoff wake failed");
+                                }
+                            }
+                        })
+                        .await;
+                });
+            }));
             // Built-in issue tools reach GitHub and Linear through the connector runtime. The
             // local tracker has no store yet, so it serves no project.
             wf.set_issue_sources(crate::workflow_issues::issue_sources(
@@ -1425,6 +1445,9 @@ fn start_workflow_background(
                         }
                         if let Err(e) = wf.intake_tick() {
                             tracing::warn!(error = %e, "issue progress tick failed");
+                        }
+                        if let Err(e) = wf.backoff_tick() {
+                            tracing::warn!(error = %e, "backoff wake tick failed");
                         }
                     })
                     .await;
