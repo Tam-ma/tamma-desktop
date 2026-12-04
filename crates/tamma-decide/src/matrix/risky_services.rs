@@ -577,6 +577,19 @@ impl LocalServiceClass {
         }
     }
 
+    pub fn from_fact_str(s: &str) -> Option<Self> {
+        match s {
+            "run" => Some(Self::Run),
+            "project" => Some(Self::Project),
+            "other" => Some(Self::Other),
+            "unidentified" => Some(Self::Unidentified),
+            "risky" => Some(Self::Risky),
+            "control" => Some(Self::Control),
+            "tamma" => Some(Self::Tamma),
+            _ => None,
+        }
+    }
+
     pub const fn strictness_rank(self) -> u8 {
         match self {
             Self::Run => 0,
@@ -1007,9 +1020,13 @@ fn is_strict_managed_subdir_under_state_root(
             }
         }
     }
-    // When `candidate` exists on disk, require canonicalization to land on the exact expected
-    // path under `canon_sr` (catches symlinked parents or aliasing).
-    if std::fs::symlink_metadata(candidate).is_ok() {
+    // When `candidate` exists on disk, require it to be an actual directory (never a regular file
+    // or symlink) and require canonicalization to land on the exact expected path under `canon_sr`
+    // (catches symlinked parents or aliasing).
+    if let Ok(meta) = std::fs::symlink_metadata(candidate) {
+        if !meta.is_dir() {
+            return false;
+        }
         let Ok(canon_cand) = std::fs::canonicalize(candidate) else {
             return false;
         };
@@ -1025,14 +1042,46 @@ fn is_plain_managed_segment(seg: &std::ffi::OsStr) -> bool {
         .is_some_and(|s| !s.is_empty() && !s.starts_with('.'))
 }
 
+fn looks_like_repo_parent_dir(candidate: &Path, first_id: &str) -> bool {
+    // A real worktree always owns its own `.git` entry; if `.git` is present directly under
+    // `candidate`, treat it as a worktree, not a repo parent container.
+    if std::fs::symlink_metadata(candidate.join(".git")).is_ok() {
+        return false;
+    }
+    // Production `tamma-git::repo_lock::repo_id_for` names repo parent directories with a 16-char
+    // lowercase SHA-256 hex prefix (`<state_root>/worktrees/<16-hex-repo_id>/<workflow_id>`).
+    if first_id.len() == 16
+        && first_id
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return true;
+    }
+    // Any directory on disk whose direct child directories contain `.git` is a repo parent
+    // container holding nested worktree checkouts, not a single per-run worktree.
+    if let Ok(entries) = std::fs::read_dir(candidate) {
+        for entry in entries.flatten() {
+            let child = entry.path();
+            if entry.file_type().is_ok_and(|ft| ft.is_dir())
+                && std::fs::symlink_metadata(child.join(".git")).is_ok()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Returns `true` only when `run_root` is a non-symlink-aliased per-run managed worktree folder
 /// strictly inside `state_root`:
-/// - `<state_root>/worktrees/<id>` (single-segment test/managed layout), or
+/// - `<state_root>/worktrees/<id>` (single-segment test/managed layout, excluding reserved dirs
+///   and repo parent containers), or
 /// - `<state_root>/worktrees/<repo_id>/<workflow_id>` (production `tamma-git` layout).
 ///
 /// Rejects `state_root` itself, `<state_root>/worktrees`, `<state_root>/worktrees/scratch`,
-/// `<state_root>/worktrees/registry.json`, dot-prefixed entries (`.tmp`), and any other
-/// subdirectory of `state_root` (such as `workflows`, `accounts`, `config`).
+/// `<state_root>/worktrees/setup-logs`, `<state_root>/worktrees/registry.json`, dot-prefixed
+/// entries (`.tmp`), production `<repo_id>` parent dirs, regular files, and any other subdirectory
+/// of `state_root` (such as `workflows`, `accounts`, `config`).
 pub(crate) fn is_managed_run_root_under_state_root(run_root: &Path, state_root: &Path) -> bool {
     is_strict_managed_subdir_under_state_root(run_root, state_root, |segs| {
         if segs.first().and_then(|s| s.to_str()) != Some("worktrees") {
@@ -1041,11 +1090,13 @@ pub(crate) fn is_managed_run_root_under_state_root(run_root: &Path, state_root: 
         let Some(first_id) = segs.get(1).and_then(|s| s.to_str()) else {
             return false;
         };
-        if !is_plain_managed_segment(segs[1]) || matches!(first_id, "scratch" | "registry.json") {
+        if !is_plain_managed_segment(segs[1])
+            || matches!(first_id, "scratch" | "setup-logs" | "registry.json")
+        {
             return false;
         }
         match segs.len() {
-            2 => true,
+            2 => !looks_like_repo_parent_dir(run_root, first_id),
             3 => is_plain_managed_segment(segs[2]),
             _ => false,
         }
@@ -1076,7 +1127,24 @@ pub(crate) fn is_managed_scratch_root_under_state_root(
     })
 }
 
-const MAX_UNIX_SOCKET_SYMLINK_DEPTH: usize = 16;
+/// Returns `true` only when `read_root` is a non-symlink-aliased per-run evidence folder
+/// strictly inside `state_root`: `<state_root>/workflows/runs/<run_id>/evidence`.
+/// Used exclusively for read-only command-map forms (`allow_read_roots == true`), never writes,
+/// deletes, or Unix sockets.
+pub(crate) fn is_managed_evidence_read_root_under_state_root(
+    read_root: &Path,
+    state_root: &Path,
+) -> bool {
+    is_strict_managed_subdir_under_state_root(read_root, state_root, |segs| {
+        segs.len() == 4
+            && segs[0].to_str() == Some("workflows")
+            && segs[1].to_str() == Some("runs")
+            && is_plain_managed_segment(segs[2])
+            && segs[3].to_str() == Some("evidence")
+    })
+}
+
+const MAX_UNIX_SOCKET_SYMLINK_DEPTH: usize = 40;
 
 struct ResolvedUnixSocket {
     lexical: PathBuf,
@@ -1088,7 +1156,8 @@ struct ResolvedUnixSocket {
 
 /// Walks `path` component by component the way the OS kernel does: resolves symlinks on disk
 /// *before* applying any following `..` component (never collapses `..` lexically before symlink
-/// resolution). Records every symlink encountered (including dangling symlinks via `read_link`).
+/// resolution). Records every symlink target *before* recursing so loops, depth-limit errors,
+/// and I/O errors never discard protected target evidence.
 fn walk_kernel_path(
     path: &Path,
     depth: usize,
@@ -1115,7 +1184,10 @@ fn walk_kernel_path(
                 match std::fs::symlink_metadata(&cur) {
                     Ok(meta) if meta.file_type().is_symlink() => {
                         let link_path = cur.clone();
-                        let target = std::fs::read_link(&cur).map_err(|_| ())?;
+                        let Ok(target) = std::fs::read_link(&cur) else {
+                            visited_symlinks.push((link_path.clone(), link_path));
+                            return Err(());
+                        };
                         let next_path = if target.is_absolute() {
                             target
                         } else if let Some(parent) = cur.parent() {
@@ -1123,8 +1195,18 @@ fn walk_kernel_path(
                         } else {
                             target
                         };
+                        // Record target evidence BEFORE recursing so a loop or depth-limit
+                        // failure downstream never erases protected targets seen along the chain.
+                        let next_lex = normalize_lexical_path(&next_path);
+                        let next_canon = canonicalize_existing_prefix(&next_path);
+                        visited_symlinks.push((link_path.clone(), next_lex.clone()));
+                        if next_canon != next_lex {
+                            visited_symlinks.push((link_path.clone(), next_canon));
+                        }
                         let resolved = walk_kernel_path(&next_path, depth + 1, visited_symlinks)?;
-                        visited_symlinks.push((link_path, resolved.clone()));
+                        if resolved != next_lex {
+                            visited_symlinks.push((link_path, resolved.clone()));
+                        }
                         cur = resolved;
                     }
                     Ok(_) => {
@@ -1166,9 +1248,11 @@ fn resolve_unix_socket_path(raw_joined: &Path) -> ResolvedUnixSocket {
 ///   `~/.colima/*`, `~/.orbstack/*`, `~/Library/Containers/com.docker.docker/*`) -> `Control` (101);
 /// - verified run-owned socket strictly inside `run_root` or `scratch_root` -> `Run` (35/55);
 /// - anything else -> `Unidentified` (90).
+#[allow(clippy::too_many_arguments)]
 pub fn classify_unix_socket(
     raw_path: &str,
     is_abstract: bool,
+    cwd: Option<&Path>,
     run_root: Option<&Path>,
     scratch_root: Option<&Path>,
     home_dir: Option<&Path>,
@@ -1189,8 +1273,8 @@ pub fn classify_unix_socket(
     };
     let raw_joined = if expanded.is_absolute() {
         expanded
-    } else if let Some(rr) = run_root {
-        rr.join(expanded)
+    } else if let Some(base) = cwd.or(run_root) {
+        base.join(expanded)
     } else {
         expanded
     };
@@ -1247,7 +1331,7 @@ pub fn classify_unix_socket(
     }
 
     // Check control sockets on lexical, kernel-resolved, and every intermediate symlink target
-    // (catches symlinks and `<symlink>/../docker.sock` traversals).
+    // (catches symlinks, `<symlink>/../docker.sock` traversals, and loops through control sockets).
     let canon_home = home_dir.and_then(|h| std::fs::canonicalize(h).ok());
     let check_control = |p: &Path| {
         match_control_socket(p, home_dir).or_else(|| {
@@ -1266,6 +1350,16 @@ pub fn classify_unix_socket(
         })
     {
         return (LocalServiceClass::Control, Some(entry.id));
+    }
+
+    // Fail closed when symlink resolution aborted (loop, depth limit, or read_link I/O error):
+    // if `state_root` is configured, we cannot prove the unresolved chain doesn't land inside
+    // `state_root`, so lock at `Tamma` (101) instead of downgrading to `Unidentified` (90).
+    if resolved.resolution_failed {
+        if tamma.state_root.is_some() {
+            return (LocalServiceClass::Tamma, Some("tamma"));
+        }
+        return (LocalServiceClass::Unidentified, None);
     }
 
     // Run-owned socket strictly inside run folder or scratch folder, with no symlink escape.
@@ -1531,6 +1625,7 @@ mod tests {
                 "/home/dev/.tamma/tammad.sock",
                 false,
                 Some(run),
+                Some(run),
                 Some(scratch),
                 Some(home),
                 &tamma,
@@ -1553,6 +1648,7 @@ mod tests {
                     p,
                     false,
                     Some(run),
+                    Some(run),
                     Some(scratch),
                     Some(home),
                     &tamma,
@@ -1568,6 +1664,7 @@ mod tests {
                 "docker.sock",
                 true,
                 Some(run),
+                Some(run),
                 Some(scratch),
                 Some(home),
                 &tamma,
@@ -1580,6 +1677,7 @@ mod tests {
             classify_unix_socket(
                 "/home/dev/project/wt/app.sock",
                 false,
+                Some(run),
                 Some(run),
                 Some(scratch),
                 Some(home),
@@ -1596,6 +1694,7 @@ mod tests {
                 "/home/dev/.tamma/worktrees/wt-1/app.sock",
                 false,
                 Some(managed_run),
+                Some(managed_run),
                 Some(scratch),
                 Some(home),
                 &tamma,
@@ -1607,6 +1706,7 @@ mod tests {
             classify_unix_socket(
                 "/home/dev/.tamma/tammad.sock",
                 false,
+                Some(managed_run),
                 Some(managed_run),
                 Some(scratch),
                 Some(home),
@@ -1620,6 +1720,7 @@ mod tests {
             classify_unix_socket(
                 "/tmp/other.sock",
                 false,
+                Some(run),
                 Some(run),
                 Some(scratch),
                 Some(home),
@@ -1641,26 +1742,39 @@ mod tests {
         let state_sub = state_root.join("sub");
         let workflows_dir = state_root.join("workflows");
         let worktrees_dir = state_root.join("worktrees");
+        let setup_logs_dir = worktrees_dir.join("setup-logs");
+        let hex_repo_dir = worktrees_dir.join("0123456789abcdef");
         let managed_wt = worktrees_dir.join("wt-1");
-        let managed_nested_wt = worktrees_dir.join("repo-1").join("wf-1");
+        let managed_wt_sub = managed_wt.join("nested").join("dir");
+        let repo_parent_with_git_child = worktrees_dir.join("repo-1");
+        let managed_nested_wt = repo_parent_with_git_child.join("wf-1");
         let managed_scratch = worktrees_dir.join("scratch").join("wt-1");
         let run_tmp_scratch = workflows_dir.join("runs").join("run-1").join("tmp");
         let external_wt = base.join("external-wt");
+        let external_sub = external_wt.join("sub");
         let docker_parent = base.join("docker-host");
         let docker_sub = docker_parent.join("sub");
 
         for dir in [
             &state_sub,
             &workflows_dir,
-            &managed_wt,
+            &setup_logs_dir,
+            &hex_repo_dir,
+            &managed_wt_sub,
             &managed_nested_wt,
             &managed_scratch,
             &run_tmp_scratch,
-            &external_wt,
+            &external_sub,
             &docker_sub,
         ] {
             std::fs::create_dir_all(dir).unwrap();
         }
+        // Mark `repo-1/wf-1` as a real git worktree so `repo-1` is detected as a repo parent dir.
+        std::fs::write(managed_nested_wt.join(".git"), b"gitdir: /tmp/repo/.git\n").unwrap();
+        // Regular file directly under `worktrees/` (must never be accepted as a run_root!).
+        let regular_file_in_worktrees = worktrees_dir.join("not-a-dir");
+        std::fs::write(&regular_file_in_worktrees, b"file").unwrap();
+
         // Create real files standing in for sockets on disk.
         let daemon_sock = state_root.join("daemon.sock");
         std::fs::write(&daemon_sock, b"").unwrap();
@@ -1690,6 +1804,7 @@ mod tests {
                 "to_state_sub/../daemon.sock",
                 false,
                 Some(&external_wt),
+                Some(&external_wt),
                 None,
                 None,
                 &tamma,
@@ -1702,6 +1817,7 @@ mod tests {
             classify_unix_socket(
                 "to_state_sub/../future.sock",
                 false,
+                Some(&external_wt),
                 Some(&external_wt),
                 None,
                 None,
@@ -1720,6 +1836,7 @@ mod tests {
                 "escape/../daemon.sock",
                 false,
                 Some(&managed_wt),
+                Some(&managed_wt),
                 Some(&managed_scratch),
                 None,
                 &tamma,
@@ -1733,6 +1850,7 @@ mod tests {
             classify_unix_socket(
                 "escape/../worktrees/wt-1/app.sock",
                 false,
+                Some(&managed_wt),
                 Some(&managed_wt),
                 Some(&managed_scratch),
                 None,
@@ -1753,6 +1871,7 @@ mod tests {
                 "dangling_state/../daemon.sock",
                 false,
                 Some(&managed_wt),
+                Some(&managed_wt),
                 Some(&managed_scratch),
                 None,
                 &tamma,
@@ -1761,7 +1880,8 @@ mod tests {
             (LocalServiceClass::Tamma, Some("tamma")),
         );
 
-        // 4. Symlink loop inside managed worktree fails closed to `Tamma` (101).
+        // 4. Unresolved symlink loops & depth-limit chains fail closed at 101 (never `Unidentified` 90):
+        //    (a) Loop inside managed worktree -> `Tamma` (101).
         symlink(managed_wt.join("loop_b"), managed_wt.join("loop_a")).unwrap();
         symlink(managed_wt.join("loop_a"), managed_wt.join("loop_b")).unwrap();
         assert_eq!(
@@ -1769,12 +1889,79 @@ mod tests {
                 "loop_a/app.sock",
                 false,
                 Some(&managed_wt),
+                Some(&managed_wt),
                 Some(&managed_scratch),
                 None,
                 &tamma,
                 true,
             ),
             (LocalServiceClass::Tamma, Some("tamma")),
+        );
+        //    (b) Loop inside external worktree pointing into `state_root` loop -> `Tamma` (101)
+        //        (pre-recursion target recording preserves `state_root` evidence!).
+        symlink(state_root.join("s_loop_b"), state_root.join("s_loop_a")).unwrap();
+        symlink(state_root.join("s_loop_a"), state_root.join("s_loop_b")).unwrap();
+        symlink(
+            state_root.join("s_loop_a"),
+            external_wt.join("to_state_loop"),
+        )
+        .unwrap();
+        assert_eq!(
+            classify_unix_socket(
+                "to_state_loop",
+                false,
+                Some(&external_wt),
+                Some(&external_wt),
+                None,
+                None,
+                &tamma,
+                true,
+            ),
+            (LocalServiceClass::Tamma, Some("tamma")),
+        );
+        //    (c) Depth-limit (>40 hops) chain inside external worktree -> fails closed to `Tamma` (101)
+        //        when `state_root` is configured (cannot rule out reaching `state_root`).
+        let chain_dir = external_wt.join("chain");
+        std::fs::create_dir_all(&chain_dir).unwrap();
+        symlink(&daemon_sock, chain_dir.join("hop_42")).unwrap();
+        for i in (0..42).rev() {
+            symlink(
+                chain_dir.join(format!("hop_{}", i + 1)),
+                chain_dir.join(format!("hop_{i}")),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            classify_unix_socket(
+                "chain/hop_0",
+                false,
+                Some(&external_wt),
+                Some(&external_wt),
+                None,
+                None,
+                &tamma,
+                true,
+            ),
+            (LocalServiceClass::Tamma, Some("tamma")),
+            "depth-limit symlink chain must fail closed to Tamma (101)"
+        );
+        //    (d) Loop passing through a `docker.sock` symlink -> pre-recursion recording catches
+        //        `Control("docker")` (101) even without `state_root`.
+        let docker_loop = external_wt.join("docker.sock");
+        symlink(external_wt.join("docker_loop_b"), &docker_loop).unwrap();
+        symlink(&docker_loop, external_wt.join("docker_loop_b")).unwrap();
+        assert_eq!(
+            classify_unix_socket(
+                "docker_loop_b",
+                false,
+                Some(&external_wt),
+                Some(&external_wt),
+                None,
+                None,
+                &TammaEndpoints::default(),
+                true,
+            ),
+            (LocalServiceClass::Control, Some("docker")),
         );
 
         // 5. Symlink + `..` targeting docker.sock -> Control (101), not Run or Tamma.
@@ -1784,6 +1971,7 @@ mod tests {
                 "to_docker_sub/../docker.sock",
                 false,
                 Some(&managed_wt),
+                Some(&managed_wt),
                 Some(&managed_scratch),
                 None,
                 &tamma,
@@ -1792,10 +1980,65 @@ mod tests {
             (LocalServiceClass::Control, Some("docker")),
         );
 
-        // 6. Invalid `run_root` under `state_root` MUST NOT be carved out:
+        // 6. Relative socket paths resolve from effective `cwd`, NOT `run_root`:
+        //    (a) Symlink inside subdirectory `external_wt/sub/sub_escape -> state_sub`:
+        //        from `cwd = external_wt/sub`, `sub_escape/../daemon.sock` reaches `state_root`
+        //        -> `Tamma` (101)!
+        symlink(&state_sub, external_sub.join("sub_escape")).unwrap();
+        assert_eq!(
+            classify_unix_socket(
+                "sub_escape/../daemon.sock",
+                false,
+                Some(&external_sub),
+                Some(&external_wt),
+                None,
+                None,
+                &tamma,
+                true,
+            ),
+            (LocalServiceClass::Tamma, Some("tamma")),
+            "relative socket path must resolve from subdirectory cwd"
+        );
+        //    (b) From `cwd = managed_wt/nested/dir`, `../../../../daemon.sock` reaches
+        //        `<state_root>/daemon.sock` -> `Tamma` (101) (whereas from `run_root`, 4 `..`s
+        //        would overshoot `state_root`!).
+        assert_eq!(
+            classify_unix_socket(
+                "../../../../daemon.sock",
+                false,
+                Some(&managed_wt_sub),
+                Some(&managed_wt),
+                Some(&managed_scratch),
+                None,
+                &tamma,
+                true,
+            ),
+            (LocalServiceClass::Tamma, Some("tamma")),
+        );
+        //    (c) From `cwd = managed_wt/nested/dir`, `../../app.sock` resolves to
+        //        `<managed_wt>/app.sock` -> `Run`.
+        assert_eq!(
+            classify_unix_socket(
+                "../../app.sock",
+                false,
+                Some(&managed_wt_sub),
+                Some(&managed_wt),
+                Some(&managed_scratch),
+                None,
+                &tamma,
+                true,
+            ),
+            (LocalServiceClass::Run, None),
+        );
+
+        // 7. Invalid `run_root` under `state_root` MUST NOT be carved out:
         //    - `state_root` itself
         //    - `state_root/worktrees`
         //    - `state_root/worktrees/scratch`
+        //    - `state_root/worktrees/setup-logs`
+        //    - production 16-hex `<repo_id>` parent dir (`state_root/worktrees/0123456789abcdef`)
+        //    - repo parent dir containing nested worktree (`state_root/worktrees/repo-1`)
+        //    - existing regular file (`state_root/worktrees/not-a-dir`)
         //    - `state_root/workflows`
         //    - symlinked `state_root/worktrees/evil_link -> state_root/workflows`
         //    - symlinked `state_root/worktrees/alias_wt -> state_root/worktrees/wt-1`
@@ -1807,6 +2050,10 @@ mod tests {
             state_root.as_path(),
             worktrees_dir.as_path(),
             worktrees_dir.join("scratch").as_path(),
+            setup_logs_dir.as_path(),
+            hex_repo_dir.as_path(),
+            repo_parent_with_git_child.as_path(),
+            regular_file_in_worktrees.as_path(),
             workflows_dir.as_path(),
             evil_link.as_path(),
             alias_wt.as_path(),
@@ -1817,14 +2064,23 @@ mod tests {
                 bad_root.display()
             );
             assert_eq!(
-                classify_unix_socket("app.sock", false, Some(bad_root), None, None, &tamma, true,),
+                classify_unix_socket(
+                    "app.sock",
+                    false,
+                    Some(bad_root),
+                    Some(bad_root),
+                    None,
+                    None,
+                    &tamma,
+                    true,
+                ),
                 (LocalServiceClass::Tamma, Some("tamma")),
                 "bad run_root {} must stay locked Tamma (101)",
                 bad_root.display()
             );
         }
 
-        // 7. Valid real on-disk sockets in managed worktree (`worktrees/<id>` and
+        // 8. Valid real on-disk sockets in managed worktree (`worktrees/<id>` and
         //    `worktrees/<repo>/<wf>`) and managed scratch (`worktrees/scratch/<id>` and
         //    `workflows/runs/<id>/tmp`) classify as `Run`.
         assert!(is_managed_run_root_under_state_root(
@@ -1848,6 +2104,7 @@ mod tests {
                 "app.sock",
                 false,
                 Some(&managed_wt),
+                Some(&managed_wt),
                 Some(&managed_scratch),
                 None,
                 &tamma,
@@ -1859,6 +2116,7 @@ mod tests {
             classify_unix_socket(
                 "app.sock",
                 false,
+                Some(&managed_nested_wt),
                 Some(&managed_nested_wt),
                 Some(&managed_scratch),
                 None,
@@ -1872,6 +2130,7 @@ mod tests {
                 scratch_sock.to_str().unwrap(),
                 false,
                 Some(&managed_wt),
+                Some(&managed_wt),
                 Some(&managed_scratch),
                 None,
                 &tamma,
@@ -1883,6 +2142,7 @@ mod tests {
             classify_unix_socket(
                 run_tmp_sock.to_str().unwrap(),
                 false,
+                Some(&external_wt),
                 Some(&external_wt),
                 Some(&run_tmp_scratch),
                 None,

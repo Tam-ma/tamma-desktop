@@ -28,6 +28,9 @@ use crate::run_ports::{
 #[derive(Debug, Clone)]
 pub struct ServiceCheckContext<'a> {
     pub run_root: &'a Path,
+    /// Effective working directory of the shell command (used to resolve relative `--unix-socket`
+    /// paths; falls back to `run_root` when `None`).
+    pub cwd: Option<&'a Path>,
     pub project_root: Option<&'a Path>,
     pub project_worktrees: &'a [PathBuf],
     pub scratch_root: Option<&'a Path>,
@@ -256,6 +259,7 @@ pub fn inspect_http_analysis(
         let (svc, kind) = classify_unix_socket(
             &sock.path,
             sock.is_abstract,
+            ctx.cwd,
             Some(ctx.run_root),
             ctx.scratch_root,
             ctx.home_dir,
@@ -519,6 +523,7 @@ mod tests {
         let worktrees = vec![PathBuf::from("/home/dev/project/wt-1")];
         let svc_ctx = ServiceCheckContext {
             run_root: Path::new("/home/dev/project/wt-1"),
+            cwd: Some(Path::new("/home/dev/project/wt-1")),
             project_root: Some(Path::new("/home/dev/project")),
             project_worktrees: &worktrees,
             scratch_root: Some(Path::new("/home/dev/scratch")),
@@ -1017,6 +1022,81 @@ mod tests {
         );
         assert_eq!(
             (sudo_tamma.action_id.as_str(), sudo_tamma.level),
+            ("net.request.local.tamma", 101)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_relative_path_uses_effective_cwd() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let state_root = base.join("state");
+        let state_sub = state_root.join("sub");
+        let wt = state_root.join("worktrees").join("wt-1");
+        let wt_sub = wt.join("nested");
+        for dir in [&state_sub, &wt_sub] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(state_root.join("daemon.sock"), b"").unwrap();
+        symlink(&state_sub, wt_sub.join("escape")).unwrap();
+
+        let tamma = TammaEndpoints {
+            ports: Vec::new(),
+            state_root: Some(state_root.clone()),
+        };
+        let probe = FakeProbe::new(IdentBackend::Libproc);
+
+        // 1. Direct command running with `cwd = wt/nested`: `escape/../daemon.sock` resolves from
+        //    `wt/nested` -> `<state_root>/daemon.sock` -> locked `net.request.local.tamma` (101).
+        let svc_ctx_sub = ServiceCheckContext {
+            run_root: &wt,
+            cwd: Some(&wt_sub),
+            project_root: Some(&wt),
+            project_worktrees: &[],
+            scratch_root: None,
+            home_dir: None,
+            agent_anchor: None,
+            daemon_anchor: ProcessAnchor::new(50, Some(ProcStartTime(500))),
+            run_started_at: None,
+            current_uid: Some(501),
+            tamma_endpoints: &tamma,
+        };
+        let match_ctx_sub = MatchContext::for_run(&wt)
+            .with_cwd(&wt_sub)
+            .with_state_root(&state_root)
+            .with_log_fallbacks(false);
+        let direct = classify_shell_with_probe(
+            &probe,
+            "curl -s --unix-socket escape/../daemon.sock http://localhost/ping",
+            match_ctx_sub,
+            &svc_ctx_sub,
+        );
+        assert_eq!(
+            (direct.action_id.as_str(), direct.level),
+            ("net.request.local.tamma", 101)
+        );
+
+        // 2. Command starting at `wt` that runs `cd nested && curl --unix-socket escape/../daemon.sock`:
+        //    `matcher.rs` tracks `eff_ctx.cwd = wt/nested` and monotonically escalates to 101.
+        let svc_ctx_root = ServiceCheckContext {
+            cwd: Some(&wt),
+            ..svc_ctx_sub
+        };
+        let match_ctx_root = MatchContext::for_run(&wt)
+            .with_cwd(&wt)
+            .with_state_root(&state_root)
+            .with_log_fallbacks(false);
+        let via_cd = classify_shell_with_probe(
+            &probe,
+            "cd nested && curl -s --unix-socket escape/../daemon.sock http://localhost/ping",
+            match_ctx_root,
+            &svc_ctx_root,
+        );
+        assert_eq!(
+            (via_cd.action_id.as_str(), via_cd.level),
             ("net.request.local.tamma", 101)
         );
     }

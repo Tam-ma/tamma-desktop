@@ -1398,6 +1398,7 @@ impl ReadPolicy {
             let snap = crate::run_ports::cached_os_snapshot();
             let svc_ctx = crate::local_service::ServiceCheckContext {
                 run_root: root,
+                cwd: Some(cwd),
                 project_root: self.project_root.as_deref().or(Some(root)),
                 project_worktrees: &self.project_worktrees,
                 scratch_root: scratch.as_deref(),

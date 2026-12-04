@@ -403,14 +403,26 @@ fn state_root_carveout_accepts_managed_worktree_only() {
         ("fs.write.agent_permissions".into(), 101)
     );
 
-    // Invalid `run_root` values (`state_root`, `state_root/worktrees`, `state_root/workflows`)
-    // MUST NOT carve out daemon state: writes stay locked at `fs.write.agent_permissions` (101).
+    // Invalid `run_root` values (`state_root`, `state_root/worktrees`, `state_root/workflows`,
+    // `state_root/worktrees/setup-logs`, symlink aliases, and `..` spellings) MUST NOT carve out
+    // daemon state: writes stay locked at `fs.write.agent_permissions` (101).
+    let setup_logs = worktrees_dir.join("setup-logs");
+    std::fs::create_dir_all(&setup_logs).unwrap();
+    std::fs::write(setup_logs.join("wt.log"), "log\n").unwrap();
+    let dotdot_wt = worktrees_dir.join("sub").join("..").join("wt-1");
+    std::fs::create_dir_all(worktrees_dir.join("sub")).unwrap();
+
     for (bad_root, target) in [
-        (&f.state_root, f.state_root.join("tamma.db")),
-        (&worktrees_dir, worktrees_dir.join("registry.json")),
-        (&workflows_dir, workflows_dir.join("workflows.sqlite")),
+        (f.state_root.clone(), f.state_root.join("tamma.db")),
+        (worktrees_dir.clone(), worktrees_dir.join("registry.json")),
+        (
+            workflows_dir.clone(),
+            workflows_dir.join("workflows.sqlite"),
+        ),
+        (setup_logs.clone(), setup_logs.join("wt.log")),
+        (dotdot_wt, f.wt.join("index.js")),
     ] {
-        let bad_ctx = MatchContext::for_run(bad_root)
+        let bad_ctx = MatchContext::for_run(&bad_root)
             .with_state_root(&f.state_root)
             .with_log_fallbacks(false);
         assert_eq!(
@@ -419,6 +431,55 @@ fn state_root_carveout_accepts_managed_worktree_only() {
             "bad run_root {} must never exempt {}",
             bad_root.display(),
             target.display()
+        );
+    }
+
+    // `MatchContext::for_run` and `with_scratch_root` MUST validate raw pre-canonicalization
+    // root spellings so a symlink alias or `..` spelling cannot silently obtain a carve-out.
+    #[cfg(unix)]
+    {
+        let wt_alias = worktrees_dir.join("wt-alias");
+        std::os::unix::fs::symlink(&f.wt, &wt_alias).unwrap();
+        let alias_run_ctx = MatchContext::for_run(&wt_alias)
+            .with_state_root(&f.state_root)
+            .with_log_fallbacks(false);
+        assert_eq!(
+            classify_edit(&alias_run_ctx, f.wt.join("index.js").to_str().unwrap()),
+            ("fs.write.agent_permissions".into(), 101),
+            "symlinked run_root alias must never carve out state_root"
+        );
+
+        let scratch_alias = worktrees_dir.join("scratch").join("scratch-alias");
+        std::os::unix::fs::symlink(&f.scratch, &scratch_alias).unwrap();
+        let alias_scratch_ctx = MatchContext::for_run(&f.wt)
+            .with_scratch_root(&scratch_alias)
+            .with_state_root(&f.state_root)
+            .with_log_fallbacks(false);
+        assert_eq!(
+            classify_edit(
+                &alias_scratch_ctx,
+                f.scratch.join("log.txt").to_str().unwrap()
+            ),
+            ("fs.write.agent_permissions".into(), 101),
+            "symlinked scratch_root alias must never carve out state_root"
+        );
+
+        let dotdot_scratch = worktrees_dir
+            .join("scratch")
+            .join("wt-1")
+            .join("..")
+            .join("wt-1");
+        let dotdot_scratch_ctx = MatchContext::for_run(&f.wt)
+            .with_scratch_root(&dotdot_scratch)
+            .with_state_root(&f.state_root)
+            .with_log_fallbacks(false);
+        assert_eq!(
+            classify_edit(
+                &dotdot_scratch_ctx,
+                f.scratch.join("log.txt").to_str().unwrap()
+            ),
+            ("fs.write.agent_permissions".into(), 101),
+            "scratch_root containing .. must never carve out state_root"
         );
     }
 }

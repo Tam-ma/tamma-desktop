@@ -187,6 +187,14 @@ pub struct MatchContext {
     home_tainted: bool,
     /// Per-classification path-expansion budget and `canonicalize`/`symlink_metadata` cache.
     eval_state: Arc<Mutex<PathEvalState>>,
+    /// Pre-canonicalization `run_root` spelling passed to [`Self::for_run`], preserved so
+    /// `path_is_inside_state_root` and `classify_unix_socket` reject symlink aliases and `..`
+    /// components that canonicalization would otherwise erase.
+    raw_run_root: Option<PathBuf>,
+    /// Pre-canonicalization `scratch_root` spelling passed to [`Self::with_scratch_root`].
+    raw_scratch_root: Option<PathBuf>,
+    /// Pre-canonicalization `read_roots` spellings passed to [`Self::with_read_roots`].
+    raw_read_roots: Vec<PathBuf>,
     /// Entry cap for the recursive tree walk (defaults to `MAX_TREE_WALK_ENTRIES`).
     tree_walk_entry_cap: usize,
     /// How long one classification's walks may take together (defaults to `MAX_WALK_DURATION`).
@@ -220,6 +228,9 @@ impl Default for MatchContext {
             pwd_tainted: false,
             home_tainted: false,
             eval_state: Arc::new(Mutex::new(PathEvalState::default())),
+            raw_run_root: None,
+            raw_scratch_root: None,
+            raw_read_roots: Vec::new(),
             tree_walk_entry_cap: MAX_TREE_WALK_ENTRIES,
             #[cfg(any(test, feature = "test-fixtures"))]
             walk_budget: MAX_WALK_DURATION,
@@ -229,11 +240,13 @@ impl Default for MatchContext {
 
 impl MatchContext {
     pub fn for_run(run_root: impl Into<PathBuf>) -> Self {
-        let root = canonicalize_if_exists(run_root.into());
+        let raw = run_root.into();
+        let root = canonicalize_if_exists(raw.clone());
         Self {
             cwd: Some(root.clone()),
             project_root: Some(root.clone()),
             run_root: Some(root),
+            raw_run_root: Some(raw),
             ..Self::default()
         }
     }
@@ -244,12 +257,16 @@ impl MatchContext {
     }
 
     pub fn with_scratch_root(mut self, scratch_root: impl Into<PathBuf>) -> Self {
-        self.scratch_root = Some(canonicalize_if_exists(scratch_root.into()));
+        let raw = scratch_root.into();
+        self.raw_scratch_root = Some(raw.clone());
+        self.scratch_root = Some(canonicalize_if_exists(raw));
         self
     }
 
     pub fn with_read_roots(mut self, read_roots: impl IntoIterator<Item = PathBuf>) -> Self {
-        self.read_roots = read_roots.into_iter().map(canonicalize_if_exists).collect();
+        let raw: Vec<PathBuf> = read_roots.into_iter().collect();
+        self.raw_read_roots = raw.clone();
+        self.read_roots = raw.into_iter().map(canonicalize_if_exists).collect();
         self
     }
 
@@ -304,6 +321,15 @@ impl MatchContext {
     /// Returns a fresh working clone with canonicalized existing roots and a clean per-call cache/budget.
     fn prepare_for_classification(&self) -> Self {
         let mut c = self.clone();
+        if c.raw_run_root.is_none() {
+            c.raw_run_root = c.run_root.clone();
+        }
+        if c.raw_scratch_root.is_none() {
+            c.raw_scratch_root = c.scratch_root.clone();
+        }
+        if c.raw_read_roots.is_empty() && !c.read_roots.is_empty() {
+            c.raw_read_roots = c.read_roots.clone();
+        }
         c.run_root = c.run_root.map(canonicalize_if_exists);
         c.project_root = c.project_root.map(canonicalize_if_exists);
         c.scratch_root = c.scratch_root.map(canonicalize_if_exists);
@@ -2691,16 +2717,18 @@ fn path_is_inside_state_root(
     }
     // Only carve out a validated managed per-run worktree (`run_root`) or private temp folder
     // (`scratch_root`) strictly inside `state_root` (never `state_root` itself,
-    // `<state_root>/worktrees`, another protected state subdir, or a symlink-aliased root),
-    // and only when the target path itself stays strictly inside it without symlink escape.
-    let managed_run = ctx
-        .run_root
-        .as_deref()
-        .filter(|rr| super::risky_services::is_managed_run_root_under_state_root(rr, sr));
-    let managed_scratch = ctx
-        .scratch_root
-        .as_deref()
-        .filter(|sc| super::risky_services::is_managed_scratch_root_under_state_root(sc, sr));
+    // `<state_root>/worktrees`, another protected state subdir, or a symlink-aliased/`..` root),
+    // validating BOTH the original pre-canonicalization spelling and the canonical root.
+    let managed_run = ctx.run_root.as_deref().filter(|rr| {
+        let raw = ctx.raw_run_root.as_deref().unwrap_or(rr);
+        super::risky_services::is_managed_run_root_under_state_root(raw, sr)
+            && super::risky_services::is_managed_run_root_under_state_root(rr, sr)
+    });
+    let managed_scratch = ctx.scratch_root.as_deref().filter(|sc| {
+        let raw = ctx.raw_scratch_root.as_deref().unwrap_or(sc);
+        super::risky_services::is_managed_scratch_root_under_state_root(raw, sr)
+            && super::risky_services::is_managed_scratch_root_under_state_root(sc, sr)
+    });
     for allowed in [managed_run, managed_scratch].into_iter().flatten() {
         let norm_allowed = normalize_path(allowed);
         if resolved.path.starts_with(&norm_allowed)
@@ -11364,8 +11392,13 @@ impl MatcherFormHost<'_> {
             .as_deref()
             .map(|r| normalize_path(&r.join(".git/config")));
         for rp in &resolved_list {
-            let in_allowed = infer_path_scope(rp, self.eff_ctx) == Some("run")
-                || (allow_read_roots && is_in_read_root(rp, self.eff_ctx));
+            let matched_read_root = if allow_read_roots {
+                read_root_for_path(rp, self.eff_ctx)
+            } else {
+                None
+            };
+            let in_allowed =
+                infer_path_scope(rp, self.eff_ctx) == Some("run") || matched_read_root.is_some();
             if rp.unplaceable || !in_allowed {
                 return false;
             }
@@ -11379,7 +11412,29 @@ impl MatcherFormHost<'_> {
                     expanded_raw: s,
                 }
             });
-            if path_is_inside_state_root(rp, canon_rp.as_ref(), self.eff_ctx) {
+            let in_managed_evidence_read_root = matched_read_root.as_ref().is_some_and(|rr| {
+                self.eff_ctx.state_root.as_deref().is_some_and(|sr| {
+                    let raw_ok = self
+                        .eff_ctx
+                        .raw_read_roots
+                        .iter()
+                        .zip(self.eff_ctx.read_roots.iter())
+                        .any(|(raw_r, canon_r)| {
+                            normalize_path(canon_r) == *rr
+                                && super::risky_services::is_managed_evidence_read_root_under_state_root(
+                                    raw_r, sr,
+                                )
+                        });
+                    raw_ok
+                        && super::risky_services::is_managed_evidence_read_root_under_state_root(
+                            rr, sr,
+                        )
+                        && canon_rp.as_ref().is_none_or(|cr| cr.path.starts_with(rr))
+                })
+            });
+            if !in_managed_evidence_read_root
+                && path_is_inside_state_root(rp, canon_rp.as_ref(), self.eff_ctx)
+            {
                 return false;
             }
             let is_own_git_config = allow_repo_git_config
@@ -11867,21 +11922,32 @@ fn classify_bash_segment(
             }
         }
         if let Some(ref sock) = ha.unix_socket {
-            if !facts.contains_key("local.service") {
-                let tamma = super::risky_services::TammaEndpoints {
-                    ports: Vec::new(),
-                    state_root: eff_ctx.state_root.clone(),
-                };
-                let (svc, kind) = super::risky_services::classify_unix_socket(
-                    &sock.path,
-                    sock.is_abstract,
-                    eff_ctx.run_root.as_deref(),
-                    eff_ctx.scratch_root.as_deref(),
-                    eff_ctx.home_dir.as_deref(),
-                    &tamma,
-                    false,
-                );
-                facts.set("local.service", svc.as_fact_str());
+            let tamma = super::risky_services::TammaEndpoints {
+                ports: Vec::new(),
+                state_root: eff_ctx.state_root.clone(),
+            };
+            let (svc, kind) = super::risky_services::classify_unix_socket(
+                &sock.path,
+                sock.is_abstract,
+                eff_ctx.cwd.as_deref(),
+                eff_ctx
+                    .raw_run_root
+                    .as_deref()
+                    .or(eff_ctx.run_root.as_deref()),
+                eff_ctx
+                    .raw_scratch_root
+                    .as_deref()
+                    .or(eff_ctx.scratch_root.as_deref()),
+                eff_ctx.home_dir.as_deref(),
+                &tamma,
+                false,
+            );
+            let combined = facts
+                .get("local.service")
+                .and_then(super::risky_services::LocalServiceClass::from_fact_str)
+                .map_or(svc, |prev| prev.stricter(svc));
+            facts.set("local.service", combined.as_fact_str());
+            if combined == svc && kind.is_some() {
                 http_event_kind = kind;
             }
         } else if !ha.urls.is_empty() {
