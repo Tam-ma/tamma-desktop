@@ -2399,6 +2399,7 @@ impl Workflows {
                 Ok(())
             })?;
         }
+        self.remove_run_temp_dir(&wf.workflow_id);
         Ok(())
     }
 
@@ -2409,6 +2410,7 @@ impl Workflows {
     /// not be done stays in place and the run history records why.
     fn cancel_cleanup(&self, workflow_id: &str) {
         crate::design_snapshot::remove_for_workflow(&self.cfg.dir, workflow_id);
+        self.remove_run_temp_dir(workflow_id);
         let row = self
             .cfg
             .ports
@@ -2653,6 +2655,7 @@ impl Workflows {
                     }
                     Ok(load_workflow(tx, &wf.workflow_id)?.status)
                 })?;
+                self.remove_run_temp_dir(&wf.workflow_id);
                 return Ok(Some(status));
             }
             // The completion check runs tests and a model check: it waits for the tutorial too.
@@ -2684,6 +2687,7 @@ impl Workflows {
                         }
                         Ok(())
                     })?;
+                    self.remove_run_temp_dir(&wf.workflow_id);
                     return Ok(Some("rejected".into()));
                 }
                 Some(_) => {
@@ -2713,6 +2717,7 @@ impl Workflows {
                     }
                     Ok(())
                 })?;
+                self.remove_run_temp_dir(&wf.workflow_id);
                 return Ok(Some("rejected".into()));
             }
             let assessment = self.completion(wf)?;
@@ -2760,6 +2765,7 @@ impl Workflows {
             })?;
             if status.as_deref() == Some("completed") && all_done.get() {
                 self.clean_up_merged_branch(wf);
+                self.remove_run_temp_dir(&wf.workflow_id);
             }
             if let Some(message_id) = wake.into_inner() {
                 if self.unprompted_work_allowed()? {
@@ -2799,6 +2805,7 @@ impl Workflows {
                 wf_event(tx, "WORKFLOW.RUN.COMPLETED", wf, "dry_run_completed", json!({"planned_stages": planned.len(), "dry_run": true}))?;
                 self.finish_occurrence(tx, wf, "completed", &now)
             })?;
+            self.remove_run_temp_dir(&wf.workflow_id);
             return Ok(Some("dry_run_completed".into()));
         }
         // Waiting for an account's usage to reset: it stays parked until the hub says one of
@@ -3217,6 +3224,7 @@ impl Workflows {
                     sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", "done", None)?;
                     self.finish_occurrence(tx, wf, "rejected", &now)
                 })?;
+                self.remove_run_temp_dir(&wf.workflow_id);
                 Ok(Some("rejected".into()))
             }
         }
@@ -3450,10 +3458,13 @@ impl Workflows {
         let project_checks = checkout
             .as_ref()
             .and_then(|(ws, record)| crate::check_pin::for_run(ws, record));
-        // A4: the run's own scratch folder, the agent's TMPDIR, removed with the checkout.
+        // A4: the run's own private temp folder (0700), passed as TMPDIR/TEMP/TMP and removed on
+        // run teardown. Uses the worktree's scratch folder when a checkout exists, otherwise a
+        // per-run temp folder under Tamma's workflow run directory.
         let scratch_dir = checkout
             .as_ref()
-            .and_then(|(ws, record)| ws.scratch_dir(&record.worktree_id).ok());
+            .and_then(|(ws, record)| ws.scratch_dir(&record.worktree_id).ok())
+            .or_else(|| self.run_temp_dir(&wf.workflow_id).ok());
         Ok(tamma_providers::approvals::ReadPolicy {
             own_scope: None,
             dial: self.read(crate::policy::load_policy)?.global_dial,
@@ -3549,6 +3560,9 @@ impl Workflows {
         let cwd = self.stage_cwd(wf)?;
         let approval_policy = self.approval_policy(wf)?;
         if let Some(note) = crate::evidence::note(&approval_policy) {
+            extra.push(note);
+        }
+        if let Some(note) = crate::evidence::temp_dir_note(&approval_policy) {
             extra.push(note);
         }
         Ok(StageCtx {
@@ -5516,6 +5530,7 @@ impl Workflows {
                 }
                 Ok(())
             })?;
+            self.remove_run_temp_dir(&wf.workflow_id);
             return Ok(Some(Some("rejected".into())));
         }
         let result = match moved {

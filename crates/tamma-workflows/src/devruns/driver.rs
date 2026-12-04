@@ -1042,10 +1042,12 @@ impl Workflows {
     }
 
     /// The approval policy of a stage turn: the work run's (the dial, its confirmed commands
-    /// and the project's pinned checks, #256), with edits only for stages that edit.
+    /// and the project's pinned checks, #256), with edits only for stages that edit, and a real
+    /// per-run private temp folder (`scratch_dir`) even for standalone dev runs.
     fn devrun_policy(
         &self,
         work: Option<&crate::engine::WorkflowRow>,
+        run_id: &str,
         edits: bool,
     ) -> Result<tamma_providers::approvals::ReadPolicy> {
         let mut policy = match work {
@@ -1056,6 +1058,9 @@ impl Workflows {
                 ..Default::default()
             },
         };
+        if policy.scratch_dir.is_none() {
+            policy.scratch_dir = self.run_temp_dir(run_id).ok();
+        }
         policy.worktree_edits = edits;
         Ok(policy)
     }
@@ -1326,9 +1331,13 @@ impl Workflows {
             work: work_text,
         };
         let edits = stages::edits(kind, &stage);
-        let approval_policy = self.devrun_policy(work.as_ref(), edits)?;
+        let approval_policy = self.devrun_policy(work.as_ref(), &row.run_id, edits)?;
         let mut prompt = stages::prompt(kind, &stage, role_prompt.as_deref(), &brief, &inp);
         if let Some(note) = crate::evidence::note(&approval_policy) {
+            prompt.push_str("\n\n");
+            prompt.push_str(&note);
+        }
+        if let Some(note) = crate::evidence::temp_dir_note(&approval_policy) {
             prompt.push_str("\n\n");
             prompt.push_str(&note);
         }
@@ -1730,7 +1739,7 @@ impl Workflows {
         advance.decision = closed_decision(advance.decision);
         let now_ms = self.now_ms();
         let now = self.now();
-        let after = self.tx(|tx| {
+        let (after, is_done) = self.tx(|tx| {
             let mut row = store::load(tx, run_id)?;
             let kind = kind_of(&row);
             if row.status != status::ACTIVE {
@@ -1739,14 +1748,17 @@ impl Workflows {
                         row.bookmark_token = None;
                         store::save(tx, &row)?;
                     }
-                    return Ok(After::Nothing);
+                    return Ok((After::Nothing, false));
                 }
                 if row.bookmark_token.as_deref() == Some(advance.token.as_str()) {
-                    return Ok(After::Nothing);
+                    return Ok((After::Nothing, false));
                 }
                 row.bookmark_token = Some(advance.token.clone());
                 store::save(tx, &row)?;
-                return Ok(After::CancelRemote(row.run_id.clone(), kind, row.engine.clone(), advance.token.clone()));
+                return Ok((
+                    After::CancelRemote(row.run_id.clone(), kind, row.engine.clone(), advance.token.clone()),
+                    false,
+                ));
             }
             let mut data = store::data(tx, run_id)?;
             row.pending_choice = None;
@@ -1861,8 +1873,11 @@ impl Workflows {
             }
             store::save(tx, &row)?;
             store::save_facts(tx, run_id, &data.facts)?;
-            Ok(after)
+            Ok((after, row.phase == phase::DONE))
         })?;
+        if is_done {
+            self.remove_run_temp_dir(run_id);
+        }
         self.devrun_after(after);
         Ok(())
     }
@@ -2146,6 +2161,7 @@ impl Workflows {
         if let (Some((workflow, kind)), Some(agent)) = (turns, self.cfg.ports.dev_agent.as_ref()) {
             agent.cancel_turns(&workflow, kind);
         }
+        self.remove_run_temp_dir(run_id);
         for child in &children {
             self.devrun_cancel_run(child, by, false, false)?;
         }

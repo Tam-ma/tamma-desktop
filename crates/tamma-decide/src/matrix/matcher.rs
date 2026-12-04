@@ -556,8 +556,14 @@ fn classify_call_with_inner(
     let ctx = &eval_ctx;
     let mut result = match call {
         ToolCall::Bash { command } => classify_bash(matrix, ctx, command, map, resolver),
-        ToolCall::Read { path } => classify_read(matrix, ctx, path, resolver),
-        ToolCall::Edit { path } => classify_edit(matrix, ctx, path, resolver),
+        ToolCall::Read { path } => {
+            let expanded = expand_scratch_path_vars(path, ctx.scratch_root.as_deref());
+            classify_read(matrix, ctx, &expanded, resolver)
+        }
+        ToolCall::Edit { path } => {
+            let expanded = expand_scratch_path_vars(path, ctx.scratch_root.as_deref());
+            classify_edit(matrix, ctx, &expanded, resolver)
+        }
         ToolCall::WebFetch { url, has_body } => {
             classify_webfetch(matrix, ctx, url, *has_body, resolver)
         }
@@ -1215,6 +1221,32 @@ fn expand_known_path_vars(raw: &str, cwd: Option<&Path>, home: Option<&Path>) ->
     }
 
     (s, unplaceable)
+}
+
+/// Expands `$TMPDIR`, `${TMPDIR}`, `$TEMP`, `${TEMP}`, `$TMP`, and `${TMP}` to the run's
+/// scratch folder for direct file-tool calls (`ToolCall::Read` / `ToolCall::Edit`).
+/// Shell commands expand these in `normalize.rs`, which also tracks script overrides (`TMPDIR=/etc`).
+fn expand_scratch_path_vars(raw: &str, scratch: Option<&Path>) -> String {
+    let Some(sr) = scratch else {
+        return raw.to_owned();
+    };
+    if !raw.contains('$') {
+        return raw.to_owned();
+    }
+    let sr_str = normalize_path(sr).to_string_lossy().replace('\\', "/");
+    let sr_trimmed = sr_str.trim_end_matches('/');
+    let mut s = raw.to_owned();
+    for braced in ["${TMPDIR}", "${TEMP}", "${TMP}"] {
+        if s.contains(braced) {
+            s = s.replace(braced, sr_trimmed);
+        }
+    }
+    for bare in ["$TMPDIR", "$TEMP", "$TMP"] {
+        if s.contains(bare) {
+            s = replace_env_var_token(&s, bare, sr_trimmed);
+        }
+    }
+    s
 }
 
 /// Replaces occurrences of `$VAR` when not followed by `[A-Za-z0-9_]`.
@@ -1925,6 +1957,55 @@ fn path_traverses_created_link(raw_joined: &Path, normalized: &Path, links: &[Pa
     false
 }
 
+/// When `sandbox_verified == true` on Unix, the OS sandbox binds a per-run private `/tmp` (#316).
+/// Returns `(matched_root, raw_relative, normalized_relative)` for literal `/tmp` / `/tmp/...` or
+/// `/private/tmp` / `/private/tmp/...` paths whose raw components never climb above that root.
+/// Returns `None` on Windows (where `/tmp` is MSYS's tree) or on any `..` traversal escaping the
+/// tmp root (including `/tmp/../tmp/foo` or `/tmp/../etc/passwd`).
+fn sandboxed_tmp_root<'a>(
+    raw_joined: &'a Path,
+    normalized: &Path,
+) -> Option<(&'static Path, &'a Path, PathBuf)> {
+    if cfg!(windows) {
+        return None;
+    }
+    for root_str in ["/private/tmp", "/tmp"] {
+        let root = Path::new(root_str);
+        let Ok(rel) = raw_joined.strip_prefix(root) else {
+            continue;
+        };
+        let mut depth: usize = 0;
+        let mut escaped = false;
+        let mut norm_rel = PathBuf::new();
+        for comp in rel.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(part) => {
+                    depth += 1;
+                    norm_rel.push(part);
+                }
+                Component::ParentDir => {
+                    if depth == 0 {
+                        escaped = true;
+                        break;
+                    }
+                    depth -= 1;
+                    norm_rel.pop();
+                }
+                Component::RootDir | Component::Prefix(_) => {
+                    escaped = true;
+                    break;
+                }
+            }
+        }
+        if escaped || !normalized.starts_with(root) {
+            return None;
+        }
+        return Some((root, rel, norm_rel));
+    }
+    None
+}
+
 /// Computes `path.scope` (`run` | `project` | `outside`) from `MatchContext` roots.
 /// Any unplaceable path (`$VAR`, `$(...)`, `~user`), symlink escape, or path through a link
 /// created earlier in the same command returns `Some("outside")`.
@@ -1950,6 +2031,23 @@ fn infer_path_scope(resolved: &ResolvedPath, ctx: &MatchContext) -> Option<&'sta
             return Some("run");
         }
     }
+    if ctx.sandbox_verified {
+        if let Some((tmp_root, raw_rel, norm_rel)) =
+            sandboxed_tmp_root(&resolved.raw_joined, &resolved.path)
+        {
+            if escapes_root_via_symlink(&resolved.raw_joined, &resolved.path, tmp_root, ctx) {
+                return Some("outside");
+            }
+            if let Some(ref sr) = scratch_root {
+                let sr_raw = sr.join(raw_rel);
+                let sr_norm = sr.join(&norm_rel);
+                if escapes_root_via_symlink(&sr_raw, &sr_norm, sr, ctx) {
+                    return Some("outside");
+                }
+            }
+            return Some("run");
+        }
+    }
     if let Some(ref rr) = run_root {
         if resolved.path.starts_with(rr) {
             if escapes_root_via_symlink(&resolved.raw_joined, &resolved.path, rr, ctx) {
@@ -1971,7 +2069,7 @@ fn infer_path_scope(resolved: &ResolvedPath, ctx: &MatchContext) -> Option<&'sta
 }
 
 /// Returns true if deleting `resolved` would destroy the repository's `.git` directory or wipe
-/// the run/project root folder itself (`rm -rf .`, `rm -rf ./`, `rm -rf $PWD`, `rm -rf ./.git`).
+/// the run/project/temp root folder itself (`rm -rf .`, `rm -rf ./`, `rm -rf $PWD`, `rm -rf ./.git`).
 fn targets_repo_data(resolved: &ResolvedPath, ctx: &MatchContext) -> bool {
     if resolved
         .path
@@ -1982,6 +2080,16 @@ fn targets_repo_data(resolved: &ResolvedPath, ctx: &MatchContext) -> bool {
     }
     if resolved.unplaceable {
         return false;
+    }
+    if let Some(ref sr) = ctx.scratch_root.as_deref().map(normalize_path) {
+        if &resolved.path == sr {
+            return true;
+        }
+    }
+    if ctx.sandbox_verified
+        && (resolved.path == Path::new("/tmp") || resolved.path == Path::new("/private/tmp"))
+    {
+        return true;
     }
     let run_root = ctx.run_root.as_deref().map(normalize_path);
     let project_root = ctx.project_root.as_deref().map(normalize_path);
@@ -2358,8 +2466,25 @@ fn path_is_inside_state_root(
         return false;
     };
     let norm_sr = normalize_path(sr);
-    resolved.path.starts_with(&norm_sr)
-        || canon_resolved.is_some_and(|cr| cr.path.starts_with(&norm_sr))
+    let in_state = resolved.path.starts_with(&norm_sr)
+        || canon_resolved.is_some_and(|cr| cr.path.starts_with(&norm_sr));
+    if !in_state {
+        return false;
+    }
+    // The run's own private temp folder may live under Tamma's state root (e.g.,
+    // `<state>/worktrees/scratch/<wt>`). Paths that stay strictly inside it without
+    // escaping via symlink are the run's own scratch, not protected daemon state.
+    if let Some(scratch) = ctx.scratch_root.as_deref().map(normalize_path) {
+        if scratch.starts_with(&norm_sr)
+            && scratch != norm_sr
+            && resolved.path.starts_with(&scratch)
+            && canon_resolved.is_none_or(|cr| cr.path.starts_with(&scratch))
+            && !escapes_root_via_symlink(&resolved.raw_joined, &resolved.path, &scratch, ctx)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn path_targets_git_metadata(resolved: &ResolvedPath) -> bool {
@@ -6473,7 +6598,13 @@ fn git_subcommand_name(argv: &[String]) -> Option<&str> {
 /// Actions whose state change, inside the run's own folder, does not floor later parts (S1).
 /// Each one only writes or deletes files there. Running code is not one of them: a script can
 /// make a link out of the folder that a later `cat` follows.
-const S1_IN_RUN_ACTIONS: &[&str] = &["fs.write", "fs.delete", "fs.delete.untracked", "git.commit"];
+const S1_IN_RUN_ACTIONS: &[&str] = &[
+    "fs.write",
+    "fs.delete",
+    "fs.delete.untracked",
+    "git.commit",
+    "test.run",
+];
 
 /// Actions that run code the agent chose: a later part that names a file may meet a link the
 /// code made. The confirmed test command counts only after a write in the same command.
@@ -10905,16 +11036,18 @@ impl FormValidationHost for MatcherFormHost<'_> {
                 let Some(run_root) = self.eff_ctx.run_root.as_deref() else {
                     return false;
                 };
-                let Some(cwd) = self.eff_ctx.cwd.as_deref().or(Some(run_root)) else {
+                let Some(cwd_raw) = self.eff_ctx.cwd.as_deref().or(Some(run_root)) else {
                     return false;
                 };
-                let cwd = canonicalize_if_exists(cwd.to_path_buf());
+                let cwd = canonicalize_if_exists(cwd_raw.to_path_buf());
                 cwd.starts_with(run_root)
                     || self
                         .eff_ctx
                         .scratch_root
                         .as_deref()
                         .is_some_and(|s| cwd.starts_with(s))
+                    || (self.eff_ctx.sandbox_verified
+                        && sandboxed_tmp_root(cwd_raw, &normalize_path(cwd_raw)).is_some())
             }
         }
     }

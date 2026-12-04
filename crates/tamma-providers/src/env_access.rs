@@ -349,6 +349,7 @@ pub(crate) fn state_root_reach(
     place: Place<'_>,
     state_root: &Path,
     read_roots: &[PathBuf],
+    scratch_dir: Option<&Path>,
 ) -> Reach {
     // Every spelling of the root: as given, with links followed, and (on Windows) without a
     // `\\?\` prefix. The daemon's root comes from `std::fs::canonicalize`, which gives
@@ -360,9 +361,23 @@ pub(crate) fn state_root_reach(
         lexical(tamma_core::paths::simplified(state_root)),
     ];
     let inside = |p: &PathBuf| real_roots.iter().any(|r| p.starts_with(r) && p != r);
-    // The run's own folder when it lives inside the state root (a worktree or scratch folder).
-    let own = place.project.map(landing).filter(inside);
-    // What a read may name under the root: the run's own folder and its read roots.
+    // The run's own writable folders when they live inside the state root (its worktree and
+    // its private scratch/temp folder).
+    let valid_scratch = scratch_dir
+        .filter(|d| d.is_absolute())
+        .filter(|d| std::fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_dir()));
+    let mut own: Vec<PathBuf> = place
+        .project
+        .map(landing)
+        .filter(inside)
+        .into_iter()
+        .collect();
+    if let Some(s) = valid_scratch.map(landing).filter(inside) {
+        if !own.contains(&s) {
+            own.push(s);
+        }
+    }
+    // What a read may name under the root: the run's own folders and its read roots.
     let named: Vec<PathBuf> = own
         .iter()
         .cloned()
@@ -398,7 +413,7 @@ pub(crate) fn state_root_reach(
             return Reach::Refuse;
         }
         let home_real = home();
-        let tmp = shell_tmp();
+        let tmp = valid_scratch.map(landing).or_else(shell_tmp);
         let fence = Fence {
             roots: &roots,
             own: &own_paths,
@@ -415,11 +430,7 @@ pub(crate) fn state_root_reach(
     let name = req.tool_name.to_ascii_lowercase();
     let read = READ_TOOLS.contains(&name.as_str());
     let search = matches!(name.as_str(), "grep" | "glob" | "search");
-    let allowed = if read {
-        own_paths
-    } else {
-        spelled(own.as_slice())
-    };
+    let allowed = if read { own_paths } else { spelled(&own) };
     let base = place.cwd.or(place.project);
     let labels = roots
         .iter()
@@ -641,7 +652,12 @@ enum Verdict {
     Unresolved,
 }
 
-fn verdict(root: Option<&Path>, req: &ApprovalRequest, read_roots: &[PathBuf]) -> Option<Verdict> {
+fn verdict(
+    root: Option<&Path>,
+    req: &ApprovalRequest,
+    read_roots: &[PathBuf],
+    scratch_dir: Option<&Path>,
+) -> Option<Verdict> {
     let (project, cwd) = place_paths(root, req);
     let place = Place {
         project: project.as_deref(),
@@ -650,7 +666,9 @@ fn verdict(root: Option<&Path>, req: &ApprovalRequest, read_roots: &[PathBuf]) -
     // Without a state root Tamma can't tell what is its own: a person decides.
     let reach = env_floor::state_root()
         .filter(|s| s.is_absolute())
-        .map_or(Reach::Ask, |s| state_root_reach(req, place, &s, read_roots));
+        .map_or(Reach::Ask, |s| {
+            state_root_reach(req, place, &s, read_roots, scratch_dir)
+        });
     if reach == Reach::Refuse {
         return Some(Verdict::StateRoot);
     }
@@ -668,8 +686,9 @@ pub(crate) fn floor_entry(
     root: Option<&Path>,
     req: &ApprovalRequest,
     read_roots: &[PathBuf],
+    scratch_dir: Option<&Path>,
 ) -> Option<ActionEntry> {
-    match verdict(root, req, read_roots)? {
+    match verdict(root, req, read_roots, scratch_dir)? {
         Verdict::StateRoot => Some(
             ActionEntry::always_human("governance.change", "Change Tamma's own settings")
                 .with_refused(true, Some(DecisionReason::new(ReasonCode::PolicyDisabled))),
@@ -685,9 +704,14 @@ pub(crate) fn floor_entry(
 }
 
 /// True when this request is refused outright (no person can allow it).
-pub(crate) fn denied(root: Option<&Path>, req: &ApprovalRequest, read_roots: &[PathBuf]) -> bool {
+pub(crate) fn denied(
+    root: Option<&Path>,
+    req: &ApprovalRequest,
+    read_roots: &[PathBuf],
+    scratch_dir: Option<&Path>,
+) -> bool {
     matches!(
-        verdict(root, req, read_roots),
+        verdict(root, req, read_roots, scratch_dir),
         Some(Verdict::StateRoot | Verdict::Floor(_, Floor::Never))
     )
 }
@@ -1463,7 +1487,10 @@ mod tests {
             cwd: Some(&r.wt),
         };
         let store = read(&missing.join("workflows.sqlite"));
-        assert_eq!(state_root_reach(&store, place, &root, &[]), Reach::Refuse);
+        assert_eq!(
+            state_root_reach(&store, place, &root, &[], None),
+            Reach::Refuse
+        );
     }
 
     /// A repo whose config names a text conversion or external diff program: plain git diff,

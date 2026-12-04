@@ -208,3 +208,31 @@ fn a_turn_in_another_repositorys_orch_worktree_does_not_block_a_refresh() {
     ));
     assert_eq!(git(&path_b, &["rev-parse", "HEAD"]), landed);
 }
+
+#[test]
+fn orch_workdir_creates_private_temp_dir_and_removes_it_on_drop() {
+    let (h, repo) = Harness::new().with_git();
+    let ws = h.workspace.as_ref().unwrap();
+    let held = tamma_workflows::orc::workdir::acquire(Some(ws), "proj-temp", &repo);
+    let temp = held
+        .scratch_dir
+        .clone()
+        .expect("orch workdir creates per-turn private temp dir");
+    assert!(temp.is_dir());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::symlink_metadata(&temp)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+    std::fs::write(temp.join("note.txt"), "hi").unwrap();
+    drop(held);
+    assert!(
+        !temp.exists(),
+        "per-turn temp dir must be cleaned up on drop"
+    );
+}

@@ -155,30 +155,41 @@ impl ReadPolicy {
         let tool_kind = ToolKind::classify(&req.tool_name);
         let operation = classify_tool_operation(tool_kind, req);
 
-        let match_ctx = match (&canonical_root, &validated_cwd) {
+        let scratch = match &canonical_root {
+            Some(r) => self.validated_scratch(r),
+            None => self.scratch(),
+        };
+        let mut match_ctx = match (&canonical_root, &validated_cwd) {
             (Some(r), Some(cwd)) => MatchContext::for_run(r).with_cwd(cwd),
             (Some(r), None) => MatchContext::for_run(r),
             _ => MatchContext::default(),
         }
         .with_test_commands(self.commands.clone())
         .with_sandbox_verified(self.sandbox_verified);
+        if let Some(s) = &scratch {
+            match_ctx = match_ctx.with_scratch_root(s);
+        }
 
         let mut shape_parts: Vec<PartDecision> = Vec::new();
         let (entry, mut abstract_view) = match req.tool_name.as_str() {
             "Read" => {
                 let raw_path = req.input["file_path"].as_str().unwrap_or("");
+                let expanded_path = expand_scratch_arg(raw_path, scratch.as_deref());
                 // Resolve symlinks on existing paths so symlink escapes outside the project
-                // or into secret files are caught accurately by the v2 matcher.
+                // or into secret files are caught accurately by the v2 matcher. Preserve raw
+                // `/tmp/..` traversals so canonicalize cannot hide a `..` escape above `/tmp`.
+                let tmp_climbs_out = looks_like_tmp_path(&expanded_path)
+                    && sandboxed_tmp_rel(&expanded_path).is_none();
                 let resolved_arg = match (&canonical_root, &validated_cwd) {
-                    (Some(_), Some(cwd)) if !raw_path.is_empty() => {
-                        tamma_core::paths::canonicalize(cwd.join(raw_path))
+                    (Some(_), Some(cwd)) if !expanded_path.is_empty() && !tmp_climbs_out => {
+                        tamma_core::paths::canonicalize(cwd.join(&expanded_path))
                             .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_else(|_| raw_path.to_owned())
+                            .unwrap_or_else(|_| expanded_path.clone())
                     }
-                    _ => raw_path.to_owned(),
+                    _ => expanded_path,
                 };
                 // A read inside one of the run's read roots is the run's own (like its scratch
-                // folder); anything else keeps the project and outside levels.
+                // folder); anything else keeps the project, scratch, and outside levels.
                 let read_root = canonical_root.as_ref().and_then(|r| {
                     self.readable_roots(r)
                         .into_iter()
@@ -211,11 +222,12 @@ impl ReadPolicy {
             // scope it stays an unknown tool (a person decides).
             "Grep" | "Glob" if self.scope_kind(root, req) == ScopeKind::ReadOnly => {
                 let from = req.input["path"].as_str().unwrap_or(".");
+                let expanded_from = expand_scratch_arg(from, scratch.as_deref());
                 let dir = validated_cwd
                     .as_ref()
-                    .and_then(|cwd| tamma_core::paths::canonicalize(cwd.join(from)).ok())
+                    .and_then(|cwd| tamma_core::paths::canonicalize(cwd.join(&expanded_from)).ok())
                     .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+                    .unwrap_or(expanded_from);
                 let read_root = canonical_root.as_ref().and_then(|r| {
                     self.readable_roots(r)
                         .into_iter()
@@ -390,7 +402,12 @@ impl ReadPolicy {
             })
             .flatten();
         // 5i: the environment access floor rides next to the action and only ever raises it.
-        let floor = crate::env_access::floor_entry(root, req, &self.floor_roots(root, req));
+        let floor = crate::env_access::floor_entry(
+            root,
+            req,
+            &self.floor_roots(root, req),
+            scratch.as_deref(),
+        );
         let outside = self.outside_project(root, req);
         let effective_level = entry.level.map_or(ALWAYS_HUMAN, |level| {
             level
@@ -446,7 +463,8 @@ impl ReadPolicy {
 
     /// True when the environment access floor denies this request: no person may allow it.
     pub fn env_denied(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
-        crate::env_access::denied(root, req, &self.floor_roots(root, req))
+        let scratch = self.scratch_for(root);
+        crate::env_access::denied(root, req, &self.floor_roots(root, req), scratch.as_deref())
     }
 
     /// The refused entry when a project's Tamma aims a write outside its own project.
@@ -492,9 +510,11 @@ impl ReadPolicy {
     /// dial, or refuses it: Tamma's data, paths Tamma can't resolve, a guarded environment.
     /// A step with no person to ask (a Tamma AI step) leaves such a request out.
     pub fn floor_holds(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
-        crate::env_access::floor_entry(root, req, &self.floor_roots(root, req)).is_some_and(|f| {
-            f.refused || f.is_always_human() || f.level.is_none_or(|level| level > self.dial)
-        })
+        let scratch = self.scratch_for(root);
+        crate::env_access::floor_entry(root, req, &self.floor_roots(root, req), scratch.as_deref())
+            .is_some_and(|f| {
+                f.refused || f.is_always_human() || f.level.is_none_or(|level| level > self.dial)
+            })
     }
 
     /// Path and command bounds, independent of the human or policy granting approval.
@@ -519,11 +539,12 @@ impl ReadPolicy {
                 dir
             }
         };
+        let scratch = self.validated_scratch(&root);
         match req.tool_name.as_str() {
             "Edit" | "Write" | "MultiEdit" if self.worktree_edits => {
                 if req.input["file_path"]
                     .as_str()
-                    .is_some_and(|p| writable(&root, &cwd, p))
+                    .is_some_and(|p| self.writable_in_run(&root, scratch.as_deref(), &cwd, p))
                 {
                     ScopeKind::Mutating
                 } else {
@@ -535,7 +556,9 @@ impl ReadPolicy {
                     !changes.is_empty()
                         && changes.iter().all(|change| {
                             let valid = |p: &serde_json::Value| {
-                                p.as_str().is_some_and(|path| writable(&root, &cwd, path))
+                                p.as_str().is_some_and(|path| {
+                                    self.writable_in_run(&root, scratch.as_deref(), &cwd, path)
+                                })
                             };
                             valid(&change["path"])
                                 && ["move_path", "movePath"].iter().all(|key| {
@@ -551,10 +574,9 @@ impl ReadPolicy {
             }
             "Read" => {
                 let roots = self.readable_roots(&root);
-                if req.input["file_path"]
-                    .as_str()
-                    .is_some_and(|s| readable(&root, &roots, &cwd, s))
-                {
+                if req.input["file_path"].as_str().is_some_and(|s| {
+                    self.readable_in_run(&root, &roots, scratch.as_deref(), &cwd, s)
+                }) {
                     ScopeKind::ReadOnly
                 } else {
                     ScopeKind::OutOfScope
@@ -565,7 +587,9 @@ impl ReadPolicy {
                 let roots = self.readable_roots(&root);
                 let from = match &req.input["path"] {
                     serde_json::Value::Null => true,
-                    v => v.as_str().is_some_and(|s| readable(&root, &roots, &cwd, s)),
+                    v => v.as_str().is_some_and(|s| {
+                        self.readable_in_run(&root, &roots, scratch.as_deref(), &cwd, s)
+                    }),
                 };
                 let key = if req.tool_name == "Glob" {
                     "pattern"
@@ -650,18 +674,55 @@ impl ReadPolicy {
         out
     }
 
-    /// The run's scratch folder, resolved, when the turn has one.
+    /// The run's scratch folder, resolved and verified to be a real directory (not a symlink),
+    /// when the turn has one.
     fn scratch(&self) -> Option<PathBuf> {
         self.scratch_dir
             .as_deref()
+            .filter(|d| d.is_absolute())
+            .filter(|d| std::fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_dir()))
             .and_then(|d| tamma_core::paths::canonicalize(d).ok())
+    }
+
+    /// The run's validated scratch folder relative to a canonical run `root`: never a folder
+    /// that holds `root`.
+    fn validated_scratch(&self, root: &Path) -> Option<PathBuf> {
+        self.scratch().filter(|s| !root.starts_with(s))
+    }
+
+    fn scratch_for(&self, root: Option<&Path>) -> Option<PathBuf> {
+        match root.and_then(|p| tamma_core::paths::canonicalize(p).ok()) {
+            Some(r) => self.validated_scratch(&r),
+            None => self.scratch(),
+        }
+    }
+
+    fn writable_in_run(&self, root: &Path, scratch: Option<&Path>, cwd: &Path, arg: &str) -> bool {
+        let expanded = expand_scratch_arg(arg, scratch);
+        writable(root, cwd, &expanded)
+            || scratch.is_some_and(|s| writable(s, cwd, &expanded))
+            || (self.sandbox_verified && writable_sandboxed_tmp(scratch, &expanded))
+    }
+
+    fn readable_in_run(
+        &self,
+        root: &Path,
+        roots: &[PathBuf],
+        scratch: Option<&Path>,
+        cwd: &Path,
+        arg: &str,
+    ) -> bool {
+        let expanded = expand_scratch_arg(arg, scratch);
+        readable(root, roots, cwd, &expanded)
+            || scratch.is_some_and(|s| scoped_path(s, cwd, &expanded).is_some())
+            || (self.sandbox_verified && readable_sandboxed_tmp(scratch, &expanded))
     }
 
     /// Where a shell request runs: the run folder, its scratch folder, the confirmed commands
     /// and, when the command names a loopback address, the ports the run's own processes
     /// listen on (B8).
     fn shell_context(&self, root: &Path, cwd: &Path, command: &str) -> MatchContext {
-        let scratch = self.scratch();
+        let scratch = self.validated_scratch(root);
         let mut ctx = MatchContext::for_run(root)
             .with_cwd(cwd)
             .with_test_commands(self.confirmed_commands(root))
@@ -1787,6 +1848,135 @@ fn contained(root: &Path, cwd: &Path, arg: &str) -> bool {
 /// Inside the turn's root or one of its (canonical) read roots.
 fn readable(root: &Path, roots: &[PathBuf], cwd: &Path, arg: &str) -> bool {
     contained(root, cwd, arg) || roots.iter().any(|r| scoped_path(r, cwd, arg).is_some())
+}
+
+/// Expands a leading `$TMPDIR`, `${TMPDIR}`, `$TEMP`, `${TEMP}`, `$TMP`, or `${TMP}` reference
+/// to the run's validated scratch folder.
+fn expand_scratch_arg(arg: &str, scratch: Option<&Path>) -> String {
+    let Some(s) = scratch else {
+        return arg.to_owned();
+    };
+    for prefix in ["${TMPDIR}", "$TMPDIR", "${TEMP}", "$TEMP", "${TMP}", "$TMP"] {
+        if let Some(rest) = arg.strip_prefix(prefix) {
+            if rest.is_empty() || rest.starts_with(['/', '\\']) {
+                let base = s.to_string_lossy();
+                return format!("{}{rest}", base.trim_end_matches(['/', '\\']));
+            }
+        }
+    }
+    arg.to_owned()
+}
+
+fn looks_like_tmp_path(arg: &str) -> bool {
+    if cfg!(windows) {
+        return false;
+    }
+    let p = Path::new(arg);
+    p.starts_with("/tmp") || p.starts_with("/private/tmp")
+}
+
+/// Matches a literal `/tmp/...` or `/private/tmp/...` path whose components never climb above
+/// that root via `..`. Returns `(tmp_root, normalized_relative_path)`. Always `None` on Windows.
+fn sandboxed_tmp_rel(arg: &str) -> Option<(&'static Path, PathBuf)> {
+    if cfg!(windows) {
+        return None;
+    }
+    let p = Path::new(arg);
+    for root_str in ["/private/tmp", "/tmp"] {
+        let root = Path::new(root_str);
+        let Ok(rel) = p.strip_prefix(root) else {
+            continue;
+        };
+        let mut depth: usize = 0;
+        let mut norm_rel = PathBuf::new();
+        for comp in rel.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(part) => {
+                    depth += 1;
+                    norm_rel.push(part);
+                }
+                Component::ParentDir => {
+                    if depth == 0 {
+                        return None;
+                    }
+                    depth -= 1;
+                    norm_rel.pop();
+                }
+                Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+        return Some((root, norm_rel));
+    }
+    None
+}
+
+/// True when `arg` is a literal `/tmp/...` or `/private/tmp/...` write target inside the
+/// sandboxed private `/tmp` (no `..` escaping `/tmp`, no `.git`, no escaping symlinks).
+fn writable_sandboxed_tmp(scratch: Option<&Path>, arg: &str) -> bool {
+    let Some((tmp_root, norm_rel)) = sandboxed_tmp_rel(arg) else {
+        return false;
+    };
+    if norm_rel.as_os_str().is_empty() {
+        return false;
+    }
+    if norm_rel.components().any(|c| match c {
+        Component::Normal(name) => name
+            .to_string_lossy()
+            .trim_end_matches(['.', ' '])
+            .eq_ignore_ascii_case(".git"),
+        _ => true,
+    }) {
+        return false;
+    }
+    if let Some(s) = scratch {
+        let mapped = s.join(&norm_rel);
+        if !writable(s, s, &mapped.to_string_lossy()) {
+            return false;
+        }
+    }
+    if let Ok(canon_root) = tamma_core::paths::canonicalize(tmp_root) {
+        let mut cur = canon_root.clone();
+        for comp in norm_rel.components() {
+            let Component::Normal(name) = comp else {
+                return false;
+            };
+            cur.push(name);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta)
+                    if !meta.is_symlink()
+                        && tamma_core::paths::canonicalize(&cur).is_ok_and(|p| p == cur) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+/// True when `arg` is a literal `/tmp` / `/tmp/...` or `/private/tmp` / `/private/tmp/...`
+/// read target inside the sandboxed private `/tmp` (no `..` escaping `/tmp`, no escaping symlinks).
+fn readable_sandboxed_tmp(scratch: Option<&Path>, arg: &str) -> bool {
+    let Some((tmp_root, norm_rel)) = sandboxed_tmp_rel(arg) else {
+        return false;
+    };
+    if let Some(s) = scratch {
+        let mapped = s.join(&norm_rel);
+        if std::fs::symlink_metadata(&mapped).is_ok()
+            && !tamma_core::paths::canonicalize(&mapped).is_ok_and(|p| p.starts_with(s))
+        {
+            return false;
+        }
+    }
+    if let Ok(canon_root) = tamma_core::paths::canonicalize(tmp_root) {
+        let target = canon_root.join(&norm_rel);
+        if std::fs::symlink_metadata(&target).is_ok()
+            && !tamma_core::paths::canonicalize(&target).is_ok_and(|p| p.starts_with(&canon_root))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// A search pattern that stays under the folder it starts from: relative, with no `..` part

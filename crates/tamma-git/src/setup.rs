@@ -115,7 +115,13 @@ impl Workspace {
         std::fs::create_dir_all(&parent)?;
         let dir = parent.join(worktree_id);
         match std::fs::symlink_metadata(&dir) {
-            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(meta) if meta.file_type().is_dir() => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+                }
+            }
             Ok(_) => return Err(crate::GitError::UnsafePath(dir.display().to_string())),
             Err(_) => {
                 #[cfg_attr(not(unix), allow(unused_mut))]
