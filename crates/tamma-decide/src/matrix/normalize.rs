@@ -1022,8 +1022,11 @@ impl State {
             } else if c == b'"' && !in_single {
                 in_double = !in_double;
             } else if c == b'\\' && !in_single && i + 1 < b.len() {
-                out.push_str(&word[i..i + 2]);
-                i += 2;
+                // The escaped letter whole, which may be outside ASCII.
+                let ch = word[i + 1..].chars().next().unwrap_or('\0');
+                out.push('\\');
+                out.push(ch);
+                i += 1 + ch.len_utf8();
                 continue;
             } else if c == b'$' && !in_single && b.get(i + 1) == Some(&b'(') {
                 if let Some(end) = skip_paren(word, i + 2) {
@@ -1844,6 +1847,17 @@ mod tests {
 
     fn f(s: &str) -> Option<String> {
         flatten(s, Some(Path::new("/run/tmp")), Some(Path::new("/run/wt"))).map(|f| f.joined())
+    }
+
+    #[test]
+    fn an_escaped_letter_outside_ascii_stays_whole() {
+        for cmd in [
+            "x=1; cat $x\\é",
+            "cat \\é$HOME",
+            "x=1; echo \"$x\\\u{1F600}\"",
+        ] {
+            let _ = f(cmd);
+        }
     }
 
     #[test]

@@ -2705,6 +2705,10 @@ mod tests {
             ("ls &&& ls", false),
             ("ls |& head", false),
         ] {
+            // The link is made only on Unix; without it `cd link` is a missing folder.
+            if !cfg!(unix) && command.contains("link") {
+                continue;
+            }
             let req = ApprovalRequest {
                 request_id: "id".into(),
                 tool_name: "Bash".into(),
