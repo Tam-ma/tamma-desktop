@@ -1899,6 +1899,34 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn original_checkout_read_root_symlink_into_state_root_is_refused() {
+        use crate::approvals::ReadPolicy;
+        let r = run("run-orig-state");
+        let orig_tmp = tempfile::tempdir().unwrap();
+        let orig = tamma_core::paths::canonicalize(orig_tmp.path()).unwrap();
+        std::fs::write(orig.join("README.md"), "ok\n").unwrap();
+        let link = orig.join("state-link");
+        std::os::unix::fs::symlink(&r.store, &link).unwrap();
+
+        let policy = ReadPolicy {
+            dial: 100,
+            worktree_edits: true,
+            read_roots: vec![r.evidence.clone(), orig.clone()],
+            ..Default::default()
+        };
+        assert!(runs(&policy, &r.wt, &read(&orig.join("README.md"))));
+        assert!(policy.refused(Some(&r.wt), &read(&link)));
+        assert!(policy.refused(Some(&r.wt), &shell(format!("cat '{}'", link.display()))));
+        assert!(!runs(&policy, &r.wt, &read(&link)));
+        assert!(!runs(
+            &policy,
+            &r.wt,
+            &shell(format!("cat '{}'", link.display()))
+        ));
+    }
+
     #[test]
     fn custom_state_root_does_not_project_own_run_exceptions_onto_default_home() {
         let Some(home_dir) = home() else {

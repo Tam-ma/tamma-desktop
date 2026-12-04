@@ -374,8 +374,14 @@ pub fn revisions(wf: &WorkflowRow, base: Option<&str>) -> Vec<String> {
 }
 
 /// What a turn is told about the run's records (`None` without a folder).
+/// Uses the policy's explicit `evidence_dir` (and requires it to be present in `read_roots`),
+/// never guessing from path suffixes so an original checkout ending in `runs/<id>/evidence` is
+/// never misidentified as Tamma's own records.
 pub fn note(policy: &tamma_providers::approvals::ReadPolicy) -> Option<String> {
-    let dir = policy.read_roots.first()?;
+    let dir = policy
+        .evidence_dir
+        .as_deref()
+        .filter(|d| policy.read_roots.iter().any(|r| r == d))?;
     Some(format!(
         "Tamma's own records for this run are in {} (read only): the test and lint output Tamma ran itself, the coding and debug reports, and the done checks' evidence. Read them with your file-read or search tool, or with cat, ls, head, tail or grep (in a shell command, put the path in single quotes). They are what Tamma measured, not what a step reported. To read the run's commits, give git diff, git show and git log --no-ext-diff --no-textconv and full commit ids (git log takes one range, base..head), with any paths after --.",
         dir.display()
@@ -632,6 +638,17 @@ impl Workflows {
         revisions(&wf, record.as_ref().map(|r| r.resolved_base_oid.as_str()))
     }
 
+    /// The canonical path of the project's original checkout for a workflow's active worktree,
+    /// or `None` when the run is not in a managed worktree or fails closed.
+    pub fn run_original_checkout(&self, workflow_id: &str) -> Option<PathBuf> {
+        let wf = self
+            .read(|c| crate::engine::load_workflow(c, workflow_id))
+            .ok()?;
+        let ws = self.cfg.ports.workspace.as_ref()?;
+        let record = crate::engine::existing_checkout(ws, &wf).ok().flatten()?;
+        self.original_checkout_for(ws, &record)
+    }
+
     /// Keeps one output Tamma measured during a Tamma AI step (`live/<name>.txt`) for the
     /// later steps of the run, and rebuilds the folder with it.
     pub fn keep_live_evidence(&self, workflow_id: &str, name: &str, text: &str) -> Option<PathBuf> {
@@ -841,6 +858,39 @@ mod tests {
         ] {
             assert!(kept.contains_key(key), "{key}");
         }
+    }
+
+    #[test]
+    fn evidence_note_selects_only_explicit_evidence_dir_even_when_checkout_matches_suffix() {
+        let orig = PathBuf::from("/home/dev/project");
+        let only_orig = tamma_providers::approvals::ReadPolicy {
+            read_roots: vec![orig.clone()],
+            ..Default::default()
+        };
+        assert!(note(&only_orig).is_none());
+
+        // Regression: an original checkout whose path happens to end in `runs/<id>/evidence`
+        // MUST NOT be misidentified as Tamma's own records when `evidence_dir` is absent.
+        let spoofed_checkout = PathBuf::from("/home/dev/workspace/runs/wf-1/evidence");
+        let checkout_with_evidence_suffix = tamma_providers::approvals::ReadPolicy {
+            evidence_dir: None,
+            read_roots: vec![spoofed_checkout.clone()],
+            ..Default::default()
+        };
+        assert!(note(&checkout_with_evidence_suffix).is_none());
+
+        // When both an explicit `evidence_dir` and a suffix-matching original checkout are
+        // present, `note` describes ONLY the explicit `evidence_dir`.
+        let ev = PathBuf::from("/home/dev/.tamma/workflows/runs/wf-1/evidence");
+        let both = tamma_providers::approvals::ReadPolicy {
+            evidence_dir: Some(ev.clone()),
+            read_roots: vec![spoofed_checkout.clone(), orig, ev.clone()],
+            ..Default::default()
+        };
+        let text = note(&both).expect("evidence note");
+        assert!(text.contains(&ev.display().to_string()));
+        assert!(!text.contains(&spoofed_checkout.display().to_string()));
+        assert!(!text.contains("/home/dev/project"));
     }
 
     #[test]

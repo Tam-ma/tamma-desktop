@@ -12,7 +12,7 @@ use crate::error::Result;
 
 /// The latest schema version. Each version has one ordered migration in [`open`]; a file
 /// stamped with a newer version is refused rather than misread.
-pub const SCHEMA_VERSION: i64 = 13;
+pub const SCHEMA_VERSION: i64 = 14;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -637,6 +637,45 @@ fn migrate_13(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     Ok(())
 }
 
+/// Schema 14: the local record of `git-commit-push` runs. The commit message, the hook file
+/// names and the fingerprints live only here, never in run outputs, events or anything sent off this computer.
+fn migrate_14(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS git_commit_push_runs (
+            intent_id TEXT PRIMARY KEY,
+            workflow_id TEXT,
+            project_id TEXT NOT NULL,
+            repo_path TEXT NOT NULL,
+            original_path TEXT,
+            hook_baseline TEXT,
+            message TEXT,
+            push INTEGER NOT NULL,
+            approved_fingerprint TEXT,
+            approved_plan TEXT,
+            announced TEXT,
+            pre_commit_head TEXT,
+            pre_commit_branch TEXT,
+            commit_expect TEXT,
+            committing INTEGER NOT NULL DEFAULT 0,
+            commit_oid TEXT,
+            commit_files INTEGER,
+            hook_files TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS git_commit_push_runs_workflow ON git_commit_push_runs(workflow_id);
+        -- However a run ends (finished, failed or cancelled), its message and the hook file
+        -- names are not kept.
+        CREATE TRIGGER IF NOT EXISTS git_commit_push_runs_ended
+        AFTER UPDATE OF status ON workflows
+        WHEN NEW.status NOT IN ('running', 'waiting', 'escalated', 'pending')
+        BEGIN
+            UPDATE git_commit_push_runs SET message = NULL, hook_files = NULL
+            WHERE workflow_id = NEW.workflow_id;
+        END;",
+    )?;
+    Ok(())
+}
+
 const MIGRATIONS: &[(i64, Migration)] = &[
     (1, migrate_1),
     (2, migrate_2),
@@ -651,6 +690,7 @@ const MIGRATIONS: &[(i64, Migration)] = &[
     (11, migrate_11),
     (12, migrate_12),
     (13, migrate_13),
+    (14, migrate_14),
 ];
 
 /// Opens (creating if needed) and migrates the database.

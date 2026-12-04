@@ -6,6 +6,7 @@ import type { Project } from "../../ipc/types";
 import { daemon } from "../../stores/daemon.svelte";
 import { applyStoredEvents } from "../../stores/projection";
 import { initialDaemonState } from "../../stores/reducer";
+import DecisionCard from "../lawh/DecisionCard.svelte";
 import ProjectsSection from "../settings/ProjectsSection.svelte";
 
 const project = (id: string, name: string): Project => ({
@@ -31,6 +32,7 @@ function proposal(kept: string[]) {
 describe("repository check in Projects", () => {
   let sent: DaemonOp[];
   let status: Record<string, unknown>;
+  let inbox: Record<string, unknown>[] = [];
 
   beforeEach(() => {
     resetStore();
@@ -47,6 +49,8 @@ describe("repository check in Projects", () => {
         case "repo_hygiene_proposal":
         case "repo_hygiene_keep":
           return proposal(op.op === "repo_hygiene_keep" ? [op.path] : []) as never;
+        case "task_inbox":
+          return { tasks: inbox } as never;
         case "repo_hygiene_replaced":
           return { project_id: op.project_id, state: "done", outcome: "clean", counts: { secret: 0, generated: 0, local: 0 }, tracked_secret: 0, secret_to_replace: 0 } as never;
         default: return {} as never;
@@ -104,6 +108,113 @@ describe("repository check in Projects", () => {
     await userEvent.click(screen.getByRole("button", { name: /replaced/i }));
     await waitFor(() => expect(row.dataset["outcome"]).toBe("clean"));
     expect(sent.find((op) => op.op === "repo_hygiene_replaced")).toMatchObject({ project_id: "shop" });
+  });
+
+  it("shows an agent's blocked commit and one waiting for an OK, never a file name", async () => {
+    daemon.state.projects = [project("shop", "Shop")];
+    render(ProjectsSection, { show: "projects" });
+    await screen.findByTestId("repo-hygiene-shop");
+    expect(screen.queryByTestId("commit-push-shop")).toBeNull();
+    const recorded = (seq: string, payload: Record<string, unknown>) => applyStoredEvents(daemon.state, [{
+      seq, event_id: `e${seq}`, type: "REPO.COMMIT_PUSH.RECORDED", tags: [], at: "2026-12-01T00:00:00Z",
+      payload: { projectId: "shop", secret: 0, generated: 0, local: 0, files: 2, push: false, ...payload },
+    } as never], false, []);
+
+    recorded("20", { workflowId: "wf-2", outcome: "blocked-secret", secret: 1 });
+    const blocked = await screen.findByTestId("commit-push-shop");
+    expect(blocked.dataset["outcome"]).toBe("blocked-secret");
+    expect(blocked.textContent).toContain("A secret file was staged");
+    expect(screen.getByTestId("commit-push-warning").textContent).toContain("never opens them");
+    await userEvent.click(screen.getByRole("button", { name: "Check the repository" }));
+    expect(sent.find((op) => op.op === "repo_hygiene_run")).toMatchObject({ project_id: "shop", trigger: "chat-request" });
+
+    recorded("21", { workflowId: "wf-3", outcome: "waiting-approval" });
+    await waitFor(() => expect(screen.getByTestId("commit-push-shop").dataset["outcome"]).toBe("waiting-approval"));
+    expect(screen.getByTestId("commit-push-shop").textContent).toContain("2 staged files wait for your OK");
+    // An older run's record never replaces the newer one.
+    recorded("22", { workflowId: "wf-2", outcome: "blocked-secret" });
+    expect(daemon.state.commitPush["shop"]?.workflowId).toBe("wf-3");
+
+    recorded("23", { workflowId: "wf-3", outcome: "committed" });
+    await waitFor(() => expect(screen.queryByTestId("commit-push-shop")).toBeNull());
+  });
+
+  it("marks an agent's commit question so its card says what was checked", () => {
+    applyStoredEvents(daemon.state, [{
+      seq: "30", event_id: "e30", type: "LAWH.DECISION.PUBLISHED", tags: [], at: "2026-12-01T00:00:00Z",
+      payload: {
+        decisionId: "task-cp", source: "task", projectId: "shop", workflowId: "wf-3", taskKind: "action",
+        title: "Commit the agent's changes?", summary: "Commit 2 staged files.", url: "", severity: "normal", options: [],
+        subject: { kind: "git-commit-push", id: "approve", files: 2 },
+      },
+    } as never], false, []);
+    expect(daemon.state.decisions.find((d) => d.id === "task-cp")?.commitPush).toBe(true);
+  });
+
+  it("says what was checked on a push-only card: the commits, not staged files", () => {
+    applyStoredEvents(daemon.state, [{
+      seq: "31", event_id: "e31", type: "LAWH.DECISION.PUBLISHED", tags: [], at: "2026-12-01T00:00:00Z",
+      payload: {
+        decisionId: "task-push", source: "task", projectId: "shop", workflowId: "wf-p", taskKind: "action",
+        title: "Push the agent's commits?", summary: "Push 2 commits to its remote.", url: "", severity: "normal", options: [],
+        subject: { kind: "git-commit-push", id: "approve", files: 2, commit: false, push: true },
+      },
+    } as never], false, []);
+    const card = daemon.state.decisions.find((d) => d.id === "task-push")!;
+    expect(card.commitPushOnly).toBe(true);
+    render(DecisionCard, { props: { decision: card } });
+    const note = screen.getByTestId("commit-push-note").textContent ?? "";
+    expect(note).toContain("commits to push");
+    expect(note).not.toContain("staged");
+  });
+
+  it("says a push-only run waits for an OK without counting staged files", async () => {
+    daemon.state.projects = [project("shop", "Shop")];
+    render(ProjectsSection, { show: "projects" });
+    await screen.findByTestId("repo-hygiene-shop");
+    applyStoredEvents(daemon.state, [{
+      seq: "40", event_id: "e40", type: "REPO.COMMIT_PUSH.RECORDED", tags: [], at: "2026-12-01T00:00:00Z",
+      payload: { projectId: "shop", workflowId: "wf-9", outcome: "waiting-approval", secret: 0, generated: 0, local: 0, files: 0, push: true },
+    } as never], false, []);
+    const row = await screen.findByTestId("commit-push-shop");
+    expect(row.textContent).toContain("An agent's push waits for your OK");
+    expect(row.textContent).not.toContain("staged files");
+  });
+
+  it("names the changed hook files on the hooks card, from the task inbox only", async () => {
+    const effects: { type: string; workflowIds?: string[] }[] = [];
+    applyStoredEvents(daemon.state, [{
+      seq: "50", event_id: "e50", type: "LAWH.DECISION.PUBLISHED", tags: [], at: "2026-12-01T00:00:00Z",
+      payload: {
+        decisionId: "task-hooks", source: "task", projectId: "shop", workflowId: "wf-h", taskKind: "action",
+        title: "Run the commit hooks the agent changed?", summary: "The agent changed 1 file its commit hooks use.",
+        url: "", severity: "normal", options: [],
+        subject: { kind: "git-commit-push", id: "hooks", files: 1 },
+      },
+    } as never], false, effects as never);
+    const card = daemon.state.decisions.find((d) => d.id === "task-hooks")!;
+    expect(card.commitPushHooks).toBe(true);
+    expect(card.hookFiles).toBeUndefined();
+    expect(effects).toContainEqual({ type: "tasks.refresh", workflowIds: ["wf-h"] });
+
+    inbox = [{
+      task_id: "task-hooks", kind: "action", state: "pending", revision: 1, project_id: "shop", workflow_id: "wf-h",
+      title: "Run the commit hooks the agent changed?", summary: "The agent changed 1 file its commit hooks use.",
+      subject: { kind: "git-commit-push", id: "hooks", files: 1, hook_files: [".husky/pre-commit"] },
+    }];
+    await daemon.refreshTasks({ state: "pending", workflowId: "wf-h" });
+    const loaded = daemon.state.decisions.find((d) => d.id === "task-hooks")!;
+    expect(loaded.hookFiles).toEqual([".husky/pre-commit"]);
+    expect(loaded.commitPushHooks).toBe(true);
+    render(DecisionCard, { props: { decision: loaded } });
+    const note = screen.getByTestId("commit-push-hooks").textContent ?? "";
+    expect(note).toContain("outside a sandbox");
+    expect(note).toContain("for this run only");
+    expect(note).toContain("Changed during the agent's run");
+    expect(note).not.toContain("The agent changed files");
+    expect(screen.getByTestId("commit-push-hook-files").textContent).toContain(".husky/pre-commit");
+    expect(screen.queryByTestId("commit-push-note")).toBeNull();
+    inbox = [];
   });
 
   it("switching project asks for a project-opened check", async () => {
