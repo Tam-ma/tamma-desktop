@@ -382,25 +382,109 @@ pub fn note(policy: &tamma_providers::approvals::ReadPolicy) -> Option<String> {
     ))
 }
 
-/// Factual environment note naming the run's private temporary folder (`None` without one).
-/// States environment facts only — never flow steps or tool prescriptions.
+/// Factual environment note describing the run's private temporary folder (`None` without one).
+/// States environment facts only — never flow steps, tool prescriptions, or raw host paths.
 pub fn temp_dir_note(policy: &tamma_providers::approvals::ReadPolicy) -> Option<String> {
-    let dir = policy.scratch_dir.as_deref()?;
-    if policy.sandbox_verified {
-        Some(format!(
-            "Environment: this run's private temporary folder is {} (set in TMPDIR, TEMP, and TMP; also bound as /tmp).",
-            dir.display()
-        ))
+    let _ = policy.scratch_dir.as_deref()?;
+    if policy.sandbox_verified && policy.private_tmp_mounted {
+        Some(
+            "Environment: this run has a private temporary folder in TMPDIR, TEMP, and TMP (also mounted as /tmp)."
+                .to_owned(),
+        )
     } else {
-        Some(format!(
-            "Environment: this run's private temporary folder is {} (set in TMPDIR, TEMP, and TMP). Paths under it are inside the run; host /tmp is outside the run.",
-            dir.display()
-        ))
+        Some(
+            "Environment: this run has a private temporary folder in TMPDIR, TEMP, and TMP. Paths under $TMPDIR are inside the run; host /tmp is outside the run."
+                .to_owned(),
+        )
     }
 }
 
+fn ensure_real_root(root: &Path) -> std::io::Result<PathBuf> {
+    match std::fs::symlink_metadata(root) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "workflows root is not a real directory",
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir_all(root)?,
+        Err(e) => return Err(e),
+    }
+    tamma_core::paths::canonicalize(root)
+}
+
+fn existing_real_root(root: &Path) -> Option<PathBuf> {
+    let meta = std::fs::symlink_metadata(root).ok()?;
+    if !meta.file_type().is_dir() {
+        return None;
+    }
+    tamma_core::paths::canonicalize(root).ok()
+}
+
+fn ensure_real_subdir(
+    parent_canon: &Path,
+    child: &str,
+    mode_700: bool,
+) -> std::io::Result<PathBuf> {
+    let dir = parent_canon.join(child);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "run temp path component is not a real directory",
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg_attr(not(unix), allow(unused_mut))]
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            if mode_700 {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(&dir)?;
+        }
+        Err(e) => return Err(e),
+    }
+    #[cfg(unix)]
+    if mode_700 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        let final_meta = std::fs::symlink_metadata(&dir)?;
+        if !final_meta.file_type().is_dir() || (final_meta.permissions().mode() & 0o777) != 0o700 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "run temp directory does not have private 0700 permissions",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = mode_700;
+    let canon = tamma_core::paths::canonicalize(&dir)?;
+    if canon != dir {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "run temp path resolved outside parent directory",
+        ));
+    }
+    Ok(canon)
+}
+
+fn existing_real_subdir(parent_canon: &Path, child: &str) -> Option<PathBuf> {
+    let dir = parent_canon.join(child);
+    let meta = std::fs::symlink_metadata(&dir).ok()?;
+    if !meta.file_type().is_dir() {
+        return None;
+    }
+    let canon = tamma_core::paths::canonicalize(&dir).ok()?;
+    (canon == dir).then_some(canon)
+}
+
 /// Creates (or reuses) a private per-run temporary folder at `<workflows_dir>/runs/<run_id>/tmp`
-/// with `0700` permissions on Unix, rejecting symlinks and non-plain ids.
+/// with `0700` permissions on Unix, rejecting symlinks at every ancestor and failing closed if
+/// `0700` permissions cannot be enforced.
 pub(crate) fn ensure_run_temp_dir(workflows_dir: &Path, run_id: &str) -> std::io::Result<PathBuf> {
     if !plain(run_id) {
         return Err(std::io::Error::new(
@@ -408,59 +492,31 @@ pub(crate) fn ensure_run_temp_dir(workflows_dir: &Path, run_id: &str) -> std::io
             "invalid run id for temp folder",
         ));
     }
-    let runs_dir = workflows_dir.join("runs");
-    if std::fs::symlink_metadata(&runs_dir).is_ok_and(|m| m.is_symlink()) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "runs dir is a symlink",
-        ));
-    }
-    let parent = runs_dir.join(run_id);
-    if std::fs::symlink_metadata(&parent).is_ok_and(|m| m.is_symlink()) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "run dir is a symlink",
-        ));
-    }
-    std::fs::create_dir_all(&parent)?;
-    let dir = parent.join("tmp");
-    match std::fs::symlink_metadata(&dir) {
-        Ok(meta) if meta.file_type().is_dir() => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-            }
-        }
-        Ok(_) => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "run temp path is not a directory",
-            ));
-        }
-        Err(_) => {
-            #[cfg_attr(not(unix), allow(unused_mut))]
-            let mut builder = std::fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            builder.create(&dir)?;
-        }
-    }
-    tamma_core::paths::canonicalize(&dir)
+    let canon_home = ensure_real_root(workflows_dir)?;
+    let canon_runs = ensure_real_subdir(&canon_home, "runs", false)?;
+    let canon_run = ensure_real_subdir(&canon_runs, run_id, false)?;
+    ensure_real_subdir(&canon_run, "tmp", true)
 }
 
 /// Removes a per-run temporary folder created by [`ensure_run_temp_dir`], if present.
+/// Refuses to follow symlinks at any ancestor (`workflows_dir`, `runs`, `<run_id>`, or `tmp`).
 pub(crate) fn remove_run_temp_dir(workflows_dir: &Path, run_id: &str) {
     if !plain(run_id) {
         return;
     }
-    let dir = workflows_dir.join("runs").join(run_id).join("tmp");
-    if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir()) {
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+    let Some(canon_home) = existing_real_root(workflows_dir) else {
+        return;
+    };
+    let Some(canon_runs) = existing_real_subdir(&canon_home, "runs") else {
+        return;
+    };
+    let Some(canon_run) = existing_real_subdir(&canon_runs, run_id) else {
+        return;
+    };
+    let Some(dir) = existing_real_subdir(&canon_run, "tmp") else {
+        return;
+    };
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Keeps one live output for a run. The run moves to the back; past the cap, the run that
@@ -529,6 +585,71 @@ impl Workflows {
 
     pub(crate) fn remove_run_temp_dir(&self, run_id: &str) {
         remove_run_temp_dir(&self.cfg.dir, run_id);
+    }
+
+    /// Removes all private temporary folders belonging to `workflow_id`: both its
+    /// `<workflows_dir>/runs/<workflow_id>/tmp` folder and the scratch folder of any managed
+    /// worktree owned by `workflow_id` (even when the worktree checkout itself is retained).
+    pub(crate) fn cleanup_run_temp(&self, workflow_id: &str) {
+        self.remove_run_temp_dir(workflow_id);
+        if let Some(ws) = self.cfg.ports.workspace.as_ref() {
+            if let Ok(rows) = ws.list(None) {
+                for row in rows.into_iter().filter(|r| r.workflow_id == workflow_id) {
+                    ws.remove_scratch(&row.worktree_id);
+                }
+            }
+        }
+    }
+
+    /// Reconciles leftover private temp folders on startup: removes `<workflows_dir>/runs/<id>/tmp`
+    /// and managed worktree scratch folders for any run already in a terminal database state.
+    pub(crate) fn reconcile_terminal_temp_dirs(&self) {
+        let terminal: std::collections::HashSet<String> = self
+            .read(|c| {
+                let mut ids = std::collections::HashSet::new();
+                let mut stmt = c.prepare(
+                    "SELECT workflow_id FROM workflows
+                     WHERE status IN ('completed', 'failed', 'cancelled', 'rejected', 'dry_run_completed')",
+                )?;
+                for id in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                    ids.insert(id?);
+                }
+                if let Ok(mut dstmt) = c.prepare("SELECT run_id FROM dev_runs WHERE phase = 'done'")
+                {
+                    if let Ok(rows) = dstmt.query_map([], |r| r.get::<_, String>(0)) {
+                        for id in rows.flatten() {
+                            ids.insert(id);
+                        }
+                    }
+                }
+                Ok(ids)
+            })
+            .unwrap_or_default();
+        if terminal.is_empty() {
+            return;
+        }
+        if let Some(canon_home) = existing_real_root(&self.cfg.dir) {
+            if let Some(canon_runs) = existing_real_subdir(&canon_home, "runs") {
+                if let Ok(entries) = std::fs::read_dir(&canon_runs) {
+                    for entry in entries.flatten() {
+                        if let Some(name) = entry.file_name().to_str() {
+                            if terminal.contains(name) {
+                                remove_run_temp_dir(&self.cfg.dir, name);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ws) = self.cfg.ports.workspace.as_ref() {
+            if let Ok(rows) = ws.list(None) {
+                for row in rows {
+                    if terminal.contains(&row.workflow_id) {
+                        ws.remove_scratch(&row.worktree_id);
+                    }
+                }
+            }
+        }
     }
 
     /// The run's commits by its id, from the run as stored now (see [`revisions`]).
@@ -774,14 +895,48 @@ mod tests {
         std::fs::write(dir.join("scratch.txt"), "hi").unwrap();
         assert!(dir.join("scratch.txt").is_file());
 
-        // Rejects non-plain ids and symlinks.
+        // Rejects non-plain ids and symlinks at every ancestor (including `runs/` and `<run_id>/`),
+        // and removal never deletes through a symlinked ancestor.
         assert!(ensure_run_temp_dir(&home, "../escape").is_err());
         #[cfg(unix)]
         {
             let outside = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(outside.path().join("tmp")).unwrap();
+            std::fs::write(outside.path().join("tmp/keep.txt"), "safe").unwrap();
             let bad_parent = home.join("runs/wf-link");
             std::os::unix::fs::symlink(outside.path(), &bad_parent).unwrap();
             assert!(ensure_run_temp_dir(&home, "wf-link").is_err());
+            remove_run_temp_dir(&home, "wf-link");
+            assert!(
+                outside.path().join("tmp/keep.txt").is_file(),
+                "remove_run_temp_dir must never delete through a symlinked run dir"
+            );
+
+            // Symlinked `runs/` parent also fails closed on create and remove.
+            let linked_home_tmp = tempfile::tempdir().unwrap();
+            let linked_home = tamma_core::paths::canonicalize(linked_home_tmp.path()).unwrap();
+            let outside_runs = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(outside_runs.path().join("wf-1/tmp")).unwrap();
+            std::fs::write(outside_runs.path().join("wf-1/tmp/keep.txt"), "safe").unwrap();
+            std::os::unix::fs::symlink(outside_runs.path(), linked_home.join("runs")).unwrap();
+            assert!(ensure_run_temp_dir(&linked_home, "wf-1").is_err());
+            remove_run_temp_dir(&linked_home, "wf-1");
+            assert!(
+                outside_runs.path().join("wf-1/tmp/keep.txt").is_file(),
+                "remove_run_temp_dir must never delete through a symlinked runs dir"
+            );
+
+            // Reusing an existing dir tightens lax permissions back to 0700.
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let reused = ensure_run_temp_dir(&home, "wf-temp-1").unwrap();
+            assert_eq!(reused, dir);
+            let mode = std::fs::symlink_metadata(&dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
         }
 
         // Cleanup removes the folder.
@@ -790,22 +945,31 @@ mod tests {
     }
 
     #[test]
-    fn temp_dir_note_states_environment_facts_for_both_sandbox_modes() {
+    fn temp_dir_note_states_environment_facts_without_raw_host_paths() {
         let mut policy = tamma_providers::approvals::ReadPolicy::default();
         assert!(temp_dir_note(&policy).is_none());
 
         policy.scratch_dir = Some(PathBuf::from("/state/scratch/run-1"));
         let unsandboxed = temp_dir_note(&policy).unwrap();
-        assert!(unsandboxed.contains("/state/scratch/run-1"));
+        assert!(!unsandboxed.contains("/state/scratch/run-1"));
         assert!(unsandboxed.contains("TMPDIR"));
         assert!(unsandboxed.contains("TEMP"));
         assert!(unsandboxed.contains("TMP"));
         assert!(unsandboxed.contains("host /tmp is outside"));
 
+        // sandbox_verified alone (e.g. macOS Seatbelt without private /tmp mount) must NOT claim
+        // /tmp is mounted.
         policy.sandbox_verified = true;
-        let sandboxed = temp_dir_note(&policy).unwrap();
-        assert!(sandboxed.contains("/state/scratch/run-1"));
-        assert!(sandboxed.contains("bound as /tmp"));
-        assert!(!sandboxed.contains("host /tmp is outside"));
+        let sandboxed_no_mount = temp_dir_note(&policy).unwrap();
+        assert!(!sandboxed_no_mount.contains("/state/scratch/run-1"));
+        assert!(sandboxed_no_mount.contains("host /tmp is outside"));
+        assert!(!sandboxed_no_mount.contains("mounted as /tmp"));
+
+        // Only sandbox_verified + private_tmp_mounted states /tmp is mounted.
+        policy.private_tmp_mounted = true;
+        let sandboxed_mounted = temp_dir_note(&policy).unwrap();
+        assert!(!sandboxed_mounted.contains("/state/scratch/run-1"));
+        assert!(sandboxed_mounted.contains("mounted as /tmp"));
+        assert!(!sandboxed_mounted.contains("host /tmp is outside"));
     }
 }

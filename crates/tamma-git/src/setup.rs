@@ -104,45 +104,30 @@ impl Workspace {
     /// while it works there. It sits in Tamma's worktree data, outside the checkout so git
     /// never sees it, is made private (0700) on first use, and is removed with the worktree.
     pub fn scratch_dir(&self, worktree_id: &str) -> Result<PathBuf> {
-        if worktree_id.is_empty()
-            || !worktree_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
+        if !plain_worktree_id(worktree_id) {
             return Err(crate::GitError::InvalidId(worktree_id.to_owned()));
         }
-        let parent = self.layout.root.join("scratch");
-        std::fs::create_dir_all(&parent)?;
-        let dir = parent.join(worktree_id);
-        match std::fs::symlink_metadata(&dir) {
-            Ok(meta) if meta.file_type().is_dir() => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-                }
-            }
-            Ok(_) => return Err(crate::GitError::UnsafePath(dir.display().to_string())),
-            Err(_) => {
-                #[cfg_attr(not(unix), allow(unused_mut))]
-                let mut builder = std::fs::DirBuilder::new();
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::DirBuilderExt;
-                    builder.mode(0o700);
-                }
-                builder.create(&dir)?;
-            }
-        }
-        Ok(tamma_core::paths::canonicalize(&dir)?)
+        let canon_root = ensure_real_root(&self.layout.root)?;
+        let canon_parent = ensure_real_child_dir(&canon_root, "scratch", false)?;
+        ensure_real_child_dir(&canon_parent, worktree_id, true)
     }
 
-    /// Removes a worktree's scratch folder, if it has one.
-    pub(crate) fn remove_scratch(&self, worktree_id: &str) {
-        let dir = self.layout.root.join("scratch").join(worktree_id);
-        if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir()) {
-            let _ = std::fs::remove_dir_all(&dir);
+    /// Removes a worktree's scratch folder, if it has one. Refuses to follow symlinks at any
+    /// ancestor (`root`, `scratch`, or `scratch/<worktree_id>`).
+    pub fn remove_scratch(&self, worktree_id: &str) {
+        if !plain_worktree_id(worktree_id) {
+            return;
         }
+        let Some(canon_root) = existing_real_root(&self.layout.root) else {
+            return;
+        };
+        let Some(canon_parent) = existing_real_child_dir(&canon_root, "scratch") else {
+            return;
+        };
+        let Some(dir) = existing_real_child_dir(&canon_parent, worktree_id) else {
+            return;
+        };
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The local setup log of a worktree.
@@ -396,6 +381,76 @@ fn kill_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
+fn plain_worktree_id(worktree_id: &str) -> bool {
+    !worktree_id.is_empty()
+        && worktree_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn ensure_real_root(root: &Path) -> Result<PathBuf> {
+    match std::fs::symlink_metadata(root) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => return Err(crate::GitError::UnsafePath(root.display().to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir_all(root)?,
+        Err(e) => return Err(e.into()),
+    }
+    Ok(tamma_core::paths::canonicalize(root)?)
+}
+
+fn existing_real_root(root: &Path) -> Option<PathBuf> {
+    let meta = std::fs::symlink_metadata(root).ok()?;
+    if !meta.file_type().is_dir() {
+        return None;
+    }
+    tamma_core::paths::canonicalize(root).ok()
+}
+
+fn ensure_real_child_dir(parent_canon: &Path, child: &str, mode_700: bool) -> Result<PathBuf> {
+    let dir = parent_canon.join(child);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => return Err(crate::GitError::UnsafePath(dir.display().to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg_attr(not(unix), allow(unused_mut))]
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            if mode_700 {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(&dir)?;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    #[cfg(unix)]
+    if mode_700 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        let final_meta = std::fs::symlink_metadata(&dir)?;
+        if !final_meta.file_type().is_dir() || (final_meta.permissions().mode() & 0o777) != 0o700 {
+            return Err(crate::GitError::UnsafePath(dir.display().to_string()));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = mode_700;
+    let canon = tamma_core::paths::canonicalize(&dir)?;
+    if canon != dir {
+        return Err(crate::GitError::UnsafePath(dir.display().to_string()));
+    }
+    Ok(canon)
+}
+
+fn existing_real_child_dir(parent_canon: &Path, child: &str) -> Option<PathBuf> {
+    let dir = parent_canon.join(child);
+    let meta = std::fs::symlink_metadata(&dir).ok()?;
+    if !meta.file_type().is_dir() {
+        return None;
+    }
+    let canon = tamma_core::paths::canonicalize(&dir).ok()?;
+    (canon == dir).then_some(canon)
+}
+
 fn append_log(path: &Path, text: &str, create: bool) -> std::io::Result<()> {
     use std::io::Write as _;
     if create {
@@ -444,5 +499,53 @@ mod tests {
         );
         let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(names, ["PATH", "NPM_REGISTRY_FOR_TEST"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scratch_dir_and_remove_scratch_refuse_symlinked_ancestors_and_enforce_0700() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&ws_root).unwrap();
+        std::fs::create_dir_all(outside.join("wt-1")).unwrap();
+        std::fs::write(outside.join("wt-1/keep.txt"), "important").unwrap();
+
+        let ws = Workspace::open(crate::WorkspaceConfig::new(ws_root.clone())).unwrap();
+
+        // Pre-existing scratch parent as a symlink to `outside`: both creation and deletion must
+        // fail closed without touching `outside/wt-1`.
+        std::os::unix::fs::symlink(&outside, ws_root.join("scratch")).unwrap();
+        assert!(ws.scratch_dir("wt-1").is_err());
+        ws.remove_scratch("wt-1");
+        assert!(
+            outside.join("wt-1/keep.txt").is_file(),
+            "remove_scratch must never delete through a symlinked scratch parent"
+        );
+        std::fs::remove_file(ws_root.join("scratch")).unwrap();
+
+        // Real scratch dir gets 0700 on create and restores 0700 on reuse.
+        let dir = ws.scratch_dir("wt-1").unwrap();
+        let mode = std::fs::symlink_metadata(&dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let reused = ws.scratch_dir("wt-1").unwrap();
+        assert_eq!(reused, dir);
+        let mode = std::fs::symlink_metadata(&dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+
+        // Removing a real scratch dir works.
+        ws.remove_scratch("wt-1");
+        assert!(!dir.exists());
     }
 }

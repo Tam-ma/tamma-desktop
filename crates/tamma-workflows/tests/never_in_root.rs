@@ -236,3 +236,175 @@ fn orch_workdir_creates_private_temp_dir_and_removes_it_on_drop() {
         "per-turn temp dir must be cleaned up on drop"
     );
 }
+
+#[test]
+fn terminal_workflow_cleans_retained_worktree_scratch_and_reconciles_on_startup() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 44}), "local:test")
+        .unwrap();
+
+    // Start two workflows that both create managed worktrees and pause at the plan gate.
+    let start = |issue: &str| {
+        wf.workflow_start(
+            json!({"definition_id": "adl.issue-to-pr", "issue_id": issue, "project_id": "proj",
+                "repo_path": repo, "test_command": ["cargo", "test"], "title": issue}),
+            "local:test",
+        )
+        .unwrap()["workflow_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let rejected_id = start("ISSUE-REJECT");
+    let active_id = start("ISSUE-ACTIVE");
+
+    let ws = h.workspace.as_ref().unwrap();
+    let find_wt = |wf_id: &str| {
+        ws.list(None)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.workflow_id == wf_id)
+            .expect("workflow has managed worktree")
+    };
+    let rejected_wt = find_wt(&rejected_id);
+    let active_wt = find_wt(&active_id);
+
+    // Ensure both worktrees have scratch folders (and fallback run tmp dirs).
+    let rejected_scratch = ws.scratch_dir(&rejected_wt.worktree_id).unwrap();
+    let active_scratch = ws.scratch_dir(&active_wt.worktree_id).unwrap();
+    std::fs::write(rejected_scratch.join("log.txt"), "rejected").unwrap();
+    std::fs::write(active_scratch.join("log.txt"), "active").unwrap();
+
+    // Reject the first workflow via its plan gate: its checkout is retained, yet its private
+    // scratch folder MUST be removed on terminal transition.
+    let task = pending_task(&wf, &rejected_id);
+    wf.task_respond(
+        json!({
+            "task_id": task["task_id"],
+            "expected_revision": task["revision"],
+            "command_id": "cmd-reject-1",
+            "response": "reject",
+            "reason": "stop"
+        }),
+        "local:test",
+    )
+    .unwrap();
+    assert!(
+        !rejected_scratch.exists(),
+        "rejected workflow must remove its worktree scratch folder even when checkout stays"
+    );
+    assert!(
+        active_scratch.exists(),
+        "active workflow scratch folder must stay intact"
+    );
+
+    // Simulate a crash leaving behind both worktree scratch and fallback `runs/<id>/tmp` for the
+    // terminal workflow; reopening Workflows must reconcile and remove only the terminal one.
+    let leftover_scratch = ws.scratch_dir(&rejected_wt.worktree_id).unwrap();
+    let leftover_tmp = h
+        .base
+        .join("state/workflows/runs")
+        .join(&rejected_id)
+        .join("tmp");
+    let active_tmp = h
+        .base
+        .join("state/workflows/runs")
+        .join(&active_id)
+        .join("tmp");
+    std::fs::create_dir_all(&leftover_tmp).unwrap();
+    std::fs::create_dir_all(&active_tmp).unwrap();
+    std::fs::write(leftover_scratch.join("stale.txt"), "x").unwrap();
+    std::fs::write(leftover_tmp.join("stale.txt"), "x").unwrap();
+    std::fs::write(active_tmp.join("live.txt"), "y").unwrap();
+
+    drop(wf);
+    let _reopened = h.open();
+    assert!(
+        !leftover_scratch.exists(),
+        "startup reconciliation must clean leftover worktree scratch for terminal runs"
+    );
+    assert!(
+        !leftover_tmp.exists(),
+        "startup reconciliation must clean leftover runs/<id>/tmp for terminal runs"
+    );
+    assert!(
+        active_scratch.exists() && active_tmp.exists(),
+        "startup reconciliation must preserve active runs' temp folders"
+    );
+}
+
+#[test]
+fn cancel_cleans_up_temp_even_when_cloud_cancel_errors() {
+    #[derive(Debug)]
+    struct FailingCancelCloud;
+
+    impl tamma_workflows::service::CloudPlanner for FailingCancelCloud {
+        fn enabled(&self) -> tamma_workflows::Result<bool> {
+            Ok(true)
+        }
+        fn validate_request(&self, _request: &str) -> tamma_workflows::Result<()> {
+            Ok(())
+        }
+        fn start(
+            &self,
+            _workflow: &tamma_workflows::engine::WorkflowRow,
+            _playbook: &str,
+        ) -> tamma_workflows::Result<String> {
+            Ok("cloud-run-err".into())
+        }
+        fn status(&self, _run_id: &str) -> tamma_workflows::Result<String> {
+            Ok("escalated".into())
+        }
+        fn cancel(&self, _run_id: &str) -> tamma_workflows::Result<()> {
+            Err(tamma_workflows::WorkflowError::internal(
+                "simulated cloud cancel failure",
+            ))
+        }
+    }
+
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.set_cloud_planner(std::sync::Arc::new(FailingCancelCloud));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let id = wf
+        .workflow_start(
+            json!({
+                "definition_id": "tamma-ai.issue-to-pr",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "brief": "Add a greeting.",
+                "title": "Add greeting",
+            }),
+            "local:test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Ensure the run has a private scratch/tmp folder before cancel.
+    let scratch = wf.run_scratch_dir(&id).expect("run has scratch dir");
+    std::fs::write(scratch.join("log.txt"), "before cancel").unwrap();
+    let fallback_tmp = h.base.join("state/workflows/runs").join(&id).join("tmp");
+    std::fs::create_dir_all(&fallback_tmp).unwrap();
+    std::fs::write(fallback_tmp.join("log.txt"), "fallback").unwrap();
+
+    // Cancel propagates the cloud error, yet still runs local temp + worktree cleanup.
+    let err = wf
+        .workflow_cancel(json!({"workflow_id": id, "reason": "abort"}), "local:test")
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("simulated cloud cancel failure"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !scratch.exists(),
+        "scratch dir must be removed even when cloud.cancel fails"
+    );
+    assert!(
+        !fallback_tmp.exists(),
+        "fallback runs/<id>/tmp must be removed even when cloud.cancel fails"
+    );
+}

@@ -51,7 +51,7 @@ impl Run {
         }
     }
 
-    fn policy(&self, sandbox_verified: bool) -> ReadPolicy {
+    fn policy(&self, sandbox_verified: bool, private_tmp_mounted: bool) -> ReadPolicy {
         ReadPolicy {
             dial: 75,
             worktree_edits: true,
@@ -61,6 +61,7 @@ impl Run {
             ],
             scratch_dir: Some(self.scratch.clone()),
             sandbox_verified,
+            private_tmp_mounted,
             ..ReadPolicy::default()
         }
     }
@@ -79,7 +80,7 @@ fn req(tool: &str, input: serde_json::Value) -> ApprovalRequest {
 #[test]
 fn run_temp_inside_state_root_allows_reads_and_writes_and_blocks_escapes() {
     let run = Run::new("private-temp-1");
-    let policy = run.policy(false);
+    let policy = run.policy(false, false);
     let scratch = run.scratch.display();
 
     // Shell reads & writes via $TMPDIR and via the literal resolved scratch_dir path inside state_root.
@@ -88,11 +89,8 @@ fn run_temp_inside_state_root_allows_reads_and_writes_and_blocks_escapes() {
         "cat \"$TMPDIR/out.txt\"".to_owned(),
         format!("echo hi > '{scratch}/new.txt'"),
         format!("cat '{scratch}/out.txt'"),
-        format!(
-            "npm test > '{scratch}/red.txt' 2>&1; echo exit=$?; grep -E '^ok' '{scratch}/red.txt'"
-        ),
-        "npm test > \"$TMPDIR/red.txt\" 2>&1; echo exit=$?; grep -E '^ok' \"$TMPDIR/red.txt\""
-            .to_owned(),
+        format!("npm test > '{scratch}/red.txt' 2>&1"),
+        "npm test > \"$TMPDIR/red.txt\" 2>&1".to_owned(),
     ] {
         let r = req("Bash", json!({ "command": cmd }));
         assert!(
@@ -105,10 +103,9 @@ fn run_temp_inside_state_root_allows_reads_and_writes_and_blocks_escapes() {
         );
     }
 
-    // Direct file tools (Read, Write, Edit, Grep, Glob, apply_patch) targeting scratch_dir.
+    // Direct file tools (Read, Write, Edit, Grep, Glob, apply_patch) targeting resolved scratch_dir.
     for r in [
         req("Read", json!({ "file_path": format!("{scratch}/out.txt") })),
-        req("Read", json!({ "file_path": "$TMPDIR/out.txt" })),
         req(
             "Write",
             json!({ "file_path": format!("{scratch}/new.txt"), "content": "x" }),
@@ -117,6 +114,14 @@ fn run_temp_inside_state_root_allows_reads_and_writes_and_blocks_escapes() {
         req(
             "Grep",
             json!({ "path": format!("{scratch}"), "pattern": "ok" }),
+        ),
+        req(
+            "Grep",
+            json!({ "path": format!("{scratch}"), "pattern": "ok", "glob": "*.txt" }),
+        ),
+        req(
+            "Grep",
+            json!({ "path": format!("{scratch}"), "pattern": "ok", "glob": ".env.example" }),
         ),
         req(
             "Glob",
@@ -134,6 +139,70 @@ fn run_temp_inside_state_root_allows_reads_and_writes_and_blocks_escapes() {
         assert!(
             policy.allows(Some(&run.wt), &r),
             "should allow tool on run temp at dial 75: {r:?}"
+        );
+    }
+
+    // Direct non-shell tools MUST NOT expand `$TMPDIR`/`$TEMP`/`$TMP`.
+    for r in [
+        req("Read", json!({ "file_path": "$TMPDIR/out.txt" })),
+        req(
+            "Write",
+            json!({ "file_path": "$TMPDIR/new.txt", "content": "x" }),
+        ),
+        req("Grep", json!({ "path": "$TMPDIR", "pattern": "ok" })),
+        req("Glob", json!({ "path": "$TMPDIR", "pattern": "*.txt" })),
+    ] {
+        assert!(
+            !policy.allows(Some(&run.wt), &r),
+            "direct non-shell tool must not expand $TMPDIR: {r:?}"
+        );
+    }
+
+    // Grep/Glob filter arguments targeting sensitive/secret files MUST hit fs.read.secrets (101)
+    // and never auto-allow, even when `path` is inside the run or scratch_dir.
+    for r in [
+        req(
+            "Grep",
+            json!({ "path": format!("{scratch}"), "pattern": "KEY", "glob": ".env" }),
+        ),
+        req(
+            "Grep",
+            json!({ "path": format!("{scratch}"), "pattern": "KEY", "glob": "*.pem" }),
+        ),
+        req(
+            "Grep",
+            json!({ "path": format!("{scratch}"), "pattern": "KEY", "glob": "**/.env*" }),
+        ),
+        req(
+            "Grep",
+            json!({ "path": format!("{scratch}"), "pattern": "KEY", "glob": "{.env,out.txt}" }),
+        ),
+        req(
+            "Glob",
+            json!({ "path": format!("{scratch}"), "pattern": ".env" }),
+        ),
+        req(
+            "Glob",
+            json!({ "path": format!("{scratch}"), "pattern": "**/.env*" }),
+        ),
+        req(
+            "Glob",
+            json!({ "path": format!("{scratch}"), "pattern": "*.pem" }),
+        ),
+        req(
+            "Glob",
+            json!({ "path": format!("{scratch}"), "pattern": "id_rsa" }),
+        ),
+    ] {
+        let dec = policy.classify_decision("p", "r", Some(&run.wt), &r);
+        assert_eq!(
+            dec.action.primary.action_id, "fs.read.secrets",
+            "Grep/Glob secret filter must classify as fs.read.secrets: {r:?}"
+        );
+        assert_eq!(dec.action.primary.level, Some(101));
+        assert!(
+            !policy.allows(Some(&run.wt), &r),
+            "Grep/Glob secret filter must not auto-allow: {r:?}"
         );
     }
 
@@ -204,15 +273,16 @@ fn run_temp_inside_state_root_allows_reads_and_writes_and_blocks_escapes() {
 }
 
 #[test]
-fn literal_tmp_asks_when_unsandboxed_and_allows_when_sandboxed() {
+fn literal_tmp_requires_both_sandbox_verified_and_private_tmp_mounted() {
     let run = Run::new("private-temp-2");
-    let unsandboxed = run.policy(false);
-    let sandboxed = run.policy(true);
+    let unsandboxed = run.policy(false, false);
+    let sandboxed_no_mount = run.policy(true, false);
+    let sandboxed_mounted = run.policy(true, true);
 
     let tmp_requests = [
         req(
             "Bash",
-            json!({ "command": "npm test > /tmp/tabby-red3.txt 2>&1; echo exit=$?; grep -E '^ok' /tmp/tabby-red3.txt" }),
+            json!({ "command": "npm test > /tmp/tabby-red3.txt 2>&1" }),
         ),
         req(
             "Bash",
@@ -233,22 +303,27 @@ fn literal_tmp_asks_when_unsandboxed_and_allows_when_sandboxed() {
         ),
     ];
 
-    for r in &tmp_requests {
-        assert!(
-            !unsandboxed.allows(Some(&run.wt), r),
-            "unsandboxed policy MUST NOT auto-allow literal /tmp: {r:?}"
-        );
+    for (label, policy) in [
+        ("unsandboxed", &unsandboxed),
+        ("sandboxed_no_mount", &sandboxed_no_mount),
+    ] {
+        for r in &tmp_requests {
+            assert!(
+                !policy.allows(Some(&run.wt), r),
+                "{label} policy MUST NOT auto-allow literal /tmp: {r:?}"
+            );
+        }
     }
 
     #[cfg(not(windows))]
     for r in &tmp_requests {
         assert!(
-            sandboxed.allows(Some(&run.wt), r),
-            "sandboxed policy should auto-allow literal /tmp: {r:?}"
+            sandboxed_mounted.allows(Some(&run.wt), r),
+            "sandboxed + private_tmp_mounted policy should auto-allow literal /tmp: {r:?}"
         );
     }
 
-    // Traversals escaping /tmp MUST STILL ask even when sandboxed.
+    // Traversals escaping /tmp and secret Grep/Glob under /tmp MUST STILL ask even when mounted.
     for r in [
         req("Read", json!({ "file_path": "/tmp/../etc/passwd" })),
         req("Read", json!({ "file_path": "/tmp/../tmp/tabby-red3.txt" })),
@@ -261,10 +336,14 @@ fn literal_tmp_asks_when_unsandboxed_and_allows_when_sandboxed() {
             "Bash",
             json!({ "command": "echo x > /private/tmp/../etc/pwn" }),
         ),
+        req(
+            "Grep",
+            json!({ "path": "/tmp", "pattern": "KEY", "glob": ".env" }),
+        ),
     ] {
         assert!(
-            !sandboxed.allows(Some(&run.wt), &r),
-            "traversal escaping /tmp MUST NOT auto-allow even when sandboxed: {r:?}"
+            !sandboxed_mounted.allows(Some(&run.wt), &r),
+            "traversal/secret under /tmp MUST NOT auto-allow even when mounted: {r:?}"
         );
     }
 }
@@ -275,12 +354,16 @@ fn tabby_red_temp_output_patterns_match_expected_sandbox_and_s1_rules() {
     std::fs::create_dir_all(run.wt.join("test")).unwrap();
     std::fs::write(run.wt.join("test/worker-cache.test.js"), "// test\n").unwrap();
 
-    let unsandboxed = run.policy(false);
-    let sandboxed = run.policy(true);
+    let unsandboxed = run.policy(false, false);
+    let sandboxed_no_mount = run.policy(true, false);
+    let sandboxed_mounted = run.policy(true, true);
     let wt = run.wt.display();
     let scratch = run.scratch.display();
 
     // Benchmark #21 pattern: git status/diff + npm test redirected to temp + echo exit + grep.
+    // Because `test.run` is NOT in `S1_IN_RUN_ACTIONS`, chaining `npm test > ...; grep <file>`
+    // stays S1-guarded (asks at 85) regardless of temp path, whereas running `npm test > <temp>`
+    // without a trailing file-opening read allows with `$TMPDIR` (and with `/tmp` when mounted).
     let cmd21_tmp = format!(
         "cd '{wt}' && git status --short && git diff --stat --no-ext-diff && npm test > /tmp/tabby-red3.txt 2>&1; echo exit=$?; grep -E '^ok' /tmp/tabby-red3.txt"
     );
@@ -290,31 +373,54 @@ fn tabby_red_temp_output_patterns_match_expected_sandbox_and_s1_rules() {
     let cmd21_literal = format!(
         "cd '{wt}' && git status --short && git diff --stat --no-ext-diff && npm test > '{scratch}/tabby-red3.txt' 2>&1; echo exit=$?; grep -E '^ok' '{scratch}/tabby-red3.txt'"
     );
-    assert!(!unsandboxed.allows(Some(&run.wt), &req("Bash", json!({ "command": cmd21_tmp }))));
-    assert!(unsandboxed.allows(
+    for cmd in [&cmd21_tmp, &cmd21_tmpdir, &cmd21_literal] {
+        assert!(!unsandboxed.allows(Some(&run.wt), &req("Bash", json!({ "command": cmd }))));
+        assert!(!sandboxed_no_mount.allows(Some(&run.wt), &req("Bash", json!({ "command": cmd }))));
+        assert!(!sandboxed_mounted.allows(Some(&run.wt), &req("Bash", json!({ "command": cmd }))));
+    }
+
+    // Separate test redirect without trailing file-opening read:
+    let cmd21_split_tmp = format!(
+        "cd '{wt}' && git status --short && git diff --stat --no-ext-diff && npm test > /tmp/tabby-red3.txt 2>&1"
+    );
+    let cmd21_split_tmpdir = format!(
+        "cd '{wt}' && git status --short && git diff --stat --no-ext-diff && npm test > \"$TMPDIR/tabby-red3.txt\" 2>&1"
+    );
+    assert!(!unsandboxed.allows(
         Some(&run.wt),
-        &req("Bash", json!({ "command": cmd21_tmpdir }))
+        &req("Bash", json!({ "command": cmd21_split_tmp }))
+    ));
+    assert!(!sandboxed_no_mount.allows(
+        Some(&run.wt),
+        &req("Bash", json!({ "command": cmd21_split_tmp }))
     ));
     assert!(unsandboxed.allows(
         Some(&run.wt),
-        &req("Bash", json!({ "command": cmd21_literal }))
+        &req("Bash", json!({ "command": cmd21_split_tmpdir }))
     ));
     #[cfg(not(windows))]
-    assert!(sandboxed.allows(Some(&run.wt), &req("Bash", json!({ "command": cmd21_tmp }))));
+    assert!(sandboxed_mounted.allows(
+        Some(&run.wt),
+        &req("Bash", json!({ "command": cmd21_split_tmp }))
+    ));
 
     // Benchmark #22 pattern: wc + grep on temp output.
     let cmd22_tmp =
         r#"wc -lc /tmp/tabby-red3.txt; grep -n "^tests\|failing tests:" /tmp/tabby-red3.txt"#;
     let cmd22_tmpdir = r#"wc -lc "$TMPDIR/tabby-red3.txt"; grep -n "^tests\|failing tests:" "$TMPDIR/tabby-red3.txt""#;
     assert!(!unsandboxed.allows(Some(&run.wt), &req("Bash", json!({ "command": cmd22_tmp }))));
+    assert!(
+        !sandboxed_no_mount.allows(Some(&run.wt), &req("Bash", json!({ "command": cmd22_tmp })))
+    );
     assert!(unsandboxed.allows(
         Some(&run.wt),
         &req("Bash", json!({ "command": cmd22_tmpdir }))
     ));
     #[cfg(not(windows))]
-    assert!(sandboxed.allows(Some(&run.wt), &req("Bash", json!({ "command": cmd22_tmp }))));
+    assert!(sandboxed_mounted.allows(Some(&run.wt), &req("Bash", json!({ "command": cmd22_tmp }))));
 
-    // S1 safety check: editing a test file, then running npm test, then reading a file still asks.
+    // S1 safety check: editing a test file, then running npm test, then reading a file still asks
+    // unsandboxed.
     let cmd_edit_then_test_then_read = format!(
         "cd '{wt}' && sed -i '' 's/test/x/' test/worker-cache.test.js && npm test > \"$TMPDIR/red.txt\" 2>&1; grep -E '^ok' \"$TMPDIR/red.txt\""
     );

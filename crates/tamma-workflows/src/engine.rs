@@ -1998,17 +1998,23 @@ impl Workflows {
             Ok((response, true))
         })?;
         if !performed {
+            self.cleanup_run_temp(&p.workflow_id);
             return Ok(result);
         }
-        if let (Some(cloud), Some(id)) = (self.cloud.get(), cloud_id) {
-            cloud.cancel(&id)?;
-        }
+        let cloud_err = if let (Some(cloud), Some(id)) = (self.cloud.get(), cloud_id) {
+            cloud.cancel(&id).err()
+        } else {
+            None
+        };
         // The runs working for it end first, so a turn the cancel stops is never taken for an
         // interruption and run again in the worktree the cleanup removes.
         self.requirements_cancel_for_work(&p.workflow_id);
         self.devruns_cancel_for_work(&p.workflow_id);
         self.cfg.ports.agent.cancel(&p.workflow_id);
         self.cancel_cleanup(&p.workflow_id);
+        if let Some(err) = cloud_err {
+            return Err(err);
+        }
         Ok(result)
     }
 
@@ -2695,7 +2701,7 @@ impl Workflows {
                 Ok(())
             })?;
         }
-        self.remove_run_temp_dir(&wf.workflow_id);
+        self.cleanup_run_temp(&wf.workflow_id);
         Ok(())
     }
 
@@ -2706,7 +2712,7 @@ impl Workflows {
     /// not be done stays in place and the run history records why.
     fn cancel_cleanup(&self, workflow_id: &str) {
         crate::design_snapshot::remove_for_workflow(&self.cfg.dir, workflow_id);
-        self.remove_run_temp_dir(workflow_id);
+        self.cleanup_run_temp(workflow_id);
         let row = self
             .cfg
             .ports
@@ -2951,7 +2957,7 @@ impl Workflows {
                     }
                     Ok(load_workflow(tx, &wf.workflow_id)?.status)
                 })?;
-                self.remove_run_temp_dir(&wf.workflow_id);
+                self.cleanup_run_temp(&wf.workflow_id);
                 return Ok(Some(status));
             }
             // The completion check runs tests and a model check: it waits for the tutorial too.
@@ -2983,7 +2989,7 @@ impl Workflows {
                         }
                         Ok(())
                     })?;
-                    self.remove_run_temp_dir(&wf.workflow_id);
+                    self.cleanup_run_temp(&wf.workflow_id);
                     return Ok(Some("rejected".into()));
                 }
                 Some(_) => {
@@ -3013,7 +3019,7 @@ impl Workflows {
                     }
                     Ok(())
                 })?;
-                self.remove_run_temp_dir(&wf.workflow_id);
+                self.cleanup_run_temp(&wf.workflow_id);
                 return Ok(Some("rejected".into()));
             }
             let assessment = self.completion(wf)?;
@@ -3061,7 +3067,7 @@ impl Workflows {
             })?;
             if status.as_deref() == Some("completed") && all_done.get() {
                 self.clean_up_merged_branch(wf);
-                self.remove_run_temp_dir(&wf.workflow_id);
+                self.cleanup_run_temp(&wf.workflow_id);
             }
             if let Some(message_id) = wake.into_inner() {
                 if self.unprompted_work_allowed()? {
@@ -3101,7 +3107,7 @@ impl Workflows {
                 wf_event(tx, "WORKFLOW.RUN.COMPLETED", wf, "dry_run_completed", json!({"planned_stages": planned.len(), "dry_run": true}))?;
                 self.finish_occurrence(tx, wf, "completed", &now)
             })?;
-            self.remove_run_temp_dir(&wf.workflow_id);
+            self.cleanup_run_temp(&wf.workflow_id);
             return Ok(Some("dry_run_completed".into()));
         }
         // Waiting for an account's usage to reset: it stays parked until the hub says one of
@@ -3543,7 +3549,7 @@ impl Workflows {
                     sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", "done", None)?;
                     self.finish_occurrence(tx, wf, "rejected", &now)
                 })?;
-                self.remove_run_temp_dir(&wf.workflow_id);
+                self.cleanup_run_temp(&wf.workflow_id);
                 Ok(Some("rejected".into()))
             }
         }
@@ -4218,6 +4224,9 @@ impl Workflows {
             // #316 sets this once the turn's OS sandbox is checked to have applied. Until
             // then, code the run wrote or passed inline asks (owner decision, dial 75).
             sandbox_verified: false,
+            // Only true when the active OS sandbox mounts a per-run private `/tmp` (Linux mount
+            // namespace); macOS Seatbelt leaves this false so literal `/tmp` stays outside.
+            private_tmp_mounted: false,
             // The run's own records, rewritten from the store for this turn, and its commits.
             read_roots: self.refresh_evidence(wf).into_iter().collect(),
             revisions: crate::evidence::revisions(
@@ -6342,7 +6351,7 @@ impl Workflows {
                 }
                 Ok(())
             })?;
-            self.remove_run_temp_dir(&wf.workflow_id);
+            self.cleanup_run_temp(&wf.workflow_id);
             return Ok(Some(Some("rejected".into())));
         }
         let result = match moved {

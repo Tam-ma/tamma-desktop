@@ -337,7 +337,7 @@ impl Workflows {
         let now = rfc3339_ms(cfg.clock.now_ms());
         let conn = crate::db::open(&cfg.dir.join("workflows.sqlite"), &now)?;
         crate::orc::begin_boot(&conn)?;
-        Ok(Workflows {
+        let svc = Workflows {
             conn: Mutex::new(conn),
             sink,
             flush_lock: Mutex::new(()),
@@ -370,7 +370,9 @@ impl Workflows {
             dev_brain: Mutex::new(Vec::new()),
             local_device: Mutex::new(None),
             devrun_cancels_in_flight: Mutex::new(HashMap::new()),
-        })
+        };
+        svc.reconcile_terminal_temp_dirs();
+        Ok(svc)
     }
 
     /// Installs how to read this computer's device id, recorded with answers given here.

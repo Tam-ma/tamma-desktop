@@ -158,6 +158,11 @@ pub struct MatchContext {
     /// TCP ports a process started by this run listens on (for `net.request.local`).
     pub run_ports: Vec<u16>,
     pub sandbox_verified: bool,
+    /// True only when the active OS sandbox actually mounts a per-run private `/tmp` (e.g.
+    /// Linux mount-namespace bind of `scratch_root` onto `/tmp`). Defaults to `false`: even
+    /// when `sandbox_verified == true`, backends that cannot remap `/tmp` (like macOS
+    /// Seatbelt) leave this `false` so literal `/tmp` stays outside the run.
+    pub private_tmp_mounted: bool,
     pub facts: FactSet,
     pub log_fallbacks: bool,
     /// Symlink/hardlink paths created in earlier segments of the same compound command.
@@ -189,6 +194,7 @@ impl Default for MatchContext {
             preview_commands: Vec::new(),
             run_ports: Vec::new(),
             sandbox_verified: false,
+            private_tmp_mounted: false,
             facts: FactSet::new(),
             log_fallbacks: true,
             created_links: Vec::new(),
@@ -350,6 +356,11 @@ impl MatchContext {
 
     pub fn with_sandbox_verified(mut self, verified: bool) -> Self {
         self.sandbox_verified = verified;
+        self
+    }
+
+    pub fn with_private_tmp_mounted(mut self, mounted: bool) -> Self {
+        self.private_tmp_mounted = mounted;
         self
     }
 
@@ -556,14 +567,8 @@ fn classify_call_with_inner(
     let ctx = &eval_ctx;
     let mut result = match call {
         ToolCall::Bash { command } => classify_bash(matrix, ctx, command, map, resolver),
-        ToolCall::Read { path } => {
-            let expanded = expand_scratch_path_vars(path, ctx.scratch_root.as_deref());
-            classify_read(matrix, ctx, &expanded, resolver)
-        }
-        ToolCall::Edit { path } => {
-            let expanded = expand_scratch_path_vars(path, ctx.scratch_root.as_deref());
-            classify_edit(matrix, ctx, &expanded, resolver)
-        }
+        ToolCall::Read { path } => classify_read(matrix, ctx, path, resolver),
+        ToolCall::Edit { path } => classify_edit(matrix, ctx, path, resolver),
         ToolCall::WebFetch { url, has_body } => {
             classify_webfetch(matrix, ctx, url, *has_body, resolver)
         }
@@ -1221,32 +1226,6 @@ fn expand_known_path_vars(raw: &str, cwd: Option<&Path>, home: Option<&Path>) ->
     }
 
     (s, unplaceable)
-}
-
-/// Expands `$TMPDIR`, `${TMPDIR}`, `$TEMP`, `${TEMP}`, `$TMP`, and `${TMP}` to the run's
-/// scratch folder for direct file-tool calls (`ToolCall::Read` / `ToolCall::Edit`).
-/// Shell commands expand these in `normalize.rs`, which also tracks script overrides (`TMPDIR=/etc`).
-fn expand_scratch_path_vars(raw: &str, scratch: Option<&Path>) -> String {
-    let Some(sr) = scratch else {
-        return raw.to_owned();
-    };
-    if !raw.contains('$') {
-        return raw.to_owned();
-    }
-    let sr_str = normalize_path(sr).to_string_lossy().replace('\\', "/");
-    let sr_trimmed = sr_str.trim_end_matches('/');
-    let mut s = raw.to_owned();
-    for braced in ["${TMPDIR}", "${TEMP}", "${TMP}"] {
-        if s.contains(braced) {
-            s = s.replace(braced, sr_trimmed);
-        }
-    }
-    for bare in ["$TMPDIR", "$TEMP", "$TMP"] {
-        if s.contains(bare) {
-            s = replace_env_var_token(&s, bare, sr_trimmed);
-        }
-    }
-    s
 }
 
 /// Replaces occurrences of `$VAR` when not followed by `[A-Za-z0-9_]`.
@@ -1957,7 +1936,8 @@ fn path_traverses_created_link(raw_joined: &Path, normalized: &Path, links: &[Pa
     false
 }
 
-/// When `sandbox_verified == true` on Unix, the OS sandbox binds a per-run private `/tmp` (#316).
+/// When `sandbox_verified && private_tmp_mounted` on Unix, the OS sandbox binds a per-run
+/// private `/tmp` (#316).
 /// Returns `(matched_root, raw_relative, normalized_relative)` for literal `/tmp` / `/tmp/...` or
 /// `/private/tmp` / `/private/tmp/...` paths whose raw components never climb above that root.
 /// Returns `None` on Windows (where `/tmp` is MSYS's tree) or on any `..` traversal escaping the
@@ -2031,7 +2011,7 @@ fn infer_path_scope(resolved: &ResolvedPath, ctx: &MatchContext) -> Option<&'sta
             return Some("run");
         }
     }
-    if ctx.sandbox_verified {
+    if ctx.sandbox_verified && ctx.private_tmp_mounted {
         if let Some((tmp_root, raw_rel, norm_rel)) =
             sandboxed_tmp_root(&resolved.raw_joined, &resolved.path)
         {
@@ -2087,6 +2067,7 @@ fn targets_repo_data(resolved: &ResolvedPath, ctx: &MatchContext) -> bool {
         }
     }
     if ctx.sandbox_verified
+        && ctx.private_tmp_mounted
         && (resolved.path == Path::new("/tmp") || resolved.path == Path::new("/private/tmp"))
     {
         return true;
@@ -6598,13 +6579,7 @@ fn git_subcommand_name(argv: &[String]) -> Option<&str> {
 /// Actions whose state change, inside the run's own folder, does not floor later parts (S1).
 /// Each one only writes or deletes files there. Running code is not one of them: a script can
 /// make a link out of the folder that a later `cat` follows.
-const S1_IN_RUN_ACTIONS: &[&str] = &[
-    "fs.write",
-    "fs.delete",
-    "fs.delete.untracked",
-    "git.commit",
-    "test.run",
-];
+const S1_IN_RUN_ACTIONS: &[&str] = &["fs.write", "fs.delete", "fs.delete.untracked", "git.commit"];
 
 /// Actions that run code the agent chose: a later part that names a file may meet a link the
 /// code made. The confirmed test command counts only after a write in the same command.
@@ -9339,6 +9314,9 @@ fn is_sensitive_filename(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower == ".env"
         || lower.starts_with(".env.")
+        || lower.starts_with(".env*")
+        || lower.starts_with(".env?")
+        || lower.starts_with(".env[")
         || lower.ends_with(".env")
         || lower == ".envrc"
         || lower.ends_with(".pem")
@@ -11047,6 +11025,7 @@ impl FormValidationHost for MatcherFormHost<'_> {
                         .as_deref()
                         .is_some_and(|s| cwd.starts_with(s))
                     || (self.eff_ctx.sandbox_verified
+                        && self.eff_ctx.private_tmp_mounted
                         && sandboxed_tmp_root(cwd_raw, &normalize_path(cwd_raw)).is_some())
             }
         }
