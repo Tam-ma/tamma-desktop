@@ -29,13 +29,14 @@ code. Only the SHA-256 digest is sent to GitHub — the plaintext code never
 leaves the bench machine.
 
 ```sh
-# 1. Generate a tse_<43 base64url chars> code into a 0600 file and capture only its SHA-256 hex:
+# 1. Generate a tse_<43 base64url chars> code into a new 0600 file and capture only its SHA-256 hex:
+set -euo pipefail
 umask 077
 CODE_SHA256=$(node -e '
   const { randomBytes, createHash } = require("node:crypto");
   const { writeFileSync } = require("node:fs");
   const code = "tse_" + randomBytes(32).toString("base64url");
-  writeFileSync("enrollment-code.txt", code, { mode: 0o600 });
+  writeFileSync("enrollment-code.txt", code, { mode: 0o600, flag: "wx" });
   process.stdout.write(createHash("sha256").update(code, "utf8").digest("hex"));
 ')
 
