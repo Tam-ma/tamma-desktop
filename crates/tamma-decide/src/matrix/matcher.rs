@@ -155,6 +155,8 @@ pub struct MatchContext {
     pub home_dir: Option<PathBuf>,
     pub test_commands: Vec<Vec<String>>,
     pub preview_commands: Vec<Vec<String>>,
+    /// TCP ports a process started by this run listens on (for `net.request.local`).
+    pub run_ports: Vec<u16>,
     pub sandbox_verified: bool,
     pub facts: FactSet,
     pub log_fallbacks: bool,
@@ -185,6 +187,7 @@ impl Default for MatchContext {
             home_dir: default_home_dir().map(canonicalize_if_exists),
             test_commands: Vec::new(),
             preview_commands: Vec::new(),
+            run_ports: Vec::new(),
             sandbox_verified: false,
             facts: FactSet::new(),
             log_fallbacks: true,
@@ -340,6 +343,11 @@ impl MatchContext {
         self
     }
 
+    pub fn with_run_ports(mut self, ports: Vec<u16>) -> Self {
+        self.run_ports = ports;
+        self
+    }
+
     pub fn with_sandbox_verified(mut self, verified: bool) -> Self {
         self.sandbox_verified = verified;
         self
@@ -429,6 +437,43 @@ pub struct Classification {
     pub matched_form_id: Option<String>,
     pub command_shape: Option<CommandShape>,
     pub fallback_hit: Option<FallbackHit>,
+    /// One entry per part of a shell command (empty for other tools): what each part is and why.
+    pub part_decisions: Vec<PartDecision>,
+}
+
+/// Stable code for a shell part whose program, or program and subcommand, the command map does
+/// not know. The part fails closed: it asks at every dial value and counts as a failure.
+pub const ACTION_MISSING: &str = "ACTION.MISSING";
+
+/// The action id for a shell structure that cannot be reduced to known parts.
+pub const SHELL_OPAQUE: &str = "shell.opaque";
+
+/// One part of a shell command, as recorded with the decision. It names only the program and
+/// subcommand (from [`CommandShape`]): no arguments, paths, hosts or URLs.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PartDecision {
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subcommand: Option<String>,
+    pub action_id: String,
+    pub level: u8,
+    /// How the part got its action: `map` (a command-map entry), `rule` (a matrix rule),
+    /// `ACTION.MISSING`, `shell.opaque`, or `map.<rejection>` (a known program whose options or
+    /// arguments no entry lists, e.g. `map.unlisted_option`).
+    pub reason: String,
+    /// What raised the part above its program's usual action, when something did: `outside`,
+    /// `remote`, `network`, `elevated`, `protected_path`, `write_then_read`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raised_by: Option<String>,
+}
+
+impl Classification {
+    /// Whether any part is [`ACTION_MISSING`].
+    pub fn action_missing(&self) -> bool {
+        self.part_decisions
+            .iter()
+            .any(|p| p.reason == ACTION_MISSING)
+    }
 }
 
 /// Headless shell classification result for the server-side test-loop publish gate and
@@ -712,6 +757,7 @@ fn unknown_classification(parts: u16) -> Classification {
         matched_form_id: None,
         command_shape: None,
         fallback_hit: None,
+        part_decisions: Vec::new(),
     }
 }
 
@@ -762,6 +808,7 @@ fn build_classification(
         matched_form_id: None,
         command_shape: None,
         fallback_hit: None,
+        part_decisions: Vec::new(),
     }
 }
 
@@ -1079,6 +1126,9 @@ const MAX_SHELL_RECURSION: usize = 8;
 
 /// Upper bound on shell command byte length before short-circuiting to the opaque fallback (85).
 const MAX_BASH_COMMAND_BYTES: usize = 16_384;
+
+/// Upper bound on a shell script as typed, heredoc bodies included, before it is split into parts.
+const MAX_BASH_SCRIPT_BYTES: usize = 256 * 1024;
 
 /// Upper bound on split shell segments before short-circuiting to the opaque fallback (85).
 const MAX_BASH_SEGMENTS: usize = 256;
@@ -1969,6 +2019,45 @@ fn is_env_example_file(path_str: &str) -> bool {
 }
 
 /// Matches a `Read(...)` or `Edit(...)` glob pattern against a path.
+/// Rules at or above this level protect a path (secrets, env files, CI, agent guidance, git
+/// hooks, agent permissions). They match whatever the case: `.ENV` and `.Git/hooks` are the
+/// same files as `.env` and `.git/hooks` on a case-insensitive disk.
+const PROTECTED_FOLD_LEVEL: u8 = 70;
+
+/// A relative path rule matched with both sides lowercased (see [`PROTECTED_FOLD_LEVEL`]).
+fn protected_rule_matches_folded(
+    pattern: &str,
+    raw_path: &str,
+    resolved: &ResolvedPath,
+    ctx: &MatchContext,
+) -> bool {
+    let pat = pattern.trim().replace('\\', "/");
+    if pat.starts_with('/') || pat.starts_with('~') || pat.contains("${") {
+        return false;
+    }
+    let pat = pat.to_lowercase();
+    let mut subjects = vec![
+        raw_path.trim().replace('\\', "/"),
+        resolved.expanded_raw.replace('\\', "/"),
+    ];
+    if !resolved.unplaceable {
+        for root in [ctx.run_root.as_deref(), ctx.project_root.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Ok(rel) = resolved.path.strip_prefix(normalize_path(root)) {
+                subjects.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        if pat.starts_with("**/") {
+            subjects.push(resolved.path.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    subjects
+        .iter()
+        .any(|s| path_glob_match(&pat, &s.to_lowercase()))
+}
+
 fn path_rule_matches(
     pattern: &str,
     raw_path: &str,
@@ -2170,7 +2259,12 @@ fn classify_read_single(
             let rule_matched = path_rule_matches(inner, raw_path, resolved, ctx)
                 || canon_resolved
                     .as_ref()
-                    .is_some_and(|(cs, cr)| path_rule_matches(inner, cs, cr, ctx));
+                    .is_some_and(|(cs, cr)| path_rule_matches(inner, cs, cr, ctx))
+                || action.level >= PROTECTED_FOLD_LEVEL
+                    && (protected_rule_matches_folded(inner, raw_path, resolved, ctx)
+                        || canon_resolved.as_ref().is_some_and(|(cs, cr)| {
+                            protected_rule_matches_folded(inner, cs, cr, ctx)
+                        }));
             if rule_matched && evaluate_when(matrix, action, &facts, &mut unknown_facts) {
                 let level = matrix
                     .effective_level_with(&action.id, resolver)
@@ -2340,7 +2434,12 @@ fn classify_edit_single(
             let rule_matched = path_rule_matches(inner, raw_path, resolved, ctx)
                 || canon_resolved
                     .as_ref()
-                    .is_some_and(|(cs, cr)| path_rule_matches(inner, cs, cr, ctx));
+                    .is_some_and(|(cs, cr)| path_rule_matches(inner, cs, cr, ctx))
+                || action.level >= PROTECTED_FOLD_LEVEL
+                    && (protected_rule_matches_folded(inner, raw_path, resolved, ctx)
+                        || canon_resolved.as_ref().is_some_and(|(cs, cr)| {
+                            protected_rule_matches_folded(inner, cs, cr, ctx)
+                        }));
             if rule_matched && evaluate_when(matrix, action, &facts, &mut unknown_facts) {
                 let level = matrix
                     .effective_level_with(&action.id, resolver)
@@ -2472,6 +2571,13 @@ fn is_harmless_env_var(name: &str) -> bool {
                 | "CI"
                 | "DEBIAN_FRONTEND"
                 | "NONINTERACTIVE"
+                // App settings that change only what the program logs or which port it
+                // listens on: no path, no code, no network target.
+                | "NODE_ENV"
+                | "LOG_LEVEL"
+                | "PORT"
+                | "NO_UPDATE_NOTIFIER"
+                | "WRANGLER_SEND_METRICS"
         )
 }
 
@@ -2605,6 +2711,54 @@ fn extract_xargs_inner_command(rest: &[String]) -> Option<String> {
         Some(join_argv_with_basename(&rest[j..]))
     } else {
         None
+    }
+}
+
+/// One wrapper's own option grammar: `Some(true)` for an option that takes the next word as its
+/// value, `Some(false)` for one that takes none (or has it attached), `None` for any option the
+/// wrapper's grammar does not list. Only options that change timing, priority or buffering are
+/// listed: `time` takes `-p` alone, because `-o`/`--output`/`-a` write a file (H4).
+fn wrapper_option(base: &str, flag: &str) -> Option<bool> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let attached = |prefix: &str| flag.strip_prefix(prefix).is_some_and(|v| !v.is_empty());
+    match base {
+        "time" => (flag == "-p").then_some(false),
+        "nice" => match flag {
+            "-n" => Some(true),
+            _ if flag.strip_prefix("-n").is_some_and(digits)
+                || flag.strip_prefix('-').is_some_and(digits)
+                || flag
+                    .strip_prefix("--adjustment=")
+                    .is_some_and(|v| digits(v.trim_start_matches('-'))) =>
+            {
+                Some(false)
+            }
+            _ => None,
+        },
+        "timeout" => match flag {
+            "-s" | "-k" => Some(true),
+            "--preserve-status" | "--foreground" | "-v" | "--verbose" => Some(false),
+            _ if attached("-s")
+                || attached("-k")
+                || attached("--signal=")
+                || attached("--kill-after=") =>
+            {
+                Some(false)
+            }
+            _ => None,
+        },
+        "stdbuf" => match flag {
+            "-i" | "-o" | "-e" => Some(true),
+            _ if ["-i", "-o", "-e", "--input=", "--output=", "--error="]
+                .iter()
+                .any(|p| attached(p)) =>
+            {
+                Some(false)
+            }
+            _ => None,
+        },
+        "command" => (flag == "-p").then_some(false),
+        _ => None,
     }
 }
 
@@ -2821,6 +2975,15 @@ fn strip_wrappers_argv(
             if base == "nohup" {
                 saw_nohup = true;
             }
+            // `command -v NAME` / `command -V NAME` looks a name up and runs nothing: it is the
+            // command itself, not a wrapper.
+            if base == "command"
+                && argv
+                    .get(i + 1)
+                    .is_some_and(|f| matches!(f.as_str(), "-v" | "-V"))
+            {
+                break;
+            }
             i += 1;
             while i < argv.len() && argv[i].starts_with('-') {
                 let flag = argv[i].as_str();
@@ -2828,8 +2991,12 @@ fn strip_wrappers_argv(
                 if flag == "--" {
                     break;
                 }
-                if matches!(flag, "-n" | "-s" | "-k" | "-i" | "-o" | "-e") && i < argv.len() {
-                    i += 1;
+                match wrapper_option(base, flag) {
+                    Some(true) if i < argv.len() => i += 1,
+                    Some(_) => {}
+                    // An option this wrapper's grammar does not list (`time -o FILE` writes a
+                    // file): the wrapper is opaque (B5).
+                    None => wrapper_opaque = true,
                 }
             }
             if base == "timeout" && i < argv.len() {
@@ -4381,7 +4548,535 @@ fn classify_bash(
     map: &CommandMap,
     resolver: &dyn LevelResolver,
 ) -> Classification {
-    classify_bash_depth(matrix, ctx, command, map, resolver, 0)
+    // With an empty map every command is the fallback anyway; keep that path exactly as it was.
+    if map.is_empty() {
+        return classify_bash_depth(matrix, ctx, command, map, resolver, 0);
+    }
+    // An empty command runs nothing.
+    if command.trim().is_empty() {
+        if let Some(act) = matrix.action_by_id("fs.read") {
+            let mut cls =
+                build_classification(matrix, act, resolver, MatchedBy::Rule, 0, 1, false, false);
+            cls.part_decisions = vec![PartDecision {
+                command: String::new(),
+                subcommand: None,
+                action_id: act.id.clone(),
+                level: cls.level,
+                reason: "empty".to_owned(),
+                raised_by: None,
+            }];
+            return cls;
+        }
+    }
+    let start_cwd = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
+    // A script past the size cap is never lexed: the whole command is `unknown` (101). Otherwise
+    // it is lexed once, and a list the shell itself refuses (`ls |`, `ls ; ; ls`) fails closed.
+    let split = (command.len() <= MAX_BASH_SCRIPT_BYTES)
+        .then(|| super::normalize::split(command, ctx.scratch_root.as_deref(), start_cwd));
+    if let None | Some(super::normalize::Split::Malformed) = split {
+        let mut cls = unknown_classification(1);
+        let what = if split.is_none() {
+            "<size>"
+        } else {
+            "<syntax>"
+        };
+        cls.part_decisions = vec![PartDecision {
+            command: what.to_owned(),
+            subcommand: None,
+            action_id: cls.action_id.clone(),
+            level: cls.level,
+            reason: "unknown".to_owned(),
+            raised_by: None,
+        }];
+        return cls;
+    }
+    // Text the normalizer does not read (a `case`, a function, a line break inside a word, a
+    // shape it refuses) never runs at any dial: it keeps main's parser's decision only when that
+    // is already 101, and is otherwise `unknown` (101).
+    let unread = matches!(split, Some(super::normalize::Split::Unread));
+    // The 16 KB cap is on the command text that runs: a heredoc body is data the normalizer
+    // drops, so a long `cat >> test/a.js <<'EOF'` is decided like the same write through Edit.
+    let flat = match split {
+        Some(super::normalize::Split::Parts(f)) if f.joined().len() <= MAX_BASH_COMMAND_BYTES => {
+            Some(f)
+        }
+        _ => None,
+    };
+    let joined = flat.as_ref().map(|f| f.joined());
+    let mut whole = classify_bash_depth(
+        matrix,
+        ctx,
+        joined.as_deref().unwrap_or(command),
+        map,
+        resolver,
+        0,
+    );
+    if unread && whole.level < 101 {
+        let mut cls = unknown_classification(1);
+        cls.part_decisions = vec![PartDecision {
+            command: "<unread>".to_owned(),
+            subcommand: None,
+            action_id: cls.action_id.clone(),
+            level: cls.level,
+            reason: "unknown".to_owned(),
+            raised_by: None,
+        }];
+        return cls;
+    }
+
+    let mut part_ctx = ctx.clone();
+    part_ctx.log_fallbacks = false;
+    let mut parts: Vec<PartDecision> = Vec::new();
+    match &flat {
+        // One part with no `cd`: the whole command is that part.
+        Some(f) if f.parts.len() == 1 && literal_cd_target(&f.parts[0].text).is_none() => {
+            parts.push(part_decision(matrix, &f.parts[0].text, &whole));
+            redirect_parts(
+                matrix,
+                &part_ctx,
+                &f.parts[0].text,
+                map,
+                resolver,
+                &mut parts,
+            );
+        }
+        Some(f) => {
+            for p in &f.parts {
+                // Track `cd` so each part is placed where it runs (details only: the level
+                // comes from the whole command above).
+                if let Some(dir) = literal_cd_target(&p.text) {
+                    let base = part_ctx.cwd.clone().or_else(|| part_ctx.run_root.clone());
+                    part_ctx.cwd = match dir {
+                        Some(d) if Path::new(&d).is_absolute() => Some(PathBuf::from(d)),
+                        Some(d) => base.map(|b| b.join(d)),
+                        None => Some(PathBuf::from("/__tamma_outside_unknown__")),
+                    };
+                    // `cd` itself only moves; the parts after it are placed in the new folder.
+                    if let Some(act) = matrix.action_by_id("fs.read") {
+                        parts.push(PartDecision {
+                            command: "cd".to_owned(),
+                            subcommand: None,
+                            action_id: act.id.clone(),
+                            level: act.level,
+                            reason: "rule".to_owned(),
+                            raised_by: None,
+                        });
+                    }
+                    continue;
+                }
+                let cls = if p.sep == "|" {
+                    classify_bash_segment(
+                        matrix,
+                        &part_ctx,
+                        &p.text,
+                        true,
+                        &BTreeSet::new(),
+                        map,
+                        resolver,
+                        0,
+                    )
+                } else {
+                    classify_bash_depth(matrix, &part_ctx, &p.text, map, resolver, 0)
+                };
+                parts.push(part_decision(matrix, &p.text, &cls));
+                redirect_parts(matrix, &part_ctx, &p.text, map, resolver, &mut parts);
+            }
+        }
+        None => parts.push(part_decision(matrix, command, &whole)),
+    }
+
+    // A package install, or a shell GET to a public host (until the secret scan, H6), reaches
+    // the network: it is raised to `shell.run` so it never runs without a person at 75.
+    if let Some(floor) = matrix.action_by_id("shell.run").map(|a| a.level) {
+        for p in &mut parts {
+            if NETWORK_REACH.contains(&p.action_id.as_str()) && p.level < floor {
+                p.level = floor;
+                p.raised_by = Some("network".to_owned());
+            }
+        }
+        if NETWORK_REACH.contains(&whole.action_id.as_str()) && whole.level < floor {
+            whole.level = floor;
+        }
+    }
+
+    // The highest part decides: a part the whole-command pass placed lower raises it.
+    if let Some(top) = parts.iter().max_by_key(|p| p.level) {
+        if top.level > whole.level {
+            if let Some(act) = matrix.action_by_id(&top.action_id) {
+                let raised = build_classification(
+                    matrix,
+                    act,
+                    resolver,
+                    whole.matched_by,
+                    whole.facts_unknown,
+                    whole.parts,
+                    whole.elevated,
+                    whole.opaque_wrapper,
+                );
+                let shape = whole.command_shape.take();
+                let level = top.level.max(raised.level);
+                whole = Classification {
+                    command_shape: shape,
+                    level,
+                    ..raised
+                };
+            }
+        }
+    }
+
+    // A part Tamma cannot reduce raises the whole command to `shell.opaque`.
+    if parts.iter().any(|p| p.action_id == SHELL_OPAQUE) {
+        if let Some(act) = matrix.action_by_id(SHELL_OPAQUE) {
+            let opaque = build_classification(
+                matrix,
+                act,
+                resolver,
+                MatchedBy::Fallback,
+                whole.facts_unknown,
+                whole.parts,
+                whole.elevated,
+                true,
+            );
+            if opaque.level > whole.level {
+                let shape = whole.command_shape.take();
+                whole = Classification {
+                    command_shape: shape,
+                    ..opaque
+                };
+            }
+        }
+    }
+    // A level no part explains came from the whole script (write-then-read, a `cd` after a
+    // change, a structural floor): record it as its own entry.
+    let part_max = parts.iter().map(|p| p.level).max().unwrap_or(0);
+    if whole.level > part_max {
+        let reason = whole
+            .command_shape
+            .as_ref()
+            .map(|s| rejection_code(s.rejection_reason))
+            .unwrap_or_else(|| "rule".to_owned());
+        let raised_by = match whole.command_shape.as_ref().map(|s| s.rejection_reason) {
+            Some(MapRejectionReason::S1WriteThenRead) => Some("write_then_read".to_owned()),
+            _ => raised_by(&whole),
+        };
+        parts.push(PartDecision {
+            command: "<script>".to_owned(),
+            subcommand: None,
+            action_id: whole.action_id.clone(),
+            level: whole.level,
+            reason,
+            raised_by,
+        });
+    }
+    whole.part_decisions = parts;
+    whole
+}
+
+/// The words of each command a shell request runs, as the part-by-part pass reads them
+/// (wrappers like `bash -c '…'` and `( … )` opened, redirects left out). `None` when the text
+/// cannot be split into parts.
+pub fn shell_part_argvs(command: &str) -> Option<Vec<Vec<String>>> {
+    if command.len() > MAX_BASH_SCRIPT_BYTES {
+        return None;
+    }
+    let flat = super::normalize::flatten(command, None, None)?;
+    Some(
+        flat.parts
+            .iter()
+            .map(|p| parse_segment_redirects(&p.text).argv)
+            .filter(|argv| !argv.is_empty())
+            .collect(),
+    )
+}
+
+/// Actions that run code the agent chose in the run folder. Without a verified sandbox they are
+/// raised to `shell.run` (H6); remove an id here to let it follow the dial again.
+const UNSANDBOXED_CODE: &[&str] = &["shell.run.local", "process.server"];
+
+/// Git map forms that may run a repository hook: anything that commits, moves `HEAD`,
+/// checks files out or updates a ref (`reference-transaction`). Plain reads run none.
+fn runs_git_hooks(form_id: &str) -> bool {
+    form_id.starts_with("git.")
+        && !matches!(
+            form_id,
+            "git.init"
+                | "git.remote.list"
+                | "git.ls_remote"
+                | "git.stash.list"
+                | "git.stash.show"
+                | "git.status"
+                | "git.blame.file"
+        )
+        && !form_id.starts_with("git.diff")
+        && !form_id.starts_with("git.log")
+        && !form_id.starts_with("git.show")
+        && !form_id.starts_with("git.reflog")
+        && !form_id.starts_with("git.config")
+}
+
+/// Whether git here may run a hook: an executable hook in the repository's `hooks` folder, a
+/// `.husky` folder in the run, or config that sets `core.hooksPath` or includes other files
+/// (repository, global or system config, or `GIT_CONFIG_*` in the environment). Anything Tamma
+/// cannot read counts as a hook. No repository: git runs nothing.
+fn git_hooks_present(ctx: &MatchContext) -> bool {
+    let Some(start) = ctx.cwd.as_deref().or(ctx.run_root.as_deref()) else {
+        return true;
+    };
+    let Some(repo) = resolve_git_repo_for_dir(start, ctx) else {
+        return false;
+    };
+    if ctx
+        .run_root
+        .as_deref()
+        .is_some_and(|r| r.join(".husky").exists())
+    {
+        return true;
+    }
+    match std::fs::read_dir(repo.common_dir.join("hooks")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return true,
+        Ok(entries) => {
+            for entry in entries {
+                let Ok(entry) = entry else { return true };
+                let name = entry.file_name();
+                if name.to_string_lossy().ends_with(".sample") {
+                    continue;
+                }
+                let Ok(meta) = std::fs::metadata(entry.path()) else {
+                    return true;
+                };
+                #[cfg(unix)]
+                let runs = {
+                    use std::os::unix::fs::PermissionsExt;
+                    meta.is_file() && meta.permissions().mode() & 0o111 != 0
+                };
+                #[cfg(not(unix))]
+                let runs = meta.is_file();
+                if runs {
+                    return true;
+                }
+            }
+        }
+    }
+    if ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some())
+    {
+        return true;
+    }
+    let env_path = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let home = ctx.home_dir.clone().or_else(|| env_path("HOME"));
+    let mut files = vec![
+        repo.common_dir.join("config"),
+        repo.common_dir.join("config.worktree"),
+        repo.git_dir.join("config.worktree"),
+    ];
+    match env_path("GIT_CONFIG_GLOBAL") {
+        Some(g) => files.push(g),
+        None => {
+            if let Some(h) = &home {
+                files.push(h.join(".gitconfig"));
+            }
+            match (env_path("XDG_CONFIG_HOME"), &home) {
+                (Some(x), _) => files.push(x.join("git/config")),
+                (None, Some(h)) => files.push(h.join(".config/git/config")),
+                (None, None) => {}
+            }
+        }
+    }
+    if std::env::var_os("GIT_CONFIG_NOSYSTEM").is_none() {
+        match env_path("GIT_CONFIG_SYSTEM") {
+            Some(s) => files.push(s),
+            None => files.extend(
+                [
+                    "/etc/gitconfig",
+                    "/usr/local/etc/gitconfig",
+                    "/opt/homebrew/etc/gitconfig",
+                ]
+                .map(PathBuf::from),
+            ),
+        }
+    }
+    files.iter().any(|f| match std::fs::read(f) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => !f.is_dir(),
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+            text.contains("hookspath") || text.contains("include")
+        }
+    })
+}
+
+/// Actions a shell part reaches the network with: package installs (which also run install
+/// scripts) and a GET to a public host. The GET is here until the secret scan lands (H6).
+const NETWORK_REACH: &[&str] = &[
+    "deps.install",
+    "deps.add",
+    "deps.upgrade.major",
+    "web.fetch",
+];
+
+/// Each file a part redirects its output to is its own write part (item 3): `npm test > out`
+/// is the test and a write of `out`, so a read-only turn sees the write.
+fn redirect_parts(
+    matrix: &ActionMatrix,
+    ctx: &MatchContext,
+    text: &str,
+    map: &CommandMap,
+    resolver: &dyn LevelResolver,
+    parts: &mut Vec<PartDecision>,
+) {
+    let parsed = parse_segment_redirects(text);
+    for target in parsed.output_targets.iter().take(8) {
+        let Some(quoted) = shlex::try_quote(target).ok() else {
+            continue;
+        };
+        let cls = classify_bash_depth(matrix, ctx, &format!(": > {quoted}"), map, resolver, 0);
+        parts.push(PartDecision {
+            command: ">".to_owned(),
+            subcommand: None,
+            action_id: cls.action_id.clone(),
+            level: cls.level,
+            reason: "redirect".to_owned(),
+            raised_by: raised_by(&cls),
+        });
+    }
+}
+
+/// The directory of a part that is a plain `cd`: `Some(Some(dir))` for a literal one,
+/// `Some(None)` for one that cannot be placed, `None` when the part is not a `cd`.
+fn literal_cd_target(text: &str) -> Option<Option<String>> {
+    let t = text.trim_start();
+    if !(t == "cd" || t.starts_with("cd ") || t.starts_with("pushd ") || t.starts_with("popd")) {
+        return None;
+    }
+    let words = shlex::split(t)?;
+    match words.as_slice() {
+        [cmd, dir] if cmd == "cd" && !dir.starts_with('-') && !dir.contains(['$', '~', '*']) => {
+            Some(Some(dir.clone()))
+        }
+        _ => Some(None),
+    }
+}
+
+fn rejection_code(r: MapRejectionReason) -> String {
+    let raw = serde_json::to_value(r)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".to_owned());
+    format!("map.{raw}")
+}
+
+fn raised_by(cls: &Classification) -> Option<String> {
+    const PROTECTED: &[&str] = &[
+        "fs.write.git_hooks",
+        "fs.write.agent_permissions",
+        "fs.write.agent_instructions",
+        "fs.read.secrets",
+        "git.config.local",
+        "git.config.global",
+    ];
+    if cls.elevated {
+        return Some("elevated".to_owned());
+    }
+    if PROTECTED.contains(&cls.action_id.as_str()) {
+        return Some("protected_path".to_owned());
+    }
+    if (UNSANDBOXED_CODE.contains(&cls.action_id.as_str())
+        || cls.matched_form_id.as_deref().is_some_and(runs_git_hooks))
+        && cls.level >= 85
+    {
+        return Some("no_sandbox".to_owned());
+    }
+    match cls.scope {
+        ActionScope::Machine => return Some("outside".to_owned()),
+        ActionScope::RemoteOwn
+        | ActionScope::Team
+        | ActionScope::Account
+        | ActionScope::Public
+        | ActionScope::Production => return Some("remote".to_owned()),
+        _ => {}
+    }
+    cls.traits
+        .contains(&ActionTrait::Network)
+        .then(|| "network".to_owned())
+}
+
+/// What one flattened part is, from its own classification.
+fn part_decision(matrix: &ActionMatrix, text: &str, cls: &Classification) -> PartDecision {
+    let parsed = parse_segment_redirects(text);
+    let stripped = strip_wrappers_argv(matrix, parsed.argv, parsed.here_string.as_deref());
+    let argv0 = stripped.argv.first().cloned().unwrap_or_default();
+    let shape = cls.command_shape.clone().unwrap_or_else(|| {
+        build_command_shape(
+            &stripped.argv,
+            &argv0,
+            false,
+            false,
+            MapRejectionReason::Matched,
+            &cls.action_id,
+            cls.level,
+        )
+    });
+    let fallback = matches!(cls.matched_by, MatchedBy::Fallback)
+        && (is_r3_fallback_action(&cls.action_id) || cls.action_id == "unknown");
+    // An env prefix or an elevated wrapper disqualifies the map but is not opaque: it keeps the
+    // fallback's own level. Only text the pass cannot read (eval, `sh -c "$X"`, grammar it
+    // refuses) is `shell.opaque`.
+    let opaque = stripped.opaque
+        || is_stdin_shell_interpreter(matrix, text)
+        || shape.rejection_reason == MapRejectionReason::GrammarRejected && fallback;
+    let (action_id, level, reason) = if fallback && opaque {
+        let lvl = matrix
+            .action_by_id(SHELL_OPAQUE)
+            .map_or(cls.level, |a| a.level)
+            .max(cls.level);
+        let id = if lvl > cls.level || cls.action_id != "unknown" {
+            SHELL_OPAQUE.to_owned()
+        } else {
+            cls.action_id.clone()
+        };
+        (id, lvl, SHELL_OPAQUE.to_owned())
+    } else if fallback
+        && matches!(
+            shape.rejection_reason,
+            MapRejectionReason::UnmappedCommand
+                | MapRejectionReason::UnmappedSubcommand
+                | MapRejectionReason::MapEmpty
+        )
+    {
+        (cls.action_id.clone(), cls.level, ACTION_MISSING.to_owned())
+    } else if cls.action_id == "unknown" {
+        // Where it runs or what it touches is unknown (a `cd` to a computed folder): 101.
+        (cls.action_id.clone(), cls.level, "unknown".to_owned())
+    } else if fallback {
+        (
+            cls.action_id.clone(),
+            cls.level,
+            rejection_code(shape.rejection_reason),
+        )
+    } else if cls.matched_form_id.is_some() {
+        (cls.action_id.clone(), cls.level, "map".to_owned())
+    } else {
+        (cls.action_id.clone(), cls.level, "rule".to_owned())
+    };
+    let raised = if fallback {
+        cls.elevated.then(|| "elevated".to_owned())
+    } else {
+        raised_by(cls)
+    };
+    PartDecision {
+        command: shape.command,
+        subcommand: shape.subcommand,
+        action_id,
+        level,
+        reason,
+        raised_by: raised,
+    }
 }
 
 /// Evaluates env assignments (prefix `VAR=val cmd`, `env VAR=val cmd`, `export VAR=val`) against
@@ -5272,25 +5967,12 @@ fn classify_bash_depth(
         defined_names.insert(fn_name.clone());
         consider(bash_fallback(matrix, ctx, resolver, false, true, 0, 1));
         if !fn_body.is_empty() {
-            let mut body_cls = classify_bash_depth(
-                matrix,
-                &sub_ctx,
-                fn_body,
-                CommandMap::empty_ref(),
-                resolver,
-                depth + 1,
-            );
+            let mut body_cls =
+                classify_bash_depth(matrix, &sub_ctx, fn_body, map, resolver, depth + 1);
             body_cls.opaque_wrapper = true;
             consider(body_cls);
             if let Some(ref uc) = unknown_cwd_ctx {
-                let mut uc_cls = classify_bash_depth(
-                    matrix,
-                    uc,
-                    fn_body,
-                    CommandMap::empty_ref(),
-                    resolver,
-                    depth + 1,
-                );
+                let mut uc_cls = classify_bash_depth(matrix, uc, fn_body, map, resolver, depth + 1);
                 uc_cls.opaque_wrapper = true;
                 consider(uc_cls);
             }
@@ -5304,21 +5986,14 @@ fn classify_bash_depth(
         return unknown_classification(1);
     }
     for body in &case_bodies {
-        let body_cls = classify_bash_depth(
-            matrix,
-            &sub_ctx,
-            body,
-            CommandMap::empty_ref(),
-            resolver,
-            depth + 1,
-        );
+        let body_cls = classify_bash_depth(matrix, &sub_ctx, body, map, resolver, depth + 1);
         consider(body_cls);
         if let Some(ref uc) = unknown_cwd_ctx {
             consider(classify_bash_depth(
                 matrix,
                 uc,
                 body,
-                CommandMap::empty_ref(),
+                map,
                 resolver,
                 depth + 1,
             ));
@@ -5366,25 +6041,13 @@ fn classify_bash_depth(
         if segments[idx].is_pipe_rhs() && is_stdin_shell_interpreter(matrix, &segments[idx].text) {
             if let Some(payload) = extract_literal_pipe_payload(matrix, &segments[idx - 1].text) {
                 consider(bash_fallback(matrix, ctx, resolver, false, true, 0, 1));
-                let mut inner_cls = classify_bash_depth(
-                    matrix,
-                    &sub_ctx,
-                    &payload,
-                    CommandMap::empty_ref(),
-                    resolver,
-                    depth + 1,
-                );
+                let mut inner_cls =
+                    classify_bash_depth(matrix, &sub_ctx, &payload, map, resolver, depth + 1);
                 inner_cls.opaque_wrapper = true;
                 consider(inner_cls);
                 if let Some(ref uc) = unknown_cwd_ctx {
-                    let mut uc_cls = classify_bash_depth(
-                        matrix,
-                        uc,
-                        &payload,
-                        CommandMap::empty_ref(),
-                        resolver,
-                        depth + 1,
-                    );
+                    let mut uc_cls =
+                        classify_bash_depth(matrix, uc, &payload, map, resolver, depth + 1);
                     uc_cls.opaque_wrapper = true;
                     consider(uc_cls);
                 }
@@ -5393,21 +6056,14 @@ fn classify_bash_depth(
     }
 
     for sub_cmd in substitutions {
-        let sub_cls = classify_bash_depth(
-            matrix,
-            &sub_ctx,
-            &sub_cmd,
-            CommandMap::empty_ref(),
-            resolver,
-            depth + 1,
-        );
+        let sub_cls = classify_bash_depth(matrix, &sub_ctx, &sub_cmd, map, resolver, depth + 1);
         consider(sub_cls);
         if let Some(ref uc) = unknown_cwd_ctx {
             consider(classify_bash_depth(
                 matrix,
                 uc,
                 &sub_cmd,
-                CommandMap::empty_ref(),
+                map,
                 resolver,
                 depth + 1,
             ));
@@ -5448,6 +6104,12 @@ fn classify_bash_depth(
     let mut prior_mutated_general = false;
     let mut prior_git_stage_or_commit = false;
     let mut s1_in_trailing_git_run = false;
+    // An earlier part ran code (a script, a build, the test command): it may have made a link
+    // that a later part follows, so later parts that name files are floored too (H6).
+    let mut prior_ran_code = false;
+    // An earlier part wrote in the run folder: the confirmed test command after it runs what
+    // was just written, so it counts as running code too.
+    let mut prior_wrote_in_run = false;
 
     let all_and_or_pipe = prepared_segments
         .iter()
@@ -5456,6 +6118,7 @@ fn classify_bash_depth(
 
     for (seg_idx, (seg_clean, sep_before)) in prepared_segments.iter().enumerate() {
         let is_pipe_rhs = *sep_before == SegmentSep::Pipe;
+        let mut s1_floor: Option<Classification> = None;
 
         // Track `cd` / `pushd` / `popd` (including env prefixes, `env cd`, `--`, `-`, `~-`,
         // `builtin cd`, `command cd`, and redirects on `cd`).
@@ -5463,7 +6126,7 @@ fn classify_bash_depth(
         probe_first.cwd = active_cwds.first().cloned().flatten();
         if let Some(cd_res) = try_apply_dir_change(seg_clean, &mut probe_first) {
             cd_count = cd_count.saturating_add(1);
-            if prior_mutated_general || prior_git_stage_or_commit {
+            if prior_mutated_general || prior_git_stage_or_commit || prior_ran_code {
                 any_opaque = true;
                 consider(bash_fallback(
                     matrix,
@@ -5558,7 +6221,9 @@ fn classify_bash_depth(
         // floors at `shell.run` (85), except a trailing run of `git commit ...` and/or a verified
         // `git push <configured-remote> tamma/...` when every earlier state change was `git add`
         // or `git commit`. Deeper analysis still runs so 90/95/101 escalations always win.
-        let prior_state_change = prior_mutated_general || prior_git_stage_or_commit;
+        let prior_state_change = prior_mutated_general
+            || prior_git_stage_or_commit
+            || prior_ran_code && !segment_reads_no_files(matrix, seg_clean);
         if prior_state_change && !s1_in_trailing_git_run {
             let allowed_trailing_git = map.allows_s1_git_commit_push_chain()
                 && !prior_mutated_general
@@ -5572,7 +6237,6 @@ fn classify_bash_depth(
             if allowed_trailing_git {
                 s1_in_trailing_git_run = true;
             } else {
-                any_opaque = true;
                 let mut fb = bash_fallback(matrix, ctx, resolver, any_elevated, true, 0, 1);
                 fb.command_shape = Some(build_command_shape(
                     &[],
@@ -5583,12 +6247,18 @@ fn classify_bash_depth(
                     &fb.action_id,
                     fb.level,
                 ));
-                consider(fb);
+                s1_floor = Some(fb);
             }
         }
 
         part_count = part_count.saturating_add(1);
         let mut seg_max_unknown: u16 = 0;
+        // Whether this part, wherever it may run, already runs any code in the run folder.
+        let mut seg_exempt_from_s1 = !map.is_empty();
+        // S1 relaxation: a state change that is only a write or delete inside the run's own
+        // folder (or a command already allowed to run anything there) does not floor later parts.
+        let mut seg_in_run_only = !map.is_empty();
+        let mut seg_runs_code = false;
         for cand_cwd in &active_cwds {
             current_ctx.cwd = cand_cwd.clone();
             let seg_cls = classify_bash_segment(
@@ -5604,13 +6274,43 @@ fn classify_bash_depth(
             any_elevated |= seg_cls.elevated;
             any_opaque |= seg_cls.opaque_wrapper;
             seg_max_unknown = seg_max_unknown.max(seg_cls.facts_unknown);
+            seg_runs_code |= S1_RUNS_CODE.contains(&seg_cls.action_id.as_str())
+                || prior_wrote_in_run && seg_cls.action_id == "test.run"
+                || seg_cls
+                    .matched_form_id
+                    .as_deref()
+                    .is_some_and(runs_git_hooks)
+                    && git_hooks_present(&current_ctx);
+            seg_in_run_only &= seg_cls.scope == ActionScope::Run
+                && !seg_cls.elevated
+                && S1_IN_RUN_ACTIONS.contains(&seg_cls.action_id.as_str());
+            seg_exempt_from_s1 &= seg_cls.scope == ActionScope::Run
+                && !seg_cls.elevated
+                && (S1_EXEMPT_AFTER.contains(&seg_cls.action_id.as_str())
+                    || current_ctx.sandbox_verified
+                        && UNSANDBOXED_CODE.contains(&seg_cls.action_id.as_str()));
             consider(seg_cls);
         }
         total_unknown = total_unknown.saturating_add(seg_max_unknown);
+        if let Some(fb) = s1_floor.take() {
+            if !seg_exempt_from_s1 {
+                any_opaque = true;
+                consider(fb);
+            }
+        }
 
+        prior_ran_code |= seg_runs_code;
         match classify_s1_segment_state_role(matrix, seg_clean) {
             SegmentStateRole::None => {}
+            SegmentStateRole::GitAddOrCommit if seg_in_run_only => {}
             SegmentStateRole::GitAddOrCommit => prior_git_stage_or_commit = true,
+            SegmentStateRole::Mutates
+                if seg_in_run_only
+                    && !segment_creates_link(matrix, seg_clean)
+                    && !segment_relocates_files(matrix, seg_clean) =>
+            {
+                prior_wrote_in_run = true;
+            }
             SegmentStateRole::Mutates => prior_mutated_general = true,
         }
 
@@ -5770,6 +6470,222 @@ fn git_subcommand_name(argv: &[String]) -> Option<&str> {
 }
 
 /// Structural rule S1: returns whether a segment mutates filesystem or git state.
+/// Actions whose state change, inside the run's own folder, does not floor later parts (S1).
+/// Each one only writes or deletes files there. Running code is not one of them: a script can
+/// make a link out of the folder that a later `cat` follows.
+const S1_IN_RUN_ACTIONS: &[&str] = &["fs.write", "fs.delete", "fs.delete.untracked", "git.commit"];
+
+/// Actions that run code the agent chose: a later part that names a file may meet a link the
+/// code made. The confirmed test command counts only after a write in the same command.
+const S1_RUNS_CODE: &[&str] = &[
+    "shell.run.local",
+    "shell.run.sandboxed",
+    "process.server",
+    "preview.run",
+];
+
+/// A part that opens no file by name: `echo`/`printf`/`true`, or a filter (`tail`, `head`,
+/// `wc`, `sort`, `uniq`, `cat`, `grep PATTERN`) reading only its input. A link made by an
+/// earlier script cannot change what it reads.
+fn segment_reads_no_files(matrix: &ActionMatrix, seg_clean: &str) -> bool {
+    let parsed = parse_segment_redirects(seg_clean);
+    if parsed.cmd0_is_dynamic
+        || parsed.here_string.is_some()
+        || !parsed.input_targets.is_empty()
+        || parsed
+            .output_targets
+            .iter()
+            .any(|t| !matches!(t.as_str(), "/dev/null" | "/dev/stdout" | "/dev/stderr"))
+    {
+        return false;
+    }
+    let stripped = strip_wrappers_argv(matrix, parsed.argv, None);
+    if stripped.opaque || stripped.elevated || !stripped.env_assignments.is_empty() {
+        return false;
+    }
+    let Some((cmd0, args)) = stripped.argv.split_first() else {
+        return false;
+    };
+    // `--` ends the options: every word after it is a file (`cat -- -lnk`), so it is refused.
+    if args.iter().any(|a| a == "--") {
+        return false;
+    }
+    let flags_only = || args.iter().all(|a| a.starts_with('-') && a.len() > 1);
+    match cmd0.as_str() {
+        "echo" | "printf" | "true" | "false" | ":" => true,
+        // A count is a number only right after `-n`, `-c`, `--lines` or `--bytes`; any other
+        // word is a file.
+        "tail" | "head" => {
+            let mut i = 0;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if matches!(a, "-n" | "-c" | "--lines" | "--bytes") {
+                    let Some(v) = args.get(i + 1) else {
+                        return false;
+                    };
+                    let n = v.strip_prefix(['+', '-']).unwrap_or(v);
+                    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if !(a.starts_with('-') && a.len() > 1 && a != "--") {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+        "cat" | "uniq" => flags_only(),
+        // `--files0-from` (any abbreviation of it) reads file names from a file.
+        "wc" => flags_only() && !args.iter().any(|a| a.starts_with("--f")),
+        // Only short sort keys and flags: `-o`, `-T`, `--compress-program`, `--files0-from` and
+        // other long options open files or run programs.
+        "sort" => args.iter().all(|a| {
+            let Some(rest) = a.strip_prefix('-') else {
+                return false;
+            };
+            if rest.starts_with('-') || rest.is_empty() {
+                return false;
+            }
+            match rest.as_bytes()[0] {
+                b'k' | b't' => rest.len() > 1,
+                _ => rest.bytes().all(|b| b"bdfghiMnRrVusz".contains(&b)),
+            }
+        }),
+        "grep" | "egrep" | "fgrep" => {
+            const OPENS_FILES: &[&str] = &[
+                "file",
+                "recursive",
+                "dereference-recursive",
+                "include",
+                "exclude",
+                "exclude-dir",
+                "exclude-from",
+                "directories",
+                "devices",
+            ];
+            let mut operands = 0;
+            let mut has_e = false;
+            let mut i = 0;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if a == "--" {
+                    operands += args.len() - i - 1;
+                    break;
+                }
+                if let Some(long) = a.strip_prefix("--") {
+                    let (name, inline) = match long.split_once('=') {
+                        Some((n, _)) => (n, true),
+                        None => (long, false),
+                    };
+                    // An abbreviation counts as every option it could stand for.
+                    if name.is_empty() || OPENS_FILES.iter().any(|o| o.starts_with(name)) {
+                        return false;
+                    }
+                    if "regexp".starts_with(name) {
+                        has_e = true;
+                        if !inline {
+                            i += 1;
+                        }
+                    }
+                } else if a.len() > 1 && a.starts_with('-') {
+                    let cluster: Vec<char> = a[1..].chars().collect();
+                    for (j, ch) in cluster.iter().enumerate() {
+                        match ch {
+                            'f' | 'r' | 'R' | 'd' | 'D' => return false,
+                            'e' | 'A' | 'B' | 'C' | 'm' => {
+                                has_e |= *ch == 'e';
+                                if j + 1 == cluster.len() {
+                                    i += 1;
+                                }
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                } else {
+                    operands += 1;
+                }
+                i += 1;
+            }
+            // With `-e`/`--regexp` the pattern is an option value, so every operand is a file.
+            if has_e {
+                operands == 0
+            } else {
+                operands <= 1
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Parts that already run any code in the run folder: a state change before them cannot make
+/// them reach further, so S1 does not floor them. The confirmed test command always; an agent's
+/// own script only inside a verified sandbox (see [`UNSANDBOXED_CODE`]).
+const S1_EXEMPT_AFTER: &[&str] = &["test.run"];
+
+/// Whether a segment can create a link (`ln`, `cp -s`, `cp -l`), which a later read could follow
+/// out of the folder.
+/// Whether a segment moves, copies or restores files (`mv`, `cp`, `tar -x`, `git stash`): a
+/// later part's targets may then hold what an earlier check never saw.
+fn segment_relocates_files(matrix: &ActionMatrix, seg_clean: &str) -> bool {
+    let parsed = parse_segment_redirects(seg_clean);
+    let stripped = strip_wrappers_argv(matrix, parsed.argv, parsed.here_string.as_deref());
+    let Some(cmd0) = stripped
+        .argv
+        .first()
+        .map(|s| s.rsplit(['/', '\\']).next().unwrap_or(s))
+    else {
+        return false;
+    };
+    matches!(
+        cmd0,
+        "mv" | "cp"
+            | "rsync"
+            | "tar"
+            | "bsdtar"
+            | "gtar"
+            | "ditto"
+            | "install"
+            | "unzip"
+            | "gunzip"
+            | "bunzip2"
+            | "unxz"
+            | "zstd"
+            | "7z"
+            | "patch"
+            | "rename"
+            | "ln"
+            | "link"
+            | "git"
+    )
+}
+
+fn segment_creates_link(matrix: &ActionMatrix, seg_clean: &str) -> bool {
+    let parsed = parse_segment_redirects(seg_clean);
+    let stripped = strip_wrappers_argv(matrix, parsed.argv, parsed.here_string.as_deref());
+    let Some(cmd0) = stripped
+        .argv
+        .first()
+        .map(|s| s.rsplit(['/', '\\']).next().unwrap_or(s))
+    else {
+        return false;
+    };
+    match cmd0 {
+        "ln" | "link" => true,
+        "cp" => stripped.argv[1..].iter().any(|a| {
+            a == "--symbolic-link"
+                || a == "--link"
+                || (a.starts_with('-')
+                    && !a.starts_with("--")
+                    && (a.contains('s') || a.contains('l')))
+        }),
+        _ => false,
+    }
+}
+
 fn classify_s1_segment_state_role(matrix: &ActionMatrix, seg_clean: &str) -> SegmentStateRole {
     let parsed = parse_segment_redirects(seg_clean);
     let has_file_redirect = parsed
@@ -6081,6 +6997,14 @@ fn record_segment_side_effects<F: FnMut(Classification)>(
     if cmd0 == "printf" {
         for (k, _) in extract_printf_var_assignments(&stripped.argv) {
             taint_var(&k);
+        }
+    }
+    // `read`, `mapfile` and `readarray` set the names they are given from input.
+    if matches!(cmd0, "read" | "mapfile" | "readarray") {
+        for arg in stripped.argv.iter().skip(1) {
+            if !arg.starts_with('-') {
+                taint_var(arg);
+            }
         }
     }
     if cmd0 == "ln" {
@@ -8859,6 +9783,8 @@ fn walk_recursive_search_targets(
         }
         "diff" => {
             is_search_cmd = true;
+            // GNU `diff -r` follows symlinks unless `--no-dereference` is given.
+            follow_links = !argv.iter().any(|a| a == "--no-dereference");
             let recursive = argv
                 .iter()
                 .skip(1)
@@ -9547,11 +10473,9 @@ fn inspect_awk_program(argv: &[String]) -> (Vec<String>, bool) {
     let mut write_targets = Vec::new();
     let mut is_opaque_or_mutating = has_prog_file;
     if let Some(prog) = program {
-        if prog.contains("system(")
-            || prog.contains("system (")
-            || prog.contains("| \"")
-            || prog.contains("|\"")
-        {
+        // The full program check (system with any spacing, pipes, print redirections to any
+        // target, getline, comments), not only the literal shapes below.
+        if !super::command_map::awk_program_is_safe(prog) {
             is_opaque_or_mutating = true;
         }
         // Scan for `> "path"` or `>> "path"` literals inside the awk program.
@@ -9874,7 +10798,33 @@ impl FormValidationHost for MatcherFormHost<'_> {
                         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
             }
             ArgKind::SafeGitConfigKey => is_safe_global_git_config_read_key(value),
-            ArgKind::SafePattern | ArgKind::NonEmptyText => !value.is_empty(),
+            // A search pattern is never a path; an empty one (`grep -n "" f`) matches every line.
+            ArgKind::SafePattern => true,
+            ArgKind::NonEmptyText => !value.is_empty(),
+            ArgKind::SedScript => super::command_map::sed_script_is_safe(value),
+            ArgKind::AwkProgram => super::command_map::awk_program_is_safe(value),
+            ArgKind::BareName => super::command_map::bare_name_ok(value),
+            ArgKind::PathOrStdio => {
+                value == "-"
+                    || value == "/dev/null"
+                    || self.validate_path_in_project(value, false, false)
+            }
+            ArgKind::EmptyText => value.is_empty(),
+            ArgKind::RevColonPath => value.split_once(':').is_some_and(|(rev, path)| {
+                !rev.is_empty()
+                    && !rev.starts_with('-')
+                    && !rev.contains("..")
+                    && rev.bytes().all(|b| {
+                        b.is_ascii_alphanumeric()
+                            || matches!(b, b'_' | b'/' | b'-' | b'.' | b'~' | b'^' | b'@')
+                    })
+                    && self.validate_path_in_project(path, true, false)
+            }),
+            ArgKind::LoopbackUrlRunPort => super::command_map::loopback_http_port(value)
+                .is_some_and(|port| self.eff_ctx.run_ports.contains(&port)),
+            ArgKind::PublicHttpUrl => super::command_map::public_http_url(value),
+            ArgKind::InlineData => !value.starts_with('@'),
+            ArgKind::LocalVarName => super::normalize::assignment_is_local(value),
         }
     }
 
@@ -9951,6 +10901,21 @@ impl FormValidationHost for MatcherFormHost<'_> {
                 .is_none()
             }
             FormGuard::PipeRhsOnly => self.is_pipe_rhs && !self.has_redirections,
+            FormGuard::RequiresCwdInRun => {
+                let Some(run_root) = self.eff_ctx.run_root.as_deref() else {
+                    return false;
+                };
+                let Some(cwd) = self.eff_ctx.cwd.as_deref().or(Some(run_root)) else {
+                    return false;
+                };
+                let cwd = canonicalize_if_exists(cwd.to_path_buf());
+                cwd.starts_with(run_root)
+                    || self
+                        .eff_ctx
+                        .scratch_root
+                        .as_deref()
+                        .is_some_and(|s| cwd.starts_with(s))
+            }
         }
     }
 
@@ -10007,13 +10972,22 @@ fn classify_bash_segment(
 
     // Confirmed project test/preview commands match EXACT argv only (never prefix match) and
     // require a non-empty verified CommandMap so an empty map fails closed on every shell command.
+    // A confirmed command counts only in the run folder itself: in a subfolder (`cd sub && npm
+    // test`) it would run a `package.json` or `Makefile` the agent may have written there.
+    let at_run_root = ctx.run_root.as_deref().is_some_and(|root| {
+        ctx.cwd.as_deref().is_none_or(|c| {
+            canonicalize_if_exists(c.to_path_buf()) == canonicalize_if_exists(root.to_path_buf())
+        })
+    });
     let exact_test_matched = !map.is_empty()
+        && at_run_root
         && !stripped.argv.is_empty()
         && ctx
             .test_commands
             .iter()
             .any(|c| !c.is_empty() && c == &stripped.argv);
     let exact_preview_matched = !map.is_empty()
+        && at_run_root
         && !stripped.argv.is_empty()
         && ctx
             .preview_commands
@@ -10283,6 +11257,24 @@ fn classify_bash_segment(
                     if let Some(ml) = hit.min_level {
                         if cls.level < ml {
                             cls.level = ml;
+                        }
+                    }
+                    // H6: code the agent picks (a script, inline code, an npm script nobody
+                    // confirmed, a build that runs build scripts) asks until it runs in a verified
+                    // sandbox. The confirmed test command and pinned checks are `test.run`.
+                    if !eff_ctx.sandbox_verified && UNSANDBOXED_CODE.contains(&act.id.as_str()) {
+                        if let Some(floor) = matrix.action_by_id("shell.run").map(|a| a.level) {
+                            cls.level = cls.level.max(floor);
+                        }
+                    }
+                    // H4 (third review): git that may run the repository's hooks runs code the
+                    // agent could have written. It asks like a script until a verified sandbox.
+                    if !eff_ctx.sandbox_verified
+                        && runs_git_hooks(&hit.form_id)
+                        && git_hooks_present(eff_ctx)
+                    {
+                        if let Some(floor) = matrix.action_by_id("shell.run").map(|a| a.level) {
+                            cls.level = cls.level.max(floor);
                         }
                     }
                     cls.matched_form_id = Some(hit.form_id);
@@ -12739,6 +13731,14 @@ fn is_verified_configured_git_remote_for(remote: &str, is_push: bool, ctx: &Matc
 /// M9 + M10 + H19: Byte-safe, fail-closed pure-Rust parser of `.git/index` (v2/v3/v4, capped at
 /// 32 MiB / 200k entries, charged to the shared walk deadline (150 ms), cached per `git_dir`).
 /// Used ONLY for `git diff --cached`/`--staged` and H19 `git push`.
+/// Whether the git index of the repository holding `dir` may contain a secret (the check
+/// behind the `requires_clean_index` guard). `true` when Tamma can't tell; `false` outside a
+/// repository.
+pub fn git_index_may_hold_secrets(dir: &Path, ctx: &MatchContext) -> bool {
+    resolve_git_repo_for_dir(dir, ctx)
+        .is_some_and(|repo| repo_index_check_sensitive(&repo, ctx) != IndexCheckOutcome::Clean)
+}
+
 fn repo_index_check_sensitive(repo: &GitRepoInfo, ctx: &MatchContext) -> IndexCheckOutcome {
     if let Some(cached) = ctx
         .eval_state
@@ -13749,6 +14749,31 @@ fn infer_bash_facts(cmd0: &str, argv: &[String], ctx: &MatchContext, facts: &mut
             if has_send_flag { "present" } else { "none" },
         );
     }
+    // B8: a request is local only when every URL is loopback on a port the run's own
+    // processes listen on. A LAN or private address is never local.
+    if cmd0 == "curl" && !facts.contains_key("url.host") {
+        let urls: Vec<&str> = argv
+            .iter()
+            .skip(1)
+            .map(String::as_str)
+            .filter(|a| !a.starts_with('-'))
+            .filter(|a| {
+                a.contains("://")
+                    || a.starts_with("localhost")
+                    || a.starts_with("127.")
+                    || a.starts_with("[::1]")
+            })
+            .collect();
+        let local = !urls.is_empty()
+            && urls.iter().all(|u| {
+                crate::matrix::command_map::loopback_http_port(u)
+                    .is_some_and(|port| ctx.run_ports.contains(&port))
+            });
+        if local {
+            facts.set("url.host", "local");
+            facts.set("process.owner", "run");
+        }
+    }
     if cmd0 == "wget" && !facts.contains_key("request.body") {
         let has_post = argv
             .iter()
@@ -14017,6 +15042,14 @@ fn extract_universal_read_operands(cmd0: &str, argv: &[String]) -> Vec<String> {
                         out.push(rest.to_owned());
                     }
                 } else if let Some((_, rhs)) = a.split_once("=@") {
+                    if !rhs.is_empty() && rhs != "-" {
+                        out.push(rhs.to_owned());
+                    }
+                } else if let (true, Some((_, rhs))) =
+                    (cmd0 == "curl" && !a.starts_with("--"), a.split_once('@'))
+                {
+                    // An attached `@file` on a short curl option (`-w@file`, `-H@file`,
+                    // `-sH@file`) reads that file.
                     if !rhs.is_empty() && rhs != "-" {
                         out.push(rhs.to_owned());
                     }
@@ -15402,39 +16435,74 @@ fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
                 }
             }
         }
+        // Every option that writes a file (`-o`, `-D` header dump, cookie jar, traces), as a
+        // separate value, attached long (`--dump-header=f`) or at the end of a cluster (`-sD f`,
+        // `-sDf`) (#320, third review M8).
         "curl" => {
+            const SHORT: &[char] = &['o', 'D', 'c'];
+            const LONG: &[&str] = &[
+                "--output",
+                "--dump-header",
+                "--cookie-jar",
+                "--trace",
+                "--trace-ascii",
+                "--stderr",
+                "--libcurl",
+                "--etag-save",
+                "--hsts",
+                "--alt-svc",
+                "--output-dir",
+            ];
+            let mut push = |p: &str| {
+                if p != "/dev/null" && p != "-" {
+                    dests.push(p.to_owned());
+                }
+            };
             let mut i = 1usize;
             while i < argv.len() {
                 let arg = argv[i].as_str();
                 if arg == "--" {
                     break;
                 }
-                if matches!(arg, "-o" | "--output") {
+                // `-O` (also in a cluster, `-sO`), `--remote-name`, `--remote-name-all` and
+                // `-J` save under a name from the server, in the current folder (or
+                // `--output-dir`, also a destination) (#320, fourth review L2).
+                let short_cluster = arg.starts_with('-') && !arg.starts_with("--");
+                if matches!(
+                    arg,
+                    "--remote-name" | "--remote-name-all" | "--remote-header-name"
+                ) || (short_cluster && arg.contains(['O', 'J']))
+                {
+                    push(".");
+                }
+                if LONG.contains(&arg) || matches!(arg, "-o" | "-D" | "-c") {
                     if let Some(p) = argv.get(i + 1) {
-                        if p != "/dev/null" && p != "-" {
-                            dests.push(p.clone());
-                        }
+                        push(p);
                     }
                     i += 2;
                     continue;
                 }
-                if let Some(p) = arg.strip_prefix("--output=") {
-                    if p != "/dev/null" && p != "-" {
-                        dests.push(p.to_owned());
+                if let Some((name, p)) = arg.split_once('=') {
+                    if LONG.contains(&name) {
+                        push(p);
+                        i += 1;
+                        continue;
                     }
+                }
+                let mut consumed = false;
+                for &c in SHORT {
+                    if let Some((p, next)) =
+                        extract_clustered_short_opt_value(arg, c, argv.get(i + 1))
+                    {
+                        push(&p);
+                        i += if next { 2 } else { 1 };
+                        consumed = true;
+                        break;
+                    }
+                }
+                if !consumed {
                     i += 1;
-                    continue;
                 }
-                if let Some((p, consumed_next)) =
-                    extract_clustered_short_opt_value(arg, 'o', argv.get(i + 1))
-                {
-                    if p != "/dev/null" && p != "-" {
-                        dests.push(p);
-                    }
-                    i += if consumed_next { 2 } else { 1 };
-                    continue;
-                }
-                i += 1;
             }
         }
         "wget" => {

@@ -1239,10 +1239,12 @@ fn opencode_serve_bridge_replies_once_and_keeps_session_rules_local() {
     assert_eq!(connector.launch().program, tmp_bridge.to_string_lossy());
     assert_eq!(out.output, "ok");
     assert_eq!(out.native_thread_id.as_deref(), Some("ses_9"));
+    // A remembered shell grant covers only that exact command: `ls` was remembered, so `pwd`
+    // asks again (then the edit asks).
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        2,
-        "the second bash ask used the session rule"
+        3,
+        "a session grant for `ls` never covers `pwd`"
     );
     let asked = sink
         .events()
@@ -1679,7 +1681,11 @@ fn pi_session_grants_never_cover_free_text_dialogs() {
             ask("u2", "Delete the production database?")["confirmed"],
             false
         );
-        // Named tools: the second `bash` ask reuses the session grant.
+        // A named tool: the second `read` ask reuses the session grant.
+        assert_eq!(ask("r1", "Allow read?")["confirmed"], true);
+        assert_eq!(ask("r2", "Allow read?")["confirmed"], true);
+        // A shell tool is remembered only as an exact command; Pi's dialog carries none, so
+        // a `bash` grant covers that one request and the next one asks again.
         assert_eq!(ask("b1", "Allow bash?")["confirmed"], true);
         assert_eq!(ask("b2", "Allow bash?")["confirmed"], true);
         p.emit(json!({"type": "agent_end"}));
@@ -1702,7 +1708,7 @@ fn pi_session_grants_never_cover_free_text_dialogs() {
     harness(ExtraHarness::Pi, connector)
         .run_turn_streaming(&ctx, &req("m", "x"), &exec)
         .unwrap();
-    assert_eq!(*seen.lock().unwrap(), vec!["u1", "u2", "b1"]);
+    assert_eq!(*seen.lock().unwrap(), vec!["u1", "u2", "r1", "b1", "b2"]);
 }
 
 // ---------------------------------------------------------------------------------------------

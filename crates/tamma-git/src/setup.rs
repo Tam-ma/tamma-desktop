@@ -100,6 +100,45 @@ impl Workspace {
         });
     }
 
+    /// A worktree's own scratch folder: the agent's `TMPDIR` (and `TMP`/`TEMP` on Windows)
+    /// while it works there. It sits in Tamma's worktree data, outside the checkout so git
+    /// never sees it, is made private (0700) on first use, and is removed with the worktree.
+    pub fn scratch_dir(&self, worktree_id: &str) -> Result<PathBuf> {
+        if worktree_id.is_empty()
+            || !worktree_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(crate::GitError::InvalidId(worktree_id.to_owned()));
+        }
+        let parent = self.layout.root.join("scratch");
+        std::fs::create_dir_all(&parent)?;
+        let dir = parent.join(worktree_id);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => return Err(crate::GitError::UnsafePath(dir.display().to_string())),
+            Err(_) => {
+                #[cfg_attr(not(unix), allow(unused_mut))]
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                builder.create(&dir)?;
+            }
+        }
+        Ok(tamma_core::paths::canonicalize(&dir)?)
+    }
+
+    /// Removes a worktree's scratch folder, if it has one.
+    pub(crate) fn remove_scratch(&self, worktree_id: &str) {
+        let dir = self.layout.root.join("scratch").join(worktree_id);
+        if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir()) {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// The local setup log of a worktree.
     pub fn setup_log_path(&self, worktree_id: &str) -> PathBuf {
         self.layout

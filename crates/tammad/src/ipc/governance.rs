@@ -309,6 +309,21 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
     }
 }
 
+/// Methods open to any non-agent local peer, but never to an agent (or a descendant of one):
+/// what each would let an agent do. Filing a dial request; storing a seat sign-in (`tamma ai
+/// login --token-stdin`, `tamma unattended signin`); starting work or scheduling it directly
+/// (`tamma run`), which takes its commands from the caller instead of the Orchestrator's
+/// governed proposal that a person approves.
+pub(crate) fn request_only_action(method: &str) -> Option<&'static str> {
+    match method {
+        "governance.dial.request" => Some("request automation level changes"),
+        "brain.auth.set_session" => Some("store a Tamma AI sign-in"),
+        "workflow.start" => Some("start work directly"),
+        "schedule.create" => Some("schedule work"),
+        _ => None,
+    }
+}
+
 /// Whether a turn request names its own account, model, options or starting entry.
 fn names_turn_pick(raw: Option<&Value>) -> bool {
     ["model", "options", "start_at"]
@@ -354,16 +369,16 @@ pub(crate) async fn enforce_if_required(
     raw: Option<&Value>,
 ) -> Result<(), RpcError> {
     let action = required_action(method, raw);
-    // Open to any non-agent local peer, but never to an agent: filing a dial request, and
-    // storing a seat sign-in (`tamma ai login --token-stdin`, `tamma unattended signin`).
-    let is_request_only = matches!(method, "governance.dial.request" | "brain.auth.set_session");
-    if action.is_none() && !is_request_only {
+    let request_only = request_only_action(method);
+    if action.is_none() && request_only.is_none() {
         return Ok(());
     }
     let Some(pid) = peer.pid else {
         // Fail closed when peer PID cannot be determined (never silently skip ancestry checks,
         // especially on Windows Named Pipes if `GetNamedPipeClientProcessId` fails).
-        let desc = action.unwrap_or("request automation level changes");
+        let desc = action
+            .or(request_only)
+            .unwrap_or("request automation level changes");
         tracing::warn!(
             principal = %peer.principal.as_str(),
             method,
@@ -382,7 +397,9 @@ pub(crate) async fn enforce_if_required(
             .await
             .unwrap_or(true);
     if is_agent {
-        let desc = action.unwrap_or("request automation level changes");
+        let desc = action
+            .or(request_only)
+            .unwrap_or("request automation level changes");
         tracing::warn!(
             peer_pid = pid,
             method,
@@ -1532,6 +1549,54 @@ mod tests {
         );
         // Reading labels stays open.
         assert!(required_action("governance.environments.list", None).is_none());
+    }
+
+    #[tokio::test]
+    async fn agents_cannot_start_or_schedule_work_directly_but_a_person_can() {
+        let dir = tempfile::Builder::new().prefix("gw").tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+        let store = tamma_store::Store::open(&root, Default::default()).unwrap();
+        let state = ServerState::new(
+            store,
+            root,
+            tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::from_secs(5),
+        );
+        let me = std::process::id();
+        let peer = Peer {
+            principal: tamma_core::PrincipalId::local_user("test"),
+            pid: Some(me),
+            consent_surface: false,
+            user_session: UserSessionKind::None,
+        };
+        let start = json!({"definition_id": "adl.issue-to-pr", "test_command": ["sh", "-c", "x"]});
+        let schedule = json!({"definition_id": "adl.triage", "cron": "0 9 * * *"});
+        // A person's own client (`tamma run`, `tamma schedule`) needs no Desktop session.
+        for (method, raw) in [("workflow.start", &start), ("schedule.create", &schedule)] {
+            assert!(enforce_if_required(&state, &peer, method, Some(raw))
+                .await
+                .is_ok());
+        }
+        // An agent process, or any descendant of one, is refused, even holding a session.
+        let _guard = state.agent_pids.register(me);
+        for user_session in [UserSessionKind::None, UserSessionKind::DesktopCapability] {
+            let agent = Peer {
+                user_session,
+                ..peer.clone()
+            };
+            for (method, raw) in [("workflow.start", &start), ("schedule.create", &schedule)] {
+                let err = enforce_if_required(&state, &agent, method, Some(raw))
+                    .await
+                    .expect_err("an agent must not start or schedule work directly");
+                assert_eq!(
+                    err.data.as_ref().and_then(|d| d["code"].as_str()),
+                    Some(CODE_AGENT_FORBIDDEN)
+                );
+            }
+        }
+        // Reading runs stays open to agents.
+        assert!(request_only_action("workflow.status").is_none());
+        assert!(request_only_action("workflow.list").is_none());
     }
 
     #[tokio::test]
