@@ -1,490 +1,417 @@
-//! The sandbox policy for one run, and its checks.
+//! The policy model: what one confined command may read, write and reach.
 //!
-//! The policy is an allow-list. Only the run folder and its scratch folder are writable. The
-//! system folders and a fixed list of toolchain folders are readable. Everything else, home
-//! included, is not there. Because nothing below an allowed folder can be taken away again,
-//! [`Policy::resolve`] refuses any allowed folder that is, or contains, home, the state root
-//! or another app's folder.
+//! A [`Policy`] is built for one command from the run's folders ([`RunPaths`]) and what the
+//! command is for ([`Purpose`]). Every path in it is absolute and canonical. Backends turn it into
+//! OS rules and must keep this precedence, from weakest to strongest:
+//!
+//! 1. Everything is denied.
+//! 2. [`Policy::read_roots`] are readable (system folders, toolchains, the probe).
+//! 3. [`Policy::deny_read`] is unreadable, even inside a read root (secrets, other apps, Tamma's
+//!    state root).
+//! 4. The run folder and its scratch folder are readable and writable, even inside a denied
+//!    region (runs live under the state root).
+//! 5. [`Policy::write_files`] are writable (single files, such as a hook's message file).
+//! 6. [`Policy::deny_write`] is not writable, even inside the run folder (its `.git`).
+//! 7. Network: outbound only to loopback on [`Network::loopback_ports`] and the proxy port.
+//!
+//! A backend that cannot express a rule must refuse the policy
+//! ([`crate::Unavailable::PolicyNotExpressible`]), never drop the rule.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
-use crate::report::Code;
-
-/// Network access inside the sandbox.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Network {
-    /// No network at all. The only mode until the run-port proxy exists; then loopback to
-    /// the run's own ports will go through that proxy.
-    #[default]
-    None,
+/// What the command is for. It sets the environment defaults; the limits are the same for all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Purpose {
+    /// A shell command an agent asked for (provider CLI shell, `shell.run.sandboxed`).
+    AgentCommand,
+    /// A git hook Tamma's own git operation would run.
+    GitHook,
+    /// A workspace setup step.
+    SetupStep,
+    /// A dependency install (`npm ci`, `pip install`, `cargo fetch`). Reaches the network only
+    /// through the proxy, and only to the hosts it allows.
+    DependencyInstall,
 }
 
-/// System folders mounted or allowed read-only (when they exist).
-pub const SYSTEM_READ_DIRS: &[&str] = &[
-    "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt", "/nix",
-];
+impl Purpose {
+    /// Closed code for events and logs.
+    pub fn code(self) -> &'static str {
+        match self {
+            Purpose::AgentCommand => "agent_command",
+            Purpose::GitHook => "git_hook",
+            Purpose::SetupStep => "setup_step",
+            Purpose::DependencyInstall => "dependency_install",
+        }
+    }
+}
 
-/// Folders the run folder and scratch folder may not be in (they are system folders).
-pub const SYSTEM_NO_RUN_DIRS: &[&str] = &[
-    "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt", "/nix",
-    "/proc", "/sys", "/dev", "/boot", "/run", "/var/run",
-];
-
-/// Toolchain folders below home, readable only: nvm, fnm, asdf, mise, rustup and the parts
-/// of `~/.cargo` that are not credentials (`~/.cargo/credentials*` stays hidden).
-pub const HOME_TOOLCHAINS: &[&str] = &[
-    ".nvm",
-    ".fnm",
-    ".local/share/fnm",
-    ".asdf",
-    ".local/share/mise",
-    ".rustup",
-    ".cargo/bin",
-    ".cargo/registry",
-    ".cargo/git",
-    ".cargo/env",
-    ".cargo/config.toml",
-    ".cargo/config",
-];
-
-/// Other apps' folders and secret folders below home. None is ever readable. Every home
-/// entry whose name starts with `.claude` is denied too.
-pub const HOME_DENIED: &[&str] = &[
-    ".t3",
-    ".codex",
-    ".gemini",
-    ".ssh",
-    ".aws",
-    ".gnupg",
-    ".config/gh",
-    ".config/gcloud",
-    ".netrc",
-    ".docker",
-    ".kube",
-    ".password-store",
-    ".azure",
-    ".git-credentials",
-    ".cargo/credentials",
-    ".cargo/credentials.toml",
-];
-
-/// Folders the secret-file scan does not enter.
-const SCAN_SKIP_DIRS: &[&str] = &[".git", "node_modules", "target"];
-/// The most entries the secret-file scan visits before it gives up (fail closed).
-pub const SCAN_MAX_ENTRIES: usize = 200_000;
-/// The deepest folder level the secret-file scan visits.
-pub const SCAN_MAX_DEPTH: usize = 12;
-
-/// The policy for one run.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Policy {
-    /// The run folder (the worktree). Writable.
-    pub run_dir: PathBuf,
-    /// `Workspace::scratch_dir` (`<worktrees root>/scratch/<id>`, mode 0700). Writable;
-    /// `TMPDIR` points here.
-    pub scratch_dir: PathBuf,
-    /// The user's home folder. Hidden except the toolchain folders.
+/// The run's folders. All must exist; they are canonicalized when the policy is built.
+#[derive(Debug, Clone)]
+pub struct RunPaths {
+    /// The run folder (a managed worktree). Readable and writable.
+    pub run_root: PathBuf,
+    /// The run's scratch folder (`Workspace::scratch_dir`): `TMPDIR`. Readable and writable.
+    pub scratch: PathBuf,
+    /// The person's home folder.
     pub home: PathBuf,
-    /// Tamma's state root (`~/.tamma` or `TAMMA_HOME`). Hidden, except the run and scratch
-    /// folders when they live below it.
+    /// Tamma's state root (`~/.tamma` by default). Unreadable except the run and scratch folders.
     pub state_root: PathBuf,
-    /// Network mode.
-    pub network: Network,
 }
 
-/// A policy whose folders are canonical and checked.
+/// A rule that makes paths unreadable.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Resolved {
-    /// Canonical run folder.
-    pub run_dir: PathBuf,
-    /// Canonical scratch folder.
-    pub scratch_dir: PathBuf,
-    /// Canonical home folder.
-    pub home: PathBuf,
-    /// Existing system folders to allow read-only (as given, not canonical: `/bin` may be a
-    /// link to `/usr/bin`).
-    pub system_read: Vec<PathBuf>,
-    /// Existing toolchain paths below home to allow read-only (canonical).
-    pub toolchains: Vec<PathBuf>,
-    /// Secret files and folders found in the run folder (canonical, below `run_dir`).
-    pub secrets_in_run: Vec<PathBuf>,
-    /// Network mode.
-    pub network: Network,
+pub enum Deny {
+    /// This path and everything under it.
+    Path(PathBuf),
+    /// Every path whose text starts with this one (`~/.claude` covers `~/.claude.json` and
+    /// `~/.claude-work/`).
+    Prefix(PathBuf),
+    /// Every file or folder whose name starts with this text (`.env` covers `.env.local`),
+    /// anywhere outside the run and scratch folders.
+    Name(String),
+}
+
+/// The proxy a confined command may use for the network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Proxy {
+    /// Loopback port Tamma's proxy listens on.
+    pub port: u16,
+    /// Host names the proxy lets through. The OS rules only allow the proxy port; the proxy
+    /// enforces the hosts.
+    pub hosts: Vec<String>,
+}
+
+/// Network limits. With no ports and no proxy the command has no network at all.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Network {
+    /// Loopback ports the run owns (`run_ports::listening`) the command may connect to.
+    pub loopback_ports: Vec<u16>,
+    /// The proxy, if the command may use one.
+    pub proxy: Option<Proxy>,
+}
+
+impl Network {
+    /// Every loopback port the command may connect to (run ports, then the proxy).
+    pub fn allowed_ports(&self) -> Vec<u16> {
+        let mut ports = self.loopback_ports.clone();
+        if let Some(p) = &self.proxy {
+            ports.push(p.port);
+        }
+        ports.sort_unstable();
+        ports.dedup();
+        ports
+    }
+}
+
+/// Package registries a dependency install may reach through the proxy by default.
+pub const REGISTRY_HOSTS: &[&str] = &[
+    "registry.npmjs.org",
+    "registry.yarnpkg.com",
+    "pypi.org",
+    "files.pythonhosted.org",
+    "index.crates.io",
+    "static.crates.io",
+    "crates.io",
+    "proxy.golang.org",
+    "sum.golang.org",
+    "rubygems.org",
+    "repo.maven.apache.org",
+];
+
+/// Why a policy could not be built. Closed codes only: no paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum PolicyError {
+    #[error("policy.path_missing")]
+    PathMissing,
+    #[error("policy.path_not_absolute")]
+    NotAbsolute,
+    /// The run or scratch folder is `/`, the home folder, the state root, or holds one of them.
+    #[error("policy.root_too_broad")]
+    RootTooBroad,
+    /// The run or scratch folder is inside a denied region other than the state root.
+    #[error("policy.root_in_denied")]
+    RootInDenied,
+    /// An extra read root is `/`, the home folder or holds it, or holds the state root.
+    #[error("policy.read_root_too_broad")]
+    ReadRootTooBroad,
+    /// A writable file is a folder, or in a denied region.
+    #[error("policy.write_file_rejected")]
+    WriteFileRejected,
+}
+
+impl PolicyError {
+    pub fn code(self) -> &'static str {
+        match self {
+            PolicyError::PathMissing => "policy.path_missing",
+            PolicyError::NotAbsolute => "policy.path_not_absolute",
+            PolicyError::RootTooBroad => "policy.root_too_broad",
+            PolicyError::RootInDenied => "policy.root_in_denied",
+            PolicyError::ReadRootTooBroad => "policy.read_root_too_broad",
+            PolicyError::WriteFileRejected => "policy.write_file_rejected",
+        }
+    }
+}
+
+/// The limits for one confined command. Built with [`Policy::builder`].
+#[derive(Debug, Clone)]
+pub struct Policy {
+    purpose: Purpose,
+    run_root: PathBuf,
+    scratch: PathBuf,
+    home: PathBuf,
+    state_root: PathBuf,
+    read_roots: Vec<PathBuf>,
+    deny_read: Vec<Deny>,
+    write_files: Vec<PathBuf>,
+    deny_write: Vec<PathBuf>,
+    network: Network,
+    env: Vec<(String, String)>,
 }
 
 impl Policy {
-    /// A no-network policy.
-    pub fn new(
-        run_dir: impl Into<PathBuf>,
-        scratch_dir: impl Into<PathBuf>,
-        home: impl Into<PathBuf>,
-        state_root: impl Into<PathBuf>,
-    ) -> Self {
-        Self {
-            run_dir: run_dir.into(),
-            scratch_dir: scratch_dir.into(),
-            home: home.into(),
-            state_root: state_root.into(),
-            network: Network::None,
+    pub fn builder(purpose: Purpose, paths: RunPaths) -> PolicyBuilder {
+        PolicyBuilder {
+            purpose,
+            paths,
+            read_roots: Vec::new(),
+            write_files: Vec::new(),
+            network: Network::default(),
+            toolchains: true,
         }
     }
 
-    /// Canonicalizes and checks the policy. Fails closed with a closed code.
-    pub fn resolve(&self) -> Result<Resolved, Code> {
-        for p in [
-            &self.run_dir,
-            &self.scratch_dir,
-            &self.home,
-            &self.state_root,
-        ] {
-            if !p.is_absolute() {
-                return Err(Code::PolicyPathInvalid);
+    pub fn purpose(&self) -> Purpose {
+        self.purpose
+    }
+    /// The run folder: readable and writable.
+    pub fn run_root(&self) -> &Path {
+        &self.run_root
+    }
+    /// The scratch folder (`TMPDIR`): readable and writable.
+    pub fn scratch(&self) -> &Path {
+        &self.scratch
+    }
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+    /// Tamma's state root: denied, except the run and scratch folders inside it.
+    pub fn state_root(&self) -> &Path {
+        &self.state_root
+    }
+    /// Readable folders (system, toolchains, extras). Existing paths only.
+    pub fn read_roots(&self) -> &[PathBuf] {
+        &self.read_roots
+    }
+    /// Unreadable paths; beat [`Self::read_roots`], lose to the run and scratch folders.
+    pub fn deny_read(&self) -> &[Deny] {
+        &self.deny_read
+    }
+    /// Single writable files outside the run folder.
+    pub fn write_files(&self) -> &[PathBuf] {
+        &self.write_files
+    }
+    /// Paths inside the run folder that stay unwritable (its `.git`).
+    pub fn deny_write(&self) -> &[PathBuf] {
+        &self.deny_write
+    }
+    pub fn network(&self) -> &Network {
+        &self.network
+    }
+    /// Variables the sandbox sets on the command, last, over the caller's.
+    pub fn env(&self) -> &[(String, String)] {
+        &self.env
+    }
+
+    /// Whether `path` is in a region the run may write (run or scratch folder, outside
+    /// [`Self::deny_write`], or one of [`Self::write_files`]).
+    pub fn may_write(&self, path: &Path) -> bool {
+        if self.write_files.iter().any(|f| f == path) {
+            return true;
+        }
+        (path.starts_with(&self.run_root) || path.starts_with(&self.scratch))
+            && !self.deny_write.iter().any(|d| path.starts_with(d))
+    }
+}
+
+/// Builds a [`Policy`]. Defaults: no network, the platform's system read roots and the
+/// toolchain folders under home that exist.
+#[derive(Debug)]
+pub struct PolicyBuilder {
+    purpose: Purpose,
+    paths: RunPaths,
+    read_roots: Vec<PathBuf>,
+    write_files: Vec<PathBuf>,
+    network: Network,
+    toolchains: bool,
+}
+
+impl PolicyBuilder {
+    /// Loopback ports the run owns. Snapshot at spawn time.
+    pub fn loopback_ports(mut self, ports: Vec<u16>) -> Self {
+        self.network.loopback_ports = ports;
+        self
+    }
+
+    /// Network through Tamma's proxy on `port`, to `hosts` only.
+    pub fn proxy(mut self, port: u16, hosts: Vec<String>) -> Self {
+        self.network.proxy = Some(Proxy { port, hosts });
+        self
+    }
+
+    /// An extra read-only folder (a toolchain in an unusual place, the repository's shared git
+    /// folder). Must exist.
+    pub fn read_only(mut self, path: impl Into<PathBuf>) -> Self {
+        self.read_roots.push(path.into());
+        self
+    }
+
+    /// A single extra writable file (a hook's message file). Must exist and not be a folder.
+    pub fn write_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.write_files.push(path.into());
+        self
+    }
+
+    /// Leave out the default toolchain folders under home (tests, or a caller that lists its
+    /// own with [`Self::read_only`]).
+    pub fn without_home_toolchains(mut self) -> Self {
+        self.toolchains = false;
+        self
+    }
+
+    pub fn build(self) -> Result<Policy, PolicyError> {
+        let run_root = canonical(&self.paths.run_root)?;
+        let scratch = canonical(&self.paths.scratch)?;
+        let home = canonical(&self.paths.home)?;
+        let state_root = canonical(&self.paths.state_root)?;
+
+        let deny_read = crate::defaults::deny_read(&home, &state_root);
+        for root in [&run_root, &scratch] {
+            if root.parent().is_none() || home.starts_with(root) || state_root.starts_with(root) {
+                return Err(PolicyError::RootTooBroad);
+            }
+            // Under the state root is expected (managed worktrees, scratch). Under any other
+            // denied region is not.
+            let denied_elsewhere = deny_read.iter().any(|d| match d {
+                Deny::Path(p) => p != &state_root && root.starts_with(p),
+                Deny::Prefix(p) => path_has_text_prefix(root, p),
+                Deny::Name(_) => false,
+            });
+            if denied_elsewhere {
+                return Err(PolicyError::RootInDenied);
             }
         }
-        let run_dir = canonical_dir(&self.run_dir)?;
-        let scratch_dir = canonical_dir(&self.scratch_dir)?;
-        let home = canonical_lenient(&self.home);
-        let state_root = canonical_lenient(&self.state_root);
-        check_private(&scratch_dir)?;
 
-        let mut denied: Vec<PathBuf> = vec![home.clone(), state_root.clone()];
-        denied.extend(home_denied(&home));
+        let mut read_roots = crate::defaults::system_read_roots();
+        if self.toolchains {
+            read_roots.extend(crate::defaults::home_toolchains(&home));
+        }
+        for extra in &self.read_roots {
+            let extra = canonical(extra)?;
+            if extra.parent().is_none()
+                || home.starts_with(&extra)
+                || state_root.starts_with(&extra)
+            {
+                return Err(PolicyError::ReadRootTooBroad);
+            }
+            read_roots.push(extra);
+        }
+        read_roots.sort();
+        read_roots.dedup();
 
-        for allowed in [&run_dir, &scratch_dir] {
-            if allowed == Path::new("/") {
-                return Err(Code::PolicyExposesDenied);
+        let mut write_files = Vec::new();
+        for f in &self.write_files {
+            let f = canonical(f)?;
+            let denied = f.is_dir()
+                || f.starts_with(&state_root)
+                || deny_read.iter().any(|d| match d {
+                    Deny::Path(p) => f.starts_with(p),
+                    Deny::Prefix(p) => path_has_text_prefix(&f, p),
+                    Deny::Name(n) => f
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| s.starts_with(n.as_str())),
+                });
+            if denied {
+                return Err(PolicyError::WriteFileRejected);
             }
-            // The run folder may live below the state root (worktrees do), but it may not
-            // contain it, nor contain or sit inside any other denied path.
-            for d in &denied {
-                if d.starts_with(allowed) {
-                    return Err(Code::PolicyExposesDenied);
-                }
-                if d != &home && d != &state_root && allowed.starts_with(d) {
-                    return Err(Code::PolicyExposesDenied);
-                }
-            }
-            for sys in SYSTEM_NO_RUN_DIRS {
-                let sys = Path::new(sys);
-                if allowed.starts_with(sys) || sys.starts_with(allowed) {
-                    return Err(Code::PolicyExposesDenied);
-                }
-                if let Ok(real) = std::fs::canonicalize(sys) {
-                    if allowed.starts_with(&real) || real.starts_with(allowed) {
-                        return Err(Code::PolicyExposesDenied);
-                    }
-                }
-            }
+            write_files.push(f);
         }
 
-        let system_read = SYSTEM_READ_DIRS
-            .iter()
-            .map(PathBuf::from)
-            .filter(|p| p.exists())
-            .collect();
-
-        let mut toolchains = Vec::new();
-        for rel in HOME_TOOLCHAINS {
-            let p = home.join(rel);
-            let Ok(real) = std::fs::canonicalize(&p) else {
-                continue;
-            };
-            // A toolchain link that points at a denied folder, or at a folder holding one,
-            // is skipped rather than allowed.
-            let exposes = denied
-                .iter()
-                .any(|d| d.starts_with(&real) || (d != &home && real.starts_with(d)));
-            if !exposes && real != Path::new("/") {
-                toolchains.push(real);
-            }
-        }
-
-        let secrets_in_run = scan_secrets(&run_dir)?;
-
-        Ok(Resolved {
-            run_dir,
-            scratch_dir,
+        let deny_write = vec![run_root.join(".git")];
+        let env = default_env(&scratch, &self.network);
+        Ok(Policy {
+            purpose: self.purpose,
+            run_root,
+            scratch,
             home,
-            system_read,
-            toolchains,
-            secrets_in_run,
+            state_root,
+            read_roots,
+            deny_read,
+            write_files,
+            deny_write,
             network: self.network,
+            env,
         })
     }
 }
 
-impl Resolved {
-    /// `true` when `cwd` is the run folder, the scratch folder or below them.
-    pub fn cwd_allowed(&self, cwd: &Path) -> bool {
-        let cwd = canonical_lenient(cwd);
-        cwd.starts_with(&self.run_dir) || cwd.starts_with(&self.scratch_dir)
+fn canonical(p: &Path) -> Result<PathBuf, PolicyError> {
+    if !p.is_absolute() {
+        return Err(PolicyError::NotAbsolute);
     }
+    std::fs::canonicalize(p).map_err(|_| PolicyError::PathMissing)
 }
 
-/// The denied paths below `home` (canonical when they exist), `.claude*` entries included.
-pub fn home_denied(home: &Path) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = HOME_DENIED
-        .iter()
-        .map(|rel| canonical_lenient(&home.join(rel)))
-        .collect();
-    // Names only: listing home does not open anything inside those folders.
-    if let Ok(entries) = std::fs::read_dir(home) {
-        for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().starts_with(".claude") {
-                out.push(canonical_lenient(&entry.path()));
-            }
-        }
-    }
-    out
+/// Whether `path`'s text starts with `prefix`'s text (not only at a component boundary).
+pub(crate) fn path_has_text_prefix(path: &Path, prefix: &Path) -> bool {
+    path.as_os_str()
+        .as_encoded_bytes()
+        .starts_with(prefix.as_os_str().as_encoded_bytes())
 }
 
-fn canonical_dir(p: &Path) -> Result<PathBuf, Code> {
-    let real = std::fs::canonicalize(p).map_err(|_| Code::PolicyPathInvalid)?;
-    if !real.is_dir() {
-        return Err(Code::PolicyPathInvalid);
-    }
-    Ok(real)
-}
-
-/// Canonicalizes the longest existing prefix of `p` and appends the rest, so a path that
-/// does not exist yet still compares correctly.
-pub fn canonical_lenient(p: &Path) -> PathBuf {
-    if let Ok(real) = std::fs::canonicalize(p) {
-        return real;
-    }
-    let mut rest = Vec::new();
-    let mut cur = p.to_path_buf();
-    loop {
-        if let Ok(real) = std::fs::canonicalize(&cur) {
-            let mut out = real;
-            for c in rest.iter().rev() {
-                out.push(c);
-            }
-            return normalize(&out);
-        }
-        match (cur.file_name().map(|n| n.to_os_string()), cur.parent()) {
-            (Some(name), Some(parent)) => {
-                rest.push(name);
-                cur = parent.to_path_buf();
-            }
-            _ => return normalize(p),
-        }
-    }
-}
-
-fn normalize(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-#[cfg(unix)]
-fn check_private(dir: &Path) -> Result<(), Code> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(dir).map_err(|_| Code::PolicyPathInvalid)?;
-    // The owner must be this user (known on Linux; elsewhere only the mode is checked).
-    let mode_ok = meta.mode() & 0o077 == 0;
-    let owner_ok = current_uid().is_none_or(|uid| meta.uid() == uid);
-    if mode_ok && owner_ok {
-        Ok(())
-    } else {
-        Err(Code::PolicyScratchNotPrivate)
-    }
-}
-
-#[cfg(not(unix))]
-fn check_private(_dir: &Path) -> Result<(), Code> {
-    Ok(())
-}
-
-/// The real uid, read from `/proc/self/status` (Linux). `None` elsewhere.
-#[cfg(unix)]
-fn current_uid() -> Option<u32> {
-    let text = std::fs::read_to_string("/proc/self/status").ok()?;
-    text.lines()
-        .find_map(|l| l.strip_prefix("Uid:"))
-        .and_then(|v| v.split_whitespace().next())
-        .and_then(|v| v.parse().ok())
-}
-
-/// Secret files and folders in `run_dir`, found by name with `tamma-sensitive-paths`.
-/// Skips `.git`, `node_modules` and `target`, and never follows links. Fails closed when
-/// the folder is too big to scan.
-pub fn scan_secrets(run_dir: &Path) -> Result<Vec<PathBuf>, Code> {
-    let mut out = Vec::new();
-    let mut stack = vec![(run_dir.to_path_buf(), 0usize)];
-    let mut seen = 0usize;
-    while let Some((dir, depth)) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            seen += 1;
-            if seen > SCAN_MAX_ENTRIES {
-                return Err(Code::SecretScanTooLarge);
-            }
-            let path = entry.path();
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let rel = path.strip_prefix(run_dir).unwrap_or(&path);
-            if kind.is_dir() {
-                if tamma_sensitive_paths::SECRET_DIRS.contains(&name.as_ref()) {
-                    out.push(path);
-                    continue;
-                }
-                if SCAN_SKIP_DIRS.contains(&name.as_ref()) {
-                    continue;
-                }
-                if depth + 1 >= SCAN_MAX_DEPTH {
-                    return Err(Code::SecretScanTooLarge);
-                }
-                stack.push((path, depth + 1));
-            } else if tamma_sensitive_paths::is_secret_path(rel) {
-                out.push(path);
-            }
-        }
-    }
-    out.sort();
-    Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct Fixture {
-        _dir: tempfile::TempDir,
-        root: PathBuf,
-    }
-
-    fn fixture() -> Fixture {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = std::fs::canonicalize(dir.path()).expect("canon");
-        for d in [
-            "home/.ssh",
-            "home/.tamma/worktrees/r1",
-            "home/.claude-x",
-            "run",
+/// The environment every confined command gets, set over the caller's.
+fn default_env(scratch: &Path, network: &Network) -> Vec<(String, String)> {
+    let s = |p: PathBuf| p.to_string_lossy().into_owned();
+    let tmp = s(scratch.to_path_buf());
+    let mut env = vec![
+        ("TMPDIR".to_owned(), tmp.clone()),
+        ("TMP".to_owned(), tmp.clone()),
+        ("TEMP".to_owned(), tmp),
+        // Tools that cache under home write to the run's scratch folder instead (home is not
+        // writable). npm writes logs to its cache even for `npm run`.
+        ("XDG_CACHE_HOME".to_owned(), s(scratch.join("cache"))),
+        ("npm_config_cache".to_owned(), s(scratch.join("npm-cache"))),
+        ("PIP_CACHE_DIR".to_owned(), s(scratch.join("pip-cache"))),
+        (
+            "YARN_CACHE_FOLDER".to_owned(),
+            s(scratch.join("yarn-cache")),
+        ),
+        // The person's git config is unreadable (it can hold credential helpers and tokens);
+        // without this git stops at the first read error.
+        (
+            "GIT_CONFIG_GLOBAL".to_owned(),
+            crate::defaults::NULL_DEVICE.to_owned(),
+        ),
+        ("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned()),
+    ];
+    if let Some(proxy) = &network.proxy {
+        let url = format!("http://127.0.0.1:{}", proxy.port);
+        for k in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "npm_config_proxy",
+            "npm_config_https_proxy",
         ] {
-            std::fs::create_dir_all(root.join(d)).expect("mkdir");
+            env.push((k.to_owned(), url.clone()));
         }
-        let scratch = root.join("home/.tamma/worktrees/scratch/r1");
-        std::fs::create_dir_all(&scratch).expect("mkdir");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700))
-                .expect("chmod");
-        }
-        Fixture { _dir: dir, root }
+        env.push(("NO_PROXY".to_owned(), String::new()));
+        env.push(("no_proxy".to_owned(), String::new()));
     }
-
-    fn policy(f: &Fixture, run: &str) -> Policy {
-        Policy::new(
-            f.root.join(run),
-            f.root.join("home/.tamma/worktrees/scratch/r1"),
-            f.root.join("home"),
-            f.root.join("home/.tamma"),
-        )
-    }
-
-    #[test]
-    fn worktree_below_the_state_root_is_fine() {
-        let f = fixture();
-        let r = policy(&f, "home/.tamma/worktrees/r1")
-            .resolve()
-            .expect("ok");
-        assert!(r.run_dir.ends_with("worktrees/r1"));
-        assert!(r.cwd_allowed(&r.run_dir.join("src")));
-        assert!(!r.cwd_allowed(&f.root.join("home")));
-        assert!(!r.cwd_allowed(&r.run_dir.join("..")));
-    }
-
-    #[test]
-    fn folders_that_expose_denied_paths_are_refused() {
-        let f = fixture();
-        for run in ["home", "home/.tamma", "home/.ssh", "home/.claude-x", ""] {
-            assert_eq!(
-                policy(&f, run).resolve(),
-                Err(Code::PolicyExposesDenied),
-                "{run}"
-            );
-        }
-        assert_eq!(
-            policy(&f, "missing").resolve(),
-            Err(Code::PolicyPathInvalid)
-        );
-        let mut p = policy(&f, "run");
-        p.run_dir = PathBuf::from("relative");
-        assert_eq!(p.resolve(), Err(Code::PolicyPathInvalid));
-        let mut p = policy(&f, "run");
-        p.run_dir = PathBuf::from("/usr");
-        assert_eq!(p.resolve(), Err(Code::PolicyExposesDenied));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn scratch_must_be_private() {
-        use std::os::unix::fs::PermissionsExt;
-        let f = fixture();
-        let scratch = f.root.join("home/.tamma/worktrees/scratch/r1");
-        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        assert_eq!(
-            policy(&f, "run").resolve(),
-            Err(Code::PolicyScratchNotPrivate)
-        );
-    }
-
-    #[test]
-    fn secret_scan_finds_env_and_key_files_but_skips_git() {
-        let f = fixture();
-        let run = f.root.join("run");
-        for d in ["sub", ".git", "node_modules/x", ".ssh"] {
-            std::fs::create_dir_all(run.join(d)).expect("mkdir");
-        }
-        for file in [
-            ".env",
-            "sub/server.pem",
-            ".git/.env",
-            "node_modules/x/.env",
-            "a.rs",
-        ] {
-            std::fs::write(run.join(file), "x").expect("write");
-        }
-        let found = scan_secrets(&std::fs::canonicalize(&run).expect("canon")).expect("scan");
-        let names: Vec<_> = found
-            .iter()
-            .map(|p| {
-                p.strip_prefix(f.root.join("run"))
-                    .expect("below")
-                    .to_path_buf()
-            })
-            .collect();
-        assert_eq!(
-            names,
-            vec![
-                PathBuf::from(".env"),
-                PathBuf::from(".ssh"),
-                PathBuf::from("sub/server.pem")
-            ]
-        );
-    }
-
-    #[test]
-    fn lenient_canonical_handles_missing_tails() {
-        let f = fixture();
-        let p = canonical_lenient(&f.root.join("home/nope/../also/x"));
-        assert_eq!(p, f.root.join("home/also/x"));
-    }
+    env
 }

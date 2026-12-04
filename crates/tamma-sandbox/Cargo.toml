@@ -1,6 +1,6 @@
 [package]
 name = "tamma-sandbox"
-description = "OS sandbox for agent shell commands: the policy, the per-platform backends and the checks that the sandbox really applied."
+description = "OS sandbox for commands Tamma runs: the policy model, per-OS backends and the per-spawn confinement check."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,26 +9,27 @@ repository.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "tamma-sandbox-exec"
-path = "src/bin/tamma-sandbox-exec.rs"
+# The confinement probe. Production builds run the same code from inside `tammad`
+# (`tammad tamma-sandbox-probe ...`); this binary is what the tests use.
+name = "tamma-sandbox-probe"
+path = "src/bin/tamma-sandbox-probe.rs"
 
 [dependencies]
-getrandom = { workspace = true }
-hex = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-tamma-sensitive-paths = { workspace = true }
+getrandom.workspace = true
+hex.workspace = true
+thiserror.workspace = true
 
+# Linux backend (bwrap + Landlock + seccomp). The probe applies Landlock and seccomp to itself.
 [target.'cfg(target_os = "linux")'.dependencies]
-command-fds = "0.3"
 landlock = "0.4"
 libc = "0.2"
-nix = { version = "0.29", default-features = false, features = ["fs", "ptrace", "process", "signal", "user"] }
+nix = { version = "0.29", default-features = false, features = ["ptrace"] }
 seccompiler = "0.5"
-tempfile = { workspace = true }
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
-tempfile = { workspace = true }
+tempfile.workspace = true
 
 [lints]
 workspace = true

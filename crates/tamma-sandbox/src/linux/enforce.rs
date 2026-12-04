@@ -1,5 +1,5 @@
-//! Landlock and seccomp, applied by the trampoline to itself just before it runs the command.
-//! Both survive `execve` and are inherited by every child.
+//! Landlock and seccomp, applied by the probe to itself before its checks and before it
+//! becomes the command. Both survive `execve` and are inherited by every child.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -13,7 +13,29 @@ use seccompiler::{
     SeccompFilter, SeccompRule, TargetArch,
 };
 
-use crate::report::{Code, LandlockState, Level};
+use super::Level;
+
+/// Why enforcement failed. Closed codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnforceError {
+    /// This CPU has no seccomp filter here.
+    Arch,
+    /// Landlock is missing or too old for the level.
+    Landlock,
+    /// The kernel refused a seccomp filter.
+    Seccomp,
+}
+
+/// Landlock's enforcement as the probe saw it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LandlockState {
+    /// Every requested right is enforced.
+    Full,
+    /// Some rights are enforced.
+    Partial,
+    /// Not enforced.
+    None,
+}
 
 /// The Landlock ABI whose file-system rights the backend handles. ABI 3 adds truncate, so
 /// a read-only file can't be emptied.
@@ -49,7 +71,7 @@ fn abi_number(status: &LandlockStatus) -> u8 {
 /// Applies Landlock. At [`Level::Reduced`] the ABI-3 file-system rights are a hard
 /// requirement and TCP bind/connect are handled too (no rule allows any port). At
 /// [`Level::Full`] everything is best effort: the mount namespace is the main wall.
-pub fn apply_landlock(level: Level, rules: &Rules) -> Result<LandlockOutcome, Code> {
+pub fn apply_landlock(level: Level, rules: &Rules) -> Result<LandlockOutcome, EnforceError> {
     let hard = level == Level::Reduced;
     let compat = if hard {
         CompatLevel::HardRequirement
@@ -96,7 +118,7 @@ pub fn apply_landlock(level: Level, rules: &Rules) -> Result<LandlockOutcome, Co
         }
         created.restrict_self()
     };
-    let status = build().map_err(|_| Code::LandlockUnsupported)?;
+    let status = build().map_err(|_| EnforceError::Landlock)?;
     let state = match status.ruleset {
         RulesetStatus::FullyEnforced => LandlockState::Full,
         RulesetStatus::PartiallyEnforced => LandlockState::Partial,
@@ -104,16 +126,16 @@ pub fn apply_landlock(level: Level, rules: &Rules) -> Result<LandlockOutcome, Co
     };
     let abi = abi_number(&status.landlock);
     if hard && (state == LandlockState::None || abi < 3) {
-        return Err(Code::LandlockUnsupported);
+        return Err(EnforceError::Landlock);
     }
     Ok(LandlockOutcome { state, abi })
 }
 
-fn target_arch() -> Result<TargetArch, Code> {
+fn target_arch() -> Result<TargetArch, EnforceError> {
     match std::env::consts::ARCH {
         "x86_64" => Ok(TargetArch::x86_64),
         "aarch64" => Ok(TargetArch::aarch64),
-        _ => Err(Code::UnsupportedPlatform),
+        _ => Err(EnforceError::Arch),
     }
 }
 
@@ -188,12 +210,12 @@ fn cond(
     len: SeccompCmpArgLen,
     op: SeccompCmpOp,
     value: u64,
-) -> Result<SeccompCondition, Code> {
-    SeccompCondition::new(arg, len, op, value).map_err(|_| Code::SeccompUnsupported)
+) -> Result<SeccompCondition, EnforceError> {
+    SeccompCondition::new(arg, len, op, value).map_err(|_| EnforceError::Seccomp)
 }
 
-fn rule(conds: Vec<SeccompCondition>) -> Result<SeccompRule, Code> {
-    SeccompRule::new(conds).map_err(|_| Code::SeccompUnsupported)
+fn rule(conds: Vec<SeccompCondition>) -> Result<SeccompRule, EnforceError> {
+    SeccompRule::new(conds).map_err(|_| EnforceError::Seccomp)
 }
 
 /// `TIOCSTI` and `TIOCLINUX` (the same on every Linux CPU; libc types them per target).
@@ -201,7 +223,7 @@ const TIOCSTI: u64 = 0x5412;
 const TIOCLINUX: u64 = 0x541C;
 
 /// The main deny filter for `level`.
-pub fn deny_filter(level: Level) -> Result<BpfProgram, Code> {
+pub fn deny_filter(level: Level) -> Result<BpfProgram, EnforceError> {
     let arch = target_arch()?;
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
     for nr in denied_syscalls() {
@@ -296,13 +318,13 @@ pub fn deny_filter(level: Level) -> Result<BpfProgram, Code> {
         SeccompAction::Errno(libc::EPERM as u32),
         arch,
     )
-    .map_err(|_| Code::SeccompUnsupported)?;
-    BpfProgram::try_from(filter).map_err(|_| Code::SeccompUnsupported)
+    .map_err(|_| EnforceError::Seccomp)?;
+    BpfProgram::try_from(filter).map_err(|_| EnforceError::Seccomp)
 }
 
 /// `clone3` fails with `ENOSYS`, so libc falls back to `clone`, whose flags the deny filter
 /// can see (`clone3` passes them in memory, out of seccomp's reach).
-pub fn clone3_filter() -> Result<BpfProgram, Code> {
+pub fn clone3_filter() -> Result<BpfProgram, EnforceError> {
     let arch = target_arch()?;
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
     rules.insert(libc::SYS_clone3, Vec::new());
@@ -312,8 +334,8 @@ pub fn clone3_filter() -> Result<BpfProgram, Code> {
         SeccompAction::Errno(libc::ENOSYS as u32),
         arch,
     )
-    .map_err(|_| Code::SeccompUnsupported)?;
-    BpfProgram::try_from(filter).map_err(|_| Code::SeccompUnsupported)
+    .map_err(|_| EnforceError::Seccomp)?;
+    BpfProgram::try_from(filter).map_err(|_| EnforceError::Seccomp)
 }
 
 /// x86-64 only: refuse the x32 syscall table (numbers with bit 30 set). The deny filter
@@ -341,13 +363,23 @@ pub fn x32_filter() -> BpfProgram {
 }
 
 /// Installs every seccomp filter for `level` (this also sets `NoNewPrivs`).
-pub fn apply_seccomp(level: Level) -> Result<(), Code> {
+pub fn apply_seccomp(level: Level) -> Result<(), EnforceError> {
     let mut programs = vec![deny_filter(level)?, clone3_filter()?];
     if cfg!(target_arch = "x86_64") {
         programs.push(x32_filter());
     }
     for p in &programs {
-        seccompiler::apply_filter(p).map_err(|_| Code::SeccompUnsupported)?;
+        seccompiler::apply_filter(p).map_err(|_| EnforceError::Seccomp)?;
     }
     Ok(())
+}
+
+/// `true` when the kernel has Landlock with at least the ABI the reduced level needs.
+/// Creates (and drops) a ruleset; restricts nothing.
+pub fn landlock_supported() -> bool {
+    Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .handle_access(AccessFs::from_all(FS_ABI))
+        .and_then(|r| r.create())
+        .is_ok()
 }
