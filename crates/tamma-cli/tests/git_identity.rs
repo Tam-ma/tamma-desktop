@@ -33,14 +33,19 @@ async fn identity_is_checked_before_chat_workflow_and_cli_spend() {
     std::fs::create_dir(&repo).unwrap();
     std::fs::write(&global, "").unwrap();
     let git = |args: &[&str]| {
-        assert!(Command::new("git")
+        let out = Command::new("git")
             .current_dir(&repo)
             .args(args)
             .env("GIT_CONFIG_GLOBAL", &global)
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .status()
-            .unwrap()
-            .success());
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} in {}: {}",
+            repo.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
     };
     git(&["init", "-qb", "main"]);
     std::fs::write(

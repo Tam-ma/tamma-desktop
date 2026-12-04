@@ -710,7 +710,7 @@ fn project_create_makes_a_plain_empty_folder_next_to_the_others_and_registers_it
         .lock()
         .unwrap()
         .iter()
-        .any(|p| p.workspace_root == std::fs::canonicalize(&folder).unwrap()));
+        .any(|p| p.workspace_root == tamma_core::paths::canonicalize(&folder).unwrap()));
     let listed = turn(&f, "web", "project_list", json!({}));
     assert!(
         listed["result"]["projects"]
