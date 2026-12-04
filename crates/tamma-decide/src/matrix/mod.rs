@@ -24,12 +24,14 @@ use crate::decision::{ActionCategory, ActionTrait, ALWAYS_HUMAN, DIAL_MAX, DIAL_
 use crate::state::ToolKind;
 
 pub use command_map::{
-    awk_program_is_safe, build_command_shape, is_safe_shape_option_name, redact_option_for_shape,
-    ArgKind, CommandFormSpec, CommandMap, CommandMapError, CommandMapSpec, CommandShape,
-    DoubleDashPolicy, DroppedForm, FormExamples, FormGuard, MapRejectionReason, OptionArity,
-    OptionDefSpec, PositionalRepeat, PositionalSlotSpec, PositionalsSpec, VerifiedCommandMap,
-    BUILTIN_COMMAND_MAP_TOML, COMMAND_MAP_DOMAIN, COMMAND_MAP_KIND, COMMAND_MAP_SCHEMA_VERSION,
-    MAX_COMMAND_MAP_BYTES, MAX_COMMAND_MAP_FORMS, PROD_COMMAND_MAP_KEYS,
+    awk_program_is_safe, awk_var_assign_name_ok, build_command_shape, is_awk_operand_assignment,
+    is_non_neg_decimal, is_non_neg_int, is_safe_awk_user_var, is_safe_shape_option_name,
+    is_unanchored_awk_glob, redact_option_for_shape, ArgKind, CommandFormSpec, CommandMap,
+    CommandMapError, CommandMapSpec, CommandShape, DoubleDashPolicy, DroppedForm, FormExamples,
+    FormGuard, MapRejectionReason, OptionArity, OptionDefSpec, PositionalRepeat,
+    PositionalSlotSpec, PositionalsSpec, VerifiedCommandMap, BUILTIN_COMMAND_MAP_TOML,
+    COMMAND_MAP_DOMAIN, COMMAND_MAP_KIND, COMMAND_MAP_SCHEMA_VERSION, MAX_COMMAND_MAP_BYTES,
+    MAX_COMMAND_MAP_FORMS, PROD_COMMAND_MAP_KEYS,
 };
 pub use env_facts::{
     environment_facts_note, evaluate_env_facts, evaluate_env_facts_with_decision, EnvFactEntry,
@@ -42,6 +44,7 @@ pub use matcher::{
     shell_plain_list, shell_without_data_heredocs, Classification, FactSet, MatchContext,
     PartDecision, ShellCheckResult, ToolCall, ACTION_MISSING, SHELL_OPAQUE,
 };
+pub use normalize::assignment_is_local as is_safe_local_var_name;
 
 /// Embedded shipped v2 action matrix TOML.
 pub const ACTION_MATRIX_V2_TOML: &str = include_str!("action-matrix-v2.toml");
