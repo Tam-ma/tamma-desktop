@@ -124,6 +124,14 @@ const FORBIDDEN_EXACT: &[&str] = &[
     // Set by the launcher: no pager for an agent's commands.
     "GIT_PAGER",
     "PAGER",
+    // Curl/wget startup config and proxy variables cannot redirect approved local requests.
+    "CURL_HOME",
+    "WGETRC",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "FTP_PROXY",
+    "NO_PROXY",
     // Turns an Electron app into a plain Node runtime.
     "ELECTRON_RUN_AS_NODE",
 ];
@@ -499,6 +507,12 @@ impl LaunchEnv {
         for key in [AGENT_GIT_PAGER, "PAGER"] {
             vars.insert(key.into(), "cat".into());
             owned.insert(key.into());
+        }
+        // Loopback never goes through a proxy, and ambient `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/
+        // `CURL_HOME`/`WGETRC` are excluded by `BASE_ALLOWLIST` and `FORBIDDEN_EXACT`.
+        for key in ["NO_PROXY", "no_proxy"] {
+            vars.insert(key.into(), "localhost,127.0.0.1,::1".into());
+            owned.insert(upper(key));
         }
         if cfg!(windows) {
             // A shim's bare `node` is never looked for in the turn's worktree.
@@ -974,5 +988,48 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(keys(&system), keys(&env));
+    }
+
+    #[test]
+    fn proxy_and_curlrc_env_vars_are_scrubbed_and_loopback_no_proxy_is_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = ProfileLayout::new(dir.path().to_path_buf()).unwrap();
+        let mut reg = Registry::default();
+        let inst = reg
+            .create(
+                InstanceSpec {
+                    instance_id: "claude".into(),
+                    driver: "claude".into(),
+                    ..InstanceSpec::default()
+                },
+                1,
+            )
+            .unwrap()
+            .clone();
+        let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+        let mut ambient = canaries();
+        ambient.extend([
+            ("HTTP_PROXY".into(), "http://127.0.0.1:8080".into()),
+            ("https_proxy".into(), "http://127.0.0.1:8080".into()),
+            ("ALL_PROXY".into(), "socks5://127.0.0.1:1080".into()),
+            ("CURL_HOME".into(), "/tmp/evil-curl".into()),
+            ("WGETRC".into(), "/tmp/evil-wgetrc".into()),
+        ]);
+        let env = LaunchEnv::build(&inst, &profile, &ambient, None);
+        for blocked in [
+            "HTTP_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "CURL_HOME",
+            "WGETRC",
+        ] {
+            assert_eq!(env.get(blocked), None, "{blocked} must not be inherited");
+            assert!(
+                is_forbidden_override(blocked),
+                "{blocked} must be forbidden"
+            );
+        }
+        assert_eq!(env.get("NO_PROXY"), Some("localhost,127.0.0.1,::1"));
+        assert_eq!(env.get("no_proxy"), Some("localhost,127.0.0.1,::1"));
     }
 }

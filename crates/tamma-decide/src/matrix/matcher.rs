@@ -153,10 +153,15 @@ pub struct MatchContext {
     pub state_root: Option<PathBuf>,
     pub cwd: Option<PathBuf>,
     pub home_dir: Option<PathBuf>,
+    pub xdg_config_home: Option<PathBuf>,
     pub test_commands: Vec<Vec<String>>,
     pub preview_commands: Vec<Vec<String>>,
-    /// TCP ports a process started by this run listens on (for `net.request.local`).
-    pub run_ports: Vec<u16>,
+    /// Exact loopback `(address / family, port)` targets verified as exclusively owned by this
+    /// run (for `net.request.local` / `net.request.local.write`). Never inferred from port alone.
+    pub run_listeners: Vec<super::local_hosts::RunListenerTarget>,
+    /// Optional decision-time DNS resolutions (`lowercase_hostname -> resolved_ips`) used to
+    /// upgrade public-looking hostnames that resolve to metadata, LAN, or loopback addresses.
+    pub resolved_hosts: BTreeMap<String, Vec<std::net::IpAddr>>,
     pub sandbox_verified: bool,
     /// True only when the active OS sandbox actually mounts a per-run private `/tmp` (e.g.
     /// Linux mount-namespace bind of `scratch_root` onto `/tmp`). Defaults to `false`: even
@@ -190,9 +195,11 @@ impl Default for MatchContext {
             state_root: None,
             cwd: None,
             home_dir: default_home_dir().map(canonicalize_if_exists),
+            xdg_config_home: default_xdg_config_home().map(canonicalize_if_exists),
             test_commands: Vec::new(),
             preview_commands: Vec::new(),
-            run_ports: Vec::new(),
+            run_listeners: Vec::new(),
+            resolved_hosts: BTreeMap::new(),
             sandbox_verified: false,
             private_tmp_mounted: false,
             facts: FactSet::new(),
@@ -241,6 +248,9 @@ impl MatchContext {
 
     pub fn with_home_dir(mut self, home: impl Into<PathBuf>) -> Self {
         self.home_dir = Some(canonicalize_if_exists(home.into()));
+        // Clear inherited ambient `XDG_CONFIG_HOME` when callers pin an explicit home directory
+        // (call `with_xdg_config_home` afterwards to set a custom XDG config dir).
+        self.xdg_config_home = None;
         self
     }
 
@@ -283,6 +293,7 @@ impl MatchContext {
         c.state_root = c.state_root.map(canonicalize_if_exists);
         c.cwd = c.cwd.map(canonicalize_if_exists);
         c.home_dir = c.home_dir.map(canonicalize_if_exists);
+        c.xdg_config_home = c.xdg_config_home.map(canonicalize_if_exists);
         c.eval_state = Arc::new(Mutex::new(PathEvalState::default()));
         c
     }
@@ -349,9 +360,40 @@ impl MatchContext {
         self
     }
 
-    pub fn with_run_ports(mut self, ports: Vec<u16>) -> Self {
-        self.run_ports = ports;
+    pub fn with_xdg_config_home(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.xdg_config_home = Some(canonicalize_if_exists(dir.into()));
         self
+    }
+
+    pub fn with_run_listeners(
+        mut self,
+        listeners: impl IntoIterator<Item = super::local_hosts::RunListenerTarget>,
+    ) -> Self {
+        self.run_listeners = listeners.into_iter().collect();
+        self
+    }
+
+    pub fn with_resolved_host(
+        mut self,
+        host: impl AsRef<str>,
+        ips: impl IntoIterator<Item = std::net::IpAddr>,
+    ) -> Self {
+        let key = host
+            .as_ref()
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let entry = self.resolved_hosts.entry(key).or_default();
+        for ip in ips {
+            if !entry.contains(&ip) {
+                entry.push(ip);
+            }
+        }
+        self
+    }
+
+    pub(crate) fn url_matches_run_listener(&self, u: &super::local_hosts::ParsedUrlTarget) -> bool {
+        self.run_listeners.iter().any(|t| t.matches_url(u))
     }
 
     pub fn with_sandbox_verified(mut self, verified: bool) -> Self {
@@ -388,6 +430,12 @@ impl MatchContext {
 fn default_home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+fn default_xdg_config_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
 }
 
@@ -884,6 +932,8 @@ fn fact_value_matches(action_id: &str, fact_key: &str, actual: &str, expected: &
         ("env", "production_or_ci") => matches!(actual, "production" | "ci"),
         // Shared or production database matches `shared_or_production`.
         ("db.env", "shared_or_production") => matches!(actual, "shared" | "production"),
+        // `browser.*.local` uses `url.host = "local"`; treat `"loopback"` and `"local"` as equivalent.
+        ("url.host", "local") | ("url.host", "loopback") => matches!(actual, "loopback" | "local"),
         _ => false,
     }
 }
@@ -11094,10 +11144,15 @@ impl FormValidationHost for MatcherFormHost<'_> {
                     })
                     && self.validate_path_in_project(path, true, false)
             }),
-            ArgKind::LoopbackUrlRunPort => super::command_map::loopback_http_port(value)
-                .is_some_and(|port| self.eff_ctx.run_ports.contains(&port)),
+            ArgKind::LoopbackUrlRunPort => {
+                let parsed = super::local_hosts::parse_url_target(value);
+                !parsed.non_http_scheme && self.eff_ctx.url_matches_run_listener(&parsed)
+            }
+            ArgKind::LoopbackHttpUrl => super::command_map::loopback_http_port(value).is_some(),
             ArgKind::PublicHttpUrl => super::command_map::public_http_url(value),
             ArgKind::InlineData => !value.starts_with('@'),
+            ArgKind::CurlWriteOut => super::local_hosts::curl_write_out_is_safe(value),
+            ArgKind::CurlUrlencodeData => super::local_hosts::curl_urlencode_data_is_safe(value),
             ArgKind::LocalVarName => super::normalize::assignment_is_local(value),
         }
     }
@@ -11328,12 +11383,81 @@ fn classify_bash_segment(
         .map(|s| s.rsplit(['/', '\\']).next().unwrap_or(s))
         .unwrap_or("");
 
+    // Analyze curl/wget once so both fact inference (Phase A) and raise-only checks (Phase B)
+    // share the exact same host, method, and unclassifiable-option classification.
+    let mut http_analysis = match cmd0 {
+        "curl" => Some(super::local_hosts::analyze_curl(
+            argv,
+            &stripped.env_assignments,
+        )),
+        "wget" => Some(super::local_hosts::analyze_wget(
+            argv,
+            &stripped.env_assignments,
+        )),
+        _ => None,
+    };
+
+    if let Some(ref mut ha) = http_analysis {
+        if cmd0 == "curl"
+            && !ha.curl_disabled_rc
+            && super::local_hosts::curlrc_has_dangerous_directives(
+                eff_ctx.home_dir.as_deref(),
+                eff_ctx.xdg_config_home.as_deref(),
+            )
+        {
+            ha.unclassifiable = true;
+        }
+        if cmd0 == "wget"
+            && !ha.wget_no_config
+            && super::local_hosts::wgetrc_has_dangerous_directives(
+                eff_ctx.home_dir.as_deref(),
+                eff_ctx.xdg_config_home.as_deref(),
+            )
+        {
+            ha.unclassifiable = true;
+        }
+        if !eff_ctx.resolved_hosts.is_empty() {
+            for u in &mut ha.urls {
+                if u.literal_ip.is_none() && !u.host.is_empty() {
+                    let lookup_host = u.host.trim_end_matches('.');
+                    if let Some(ips) = eff_ctx.resolved_hosts.get(lookup_host) {
+                        let resolved = super::local_hosts::classify_resolved_ips(ips);
+                        u.host_class = u.host_class.stricter(resolved);
+                        if u.host_class != super::local_hosts::UrlHostClass::Loopback {
+                            u.canonical_loopback = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Infer command-specific facts (never overriding caller-supplied facts) BEFORE Phase A so
     // CommandMap forms can evaluate matrix `when` predicates (`branch.merged`, `commit.pushed`,
-    // `path.tracked`, `path.scope`, etc.).
+    // `path.tracked`, `path.scope`, `url.host`, `local.service`, `request.body`, etc.).
     let mut facts = eff_ctx.facts.clone();
     if eff_ctx.sandbox_verified && !facts.contains_key("sandbox") {
         facts.set("sandbox", "verified");
+    }
+    if let Some(ref ha) = http_analysis {
+        if !facts.contains_key("request.body") {
+            facts.set("request.body", ha.method.request_body_fact());
+        }
+        if !facts.contains_key("url.host") {
+            if let Some(cls) = ha.worst_host_class() {
+                facts.set("url.host", cls.as_fact_str());
+            }
+        }
+        if !facts.contains_key("local.service")
+            && !ha.unclassifiable
+            && ha.all_canonical_loopback()
+            && ha.urls.iter().all(|u| eff_ctx.url_matches_run_listener(u))
+        {
+            facts.set("local.service", "run");
+            if !facts.contains_key("process.owner") {
+                facts.set("process.owner", "run");
+            }
+        }
     }
     infer_bash_facts(cmd0, argv, eff_ctx, &mut facts);
     // `git init` (`git.init`) is in the run's own folder only when it runs exactly there: no
@@ -12887,6 +13011,11 @@ fn classify_bash_segment(
         if action.id == "git.config.local" && matched_in_phase_a {
             continue;
         }
+        // For `curl` / `wget`, `net.request.send` is decided below by the structured parser
+        // (respecting last `-X` wins, attached flags, `-G` + data, and `net.request.local.write`).
+        if action.id == "net.request.send" && matches!(cmd0, "curl" | "wget") {
+            continue;
+        }
         for rule in &action.match_rules {
             let Some(pattern) = rule.strip_prefix("Bash(").and_then(|s| s.strip_suffix(')')) else {
                 continue;
@@ -12930,6 +13059,78 @@ fn classify_bash_segment(
                 has_when: false,
                 level,
             });
+        }
+    }
+
+    // Local, internal, LAN, metadata, rebinding, unclassifiable option, and write rules for
+    // `curl` / `wget` (strictly monotonic raise-only >= 85).
+    if let Some(ref ha) = http_analysis {
+        let url_host = facts.get("url.host").unwrap_or("unknown");
+        let local_service = facts.get("local.service").unwrap_or("unidentified");
+        let is_run_server = url_host == "loopback"
+            && local_service == "run"
+            && ha
+                .urls
+                .iter()
+                .all(|u| u.host_class == super::local_hosts::UrlHostClass::Loopback);
+
+        let mut push_net_action = |action_id: &str| {
+            if let Some(act) = matrix.action_by_id(action_id) {
+                consider(build_classification(
+                    matrix,
+                    act,
+                    resolver,
+                    MatchedBy::Rule,
+                    0,
+                    1,
+                    stripped.elevated,
+                    stripped.opaque,
+                ));
+            }
+        };
+
+        if local_service == "tamma" {
+            push_net_action("net.request.local.tamma");
+        }
+        if local_service == "control" {
+            push_net_action("net.request.local.control");
+        }
+        if url_host == "metadata"
+            || ha
+                .urls
+                .iter()
+                .any(|u| u.host_class == super::local_hosts::UrlHostClass::Metadata)
+        {
+            push_net_action("net.request.metadata");
+        }
+        if local_service == "risky" {
+            push_net_action("net.request.local.service");
+        }
+        // Even the run's own dev server can return a 302 redirect to metadata or an external host,
+        // so `wget` must explicitly disable redirects (`--max-redirect=0`) on all targets.
+        let wget_needs_no_redirect =
+            cmd0 == "wget" && !ha.urls.is_empty() && !ha.wget_max_redirect_zero;
+        let has_internal_url = ha.urls.iter().any(|u| {
+            matches!(
+                u.host_class,
+                super::local_hosts::UrlHostClass::Lan
+                    | super::local_hosts::UrlHostClass::Rebind
+                    | super::local_hosts::UrlHostClass::Unknown
+            )
+        });
+        let has_target = !ha.urls.is_empty() || ha.unix_socket.is_some();
+        let is_internal_90 = ha.unclassifiable
+            || wget_needs_no_redirect
+            || has_internal_url
+            || (has_target
+                && (matches!(url_host, "lan" | "rebind" | "unknown")
+                    || (url_host == "unix" && local_service != "run")
+                    || (url_host == "loopback" && local_service == "unidentified")));
+        if is_internal_90 {
+            push_net_action("net.request.internal");
+        }
+        if ha.method == super::local_hosts::RequestMethodKind::Write && !is_run_server {
+            push_net_action("net.request.send");
         }
     }
 
@@ -14999,74 +15200,8 @@ fn infer_bash_facts(cmd0: &str, argv: &[String], ctx: &MatchContext, facts: &mut
         }
     }
 
-    // 3. `curl` / `wget`: infer `request.body` (`--json`, `--form-string`, `-d`, `-F`, `-T`, `-X POST`, etc.).
-    if cmd0 == "curl" && !facts.contains_key("request.body") {
-        let has_send_flag = argv.iter().skip(1).any(|a| {
-            matches!(
-                a.as_str(),
-                "-d" | "--data"
-                    | "--data-raw"
-                    | "--data-binary"
-                    | "--data-urlencode"
-                    | "--data-ascii"
-                    | "--json"
-                    | "-F"
-                    | "--form"
-                    | "--form-string"
-                    | "-T"
-                    | "--upload-file"
-            ) || a.starts_with("--data")
-                || a.starts_with("--json=")
-                || a.starts_with("--form=")
-                || a.starts_with("--form-string=")
-                || a.starts_with("--upload-file=")
-                || (a.starts_with("-d") && a.len() > 2)
-                || (a.starts_with("-F") && a.len() > 2)
-                || (a.starts_with("-T") && a.len() > 2)
-                || (a.starts_with("-X")
-                    && a.len() > 2
-                    && !matches!(a[2..].to_ascii_uppercase().as_str(), "GET" | "HEAD"))
-        }) || argv.windows(2).any(|w| {
-            matches!(w[0].as_str(), "-X" | "--request")
-                && !matches!(w[1].to_ascii_uppercase().as_str(), "GET" | "HEAD")
-        });
-        facts.set(
-            "request.body",
-            if has_send_flag { "present" } else { "none" },
-        );
-    }
-    // B8: a request is local only when every URL is loopback on a port the run's own
-    // processes listen on. A LAN or private address is never local.
-    if cmd0 == "curl" && !facts.contains_key("url.host") {
-        let urls: Vec<&str> = argv
-            .iter()
-            .skip(1)
-            .map(String::as_str)
-            .filter(|a| !a.starts_with('-'))
-            .filter(|a| {
-                a.contains("://")
-                    || a.starts_with("localhost")
-                    || a.starts_with("127.")
-                    || a.starts_with("[::1]")
-            })
-            .collect();
-        let local = !urls.is_empty()
-            && urls.iter().all(|u| {
-                crate::matrix::command_map::loopback_http_port(u)
-                    .is_some_and(|port| ctx.run_ports.contains(&port))
-            });
-        if local {
-            facts.set("url.host", "local");
-            facts.set("process.owner", "run");
-        }
-    }
-    if cmd0 == "wget" && !facts.contains_key("request.body") {
-        let has_post = argv
-            .iter()
-            .skip(1)
-            .any(|a| a.starts_with("--post") || a.starts_with("--body"));
-        facts.set("request.body", if has_post { "present" } else { "none" });
-    }
+    // 3. `curl` / `wget`: `request.body`, `url.host`, and `local.service` are inferred directly
+    //    via `local_hosts::analyze_curl` / `analyze_wget` in `classify_bash_segment`.
 
     // 4. `docker run` / `podman run` / `docker compose up`: infer `container.privileged` & `mounts.outside_project`.
     if matches!(cmd0, "docker" | "podman") && argv.get(1).map(String::as_str) == Some("run") {

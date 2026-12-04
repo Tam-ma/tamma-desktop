@@ -4346,6 +4346,7 @@ impl Workflows {
             ),
             shared_dep_roots,
             dep_bin_pins,
+            ..Default::default()
         })
     }
 
