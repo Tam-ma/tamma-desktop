@@ -2,31 +2,41 @@
 //! guard (see `docs/spec/REPO-HYGIENE-CONTRACT.md`).
 //!
 //! Steps: `stage` → `hygiene-check` → `approve` → `commit` → `push` → `report`. Every step runs
-//! on this computer as a [`StageDef::Local`] step.
+//! on this computer as a [`StageDef::Local`] step, in the agent's own checkout (its top level,
+//! never a parent repository), and every step that changes it holds the repository lock.
 //!
 //! * `stage` reads what `git commit` would record (the index against `HEAD`). It never stages
-//!   anything itself: the agent stages its files, so nothing changes before an approval.
-//! * `hygiene-check` runs the shared name-only check over that set (additions and changes; a
-//!   staged removal of a secret is the fix, not a finding). A secret gives `secret-staged`
-//!   and the run ends `blocked-secret` with no commit. A check that cannot run gives `failed`
-//!   and no commit (fail closed). A push-only run checks the push range instead.
+//!   anything itself. A detached `HEAD` fails.
+//! * `hygiene-check` runs the shared name-only check over that set, and over the commits a push
+//!   would send when the run pushes. A secret gives `secret-staged` (or `secret-tracked`) and
+//!   the run ends `blocked-secret`. A check that cannot run gives `failed` (fail closed).
 //! * `approve` follows the automation dial through the governed gate, at the highest of the
-//!   step's actions (`effect:repo.commit`, `effect:repo.push`, or `effect:repo.push.default`
-//!   when the push lands on the remote's default branch). Its revision is
-//!   `g{generation}:{fingerprint}`, the fingerprint being a local SHA-256 over the sorted
-//!   (path, blob id) pairs. A different set of files asks again; the old answer is void.
-//! * `commit` takes the repository lock, reads the set again and checks it again. A changed
-//!   set opens a new approval first. After `git commit` (hooks run as usual) the commit's own
-//!   paths are checked once more; a secret a hook added takes the commit back.
-//! * `push` reruns the check over every path the commits not yet on the remote add
-//!   (`rev-list`, `diff-tree`) and gives `blocked-secret` on a secret. It never forces, and
-//!   it pushes to the branch of the same name.
-//! * `report` records `REPO.COMMIT_PUSH.RECORDED`.
+//!   run's actions (`effect:repo.commit`, `effect:repo.push`, `effect:repo.push.default`). Its
+//!   revision is `g{generation}:{fingerprint}`, the fingerprint covering the action key, the
+//!   staged (path, mode, blob) triples, and for a push the remote, its URL, the destination,
+//!   whether it is the default branch, the tip and the commits it would send. Anything else
+//!   is a new question; the old answer is void (and its card is closed).
+//! * `commit` takes the lock and works the plan out again: a different plan asks again. The
+//!   project's hooks run as they would for the person, unless the agent changed the hook
+//!   setup in its run ([`tamma_git::hook_setup`]): then running them is its own question
+//!   (`effect:repo.commit.hooks_changed`), and a no commits with no hook run. Every commit in
+//!   `before..after` is checked after; a secret (or a commit of another shape) is taken back.
+//!   A restart mid-commit finishes or takes back what it finds.
+//! * `push` takes the lock, asks the remote again, checks the range again and pushes only
+//!   what was approved (the target, and the approved commits plus the new one); anything else
+//!   asks again. Never forced; no submodules or tags ride along.
+//! * `report` records `REPO.COMMIT_PUSH.RECORDED`, closes leftover questions and clears the
+//!   commit message.
 //!
-//! Privacy: the commit message lives only in the local `git_commit_push_runs` row. Run
-//! outputs, events, task text, receipts and tool answers carry enums and counts only.
+//! Privacy: the commit message lives only in the local `git_commit_push_runs` row until the
+//! run ends. Run outputs, events, task text, receipts and tool answers carry enums and counts.
+//! The names of changed hook files are on the person's card only (the task's subject, which
+//! events don't carry). A failed commit's or push's own output goes to the agent that asked,
+//! in its tool answer, and nowhere else.
 
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
@@ -36,9 +46,9 @@ use crate::error::{Result, WorkflowError};
 use crate::events::ev;
 use crate::repo_hygiene::LocalOp;
 use crate::Workflows;
+use tamma_git::hook_setup::{HookBaseline, HookVerdict};
 use tamma_git::hygiene::{
-    commit_index, committed, head_commit, push, push_range, push_target, pushes_default_branch,
-    staged, undo_commit, ChangeSet, CheckOutcome, Report,
+    self as hy, ChangeSet, CheckOutcome, Counts, Hooks, PushRange, PushTarget, Ran, Report,
 };
 
 pub const DEFINITION_ID: &str = "git-commit-push";
@@ -56,6 +66,8 @@ pub const COMMIT_KEY: &str = "effect:repo.commit";
 pub const PUSH_KEY: &str = "effect:repo.push";
 /// `push` onto the remote's default branch (`git.push.default`, level 97).
 pub const PUSH_DEFAULT_KEY: &str = "effect:repo.push.default";
+/// Running hooks the agent changed in its run (`repo.commit.hooks_changed`, level 85).
+pub const HOOKS_KEY: &str = "effect:repo.commit.hooks_changed";
 
 /// Longest commit message accepted (bytes).
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
@@ -126,6 +138,10 @@ fn done(output: Value) -> Step {
     }
 }
 
+fn failed(reason: &str) -> Result<Step> {
+    Ok(done(json!({"outcome": "failed", "reason": reason})))
+}
+
 fn outcome<'a>(wf: &'a WorkflowRow, stage: &str) -> Option<&'a str> {
     wf.outputs.get(stage).and_then(|v| v["outcome"].as_str())
 }
@@ -148,7 +164,8 @@ fn source_of(wf: &WorkflowRow) -> &str {
         .unwrap_or("agent-tool")
 }
 
-fn push_requested(wf: &WorkflowRow) -> bool {
+/// The agent asked for a push (whether or not one happens).
+fn push_asked(wf: &WorkflowRow) -> bool {
     trigger_of(wf) == "agent-push" || wf.params["input"]["push"] == true
 }
 
@@ -157,17 +174,23 @@ fn commit_needed(wf: &WorkflowRow) -> bool {
     trigger_of(wf) == "agent-commit" && outcome(wf, "stage") == Some("staged")
 }
 
+/// The run pushes: an `agent-push`, or an `agent-commit` that asked to push and has something
+/// to commit. Only `agent-push` pushes without committing.
+fn push_wanted(wf: &WorkflowRow) -> bool {
+    trigger_of(wf) == "agent-push" || (wf.params["input"]["push"] == true && commit_needed(wf))
+}
+
 /// Secret files stopped the run (at the check, before asking, at the commit or at the push).
 fn blocked_by_secret(wf: &WorkflowRow) -> bool {
     matches!(
         outcome(wf, "hygiene-check"),
         Some("secret-staged" | "secret-tracked")
-    ) || reason(wf, "approve") == Some("secret-staged")
-        || reason(wf, "commit") == Some("secret-staged")
+    ) || reason(wf, "approve") == Some("secret")
+        || reason(wf, "commit") == Some("secret")
         || outcome(wf, "push") == Some("blocked-secret")
 }
 
-/// The run outcome (see the contract). `None` while it is still going.
+/// The run outcome (see the contract).
 fn workflow_outcome(wf: &WorkflowRow) -> &'static str {
     let check = outcome(wf, "hygiene-check");
     if matches!(outcome(wf, "stage"), None | Some("failed"))
@@ -185,7 +208,7 @@ fn workflow_outcome(wf: &WorkflowRow) -> &'static str {
         return "declined";
     }
     if reason(wf, "commit") == Some("nothing-to-commit")
-        || (outcome(wf, "stage") == Some("nothing-to-commit") && !push_requested(wf))
+        || (outcome(wf, "stage") == Some("nothing-to-commit") && trigger_of(wf) == "agent-commit")
     {
         return "nothing-to-commit";
     }
@@ -202,43 +225,176 @@ fn workflow_outcome(wf: &WorkflowRow) -> &'static str {
     }
 }
 
+/// The counts the run reports: those of the step a secret stopped it at, else the check's.
+fn run_counts(wf: &WorkflowRow) -> Counts {
+    let of = |stage: &str| -> Option<Counts> {
+        serde_json::from_value(wf.outputs.get(stage)?.get("counts")?.clone()).ok()
+    };
+    ["push", "commit", "approve"]
+        .iter()
+        .filter_map(|s| of(s))
+        .find(|c| c.secret > 0)
+        .or_else(|| of("hygiene-check"))
+        .unwrap_or_default()
+}
+
+/// A failed commit's or push's output, for the agent's tool answer only. In memory: never
+/// stored, logged or sent.
+static RUN_OUTPUT: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+fn keep_output(workflow_id: &str, text: String) {
+    let mut all = RUN_OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_with(HashMap::new);
+    if all.len() >= 64 {
+        all.clear();
+    }
+    all.insert(workflow_id.to_owned(), text);
+}
+
+/// Serialises starts: two calls for one checkout never both start a run.
+static STARTING: Mutex<()> = Mutex::new(());
+
 /// The local record of a run (the commit message never leaves it).
 struct RunRow {
     message: Option<String>,
-    fingerprint: Option<String>,
     approved: Option<String>,
+    approved_plan: Option<Value>,
     announced: Option<String>,
+    original: Option<PathBuf>,
+    baseline: Option<HookBaseline>,
+    pre_commit_head: Option<String>,
+    committing: bool,
+    commit_oid: Option<String>,
+    commit_files: u64,
 }
 
-impl Workflows {
-    fn cp_git(&self) -> Option<tamma_git::Git> {
-        match self.cfg.ports.workspace.as_ref() {
-            Some(ws) => Some(ws.git().clone()),
-            None => tamma_git::Git::system().ok(),
+/// The agent's checkout, verified: its own top level, with the workspace that locks it.
+struct Checkout {
+    repo: PathBuf,
+    git: tamma_git::Git,
+    ws: Arc<tamma_git::Workspace>,
+    id: tamma_git::RepoIdentity,
+}
+
+/// What a run would do now, and the fingerprint an approval of it covers.
+struct Plan {
+    key: String,
+    staged: Option<ChangeSet>,
+    target: Option<PushTarget>,
+    range: Option<PushRange>,
+    fingerprint: String,
+}
+
+impl Plan {
+    fn files(&self) -> usize {
+        match (&self.staged, &self.range) {
+            (Some(s), _) => s.entries.len(),
+            (None, Some(r)) => r.changes.entries.len(),
+            _ => 0,
         }
     }
 
-    fn cp_repo(wf: &WorkflowRow) -> Option<PathBuf> {
-        wf.params["repo_path"].as_str().map(PathBuf::from)
+    /// The check that stops it, if a secret is staged or would be pushed.
+    fn secret(&self) -> Option<Report> {
+        if let Some(s) = &self.staged {
+            let (r, _) = s.check(CheckOutcome::SecretStaged);
+            if r.counts.secret > 0 {
+                return Some(r);
+            }
+        }
+        if let Some(range) = &self.range {
+            let (r, _) = range.changes.check(CheckOutcome::SecretTracked);
+            if r.counts.secret > 0 {
+                return Some(r);
+            }
+        }
+        None
     }
 
+    /// What a later step checks the push against. Local only.
+    fn record(&self) -> Value {
+        json!({
+            "key": self.key,
+            "identity": self.target.as_ref().map(PushTarget::identity),
+            "tip": self.target.as_ref().map(|t| t.tip.clone()),
+            "commits": self.range.as_ref().map(|r| r.commits.clone()),
+        })
+    }
+}
+
+/// What a question asks for.
+#[derive(Clone, Copy)]
+enum Ask {
+    Commit,
+    CommitAndPush,
+    Push,
+}
+
+/// Whether the hooks run.
+enum HookChoice {
+    Run,
+    Off,
+    Stop(Step),
+}
+
+fn sha(parts: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update(p.as_bytes());
+        h.update([0]);
+    }
+    hex::encode(h.finalize())
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+impl Workflows {
     fn cp_intent(wf: &WorkflowRow) -> &str {
         wf.params["input"]["intent"].as_str().unwrap_or_default()
+    }
+
+    /// The agent's checkout. `None` (fail closed) without the workspace that locks it, or when
+    /// the folder isn't the top level of a repository (git would walk up to a parent one).
+    fn cp_checkout(&self, wf: &WorkflowRow) -> Option<Checkout> {
+        let ws = self.cfg.ports.workspace.clone()?;
+        let repo = std::fs::canonicalize(wf.params["repo_path"].as_str()?).ok()?;
+        let git = ws.git().clone();
+        let id = tamma_git::RepoIdentity::discover(&git, &repo).ok()?;
+        (std::fs::canonicalize(&id.toplevel).ok()? == repo).then_some(Checkout {
+            repo,
+            git,
+            ws,
+            id,
+        })
     }
 
     fn cp_row(&self, wf: &WorkflowRow) -> Result<Option<RunRow>> {
         let intent = Self::cp_intent(wf).to_owned();
         self.read(|c| {
             Ok(c.query_row(
-                "SELECT message, fingerprint, approved_fingerprint, announced
+                "SELECT message, approved_fingerprint, approved_plan, announced, original_path,
+                        hook_baseline, pre_commit_head, committing, commit_oid, commit_files
                  FROM git_commit_push_runs WHERE intent_id = ?1",
                 [&intent],
                 |r| {
+                    let json = |i: usize| -> rusqlite::Result<Option<Value>> {
+                        Ok(r.get::<_, Option<String>>(i)?
+                            .and_then(|s| serde_json::from_str(&s).ok()))
+                    };
                     Ok(RunRow {
                         message: r.get(0)?,
-                        fingerprint: r.get(1)?,
-                        approved: r.get(2)?,
+                        approved: r.get(1)?,
+                        approved_plan: json(2)?,
                         announced: r.get(3)?,
+                        original: r.get::<_, Option<String>>(4)?.map(PathBuf::from),
+                        baseline: json(5)?.and_then(|v| serde_json::from_value(v).ok()),
+                        pre_commit_head: r.get(6)?,
+                        committing: r.get::<_, i64>(7)? != 0,
+                        commit_oid: r.get(8)?,
+                        commit_files: r.get::<_, Option<i64>>(9)?.unwrap_or(0).max(0) as u64,
                     })
                 },
             )
@@ -246,21 +402,29 @@ impl Workflows {
         })
     }
 
-    fn cp_set(&self, wf: &WorkflowRow, column: &str, value: Option<&str>) -> Result<()> {
+    /// Sets local columns of the run's row.
+    fn cp_update(&self, wf: &WorkflowRow, sets: &[(&str, rusqlite::types::Value)]) -> Result<()> {
+        const COLUMNS: &[&str] = &[
+            "approved_fingerprint",
+            "approved_plan",
+            "announced",
+            "pre_commit_head",
+            "committing",
+            "commit_oid",
+            "commit_files",
+            "message",
+        ];
         let intent = Self::cp_intent(wf).to_owned();
-        let sql = match column {
-            "fingerprint" => {
-                "UPDATE git_commit_push_runs SET fingerprint = ?2 WHERE intent_id = ?1"
-            }
-            "approved_fingerprint" => {
-                "UPDATE git_commit_push_runs SET approved_fingerprint = ?2 WHERE intent_id = ?1"
-            }
-            "announced" => "UPDATE git_commit_push_runs SET announced = ?2 WHERE intent_id = ?1",
-            "commit_oid" => "UPDATE git_commit_push_runs SET commit_oid = ?2 WHERE intent_id = ?1",
-            _ => return Err(WorkflowError::internal("unknown column")),
-        };
         self.tx(|tx| {
-            tx.execute(sql, params![intent, value])?;
+            for (column, value) in sets {
+                if !COLUMNS.contains(column) {
+                    return Err(WorkflowError::internal("unknown column"));
+                }
+                tx.execute(
+                    &format!("UPDATE git_commit_push_runs SET {column} = ?2 WHERE intent_id = ?1"),
+                    params![intent, value],
+                )?;
+            }
             Ok(())
         })
     }
@@ -274,7 +438,7 @@ impl Workflows {
         match op {
             LocalOp::CommitStage => self.cp_stage(wf),
             LocalOp::CommitCheck => self.cp_check(wf),
-            LocalOp::CommitApprove => self.cp_approve(wf, stage_id),
+            LocalOp::CommitApprove => self.cp_approve(wf),
             LocalOp::CommitRun => self.cp_commit(wf),
             LocalOp::CommitPush => self.cp_push(wf),
             LocalOp::CommitReport => self.cp_report(wf, stage_id),
@@ -282,115 +446,170 @@ impl Workflows {
         }
     }
 
-    /// The set a commit would record now. `None` when it cannot be read (fail closed).
-    fn cp_staged(&self, wf: &WorkflowRow) -> Option<ChangeSet> {
-        let (repo, git) = (Self::cp_repo(wf)?, self.cp_git()?);
-        // The error can name files: it is never logged or stored.
-        staged(&git, &repo).ok()
-    }
-
-    /// The set a push would send now, with its target. `None` when it cannot be read.
-    fn cp_push_range(
-        &self,
-        wf: &WorkflowRow,
-    ) -> Option<(tamma_git::hygiene::PushTarget, ChangeSet)> {
-        let (repo, git) = (Self::cp_repo(wf)?, self.cp_git()?);
-        let target = push_target(&git, &repo).ok()?;
-        let range = push_range(&git, &repo, &target).ok()?;
-        Some((target, range))
+    /// The plan for a commit and/or a push as things are now. `None` when any part of it
+    /// can't be worked out (fail closed).
+    fn cp_plan(&self, co: &Checkout, commit: bool, push: bool) -> Result<Option<Plan>> {
+        // Errors can name files: they are never logged or stored.
+        let staged = match commit {
+            true => match hy::staged(&co.git, &co.repo) {
+                Ok(s) => Some(s),
+                Err(_) => return Ok(None),
+            },
+            false => None,
+        };
+        let (target, range) = match push {
+            true => {
+                let Ok(t) = hy::push_target(&co.git, &co.repo) else {
+                    return Ok(None);
+                };
+                let Ok(r) = hy::push_range(&co.git, &co.repo, &t) else {
+                    return Ok(None);
+                };
+                (Some(t), Some(r))
+            }
+            false => (None, None),
+        };
+        let mut keys: Vec<&str> = Vec::new();
+        if commit {
+            keys.push(COMMIT_KEY);
+        }
+        if let Some(t) = &target {
+            keys.push(if t.is_default() {
+                PUSH_DEFAULT_KEY
+            } else {
+                PUSH_KEY
+            });
+        }
+        // Highest effective level first; a disabled action sorts first, so the gate refuses it.
+        let mut ranked: Vec<(bool, u8, &str)> = Vec::new();
+        for key in keys {
+            let r = self.read(|c| crate::policy::decide(c, key))?;
+            let denied = r.decision == crate::governance::Decision::Denied;
+            ranked.push((denied, r.min_autonomy, key));
+        }
+        ranked.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
+        let Some(&(_, _, key)) = ranked.first() else {
+            return Ok(None);
+        };
+        let staged_fp = staged
+            .as_ref()
+            .map(ChangeSet::fingerprint)
+            .unwrap_or_default();
+        let identity = target
+            .as_ref()
+            .map(PushTarget::identity)
+            .unwrap_or_default();
+        let tip = target.as_ref().map(|t| t.tip.clone()).unwrap_or_default();
+        let range_fp = range
+            .as_ref()
+            .map(PushRange::fingerprint)
+            .unwrap_or_default();
+        let fingerprint = sha(&["v2", key, &staged_fp, &identity, &tip, &range_fp]);
+        Ok(Some(Plan {
+            key: key.to_owned(),
+            staged,
+            target,
+            range,
+            fingerprint,
+        }))
     }
 
     fn cp_stage(&self, wf: &WorkflowRow) -> Result<Step> {
         if self.cp_row(wf)?.is_none() {
-            return Ok(done(json!({"outcome": "failed"})));
+            return failed("unavailable");
         }
+        let Some(co) = self.cp_checkout(wf) else {
+            return failed("unavailable");
+        };
         if trigger_of(wf) == "agent-push" {
             return Ok(done(json!({"outcome": "nothing-to-commit"})));
         }
-        Ok(done(match self.cp_staged(wf) {
-            None => json!({"outcome": "failed"}),
-            Some(set) if set.is_empty() => json!({"outcome": "nothing-to-commit"}),
-            Some(set) => json!({"outcome": "staged", "files": set.entries.len()}),
+        // A commit on a detached HEAD would land on no branch.
+        if hy::current_branch(&co.git, &co.repo).is_err() {
+            return failed("detached");
+        }
+        Ok(done(match hy::staged(&co.git, &co.repo) {
+            Err(_) => json!({"outcome": "failed"}),
+            Ok(set) if set.is_empty() => json!({"outcome": "nothing-to-commit"}),
+            Ok(set) => json!({"outcome": "staged", "files": set.entries.len()}),
         }))
     }
 
     fn cp_check(&self, wf: &WorkflowRow) -> Result<Step> {
         let report = |r: Report| -> Result<Step> { Ok(done(serde_json::to_value(r)?)) };
-        match outcome(wf, "stage") {
-            Some("staged") => {}
-            Some("nothing-to-commit") if push_requested(wf) => {
-                // A push only: the check covers what the push would send.
-                let Some((_, range)) = self.cp_push_range(wf) else {
-                    return report(Report::failed());
-                };
-                self.cp_set(wf, "fingerprint", Some(&range.fingerprint()))?;
-                return report(range.check(CheckOutcome::SecretTracked).0);
-            }
+        let commit = match outcome(wf, "stage") {
+            Some("staged") => true,
+            Some("nothing-to-commit") if trigger_of(wf) == "agent-push" => false,
             Some("nothing-to-commit") => {
                 return report(Report {
                     outcome: CheckOutcome::Clean,
-                    counts: Default::default(),
+                    counts: Counts::default(),
                     tracked_secret: 0,
                 })
             }
             _ => return report(Report::failed()),
-        }
-        let Some(set) = self.cp_staged(wf) else {
+        };
+        let Some(co) = self.cp_checkout(wf) else {
             return report(Report::failed());
         };
-        self.cp_set(wf, "fingerprint", Some(&set.fingerprint()))?;
-        report(set.check(CheckOutcome::SecretStaged).0)
-    }
-
-    /// The action keys a run needs approved, highest effective level first. A disabled action
-    /// sorts first, so the gate refuses it.
-    fn cp_keys(&self, wf: &WorkflowRow, commit: bool, push: bool) -> Result<Option<Vec<String>>> {
-        let mut keys: Vec<String> = Vec::new();
+        // A staged secret is reported whether or not the push can be worked out.
         if commit {
-            keys.push(COMMIT_KEY.into());
+            match self.cp_plan(&co, true, false)? {
+                Some(staged) => {
+                    if let Some(blocked) = staged.secret() {
+                        return report(blocked);
+                    }
+                }
+                None => return report(Report::failed()),
+            }
         }
-        if push {
-            let (Some(repo), Some(git)) = (Self::cp_repo(wf), self.cp_git()) else {
-                return Ok(None);
-            };
-            let Ok(target) = push_target(&git, &repo) else {
-                return Ok(None);
-            };
-            // Not knowing the remote's default branch counts as pushing to it.
-            let default = pushes_default_branch(&git, &repo, &target).unwrap_or(true);
-            keys.push(if default { PUSH_DEFAULT_KEY } else { PUSH_KEY }.into());
+        let Some(plan) = self.cp_plan(&co, commit, push_wanted(wf))? else {
+            return report(Report::failed());
+        };
+        if let Some(blocked) = plan.secret() {
+            return report(blocked);
         }
-        let mut ranked: Vec<(bool, u8, String)> = Vec::new();
-        for key in keys {
-            let r = self.read(|c| crate::policy::decide(c, &key))?;
-            let denied = r.decision == crate::governance::Decision::Denied;
-            ranked.push((denied, r.min_autonomy, key));
-        }
-        ranked.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
-        Ok(Some(ranked.into_iter().map(|(_, _, k)| k).collect()))
+        // Clean, or names that only need a rule: the staged set's, else the push's.
+        let (r, _) = match (&plan.staged, &plan.range) {
+            (Some(s), _) => s.check(CheckOutcome::SecretStaged),
+            (None, Some(r)) => r.changes.check(CheckOutcome::SecretTracked),
+            _ => return report(Report::failed()),
+        };
+        report(r)
     }
 
-    /// Asks (or not, per the dial) for `fingerprint`. `Ok(None)` once approved.
-    fn cp_gate(&self, wf: &WorkflowRow, key: &str, files: usize, fp: &str) -> Result<Option<Step>> {
-        let push = push_requested(wf);
-        let commit = commit_needed(wf);
-        let what = match (commit, push) {
-            (true, true) => format!(
-                "Commit {files} staged {} and push the branch to its remote.",
-                if files == 1 { "file" } else { "files" }
-            ),
-            (true, false) => format!(
-                "Commit {files} staged {}.",
-                if files == 1 { "file" } else { "files" }
-            ),
-            _ => "Push the branch's new commits to its remote.".to_owned(),
-        };
-        let title = if commit && push {
-            "Commit and push the agent's changes?"
-        } else if commit {
-            "Commit the agent's changes?"
+    /// Asks (or not, per the dial) for `plan`. `Ok(None)` once approved.
+    fn cp_gate(&self, wf: &WorkflowRow, plan: &Plan, ask: Ask) -> Result<Option<Step>> {
+        let files = plan.files();
+        let default = plan.target.as_ref().is_some_and(PushTarget::is_default);
+        let onto = if default {
+            "the remote's main branch"
         } else {
-            "Push the agent's commits?"
+            "its remote"
+        };
+        let (title, what) = match ask {
+            Ask::CommitAndPush => (
+                "Commit and push the agent's changes?",
+                format!(
+                    "Commit {} and push the branch to {onto}.",
+                    plural(files, "staged file", "staged files")
+                ),
+            ),
+            Ask::Commit => (
+                "Commit the agent's changes?",
+                format!("Commit {}.", plural(files, "staged file", "staged files")),
+            ),
+            Ask::Push => (
+                "Push the agent's commits?",
+                format!(
+                    "Push {} to {onto}.",
+                    plural(
+                        plan.range.as_ref().map_or(0, |r| r.commits.len()),
+                        "commit",
+                        "commits"
+                    )
+                ),
+            ),
         };
         let summary = format!(
             "{what} The check found no secret files by name. An agent asked for this; only you can answer."
@@ -398,26 +617,71 @@ impl Workflows {
         let subject = json!({
             "kind": DEFINITION_ID,
             "id": "approve",
-            "action_key": key,
+            "action_key": plan.key,
             "workflow_id": wf.workflow_id,
             "files": files,
-            "commit": commit,
-            "push": push,
+            "commit": !matches!(ask, Ask::Push),
+            "push": !matches!(ask, Ask::Commit),
+            "default_branch": default,
             "trigger": trigger_of(wf),
         });
-        match self.action_gate_at_revision(wf, "approve", key, title, &summary, subject, fp)? {
+        let gate = self.action_gate_at_revision(
+            wf,
+            "approve",
+            &plan.key,
+            title,
+            &summary,
+            subject,
+            &plan.fingerprint,
+        )?;
+        match gate {
             None => {
-                self.cp_set(wf, "approved_fingerprint", Some(fp))?;
+                self.cp_update(
+                    wf,
+                    &[
+                        ("approved_fingerprint", plan.fingerprint.clone().into()),
+                        ("approved_plan", plan.record().to_string().into()),
+                    ],
+                )?;
                 Ok(None)
             }
-            Some(step @ Step::Waiting { .. }) => {
-                if let Step::Waiting { bookmark_id, .. } = &step {
-                    self.cp_announce_waiting(wf, bookmark_id)?;
-                }
-                Ok(Some(step))
+            Some(Step::Waiting { bookmark_id, kind }) => {
+                self.cp_supersede(wf, "approve", &bookmark_id)?;
+                self.cp_announce_waiting(wf, &bookmark_id)?;
+                Ok(Some(Step::Waiting { bookmark_id, kind }))
             }
             Some(step) => Ok(Some(step)),
         }
+    }
+
+    /// Closes this run's other open questions at `subject_id`: only `keep` still needs an
+    /// answer.
+    fn cp_supersede(&self, wf: &WorkflowRow, subject_id: &str, keep: &str) -> Result<()> {
+        let now = self.now();
+        self.tx(|tx| {
+            let ids: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT bookmark_id FROM bookmarks
+                     WHERE workflow_id = ?1 AND subject_id = ?2 AND closed_at IS NULL
+                       AND bookmark_id <> ?3",
+                )?;
+                let rows = stmt.query_map(params![wf.workflow_id, subject_id, keep], |r| {
+                    r.get::<_, String>(0)
+                })?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            for id in ids {
+                crate::tasks::consume_bookmark(
+                    tx,
+                    &id,
+                    "superseded",
+                    &json!({"decision": "superseded"}),
+                    &now,
+                )?;
+                crate::tasks::cancel_task_for_bookmark(tx, &id, &now)?;
+            }
+            Ok(())
+        })
     }
 
     /// One `waiting-approval` record per open question (re-driving it adds none).
@@ -426,13 +690,70 @@ impl Workflows {
         if row.as_ref().and_then(|r| r.announced.as_deref()) == Some(bookmark_id) {
             return Ok(());
         }
-        self.cp_set(wf, "announced", Some(bookmark_id))?;
+        self.cp_update(wf, &[("announced", bookmark_id.to_owned().into())])?;
         self.cp_emit(wf, "approve", "waiting-approval")
     }
 
+    /// Whether the project's hooks run for this commit or push (see the module docs).
+    fn cp_hooks(&self, wf: &WorkflowRow, co: &Checkout, row: &RunRow) -> Result<HookChoice> {
+        let verdict = tamma_git::hook_setup::verify(
+            &co.git,
+            &co.repo,
+            row.baseline.as_ref(),
+            row.original.as_deref(),
+        )
+        .unwrap_or_else(|_| HookVerdict::Changed {
+            files: vec!["hooks".into()],
+            digest: "unverifiable".into(),
+        });
+        let (files, digest) = match verdict {
+            // Nothing would run: keep it so even if a hook appears meanwhile.
+            HookVerdict::NoHooks => return Ok(HookChoice::Off),
+            HookVerdict::Unchanged => return Ok(HookChoice::Run),
+            HookVerdict::Changed { files, digest } => (files, digest),
+        };
+        let policy = self.read(|c| crate::policy::decide(c, HOOKS_KEY))?;
+        if policy.decision == crate::governance::Decision::Denied {
+            return Ok(HookChoice::Off);
+        }
+        let n = files.len();
+        let summary = format!(
+            "The agent changed {} its commit hooks use in this run. Approve to run the hooks for this commit; decline to commit without running any hook. The staged-secret check runs either way.",
+            plural(n, "file", "files")
+        );
+        // The names go on the card only: the event leaves `hook_files` out.
+        let subject = json!({
+            "kind": DEFINITION_ID,
+            "id": "hooks",
+            "action_key": HOOKS_KEY,
+            "workflow_id": wf.workflow_id,
+            "files": n,
+            "hook_files": files,
+            "trigger": trigger_of(wf),
+        });
+        let gate = self.action_gate_at_revision(
+            wf,
+            "approve.hooks",
+            HOOKS_KEY,
+            "Run the commit hooks the agent changed?",
+            &summary,
+            subject,
+            &digest,
+        )?;
+        Ok(match gate {
+            None => HookChoice::Run,
+            Some(Step::Rejected { .. }) => HookChoice::Off,
+            Some(Step::Waiting { bookmark_id, kind }) => {
+                self.cp_supersede(wf, "approve.hooks", &bookmark_id)?;
+                self.cp_announce_waiting(wf, &bookmark_id)?;
+                HookChoice::Stop(Step::Waiting { bookmark_id, kind })
+            }
+            Some(step) => HookChoice::Stop(step),
+        })
+    }
+
     fn cp_emit(&self, wf: &WorkflowRow, step_id: &str, outcome: &str) -> Result<()> {
-        let check = wf.outputs.get("hygiene-check").cloned().unwrap_or_default();
-        let n = |k: &str| check["counts"][k].as_u64().unwrap_or(0);
+        let counts = run_counts(wf);
         let files = wf
             .outputs
             .get("stage")
@@ -449,11 +770,11 @@ impl Workflows {
                     "trigger": trigger_of(wf),
                     "source": source_of(wf),
                     "outcome": outcome,
-                    "secret": n("secret"),
-                    "generated": n("generated"),
-                    "local": n("local"),
+                    "secret": counts.secret,
+                    "generated": counts.generated,
+                    "local": counts.local,
                     "files": files,
-                    "push": push_requested(wf),
+                    "push": push_asked(wf),
                 }),
             )
             .tag("projectId", &wf.project_id)
@@ -462,190 +783,335 @@ impl Workflows {
         })
     }
 
-    fn cp_approve(&self, wf: &WorkflowRow, _stage_id: &str) -> Result<Step> {
+    fn cp_approve(&self, wf: &WorkflowRow) -> Result<Step> {
         if !matches!(outcome(wf, "hygiene-check"), Some("clean" | "gaps-found")) {
             return Ok(done(json!({"outcome": "not-needed"})));
         }
-        let commit = commit_needed(wf);
-        let push = push_requested(wf);
+        let (commit, push) = (commit_needed(wf), push_wanted(wf));
         if !commit && !push {
             return Ok(done(json!({"outcome": "not-needed"})));
         }
-        let Some(keys) = self.cp_keys(wf, commit, push)? else {
-            return Ok(done(json!({"outcome": "not-needed", "error": true})));
+        let unavailable = || Ok(done(json!({"outcome": "not-needed", "error": true})));
+        let Some(co) = self.cp_checkout(wf) else {
+            return unavailable();
         };
-        let Some(key) = keys.first() else {
-            return Ok(done(json!({"outcome": "not-needed", "error": true})));
+        let Some(plan) = self.cp_plan(&co, commit, push)? else {
+            return unavailable();
         };
-        // The set as it is now: what the person approves.
-        let current = if commit {
-            self.cp_staged(wf)
-        } else {
-            self.cp_push_range(wf).map(|(_, r)| r)
-        };
-        let Some(current) = current else {
-            return Ok(done(json!({"outcome": "not-needed", "error": true})));
-        };
-        let fp = current.fingerprint();
-        let row = self.cp_row(wf)?;
-        if row.as_ref().and_then(|r| r.fingerprint.as_deref()) != Some(fp.as_str()) {
-            // It changed since the check: check it again before asking.
-            let on_secret = if commit {
-                CheckOutcome::SecretStaged
-            } else {
-                CheckOutcome::SecretTracked
-            };
-            if current.check(on_secret).0.counts.secret > 0 {
-                return Ok(done(
-                    json!({"outcome": "not-needed", "error": true, "reason": "secret-staged"}),
-                ));
-            }
-            self.cp_set(wf, "fingerprint", Some(&fp))?;
+        // Changed since the check: a secret now stops it before anyone is asked.
+        if let Some(blocked) = plan.secret() {
+            return Ok(done(json!({
+                "outcome": "not-needed",
+                "error": true,
+                "reason": "secret",
+                "counts": blocked.counts,
+            })));
         }
-        Ok(match self.cp_gate(wf, key, current.entries.len(), &fp)? {
-            None => done(json!({"outcome": "approved", "action_key": key})),
+        let ask = match (commit, push) {
+            (true, true) => Ask::CommitAndPush,
+            (true, false) => Ask::Commit,
+            _ => Ask::Push,
+        };
+        Ok(match self.cp_gate(wf, &plan, ask)? {
+            None => done(json!({"outcome": "approved", "action_key": plan.key})),
             Some(Step::Rejected { .. }) => done(json!({"outcome": "declined"})),
             Some(step) => step,
         })
     }
 
     fn cp_commit(&self, wf: &WorkflowRow) -> Result<Step> {
-        let skipped = || Ok(done(json!({"skipped": true})));
         if !commit_needed(wf) || outcome(wf, "approve") != Some("approved") {
-            return skipped();
+            return Ok(done(json!({"skipped": true})));
         }
-        let failed = |reason: &str| Ok(done(json!({"outcome": "failed", "reason": reason})));
-        let (Some(row), Some(repo), Some(git)) =
-            (self.cp_row(wf)?, Self::cp_repo(wf), self.cp_git())
-        else {
+        let Some(co) = self.cp_checkout(wf) else {
             return failed("unavailable");
         };
-        let Some(message) = row.message.as_deref().filter(|m| !m.trim().is_empty()) else {
+        let _guard = co.ws.locks().lock(&co.id);
+        let Some(row) = self.cp_row(wf)? else {
             return failed("unavailable");
         };
-        let _guard = match (
-            self.cfg.ports.workspace.as_ref(),
-            tamma_git::RepoIdentity::discover(&git, &repo),
-        ) {
-            (Some(ws), Ok(id)) => Some(ws.locks().lock(&id)),
-            _ => None,
-        };
-        // Under the lock: what will be committed, checked again.
-        let Ok(current) = staged(&git, &repo) else {
+        // Already committed (a restart after the commit was recorded): never twice.
+        if row.commit_oid.is_some() {
+            return Ok(done(
+                json!({"outcome": "committed", "files": row.commit_files}),
+            ));
+        }
+        let Ok(empty) = co.ws.empty_hooks_dir() else {
             return failed("unavailable");
         };
-        if current.is_empty() {
+        if row.committing {
+            if let Some(step) = self.cp_recover(wf, &co, &empty, &row)? {
+                return Ok(step);
+            }
+        }
+        let Some(message) = row.message.clone().filter(|m| !m.trim().is_empty()) else {
+            return failed("unavailable");
+        };
+        let push = push_wanted(wf);
+        let Some(plan) = self.cp_plan(&co, true, push)? else {
+            return failed("unavailable");
+        };
+        let staged = plan.staged.clone().unwrap_or_default();
+        if staged.is_empty() {
             return failed("nothing-to-commit");
         }
-        if current.check(CheckOutcome::SecretStaged).0.counts.secret > 0 {
-            return failed("secret-staged");
+        if let Some(blocked) = plan.secret() {
+            return Ok(done(json!({
+                "outcome": "failed",
+                "reason": "secret",
+                "counts": blocked.counts,
+            })));
         }
-        let fp = current.fingerprint();
-        if row.approved.as_deref() != Some(fp.as_str()) {
-            // The files changed after the OK: that OK no longer applies.
-            self.cp_set(wf, "fingerprint", Some(&fp))?;
-            let key = outcome_key(wf).unwrap_or(COMMIT_KEY).to_owned();
-            match self.cp_gate(wf, &key, current.entries.len(), &fp)? {
+        if row.approved.as_deref() != Some(plan.fingerprint.as_str()) {
+            // The files, the target or the action changed after the OK: it no longer applies.
+            let ask = if push {
+                Ask::CommitAndPush
+            } else {
+                Ask::Commit
+            };
+            match self.cp_gate(wf, &plan, ask)? {
                 None => {}
                 Some(Step::Rejected { .. }) => return failed("declined"),
                 Some(step) => return Ok(step),
             }
         }
-        let Ok(before) = head_commit(&git, &repo) else {
+        let hooks_run = match self.cp_hooks(wf, &co, &row)? {
+            HookChoice::Stop(step) => return Ok(step),
+            HookChoice::Run => true,
+            HookChoice::Off => false,
+        };
+        let Ok(before) = hy::head_commit(&co.git, &co.repo) else {
             return failed("unavailable");
         };
-        let Ok(after) = commit_index(&git, &repo, message) else {
-            // The error can name files: it is never logged or stored.
-            return failed("git");
+        self.cp_update(
+            wf,
+            &[
+                ("pre_commit_head", before.clone().unwrap_or_default().into()),
+                ("committing", 1_i64.into()),
+            ],
+        )?;
+        let hooks = if hooks_run {
+            Hooks::Run
+        } else {
+            Hooks::Off { empty_dir: &empty }
         };
-        // A hook can change what the commit holds: check what was actually recorded.
-        let recorded = committed(&git, &repo, before.as_deref(), &after);
-        let secret = recorded.as_ref().map_or(true, |r| {
-            r.check(CheckOutcome::SecretStaged).0.counts.secret > 0
-        });
-        if secret {
-            if undo_commit(&git, &repo, &after, before.as_deref()).is_err() {
+        let ran = hy::commit_index(&co.git, &co.repo, &message, hooks);
+        let after = match ran {
+            Ok(Ran::Done(after)) => after,
+            other => {
+                if let Ok(Ran::Failed(text)) = other {
+                    keep_output(&wf.workflow_id, text);
+                }
+                // A failed commit can still have moved HEAD (a hook that commits): check it.
+                match hy::head_commit(&co.git, &co.repo) {
+                    Ok(now) if now == before => {
+                        self.cp_update(wf, &[("committing", 0_i64.into())])?;
+                        return failed(if hooks_run { "hook-failed" } else { "git" });
+                    }
+                    Ok(Some(moved)) => moved,
+                    _ => return failed("unavailable"),
+                }
+            }
+        };
+        // Without hooks the commit holds exactly what was approved; hooks may reformat.
+        let expect = (!hooks_run).then(|| staged.fingerprint());
+        self.cp_finish(wf, &co, &empty, before, after, expect, true)
+    }
+
+    /// After a commit: every commit in `before..after` is checked. A secret, a commit of
+    /// another shape (when `strict`) or a set other than `expect` is taken back.
+    #[allow(clippy::too_many_arguments)]
+    fn cp_finish(
+        &self,
+        wf: &WorkflowRow,
+        co: &Checkout,
+        empty: &Path,
+        before: Option<String>,
+        after: String,
+        expect: Option<String>,
+        strict: bool,
+    ) -> Result<Step> {
+        let commits = hy::commits_between(&co.git, &co.repo, before.as_deref(), &after);
+        let parent = hy::first_parent(&co.git, &co.repo, &after);
+        let one = matches!(&commits, Ok(c) if c.len() == 1 && c[0] == after)
+            && matches!(&parent, Ok(p) if *p == before);
+        let recorded = match (&commits, one) {
+            (_, true) => hy::committed(&co.git, &co.repo, before.as_deref(), &after),
+            (Ok(c), false) => hy::changes_of(&co.git, &co.repo, c),
+            (Err(_), false) => Err(tamma_git::GitError::Conflict("unreadable".into())),
+        };
+        let report = recorded
+            .as_ref()
+            .ok()
+            .map(|r| r.check(CheckOutcome::SecretStaged).0);
+        let secret = report.as_ref().map_or(true, |r| r.counts.secret > 0);
+        let shape = !strict || one;
+        let same = match (&expect, &recorded) {
+            (Some(fp), Ok(r)) => r.fingerprint() == *fp,
+            (None, _) => true,
+            _ => false,
+        };
+        if secret || !shape || !same {
+            if hy::undo_commit(&co.git, &co.repo, &after, before.as_deref(), empty).is_err() {
                 tracing::warn!("a blocked commit could not be taken back");
             }
-            return failed("secret-staged");
+            self.cp_update(wf, &[("committing", 0_i64.into())])?;
+            if secret {
+                return Ok(done(json!({
+                    "outcome": "failed",
+                    "reason": "secret",
+                    "counts": report.map(|r| r.counts).unwrap_or_default(),
+                })));
+            }
+            return failed("changed");
         }
-        self.cp_set(wf, "commit_oid", Some(&after))?;
-        Ok(done(json!({
-            "outcome": "committed",
-            "files": recorded.map(|r| r.entries.len()).unwrap_or(0),
-        })))
+        let files = recorded.map(|r| r.entries.len()).unwrap_or(0) as i64;
+        self.cp_update(
+            wf,
+            &[
+                ("commit_oid", after.into()),
+                ("commit_files", files.into()),
+                ("committing", 0_i64.into()),
+            ],
+        )?;
+        Ok(done(json!({"outcome": "committed", "files": files})))
+    }
+
+    /// A restart found a commit started and not recorded. `HEAD` unmoved: nothing happened,
+    /// carry on (`None`). Moved: check `pre_commit_head..HEAD`, then take it back or keep it.
+    fn cp_recover(
+        &self,
+        wf: &WorkflowRow,
+        co: &Checkout,
+        empty: &Path,
+        row: &RunRow,
+    ) -> Result<Option<Step>> {
+        let pre = row.pre_commit_head.clone().filter(|s| !s.is_empty());
+        let Ok(head) = hy::head_commit(&co.git, &co.repo) else {
+            return Ok(Some(failed("unavailable")?));
+        };
+        match head {
+            Some(head) if Some(&head) != pre.as_ref() => {
+                Ok(Some(self.cp_finish(wf, co, empty, pre, head, None, false)?))
+            }
+            _ => {
+                self.cp_update(wf, &[("committing", 0_i64.into())])?;
+                Ok(None)
+            }
+        }
     }
 
     fn cp_push(&self, wf: &WorkflowRow) -> Result<Step> {
         if blocked_by_secret(wf) {
             return Ok(done(json!({"outcome": "blocked-secret"})));
         }
-        if !push_requested(wf) {
-            return Ok(done(json!({"outcome": "not-requested"})));
+        if !push_wanted(wf) {
+            // Nothing was committed, so a commit's push has nothing to push.
+            return Ok(done(if push_asked(wf) {
+                json!({"skipped": true})
+            } else {
+                json!({"outcome": "not-requested"})
+            }));
         }
-        // A push of the new commit, or of the branch as it is when nothing was committed.
         let ready = outcome(wf, "approve") == Some("approved")
             && (!commit_needed(wf) || outcome(wf, "commit") == Some("committed"));
         if !ready {
             return Ok(done(json!({"skipped": true})));
         }
-        let failed = || Ok(done(json!({"outcome": "failed"})));
-        let (Some(row), Some(repo), Some(git)) =
-            (self.cp_row(wf)?, Self::cp_repo(wf), self.cp_git())
-        else {
-            return failed();
+        let Some(co) = self.cp_checkout(wf) else {
+            return failed("unavailable");
         };
-        let _guard = match (
-            self.cfg.ports.workspace.as_ref(),
-            tamma_git::RepoIdentity::discover(&git, &repo),
-        ) {
-            (Some(ws), Ok(id)) => Some(ws.locks().lock(&id)),
-            _ => None,
+        let _guard = co.ws.locks().lock(&co.id);
+        let Some(row) = self.cp_row(wf)? else {
+            return failed("unavailable");
         };
-        let Ok(target) = push_target(&git, &repo) else {
-            return failed();
+        let Some(plan) = self.cp_plan(&co, false, true)? else {
+            return failed("unavailable");
         };
-        let Ok(range) = push_range(&git, &repo, &target) else {
-            return failed();
-        };
-        let (report, _) = range.check(CheckOutcome::SecretTracked);
-        if report.counts.secret > 0 {
+        if let Some(blocked) = plan.secret() {
             return Ok(done(json!({
                 "outcome": "blocked-secret",
-                "counts": report.counts,
+                "counts": blocked.counts,
             })));
         }
-        if !commit_needed(wf) {
-            // A push only: the OK was for this exact range.
-            let fp = range.fingerprint();
-            if row.approved.as_deref() != Some(fp.as_str()) {
-                self.cp_set(wf, "fingerprint", Some(&fp))?;
-                let key = outcome_key(wf).unwrap_or(PUSH_KEY).to_owned();
-                match self.cp_gate(wf, &key, range.entries.len(), &fp)? {
-                    None => {}
-                    Some(Step::Rejected { .. }) => {
-                        return Ok(done(json!({"outcome": "failed", "reason": "declined"})))
-                    }
-                    Some(step) => return Ok(step),
-                }
+        let (Some(target), Some(range)) = (&plan.target, &plan.range) else {
+            return failed("unavailable");
+        };
+        let approved = if commit_needed(wf) {
+            // The approval covered this target and the commits before the new one.
+            let rec = row.approved_plan.clone().unwrap_or_default();
+            let mut expected: BTreeSet<String> = rec["commits"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|c| c.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(oid) = &row.commit_oid {
+                expected.insert(oid.clone());
+            }
+            let actual: BTreeSet<String> = range.commits.iter().cloned().collect();
+            rec["identity"].as_str() == Some(target.identity().as_str())
+                && row.commit_oid.as_deref() == Some(target.tip.as_str())
+                && rec["commits"].is_array()
+                && expected == actual
+        } else {
+            row.approved.as_deref() == Some(plan.fingerprint.as_str())
+        };
+        if !approved {
+            match self.cp_gate(wf, &plan, Ask::Push)? {
+                None => {}
+                Some(Step::Rejected { .. }) => return failed("declined"),
+                Some(step) => return Ok(step),
             }
         }
-        if push(&git, &repo, &target).is_err() {
-            // The error can name refs and paths: it is never logged or stored.
-            return failed();
+        let hooks_run = match self.cp_hooks(wf, &co, &row)? {
+            HookChoice::Stop(step) => return Ok(step),
+            HookChoice::Run => true,
+            HookChoice::Off => false,
+        };
+        let Ok(empty) = co.ws.empty_hooks_dir() else {
+            return failed("unavailable");
+        };
+        let hooks = if hooks_run {
+            Hooks::Run
+        } else {
+            Hooks::Off { empty_dir: &empty }
+        };
+        let counts = range.changes.check(CheckOutcome::SecretTracked).0.counts;
+        match hy::push(&co.git, &co.repo, target, hooks) {
+            Ok(Ran::Done(())) => Ok(done(json!({"outcome": "pushed", "counts": counts}))),
+            Ok(Ran::Failed(text)) => {
+                keep_output(&wf.workflow_id, text);
+                failed(if hooks_run { "hook-failed" } else { "git" })
+            }
+            Err(_) => failed("git"),
         }
-        Ok(done(json!({"outcome": "pushed", "counts": report.counts})))
     }
 
     fn cp_report(&self, wf: &WorkflowRow, stage_id: &str) -> Result<Step> {
         let result = workflow_outcome(wf);
         self.cp_emit(wf, stage_id, result)?;
+        // The run is over: no question of it needs an answer, and the message is not kept.
+        let now = self.now();
+        let intent = Self::cp_intent(wf).to_owned();
+        self.tx(|tx| {
+            crate::tasks::cancel_tasks(tx, &wf.workflow_id, &now)?;
+            tx.execute(
+                "UPDATE git_commit_push_runs SET message = NULL WHERE intent_id = ?1",
+                [&intent],
+            )?;
+            Ok(())
+        })?;
         Ok(done(json!({"outcome": "reported", "result": result})))
     }
 
     /// `repo.commit_push.start`: starts a run for an agent's checkout. `trigger` is
     /// `agent-commit` (with `message`, and `push` to push after) or `agent-push`. A run still
-    /// going for the same checkout is returned instead of a second one.
+    /// going for the same checkout is returned instead of a second one. `original_path` (the
+    /// person's checkout the agent's was made from) and `hook_baseline` come from the agent's
+    /// thread.
     pub fn git_commit_push_start(&self, raw: Value, principal: &str) -> Result<Value> {
         let project_id = raw["project_id"]
             .as_str()
@@ -680,7 +1146,19 @@ impl Workflows {
             None
         };
         let push = trigger == "agent-push" || raw["push"].as_bool() == Some(true);
+        let original = raw["original_path"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let baseline = raw
+            .get("hook_baseline")
+            .filter(|v| v.is_object())
+            .map(Value::to_string);
+        let wait = raw["wait"].as_bool().unwrap_or(true);
+
+        let starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(active) = self.git_commit_push_active(&project_id, &repo)? {
+            drop(starting);
             let mut out = self.git_commit_push_status(json!({"workflow_id": active}))?;
             out["skipped"] = json!(true);
             return Ok(out);
@@ -690,22 +1168,47 @@ impl Workflows {
         self.tx(|tx| {
             tx.execute(
                 "INSERT INTO git_commit_push_runs
-                    (intent_id, workflow_id, project_id, repo_path, message, push, created_at)
-                 VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6)",
-                params![intent, project_id, repo, message, i64::from(push), now],
+                    (intent_id, workflow_id, project_id, repo_path, original_path, hook_baseline,
+                     message, push, created_at)
+                 VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    intent,
+                    project_id,
+                    repo,
+                    original,
+                    baseline,
+                    message,
+                    i64::from(push),
+                    now
+                ],
             )?;
             Ok(())
         })?;
+        // The run row (with its intent) exists before the lock is let go, so a second call
+        // finds it; it is driven after.
         let started = self.workflow_start(
             json!({
                 "definition_id": DEFINITION_ID,
                 "project_id": project_id,
                 "repo_path": repo,
                 "input": {"trigger": trigger, "source": source, "push": push, "intent": intent},
-                "wait": raw["wait"].as_bool().unwrap_or(true),
+                "wait": false,
             }),
             principal,
-        )?;
+        );
+        let started = match started {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = self.tx(|tx| {
+                    tx.execute(
+                        "DELETE FROM git_commit_push_runs WHERE intent_id = ?1",
+                        [&intent],
+                    )?;
+                    Ok(())
+                });
+                return Err(e);
+            }
+        };
         let workflow_id = started["workflow_id"]
             .as_str()
             .unwrap_or_default()
@@ -717,17 +1220,23 @@ impl Workflows {
             )?;
             Ok(())
         })?;
+        drop(starting);
+        if wait {
+            self.drive(&workflow_id)?;
+        }
         let mut out = self.git_commit_push_status(json!({"workflow_id": workflow_id}))?;
         out["skipped"] = json!(false);
         Ok(out)
     }
 
-    /// A run still going (running, or waiting for the person) for this checkout.
+    /// A run still going (running, or waiting for the person) for this checkout, matched by
+    /// the intent its parameters carry (so one still starting counts too).
     fn git_commit_push_active(&self, project_id: &str, repo: &str) -> Result<Option<String>> {
         self.read(|c| {
             Ok(c.query_row(
                 "SELECT w.workflow_id FROM workflows w
-                 JOIN git_commit_push_runs r ON r.workflow_id = w.workflow_id
+                 JOIN git_commit_push_runs r
+                   ON r.intent_id = json_extract(w.params, '$.input.intent')
                  WHERE w.definition_id = ?1 AND w.project_id = ?2 AND r.repo_path = ?3
                    AND w.status IN ('running', 'waiting', 'escalated')
                  ORDER BY w.created_at DESC, w.rowid DESC LIMIT 1",
@@ -736,6 +1245,15 @@ impl Workflows {
             )
             .optional()?)
         })
+    }
+
+    /// The output of a run's failed commit or push, once, for the agent's tool answer.
+    pub fn git_commit_push_take_output(&self, workflow_id: &str) -> Option<String> {
+        RUN_OUTPUT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()?
+            .remove(workflow_id)
     }
 
     /// `repo.commit_push.status {workflow_id}`: enums and counts only. This is what the agent
@@ -764,7 +1282,7 @@ impl Workflows {
             "running" => "running".to_owned(),
             _ => "failed".to_owned(),
         };
-        let check = &wf.outputs["hygiene-check"];
+        let counts = run_counts(&wf);
         let steps: Vec<Value> = definition()
             .stages
             .iter()
@@ -779,11 +1297,11 @@ impl Workflows {
             "state": state,
             "outcome": outcome,
             "trigger": trigger_of(&wf),
-            "push": push_requested(&wf),
+            "push": push_asked(&wf),
             "counts": {
-                "secret": check["counts"]["secret"].as_u64().unwrap_or(0),
-                "generated": check["counts"]["generated"].as_u64().unwrap_or(0),
-                "local": check["counts"]["local"].as_u64().unwrap_or(0),
+                "secret": counts.secret,
+                "generated": counts.generated,
+                "local": counts.local,
             },
             "steps": steps,
         }))
@@ -791,35 +1309,44 @@ impl Workflows {
 
     /// The Brain receipts for a run, in the contract's shape only:
     /// `{workflow_id, run_id, step_id, outcome, counts, rules_added, files_untracked}`.
-    /// No path, name, glob, diff, digest or commit message can be in one.
+    /// No path, name, glob, diff, digest or commit message can be in one. The `approve`
+    /// receipt is the approval's latest state: waiting while the run waits, declined when a
+    /// later question was declined.
     pub fn git_commit_push_receipts(&self, workflow_id: &str) -> Result<Vec<Value>> {
         let wf = self.read(|c| crate::engine::load_workflow(c, workflow_id))?;
         if wf.definition_id != DEFINITION_ID {
             return Err(WorkflowError::invalid("not a commit run"));
         }
+        let waiting = matches!(wf.status.as_str(), "waiting" | "escalated");
         let count = |v: &Value, k: &str| v["counts"][k].as_u64().unwrap_or(0);
         let mut out = Vec::new();
         for (step_id, allowed) in STEP_OUTCOMES {
-            let Some(o) = wf.outputs.get(*step_id) else {
-                continue;
+            let o = wf.outputs.get(*step_id).cloned().unwrap_or(Value::Null);
+            let own = o["outcome"].as_str().filter(|s| allowed.contains(s));
+            let step_outcome = match *step_id {
+                // The only waits in this workflow are approvals.
+                "approve" if waiting => Some("waiting-approval"),
+                "approve"
+                    if own.is_some()
+                        && (reason(&wf, "commit") == Some("declined")
+                            || reason(&wf, "push") == Some("declined")) =>
+                {
+                    Some("declined")
+                }
+                _ => own,
             };
-            let Some(step_outcome) = o["outcome"].as_str().filter(|s| allowed.contains(s)) else {
+            let Some(step_outcome) = step_outcome else {
                 continue;
             };
             out.push(receipt(
                 &wf.workflow_id,
                 step_id,
                 step_outcome,
-                [count(o, "secret"), count(o, "generated"), count(o, "local")],
-            ));
-        }
-        // The only waits in this workflow are approvals.
-        if matches!(wf.status.as_str(), "waiting" | "escalated") {
-            out.push(receipt(
-                &wf.workflow_id,
-                "approve",
-                "waiting-approval",
-                [0, 0, 0],
+                [
+                    count(&o, "secret"),
+                    count(&o, "generated"),
+                    count(&o, "local"),
+                ],
             ));
         }
         Ok(out)
@@ -836,11 +1363,4 @@ fn receipt(run_id: &str, step_id: &str, outcome: &str, counts: [u64; 3]) -> Valu
         "rules_added": 0,
         "files_untracked": 0,
     })
-}
-
-/// The key the `approve` step asked with.
-fn outcome_key(wf: &WorkflowRow) -> Option<&str> {
-    wf.outputs
-        .get("approve")
-        .and_then(|v| v["action_key"].as_str())
 }

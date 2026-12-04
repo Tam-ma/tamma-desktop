@@ -17,6 +17,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -96,12 +97,33 @@ pub struct GitCmd<'a> {
     args: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
     stdin: Option<Vec<u8>>,
+    timeout: Option<Duration>,
+    hook_env: bool,
 }
 
 impl Git {
-    /// Detects `git` on `PATH`.
+    /// The system `git`, resolved once to an absolute path from the `PATH` entries a tool may
+    /// come from ([`tamma_core::tool_path::usable_entry`]): never a relative entry, a project's
+    /// `node_modules`, a folder others can write to, or Tamma's own worktrees. The path is kept
+    /// while that program is still there.
     pub fn system() -> Result<Git> {
-        Self::with_binary(PathBuf::from("git"))
+        use std::sync::Mutex;
+        static RESOLVED: Mutex<Option<PathBuf>> = Mutex::new(None);
+        let cached = RESOLVED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|p| p.is_file());
+        let binary = match cached {
+            Some(p) => p,
+            None => {
+                let found = find_git()
+                    .ok_or_else(|| GitError::GitUnavailable("git was not found on PATH".into()))?;
+                *RESOLVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(found.clone());
+                found
+            }
+        };
+        Self::with_binary(binary)
     }
 
     /// Uses an explicit binary (verified with `git --version`).
@@ -125,6 +147,11 @@ impl Git {
         &self.version
     }
 
+    /// The program every command runs.
+    pub fn binary(&self) -> &Path {
+        &self.binary
+    }
+
     /// Starts a command running in `cwd`.
     pub fn cmd(&self, cwd: &Path) -> GitCmd<'_> {
         GitCmd {
@@ -133,6 +160,8 @@ impl Git {
             args: Vec::new(),
             env: Vec::new(),
             stdin: None,
+            timeout: None,
+            hook_env: false,
         }
     }
 
@@ -285,7 +314,82 @@ impl Git {
     }
 }
 
+/// The first `git` program in a usable `PATH` entry, as an absolute path.
+fn find_git() -> Option<PathBuf> {
+    let path = tamma_core::tool_path::current_path()
+        .or_else(|| std::env::var("PATH").ok())
+        .unwrap_or_default();
+    let excluded = tamma_core::tool_path::excluded_roots();
+    let names: &[&str] = if cfg!(windows) {
+        &["git.exe"]
+    } else {
+        &["git"]
+    };
+    std::env::split_paths(&path)
+        .filter(|dir| tamma_core::tool_path::usable_entry(dir, &excluded))
+        .flat_map(|dir| names.iter().map(move |n| dir.join(n)))
+        .find(|p| p.is_file() && tamma_core::tool_path::usable_program(p))
+}
+
+/// Inherited variables a hook never sees: Tamma's own, and anything that looks like a token,
+/// key or password. Hooks are the project's programs, run on its behalf.
+fn hook_hidden(key: &OsStr) -> bool {
+    let k = key.to_string_lossy().to_ascii_uppercase();
+    if k == "SSH_AUTH_SOCK" || k == "GPG_AGENT_INFO" {
+        return false;
+    }
+    k.starts_with("TAMMA")
+        || [
+            "TOKEN",
+            "SECRET",
+            "PASSWORD",
+            "PASSWD",
+            "API_KEY",
+            "APIKEY",
+            "_KEY",
+            "CREDENTIAL",
+        ]
+        .iter()
+        .any(|w| k.contains(w))
+}
+
+/// Ends `child` and every process it started (its process group on Unix).
+pub(crate) fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::{killpg, Signal};
+        use nix::unistd::Pid;
+        if let Ok(pgid) = i32::try_from(child.id()) {
+            let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 impl<'a> GitCmd<'a> {
+    /// Runs with a time limit: past it, the command and everything it started are stopped and
+    /// the run fails (no exit code).
+    pub fn timeout(mut self, limit: Duration) -> Self {
+        self.timeout = Some(limit);
+        self
+    }
+
+    /// For a command that runs the project's hooks: Tamma's variables and anything that looks
+    /// like a secret are taken out of the environment.
+    pub fn hook_env(mut self) -> Self {
+        self.hook_env = true;
+        self
+    }
+
     pub fn arg(mut self, arg: impl AsRef<OsStr>) -> Self {
         self.args.push(arg.as_ref().to_owned());
         self
@@ -349,6 +453,13 @@ impl<'a> GitCmd<'a> {
         for key in SCRUBBED_ENV {
             cmd.env_remove(key);
         }
+        if self.hook_env {
+            for (key, _) in std::env::vars_os() {
+                if hook_hidden(&key) {
+                    cmd.env_remove(key);
+                }
+            }
+        }
         cmd.env("LC_ALL", "C")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_OPTIONAL_LOCKS", "0")
@@ -389,6 +500,11 @@ impl<'a> GitCmd<'a> {
     /// Runs and returns output regardless of exit status.
     pub fn run_allow_fail(self) -> Result<GitOutput> {
         let mut cmd = self.build();
+        #[cfg(unix)]
+        if self.timeout.is_some() {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         let mut child = cmd
             .spawn()
             .map_err(|e| GitError::GitUnavailable(e.to_string()))?;
@@ -399,16 +515,60 @@ impl<'a> GitCmd<'a> {
             })),
             _ => None,
         };
-        let out = child.wait_with_output()?;
+        let (stdout, stderr, code) = match self.timeout {
+            None => {
+                let out = child.wait_with_output()?;
+                (out.stdout, out.stderr, out.status.code())
+            }
+            Some(limit) => {
+                let read = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+                    std::thread::spawn(move || {
+                        let mut buf = Vec::new();
+                        if let Some(mut p) = pipe {
+                            let _ = p.read_to_end(&mut buf);
+                        }
+                        buf
+                    })
+                };
+                let out_reader = read(
+                    child
+                        .stdout
+                        .take()
+                        .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+                );
+                let err_reader = read(
+                    child
+                        .stderr
+                        .take()
+                        .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+                );
+                let deadline = Instant::now() + limit;
+                let code = loop {
+                    if let Some(status) = child.try_wait()? {
+                        break status.code();
+                    }
+                    if Instant::now() >= deadline {
+                        kill_tree(&mut child);
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                };
+                let mut stderr = err_reader.join().unwrap_or_default();
+                if code.is_none() {
+                    stderr.extend_from_slice(b"\nTimed out.");
+                }
+                (out_reader.join().unwrap_or_default(), stderr, code)
+            }
+        };
         if let Some(w) = writer {
             let _ = w.join();
         }
-        let mut stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let mut stderr = String::from_utf8_lossy(&stderr).trim().to_owned();
         truncate_utf8(&mut stderr, MAX_STDERR);
         Ok(GitOutput {
-            stdout: out.stdout,
+            stdout,
             stderr,
-            code: out.status.code(),
+            code,
         })
     }
 

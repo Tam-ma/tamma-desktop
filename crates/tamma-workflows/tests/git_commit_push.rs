@@ -15,19 +15,49 @@ const CANARY: &str = "CANARY_HYG_7Q";
 const MESSAGE: &str = "Add the parser MSG_CANARY_9Z";
 
 fn start(wf: &Workflows, repo: &Path, trigger: &str, push: bool) -> Value {
-    wf.git_commit_push_start(
-        json!({
-            "project_id": "proj",
-            "repo_path": repo,
-            "trigger": trigger,
-            "source": "agent-tool",
-            "message": MESSAGE,
-            "push": push,
-            "wait": true,
-        }),
-        "agent:thread-1",
-    )
-    .unwrap()
+    start_with(wf, repo, trigger, push, json!({}))
+}
+
+/// [`start`] with more of the tool call's input (`hook_baseline`, `original_path`).
+fn start_with(wf: &Workflows, repo: &Path, trigger: &str, push: bool, extra: Value) -> Value {
+    let mut raw = json!({
+        "project_id": "proj",
+        "repo_path": repo,
+        "trigger": trigger,
+        "source": "agent-tool",
+        "message": MESSAGE,
+        "push": push,
+        "wait": true,
+    });
+    if let (Some(o), Value::Object(e)) = (raw.as_object_mut(), extra) {
+        o.extend(e);
+    }
+    wf.git_commit_push_start(raw, "agent:thread-1").unwrap()
+}
+
+fn db(h: &Harness) -> rusqlite::Connection {
+    rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap()
+}
+
+/// The hook setup as it is now, as the agent's thread would have recorded it.
+fn baseline(repo: &Path) -> Value {
+    let g = tamma_git::Git::system().unwrap();
+    serde_json::to_value(tamma_git::hook_setup::baseline(&g, repo).unwrap()).unwrap()
+}
+
+#[cfg(unix)]
+fn hook(repo: &Path, name: &str, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = repo.join(".git/hooks").join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn pending(wf: &Workflows, run: &str) -> Vec<Value> {
+    wf.task_inbox(json!({"workflow_id": run})).unwrap()["tasks"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
 }
 
 fn id(out: &Value) -> String {
@@ -490,9 +520,10 @@ fn a_secret_anywhere_in_the_push_range_blocks_the_push() {
         .unwrap();
     assert!(!pushed.status.success(), "nothing was pushed");
 
-    // An agent-commit that pushes reruns the check over the range at the push step.
+    // An agent-commit that pushes checks the range before committing anything.
     std::fs::write(repo.join("notes.txt"), "x").unwrap();
     git(&repo, &["add", "notes.txt"]);
+    let before = head(&repo);
     let out = start(&wf, &repo, "agent-commit", true);
     assert_eq!(out["outcome"], "blocked-secret", "{out}");
     let run = id(&out);
@@ -500,13 +531,14 @@ fn a_secret_anywhere_in_the_push_range_blocks_the_push() {
         outcomes(&wf, &run),
         [
             "staged",
-            "clean",
-            "approved",
-            "committed",
+            "secret-tracked",
+            "not-needed",
+            "-",
             "blocked-secret",
             "reported"
         ]
     );
+    assert_eq!(head(&repo), before, "nothing was committed");
     assert_receipts(&wf, &run);
     assert_private(&h, &wf, &run, &repo);
 }
@@ -526,4 +558,537 @@ fn only_the_contract_triggers_and_a_message_are_accepted() {
             "{raw}"
         );
     }
+}
+
+// ---- Neon's review of #356: each scenario, as written. ----
+
+/// H1(a): the agent moves HEAD onto `main` while a level-60 push question waits. The answer
+/// to that question doesn't cover `main`: the push asks again at `git.push.default` (97).
+#[test]
+fn switching_to_the_default_branch_while_a_push_waits_asks_again_at_97() {
+    let (h, repo) = Harness::new().with_git();
+    let remote = with_remote(&h.base, &repo);
+    let wf = h.open_before_tutorial();
+    std::fs::write(repo.join("f.txt"), "x").unwrap();
+    git(&repo, &["add", "f.txt"]);
+    git(
+        &repo,
+        &["commit", "-q", "--no-verify", "-m", "feature work"],
+    );
+    let run = id(&start(&wf, &repo, "agent-push", false));
+    let first = common::pending_task(&wf, &run);
+    assert_eq!(first["action_key"], "effect:repo.push");
+    // The agent moves to main and puts a commit there.
+    git(&repo, &["checkout", "-q", "main"]);
+    std::fs::write(repo.join("m.txt"), "x").unwrap();
+    git(&repo, &["add", "m.txt"]);
+    git(&repo, &["commit", "-q", "--no-verify", "-m", "onto main"]);
+    let main_before = git(&remote, &["rev-parse", "refs/heads/main"]);
+    common::respond(&wf, &first, "accept", json!({}));
+    assert_eq!(common::status(&wf, &run)["status"], "waiting");
+    let tasks = pending(&wf, &run);
+    assert_eq!(tasks.len(), 1, "the first question is closed: {tasks:?}");
+    assert_eq!(tasks[0]["action_key"], "effect:repo.push.default");
+    assert_eq!(
+        git(&remote, &["rev-parse", "refs/heads/main"]),
+        main_before,
+        "nothing was pushed to main"
+    );
+}
+
+/// H1(b): after the OK, the push target changes before the commit (here while the hooks
+/// question waits). The commit step works the plan out again under the lock and asks again at
+/// the new level; the stale key is never reused.
+#[cfg(unix)]
+#[test]
+fn a_target_change_after_the_ok_asks_again_with_the_new_key() {
+    let (h, repo) = Harness::new().with_git();
+    let remote = with_remote(&h.base, &repo);
+    let wf = h.open();
+    dial(&wf, 75);
+    // A hook with nothing to compare against: running it asks at 85.
+    hook(&repo, "pre-commit", "exit 0");
+    std::fs::write(repo.join("notes.txt"), "x").unwrap();
+    git(&repo, &["add", "notes.txt"]);
+    let out = start(&wf, &repo, "agent-commit", true);
+    let run = id(&out);
+    assert_eq!(out["state"], "waiting", "{out}");
+    let hooks_task = common::pending_task(&wf, &run);
+    assert_eq!(hooks_task["action_key"], "effect:repo.commit.hooks_changed");
+    assert_eq!(outcomes(&wf, &run)[2], "approved");
+    // Meanwhile the agent moves the staged work onto main.
+    let main_before = git(&remote, &["rev-parse", "refs/heads/main"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    common::respond(&wf, &hooks_task, "accept", json!({}));
+    let task = common::pending_task(&wf, &run);
+    assert_eq!(task["action_key"], "effect:repo.push.default", "{task}");
+    assert_eq!(git(&remote, &["rev-parse", "refs/heads/main"]), main_before);
+}
+
+/// H1(c): a commit the agent adds to the branch after the OK is part of what would be pushed:
+/// the approval no longer covers it.
+#[test]
+fn a_new_unpushed_commit_after_the_ok_voids_it() {
+    let (h, repo) = Harness::new().with_git();
+    let _remote = with_remote(&h.base, &repo);
+    let wf = h.open_before_tutorial();
+    std::fs::write(repo.join("notes.txt"), "x").unwrap();
+    git(&repo, &["add", "notes.txt"]);
+    let run = id(&start(&wf, &repo, "agent-commit", true));
+    let first = common::pending_task(&wf, &run);
+    // The agent commits something else straight away, leaving notes.txt staged.
+    std::fs::write(repo.join("other.txt"), "y").unwrap();
+    git(&repo, &["add", "other.txt"]);
+    git(
+        &repo,
+        &[
+            "commit",
+            "-q",
+            "--no-verify",
+            "-m",
+            "sneak",
+            "--",
+            "other.txt",
+        ],
+    );
+    common::respond(&wf, &first, "accept", json!({}));
+    let second = common::pending_task(&wf, &run);
+    assert_ne!(second["task_id"], first["task_id"], "asked again");
+    assert_eq!(pending(&wf, &run).len(), 1);
+}
+
+/// H2: a remote that doesn't say which branch is its default: the push counts as one to it.
+#[test]
+fn a_push_where_the_default_branch_is_unknown_asks_at_97() {
+    let (h, repo) = Harness::new().with_git();
+    git(
+        &h.base,
+        &["init", "-q", "--bare", "-b", "trunk", "remote.git"],
+    );
+    let remote = h.base.join("remote.git");
+    git(
+        &repo,
+        &["remote", "add", "origin", &remote.to_string_lossy()],
+    );
+    git(&repo, &["checkout", "-q", "-b", "develop"]);
+    let wf = h.open();
+    dial(&wf, 75);
+    let out = start(&wf, &repo, "agent-push", false);
+    assert_eq!(out["outcome"], "waiting-approval", "{out}");
+    assert_eq!(
+        common::pending_task(&wf, &id(&out))["action_key"],
+        "effect:repo.push.default"
+    );
+}
+
+/// H3 (owner's rule): hooks the agent didn't change run as the person's own commit would.
+#[cfg(unix)]
+#[test]
+fn unchanged_hooks_run() {
+    let (h, repo) = Harness::new().with_git();
+    let ran = h.base.join("hook-ran");
+    hook(
+        &repo,
+        "pre-commit",
+        &format!("touch '{}'", ran.to_string_lossy()),
+    );
+    let base = baseline(&repo);
+    let wf = h.open();
+    dial(&wf, 75);
+    std::fs::write(repo.join("notes.txt"), "x").unwrap();
+    git(&repo, &["add", "notes.txt"]);
+    let out = start_with(
+        &wf,
+        &repo,
+        "agent-commit",
+        false,
+        json!({"hook_baseline": base}),
+    );
+    assert_eq!(out["outcome"], "committed", "{out}");
+    assert!(ran.exists(), "the hook ran");
+}
+
+/// A changed hook asks at 85 (so at dial 75); the card names it, events don't. A no commits
+/// with no hook run.
+#[cfg(unix)]
+#[test]
+fn a_changed_hook_asks_and_a_no_commits_without_hooks() {
+    let (h, repo) = Harness::new().with_git();
+    let ran = h.base.join("hook-ran");
+    hook(&repo, "pre-commit", "exit 0");
+    let base = baseline(&repo);
+    // The agent changes the hook in its run.
+    hook(
+        &repo,
+        "pre-commit",
+        &format!("touch '{}'", ran.to_string_lossy()),
+    );
+    let wf = h.open();
+    dial(&wf, 75);
+    std::fs::write(repo.join("notes.txt"), "x").unwrap();
+    git(&repo, &["add", "notes.txt"]);
+    let before = head(&repo);
+    let out = start_with(
+        &wf,
+        &repo,
+        "agent-commit",
+        false,
+        json!({"hook_baseline": base}),
+    );
+    let run = id(&out);
+    assert_eq!(out["outcome"], "waiting-approval", "{out}");
+    let task = common::pending_task(&wf, &run);
+    assert_eq!(task["action_key"], "effect:repo.commit.hooks_changed");
+    assert_eq!(
+        task["subject"]["hook_files"],
+        json!([".git/hooks/pre-commit"])
+    );
+    assert!(
+        !serde_json::to_string(
+            &*h.events
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|e| e.payload.clone())
+                .collect::<Vec<_>>()
+        )
+        .unwrap()
+        .contains("pre-commit"),
+        "events never name the hook"
+    );
+    common::respond(&wf, &task, "reject", json!({"reason": "no"}));
+    let st = wf
+        .git_commit_push_status(json!({"workflow_id": run}))
+        .unwrap();
+    assert_eq!(st["outcome"], "committed", "{st}");
+    assert_ne!(head(&repo), before);
+    assert!(!ran.exists(), "declined: no hook ran");
+}
+
+/// A hook that says no blocks the commit; the agent gets its output.
+#[cfg(unix)]
+#[test]
+fn a_failing_hook_blocks_the_commit_and_the_agent_sees_why() {
+    let (h, repo) = Harness::new().with_git();
+    hook(&repo, "pre-commit", "echo 'eslint: 3 problems'; exit 1");
+    let base = baseline(&repo);
+    let wf = h.open();
+    dial(&wf, 75);
+    std::fs::write(repo.join("notes.txt"), "x").unwrap();
+    git(&repo, &["add", "notes.txt"]);
+    let before = head(&repo);
+    let out = start_with(
+        &wf,
+        &repo,
+        "agent-commit",
+        false,
+        json!({"hook_baseline": base}),
+    );
+    let run = id(&out);
+    assert_eq!(out["outcome"], "failed", "{out}");
+    assert_eq!(head(&repo), before);
+    assert_eq!(
+        common::status(&wf, &run)["outputs"]["commit"]["reason"],
+        "hook-failed"
+    );
+    let output = wf.git_commit_push_take_output(&run).unwrap();
+    assert!(output.contains("eslint: 3 problems"), "{output}");
+    assert_eq!(
+        wf.git_commit_push_take_output(&run),
+        None,
+        "handed over once"
+    );
+    assert_private(&h, &wf, &run, &repo);
+}
+
+/// H4: a restart after `git commit` ran but before it was recorded never commits twice, and
+/// a secret found then is taken back.
+#[test]
+fn a_restart_mid_commit_finishes_or_takes_back_what_it_finds() {
+    use rusqlite::params;
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    dial(&wf, 100);
+    std::fs::write(repo.join("notes.txt"), "x").unwrap();
+    git(&repo, &["add", "notes.txt"]);
+    let run = id(&start(&wf, &repo, "agent-commit", false));
+    let committed_head = head(&repo);
+    let parent = git(&repo, &["rev-parse", "HEAD^"]);
+    drop(wf);
+    // Back to the commit step, as if the daemon stopped mid-step.
+    let rewind = |commit_oid: Option<&str>, pre: &str| {
+        let c = db(&h);
+        let outputs: String = c
+            .query_row(
+                "SELECT outputs FROM workflows WHERE workflow_id = ?1",
+                [&run],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut o: Value = serde_json::from_str(&outputs).unwrap();
+        for k in ["commit", "push", "report"] {
+            o.as_object_mut().unwrap().remove(k);
+        }
+        c.execute(
+            "UPDATE workflows SET status = 'running', stage_index = 3, outputs = ?2 WHERE workflow_id = ?1",
+            params![run, o.to_string()],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE git_commit_push_runs SET commit_oid = ?2, committing = 1, pre_commit_head = ?3, message = 'm' WHERE workflow_id = ?1",
+            params![run, commit_oid, pre],
+        )
+        .unwrap();
+    };
+    let count = || git(&repo, &["rev-list", "--count", "HEAD"]);
+    let commits = count();
+
+    // (a) Recorded already: nothing is committed again.
+    rewind(Some(&committed_head), &parent);
+    let wf = h.open();
+    wf.drive(&run).unwrap();
+    let st = wf
+        .git_commit_push_status(json!({"workflow_id": run}))
+        .unwrap();
+    assert_eq!(st["outcome"], "committed", "{st}");
+    assert_eq!(
+        (head(&repo), count()),
+        (committed_head.clone(), commits.clone())
+    );
+    drop(wf);
+
+    // (b) Made but not recorded: it is checked and kept, not made again.
+    rewind(None, &parent);
+    let wf = h.open();
+    wf.drive(&run).unwrap();
+    let st = wf
+        .git_commit_push_status(json!({"workflow_id": run}))
+        .unwrap();
+    assert_eq!(st["outcome"], "committed", "{st}");
+    assert_eq!((head(&repo), count()), (committed_head.clone(), commits));
+    drop(wf);
+
+    // (c) What it finds holds a secret: taken back.
+    let pem = format!("{CANARY}.pem");
+    std::fs::write(repo.join(&pem), "x").unwrap();
+    git(&repo, &["add", &pem]);
+    git(&repo, &["commit", "-q", "--no-verify", "-m", "late"]);
+    rewind(None, &committed_head);
+    let wf = h.open();
+    wf.drive(&run).unwrap();
+    let st = wf
+        .git_commit_push_status(json!({"workflow_id": run}))
+        .unwrap();
+    assert_eq!(st["outcome"], "blocked-secret", "{st}");
+    assert_eq!(st["counts"]["secret"], 1);
+    assert_eq!(head(&repo), committed_head, "taken back");
+}
+
+/// M5: a folder inside a repository is not a repository: git would commit to the parent.
+#[test]
+fn a_folder_inside_a_repository_is_refused() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    dial(&wf, 100);
+    let sub = repo.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join("a.txt"), "x").unwrap();
+    git(&repo, &["add", "-A"]);
+    let before = head(&repo);
+    let out = start(&wf, &sub, "agent-commit", false);
+    assert_eq!(out["outcome"], "failed", "{out}");
+    assert_eq!(head(&repo), before);
+}
+
+/// M6: two calls at once for one checkout start one run; a start that fails leaves no row.
+#[test]
+fn two_calls_at_once_start_one_run() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open_before_tutorial();
+    std::fs::write(repo.join("notes.txt"), "x").unwrap();
+    git(&repo, &["add", "notes.txt"]);
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| id(&start(&wf, &repo, "agent-commit", false)));
+        let b = s.spawn(|| id(&start(&wf, &repo, "agent-commit", false)));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert_eq!(a, b);
+    let rows: i64 = db(&h)
+        .query_row("SELECT COUNT(*) FROM git_commit_push_runs", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 1);
+
+    let missing = h.base.join("missing");
+    assert!(wf
+        .git_commit_push_start(
+            json!({"project_id": "proj", "repo_path": missing, "trigger": "agent-commit", "message": "m"}),
+            "agent:t",
+        )
+        .is_err());
+    let rows: i64 = db(&h)
+        .query_row("SELECT COUNT(*) FROM git_commit_push_runs", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 1, "the failed start left nothing behind");
+}
+
+/// M7: receipts show the approval's latest state; a late secret reports its counts; an
+/// old question is closed when a new one opens, and every question when the run ends.
+#[test]
+fn receipts_and_questions_follow_the_latest_approval() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open_before_tutorial();
+    std::fs::write(repo.join("notes.txt"), "x").unwrap();
+    git(&repo, &["add", "notes.txt"]);
+    let run = id(&start(&wf, &repo, "agent-commit", false));
+    let first = common::pending_task(&wf, &run);
+    // The set changes; a restart re-drives the run: one open question, the new one.
+    std::fs::write(repo.join("more.txt"), "y").unwrap();
+    git(&repo, &["add", "more.txt"]);
+    drop(wf);
+    let wf = h.open_before_tutorial();
+    wf.drive(&run).unwrap();
+    let tasks = pending(&wf, &run);
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    assert_ne!(tasks[0]["task_id"], first["task_id"]);
+    let approve: Vec<Value> = assert_receipts(&wf, &run)
+        .into_iter()
+        .filter(|r| r["step_id"] == "approve")
+        .collect();
+    assert_eq!(approve.len(), 1);
+    assert_eq!(approve[0]["outcome"], "waiting-approval");
+
+    common::respond(&wf, &tasks[0], "accept", json!({}));
+    assert_eq!(common::status(&wf, &run)["status"], "completed");
+}
+
+/// M7: approved, then asked again at the commit (the set changed while the hooks question
+/// waited): one `approve` receipt, waiting; declined, it says declined. Nothing stays open.
+#[cfg(unix)]
+#[test]
+fn a_second_question_after_an_ok_replaces_the_approve_receipt() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open_before_tutorial();
+    hook(&repo, "pre-commit", "exit 0");
+    std::fs::write(repo.join("c.txt"), "x").unwrap();
+    git(&repo, &["add", "c.txt"]);
+    let run = id(&start(&wf, &repo, "agent-commit", false));
+    common::respond(&wf, &common::pending_task(&wf, &run), "accept", json!({}));
+    assert_eq!(outcomes(&wf, &run)[2], "approved");
+    let hooks_task = common::pending_task(&wf, &run);
+    assert_eq!(hooks_task["action_key"], "effect:repo.commit.hooks_changed");
+    std::fs::write(repo.join("d.txt"), "x").unwrap();
+    git(&repo, &["add", "d.txt"]);
+    common::respond(&wf, &hooks_task, "accept", json!({}));
+    let again = common::pending_task(&wf, &run);
+    assert_eq!(again["action_key"], "effect:repo.commit");
+    let approve = |wf: &Workflows| -> Vec<Value> {
+        assert_receipts(wf, &run)
+            .into_iter()
+            .filter(|r| r["step_id"] == "approve")
+            .collect()
+    };
+    assert_eq!(
+        approve(&wf)
+            .iter()
+            .map(|r| r["outcome"].clone())
+            .collect::<Vec<_>>(),
+        ["waiting-approval"]
+    );
+    let before = head(&repo);
+    common::respond(&wf, &again, "reject", json!({"reason": "no"}));
+    let st = wf
+        .git_commit_push_status(json!({"workflow_id": run}))
+        .unwrap();
+    assert_eq!(st["outcome"], "declined", "{st}");
+    assert_eq!(head(&repo), before);
+    assert_eq!(
+        approve(&wf)
+            .iter()
+            .map(|r| r["outcome"].clone())
+            .collect::<Vec<_>>(),
+        ["declined"]
+    );
+    assert!(
+        pending(&wf, &run).is_empty(),
+        "nothing left open at the end"
+    );
+}
+
+/// M7: a secret staged after the OK is reported with its count.
+#[test]
+fn a_late_secret_reports_its_count() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open_before_tutorial();
+    std::fs::write(repo.join("a.txt"), "x").unwrap();
+    git(&repo, &["add", "a.txt"]);
+    let run = id(&start(&wf, &repo, "agent-commit", false));
+    let task = common::pending_task(&wf, &run);
+    let pem = format!("{CANARY}.pem");
+    std::fs::write(repo.join(&pem), "x").unwrap();
+    git(&repo, &["add", &pem]);
+    common::respond(&wf, &task, "accept", json!({}));
+    let st = wf
+        .git_commit_push_status(json!({"workflow_id": run}))
+        .unwrap();
+    assert_eq!(st["outcome"], "blocked-secret", "{st}");
+    assert_eq!(st["counts"]["secret"], 1);
+    let receipts = assert_receipts(&wf, &run);
+    assert!(
+        receipts.iter().any(|r| r["counts"]["secret"] == 1),
+        "{receipts:?}"
+    );
+    let events = h.events_of("REPO.COMMIT_PUSH.RECORDED");
+    assert_eq!(events.last().unwrap()["secret"], 1);
+}
+
+/// M8: a commit that asks to push, with nothing staged, pushes nothing.
+#[test]
+fn a_commit_with_nothing_staged_never_pushes() {
+    let (h, repo) = Harness::new().with_git();
+    let remote = with_remote(&h.base, &repo);
+    let wf = h.open();
+    dial(&wf, 100);
+    std::fs::write(repo.join("f.txt"), "x").unwrap();
+    git(&repo, &["add", "f.txt"]);
+    git(&repo, &["commit", "-q", "--no-verify", "-m", "unpushed"]);
+    let out = start(&wf, &repo, "agent-commit", true);
+    assert_eq!(out["outcome"], "nothing-to-commit", "{out}");
+    let pushed = std::process::Command::new("git")
+        .current_dir(&remote)
+        .args(["rev-parse", "-q", "--verify", "refs/heads/feature"])
+        .output()
+        .unwrap();
+    assert!(!pushed.status.success(), "nothing was pushed");
+}
+
+/// L10: a commit on a detached HEAD fails; L11: the message is gone when the run ends.
+#[test]
+fn a_detached_head_fails_and_the_message_is_not_kept() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    dial(&wf, 100);
+    std::fs::write(repo.join("notes.txt"), "x").unwrap();
+    git(&repo, &["add", "notes.txt"]);
+    let out = start(&wf, &repo, "agent-commit", false);
+    assert_eq!(out["outcome"], "committed", "{out}");
+    let message: Option<String> = db(&h)
+        .query_row(
+            "SELECT message FROM git_commit_push_runs WHERE workflow_id = ?1",
+            [id(&out)],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(message, None);
+
+    git(&repo, &["checkout", "-q", "--detach"]);
+    std::fs::write(repo.join("more.txt"), "x").unwrap();
+    git(&repo, &["add", "more.txt"]);
+    let before = head(&repo);
+    let out = start(&wf, &repo, "agent-commit", false);
+    assert_eq!(out["outcome"], "failed", "{out}");
+    assert_eq!(head(&repo), before);
 }

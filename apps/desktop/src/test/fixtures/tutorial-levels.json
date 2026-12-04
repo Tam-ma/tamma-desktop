@@ -1093,6 +1093,12 @@
       "locked": false
     },
     {
+      "about": "Run the project's commit hooks for an agent's commit after the agent changed them (or what they run) in its run.",
+      "id": "repo.commit.hooks_changed",
+      "level": 85,
+      "locked": false
+    },
+    {
       "about": "Deploy to staging.",
       "id": "deploy.staging",
       "level": 85,

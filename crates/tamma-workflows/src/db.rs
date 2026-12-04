@@ -646,12 +646,17 @@ fn migrate_14(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
             workflow_id TEXT,
             project_id TEXT NOT NULL,
             repo_path TEXT NOT NULL,
+            original_path TEXT,
+            hook_baseline TEXT,
             message TEXT,
             push INTEGER NOT NULL,
-            fingerprint TEXT,
             approved_fingerprint TEXT,
+            approved_plan TEXT,
             announced TEXT,
+            pre_commit_head TEXT,
+            committing INTEGER NOT NULL DEFAULT 0,
             commit_oid TEXT,
+            commit_files INTEGER,
             created_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS git_commit_push_runs_workflow ON git_commit_push_runs(workflow_id);",

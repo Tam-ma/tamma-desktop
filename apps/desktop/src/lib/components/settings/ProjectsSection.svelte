@@ -254,7 +254,7 @@
                   <span class="min-w-0 flex-1 truncate font-medium text-danger">{i18n.t("commitPush.blockedLine")}</span>
                   <button type="button" class="text-xs" disabled={!daemon.isLive} onclick={() => void checkNow(project.id)} data-testid="commit-push-check-{project.id}">{i18n.t("commitPush.check")}</button>
                 {:else}
-                  <span class="min-w-0 flex-1 truncate text-muted">{i18n.t("commitPush.waitingLine", { files: cp.files })}</span>
+                  <span class="min-w-0 flex-1 truncate text-muted">{cp.push && cp.files === 0 ? i18n.t("commitPush.waitingPushLine") : i18n.t("commitPush.waitingLine", { files: cp.files })}</span>
                 {/if}
               </div>
               {#if blocked}<p class="basis-full text-xs text-muted" data-testid="commit-push-warning">{i18n.t("commitPush.blockedHelp")}</p>{/if}

@@ -331,24 +331,7 @@ fn watch(ws: Weak<Workspace>, id: String) {
 }
 
 fn kill_tree(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        use nix::sys::signal::{killpg, Signal};
-        use nix::unistd::Pid;
-        if let Ok(pgid) = i32::try_from(child.id()) {
-            let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
-        }
-    }
-    #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &child.id().to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
+    crate::runner::kill_tree(child);
 }
 
 fn append_log(path: &Path, text: &str, create: bool) -> std::io::Result<()> {

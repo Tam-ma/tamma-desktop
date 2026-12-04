@@ -207,7 +207,9 @@ fn tool_caller(
 /// `orc.tool.git.commit` / `orc.tool.git.push`: an agent commits (and pushes) its own checkout
 /// through the `git-commit-push` workflow. Only an agent's token may call them, the checkout
 /// is the token's thread's, and the approval is the person's (`task.respond` needs Tamma
-/// Desktop's session), so an agent never answers its own question. The answer has enums only.
+/// Desktop's session), so an agent never answers its own question. The answer has enums only,
+/// plus the output of a commit or push that failed (a hook said no), as a developer would see
+/// it in their terminal: it goes to this agent and nowhere else.
 fn git_tool_call(
     wf: &Workflows,
     threads: Option<&tamma_threads::Threads>,
@@ -238,7 +240,9 @@ fn git_tool_call(
     let started = wf.git_commit_push_start(
         serde_json::json!({
             "project_id": project_id,
-            "repo_path": checkout.to_string_lossy(),
+            "repo_path": checkout.path.to_string_lossy(),
+            "original_path": checkout.original.as_ref().map(|o| o.to_string_lossy().into_owned()),
+            "hook_baseline": checkout.hook_baseline,
             "trigger": if push_only { "agent-push" } else { "agent-commit" },
             "source": "agent-tool",
             "message": raw["message"],
@@ -258,7 +262,13 @@ fn git_tool_call(
         "running" => "Still running. Check later with tamma_workflow_status.",
         _ => "It did not go through. Nothing secret was sent.",
     };
-    Ok(serde_json::json!({
+    let workflow_id = started["workflow_id"].as_str().unwrap_or_default();
+    let output = wf.git_commit_push_take_output(workflow_id);
+    let note = match (&output, outcome) {
+        (Some(_), "failed") => "The commit or push failed; its output is below. Fix what it reports, stage the fix, and try again.",
+        _ => note,
+    };
+    let mut answer = serde_json::json!({
         "tool": method.strip_prefix("orc.tool.").unwrap_or(method),
         "status": match outcome {
             "waiting-approval" => "needs_you",
@@ -271,7 +281,11 @@ fn git_tool_call(
         "push": started["push"],
         "steps": started["steps"],
         "note": note,
-    }))
+    });
+    if let Some(output) = output {
+        answer["output"] = Value::String(output);
+    }
+    Ok(answer)
 }
 
 /// `orc.tool.<name>`: one built-in tool call through the project's governance gate.

@@ -1672,6 +1672,8 @@ export const ar: Record<MessageKey, string> = {
   "commitPush.waitingLine": "{files} ملفات مجهّزة تنتظر موافقتك في «يحتاج إلى قرارك»",
   "commitPush.check": "افحص المستودع",
   "commitPush.approveNote": "فحص Tamma أسماء الملفات المجهّزة ولم يجد ملفات سرية. طلب ذلك وكيل، وأنت وحدك من يجيب عنه.",
+  "commitPush.waitingPushLine": "دفع من وكيل ينتظر موافقتك في «يحتاج إلى قرارك»",
+  "commitPush.hooksNote": "غيّر الوكيل ملفات تستخدمها خطافات الإيداع. وافق لتشغيل الخطافات لهذا الإيداع، أو ارفض للإيداع دون تشغيل أي خطاف. يفحص Tamma أسماء الملفات بحثًا عن ملفات سرية في الحالتين.",
   "worktrees.unassigned": "أشجار عمل أخرى",
   "worktrees.dirty": "تغييرات غير محفوظة",
   "worktrees.clean": "نظيف",

@@ -1671,6 +1671,8 @@ export const en = {
   "commitPush.waitingLine": "{files} staged files wait for your OK in Needs you",
   "commitPush.check": "Check the repository",
   "commitPush.approveNote": "Tamma checked the staged files by name and found no secret files. An agent asked for this, and only you can answer it.",
+  "commitPush.waitingPushLine": "An agent's push waits for your OK in Needs you",
+  "commitPush.hooksNote": "The agent changed files its commit hooks use. Approve to run the hooks for this commit, or decline to commit without running any hook. Tamma checks for secret files by name either way.",
   "worktrees.unassigned": "Other worktrees",
   "worktrees.dirty": "Uncommitted changes",
   "worktrees.clean": "Clean",

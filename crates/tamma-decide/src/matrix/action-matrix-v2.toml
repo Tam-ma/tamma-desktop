@@ -2452,6 +2452,17 @@ aliases  = ["effect:repo.untrack"]
 note     = "A tracked secret stays in history: the check asks the person to replace that secret."
 
 [[action]]
+id       = "repo.commit.hooks_changed"
+level    = 85
+about    = "Run the project's commit hooks for an agent's commit after the agent changed them (or what they run) in its run."
+examples = ["an agent edited .husky/pre-commit, then asked to commit"]
+match    = []
+judged   = true                 # picked by the git-commit-push workflow
+traits   = { group = "source-control-write", scope = "project", undo = "hard", affects = "user", cost = "none", flags = ["mutating"] }
+aliases  = ["effect:repo.commit.hooks_changed"]
+note     = "Hooks the agent didn't change run as the person's own commit would. A no here still commits, with no hook run; the staged-secret check runs either way."
+
+[[action]]
 id       = "deploy.staging"
 level    = 85
 about    = "Deploy to staging."

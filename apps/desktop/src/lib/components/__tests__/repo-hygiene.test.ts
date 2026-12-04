@@ -6,6 +6,7 @@ import type { Project } from "../../ipc/types";
 import { daemon } from "../../stores/daemon.svelte";
 import { applyStoredEvents } from "../../stores/projection";
 import { initialDaemonState } from "../../stores/reducer";
+import DecisionCard from "../lawh/DecisionCard.svelte";
 import ProjectsSection from "../settings/ProjectsSection.svelte";
 
 const project = (id: string, name: string): Project => ({
@@ -31,6 +32,7 @@ function proposal(kept: string[]) {
 describe("repository check in Projects", () => {
   let sent: DaemonOp[];
   let status: Record<string, unknown>;
+  let inbox: Record<string, unknown>[] = [];
 
   beforeEach(() => {
     resetStore();
@@ -47,6 +49,8 @@ describe("repository check in Projects", () => {
         case "repo_hygiene_proposal":
         case "repo_hygiene_keep":
           return proposal(op.op === "repo_hygiene_keep" ? [op.path] : []) as never;
+        case "task_inbox":
+          return { tasks: inbox } as never;
         case "repo_hygiene_replaced":
           return { project_id: op.project_id, state: "done", outcome: "clean", counts: { secret: 0, generated: 0, local: 0 }, tracked_secret: 0, secret_to_replace: 0 } as never;
         default: return {} as never;
@@ -145,6 +149,51 @@ describe("repository check in Projects", () => {
       },
     } as never], false, []);
     expect(daemon.state.decisions.find((d) => d.id === "task-cp")?.commitPush).toBe(true);
+  });
+
+  it("says a push-only run waits for an OK without counting staged files", async () => {
+    daemon.state.projects = [project("shop", "Shop")];
+    render(ProjectsSection, { show: "projects" });
+    await screen.findByTestId("repo-hygiene-shop");
+    applyStoredEvents(daemon.state, [{
+      seq: "40", event_id: "e40", type: "REPO.COMMIT_PUSH.RECORDED", tags: [], at: "2026-12-01T00:00:00Z",
+      payload: { projectId: "shop", workflowId: "wf-9", outcome: "waiting-approval", secret: 0, generated: 0, local: 0, files: 0, push: true },
+    } as never], false, []);
+    const row = await screen.findByTestId("commit-push-shop");
+    expect(row.textContent).toContain("An agent's push waits for your OK");
+    expect(row.textContent).not.toContain("staged files");
+  });
+
+  it("names the changed hook files on the hooks card, from the task inbox only", async () => {
+    const effects: { type: string; workflowIds?: string[] }[] = [];
+    applyStoredEvents(daemon.state, [{
+      seq: "50", event_id: "e50", type: "LAWH.DECISION.PUBLISHED", tags: [], at: "2026-12-01T00:00:00Z",
+      payload: {
+        decisionId: "task-hooks", source: "task", projectId: "shop", workflowId: "wf-h", taskKind: "action",
+        title: "Run the commit hooks the agent changed?", summary: "The agent changed 1 file its commit hooks use.",
+        url: "", severity: "normal", options: [],
+        subject: { kind: "git-commit-push", id: "hooks", files: 1 },
+      },
+    } as never], false, effects as never);
+    const card = daemon.state.decisions.find((d) => d.id === "task-hooks")!;
+    expect(card.commitPushHooks).toBe(true);
+    expect(card.hookFiles).toBeUndefined();
+    expect(effects).toContainEqual({ type: "tasks.refresh", workflowIds: ["wf-h"] });
+
+    inbox = [{
+      task_id: "task-hooks", kind: "action", state: "pending", revision: 1, project_id: "shop", workflow_id: "wf-h",
+      title: "Run the commit hooks the agent changed?", summary: "The agent changed 1 file its commit hooks use.",
+      subject: { kind: "git-commit-push", id: "hooks", files: 1, hook_files: [".husky/pre-commit"] },
+    }];
+    await daemon.refreshTasks({ state: "pending", workflowId: "wf-h" });
+    const loaded = daemon.state.decisions.find((d) => d.id === "task-hooks")!;
+    expect(loaded.hookFiles).toEqual([".husky/pre-commit"]);
+    expect(loaded.commitPushHooks).toBe(true);
+    render(DecisionCard, { props: { decision: loaded } });
+    expect(screen.getByTestId("commit-push-hooks").textContent).toContain("decline to commit without running any hook");
+    expect(screen.getByTestId("commit-push-hook-files").textContent).toContain(".husky/pre-commit");
+    expect(screen.queryByTestId("commit-push-note")).toBeNull();
+    inbox = [];
   });
 
   it("switching project asks for a project-opened check", async () => {
