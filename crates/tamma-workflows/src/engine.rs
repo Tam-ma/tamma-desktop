@@ -68,7 +68,9 @@ pub(crate) fn provider_failure(turn: &Value) -> crate::ports::PortError {
     if let Some(wait) = limits_wait(turn) {
         return crate::ports::PortError::waiting_for_limits(&wait);
     }
-    let reason = turn["error"]["kind"].as_str();
+    let reason = turn["error"]["kind"]
+        .as_str()
+        .or_else(|| (turn["status"] == "cancelled").then_some(crate::ports::TURN_CANCELLED));
     let kind =
         serde_json::from_value::<tamma_providers::driver::ErrorKind>(turn["error"]["kind"].clone())
             .ok();
@@ -1705,10 +1707,12 @@ impl Workflows {
         if let (Some(cloud), Some(id)) = (self.cloud.get(), cloud_id) {
             cloud.cancel(&id)?;
         }
-        self.cfg.ports.agent.cancel(&p.workflow_id);
-        self.cancel_cleanup(&p.workflow_id);
+        // The runs working for it end first, so a turn the cancel stops is never taken for an
+        // interruption and run again in the worktree the cleanup removes.
         self.requirements_cancel_for_work(&p.workflow_id);
         self.devruns_cancel_for_work(&p.workflow_id);
+        self.cfg.ports.agent.cancel(&p.workflow_id);
+        self.cancel_cleanup(&p.workflow_id);
         Ok(result)
     }
 
@@ -5939,6 +5943,21 @@ mod tests {
         assert!(failure.retryable);
         turn["attempts"] = json!([{}, {}]);
         assert!(!provider_failure(&turn).retryable);
+    }
+
+    #[test]
+    fn a_stopped_turn_fails_as_cancelled_in_both_shapes() {
+        let stopped = json!({"status": "failed", "attempts": [{}],
+            "error": {"kind": "cancelled", "message": "turn cancelled by the operator"}});
+        let before_dispatch = json!({"status": "cancelled", "attempts": []});
+        for turn in [stopped, before_dispatch] {
+            let failure = provider_failure(&turn);
+            assert_eq!(
+                failure.reason.as_deref(),
+                Some(crate::ports::TURN_CANCELLED)
+            );
+            assert!(!failure.retryable);
+        }
     }
 
     #[test]
