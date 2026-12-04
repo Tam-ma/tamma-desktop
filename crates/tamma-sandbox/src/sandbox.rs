@@ -244,6 +244,21 @@ impl SandboxedCommand {
         for (k, v) in &self.policy_env {
             self.command.env(k, v);
         }
+        // Loader variables would load code into the sandbox tool or the probe before
+        // anything is confined. They travel under a prefix; the probe restores them right
+        // before it becomes the command.
+        let loader: Vec<(OsString, OsString)> = self
+            .command
+            .get_envs()
+            .filter(|(k, _)| probe::is_loader_env(k))
+            .filter_map(|(k, v)| Some((k.to_owned(), v?.to_owned())))
+            .collect();
+        for (k, v) in loader {
+            self.command.env_remove(&k);
+            let mut deferred = OsString::from(probe::DEFERRED_ENV_PREFIX);
+            deferred.push(&k);
+            self.command.env(deferred, v);
+        }
         self.command.stdout(Stdio::piped());
         let mut child = self.command.spawn().map_err(|_| Unavailable::SpawnFailed)?;
         let Some(stdout) = child.stdout.take() else {

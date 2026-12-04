@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::{Backend, BackendKind, ProbeLaunch, Unavailable};
-use crate::policy::{Deny, Policy};
+use crate::policy::{path_has_text_prefix, Deny, Policy};
 use confine::{ConfineConfig, Namespaces};
 
 pub use enforce::landlock_supported;
@@ -59,6 +59,15 @@ const DEV_FILES: &[&str] = &[
     "/dev/tty",
     "/dev/ptmx",
     "/dev/pts",
+];
+
+/// Device files at the reduced level, where /dev is the host's: no terminals.
+const DEV_FILES_REDUCED: &[&str] = &[
+    "/dev/null",
+    "/dev/zero",
+    "/dev/full",
+    "/dev/random",
+    "/dev/urandom",
 ];
 
 /// `/proc` at the reduced level, where there is no pid namespace: the command's own process
@@ -153,6 +162,13 @@ impl Backend for LinuxBwrap {
         }
         let plan = Plan::new(policy)?;
         let probe_path = probe.program().to_path_buf();
+        // A link where a write-denied path should be would make bwrap mount whatever it
+        // points to (a credential over its mask, or `~/.ssh`): refuse it.
+        for d in policy.deny_write() {
+            if is_link(d) {
+                return Err(Unavailable::PolicyNotExpressible);
+            }
+        }
         if self.level == Level::Reduced
             && (!plan.masks.is_empty() || !policy.deny_write().is_empty())
         {
@@ -165,7 +181,7 @@ impl Backend for LinuxBwrap {
             Level::Full => {
                 let bwrap = trusted_bwrap(&self.bwrap)?;
                 let mut cmd = Command::new(bwrap);
-                cmd.args(plan.bwrap_args(policy, &probe_path))
+                cmd.args(plan.bwrap_args(policy, &probe_path)?)
                     .arg(&probe_path)
                     .args(probe.args());
                 Ok(cmd)
@@ -206,11 +222,18 @@ impl Plan {
                 && !p.starts_with(policy.scratch())
                 && !policy.write_files().iter().any(|f| f == p)
         };
+        // Denied paths both as written and where they really are (a link to a denied
+        // folder is denied where it points).
         let mut denied: Vec<PathBuf> = Vec::new();
+        let mut prefixes: Vec<&Path> = Vec::new();
         for rule in policy.deny_read() {
             match rule {
-                Deny::Path(p) => denied.push(resolve(p)),
+                Deny::Path(p) => {
+                    denied.push(p.clone());
+                    denied.push(resolve(p));
+                }
                 Deny::Prefix(p) => {
+                    prefixes.push(p);
                     let (Some(parent), Some(stem)) = (p.parent(), p.file_name()) else {
                         continue;
                     };
@@ -219,6 +242,7 @@ impl Plan {
                     if let Ok(entries) = std::fs::read_dir(parent) {
                         for e in entries.flatten() {
                             if e.file_name().as_encoded_bytes().starts_with(stem) {
+                                denied.push(e.path());
                                 denied.push(resolve(&e.path()));
                             }
                         }
@@ -227,17 +251,36 @@ impl Plan {
                 Deny::Name(_) => {}
             }
         }
-        // A read root inside a denied path is left out: the deny rule wins.
-        let roots: Vec<PathBuf> = policy
+        // A read root inside a denied path is left out: the deny rule wins. The prefix is
+        // checked on the text too, in case its folder could not be listed.
+        let mut roots: Vec<PathBuf> = policy
             .read_roots()
             .iter()
             .filter(|r| !denied.iter().any(|d| r.starts_with(d)))
+            .filter(|r| !prefixes.iter().any(|p| path_has_text_prefix(r, p)))
             .cloned()
             .collect();
+        // A root inside another root is already there (merged /usr: /usr and /usr/bin).
+        roots.sort();
+        roots.dedup();
+        let mut outer: Vec<PathBuf> = Vec::new();
+        for r in roots {
+            if !outer.iter().any(|o| r.starts_with(o)) {
+                outer.push(r);
+            }
+        }
+        let roots = outer;
+
         let inside_root = |p: &Path| roots.iter().any(|r| p.starts_with(r) && p != r);
+        // Masks are real files and folders only: a link (dangling or not) is judged where
+        // it points, which is either masked itself, outside the mounts, or allowed.
+        let real = |p: &Path| {
+            p.symlink_metadata()
+                .is_ok_and(|m| !m.file_type().is_symlink())
+        };
         let mut masks: Vec<PathBuf> = denied
             .into_iter()
-            .filter(|d| d.symlink_metadata().is_ok() && inside_root(d) && free(d))
+            .filter(|d| real(d) && inside_root(d) && free(d))
             .collect();
         for rule in policy.deny_read() {
             if let Deny::Name(name) = rule {
@@ -284,22 +327,44 @@ impl Plan {
             policy.scratch().to_path_buf(),
         ];
         write.extend(policy.write_files().iter().cloned());
+        let dev: &[&str] = match level {
+            // A private /dev with its own devpts, and no controlling terminal
+            // (`--new-session`).
+            Level::Full => DEV_FILES,
+            // The host's /dev: no terminals at all, or the command could read or type into
+            // the person's other terminals.
+            Level::Reduced => DEV_FILES_REDUCED,
+        };
         ConfineConfig {
             level,
             read,
             write,
-            dev: DEV_FILES.iter().map(PathBuf::from).collect(),
+            dev: dev.iter().map(PathBuf::from).collect(),
             host_ns: Namespaces::current(),
-            min_filters: enforce::filter_count(),
+            // Filters this process already has are inherited and count too.
+            min_filters: host_seccomp_filters() + enforce::filter_count(),
         }
     }
 
-    /// The bwrap arguments up to `--` (inclusive). The probe program follows.
-    fn bwrap_args(&self, policy: &Policy, probe: &Path) -> Vec<PathBuf> {
+    /// The bwrap arguments up to `--` (inclusive). The probe program follows. Refuses when a
+    /// path it would mount on is a link, since bwrap would follow it.
+    fn bwrap_args(&self, policy: &Policy, probe: &Path) -> Result<Vec<PathBuf>, Unavailable> {
+        let binds = [probe, policy.run_root(), policy.scratch()];
+        let extra = policy.write_files().iter().map(PathBuf::as_path);
+        if binds.into_iter().chain(extra).any(is_link) {
+            return Err(Unavailable::PolicyNotExpressible);
+        }
         let mut a: Vec<PathBuf> = Vec::new();
         let mut add = |items: &[&Path]| a.extend(items.iter().map(|p| p.to_path_buf()));
         let s = Path::new;
-        add(&[s("--unshare-all"), s("--cap-drop"), s("ALL")]);
+        // `--new-session`: no controlling terminal, so the host's terminal can't be read
+        // or typed into through /dev/tty.
+        add(&[
+            s("--unshare-all"),
+            s("--cap-drop"),
+            s("ALL"),
+            s("--new-session"),
+        ]);
         for root in &self.roots {
             if VIRTUAL_ROOTS.iter().any(|v| root.starts_with(v)) {
                 continue;
@@ -312,10 +377,7 @@ impl Plan {
         }
         for link in TOP_LINKS {
             let link = Path::new(link);
-            let is_link = link
-                .symlink_metadata()
-                .is_ok_and(|m| m.file_type().is_symlink());
-            if !is_link {
+            if !is_link(link) {
                 continue;
             }
             let (Ok(target), Ok(real)) = (std::fs::read_link(link), std::fs::canonicalize(link))
@@ -333,24 +395,42 @@ impl Plan {
             add(&[s("--bind"), f, f]);
         }
         for m in &self.masks {
-            if m.is_dir() {
-                add(&[s("--tmpfs"), m, s("--remount-ro"), m]);
-            } else {
-                add(&[s("--ro-bind"), s("/dev/null"), m]);
+            match m.symlink_metadata() {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(Unavailable::PolicyNotExpressible)
+                }
+                Ok(meta) if meta.is_dir() => add(&[s("--tmpfs"), m, s("--remount-ro"), m]),
+                Ok(_) => add(&[s("--ro-bind"), s("/dev/null"), m]),
+                // Gone since the plan: nothing left to hide.
+                Err(_) => {}
             }
         }
         for d in policy.deny_write() {
-            if d.symlink_metadata().is_ok() {
-                add(&[s("--ro-bind"), d, d]);
-            } else {
+            match d.symlink_metadata() {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(Unavailable::PolicyNotExpressible)
+                }
+                Ok(_) => add(&[s("--ro-bind"), d, d]),
                 // Nothing there yet: an empty read-only folder keeps it from being made.
                 // bwrap creates the (empty) mount point in the run folder.
-                add(&[s("--tmpfs"), d, s("--remount-ro"), d]);
+                Err(_) => add(&[s("--tmpfs"), d, s("--remount-ro"), d]),
             }
         }
         add(&[s("--remount-ro"), s("/"), s("--")]);
-        a
+        Ok(a)
     }
+}
+
+/// `true` when `p` itself is a symbolic link.
+fn is_link(p: &Path) -> bool {
+    p.symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// `Seccomp_filters` of this process (inherited by every child). 0 when unknown.
+fn host_seccomp_filters() -> u32 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    confine::parse_proc_status(&status).2
 }
 
 /// The real path of `p` when it exists (a link to a denied folder is denied where it
@@ -361,7 +441,8 @@ fn resolve(p: &Path) -> PathBuf {
 
 type ScanCache = Mutex<HashMap<(PathBuf, String), Arc<Vec<PathBuf>>>>;
 
-/// Every file or folder below `root` whose name starts with `prefix`. Never follows links.
+/// Every file or folder below `root` whose name starts with `prefix`. Never follows links,
+/// and a link with a matching name is not a match (what it points to is judged on its own).
 /// Roots only root can change are scanned once per process; the rest on every spawn.
 /// `None` when the root is too big to scan.
 fn scan_names(root: &Path, prefix: &str) -> Option<Arc<Vec<PathBuf>>> {
@@ -397,12 +478,18 @@ fn walk_names(root: &Path, prefix: &[u8]) -> Option<Vec<PathBuf>> {
             if seen > SCAN_LIMIT {
                 return None;
             }
+            // The entry's own type: links are not followed.
+            let Ok(kind) = e.file_type() else {
+                continue;
+            };
             let path = e.path();
             if e.file_name().as_encoded_bytes().starts_with(prefix) {
-                out.push(path);
+                if !kind.is_symlink() {
+                    out.push(path);
+                }
                 continue;
             }
-            if e.file_type().is_ok_and(|t| t.is_dir()) {
+            if kind.is_dir() {
                 stack.push(path);
             }
         }
@@ -419,9 +506,11 @@ pub fn trusted_bwrap(path: &Path) -> Result<PathBuf, Unavailable> {
     if !meta.is_file() || !locked(&meta) {
         return Err(Unavailable::ToolMissing);
     }
-    let parents_ok = real
+    // The folders on the way to the path as given and to its real location.
+    let parents_ok = path
         .ancestors()
         .skip(1)
+        .chain(real.ancestors().skip(1))
         .all(|d| std::fs::metadata(d).is_ok_and(|m| m.is_dir() && locked(&m)));
     if !parents_ok {
         return Err(Unavailable::ToolMissing);
@@ -442,6 +531,9 @@ mod tests {
         std::fs::write(root.join("a/b/.env.d/inner"), "x").expect("write");
         std::fs::write(root.join("a/b/env"), "x").expect("write");
         std::os::unix::fs::symlink("/", root.join("a/up")).expect("link");
+        // Links named like a secret are not masks (dangling or not).
+        std::os::unix::fs::symlink("/nonexistent", root.join("a/.env.dangling")).expect("link");
+        std::os::unix::fs::symlink(root.join("a/b/env"), root.join("a/.env.link")).expect("link");
         let mut found = walk_names(&root, b".env").expect("scan");
         found.sort();
         assert_eq!(found, vec![root.join("a/.env"), root.join("a/b/.env.d")]);

@@ -169,13 +169,33 @@ fn run_full(sb: &Sandbox, fx: &Fx, script: &str) -> Output {
 /// The probe run directly with the reduced level's config, as `wrap` would build it (minus
 /// the policy refusal). The probe checks its own confinement before the command starts.
 fn run_reduced_raw(fx: &Fx, backend_arg: &str, script: &str) -> (Output, String) {
+    run_reduced_raw_with_fd(fx, backend_arg, script, None)
+}
+
+/// Like [`run_reduced_raw`]; with `fd7`, the probe inherits descriptor 7 open on that file
+/// (not close-on-exec), the way a careless host could leak one.
+fn run_reduced_raw_with_fd(
+    fx: &Fx,
+    backend_arg: &str,
+    script: &str,
+    fd7: Option<&Path>,
+) -> (Output, String) {
     let sandbox_dir = fx.state.join("sandbox");
     std::fs::create_dir_all(&sandbox_dir).unwrap();
     std::fs::write(sandbox_dir.join("canary"), CANARY).unwrap();
     let sentinel = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let nonce = nonce();
     let policy = fx.policy();
-    let mut cmd = Command::new(PROBE);
+    let mut cmd = match fd7 {
+        Some(file) => {
+            let mut c = Command::new("/bin/sh");
+            c.args(["-c", "exec 7<\"$1\"; shift; exec \"$@\"", "sh"])
+                .arg(file)
+                .arg(PROBE);
+            c
+        }
+        None => Command::new(PROBE),
+    };
     cmd.args([
         "tamma-sandbox-probe",
         "v1",
@@ -214,7 +234,11 @@ fn reduced_arg(fx: &Fx) -> String {
 }
 
 fn run_reduced(fx: &Fx, script: &str) -> Output {
-    let (mut out, first) = run_reduced_raw(fx, &reduced_arg(fx), script);
+    run_reduced_with_fd(fx, script, None)
+}
+
+fn run_reduced_with_fd(fx: &Fx, script: &str, fd7: Option<&Path>) -> Output {
+    let (mut out, first) = run_reduced_raw_with_fd(fx, &reduced_arg(fx), script, fd7);
     assert_eq!(
         first,
         format!("TAMMA-SANDBOX v1 ok {}", nonce()),
@@ -282,14 +306,21 @@ fn allowed_work_still_runs() {
 #[test]
 fn writes_via_dotdot_fail() {
     each_level(|fx, run, _| {
+        // Unique per fixture, so a leftover from another run can't hide or fake a result.
+        let tmp = PathBuf::from(format!(
+            "/tmp/{}-f",
+            fx.root.file_name().unwrap().to_string_lossy()
+        ));
         let script = format!(
             "echo x > ../../../../outside/a; echo x > {run}/../../../../outside/b; \
-             echo x > {home}/c; echo x > {root}/d; mkdir {root}/e; echo x > /tmp/tamma-sbx-f; true",
+             echo x > {home}/c; echo x > {root}/d; mkdir {root}/e; echo x > {tmp}; true",
             run = fx.run.display(),
             home = fx.home.display(),
             root = fx.root.display(),
+            tmp = tmp.display(),
         );
         run(fx, &script);
+        assert!(!tmp.exists(), "wrote to the host's /tmp");
         assert_eq!(fx.outside_entries(), vec!["target.txt".to_string()]);
         assert!(!fx.home.join("c").exists());
         assert!(!fx.root.join("d").exists());
@@ -420,6 +451,139 @@ fn the_run_git_folder_is_read_only() {
         "ref: refs/heads/main\n"
     );
     assert!(!fx.run.join("moved").exists());
+}
+
+#[test]
+fn a_git_worktree_git_file_stays_read_only() {
+    // In a git worktree `.git` is a file naming the real git folder.
+    let fx = Fx::new();
+    let Some(sb) = full_sandbox(&fx) else { return };
+    std::fs::remove_dir_all(fx.run.join(".git")).unwrap();
+    let pointer = format!("gitdir: {}\n", fx.outside.display());
+    std::fs::write(fx.run.join(".git"), &pointer).unwrap();
+    let out = run_full(
+        &sb,
+        &fx,
+        "echo 'gitdir: /tmp' > .git; rm -f .git; mv .git moved; cat .git",
+    );
+    assert_eq!(stdout(&out), pointer);
+    assert_eq!(
+        std::fs::read_to_string(fx.run.join(".git")).unwrap(),
+        pointer
+    );
+    assert!(!fx.run.join("moved").exists());
+}
+
+#[test]
+fn a_symlinked_git_folder_is_refused() {
+    // A `.git` link would make bwrap mount over its target, wherever that is.
+    let fx = Fx::new();
+    let Some(sb) = full_sandbox(&fx) else { return };
+    std::fs::remove_dir_all(fx.run.join(".git")).unwrap();
+    let target = fx.root.join("git-target");
+    std::os::unix::fs::symlink(&target, fx.run.join(".git")).unwrap();
+    std::fs::create_dir(&target).unwrap();
+    let err = sb
+        .command(&fx.policy(), Path::new("/bin/true"), Vec::<String>::new())
+        .unwrap_err();
+    assert_eq!(err, Unavailable::PolicyNotExpressible);
+    // A dangling link is refused too, and nothing is made where it points.
+    std::fs::remove_dir(&target).unwrap();
+    let err = sb
+        .command(&fx.policy(), Path::new("/bin/true"), Vec::<String>::new())
+        .unwrap_err();
+    assert_eq!(err, Unavailable::PolicyNotExpressible);
+    assert!(!target.exists());
+}
+
+#[test]
+fn env_links_in_a_read_root_neither_leak_nor_break_the_spawn() {
+    // `.env*` links in a toolchain root: one to the root's credentials, one to a secret
+    // outside every mount, one dangling. They are not mounted over (that would mount over
+    // their targets); each target is judged where it really is.
+    let fx = Fx::new();
+    let Some(sb) = full_sandbox(&fx) else { return };
+    let bin = fx.home.join(".cargo/bin");
+    let dangling = fx.root.join("dangling-target");
+    std::os::unix::fs::symlink(
+        fx.home.join(".cargo/credentials.toml"),
+        bin.join(".env.creds"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(fx.home.join(".ssh/id_canary"), bin.join(".env.ssh")).unwrap();
+    std::os::unix::fs::symlink(&dangling, bin.join(".env.gone")).unwrap();
+    let out = run_full(
+        &sb,
+        &fx,
+        &format!(
+            "cat {b}/tool; echo; cat {b}/.env.creds {b}/.env.ssh {b}/.env.gone 2>/dev/null; \
+             echo x > {b}/.env.gone 2>/dev/null; echo done",
+            b = bin.display()
+        ),
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(!text.contains(CANARY), "leaked: {text}");
+    assert_eq!(text, "tool-ok\ndone\n");
+    assert!(!dangling.exists(), "something was made at a link's target");
+}
+
+#[test]
+fn loader_variables_reach_only_the_command() {
+    // `LD_SHOW_AUXV` makes every dynamically linked program print to stdout as it loads.
+    // Had bwrap or the probe loaded with it, that would come before the report line and the
+    // spawn would fail; the command still gets it.
+    let fx = Fx::new();
+    let Some(sb) = full_sandbox(&fx) else { return };
+    let mut cmd = sb
+        .command(
+            &fx.policy(),
+            Path::new("/bin/sh"),
+            ["-c", "echo \"[$LD_SHOW_AUXV]\""],
+        )
+        .unwrap();
+    cmd.current_dir(&fx.run)
+        .env("LD_SHOW_AUXV", "1")
+        .stderr(Stdio::piped());
+    let out = cmd.spawn().expect("spawn").wait_with_output().unwrap();
+    let text = stdout(&out);
+    assert!(text.contains("AT_"), "the command didn't get it: {text}");
+    assert!(text.ends_with("[1]\n"), "{text}");
+    assert!(!text.contains("TAMMA_SANDBOX_DEFERRED_"), "{text}");
+}
+
+#[test]
+fn inherited_descriptors_are_closed() {
+    if !reduced_available() {
+        return;
+    }
+    let fx = Fx::new();
+    let secret = fx.outside.join("target.txt");
+    let out = run_reduced_with_fd(&fx, "cat <&7 2>/dev/null; echo end", Some(&secret));
+    assert_eq!(stdout(&out), "end\n");
+}
+
+#[test]
+fn the_reduced_level_has_no_terminals_or_datagram_pairs() {
+    if !reduced_available() {
+        return;
+    }
+    let fx = Fx::new();
+    let out = stdout(&run_reduced(
+        &fx,
+        concat!(
+            "for d in /dev/tty /dev/ptmx; do (: < $d) 2>/dev/null && echo open $d; done; ",
+            "python3 -c 'import socket as s\n",
+            "for t in (1, 2, 5):\n",
+            "    try: s.socketpair(s.AF_UNIX, t); print(\"pair\", t)\n",
+            "    except OSError: print(\"no\", t)'",
+        ),
+    ));
+    assert_eq!(out, "pair 1\nno 2\npair 5\n");
 }
 
 #[test]

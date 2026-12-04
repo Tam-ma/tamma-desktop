@@ -94,6 +94,8 @@ pub enum ConfineError {
     Landlock,
     /// Not in fresh namespaces (full level).
     Namespaces,
+    /// Inherited file descriptors could not be made close-on-exec.
+    Fds,
 }
 
 /// `NoNewPrivs`, `Seccomp` and `Seccomp_filters` from the text of `/proc/self/status`.
@@ -149,6 +151,27 @@ pub fn judge(config: &ConfineConfig, seen: &Observed) -> Result<(), ConfineError
     Ok(())
 }
 
+/// Marks every inherited descriptor above stderr close-on-exec, so the command can't use a
+/// descriptor the host leaked (an open folder outside the mounts, say) to get around the
+/// mounts or Landlock. Runs before Landlock, while `/proc/self/fd` is still readable.
+fn cloexec_inherited_fds() -> Result<(), ConfineError> {
+    use nix::fcntl::{fcntl, FcntlArg, FdFlag};
+    let fds: Vec<i32> = std::fs::read_dir("/proc/self/fd")
+        .map_err(|_| ConfineError::Fds)?
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .filter(|fd| *fd > 2)
+        .collect();
+    for fd in fds {
+        match fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)) {
+            // The listing's own descriptor is closed by now.
+            Ok(_) | Err(nix::errno::Errno::EBADF) => {}
+            Err(_) => return Err(ConfineError::Fds),
+        }
+    }
+    Ok(())
+}
+
 /// Applies Landlock and seccomp from the probe's backend arguments, then checks them.
 pub fn self_confine(backend_args: &[OsString]) -> Result<(), ConfineError> {
     let [arg] = backend_args else {
@@ -158,6 +181,7 @@ pub fn self_confine(backend_args: &[OsString]) -> Result<(), ConfineError> {
         .to_str()
         .and_then(|s| serde_json::from_str(s).ok())
         .ok_or(ConfineError::BadConfig)?;
+    cloexec_inherited_fds()?;
     let rules = Rules {
         read: config.read.clone(),
         write: config.write.clone(),

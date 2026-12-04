@@ -2,6 +2,7 @@
 //! becomes the command. Both survive `execve` and are inherited by every child.
 
 use std::collections::BTreeMap;
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
 
 use landlock::{
@@ -68,9 +69,15 @@ fn abi_number(status: &LandlockStatus) -> u8 {
     }
 }
 
-/// Applies Landlock. At [`Level::Reduced`] the ABI-3 file-system rights are a hard
-/// requirement and TCP bind/connect are handled too (no rule allows any port). At
-/// [`Level::Full`] everything is best effort: the mount namespace is the main wall.
+/// Applies Landlock in two layers.
+///
+/// 1. The file-system allow-list (ABI 3 rights). At [`Level::Reduced`] this is a hard
+///    requirement and must come back fully enforced; at [`Level::Full`] it is best effort
+///    (the mount namespace is the main wall). It handles nothing newer than ABI 3, so on any
+///    ABI-3 kernel its status is "fully enforced".
+/// 2. Extras the kernel has, in their own layer so they never turn layer 1 into "partly
+///    enforced": TCP bind/connect with no port allowed (ABI 4, reduced level only) and
+///    signal and abstract-socket scoping (ABI 6).
 pub fn apply_landlock(level: Level, rules: &Rules) -> Result<LandlockOutcome, EnforceError> {
     let hard = level == Level::Reduced;
     let compat = if hard {
@@ -84,26 +91,20 @@ pub fn apply_landlock(level: Level, rules: &Rules) -> Result<LandlockOutcome, En
     let dev = AccessFs::ReadFile | AccessFs::WriteFile | AccessFs::Truncate;
 
     let build = || -> Result<_, landlock::RulesetError> {
-        let mut ruleset = Ruleset::default()
+        let mut created = Ruleset::default()
             .set_compatibility(compat)
             .handle_access(fs_all)?
-            .set_compatibility(CompatLevel::BestEffort);
-        if hard {
-            ruleset = ruleset.handle_access(AccessNet::from_all(ABI::V4))?;
-        }
-        ruleset = ruleset.scope(Scope::from_all(ABI::V6))?;
-        let mut created = ruleset.set_compatibility(compat).create()?;
+            .create()?;
         let mut add =
             |path: &Path, access: BitFlags<AccessFs>| -> Result<(), landlock::RulesetError> {
                 let Ok(fd) = PathFd::new(path) else {
                     // A folder that vanished since the host checked it: nothing to allow.
                     return Ok(());
                 };
-                let access = if path.is_dir() {
-                    access
-                } else {
-                    access & file_only
-                };
+                // Decide on what was opened, not on a second lookup of the path.
+                let is_dir = nix::sys::stat::fstat(fd.as_fd().as_raw_fd())
+                    .is_ok_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFDIR);
+                let access = if is_dir { access } else { access & file_only };
                 (&mut created).add_rule(PathBeneath::new(fd, access))?;
                 Ok(())
             };
@@ -125,10 +126,34 @@ pub fn apply_landlock(level: Level, rules: &Rules) -> Result<LandlockOutcome, En
         RulesetStatus::NotEnforced => LandlockState::None,
     };
     let abi = abi_number(&status.landlock);
-    if hard && (state == LandlockState::None || abi < 3) {
+    if hard && (state != LandlockState::Full || abi < 3) {
         return Err(EnforceError::Landlock);
     }
+    apply_extras(hard, abi)?;
     Ok(LandlockOutcome { state, abi })
+}
+
+/// Layer 2: only what this kernel's ABI has, so each part is enforced as asked.
+fn apply_extras(reduced: bool, abi: u8) -> Result<(), EnforceError> {
+    let net = reduced && abi >= 4;
+    let scope = abi >= 6;
+    if !net && !scope {
+        return Ok(());
+    }
+    let build = || -> Result<_, landlock::RulesetError> {
+        let mut ruleset = Ruleset::default().set_compatibility(CompatLevel::HardRequirement);
+        if net {
+            ruleset = ruleset.handle_access(AccessNet::from_all(ABI::V4))?;
+        }
+        if scope {
+            ruleset = ruleset.scope(Scope::from_all(ABI::V6))?;
+        }
+        ruleset.create()?.restrict_self()
+    };
+    match build() {
+        Ok(status) if status.ruleset == RulesetStatus::FullyEnforced => Ok(()),
+        _ => Err(EnforceError::Landlock),
+    }
 }
 
 fn target_arch() -> Result<TargetArch, EnforceError> {
@@ -220,6 +245,9 @@ fn rule(conds: Vec<SeccompCondition>) -> Result<SeccompRule, EnforceError> {
 
 /// `TIOCSTI` and `TIOCLINUX` (the same on every Linux CPU; libc types them per target).
 const TIOCSTI: u64 = 0x5412;
+/// The socket-type bits of `socketpair`'s type argument (the rest are `SOCK_CLOEXEC` and
+/// `SOCK_NONBLOCK`).
+const SOCK_TYPE_MASK: u64 = 0xf;
 const TIOCLINUX: u64 = 0x541C;
 
 /// The main deny filter for `level`.
@@ -274,12 +302,31 @@ pub fn deny_filter(level: Level) -> Result<BpfProgram, EnforceError> {
 
     match level {
         // No network namespace: no sockets at all (a Unix socket path like a Docker or
-        // D-Bus socket would be a way out). `socketpair` stays allowed.
-        // No IPC namespace either: no System V IPC, so the user's other shared-memory
-        // segments, queues and semaphores are out of reach.
+        // D-Bus socket would be a way out), and no `connect` or `bind` on anything.
+        // `socketpair` stays allowed for streams only: a datagram pair could still
+        // `sendto` a Unix socket path (journald, syslog) on kernels before 6.12.
+        // No IPC namespace either: no System V IPC and no POSIX message queues, so the
+        // user's other shared memory, queues and semaphores are out of reach.
         Level::Reduced => {
+            rules.insert(
+                libc::SYS_socketpair,
+                vec![rule(vec![cond(
+                    1,
+                    SeccompCmpArgLen::Dword,
+                    SeccompCmpOp::MaskedEq(SOCK_TYPE_MASK),
+                    libc::SOCK_DGRAM as u64,
+                )?])?],
+            );
             for nr in [
                 libc::SYS_socket,
+                libc::SYS_connect,
+                libc::SYS_bind,
+                libc::SYS_mq_open,
+                libc::SYS_mq_unlink,
+                libc::SYS_mq_timedsend,
+                libc::SYS_mq_timedreceive,
+                libc::SYS_mq_notify,
+                libc::SYS_mq_getsetattr,
                 libc::SYS_shmget,
                 libc::SYS_shmat,
                 libc::SYS_shmctl,
