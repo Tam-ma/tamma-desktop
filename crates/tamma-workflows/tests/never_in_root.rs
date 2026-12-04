@@ -585,6 +585,12 @@ fn cancel_defers_temp_cleanup_until_active_driver_exits() {
 
     let scratch = wf.run_scratch_dir(&id).expect("run has scratch dir");
     std::fs::write(scratch.join("in_use.txt"), "driver still running").unwrap();
+    let snap_dir = h
+        .base
+        .join("state/workflows/design-snapshots")
+        .join(format!("{id}.snap-1"));
+    std::fs::create_dir_all(&snap_dir).unwrap();
+    std::fs::write(snap_dir.join("page.html"), "<main>ok</main>").unwrap();
 
     let wf_driver = wf.clone();
     let id_driver = id.clone();
@@ -598,15 +604,20 @@ fn cancel_defers_temp_cleanup_until_active_driver_exits() {
         }
     }
 
-    // Cancel while the driver is still running: temp dir MUST stay intact until the driver exits!
+    // Cancel while the driver is still running: temp dir AND design snapshot MUST stay intact
+    // until the driver exits!
     wf.workflow_cancel(json!({"workflow_id": id, "reason": "stop"}), "local:test")
         .unwrap();
     assert!(
         scratch.join("in_use.txt").is_file(),
         "cancel must not delete temp dir while the local driver/turn is still exiting"
     );
+    assert!(
+        snap_dir.join("page.html").is_file(),
+        "cancel must not delete design snapshot while the local driver/turn is still exiting"
+    );
 
-    // Let the driver exit; deferred cleanup runs automatically on DriveClaim::finish.
+    // Let the driver exit; deferred full cancel_cleanup runs automatically on DriveClaim::finish.
     {
         let mut st = gate.state.lock().unwrap();
         st.1 = true;
@@ -615,6 +626,10 @@ fn cancel_defers_temp_cleanup_until_active_driver_exits() {
     driver.join().unwrap();
     assert!(
         !scratch.exists(),
-        "deferred temp cleanup must remove scratch dir as soon as the active driver exits"
+        "deferred cancel_cleanup must remove scratch dir as soon as the active driver exits"
+    );
+    assert!(
+        !snap_dir.exists(),
+        "deferred cancel_cleanup must remove design snapshot as soon as the active driver exits"
     );
 }

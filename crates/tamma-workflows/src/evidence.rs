@@ -539,23 +539,33 @@ impl Workflows {
         }
     }
 
-    /// Removes `workflow_id`'s private temp folders immediately if no local driver/turn for it is
-    /// still active; otherwise defers cleanup onto the active driver's exit and returns `true`.
-    pub(crate) fn cleanup_or_defer_run_temp(&self, workflow_id: &str) -> bool {
+    /// If any local driver/turn for `workflow_id` (or its child devruns) is currently active in
+    /// `self.driving`, queues `(workflow_id, full_cancel)` onto that driver's exit hook and
+    /// returns `true`. Otherwise returns `false` so the caller can clean up immediately.
+    pub(crate) fn defer_cleanup_if_driving(&self, workflow_id: &str, full_cancel: bool) -> bool {
         let watched = self.driver_ids_for_run(workflow_id);
-        {
-            let driving = self.driving.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(busy) = watched.iter().find(|id| driving.contains_key(*id)) {
-                let mut deferred = self
-                    .deferred_temp_cleanups
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let list = deferred.entry(busy.clone()).or_default();
-                if !list.iter().any(|existing| existing == workflow_id) {
-                    list.push(workflow_id.to_owned());
-                }
-                return true;
-            }
+        let driving = self.driving.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(busy) = watched.iter().find(|id| driving.contains_key(*id)) else {
+            return false;
+        };
+        let mut deferred = self
+            .deferred_cleanups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let list = deferred.entry(busy.clone()).or_default();
+        if let Some((_, existing_full)) = list.iter_mut().find(|(id, _)| id == workflow_id) {
+            *existing_full |= full_cancel;
+        } else {
+            list.push((workflow_id.to_owned(), full_cancel));
+        }
+        true
+    }
+
+    /// Removes `workflow_id`'s private temp folders immediately if no local driver/turn for it is
+    /// still active; otherwise defers temp cleanup onto the active driver's exit and returns `true`.
+    pub(crate) fn cleanup_or_defer_run_temp(&self, workflow_id: &str) -> bool {
+        if self.defer_cleanup_if_driving(workflow_id, false) {
+            return true;
         }
         self.cleanup_run_temp(workflow_id);
         false

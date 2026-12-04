@@ -75,15 +75,18 @@ pub fn list_real_child_names(root: &Path, segments: &[&str]) -> io::Result<Vec<S
 
 /// An RAII guard for a freshly created private (`0700` on Unix) subdirectory.
 ///
-/// On Unix this holds the verified open parent directory file descriptor so `Drop` unlinks the
-/// child strictly via `openat`/`unlinkat` without re-resolving any ancestor path components.
+/// On Unix this holds both the verified open parent directory file descriptor and the open child
+/// directory file descriptor (`child_fd`), pinning the child's `(st_dev, st_ino)` so the
+/// filesystem cannot recycle it while the guard is alive. `Drop` re-opens the child by name via
+/// `openat(parent_fd, name, O_NOFOLLOW | O_DIRECTORY)` and verifies `(st_dev, st_ino)` matches
+/// `fstat(&child_fd)` before clearing contents and unlinking.
 #[derive(Debug)]
 pub struct PrivateDirGuard {
     path: PathBuf,
     #[cfg(unix)]
     parent_fd: Option<rustix::fd::OwnedFd>,
     #[cfg(unix)]
-    expected_identity: (u64, u64),
+    child_fd: Option<rustix::fd::OwnedFd>,
     #[cfg(not(unix))]
     parent_path: PathBuf,
     name: String,
@@ -119,13 +122,10 @@ impl Drop for PrivateDirGuard {
     fn drop(&mut self) {
         #[cfg(unix)]
         {
-            if let Some(parent_fd) = self.parent_fd.take() {
+            if let (Some(parent_fd), Some(child_fd)) = (self.parent_fd.take(), self.child_fd.take())
+            {
                 use rustix::fd::AsFd as _;
-                let _ = unix::remove_child_dir_at(
-                    parent_fd.as_fd(),
-                    &self.name,
-                    Some(self.expected_identity),
-                );
+                let _ = unix::remove_pinned_child_dir_at(parent_fd.as_fd(), child_fd, &self.name);
             }
         }
         #[cfg(not(unix))]
@@ -362,31 +362,30 @@ mod unix {
         }
         let leaf = openat(parent_fd.as_fd(), name, dir_open_flags(), Mode::empty())
             .map_err(map_open_err)?;
-        let initial_stat = verify_owned_dir(leaf.as_fd(), false)?;
-        let identity = stat_identity(&initial_stat);
-        let leaf_stat = match fchmod(leaf.as_fd(), Mode::from_bits_truncate(0o700))
-            .map_err(map_open_err)
+        let leaf_stat = match verify_owned_dir(leaf.as_fd(), false)
+            .and_then(|_| {
+                fchmod(leaf.as_fd(), Mode::from_bits_truncate(0o700)).map_err(map_open_err)
+            })
             .and_then(|()| verify_owned_dir(leaf.as_fd(), true))
         {
             Ok(st) => st,
             Err(e) => {
-                drop(leaf);
-                let _ = remove_child_dir_at(parent_fd.as_fd(), name, Some(identity));
+                let _ = remove_pinned_child_dir_at(parent_fd.as_fd(), leaf, name);
                 return Err(e);
             }
         };
-        drop(leaf);
         let path = match verified_walked_path(&walked_parent, &[name], &leaf_stat) {
             Ok(p) => p,
             Err(e) => {
-                let _ = remove_child_dir_at(parent_fd.as_fd(), name, Some(identity));
+                let _ = remove_pinned_child_dir_at(parent_fd.as_fd(), leaf, name);
                 return Err(e);
             }
         };
+        // Keep `leaf` open inside the guard so the OS cannot recycle `(st_dev, st_ino)` before Drop.
         Ok(PrivateDirGuard {
             path,
             parent_fd: Some(parent_fd),
-            expected_identity: identity,
+            child_fd: Some(leaf),
             name: name.to_owned(),
         })
     }
@@ -406,28 +405,48 @@ mod unix {
                 Err(e) => return Err(map_open_err(e)),
             };
         }
-        remove_child_dir_at(cur.as_fd(), last[0], None)
+        remove_child_dir_at(cur.as_fd(), last[0])
     }
 
-    pub(super) fn remove_child_dir_at(
+    pub(super) fn remove_pinned_child_dir_at(
         parent_fd: BorrowedFd<'_>,
+        pinned_child_fd: OwnedFd,
         name: &str,
-        expected_identity: Option<(u64, u64)>,
     ) -> io::Result<()> {
+        let pinned_st = verify_owned_dir(pinned_child_fd.as_fd(), false)?;
+        let expected = stat_identity(&pinned_st);
+        let opened = match openat(parent_fd, name, dir_open_flags(), Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(()),
+            Err(e) => return Err(map_open_err(e)),
+        };
+        let opened_st = verify_owned_dir(opened.as_fd(), false)?;
+        if stat_identity(&opened_st) != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "private temp directory inode changed before removal",
+            ));
+        }
+        drop(opened);
+        if (pinned_st.st_mode & 0o700) != 0o700 {
+            fchmod(pinned_child_fd.as_fd(), Mode::from_bits_truncate(0o700))
+                .map_err(map_open_err)?;
+        }
+        clear_dir_fd(pinned_child_fd.as_fd(), 0)?;
+        drop(pinned_child_fd);
+        match unlinkat(parent_fd, name, AtFlags::REMOVEDIR) {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(e) => Err(map_open_err(e)),
+        }
+    }
+
+    fn remove_child_dir_at(parent_fd: BorrowedFd<'_>, name: &str) -> io::Result<()> {
         let child_fd = match openat(parent_fd, name, dir_open_flags(), Mode::empty()) {
             Ok(fd) => fd,
             Err(Errno::NOENT) => return Ok(()),
             Err(e) => return Err(map_open_err(e)),
         };
         let st = verify_owned_dir(child_fd.as_fd(), false)?;
-        if let Some(expected) = expected_identity {
-            if stat_identity(&st) != expected {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "private temp directory inode changed before removal",
-                ));
-            }
-        }
         if (st.st_mode & 0o700) != 0o700 {
             fchmod(child_fd.as_fd(), Mode::from_bits_truncate(0o700)).map_err(map_open_err)?;
         }
@@ -659,6 +678,40 @@ mod non_unix {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ensure_list_guard_and_remove_work_cross_platform_and_reject_invalid_segments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::paths::canonicalize(tmp.path()).unwrap().join("root");
+
+        assert!(ensure_private_dir(&root, &[]).is_err());
+        assert!(ensure_private_dir(&root, &["../escape"]).is_err());
+        assert!(ensure_private_dir(&root, &["a/b"]).is_err());
+
+        let dir = ensure_private_dir(&root, &["scratch", "wt-1"]).unwrap();
+        assert!(dir.is_dir());
+        assert_eq!(
+            list_real_child_names(&root, &["scratch"]).unwrap(),
+            vec!["wt-1".to_owned()]
+        );
+
+        let guard = PrivateDirGuard::create_new(&dir, "turn-1").unwrap();
+        let turn_path = guard.path().to_path_buf();
+        std::fs::write(turn_path.join("note.txt"), "hi").unwrap();
+        // Existing name must fail without deleting `turn-1`.
+        assert_eq!(
+            PrivateDirGuard::create_new(&dir, "turn-1")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert!(turn_path.join("note.txt").is_file());
+        drop(guard);
+        assert!(!turn_path.exists());
+
+        remove_private_dir(&root, &["scratch", "wt-1"]).unwrap();
+        assert!(!dir.exists());
+    }
 
     #[cfg(unix)]
     #[test]

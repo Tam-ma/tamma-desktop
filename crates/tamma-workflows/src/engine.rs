@@ -868,14 +868,18 @@ impl<'a> DriveClaim<'a> {
         }
         self.wf.cfg.ports.agent.end_drive(&self.id);
         driving.remove(&self.id);
-        let deferred = lock(&self.wf.deferred_temp_cleanups)
+        let deferred = lock(&self.wf.deferred_cleanups)
             .remove(&self.id)
             .unwrap_or_default();
         self.active = false;
         self.wf.drive_done.notify_all();
         drop(driving);
-        for wf_id in deferred {
-            let _ = self.wf.cleanup_or_defer_run_temp(&wf_id);
+        for (wf_id, full_cancel) in deferred {
+            if full_cancel {
+                self.wf.cancel_cleanup(&wf_id);
+            } else {
+                let _ = self.wf.cleanup_or_defer_run_temp(&wf_id);
+            }
         }
         true
     }
@@ -2743,9 +2747,16 @@ impl Workflows {
     /// touched; its branch is kept when it was pushed, has a pull request, or could not be
     /// checked. The cancel is already committed, so nothing here can fail it: whatever could
     /// not be done stays in place and the run history records why.
-    fn cancel_cleanup(&self, workflow_id: &str) {
+    pub(crate) fn cancel_cleanup(&self, workflow_id: &str) {
+        // Defer ALL cancel cleanup (design snapshot, private temp/scratch, and worktree capture +
+        // removal) if a local driver/turn for this run is still exiting; the exiting driver calls
+        // `cancel_cleanup` once it finishes so nothing is deleted mid-turn and checkouts are still
+        // cleaned up normally once the turn stops.
+        if self.defer_cleanup_if_driving(workflow_id, true) {
+            return;
+        }
         crate::design_snapshot::remove_for_workflow(&self.cfg.dir, workflow_id);
-        let temp_deferred = self.cleanup_or_defer_run_temp(workflow_id);
+        self.cleanup_run_temp(workflow_id);
         let row = self
             .cfg
             .ports
@@ -2758,13 +2769,6 @@ impl Workflows {
                 .record_cancel_cleanup(workflow_id, json!({"outcome": "nothing_to_remove"}));
         };
         let mut summary = json!({"worktree_id": row.worktree_id, "branch": row.branch});
-        if temp_deferred {
-            return self.record_kept_checkout(
-                workflow_id,
-                summary,
-                "a local turn is still exiting; temp cleanup deferred until it stops".into(),
-            );
-        }
         // As in a failed run: after a turn changed the live project's Git settings, no Git
         // command runs in any checkout of it (checked before the branch is looked at).
         let tampered = self
