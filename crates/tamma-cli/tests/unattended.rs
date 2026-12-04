@@ -74,11 +74,11 @@ fn cmd(fake_home: &Path, home: Option<&Path>, args: &[&str]) -> Command {
 async fn run(mut c: Command, stdin: Option<String>) -> Output {
     tokio::task::spawn_blocking(move || {
         let mut child = c.spawn().unwrap();
-        let mut input = child.stdin.take().unwrap();
-        if let Some(s) = stdin {
-            input.write_all(s.as_bytes()).unwrap();
-        }
-        drop(input);
+        // A refused command exits without reading its stdin.
+        give_stdin(
+            child.stdin.take().unwrap(),
+            stdin.as_deref().unwrap_or_default().as_bytes(),
+        );
         child.wait_with_output().unwrap()
     })
     .await

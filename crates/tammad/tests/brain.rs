@@ -635,6 +635,35 @@ async fn hello_advertises_brain_feature() {
     d.shutdown().await;
 }
 
+/// `TAMMA_BORROWED_SEAT=1`: status says so, and sign-in, sign-out, unlinking and GitHub
+/// disconnect are refused over IPC with `BRAIN.BORROWED_SEAT`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_borrowed_seat_is_reported_and_its_sign_in_actions_are_refused_over_ipc() {
+    let home = Home::new();
+    let mut cfg = home.config();
+    cfg.brain.borrowed_seat = true;
+    let d = tammad::start(cfg).await.unwrap();
+    let mut c = client(&d).await;
+
+    let st = c.call("brain.status", json!({})).await.unwrap();
+    assert_eq!(st["borrowed_seat"], true);
+    assert_eq!(st["seat_refreshable"], false);
+    c.call("brain.configure", json!({"tamma_ai_enabled": true}))
+        .await
+        .unwrap();
+    for (method, params) in [
+        ("brain.login.start", json!({})),
+        ("brain.logout", json!({})),
+        ("brain.device.revoke", json!({})),
+        ("brain.github.disconnect", json!({})),
+    ] {
+        let e = c.call(method, params).await.unwrap_err();
+        assert_eq!(code_of(&e), "BRAIN.BORROWED_SEAT", "{method}");
+    }
+    drop(c);
+    d.shutdown().await;
+}
+
 /// Wave 16B: one-click browser sign-in over IPC. `brain.login.start` → pending (user code and
 /// link only) → the user approves at the mock identity portal → the background poller stores
 /// the seat, adopts the portal's Brain origin and registers the device with DPoP →
@@ -770,17 +799,20 @@ async fn browser_sign_in_over_ipc_registers_refreshes_and_signs_out() {
     responses.push(done);
     responses.push(st);
 
-    // Silent refresh before expiry, then after the Brain rejects an expired seat.
+    // Silent refresh before expiry, then after the Brain rejects an expired seat. The 30 s
+    // seat is already inside the refresh window: the background refresher may renew it first
+    // (once, then the minimum gap holds it back), or a request does.
     rank_an_account(&mut c).await;
 
     let run = c.call("brain.run.start", start_params(true)).await.unwrap();
     assert_not_done_locally(&run);
-    assert_eq!(auth.count("/api/v1/token/refresh"), 1);
+    let refreshed = auth.count("/api/v1/token/refresh");
+    assert!((1..=2).contains(&refreshed), "{refreshed}");
     let current = auth.minted_seats().last().cloned().unwrap();
     mock.ledger().revoke(&current);
     let run = c.call("brain.run.start", start_params(true)).await.unwrap();
     assert_not_done_locally(&run);
-    assert_eq!(auth.count("/api/v1/token/refresh"), 2);
+    assert_eq!(auth.count("/api/v1/token/refresh"), refreshed + 1);
     assert!(!auth.reuse_detected());
     responses.push(run);
 
@@ -1499,11 +1531,14 @@ async fn paid_without_test_command(
     let claims = tamma_brain_client::device::b64e(br#"{"seat_tier":"pro"}"#);
     let fixture = ["h.", claims.as_str(), ".s"].concat();
     let mock = MockBrain::start(&fixture, MARKER).await.unwrap();
+    // Shaped like the benchmark's roombook project: start, test and lint scripts, a `src/`
+    // folder and no lockfile.
     let ws = home.dir.path().join("workspace");
-    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("src").join("server.js"), "").unwrap();
     std::fs::write(
         ws.join("package.json"),
-        r#"{"scripts": {"test": "node --test"}}"#,
+        r#"{"scripts": {"start": "node src/server.js", "test": "node --test", "lint": "node scripts/lint.mjs"}}"#,
     )
     .unwrap();
     let d = daemon_unconfirmed(home).await;
@@ -1590,8 +1625,12 @@ async fn a_standalone_run_asks_for_the_test_command_once_and_starts_once_the_per
     let cards = test_command_cards(&mut c).await;
     assert_eq!(cards.len(), 1, "{cards:?}");
     let candidates = cards[0]["subject"]["candidates"].as_array().unwrap();
-    assert_eq!(candidates[0][1], "run", "{cards:?}");
-    assert_eq!(candidates[0][2], "test", "{cards:?}");
+    let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+    assert_eq!(
+        cards[0]["subject"]["candidates"],
+        json!([[npm, "run", "test"], [npm, "run", "lint"]]),
+        "{cards:?}"
+    );
     assert_eq!(starts(&mock), 0, "nothing starts before the person answers");
 
     // The person confirms the found command: it is stored for the project and the waiting

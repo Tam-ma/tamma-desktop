@@ -68,7 +68,9 @@ pub(crate) fn provider_failure(turn: &Value) -> crate::ports::PortError {
     if let Some(wait) = limits_wait(turn) {
         return crate::ports::PortError::waiting_for_limits(&wait);
     }
-    let reason = turn["error"]["kind"].as_str();
+    let reason = turn["error"]["kind"]
+        .as_str()
+        .or_else(|| (turn["status"] == "cancelled").then_some(crate::ports::TURN_CANCELLED));
     let kind =
         serde_json::from_value::<tamma_providers::driver::ErrorKind>(turn["error"]["kind"].clone())
             .ok();
@@ -122,7 +124,7 @@ fn set_escalation_field(tx: &Connection, wf: &WorkflowRow, key: &str, value: Val
     Ok(())
 }
 
-fn existing_checkout(
+pub(crate) fn existing_checkout(
     ws: &tamma_git::Workspace,
     wf: &WorkflowRow,
 ) -> tamma_git::Result<Option<tamma_git::WorktreeRecord>> {
@@ -1656,10 +1658,12 @@ impl Workflows {
         if let (Some(cloud), Some(id)) = (self.cloud.get(), cloud_id) {
             cloud.cancel(&id)?;
         }
-        self.cfg.ports.agent.cancel(&p.workflow_id);
-        self.cancel_cleanup(&p.workflow_id);
+        // The runs working for it end first, so a turn the cancel stops is never taken for an
+        // interruption and run again in the worktree the cleanup removes.
         self.requirements_cancel_for_work(&p.workflow_id);
         self.devruns_cancel_for_work(&p.workflow_id);
+        self.cfg.ports.agent.cancel(&p.workflow_id);
+        self.cancel_cleanup(&p.workflow_id);
         Ok(result)
     }
 
@@ -3388,12 +3392,15 @@ impl Workflows {
         &self,
         wf: &WorkflowRow,
     ) -> Result<tamma_providers::approvals::ReadPolicy> {
-        let project_checks = match &self.cfg.ports.workspace {
-            Some(ws) => existing_checkout(ws, wf)
-                .ok()
-                .flatten()
-                .and_then(|record| crate::check_pin::for_run(ws, &record)),
-            None => None,
+        let record = self
+            .cfg
+            .ports
+            .workspace
+            .as_ref()
+            .and_then(|ws| existing_checkout(ws, wf).ok().flatten());
+        let project_checks = match (&self.cfg.ports.workspace, &record) {
+            (Some(ws), Some(record)) => crate::check_pin::for_run(ws, record),
+            _ => None,
         };
         Ok(tamma_providers::approvals::ReadPolicy {
             own_scope: None,
@@ -3403,6 +3410,12 @@ impl Workflows {
                 .unwrap_or_default(),
             project_checks,
             declared_checks: false,
+            // The run's own records, rewritten from the store for this turn, and its commits.
+            read_roots: self.refresh_evidence(wf).into_iter().collect(),
+            revisions: crate::evidence::revisions(
+                wf,
+                record.as_ref().map(|r| r.resolved_base_oid.as_str()),
+            ),
         })
     }
 
@@ -3476,12 +3489,16 @@ impl Workflows {
         }
         let available = self.available_inputs(wf)?;
         let cwd = self.stage_cwd(wf)?;
+        let approval_policy = self.approval_policy(wf)?;
+        if let Some(note) = crate::evidence::note(&approval_policy) {
+            extra.push(note);
+        }
         Ok(StageCtx {
             definition_id: wf.definition_id.clone(),
             manifest,
             available,
             turn_integrity: None,
-            approval_policy: self.approval_policy(wf)?,
+            approval_policy,
             cwd,
             review_authors: Vec::new(),
             review_author_models: Vec::new(),
@@ -5839,6 +5856,21 @@ mod tests {
         assert!(failure.retryable);
         turn["attempts"] = json!([{}, {}]);
         assert!(!provider_failure(&turn).retryable);
+    }
+
+    #[test]
+    fn a_stopped_turn_fails_as_cancelled_in_both_shapes() {
+        let stopped = json!({"status": "failed", "attempts": [{}],
+            "error": {"kind": "cancelled", "message": "turn cancelled by the operator"}});
+        let before_dispatch = json!({"status": "cancelled", "attempts": []});
+        for turn in [stopped, before_dispatch] {
+            let failure = provider_failure(&turn);
+            assert_eq!(
+                failure.reason.as_deref(),
+                Some(crate::ports::TURN_CANCELLED)
+            );
+            assert!(!failure.retryable);
+        }
     }
 
     #[test]

@@ -108,6 +108,8 @@ export interface DaemonStatus {
   errorCode?: string | null;
   /** For `START.FOLDER_ACCESS` only: the configured folder macOS refused. Shown on screen, nowhere else. */
   errorFolder?: string | null;
+  /** Where the link stands; `stopped` once automatic restarts reached their limit (`START.STOPPED`). */
+  phase?: "connected" | "starting" | "disconnected" | "stopped";
   lifecycle: LifecycleState;
   daemon: DaemonInfo | null;
 }
@@ -575,8 +577,13 @@ export interface LawhDecision {
   stepTitles?: Record<string, string>;
   /** True when this decision card represents an escalated ("Needs you") workflow gate. */
   escalated?: boolean;
-  /** A test command card's suggested commands (found from the project's files), as typed text. */
+  /**
+   * A test command card's suggested commands (found from the project's files), as typed text.
+   * Undefined until loaded from the task inbox (events never carry them); `[]` when none were found.
+   */
   testCommandCandidates?: string[];
+  /** A test command card whose commands could not be loaded (after retries): the person may retry or type one. */
+  testCommandLoadFailed?: boolean;
   /** A clarification task's open questions, each answered in its own field. */
   questions?: { id: string; text: string; impact: string | null }[];
 }
@@ -855,6 +862,8 @@ export type DaemonEvent =
   | { kind: "shell.deep_link"; route: DeepLinkRoute; requiresConfirmation: boolean }
   | { kind: "shell.deep_link_rejected"; code: string; message: string }
   | { kind: "shell.quit_prompt"; count: number }
+  /** The window went to the background: the quit prompt is no longer wanted. */
+  | { kind: "shell.quit_prompt_closed" }
   | { kind: "shell.thread"; id: string }
   | { kind: "shell.project_drop"; tokens: string[] }
   | { kind: "shell.menu"; action: MenuAction }
@@ -922,9 +931,10 @@ export interface FocusMainWindowResult {
 export interface CommandMap {
   // Native host commands (src-tauri/src/ipc.rs)
   shell_info: { args: NoArgs; result: ShellInfo };
-  daemon_status: { args: NoArgs; result: DaemonStatus };
+  /** `reportOnly` (the status bar's heartbeat) never connects or starts the service. */
+  daemon_status: { args: { reportOnly?: boolean }; result: DaemonStatus };
   validate_deep_link: { args: { url: string }; result: DaemonEvent };
-  quit_ui: { args: { choice?: "quit" | "background" }; result: null };
+  quit_ui: { args: { choice?: "quit" | "background" | "cancel" }; result: null };
   open_external: { args: { url: string }; result: null };
   open_externally: { args: { target: ExternalTarget }; result: null };
   focus_main_window: { args: NoArgs; result: FocusMainWindowResult };
