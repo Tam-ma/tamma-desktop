@@ -382,36 +382,69 @@ fn codex_review_regressions_pr_a() {
         );
     }
 
-    // 3. `~/.curlrc` with dangerous directives fails closed unless `-q`/`--disable` is first arg.
+    // 3. `~/.curlrc`, `$XDG_CONFIG_HOME/.curlrc`, and `$XDG_CONFIG_HOME/wgetrc` fail closed on
+    //    ANY non-blank, non-comment directive (even unrecognized ones) unless `-q`/`--disable`
+    //    is argv[1] (curl) or `--no-config` (wget).
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
+    let xdg = tmp.path().join("xdg");
     std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join(".curlrc"), "proxy = http://127.0.0.1:8080\n").unwrap();
-    let rc_ctx = MatchContext::for_run("/home/dev/project")
+    std::fs::create_dir_all(&xdg).unwrap();
+    // Comment-only `.curlrc` is harmless.
+    std::fs::write(home.join(".curlrc"), "# comment only\n\n").unwrap();
+    let clean_rc_ctx = MatchContext::for_run("/home/dev/project")
         .with_cwd("/home/dev/project")
         .with_home_dir(&home)
+        .with_xdg_config_home(&xdg)
         .with_run_listeners([RunListenerTarget::V4(Ipv4Addr::LOCALHOST, 8792)])
         .with_log_fallbacks(false);
-    let rc_blocked = classify(&rc_ctx, "curl -s http://127.0.0.1:8792/health");
+    let rc_clean = classify(&clean_rc_ctx, "curl -s http://127.0.0.1:8792/health");
     assert_eq!(
-        (rc_blocked.action_id.as_str(), rc_blocked.level),
+        (rc_clean.action_id.as_str(), rc_clean.level),
+        ("net.request.local", 35)
+    );
+    // Unrecognized directive in `$XDG_CONFIG_HOME/.curlrc` fails closed!
+    std::fs::write(xdg.join(".curlrc"), "some-future-flag = 1\n").unwrap();
+    let xdg_blocked = classify(&clean_rc_ctx, "curl -s http://127.0.0.1:8792/health");
+    assert_eq!(
+        (xdg_blocked.action_id.as_str(), xdg_blocked.level),
         ("net.request.internal", 90)
     );
     // `-q` NOT as first arg does NOT disable `.curlrc` in curl!
-    let rc_late_q = classify(&rc_ctx, "curl -s -q http://127.0.0.1:8792/health");
+    let rc_late_q = classify(&clean_rc_ctx, "curl -s -q http://127.0.0.1:8792/health");
     assert_eq!(
         (rc_late_q.action_id.as_str(), rc_late_q.level),
         ("net.request.internal", 90)
     );
     // `-q` or `--disable` as FIRST arg disables `.curlrc` -> 35.
-    let rc_disabled = classify(&rc_ctx, "curl -q -s http://127.0.0.1:8792/health");
+    let rc_disabled = classify(&clean_rc_ctx, "curl -q -s http://127.0.0.1:8792/health");
     assert_eq!(
         (rc_disabled.action_id.as_str(), rc_disabled.level),
         ("net.request.local", 35)
     );
+    // Unrecognized directive in `$XDG_CONFIG_HOME/wgetrc` fails closed unless `--no-config`.
+    std::fs::write(xdg.join("wgetrc"), "some_future_wget_opt = on\n").unwrap();
+    let wget_rc_blocked = classify(
+        &clean_rc_ctx,
+        "wget --max-redirect=0 http://127.0.0.1:8792/health",
+    );
+    assert_eq!(
+        (wget_rc_blocked.action_id.as_str(), wget_rc_blocked.level),
+        ("net.request.internal", 90)
+    );
+    let wget_rc_disabled = classify(
+        &clean_rc_ctx,
+        "wget --no-config --max-redirect=0 http://127.0.0.1:8792/health",
+    );
+    assert!(
+        wget_rc_disabled.level < 90,
+        "wget --no-config should not fail closed on wgetrc: {} ({})",
+        wget_rc_disabled.action_id,
+        wget_rc_disabled.level
+    );
 
     // 4. Public DNS names stay raised to 85 by NETWORK_REACH, and decision-time resolved IPs
-    //    upgrade metadata -> 101 and loopback/LAN -> 90.
+    //    upgrade metadata -> 101 and loopback/LAN -> 90 (including trailing-dot FQDNs!).
     let pub_cls = classify(&ctx, "curl -s https://example.com/");
     assert_eq!(
         (pub_cls.action_id.as_str(), pub_cls.level),
@@ -422,20 +455,33 @@ fn codex_review_regressions_pr_a() {
         "evil.example.com",
         [IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))],
     );
-    let cls_meta = classify(&meta_dns, "curl -s https://evil.example.com/");
-    assert_eq!(
-        (cls_meta.action_id.as_str(), cls_meta.level),
-        ("net.request.metadata", 101)
-    );
+    for cmd in [
+        "curl -s https://evil.example.com/",
+        "curl -s https://evil.example.com./",
+    ] {
+        let cls_meta = classify(&meta_dns, cmd);
+        assert_eq!(
+            (cls_meta.action_id.as_str(), cls_meta.level),
+            ("net.request.metadata", 101),
+            "{cmd}"
+        );
+    }
 
-    let lan_dns = ctx
-        .clone()
-        .with_resolved_host("evil.example.com", [IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))]);
-    let cls_lan = classify(&lan_dns, "curl -s https://evil.example.com/");
-    assert_eq!(
-        (cls_lan.action_id.as_str(), cls_lan.level),
-        ("net.request.internal", 90)
+    let lan_dns = ctx.clone().with_resolved_host(
+        "evil.example.com.",
+        [IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))],
     );
+    for cmd in [
+        "curl -s https://evil.example.com/",
+        "curl -s https://evil.example.com./",
+    ] {
+        let cls_lan = classify(&lan_dns, cmd);
+        assert_eq!(
+            (cls_lan.action_id.as_str(), cls_lan.level),
+            ("net.request.internal", 90),
+            "{cmd}"
+        );
+    }
 
     let lo_dns = ctx
         .clone()

@@ -5861,6 +5861,9 @@ impl ProviderHub {
                 {
                     ctx.env = ctx.env.with_scratch_dir(dir);
                 }
+                if let Some(e) = exec {
+                    e.record_xdg_config_home(ctx.env.get("XDG_CONFIG_HOME"));
+                }
                 let driver = self.factory.driver(&inst);
                 let caps = driver.capabilities(&ctx);
                 if !caps.satisfies(spec.allowed_tools.as_deref(), spec.max_turns) {
