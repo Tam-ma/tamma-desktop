@@ -12,9 +12,7 @@
 //!   the per-turn `CLAUDE_CODE_SHELL_PREFIX` launcher script outside the sandbox.
 
 use std::ffi::OsString;
-#[cfg(unix)]
-use std::io::Read;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Stdio;
@@ -211,8 +209,9 @@ impl CommandSandbox {
 
             // Pre-create the failure marker as an empty owner-only file so the launcher can
             // verify the reporting channel is open and writable before executing anything, and
-            // so the controller detects deletion/tampering as a failure.
-            write_private_file(&failure_marker, b"", 0o600)?;
+            // so the controller detects deletion/replacement/chmod tampering via `(dev, ino)`.
+            let marker_meta = write_private_file(&failure_marker, b"", 0o600)?;
+            let failure_marker_id = marker_identity(&marker_meta);
             if let Err(e) = ensure_private_dir(&pgids_dir) {
                 let _ = std::fs::remove_file(&failure_marker);
                 return Err(e);
@@ -267,6 +266,7 @@ impl CommandSandbox {
                 script_path,
                 config_path,
                 failure_marker,
+                failure_marker_id,
                 seen_marker,
                 seen_nonce,
                 pgids_dir,
@@ -304,6 +304,29 @@ impl McpBypass {
     }
 }
 
+/// Platform-independent identity of a pre-created marker file (`(dev, ino)` on Unix).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarkerIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+#[cfg(unix)]
+fn marker_identity(meta: &std::fs::Metadata) -> MarkerIdentity {
+    use std::os::unix::fs::MetadataExt;
+    MarkerIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    }
+}
+
+#[cfg(not(unix))]
+fn marker_identity(_meta: &std::fs::Metadata) -> MarkerIdentity {
+    MarkerIdentity {}
+}
+
 /// On-disk per-turn files for a `CLAUDE_CODE_SHELL_PREFIX` wrapper. Terminates any lingering
 /// confined process groups and removes all per-turn files on drop.
 #[derive(Debug)]
@@ -311,6 +334,7 @@ pub struct LauncherGuard {
     script_path: PathBuf,
     config_path: PathBuf,
     failure_marker: PathBuf,
+    failure_marker_id: MarkerIdentity,
     seen_marker: PathBuf,
     seen_nonce: String,
     pgids_dir: PathBuf,
@@ -323,6 +347,10 @@ impl LauncherGuard {
 
     pub fn failure_marker(&self) -> &Path {
         &self.failure_marker
+    }
+
+    pub fn failure_marker_id(&self) -> MarkerIdentity {
+        self.failure_marker_id
     }
 
     pub fn seen_marker(&self) -> &Path {
@@ -373,9 +401,11 @@ pub struct PreparedTurnSandbox {
 
 #[derive(Debug, Default)]
 struct ControllerInner {
+    attempt_gen: u64,
     prepared: Option<PreparedTurnSandbox>,
     receipt: Option<Confined>,
     failure_marker: Option<PathBuf>,
+    failure_marker_id: Option<MarkerIdentity>,
     seen_marker: Option<PathBuf>,
     seen_nonce: Option<String>,
 }
@@ -404,12 +434,14 @@ impl TurnSandboxController {
     /// Clears active/prepared state before a new routing or failover attempt. Any prior
     /// confinement failure latch stays set for the remainder of the turn.
     pub fn reset_for_attempt(&self) {
+        let mut inner = self.lock();
+        inner.attempt_gen = inner.attempt_gen.wrapping_add(1);
         self.active.store(false, Ordering::SeqCst);
         self.wrapper_seen.store(false, Ordering::SeqCst);
-        let mut inner = self.lock();
         inner.prepared = None;
         inner.receipt = None;
         inner.failure_marker = None;
+        inner.failure_marker_id = None;
         inner.seen_marker = None;
         inner.seen_nonce = None;
     }
@@ -432,25 +464,37 @@ impl TurnSandboxController {
         self.lock().prepared.take()
     }
 
-    /// Arms the turn's sandbox with `receipt`, `failure_marker`, and the per-turn wrapper-seen
-    /// handshake `(seen_marker, seen_nonce)` until the returned guard drops. `is_verified()` stays
-    /// `false` until `seen_marker` carries `seen_nonce`, proving the configured provider binary
-    /// actually invokes the sandbox wrapper.
+    /// Arms the turn's sandbox with `receipt`, `failure_marker` (and its expected `(dev, ino)`
+    /// identity when known), and the per-turn wrapper-seen handshake `(seen_marker, seen_nonce)`
+    /// until the returned guard drops. `is_verified()` stays `false` until `seen_marker` carries
+    /// `seen_nonce`, proving the configured provider binary actually invokes the sandbox wrapper.
     pub fn activate(
         self: &Arc<Self>,
         receipt: Confined,
         failure_marker: PathBuf,
+        failure_marker_id: Option<MarkerIdentity>,
         seen_marker: PathBuf,
         seen_nonce: String,
     ) -> ActiveSandboxGuard {
+        let verified_id = match inspect_failure_marker(&failure_marker, failure_marker_id) {
+            MarkerCheck::Clean(id) => Some(id),
+            MarkerCheck::Tripped(_) => None,
+        };
         let mut inner = self.lock();
+        inner.attempt_gen = inner.attempt_gen.wrapping_add(1);
+        self.wrapper_seen.store(false, Ordering::SeqCst);
         if !self.latched_failed.load(Ordering::SeqCst) {
-            inner.receipt = Some(receipt);
-            inner.failure_marker = Some(failure_marker);
-            inner.seen_marker = Some(seen_marker);
-            inner.seen_nonce = Some(seen_nonce);
-            self.wrapper_seen.store(false, Ordering::SeqCst);
-            self.active.store(true, Ordering::SeqCst);
+            if let Some(id) = verified_id {
+                inner.receipt = Some(receipt);
+                inner.failure_marker = Some(failure_marker);
+                inner.failure_marker_id = Some(id);
+                inner.seen_marker = Some(seen_marker);
+                inner.seen_nonce = Some(seen_nonce);
+                self.active.store(true, Ordering::SeqCst);
+            } else {
+                self.latched_failed.store(true, Ordering::SeqCst);
+                self.active.store(false, Ordering::SeqCst);
+            }
         }
         drop(inner);
         ActiveSandboxGuard {
@@ -460,32 +504,26 @@ impl TurnSandboxController {
 
     /// Latches this turn permanently unverified (e.g. if a command failed confinement).
     pub fn latch_failed(&self) {
+        let mut inner = self.lock();
+        inner.attempt_gen = inner.attempt_gen.wrapping_add(1);
         self.latched_failed.store(true, Ordering::SeqCst);
         self.active.store(false, Ordering::SeqCst);
         self.wrapper_seen.store(false, Ordering::SeqCst);
     }
 
-    /// Checks whether the failure marker was populated, deleted, or tampered with, and latches
-    /// `latched_failed` if so.
+    /// Checks whether the failure marker was populated, deleted, replaced, chmodded, or swapped
+    /// with a non-regular file (e.g. symlink/FIFO), and latches `latched_failed` if so. Never
+    /// opens or reads a rejected path by pathname.
     fn poll_failure_marker(&self) {
-        let marker = self.lock().failure_marker.clone();
+        let (marker, expected_id) = {
+            let inner = self.lock();
+            (inner.failure_marker.clone(), inner.failure_marker_id)
+        };
         if let Some(path) = marker {
-            let tripped = match std::fs::symlink_metadata(&path) {
-                Ok(meta) => {
-                    !meta.is_file()
-                        || meta.file_type().is_symlink()
-                        || !owned_by_current_user(&meta)
-                        || meta.len() > 0
-                }
-                Err(_) => true,
-            };
-            if tripped {
+            if let MarkerCheck::Tripped(code) = inspect_failure_marker(&path, expected_id) {
+                let mut inner = self.lock();
+                inner.attempt_gen = inner.attempt_gen.wrapping_add(1);
                 if !self.latched_failed.swap(true, Ordering::SeqCst) {
-                    let code = std::fs::read_to_string(&path)
-                        .ok()
-                        .map(|s| s.trim().to_owned())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "sandbox.marker_unusable".to_owned());
                     tracing::warn!(
                         code = code.as_str(),
                         "sandbox confinement failed during turn; latching sandbox_verified=false"
@@ -497,6 +535,33 @@ impl TurnSandboxController {
         }
     }
 
+    /// Captures `(attempt_gen, seen_marker, seen_nonce)` under the lock for a handshake poll.
+    fn snapshot_seen_poll(&self) -> Option<(u64, PathBuf, String)> {
+        let inner = self.lock();
+        if self.latched_failed.load(Ordering::SeqCst) || !self.active.load(Ordering::SeqCst) {
+            return None;
+        }
+        match (&inner.seen_marker, &inner.seen_nonce) {
+            (Some(p), Some(n)) if !n.is_empty() => Some((inner.attempt_gen, p.clone(), n.clone())),
+            _ => None,
+        }
+    }
+
+    /// Commits a successful handshake poll only if `attempt_gen` still matches (preventing a
+    /// concurrent reset/reactivation from caching a stale handshake result).
+    fn commit_seen_poll(&self, captured_gen: u64) -> bool {
+        let inner = self.lock();
+        if inner.attempt_gen == captured_gen
+            && self.active.load(Ordering::SeqCst)
+            && !self.latched_failed.load(Ordering::SeqCst)
+        {
+            self.wrapper_seen.store(true, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Checks whether the per-turn wrapper-seen marker has been written with the exact expected
     /// nonce, proving the running provider binary invoked our sandbox wrapper for a confined
     /// command.
@@ -504,25 +569,11 @@ impl TurnSandboxController {
         if self.wrapper_seen.load(Ordering::SeqCst) {
             return true;
         }
-        let (path, nonce) = {
-            let inner = self.lock();
-            match (&inner.seen_marker, &inner.seen_nonce) {
-                (Some(p), Some(n)) if !n.is_empty() => (p.clone(), n.clone()),
-                _ => return false,
-            }
-        };
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        let Some((captured_gen, path, nonce)) = self.snapshot_seen_poll() else {
             return false;
         };
-        if !meta.is_file() || meta.file_type().is_symlink() || !owned_by_current_user(&meta) {
-            return false;
-        }
-        let Ok(contents) = std::fs::read_to_string(&path) else {
-            return false;
-        };
-        if constant_time_eq(contents.trim(), &nonce) {
-            self.wrapper_seen.store(true, Ordering::SeqCst);
-            true
+        if verify_seen_marker_file(&path, &nonce) {
+            self.commit_seen_poll(captured_gen)
         } else {
             false
         }
@@ -561,14 +612,99 @@ pub struct ActiveSandboxGuard {
 impl Drop for ActiveSandboxGuard {
     fn drop(&mut self) {
         self.controller.poll_failure_marker();
+        let mut inner = self.controller.lock();
+        inner.attempt_gen = inner.attempt_gen.wrapping_add(1);
         self.controller.active.store(false, Ordering::SeqCst);
         self.controller.wrapper_seen.store(false, Ordering::SeqCst);
-        let mut inner = self.controller.lock();
         inner.receipt = None;
         inner.failure_marker = None;
+        inner.failure_marker_id = None;
         inner.seen_marker = None;
         inner.seen_nonce = None;
     }
+}
+
+enum MarkerCheck {
+    Clean(MarkerIdentity),
+    Tripped(String),
+}
+
+/// Opens `path` with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, verifies via `fstat` that it is an
+/// owner-only (`0o600`) regular file with matching `(dev, ino)` (when `expected_id` is given),
+/// and reads any failure code strictly from that verified fd. Never blocks on a FIFO and never
+/// reads a rejected file by pathname.
+fn inspect_failure_marker(path: &Path, expected_id: Option<MarkerIdentity>) -> MarkerCheck {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use nix::fcntl::OFlag;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits());
+    }
+    let Ok(mut file) = opts.open(path) else {
+        return MarkerCheck::Tripped("sandbox.marker_unusable".to_owned());
+    };
+    let Ok(meta) = file.metadata() else {
+        return MarkerCheck::Tripped("sandbox.marker_unusable".to_owned());
+    };
+    if !meta.is_file() || !owned_by_current_user(&meta) || !is_exact_mode_0600(&meta) {
+        return MarkerCheck::Tripped("sandbox.marker_tampered".to_owned());
+    }
+    let id = marker_identity(&meta);
+    if expected_id.is_some_and(|expected| expected != id) {
+        return MarkerCheck::Tripped("sandbox.marker_replaced".to_owned());
+    }
+    if meta.len() == 0 {
+        return MarkerCheck::Clean(id);
+    }
+    let mut buf = String::new();
+    let _ = std::io::Read::take(&mut file, 256).read_to_string(&mut buf);
+    let code = buf.trim();
+    MarkerCheck::Tripped(if code.is_empty() {
+        "sandbox.marker_unusable".to_owned()
+    } else {
+        code.to_owned()
+    })
+}
+
+fn verify_seen_marker_file(path: &Path, expected_nonce: &str) -> bool {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use nix::fcntl::OFlag;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits());
+    }
+    let Ok(mut file) = opts.open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || !owned_by_current_user(&meta) || !is_exact_mode_0600(&meta) {
+        return false;
+    }
+    let mut contents = String::new();
+    if std::io::Read::take(&mut file, 256)
+        .read_to_string(&mut contents)
+        .is_err()
+    {
+        return false;
+    }
+    constant_time_eq(contents.trim(), expected_nonce)
+}
+
+#[cfg(unix)]
+fn is_exact_mode_0600(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    (meta.permissions().mode() & 0o7777) == 0o600
+}
+
+#[cfg(not(unix))]
+fn is_exact_mode_0600(_meta: &std::fs::Metadata) -> bool {
+    true
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -594,8 +730,9 @@ struct LauncherConfig {
 struct ActivePgidRecord {
     pgid: u32,
     uid: u32,
-    start_token: Option<String>,
+    start_token: String,
     wrapper_pid: u32,
+    #[serde(default)]
     wrapper_start_token: Option<String>,
 }
 
@@ -722,17 +859,24 @@ fn parse_exec_args(args: &[OsString]) -> Result<ParsedExecArgs, Option<PathBuf>>
     }
 }
 
-/// Opens the pre-created owner-only failure marker file for writing (never creating a new file
-/// and refusing symlinks or files not owned by the current user).
+/// Opens the pre-created owner-only (`0o600`) failure marker file for writing without following
+/// symlinks or blocking on a FIFO, verifying via `fstat` that it is a regular `0o600` file owned
+/// by the current user.
 fn open_failure_marker(path: &Path) -> Result<std::fs::File, ()> {
-    let meta = std::fs::symlink_metadata(path).map_err(|_| ())?;
-    if !meta.is_file() || meta.file_type().is_symlink() || !owned_by_current_user(&meta) {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true);
+    #[cfg(unix)]
+    {
+        use nix::fcntl::OFlag;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits());
+    }
+    let file = opts.open(path).map_err(|_| ())?;
+    let meta = file.metadata().map_err(|_| ())?;
+    if !meta.is_file() || !owned_by_current_user(&meta) || !is_exact_mode_0600(&meta) {
         return Err(());
     }
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .map_err(|_| ())
+    Ok(file)
 }
 
 fn record_failure(file: &mut std::fs::File, code: &str) {
@@ -871,12 +1015,38 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
             }
         }
 
+        // Put the launcher itself in its own process group and synchronously register its PGID
+        // BEFORE spawning the confined child so teardown can always sweep it. Fail closed if
+        // process-group registration or kernel start-token capture fails.
+        let self_pid = std::process::id();
+        let _ = nix::unistd::setpgid(nix::unistd::Pid::from_raw(0), nix::unistd::Pid::from_raw(0));
+        let wrapper_pgid =
+            u32::try_from(nix::unistd::getpgrp().as_raw()).map_err(|_| Unavailable::StateDir)?;
+        if wrapper_pgid != self_pid {
+            return Err(Unavailable::StateDir);
+        }
+        let _wrapper_pgid_guard = register_active_pgid(&cfg.pgids_dir, wrapper_pgid, true)?;
+
         let mut verified = cmd.spawn()?;
         let _receipt = verified.receipt();
         let pgid = verified.child().id();
-        let _pgid_guard = register_active_pgid(&cfg.pgids_dir, pgid);
+        let _pgid_guard = match register_active_pgid(&cfg.pgids_dir, pgid, false) {
+            Ok(guard) => guard,
+            Err(e) => {
+                // Fail closed: kill the confined process group immediately if registration failed.
+                if let Ok(pgid_i32) = i32::try_from(pgid) {
+                    let _ = nix::sys::signal::killpg(
+                        nix::unistd::Pid::from_raw(pgid_i32),
+                        nix::sys::signal::Signal::SIGKILL,
+                    );
+                }
+                let _ = verified.child().kill();
+                let _ = verified.child().wait();
+                return Err(e);
+            }
+        };
         // Only record the per-turn wrapper-seen handshake AFTER `tamma-sandbox` has confirmed
-        // confinement from inside the OS sandbox.
+        // confinement from inside the OS sandbox AND the child PGID is safely registered.
         let _ = write_private_file_atomic(&cfg.seen_marker, cfg.seen_nonce.as_bytes(), 0o600);
         let mut out = std::io::stdout().lock();
         let mut buf = [0u8; 4096];
@@ -1008,20 +1178,43 @@ fn owned_by_current_user(_meta: &std::fs::Metadata) -> bool {
 #[cfg(unix)]
 struct ActivePgidGuard {
     path: PathBuf,
+    pgid: u32,
+    is_self_group: bool,
 }
 
 #[cfg(unix)]
 impl Drop for ActivePgidGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if self.is_self_group {
+            let _ = std::fs::remove_file(&self.path);
+            return;
+        }
+        // Only remove a confined child's PGID record once the kernel confirms zero processes
+        // remain in that process group (`ESRCH`). If background descendants (e.g. `sleep 60 &`)
+        // outlived the leader, keep the record so turn teardown sweeps them.
+        if let Ok(pgid_i32) = i32::try_from(self.pgid) {
+            if matches!(
+                nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid_i32), None),
+                Err(nix::errno::Errno::ESRCH)
+            ) {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
     }
 }
 
 #[cfg(unix)]
-fn register_active_pgid(pgids_dir: &Path, pgid: u32) -> Option<ActivePgidGuard> {
+fn register_active_pgid(
+    pgids_dir: &Path,
+    pgid: u32,
+    is_self_group: bool,
+) -> Result<ActivePgidGuard, Unavailable> {
     let my_uid = nix::unistd::geteuid().as_raw();
     let wrapper_pid = std::process::id();
-    let start_token = process_identity(pgid).map(|(_, _, tok)| tok);
+    let (uid, current_pgid, start_token) = process_identity(pgid).ok_or(Unavailable::StateDir)?;
+    if uid != my_uid || current_pgid != pgid || start_token.is_empty() {
+        return Err(Unavailable::StateDir);
+    }
     let wrapper_start_token = process_identity(wrapper_pid).map(|(_, _, tok)| tok);
     let rec = ActivePgidRecord {
         pgid,
@@ -1030,10 +1223,36 @@ fn register_active_pgid(pgids_dir: &Path, pgid: u32) -> Option<ActivePgidGuard> 
         wrapper_pid,
         wrapper_start_token,
     };
-    let bytes = serde_json::to_vec(&rec).ok()?;
-    let path = pgids_dir.join(format!("{pgid}.json"));
-    write_private_file_atomic(&path, &bytes, 0o600).ok()?;
-    Some(ActivePgidGuard { path })
+    let bytes = serde_json::to_vec(&rec).map_err(|_| Unavailable::StateDir)?;
+    let prefix = if is_self_group { "wrapper" } else { "child" };
+    let path = pgids_dir.join(format!("{prefix}-{pgid}.json"));
+    write_private_file_atomic(&path, &bytes, 0o600)?;
+    Ok(ActivePgidGuard {
+        path,
+        pgid,
+        is_self_group,
+    })
+}
+
+#[cfg(unix)]
+fn pgid_matches_record(rec: &ActivePgidRecord, my_uid: u32) -> bool {
+    if rec.uid != my_uid || rec.pgid <= 1 || rec.start_token.is_empty() {
+        return false;
+    }
+    let Ok(pgid_i32) = i32::try_from(rec.pgid) else {
+        return false;
+    };
+    match process_identity(rec.pgid) {
+        Some((uid, current_pgid, current_start)) => {
+            uid == my_uid && current_pgid == rec.pgid && current_start == rec.start_token
+        }
+        None => {
+            // Leader exited; a live process group with no leader PID cannot have been recycled to
+            // a new process group. Verify the group still exists and every member is owned by us.
+            nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid_i32), None).is_ok()
+                && group_owned_by_uid(rec.pgid, my_uid)
+        }
+    }
 }
 
 #[cfg(not(unix))]
@@ -1058,7 +1277,14 @@ fn terminate_active_pgids_in(pgids_dir: &Path) {
     let my_pid = std::process::id();
     let my_pgid = nix::unistd::getpgrp().as_raw();
 
-    let mut targets: Vec<(i32, PathBuf)> = Vec::new();
+    struct PendingKill {
+        pgid: i32,
+        rec: ActivePgidRecord,
+        path: PathBuf,
+        alive: bool,
+    }
+
+    let mut targets: Vec<PendingKill> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -1077,7 +1303,7 @@ fn terminate_active_pgids_in(pgids_dir: &Path) {
             let _ = std::fs::remove_file(&path);
             continue;
         };
-        if rec.uid != my_uid || rec.pgid <= 1 || rec.pgid == my_pid {
+        if rec.uid != my_uid || rec.pgid <= 1 || rec.pgid == my_pid || rec.start_token.is_empty() {
             let _ = std::fs::remove_file(&path);
             continue;
         }
@@ -1090,27 +1316,15 @@ fn terminate_active_pgids_in(pgids_dir: &Path) {
             continue;
         }
 
-        // Verify ownership and process identity before signaling to avoid killing a recycled PID.
-        let safe_to_signal = match process_identity(rec.pgid) {
-            Some((uid, current_pgid, current_start)) => {
-                uid == my_uid
-                    && current_pgid == rec.pgid
-                    && rec
-                        .start_token
-                        .as_deref()
-                        .is_none_or(|expected| expected == current_start)
-            }
-            None => {
-                // Leader exited; a live process group with no leader PID cannot have been
-                // recycled to a new process group. Verify the group still exists and every member
-                // is owned by our UID.
-                killpg(Pid::from_raw(pgid_i32), None).is_ok()
-                    && group_owned_by_uid(rec.pgid, my_uid)
-            }
-        };
-        if safe_to_signal {
+        // Verify ownership and kernel start token before signaling to avoid killing a recycled PID.
+        if pgid_matches_record(&rec, my_uid) {
             let _ = killpg(Pid::from_raw(pgid_i32), Signal::SIGTERM);
-            targets.push((pgid_i32, path));
+            targets.push(PendingKill {
+                pgid: pgid_i32,
+                rec,
+                path,
+                alive: true,
+            });
         } else {
             let _ = std::fs::remove_file(&path);
         }
@@ -1122,19 +1336,26 @@ fn terminate_active_pgids_in(pgids_dir: &Path) {
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
     while std::time::Instant::now() < deadline {
-        if targets
-            .iter()
-            .all(|(pgid, _)| killpg(Pid::from_raw(*pgid), None).is_err())
-        {
+        for t in &mut targets {
+            if t.alive && killpg(Pid::from_raw(t.pgid), None).is_err() {
+                t.alive = false;
+            }
+        }
+        if targets.iter().all(|t| !t.alive) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(15));
     }
-    for (pgid, path) in targets {
-        if killpg(Pid::from_raw(pgid), None).is_ok() {
-            let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+    for t in targets {
+        // Re-verify UID + kernel start token immediately before SIGKILL so a PGID that exited
+        // and was recycled during the grace period is never signaled.
+        if t.alive
+            && killpg(Pid::from_raw(t.pgid), None).is_ok()
+            && pgid_matches_record(&t.rec, my_uid)
+        {
+            let _ = killpg(Pid::from_raw(t.pgid), Signal::SIGKILL);
         }
-        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(t.path);
     }
 }
 
@@ -1255,7 +1476,11 @@ fn write_private_file_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(),
 }
 
 #[cfg(unix)]
-fn write_private_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), Unavailable> {
+fn write_private_file(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<std::fs::Metadata, Unavailable> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut f = std::fs::OpenOptions::new()
         .write(true)
@@ -1265,7 +1490,7 @@ fn write_private_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), Unavai
         .map_err(|_| Unavailable::StateDir)?;
     f.write_all(bytes).map_err(|_| Unavailable::StateDir)?;
     f.sync_all().map_err(|_| Unavailable::StateDir)?;
-    Ok(())
+    f.metadata().map_err(|_| Unavailable::StateDir)
 }
 
 #[cfg(test)]
@@ -1349,6 +1574,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("turn.failed");
         std::fs::write(&marker, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let missing_cfg = dir.path().join("missing.json");
 
         let args: Vec<OsString> = [
@@ -1401,6 +1631,160 @@ mod tests {
             exec_main_with(&args_bad),
             tamma_sandbox::probe::EXIT_CHECK_FAILED
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failure_marker_tampering_replacement_chmod_and_fifo_latch_without_blocking() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("turn.failed");
+        let meta = write_private_file(&marker, b"", 0o600).unwrap();
+        let orig_id = marker_identity(&meta);
+
+        // Clean initial marker matches `(dev, ino)` and exact `0o600`.
+        assert!(matches!(
+            inspect_failure_marker(&marker, Some(orig_id)),
+            MarkerCheck::Clean(id) if id == orig_id
+        ));
+
+        // Mode change (e.g. `chmod 0644`) must trip tampering.
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            inspect_failure_marker(&marker, Some(orig_id)),
+            MarkerCheck::Tripped(_)
+        ));
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            inspect_failure_marker(&marker, Some(orig_id)),
+            MarkerCheck::Clean(_)
+        ));
+
+        // Replacing with a fresh empty `0o600` file (new inode) must trip `(dev, ino)` check.
+        let replacement = dir.path().join("replacement.failed");
+        write_private_file(&replacement, b"", 0o600).unwrap();
+        std::fs::rename(&replacement, &marker).unwrap();
+        assert!(matches!(
+            inspect_failure_marker(&marker, Some(orig_id)),
+            MarkerCheck::Tripped(ref code) if code == "sandbox.marker_replaced"
+        ));
+
+        // Replacing with a symlink must trip without following.
+        std::fs::remove_file(&marker).unwrap();
+        let decoy = dir.path().join("decoy.failed");
+        write_private_file(&decoy, b"", 0o600).unwrap();
+        std::os::unix::fs::symlink(&decoy, &marker).unwrap();
+        assert!(matches!(
+            inspect_failure_marker(&marker, Some(orig_id)),
+            MarkerCheck::Tripped(_)
+        ));
+
+        // Replacing with a FIFO must trip immediately WITHOUT blocking.
+        std::fs::remove_file(&marker).unwrap();
+        nix::unistd::mkfifo(&marker, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        let start = std::time::Instant::now();
+        assert!(matches!(
+            inspect_failure_marker(&marker, Some(orig_id)),
+            MarkerCheck::Tripped(_)
+        ));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "inspect_failure_marker blocked on FIFO"
+        );
+    }
+
+    #[test]
+    fn stale_attempt_gen_handshake_poll_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = dir.path().join("seen");
+        let ctl = Arc::new(TurnSandboxController::new());
+
+        // Simulate attempt 1 armed.
+        {
+            let mut inner = ctl.lock();
+            inner.attempt_gen = 1;
+            inner.seen_marker = Some(seen.clone());
+            inner.seen_nonce = Some("nonce-1".to_owned());
+            ctl.active.store(true, Ordering::SeqCst);
+        }
+        let (gen1, _p, _n) = ctl.snapshot_seen_poll().expect("attempt 1 snapshot");
+        assert_eq!(gen1, 1);
+
+        // Concurrent reset/reactivation advances `attempt_gen` before attempt 1's I/O finishes.
+        ctl.reset_for_attempt();
+        {
+            let mut inner = ctl.lock();
+            inner.attempt_gen = inner.attempt_gen.wrapping_add(1);
+            inner.seen_marker = Some(seen);
+            inner.seen_nonce = Some("nonce-2".to_owned());
+            ctl.active.store(true, Ordering::SeqCst);
+        }
+
+        // Committing the stale attempt 1 poll must be ignored and must NOT cache `wrapper_seen`.
+        assert!(!ctl.commit_seen_poll(gen1));
+        assert!(!ctl.wrapper_seen.load(Ordering::SeqCst));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pgid_cleanup_skips_missing_or_mismatched_start_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let pgids_dir = dir.path().join("pgids");
+        ensure_private_dir(&pgids_dir).unwrap();
+
+        // Spawn a benign child in its own process group.
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let my_uid = nix::unistd::geteuid().as_raw();
+
+        // Record with a mismatched start token (simulating PID reuse) -> must NOT kill child.
+        let wrong = ActivePgidRecord {
+            pgid: pid,
+            uid: my_uid,
+            start_token: "Mon Jan  1 00:00:00 1970".to_owned(),
+            wrapper_pid: std::process::id(),
+            wrapper_start_token: None,
+        };
+        write_private_file(
+            &pgids_dir.join(format!("child-{pid}.json")),
+            &serde_json::to_vec(&wrong).unwrap(),
+            0o600,
+        )
+        .unwrap();
+        terminate_active_pgids_in(&pgids_dir);
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "child with mismatched start_token must NOT be killed"
+        );
+
+        // Record with empty start token -> must also NOT kill child.
+        let empty = ActivePgidRecord {
+            pgid: pid,
+            uid: my_uid,
+            start_token: String::new(),
+            wrapper_pid: std::process::id(),
+            wrapper_start_token: None,
+        };
+        write_private_file(
+            &pgids_dir.join(format!("empty-{pid}.json")),
+            &serde_json::to_vec(&empty).unwrap(),
+            0o600,
+        )
+        .unwrap();
+        terminate_active_pgids_in(&pgids_dir);
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "child with empty start_token must NOT be killed"
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]

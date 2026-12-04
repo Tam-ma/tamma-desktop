@@ -1603,6 +1603,7 @@ impl ProviderDriver for ClaudeDriver {
             (Some(receipt), Some(guard)) => Some(exec.sandbox_controller().activate(
                 receipt,
                 guard.failure_marker().to_path_buf(),
+                Some(guard.failure_marker_id()),
                 guard.seen_marker().to_path_buf(),
                 guard.seen_nonce().to_owned(),
             )),

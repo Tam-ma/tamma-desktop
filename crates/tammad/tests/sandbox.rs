@@ -777,6 +777,7 @@ fn launcher_failure_latches_sandbox_unverified_mid_turn() {
     let _active = ctl.activate(
         receipt,
         guard.failure_marker().to_path_buf(),
+        Some(guard.failure_marker_id()),
         guard.seen_marker().to_path_buf(),
         guard.seen_nonce().to_owned(),
     );
@@ -1101,6 +1102,151 @@ p.wait()
         !pid_alive(sleep_pid),
         "confined sleep {sleep_pid} outlived turn cancellation"
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn background_descendant_outliving_leader_is_killed_on_teardown() {
+    let f = SandboxFixture::new();
+    let sb = CommandSandbox::start(tamma_sandbox::SandboxConfig {
+        probe: tammad_bin(),
+        state_root: f.state.clone(),
+        home: f.home.clone(),
+    })
+    .unwrap();
+    let (policy, read_only) = sb.build_policy(&f.run, &f.scratch).unwrap();
+    let guard = sb.prepare_launcher(&policy, &read_only, None).unwrap();
+
+    // Leader `sh` spawns a background `/bin/sleep 60` (closing stdio so the command returns
+    // immediately) and exits 0. The PGID record MUST stay on disk while the descendant lives,
+    // and dropping `guard` (turn teardown) MUST kill the background descendant.
+    let bg_pid_file = f.run.join("bg.pid");
+    let cmd = format!(
+        "/bin/sleep 60 </dev/null >/dev/null 2>&1 & echo $! > '{}'",
+        bg_pid_file.display()
+    );
+    let out = std::process::Command::new(guard.script_path())
+        .current_dir(&f.run)
+        .arg(cmd)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    let bg_pid: u32 = std::fs::read_to_string(&bg_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let pid_alive = |pid: u32| -> bool {
+        std::process::Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    assert!(
+        pid_alive(bg_pid),
+        "background descendant {bg_pid} should still be alive after leader exited"
+    );
+    let remaining_records: Vec<_> = std::fs::read_dir(guard.pgids_dir())
+        .unwrap()
+        .flatten()
+        .collect();
+    assert!(
+        !remaining_records.is_empty(),
+        "PGID record must be kept while background descendant is still alive"
+    );
+
+    // Dropping `guard` sweeps the process group and kills the background descendant.
+    drop(guard);
+    let kill_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while pid_alive(bg_pid) && std::time::Instant::now() < kill_deadline {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(
+        !pid_alive(bg_pid),
+        "background descendant {bg_pid} outlived launcher teardown"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn marker_replacement_and_fifo_latch_controller_unverified_without_blocking() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = SandboxFixture::new();
+    let sb = CommandSandbox::start(tamma_sandbox::SandboxConfig {
+        probe: tammad_bin(),
+        state_root: f.state.clone(),
+        home: f.home.clone(),
+    })
+    .unwrap();
+    let (policy, read_only) = sb.build_policy(&f.run, &f.scratch).unwrap();
+
+    // 1. Replacing the marker with a fresh empty 0600 file latches failed via (dev, ino).
+    {
+        let receipt = sb.verify_turn(&policy).unwrap();
+        let guard = sb.prepare_launcher(&policy, &read_only, None).unwrap();
+        let ctl = Arc::new(tamma_providers::sandbox::TurnSandboxController::new());
+        let _active = ctl.activate(
+            receipt,
+            guard.failure_marker().to_path_buf(),
+            Some(guard.failure_marker_id()),
+            guard.seen_marker().to_path_buf(),
+            guard.seen_nonce().to_owned(),
+        );
+        let ok = std::process::Command::new(guard.script_path())
+            .current_dir(&f.run)
+            .arg("echo ok")
+            .output()
+            .unwrap();
+        assert!(ok.status.success());
+        assert!(ctl.is_verified());
+
+        let repl = guard.failure_marker().with_extension("repl");
+        std::fs::write(&repl, b"").unwrap();
+        std::fs::set_permissions(&repl, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::rename(&repl, guard.failure_marker()).unwrap();
+        assert!(!ctl.is_verified());
+        assert!(ctl.is_latched_failed());
+    }
+
+    // 2. Replacing the marker with a FIFO latches failed immediately without blocking.
+    {
+        let receipt = sb.verify_turn(&policy).unwrap();
+        let guard = sb.prepare_launcher(&policy, &read_only, None).unwrap();
+        let ctl = Arc::new(tamma_providers::sandbox::TurnSandboxController::new());
+        let _active = ctl.activate(
+            receipt,
+            guard.failure_marker().to_path_buf(),
+            Some(guard.failure_marker_id()),
+            guard.seen_marker().to_path_buf(),
+            guard.seen_nonce().to_owned(),
+        );
+        let ok = std::process::Command::new(guard.script_path())
+            .current_dir(&f.run)
+            .arg("echo ok")
+            .output()
+            .unwrap();
+        assert!(ok.status.success());
+        assert!(ctl.is_verified());
+
+        std::fs::remove_file(guard.failure_marker()).unwrap();
+        let mk = std::process::Command::new("/usr/bin/mkfifo")
+            .args(["-m", "0600"])
+            .arg(guard.failure_marker())
+            .status()
+            .unwrap();
+        assert!(mk.success());
+        let start = std::time::Instant::now();
+        assert!(!ctl.is_verified());
+        assert!(ctl.is_latched_failed());
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "FIFO marker check must never block"
+        );
+    }
 }
 
 #[tokio::test]
