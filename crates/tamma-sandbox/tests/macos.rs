@@ -234,6 +234,23 @@ fn relative_programs_and_outside_working_folders_are_refused() {
 }
 
 #[test]
+fn stdin_and_stderr_are_not_inherited() {
+    let f = fixture();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    let cmd = sb
+        .command(
+            &p,
+            Path::new("/bin/sh"),
+            ["-c", "cat; echo err >&2; echo done"],
+        )
+        .unwrap();
+    let out = cmd.spawn().unwrap().wait_with_output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "done\n");
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
 fn the_environment_starts_empty() {
     let f = fixture();
     let sb = sandbox(&f);

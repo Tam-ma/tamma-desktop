@@ -145,9 +145,10 @@ pub trait Backend: Send + Sync + fmt::Debug {
     /// spawn; the self-test does the real check.
     fn check_available(&self) -> Result<(), Unavailable>;
 
-    /// The OS command that runs `probe` confined by `policy`. Must not spawn. Environment and
-    /// working folder are set by the caller on the returned command; stdout must reach the
-    /// caller unchanged (the probe's report is its first line).
+    /// The OS command that runs `probe` confined by `policy`. Must not spawn. The caller clears
+    /// the returned command's environment and then sets it, the working folder and stdio; a
+    /// backend that needs a variable inside passes it as an argument (`bwrap --setenv`).
+    /// stdout must reach the caller unchanged: the probe's report is its first line.
     fn wrap(&self, policy: &Policy, probe: ProbeLaunch) -> Result<Command, Unavailable>;
 }
 

@@ -158,6 +158,8 @@ impl Sandbox {
         let launch = ProbeLaunch::new(self.probe.clone(), probe::build_args(&args));
         let mut command = self.backend.wrap(policy, launch)?;
         command.env_clear();
+        // Never tammad's own stdin (its parent pipe) or stderr (its log): the caller opts in.
+        command.stdin(Stdio::null()).stderr(Stdio::null());
         Ok(SandboxedCommand {
             command,
             policy_env: policy.env().to_vec(),
@@ -173,6 +175,7 @@ impl Sandbox {
 
 /// A command ready to spawn confined. Starts from an empty environment: add what the command
 /// needs with [`Self::env`]; the policy's variables (`TMPDIR`, proxy, caches) are set last.
+/// stdin and stderr start as null; stdout is always piped (the probe's report comes first).
 #[derive(Debug)]
 pub struct SandboxedCommand {
     command: std::process::Command,
