@@ -450,17 +450,19 @@ pub(crate) fn state_root_reach(
         }
     }
     let mut unresolved = false;
+    // A request `cwd` Tamma can't trust, and tool paths in MSYS's own tree: a person decides.
+    let mut odd_forms = untrusted_cwd(req, place.project, cfg!(windows));
     let forms: Vec<String> = raws
         .iter()
         .flat_map(|raw| {
-            let forms = tool_path(raw, cfg!(windows), base);
+            let forms = tool_path(raw, cfg!(windows), base, &mut odd_forms);
             unresolved |= forms.is_none();
             forms.unwrap_or_default()
         })
         .collect();
     // A path through `/proc` lands in another process's folders, and `~user` in another
     // home: a person decides.
-    let asks = std::cell::Cell::new(false);
+    let asks = std::cell::Cell::new(odd_forms);
     let refused = forms.iter().any(|raw| {
         // A wildcard part with `..` in it may climb anywhere.
         let wild = &raw[literal_part(raw).len()..];
@@ -542,8 +544,14 @@ fn shell_tmp() -> Option<PathBuf> {
 /// A tool's path as the floor compares it. On Windows `\` is `/`, `\\?\c:\x` and
 /// `\\.\c:\x` are `c:/x`, and `\x` is on the tool's own drive (or, read the Git Bash way,
 /// `/c/x` is `c:/x`: both count). `None` for a form not understood there (a share, a device,
-/// `c:x`): a person decides.
-fn tool_path(raw: &str, windows: bool, base: Option<&Path>) -> Option<Vec<String>> {
+/// `c:x`): a person decides. `asks` is set for a path whose `.` or `..` may reach MSYS's own
+/// tree; its forms are still given, so a refusal still counts.
+fn tool_path(
+    raw: &str,
+    windows: bool,
+    base: Option<&Path>,
+    asks: &mut bool,
+) -> Option<Vec<String>> {
     if !windows {
         return Some(vec![raw.to_owned()]);
     }
@@ -560,10 +568,11 @@ fn tool_path(raw: &str, windows: bool, base: Option<&Path>) -> Option<Vec<String
         None => {}
     }
     if shell_reach::msys_dots(&s) {
-        return None;
+        *asks = true;
     }
     let b = s.as_bytes();
     if drive_path(&s) || (b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':') {
+        *asks |= shell_reach::climbs_drive_root(Path::new(&s));
         return Some(vec![s]);
     }
     if (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') || s.starts_with("//") {
@@ -581,7 +590,32 @@ fn tool_path(raw: &str, windows: bool, base: Option<&Path>) -> Option<Vec<String
     if !r.is_empty() && r[0].is_ascii_alphabetic() && (r.len() == 1 || r[1] == b'/') {
         out.push(format!("{}:/{}", &rest[..1], rest.get(2..).unwrap_or("")));
     }
+    // `..` up to a drive's root may go on into MSYS's own tree (`/c/..` is `/`).
+    *asks |= out
+        .iter()
+        .any(|f| shell_reach::climbs_drive_root(Path::new(f)));
     Some(out)
+}
+
+/// True when the request names its own `cwd` and Tamma can't trust where it lands: through
+/// `/proc` or a `..` after a link, or (on Windows) a `/`-rooted folder that may be MSYS's own
+/// tree, or `..` up to a drive's root.
+fn untrusted_cwd(req: &ApprovalRequest, project: Option<&Path>, windows: bool) -> bool {
+    let Some(c) = req.input["cwd"].as_str() else {
+        return false;
+    };
+    let p = match project {
+        Some(p) => p.join(c),
+        None => PathBuf::from(c),
+    };
+    let s = c.replace('\\', "/");
+    let joined = match project {
+        Some(p) if !drive_path(&s) => p.join(&s),
+        _ => PathBuf::from(&s),
+    };
+    let msys = windows
+        && ((s.starts_with('/') && !drive_path(&s)) || shell_reach::climbs_drive_root(&joined));
+    msys || shell_reach::passes_proc(&p) || landing_checked(&p).1
 }
 
 /// The command's folder: the project, and the request's own `cwd` when it names one.
@@ -1183,37 +1217,76 @@ mod tests {
     fn tool_paths_in_windows_forms() {
         let base = Path::new("c:/w/r1");
         let one = |s: &str| Some(vec![s.to_owned()]);
+        // The forms, and whether a person decides.
+        let tp = |raw: &str, windows: bool, base: Option<&Path>| {
+            let mut asks = false;
+            let forms = tool_path(raw, windows, base, &mut asks);
+            (forms, asks)
+        };
+        let plain = |raw: &str, base: Option<&Path>| {
+            let (forms, asks) = tp(raw, true, base);
+            assert!(!asks, "{raw}");
+            forms
+        };
         assert_eq!(
-            tool_path(r"\\?\c:\home\.tamma\x", true, None),
+            plain(r"\\?\c:\home\.tamma\x", None),
             one("c:/home/.tamma/x")
         );
-        assert_eq!(tool_path(r"\\.\c:\home\x", true, None), one("c:/home/x"));
-        assert_eq!(tool_path(r"c:\home\x", true, None), one("c:/home/x"));
+        assert_eq!(plain(r"\\.\c:\home\x", None), one("c:/home/x"));
+        assert_eq!(plain(r"c:\home\x", None), one("c:/home/x"));
         assert_eq!(
-            tool_path(r"\home\.tamma\x", true, Some(base)),
+            plain(r"\home\.tamma\x", Some(base)),
             one("c:/home/.tamma/x")
         );
         assert_eq!(
-            tool_path("/d/home/x", true, Some(base)),
+            plain("/d/home/x", Some(base)),
             Some(vec!["c:/d/home/x".to_owned(), "d:/home/x".to_owned()])
         );
-        assert_eq!(tool_path(r"src\a.rs", true, Some(base)), one("src/a.rs"));
+        assert_eq!(plain(r"src\a.rs", Some(base)), one("src/a.rs"));
         for odd in [r"\\server\share\x", r"\\?\UNC\server\x", "c:x", r"c:..\x"] {
-            assert_eq!(tool_path(odd, true, Some(base)), None, "{odd}");
+            assert_eq!(tp(odd, true, Some(base)).0, None, "{odd}");
         }
-        assert_eq!(tool_path(r"\home\x", true, None), None);
-        // MSYS's own tree reaches its mounts through `.` and `..`.
-        for odd in ["/./c/users/x", "/tmp/../cygdrive/c/x", r"\tmp\..\c\x"] {
-            assert_eq!(tool_path(odd, true, Some(base)), None, "{odd}");
+        assert_eq!(tp(r"\home\x", true, None).0, None);
+        // MSYS's own tree reaches its mounts through `.` and `..`: a person decides, and the
+        // drive reading is still given (so `\Users\x\.tamma\.\tamma.db` is still refused).
+        for (odd, form) in [
+            ("/./c/users/x", "c:/./c/users/x"),
+            ("/tmp/../cygdrive/c/x", "c:/tmp/../cygdrive/c/x"),
+            (r"\tmp\..\c\x", "c:/tmp/../c/x"),
+            (
+                r"\USERS\x\.tamma\.\tamma.db",
+                "c:/USERS/x/.tamma/./tamma.db",
+            ),
+        ] {
+            assert_eq!(tp(odd, true, Some(base)), (one(form), true), "{odd}");
+        }
+        // A drive path's `..` asks only when it climbs to the drive's root.
+        assert_eq!(
+            plain("/c/users/x/.tamma/worktrees/r1/../../tamma.db", Some(base)),
+            Some(vec![
+                "c:/c/users/x/.tamma/worktrees/r1/../../tamma.db".to_owned(),
+                "c:/users/x/.tamma/worktrees/r1/../../tamma.db".to_owned(),
+            ])
+        );
+        assert_eq!(
+            plain("/c/w/r1/./src/../a.rs", Some(base)).map(|f| f.len()),
+            Some(2)
+        );
+        for climbs in [
+            "/c/../c/users/x/.tamma/tamma.db",
+            "/c/x/..",
+            r"c:\x\..\..\y",
+        ] {
+            assert!(tp(climbs, true, Some(base)).1, "{climbs}");
         }
         // MSYS folds `..` before the mount: `/proc/cygdrive/c/../..` is `/proc`.
         for climbs in [
             "/proc/cygdrive/c/../../self/cwd/../../tamma.db",
             "/cygdrive/c/../c/users/x/.tamma/tamma.db",
         ] {
-            assert_eq!(tool_path(climbs, true, Some(base)), None, "{climbs}");
+            assert_eq!(tp(climbs, true, Some(base)).0, None, "{climbs}");
         }
-        assert_eq!(tool_path(r"\\?\x", false, None), one(r"\\?\x"));
+        assert_eq!(tp(r"\\?\x", false, None), (one(r"\\?\x"), false));
     }
 
     /// A link in the worktree, then `..`: the path is taken after the link, and a person
@@ -1233,6 +1306,51 @@ mod tests {
             assert!(!p100.allows(Some(&r.wt), &q), "{:?}", q.input);
         }
         assert!(p100.refused(Some(&r.wt), &shell("cat src/sub/link/../../tamma.db")));
+    }
+
+    /// A request `cwd` Tamma can't trust asks, even for a plain `ls` (Neon's M10).
+    #[cfg(unix)]
+    #[test]
+    fn an_untrusted_request_cwd_asks() {
+        let r = run("run-odd-cwd");
+        let sub = r.wt.join("src/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::os::unix::fs::symlink("../..", sub.join("link")).unwrap();
+        let p100 = policy_for(&r, 100);
+        let mut cwds = vec!["src/sub/link/..", "/proc/self/cwd/../.."];
+        if cfg!(target_os = "linux") {
+            cwds.push("/dev/fd/../cwd/../..");
+        }
+        for cwd in cwds {
+            for cmd in ["ls", "cat tamma.db"] {
+                let q = req("Bash", json!({"command": cmd, "cwd": cwd}));
+                assert!(!p100.allows(Some(&r.wt), &q), "{cmd} in {cwd}");
+            }
+        }
+        let q = req("Bash", json!({"command": "ls", "cwd": "src"}));
+        assert!(runs(&p100, &r.wt, &q));
+    }
+
+    /// On Windows, a request `cwd` that may be MSYS's own tree, or climbs to a drive's root.
+    #[test]
+    fn untrusted_windows_cwds() {
+        let project = Path::new("c:/w/r1");
+        let odd = |c: &str| untrusted_cwd(&req("Bash", json!({"cwd": c})), Some(project), true);
+        for c in [
+            "/tmp",
+            r"\tmp",
+            "/",
+            "/c/..",
+            "/c/w/r1",
+            r"..\..\..",
+            "c:/w/..",
+        ] {
+            assert!(odd(c), "{c}");
+        }
+        for c in ["src", r"src\a", "c:/w/r1/src", r"c:\w\r1\src\.."] {
+            assert!(!odd(c), "{c}");
+        }
+        assert!(!untrusted_cwd(&req("Bash", json!({})), Some(project), true));
     }
 
     /// Linux's `/dev/fd` is a link to `/proc/self/fd`: a tool path through it asks.
