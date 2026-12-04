@@ -849,6 +849,10 @@ pub struct ImplementRequest {
     /// diagnosis slot: its issues are still open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_review: Option<Value>,
+    /// Matrix-derived factual environment note for this turn's effective dial, sandbox state,
+    /// and policy overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_facts: Option<String>,
 }
 
 /// Key of the person's escalation feedback inside a review handed to a fix round.
@@ -946,6 +950,10 @@ impl ImplementRequest {
         if let Some(note) = crate::evidence::note(&self.approval_policy) {
             prompt.push('\n');
             prompt.push_str(&note);
+        }
+        if let Some(note) = &self.env_facts {
+            prompt.push('\n');
+            prompt.push_str(note);
         }
         crate::role_prompts::compose(self.role_prompt.as_deref(), prompt)
     }
@@ -1961,6 +1969,7 @@ mod tests {
             requirements: None,
             checks: None,
             open_review: None,
+            env_facts: None,
         };
         let prompt = request.render_prompt();
         // One fence, opened and closed once, at the very end: the text cannot close it early.

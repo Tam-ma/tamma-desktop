@@ -4056,8 +4056,41 @@ impl Workflows {
         wf: &WorkflowRow,
     ) -> Result<tamma_providers::approvals::ReadPolicy> {
         let mut policy = self.approval_policy(wf)?;
+        policy.worktree_edits = true;
         policy.declared_checks = policy.project_checks.is_some();
         Ok(policy)
+    }
+
+    /// Renders the matrix-driven environment facts note for the current effective autonomy
+    /// policy (dial, per-action/per-group overrides, and tutorial gate) with the given
+    /// `sandbox_verified` and `worktree_edits` flags.
+    pub fn environment_facts_note(
+        &self,
+        sandbox_verified: bool,
+        worktree_edits: bool,
+    ) -> Result<String> {
+        let policy = self.read(crate::policy::load_policy)?;
+        Ok(crate::governance::environment_facts_note(
+            &policy,
+            sandbox_verified,
+            worktree_edits,
+        ))
+    }
+
+    /// Renders the matrix-driven environment facts note aligned to a turn's [`ReadPolicy`]
+    /// (preserving persisted overrides from the effective autonomy policy while matching the
+    /// turn's exact `dial`, `sandbox_verified`, and `worktree_edits`).
+    pub fn environment_facts_note_for(
+        &self,
+        approval_policy: &tamma_providers::approvals::ReadPolicy,
+    ) -> Result<String> {
+        let mut policy = self.read(crate::policy::load_policy)?;
+        policy.global_dial = approval_policy.dial;
+        Ok(crate::governance::environment_facts_note(
+            &policy,
+            approval_policy.sandbox_verified,
+            approval_policy.worktree_edits,
+        ))
     }
 
     /// Where a stage's turn runs: the run's own managed worktree, made now when an earlier
@@ -4124,6 +4157,7 @@ impl Workflows {
         if let Some(note) = crate::evidence::note(&approval_policy) {
             extra.push(note);
         }
+        extra.push(self.environment_facts_note_for(&approval_policy)?);
         Ok(StageCtx {
             definition_id: wf.definition_id.clone(),
             manifest,
@@ -5322,6 +5356,8 @@ impl Workflows {
             })?;
             let mut context = asked.request.clone();
             context.extend(asked.answers.iter().cloned());
+            let approval_policy = self.implement_policy(wf)?;
+            let env_facts = Some(self.environment_facts_note_for(&approval_policy)?);
             let mut report = self
                 .cfg
                 .ports
@@ -5331,7 +5367,8 @@ impl Workflows {
                     requirements: asked.approved.as_ref().map(|a| a.text()),
                     checks,
                     open_review,
-                    approval_policy: self.implement_policy(wf)?,
+                    env_facts,
+                    approval_policy,
                     project_id: wf.project_id.clone(),
                     workflow_id: wf.workflow_id.clone(),
                     worktree_path: root.clone(),

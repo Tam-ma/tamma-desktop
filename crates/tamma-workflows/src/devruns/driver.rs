@@ -1332,6 +1332,9 @@ impl Workflows {
             prompt.push_str("\n\n");
             prompt.push_str(&note);
         }
+        let env_note = self.environment_facts_note_for(&approval_policy)?;
+        prompt.push_str("\n\n");
+        prompt.push_str(&env_note);
         let turn = DevTurn {
             op_id,
             workflow_id: work_id,

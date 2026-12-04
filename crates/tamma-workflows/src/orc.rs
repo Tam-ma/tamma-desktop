@@ -2087,6 +2087,9 @@ impl Workflows {
             approval_policy.project_checks = crate::check_pin::at_head(ws.git(), path);
             approval_policy.declared_checks = approval_policy.project_checks.is_some();
         }
+        let env_note = self.environment_facts_note_for(&approval_policy)?;
+        prompt.push_str("\n\n");
+        prompt.push_str(&env_note);
         let mut req = ChatRequest {
             approval_policy,
             cwd: workdir.as_ref().and_then(|w| w.path.clone()),

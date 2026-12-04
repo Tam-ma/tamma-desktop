@@ -271,6 +271,14 @@ Return a JSON object with:
             input.push_str("\n\n");
             input.push_str(&note);
         }
+        if let Some(w) = self.workflows.upgrade() {
+            if let Ok(env_note) =
+                w.environment_facts_note(access.sandbox_verified, permissions.write)
+            {
+                input.push_str("\n\n");
+                input.push_str(&env_note);
+            }
+        }
         let mut workflow_id = format!("brain-{}", ctx.run_id);
         workflow_id.truncate(128);
         let spec = TurnSpec {
