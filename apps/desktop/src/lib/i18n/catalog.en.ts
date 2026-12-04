@@ -856,7 +856,7 @@ export const en = {
   "tammaAi.engine.name.lite": "Tamma AI Lite",
   "tammaAi.account": "Account",
   "tammaAi.signIn": "Sign in",
-  "tammaAi.signIn.body": "Sign in with GitHub, Google or an email link in your browser. Your sign-in is stored securely on this computer and never passes through this window.",
+  "tammaAi.signIn.body": "Sign in in your browser with your Tamma account. You don't need a GitHub account: use any sign-in method your account has. Your sign-in is stored securely on this computer and never passes through this window.",
   "tammaAi.signIn.pending": "Finish signing in in your browser",
   "tammaAi.signIn.open": "Open the sign-in page",
   "external.failed": "Couldn’t open this link in your browser.",
