@@ -20,7 +20,8 @@ fn global_config_cannot_change_the_repository_but_names_its_first_branch() {
             &global,
             format!(
                 "[init]\n\tdefaultBranch = {branch}\n\ttemplateDir = {}\n[core]\n\tbare = true\n\tsharedRepository = world\n",
-                template.display()
+                // A backslash starts an escape in a git config file; git takes `/` on Windows.
+                template.display().to_string().replace('\\', "/")
             ),
         )
         .unwrap();

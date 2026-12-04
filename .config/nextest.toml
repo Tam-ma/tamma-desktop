@@ -1,0 +1,9 @@
+# cargo-nextest settings. The Windows full-workspace CI job runs the suite with the `ci`
+# profile so a test that hangs fails on its own after a few minutes instead of stopping the
+# whole job at its time limit, and every other test still runs and reports.
+
+[profile.ci]
+fail-fast = false
+# Slow after 60 s; ended and counted as a failure after four such periods.
+slow-timeout = { period = "60s", terminate-after = 4 }
+failure-output = "immediate-final"

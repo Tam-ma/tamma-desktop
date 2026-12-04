@@ -456,7 +456,11 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     let gitconfig = h.base.join("gitconfig");
     std::fs::write(
         &gitconfig,
-        format!("[url \"{repo_s}\"]\n\tinsteadOf = https://github.com/acme/mirror.git\n"),
+        format!(
+            "[url \"{}\"]\n\tinsteadOf = https://github.com/acme/mirror.git\n",
+            // A backslash starts an escape in a git config file; git takes `/` on Windows.
+            repo_s.replace('\\', "/")
+        ),
     )
     .unwrap();
     let previous = std::env::var_os("GIT_CONFIG_GLOBAL");

@@ -42,7 +42,9 @@ fn git(dir: &Path, args: &[&str]) -> String {
 /// A repository with `main` at one commit.
 fn repo() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
-    let repo = std::fs::canonicalize(dir.path()).unwrap().join("repo");
+    let repo = tamma_core::paths::canonicalize(dir.path())
+        .unwrap()
+        .join("repo");
     std::fs::create_dir(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
     git(&repo, &["config", "user.name", "Test"]);

@@ -43,10 +43,12 @@ impl Fx {
     /// A repository on `main` with a local edit and an untracked file in its checkout.
     fn new() -> Fx {
         let tmp = tempfile::tempdir().unwrap();
-        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         let repo = base.join("repo");
         std::fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "-q", "-b", "main"]);
+        // Files keep the bytes the test wrote, whatever the machine's core.autocrlf.
+        git(&repo, &["config", "core.autocrlf", "false"]);
         // The helper skips the system config and Tamma's git does not; pin line endings in the
         // repo so both read files the same way (Windows sets `core.autocrlf=true` system-wide).
         git(&repo, &["config", "core.autocrlf", "false"]);
@@ -639,6 +641,8 @@ impl Fx {
         let lib = self.repo.parent().unwrap().join("lib");
         std::fs::create_dir(&lib).unwrap();
         git(&lib, &["init", "-q", "-b", "main"]);
+        // Files keep the bytes the test wrote, whatever the machine's core.autocrlf.
+        git(&lib, &["config", "core.autocrlf", "false"]);
         git(&lib, &["config", "core.autocrlf", "false"]);
         std::fs::write(lib.join("lib.txt"), "v1\n").unwrap();
         git(&lib, &["add", "-A"]);

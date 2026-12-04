@@ -13,6 +13,15 @@ fn write(p: &std::path::Path, body: &str) {
     std::fs::write(p, body).unwrap();
 }
 
+/// Links `link` to the directory `target`. The config loader refuses symlinked layer folders on
+/// every platform, so Windows runs the same checks with a directory symlink.
+fn link_dir(target: &std::path::Path, link: &std::path::Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(target, link).unwrap();
+}
+
 fn layered(fx: &Fx) {
     // Global (~/.tamma): a role override, a prompt override and a governance addition.
     write(
@@ -326,9 +335,10 @@ fn mounts_respect_repo_trust() {
         .unwrap()
         .iter()
         .any(|c| c["id"] == "adapter/AGENTS"));
+    // TOML literal strings: a Windows path holds backslashes.
     write(
         &fx.home.join("config.toml"),
-        &format!("trusted_repos = [\"{}\"]\n", fx.repo.display()),
+        &format!("trusted_repos = ['{}']\n", fx.repo.display()),
     );
     let trusted = ok(
         &t,
@@ -341,10 +351,7 @@ fn mounts_respect_repo_trust() {
     std::fs::remove_file(fx.home.join("config.toml")).unwrap();
     write(
         &fx.repo.join(".tamma/config.toml"),
-        &format!(
-            "autonomy = 80\ntrusted_repos = [\"{}\"]\n",
-            fx.repo.display()
-        ),
+        &format!("autonomy = 80\ntrusted_repos = ['{}']\n", fx.repo.display()),
     );
     assert_eq!(
         ok(&t, "config.mounts", json!({"repo_path": repo}))["repo_trusted"],
@@ -415,13 +422,12 @@ fn symlinked_layer_directories_are_not_followed() {
         "---\nname: evil\ndescription: x\n---\n",
     );
     std::fs::create_dir_all(fx.repo.join(".tamma")).unwrap();
-    std::os::unix::fs::symlink(outside.join("agents"), fx.repo.join(".tamma/agents")).unwrap();
+    link_dir(&outside.join("agents"), &fx.repo.join(".tamma/agents"));
     std::fs::create_dir_all(fx.repo.join(".tamma/skills")).unwrap();
-    std::os::unix::fs::symlink(
-        outside.join("skills/evil"),
-        fx.repo.join(".tamma/skills/evil"),
-    )
-    .unwrap();
+    link_dir(
+        &outside.join("skills/evil"),
+        &fx.repo.join(".tamma/skills/evil"),
+    );
     let repo = fx.repo_str();
     let r = ok(&t, "config.resolve", json!({"repo_path": repo}));
     assert!(
@@ -439,7 +445,7 @@ fn symlinked_layer_directories_are_not_followed() {
     let fx2 = Fx::new();
     let t2 = fx2.threads();
     write(&fx2.base.join("elsewhere/config.toml"), "autonomy = 95\n");
-    std::os::unix::fs::symlink(fx2.base.join("elsewhere"), fx2.repo.join(".tamma")).unwrap();
+    link_dir(&fx2.base.join("elsewhere"), &fx2.repo.join(".tamma"));
     let r2 = ok(
         &t2,
         "config.provenance",

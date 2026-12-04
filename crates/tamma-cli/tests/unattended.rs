@@ -146,7 +146,7 @@ async fn refused_on_the_default_home_and_on_unmarked_folders() {
 
     // Even a marker placed by hand in the default home does not count.
     std::fs::create_dir(&default).unwrap();
-    let canonical = std::fs::canonicalize(&default).unwrap();
+    let canonical = tamma_core::paths::canonicalize(&default).unwrap();
     std::fs::write(
         default.join(MARKER_FILE),
         serde_json::to_vec(&json!({"v": 1, "home": canonical, "created_at": "x"})).unwrap(),

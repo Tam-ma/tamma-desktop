@@ -367,7 +367,7 @@ async fn ac3_adl_dry_run_and_isolated_worktree_cycle() {
             "effect:forge.pr.merge"
         ]
     );
-    let wt_root = std::fs::canonicalize(fx.home.root.path()).unwrap();
+    let wt_root = tamma_core::paths::canonicalize(fx.home.root.path()).unwrap();
     let worktrees = call(&mut c, "worktree.list", json!({})).await;
     let wt = &worktrees["worktrees"][0];
     assert!(
@@ -474,7 +474,7 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
         r#"{"scripts":{"test":"node regression.js","lint":"node --check sum.js"} }"#,
     )
     .unwrap();
-    let folder = std::fs::canonicalize(&repo).unwrap();
+    let folder = tamma_core::paths::canonicalize(&repo).unwrap();
     git(&repo, &["config", "user.name", "Test"]);
     git(&repo, &["config", "user.email", "test@example.invalid"]);
     std::fs::write(repo.join("sum.js"), "module.exports = () => 0;").unwrap();
@@ -622,7 +622,7 @@ async fn a_benchmark_kit_approves_a_start_but_never_presets_a_test_command() {
         &repo,
         &["-c", "commit.gpgsign=false", "commit", "-qm", "original"],
     );
-    let folder = std::fs::canonicalize(&repo).unwrap();
+    let folder = tamma_core::paths::canonicalize(&repo).unwrap();
     let daemon = fx.start().await;
     let mut kit = Client::connect_and_hello(daemon.endpoint(), "kit")
         .await
