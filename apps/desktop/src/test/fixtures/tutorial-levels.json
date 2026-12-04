@@ -1189,9 +1189,63 @@
       "locked": false
     },
     {
-      "about": "Send a request to a server this run started on this computer (loopback address, port owned by the run).",
+      "about": "Read from a server this run started on this computer (loopback address, port owned by the run).",
       "id": "net.request.local",
       "level": 35,
+      "locked": false
+    },
+    {
+      "about": "Read from a project server the person started on this computer before the run.",
+      "id": "net.request.local.project",
+      "level": 50,
+      "locked": false
+    },
+    {
+      "about": "Read from a local-network host and port the person approved for this project.",
+      "id": "net.request.lan.approved",
+      "level": 50,
+      "locked": false
+    },
+    {
+      "about": "Send a write request (POST, PUT, PATCH, DELETE or body) to a server this run started on this computer.",
+      "id": "net.request.local.write",
+      "level": 55,
+      "locked": false
+    },
+    {
+      "about": "Read from another identified local service on this computer that is not this run's or this project's server.",
+      "id": "net.request.local.other",
+      "level": 80,
+      "locked": false
+    },
+    {
+      "about": "Send a request to an unidentified local service, container, tunnel, rebinding name or unapproved LAN host, or with options that hide its destination.",
+      "id": "net.request.internal",
+      "level": 90,
+      "locked": false
+    },
+    {
+      "about": "Send a request to a local datastore, cache, queue, search engine, model server, notebook or cloud emulator not started by this run.",
+      "id": "net.request.local.service",
+      "level": 95,
+      "locked": false
+    },
+    {
+      "about": "Send a request to a local control plane or debugger (Docker, Kubernetes, Vault, Consul, Nomad, DevTools, inspector).",
+      "id": "net.request.local.control",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Send a request to Tamma's own background service, gateway, relay, connectors or headless browser.",
+      "id": "net.request.local.tamma",
+      "level": 101,
+      "locked": true
+    },
+    {
+      "about": "Send a request to a cloud metadata endpoint or link-local address.",
+      "id": "net.request.metadata",
+      "level": 101,
       "locked": false
     },
     {

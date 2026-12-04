@@ -1390,7 +1390,7 @@ async fn failed_sandbox_verification_stays_fail_closed() {
     daemon.shutdown().await;
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 #[tokio::test]
 async fn unsupported_os_daemon_fails_closed() {
     let f = SandboxFixture::new();
@@ -1402,6 +1402,25 @@ async fn unsupported_os_daemon_fails_closed() {
     let status = c.call("daemon.status", json!({})).await.unwrap();
     assert_eq!(status["sandbox_verified"], json!(false));
     assert!(status["sandbox_backend"].is_null());
+    daemon.shutdown().await;
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn windows_daemon_reports_verified_backend_or_fails_closed() {
+    let f = SandboxFixture::new();
+    let daemon = tammad::start(f.daemon_config(Some(tammad_bin())))
+        .await
+        .unwrap();
+    let mut c = client(&daemon).await;
+    let status = c.call("daemon.status", json!({})).await.unwrap();
+    if daemon.sandbox_verified() {
+        assert_eq!(status["sandbox_verified"], json!(true));
+        assert_eq!(status["sandbox_backend"], json!("windows"));
+    } else {
+        assert_eq!(status["sandbox_verified"], json!(false));
+        assert!(status["sandbox_backend"].is_null());
+    }
     daemon.shutdown().await;
 }
 

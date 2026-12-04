@@ -109,14 +109,40 @@ impl Sandbox {
                 policy.run_root().to_path_buf(),
                 policy.scratch().to_path_buf(),
             ];
-            let mut cmd = sandbox.prepare(&policy, Mode::Noop(dirs))?;
-            cmd.current_dir(policy.run_root());
-            let child = cmd.spawn()?;
-            let out = wait_bounded(child, SELF_TEST_TIMEOUT)?;
-            if !out.status.success() || !out.stdout.is_empty() {
-                return Err(Unavailable::SelfTestFailed);
-            }
-            Ok(())
+            let checked = (|| {
+                let mut cmd = sandbox.prepare(&policy, Mode::Noop(dirs))?;
+                cmd.current_dir(policy.run_root());
+                #[cfg(windows)]
+                let diagnostic = if sandbox.kind() == BackendKind::Windows {
+                    // Give the launcher a file handle even if the daemon has no stderr
+                    // or its stderr is a console handle the AppContainer cannot inherit.
+                    let path = test_dir.join("launcher.stderr");
+                    let file = std::fs::File::options()
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)
+                        .map_err(|_| Unavailable::StateDir)?;
+                    cmd.stderr(Stdio::from(file));
+                    Some(path)
+                } else {
+                    None
+                };
+                let child = cmd.spawn();
+                #[cfg(windows)]
+                if child.is_err() {
+                    if let Some(path) = diagnostic {
+                        crate::windows::launcher::log_startup_failure(&path);
+                    }
+                }
+                let out = wait_bounded(child?, SELF_TEST_TIMEOUT)?;
+                if !out.status.success() || !out.stdout.is_empty() {
+                    return Err(Unavailable::SelfTestFailed);
+                }
+                Ok(())
+            })();
+            // Every self-test has a new run folder: what the backend made for it goes too.
+            sandbox.backend.release(&policy);
+            checked
         })();
         let _ = std::fs::remove_dir_all(&test_dir);
         result.map(|()| sandbox)
@@ -292,18 +318,23 @@ impl SandboxedCommand {
         if !(cwd.starts_with(&self.run_root) || cwd.starts_with(&self.scratch)) {
             return Err(Unavailable::ProgramRejected);
         }
-        self.command.current_dir(&cwd);
-        let has_path = self.env.iter().any(|(k, _)| k == "PATH")
-            || self.policy_env.iter().any(|(k, _)| k == "PATH");
-        if !has_path {
-            self.command.env("PATH", crate::defaults::SYSTEM_PATH);
+        let env = self
+            .env
+            .iter()
+            .map(|(k, v)| (k.as_os_str(), v.as_os_str()))
+            .chain(
+                self.policy_env
+                    .iter()
+                    .map(|(k, v)| (OsStr::new(k), OsStr::new(v))),
+            );
+        #[cfg(windows)]
+        if self.kind == BackendKind::Windows {
+            crate::windows::launcher::configure(&mut self.command, &cwd, env)?;
+        } else {
+            configure_direct(&mut self.command, &cwd, env);
         }
-        for (k, v) in &self.env {
-            self.command.env(k, v);
-        }
-        for (k, v) in &self.policy_env {
-            self.command.env(k, v);
-        }
+        #[cfg(not(windows))]
+        configure_direct(&mut self.command, &cwd, env);
         self.command.stdout(Stdio::piped());
         #[cfg(unix)]
         if !self.inherit_process_group {
@@ -356,6 +387,17 @@ impl SandboxedCommand {
             }
         }
     }
+}
+
+fn configure_direct<'a>(
+    command: &mut std::process::Command,
+    cwd: &Path,
+    env: impl Iterator<Item = (&'a OsStr, &'a OsStr)>,
+) {
+    command
+        .current_dir(cwd)
+        .env("PATH", crate::defaults::SYSTEM_PATH)
+        .envs(env);
 }
 
 /// Variables that make the dynamic loader or libc load or read attacker-chosen files.

@@ -157,6 +157,10 @@ pub trait Backend: Send + Sync + fmt::Debug {
     /// backend that needs a variable inside passes it as an argument (`bwrap --setenv`).
     /// stdout must reach the caller unchanged: the probe's report is its first line.
     fn wrap(&self, policy: &Policy, probe: ProbeLaunch) -> Result<Command, Unavailable>;
+
+    /// Removes what the backend set up for `policy`'s run, once its commands have ended. The
+    /// self-test calls it for its own throwaway run. Default: nothing to remove.
+    fn release(&self, _policy: &Policy) {}
 }
 
 /// The backend for this OS, or why there is none. On Linux this is the best level; see
@@ -175,11 +179,17 @@ pub fn platform_backends() -> Vec<std::sync::Arc<dyn Backend>> {
     {
         vec![std::sync::Arc::new(crate::macos::Seatbelt::system())]
     }
+    #[cfg(windows)]
+    {
+        vec![std::sync::Arc::new(crate::windows::AppContainer::new(
+            crate::windows::ProfileMode::Registered,
+        ))]
+    }
     #[cfg(target_os = "linux")]
     {
         crate::linux::LinuxBwrap::candidates()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         Vec::new()
     }

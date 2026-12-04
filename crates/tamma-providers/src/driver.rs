@@ -1287,6 +1287,9 @@ pub struct TurnExecutionContext {
     person_wait: Arc<PersonWaitClock>,
     /// Per-turn verified OS sandbox controller shared with the approval evaluator.
     sandbox: Arc<crate::sandbox::TurnSandboxController>,
+    /// Effective `XDG_CONFIG_HOME` passed to the child process via `LaunchEnv` (so approval
+    /// checks inspect `$XDG_CONFIG_HOME/.curlrc` and `$XDG_CONFIG_HOME/wgetrc`).
+    xdg_config_home: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl Debug for TurnExecutionContext {
@@ -1362,6 +1365,19 @@ impl TurnExecutionContext {
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
             person_wait: Arc::default(),
             sandbox: Arc::default(),
+            xdg_config_home: Arc::default(),
+        }
+    }
+
+    pub fn with_xdg_config_home_slot(mut self, slot: Arc<Mutex<Option<PathBuf>>>) -> Self {
+        self.xdg_config_home = slot;
+        self
+    }
+
+    /// Records the child's effective `XDG_CONFIG_HOME` from `LaunchEnv` before running a turn.
+    pub fn record_xdg_config_home(&self, value: Option<&str>) {
+        if let Ok(mut guard) = self.xdg_config_home.lock() {
+            *guard = value.filter(|v| !v.is_empty()).map(PathBuf::from);
         }
     }
 

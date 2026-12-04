@@ -7,6 +7,7 @@ pub mod command_map;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod command_map_fixtures;
 pub mod env_facts;
+pub mod local_hosts;
 mod matcher;
 mod normalize;
 
@@ -36,6 +37,7 @@ pub use env_facts::{
     environment_facts_note, evaluate_env_facts, evaluate_env_facts_with_decision, EnvFactEntry,
     EnvFacts, EnvFactsContext,
 };
+pub use local_hosts::RunListenerTarget;
 pub use matcher::{
     check_shell_command, classify_call, classify_call_with, classify_call_with_map, classify_step,
     classify_step_with, classify_step_with_map, git_index_may_hold_secrets, shell_part_argvs,
@@ -943,13 +945,13 @@ mod tests {
         assert_eq!(m.dial.max, 100);
         assert_eq!(m.dial.default, 75);
         assert_eq!(m.dial.never, 101);
-        assert_eq!(m.actions.len(), 282);
+        assert_eq!(m.actions.len(), 291);
         assert_eq!(m.plumbing.len(), 6);
-        assert_eq!(m.facts.len(), 35);
+        assert_eq!(m.facts.len(), 36);
 
         let always_ask_count = m.actions.iter().filter(|a| a.level == ALWAYS_HUMAN).count();
-        // 41 before dial-75, plus shell.opaque (code built at run time is never auto-allowed).
-        assert_eq!(always_ask_count, 42);
+        // 42 before local-hosts, plus net.request.{local.control, local.tamma, metadata}.
+        assert_eq!(always_ask_count, 45);
 
         let locked: Vec<&str> = m
             .actions
@@ -960,6 +962,7 @@ mod tests {
         assert_eq!(
             locked,
             vec![
+                "net.request.local.tamma",
                 "account.credentials.change",
                 "fs.write.agent_permissions",
                 "governance.change",
@@ -1003,6 +1006,7 @@ mod tests {
             "governance.change",
             "fs.write.agent_permissions",
             "account.credentials.change",
+            "net.request.local.tamma",
         ] {
             assert_eq!(
                 m.effective_level_with(locked, &LooseResolver),
