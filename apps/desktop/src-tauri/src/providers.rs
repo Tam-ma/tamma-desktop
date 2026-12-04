@@ -151,6 +151,38 @@ pub fn init_tool_lookup() {
     {
         tamma_core::tool_path::set_excluded_roots(vec![root]);
     }
+    // Short (8.3) names are expanded the way the daemon does, so both check `FNM_MU~1` as
+    // `fnm_multishells`, through junctions too.
+    #[cfg(windows)]
+    tamma_core::tool_path::install_long_path_expander(long_path);
+}
+
+/// An existing `path` with each short (8.3) name expanded to its long name (`GetLongPathNameW`,
+/// as in the daemon); `None` when the call fails (the path is gone, or can't be read).
+#[cfg(windows)]
+fn long_path(path: &Path) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    if wide[..wide.len() - 1].contains(&0) {
+        return None;
+    }
+    // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives the call; a null output
+    // buffer with a size of 0 only asks for the size needed (in u16s, with the NUL).
+    let needed = unsafe { GetLongPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+    if needed == 0 || needed > 32_768 {
+        return None;
+    }
+    let mut buf = vec![0u16; needed as usize];
+    // SAFETY: `buf` holds `needed` u16s and `needed` is passed as its size; Windows writes at
+    // most that many, NUL included, and returns the length written without the NUL.
+    let written = unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), needed) };
+    if written == 0 || written >= needed {
+        return None;
+    }
+    buf.truncate(written as usize);
+    Some(PathBuf::from(OsString::from_wide(&buf)))
 }
 
 pub fn expand_home_path(raw: &str, home: Option<&Path>) -> PathBuf {
@@ -267,10 +299,13 @@ pub fn resolve_executable_in_env(
             }));
         }
         let excluded = tamma_core::tool_path::excluded_roots();
-        return candidates.into_iter().find(|c| {
-            is_executable_file(c, is_windows, &pathext)
-                && !tamma_core::tool_path::inside_any(c, &excluded)
-        });
+        let found = candidates
+            .into_iter()
+            .find(|c| is_executable_file(c, is_windows, &pathext))?;
+        // A program whose real path can't be read isn't run: where it leads is unknown.
+        let real = std::fs::canonicalize(&found).ok()?;
+        return (!tamma_core::tool_path::inside_any_with(&found, Some(&real), &excluded))
+            .then_some(found);
     }
 
     let candidates = candidate_filenames(trimmed, &pathext, is_windows);
@@ -556,8 +591,11 @@ fn interpret_auth(
 
 fn check_gemini_auth(env: &[(String, String)]) -> (AuthState, Option<String>, String) {
     let dirs: Vec<PathBuf> = [
-        env_lookup(env, "GEMINI_HOME").map(PathBuf::from),
-        home_from_env(env, cfg!(windows)).map(|h| h.join(".gemini")),
+        // Only local folders: a network share is never opened.
+        env_lookup(env, "GEMINI_HOME").and_then(tamma_core::tool_path::local_folder),
+        home_from_env(env, cfg!(windows))
+            .filter(|h| tamma_core::tool_path::is_local_absolute(h))
+            .map(|h| h.join(".gemini")),
     ]
     .into_iter()
     .flatten()
