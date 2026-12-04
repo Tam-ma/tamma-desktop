@@ -158,6 +158,95 @@ impl Threads {
         Ok((sender.thread_id.unwrap_or_default(), sender.project))
     }
 
+    /// The checkout an agent token works in (its worktree, else its repository), the person's
+    /// checkout it was made from, and the hook setup recorded when it was made (its own, else
+    /// the nearest ancestor's for a child sharing its parent's checkout). `None` for a token
+    /// with no thread or a scratch thread.
+    pub fn agent_checkout(&self, token: &str) -> Result<Option<AgentCheckout>> {
+        let token = AgentToken(token.to_owned());
+        self.read(|c| {
+            let Some(id) = token.resolve(c)?.thread_id else {
+                return Ok(None);
+            };
+            let row = load_thread(c, &id)?;
+            let path = match row.workspace_mode.as_str() {
+                "worktree" | "orch" => row.worktree_path.clone(),
+                "scratch" => None,
+                _ => row.worktree_path.clone().or(row.repo_path.clone()),
+            };
+            let Some(path) = path.filter(|p| !p.is_empty()) else {
+                return Ok(None);
+            };
+            let mut at = Some(row.thread_id.clone());
+            let mut recorded = None;
+            let mut hops = 0;
+            while let (Some(t), None) = (at.clone(), &recorded) {
+                recorded = c
+                    .query_row(
+                        "SELECT original_path, baseline FROM thread_hook_baselines WHERE thread_id = ?1",
+                        [&t],
+                        |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)),
+                    )
+                    .optional()?;
+                hops += 1;
+                if recorded.is_none() && hops < 32 {
+                    let parent = load_thread(c, &t)?;
+                    // Only a child working in its parent's checkout shares its baseline.
+                    at = (parent.workspace_mode == "shared")
+                        .then_some(parent.parent_thread_id)
+                        .flatten();
+                } else {
+                    at = None;
+                }
+            }
+            let (original, baseline) = match recorded {
+                Some((original, baseline)) => (original, serde_json::from_str(&baseline).ok()),
+                None => (None, None),
+            };
+            let original = original.or_else(|| match row.workspace_mode.as_str() {
+                "worktree" | "orch" => row.repo_path.clone(),
+                _ => None,
+            });
+            Ok(Some(AgentCheckout {
+                path: path.into(),
+                original: original.filter(|o| !o.is_empty()).map(Into::into),
+                hook_baseline: baseline,
+            }))
+        })
+    }
+
+    /// Records the hook setup of `checkout` as it is now, once per thread: what an agent's
+    /// later commit is compared against. Best effort: without it, the hooks count as changed.
+    pub(crate) fn record_hook_baseline(
+        &self,
+        thread_id: &str,
+        checkout: &std::path::Path,
+        original: Option<&std::path::Path>,
+    ) {
+        let git = match &self.cfg.workspace {
+            Some(ws) => ws.git().clone(),
+            None => match tamma_git::Git::system() {
+                Ok(g) => g,
+                Err(_) => return,
+            },
+        };
+        let Ok(baseline) = tamma_git::hook_setup::baseline(&git, checkout) else {
+            return;
+        };
+        let Ok(text) = serde_json::to_string(&baseline) else {
+            return;
+        };
+        let original = original.map(|o| o.to_string_lossy().into_owned());
+        let _ = self.tx(|tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO thread_hook_baselines (thread_id, original_path, baseline, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![thread_id, original, text, crate::tree::now()],
+            )?;
+            Ok(())
+        });
+    }
+
     pub(crate) fn steer_execution(
         &self,
         thread: &str,
@@ -439,4 +528,13 @@ impl Threads {
             Ok(json!({"messages":items}))
         })
     }
+}
+
+/// Where an agent's commits happen (see [`Threads::agent_checkout`]). Local only.
+#[derive(Debug, Clone)]
+pub struct AgentCheckout {
+    pub path: std::path::PathBuf,
+    /// The person's checkout this one was made from (a worktree's source).
+    pub original: Option<std::path::PathBuf>,
+    pub hook_baseline: Option<Value>,
 }

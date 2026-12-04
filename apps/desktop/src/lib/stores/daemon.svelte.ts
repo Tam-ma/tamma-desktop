@@ -1280,6 +1280,11 @@ export class DaemonStore {
       taskKind === "test_command" && "candidates" in subject ? commandCandidates(subject["candidates"]) : undefined;
     const createdAt = Date.parse(s(o["created_at"]));
     const rawTitle = sOrNull(o["title"]) ?? existing?.title ?? id;
+    const commitPush = subject["kind"] === "git-commit-push";
+    const hookFiles =
+      commitPush && Array.isArray(subject["hook_files"])
+        ? (subject["hook_files"] as unknown[]).filter((f): f is string => typeof f === "string")
+        : undefined;
     return {
       id,
       projectId: sOrNull(o["project_id"]) ?? existing?.projectId ?? "default",
@@ -1308,6 +1313,10 @@ export class DaemonStore {
           ? { testCommandCandidates: existing.testCommandCandidates }
           : {}),
       ...(!testCommandCandidates && existing?.testCommandLoadFailed ? { testCommandLoadFailed: true } : {}),
+      ...(existing?.repoHygiene ? { repoHygiene: true } : {}),
+      ...(commitPush || existing?.commitPush ? { commitPush: true } : {}),
+      ...((commitPush && subject["id"] === "hooks") || existing?.commitPushHooks ? { commitPushHooks: true } : {}),
+      ...(hookFiles ? { hookFiles } : existing?.hookFiles ? { hookFiles: existing.hookFiles } : {}),
     };
   }
 

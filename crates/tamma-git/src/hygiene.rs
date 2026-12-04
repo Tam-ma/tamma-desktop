@@ -523,3 +523,570 @@ fn argv_chunks(paths: &[String]) -> Vec<&[String]> {
     }
     out
 }
+
+// ---- The staged-secret guard: what a commit or a push would include. ----
+
+/// Most commits a push-range check looks at. A longer range fails the check (closed).
+pub const MAX_PUSH_COMMITS: usize = 5000;
+
+/// Longest a commit or a push that runs the project's hooks may take.
+pub const HOOK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Most of a failed commit's or push's output kept for the agent that asked for it.
+pub const MAX_RUN_OUTPUT: usize = 8 * 1024;
+
+/// One path a commit (or a pushed commit) records, with the mode and blob it will hold. Local
+/// only.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ChangedPath {
+    pub path: String,
+    /// The new mode (`100644`, `100755`, `120000`, `160000`; `000000` for a deletion).
+    pub mode: String,
+    /// The new blob id (all zeros for a deletion).
+    pub blob: String,
+    pub deleted: bool,
+}
+
+/// The paths a commit would record, or a push would send. Deliberately not `Serialize`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChangeSet {
+    pub entries: Vec<ChangedPath>,
+}
+
+impl ChangeSet {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// A local SHA-256 over the sorted (path, mode, blob id) triples. It changes when any
+    /// staged file, its content, its mode (an executable bit, a link) or the set of files
+    /// changes. Never sent.
+    pub fn fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut rows: Vec<(&str, &str, &str)> = self
+            .entries
+            .iter()
+            .map(|e| (e.path.as_str(), e.mode.as_str(), e.blob.as_str()))
+            .collect();
+        rows.sort_unstable();
+        rows.dedup();
+        let mut h = Sha256::new();
+        for (path, mode, blob) in rows {
+            for part in [path, mode, blob] {
+                h.update(part.as_bytes());
+                h.update([0]);
+            }
+        }
+        hex::encode(h.finalize())
+    }
+
+    /// The shared check over the paths this set adds or changes, by name only. Deletions never
+    /// count: removing a secret from git is the fix. `on_secret` is the outcome a secret gives.
+    pub fn check(&self, on_secret: CheckOutcome) -> (Report, Findings) {
+        let mut acc = Acc::default();
+        let mut seen = HashSet::new();
+        for e in self.entries.iter().filter(|e| !e.deleted) {
+            if seen.insert(e.path.as_str()) {
+                acc.add(&e.path, true);
+            }
+        }
+        let (mut report, findings) = acc.finish();
+        report.tracked_secret = 0;
+        report.outcome = if report.counts.secret > 0 {
+            on_secret
+        } else if report.counts.total() > 0 {
+            CheckOutcome::GapsFound
+        } else {
+            CheckOutcome::Clean
+        };
+        (report, findings)
+    }
+}
+
+/// Parses `--raw -z --no-abbrev` output (`:<old mode> <new mode> <old> <new> <status>\0<path>\0`,
+/// no renames).
+fn parse_raw(out: &[u8], into: &mut Vec<ChangedPath>) -> Result<()> {
+    let mut recs = split_nul(out);
+    while let Some(meta) = recs.next() {
+        if meta.is_empty() {
+            continue;
+        }
+        let meta = String::from_utf8_lossy(meta);
+        let Some(path) = recs.next() else {
+            return Err(GitError::Conflict("unexpected git output".into()));
+        };
+        let fields: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
+        let (Some(mode), Some(blob), Some(status)) = (fields.get(1), fields.get(3), fields.get(4))
+        else {
+            return Err(GitError::Conflict("unexpected git output".into()));
+        };
+        into.push(ChangedPath {
+            path: String::from_utf8_lossy(path).into_owned(),
+            mode: (*mode).to_owned(),
+            blob: (*blob).to_owned(),
+            deleted: status.starts_with('D'),
+        });
+    }
+    Ok(())
+}
+
+/// What `git commit` would record now: the index against `HEAD` (or against nothing before the
+/// first commit). Names, modes and blob ids only; no file is opened.
+pub fn staged(git: &Git, repo: &Path) -> Result<ChangeSet> {
+    let out = cmd(git, repo)
+        .args([
+            "diff",
+            "--cached",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "--no-abbrev",
+            "--no-ext-diff",
+            "--ignore-submodules=none",
+        ])
+        .run()?;
+    let mut entries = Vec::new();
+    parse_raw(&out.stdout, &mut entries)?;
+    Ok(ChangeSet { entries })
+}
+
+/// What changed between two commits (`from = None`: everything in `to`).
+pub fn committed(git: &Git, repo: &Path, from: Option<&str>, to: &str) -> Result<ChangeSet> {
+    let mut c = cmd(git, repo).args([
+        "diff-tree",
+        "-r",
+        "--raw",
+        "-z",
+        "--no-renames",
+        "--no-abbrev",
+        "--no-commit-id",
+    ]);
+    c = match from {
+        Some(from) => c.args(["--end-of-options", from, to]),
+        None => c.args(["--root", "--end-of-options", to]),
+    };
+    let out = c.run()?;
+    let mut entries = Vec::new();
+    parse_raw(&out.stdout, &mut entries)?;
+    Ok(ChangeSet { entries })
+}
+
+/// The commits in `from..to` (everything reachable from `to` when `from` is `None`), newest
+/// first. More than [`MAX_PUSH_COMMITS`] fails.
+pub fn commits_between(
+    git: &Git,
+    repo: &Path,
+    from: Option<&str>,
+    to: &str,
+) -> Result<Vec<String>> {
+    let mut input = format!("{to}\n");
+    if let Some(from) = from {
+        input.push_str(&format!("^{from}\n"));
+    }
+    let list = cmd(git, repo)
+        .args([
+            "rev-list",
+            &format!("--max-count={}", MAX_PUSH_COMMITS + 1),
+            "--stdin",
+        ])
+        .stdin(input.into_bytes())
+        .run()?
+        .text();
+    let commits: Vec<String> = list
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if commits.len() > MAX_PUSH_COMMITS {
+        return Err(GitError::Conflict("too many commits to check".into()));
+    }
+    Ok(commits)
+}
+
+/// The first parent of `commit` (`None` for a root commit).
+pub fn first_parent(git: &Git, repo: &Path, commit: &str) -> Result<Option<String>> {
+    let out = cmd(git, repo)
+        .args([
+            "rev-parse",
+            "-q",
+            "--verify",
+            "--end-of-options",
+            &format!("{commit}^1"),
+        ])
+        .run_allow_fail()?;
+    Ok(out
+        .success()
+        .then(|| out.text().trim().to_owned())
+        .filter(|s| !s.is_empty()))
+}
+
+fn config_get(git: &Git, repo: &Path, key: &str) -> Result<Option<String>> {
+    let out = cmd(git, repo)
+        .args(["config", "--get", key])
+        .run_allow_fail()?;
+    Ok(out
+        .success()
+        .then(|| out.text().trim().to_owned())
+        .filter(|s| !s.is_empty()))
+}
+
+fn safe_name(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with('-') && !s.chars().any(|c| c.is_control() || c == ' ')
+}
+
+/// A remote's name as `git remote` lists it: no glob characters (`--remotes=<name>` would
+/// expand them), no URL or path.
+fn safe_remote(s: &str) -> bool {
+    safe_name(s)
+        && s != "."
+        && !s.contains("..")
+        && !s
+            .chars()
+            .any(|c| matches!(c, '*' | '?' | '[' | '\\' | ':' | '/'))
+}
+
+fn is_oid(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The branch `HEAD` is on. A detached `HEAD` (or a name Tamma won't pass on) fails.
+pub fn current_branch(git: &Git, repo: &Path) -> Result<String> {
+    let head = cmd(git, repo)
+        .args(["symbolic-ref", "-q", "--short", "HEAD"])
+        .run_allow_fail()?;
+    let branch = head.text().trim().to_owned();
+    if !head.success() || !safe_name(&branch) {
+        return Err(GitError::Conflict("HEAD is not on a branch".into()));
+    }
+    Ok(branch)
+}
+
+/// Where a push of the current branch goes, as the remote itself reports it. Local only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushTarget {
+    /// A remote `git remote` lists.
+    pub remote: String,
+    /// Its push URL(s), one per line.
+    pub url: String,
+    /// The local branch (`main`).
+    pub branch: String,
+    /// The remote ref it updates (`refs/heads/main`).
+    pub dest: String,
+    /// The commit that is pushed.
+    pub tip: String,
+    /// The remote's default branch, from the remote's own `HEAD` (`None`: it didn't say).
+    pub default_branch: Option<String>,
+    /// What the remote has now at `dest` and at its default branch, as it reported them.
+    pub remote_tips: Vec<String>,
+}
+
+impl PushTarget {
+    /// Whether the push lands on the remote's default branch. A remote that doesn't say which
+    /// branch is its default counts as yes.
+    pub fn is_default(&self) -> bool {
+        self.default_branch
+            .as_deref()
+            .is_none_or(|d| d == self.branch)
+    }
+
+    /// What an approval of this push covers besides the commits: the remote, its URL, the
+    /// destination and whether it is the default branch. Local only.
+    pub fn identity(&self) -> String {
+        format!(
+            "{}\0{}\0{}\0{}",
+            self.remote,
+            self.url,
+            self.dest,
+            self.is_default()
+        )
+    }
+}
+
+/// The current branch, its remote (`branch.<name>.remote`, else `origin`, and only a remote
+/// `git remote` lists) and the remote branch of the same name. The remote is asked which
+/// branch is its default and what it holds now (`ls-remote`): no local tracking ref is
+/// trusted, since anything in the checkout can write one. A detached `HEAD`, an unknown
+/// remote or a remote that can't be reached fails.
+pub fn push_target(git: &Git, repo: &Path) -> Result<PushTarget> {
+    let branch = current_branch(git, repo)?;
+    let remote = config_get(git, repo, &format!("branch.{branch}.remote"))?
+        .unwrap_or_else(|| "origin".into());
+    if !safe_remote(&remote) {
+        return Err(GitError::Conflict("the branch has no remote".into()));
+    }
+    let remotes = cmd(git, repo).args(["remote"]).run()?.text();
+    if !remotes.lines().any(|r| r.trim() == remote) {
+        return Err(GitError::NotFound("a remote to push to".into()));
+    }
+    let url = cmd(git, repo)
+        .args(["remote", "get-url", "--push", &remote])
+        .run()?
+        .text();
+    if url.trim().is_empty() {
+        return Err(GitError::NotFound("a remote to push to".into()));
+    }
+    // As `push.default=simple`: always the branch of the same name. A branch started from
+    // `origin/main` tracks `main`, and following that would push a feature onto `main`.
+    let dest = format!("refs/heads/{branch}");
+    let tip = cmd(git, repo)
+        .args(["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"])
+        .run()?
+        .text()
+        .trim()
+        .to_owned();
+    let listed = cmd(git, repo)
+        .args(["ls-remote", "--symref", &remote, "HEAD", &dest])
+        .timeout(std::time::Duration::from_secs(60))
+        .run()?
+        .text();
+    let mut default_branch = None;
+    let mut remote_tips = Vec::new();
+    for line in listed.lines() {
+        let Some((left, name)) = line.split_once('\t') else {
+            continue;
+        };
+        if let Some(target) = left.strip_prefix("ref: ") {
+            if name == "HEAD" {
+                default_branch = target.trim().strip_prefix("refs/heads/").map(str::to_owned);
+            }
+        } else if (name == "HEAD" || name == dest) && is_oid(left.trim()) {
+            remote_tips.push(left.trim().to_owned());
+        }
+    }
+    remote_tips.sort_unstable();
+    remote_tips.dedup();
+    Ok(PushTarget {
+        remote,
+        url,
+        branch,
+        dest,
+        tip,
+        default_branch,
+        remote_tips,
+    })
+}
+
+/// What a push would send: its commits and the paths they add or change. Local only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PushRange {
+    /// The commits, newest first.
+    pub commits: Vec<String>,
+    pub changes: ChangeSet,
+}
+
+impl PushRange {
+    /// A local SHA-256 over the sorted commit ids.
+    pub fn fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut commits = self.commits.clone();
+        commits.sort_unstable();
+        let mut h = Sha256::new();
+        for c in commits {
+            h.update(c.as_bytes());
+            h.update([0]);
+        }
+        hex::encode(h.finalize())
+    }
+}
+
+/// The commits a push of `target` would send and each commit's own changes (`diff-tree`,
+/// every parent of a merge): every commit reachable from the tip that is not on the remote's
+/// destination branch or its default branch, as the remote reported them. Other remote
+/// branches don't count, and nor does any local tracking ref.
+pub fn push_range(git: &Git, repo: &Path, target: &PushTarget) -> Result<PushRange> {
+    let mut input = format!("{}\n", target.tip);
+    for oid in &target.remote_tips {
+        input.push_str(&format!("^{oid}\n"));
+    }
+    let list = cmd(git, repo)
+        .args([
+            "rev-list",
+            &format!("--max-count={}", MAX_PUSH_COMMITS + 1),
+            "--ignore-missing",
+            "--stdin",
+        ])
+        .stdin(input.into_bytes())
+        .run()?
+        .text();
+    let commits: Vec<String> = list
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if commits.len() > MAX_PUSH_COMMITS {
+        return Err(GitError::Conflict("too many commits to check".into()));
+    }
+    if commits.is_empty() {
+        return Ok(PushRange::default());
+    }
+    let changes = changes_of(git, repo, &commits)?;
+    Ok(PushRange { commits, changes })
+}
+
+/// The paths each of `commits` adds or changes (`diff-tree`, every parent of a merge).
+pub fn changes_of(git: &Git, repo: &Path, commits: &[String]) -> Result<ChangeSet> {
+    if commits.is_empty() {
+        return Ok(ChangeSet::default());
+    }
+    let mut input = commits.join("\n").into_bytes();
+    input.push(b'\n');
+    let out = cmd(git, repo)
+        .args([
+            "diff-tree",
+            "--stdin",
+            "-r",
+            "-m",
+            "--root",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "--no-abbrev",
+            "--no-commit-id",
+        ])
+        .stdin(input)
+        .run()?;
+    let mut entries = Vec::new();
+    parse_raw(&out.stdout, &mut entries)?;
+    Ok(ChangeSet { entries })
+}
+
+/// Whether a commit or a push runs the project's hooks.
+#[derive(Debug, Clone, Copy)]
+pub enum Hooks<'a> {
+    /// As the person's own `git commit` would, with Tamma's variables and secret-looking ones
+    /// out of the environment and [`HOOK_TIMEOUT`].
+    Run,
+    /// None run: `core.hooksPath` points at `empty_dir` (an empty folder Tamma owns) and
+    /// `--no-verify` is passed.
+    Off { empty_dir: &'a Path },
+}
+
+/// How a commit or a push ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ran<T> {
+    Done(T),
+    /// It failed (a hook said no, or git did): its output, cut to [`MAX_RUN_OUTPUT`], for the
+    /// agent that asked. Never logged, stored or sent anywhere else.
+    Failed(String),
+}
+
+fn with_hooks<'a>(git: &'a Git, repo: &Path, hooks: Hooks<'_>) -> GitCmd<'a> {
+    match hooks {
+        Hooks::Run => cmd(git, repo).hook_env().timeout(HOOK_TIMEOUT),
+        Hooks::Off { empty_dir } => cmd(git, repo).arg("-c").arg({
+            let mut v = std::ffi::OsString::from("core.hooksPath=");
+            v.push(empty_dir.as_os_str());
+            v
+        }),
+    }
+}
+
+fn run_output(out: &crate::runner::GitOutput) -> String {
+    let mut text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if !out.stderr.is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&out.stderr);
+    }
+    if text.len() > MAX_RUN_OUTPUT {
+        let mut cut = MAX_RUN_OUTPUT;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+        text.push('…');
+    }
+    text
+}
+
+/// `git commit` of the index with `message`. Returns the new `HEAD`.
+pub fn commit_index(
+    git: &Git,
+    repo: &Path,
+    message: &str,
+    hooks: Hooks<'_>,
+) -> Result<Ran<String>> {
+    let mut c = with_hooks(git, repo, hooks).args(["commit", "-q", "--cleanup=strip"]);
+    if matches!(hooks, Hooks::Off { .. }) {
+        c = c.arg("--no-verify");
+    }
+    let out = c
+        .args(["-F", "-"])
+        .stdin(message.as_bytes().to_vec())
+        .run_allow_fail()?;
+    if !out.success() {
+        return Ok(Ran::Failed(run_output(&out)));
+    }
+    Ok(Ran::Done(head_commit(git, repo)?.ok_or_else(|| {
+        GitError::NotFound("the new commit".into())
+    })?))
+}
+
+/// The commit `HEAD` points at (`None` before the first commit).
+pub fn head_commit(git: &Git, repo: &Path) -> Result<Option<String>> {
+    let out = cmd(git, repo)
+        .args([
+            "rev-parse",
+            "-q",
+            "--verify",
+            "--end-of-options",
+            "HEAD^{commit}",
+        ])
+        .run_allow_fail()?;
+    Ok(out
+        .success()
+        .then(|| out.text().trim().to_owned())
+        .filter(|s| !s.is_empty()))
+}
+
+/// Takes back a commit Tamma made (`new`), if `HEAD` still points at it: the branch returns
+/// to `old` and the index keeps the staged files, as `git reset --soft` would. No hook runs.
+pub fn undo_commit(
+    git: &Git,
+    repo: &Path,
+    new: &str,
+    old: Option<&str>,
+    empty_hooks: &Path,
+) -> Result<()> {
+    let c = with_hooks(
+        git,
+        repo,
+        Hooks::Off {
+            empty_dir: empty_hooks,
+        },
+    )
+    .args(["update-ref", "-m", "tamma: take back a blocked commit"]);
+    match old {
+        Some(old) => c.args(["HEAD", old, new]).run()?,
+        None => c.args(["-d", "HEAD", new]).run()?,
+    };
+    Ok(())
+}
+
+/// Pushes exactly `target.tip` to `target.dest` on `target.remote`. Never forces, never pushes
+/// submodules or tags along with it.
+pub fn push(git: &Git, repo: &Path, target: &PushTarget, hooks: Hooks<'_>) -> Result<Ran<()>> {
+    let mut c = with_hooks(git, repo, hooks).args([
+        "push",
+        "--porcelain",
+        "--recurse-submodules=no",
+        "--no-follow-tags",
+    ]);
+    if matches!(hooks, Hooks::Off { .. }) {
+        c = c.arg("--no-verify");
+    }
+    let out = c
+        .args([
+            target.remote.as_str(),
+            &format!("{}:{}", target.tip, target.dest),
+        ])
+        .run_allow_fail()?;
+    Ok(if out.success() {
+        Ran::Done(())
+    } else {
+        Ran::Failed(run_output(&out))
+    })
+}

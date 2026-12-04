@@ -74,6 +74,7 @@ pub trait ControlPlane {
 enum ArgType {
     Str,
     Int,
+    Bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -330,6 +331,30 @@ pub static TOOLS: &[ToolDef] = &[
         args: &[],
         route: |_| "orc.tool.providers.limits",
     },
+    // Commit and push through the `git-commit-push` workflow: the staged-secret check runs
+    // first, the project's automation level decides, and only the person answers a question.
+    // The checkout is the agent's own (from its token). Answers carry enums only.
+    ToolDef {
+        name: "tamma_git_commit",
+        description: "Commit what you staged (`git add` first) in your checkout, with `message`; `push: true` pushes the branch after. Tamma first checks by file name that no secret file (.env, keys, …) is staged, and stops if one is. When the project's automation level needs the person's OK, the answer is `needs_you`: check later with tamma_workflow_status. You cannot answer it yourself.",
+        read_only: false,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[
+            req("message", "The commit message."),
+            Arg {name: "push", ty: ArgType::Bool, required: false, description: "Push the branch after committing."},
+        ],
+        route: |_| "orc.tool.git.commit",
+    },
+    ToolDef {
+        name: "tamma_git_push",
+        description: "Push your checkout's branch to its remote (the branch of the same name; never forced). Tamma first checks by file name that no commit being pushed adds a secret file, and stops if one does. When the person's OK is needed, the answer is `needs_you`.",
+        read_only: false,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[],
+        route: |_| "orc.tool.git.push",
+    },
     ToolDef {
         name: "tamma_watch_cancel",
         description: "Cancel one of the project's watchers or wake-ups.",
@@ -368,6 +393,7 @@ impl ToolDef {
                 ArgType::Int => {
                     json!({"type": "integer", "minimum": self.bounds(a.name).0, "maximum": self.bounds(a.name).1, "description": a.description})
                 }
+                ArgType::Bool => json!({"type": "boolean", "description": a.description}),
             };
             props.insert(a.name.into(), ty);
             if a.required {
@@ -411,12 +437,13 @@ impl ToolDef {
                 ArgType::Str => v.as_str().is_some_and(|s| {
                     !s.is_empty()
                         && s.len()
-                            <= if matches!(k.as_str(), "text" | "comment") {
-                                32768
-                            } else {
-                                256
+                            <= match k.as_str() {
+                                "text" | "comment" => 32768,
+                                "message" => 16384,
+                                _ => 256,
                             }
                 }),
+                ArgType::Bool => v.is_boolean(),
                 ArgType::Int => v
                     .as_u64()
                     .is_some_and(|n| (self.bounds(k).0..=self.bounds(k).1).contains(&n)),
@@ -942,6 +969,40 @@ mod tests {
             prov.plan(&json!({"instance_id": "c"})).unwrap().0,
             "provider.account.status"
         );
+    }
+
+    #[test]
+    fn git_tools_need_an_agent_token_and_validate() {
+        assert!(!ToolPolicy::read_only().allows("tamma_git_commit"));
+        assert!(ToolPolicy::agent().allows("tamma_git_commit"));
+        assert!(ToolPolicy::agent().allows("tamma_git_push"));
+        let commit = tool("tamma_git_commit").unwrap();
+        assert_eq!(
+            commit
+                .plan(&json!({"message": "Fix the parser", "push": true}))
+                .unwrap(),
+            (
+                "orc.tool.git.commit",
+                json!({"message": "Fix the parser", "push": true})
+            )
+        );
+        assert!(
+            commit.plan(&json!({"push": true})).is_err(),
+            "message is required"
+        );
+        assert!(commit
+            .plan(&json!({"message": "m", "push": "yes"}))
+            .is_err());
+        assert!(commit.plan(&json!({"message": "m", "path": "x"})).is_err());
+        let schema = commit.input_schema();
+        assert_eq!(schema["properties"]["push"]["type"], "boolean");
+        let push = tool("tamma_git_push").unwrap();
+        assert_eq!(push.plan(&Value::Null).unwrap().0, "orc.tool.git.push");
+        assert!(push.plan(&json!({"force": true})).is_err());
+        // No tool answers an approval: that is the person's, in Tamma Desktop.
+        assert!(TOOLS
+            .iter()
+            .all(|t| !(t.route)(&Map::new()).starts_with("task.")));
     }
 
     #[test]

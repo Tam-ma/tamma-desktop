@@ -19,6 +19,7 @@ pub mod attribution;
 pub mod checkpoint;
 pub mod diff;
 pub mod error;
+pub mod hook_setup;
 pub mod hygiene;
 pub mod init;
 pub mod reconcile;
@@ -151,6 +152,27 @@ impl Workspace {
     }
 
     /// The per-repository lock set (exposed for coordination tests and callers that batch).
+    /// An empty folder Tamma owns, for `core.hooksPath` when no hook may run. Anything found
+    /// in it is an error: then no hook-free command runs (fail closed).
+    pub fn empty_hooks_dir(&self) -> Result<PathBuf> {
+        let dir = self.layout.root.join(".no-hooks");
+        match std::fs::symlink_metadata(&dir) {
+            Ok(m) if !m.is_dir() || m.file_type().is_symlink() => {
+                return Err(GitError::Conflict(
+                    "the empty hooks folder is not a folder".into(),
+                ))
+            }
+            Ok(_) => {}
+            Err(_) => std::fs::create_dir_all(&dir)?,
+        }
+        if std::fs::read_dir(&dir)?.next().is_some() {
+            return Err(GitError::Conflict(
+                "the empty hooks folder is not empty".into(),
+            ));
+        }
+        Ok(dir)
+    }
+
     pub fn locks(&self) -> &RepoLocks {
         &self.locks
     }

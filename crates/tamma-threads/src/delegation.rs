@@ -659,7 +659,7 @@ impl Threads {
             Some(rec) => Ok(rec),
             None => ws.create_with_setup_root(
                 &tamma_git::CreateRequest {
-                    repo_path: repo.into(),
+                    repo_path: repo.clone().into(),
                     workflow_id: row.thread_id.clone(),
                     base_ref: row.base_ref.clone().unwrap_or_else(|| "HEAD".into()),
                     mode: tamma_git::CheckoutMode::Branch,
@@ -707,6 +707,13 @@ impl Threads {
             }
             Ok(())
         });
+        if let Ok(rec) = &result {
+            self.record_hook_baseline(
+                thread_id,
+                &rec.worktree_path,
+                Some(std::path::Path::new(&repo)),
+            );
+        }
     }
 
     /// Restart: retries checkouts whose intent committed but whose side effect never settled.
