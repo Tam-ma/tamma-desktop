@@ -1242,3 +1242,137 @@ async fn cloud_sync_then_repair_review_diff_covers_only_run_changes() {
     );
     daemon.shutdown().await;
 }
+
+/// Runs a Tamma AI issue-to-pr with the sync playbook until it stops; returns the run and the
+/// Brain step requests.
+async fn cloud_run_guarded(
+    home: &Home,
+    repo: &std::path::Path,
+    mock: &tamma_brain_client::mock::MockBrain,
+    implement_files: Value,
+) -> (Value, Vec<Value>) {
+    let mut cfg = home.config();
+    cfg.brain.url_override = Some(mock.url());
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut c = client(&daemon).await;
+    let registered = call(&mut c, "project.add", json!({"path":repo})).await;
+    let id = registered["project_id"].as_str().unwrap();
+    fake_provider::register_pair(
+        &mut c,
+        home.dir.path(),
+        id,
+        json!({"rules":[
+            {"match":"## implement","files":implement_files},
+            {"match":"## review","reply":{"verdict":"approve","issues":[]}}
+        ]}),
+        "claude",
+    )
+    .await;
+    call(&mut c, "brain.configure", json!({"tamma_ai_enabled":true})).await;
+    call(&mut c, "brain.workflow_consent", json!({})).await;
+    call(
+        &mut c,
+        "brain.auth.set_session",
+        json!({"seat_jwt":"h.e30.s","auto_register_device":true}),
+    )
+    .await;
+    call(&mut c, "governance.dial.set", json!({"value":94})).await;
+    confirm_test_command(&mut c, repo, &["node", "verify.js"]).await;
+    let started = call(
+        &mut c,
+        "workflow.start",
+        json!({
+            "definition_id":"tamma-ai.issue-to-pr", "project_id":id, "brief":"Guarded run",
+            "wait":false, "test_command":["node","verify.js"]
+        }),
+    )
+    .await;
+    let workflow = started["workflow_id"].as_str().unwrap().to_owned();
+    let run = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            let run = status(&mut c, &workflow).await;
+            if run["status"] != "running" {
+                break run;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    daemon.shutdown().await;
+    let steps = mock
+        .request_bodies()
+        .into_iter()
+        .filter(|b| b.get("stage_id").is_some())
+        .collect();
+    (run, steps)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cloud_commit_never_commits_a_secret_and_brain_reads_blocked_secret() {
+    use tamma_brain_client::mock::MockBrain;
+    const MARKER: &str = "GUARDED-COMMIT-MARKER";
+    const CANARY: &str = "canary-name-secret.env";
+    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    mock.set_playbook("issue-to-pr", sync_playbook(true), MARKER);
+    let home = Home::new();
+    let verify = "require('node:assert/strict').ok(true);";
+    let repo = project(&home, &[("change.txt", "before"), ("verify.js", verify)]);
+    let main = git(&repo, &["rev-parse", "main"]);
+    let (run, steps) = cloud_run_guarded(
+        &home,
+        &repo,
+        &mock,
+        json!({"change.txt": MARKER, CANARY: "TOKEN=canary-value"}),
+    )
+    .await;
+    assert_ne!(run["status"], "completed", "{run}");
+    let implement = steps
+        .iter()
+        .find(|b| b["stage_id"] == "implement")
+        .expect("an implement receipt");
+    assert_eq!(implement["receipt"]["status"], "blocked", "{implement}");
+    assert_eq!(
+        implement["receipt"]["notes"], "blocked-secret",
+        "{implement}"
+    );
+    // Nothing was committed, so there is nothing to deliver.
+    assert_eq!(git(&repo, &["rev-parse", "main"]), main);
+    let run_branches = git(
+        &repo,
+        &[
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/heads/tamma/",
+        ],
+    );
+    assert!(
+        run_branches.lines().all(|oid| oid == main),
+        "{run_branches}"
+    );
+    let sent = json!(mock.request_bodies()).to_string();
+    assert!(!sent.contains(CANARY), "{sent}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cloud_sync_never_merges_a_secret_from_the_base_and_brain_reads_blocked_secret() {
+    use tamma_brain_client::mock::MockBrain;
+    const MARKER: &str = "GUARDED-SYNC-MARKER";
+    const CANARY: &str = ".env.production";
+    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    mock.set_playbook("issue-to-pr", sync_playbook(true), MARKER);
+    let home = Home::new();
+    let verify = "require('node:assert/strict').ok(true);";
+    let repo = project(&home, &[("change.txt", "before"), ("verify.js", verify)]);
+    attach_origin_and_push_base_commit(&home, &repo, Some((CANARY, "TOKEN=canary-value")));
+    let (run, steps) = cloud_run_guarded(&home, &repo, &mock, json!({"change.txt": MARKER})).await;
+    assert_ne!(run["status"], "completed", "{run}");
+    let sync = steps
+        .iter()
+        .find(|b| b["stage_id"] == "sync")
+        .expect("a sync receipt");
+    assert_eq!(sync["receipt"]["status"], "blocked", "{sync}");
+    assert_eq!(sync["receipt"]["notes"], "blocked-secret", "{sync}");
+    let sent = json!(mock.request_bodies()).to_string();
+    assert!(!sent.contains(CANARY), "{sent}");
+}

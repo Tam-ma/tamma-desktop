@@ -4956,6 +4956,7 @@ impl Workflows {
         let rec = workflow_checkout(ws, wf, repo, || self.start_from_origin(wf, repo))
             .map_err(git_err)?;
         let root = ws.active_path(&rec.worktree_id).map_err(git_err)?;
+        let git = ws.guarded_git(&rec).map_err(WorkflowError::from_git)?;
         let cp = ws
             .checkpoint_for_turn(&rec.worktree_id, turn)
             .or_else(|_| ws.checkpoint_begin(&rec.worktree_id, &wf.workflow_id, turn))
@@ -4976,8 +4977,26 @@ impl Workflows {
         let head = if let Some(head) = &cp.reviewed_commit {
             head.clone()
         } else {
-            let head = ws
-                .git()
+            // Through the staged-secret guard first: every commit already on the worktree
+            // since its base (an agent may commit there itself), commit by commit, and what
+            // this commit records. Then `commit-tree` runs with the worktree's settings as
+            // recorded (no signing program it planted, no hook, no filter).
+            for set in [
+                tamma_git::hygiene::range_changes(
+                    &git,
+                    &root,
+                    Some(&rec.resolved_base_oid),
+                    parent,
+                ),
+                tamma_git::hygiene::committed(&git, &root, Some(parent), &snap.tree),
+            ] {
+                tamma_git::hygiene::guard(
+                    &set.map_err(WorkflowError::from_git)?,
+                    tamma_git::hygiene::Guarded::Commit,
+                )
+                .map_err(WorkflowError::from_git)?;
+            }
+            let head = git
                 .cmd(&root)
                 .repository_identity()
                 .map_err(git_err)?
@@ -5005,7 +5024,7 @@ impl Workflows {
         let base_oid = match previous_base {
             Some(prev)
                 if tamma_git::runner::is_full_oid(&prev)
-                    && ws.git().is_ancestor(&root, &prev, parent).unwrap_or(false) =>
+                    && git.is_ancestor(&root, &prev, parent).unwrap_or(false) =>
             {
                 prev
             }
@@ -5053,7 +5072,9 @@ impl Workflows {
                     .map_err(git_err)?;
             }
         }
-        let outcome = ws.sync_branch(&rec.worktree_id).map_err(git_err)?;
+        let outcome = ws
+            .sync_branch(&rec.worktree_id)
+            .map_err(WorkflowError::from_git)?;
         let updated = match &outcome {
             tamma_git::BranchSyncOutcome::Synced {
                 changed: true,
@@ -5108,11 +5129,18 @@ impl Workflows {
         let Some(id) = change["worktree_id"].as_str() else {
             return false;
         };
-        ws.get(id).is_ok_and(|r| r.workflow_id == wf.workflow_id)
-            && ws
-                .active_path(id)
-                .and_then(|path| ws.snapshot(&path))
-                .is_ok_and(|s| !s.conflicted && s.skipped.is_empty() && change["tree"] == s.tree)
+        ws.get(id).is_ok_and(|rec| {
+            rec.workflow_id == wf.workflow_id
+                && ws
+                    .guarded_git(&rec)
+                    .and_then(|git| {
+                        let path = ws.active_path(id)?;
+                        ws.snapshot_with_git(&git, &path)
+                    })
+                    .is_ok_and(|s| {
+                        !s.conflicted && s.skipped.is_empty() && change["tree"] == s.tree
+                    })
+        })
     }
 
     /// Run the ordinary push and PR effects. A local-only PR result goes through the merge gate.
@@ -5827,9 +5855,12 @@ impl Workflows {
             };
             let passed = outcome.passed() && lint_result.as_ref().is_none_or(|r| r.passed());
             if report.derived {
-                let snapshot = ws.snapshot(&root).map_err(git_err)?;
-                let paths = ws
-                    .git()
+                let git = ws
+                    .get(&worktree_id)
+                    .and_then(|rec| ws.guarded_git(&rec))
+                    .map_err(WorkflowError::from_git)?;
+                let snapshot = ws.snapshot_with_git(&git, &root).map_err(git_err)?;
+                let paths = git
                     .cmd(&root)
                     .args([
                         "diff",
@@ -6015,6 +6046,10 @@ impl Workflows {
                 self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
             }
         }
+        let git = ws
+            .get(&worktree_id)
+            .and_then(|rec| ws.guarded_git(&rec))
+            .map_err(WorkflowError::from_git)?;
         // 5. Seal the checkpoint: the exact diff becomes the review subject.
         let sealed = match ws.checkpoint(&checkpoint.checkpoint_id).map_err(git_err)? {
             cp if cp.after.is_some() => cp,
@@ -6100,8 +6135,16 @@ impl Workflows {
         let base = state["base_oid"]
             .as_str()
             .ok_or_else(|| WorkflowError::conflict("Missing implementation base"))?;
-        let head = ws
-            .git()
+        // What the commit records against its base, through the staged-secret guard first: a
+        // secret file ends the run `blocked-secret` and nothing is committed. `commit-tree`
+        // runs with the worktree's settings as recorded (no planted signing program).
+        tamma_git::hygiene::guard(
+            &tamma_git::hygiene::committed(&git, &root, Some(base), tree)
+                .map_err(WorkflowError::from_git)?,
+            tamma_git::hygiene::Guarded::Commit,
+        )
+        .map_err(WorkflowError::from_git)?;
+        let head = git
             .cmd(&root)
             .repository_identity()
             .map_err(git_err)?
@@ -6960,6 +7003,16 @@ impl Workflows {
                         if let Some(result) = self.cfg.ports.forge.reconcile(&effect_key) {
                             return Ok(enrich(result));
                         }
+                    }
+                    // The staged-secret guard stopped the push before anything was sent.
+                    if error.reason.as_deref() == Some(tamma_git::hygiene::BLOCKED_SECRET_CODE) {
+                        return Err(WorkflowError::new(
+                            tamma_core::ErrorCode::Conflict,
+                            error.message,
+                        )
+                        .with_data(error.data.unwrap_or_else(
+                            || json!({"code": tamma_git::hygiene::BLOCKED_SECRET_CODE}),
+                        )));
                     }
                     Err(WorkflowError::coded(
                         tamma_core::ErrorCode::Conflict,
