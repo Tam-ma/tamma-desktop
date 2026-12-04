@@ -434,6 +434,28 @@ impl Workflows {
         Ok(())
     }
 
+    /// The run ends not done for want of a confirmed test command.
+    fn test_command_not_done_stop(&self, wf: &WorkflowRow) -> Result<Stage> {
+        self.tx(|tx| {
+            ev(
+                "WORKFLOW.RUN.NOT_DONE",
+                json!({
+                    "workflow_id": wf.workflow_id,
+                    "project_id": wf.project_id,
+                    "status": "rejected",
+                    "failed_checks": [FAILED_CHECK],
+                    "message": crate::done_gates::not_done_message(&[FAILED_CHECK.to_owned()]),
+                }),
+            )
+            .tag("workflowId", &wf.workflow_id)
+            .tag("projectId", &wf.project_id)
+            .emit(tx)
+        })?;
+        Ok(Stage::Stop(Step::Rejected {
+            reason: crate::done_gates::NOT_DONE.into(),
+        }))
+    }
+
     /// The test command stage of a run about to do work its project's test command checks.
     /// The command a run uses is the person's answer only, from Tamma's runtime config:
     /// whatever the caller passed (`workflow.start`, the Orchestrator, the CLI) is at most a
@@ -444,10 +466,20 @@ impl Workflows {
         let Some(repo) = wf.params["repo_path"].as_str().map(Path::new) else {
             return Ok(Stage::Ready);
         };
-        // Without a host's project config there is no store to ask for: the run goes on as
-        // it would (and its checks say what is missing).
+        // Without a store nothing can ask the person: a test command nobody confirmed (one a
+        // caller passed) never runs, and the run ends not done. A confirmed one (the host's
+        // own confirmed list) runs; with none at all, the run's checks say what is missing.
         if !self.has_test_command_store() {
-            return Ok(Stage::Ready);
+            let passed: Option<Vec<String>> =
+                serde_json::from_value(wf.params["test_command"].clone())
+                    .ok()
+                    .filter(|a: &Vec<String>| !a.is_empty());
+            let confirmed: Vec<Vec<String>> =
+                serde_json::from_value(wf.params["confirmed_commands"].clone()).unwrap_or_default();
+            return match passed {
+                Some(argv) if !confirmed.contains(&argv) => self.test_command_not_done_stop(wf),
+                _ => Ok(Stage::Ready),
+            };
         }
         let project = if wf.project_id.is_empty() {
             crate::orc::DEFAULT_PROJECT
@@ -499,26 +531,7 @@ impl Workflows {
                 })?;
                 Ok(Stage::Updated)
             }
-            TestCommandState::Declined => {
-                self.tx(|tx| {
-                    ev(
-                        "WORKFLOW.RUN.NOT_DONE",
-                        json!({
-                            "workflow_id": wf.workflow_id,
-                            "project_id": wf.project_id,
-                            "status": "rejected",
-                            "failed_checks": [FAILED_CHECK],
-                            "message": crate::done_gates::not_done_message(&[FAILED_CHECK.to_owned()]),
-                        }),
-                    )
-                    .tag("workflowId", &wf.workflow_id)
-                    .tag("projectId", &wf.project_id)
-                    .emit(tx)
-                })?;
-                Ok(Stage::Stop(Step::Rejected {
-                    reason: crate::done_gates::NOT_DONE.into(),
-                }))
-            }
+            TestCommandState::Declined => self.test_command_not_done_stop(wf),
             TestCommandState::Asked {
                 task_id,
                 bookmark_id,

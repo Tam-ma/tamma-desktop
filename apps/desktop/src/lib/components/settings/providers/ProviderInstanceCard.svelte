@@ -17,6 +17,7 @@
   import ProviderAuthenticationSection from "./ProviderAuthenticationSection.svelte";
   import ProviderEnvironmentSection from "./ProviderEnvironmentSection.svelte";
   import ProviderModelsSection from "./ProviderModelsSection.svelte";
+  import ToolNotFound from "./ToolNotFound.svelte";
   import { getDriverMeta } from "./providerDriverMeta";
   import {
     getProviderStatusKey,
@@ -485,7 +486,7 @@
             {:else if detection && !detection.installed}
               <span class="font-medium text-warn" data-testid="provider-binary-not-found">{t("provider.tool.notFound")}: <code class="font-mono">{detection.binaryName}</code></span>
             {:else}
-              Leave blank to auto-detect <code class="font-mono text-fg">{detection?.binaryName ?? meta?.defaultBinary ?? instance.displayName}</code> on PATH.
+              Leave blank to find <code class="font-mono text-fg">{detection?.binaryName ?? meta?.defaultBinary ?? instance.displayName}</code> automatically.
             {/if}
           </p>
         </div>
@@ -501,27 +502,14 @@
       </div>
 
       {#if detection && !detection.installed}
-        <div class="flex flex-col gap-1.5" data-testid="provider-binary-searched">
-          {#if detection.searched?.length}
-            <p class="text-xs text-muted">{t("provider.tool.lookedIn")}</p>
-            <ul class="max-h-32 overflow-auto rounded border border-line px-2 py-1 font-mono text-2xs text-muted">
-              {#each detection.searched as dir (dir)}
-                <li class="truncate" title={dir}>{dir}</li>
-              {/each}
-            </ul>
-          {/if}
-          <div>
-            <button
-              type="button"
-              class="btn btn-sm !h-8 text-xs"
-              disabled={daemonOffline || busy === "binary"}
-              data-testid="provider-binary-choose"
-              onclick={() => void chooseBinaryFile()}
-            >
-              {t("provider.tool.chooseFile")}
-            </button>
-          </div>
-        </div>
+        <ToolNotFound
+          {detection}
+          toolLabel={meta?.shortLabel ?? instance.displayName}
+          disabled={daemonOffline || busy === "binary"}
+          onChooseFile={() => void chooseBinaryFile()}
+        />
+      {:else if detection?.otherAppCopy}
+        <p class="text-xs text-warn" data-testid="provider-other-app-copy">{t("provider.tool.otherAppCopy")}</p>
       {/if}
 
       <form
