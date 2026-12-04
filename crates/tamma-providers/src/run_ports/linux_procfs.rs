@@ -8,9 +8,10 @@
 //! All parsers are compiled unconditionally so they can be verified on macOS and Windows with
 //! captured Linux `/proc` fixtures.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use super::ProcStartTime;
+use super::{IdentBackend, IdentResult, ListenerRecord, ProbeSnapshot, ProcStartTime, ProcessInfo};
 
 /// Parses `/proc/self/net/tcp` into `(local_addr, port, inode)` triples for `TCP_LISTEN` (`0A`)
 /// entries only.
@@ -40,7 +41,7 @@ pub fn parse_proc_net_tcp(text: &str) -> Vec<(IpAddr, u16, u64)> {
         let Ok(inode) = cols[9].parse::<u64>() else {
             continue;
         };
-        if port == 0 || inode == 0 {
+        if port == 0 {
             continue;
         }
         let bytes = raw_ip.to_ne_bytes();
@@ -86,7 +87,7 @@ pub fn parse_proc_net_tcp6(text: &str) -> Vec<(IpAddr, u16, u64)> {
         let Ok(inode) = cols[9].parse::<u64>() else {
             continue;
         };
-        if port == 0 || inode == 0 {
+        if port == 0 {
             continue;
         }
         out.push((IpAddr::V6(Ipv6Addr::from(octets)), port, inode));
@@ -156,12 +157,23 @@ pub(super) fn process_info(pid: u32) -> Option<super::ProcessInfo> {
     })
 }
 
-#[cfg(target_os = "linux")]
-pub(super) fn snapshot(deadline: std::time::Instant) -> super::ProbeSnapshot {
-    use super::{IdentBackend, IdentResult, ListenerRecord, ProbeSnapshot};
-    use std::collections::HashMap;
-
-    let tcp4 = match std::fs::read_to_string("/proc/self/net/tcp") {
+/// Combines parsed `/proc/self/net/tcp` and `/proc/self/net/tcp6` results with discovered
+/// `inode -> owning pids` mappings into a [`ProbeSnapshot`].
+///
+/// Security invariants (fail-closed):
+/// - `/proc/self/net/tcp6` is treated as empty ONLY on `ErrorKind::NotFound` (IPv6 disabled);
+///   any permission or I/O error fails closed (`Denied` / `Error`).
+/// - Every listening socket whose inode cannot be attributed to a readable `/proc/<pid>/fd/*`
+///   (e.g., root or another user's listener, or `inode == 0`) is retained as an unattributed
+///   foreign listener (`pid: 0, process: None`) so it ALWAYS blocks exclusive run ownership!
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn build_snapshot_from_tables(
+    tcp4_res: std::io::Result<String>,
+    tcp6_res: std::io::Result<String>,
+    inode_owners: &HashMap<u64, Vec<u32>>,
+    processes: HashMap<u32, ProcessInfo>,
+) -> ProbeSnapshot {
+    let tcp4 = match tcp4_res {
         Ok(s) => s,
         Err(e) => {
             let result = if e.kind() == std::io::ErrorKind::PermissionDenied {
@@ -177,26 +189,87 @@ pub(super) fn snapshot(deadline: std::time::Instant) -> super::ProbeSnapshot {
             };
         }
     };
-    let tcp6 = std::fs::read_to_string("/proc/self/net/tcp6").unwrap_or_default();
+    let tcp6 = match tcp6_res {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            let result = if e.kind() == std::io::ErrorKind::PermissionDenied {
+                IdentResult::Denied
+            } else {
+                IdentResult::Error
+            };
+            return ProbeSnapshot {
+                backend: IdentBackend::Procfs,
+                result,
+                listeners: Vec::new(),
+                processes: HashMap::new(),
+            };
+        }
+    };
 
-    let mut by_inode: HashMap<u64, Vec<(IpAddr, u16)>> = HashMap::new();
+    let mut listeners = Vec::new();
     for (addr, port, inode) in parse_proc_net_tcp(&tcp4)
         .into_iter()
         .chain(parse_proc_net_tcp6(&tcp6))
     {
-        by_inode.entry(inode).or_default().push((addr, port));
+        let owners = if inode != 0 {
+            inode_owners.get(&inode).map(Vec::as_slice).unwrap_or(&[])
+        } else {
+            &[]
+        };
+        if owners.is_empty() {
+            // Keep unattributed socket as foreign/unknown-owner so it blocks exclusive run
+            // ownership on `(addr, port)` (e.g. root/other-user listener on the same port).
+            listeners.push(ListenerRecord {
+                local_addr: addr,
+                port,
+                pid: 0,
+                process: None,
+            });
+        } else {
+            for &pid in owners {
+                listeners.push(ListenerRecord {
+                    local_addr: addr,
+                    port,
+                    pid,
+                    process: processes.get(&pid).cloned(),
+                });
+            }
+        }
     }
 
-    let mut processes = HashMap::new();
-    let mut listeners = Vec::new();
+    ProbeSnapshot {
+        backend: IdentBackend::Procfs,
+        result: IdentResult::Ok,
+        listeners,
+        processes,
+    }
+}
 
-    if by_inode.is_empty() {
-        return ProbeSnapshot {
-            backend: IdentBackend::Procfs,
-            result: IdentResult::Ok,
-            listeners,
-            processes,
-        };
+#[cfg(target_os = "linux")]
+pub(super) fn snapshot(deadline: std::time::Instant) -> ProbeSnapshot {
+    use std::collections::HashSet;
+
+    let tcp4_res = std::fs::read_to_string("/proc/self/net/tcp");
+    let tcp6_res = std::fs::read_to_string("/proc/self/net/tcp6");
+
+    let (tcp4_text, tcp6_text) = match (&tcp4_res, &tcp6_res) {
+        (Ok(t4), Ok(t6)) => (t4.as_str(), t6.as_str()),
+        (Ok(t4), Err(e)) if e.kind() == std::io::ErrorKind::NotFound => (t4.as_str(), ""),
+        _ => {
+            return build_snapshot_from_tables(tcp4_res, tcp6_res, &HashMap::new(), HashMap::new());
+        }
+    };
+
+    let wanted_inodes: HashSet<u64> = parse_proc_net_tcp(tcp4_text)
+        .into_iter()
+        .chain(parse_proc_net_tcp6(tcp6_text))
+        .map(|(_, _, inode)| inode)
+        .filter(|&inode| inode != 0)
+        .collect();
+
+    if wanted_inodes.is_empty() {
+        return build_snapshot_from_tables(tcp4_res, tcp6_res, &HashMap::new(), HashMap::new());
     }
 
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -207,6 +280,9 @@ pub(super) fn snapshot(deadline: std::time::Instant) -> super::ProbeSnapshot {
             processes: HashMap::new(),
         };
     };
+
+    let mut inode_owners: HashMap<u64, Vec<u32>> = HashMap::new();
+    let mut processes: HashMap<u32, ProcessInfo> = HashMap::new();
 
     for entry in entries.flatten() {
         if std::time::Instant::now() >= deadline {
@@ -224,7 +300,7 @@ pub(super) fn snapshot(deadline: std::time::Instant) -> super::ProbeSnapshot {
         let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
             continue;
         };
-        let mut matched: Vec<(IpAddr, u16)> = Vec::new();
+        let mut matched_inodes = Vec::new();
         for fd in fds.flatten() {
             let Ok(target) = std::fs::read_link(fd.path()) else {
                 continue;
@@ -232,15 +308,15 @@ pub(super) fn snapshot(deadline: std::time::Instant) -> super::ProbeSnapshot {
             let Some(inode) = target.to_str().and_then(parse_socket_inode_link) else {
                 continue;
             };
-            if let Some(addrs) = by_inode.get(&inode) {
-                matched.extend_from_slice(addrs);
+            if wanted_inodes.contains(&inode) {
+                matched_inodes.push(inode);
             }
         }
-        if matched.is_empty() {
+        if matched_inodes.is_empty() {
             continue;
         }
-        let info = processes.entry(pid).or_insert_with(|| {
-            process_info(pid).unwrap_or(super::ProcessInfo {
+        processes.entry(pid).or_insert_with(|| {
+            process_info(pid).unwrap_or(ProcessInfo {
                 pid,
                 ppid: 0,
                 uid: None,
@@ -249,21 +325,13 @@ pub(super) fn snapshot(deadline: std::time::Instant) -> super::ProbeSnapshot {
                 cwd: None,
             })
         });
-        let info_clone = info.clone();
-        for (addr, port) in matched {
-            listeners.push(ListenerRecord {
-                local_addr: addr,
-                port,
-                pid,
-                process: Some(info_clone.clone()),
-            });
+        for inode in matched_inodes {
+            let list = inode_owners.entry(inode).or_default();
+            if !list.contains(&pid) {
+                list.push(pid);
+            }
         }
     }
 
-    ProbeSnapshot {
-        backend: IdentBackend::Procfs,
-        result: IdentResult::Ok,
-        listeners,
-        processes,
-    }
+    build_snapshot_from_tables(tcp4_res, tcp6_res, &inode_owners, processes)
 }

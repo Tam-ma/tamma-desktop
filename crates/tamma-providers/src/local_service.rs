@@ -53,8 +53,40 @@ pub struct LocalServiceInspection {
     pub local_service: Option<LocalServiceClass>,
     /// Exact loopback `(address / family, port)` targets positively classified as `LocalServiceClass::Run`.
     pub run_owned_targets: Vec<RunListenerTarget>,
+    /// Per-target `local.service` mapping keyed by exact `(address / family, port)` so lowering
+    /// tiers (`run`, `project`, `other`) stay scoped strictly to their verified target URLs.
+    pub target_services: Vec<(RunListenerTarget, LocalServiceClass)>,
     /// Closed-code event metadata for the strictest target (never URLs, hosts, ports, PIDs, paths).
     pub net_target: NetTargetEvent,
+}
+
+impl LocalServiceInspection {
+    /// Applies per-target service classifications, exact run listeners, and closed-code
+    /// `net_target` metadata to `ctx`. Never leaks a script-wide lowering fact (`run`, `project`,
+    /// `other`) across shell segments.
+    pub fn apply_to_context(self, mut ctx: MatchContext) -> MatchContext {
+        if !self.target_services.is_empty() {
+            ctx = ctx.with_local_service_targets(self.target_services);
+            // Only propagate raising tiers as a blanket fact; lowering tiers are resolved per-URL.
+            if let Some(svc) = self.local_service {
+                if matches!(
+                    svc,
+                    LocalServiceClass::Unidentified
+                        | LocalServiceClass::Risky
+                        | LocalServiceClass::Control
+                        | LocalServiceClass::Tamma
+                ) {
+                    ctx = ctx.with_fact("local.service", svc.as_fact_str());
+                }
+            }
+        } else if let Some(svc) = self.local_service {
+            ctx = ctx.with_fact("local.service", svc.as_fact_str());
+        }
+        if !self.run_owned_targets.is_empty() {
+            ctx = ctx.with_run_listeners(self.run_owned_targets);
+        }
+        ctx.with_net_target(self.net_target)
+    }
 }
 
 /// Returns the current effective UID on Unix (`None` on non-Unix).
@@ -235,6 +267,7 @@ pub fn inspect_http_analysis(
         return Some(LocalServiceInspection {
             local_service: Some(svc),
             run_owned_targets: Vec::new(),
+            target_services: Vec::new(),
             net_target: NetTargetEvent {
                 class: UrlHostClass::Unix.as_fact_str().to_owned(),
                 kind: kind.map(str::to_owned),
@@ -255,15 +288,20 @@ pub fn inspect_http_analysis(
     let mut worst_family = TargetFamily::Both;
     let mut worst_port_class: Option<PortClass> = None;
     let mut run_owned_targets = Vec::new();
+    let mut target_services: Vec<(RunListenerTarget, LocalServiceClass)> = Vec::new();
 
     for url in &analysis.urls {
         let (svc_opt, kind_opt, backend, result) = if url.host_class == UrlHostClass::Loopback {
             let (svc, kind, b, r) = classify_loopback_url(probe, snapshot, url, ctx);
-            if svc == LocalServiceClass::Run {
-                if let Some(target) = run_target_for_url(url) {
-                    if !run_owned_targets.contains(&target) {
-                        run_owned_targets.push(target);
-                    }
+            if let Some(target) = run_target_for_url(url) {
+                if let Some((_, existing)) = target_services.iter_mut().find(|(t, _)| *t == target)
+                {
+                    *existing = existing.stricter(svc);
+                } else {
+                    target_services.push((target, svc));
+                }
+                if svc == LocalServiceClass::Run && !run_owned_targets.contains(&target) {
+                    run_owned_targets.push(target);
                 }
             }
             (Some(svc), kind, b, r)
@@ -306,6 +344,7 @@ pub fn inspect_http_analysis(
     Some(LocalServiceInspection {
         local_service: worst_svc,
         run_owned_targets,
+        target_services,
         net_target: NetTargetEvent {
             class: class.as_fact_str().to_owned(),
             kind: worst_kind.map(str::to_owned),
@@ -316,6 +355,137 @@ pub fn inspect_http_analysis(
             port_class: worst_port_class,
         },
     })
+}
+
+struct PeeledHttpCommand<'a> {
+    cmd0: &'a str,
+    argv: &'a [String],
+    env_assignments: Vec<(String, String)>,
+}
+
+/// Peels leading `VAR=val` assignments and transparent command wrappers (`env`, `command`,
+/// `nohup`, `time`, `nice`, `timeout`, `exec`, `builtin`) from a shell segment argv so wrapped
+/// `curl`/`wget` calls are never skipped by [`inspect_shell_command`].
+fn peel_http_command(argv: &[String]) -> Option<PeeledHttpCommand<'_>> {
+    let mut i = 0usize;
+    let mut env_assignments: Vec<(String, String)> = Vec::new();
+
+    for _ in 0..8 {
+        while i < argv.len() {
+            let tok = argv[i].as_str();
+            if let Some((k, v)) = tok.split_once('=') {
+                if !k.is_empty()
+                    && !k.starts_with('-')
+                    && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    env_assignments.push((k.to_owned(), v.to_owned()));
+                    i += 1;
+                    continue;
+                }
+            }
+            break;
+        }
+        let raw0 = argv.get(i)?;
+        let cmd0 = raw0.rsplit(['/', '\\']).next().unwrap_or(raw0.as_str());
+        match cmd0 {
+            "curl" | "wget" => {
+                return Some(PeeledHttpCommand {
+                    cmd0,
+                    argv: &argv[i..],
+                    env_assignments,
+                });
+            }
+            "env" => {
+                i += 1;
+                while i < argv.len() {
+                    let tok = argv[i].as_str();
+                    if tok == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if matches!(
+                        tok,
+                        "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string"
+                    ) {
+                        i += 2;
+                        continue;
+                    }
+                    if tok.starts_with('-') {
+                        i += 1;
+                        continue;
+                    }
+                    if let Some((k, v)) = tok.split_once('=') {
+                        if !k.is_empty()
+                            && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        {
+                            env_assignments.push((k.to_owned(), v.to_owned()));
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+            }
+            "command" | "builtin" | "nohup" | "exec" => {
+                i += 1;
+                while i < argv.len() && argv[i].starts_with('-') {
+                    if argv[i] == "--" {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            "time" => {
+                i += 1;
+                while i < argv.len() && argv[i].starts_with('-') {
+                    if argv[i] == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if matches!(argv[i].as_str(), "-o" | "-f" | "--output" | "--format") {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            "nice" => {
+                i += 1;
+                while i < argv.len() && argv[i].starts_with('-') {
+                    if argv[i] == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if matches!(argv[i].as_str(), "-n" | "--adjustment") {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            "timeout" => {
+                i += 1;
+                while i < argv.len() && argv[i].starts_with('-') {
+                    if argv[i] == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if matches!(argv[i].as_str(), "-k" | "-s" | "--kill-after" | "--signal") {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                // Consume the duration positional argument.
+                if i < argv.len() {
+                    i += 1;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Inspects every `curl`/`wget` command in a shell script string using `probe` + `snapshot`.
@@ -329,13 +499,12 @@ pub fn inspect_shell_command(
     let mut combined: Option<LocalServiceInspection> = None;
 
     for argv in parts {
-        let Some(raw0) = argv.first() else {
+        let Some(peeled) = peel_http_command(&argv) else {
             continue;
         };
-        let cmd0 = raw0.rsplit(['/', '\\']).next().unwrap_or(raw0.as_str());
-        let analysis = match cmd0 {
-            "curl" => analyze_curl(&argv, &[]),
-            "wget" => analyze_wget(&argv, &[]),
+        let analysis = match peeled.cmd0 {
+            "curl" => analyze_curl(peeled.argv, &peeled.env_assignments),
+            "wget" => analyze_wget(peeled.argv, &peeled.env_assignments),
             _ => continue,
         };
         let Some(insp) = inspect_http_analysis(probe, snapshot, &analysis, ctx) else {
@@ -347,6 +516,15 @@ pub fn inspect_shell_command(
                 for t in insp.run_owned_targets {
                     if !prev.run_owned_targets.contains(&t) {
                         prev.run_owned_targets.push(t);
+                    }
+                }
+                for (target, svc) in insp.target_services {
+                    if let Some((_, existing)) =
+                        prev.target_services.iter_mut().find(|(t, _)| *t == target)
+                    {
+                        *existing = existing.stricter(svc);
+                    } else {
+                        prev.target_services.push((target, svc));
                     }
                 }
                 let prev_svc_rank = prev
@@ -387,13 +565,7 @@ pub fn classify_shell_with_probe(
 ) -> Classification {
     let snap = probe.snapshot(NATIVE_PROBE_BUDGET);
     if let Some(insp) = inspect_shell_command(probe, &snap, command, svc_ctx) {
-        if let Some(svc) = insp.local_service {
-            base_ctx = base_ctx.with_fact("local.service", svc.as_fact_str());
-        }
-        if !insp.run_owned_targets.is_empty() {
-            base_ctx = base_ctx.with_run_listeners(insp.run_owned_targets);
-        }
-        base_ctx = base_ctx.with_net_target(insp.net_target);
+        base_ctx = insp.apply_to_context(base_ctx);
     }
     classify_call_with_map(
         shipped_matrix(),
@@ -761,9 +933,14 @@ mod tests {
             choices: ChoiceSet::tool_approval(),
         };
         let (_dec, audit) = DecisionModule::with_rules(75).decide_with_audit(&req);
-        let payload = audit.to_payload();
+        let mut payload = audit.to_payload();
+        let nt = payload["net_target"].clone();
+        // Remove the random UUIDv7 `auditId` before checking for short numeric PIDs like "400"
+        // so timestamp hex digits cannot cause nondeterministic test flakes.
+        if let Some(obj) = payload.as_object_mut() {
+            obj.remove("auditId");
+        }
         let serialized = serde_json::to_string(&payload).expect("serialize audit payload");
-        let nt = &payload["net_target"];
         assert_eq!(nt["class"], "loopback");
         assert_eq!(nt["kind"], "redis");
         assert_eq!(nt["method"], "read");
@@ -771,7 +948,7 @@ mod tests {
         assert_eq!(nt["ident_result"], "ok");
         assert_eq!(nt["family"], "v4");
         assert_eq!(nt["port_class"], "registered");
-        let nt_str = serde_json::to_string(nt).expect("serialize net_target");
+        let nt_str = serde_json::to_string(&nt).expect("serialize net_target");
         for forbidden in [
             "127.0.0.1",
             "16379",
@@ -821,5 +998,62 @@ mod tests {
             &TammaEndpoints::default(),
         );
         assert!(!after_drop.ports.contains(&47821));
+
+        // 16. Finding #4 regressions: run/project ownership NEVER leaks across shell segments
+        //     or wrapped commands!
+        let wrapped_unowned = classify_shell_with_probe(
+            &probe,
+            "curl -s http://127.0.0.1:3000/ && env curl -s http://127.0.0.1:44444/",
+            base_match_ctx(),
+            &svc_ctx,
+        );
+        assert_eq!(
+            (wrapped_unowned.action_id.as_str(), wrapped_unowned.level),
+            ("net.request.internal", 90)
+        );
+
+        let wrapped_risky = classify_shell_with_probe(
+            &probe,
+            "curl -s http://127.0.0.1:3000/ && command curl -s http://127.0.0.1:16379/",
+            base_match_ctx(),
+            &svc_ctx,
+        );
+        assert_eq!(
+            (wrapped_risky.action_id.as_str(), wrapped_risky.level),
+            ("net.request.local.service", 95)
+        );
+
+        let wrapped_from_project = classify_shell_with_probe(
+            &probe,
+            "curl -s http://127.0.0.1:5173/ && timeout 5 curl -s http://127.0.0.1:44444/",
+            base_match_ctx(),
+            &svc_ctx,
+        );
+        assert_eq!(
+            (
+                wrapped_from_project.action_id.as_str(),
+                wrapped_from_project.level
+            ),
+            ("net.request.internal", 90)
+        );
+
+        // Even if a caller manually passes a blanket `local.service = "run"` fact alongside a
+        // `run_listeners` entry for port 3000, a second URL on port 44444 MUST NOT be lowered!
+        let blanket_ctx = base_match_ctx()
+            .with_fact("local.service", "run")
+            .with_run_listeners([RunListenerTarget::V4(Ipv4Addr::LOCALHOST, 3000)]);
+        let blanket_leak = classify_call_with_map(
+            shipped_matrix(),
+            &blanket_ctx,
+            &ToolCall::Bash {
+                command: "curl -s http://127.0.0.1:3000/ && curl -s http://127.0.0.1:44444/".into(),
+            },
+            CommandMap::builtin_ref(),
+            &ShippedLevels,
+        );
+        assert_eq!(
+            (blanket_leak.action_id.as_str(), blanket_leak.level),
+            ("net.request.internal", 90)
+        );
     }
 }

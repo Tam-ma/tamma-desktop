@@ -159,6 +159,10 @@ pub struct MatchContext {
     /// Exact loopback `(address / family, port)` targets verified as exclusively owned by this
     /// run (for `net.request.local` / `net.request.local.write`). Never inferred from port alone.
     pub run_listeners: Vec<super::local_hosts::RunListenerTarget>,
+    /// Per-target `local.service` classifications keyed by exact `(address / family, port)` so
+    /// one segment's tier (e.g. `run` or `project`) can never leak onto another segment's URL.
+    pub local_services:
+        BTreeMap<super::local_hosts::RunListenerTarget, super::risky_services::LocalServiceClass>,
     /// Optional decision-time DNS resolutions (`lowercase_hostname -> resolved_ips`) used to
     /// upgrade public-looking hostnames that resolve to metadata, LAN, or loopback addresses.
     pub resolved_hosts: BTreeMap<String, Vec<std::net::IpAddr>>,
@@ -192,10 +196,11 @@ impl Default for MatchContext {
             state_root: None,
             cwd: None,
             home_dir: default_home_dir().map(canonicalize_if_exists),
-            xdg_config_home: None,
+            xdg_config_home: default_xdg_config_home().map(canonicalize_if_exists),
             test_commands: Vec::new(),
             preview_commands: Vec::new(),
             run_listeners: Vec::new(),
+            local_services: BTreeMap::new(),
             resolved_hosts: BTreeMap::new(),
             net_target: None,
             sandbox_verified: false,
@@ -245,6 +250,9 @@ impl MatchContext {
 
     pub fn with_home_dir(mut self, home: impl Into<PathBuf>) -> Self {
         self.home_dir = Some(canonicalize_if_exists(home.into()));
+        // Clear inherited ambient `XDG_CONFIG_HOME` when callers pin an explicit home directory
+        // (call `with_xdg_config_home` afterwards to set a custom XDG config dir).
+        self.xdg_config_home = None;
         self
     }
 
@@ -372,6 +380,19 @@ impl MatchContext {
         self
     }
 
+    pub fn with_local_service_targets(
+        mut self,
+        entries: impl IntoIterator<
+            Item = (
+                super::local_hosts::RunListenerTarget,
+                super::risky_services::LocalServiceClass,
+            ),
+        >,
+    ) -> Self {
+        self.local_services = entries.into_iter().collect();
+        self
+    }
+
     pub fn with_resolved_host(
         mut self,
         host: impl AsRef<str>,
@@ -418,6 +439,12 @@ impl MatchContext {
 fn default_home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+fn default_xdg_config_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
 }
 
@@ -11133,14 +11160,18 @@ fn classify_bash_segment(
         }
         if cmd0 == "wget"
             && !ha.wget_no_config
-            && super::local_hosts::wgetrc_has_dangerous_directives(eff_ctx.home_dir.as_deref())
+            && super::local_hosts::wgetrc_has_dangerous_directives(
+                eff_ctx.home_dir.as_deref(),
+                eff_ctx.xdg_config_home.as_deref(),
+            )
         {
             ha.unclassifiable = true;
         }
         if !eff_ctx.resolved_hosts.is_empty() {
             for u in &mut ha.urls {
                 if u.literal_ip.is_none() && !u.host.is_empty() {
-                    if let Some(ips) = eff_ctx.resolved_hosts.get(&u.host) {
+                    let lookup_host = u.host.trim_end_matches('.');
+                    if let Some(ips) = eff_ctx.resolved_hosts.get(lookup_host) {
                         let resolved = super::local_hosts::classify_resolved_ips(ips);
                         u.host_class = u.host_class.stricter(resolved);
                         if u.host_class != super::local_hosts::UrlHostClass::Loopback {
@@ -11169,8 +11200,8 @@ fn classify_bash_segment(
                 facts.set("url.host", cls.as_fact_str());
             }
         }
-        if !facts.contains_key("local.service") {
-            if let Some(ref sock) = ha.unix_socket {
+        if let Some(ref sock) = ha.unix_socket {
+            if !facts.contains_key("local.service") {
                 let tamma = super::risky_services::TammaEndpoints {
                     ports: Vec::new(),
                     state_root: eff_ctx.state_root.clone(),
@@ -11186,7 +11217,43 @@ fn classify_bash_segment(
                 );
                 facts.set("local.service", svc.as_fact_str());
                 http_event_kind = kind;
-            } else if !ha.unclassifiable
+            }
+        } else if !ha.urls.is_empty() {
+            // Per-URL exact `(address / family, port)` resolution: never let a script-wide
+            // `local.service` fact from one segment lower another segment's URL.
+            let has_loopback = ha
+                .urls
+                .iter()
+                .any(|u| u.host_class == super::local_hosts::UrlHostClass::Loopback);
+            if has_loopback && !eff_ctx.local_services.is_empty() {
+                let mut worst_svc = super::risky_services::LocalServiceClass::Run;
+                for u in &ha.urls {
+                    if u.host_class != super::local_hosts::UrlHostClass::Loopback {
+                        continue;
+                    }
+                    let svc = super::local_hosts::RunListenerTarget::from_url(u)
+                        .and_then(|t| eff_ctx.local_services.get(&t).copied())
+                        .unwrap_or(super::risky_services::LocalServiceClass::Unidentified);
+                    worst_svc = worst_svc.stricter(svc);
+                }
+                // Monotonically combine with any stricter caller-supplied raising tier.
+                if let Some(existing) = facts.get("local.service").and_then(|s| match s {
+                    "unidentified" => Some(super::risky_services::LocalServiceClass::Unidentified),
+                    "risky" => Some(super::risky_services::LocalServiceClass::Risky),
+                    "control" => Some(super::risky_services::LocalServiceClass::Control),
+                    "tamma" => Some(super::risky_services::LocalServiceClass::Tamma),
+                    _ => None,
+                }) {
+                    worst_svc = worst_svc.stricter(existing);
+                }
+                facts.set("local.service", worst_svc.as_fact_str());
+                if worst_svc == super::risky_services::LocalServiceClass::Run
+                    && !facts.contains_key("process.owner")
+                {
+                    facts.set("process.owner", "run");
+                }
+            } else if !facts.contains_key("local.service")
+                && !ha.unclassifiable
                 && ha.all_canonical_loopback()
                 && ha.urls.iter().all(|u| eff_ctx.url_matches_run_listener(u))
             {
@@ -11194,6 +11261,16 @@ fn classify_bash_segment(
                 if !facts.contains_key("process.owner") {
                     facts.set("process.owner", "run");
                 }
+            }
+
+            // Hard safety invariant: a blanket `local.service = "run"` fact NEVER credits a TCP
+            // loopback URL unless EVERY URL in this segment matches an exact `RunListenerTarget`.
+            if facts.get("local.service") == Some("run")
+                && (ha.unclassifiable
+                    || !ha.all_canonical_loopback()
+                    || !ha.urls.iter().all(|u| eff_ctx.url_matches_run_listener(u)))
+            {
+                facts.set("local.service", "unidentified");
             }
         }
     }

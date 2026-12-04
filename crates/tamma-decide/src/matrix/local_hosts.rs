@@ -151,7 +151,7 @@ pub struct HttpCommandAnalysis {
 ///
 /// Never matches across families (`127.0.0.1:3000` never credits `[::1]:3000` or `localhost:3000`)
 /// or across distinct loopback addresses (`127.0.0.1:3000` never credits `127.0.0.2:3000`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RunListenerTarget {
     /// Exact IPv4 loopback address + port (e.g. `127.0.0.1:8792`).
     V4(Ipv4Addr, u16),
@@ -162,6 +162,21 @@ pub enum RunListenerTarget {
 }
 
 impl RunListenerTarget {
+    /// Extracts the exact loopback `(address / family, port)` target from a canonical loopback
+    /// URL, or `None` for non-loopback / obfuscated / portless URLs.
+    pub fn from_url(u: &ParsedUrlTarget) -> Option<Self> {
+        let port = u.port?;
+        if !u.canonical_loopback {
+            return None;
+        }
+        match u.literal_ip {
+            Some(IpAddr::V4(v4)) => Some(Self::V4(v4, port)),
+            Some(IpAddr::V6(v6)) => Some(Self::V6(v6, port)),
+            None if u.host.eq_ignore_ascii_case("localhost") => Some(Self::Localhost(port)),
+            None => None,
+        }
+    }
+
     /// Returns `true` only when `u` targets the exact loopback address/family and port verified
     /// by `self`.
     pub fn matches_url(&self, u: &ParsedUrlTarget) -> bool {
@@ -1018,94 +1033,19 @@ fn curl_long_opt_takes_arg(opt: &str) -> bool {
 /// Maximum rc file size inspected before failing closed (1 MiB).
 const MAX_RC_BYTES: u64 = 1024 * 1024;
 
-/// Returns `true` if a `.curlrc` file's text sets any directive that can redirect, proxy, use a
-/// Unix socket, load another config, alter method/body, write files, or inject URLs.
+/// Returns `true` if a `.curlrc` file's text contains any active (non-blank, non-comment)
+/// directive. Fails closed: any unrecognized or recognized directive in `~/.curlrc` or
+/// `$XDG_CONFIG_HOME/.curlrc` can alter curl's behavior unless `-q` / `--disable` is `argv[1]`.
 pub fn curlrc_text_is_dangerous(text: &str) -> bool {
-    for raw_line in text.lines() {
+    text.lines().any(|raw_line| {
         let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let token = line
-            .split(|c: char| c.is_ascii_whitespace() || c == '=' || c == ':')
-            .next()
-            .unwrap_or("");
-        if token.is_empty() {
-            continue;
-        }
-        if let Some(short) = token.strip_prefix('-').filter(|s| !s.starts_with('-')) {
-            if short.chars().any(|c| {
-                matches!(
-                    c,
-                    'K' | 'x'
-                        | 'L'
-                        | 'X'
-                        | 'd'
-                        | 'F'
-                        | 'T'
-                        | 'w'
-                        | 'o'
-                        | 'D'
-                        | 'H'
-                        | 'O'
-                        | 'J'
-                        | 'n'
-                        | ':'
-                )
-            }) {
-                return true;
-            }
-            continue;
-        }
-        let name = token.trim_start_matches('-').to_ascii_lowercase();
-        let dangerous = matches!(
-            name.as_str(),
-            "unix-socket"
-                | "abstract-unix-socket"
-                | "connect-to"
-                | "resolve"
-                | "proxy"
-                | "preproxy"
-                | "noproxy"
-                | "config"
-                | "interface"
-                | "doh-url"
-                | "next"
-                | "url"
-                | "request"
-                | "json"
-                | "upload-file"
-                | "write-out"
-                | "output"
-                | "output-dir"
-                | "dump-header"
-                | "header"
-                | "remote-name"
-                | "remote-name-all"
-                | "remote-header-name"
-                | "netrc"
-                | "netrc-file"
-                | "netrc-optional"
-                | "variable"
-                | "proto"
-                | "proto-default"
-                | "proto-redir"
-        ) || name.starts_with("dns-")
-            || name.starts_with("proxy-")
-            || name.starts_with("socks")
-            || name.starts_with("data")
-            || name.starts_with("form")
-            || name.starts_with("location");
-        if dangerous {
-            return true;
-        }
-    }
-    false
+        !line.is_empty() && !line.starts_with('#')
+    })
 }
 
 /// Checks curl's startup config locations (`$XDG_CONFIG_HOME/.curlrc`, `$HOME/.config/.curlrc`,
 /// `$HOME/.curlrc`, `$HOME/_curlrc`). Fails closed (`true`) if any present file is unreadable,
-/// oversized, not a regular file, or sets a dangerous directive.
+/// oversized, not a regular file, or contains any non-blank, non-comment directive.
 pub fn curlrc_has_dangerous_directives(
     home_dir: Option<&Path>,
     xdg_config_home: Option<&Path>,
@@ -1142,70 +1082,51 @@ pub fn curlrc_has_dangerous_directives(
     false
 }
 
-/// Returns `true` if a `.wgetrc` file's text sets any proxy, redirect, input-file, body, method,
-/// or recursive/span-hosts directive.
+/// Returns `true` if a `.wgetrc` / `wgetrc` file's text contains any active (non-blank,
+/// non-comment) directive. Fails closed unless `--no-config` is passed to `wget`.
 pub fn wgetrc_text_is_dangerous(text: &str) -> bool {
-    for raw_line in text.lines() {
+    text.lines().any(|raw_line| {
         let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let key = line
-            .split(|c: char| c.is_ascii_whitespace() || c == '=')
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .replace('-', "_");
-        if matches!(
-            key.as_str(),
-            "http_proxy"
-                | "https_proxy"
-                | "ftp_proxy"
-                | "all_proxy"
-                | "no_proxy"
-                | "use_proxy"
-                | "max_redirect"
-                | "input"
-                | "post_data"
-                | "post_file"
-                | "body_data"
-                | "body_file"
-                | "method"
-                | "span_hosts"
-                | "recursive"
-                | "mirror"
-                | "output_document"
-                | "execute"
-                | "config"
-        ) {
-            return true;
+        !line.is_empty() && !line.starts_with('#')
+    })
+}
+
+/// Checks wget's startup config locations (`$XDG_CONFIG_HOME/wgetrc`, `$HOME/.config/wgetrc`,
+/// `$HOME/.wgetrc`). Fails closed (`true`) if any present file is unreadable, oversized, not a
+/// regular file, or contains any non-blank, non-comment directive.
+pub fn wgetrc_has_dangerous_directives(
+    home_dir: Option<&Path>,
+    xdg_config_home: Option<&Path>,
+) -> bool {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(xdg) = xdg_config_home {
+        candidates.push(xdg.join("wgetrc"));
+    }
+    if let Some(home) = home_dir {
+        candidates.push(home.join(".config").join("wgetrc"));
+        candidates.push(home.join(".wgetrc"));
+    }
+    for path in candidates {
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return true,
+            Ok(_) => {
+                let Ok(meta) = std::fs::metadata(&path) else {
+                    return true;
+                };
+                if !meta.is_file() || meta.len() > MAX_RC_BYTES {
+                    return true;
+                }
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    return true;
+                };
+                if wgetrc_text_is_dangerous(&text) {
+                    return true;
+                }
+            }
         }
     }
     false
-}
-
-/// Checks `$HOME/.wgetrc` for dangerous directives, failing closed if present and unreadable.
-pub fn wgetrc_has_dangerous_directives(home_dir: Option<&Path>) -> bool {
-    let Some(home) = home_dir else {
-        return false;
-    };
-    let path = home.join(".wgetrc");
-    match std::fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(_) => true,
-        Ok(_) => {
-            let Ok(meta) = std::fs::metadata(&path) else {
-                return true;
-            };
-            if !meta.is_file() || meta.len() > MAX_RC_BYTES {
-                return true;
-            }
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                return true;
-            };
-            wgetrc_text_is_dangerous(&text)
-        }
-    }
 }
 
 /// Analyzes a `curl` argv (with `argv[0]` as `"curl"`) and optional command env prefix.

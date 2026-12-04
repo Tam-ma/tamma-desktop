@@ -1173,6 +1173,89 @@ n*:4001
     }
 
     #[test]
+    fn linux_procfs_keeps_unattributed_listeners_and_fails_closed_on_unreadable_tcp6() {
+        // 1. Run owns 127.0.0.1:3000 (inode 11111), while an unreadable root/other-user listener
+        //    owns [::]:3000 (inode 99999, NOT in `inode_owners`).
+        //    `build_snapshot_from_tables` MUST retain [::]:3000 as an unattributed listener so it
+        //    blocks exclusive run ownership on 127.0.0.1:3000 and localhost:3000!
+        let tcp4 = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 0100007F:0BB8 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 11111 1 0 100 0 0 10 0\n"
+            .to_owned();
+        let tcp6 = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 00000000000000000000000000000000:0BB8 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 99999 1 0 100 0 0 10 0\n"
+            .to_owned();
+        let mut owners = HashMap::new();
+        owners.insert(11111u64, vec![200u32]);
+        let mut procs = HashMap::new();
+        procs.insert(
+            100,
+            proc_info(100, 1, 1000, "/usr/bin/agent", "/home/dev/run"),
+        );
+        procs.insert(
+            200,
+            proc_info(200, 100, 1500, "/usr/bin/node", "/home/dev/run"),
+        );
+
+        let snap = linux_procfs::build_snapshot_from_tables(
+            Ok(tcp4.clone()),
+            Ok(tcp6),
+            &owners,
+            procs.clone(),
+        );
+        assert_eq!(snap.result, IdentResult::Ok);
+        assert_eq!(snap.listeners.len(), 2);
+        let unattributed = snap
+            .listeners
+            .iter()
+            .find(|l| l.pid == 0 && l.process.is_none());
+        assert!(
+            unattributed.is_some(),
+            "unowned socket must stay in snapshot"
+        );
+
+        let probe = FakeProbe::new(IdentBackend::Procfs)
+            .with_process(proc_info(100, 1, 1000, "/usr/bin/agent", "/home/dev/run"))
+            .with_process(proc_info(200, 100, 1500, "/usr/bin/node", "/home/dev/run"));
+        let anchor = ProcessAnchor::new(100, Some(ProcStartTime(1000)));
+        let targets =
+            run_owned_targets_with(&probe, &snap, Path::new("/home/dev/run"), None, anchor);
+        assert!(
+            targets.is_empty(),
+            "unattributed [::]:3000 must block exclusive run ownership: {targets:?}"
+        );
+
+        // 2. `/proc/self/net/tcp6` returning PermissionDenied must fail closed (`Denied`).
+        let denied = linux_procfs::build_snapshot_from_tables(
+            Ok(tcp4.clone()),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "EACCES",
+            )),
+            &owners,
+            procs.clone(),
+        );
+        assert_eq!(denied.result, IdentResult::Denied);
+        assert!(denied.listeners.is_empty());
+
+        // 3. `/proc/self/net/tcp6` returning NotFound (IPv6 disabled) succeeds with v4 only.
+        let no_v6 = linux_procfs::build_snapshot_from_tables(
+            Ok(tcp4),
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "ENOENT")),
+            &owners,
+            procs,
+        );
+        assert_eq!(no_v6.result, IdentResult::Ok);
+        let v4_targets =
+            run_owned_targets_with(&probe, &no_v6, Path::new("/home/dev/run"), None, anchor);
+        assert!(
+            v4_targets.contains(&tamma_decide::matrix::RunListenerTarget::V4(
+                Ipv4Addr::LOCALHOST,
+                3000
+            ))
+        );
+    }
+
+    #[test]
     fn loopback_mentions() {
         assert!(mentions_loopback("curl -s http://127.0.0.1:8787/x"));
         assert!(mentions_loopback("curl localhost:3000"));
