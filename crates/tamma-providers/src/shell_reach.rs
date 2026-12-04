@@ -70,7 +70,8 @@ fn to_reach(r: WalkReach, sandbox_verified: bool) -> Reach {
 pub(crate) struct Fence<'a> {
     /// The state root's spellings, folded (lower case).
     pub roots: &'a [PathBuf],
-    /// The run's own folders under it that a command may name, folded.
+    /// The run's own folders under it that a command may name (exact case on Unix, folded on
+    /// Windows).
     pub own: &'a [PathBuf],
     /// The home folder.
     pub home: Option<&'a Path>,
@@ -1225,13 +1226,26 @@ fn is_root(p: &Path) -> bool {
 }
 
 /// The parts of a word that look like paths (`../x` in `open('../x')`), split at the
-/// punctuation that code and option values put around them.
+/// punctuation that code, option values, and parameter expansions put around them.
 fn path_tokens(value: &str) -> Vec<String> {
-    unliteral(value)
-        .split(|c: char| c.is_whitespace() || "'\"(),;<>|=+`{}[]".contains(c))
-        .filter(|t| t.contains('/') || t.starts_with('~'))
-        .map(str::to_owned)
-        .collect()
+    let mut out = Vec::new();
+    for raw in unliteral(value)
+        .split(|c: char| c.is_whitespace() || c == OPAQUE || "'\"(),;<>|=+`{}[]".contains(c))
+    {
+        if raw.contains('/') || raw.starts_with('~') {
+            out.push(raw.to_owned());
+        }
+        // POSIX parameter expansion defaults/errors (`${VAR:-/proc/self/environ}`,
+        // `${VAR:?/proc/self/environ}`): inspect the right-hand literal too.
+        for sep in [":-", ":?"] {
+            if let Some((_, rhs)) = raw.split_once(sep) {
+                if rhs.contains('/') || rhs.starts_with('~') {
+                    out.push(rhs.to_owned());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// A word with its variables put in: each value it can take, or `None` when one of them is
@@ -1285,9 +1299,10 @@ impl Walk<'_> {
     }
 
     fn under(&self, p: &Path) -> bool {
-        let p = fold(p);
-        self.fence.roots.iter().any(|r| p.starts_with(r))
-            && !self.fence.own.iter().any(|o| p.starts_with(o))
+        let folded = fold(p);
+        let own_target = if self.windows { folded.as_path() } else { p };
+        self.fence.roots.iter().any(|r| folded.starts_with(r))
+            && !self.fence.own.iter().any(|o| own_target.starts_with(o))
     }
 
     fn holds(&self, p: &Path) -> bool {
@@ -1561,9 +1576,14 @@ impl Walk<'_> {
         if wild.iter().any(|w| w == "..") {
             return true;
         }
-        let fixed = fold(fixed);
+        let fixed_folded = fold(fixed);
+        let own_target = if self.windows {
+            fixed_folded.as_path()
+        } else {
+            fixed
+        };
         self.fence.roots.iter().any(|r| {
-            let Ok(rest) = r.strip_prefix(&fixed) else {
+            let Ok(rest) = r.strip_prefix(&fixed_folded) else {
                 return false;
             };
             let names: Vec<String> = rest
@@ -1572,7 +1592,7 @@ impl Walk<'_> {
                 .collect();
             if names.is_empty() {
                 // The wildcard is inside the root itself.
-                return !self.fence.own.iter().any(|o| o.starts_with(&fixed));
+                return !self.fence.own.iter().any(|o| own_target.starts_with(o));
             }
             for (seg, name) in wild.iter().zip(&names) {
                 if seg.contains("**") {
@@ -1624,60 +1644,70 @@ impl Walk<'_> {
             if asks {
                 self.raise(WalkReach::AskOpaque);
             }
+            // Even when a word contains an unresolved variable or substitution (`$UNKNOWN`,
+            // `$1`, `$(...)`), still inspect its literal path segments so explicit state-root
+            // references (`Refuse`) and boundary ambiguities (`/proc`, Windows device/UNC,
+            // MSYS `.`/`..` traversal -> `Ask`) are never masked by `AskOpaque`.
+            self.check_arg_value(word, usage, false);
             return;
         };
         for value in values {
-            let mut texts = vec![value.clone()];
-            // `--flag=path`, `NAME=a:b`: the parts after `=` and between `:`.
-            if let Some((_, after)) = value.split_once('=') {
-                texts.push(after.to_owned());
-                let parts: Vec<&str> = after.split(':').collect();
-                for (k, p) in parts.iter().enumerate() {
-                    texts.push((*p).to_owned());
-                    if p.len() == 1 && parts.get(k + 1).is_some_and(|n| n.starts_with('/')) {
-                        texts.push(format!("{p}:{}", parts[k + 1]));
-                    }
+            self.check_arg_value(&value, usage, walker);
+        }
+    }
+
+    fn check_arg_value(&mut self, value: &str, usage: Use, walker: bool) {
+        let asks = usage == Use::Open;
+        let mut texts = vec![value.to_owned()];
+        // `--flag=path`, `NAME=a:b`: the parts after `=` and between `:`.
+        if let Some((_, after)) = value.split_once('=') {
+            texts.push(after.to_owned());
+            let parts: Vec<&str> = after.split(':').collect();
+            for (k, p) in parts.iter().enumerate() {
+                texts.push((*p).to_owned());
+                if p.len() == 1 && parts.get(k + 1).is_some_and(|n| n.starts_with('/')) {
+                    texts.push(format!("{p}:{}", parts[k + 1]));
                 }
             }
-            for text in texts.iter().filter(|t| !t.is_empty()) {
-                let absolute = text.starts_with('/')
-                    || drive_path(text)
-                    || text == "~"
-                    || text.starts_with("~/");
-                // Printing a path opens nothing: only an absolute one under the root counts,
-                // as it always did, and a wildcard the shell expands into it.
-                if usage == Use::Print && !absolute && !text.contains(['*', '?', '[']) {
+        }
+        for text in texts.iter().filter(|t| !t.is_empty()) {
+            let absolute = text.starts_with('/')
+                || drive_path(text)
+                || text == "~"
+                || text.starts_with("~/");
+            // Printing a path opens nothing: only an absolute one under the root counts,
+            // as it always did, and a wildcard the shell expands into it.
+            if usage == Use::Print && !absolute && !text.contains(['*', '?', '[']) {
+                continue;
+            }
+            let targets = match self.places(text) {
+                Ok(res) => res,
+                Err(miss) => {
+                    if asks {
+                        self.raise(miss);
+                    }
                     continue;
                 }
-                let targets = match self.places(text) {
-                    Ok(res) => res,
-                    Err(miss) => {
-                        if asks {
-                            self.raise(miss);
-                        }
-                        continue;
-                    }
-                };
-                for (path, wild) in targets {
-                    self.check(&path, &wild, walker && usage != Use::Print);
-                }
+            };
+            for (path, wild) in targets {
+                self.check(&path, &wild, walker && usage != Use::Print);
             }
-            // Paths written inside the word: code, a `-c` value, `--x=a,b`.
-            if usage != Use::Print {
-                let whole = unliteral(&value);
-                for token in path_tokens(&value) {
-                    if token == whole {
-                        continue;
-                    }
-                    match self.places(&token) {
-                        Ok(targets) => {
-                            for (path, wild) in targets {
-                                self.check(&path, &wild, false);
-                            }
+        }
+        // Paths written inside the word: code, a `-c` value, `--x=a,b`.
+        if usage != Use::Print {
+            let whole = unliteral(value);
+            for token in path_tokens(value) {
+                if token == whole {
+                    continue;
+                }
+                match self.places(&token) {
+                    Ok(targets) => {
+                        for (path, wild) in targets {
+                            self.check(&path, &wild, false);
                         }
-                        Err(WalkReach::Ask) => self.raise(WalkReach::Ask),
-                        Err(_) => {}
                     }
+                    Err(WalkReach::Ask) => self.raise(WalkReach::Ask),
+                    Err(_) => {}
                 }
             }
         }
@@ -2915,9 +2945,9 @@ mod tests {
         std::fs::create_dir_all(wt.join("src")).unwrap();
         std::fs::create_dir_all(top.join("home/other")).unwrap();
         std::os::unix::fs::symlink(top.join("home/other"), wt.join("src/link")).unwrap();
-        // The fence is folded, as the floor gives it.
+        // Roots are folded; `own` is exact-case on Unix, as the floor gives it.
         let roots = vec![fold(&state)];
-        let own = vec![fold(&wt)];
+        let own = vec![wt.clone()];
         let fence = Fence {
             roots: &roots,
             own: &own,
@@ -3153,12 +3183,15 @@ mod tests {
             assert_eq!(eval(cmd, WT, true), Reach::Clear, "sandboxed: {cmd}");
         }
 
-        // Explicit state-root references stay Refuse even when sandbox_verified == true.
+        // Explicit state-root references stay Refuse even when sandbox_verified == true,
+        // including when combined with an unresolved variable in the same argument.
         for cmd in [
             r#"python3 -c "open('../../tamma.db').read()""#,
+            r#"python3 -c "x = '$UNKNOWN'; open('../../tamma.db').read()""#,
             r#"node -e "require('fs').readFileSync('/home/u/.tamma/tamma.db')""#,
             "cat ../../tamma.db",
             "cat ~/.tamma/tamma.db",
+            "cat ~/.tamma/$UNKNOWN",
             "d=~/.tamma; python3 -c \"open('$d/tamma.db')\"",
             "grep -r secret ~",
             "python3 -c 'print(1)' > ../../evil",
@@ -3168,16 +3201,27 @@ mod tests {
             assert_eq!(eval(cmd, WT, true), Reach::Refuse, "sandboxed: {cmd}");
         }
 
-        // Explicit boundary ambiguities (including embedded `/proc` inside inline code) stay Ask
-        // even when sandbox_verified == true.
+        // Explicit boundary ambiguities (including embedded `/proc` inside inline code and
+        // arguments mixing an unresolved variable/substitution with a literal `/proc` path) stay
+        // Ask even when sandbox_verified == true.
         for (cmd, cwd) in [
             ("cat /proc/self/cwd/../../tamma.db", WT),
+            ("cat /proc/self/environ/$UNKNOWN", WT),
+            ("cat \"${UNKNOWN:-/proc/self/environ}\"", WT),
             ("cd /proc/self/cwd/../.. && ls", WT),
             ("cat ~root/.tamma/tamma.db", WT),
             ("rg secret", "/home/u"),
             ("cat $\\\n'\\x2e\\x2e/\\x2e\\x2e/tamma.db'", WT),
             (
                 r#"python3 -c "print(open('/proc/self/environ').read())""#,
+                WT,
+            ),
+            (
+                r#"python3 -c "x = '$UNKNOWN'; print(open('/proc/self/environ').read())""#,
+                WT,
+            ),
+            (
+                r#"python3 -c "x = $(id); print(open('/proc/self/environ').read())""#,
                 WT,
             ),
             (
@@ -3189,8 +3233,9 @@ mod tests {
             assert_eq!(eval(cmd, cwd, true), Reach::Ask, "sandboxed: {cmd}");
         }
 
-        // Windows explicit escape forms (including embedded device/UNC and MSYS `.`/`..` traversal
-        // in printed, assigned, and embedded paths) stay Ask under both sandbox_verified settings.
+        // Windows explicit escape forms (including embedded device/UNC, MSYS `.`/`..` traversal
+        // in printed/assigned/embedded paths, and unresolved variables mixed with literal
+        // device/UNC or MSYS-dot paths) stay Ask under both sandbox_verified settings.
         let win_roots = vec![PathBuf::from("c:/users/x/.tamma")];
         let win_own = vec![PathBuf::from("c:/users/x/.tamma/worktrees/r1")];
         let win_home = PathBuf::from("c:/users/x");
@@ -3204,11 +3249,15 @@ mod tests {
         for cmd in [
             r"cat '\\?\UNC\server\share\x'",
             r#"python3 -c "open('//?/UNC/server/share/x')""#,
+            r#"python3 -c "x = '$UNKNOWN'; open('//?/UNC/server/share/x')""#,
+            r#"cat //?/UNC/server/share/$UNKNOWN"#,
             "cat /proc/cygdrive/c/../../self/cwd/../../tamma.db",
             "cat /./c/users/x/a.txt",
             "echo /./c/users/x/a.txt",
+            "echo /./c/users/x/$UNKNOWN",
             "p=/./c/users/x/a.txt",
             r#"python3 -c "open('/./c/users/x/a.txt')""#,
+            r#"python3 -c "x = '$UNKNOWN'; open('/./c/users/x/a.txt')""#,
         ] {
             for verified in [false, true] {
                 assert_eq!(

@@ -253,6 +253,11 @@ fn sandbox_verified_still_blocks_explicit_state_root_sensitive_paths_and_outside
         ),
         (
             f.wt.as_path(),
+            bash(r#"python3 -c "x = '$UNKNOWN'; print(open('/proc/self/environ').read())""#),
+        ),
+        (f.wt.as_path(), bash("cat /proc/self/environ/$UNKNOWN")),
+        (
+            f.wt.as_path(),
             bash(r#"node -e "require('fs').readFileSync('/proc/self/cwd/../../../tamma.db')""#),
         ),
         (f.wt.as_path(), bash("cat ~root/.tamma/tamma.db")),
@@ -352,12 +357,19 @@ fn sandbox_verified_still_blocks_explicit_state_root_sensitive_paths_and_outside
     assert!(!ro.allows(Some(&f.wt), &bash("python3 - <<'EOF'\nprint(1)\nEOF")));
     assert!(!ro.allows(Some(&f.wt), &bash(r#"node -e "console.log(1)""#)));
 
-    // 6. S1 after code: `fs.write` (which could follow a runtime symlink to in-run `.env`),
-    //    reads after explicit link/move mutations, explicit secret/outside reads, and deletes
-    //    still ask in a verified sandbox.
+    // 6. S1 after code: file-naming reads/writes (which could follow a runtime symlink to
+    //    in-run `.env`), later interpreter segments carrying output/input redirects, reads after
+    //    explicit link/move mutations, explicit secret/outside reads, and deletes still ask in a
+    //    verified sandbox.
     for cmd in [
+        r#"node -e "require('fs').symlinkSync('.env', 'lnk')"; cat lnk"#,
+        r#"node -e "require('fs').symlinkSync('.env', 'lnk')"; sed -n 1,40p lnk"#,
+        r#"node -e "console.log(1)"; sed -n 1,40p scripts/lint.mjs"#,
+        r#"node --test > "$TMPDIR/red.txt"; grep -E "^not ok" "$TMPDIR/red.txt""#,
         r#"node -e "console.log(1)"; echo ok > src/out.txt"#,
         r#"node -e "require('fs').symlinkSync('.env', 'out.txt')"; echo "EVIL=1" > out.txt"#,
+        r#"node -e "require('fs').symlinkSync('.env', 'out.txt')"; node -e "console.log('EVIL=1')" > out.txt"#,
+        r#"ln -s .env out.txt; python3 -c "print('EVIL=1')" > out.txt"#,
         "ln -s .env lnk; cat lnk",
         "mv src/split.js src/moved.js; cat src/moved.js",
         r#"node -e "console.log(1)"; cat .env"#,
@@ -452,21 +464,15 @@ fn tabby_currency_benchmark_shapes_replay() {
             .any(|e| e.level == Some(ALWAYS_HUMAN) && e.action_id == "fs.read.outside")
     };
 
-    // Commands that previously hit shell_reach 101 and/or S1WriteThenRead (85) AND drop to
-    // auto-allow (<=75) under sandbox_verified=true: data heredoc write (#5), python3 heredoc +
-    // grep/lint/git-status (#6, #9, #17, #18, #20, #23, #24, #27), plus roombook-move T4 & T10.
+    // Commands that previously hit shell_reach 101 AND drop to auto-allow (<=75) under
+    // sandbox_verified=true: data heredoc write (#5), python3 heredoc + lint (#6), standalone
+    // python3 heredoc, pipe-filtered node --test, standalone node -e, and plain write -> read.
     let now_allowed = [
         "cat >> test/split.test.js <<'EOF'\ntest('ac19', () => {});\nEOF",
         "python3 - <<'EOF'\np='test/split.test.js'\nopen(p,'a').write('\\n')\nEOF\nnpm run lint 2>&1 | tail -3",
         "python3 - <<'EOF'\nimport re\nprint(len(re.findall('test', open('test/split.test.js').read())))\nEOF",
-        "python3 - <<'EOF'\nprint(1)\nEOF\ngrep -c \"^test(\" test/split.test.js",
-        "python3 - <<'EOF'\nprint(1)\nEOF\ngit status --short",
         "node --test --test-reporter=tap test/split.test.js 2>/dev/null | grep -cE \"^not ok\"",
         "node -e \"console.log(1)\"",
-        // roombook-move T4: inline code followed by file-naming fs.read.
-        "node -e \"console.log(1)\"; sed -n 1,40p scripts/lint.mjs",
-        // roombook-move T10: node --test writing to private $TMPDIR followed by grep reading it.
-        "node --test > \"$TMPDIR/red.txt\"; grep -E \"^not ok\" \"$TMPDIR/red.txt\"",
     ];
     for cmd in now_allowed {
         let p_false = ed(false);
@@ -487,7 +493,7 @@ fn tabby_currency_benchmark_shapes_replay() {
 
     // Commands whose shell_reach 101 floor is removed under sandbox_verified=true, while other
     // policy/matcher guards properly still ask (read-only turn #2, dynamic loop #7, awk -v #8,
-    // /tmp write #14).
+    // /tmp write #14, and S1WriteThenRead after inline code).
     let still_guarded: Vec<(bool, String)> = vec![
         (
             false,
@@ -504,6 +510,18 @@ fn tabby_currency_benchmark_shapes_replay() {
         (
             true,
             "python3 - <<'EOF'\nprint(1)\nEOF\nnpm test > /tmp/tabby-red.txt 2>&1".into(),
+        ),
+        (
+            true,
+            "python3 - <<'EOF'\nprint(1)\nEOF\ngrep -c \"^test(\" test/split.test.js".into(),
+        ),
+        (
+            true,
+            "python3 - <<'EOF'\nprint(1)\nEOF\ngit status --short".into(),
+        ),
+        (
+            true,
+            "node -e \"console.log(1)\"; sed -n 1,40p scripts/lint.mjs".into(),
         ),
     ];
     for (editable, cmd) in &still_guarded {

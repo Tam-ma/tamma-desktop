@@ -220,14 +220,18 @@ const HOME_SPELLINGS: &[&str] = &[
 /// The words of a command that may name paths: its text split at shell punctuation, and (on
 /// POSIX shells, when it parses) each word as the shell sees it after quotes and escapes. A
 /// colon splits a word, except after a drive letter (`c:/users/…`), which is kept both ways.
+/// Case is preserved on Unix so case-sensitive `own` exceptions never bleed across case-distinct
+/// roots (e.g. `~/.TAMMA` vs `~/.tamma`), while Windows folds to lower case.
 fn command_words(command: &str) -> Vec<String> {
-    let mut text = command.to_ascii_lowercase();
-    if cfg!(windows) {
-        text = text
+    let text = if cfg!(windows) {
+        command
+            .to_ascii_lowercase()
             .replace("$env:userprofile", "$userprofile")
             .replace("$env:home", "$home")
-            .replace('\\', "/");
-    }
+            .replace('\\', "/")
+    } else {
+        command.to_owned()
+    };
     let mut words = Vec::new();
     push_words(&text, &mut words);
     if !cfg!(windows) {
@@ -284,9 +288,10 @@ fn drive_path(word: &str) -> bool {
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
 }
 
-/// The path a (lower-cased) command word spells out: absolute or under a spelling of the home
-/// folder. A wildcard or variable stands for the folder before it; any other word resolves
-/// to nothing here (the shell reading in [`crate::shell_reach`] resolves the rest).
+/// The path a command word spells out: absolute or under a spelling of the home folder. A
+/// wildcard or variable stands for the folder before it; any other word resolves to nothing here
+/// (the shell reading in [`crate::shell_reach`] resolves the rest). Case is preserved on Unix
+/// (Windows words arrive folded).
 fn word_path(word: &str, home: Option<&Path>) -> Option<PathBuf> {
     // `\\?\c:\x` and `\\.\c:\x` (`//?/c:/x` here) are `c:/x` on Windows. Another device form
     // names no path here; the shell reading asks about it.
@@ -302,9 +307,10 @@ fn word_path(word: &str, home: Option<&Path>) -> Option<PathBuf> {
         _ => None,
     };
     let word = mapped.as_deref().unwrap_or(word);
+    let lower = word.to_ascii_lowercase();
     let spelling = HOME_SPELLINGS
         .iter()
-        .find(|s| word == **s || word.strip_prefix(**s).is_some_and(|r| r.starts_with('/')));
+        .find(|s| lower == **s || lower.strip_prefix(**s).is_some_and(|r| r.starts_with('/')));
     let path = if let Some(s) = spelling {
         let rest = literal_part(&word[s.len()..]);
         home?.join(rest.trim_start_matches('/'))
@@ -318,8 +324,10 @@ fn word_path(word: &str, home: Option<&Path>) -> Option<PathBuf> {
 
 /// True when any word of the command text, wherever it sits (a heredoc body, a comment, a
 /// quoted script), spells out the state root or a path under it other than the run's own
-/// folders. Paths are folded; `..` parts are resolved lexically, and only whole components
-/// count, so `run-10` is not inside `run-1`.
+/// folders. `roots` is matched folded (fail-closed on any case variant), while `own` is matched
+/// exact-case on Unix (folded on Windows) so a case-distinct active root (`~/.TAMMA`) never
+/// grants exceptions to an unrelated `~/.tamma`. `..` parts are resolved lexically, and only
+/// whole components count, so `run-10` is not inside `run-1`.
 fn names_state_root(
     words: &[String],
     roots: &[PathBuf],
@@ -327,9 +335,14 @@ fn names_state_root(
     home: Option<&Path>,
 ) -> bool {
     words.iter().filter_map(|w| word_path(w, home)).any(|p| {
-        roots
-            .iter()
-            .any(|r| p.starts_with(r) && !own.iter().any(|o| p.starts_with(o)))
+        let folded = fold(&p);
+        let own_target = if cfg!(windows) {
+            folded.as_path()
+        } else {
+            p.as_path()
+        };
+        roots.iter().any(|r| folded.starts_with(r))
+            && !own.iter().any(|o| own_target.starts_with(o))
     })
 }
 
@@ -358,6 +371,25 @@ pub(crate) fn state_root_reach(
     read_roots: &[PathBuf],
     sandbox_verified: bool,
 ) -> Reach {
+    let home_dir = home();
+    state_root_reach_with_home(
+        req,
+        place,
+        state_root,
+        read_roots,
+        sandbox_verified,
+        home_dir.as_deref(),
+    )
+}
+
+fn state_root_reach_with_home(
+    req: &ApprovalRequest,
+    place: Place<'_>,
+    state_root: &Path,
+    read_roots: &[PathBuf],
+    sandbox_verified: bool,
+    home_real: Option<&Path>,
+) -> Reach {
     // Every spelling of the root: as given, with links followed, and (on Windows) without a
     // `\\?\` prefix. The daemon's root comes from `std::fs::canonicalize`, which gives
     // `\\?\C:\…` there, while tool paths and canonical folders here are `C:\…`; the plain form
@@ -375,16 +407,30 @@ pub(crate) fn state_root_reach(
         }
         out
     };
-    let active_roots = root_spellings(state_root);
+    let mut active_roots = root_spellings(state_root);
+    let active_canonical = landing(state_root);
     // Also protect the user's default `~/.tamma` even when `--home` / `$TAMMA_HOME` points
-    // elsewhere (e.g. isolated runs or benchmarks). Keep it in a separate group so own-run
-    // and read-root exceptions from the active state root never project onto an unrelated
-    // `~/.tamma` tree.
-    let active_folded: Vec<PathBuf> = active_roots.iter().map(|r| fold(r)).collect();
-    let default_roots = home()
-        .map(|h| root_spellings(&h.join(".tamma")))
-        .filter(|spellings| !spellings.iter().any(|p| active_folded.contains(&fold(p))))
-        .unwrap_or_default();
+    // elsewhere (e.g. isolated runs or benchmarks). Group by canonical identity:
+    // - When `~/.tamma` resolves to the active state root (including via a symlink `~/.tamma ->
+    //   state_root`), merge its spellings into `active_roots` so reads through that alias work.
+    // - Otherwise (including case-distinct `~/.TAMMA` vs `~/.tamma` on a case-sensitive FS),
+    //   keep `~/.tamma` in `default_roots` (refused) without inheriting active-root exceptions.
+    let mut default_roots = Vec::new();
+    if let Some(h) = home_real {
+        let default_path = h.join(".tamma");
+        let default_canonical = landing(&default_path);
+        let same_root = default_canonical == active_canonical
+            || (cfg!(windows) && fold(&default_canonical) == fold(&active_canonical));
+        if same_root {
+            for p in root_spellings(&default_path) {
+                if !active_roots.contains(&p) {
+                    active_roots.push(p);
+                }
+            }
+        } else {
+            default_roots = root_spellings(&default_path);
+        }
+    }
     let inside_active = |p: &PathBuf| active_roots.iter().any(|r| p.starts_with(r) && p != r);
     // The run's own folder when it lives inside the active state root (a worktree or scratch
     // folder).
@@ -400,7 +446,9 @@ pub(crate) fn state_root_reach(
         .chain(default_roots.iter())
         .map(|r| fold(r))
         .collect();
-    // Each folder under each spelling of the active state root only, folded like the text.
+    // Each folder under each spelling of the active state root only. Kept exact-case on Unix
+    // (folded on Windows) so a case-distinct active root (`~/.TAMMA`) never grants exceptions to
+    // an unrelated `~/.tamma` on a case-sensitive filesystem.
     let spelled = |folders: &[PathBuf]| -> Vec<PathBuf> {
         folders
             .iter()
@@ -408,12 +456,23 @@ pub(crate) fn state_root_reach(
                 active_roots
                     .iter()
                     .filter_map(move |r| f.strip_prefix(r).ok())
-                    .flat_map(|rel| active_roots.iter().map(move |r| fold(&r.join(rel))))
+                    .flat_map(|rel| {
+                        active_roots.iter().map(move |r| {
+                            let p = r.join(rel);
+                            if cfg!(windows) { fold(&p) } else { p }
+                        })
+                    })
             })
             .collect()
     };
     let own_paths = spelled(&named);
-    let home_dir = home().map(|h| fold(&h));
+    let home_for_words = home_real.map(|h| {
+        if cfg!(windows) {
+            fold(h)
+        } else {
+            h.to_path_buf()
+        }
+    });
     let mut reach = Reach::Clear;
     if let Some(command) = command_of(req) {
         let text = command.to_ascii_lowercase();
@@ -427,16 +486,15 @@ pub(crate) fn state_root_reach(
             &command_words(&command),
             &roots,
             &own_paths,
-            home_dir.as_deref(),
+            home_for_words.as_deref(),
         ) {
             return Reach::Refuse;
         }
-        let home_real = home();
         let tmp = shell_tmp();
         let fence = Fence {
             roots: &roots,
             own: &own_paths,
-            home: home_real.as_deref(),
+            home: home_real,
             tmp: tmp.as_deref(),
         };
         let cwd = place.cwd.or(place.project);
@@ -506,7 +564,7 @@ pub(crate) fn state_root_reach(
         }
         let raw = literal_part(raw);
         let p = if raw == "~" || raw.starts_with("~/") || raw.starts_with("~\\") {
-            match home() {
+            match home_real {
                 Some(h) => h.join(raw[1..].trim_start_matches(['/', '\\'])),
                 None => return true,
             }
@@ -529,18 +587,24 @@ pub(crate) fn state_root_reach(
         if odd || shell_reach::passes_proc(&p) || shell_reach::passes_proc(&p.join(wild)) {
             asks.set(true);
         }
-        let targets = [fold(&lexical(&p)), fold(&real)];
-        if targets.iter().any(|t| labels.contains(t)) {
+        let lex_p = lexical(&p);
+        let targets_folded = [fold(&lex_p), fold(&real)];
+        if targets_folded.iter().any(|t| labels.contains(t)) {
             return true;
         }
-        let under_root = targets
+        let under_root = targets_folded
             .iter()
             .any(|t| roots.iter().any(|r| t.starts_with(r)));
         let holds_root = search
-            && targets
+            && targets_folded
                 .iter()
                 .any(|t| roots.iter().any(|r| r.starts_with(t)));
-        let in_allowed = targets
+        let targets_own: [&Path; 2] = if cfg!(windows) {
+            [targets_folded[0].as_path(), targets_folded[1].as_path()]
+        } else {
+            [lex_p.as_path(), real.as_path()]
+        };
+        let in_allowed = targets_own
             .iter()
             .all(|t| allowed.iter().any(|o| t.starts_with(o)));
         holds_root || (under_root && !in_allowed)
@@ -1881,6 +1945,174 @@ mod tests {
             ] {
                 assert_eq!(
                     state_root_reach(&r, place, &custom_state, &read_roots, verified),
+                    Reach::Refuse,
+                    "verified={verified} req={:?}",
+                    r.input
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn case_sensitive_active_root_does_not_leak_exceptions_to_default_home() {
+        // Non-existent virtual paths keep distinct canonical case even on macOS APFS, matching
+        // Linux / case-sensitive volumes where `~/.TAMMA` and `~/.tamma` are distinct directories.
+        let fake_home = Path::new("/virtual-tamma-case-test/home");
+        let active_upper = fake_home.join(".TAMMA");
+        let default_lower = fake_home.join(".tamma");
+        let wt = active_upper.join("worktrees/proj/run-1");
+        let evidence = active_upper.join("workflows/runs/run-1/evidence");
+        let place = Place {
+            project: Some(&wt),
+            cwd: Some(&wt),
+        };
+        let read_roots = [evidence.clone()];
+
+        // Active `~/.TAMMA` own-run worktree and evidence work as expected.
+        for verified in [false, true] {
+            assert_eq!(
+                state_root_reach_with_home(
+                    &req(
+                        "Read",
+                        json!({"file_path": wt.join("src/a.rs").to_string_lossy()}),
+                    ),
+                    place,
+                    &active_upper,
+                    &read_roots,
+                    verified,
+                    Some(fake_home),
+                ),
+                Reach::Clear
+            );
+            assert_eq!(
+                state_root_reach_with_home(
+                    &req(
+                        "Bash",
+                        json!({"command": format!("cat '{}'", wt.join("src/a.rs").display())}),
+                    ),
+                    place,
+                    &active_upper,
+                    &read_roots,
+                    verified,
+                    Some(fake_home),
+                ),
+                Reach::Clear
+            );
+        }
+
+        // Unrelated `~/.tamma` at the same relative paths MUST be refused (no folded leak!).
+        let foreign_wt = default_lower.join("worktrees/proj/run-1/src/a.rs");
+        let foreign_ev = default_lower.join("workflows/runs/run-1/evidence/checks/a.txt");
+        for verified in [false, true] {
+            for r in [
+                req("Read", json!({"file_path": foreign_wt.to_string_lossy()})),
+                req("Write", json!({"file_path": foreign_wt.to_string_lossy()})),
+                req("Read", json!({"file_path": foreign_ev.to_string_lossy()})),
+                req(
+                    "Bash",
+                    json!({"command": format!("cat '{}'", foreign_wt.display())}),
+                ),
+                req(
+                    "Bash",
+                    json!({"command": "cat ~/.tamma/worktrees/proj/run-1/src/a.rs"}),
+                ),
+                req(
+                    "Bash",
+                    json!({"command": format!(
+                        "python3 - <<'EOF'\nopen('{}')\nEOF",
+                        foreign_wt.display()
+                    )}),
+                ),
+            ] {
+                assert_eq!(
+                    state_root_reach_with_home(
+                        &r,
+                        place,
+                        &active_upper,
+                        &read_roots,
+                        verified,
+                        Some(fake_home),
+                    ),
+                    Reach::Refuse,
+                    "verified={verified} req={:?}",
+                    r.input
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_default_home_preserves_alias_spellings_in_active_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_home = tamma_core::paths::canonicalize(dir.path()).unwrap().join("home");
+        let real_state = tamma_core::paths::canonicalize(dir.path()).unwrap().join("storage/tamma-data");
+        let wt = real_state.join("worktrees/proj/run-1");
+        let evidence = real_state.join("workflows/runs/run-1/evidence");
+        std::fs::create_dir_all(&real_home).unwrap();
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+        std::fs::create_dir_all(evidence.join("checks")).unwrap();
+        std::fs::write(wt.join("src/a.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(evidence.join("checks/a.txt"), "ok\n").unwrap();
+        std::fs::write(real_state.join("tamma.db"), "").unwrap();
+
+        // `~/.tamma` is a symlink pointing to the active `real_state`.
+        let home_tamma_link = real_home.join(".tamma");
+        std::os::unix::fs::symlink(&real_state, &home_tamma_link).unwrap();
+
+        let place = Place {
+            project: Some(&wt),
+            cwd: Some(&wt),
+        };
+        let read_roots = [evidence.clone()];
+
+        // Legitimate reads/writes through the `~/.tamma` symlink spelling MUST be allowed.
+        let alias_wt_file = home_tamma_link.join("worktrees/proj/run-1/src/a.rs");
+        let alias_ev_file = home_tamma_link.join("workflows/runs/run-1/evidence/checks/a.txt");
+        for verified in [false, true] {
+            for r in [
+                req("Read", json!({"file_path": alias_wt_file.to_string_lossy()})),
+                req("Write", json!({"file_path": alias_wt_file.to_string_lossy()})),
+                req("Read", json!({"file_path": alias_ev_file.to_string_lossy()})),
+                req("Read", json!({"file_path": "~/.tamma/worktrees/proj/run-1/src/a.rs"})),
+                req(
+                    "Bash",
+                    json!({"command": format!("cat '{}'", alias_wt_file.display())}),
+                ),
+            ] {
+                assert_eq!(
+                    state_root_reach_with_home(
+                        &r,
+                        place,
+                        &real_state,
+                        &read_roots,
+                        verified,
+                        Some(&real_home),
+                    ),
+                    Reach::Clear,
+                    "verified={verified} req={:?}",
+                    r.input
+                );
+            }
+            // State files through the symlink spelling MUST still be refused.
+            for r in [
+                req(
+                    "Read",
+                    json!({"file_path": home_tamma_link.join("tamma.db").to_string_lossy()}),
+                ),
+                req("Read", json!({"file_path": "~/.tamma/tamma.db"})),
+                req("Bash", json!({"command": "cat ~/.tamma/tamma.db"})),
+            ] {
+                assert_eq!(
+                    state_root_reach_with_home(
+                        &r,
+                        place,
+                        &real_state,
+                        &read_roots,
+                        verified,
+                        Some(&real_home),
+                    ),
                     Reach::Refuse,
                     "verified={verified} req={:?}",
                     r.input
