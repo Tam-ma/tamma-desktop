@@ -382,16 +382,41 @@ fn fragments(text: &str) -> Vec<&str> {
         if piece.contains("://") || piece.starts_with("git@") {
             vec![piece]
         } else {
-            let mut out: Vec<&str> = piece.split(':').collect();
-            // Windows: `C:\x` and `C:/x` are one path; the pieces stay too.
+            // Windows: the colon of a drive (`C:\x`, `C:/x`) does not split a path, and a
+            // drive path inside a word (`url.C:/a/.insteadOf`) is a piece of its own too.
             if cfg!(windows) {
+                let mut out = split_colons_keeping_drives(piece);
                 out.extend(drive_paths(piece));
+                out
+            } else {
+                piece.split(':').collect()
             }
-            out
         }
     })
     .filter(|f| !f.is_empty())
     .collect()
+}
+
+/// `piece` cut at each `:` except a drive's (a letter that starts a word, a colon, then `\`
+/// or `/`), so `C:\x` stays whole instead of leaving a rooted `\x` behind.
+fn split_colons_keeping_drives(piece: &str) -> Vec<&str> {
+    let b = piece.as_bytes();
+    let drive_colon = |p: usize| {
+        p >= 1
+            && b[p - 1].is_ascii_alphabetic()
+            && (p == 1 || !b[p - 2].is_ascii_alphanumeric())
+            && matches!(b.get(p + 1), Some(b'\\' | b'/'))
+    };
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (p, _) in piece.match_indices(':') {
+        if !drive_colon(p) {
+            out.push(&piece[start..p]);
+            start = p + 1;
+        }
+    }
+    out.push(&piece[start..]);
+    out
 }
 
 /// Every `X:\…` or `X:/…` inside `piece` (a drive letter, a colon and a separator), up to
@@ -1766,6 +1791,13 @@ mod tests {
         assert_eq!(drive_paths(r"C:\a:D:/b"), vec![r"C:\a", "D:/b"]);
         assert!(drive_paths("s:a:b:").is_empty());
         assert!(drive_paths("HEAD:src/a.rs").is_empty());
+        let split = split_colons_keeping_drives;
+        assert_eq!(split(r"C:\Users\x"), vec![r"C:\Users\x"]);
+        assert_eq!(split("url.C:/a/.insteadOf"), vec!["url.C:/a/.insteadOf"]);
+        assert_eq!(split(r"C:\a:D:/b"), vec![r"C:\a", "D:/b"]);
+        assert_eq!(split("s:a:b:"), vec!["s", "a", "b", ""]);
+        assert_eq!(split("HEAD:src/a.rs"), vec!["HEAD", "src/a.rs"]);
+        assert_eq!(split(r"x:C:\a"), vec!["x", r"C:\a"]);
         assert!(owns_windows(r"C:\run", r"c:\RUN\src"));
         assert!(owns_windows(r"C:\run", r"C:\run"));
         assert!(!owns_windows(r"C:\run", r"C:\runner"));

@@ -578,7 +578,12 @@ fn classify_call_with_inner(
                 Some(literal) => {
                     let other_ctx = ctx.prepare_for_classification();
                     let other = classify_bash(matrix, &other_ctx, &literal, map, resolver);
-                    if other.level > cls.level {
+                    // At the same level a locked action (Tamma's own state) outranks one a
+                    // person may unlock.
+                    let locked = |c: &Classification| {
+                        matrix.action_by_id(&c.action_id).is_some_and(|a| a.locked)
+                    };
+                    if (other.level, locked(&other)) > (cls.level, locked(&cls)) {
                         other
                     } else {
                         cls
@@ -1466,6 +1471,7 @@ fn resolve_logical_path(raw: &str, cwd: Option<&Path>, home: Option<&Path>) -> R
     // Windows: one spelling for every form of the path, or outside when it can't be placed
     // (`C:x`, `\\.\`, `\\?\` with `..`, a rooted `\x`, an unresolved short name). A stream
     // (`.env:x`) is matched as its file and is never inside the run.
+    // A working folder that is not a Windows path (a test's `/repo`) keeps `Path`'s rules.
     #[cfg(windows)]
     if !unplaceable {
         match plat_path::place(&expanded_raw, cwd) {
@@ -1473,7 +1479,8 @@ fn resolve_logical_path(raw: &str, cwd: Option<&Path>, home: Option<&Path>) -> R
                 path = placed;
                 unplaceable = stream;
             }
-            None => unplaceable = true,
+            None if cwd.is_none_or(plat_path::is_windows_path) => unplaceable = true,
+            None => {}
         }
     }
     ResolvedPath {
