@@ -1523,12 +1523,13 @@ command = "node"
 action_id = "fs.read"
 verb = ["read"]
 where = ["in"]
+options_after_positionals = false
 required_any_option = ["--check", "-c"]
 options = [
   { names = ["--check", "-c"], arity = "flag" },
 ]
 positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "one_or_more" } }] }
-examples = { match = ["node --check src/app.js"] }
+examples = { match = ["node --check src/app.js"], not_match = ["node src/app.js --check"] }
 
 [[form]]
 id = "node.test"
