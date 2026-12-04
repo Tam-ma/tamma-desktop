@@ -129,6 +129,34 @@ pub enum Command {
         #[command(subcommand)]
         action: UnattendedAction,
     },
+    /// The checks Tamma's Git hooks run. Git runs these; there is no need to run them by hand.
+    #[command(hide = true)]
+    Hook {
+        #[command(subcommand)]
+        action: HookAction,
+    },
+    /// The pre-commit hooks Tamma installs in your projects to block secret files.
+    Hooks {
+        #[command(subcommand)]
+        action: HooksAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HookAction {
+    /// Stop a commit whose staged files look like secrets (names only, never contents).
+    PreCommit,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HooksAction {
+    /// Remove Tamma's pre-commit hook from every project, leaving your own hook lines. Run it
+    /// before you move Tamma to the Trash on macOS; the Windows uninstaller runs it for you.
+    Remove {
+        /// Every project's hook (required).
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 /// What a parse error of `tamma unattended …` says instead of clap's message (which quotes

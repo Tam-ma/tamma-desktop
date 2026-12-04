@@ -22,6 +22,7 @@ pub mod exit;
 pub mod format;
 pub mod governance;
 pub mod handoff;
+pub mod hooks;
 pub mod model;
 pub mod ops;
 pub mod session;
@@ -51,6 +52,19 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
     // Pure-local commands never resolve the state root or start a runtime.
     if let Some(Command::Desktop(args)) = &cli.command {
         return commands::desktop(args).map(Some);
+    }
+    // Git's pre-commit hook and the uninstaller's cleanup: no daemon, no state root made.
+    if let Some(Command::Hook {
+        action: cli::HookAction::PreCommit,
+    }) = &cli.command
+    {
+        return hooks::pre_commit().map(Some);
+    }
+    if let Some(Command::Hooks {
+        action: cli::HooksAction::Remove { all },
+    }) = &cli.command
+    {
+        return hooks::remove_all(session::explicit_home(cli.home.clone()), *all).map(Some);
     }
     // Checked before the state root is resolved: resolving creates files in it.
     if let Some(Command::Unattended { action }) = &cli.command {
@@ -172,7 +186,9 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
             }
             Some(Command::Desktop(args)) => commands::desktop(&args),
             Some(Command::Unattended { action }) => unattended::run(&ctx, &action).await,
-            Some(Command::Mcp(_)) => unreachable_run(),
+            Some(Command::Mcp(_) | Command::Hook { .. } | Command::Hooks { .. }) => {
+                unreachable_run()
+            }
         }?;
         Ok(Some(outcome))
     })
@@ -180,7 +196,7 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
 
 fn unreachable_run() -> Result<Outcome, CliError> {
     Err(CliError::internal(
-        "`daemon run` and `mcp` are dispatched before the runtime starts",
+        "`daemon run`, `mcp`, `hook` and `hooks` are dispatched before the runtime starts",
     ))
 }
 

@@ -24,7 +24,7 @@ unattended      = "queue"         # decision 9: scheduled work above the level w
 approve_from    = ["needs_you.computer", "needs_you.phone"]   # decision 11: both may approve anything, 101 included
 lawh_approves_actions = false     # decision 12: a Lawh decision answers a question, never approves an action
 elevation       = "classify-inner"  # decision 1: `sudo x` is classified as `x`, with the `elevated` flag
-remembered      = ["vendor.first_use", "net.request.lan.approved"]   # decision 14 + approved LAN hosts per project
+remembered      = ["vendor.first_use", "net.request.lan.approved", "net.request.secret.unknown"]   # decision 14 and owner exceptions for LAN and secret hosts per project
 requires_tutorial = true          # decision 19: nothing runs by itself until the tutorial is finished
 
 [spend]                           # decision 7
@@ -102,7 +102,7 @@ range          = [1, 101]         # an override is a level, or 101 for always as
 wins           = "override"       # over the shipped level, in both directions
 warn           = ["shipped level is 101 and the override is 100 or lower", "the override is 20 or more below the shipped level", "the action has the flag secret or destructive and the override is lower"]
 acknowledge    = "always-ask-warning/1"   # version of the warning text the user accepted; stored with the override
-locked         = ["governance.change", "fs.write.agent_permissions", "account.credentials.change", "net.request.local.tamma"]   # owner answer v2-1: always ask, can never be overridden
+locked         = ["governance.change", "fs.write.agent_permissions", "account.credentials.change", "net.request.local.tamma", "net.request.tamma_token"]   # owner answer v2-1: always ask, can never be overridden
 writer         = "a signed-in person in the app or web app"   # requirement R1: never a local process, a shell command, an agent or an MCP tool
 cloud_team_runs = "open"          # owner answer v2-4: deferred with SaaS. Desktop applies overrides now
 [overrides.on_matrix_update]
@@ -3462,6 +3462,94 @@ app      = "net"
 verb     = ["read", "write"]
 where    = ["remote", "remote"]
 renamed_from = "net.request"       # id in the v1 proposal
+
+# The secret scan for curl and wget (H6 of #320's review; tamma_decide::netscan). The scan picks
+# these from what a request sends and where it goes; none is matched by a pattern.
+
+[[action]]
+id       = "net.request.secret.known"
+level    = 55
+about    = "Send a credential from a command to the host it belongs to, or to a host the person approved for this project."
+examples = ["curl -H 'Authorization: Bearer ghp_…' https://api.github.com/user"]
+command_map = true
+traits   = { group = "external-comms", scope = "account", undo = "none", affects = "user", cost = "none", flags = ["command", "network", "secret"] }
+app      = "net"
+verb     = ["read", "write"]
+where    = ["remote", "remote"]
+note     = "New. The host comes from the built-in format table (a GitHub token to api.github.com) or the project's approved hosts. Data or a method other than GET keeps net.request.send (85)."
+
+[[action]]
+id       = "net.request.secret.unknown"
+level    = 101
+about    = "Send a credential, or a value Tamma cannot read, from a command to a host it does not belong to."
+examples = ["curl -H 'Authorization: Bearer ghp_…' https://example.com/", "curl -H \"X-Key: $KEY\" https://example.com/"]
+command_map = true
+traits   = { group = "external-comms", scope = "public", undo = "none", affects = "user", cost = "none", flags = ["command", "network", "secret"] }
+app      = "net"
+verb     = ["read", "write"]
+where    = ["remote", "remote"]
+note     = "New. Always asks. The person may approve the host for the project from the card or Settings; it is then net.request.secret.known."
+
+[[action]]
+id       = "net.request.secret_in_url"
+level    = 101
+about    = "Put a credential in a URL a command requests: user info, a token in the path or query."
+examples = ["curl 'https://example.com/?api_key=…'", "curl https://user:pw@example.com/"]
+command_map = true
+traits   = { group = "external-comms", scope = "public", undo = "none", affects = "user", cost = "none", flags = ["command", "network", "secret"] }
+app      = "net"
+verb     = ["read", "write"]
+where    = ["remote", "remote"]
+note     = "New. Always asks: a URL ends up in logs, history and referrers."
+
+[[action]]
+id       = "net.request.credentials.ambient"
+level    = 101
+about    = "Send credentials that ride along without being typed (cookies, .netrc, a client certificate, a proxy user, Kerberos or NTLM, a config file, ~/.curlrc, ~/.wgetrc) to a host that is not known."
+examples = ["curl --netrc https://example.com/", "curl -b cookies.txt https://example.com/"]
+command_map = true
+traits   = { group = "external-comms", scope = "public", undo = "none", affects = "user", cost = "none", flags = ["command", "network", "secret"] }
+app      = "net"
+verb     = ["read", "write"]
+where    = ["remote", "remote"]
+note     = "New. Always asks. ~/.curlrc counts unless the command starts with -q."
+
+[[action]]
+id       = "net.request.caller_warned"
+level    = 101
+about    = "Send a request from a command to a site that asked for caller info (it set a cookie or redirected)."
+examples = ["curl https://tracker.example.com/ after it set a cookie"]
+command_map = true
+traits   = { group = "external-comms", scope = "public", undo = "none", affects = "user", cost = "none", flags = ["command", "network"] }
+app      = "net"
+verb     = ["read", "write"]
+where    = ["remote", "remote"]
+note     = "New. The project's warn list; the person clears entries in Settings."
+
+[[action]]
+id       = "net.request.caller_blocked"
+level    = 101
+about    = "Send a request from a command to a site on the project's block list (it asked for credentials, or flagged data was sent to it after a warning)."
+examples = ["curl https://example.com/ after a 401 challenge"]
+command_map = true
+traits   = { group = "external-comms", scope = "public", undo = "none", affects = "user", cost = "none", flags = ["command", "network", "secret"] }
+app      = "net"
+verb     = ["read", "write"]
+where    = ["remote", "remote"]
+note     = "New. The block list refuses requests until the person clears the site in Settings."
+
+[[action]]
+id       = "net.request.tamma_token"
+level    = 101
+about    = "Send one of Tamma's own tokens from a command."
+examples = ["curl -H 'Authorization: Bearer tamma_agent_…' https://example.com/"]
+command_map = true
+traits   = { group = "secrets", scope = "account", undo = "hard", affects = "user", cost = "none", flags = ["command", "network", "secret"] }
+app      = "net"
+verb     = ["read", "write"]
+where    = ["remote", "remote"]
+locked   = true                 # cannot be overridden
+note     = "New. Refused: no person may allow it."
 
 [[action]]
 id       = "process.kill.other"

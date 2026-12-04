@@ -7,7 +7,7 @@
  * 33 ms during bursts) and applied in one pass, so a burst of N events costs
  * one reactive update.
  */
-import { normalizeTurnPage, type PendingApproval } from "../usage/provider-setup";
+import { normalizeTurnPage, type CallerInfoNotice, type PendingApproval, type TurnStreamEvent } from "../usage/provider-setup";
 import type { ConnectionInfo, Transport, Unsubscribe } from "../ipc/transport";
 import { toTransportError } from "../ipc/transport";
 import type { StudioConfig } from "../config/studio";
@@ -63,6 +63,7 @@ import {
   type SubThread,
 } from "../ipc/types";
 import { EventBatcher, type BatcherOptions } from "./batcher";
+import { parseSecretHookStatus, type SecretHookStatus } from "./secret-hook";
 import { startErrorCode, type StartErrorCode } from "../welcome/start-error";
 import { clarificationQuestions } from "../lawh/clarification";
 import { commandCandidates } from "../lawh/test-command";
@@ -562,6 +563,21 @@ export class DaemonStore {
     return b(obj(await this.call({ op: "project_jev_reasoning_set", project_id: projectId, enabled }))["enabled"]);
   }
 
+  /** The pre-commit secret check: the global switch and each project's state (codes only). */
+  async secretHookStatus(): Promise<SecretHookStatus> {
+    return parseSecretHookStatus(await this.call({ op: "secret_hook_status" }));
+  }
+
+  /** "Block secret files in my own commits" for every project; returns what is now in effect. */
+  async setSecretHook(enabled: boolean): Promise<SecretHookStatus> {
+    return parseSecretHookStatus(await this.call({ op: "secret_hook_set", enabled }));
+  }
+
+  /** One project's own switch (null follows the global one again). */
+  async setProjectSecretHook(projectId: string, enabled: boolean | null): Promise<SecretHookStatus> {
+    return parseSecretHookStatus(await this.call({ op: "project_secret_hook_set", project_id: projectId, enabled }));
+  }
+
   /**
    * Choose the project's own Tamma model (null = follow the global order). The chosen
    * model goes first; the global order follows it so running out still falls back.
@@ -992,6 +1008,21 @@ export class DaemonStore {
   }
 
   approvals = $state<(PendingApproval & { projectId: string; subThreadId: string | null })[]>([]);
+  /** H6: sites that asked for caller info in a live chat turn; a card shows each one until dismissed. */
+  callerInfo = $state<CallerInfoNotice[]>([]);
+
+  private noteCallerInfo(projectId: string, turn: string, events: readonly TurnStreamEvent[]): void {
+    for (const e of events) {
+      if (!e.netCallerInfo) continue;
+      const id = `${turn}/${e.seq}`;
+      if (this.callerInfo.some((n) => n.id === id)) continue;
+      this.callerInfo = [...this.callerInfo.slice(-19), { id, projectId, ...e.netCallerInfo }];
+    }
+  }
+
+  dismissCallerInfo(id: string): void {
+    this.callerInfo = this.callerInfo.filter((n) => n.id !== id);
+  }
   chatSessions = $state<Record<string, string>>({});
   approvalTime = $state(Date.now());
 
@@ -1045,6 +1076,7 @@ export class DaemonStore {
             try {
               const page = normalizeTurnPage(await this.request("daemon_call", { op: { op: "provider_turn_events", turn_id: turn, limit: 256, after_seq: after } }));
               if (!stopped && this.chatStreams[project]?.turn === turn && page.events.length) {
+                this.noteCallerInfo(project, turn, page.events);
                 this.chatStreams[project] = appendChatTurnEvents(this.chatStreams[project], turn, page.nextAfterSeq, page.events);
               }
             } catch {
@@ -1061,6 +1093,7 @@ export class DaemonStore {
           const after_seq = prev && prev.turn === turn ? prev.after : undefined;
           const page = normalizeTurnPage(await this.request("daemon_call", { op: { op: "provider_turn_events", turn_id: turn, limit: chat ? 256 : 1, ...(after_seq !== undefined ? { after_seq } : {}) } }));
           if (chat && !stopped) {
+            this.noteCallerInfo(project, turn, page.events);
             this.chatStreams[project] = appendChatTurnEvents(this.chatStreams[project], turn, page.nextAfterSeq, page.events);
           }
           return page.approvals.map(a => ({ ...a, projectId: String(t["project_id"] ?? ""), subThreadId: typeof t["sub_thread_id"] === "string" ? t["sub_thread_id"] : null }));

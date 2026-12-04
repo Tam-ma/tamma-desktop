@@ -36,6 +36,12 @@ export type DaemonOp =
       op: "governance_environments_set";
       targets: { kind: "connector" | "ssh" | "kube" | "db"; name: string; environment: "local" | "dev" | "qa" | "staging" | "prod"; read_only_role: boolean; redacting: boolean }[];
     }
+  // The secret scan's hosts per project (H6): approved hosts and the caller-info lists.
+  // Only the person changes them; tammad refuses agents and the CLI.
+  | { op: "governance_hosts_list"; project_id: string }
+  | { op: "governance_hosts_grant"; project_id: string; host: string; kind?: "secret" | "lan"; port?: number; source_request_id?: string }
+  | { op: "governance_hosts_revoke"; project_id: string; entry_id: string }
+  | { op: "governance_hosts_clear"; project_id: string; entry_id: string }
   // The automation tutorial: nothing runs by itself until it is finished.
   | { op: "governance_tutorial_status" }
   | { op: "governance_tutorial_levels" }
@@ -180,6 +186,9 @@ export type DaemonOp =
   | { op: "project_git_init"; project_id: string }
   | { op: "project_jev_reasoning_get"; project_id: string }
   | { op: "project_jev_reasoning_set"; project_id: string; enabled: boolean }
+  | { op: "secret_hook_status" }
+  | { op: "secret_hook_set"; enabled: boolean }
+  | { op: "project_secret_hook_set"; project_id: string; enabled: boolean | null }
   | { op: "repo_hygiene_status"; project_id: string }
   | { op: "repo_hygiene_run"; project_id: string; trigger: "project-opened" | "chat-request" }
   | { op: "repo_hygiene_proposal"; workflow_id: string }

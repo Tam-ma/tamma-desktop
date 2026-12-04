@@ -410,13 +410,13 @@ fn codex_review_regressions_pr_a() {
     let xdg_blocked = classify(&clean_rc_ctx, "curl -s http://127.0.0.1:8792/health");
     assert_eq!(
         (xdg_blocked.action_id.as_str(), xdg_blocked.level),
-        ("net.request.internal", 90)
+        ("net.request.credentials.ambient", 101)
     );
     // `-q` NOT as first arg does NOT disable `.curlrc` in curl!
     let rc_late_q = classify(&clean_rc_ctx, "curl -s -q http://127.0.0.1:8792/health");
     assert_eq!(
         (rc_late_q.action_id.as_str(), rc_late_q.level),
-        ("net.request.internal", 90)
+        ("net.request.credentials.ambient", 101)
     );
     // `-q` or `--disable` as FIRST arg disables `.curlrc` -> 35.
     let rc_disabled = classify(&clean_rc_ctx, "curl -q -s http://127.0.0.1:8792/health");
@@ -433,7 +433,7 @@ fn codex_review_regressions_pr_a() {
             xdg_nodot_blocked.action_id.as_str(),
             xdg_nodot_blocked.level
         ),
-        ("net.request.internal", 90)
+        ("net.request.credentials.ambient", 101)
     );
     let xdg_nodot_disabled = classify(
         &clean_rc_ctx,
@@ -466,7 +466,7 @@ fn codex_review_regressions_pr_a() {
             home_nodot_blocked.action_id.as_str(),
             home_nodot_blocked.level
         ),
-        ("net.request.internal", 90)
+        ("net.request.credentials.ambient", 101)
     );
     std::fs::remove_file(home_config_dir.join("curlrc")).unwrap();
     // Unrecognized directive in `$XDG_CONFIG_HOME/wgetrc` fails closed unless `--no-config`.
@@ -477,7 +477,7 @@ fn codex_review_regressions_pr_a() {
     );
     assert_eq!(
         (wget_rc_blocked.action_id.as_str(), wget_rc_blocked.level),
-        ("net.request.internal", 90)
+        ("net.request.credentials.ambient", 101)
     );
     let wget_rc_disabled = classify(
         &clean_rc_ctx,
@@ -495,7 +495,7 @@ fn codex_review_regressions_pr_a() {
     let pub_cls = classify(&ctx, "curl -s https://example.com/");
     assert_eq!(
         (pub_cls.action_id.as_str(), pub_cls.level),
-        ("web.fetch", 85)
+        ("web.fetch", 30)
     );
 
     let meta_dns = ctx.clone().with_resolved_host(
@@ -599,10 +599,10 @@ fn codex_review_regressions_pr_a() {
 
     // 7. `wget -i`/`--input-file` and run-server redirect guard (wget without `--max-redirect=0`).
     for cmd in [
-        "wget -i urls.txt",
-        "wget --input-file=urls.txt",
-        "wget --max-redirect=0 -i urls.txt",
-        "wget http://127.0.0.1:8792/health",
+        "wget --no-config -i urls.txt",
+        "wget --no-config --input-file=urls.txt",
+        "wget --no-config --max-redirect=0 -i urls.txt",
+        "wget --no-config http://127.0.0.1:8792/health",
     ] {
         let cls = classify(&ctx, cmd);
         assert_eq!(

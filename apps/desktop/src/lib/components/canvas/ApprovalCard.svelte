@@ -19,7 +19,8 @@
   import type { ApprovalDecisionWire } from "../../ipc/daemon-ops";
   import { daemon } from "../../stores/daemon.svelte";
   import { formatCountdown } from "../../usage/limits";
-  import type { PendingApproval } from "../../usage/provider-setup";
+  import type { NetGrantHost, PendingApproval } from "../../usage/provider-setup";
+  import { hostLabel } from "../../settings/net-hosts";
   import Icon from "../primitives/Icon.svelte";
 
   let {
@@ -27,12 +28,15 @@
     now,
     projectName = null,
     projectRoot = null,
+    projectId = null,
     onResolved,
   }: {
     approval: PendingApproval;
     now: number;
     projectName?: string | null;
     projectRoot?: string | null;
+    /** The turn's project: "Allow and remember" approves a host for it (H6). */
+    projectId?: string | null;
     onResolved?: (decision: ApprovalDecisionWire) => void;
   } = $props();
 
@@ -83,6 +87,28 @@
     } finally {
       sending = null;
     }
+  }
+
+  /** H6: the person approves the host for the project, then allows this request once. */
+  async function rememberAndAllow(host: NetGrantHost): Promise<void> {
+    if (!projectId) return;
+    sending = "allow_once";
+    error = null;
+    try {
+      await daemon.call({
+        op: "governance_hosts_grant",
+        project_id: projectId,
+        kind: "secret",
+        host: host.host,
+        ...(host.port !== null ? { port: host.port } : {}),
+        source_request_id: approval.requestId,
+      });
+    } catch {
+      sending = null;
+      error = i18n.t("approval.failed");
+      return;
+    }
+    await respond("allow_once");
   }
 
   const remaining = $derived(approval.expiresAt === null ? null : approval.expiresAt - now);
@@ -200,6 +226,13 @@
     <button data-testid="approval-approve" type="button" class="btn btn-sm btn-primary" disabled={sending !== null || (remaining !== null && remaining <= 0)} onclick={() => void respond("allow_once")}>
       {sending === "allow_once" ? i18n.t("approval.sending") : i18n.t("approval.allowOnce")}
     </button>
+    {#if projectId}
+      {#each approval.netGrant ?? [] as host (host.host + "/" + host.port)}
+        <button data-testid="approval-remember" type="button" class="btn btn-sm" title={i18n.t("approval.rememberHint")} disabled={sending !== null || (remaining !== null && remaining <= 0)} onclick={() => void rememberAndAllow(host)}>
+          {i18n.t("approval.remember", { host: hostLabel(host) })}
+        </button>
+      {/each}
+    {/if}
     <button data-testid="approval-deny" type="button" class="btn btn-sm" disabled={sending !== null || (remaining !== null && remaining <= 0)} onclick={() => void respond("deny")}>
       {sending === "deny" ? i18n.t("approval.sending") : i18n.t("approval.deny")}
     </button>
