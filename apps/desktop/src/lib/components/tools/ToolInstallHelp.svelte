@@ -55,6 +55,7 @@
   let copySeq = 0;
 
   $effect(() => () => {
+    copySeq += 1;
     if (copyTimer !== null) {
       clearTimeout(copyTimer);
       copyTimer = null;
@@ -80,6 +81,7 @@
     copyStatus = null;
     copyFailed = false;
     await tick();
+    if (seq !== copySeq) return;
     const ok = await copyText(command);
     if (seq !== copySeq) return;
     if (!ok) {

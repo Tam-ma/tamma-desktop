@@ -432,6 +432,39 @@ describe("non-provider missing-tool install surfaces", () => {
     }
   });
 
+  it("ignores a pending clipboard write and schedules no timer after unmount", async () => {
+    vi.useFakeTimers();
+    try {
+      let resolveWrite!: () => void;
+      const writeText = vi.fn<(text: string) => Promise<void>>(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveWrite = resolve;
+          }),
+      );
+      Object.defineProperty(navigator, "clipboard", {
+        value: { writeText },
+        configurable: true,
+      });
+
+      const { unmount } = render(ToolInstallHelp, { props: { tool: "git", os: "macos" } });
+      const brewBtn = screen.getByRole("button", {
+        name: "Copy Git install command: brew install git",
+      });
+
+      await fireEvent.click(brewBtn);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(writeText).toHaveBeenCalledTimes(1);
+
+      unmount();
+      resolveWrite();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("renders Arabic labels while keeping install commands LTR", () => {
     i18n.setExperimental(["arabic"]);
     i18n.setLocale("ar");
