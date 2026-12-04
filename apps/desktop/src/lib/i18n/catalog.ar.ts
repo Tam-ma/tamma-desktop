@@ -897,7 +897,7 @@ export const ar: Record<MessageKey, string> = {
   "tammaAi.engine.name.lite": "Tamma AI Lite",
   "tammaAi.account": "الحساب",
   "tammaAi.signIn": "تسجيل الدخول إلى Tamma Desktop",
-  "tammaAi.signIn.body": "سجّل الدخول عبر GitHub أو Google أو رابط بريد إلكتروني في متصفحك. يُحفظ تسجيل دخولك بأمان على هذا الحاسوب ولا يمر أبدًا عبر هذه النافذة.",
+  "tammaAi.signIn.body": "سجّل الدخول إلى حسابك في Tamma من متصفحك. لا تحتاج إلى حساب GitHub: استخدم أي طريقة تسجيل دخول مرتبطة بحسابك. يُحفظ تسجيل دخولك بأمان على هذا الحاسوب ولا يمر أبدًا عبر هذه النافذة.",
   "tammaAi.signIn.pending": "أكمل تسجيل الدخول في متصفحك",
   "tammaAi.signIn.open": "افتح صفحة تسجيل الدخول",
   "external.failed": "تعذّر فتح هذا الرابط في المتصفح.",
