@@ -840,8 +840,12 @@ impl BrainService {
             }
         };
         let login_id = format!("login-{}", uuid::Uuid::new_v4().simple());
-        let (device_code, mut view, interval, deadline) =
-            accept_start(started, self.cfg.http.allow_insecure_http, login_id)?;
+        let (device_code, mut view, interval, deadline) = accept_start(
+            started,
+            self.cfg.http.allow_insecure_http,
+            login_id,
+            auth.base_url(),
+        )?;
         let initial_retried = restarted_reason.is_some();
         view.reason = restarted_reason;
         let flow = self.login_flow(LoginParts {
@@ -909,8 +913,12 @@ impl BrainService {
         } else {
             let endpoints = client.discover().await?;
             let started = client.device_authorize(&endpoints).await?;
-            let (device_code, view, interval, deadline_ms) =
-                accept_start(started, self.cfg.http.allow_insecure_http, login_id)?;
+            let (device_code, view, interval, deadline_ms) = accept_start(
+                started,
+                self.cfg.http.allow_insecure_http,
+                login_id,
+                client.issuer(),
+            )?;
             (
                 IssuerStart::Device {
                     endpoints,

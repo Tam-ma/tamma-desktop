@@ -284,6 +284,64 @@ async fn a_revoked_device_rotates_and_trades_a_fresh_access_token_once() {
 }
 
 #[tokio::test]
+async fn an_email_in_use_refusal_forgets_the_token_so_the_next_sign_in_is_a_full_one() {
+    let r = rig(true).await;
+    sign_in(&r).await;
+    r.svc.clear_session().unwrap();
+    // The silent sign-in reaches the portal, which refuses for good.
+    r.auth.fail_next_exchange(409, "email_in_use");
+    let login = start(&r.svc).await;
+    let done = wait_for(&r.svc, &login, "denied").await;
+    assert_eq!(done["reason"], "email_in_use", "{done}");
+    assert!(
+        r.vault.get(VAULT_KEY).unwrap().is_none(),
+        "no silent retry loop"
+    );
+    // The next sign-in shows a code; nothing is retried silently.
+    let login = start(&r.svc).await;
+    assert!(login["user_code"].is_string(), "{login}");
+    assert!(r.issuer.approve_latest(person()));
+    wait_for(&r.svc, &login, "completed").await;
+}
+
+#[tokio::test]
+async fn a_final_denial_or_bad_token_forgets_the_token_and_a_busy_portal_keeps_it() {
+    let r = rig(true).await;
+    sign_in(&r).await;
+    r.svc.clear_session().unwrap();
+    r.auth.deny_next_exchange("account_disabled");
+    let login = start(&r.svc).await;
+    wait_for(&r.svc, &login, "denied").await;
+    assert!(r.vault.get(VAULT_KEY).unwrap().is_none());
+
+    sign_in(&r).await;
+    r.svc.clear_session().unwrap();
+    r.auth.fail_next_exchange(503, "oidc_unavailable");
+    let login = start(&r.svc).await;
+    wait_for(&r.svc, &login, "failed").await;
+    assert!(r.vault.get(VAULT_KEY).unwrap().is_some(), "kept on 503");
+
+    r.auth.fail_next_exchange(401, "token_used");
+    let login = start(&r.svc).await;
+    wait_for(&r.svc, &login, "failed").await;
+    assert!(r.vault.get(VAULT_KEY).unwrap().is_none(), "dropped on 401");
+}
+
+#[tokio::test]
+async fn a_verification_link_off_the_service_origin_is_refused() {
+    let r = rig(true).await;
+    r.issuer
+        .set_verification_uri("https://elsewhere.example/activate");
+    let e = r
+        .svc
+        .login_start(LoginStartParams { label: None })
+        .await
+        .unwrap_err();
+    assert_eq!(e.stable_code(), "BRAIN.INVALID_URL");
+    assert!(r.svc.status().unwrap()["active_login"].is_null());
+}
+
+#[tokio::test]
 async fn sign_out_forgets_the_service_refresh_token() {
     let r = rig(true).await;
     sign_in(&r).await;

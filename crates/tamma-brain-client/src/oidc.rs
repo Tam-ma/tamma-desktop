@@ -373,11 +373,17 @@ impl IssuerClient {
         } = serde_json::from_slice(&bytes).map_err(|_| {
             BrainClientError::Protocol("device_authorization: unexpected response".into())
         })?;
+        // Both links must be on the service's own origin: Desktop opens them in the browser.
+        let off_origin = |_| {
+            BrainClientError::InvalidUrl("verification link must be on the sign-in origin".into())
+        };
+        let complete = verification_uri_complete.unwrap_or_else(|| verification_uri.clone());
+        self.same_origin(&verification_uri).map_err(off_origin)?;
+        self.same_origin(&complete).map_err(off_origin)?;
         Ok(DeviceStartResponse {
             device_code,
             user_code,
-            verification_uri_complete: verification_uri_complete
-                .unwrap_or_else(|| verification_uri.clone()),
+            verification_uri_complete: complete,
             verification_uri,
             expires_in,
             interval: interval.unwrap_or(5),

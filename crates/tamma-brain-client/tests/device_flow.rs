@@ -289,6 +289,8 @@ async fn denied_expired_and_cancelled_sign_ins() {
 async fn untrusted_verification_links_are_rejected() {
     for bad in [
         "http://portal.example/device",
+        // A well-formed link on another origin than the portal.
+        "https://portal.example/device",
         "https://portal.example/device?device_code=x",
         "https://portal.example/device?access_token=x",
         "javascript:alert(1)",

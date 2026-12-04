@@ -124,6 +124,8 @@ struct AuthState {
     exchanged_users: Vec<String>,
     /// Denial reasons for the next exchanges.
     exchange_denials: VecDeque<String>,
+    /// Error answers `(status, error)` for the next exchanges, after the token is used.
+    exchange_failures: VecDeque<(u16, String)>,
 }
 
 /// Running mock portal.
@@ -370,6 +372,11 @@ impl MockAuthServer {
     /// The next exchange is denied with `reason`.
     pub fn deny_next_exchange(&self, reason: &str) {
         self.with(|s| s.exchange_denials.push_back(reason.to_owned()));
+    }
+
+    /// The next exchange answers `status` with `{ "error": error }`, like the portal.
+    pub fn fail_next_exchange(&self, status: u16, error: &str) {
+        self.with(|s| s.exchange_failures.push_back((status, error.to_owned())));
     }
 
     /// `properties.id` of every person whose access token was traded for a seat.
@@ -648,6 +655,9 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
             }
             if st.revoked_devices.contains(&device_id) {
                 return (200, json!({"status": "denied", "reason": "device_revoked"}));
+            }
+            if let Some((status, error)) = st.exchange_failures.pop_front() {
+                return (status, json!({ "error": error }));
             }
             if let Some(reason) = st.exchange_denials.pop_front() {
                 return (200, json!({"status": "denied", "reason": reason}));

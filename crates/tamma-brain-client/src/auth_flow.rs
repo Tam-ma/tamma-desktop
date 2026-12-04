@@ -996,11 +996,43 @@ impl std::fmt::Debug for LoginFlow {
     }
 }
 
-/// Validates the start response and returns `(device_code, view)`.
+/// Whether `uri` is on the same origin as `base` (the portal, or the sign-in service).
+fn require_origin(uri: &str, base: &str) -> BrainResult<()> {
+    let same = match (reqwest::Url::parse(uri), reqwest::Url::parse(base)) {
+        (Ok(u), Ok(b)) => u.origin() == b.origin(),
+        _ => false,
+    };
+    if same {
+        Ok(())
+    } else {
+        Err(BrainClientError::InvalidUrl(
+            "verification link must be on the sign-in origin".into(),
+        ))
+    }
+}
+
+/// Denial reason when the sign-in's email already belongs to another Tamma account (the
+/// person signs in to that account and links this method there; accounts are never merged).
+pub const EMAIL_IN_USE: &str = "email_in_use";
+
+fn is_email_in_use(e: &BrainClientError) -> bool {
+    matches!(e, BrainClientError::Api { status: 409, message, .. } if message == EMAIL_IN_USE)
+}
+
+/// Deletes the sign-in service's refresh token (a refusal that a silent retry can't fix).
+fn forget_issuer_token(iss: &IssuerLogin) {
+    if let Err(e) = iss.vault.delete(crate::oidc::VAULT_KEY) {
+        tracing::warn!(code = %e.stable_code(), "sign-in service vault delete failed");
+    }
+}
+
+/// Validates the start response and returns `(device_code, view)`. Both verification links
+/// must be on `origin` (the portal that started the sign-in, or the sign-in service).
 pub(crate) fn accept_start(
     mut started: DeviceStartResponse,
     allow_insecure_http: bool,
     login_id: String,
+    origin: &str,
 ) -> BrainResult<(Zeroizing<String>, LoginView, u64, u64)> {
     let device_code = Zeroizing::new(std::mem::take(&mut started.device_code));
     if !valid_opaque(&device_code) {
@@ -1021,6 +1053,8 @@ pub(crate) fn accept_start(
         allow_insecure_http,
         &device_code,
     )?;
+    require_origin(&uri, origin)?;
+    require_origin(&complete, origin)?;
     let expires_in = started.expires_in.clamp(1, MAX_LOGIN_SECS);
     let expires_at_ms = now_ms().saturating_add(expires_in * 1000);
     let interval = started.interval.clamp(1, MAX_INTERVAL_SECS);
@@ -1099,6 +1133,7 @@ impl LoginFlow {
                                 started,
                                 self.allow_insecure_http,
                                 self.login_id.clone(),
+                                self.auth.base_url(),
                             ) {
                                 Ok(v) => v,
                                 Err(e) => return Outcome::Failed(e.stable_code()),
@@ -1176,8 +1211,14 @@ impl LoginFlow {
                     _ = self.cancel.cancelled() => return Outcome::Cancelled,
                     r = iss.client.device_authorize(&endpoints) => r,
                 };
-                let accepted = started
-                    .and_then(|s| accept_start(s, self.allow_insecure_http, self.login_id.clone()));
+                let accepted = started.and_then(|s| {
+                    accept_start(
+                        s,
+                        self.allow_insecure_http,
+                        self.login_id.clone(),
+                        iss.client.issuer(),
+                    )
+                });
                 match accepted {
                     Ok((code, view, interval, deadline)) => {
                         self.update_pending(view);
@@ -1289,6 +1330,8 @@ impl LoginFlow {
                     let rotatable = is_rotatable_denial_reason(reason.as_deref());
                     let next = tokens.refresh_token.take();
                     let (true, false, Some(rt)) = (rotatable, retried, next) else {
+                        // A final refusal: a silent retry would only be refused again.
+                        forget_issuer_token(iss);
                         return Outcome::Denied(reason);
                     };
                     retried = true;
@@ -1315,7 +1358,19 @@ impl LoginFlow {
                     };
                 }
                 Ok(_) => return Outcome::Failed("BRAIN.PROTOCOL".into()),
-                Err(e) => return Outcome::Failed(e.stable_code()),
+                Err(e) => {
+                    // The portal refused for good (`400`, `401`, `403`, `404`, `409`): keep
+                    // nothing that would retry silently. Busy or unreachable: keep the token.
+                    let permanent = matches!(e.http_status(), Some(400..=499))
+                        && !matches!(e.http_status(), Some(408 | 429));
+                    if permanent {
+                        forget_issuer_token(iss);
+                    }
+                    if is_email_in_use(&e) {
+                        return Outcome::Denied(Some(EMAIL_IN_USE.into()));
+                    }
+                    return Outcome::Failed(e.stable_code());
+                }
             }
         }
     }

@@ -90,6 +90,8 @@ struct IssuerState {
     issued_refresh: Vec<String>,
     device_codes: Vec<String>,
     presented_refresh: Vec<String>,
+    /// Replaces both verification links (to exercise client-side checks).
+    verification_override: Option<String>,
 }
 
 /// What the mock portal needs to check an access token.
@@ -238,6 +240,11 @@ impl MockIssuer {
                 s.token_failures.push_back(status);
             }
         });
+    }
+
+    /// Answers device authorization with this verification link instead of `/activate`.
+    pub fn set_verification_uri(&self, uri: &str) {
+        self.with(|s| s.verification_override = Some(uri.to_owned()));
     }
 
     /// The refresh grace window (default 120 s).
@@ -398,13 +405,17 @@ fn handle(ctx: &Ctx, method: &str, path: &str, body: &[u8]) -> (u16, Value) {
             );
             st.order.push(code.clone());
             st.device_codes.push(code.clone());
+            let page = st
+                .verification_override
+                .clone()
+                .unwrap_or_else(|| format!("{iss}/activate"));
             (
                 200,
                 json!({
                     "device_code": code,
                     "user_code": user_code,
-                    "verification_uri": format!("{iss}/activate"),
-                    "verification_uri_complete": format!("{iss}/activate?user_code={user_code}"),
+                    "verification_uri": page,
+                    "verification_uri_complete": format!("{page}?user_code={user_code}"),
                     "expires_in": DEVICE_TTL_MS / 1000,
                     "interval": 5,
                 }),
