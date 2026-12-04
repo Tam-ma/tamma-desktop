@@ -1583,27 +1583,31 @@ fn read_installed_pkg_version_inside(allowed_root: &Path, pkg_json: &Path) -> Op
     read_installed_pkg_name_version_inside(&[allowed_root], pkg_json).map(|(_, ver)| ver)
 }
 
-/// Resolves a pnpm `link:` or `file:` relative target declared by `importer_rel` into a canonical
-/// directory strictly inside `canonical_project`. Returns `None` on escaping, absolute, non-dir,
-/// or unresolvable (e.g. bare `workspace:*` without a resolved `link:` path) targets.
+/// Resolves a pnpm `link:` or `file:` relative target into a canonical directory strictly inside
+/// `canonical_project`. Locked `file:` paths in `pnpm-lock.yaml` are always resolved relative to
+/// the lockfile directory (`canonical_project`), while `link:` paths are resolved relative to
+/// `importer_rel`. Returns `None` on escaping, absolute, non-dir, or unresolvable (e.g. bare
+/// `workspace:*`) targets.
 fn resolve_pnpm_local_target(
     canonical_project: &Path,
     importer_rel: &str,
     ver: &str,
 ) -> Option<PathBuf> {
-    let rel_raw = ver
-        .strip_prefix("link:")
-        .or_else(|| ver.strip_prefix("file:"))?;
+    let (is_file, rel_raw) = if let Some(rest) = ver.strip_prefix("file:") {
+        (true, rest)
+    } else {
+        (false, ver.strip_prefix("link:")?)
+    };
     let rel_str = rel_raw.split('(').next().unwrap_or(rel_raw).trim();
     if rel_str.is_empty() || Path::new(rel_str).is_absolute() {
         return None;
     }
-    let importer_dir = if importer_rel == "." {
+    let base_dir = if is_file || importer_rel == "." {
         canonical_project.to_path_buf()
     } else {
         contained_dir(canonical_project, importer_rel)?
     };
-    let resolved = tamma_core::paths::canonicalize(importer_dir.join(rel_str)).ok()?;
+    let resolved = tamma_core::paths::canonicalize(base_dir.join(rel_str)).ok()?;
     if !resolved.starts_with(canonical_project) || !resolved.is_dir() {
         return None;
     }
@@ -1611,8 +1615,9 @@ fn resolve_pnpm_local_target(
 }
 
 /// Computes a deterministic map of `rel_path -> sha256` for every regular file in a local package
-/// directory (excluding nested `node_modules` and `.git`). Fails closed (`None`) on any symlink,
-/// special file, unreadable entry, oversized file, or entry-count overflow.
+/// directory (excluding real `node_modules` directories at every depth and root `.git`). Fails
+/// closed (`None`) on any symlink, special file, unreadable entry, oversized file, or entry-count
+/// overflow.
 fn hash_local_pkg_tree(root: &Path) -> Option<BTreeMap<String, [u8; 32]>> {
     let canon_root = tamma_core::paths::canonicalize(root).ok()?;
     if !canon_root.is_dir() {
@@ -1629,13 +1634,14 @@ fn hash_local_pkg_tree(root: &Path) -> Option<BTreeMap<String, [u8; 32]>> {
             }
             let entry = entry.ok()?;
             let name = entry.file_name().into_string().ok()?;
-            if prefix.is_empty() && (name == "node_modules" || name == ".git") {
-                continue;
-            }
             let path = entry.path();
             let meta = std::fs::symlink_metadata(&path).ok()?;
             if meta.file_type().is_symlink() {
                 return None;
+            }
+            // pnpm's directory fetcher skips `node_modules` directories at every depth (and root `.git`).
+            if meta.is_dir() && (name == "node_modules" || (prefix.is_empty() && name == ".git")) {
+                continue;
             }
             let rel = if prefix.is_empty() {
                 name
@@ -1686,10 +1692,15 @@ fn installed_dir_matches_local_source(installed_dir: &Path, source_dir: &Path) -
     !inst.is_empty() && inst.contains_key("package.json") && inst == src
 }
 
+type PnpmScannedPackages = (
+    BTreeMap<(String, String), HashSet<PathBuf>>,
+    HashSet<(String, PathBuf)>,
+);
+
 /// Strictly scans `node_modules/` (top-level & `@scope/*`), `node_modules/.pnpm/node_modules/`,
 /// `node_modules/.pnpm/<store_entry>/node_modules/`, and any nested `<pkg>/node_modules/`
-/// recursively to collect installed `(package_name, version)` pairs and their canonical package
-/// directories inside `canonical_nm`.
+/// recursively to collect installed `(package_name, version)` pairs (and their canonical package
+/// directories) plus matched `(package_name, target_dir)` local links.
 /// Fails closed (`None`) on I/O errors, entry-count overflow, non-dot regular files in `node_modules`,
 /// non-package directories lacking a readable `package.json` inside `canonical_nm`, local/workspace
 /// entries whose resolved target does not match the exact declared path in `allowed_locals`,
@@ -1697,8 +1708,9 @@ fn installed_dir_matches_local_source(installed_dir: &Path, source_dir: &Path) -
 fn scan_pnpm_installed_packages(
     canonical_nm: &Path,
     allowed_locals: &BTreeMap<String, HashSet<PathBuf>>,
-) -> Option<BTreeMap<(String, String), HashSet<PathBuf>>> {
+) -> Option<PnpmScannedPackages> {
     let mut installed: BTreeMap<(String, String), HashSet<PathBuf>> = BTreeMap::new();
+    let mut matched_locals: HashSet<(String, PathBuf)> = HashSet::new();
     let mut visited = 0usize;
     // Each entry is `(nm_dir_to_scan, scope_root)` where `scope_root` bounds canonical paths
     // discovered under that `node_modules` directory (`canonical_nm` normally, or the resolved
@@ -1824,6 +1836,7 @@ fn scan_pnpm_installed_packages(
                 // `node_modules` directory so extras cannot hide inside a linked package!
                 if let Some(allowed_targets) = allowed_locals.get(&pkg_name) {
                     if allowed_targets.contains(&resolved_pkg) {
+                        matched_locals.insert((pkg_name, resolved_pkg.clone()));
                         if visited_pkg_dirs.insert(resolved_pkg.clone()) {
                             let nested = resolved_pkg.join("node_modules");
                             match std::fs::symlink_metadata(&nested) {
@@ -1888,7 +1901,7 @@ fn scan_pnpm_installed_packages(
             }
         }
     }
-    Some(installed)
+    Some((installed, matched_locals))
 }
 
 fn verify_pnpm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str) -> bool {
@@ -1931,15 +1944,17 @@ fn verify_pnpm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str)
         return false;
     };
 
-    // Collect required non-optional packages AND all allowed packages (including optional ones)
-    // from `packages:` (and pnpm v9 `snapshots:`) in `pnpm-lock.yaml`.
-    // Real pnpm lockfiles list `file:` deps as `pkg@file:packages/pkg`; resolve those against
-    // `canonical_project` and bind their actual `package.json` `(name, version)` + source dir
-    // instead of treating the literal `"file:..."` specifier as a semver string.
-    let mut expected_pkgs: Vec<(String, String)> = Vec::new();
-    let mut allowed_pkgs: HashSet<(String, String)> = HashSet::new();
+    // Collect required non-optional registry packages AND all allowed registry packages separately
+    // from local `file:` sources (tracked individually by canonical source directory), so:
+    //  1. Two required `file:` entries sharing `(name, version)` with distinct source directories
+    //     each independently require a matching installed copy; and
+    //  2. A legitimate registry package sharing `(name, version)` with a local `file:` package is
+    //     not rejected for having different contents than the local `file:` directory.
+    let mut expected_registry_pkgs: Vec<(String, String)> = Vec::new();
+    let mut allowed_registry_pkgs: HashSet<(String, String)> = HashSet::new();
     let mut allowed_locals: BTreeMap<String, HashSet<PathBuf>> = BTreeMap::new();
-    let mut expected_file_sources: BTreeMap<(String, String), HashSet<PathBuf>> = BTreeMap::new();
+    let mut allowed_file_sources: BTreeMap<(String, String), HashSet<PathBuf>> = BTreeMap::new();
+    let mut required_file_sources: Vec<(String, String, PathBuf)> = Vec::new();
     if let Some(lock_pkgs) = lock
         .get("packages")
         .and_then(serde_yaml_ng::Value::as_mapping)
@@ -1973,21 +1988,20 @@ fn verify_pnpm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str)
                     .entry(pkg_name.clone())
                     .or_default()
                     .insert(target_dir.clone());
-                let pair = (pkg_name, src_ver);
-                allowed_pkgs.insert(pair.clone());
-                expected_file_sources
-                    .entry(pair.clone())
+                let pair = (pkg_name.clone(), src_ver.clone());
+                allowed_file_sources
+                    .entry(pair)
                     .or_default()
-                    .insert(target_dir);
+                    .insert(target_dir.clone());
                 if !is_optional {
-                    expected_pkgs.push(pair);
+                    required_file_sources.push((pkg_name, src_ver, target_dir));
                 }
                 continue;
             }
             let pair = (pkg_name, pkg_ver);
-            allowed_pkgs.insert(pair.clone());
+            allowed_registry_pkgs.insert(pair.clone());
             if !is_optional {
-                expected_pkgs.push(pair);
+                expected_registry_pkgs.push(pair);
             }
         }
     }
@@ -2019,14 +2033,12 @@ fn verify_pnpm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str)
                         .entry(pkg_name.clone())
                         .or_default()
                         .insert(target_dir.clone());
-                    let pair = (pkg_name, src_ver);
-                    allowed_pkgs.insert(pair.clone());
-                    expected_file_sources
-                        .entry(pair)
+                    allowed_file_sources
+                        .entry((pkg_name, src_ver))
                         .or_default()
                         .insert(target_dir);
                 } else {
-                    allowed_pkgs.insert((pkg_name, pkg_ver));
+                    allowed_registry_pkgs.insert((pkg_name, pkg_ver));
                 }
             }
         }
@@ -2051,7 +2063,7 @@ fn verify_pnpm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str)
          record_direct: bool,
          direct: &mut Vec<(String, String)>,
          direct_locals: &mut Vec<PnpmDirectLocal>,
-         allowed: &mut HashSet<(String, String)>,
+         allowed_reg: &mut HashSet<(String, String)>,
          locals: &mut BTreeMap<String, HashSet<PathBuf>>,
          file_sources: &mut BTreeMap<(String, String), HashSet<PathBuf>>| {
             for (section, is_optional) in [
@@ -2082,8 +2094,8 @@ fn verify_pnpm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str)
                                     .or_default()
                                     .insert(target_dir.clone());
                                 // For pnpm `file:` installs (hard-linked/copied into `.pnpm/`),
-                                // also allow the matching `(name, version)` declared in the local
-                                // target's `package.json` AND bind its content source dir.
+                                // bind `(name, version)` to its exact declared lockfile-relative
+                                // source directory (never into `allowed_registry_pkgs`).
                                 if is_file {
                                     if let Some((Some(pkg_n), pkg_v)) =
                                         read_installed_pkg_name_version_inside(
@@ -2092,10 +2104,8 @@ fn verify_pnpm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str)
                                         )
                                     {
                                         if pkg_n == name {
-                                            let pair = (name.to_owned(), pkg_v);
-                                            allowed.insert(pair.clone());
                                             file_sources
-                                                .entry(pair)
+                                                .entry((name.to_owned(), pkg_v))
                                                 .or_default()
                                                 .insert(target_dir.clone());
                                         }
@@ -2120,7 +2130,7 @@ fn verify_pnpm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str)
                         }
                         let clean_ver = ver.split('(').next().unwrap_or(ver);
                         if !clean_ver.is_empty() {
-                            allowed.insert((name.to_owned(), clean_ver.to_owned()));
+                            allowed_reg.insert((name.to_owned(), clean_ver.to_owned()));
                             if record_direct && !is_optional {
                                 direct.push((name.to_owned(), clean_ver.to_owned()));
                             }
@@ -2144,9 +2154,9 @@ fn verify_pnpm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str)
                 is_root,
                 &mut direct_deps,
                 &mut root_direct_locals,
-                &mut allowed_pkgs,
+                &mut allowed_registry_pkgs,
                 &mut allowed_locals,
-                &mut expected_file_sources,
+                &mut allowed_file_sources,
             );
         }
     } else {
@@ -2156,9 +2166,9 @@ fn verify_pnpm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str)
             true,
             &mut direct_deps,
             &mut root_direct_locals,
-            &mut allowed_pkgs,
+            &mut allowed_registry_pkgs,
             &mut allowed_locals,
-            &mut expected_file_sources,
+            &mut allowed_file_sources,
         );
     }
     if unresolvable_required_local {
@@ -2167,29 +2177,48 @@ fn verify_pnpm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str)
 
     // Always scan on-disk `node_modules/`, `.pnpm/`, and nested `<pkg>/node_modules/` even when
     // the lockfile declares zero packages, rejecting any unexpected extra package on disk!
-    let Some(installed) = scan_pnpm_installed_packages(&canonical_nm, &allowed_locals) else {
+    let Some((installed, matched_locals)) =
+        scan_pnpm_installed_packages(&canonical_nm, &allowed_locals)
+    else {
         return false;
     };
     for (pkg, inst_dirs) in &installed {
-        if !allowed_pkgs.contains(pkg) {
-            return false;
+        if allowed_registry_pkgs.contains(pkg) {
+            // Legitimate registry `(name, version)` declared in lockfile (even if a local `file:`
+            // package also shares this `(name, version)`).
+            continue;
         }
-        // For any `file:` dependency copied into `node_modules/.pnpm/`, verify every installed
-        // copy matches the exact file set and SHA-256 contents of one of its declared local source
-        // directories (preventing a copy from a different directory with the same name+version).
-        if let Some(expected_sources) = expected_file_sources.get(pkg) {
-            for inst_dir in inst_dirs {
-                let matches_source = expected_sources
-                    .iter()
-                    .any(|src| installed_dir_matches_local_source(inst_dir, src));
-                if !matches_source {
-                    return false;
-                }
+        let Some(expected_sources) = allowed_file_sources.get(pkg) else {
+            return false;
+        };
+        // Only local `file:` sources are declared for this `(name, version)`: every installed copy
+        // MUST match the exact file set and SHA-256 contents of one of its declared source dirs.
+        for inst_dir in inst_dirs {
+            let matches_source = expected_sources
+                .iter()
+                .any(|src| installed_dir_matches_local_source(inst_dir, src));
+            if !matches_source {
+                return false;
             }
         }
     }
-    for (name, ver) in &expected_pkgs {
+    for (name, ver) in &expected_registry_pkgs {
         if !installed.contains_key(&(name.clone(), ver.clone())) {
+            return false;
+        }
+    }
+    // Every required `file:` entry MUST individually have a matching installed copy (or direct
+    // local link) matching its exact canonical source directory — so two required `file:` entries
+    // sharing `(name, version)` cannot be satisfied by a single source's copy.
+    for (name, ver, target_dir) in &required_file_sources {
+        let satisfied_by_link = matched_locals.contains(&(name.clone(), target_dir.clone()));
+        let satisfied_by_copy = installed
+            .get(&(name.clone(), ver.clone()))
+            .is_some_and(|dirs| {
+                dirs.iter()
+                    .any(|inst_dir| installed_dir_matches_local_source(inst_dir, target_dir))
+            });
+        if !satisfied_by_link && !satisfied_by_copy {
             return false;
         }
     }

@@ -2170,6 +2170,225 @@ fn source_install_verification_catches_missing_or_mismatched_npm_and_pnpm_packag
             ..
         }
     ));
+    std::fs::remove_dir_all(file_store.join("node_modules")).unwrap();
+
+    // Nested `node_modules` inside a subdirectory of the `file:` package's SOURCE tree
+    // (`packages/file-lib/src/node_modules/...`) is skipped by pnpm's directory fetcher and
+    // MUST still pass verification when omitted from the installed copy!
+    std::fs::create_dir_all(pnpm_file_repo.join("packages/file-lib/src/node_modules/nested-dev"))
+        .unwrap();
+    std::fs::write(
+        pnpm_file_repo.join("packages/file-lib/src/node_modules/nested-dev/index.js"),
+        "module.exports = 'dev-only';\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pnpm_file_repo.join("packages/file-lib/src/helper.js"),
+        "module.exports = 42;\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(file_store.join("src")).unwrap();
+    std::fs::write(file_store.join("src/helper.js"), "module.exports = 42;\n").unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &pnpm_file_repo,
+            &pnpm_file_wt.worktree_path,
+            Some(&pnpm_file_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::Matched(_)
+    ));
+
+    // Additional pnpm `file:` edge cases:
+    //  a) `snapshots:`-only `file:` entry (not duplicated in `packages:` or root importer),
+    //  b) two required `file:` entries sharing `(name, version)` with distinct source dirs
+    //     + a registry package with the exact same `(name, version)`,
+    //  c) non-root importer `file:` resolved relative to lockfile dir (rejecting importer-relative decoy).
+    let edge_repo = base.join("pnpm-file-edge-cases");
+    init_repo(&edge_repo);
+    std::fs::write(edge_repo.join(".gitignore"), "node_modules/\n").unwrap();
+    for (dir, name, ver, body) in [
+        ("packages/snap-only", "snap-only", "1.0.0", "snap-real"),
+        ("packages/dup-a", "dup-lib", "1.0.0", "from-dup-a"),
+        ("packages/dup-b", "dup-lib", "1.0.0", "from-dup-b"),
+        (
+            "packages/real-sub",
+            "sub-file",
+            "1.0.0",
+            "lockfile-relative-real",
+        ),
+        (
+            "packages/sub/packages/real-sub",
+            "sub-file",
+            "1.0.0",
+            "importer-relative-decoy",
+        ),
+    ] {
+        std::fs::create_dir_all(edge_repo.join(dir)).unwrap();
+        std::fs::write(
+            edge_repo.join(dir).join("package.json"),
+            format!(r#"{{"name":"{name}","version":"{ver}"}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            edge_repo.join(dir).join("index.js"),
+            format!("module.exports = '{body}';\n"),
+        )
+        .unwrap();
+    }
+    std::fs::write(edge_repo.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    std::fs::write(
+        edge_repo.join("pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\nimporters:\n  '.': {}\n  'packages/sub':\n    dependencies:\n      sub-file:\n        specifier: file:../real-sub\n        version: file:packages/real-sub\npackages:\n  dup-lib@file:packages/dup-a:\n    resolution: {directory: packages/dup-a, type: directory}\n  dup-lib@file:packages/dup-b:\n    resolution: {directory: packages/dup-b, type: directory}\n  dup-lib@1.0.0:\n    resolution: {integrity: sha512-reg}\nsnapshots:\n  snap-only@file:packages/snap-only: {}\n",
+    )
+    .unwrap();
+    commit_all(&edge_repo, "init");
+
+    let edge_wt = ws
+        .create(&CreateRequest {
+            repo_path: edge_repo.clone(),
+            workflow_id: "wf-pnpm-file-edge".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    std::fs::create_dir_all(edge_repo.join("node_modules/.pnpm")).unwrap();
+    std::fs::write(
+        edge_repo.join("node_modules/.modules.yaml"),
+        "layoutVersion: 5\nstoreDir: /store\npendingBuilds: []\n",
+    )
+    .unwrap();
+
+    let install_store = |store_key: &str, pkg: &str, ver: &str, body: &str| {
+        let dir = edge_repo
+            .join("node_modules/.pnpm")
+            .join(store_key)
+            .join("node_modules")
+            .join(pkg);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            format!(r#"{{"name":"{pkg}","version":"{ver}"}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("index.js"),
+            format!("module.exports = '{body}';\n"),
+        )
+        .unwrap();
+        dir
+    };
+
+    // Install only `dup-a` (missing required `dup-b` even though both share `(dup-lib, 1.0.0)`) -> rejected!
+    install_store(
+        "dup-lib@file+packages+dup-a",
+        "dup-lib",
+        "1.0.0",
+        "from-dup-a",
+    );
+    install_store("dup-lib@1.0.0", "dup-lib", "1.0.0", "from-registry");
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &edge_repo,
+            &edge_wt.worktree_path,
+            Some(&edge_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
+
+    // Install `dup-b` as well: both required `file:` sources AND registry `dup-lib@1.0.0` coexist -> Matched!
+    install_store(
+        "dup-lib@file+packages+dup-b",
+        "dup-lib",
+        "1.0.0",
+        "from-dup-b",
+    );
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &edge_repo,
+            &edge_wt.worktree_path,
+            Some(&edge_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::Matched(_)
+    ));
+
+    // `snapshots:`-only `file:` entry: tampered copy rejected, exact matching copy accepted!
+    let snap_dir = install_store(
+        "snap-only@file+packages+snap-only",
+        "snap-only",
+        "1.0.0",
+        "tampered",
+    );
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &edge_repo,
+            &edge_wt.worktree_path,
+            Some(&edge_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
+    std::fs::write(snap_dir.join("index.js"), "module.exports = 'snap-real';\n").unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &edge_repo,
+            &edge_wt.worktree_path,
+            Some(&edge_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::Matched(_)
+    ));
+
+    // Non-root importer `file:`: copy matching the importer-relative decoy MUST be rejected,
+    // while copy matching lockfile-relative `packages/real-sub` MUST be accepted!
+    let sub_dir = install_store(
+        "sub-file@file+packages+real-sub",
+        "sub-file",
+        "1.0.0",
+        "importer-relative-decoy",
+    );
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &edge_repo,
+            &edge_wt.worktree_path,
+            Some(&edge_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
+    std::fs::write(
+        sub_dir.join("index.js"),
+        "module.exports = 'lockfile-relative-real';\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &edge_repo,
+            &edge_wt.worktree_path,
+            Some(&edge_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::Matched(_)
+    ));
 }
 
 #[cfg(unix)]
