@@ -661,6 +661,12 @@
       "locked": false
     },
     {
+      "about": "Accept a code diff whose review rounds ran out when only minor or nit issues are open.",
+      "id": "review.settle.diff.accept_minor",
+      "level": 50,
+      "locked": false
+    },
+    {
       "about": "Move one item up or down the backlog.",
       "id": "tracker.issue.rank",
       "level": 50,
@@ -987,6 +993,12 @@
     {
       "about": "The orchestrator chooses between valid options on the user's behalf.",
       "id": "orc.answer.preference",
+      "level": 70,
+      "locked": false
+    },
+    {
+      "about": "Accept a code diff whose review rounds ran out while blocking or major issues are open, none of them security, safety or correctness.",
+      "id": "review.settle.diff.accept_major",
       "level": 70,
       "locked": false
     },
@@ -1419,6 +1431,12 @@
     {
       "about": "An agent messages a Tamma on another computer.",
       "id": "peer.message.remote",
+      "level": 95,
+      "locked": false
+    },
+    {
+      "about": "Accept a code diff whose review rounds ran out while a security, safety or correctness issue (or one of unknown category) is open.",
+      "id": "review.settle.diff.accept_protected",
       "level": 95,
       "locked": false
     },

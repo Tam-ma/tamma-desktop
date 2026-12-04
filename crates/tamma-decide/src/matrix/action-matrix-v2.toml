@@ -2024,6 +2024,18 @@ where    = ["tamma"]
 note     = "Orchestrator judgement."
 
 [[action]]
+id       = "review.settle.diff.accept_minor"
+level    = 50
+about    = "Accept a code diff whose review rounds ran out when only minor or nit issues are open."
+examples = ["the team settles the diff review: accept with minor follow-ups"]
+match    = ["stage(settle.diff.accept-minor)"]
+traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
+note     = "New. Above plan settle accept_minor (45) because an accepted diff advances toward push, PR and merge."
+
+[[action]]
 id       = "tracker.issue.rank"
 level    = 50
 about    = "Move one item up or down the backlog."
@@ -2763,6 +2775,18 @@ app      = "orc"
 verb     = ["write"]
 where    = ["tamma"]
 note     = "Orchestrator judgement."
+
+[[action]]
+id       = "review.settle.diff.accept_major"
+level    = 70
+about    = "Accept a code diff whose review rounds ran out while blocking or major issues are open, none of them security, safety or correctness."
+examples = ["the team settles the diff review: accept with test and documentation follow-ups"]
+match    = ["stage(settle.diff.accept-major)"]
+traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
+note     = "New. Above plan settle accept_major (60), git.push (60) and forge.pr.create (65) because unfixed major findings move toward delivery."
 
 [[action]]
 id       = "tracker.iteration.apply_plan"
@@ -3784,6 +3808,18 @@ verb     = ["write"]
 where    = ["remote"]
 carved_from = ["agent-action:peer.message"]
 note     = "Always-ask in code today. Moved: it is a message that cannot be unsent, like `message.send.outside`."
+
+[[action]]
+id       = "review.settle.diff.accept_protected"
+level    = 95
+about    = "Accept a code diff whose review rounds ran out while a security, safety or correctness issue (or one of unknown category) is open."
+examples = ["the team settles the diff review: accept with a correctness issue open"]
+match    = ["stage(settle.diff.accept-protected)"]
+traits   = { group = "review-and-acceptance", scope = "tamma", undo = "hard", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
+note     = "New. Above plan settle accept_protected (90) and aligned with forge.pr.merge.default (95): ships a known defect toward delivery; asks below 95."
 
 [[action]]
 id       = "shell.run.elevated"
