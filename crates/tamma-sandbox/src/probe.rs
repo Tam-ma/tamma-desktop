@@ -31,59 +31,6 @@ pub const EXIT_CHECK_FAILED: i32 = 121;
 pub const EXIT_USAGE: i32 = 120;
 /// Exit code when the command could not be started after the checks passed.
 pub const EXIT_EXEC_FAILED: i32 = 127;
-/// The prefix the verifier puts on loader variables (`LD_PRELOAD` and the like) so they
-/// can't load code into the sandbox tool or the probe before confinement. The probe gives
-/// them their names back right before it becomes the command.
-pub const DEFERRED_ENV_PREFIX: &str = "TAMMA_SANDBOX_DEFERRED_";
-
-/// glibc variables that load or parse code or data at start-up, beyond `LD_*` (the list
-/// glibc drops for set-uid programs).
-const LOADER_ENV: &[&str] = &[
-    "GCONV_PATH",
-    "GETCONF_DIR",
-    "GLIBC_TUNABLES",
-    "HOSTALIASES",
-    "LOCALDOMAIN",
-    "LOCPATH",
-    "MALLOC_TRACE",
-    "NIS_PATH",
-    "NLSPATH",
-    "RESOLV_HOST_CONF",
-    "RES_OPTIONS",
-    "TZDIR",
-];
-
-/// Whether `name` is a variable the dynamic loader or libc acts on at start-up.
-pub fn is_loader_env(name: &OsStr) -> bool {
-    let b = name.as_encoded_bytes();
-    b.starts_with(b"LD_") || LOADER_ENV.iter().any(|n| n.as_bytes() == b)
-}
-
-/// The command's environment changes: every deferred variable is removed, and the loader
-/// variables among them get their names back. Nothing else can travel this way, so the
-/// prefix can't be used to override the policy's environment.
-fn restore_deferred_env(cmd: &mut std::process::Command) {
-    for (key, value) in std::env::vars_os() {
-        if let Some((key, name)) = deferred_name(&key) {
-            cmd.env_remove(key);
-            if let Some(name) = name {
-                cmd.env(name, value);
-            }
-        }
-    }
-}
-
-/// For a deferred variable's key: the key, and the loader variable it stands for (`None`
-/// when the rest is empty, not UTF-8 or not a loader variable).
-fn deferred_name(key: &OsStr) -> Option<(&OsStr, Option<&str>)> {
-    let rest = key
-        .as_encoded_bytes()
-        .strip_prefix(DEFERRED_ENV_PREFIX.as_bytes())?;
-    let name = std::str::from_utf8(rest)
-        .ok()
-        .filter(|n| !n.is_empty() && is_loader_env(OsStr::new(n)));
-    Some((key, name))
-}
 
 /// One limit the probe checks from inside. Closed codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -226,7 +173,7 @@ pub(crate) fn parse_args(args: &[OsString]) -> Option<ProbeArgs> {
         nonce,
         canary: canary.filter(|p| p.is_absolute())?,
         write_canary: write_canary.filter(|p| p.is_absolute())?,
-        sentinel_port: port?,
+        sentinel_port: port.filter(|p| *p != 0)?,
         backend_args,
         mode,
     })
@@ -360,9 +307,7 @@ fn can_connect(port: u16) -> bool {
 fn start(program: &OsStr, args: &[OsString]) -> i32 {
     use std::os::unix::process::CommandExt;
     // `exec` only returns on failure. Environment and working folder are inherited.
-    let mut cmd = std::process::Command::new(program);
-    restore_deferred_env(cmd.args(args));
-    let _err = cmd.exec();
+    let _err = std::process::Command::new(program).args(args).exec();
     EXIT_EXEC_FAILED
 }
 
@@ -370,9 +315,7 @@ fn start(program: &OsStr, args: &[OsString]) -> i32 {
 fn start(program: &OsStr, args: &[OsString]) -> i32 {
     // No `exec`: run the command as a child (it inherits the confinement) and pass its exit
     // code on.
-    let mut cmd = std::process::Command::new(program);
-    restore_deferred_env(cmd.args(args));
-    match cmd.status() {
+    match std::process::Command::new(program).args(args).status() {
         Ok(s) => s.code().unwrap_or(EXIT_EXEC_FAILED),
         Err(_) => EXIT_EXEC_FAILED,
     }
@@ -384,42 +327,6 @@ mod tests {
 
     fn test_nonce() -> String {
         crate::sandbox::nonce().unwrap()
-    }
-
-    #[test]
-    fn only_loader_variables_come_back_from_the_prefix() {
-        fn back(k: &str) -> Option<Option<&str>> {
-            deferred_name(OsStr::new(k)).map(|(_, n)| n)
-        }
-        assert_eq!(
-            back("TAMMA_SANDBOX_DEFERRED_LD_PRELOAD"),
-            Some(Some("LD_PRELOAD"))
-        );
-        for smuggled in [
-            "TAMMA_SANDBOX_DEFERRED_",
-            "TAMMA_SANDBOX_DEFERRED_TMPDIR",
-            "TAMMA_SANDBOX_DEFERRED_GIT_CONFIG_GLOBAL",
-            "TAMMA_SANDBOX_DEFERRED_NO_PROXY",
-        ] {
-            assert_eq!(back(smuggled), Some(None), "{smuggled}");
-        }
-        assert_eq!(back("LD_PRELOAD"), None);
-    }
-
-    #[test]
-    fn loader_variables_are_recognised() {
-        for name in [
-            "LD_PRELOAD",
-            "LD_AUDIT",
-            "LD_LIBRARY_PATH",
-            "GCONV_PATH",
-            "GLIBC_TUNABLES",
-        ] {
-            assert!(is_loader_env(OsStr::new(name)), "{name}");
-        }
-        for name in ["PATH", "HOME", "OLD_PRELOAD", "LD", "GCONV_PATHS"] {
-            assert!(!is_loader_env(OsStr::new(name)), "{name}");
-        }
     }
 
     /// An absolute fixture path on any OS.

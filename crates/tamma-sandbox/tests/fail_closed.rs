@@ -263,3 +263,115 @@ fn the_deny_list_covers_secrets_other_apps_and_the_state_root() {
     }
     assert!(!denied(&home.join(".nvm/versions/node/bin/node")));
 }
+
+#[test]
+fn run_roots_holding_a_denied_path_are_refused() {
+    let d = dirs();
+    let build = |run: &Path| {
+        Policy::builder(Purpose::AgentCommand, paths(&d, run, &d.scratch))
+            .build()
+            .err()
+    };
+    // Each holds a denied path; the run would beat the deny rule.
+    for (folder, inner) in [
+        ("Library", "Keychains"),
+        (".cargo", "credentials.toml"),
+        (".local", "share/keyrings"),
+    ] {
+        let root = d.home.join(folder);
+        std::fs::create_dir_all(root.join(inner)).unwrap();
+        assert_eq!(build(&root), Some(PolicyError::RootInDenied), "{folder}");
+    }
+}
+
+#[test]
+fn ports_and_folders_are_checked() {
+    let d = dirs();
+    let b = || Policy::builder(Purpose::AgentCommand, paths(&d, &d.run, &d.scratch));
+    assert_eq!(
+        b().loopback_ports(vec![3000, 0]).build().err(),
+        Some(PolicyError::BadPort)
+    );
+    assert_eq!(
+        b().proxy(0, vec![]).build().err(),
+        Some(PolicyError::BadPort)
+    );
+    let file = d.run.join("file");
+    std::fs::write(&file, "x").unwrap();
+    assert_eq!(
+        Policy::builder(Purpose::AgentCommand, paths(&d, &file, &d.scratch))
+            .build()
+            .err(),
+        Some(PolicyError::NotADirectory)
+    );
+}
+
+#[test]
+fn deny_write_beats_write_files_and_env_folders_are_never_writable() {
+    let d = dirs();
+    // A run folder outside the state root, with its own `.git`.
+    let run = d.home.join("work").join("run");
+    let git = run.join(".git");
+    std::fs::create_dir_all(&git).unwrap();
+    std::fs::write(git.join("COMMIT_EDITMSG"), "x").unwrap();
+    let p = Policy::builder(Purpose::GitHook, paths(&d, &run, &d.scratch))
+        .write_file(git.join("COMMIT_EDITMSG"))
+        .build()
+        .unwrap();
+    let run = std::fs::canonicalize(&run).unwrap();
+    assert!(p
+        .write_files()
+        .contains(&run.join(".git").join("COMMIT_EDITMSG")));
+    assert!(!p.may_write(&run.join(".git").join("COMMIT_EDITMSG")));
+    assert!(p.may_write(&run.join("src")));
+    // A writable file under a `.env*` folder (any letter case on macOS) is refused.
+    let env_dir = d.home.join("proj").join(".env.d");
+    std::fs::create_dir_all(&env_dir).unwrap();
+    std::fs::write(env_dir.join("msg"), "x").unwrap();
+    assert_eq!(
+        Policy::builder(Purpose::GitHook, paths(&d, &d.run, &d.scratch))
+            .write_file(env_dir.join("msg"))
+            .build()
+            .err(),
+        Some(PolicyError::WriteFileRejected)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_toolchain_folder_that_leads_to_home_is_left_out() {
+    let d = dirs();
+    std::os::unix::fs::symlink(&d.home, d.home.join(".nvm")).unwrap();
+    let p = Policy::builder(Purpose::AgentCommand, paths(&d, &d.run, &d.scratch))
+        .build()
+        .unwrap();
+    let home = std::fs::canonicalize(&d.home).unwrap();
+    assert!(p.read_roots().iter().all(|r| !home.starts_with(r)));
+}
+
+#[test]
+fn short_names_are_not_mistaken_for_denied_prefixes() {
+    let d = dirs();
+    // `~/.c` is a prefix of `~/.claude`'s text but holds nothing denied.
+    let root = d.home.join(".c");
+    std::fs::create_dir_all(&root).unwrap();
+    assert!(
+        Policy::builder(Purpose::AgentCommand, paths(&d, &root, &d.scratch))
+            .build()
+            .is_ok()
+    );
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[test]
+fn denied_prefixes_ignore_letter_case() {
+    let d = dirs();
+    let root = d.home.join(".Claude-work").join("x");
+    std::fs::create_dir_all(&root).unwrap();
+    assert_eq!(
+        Policy::builder(Purpose::AgentCommand, paths(&d, &root, &d.scratch))
+            .build()
+            .err(),
+        Some(PolicyError::RootInDenied)
+    );
+}

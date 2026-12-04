@@ -149,17 +149,10 @@ Two more steps protect the command from what the host hands it:
   close-on-exec. A descriptor the host leaked, such as an open folder outside the mounts,
   can't reach the command.
 - **Loader variables.** `LD_*` and the variables glibc ignores for set-uid programs
-  (`GCONV_PATH`, `GLIBC_TUNABLES`, `LOCPATH` and the like) would load code into bwrap or the
-  probe before anything is confined. The verifier renames them to
-  `TAMMA_SANDBOX_DEFERRED_<name>`. The probe gives them their names back just before it
-  becomes the command.
-  - The verifier drops any `TAMMA_SANDBOX_DEFERRED_*` variable the caller set.
-  - The probe removes every prefixed variable and restores only loader variables. So the
-    prefix can't carry anything else past the policy's environment, such as `TMPDIR` or
-    `GIT_CONFIG_GLOBAL`. After that come #363's own checks, under the same limits. The probe must fail to
-read the canary in `<state>/sandbox/`, fail to write next to it, and fail to reach the
-verifier's loopback sentinel port. Only then does it write `ok <nonce>` and `exec` the
-command, which inherits everything.
+  (`GCONV_PATH`, `GLIBC_TUNABLES`, `LOCPATH`, `TZDIR` and the like) would load code into
+  bwrap or the probe before anything is confined. #363's verifier refuses a spawn that sets
+  any of them (`sandbox.env_rejected`), before anything starts. The policy's own variables
+  are set last, so the caller can't override them.
 
 ## What Linux can't do here
 
@@ -217,8 +210,8 @@ builds. The tests cover:
   `.git` link is refused, and nothing is made at its target.
 - **Links in a read root:** `.env*` links to a credential, to a secret outside the mounts,
   and dangling ones neither leak nor break the spawn.
-- **What the host hands over:** an inherited descriptor is closed; loader variables reach
-  the command but not bwrap or the probe.
+- **What the host hands over:** an inherited descriptor is closed; loader variables are
+  refused before bwrap starts; the caller can't override the policy's environment.
 - **Reduced level:** no `/dev/tty` or `/dev/ptmx`, and no datagram socket pairs.
 - **Network:** bash `/dev/tcp`, Python, and DNS.
 - **ptrace:** attaching to a host process, and `PTRACE_TRACEME`.

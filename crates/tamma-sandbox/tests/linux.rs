@@ -533,37 +533,37 @@ fn env_links_in_a_read_root_neither_leak_nor_break_the_spawn() {
 }
 
 #[test]
-fn loader_variables_reach_only_the_command() {
-    // `LD_SHOW_AUXV` makes every dynamically linked program print to stdout as it loads.
-    // Had bwrap or the probe loaded with it, that would come before the report line and the
-    // spawn would fail; the command still gets it, under its own name only.
+fn loader_variables_are_refused_before_bwrap_starts() {
+    // They would load code into bwrap or the probe before anything is confined.
     let fx = Fx::new();
     let Some(sb) = full_sandbox(&fx) else { return };
-    let mut cmd = sb
-        .command(
-            &fx.policy(),
-            Path::new("/bin/sh"),
-            ["-c", "env; echo \"[$LD_SHOW_AUXV]\""],
-        )
-        .unwrap();
-    cmd.current_dir(&fx.run)
-        .env("LD_SHOW_AUXV", "1")
-        .stderr(Stdio::piped());
-    let out = cmd.spawn().expect("spawn").wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let text = stdout(&out);
-    assert!(text.contains("AT_"), "the command didn't get it: {text}");
-    assert!(text.contains("\nLD_SHOW_AUXV=1\n"), "{text}");
-    assert!(text.ends_with("[1]\n"), "{text}");
-    assert!(!text.contains("TAMMA_SANDBOX_DEFERRED_"), "{text}");
+    let marker = fx.run.join("ran");
+    for key in [
+        "LD_PRELOAD",
+        "LD_AUDIT",
+        "LD_LIBRARY_PATH",
+        "GCONV_PATH",
+        "GLIBC_TUNABLES",
+        "GETCONF_DIR",
+        "NIS_PATH",
+        "RESOLV_HOST_CONF",
+        "TZDIR",
+    ] {
+        let mut cmd = sb
+            .command(
+                &fx.policy(),
+                Path::new("/bin/sh"),
+                ["-c", &format!("echo x > {}", marker.display())],
+            )
+            .unwrap();
+        cmd.current_dir(&fx.run).env(key, "/x");
+        assert_eq!(cmd.spawn().err(), Some(Unavailable::EnvRejected), "{key}");
+    }
+    assert!(!marker.exists(), "the command must not have run");
 }
 
 #[test]
-fn the_deferred_prefix_cannot_override_the_policy_environment() {
+fn the_caller_cannot_override_the_policy_environment() {
     let fx = Fx::new();
     let Some(sb) = full_sandbox(&fx) else { return };
     let policy = fx.policy();
@@ -583,9 +583,8 @@ fn the_deferred_prefix_cannot_override_the_policy_environment() {
         )
         .unwrap();
     cmd.current_dir(&fx.run)
-        .env("TAMMA_SANDBOX_DEFERRED_TMPDIR", "/smuggled")
-        .env("TAMMA_SANDBOX_DEFERRED_GIT_CONFIG_GLOBAL", "/smuggled")
-        .env("TAMMA_SANDBOX_DEFERRED_", "/smuggled")
+        .env("TMPDIR", "/smuggled")
+        .env("GIT_CONFIG_GLOBAL", "/smuggled")
         .stderr(Stdio::piped());
     let out = cmd.spawn().expect("spawn").wait_with_output().unwrap();
     assert!(
@@ -594,13 +593,11 @@ fn the_deferred_prefix_cannot_override_the_policy_environment() {
         String::from_utf8_lossy(&out.stderr)
     );
     let text = stdout(&out);
-    let first = text.lines().next().unwrap();
     assert_eq!(
-        first,
+        text.lines().next().unwrap(),
         format!("{}|{}", want("TMPDIR"), want("GIT_CONFIG_GLOBAL"))
     );
     assert!(!text.contains("smuggled"), "{text}");
-    assert!(!text.contains("TAMMA_SANDBOX_DEFERRED_"), "{text}");
 }
 
 #[test]
