@@ -129,15 +129,26 @@ impl Harness {
 
     /// Opens the runtime as it is before the person has finished the automation tutorial.
     pub fn open_before_tutorial(&self) -> Workflows {
+        let wf = self.open_without_confirmed_test_commands();
+        // Store-less tests stand in for a person who already confirmed the test command
+        // they pass; the real daemon never confirms one this way.
+        wf.confirm_caller_test_commands_for_tests();
+        wf
+    }
+
+    /// Opens the runtime as the daemon would without a test-command card store, before the
+    /// tutorial: a test command passed by the caller is never treated as confirmed.
+    pub fn open_without_confirmed_test_commands(&self) -> Workflows {
         let events = self.events.clone();
-        Workflows::open(
+        let wf = Workflows::open(
             self.config(),
             Arc::new(move |e: &WorkflowEvent| {
                 events.lock().unwrap().push(e.clone());
                 Ok(())
             }),
         )
-        .unwrap()
+        .unwrap();
+        wf
     }
 
     pub fn event_types(&self) -> Vec<String> {
@@ -168,6 +179,7 @@ pub fn open_after_tutorial(
 ) -> tamma_workflows::Result<Workflows> {
     let dir = cfg.dir.clone();
     let wf = Workflows::open(cfg, sink)?;
+    wf.confirm_caller_test_commands_for_tests();
     seed_finished_tutorial_at(&dir);
     Ok(wf)
 }

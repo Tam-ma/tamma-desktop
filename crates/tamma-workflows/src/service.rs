@@ -288,6 +288,9 @@ pub struct Workflows {
     /// stop was asked. A child row that is not here after a restart is an orphan (its parent
     /// on Tamma AI was interrupted) and `devruns.resume` ends it.
     pub(crate) live_children: Mutex<HashMap<String, bool>>,
+    /// Test harnesses only (`test-fixtures`): a caller's test command counts as the person's
+    /// own on an engine with no test command card. Never set in the daemon or Desktop.
+    caller_test_command_confirmed: std::sync::atomic::AtomicBool,
     pub(crate) project_folder: Mutex<Option<ProjectFolder>>,
     /// The folder of a project that is still registered (no fallback to past runs).
     pub(crate) registered_project: Mutex<Option<ProjectFolder>>,
@@ -350,6 +353,7 @@ impl Workflows {
             dev_briefs: Mutex::new(HashMap::new()),
             live_evidence: Mutex::new(Vec::new()),
             live_children: Mutex::new(HashMap::new()),
+            caller_test_command_confirmed: std::sync::atomic::AtomicBool::new(false),
             project_config: Mutex::new(None),
             test_command_store: Mutex::new(None),
             role_prompts: Mutex::new(None),
@@ -502,6 +506,23 @@ impl Workflows {
     /// Installs the background driver used by non-waiting starts, responses and schedules.
     pub fn set_kicker(&self, kicker: Kicker) {
         *lock(&self.kicker) = Some(kicker);
+    }
+
+    /// Test harnesses only: on this engine (which has no test command card to ask the person
+    /// on), a test command passed to `workflow.start` counts as the person's confirmed one.
+    #[cfg(feature = "test-fixtures")]
+    pub fn confirm_caller_test_commands_for_tests(&self) {
+        self.caller_test_command_confirmed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether a test command passed to `workflow.start` is confirmed by being passed: only on
+    /// a test harness that said so, and never where a test command card can ask the person.
+    pub(crate) fn caller_test_command_confirmed(&self) -> bool {
+        !self.has_test_command_store()
+            && self
+                .caller_test_command_confirmed
+                .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub(crate) fn has_kicker(&self) -> bool {
