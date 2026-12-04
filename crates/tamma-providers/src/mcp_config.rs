@@ -86,15 +86,28 @@ pub fn validate_servers(specs: &[McpServerSpec]) -> Result<(), ProviderError> {
 
 /// The `{"mcpServers": {...}}` document understood by Claude Code and the Agent SDK.
 pub fn mcp_servers_json(specs: &[McpServerSpec]) -> Value {
+    mcp_servers_json_with_internal_tamma_env(specs, &[])
+}
+
+fn mcp_servers_json_with_internal_tamma_env(
+    specs: &[McpServerSpec],
+    internal_tamma_env: &[(&str, &str)],
+) -> Value {
     let mut servers = Map::new();
     for s in specs {
+        let mut env = s.env.clone();
+        if s.name == "tamma" {
+            for (k, v) in internal_tamma_env {
+                env.insert((*k).to_owned(), (*v).to_owned());
+            }
+        }
         servers.insert(
             s.name.clone(),
             json!({
                 "type": "stdio",
                 "command": s.command,
                 "args": s.args,
-                "env": s.env,
+                "env": env,
             }),
         );
     }
@@ -131,6 +144,17 @@ pub struct McpConfigFile {
 impl McpConfigFile {
     /// Writes `specs` to a fresh owner-only file under `<private_root>/run/`.
     pub fn write(private_root: &Path, specs: &[McpServerSpec]) -> Result<Self, ProviderError> {
+        Self::write_with_internal_tamma_env(private_root, specs, &[])
+    }
+
+    /// Writes `specs` after validating all caller-supplied entries, then injects internal
+    /// daemon-only environment variables (such as the per-turn sandbox MCP bypass secret) strictly
+    /// into Tamma's own `"tamma"` server entry inside the owner-only config file.
+    pub(crate) fn write_with_internal_tamma_env(
+        private_root: &Path,
+        specs: &[McpServerSpec],
+        internal_tamma_env: &[(&str, &str)],
+    ) -> Result<Self, ProviderError> {
         validate_servers(specs)?;
         let dir = private_root.join("run");
         let io = |e: std::io::Error| {
@@ -141,8 +165,10 @@ impl McpConfigFile {
         };
         std::fs::create_dir_all(&dir).map_err(io)?;
         let path = dir.join(format!("mcp-{}.json", uuid::Uuid::new_v4().simple()));
-        let body = serde_json::to_vec_pretty(&json!({ "mcpServers": mcp_servers_json(specs) }))
-            .map_err(|e| ProviderError::new(ErrorKind::Unknown, e.to_string()))?;
+        let body = serde_json::to_vec_pretty(&json!({
+            "mcpServers": mcp_servers_json_with_internal_tamma_env(specs, internal_tamma_env)
+        }))
+        .map_err(|e| ProviderError::new(ErrorKind::Unknown, e.to_string()))?;
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -230,6 +256,7 @@ mod tests {
             "TAMMA_USER_SESSION_SECRET",
             "TAMMA_CONSENT_EXECUTABLE",
             "TAMMA_OTHER_SECRET",
+            crate::sandbox::MCP_BYPASS_TOKEN_ENV,
             "HOME",
         ] {
             assert!(tamma(k).is_err(), "{k}");
@@ -240,5 +267,31 @@ mod tests {
         let merged = merge_servers(&[a], &[b]);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].command, "b");
+    }
+
+    #[test]
+    fn internal_tamma_env_injects_only_into_tamma_server_after_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let specs = vec![
+            McpServerSpec::new("tamma", "/bin/tamma")
+                .arg("--no-bootstrap")
+                .arg("mcp")
+                .env(tamma_core::AGENT_SESSION_ENV, "1"),
+            McpServerSpec::new("other", "/bin/other"),
+        ];
+        let file = McpConfigFile::write_with_internal_tamma_env(
+            dir.path(),
+            &specs,
+            &[(crate::sandbox::MCP_BYPASS_TOKEN_ENV, "secret-bypass")],
+        )
+        .unwrap();
+        let doc: Value = serde_json::from_slice(&std::fs::read(file.path()).unwrap()).unwrap();
+        assert_eq!(
+            doc["mcpServers"]["tamma"]["env"][crate::sandbox::MCP_BYPASS_TOKEN_ENV],
+            "secret-bypass"
+        );
+        assert!(doc["mcpServers"]["other"]["env"]
+            .get(crate::sandbox::MCP_BYPASS_TOKEN_ENV)
+            .is_none());
     }
 }

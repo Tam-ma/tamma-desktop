@@ -359,11 +359,14 @@ impl Plan {
         let s = Path::new;
         // `--new-session`: no controlling terminal, so the host's terminal can't be read
         // or typed into through /dev/tty.
+        // `--die-with-parent`: kills PID 1 inside `--unshare-all`'s PID namespace (and therefore
+        // every descendant in the sandbox) if the launcher or `bwrap` itself is terminated.
         add(&[
             s("--unshare-all"),
             s("--cap-drop"),
             s("ALL"),
             s("--new-session"),
+            s("--die-with-parent"),
         ]);
         for root in &self.roots {
             if VIRTUAL_ROOTS.iter().any(|v| root.starts_with(v)) {

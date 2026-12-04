@@ -134,6 +134,8 @@ pub struct ServerState {
     pub github: Option<Arc<tamma_brain_client::GithubApp>>,
     /// Live streaming provider turns (`provider.turn.*`, Wave 13D).
     pub turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
+    /// Startup-verified OS command sandbox (`#316`); `None` on unsupported OSes or failed self-test.
+    pub sandbox: Option<Arc<tamma_providers::sandbox::CommandSandbox>>,
     instance_id: uuid::Uuid,
     next_subscription: AtomicU64,
     next_connection: AtomicU64,
@@ -191,6 +193,7 @@ impl ServerState {
             brain: None,
             github: None,
             turns,
+            sandbox: None,
             health: Arc::new(crate::telemetry::HealthEngine::new(
                 crate::telemetry::HealthConfig::default(),
             )),
@@ -1019,6 +1022,8 @@ async fn dispatch(
                 // Whether the app that launched it is still running (`null`: not watched).
                 "parent_alive": crate::parent_watch::parent_alive(),
                 "state_root": state.state_root.path(),
+                "sandbox_verified": state.sandbox.is_some(),
+                "sandbox_backend": state.sandbox.as_ref().map(|s| s.kind().code()),
                 "store": diag,
             }))
         }
