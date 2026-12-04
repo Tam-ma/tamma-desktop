@@ -2627,6 +2627,53 @@ impl ApprovalReview {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_diag_evidence_read() {
+        let dir = tempfile::tempdir().unwrap().keep();
+        let state = tamma_core::paths::canonicalize(&dir).unwrap();
+        tamma_decide::env_floor::set_state_root(&state);
+        let wt = state.join("worktrees").join("w");
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+        let ev = state.join("workflows").join("runs").join("r-a").join("evidence");
+        std::fs::create_dir_all(ev.join("checks")).unwrap();
+        let file = ev.join("checks").join("t.txt");
+        std::fs::write(&file, "x").unwrap();
+        let p = ReadPolicy {
+            dial: 75,
+            read_roots: vec![ev.clone()],
+            ..Default::default()
+        };
+        let f = file.to_string_lossy().replace('\\', "/");
+        for cmd in [format!("cat {f}"), format!("cat '{}'", file.display())] {
+            let req = ApprovalRequest {
+                request_id: "id".into(),
+                tool_name: "Bash".into(),
+                input: json!({"command": cmd}),
+                tool_use_id: None,
+                suggestions: None,
+            };
+            let root = tamma_core::paths::canonicalize(&wt).unwrap();
+            let roots = p.readable_roots(&root);
+            let (cls, out) = p.shell_decision(&root, &root, &cmd, true);
+            let legacy = p.legacy_reads(&root, &root, &cmd, true, &roots, &[]);
+            let parts: Vec<_> = cls
+                .part_decisions
+                .iter()
+                .map(|d| (d.action_id.clone(), d.level, d.reason.clone(), d.raised_by.clone()))
+                .collect();
+            eprintln!(
+                "DIAG cmd={cmd}\n allows={} refused={} in_scope={}\n roots={roots:?}\n out={out} legacy={legacy}\n cls={} {} {}\n parts={parts:?}\n readable={}",
+                p.allows(Some(&wt), &req),
+                p.refused(Some(&wt), &req),
+                p.in_scope(Some(&wt), &req),
+                cls.action_id,
+                cls.level,
+                cls.parts,
+                readable(&root, &roots, &root, &f),
+            );
+        }
+    }
     use serde_json::json;
     #[test]
     fn research_commands() {
