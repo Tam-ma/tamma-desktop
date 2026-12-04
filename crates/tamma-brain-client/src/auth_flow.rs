@@ -4,6 +4,10 @@
 //! * [`DeviceAuthClient`] speaks the portal's four endpoints (`/api/v1/device/start`,
 //!   `/api/v1/device/poll`, `/api/v1/token/refresh`, `/api/v1/token/revoke`) over the shared
 //!   pooled rustls client: no redirects, bounded responses, `cache-control: no-store`.
+//! * When the portal names an OpenID Connect sign-in service (`/api/v1/sign-in/config`), the
+//!   device code flow runs at that service instead ([`crate::oidc`]), and its access token is
+//!   traded once for a seat (`/api/v1/device/oidc/exchange`). The service's refresh token is
+//!   kept only in the OS keychain.
 //! * The `device_code`, seat value and refresh value live only in `Zeroizing` buffers inside
 //!   this process and in the `0600` session file. Nothing here returns them: the sign-in view
 //!   ([`LoginView`]) carries the user code and verification link only.
@@ -34,6 +38,7 @@ use crate::device::{
     SeatSession, SessionStore, MAX_BEARER_CHARS,
 };
 use crate::error::{BrainClientError, BrainResult};
+use crate::oidc::{IssuerClient, IssuerEndpoints, IssuerPoll, IssuerVault, RefreshFailure};
 use crate::protocol::SeatTier;
 use crate::store::BrainStore;
 
@@ -136,6 +141,10 @@ pub mod auth_paths {
     pub const DEVICE_POLL: &str = "/api/v1/device/poll";
     pub const TOKEN_REFRESH: &str = "/api/v1/token/refresh";
     pub const TOKEN_REVOKE: &str = "/api/v1/token/revoke";
+    /// Whether an OpenID Connect sign-in service is on, and which (see [`crate::oidc`]).
+    pub const SIGN_IN_CONFIG: &str = "/api/v1/sign-in/config";
+    /// Trades the sign-in service's access token for a seat.
+    pub const OIDC_EXCHANGE: &str = "/api/v1/device/oidc/exchange";
 }
 
 /// Largest response body accepted from the identity portal.
@@ -207,7 +216,16 @@ struct PollRequest<'a> {
     key_thumbprint: &'a str,
 }
 
-/// `POST /api/v1/device/poll` response.
+#[derive(Serialize)]
+struct ExchangeRequest<'a> {
+    access_token: &'a str,
+    device_id: &'a str,
+    key_thumbprint: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<&'a str>,
+}
+
+/// `POST /api/v1/device/poll` (and `/api/v1/device/oidc/exchange`) response.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum PollResponse {
@@ -437,6 +455,47 @@ impl DeviceAuthClient {
         };
         let r: RevokeResponse = self.post(auth_paths::TOKEN_REVOKE, &req).await?;
         Ok(r.revoked)
+    }
+
+    /// `GET /api/v1/sign-in/config`. A portal without the route (`404`) has no sign-in service.
+    pub async fn sign_in_config(&self) -> BrainResult<crate::oidc::SignInConfig> {
+        let path = auth_paths::SIGN_IN_CONFIG;
+        let resp = self
+            .http
+            .get(format!("{}{}", self.base_url, path))
+            .header(CACHE_CONTROL, HeaderValue::from_static("no-store"))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|e| BrainClientError::Transport(transport_reason(&e)))?;
+        let status = resp.status();
+        let bytes = read_bounded(resp, MAX_AUTH_RESPONSE_BYTES).await?;
+        if status.as_u16() == 404 {
+            return Ok(crate::oidc::SignInConfig::default());
+        }
+        if !status.is_success() {
+            return Err(api_error(status.as_u16(), &bytes));
+        }
+        serde_json::from_slice(&bytes)
+            .map_err(|_| BrainClientError::Protocol(format!("{path}: unexpected response")))
+    }
+
+    /// `POST /api/v1/device/oidc/exchange`: the sign-in service's access token for a seat
+    /// bound to this device. The portal uses each access token once.
+    pub async fn exchange(
+        &self,
+        access_token: &str,
+        device: &DeviceIdentity,
+        label: Option<&str>,
+    ) -> BrainResult<PollResponse> {
+        let thumb = device.thumbprint();
+        let req = ExchangeRequest {
+            access_token,
+            device_id: device.device_id(),
+            key_thumbprint: &thumb,
+            label,
+        };
+        self.post_single_use(auth_paths::OIDC_EXCHANGE, &req).await
     }
 
     async fn post<Req: Serialize, Resp: DeserializeOwned>(
@@ -905,6 +964,27 @@ pub(crate) struct LoginFlow {
     pub cancel_runs: Arc<dyn Fn() + Send + Sync>,
     /// Woken when the sign-in stores a new session (the background refresher re-plans).
     pub seat_changed: Arc<tokio::sync::Notify>,
+    /// Set when the sign-in happens at an OpenID Connect sign-in service ([`Self::run_issuer`]).
+    pub issuer: Option<IssuerLogin>,
+}
+
+/// A sign-in at the OpenID Connect sign-in service the portal named.
+pub(crate) struct IssuerLogin {
+    pub client: IssuerClient,
+    pub vault: Arc<dyn IssuerVault>,
+}
+
+/// Where an issuer sign-in begins.
+pub(crate) enum IssuerStart {
+    /// Use the refresh token in the vault; on refusal, fall back to the device code flow.
+    Silent,
+    /// A device code flow already started by `login_start`.
+    Device {
+        endpoints: IssuerEndpoints,
+        device_code: Zeroizing<String>,
+        interval: u64,
+        deadline_ms: u64,
+    },
 }
 
 impl std::fmt::Debug for LoginFlow {
@@ -1057,6 +1137,184 @@ impl LoginFlow {
                         return Outcome::Failed(e.stable_code());
                     }
                 }
+                Err(e) => return Outcome::Failed(e.stable_code()),
+            }
+        }
+    }
+
+    /// Signs in at the OpenID Connect sign-in service, then trades its access token for a
+    /// seat at the portal.
+    pub(crate) async fn run_issuer(self, start: IssuerStart) {
+        let outcome = self.issuer_flow(start).await;
+        self.finish(outcome);
+    }
+
+    async fn issuer_flow(&self, start: IssuerStart) -> Outcome {
+        let Some(iss) = self.issuer.as_ref() else {
+            return Outcome::Failed("BRAIN.PROTOCOL".into());
+        };
+        let (endpoints, mut device_code, mut interval, deadline_ms) = match start {
+            IssuerStart::Device {
+                endpoints,
+                device_code,
+                interval,
+                deadline_ms,
+            } => (endpoints, device_code, interval, deadline_ms),
+            IssuerStart::Silent => {
+                let endpoints = tokio::select! {
+                    _ = self.cancel.cancelled() => return Outcome::Cancelled,
+                    r = iss.client.discover() => match r {
+                        Ok(ep) => ep,
+                        Err(e) => return Outcome::Failed(e.stable_code()),
+                    },
+                };
+                if let Some(outcome) = self.issuer_silent(iss, &endpoints).await {
+                    return outcome;
+                }
+                // No usable refresh token: sign in with a device code.
+                let started = tokio::select! {
+                    _ = self.cancel.cancelled() => return Outcome::Cancelled,
+                    r = iss.client.device_authorize(&endpoints) => r,
+                };
+                let accepted = started
+                    .and_then(|s| accept_start(s, self.allow_insecure_http, self.login_id.clone()));
+                match accepted {
+                    Ok((code, view, interval, deadline)) => {
+                        self.update_pending(view);
+                        (endpoints, code, interval, deadline)
+                    }
+                    Err(e) => return Outcome::Failed(e.stable_code()),
+                }
+            }
+        };
+        let mut failures = 0u32;
+        interval = interval.clamp(1, MAX_INTERVAL_SECS);
+        loop {
+            let secs = u32::try_from(interval).unwrap_or(60);
+            tokio::select! {
+                _ = self.cancel.cancelled() => return Outcome::Cancelled,
+                _ = tokio::time::sleep(self.poll_unit.saturating_mul(secs)) => {}
+            }
+            if now_ms() >= deadline_ms {
+                return Outcome::Expired;
+            }
+            let polled = tokio::select! {
+                _ = self.cancel.cancelled() => return Outcome::Cancelled,
+                r = iss.client.poll_device(&endpoints, &device_code) => r,
+            };
+            match polled {
+                Ok(IssuerPoll::Pending) => failures = 0,
+                Ok(IssuerPoll::SlowDown(asked)) => {
+                    failures = 0;
+                    interval = asked.unwrap_or(0).max(interval + 5).min(MAX_INTERVAL_SECS);
+                }
+                Ok(IssuerPoll::Denied) => return Outcome::Denied(None),
+                Ok(IssuerPoll::Expired) => return Outcome::Expired,
+                Ok(IssuerPoll::Tokens(tokens)) => {
+                    device_code.zeroize();
+                    return self.issuer_approved(iss, &endpoints, tokens).await;
+                }
+                Err(e)
+                    if e.is_transient()
+                        || matches!(e.http_status(), Some(429) | Some(500..=599)) =>
+                {
+                    failures += 1;
+                    if failures >= MAX_POLL_FAILURES {
+                        return Outcome::Failed(e.stable_code());
+                    }
+                }
+                Err(e) => return Outcome::Failed(e.stable_code()),
+            }
+        }
+    }
+
+    /// Signs in with the refresh token in the vault. `None`: there is none, or the service
+    /// refused it (it is deleted), so the person signs in again.
+    async fn issuer_silent(
+        &self,
+        iss: &IssuerLogin,
+        endpoints: &IssuerEndpoints,
+    ) -> Option<Outcome> {
+        let stored = iss.client.stored_refresh(iss.vault.as_ref())?;
+        let refreshed = tokio::select! {
+            _ = self.cancel.cancelled() => return Some(Outcome::Cancelled),
+            r = iss.client.refresh(endpoints, &stored) => r,
+        };
+        drop(stored);
+        match refreshed {
+            Ok(tokens) => Some(self.issuer_approved(iss, endpoints, tokens).await),
+            Err(RefreshFailure::Rejected) => {
+                // Expired, revoked, or reused (the service revoked the whole family).
+                if let Err(e) = iss.vault.delete(crate::oidc::VAULT_KEY) {
+                    tracing::warn!(code = %e.stable_code(), "sign-in service vault delete failed");
+                }
+                tracing::info!(login_id = %self.login_id, "sign-in service refused the stored sign-in; signing in again");
+                None
+            }
+            // Busy or unreachable: the token is kept for the next try.
+            Err(RefreshFailure::Retry(e)) => Some(Outcome::Failed(e.stable_code())),
+        }
+    }
+
+    /// Keeps the new refresh token in the vault and trades the access token for a seat. A
+    /// rotatable denial (this device was revoked) rotates the device and tries once more with
+    /// a fresh access token.
+    async fn issuer_approved(
+        &self,
+        iss: &IssuerLogin,
+        endpoints: &IssuerEndpoints,
+        mut tokens: crate::oidc::IssuerTokens,
+    ) -> Outcome {
+        let mut retried = self.initial_retried;
+        let mut device = self.device.current();
+        loop {
+            if let Some(rt) = tokens.refresh_token.as_deref() {
+                if let Err(e) = iss.client.store_refresh(iss.vault.as_ref(), rt) {
+                    tracing::warn!(code = %e.stable_code(), "sign-in service vault write failed");
+                }
+            }
+            let exchanged = tokio::select! {
+                _ = self.cancel.cancelled() => return Outcome::Cancelled,
+                r = self.auth.exchange(&tokens.access_token, &device, self.label.as_deref()) => r,
+            };
+            match exchanged {
+                Ok(PollResponse::Approved(seat)) => {
+                    return match self.complete(seat, &device).await {
+                        Ok(done) => Outcome::Completed(done),
+                        Err(e) => Outcome::Failed(e.stable_code()),
+                    }
+                }
+                Ok(PollResponse::Denied { reason }) => {
+                    let reason = sanitize_reason(reason);
+                    let rotatable = is_rotatable_denial_reason(reason.as_deref());
+                    let next = tokens.refresh_token.take();
+                    let (true, false, Some(rt)) = (rotatable, retried, next) else {
+                        return Outcome::Denied(reason);
+                    };
+                    retried = true;
+                    let new_device = match self.device.rotate() {
+                        Ok(d) => d,
+                        Err(e) => return Outcome::Failed(e.stable_code()),
+                    };
+                    let _ = self.store.set_device_registered(false);
+                    tracing::info!(
+                        login_id = %self.login_id,
+                        reason = ?reason,
+                        old_device_id = %device.device_id(),
+                        new_device_id = %new_device.device_id(),
+                        "device identity rotated after denial; exchanging once more"
+                    );
+                    device = new_device;
+                    tokens = match iss.client.refresh(endpoints, &rt).await {
+                        Ok(t) => t,
+                        Err(RefreshFailure::Rejected) => {
+                            let _ = iss.vault.delete(crate::oidc::VAULT_KEY);
+                            return Outcome::Denied(reason);
+                        }
+                        Err(RefreshFailure::Retry(e)) => return Outcome::Failed(e.stable_code()),
+                    };
+                }
+                Ok(_) => return Outcome::Failed("BRAIN.PROTOCOL".into()),
                 Err(e) => return Outcome::Failed(e.stable_code()),
             }
         }

@@ -34,6 +34,9 @@ pub mod github_app;
 pub mod mock;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock_auth;
+#[cfg(any(test, feature = "mock"))]
+pub mod mock_issuer;
+pub mod oidc;
 pub mod protocol;
 pub mod requirements;
 pub mod scrub;
@@ -56,6 +59,7 @@ pub use driver::{
 pub use engine::{token_engine, Engine, Route};
 pub use error::{BrainClientError, BrainResult, BORROWED_SEAT, ENTITLEMENT_REQUIRED};
 pub use github_app::{GithubApp, GithubAppConfig, GithubHost, LocalRepo};
+pub use oidc::{IssuerVault, MemoryVault, NoVault};
 pub use service::{
     borrowed_seat_value, BrainConfig, BrainService, ConfigureParams, LoginIdParams,
     LoginStartParams, RegisterParams, RevokeParams, RunEventsParams, RunIdParams, RunListParams,

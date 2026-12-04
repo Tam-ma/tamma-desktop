@@ -5,7 +5,7 @@
 //! | `brain.status` | Mode (`free_basic_local` / `paid_tamma_ai`), URL, device id + thumbprint, sign-in |
 //! | `brain.configure` | `{ tamma_ai_enabled?, brain_url? }` (https, or loopback http for dev) |
 //! | `brain.auth.set_session` / `clear_session` | Store / remove the seat bearer (`0600` file; never echoed) |
-//! | `brain.login.start` | `{ label? }` — browser sign-in (RFC 8628 device flow at the identity portal) |
+//! | `brain.login.start` | `{ label? }` — browser sign-in (RFC 8628 device flow at the identity portal, or at the sign-in service it names) |
 //! | `brain.login.status` / `cancel` | `{ login_id? }` — pending / completed / denied / expired / failed / cancelled |
 //! | `brain.logout` | Revoke the refresh value at the portal (best effort) and remove the session |
 //! | `brain.device.register` / `revoke` | Device-bound DPoP key enrolment and revocation |
