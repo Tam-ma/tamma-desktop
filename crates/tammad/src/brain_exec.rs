@@ -1643,23 +1643,13 @@ mod tests {
     /// The Tamma AI path checks each tool call as a local turn does: the run's evidence
     /// folder and its commits are readable, nothing else of Tamma's is (refused, not only out
     /// of scope), and nothing there is writable.
-    fn shared_test_state_root() -> std::path::PathBuf {
-        use tamma_decide::env_floor;
-        static ROOT: std::sync::OnceLock<(tempfile::TempDir, std::path::PathBuf)> =
-            std::sync::OnceLock::new();
-        let (_, path) = ROOT.get_or_init(|| {
-            let tmp = tempfile::tempdir().unwrap();
-            let canonical = std::fs::canonicalize(tmp.path()).unwrap();
-            env_floor::set_state_root(&canonical);
-            let active = std::fs::canonicalize(env_floor::state_root().unwrap()).unwrap();
-            (tmp, active)
-        });
-        path.clone()
-    }
-
     #[test]
     fn a_tamma_ai_step_reads_its_runs_evidence_and_commits_only() {
-        let state = shared_test_state_root();
+        use tamma_decide::env_floor;
+        let tmp = tempfile::tempdir().unwrap();
+        env_floor::set_state_root(&std::fs::canonicalize(tmp.path()).unwrap());
+        // The floor's root for this process (another test may have pinned its own first).
+        let state = std::fs::canonicalize(env_floor::state_root().unwrap()).unwrap();
         let wt = state.join("worktrees/brain-ev");
         let runs = state.join("workflows/runs");
         let evidence = runs.join("brain-ev-a/evidence");
@@ -2131,10 +2121,11 @@ mod tests {
         // known in-scope read commands (`cat`) without confirmed argv, and `mkdir sub` on
         // editing turns (while denying `mkdir sub` on read-only turns, inline scripts, and
         // reads outside the run+evidence folders).
-        let state = shared_test_state_root();
-        let wt = state.join("worktrees/brain-env-facts");
-        let evidence = state.join("workflows/runs/brain-env-facts/evidence");
-        let other = state.join("workflows/runs/brain-env-other/evidence");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let wt = root.join("worktrees/brain-env-facts");
+        let evidence = root.join("workflows/runs/brain-env-facts/evidence");
+        let other = root.join("workflows/runs/brain-env-other/evidence");
         for dir in [&wt, &evidence, &other] {
             std::fs::create_dir_all(dir).unwrap();
             std::fs::write(dir.join("checks.txt"), "ok\n").unwrap();
