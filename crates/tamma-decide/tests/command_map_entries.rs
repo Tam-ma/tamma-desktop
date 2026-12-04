@@ -231,12 +231,15 @@ fn everyday_entries_round15_overraises_and_confirming_review_followups() {
         ("git restore src/main.rs", "git.restore.file", 45),
         ("git checkout -- src/main.rs", "git.restore.file", 45),
         ("rm src/main.rs", "fs.delete.untracked", 50),
-        // Round-15 compound cd + exact test_command
+        // Round-15 compound cd + exact test_command. Since the fourth review of #320 a
+        // confirmed command counts only in the run folder itself: in a subfolder it would run
+        // a manifest the agent may have written, so `cd crates && cargo test` is `shell.run`.
         (
             "cd crates && cargo test && cd .. && git status",
-            "test.run",
-            30,
+            "shell.run",
+            85,
         ),
+        ("cd crates && cd .. && cargo test", "test.run", 30),
         ("cargo test", "test.run", 30),
         ("npm run dev", "preview.run", 35),
     ];
@@ -352,6 +355,9 @@ fn separable_s1_git_commit_push_flag_controls_chain_exception() {
             ..PositionalsSpec::default()
         },
         guards: vec![],
+        verb: Vec::new(),
+        where_: Vec::new(),
+        examples: Default::default(),
     });
     spec.forms.push(CommandFormSpec {
         id: "test.git.commit".into(),
@@ -374,9 +380,14 @@ fn separable_s1_git_commit_push_flag_controls_chain_exception() {
         double_dash: DoubleDashPolicy::Forbidden,
         positionals: PositionalsSpec::default(),
         guards: vec![],
+        verb: Vec::new(),
+        where_: Vec::new(),
+        examples: Default::default(),
     });
 
-    // With S1 flag OFF: `git add && git commit` floors at 85.
+    // With S1 flag OFF: `git add && git commit` inside the run folder no longer floors (an
+    // in-run add or commit moves no file a later part reads); the flag now only governs a push
+    // after them.
     spec.allow_s1_git_commit_push_chain = false;
     let map_off = CommandMap::from_spec(spec.clone(), matrix).expect("compile map_off");
     let res_off = check_shell_command(
@@ -385,7 +396,7 @@ fn separable_s1_git_commit_push_flag_controls_chain_exception() {
         &ctx,
         "git add src/main.rs && git commit -m ok",
     );
-    assert_eq!(res_off.classification.level, 85);
+    assert_eq!(res_off.classification.level, 30);
 
     // Flip ONLY the S1 flag to ON: same chain classifies at `git.commit` (30).
     spec.allow_s1_git_commit_push_chain = true;

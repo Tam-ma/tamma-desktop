@@ -1264,6 +1264,17 @@ async fn open_brain(
         .await
     {
         Ok(Ok(svc)) => {
+            // The sign-in service's refresh token lives in the OS keychain; a test binary keeps
+            // it in memory.
+            let vault: Arc<dyn tamma_brain_client::IssuerVault> =
+                if tamma_core::os_keychain::is_test_harness() {
+                    Arc::new(tamma_brain_client::MemoryVault::default())
+                } else {
+                    Arc::new(crate::sign_in_keychain::SignInKeychain::for_state_root(
+                        config.state_root.path(),
+                    ))
+                };
+            svc.set_issuer_vault(vault);
             let workflows = state
                 .workflows
                 .as_ref()

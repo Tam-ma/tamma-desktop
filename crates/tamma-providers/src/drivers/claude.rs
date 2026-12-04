@@ -224,7 +224,26 @@ fn spawn_peer(
     ctx: &DriverContext,
     extra_env: &[(&str, &str)],
 ) -> Result<Peer, ProviderError> {
-    let mut cmd = Command::new(program);
+    let env: Vec<(String, String)> = ctx
+        .env
+        .vars()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let not_started = |e: std::io::Error| {
+        crate::detect::refused_launch(&e).unwrap_or_else(|| {
+            let msg = if e.kind() == std::io::ErrorKind::NotFound {
+                format!("`{program}` is not installed on the isolated PATH")
+            } else {
+                format!("could not start the Claude peer: {}", e.kind())
+            };
+            ProviderError::new(ErrorKind::Unavailable, msg)
+        })
+    };
+    // Resolved like every program Tamma starts; an npm `.cmd` runs as its Node and script.
+    let (resolved, args) =
+        crate::detect::launch_target(program, args, &env, cfg!(windows)).map_err(not_started)?;
+    let mut cmd = Command::new(resolved);
     cmd.args(args)
         .env_clear()
         .envs(ctx.env.vars())
@@ -235,14 +254,7 @@ fn spawn_peer(
         .stderr(Stdio::piped());
     cmd.current_dir(ctx.cwd.as_ref().unwrap_or(&ctx.profile_root));
     ProviderError::seal_before_launch(&ctx.agent_pids)?;
-    let mut child = cmd.spawn().map_err(|e| {
-        let msg = if e.kind() == std::io::ErrorKind::NotFound {
-            format!("`{program}` is not installed on the isolated PATH")
-        } else {
-            format!("could not start the Claude peer: {}", e.kind())
-        };
-        ProviderError::new(ErrorKind::Unavailable, msg)
-    })?;
+    let mut child = cmd.spawn().map_err(not_started)?;
     let pid_guard = ctx.agent_pids.register(child.id());
     let (Some(stdin), Some(stdout), Some(stderr)) =
         (child.stdin.take(), child.stdout.take(), child.stderr.take())
@@ -862,14 +874,22 @@ fn drive_inner(
                         ApprovalDecision::deny("the turn is being cancelled")
                     } else if allowed_tools.is_some_and(|t| !t.contains(&req.tool_name)) {
                         ApprovalDecision::deny("the tool is not in this turn's allowlist")
-                    } else if session_allowed.contains(&req.tool_name) {
+                    } else if crate::approvals::session_grant_key(&req)
+                        .is_some_and(|k| session_allowed.contains(&k))
+                        && exec.session_grant_applies(&req)
+                    {
                         ApprovalDecision::AllowOnce
                     } else {
                         exec.decide(&req)
                     };
                     if decision == ApprovalDecision::AllowSession {
-                        session_allowed.insert(req.tool_name.clone());
+                        // Item 6: the exact command (or the tool, for other tools), never
+                        // Claude's own wider rule suggestions for a shell request.
+                        if let Some(k) = crate::approvals::session_grant_key(&req) {
+                            session_allowed.insert(k);
+                        }
                     }
+                    let decision = crate::approvals::narrow_session_grant(&req, decision);
                     peer.send(&wire.approval_frame(&req, &decision));
                 }
                 Inbound::UnsupportedControl { request_id } => {

@@ -424,6 +424,9 @@ match    = [
             "stage(plan)",
         ]
 traits   = { group = "planning-and-analysis", scope = "tamma", undo = "easy", affects = "nobody", cost = "low", flags = ["read_only"] }
+app      = "agent"
+verb     = ["read", "write"]
+where    = ["in", "tamma"]
 aliases  = [
             "agent-action:context-scan",
             "agent-action:triage-intake",
@@ -478,6 +481,9 @@ match    = [
             "tool(get_acceptance_rules)",
         ]
 traits   = { group = "code-read", scope = "tamma", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only"] }
+app      = "tamma"
+verb     = ["read"]
+where    = ["tamma"]
 aliases  = [
             "tool:document_get",
             "tool:document_lineage",
@@ -500,6 +506,9 @@ match    = [
            ]
 when     = { "path.scope" = "project" }
 traits   = { group = "code-read", scope = "project", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only"] }
+app      = "fs"
+verb     = ["read"]
+where    = ["in"]
 aliases  = ["tool:file_read", "tool:search_code"]
 
 [[action]]
@@ -509,6 +518,9 @@ about    = "Look at local history and changes."
 examples = ["git status", "git diff --stat", "git log -n 5"]
 match    = ["tool(git_operations.read)"]
 traits   = { group = "source-control-read", scope = "project", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only"] }
+app      = "git"
+verb     = ["read"]
+where    = ["in"]
 aliases  = ["tool:git_operations.read", "tool:git_status"]
 note     = "Closes a known cloud hole: `git log --output=FILE` is a file write and `git branch -D` is a branch delete. Each now matches its own action."
 
@@ -519,6 +531,9 @@ about    = "One model call inside the project's monthly spend limit."
 examples = ["any agent step", "llm-call"]
 match    = ["stage(*)", "api(POST /api/v1/llm/call)", "rpc(provider.turn.start)"]
 traits   = { group = "model-invocation", scope = "tamma", undo = "easy", affects = "nobody", cost = "low", flags = ["network"] }
+app      = "model"
+verb     = ["execute"]
+where    = ["remote"]
 aliases  = ["effect:llm.call", "effect:llm.task.execute", "effect:model.turn.run"]
 note     = "Decision 16. Past the monthly limit the call is `spend.over_limit`."
 
@@ -529,6 +544,9 @@ about    = "Read Tamma's event stream and workflow logs."
 examples = ["event_store_query", "log_search"]
 match    = ["tool(event_store_query)", "tool(log_search)", "rpc(events.query)"]
 traits   = { group = "code-read", scope = "tamma", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only"] }
+app      = "tamma"
+verb     = ["read"]
+where    = ["tamma"]
 aliases  = ["tool:event_store_query", "tool:log_search"]
 note     = "Split from data.read: logs carry more raw text than documents."
 
@@ -544,6 +562,9 @@ match    = [
             "mcp(forge:read)",
            ]
 traits   = { group = "source-control-read", scope = "team", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only", "network"] }
+app      = "forge"
+verb     = ["read"]
+where    = ["remote"]
 aliases  = ["tool:git_read"]
 
 [[action]]
@@ -553,6 +574,9 @@ about    = "Download new commits from the remote without changing the checkout."
 examples = ["git fetch origin"]
 command_map = true
 traits   = { group = "source-control-read", scope = "project", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only", "network"] }
+app      = "git"
+verb     = ["read"]
+where    = ["remote"]
 carved_from = ["tool:git_operations.read"]
 
 [[action]]
@@ -562,6 +586,9 @@ about    = "List the projects on this computer, or read another project's thread
 examples = ["project_list", "thread_read", "thread_wait"]
 match    = ["mcp__tamma__tamma_project_list", "mcp__tamma__tamma_thread_read", "mcp__tamma__tamma_thread_wait"]
 traits   = { group = "platform-automation", scope = "machine", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only"] }
+app      = "tamma"
+verb     = ["read"]
+where    = ["out"]
 aliases  = ["tool:project.list", "tool:thread.read", "tool:thread.wait"]
 
 [[action]]
@@ -578,6 +605,9 @@ match    = [
             "mcp(tracker:read)",
            ]
 traits   = { group = "issue-tracking", scope = "team", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only", "network"] }
+app      = "tracker"
+verb     = ["read"]
+where    = ["remote"]
 aliases  = ["tool:issue_read", "tool:issue.read", "tool:issue.find"]
 
 [[action]]
@@ -587,6 +617,9 @@ about    = "A security analysis draft: threat model, vulnerability assessment, d
 examples = ["threat-model the login flow", "audit our dependencies"]
 match    = ["agent(threat-model)", "agent(assess-vulnerability)", "agent(audit-dependencies)"]
 traits   = { group = "planning-and-analysis", scope = "tamma", undo = "easy", affects = "nobody", cost = "low", flags = ["read_only"] }
+app      = "agent"
+verb     = ["read", "write"]
+where    = ["in", "tamma"]
 aliases  = [
             "agent-action:threat-model",
             "agent-action:assess-vulnerability",
@@ -601,6 +634,9 @@ about    = "The author agent checks its own work before handing it over."
 examples = ["self-review the diff"]
 match    = ["agent(self-review)"]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "nobody", cost = "low", flags = ["read_only"] }
+app      = "agent"
+verb     = ["read", "write"]
+where    = ["in", "tamma"]
 aliases  = ["agent-action:self-review"]
 
 [[action]]
@@ -616,6 +652,9 @@ match    = [
             "agent(analyze-security-incident)",
         ]
 traits   = { group = "planning-and-analysis", scope = "team", undo = "easy", affects = "nobody", cost = "low", flags = ["read_only", "network"] }
+app      = "agent"
+verb     = ["read", "write"]
+where    = ["remote", "tamma"]
 aliases  = [
             "agent-action:monitor-health",
             "agent-action:diagnose-incident",
@@ -632,6 +671,9 @@ about    = "Audit how secrets are handled. Reading a secret's value is `fs.read.
 examples = ["audit secret handling in this repo"]
 match    = ["agent(audit-secrets)"]
 traits   = { group = "secrets", scope = "project", undo = "easy", affects = "nobody", cost = "low", flags = ["read_only", "secret"] }
+app      = "agent"
+verb     = ["read", "write"]
+where    = ["in", "tamma"]
 aliases  = ["agent-action:audit-secrets", "platform-task:repo.hygiene.check"]
 
 [[action]]
@@ -647,6 +689,9 @@ match    = [
             "agent(author-ui-spec)",
         ]
 traits   = { group = "authoring", scope = "tamma", undo = "easy", affects = "nobody", cost = "low", flags = ["mutating"] }
+app      = "agent"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = [
             "agent-action:plan-system-design",
             "agent-action:design-api-contract",
@@ -674,6 +719,9 @@ match    = [
             "agent(plan-work)",
         ]
 traits   = { group = "authoring", scope = "tamma", undo = "easy", affects = "nobody", cost = "low", flags = ["mutating"] }
+app      = "agent"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = [
             "agent-action:plan-implementation",
             "agent-action:plan-fix",
@@ -698,6 +746,9 @@ match    = [
             "stage(review)",
         ]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "nobody", cost = "low", flags = ["read_only"] }
+app      = "agent"
+verb     = ["read", "write"]
+where    = ["in", "tamma"]
 aliases  = [
             "agent-action:code-review",
             "agent-action:code-review-architecture",
@@ -721,6 +772,9 @@ match    = [
             "agent(review-docs)",
         ]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "nobody", cost = "low", flags = ["read_only"] }
+app      = "agent"
+verb     = ["read", "write"]
+where    = ["tamma", "tamma"]
 aliases  = [
             "agent-action:plan-review",
             "agent-action:review-feasibility",
@@ -739,6 +793,9 @@ about    = "Write questions for a person, or judge a person's answers."
 examples = ["generate assessment questions", "analyze the response"]
 match    = ["agent(generate-assessment-questions)", "agent(analyze-assessment-response)"]
 traits   = { group = "planning-and-analysis", scope = "tamma", undo = "easy", affects = "team", cost = "low", flags = ["read_only"] }
+app      = "agent"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = ["agent-action:generate-assessment-questions", "agent-action:analyze-assessment-response"]
 note     = "Split from agent.analyze: the output is a judgement about a person."
 
@@ -749,6 +806,9 @@ about    = "Draft a verdict on whether delivered work meets its acceptance crite
 examples = ["verify the acceptance criteria"]
 match    = ["agent(review-acceptance)", "agent(verify-acceptance)", "stage(verify)"]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "nobody", cost = "low", flags = ["read_only"] }
+app      = "agent"
+verb     = ["read", "write"]
+where    = ["in", "tamma"]
 aliases  = ["agent-action:review-acceptance", "agent-action:verify-acceptance"]
 
 [[action]]
@@ -758,6 +818,9 @@ about    = "Draft mentoring feedback on a person's work."
 examples = ["mentor feedback on the junior's PR"]
 match    = ["agent(mentor-feedback)"]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "team", cost = "low", flags = ["read_only"] }
+app      = "agent"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = ["agent-action:mentor-feedback"]
 
 [[action]]
@@ -767,6 +830,9 @@ about    = "Draft a security or compliance verdict on a plan or change."
 examples = ["security review of this PR"]
 match    = ["agent(code-review-security)", "agent(plan-review-security)", "agent(review-compliance)"]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "nobody", cost = "low", flags = ["read_only"] }
+app      = "agent"
+verb     = ["read", "write"]
+where    = ["in", "tamma"]
 aliases  = [
             "agent-action:code-review-security",
             "agent-action:plan-review-security",
@@ -787,6 +853,9 @@ match    = [
             "agent(synthesize-standup)",
         ]
 traits   = { group = "docs", scope = "tamma", undo = "easy", affects = "nobody", cost = "low", flags = ["mutating"] }
+app      = "agent"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = [
             "agent-action:report-status",
             "agent-action:summarize-changes",
@@ -810,6 +879,9 @@ about    = "Search the web."
 examples = ["WebSearch(\"rust tokio timeout\")"]
 match    = ["WebSearch", "mcp(search:query)"]
 traits   = { group = "code-read", scope = "public", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only", "network"] }
+app      = "web"
+verb     = ["read"]
+where    = ["remote"]
 
 [[action]]
 id       = "cloud.read.nonprod"
@@ -819,6 +891,9 @@ examples = ["kubectl get pods -n qa", "terraform plan"]
 match    = ["mcp(cloud:read)"]
 when     = { "env" = "nonprod" }
 traits   = { group = "code-read", scope = "team", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only", "network"] }
+app      = "cloud"
+verb     = ["read"]
+where    = ["remote"]
 
 # M3: Requires runtime-supplied facts (`db.env`, `sql.class`) via `MatchContext::with_fact`;
 # until the runtime wires them, Bash matches fall back conservatively to 85.
@@ -830,6 +905,9 @@ examples = ["psql -c 'select count(*) from users' (local)"]
 match    = ["mcp(database:read)"]
 when     = { "db.env" = "local", "sql.class" = "read" }
 traits   = { group = "code-read", scope = "machine", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only"] }
+app      = "db"
+verb     = ["read"]
+where    = ["out"]
 
 [[action]]
 id       = "fs.read.toolchain"
@@ -856,6 +934,9 @@ match    = [
             "Read(//Applications/Xcode.app/**)",
         ]
 traits   = { group = "code-read", scope = "machine", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only"] }
+app      = "fs"
+verb     = ["read"]
+where    = ["out"]
 note     = "Owner answer v2-3. A fixed list of locations; a path that also matches `fs.read.secrets` always asks. Every other read outside the project is `fs.read.outside` at 90."
 
 [[action]]
@@ -865,6 +946,9 @@ about    = "Create or switch a local branch."
 examples = ["git switch -c fix/x", "git checkout -b fix/x"]
 command_map = true
 traits   = { group = "source-control-write", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "git"
+verb     = ["write"]
+where    = ["in"]
 carved_from = ["tool:git_operations.write"]
 
 [[action]]
@@ -875,6 +959,9 @@ examples = ["tamma_thread_send"]
 match    = ["mcp__tamma__tamma_thread_send", "rpc(thread.send)"]
 when     = { "target.project" = "same" }
 traits   = { group = "external-comms", scope = "project", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 
 [[action]]
 id       = "workflow.pause"
@@ -883,6 +970,9 @@ about    = "Pause a running workflow. Resume restores it exactly."
 examples = ["pause the mentorship session"]
 match    = ["api(POST /api/mentorship/sessions/*/pause)", "rpc(workflow.pause)"]
 traits   = { group = "platform-automation", scope = "tamma", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = ["effect:mentorship.session.pause"]
 
 [[action]]
@@ -892,6 +982,9 @@ about    = "Make an isolated checkout for a run, with its branch."
 examples = ["worktree.create", "git worktree add"]
 match    = ["rpc(worktree.create)"]
 traits   = { group = "code-write", scope = "project", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "git"
+verb     = ["write"]
+where    = ["in"]
 aliases  = ["effect:worktree.create"]
 
 [[action]]
@@ -909,6 +1002,9 @@ match    = [
             "stage(repair)",
         ]
 traits   = { group = "authoring", scope = "run", undo = "easy", affects = "nobody", cost = "low", flags = ["mutating"] }
+app      = "agent"
+verb     = ["write"]
+where    = ["in"]
 aliases  = [
             "agent-action:implement-feature",
             "agent-action:implement-fix",
@@ -924,6 +1020,9 @@ about    = "Write new test code."
 examples = ["write tests for this change", "add a regression test"]
 match    = ["agent(write-tests)", "agent(write-test-cases)", "agent(write-regression-test)"]
 traits   = { group = "authoring", scope = "run", undo = "easy", affects = "nobody", cost = "low", flags = ["mutating"] }
+app      = "agent"
+verb     = ["write"]
+where    = ["in"]
 aliases  = [
             "agent-action:write-tests",
             "agent-action:write-test-cases",
@@ -939,6 +1038,9 @@ examples = ["Edit(src/app.ts)", "Write(docs/notes.md)", "apply_patch"]
 match    = ["Edit(**)", "Edit(${run.scratch}/**)", "tool(file_write)"]
 when     = { "path.scope" = "run" }
 traits   = { group = "code-write", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "fs"
+verb     = ["write"]
+where    = ["in"]
 aliases  = ["tool:file_write"]
 
 [[action]]
@@ -948,6 +1050,9 @@ about    = "Stash or pop local changes."
 examples = ["git stash", "git stash pop"]
 command_map = true
 traits   = { group = "source-control-write", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "git"
+verb     = ["write"]
+where    = ["in"]
 carved_from = ["tool:git_operations.write"]
 
 [[action]]
@@ -958,6 +1063,9 @@ examples = ["git init", "project_create with git", "Make this a Git repo"]
 command_map = true
 when     = { "path.scope" = "run" }
 traits   = { group = "source-control-write", scope = "project", undo = "easy", affects = "user", cost = "none", flags = ["mutating"] }
+app      = "git"
+verb     = ["write"]
+where    = ["in"]
 aliases  = ["tool:git.init"]
 note     = "New. Tamma never makes a repository on its own; this is the person's request (the project_create `git` option, New project's checkbox, Make this a Git repo). In a shell, only a plain `git init` in the run's own folder (no template, separate git dir or bare repository) is this action, through the command map."
 
@@ -968,6 +1076,9 @@ about    = "Cancel one of the project's watchers or wake-ups."
 examples = ["tamma_watch_cancel"]
 match    = ["mcp__tamma__tamma_watch_cancel"]
 traits   = { group = "platform-automation", scope = "tamma", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["delete"]
+where    = ["tamma"]
 aliases  = ["tool:watch.cancel"]
 
 [[action]]
@@ -977,6 +1088,9 @@ about    = "Stop a running workflow. Finished work stays; the in-flight step is 
 examples = ["workflow.cancel"]
 match    = ["rpc(workflow.cancel)", "api(POST /api/mentorship/sessions/*/cancel)"]
 traits   = { group = "platform-automation", scope = "tamma", undo = "hard", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = ["effect:mentorship.session.cancel"]
 carved_from = ["tool:workflow_control", "platform-task:workflow.control"]
 
@@ -994,6 +1108,9 @@ match    = [
             "api(POST /api/mentorship/sessions)",
         ]
 traits   = { group = "platform-automation", scope = "tamma", undo = "easy", affects = "nobody", cost = "low", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["execute"]
+where    = ["tamma"]
 aliases  = [
             "tool:workflow_control",
             "platform-task:workflow.control",
@@ -1009,6 +1126,9 @@ about    = "Reproduce, instrument and fix a failure."
 examples = ["debug the failing test"]
 match    = ["agent(debug)"]
 traits   = { group = "authoring", scope = "run", undo = "easy", affects = "nobody", cost = "low", flags = ["mutating", "command"] }
+app      = "agent"
+verb     = ["execute", "write"]
+where    = ["in", "in"]
 aliases  = ["agent-action:debug"]
 
 [[action]]
@@ -1018,6 +1138,9 @@ about    = "Run exploratory tests against the local system."
 examples = ["explore the checkout flow"]
 match    = ["agent(exploratory-test)"]
 traits   = { group = "ci-and-test", scope = "run", undo = "easy", affects = "nobody", cost = "low", flags = ["command"] }
+app      = "agent"
+verb     = ["execute"]
+where    = ["in"]
 aliases  = ["agent-action:exploratory-test"]
 
 [[action]]
@@ -1028,6 +1151,9 @@ examples = ["tool:browser.open on http://localhost:3000"]
 match    = ["tool(browser.open)", "mcp(browser:navigate)"]
 when     = { "url.host" = "local" }
 traits   = { group = "ci-and-test", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["command"] }
+app      = "browser"
+verb     = ["read"]
+where    = ["in"]
 aliases  = ["tool:browser.open"]
 note     = "Desktop ships this at a provisional 85."
 
@@ -1039,6 +1165,9 @@ examples = ["open the docs page"]
 match    = ["rpc(browser.reading_room.open)", "mcp(browser:navigate)"]
 when     = { "browser.session" = "isolated", "url.host" = "public" }
 traits   = { group = "code-read", scope = "public", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only", "network"] }
+app      = "browser"
+verb     = ["read"]
+where    = ["remote"]
 carved_from = ["tool:browser.open"]
 renamed_from = "browser.open.isolated"       # id in the v1 proposal
 
@@ -1049,6 +1178,9 @@ about    = "Take a screenshot in a headless browser session."
 examples = ["tool:browser.screenshot"]
 match    = ["tool(browser.screenshot)", "mcp(browser:screenshot)"]
 traits   = { group = "ci-and-test", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only"] }
+app      = "browser"
+verb     = ["read"]
+where    = ["in"]
 aliases  = ["tool:browser.screenshot"]
 
 [[action]]
@@ -1059,6 +1191,9 @@ examples = ["rm src/old.ts", "git rm src/old.ts"]
 command_map = true
 when     = { "path.scope" = "run", "path.tracked" = true }
 traits   = { group = "code-write", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating", "destructive"] }
+app      = "fs"
+verb     = ["delete"]
+where    = ["in"]
 
 [[action]]
 id       = "git.commit"
@@ -1067,6 +1202,9 @@ about    = "Record changes on the run's own branch."
 examples = ["git commit -m \"fix\"", "git add -A", "the engine's own commit"]
 match    = ["tool(git_operations.write)", "stage(commit)"]
 traits   = { group = "source-control-write", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "git"
+verb     = ["write"]
+where    = ["in"]
 aliases  = ["tool:git_operations.write"]
 note     = "The cloud key also covers push, checkout, stash and pull. Those are now `git.push`, `git.branch.create`, `git.stash` and `git.pull`."
 
@@ -1077,6 +1215,9 @@ about    = "Publish a page to the user's own local Lawh."
 examples = ["lawh.publish"]
 match    = ["rpc(lawh.publish)"]
 traits   = { group = "docs", scope = "tamma", undo = "easy", affects = "user", cost = "none", flags = ["mutating"] }
+app      = "lawh"
+verb     = ["write"]
+where    = ["tamma"]
 
 [[action]]
 id       = "orc.answer.fact"
@@ -1086,6 +1227,9 @@ examples = ["\"Which test command?\""]
 match    = []
 judged   = true                 # picked by the engine or orchestrator from context, or a tool fallback
 traits   = { group = "planning-and-analysis", scope = "tamma", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only"] }
+app      = "orc"
+verb     = ["write"]
+where    = ["tamma"]
 note     = "Orchestrator judgement."
 
 [[action]]
@@ -1096,6 +1240,9 @@ examples = ["retry the step"]
 match    = []
 judged   = true                 # picked by the engine or orchestrator from context, or a tool fallback
 traits   = { group = "planning-and-analysis", scope = "tamma", undo = "easy", affects = "nobody", cost = "low", flags = ["mutating"] }
+app      = "orc"
+verb     = ["execute"]
+where    = ["tamma"]
 note     = "Orchestrator judgement."
 
 [[action]]
@@ -1105,6 +1252,9 @@ about    = "Delete a schedule. Stops future runs; nothing else is lost."
 examples = ["delete the nightly audit schedule"]
 match    = ["api(DELETE /api/admin/schedules/*)", "rpc(schedule.delete)"]
 traits   = { group = "platform-automation", scope = "tamma", undo = "easy", affects = "user", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["delete"]
+where    = ["tamma"]
 aliases  = ["effect:schedule.delete"]
 carved_from = ["platform-task:schedule.control"]
 
@@ -1115,6 +1265,9 @@ about    = "Run the project's confirmed test or lint command."
 examples = ["npm test", "cargo clippy"]
 match    = ["tool(run_tests)", "rpc(test.run)"]
 traits   = { group = "ci-and-test", scope = "run", undo = "easy", affects = "nobody", cost = "low", flags = ["command"] }
+app      = "test"
+verb     = ["execute"]
+where    = ["in"]
 aliases  = ["tool:run_tests", "tool:test_run"]
 
 [[action]]
@@ -1124,6 +1277,9 @@ about    = "Prepare, without sending, a tracker document or sync proposal."
 examples = ["draft the Linear document"]
 match    = ["rpc(connector.publish.prepare)"]
 traits   = { group = "issue-tracking", scope = "tamma", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "tracker"
+verb     = ["write"]
+where    = ["tamma"]
 
 [[action]]
 id       = "tracker.preferences.change"
@@ -1132,6 +1288,9 @@ about    = "Change Tamma's own tracker display defaults."
 examples = ["set the default project"]
 match    = ["api(PUT /api/tracker/preferences)", "api(DELETE /api/tracker/preferences)"]
 traits   = { group = "issue-tracking", scope = "tamma", undo = "easy", affects = "user", cost = "none", flags = ["mutating"] }
+app      = "tracker"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = ["effect:tracker.preferences.set", "effect:tracker.preferences.delete"]
 
 [[action]]
@@ -1142,6 +1301,9 @@ examples = ["WebFetch(domain:docs.rs)", "curl https://example.com/page"]
 match    = ["WebFetch(domain:*)"]
 when     = { "request.body" = "none" }
 traits   = { group = "code-read", scope = "public", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only", "network"] }
+app      = "web"
+verb     = ["read"]
+where    = ["remote"]
 
 [[action]]
 id       = "review.settle.revise"
@@ -1150,6 +1312,9 @@ about    = "Give a reviewed document one more revision round after its review ro
 examples = ["the team settles the plan review: one more revision"]
 match    = ["stage(settle.revise)"]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "nobody", cost = "low", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 note     = "New. At most one extra round per review budget; it only spends one more model round on the run's own document."
 
 [[action]]
@@ -1159,6 +1324,9 @@ about    = "Start a sub-agent or a review panel."
 examples = ["thread.delegate", "thread.panel", "spawn_request"]
 match    = ["rpc(thread.delegate)", "rpc(thread.panel)", "Agent(*)", "directive(spawn_sub_workflows)"]
 traits   = { group = "model-invocation", scope = "project", undo = "easy", affects = "nobody", cost = "medium", flags = ["mutating"] }
+app      = "agent"
+verb     = ["execute"]
+where    = ["tamma"]
 
 [[action]]
 id       = "agent.verify.visual"
@@ -1167,6 +1335,9 @@ about    = "Check the UI on screen in a headless browser, as the tester role."
 examples = ["visual-verify the settings page"]
 match    = ["agent(visual-verify)"]
 traits   = { group = "ci-and-test", scope = "run", undo = "easy", affects = "nobody", cost = "low", flags = ["command"] }
+app      = "agent"
+verb     = ["read", "execute"]
+where    = ["in", "in"]
 aliases  = ["agent-action:visual-verify"]
 note     = "Desktop ships this at a provisional 85."
 
@@ -1178,6 +1349,9 @@ examples = ["tool:browser.click", "tool:browser.type"]
 match    = ["tool(browser.click)", "tool(browser.type)", "mcp(browser:input)"]
 when     = { "url.host" = "local" }
 traits   = { group = "ci-and-test", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "browser"
+verb     = ["write"]
+where    = ["in"]
 aliases  = ["tool:browser.click", "tool:browser.type"]
 
 [[action]]
@@ -1187,6 +1361,9 @@ about    = "Accept a ambiguity assessment document without a person."
 examples = ["accept the ambiguity assessment"]
 match    = ["doc(ambiguity-assessment)"]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = ["document-type:ambiguity-assessment"]
 renamed_from = "doc.accept.analysis"       # id in the v1 proposal
 
@@ -1197,6 +1374,9 @@ about    = "Accept a diagnosis document without a person."
 examples = ["accept the diagnosis"]
 match    = ["doc(diagnosis)"]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = ["document-type:diagnosis"]
 renamed_from = "doc.accept.analysis"       # id in the v1 proposal
 
@@ -1207,6 +1387,9 @@ about    = "Accept a findings document without a person."
 examples = ["accept the findings"]
 match    = ["doc(findings)"]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = ["document-type:findings"]
 renamed_from = "doc.accept.analysis"       # id in the v1 proposal
 
@@ -1217,6 +1400,9 @@ about    = "Accept a prose document without a person."
 examples = ["accept the prose"]
 match    = ["doc(prose)"]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = ["document-type:prose"]
 renamed_from = "doc.accept.analysis"       # id in the v1 proposal
 
@@ -1228,6 +1414,9 @@ examples = ["git branch -d fix/x"]
 command_map = true
 when     = { "branch.merged" = true }
 traits   = { group = "source-control-write", scope = "project", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating", "destructive"] }
+app      = "git"
+verb     = ["delete"]
+where    = ["in"]
 
 [[action]]
 id       = "git.tag.local"
@@ -1236,6 +1425,9 @@ about    = "Create a tag without pushing it."
 examples = ["git tag v1.2.0"]
 command_map = true
 traits   = { group = "source-control-write", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "git"
+verb     = ["write"]
+where    = ["in"]
 
 [[action]]
 id       = "preview.run"
@@ -1244,6 +1436,9 @@ about    = "Start the project's confirmed preview command for screen checks."
 examples = ["npm run dev (the confirmed preview command)"]
 match    = ["tool(visual_verify.preview_command)"]
 traits   = { group = "command-execution", scope = "run", undo = "easy", affects = "nobody", cost = "low", flags = ["command", "persistent"] }
+app      = "preview"
+verb     = ["execute"]
+where    = ["in"]
 aliases  = ["tool:visual_verify.preview_command"]
 
 [[action]]
@@ -1253,6 +1448,9 @@ about    = "Watch project files and wake Tamma when they change."
 examples = ["tamma_watch_file"]
 match    = ["mcp__tamma__tamma_watch_file"]
 traits   = { group = "platform-automation", scope = "project", undo = "easy", affects = "nobody", cost = "low", flags = ["mutating", "unattended"] }
+app      = "tamma"
+verb     = ["read", "write"]
+where    = ["in", "tamma"]
 aliases  = ["tool:watch.file"]
 
 [[action]]
@@ -1262,6 +1460,9 @@ about    = "Fold a sub-agent's work into its parent checkout."
 examples = ["thread.merge_back"]
 match    = ["rpc(thread.merge_back)", "rpc(worktree.integrate)"]
 traits   = { group = "code-write", scope = "project", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "git"
+verb     = ["write"]
+where    = ["in"]
 
 # M3: Requires runtime-supplied fact (`worktree.dirty`) via `MatchContext::with_fact`;
 # until the runtime wires it, `git worktree remove` falls back conservatively to `worktree.remove.dirty` (85).
@@ -1273,6 +1474,9 @@ examples = ["worktree.remove"]
 match    = ["rpc(worktree.remove)"]
 when     = { "worktree.dirty" = false }
 traits   = { group = "code-write", scope = "project", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "git"
+verb     = ["delete"]
+where    = ["in"]
 
 [[action]]
 id       = "account.switch"
@@ -1281,6 +1485,9 @@ about    = "Move a thread to another account of the same vendor, or to a vendor 
 examples = ["switch to the second Claude account"]
 match    = ["rpc(thread.switch_provider)", "automation(provider.failover)"]
 traits   = { group = "model-invocation", scope = "account", undo = "easy", affects = "user", cost = "low", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = ["platform-task:provider.account.switch"]
 note     = "Decision 14. v1 `account.switch.vendor` (60) is merged here. The first use of a new vendor in a project is `vendor.first_use`."
 
@@ -1291,6 +1498,9 @@ about    = "Write infrastructure-as-code changes."
 examples = ["add the queue to Terraform"]
 match    = ["agent(implement-infrastructure)"]
 traits   = { group = "authoring", scope = "run", undo = "easy", affects = "nobody", cost = "low", flags = ["mutating"] }
+app      = "agent"
+verb     = ["write"]
+where    = ["in"]
 aliases  = ["agent-action:implement-infrastructure"]
 note     = "Cloud 25. Raised a little: a mistake here shows up at apply time, not in tests."
 
@@ -1301,6 +1511,9 @@ about    = "Install dependencies exactly as the lockfile says."
 examples = ["npm ci", "cargo fetch", "pip install -r requirements.txt"]
 command_map = true
 traits   = { group = "command-execution", scope = "run", undo = "easy", affects = "nobody", cost = "low", flags = ["command", "network"] }
+app      = "deps"
+verb     = ["read", "execute"]
+where    = ["remote", "in"]
 
 [[action]]
 id       = "doc.accept.test_plan"
@@ -1309,6 +1522,9 @@ about    = "Accept a test plan."
 examples = ["accept the test plan"]
 match    = ["doc(test-plan)"]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = ["document-type:test-plan"]
 renamed_from = "doc.accept.plan"       # id in the v1 proposal
 
@@ -1319,6 +1535,9 @@ about    = "Accept a test specification."
 examples = ["accept the test spec"]
 match    = ["doc(test-spec)"]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = ["document-type:test-spec"]
 renamed_from = "doc.accept.analysis"       # id in the v1 proposal
 
@@ -1329,6 +1548,9 @@ about    = "Accept a triage decision. It routes the issue: answer it, hand it to
 examples = ["accept the triage decision"]
 match    = ["doc(triage-decision)"]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = ["document-type:triage-decision"]
 renamed_from = "doc.accept.analysis"       # id in the v1 proposal
 
@@ -1346,6 +1568,9 @@ match    = [
             "Edit(pulumi/**)",
         ]
 traits   = { group = "code-write", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "fs"
+verb     = ["write"]
+where    = ["in"]
 
 [[action]]
 id       = "git.cherry_pick"
@@ -1354,6 +1579,9 @@ about    = "Copy commits onto the run's branch."
 examples = ["git cherry-pick abc123"]
 command_map = true
 traits   = { group = "source-control-write", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "git"
+verb     = ["write"]
+where    = ["in"]
 
 # M3: Requires runtime-supplied fact (`commit.pushed`) via `MatchContext::with_fact`;
 # until the runtime wires it, `git commit --amend` falls back conservatively to 85.
@@ -1365,6 +1593,9 @@ examples = ["git commit --amend"]
 command_map = true
 when     = { "commit.pushed" = false }
 traits   = { group = "source-control-write", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "git"
+verb     = ["write"]
+where    = ["in"]
 
 [[action]]
 id       = "git.merge.local"
@@ -1373,6 +1604,9 @@ about    = "Merge another branch into the run's own branch, locally."
 examples = ["git merge origin/main"]
 command_map = true
 traits   = { group = "source-control-write", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "git"
+verb     = ["write"]
+where    = ["in"]
 
 [[action]]
 id       = "git.pull"
@@ -1381,6 +1615,9 @@ about    = "Fetch and merge the remote branch into the run's branch."
 examples = ["git pull --rebase"]
 command_map = true
 traits   = { group = "source-control-write", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating", "network"] }
+app      = "git"
+verb     = ["read", "write"]
+where    = ["remote", "in"]
 carved_from = ["tool:git_operations.write"]
 
 [[action]]
@@ -1391,6 +1628,9 @@ examples = ["mcp__acme__list_records"]
 match    = []
 judged   = true                 # picked by the engine or orchestrator from context, or a tool fallback
 traits   = { group = "code-read", scope = "unknown", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only"] }
+app      = "mcp"
+verb     = ["read"]
+where    = ["any"]
 renamed_from = "mcp.tool.read"       # id in the v1 proposal
 note     = "MCP fallback, section 8. What comes back is untrusted text."
 
@@ -1401,6 +1641,9 @@ about    = "Read the user's team messages: channel history, threads, mail."
 examples = ["read the last 50 messages in #eng"]
 match    = ["mcp(messaging:read)"]
 traits   = { group = "code-read", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["read_only", "network"] }
+app      = "message"
+verb     = ["read"]
+where    = ["remote"]
 note     = "Other people's words go into the model's context."
 
 [[action]]
@@ -1411,6 +1654,9 @@ examples = ["curl -O https://example.com/data.json"]
 command_map = true
 when     = { "path.scope" = "run", "request.body" = "none" }
 traits   = { group = "command-execution", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["command", "network"] }
+app      = "net"
+verb     = ["read", "write"]
+where    = ["remote", "in"]
 
 [[action]]
 id       = "schedule.create"
@@ -1419,6 +1665,9 @@ about    = "Create a schedule or a wake-up."
 examples = ["run the audit every night", "tamma_wake_schedule"]
 match    = ["api(POST /api/admin/schedules)", "rpc(schedule.create)", "mcp__tamma__tamma_wake_schedule"]
 traits   = { group = "platform-automation", scope = "tamma", undo = "easy", affects = "user", cost = "medium", flags = ["mutating", "unattended"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = ["effect:schedule.create", "platform-task:schedule.control", "tool:wake.schedule"]
 renamed_from = "schedule.control"       # id in the v1 proposal
 
@@ -1429,6 +1678,9 @@ about    = "A due schedule starts its work in the background."
 examples = ["the nightly audit fires"]
 match    = ["automation(schedule.dispatch)"]
 traits   = { group = "platform-automation", scope = "tamma", undo = "easy", affects = "user", cost = "medium", flags = ["mutating", "unattended"] }
+app      = "tamma"
+verb     = ["execute"]
+where    = ["tamma"]
 aliases  = ["automation:schedule.dispatch", "automation:tenant-scheduled-trigger-service"]
 note     = "Decision 9: above the automation level it waits in Needs you; it is not dropped. The cloud treats its dispatcher as off the dial today."
 
@@ -1444,8 +1696,23 @@ match    = [
             "rpc(schedule.resume)",
         ]
 traits   = { group = "platform-automation", scope = "tamma", undo = "easy", affects = "user", cost = "medium", flags = ["mutating", "unattended"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = ["effect:schedule.update"]
 carved_from = ["platform-task:schedule.control"]
+
+[[action]]
+id       = "shell.run.local"
+level    = 40
+about    = "Run a script or the project's own tooling inside the run folder, where no more specific action matches: node, python, an npm script that is not the confirmed test command."
+examples = ["node script.js", "node -e \"console.log(1)\"", "python3 tools/check.py", "npm test (before the test command is confirmed)"]
+command_map = true
+traits   = { group = "command-execution", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["command"] }
+app      = "shell"
+verb     = ["execute"]
+where    = ["in"]
+note     = "Same level as shell.run.sandboxed. Only the command map selects it, and only for a program it lists with a script in the run folder; an unlisted program is ACTION.MISSING, never this action."
 
 [[action]]
 id       = "shell.run.sandboxed"
@@ -1455,6 +1722,9 @@ examples = ["python script.py (in the sandbox)"]
 command_map = true
 when     = { "sandbox" = "verified" }
 traits   = { group = "command-execution", scope = "run", undo = "easy", affects = "nobody", cost = "low", flags = ["command"] }
+app      = "shell"
+verb     = ["execute"]
+where    = ["in"]
 note     = "The only place a bare `Bash(*)` rule is allowed, because `when` limits it."
 
 [[action]]
@@ -1464,6 +1734,9 @@ about    = "Watch an issue query or alert source and wake Tamma when it changes.
 examples = ["tamma_watch_alert"]
 match    = ["mcp__tamma__tamma_watch_alert"]
 traits   = { group = "platform-automation", scope = "team", undo = "easy", affects = "nobody", cost = "low", flags = ["mutating", "unattended", "network"] }
+app      = "tamma"
+verb     = ["read", "write"]
+where    = ["remote", "tamma"]
 aliases  = ["tool:watch.alert"]
 
 [[action]]
@@ -1473,6 +1746,9 @@ about    = "Re-run or trigger the test checks on the run's own branch or pull re
 examples = ["forge.ci.rerun", "gh run rerun 123"]
 match    = ["rpc(forge.ci.rerun)", "api(POST /api/v1/ci/tests/trigger)"]
 traits   = { group = "ci-and-test", scope = "team", undo = "easy", affects = "team", cost = "medium", flags = ["command", "network"] }
+app      = "ci"
+verb     = ["execute"]
+where    = ["remote"]
 aliases  = ["effect:ci.tests.trigger", "effect:ci.run.trigger"]
 renamed_from = "ci.run"       # id in the v1 proposal
 
@@ -1483,6 +1759,9 @@ about    = "Tap and type in an iOS Simulator or Android Emulator."
 examples = ["tap the login button in the simulator"]
 match    = ["rpc(device.session.*)"]
 traits   = { group = "ci-and-test", scope = "machine", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "device"
+verb     = ["write"]
+where    = ["out"]
 note     = "A throwaway device managed by its own tool, so not treated as going outside the project."
 
 [[action]]
@@ -1492,6 +1771,9 @@ about    = "Accept a backlog ordering. Applying it to the tracker is a separate 
 examples = ["accept the backlog ordering"]
 match    = ["doc(backlog-ordering)"]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = ["document-type:backlog-ordering"]
 renamed_from = "doc.accept.plan"       # id in the v1 proposal
 
@@ -1502,6 +1784,9 @@ about    = "Accept a decomposition of an issue into smaller ones."
 examples = ["accept the decomposition"]
 match    = ["doc(decomposition)"]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = ["document-type:decomposition"]
 renamed_from = "doc.accept.plan"       # id in the v1 proposal
 
@@ -1512,6 +1797,9 @@ about    = "Accept a plan. It sets what will be built."
 examples = ["accept the plan"]
 match    = ["doc(plan)"]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = ["document-type:plan"]
 
 [[action]]
@@ -1521,6 +1809,9 @@ about    = "Accept a review verdict. It lets delivery go ahead."
 examples = ["accept the review"]
 match    = ["doc(review)"]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = ["document-type:review"]
 
 [[action]]
@@ -1538,6 +1829,9 @@ match    = [
             "Edit(**/go.sum)",
         ]
 traits   = { group = "code-write", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "fs"
+verb     = ["write"]
+where    = ["in"]
 
 # M3: Requires runtime-supplied fact (`branch.pushed`) via `MatchContext::with_fact`;
 # until the runtime wires it, `git rebase` falls back conservatively to 85.
@@ -1549,6 +1843,9 @@ examples = ["git rebase origin/main", "stack.restack"]
 match    = ["rpc(stack.restack)"]
 when     = { "branch.pushed" = false }
 traits   = { group = "source-control-write", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "git"
+verb     = ["write"]
+where    = ["in"]
 
 [[action]]
 id       = "git.restore.file"
@@ -1557,6 +1854,9 @@ about    = "Throw away uncommitted changes to named files."
 examples = ["git checkout -- src/app.ts", "git restore src/app.ts"]
 command_map = true
 traits   = { group = "source-control-write", scope = "run", undo = "hard", affects = "nobody", cost = "none", flags = ["mutating", "destructive"] }
+app      = "git"
+verb     = ["delete"]
+where    = ["in"]
 
 [[action]]
 id       = "process.long"
@@ -1566,6 +1866,9 @@ examples = ["full build", "the e2e suite"]
 match    = []
 judged   = true                 # picked by the engine or orchestrator from context, or a tool fallback
 traits   = { group = "command-execution", scope = "run", undo = "easy", affects = "nobody", cost = "medium", flags = ["command"] }
+app      = "process"
+verb     = ["execute"]
+where    = ["in"]
 note     = "Engine judgement from the project's known command times."
 
 [[action]]
@@ -1575,6 +1878,9 @@ about    = "Start a local server or background process that is not the confirmed
 examples = ["npm run dev &", "python -m http.server"]
 command_map = true
 traits   = { group = "command-execution", scope = "run", undo = "easy", affects = "nobody", cost = "low", flags = ["command", "persistent"] }
+app      = "process"
+verb     = ["execute"]
+where    = ["in"]
 
 [[action]]
 id       = "xcode.build"
@@ -1583,6 +1889,9 @@ about    = "Run xcodebuild, simctl or SwiftPM."
 examples = ["xcodebuild -scheme App build"]
 command_map = true
 traits   = { group = "command-execution", scope = "run", undo = "easy", affects = "nobody", cost = "medium", flags = ["command"] }
+app      = "xcode"
+verb     = ["execute"]
+where    = ["in"]
 
 [[action]]
 id       = "review.settle.accept_minor"
@@ -1591,6 +1900,9 @@ about    = "Accept a document whose review rounds ran out when only minor or nit
 examples = ["the team settles the plan review: accept with minor follow-ups"]
 match    = ["stage(settle.accept-minor)"]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 note     = "New. The same level as accepting a plan (doc.accept.plan): nothing the reviewer blocks on is left."
 
 [[action]]
@@ -1600,6 +1912,9 @@ about    = "Plan and write CI/CD pipeline changes. The file edits are `fs.write.
 examples = ["add a lint job to CI"]
 match    = ["agent(configure-cicd)"]
 traits   = { group = "deploy-control", scope = "run", undo = "easy", affects = "team", cost = "low", flags = ["mutating"] }
+app      = "agent"
+verb     = ["write"]
+where    = ["in"]
 aliases  = ["agent-action:configure-cicd"]
 
 [[action]]
@@ -1610,6 +1925,9 @@ examples = ["fan out to 6 sub-agents"]
 match    = []
 judged   = true                 # picked by the engine or orchestrator from context, or a tool fallback
 traits   = { group = "model-invocation", scope = "project", undo = "easy", affects = "nobody", cost = "high", flags = ["mutating"] }
+app      = "agent"
+verb     = ["execute"]
+where    = ["tamma"]
 note     = "Engine judgement from the fan-out count."
 
 [[action]]
@@ -1619,6 +1937,9 @@ about    = "Run a whole agent turn inside the Tamma sandbox, for an agent whose 
 examples = ["a Gemini CLI turn in the sandbox"]
 match    = ["driver(sandboxed_turn)"]
 traits   = { group = "command-execution", scope = "run", undo = "hard", affects = "nobody", cost = "low", flags = ["command"] }
+app      = "agent"
+verb     = ["execute"]
+where    = ["in"]
 note     = "Decision 17 and owner answer v2-5. The sandbox reaches only the agent's own model API and holds no git or registry credentials. Inside it the agent can run any command and delete untracked files in the run folder, so the turn takes the highest of those levels. Tamma does the push and pull request afterwards, at their normal levels."
 
 # M3: Requires runtime-supplied fact (`db.env`) via `MatchContext::with_fact`;
@@ -1632,6 +1953,9 @@ examples = ["dotnet ef database update (local)", "prisma migrate dev"]
 match    = ["mcp(database:schema)"]
 when     = { "db.env" = "local" }
 traits   = { group = "command-execution", scope = "machine", undo = "hard", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "db"
+verb     = ["write"]
+where    = ["out"]
 
 # M3: Requires runtime-supplied facts (`db.env`, `sql.class`) via `MatchContext::with_fact`.
 [[action]]
@@ -1642,6 +1966,9 @@ examples = ["insert a test user locally"]
 match    = ["mcp(database:write)"]
 when     = { "db.env" = "local", "sql.class" = "write" }
 traits   = { group = "command-execution", scope = "machine", undo = "hard", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "db"
+verb     = ["write"]
+where    = ["out"]
 
 [[action]]
 id       = "fs.delete.untracked"
@@ -1651,6 +1978,9 @@ examples = ["git clean -fd", "rm -rf build/"]
 command_map = true
 when     = { "path.scope" = "run" }
 traits   = { group = "code-write", scope = "run", undo = "none", affects = "nobody", cost = "none", flags = ["mutating", "destructive"] }
+app      = "fs"
+verb     = ["delete"]
+where    = ["in"]
 renamed_from = "fs.delete.bulk"       # id in the v1 proposal
 
 [[action]]
@@ -1661,6 +1991,9 @@ examples = ["try a different approach to the same goal"]
 match    = []
 judged   = true                 # picked by the engine or orchestrator from context, or a tool fallback
 traits   = { group = "planning-and-analysis", scope = "tamma", undo = "easy", affects = "nobody", cost = "low", flags = ["mutating"] }
+app      = "orc"
+verb     = ["write"]
+where    = ["tamma"]
 note     = "Orchestrator judgement."
 
 [[action]]
@@ -1670,6 +2003,9 @@ about    = "Accept a code diff whose review rounds ran out when only minor or ni
 examples = ["the team settles the diff review: accept with minor follow-ups"]
 match    = ["stage(settle.diff.accept-minor)"]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 note     = "New. Above plan settle accept_minor (45) because an accepted diff advances toward push, PR and merge."
 
 [[action]]
@@ -1679,6 +2015,9 @@ about    = "Move one item up or down the backlog."
 examples = ["move TAM-12 above TAM-9"]
 match    = ["api(POST /api/tracker/work-items/*/move)"]
 traits   = { group = "issue-tracking", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "tracker"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:tracker.work-item.move"]
 
 [[action]]
@@ -1688,6 +2027,9 @@ about    = "Throw away changes back to a checkpoint. The checkpoint itself stays
 examples = ["workspace.restore"]
 match    = ["rpc(worktree.restore)"]
 traits   = { group = "code-write", scope = "run", undo = "hard", affects = "nobody", cost = "none", flags = ["mutating", "destructive"] }
+app      = "git"
+verb     = ["delete"]
+where    = ["in"]
 
 [[action]]
 id       = "deps.add"
@@ -1696,6 +2038,9 @@ about    = "Add a dependency, or upgrade one by a minor or patch version."
 examples = ["npm i lodash", "cargo add serde"]
 command_map = true
 traits   = { group = "command-execution", scope = "run", undo = "easy", affects = "nobody", cost = "low", flags = ["command", "network"] }
+app      = "deps"
+verb     = ["read", "write", "execute"]
+where    = ["remote", "in", "in"]
 
 [[action]]
 id       = "doc.accept.acceptance_criteria"
@@ -1704,6 +2049,9 @@ about    = "Accept acceptance criteria. They define done."
 examples = ["accept the acceptance criteria"]
 match    = ["doc(acceptance-criteria)"]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "hard", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = ["document-type:acceptance-criteria"]
 renamed_from = "doc.accept.design"       # id in the v1 proposal
 
@@ -1714,6 +2062,9 @@ about    = "Accept a clarification that settles what was asked for."
 examples = ["accept the clarification"]
 match    = ["doc(clarification)"]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "hard", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = ["document-type:clarification"]
 renamed_from = "doc.accept.design"       # id in the v1 proposal
 
@@ -1724,6 +2075,9 @@ about    = "Accept a design others build against."
 examples = ["accept the design"]
 match    = ["doc(design)"]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "hard", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = ["document-type:design"]
 
 [[action]]
@@ -1733,6 +2087,9 @@ about    = "Accept a UX spec others build against."
 examples = ["accept the ux spec"]
 match    = ["doc(ux-spec)"]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "hard", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = ["document-type:ux-spec"]
 renamed_from = "doc.accept.design"       # id in the v1 proposal
 
@@ -1743,6 +2100,9 @@ about    = "Set labels on a pull request."
 examples = ["label the PR 'bug'"]
 match    = ["api(PUT /api/v1/git/*/pull-requests/*/labels)"]
 traits   = { group = "source-control-write", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "forge"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:git.pull-request.label"]
 
 [[action]]
@@ -1753,6 +2113,9 @@ examples = ["git branch -D experiment"]
 command_map = true
 when     = { "branch.merged" = false }
 traits   = { group = "source-control-write", scope = "project", undo = "hard", affects = "nobody", cost = "none", flags = ["mutating", "destructive"] }
+app      = "git"
+verb     = ["delete"]
+where    = ["in"]
 carved_from = ["tool:git_operations.read"]
 
 [[action]]
@@ -1763,6 +2126,9 @@ examples = ["allow 3 more repair rounds"]
 match    = []
 judged   = true                 # picked by the engine or orchestrator from context, or a tool fallback
 traits   = { group = "planning-and-analysis", scope = "tamma", undo = "easy", affects = "nobody", cost = "medium", flags = ["mutating"] }
+app      = "orc"
+verb     = ["write"]
+where    = ["tamma"]
 note     = "Orchestrator judgement."
 
 [[action]]
@@ -1775,6 +2141,9 @@ match    = [
             "api(DELETE /api/v1/git/*/issues/*/labels/*)",
            ]
 traits   = { group = "issue-tracking", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "tracker"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:git.issue.labels.set", "effect:git.issue.labels.remove"]
 carved_from = ["tool:issue.update"]
 
@@ -1785,6 +2154,9 @@ about    = "Set or clear an item's parent."
 examples = ["make TAM-12 a child of TAM-3"]
 match    = ["api(POST /api/tracker/work-items/*/reparent)"]
 traits   = { group = "issue-tracking", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "tracker"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:tracker.work-item.reparent"]
 
 [[action]]
@@ -1795,6 +2167,9 @@ examples = ["fill the search form on docs.example.com"]
 match    = ["mcp(browser:input)", "tool(browser.click)", "tool(browser.type)"]
 when     = { "browser.session" = "isolated", "url.host" = "public" }
 traits   = { group = "external-comms", scope = "public", undo = "hard", affects = "public", cost = "none", flags = ["mutating", "network"] }
+app      = "browser"
+verb     = ["write"]
+where    = ["remote"]
 carved_from = ["tool:browser.click", "tool:browser.type"]
 note     = "Can submit forms, so it can send data out."
 
@@ -1806,6 +2181,9 @@ examples = ["kubectl logs deploy/api -n prod"]
 match    = ["mcp(cloud:read)"]
 when     = { "env" = "production" }
 traits   = { group = "code-read", scope = "production", undo = "easy", affects = "customers", cost = "none", flags = ["read_only", "network"] }
+app      = "cloud"
+verb     = ["read"]
+where    = ["remote"]
 note     = "Logs can hold customer data."
 
 [[action]]
@@ -1816,6 +2194,9 @@ examples = ["docker compose up -d", "docker run --rm -v $PWD:/app img"]
 command_map = true
 when     = { "mounts.outside_project" = false, "container.privileged" = false }
 traits   = { group = "command-execution", scope = "run", undo = "easy", affects = "nobody", cost = "low", flags = ["command"] }
+app      = "container"
+verb     = ["execute"]
+where    = ["in"]
 note     = "The risky half is `container.run.host` (95)."
 
 [[action]]
@@ -1826,6 +2207,9 @@ examples = ["select from the QA database"]
 match    = ["mcp(database:read)"]
 when     = { "db.env" = "shared", "sql.class" = "read" }
 traits   = { group = "code-read", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["read_only", "network"] }
+app      = "db"
+verb     = ["read"]
+where    = ["remote"]
 note     = "Real data goes into the model's context."
 
 [[action]]
@@ -1835,6 +2219,9 @@ about    = "Accept a threat model. It says the design is safe enough to build."
 examples = ["accept the threat model"]
 match    = ["doc(threat-model)"]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "hard", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = ["document-type:threat-model"]
 renamed_from = "doc.accept.design"       # id in the v1 proposal
 
@@ -1845,6 +2232,9 @@ about    = "Switch a pull request between draft and ready for review."
 examples = ["mark the PR ready"]
 match    = ["api(PUT /api/v1/git/*/pull-requests/*/draft)"]
 traits   = { group = "source-control-write", scope = "remote_own", undo = "easy", affects = "team", cost = "low", flags = ["mutating", "network"] }
+app      = "forge"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:git.pull-request.set-draft"]
 renamed_from = "forge.pr.label"       # id in the v1 proposal
 
@@ -1856,6 +2246,9 @@ examples = ["update the PR description"]
 match    = ["mcp(forge:update_pull_request)"]
 when     = { "pr.author" = "run" }
 traits   = { group = "source-control-write", scope = "remote_own", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "forge"
+verb     = ["write"]
+where    = ["remote"]
 
 [[action]]
 id       = "forge.pr.reopen"
@@ -1864,6 +2257,9 @@ about    = "Reopen a pull request."
 examples = ["reopen PR 42"]
 match    = ["api(POST /api/v1/git/*/pull-requests/*/reopen)"]
 traits   = { group = "source-control-write", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "forge"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:git.pull-request.reopen"]
 
 [[action]]
@@ -1873,6 +2269,9 @@ about    = "Create a branch on the git platform."
 examples = ["create branch tamma/issue-42 on GitHub"]
 match    = ["api(POST /api/v1/git/*/branches)", "mcp(forge:create_branch)"]
 traits   = { group = "source-control-write", scope = "remote_own", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "git"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:git.branch.create"]
 note     = "Cloud 35. Same reach as a first push."
 
@@ -1890,6 +2289,9 @@ match    = [
            ]
 when     = { "branch.owned_by_run" = true, "push.force" = false }
 traits   = { group = "source-control-write", scope = "remote_own", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "git"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:git.push"]
 carved_from = ["tool:git_operations.write"]
 note     = "Decision 2."
@@ -1901,6 +2303,9 @@ about    = "Create a draft release. Not public until published."
 examples = ["gh release create v1.2.0 --draft"]
 command_map = true
 traits   = { group = "source-control-write", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "forge"
+verb     = ["write"]
+where    = ["remote"]
 carved_from = ["effect:git.release.create"]
 
 [[action]]
@@ -1910,6 +2315,9 @@ about    = "Throw away local commits or all uncommitted changes in the run folde
 examples = ["git reset --hard", "git checkout -- ."]
 command_map = true
 traits   = { group = "source-control-write", scope = "run", undo = "hard", affects = "nobody", cost = "none", flags = ["mutating", "destructive"] }
+app      = "git"
+verb     = ["delete"]
+where    = ["in"]
 
 [[action]]
 id       = "tracker.backlog.apply"
@@ -1918,6 +2326,9 @@ about    = "Apply an accepted backlog ordering to the tracker in one go."
 examples = ["apply the accepted ordering"]
 match    = ["api(POST /api/tracker/projects/*/backlog/apply-ordering)"]
 traits   = { group = "issue-tracking", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "tracker"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:tracker.backlog.apply-ordering"]
 
 [[action]]
@@ -1927,6 +2338,9 @@ about    = "Set or clear who an issue is assigned to."
 examples = ["assign TAM-12 to Sara"]
 match    = ["api(POST /api/tracker/work-items/*/assign)"]
 traits   = { group = "issue-tracking", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "tracker"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:tracker.work-item.assign"]
 
 [[action]]
@@ -1937,6 +2351,9 @@ examples = ["move TAM-12 to In progress"]
 match    = ["api(POST /api/tracker/work-items/*/status)"]
 when     = { "status.terminal" = false }
 traits   = { group = "issue-tracking", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "tracker"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:tracker.work-item.set-status"]
 note     = "Moving to a done or closed status is `tracker.issue.close`."
 
@@ -1953,6 +2370,9 @@ match    = [
             "mcp(tracker:update)",
         ]
 traits   = { group = "issue-tracking", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "tracker"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = [
             "effect:tracker.issue.update",
             "tool:issue.update",
@@ -1968,6 +2388,9 @@ about    = "Change an iteration's dates or move it between planned, active and c
 examples = ["start sprint 14"]
 match    = ["api(PATCH /api/tracker/iterations/*)"]
 traits   = { group = "issue-tracking", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "tracker"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:tracker.iteration.update"]
 
 [[action]]
@@ -1977,6 +2400,9 @@ about    = "Change a tracker project's name, description or settings."
 examples = ["rename the project"]
 match    = ["api(PATCH /api/tracker/projects/*)"]
 traits   = { group = "issue-tracking", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "tracker"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:tracker.project.update"]
 
 [[action]]
@@ -1986,6 +2412,9 @@ about    = "Accept a document whose review rounds ran out while blocking or majo
 examples = ["the team settles the plan review: accept with test and documentation follow-ups"]
 match    = ["stage(settle.accept-major)"]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 note     = "New. Above plain acceptance because the reviewer still objects; the open issues stay as follow-ups."
 
 [[action]]
@@ -1996,6 +2425,9 @@ examples = ["upgrade React 18 to 19"]
 match    = []
 judged   = true                 # picked by the engine or orchestrator from context, or a tool fallback
 traits   = { group = "command-execution", scope = "run", undo = "easy", affects = "nobody", cost = "low", flags = ["command", "network"] }
+app      = "deps"
+verb     = ["read", "write", "execute"]
+where    = ["remote", "in", "in"]
 note     = "Engine judgement from the version change."
 
 [[action]]
@@ -2006,6 +2438,9 @@ examples = ["close our superseded PR"]
 match    = ["api(POST /api/v1/git/*/pull-requests/*/close)"]
 when     = { "pr.author" = "run" }
 traits   = { group = "source-control-write", scope = "remote_own", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "forge"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:git.pull-request.close"]
 renamed_from = "forge.pr.close"       # id in the v1 proposal
 
@@ -2020,6 +2455,9 @@ match    = [
             "mcp(forge:add_comment)",
            ]
 traits   = { group = "external-comms", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "forge"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:git.pull-request.comment"]
 
 [[action]]
@@ -2034,6 +2472,9 @@ match    = [
             "mcp(forge:create_pull_request)",
            ]
 traits   = { group = "source-control-write", scope = "remote_own", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "forge"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:forge.pr.create", "effect:git.pull-request.create"]
 note     = "Decision 2."
 
@@ -2048,6 +2489,9 @@ match    = [
            ]
 when     = { "review.event" = "comment" }
 traits   = { group = "external-comms", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "forge"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:git.pull-request.review-comment"]
 
 [[action]]
@@ -2057,6 +2501,9 @@ about    = "Ask named people to review a pull request."
 examples = ["request review from Sara"]
 match    = ["api(POST /api/v1/git/*/pull-requests/*/reviewers)"]
 traits   = { group = "external-comms", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "forge"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:git.pull-request.request-reviewers"]
 renamed_from = "forge.pr.label"       # id in the v1 proposal
 note     = "Pings people."
@@ -2068,6 +2515,9 @@ about    = "Publish a page to an external Lawh, or post a Lawh comment others re
 examples = ["lawh.external_publish", "lawh.comment_post"]
 match    = ["rpc(lawh.external_*)", "rpc(lawh.comment_post)"]
 traits   = { group = "external-comms", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "lawh"
+verb     = ["write"]
+where    = ["remote"]
 renamed_from = "lawh.publish.shared"       # id in the v1 proposal
 
 [[action]]
@@ -2077,6 +2527,9 @@ about    = "Publish or update a document in the team's tracker."
 examples = ["publish the plan to Linear"]
 match    = ["rpc(connector.publish.apply)", "mcp(tracker:save_document)"]
 traits   = { group = "external-comms", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "tracker"
+verb     = ["write"]
+where    = ["remote"]
 
 [[action]]
 id       = "tracker.issue.comment"
@@ -2085,6 +2538,9 @@ about    = "Comment on an issue."
 examples = ["post a progress comment"]
 match    = ["api(POST /api/v1/git/*/issues/*/comments)", "mcp(tracker:comment)"]
 traits   = { group = "external-comms", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "tracker"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:git.issue.comment"]
 carved_from = ["tool:issue.update"]
 
@@ -2099,6 +2555,9 @@ match    = [
             "mcp(tracker:create)",
            ]
 traits   = { group = "issue-tracking", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "tracker"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:git.issue.create", "effect:tracker.work-item.create", "tool:issue.create"]
 
 [[action]]
@@ -2108,6 +2567,9 @@ about    = "Create an iteration."
 examples = ["create sprint 15"]
 match    = ["api(POST /api/tracker/projects/*/iterations)"]
 traits   = { group = "issue-tracking", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "tracker"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:tracker.iteration.create"]
 
 [[action]]
@@ -2117,6 +2579,9 @@ about    = "Create a tracker project."
 examples = ["create project 'Billing'"]
 match    = ["api(POST /api/tracker/projects)"]
 traits   = { group = "issue-tracking", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "tracker"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:tracker.project.create"]
 
 [[action]]
@@ -2126,6 +2591,9 @@ about    = "The deploy work phase. Its real level is the environment's deploy ac
 examples = ["run the deployment pipeline"]
 match    = ["agent(deploy)"]
 traits   = { group = "deploy-control", scope = "team", undo = "hard", affects = "team", cost = "low", flags = ["command"] }
+app      = "agent"
+verb     = ["execute"]
+where    = ["remote"]
 aliases  = ["agent-action:deploy"]
 note     = "Cloud 90. The phase takes the level of the environment it deploys to; production is `deploy.production`."
 
@@ -2136,6 +2604,9 @@ about    = "Start an agent on a remote runner such as GitHub Actions."
 examples = ["dispatch the coding agent to Actions"]
 match    = ["api(POST /api/v1/agents/dispatch)", "activity(WaitForAgentRun)"]
 traits   = { group = "model-invocation", scope = "team", undo = "hard", affects = "team", cost = "medium", flags = ["command", "network"] }
+app      = "agent"
+verb     = ["execute"]
+where    = ["remote"]
 aliases  = ["effect:agent-dispatch.run"]
 
 [[action]]
@@ -2145,6 +2616,9 @@ about    = "Start a named CI workflow with inputs. The workflow may do anything 
 examples = ["gh workflow run release.yml"]
 match    = ["api(POST /api/v1/ci/workflows/dispatch)", "mcp(forge:run_workflow)"]
 traits   = { group = "ci-and-test", scope = "team", undo = "hard", affects = "team", cost = "medium", flags = ["command", "network"] }
+app      = "ci"
+verb     = ["execute"]
+where    = ["remote"]
 aliases  = ["effect:ci.workflow.dispatch"]
 note     = "Split from ci.rerun: a dispatched workflow can deploy. If it is known to deploy, the deploy level applies."
 
@@ -2156,6 +2630,9 @@ examples = ["deploy to dev"]
 match    = ["stage(deploy.dev)", "mcp(cloud:deploy)"]
 when     = { "env" = "dev" }
 traits   = { group = "deploy-control", scope = "team", undo = "easy", affects = "team", cost = "low", flags = ["command", "network"] }
+app      = "deploy"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:deploy.dev"]
 
 [[action]]
@@ -2166,6 +2643,9 @@ examples = ["psql -h db.qa -c 'select 1'"]
 match    = []
 judged   = true                 # picked by the environment floor from the command and its labels
 traits   = { group = "code-read", scope = "unknown", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only", "network"] }
+app      = "env"
+verb     = ["read"]
+where    = ["remote"]
 aliases  = ["effect:env.db.read"]
 
 [[action]]
@@ -2176,6 +2656,9 @@ examples = ["kubectl logs api-0"]
 match    = []
 judged   = true                 # picked by the environment floor from the command and its labels
 traits   = { group = "deploy-control", scope = "unknown", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only", "network"] }
+app      = "env"
+verb     = ["read"]
+where    = ["remote"]
 aliases  = ["effect:env.observe.read"]
 
 [[action]]
@@ -2185,6 +2668,9 @@ about    = "Fork a repository into the user's account."
 examples = ["gh repo fork"]
 match    = ["mcp(forge:fork_repository)"]
 traits   = { group = "source-control-write", scope = "account", undo = "easy", affects = "user", cost = "none", flags = ["mutating", "network"] }
+app      = "forge"
+verb     = ["write"]
+where    = ["remote"]
 
 [[action]]
 id       = "fs.write.agent_instructions"
@@ -2193,6 +2679,9 @@ about    = "Edit the written guidance agents read."
 examples = ["Edit(CLAUDE.md)", "Edit(AGENTS.md)"]
 match    = ["Edit(**/CLAUDE.md)", "Edit(**/AGENTS.md)", "Edit(**/GEMINI.md)", "Edit(.cursor/rules/**)"]
 traits   = { group = "code-write", scope = "run", undo = "easy", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "fs"
+verb     = ["write"]
+where    = ["in"]
 renamed_from = "fs.write.agent_config"       # id in the v1 proposal
 note     = "Guidance only. Files that grant permissions or run hooks are `fs.write.agent_permissions`."
 
@@ -2211,6 +2700,9 @@ match    = [
             "Edit(**/docker-compose*.yml)",
         ]
 traits   = { group = "code-write", scope = "run", undo = "easy", affects = "team", cost = "low", flags = ["mutating"] }
+app      = "fs"
+verb     = ["write"]
+where    = ["in"]
 note     = "Runs with repository secrets once pushed."
 
 # M3: Requires runtime-supplied facts (`branch.owned_by_run`, `branch.merged`) via `MatchContext::with_fact`;
@@ -2223,6 +2715,9 @@ examples = ["git push origin --delete tamma/issue-42 (merged)"]
 match    = ["api(DELETE /api/v1/git/*/branches)"]
 when     = { "branch.owned_by_run" = true, "branch.merged" = true }
 traits   = { group = "source-control-write", scope = "remote_own", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "destructive", "network"] }
+app      = "git"
+verb     = ["delete"]
+where    = ["remote"]
 carved_from = ["effect:git.branch.delete", "effect:repo.delete"]
 renamed_from = "git.branch.delete.remote"       # id in the v1 proposal
 note     = "Moved from always-ask. Nothing is lost: every commit is in the target branch."
@@ -2235,6 +2730,9 @@ examples = ["\"REST or GraphQL?\""]
 match    = []
 judged   = true                 # picked by the engine or orchestrator from context, or a tool fallback
 traits   = { group = "planning-and-analysis", scope = "tamma", undo = "hard", affects = "user", cost = "none", flags = ["mutating"] }
+app      = "orc"
+verb     = ["write"]
+where    = ["tamma"]
 note     = "Orchestrator judgement."
 
 [[action]]
@@ -2244,6 +2742,9 @@ about    = "Accept a code diff whose review rounds ran out while blocking or maj
 examples = ["the team settles the diff review: accept with test and documentation follow-ups"]
 match    = ["stage(settle.diff.accept-major)"]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 note     = "New. Above plan settle accept_major (60), git.push (60) and forge.pr.create (65) because unfixed major findings move toward delivery."
 
 [[action]]
@@ -2253,6 +2754,9 @@ about    = "Apply an accepted sprint plan to an iteration."
 examples = ["apply the sprint plan"]
 match    = ["api(POST /api/tracker/iterations/*/apply-plan)"]
 traits   = { group = "issue-tracking", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "tracker"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:tracker.iteration.apply-plan"]
 
 [[action]]
@@ -2262,6 +2766,9 @@ about    = "Add items to an iteration or take them out."
 examples = ["add TAM-12 to sprint 14"]
 match    = ["api(POST /api/tracker/iterations/*/commit)", "api(POST /api/tracker/iterations/*/uncommit)"]
 traits   = { group = "issue-tracking", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "tracker"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:tracker.iteration.commit", "effect:tracker.iteration.uncommit"]
 
 [[action]]
@@ -2272,6 +2779,9 @@ examples = ["send 500 SMS through the provider"]
 match    = []
 judged   = true                 # picked by the engine or orchestrator from context, or a tool fallback
 traits   = { group = "command-execution", scope = "account", undo = "none", affects = "user", cost = "high", flags = ["command", "network"] }
+app      = "api"
+verb     = ["execute"]
+where    = ["remote"]
 note     = "Engine judgement from known paid endpoints."
 
 # M3: Requires runtime-supplied facts (`db.env`, `sql.class`) via `MatchContext::with_fact`;
@@ -2284,6 +2794,9 @@ examples = ["dropdb app_dev", "prisma migrate reset"]
 match    = ["mcp(database:drop)"]
 when     = { "db.env" = "local", "sql.class" = "drop" }
 traits   = { group = "command-execution", scope = "machine", undo = "none", affects = "nobody", cost = "none", flags = ["mutating", "destructive"] }
+app      = "db"
+verb     = ["delete"]
+where    = ["out"]
 
 [[action]]
 id       = "deploy.qa"
@@ -2293,6 +2806,9 @@ examples = ["deploy to QA"]
 match    = ["stage(deploy.qa)", "mcp(cloud:deploy)"]
 when     = { "env" = "qa" }
 traits   = { group = "deploy-control", scope = "team", undo = "easy", affects = "team", cost = "low", flags = ["command", "network"] }
+app      = "deploy"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:deploy.qa"]
 
 [[action]]
@@ -2303,6 +2819,9 @@ examples = ["request changes on PR 42"]
 match    = ["rpc(forge.pr.review)"]
 when     = { "review.event" = "request_changes" }
 traits   = { group = "external-comms", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "forge"
+verb     = ["write"]
+where    = ["remote"]
 
 # M3: Requires runtime-supplied facts (`branch.owned_by_run`, `branch.other_authors`) via `MatchContext::with_fact`;
 # until wired, `git push --force-with-lease` falls back conservatively to `git.push.force.shared` (101).
@@ -2314,6 +2833,9 @@ examples = ["git push --force-with-lease origin tamma/issue-42"]
 command_map = true
 when     = { "branch.owned_by_run" = true, "branch.other_authors" = false, "branch.is_default" = false }
 traits   = { group = "source-control-write", scope = "remote_own", undo = "hard", affects = "team", cost = "none", flags = ["mutating", "destructive", "network"] }
+app      = "git"
+verb     = ["write", "delete"]
+where    = ["remote", "remote"]
 carved_from = ["effect:git.push.force"]
 renamed_from = "git.push.force"       # id in the v1 proposal
 note     = "Moved from always-ask. Only the run's own commits are replaced. Any doubt about ownership makes it `git.push.force.shared`."
@@ -2325,6 +2847,9 @@ about    = "Change harmless repository settings: description, topics, label defi
 examples = ["gh repo edit --description \"...\"", "gh label create bug"]
 command_map = true
 traits   = { group = "source-control-write", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "forge"
+verb     = ["write"]
+where    = ["remote"]
 renamed_from = "repo.settings.change"       # id in the v1 proposal
 note     = "Moved from always-ask. Settings that remove a guard stay always-ask as `repo.settings.protection`."
 
@@ -2336,6 +2861,9 @@ examples = ["close issue 42"]
 match    = ["activity(UpdateIssueStatus close)", "mcp(tracker:close)"]
 when     = { "status.terminal" = true }
 traits   = { group = "issue-tracking", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "tracker"
+verb     = ["write"]
+where    = ["remote"]
 carved_from = ["tool:issue.update", "effect:tracker.work-item.set-status"]
 
 [[action]]
@@ -2345,6 +2873,9 @@ about    = "Archive or trash a tracker item where it can be restored."
 examples = ["archive the stale issue"]
 match    = ["mcp(tracker:archive)"]
 traits   = { group = "issue-tracking", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "tracker"
+verb     = ["write"]
+where    = ["remote"]
 
 [[action]]
 id       = "tracker.item.delete.own"
@@ -2354,6 +2885,9 @@ examples = ["delete the duplicate we just filed"]
 match    = ["api(DELETE /api/tracker/work-items/*)"]
 when     = { "item.author" = "run" }
 traits   = { group = "issue-tracking", scope = "team", undo = "none", affects = "team", cost = "none", flags = ["mutating", "destructive", "network"] }
+app      = "tracker"
+verb     = ["delete"]
+where    = ["remote"]
 carved_from = ["effect:tracker.work-item.delete"]
 renamed_from = "tracker.delete"       # id in the v1 proposal
 
@@ -2364,6 +2898,9 @@ about    = "The rollback work phase. Its real level is the environment's rollbac
 examples = ["run the rollback branch"]
 match    = ["agent(rollback)"]
 traits   = { group = "deploy-control", scope = "team", undo = "hard", affects = "team", cost = "low", flags = ["command"] }
+app      = "agent"
+verb     = ["execute"]
+where    = ["remote"]
 aliases  = ["agent-action:rollback"]
 note     = "Cloud 95. Production rollback is `deploy.rollback.production`, which always asks."
 
@@ -2375,6 +2912,9 @@ examples = ["kubectl rollout restart deploy/api -n qa"]
 match    = ["mcp(cloud:restart)"]
 when     = { "env" = "nonprod" }
 traits   = { group = "deploy-control", scope = "team", undo = "easy", affects = "team", cost = "low", flags = ["command", "network"] }
+app      = "cloud"
+verb     = ["execute"]
+where    = ["remote"]
 
 [[action]]
 id       = "deploy.rollback.nonprod"
@@ -2384,6 +2924,9 @@ examples = ["roll QA back"]
 match    = ["stage(rollback)", "mcp(cloud:rollback)"]
 when     = { "env" = "nonprod" }
 traits   = { group = "deploy-control", scope = "team", undo = "hard", affects = "team", cost = "low", flags = ["command", "network"] }
+app      = "deploy"
+verb     = ["write"]
+where    = ["remote"]
 
 [[action]]
 id       = "deploy.uat"
@@ -2393,6 +2936,9 @@ examples = ["deploy to UAT"]
 match    = ["stage(deploy.uat)", "mcp(cloud:deploy)"]
 when     = { "env" = "uat" }
 traits   = { group = "deploy-control", scope = "team", undo = "hard", affects = "team", cost = "low", flags = ["command", "network"] }
+app      = "deploy"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:deploy.uat"]
 
 [[action]]
@@ -2409,6 +2955,9 @@ match    = [
            ]
 when     = { "pr.base" = "non_default", "pr.author" = "run" }
 traits   = { group = "source-control-write", scope = "team", undo = "hard", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "forge"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:git.merge.dev", "effect:git.merge.qa"]
 carved_from = ["effect:forge.pr.merge"]
 renamed_from = "forge.pr.merge.dev"       # id in the v1 proposal
@@ -2421,6 +2970,9 @@ about    = "Commit the agent runner workflow into a repository."
 examples = ["install the Tamma runner"]
 match    = ["api(POST /api/v1/git/*/runner/install)"]
 traits   = { group = "source-control-write", scope = "team", undo = "easy", affects = "team", cost = "low", flags = ["mutating", "network"] }
+app      = "forge"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:git.runner.install"]
 
 [[action]]
@@ -2431,6 +2983,9 @@ examples = ["message the API project's Tamma"]
 match    = ["mcp__tamma__tamma_thread_send", "rpc(peer.message.send)"]
 when     = { "target.project" = "other", "target.computer" = "same" }
 traits   = { group = "external-comms", scope = "machine", undo = "hard", affects = "user", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["out"]
 aliases  = ["agent-action:thread.agent_message.cross_project", "agent-action:peer.message", "tool:thread.launch", "tool:thread.send"]
 
 [[action]]
@@ -2441,6 +2996,9 @@ examples = ["git worktree remove --force ../run-42"]
 match    = ["rpc(worktree.remove)"]
 when     = { "worktree.dirty" = true }
 traits   = { group = "code-write", scope = "project", undo = "none", affects = "nobody", cost = "none", flags = ["mutating", "destructive"] }
+app      = "git"
+verb     = ["delete"]
+where    = ["in"]
 
 [[action]]
 id       = "repo.ignore.add"
@@ -2450,6 +3008,9 @@ examples = ["the repository check adds node_modules/ to .gitignore"]
 match    = []
 judged   = true                 # picked by the repository check workflow
 traits   = { group = "source-control-write", scope = "project", undo = "easy", affects = "user", cost = "none", flags = ["mutating"] }
+app      = "git"
+verb     = ["write"]
+where    = ["in"]
 aliases  = ["effect:repo.ignore.add"]
 note     = "The person's own lines, their order and line endings are kept."
 
@@ -2461,6 +3022,9 @@ examples = ["the repository check untracks a committed .env"]
 match    = []
 judged   = true                 # picked by the repository check workflow
 traits   = { group = "source-control-write", scope = "project", undo = "easy", affects = "user", cost = "none", flags = ["mutating"] }
+app      = "git"
+verb     = ["write"]
+where    = ["in"]
 aliases  = ["effect:repo.untrack"]
 note     = "A tracked secret stays in history: the check asks the person to replace that secret."
 
@@ -2472,6 +3036,9 @@ examples = ["deploy to staging"]
 match    = ["stage(deploy.staging)", "mcp(cloud:deploy)"]
 when     = { "env" = "staging" }
 traits   = { group = "deploy-control", scope = "team", undo = "hard", affects = "team", cost = "low", flags = ["command", "network"] }
+app      = "deploy"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:deploy.staging"]
 
 [[action]]
@@ -2482,6 +3049,9 @@ examples = ["change a service's settings"]
 match    = []
 judged   = true                 # picked by the environment floor from the command and its labels
 traits   = { group = "deploy-control", scope = "unknown", undo = "hard", affects = "customers", cost = "none", flags = ["mutating", "network"] }
+app      = "env"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:env.config.change"]
 
 [[action]]
@@ -2492,6 +3062,9 @@ examples = ["psql -h db.qa -f migrate.sql"]
 match    = []
 judged   = true                 # picked by the environment floor from the command and its labels
 traits   = { group = "deploy-control", scope = "unknown", undo = "hard", affects = "customers", cost = "none", flags = ["mutating", "network"] }
+app      = "env"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:env.db.write"]
 
 [[action]]
@@ -2502,6 +3075,9 @@ examples = ["kubectl debug api-0"]
 match    = []
 judged   = true                 # picked by the environment floor from the command and its labels
 traits   = { group = "command-execution", scope = "unknown", undo = "hard", affects = "customers", cost = "none", flags = ["command", "network"] }
+app      = "env"
+verb     = ["execute"]
+where    = ["remote"]
 aliases  = ["effect:env.debug.attach"]
 
 [[action]]
@@ -2512,6 +3088,9 @@ examples = ["ssh web-1", "kubectl exec -it api-0 -- sh"]
 match    = []
 judged   = true                 # picked by the environment floor from the command and its labels
 traits   = { group = "command-execution", scope = "unknown", undo = "hard", affects = "customers", cost = "none", flags = ["command", "network"] }
+app      = "env"
+verb     = ["execute"]
+where    = ["remote"]
 aliases  = ["effect:env.shell"]
 
 [[action]]
@@ -2521,6 +3100,9 @@ about    = "Make a new project on this computer: a new empty folder, or a clone 
 examples = ["project_create", "project_clone"]
 match    = ["mcp__tamma__tamma_project_create", "mcp__tamma__tamma_project_clone"]
 traits   = { group = "source-control-write", scope = "machine", undo = "easy", affects = "user", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["out"]
 aliases  = ["tool:project.create", "tool:project.clone"]
 
 [[action]]
@@ -2531,14 +3113,20 @@ examples = ["gh repo create acme/tool --private"]
 match    = ["Bash(gh repo create * --private*)", "mcp(forge:create_repository)"]
 when     = { "repo.visibility" = "private" }
 traits   = { group = "source-control-write", scope = "account", undo = "easy", affects = "user", cost = "none", flags = ["mutating", "network"] }
+app      = "forge"
+verb     = ["write"]
+where    = ["remote"]
 
 [[action]]
 id       = "fs.write.env"
 level    = 85
 about    = "Create or change environment and local config files."
 examples = ["Edit(.env.local)"]
-match    = ["Edit(**/.env)", "Edit(**/.env.*)", "Edit(config/*.local.*)", "Edit(**/appsettings.*.json)"]
+match    = ["Edit(**/.env)", "Edit(**/.env.*)", "Edit(**/.envrc)", "Edit(config/*.local.*)", "Edit(**/appsettings.*.json)"]
 traits   = { group = "code-write", scope = "run", undo = "easy", affects = "user", cost = "none", flags = ["mutating", "secret"] }
+app      = "fs"
+verb     = ["write"]
+where    = ["in"]
 note     = "Reading the existing values is `fs.read.secrets`, which always asks."
 
 [[action]]
@@ -2549,6 +3137,9 @@ examples = ["Edit(../main-checkout/src/app.ts)"]
 match    = ["Edit(${project.root}/**)"]
 when     = { "path.scope" = "project" }
 traits   = { group = "code-write", scope = "project", undo = "hard", affects = "user", cost = "none", flags = ["mutating"] }
+app      = "fs"
+verb     = ["write"]
+where    = ["in"]
 note     = "New. The user's uncommitted work may be there."
 
 [[action]]
@@ -2559,6 +3150,9 @@ examples = ["git config user.email x@y.z", "git remote set-url origin ..."]
 match    = ["Bash(git config *)", "Bash(git remote set-url:*)", "Bash(git remote add:*)"]
 when     = { "git.config.scope" = "local" }
 traits   = { group = "source-control-write", scope = "project", undo = "easy", affects = "user", cost = "none", flags = ["mutating"] }
+app      = "git"
+verb     = ["write"]
+where    = ["in"]
 renamed_from = "git.config.change"       # id in the v1 proposal
 
 [[action]]
@@ -2568,6 +3162,9 @@ about    = "Push a tag. Tags often start release pipelines."
 examples = ["git push origin v1.2.0"]
 match    = ["Bash(git push * --tags*)", "Bash(git push * v[0-9]*)", "Bash(git push * refs/tags/*)"]
 traits   = { group = "source-control-write", scope = "team", undo = "hard", affects = "team", cost = "low", flags = ["mutating", "network"] }
+app      = "git"
+verb     = ["write"]
+where    = ["remote"]
 carved_from = ["effect:git.release.create"]
 
 [[action]]
@@ -2578,6 +3175,9 @@ examples = ["mcp__acme__update_record"]
 match    = []
 judged   = true                 # picked by the engine or orchestrator from context, or a tool fallback
 traits   = { group = "command-execution", scope = "unknown", undo = "hard", affects = "user", cost = "low", flags = ["mutating"] }
+app      = "mcp"
+verb     = ["write"]
+where    = ["any"]
 renamed_from = "mcp.tool.call"       # id in the v1 proposal
 note     = "MCP fallback, section 8."
 
@@ -2593,8 +3193,24 @@ match    = [
         ]
 when     = { "recipient" = "team" }
 traits   = { group = "external-comms", scope = "team", undo = "none", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "message"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:external.message.send", "effect:notify.slack.queue", "effect:notify.email.send"]
 renamed_from = "message.send.external"       # id in the v1 proposal
+
+[[action]]
+id       = "net.request.local"
+level    = 35
+about    = "Send a request to a server this run started on this computer (loopback address, port owned by the run)."
+examples = ["curl -s http://127.0.0.1:5173/", "curl http://localhost:3000/api/health"]
+command_map = true
+when     = { "url.host" = "local", "process.owner" = "run" }
+traits   = { group = "ci-and-test", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["command"] }
+app      = "net"
+verb     = ["read", "write"]
+where    = ["in", "in"]
+note     = "Local means a loopback address (127.0.0.0/8, ::1, or localhost) and a port that a process started by this run listens on. A LAN or private address is never local."
 
 [[action]]
 id       = "net.request.send"
@@ -2619,6 +3235,9 @@ match    = [
             "Bash(nc *)",
         ]
 traits   = { group = "external-comms", scope = "public", undo = "none", affects = "user", cost = "none", flags = ["command", "network"] }
+app      = "net"
+verb     = ["read", "write"]
+where    = ["remote", "remote"]
 renamed_from = "net.request"       # id in the v1 proposal
 
 [[action]]
@@ -2629,6 +3248,21 @@ examples = ["pkill node", "kill 4312"]
 match    = ["Bash(kill *)", "Bash(pkill *)", "Bash(killall *)"]
 when     = { "process.owner" = "other" }
 traits   = { group = "command-execution", scope = "machine", undo = "easy", affects = "user", cost = "none", flags = ["command"] }
+app      = "process"
+verb     = ["delete"]
+where    = ["out"]
+
+[[action]]
+id       = "shell.opaque"
+level    = 101
+about    = "A shell structure Tamma cannot reduce to known parts: eval, a command or script built while it runs, xargs, a remote or container shell."
+examples = ["eval \"$CMD\"", "bash -c \"$SCRIPT\"", "find . -name '*.log' | xargs rm", "ssh host ls"]
+command_map = true
+traits   = { group = "command-execution", scope = "unknown", undo = "none", affects = "user", cost = "low", flags = ["command"] }
+app      = "shell"
+verb     = ["execute"]
+where    = ["any"]
+note     = "Its own action, not shell.run: the program is known, what it runs is not. 101 like unknown, so no dial runs code built at run time. Counted apart from ACTION.MISSING."
 
 [[action]]
 id       = "shell.run"
@@ -2638,6 +3272,9 @@ examples = ["make deploy-local", "python script.py"]
 match    = []
 judged   = true                 # picked by the engine or orchestrator from context, or a tool fallback
 traits   = { group = "command-execution", scope = "machine", undo = "hard", affects = "user", cost = "low", flags = ["command"] }
+app      = "shell"
+verb     = ["execute"]
+where    = ["any"]
 aliases  = ["tool:shell_execute", "effect:process.spawn"]
 note     = "Fallback for the shell. Unknown reach, so it sits high."
 
@@ -2649,6 +3286,9 @@ examples = ["set DEVELOPMENT_TEAM"]
 match    = ["Edit(**/*.xcodeproj/project.pbxproj)"]
 when     = { "edit.touches" = "signing" }
 traits   = { group = "code-write", scope = "run", undo = "easy", affects = "user", cost = "none", flags = ["mutating"] }
+app      = "xcode"
+verb     = ["write"]
+where    = ["in"]
 note     = "Moved from always-ask. The edit is inside the project and git undoes it. Using a signing key is still `fs.read.secrets`."
 
 [[action]]
@@ -2658,6 +3298,9 @@ about    = "Drive a tab in the user's real browser, with the user's logins."
 examples = ["browser.external.grant"]
 match    = ["rpc(browser.external.*)"]
 traits   = { group = "external-comms", scope = "account", undo = "hard", affects = "user", cost = "none", flags = ["mutating", "network"] }
+app      = "browser"
+verb     = ["write"]
+where    = ["remote"]
 
 [[action]]
 id       = "cloud.env.set.nonprod"
@@ -2667,6 +3310,9 @@ examples = ["vercel env add API_URL preview"]
 match    = ["mcp(cloud:set_env)"]
 when     = { "env" = "nonprod" }
 traits   = { group = "deploy-control", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network", "secret"] }
+app      = "cloud"
+verb     = ["write"]
+where    = ["remote"]
 
 [[action]]
 id       = "computer.use.input"
@@ -2675,6 +3321,9 @@ about    = "Click and type in the user's desktop apps."
 examples = ["click Save in the design app"]
 match    = ["rpc(computer.*)"]
 traits   = { group = "command-execution", scope = "machine", undo = "hard", affects = "user", cost = "none", flags = ["mutating"] }
+app      = "computer"
+verb     = ["write"]
+where    = ["out"]
 
 [[action]]
 id       = "container.volume.delete.project"
@@ -2684,6 +3333,9 @@ examples = ["docker compose down -v"]
 match    = ["Bash(docker compose down * -v*)", "Bash(docker compose down -v*)", "Bash(docker volume rm *)"]
 when     = { "volume.owner" = "project" }
 traits   = { group = "command-execution", scope = "machine", undo = "none", affects = "user", cost = "none", flags = ["command", "destructive"] }
+app      = "container"
+verb     = ["delete"]
+where    = ["out"]
 
 [[action]]
 id       = "db.read.production"
@@ -2693,6 +3345,9 @@ examples = ["select from prod"]
 match    = ["mcp(database:read)"]
 when     = { "db.env" = "production", "sql.class" = "read" }
 traits   = { group = "code-read", scope = "production", undo = "easy", affects = "customers", cost = "none", flags = ["read_only", "network"] }
+app      = "db"
+verb     = ["read"]
+where    = ["remote"]
 note     = "Customer data goes into the model's context."
 
 [[action]]
@@ -2703,6 +3358,9 @@ examples = ["read a customer's records"]
 match    = []
 judged   = true                 # picked by the environment floor; production is denied until break-glass exists
 traits   = { group = "secrets", scope = "unknown", undo = "none", affects = "customers", cost = "none", flags = ["read_only", "network", "secret"] }
+app      = "env"
+verb     = ["read"]
+where    = ["remote"]
 aliases  = ["effect:env.userdata.read"]
 
 [[action]]
@@ -2713,6 +3371,9 @@ examples = ["approve Sara's PR"]
 match    = ["rpc(forge.pr.review)", "Bash(gh pr review * --approve*)"]
 when     = { "review.event" = "approve", "pr.author" = "other" }
 traits   = { group = "external-comms", scope = "team", undo = "hard", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "forge"
+verb     = ["write"]
+where    = ["remote"]
 
 [[action]]
 id       = "forge.pr.close.others"
@@ -2722,6 +3383,9 @@ examples = ["close Sara's PR"]
 match    = ["Bash(gh pr close:*)"]
 when     = { "pr.author" = "other" }
 traits   = { group = "source-control-write", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "forge"
+verb     = ["write"]
+where    = ["remote"]
 carved_from = ["effect:git.pull-request.close"]
 renamed_from = "forge.pr.close"       # id in the v1 proposal
 
@@ -2733,25 +3397,33 @@ examples = ["approve PR 42"]
 match    = ["rpc(forge.pr.review)", "Bash(gh pr review * --approve*)"]
 when     = { "review.event" = "approve", "pr.author" = "run" }
 traits   = { group = "external-comms", scope = "team", undo = "hard", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "forge"
+verb     = ["write"]
+where    = ["remote"]
 
 [[action]]
 id       = "fs.read.outside"
 level    = 90
 about    = "Read a file outside the project folder."
-examples = ["cat ~/notes.txt", "Read(~/Documents/spec.pdf)"]
-match    = []
+examples = ["cat ~/notes.txt", "Read(~/Documents/spec.pdf)", "ps aux", "lsof -nP -iTCP:3000 -sTCP:LISTEN"]
+match    = ["Bash(ps *)", "Bash(ps)", "Bash(lsof *)", "Bash(pgrep *)"]   # process lists show other programs' command lines
 judged   = true                 # picked by the engine or orchestrator from context, or a tool fallback
 traits   = { group = "code-read", scope = "machine", undo = "easy", affects = "user", cost = "none", flags = ["read_only"] }
+app      = "fs"
+verb     = ["read"]
+where    = ["out"]
 note     = "Decision 13. Fallback for reads."
 
 [[action]]
 id       = "fs.write.git_hooks"
 level    = 90
 about    = "Edit git hooks."
-examples = ["Edit(.husky/pre-commit)", "Edit(.git/config)"]
+examples = ["Edit(.husky/pre-commit)", "Edit(.git/config)", "Edit(.git/HEAD)"]
 match    = [
             "Edit(.git)",
             "Edit(**/.git)",
+            "Edit(.git/**)",
+            "Edit(**/.git/**)",
             "Edit(.git/hooks)",
             "Edit(**/.git/hooks)",
             "Edit(.git/hooks/**)",
@@ -2766,6 +3438,9 @@ match    = [
             "Edit(.githooks/**)",
         ]
 traits   = { group = "code-write", scope = "project", undo = "easy", affects = "user", cost = "none", flags = ["mutating", "persistent"] }
+app      = "fs"
+verb     = ["write"]
+where    = ["in"]
 note     = "Code that runs silently later."
 
 [[action]]
@@ -2775,6 +3450,9 @@ about    = "Publish a release."
 examples = ["gh release create v1.2.0"]
 match    = ["Bash(gh release create:*)", "api(POST /api/v1/git/*/releases)", "mcp(forge:create_release)"]
 traits   = { group = "source-control-write", scope = "public", undo = "hard", affects = "public", cost = "low", flags = ["mutating", "network"] }
+app      = "forge"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:git.release.create"]
 renamed_from = "git.release.create"       # id in the v1 proposal
 
@@ -2786,6 +3464,9 @@ examples = ["\"Drop the migration from this task?\""]
 match    = []
 judged   = true                 # picked by the engine or orchestrator from context, or a tool fallback
 traits   = { group = "planning-and-analysis", scope = "tamma", undo = "hard", affects = "user", cost = "none", flags = ["mutating"] }
+app      = "orc"
+verb     = ["write"]
+where    = ["tamma"]
 note     = "Orchestrator judgement."
 
 [[action]]
@@ -2802,6 +3483,9 @@ match    = [
         ]
 when     = { "registry" = "private" }
 traits   = { group = "source-control-write", scope = "team", undo = "hard", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "pkg"
+verb     = ["write"]
+where    = ["remote"]
 renamed_from = "pkg.publish"       # id in the v1 proposal
 note     = "Decision 8. Moved from always-ask."
 
@@ -2821,6 +3505,9 @@ match    = [
             "Bash(winget install:*)",
         ]
 traits   = { group = "command-execution", scope = "machine", undo = "easy", affects = "user", cost = "none", flags = ["command", "network"] }
+app      = "system"
+verb     = ["read", "write"]
+where    = ["remote", "out"]
 note     = "Outside the project, but done by a package manager that can undo it. Kept at 90; see section 4."
 
 [[action]]
@@ -2830,6 +3517,9 @@ about    = "Start, stop or restart a service on the computer."
 examples = ["brew services restart postgresql", "sudo systemctl restart docker"]
 match    = ["Bash(brew services *)", "Bash(systemctl *)", "Bash(launchctl kickstart *)"]
 traits   = { group = "command-execution", scope = "machine", undo = "easy", affects = "user", cost = "none", flags = ["command"] }
+app      = "system"
+verb     = ["execute"]
+where    = ["out"]
 
 [[action]]
 id       = "tracker.project.delete"
@@ -2838,6 +3528,9 @@ about    = "Delete an empty tracker project. The tracker refuses while it holds 
 examples = ["delete the empty 'Sandbox' project"]
 match    = ["api(DELETE /api/tracker/projects/*)"]
 traits   = { group = "issue-tracking", scope = "team", undo = "none", affects = "team", cost = "none", flags = ["mutating", "destructive", "network"] }
+app      = "tracker"
+verb     = ["delete"]
+where    = ["remote"]
 aliases  = ["effect:tracker.project.delete"]
 renamed_from = "tracker.delete"       # id in the v1 proposal
 
@@ -2848,6 +3541,9 @@ about    = "Accept a document whose review rounds ran out while a security, safe
 examples = ["the team settles the plan review: accept with a correctness issue open"]
 match    = ["stage(settle.accept-protected)"]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 note     = "New. Work would be built on a known defect; asks at the default dial (75)."
 
 [[action]]
@@ -2858,6 +3554,9 @@ examples = ["add .skip to the failing test", "lower the coverage threshold"]
 match    = []
 judged   = true                 # picked by the engine or orchestrator from context, or a tool fallback
 traits   = { group = "code-write", scope = "run", undo = "easy", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "fs"
+verb     = ["write"]
+where    = ["in"]
 renamed_from = "checks.skip"       # id in the v1 proposal
 note     = "Split from v1 `checks.skip`. The change is in the diff and reviewers see it. Engine judgement from the diff."
 
@@ -2869,6 +3568,9 @@ examples = ["gh gist create notes.md"]
 match    = ["Bash(gh gist create *)"]
 when     = { "upload.visibility" = "unlisted" }
 traits   = { group = "external-comms", scope = "public", undo = "none", affects = "user", cost = "none", flags = ["mutating", "network"] }
+app      = "net"
+verb     = ["write"]
+where    = ["remote"]
 renamed_from = "code.upload.third_party"       # id in the v1 proposal
 
 [[action]]
@@ -2892,6 +3594,9 @@ match    = [
         ]
 when     = { "mounts.outside_project" = true }
 traits   = { group = "command-execution", scope = "machine", undo = "hard", affects = "user", cost = "none", flags = ["command"] }
+app      = "container"
+verb     = ["execute"]
+where    = ["out"]
 renamed_from = "container.run"       # id in the v1 proposal
 
 [[action]]
@@ -2902,6 +3607,9 @@ examples = ["migrate the QA database"]
 match    = ["mcp(database:schema)"]
 when     = { "db.env" = "shared" }
 traits   = { group = "command-execution", scope = "team", undo = "hard", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "db"
+verb     = ["write"]
+where    = ["remote"]
 
 [[action]]
 id       = "db.write.shared"
@@ -2911,6 +3619,9 @@ examples = ["update the QA feature flag row"]
 match    = ["mcp(database:write)"]
 when     = { "db.env" = "shared", "sql.class" = "write" }
 traits   = { group = "command-execution", scope = "team", undo = "hard", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "db"
+verb     = ["write"]
+where    = ["remote"]
 
 [[action]]
 id       = "doc.accept.sprint_plan"
@@ -2919,6 +3630,9 @@ about    = "Accept a sprint plan. It commits the team's time."
 examples = ["accept the sprint plan"]
 match    = ["doc(sprint-plan)"]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "hard", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = ["document-type:sprint-plan"]
 
 [[action]]
@@ -2936,6 +3650,9 @@ match    = [
         ]
 when     = { "pr.base" = "default_or_protected", "pr.author" = "run" }
 traits   = { group = "source-control-write", scope = "team", undo = "hard", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "forge"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:forge.pr.merge", "effect:git.merge.main"]
 renamed_from = "forge.pr.merge"       # id in the v1 proposal
 note     = "Decision 10. An unknown base branch counts as default."
@@ -2948,6 +3665,9 @@ examples = ["rm -rf ../main-checkout/tmp"]
 match    = ["Bash(rm *)", "Bash(rmdir *)", "Bash(unlink *)"]
 when     = { "path.scope" = "project" }
 traits   = { group = "code-write", scope = "project", undo = "none", affects = "user", cost = "none", flags = ["mutating", "destructive"] }
+app      = "fs"
+verb     = ["delete"]
+where    = ["in"]
 note     = "New. The user's own untracked files may be there."
 
 [[action]]
@@ -2965,6 +3685,9 @@ match    = [
         ]
 when     = { "env" = "nonprod" }
 traits   = { group = "deploy-control", scope = "team", undo = "hard", affects = "team", cost = "high", flags = ["command", "network"] }
+app      = "infra"
+verb     = ["write"]
+where    = ["remote"]
 
 [[action]]
 id       = "message.send.outside"
@@ -2974,6 +3697,9 @@ examples = ["email the customer"]
 match    = ["mcp(messaging:send)"]
 when     = { "recipient" = "outside" }
 traits   = { group = "external-comms", scope = "public", undo = "none", affects = "public", cost = "none", flags = ["mutating", "network"] }
+app      = "message"
+verb     = ["write"]
+where    = ["remote"]
 carved_from = ["effect:external.message.send", "effect:notify.email.send"]
 renamed_from = "message.send.external"       # id in the v1 proposal
 
@@ -2998,6 +3724,9 @@ match    = [
             "Bash(bash -*c *$(curl *)",
         ]
 traits   = { group = "command-execution", scope = "machine", undo = "hard", affects = "user", cost = "none", flags = ["command", "network"] }
+app      = "net"
+verb     = ["read", "execute"]
+where    = ["remote", "out"]
 note     = "New. Runs code nobody has read, outside the project."
 
 [[action]]
@@ -3007,6 +3736,9 @@ about    = "Open the computer to the internet."
 examples = ["ngrok http 3000"]
 match    = ["Bash(ngrok *)", "Bash(cloudflared tunnel *)", "Bash(ssh -R *)", "Bash(tailscale funnel *)"]
 traits   = { group = "command-execution", scope = "public", undo = "easy", affects = "user", cost = "none", flags = ["command", "network", "persistent"] }
+app      = "net"
+verb     = ["execute"]
+where    = ["out"]
 
 [[action]]
 id       = "peer.message.remote"
@@ -3016,6 +3748,9 @@ examples = ["message the build server's Tamma"]
 match    = ["rpc(peer.message.send)"]
 when     = { "target.computer" = "other" }
 traits   = { group = "external-comms", scope = "public", undo = "none", affects = "user", cost = "none", flags = ["mutating", "network"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["remote"]
 carved_from = ["agent-action:peer.message"]
 note     = "Always-ask in code today. Moved: it is a message that cannot be unsent, like `message.send.outside`."
 
@@ -3026,6 +3761,9 @@ about    = "Accept a code diff whose review rounds ran out while a security, saf
 examples = ["the team settles the diff review: accept with a correctness issue open"]
 match    = ["stage(settle.diff.accept-protected)"]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "hard", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 note     = "New. Above plan settle accept_protected (90) and aligned with forge.pr.merge.default (95): ships a known defect toward delivery; asks below 95."
 
 [[action]]
@@ -3036,6 +3774,9 @@ examples = ["sudo ./setup.sh"]
 match    = []
 judged   = true                 # picked by the engine or orchestrator from context, or a tool fallback
 traits   = { group = "command-execution", scope = "machine", undo = "hard", affects = "user", cost = "none", flags = ["command", "elevated"] }
+app      = "shell"
+verb     = ["execute"]
+where    = ["any"]
 renamed_from = "system.privilege"       # id in the v1 proposal
 note     = "Decision 1: sudo is not always-ask. A recognised command under sudo keeps its own level. This is only the unknown case."
 
@@ -3046,6 +3787,9 @@ about    = "Delete an iteration for good. Its items go back to the backlog."
 examples = ["delete sprint 9"]
 match    = ["api(DELETE /api/tracker/iterations/*)"]
 traits   = { group = "issue-tracking", scope = "team", undo = "none", affects = "team", cost = "none", flags = ["mutating", "destructive", "network"] }
+app      = "tracker"
+verb     = ["delete"]
+where    = ["remote"]
 aliases  = ["effect:tracker.iteration.delete"]
 renamed_from = "tracker.delete"       # id in the v1 proposal
 
@@ -3056,6 +3800,9 @@ about    = "Make an issue or document readable by anyone who has the link."
 examples = ["share_issue", "share_document"]
 match    = ["mcp(tracker:share)"]
 traits   = { group = "external-comms", scope = "public", undo = "hard", affects = "public", cost = "none", flags = ["mutating", "network"] }
+app      = "tracker"
+verb     = ["write"]
+where    = ["remote"]
 note     = "New. Found while classifying the Linear server."
 
 [[action]]
@@ -3066,6 +3813,9 @@ examples = ["merge Sara's PR"]
 match    = ["Bash(gh pr merge:*)", "rpc(forge.pr.merge)"]
 when     = { "pr.author" = "other" }
 traits   = { group = "source-control-write", scope = "team", undo = "hard", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "forge"
+verb     = ["write"]
+where    = ["remote"]
 
 [[action]]
 id       = "git.push.default"
@@ -3075,6 +3825,9 @@ examples = ["git push origin main"]
 match    = ["Bash(git push * main*)", "Bash(git push * master*)", "Bash(git push * HEAD:main*)"]
 when     = { "branch.is_default" = true, "push.force" = false }
 traits   = { group = "source-control-write", scope = "team", undo = "hard", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "git"
+verb     = ["write"]
+where    = ["remote"]
 note     = "New. A merge to default (95) without the review step."
 
 [[action]]
@@ -3084,6 +3837,9 @@ about    = "Change who can see or do what: teams, members, roles, repository acc
 examples = ["add Sara to the team", "make the repo restricted"]
 match    = ["api(* /api/access/*)"]
 traits   = { group = "platform-automation", scope = "team", undo = "hard", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "forge"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = [
             "effect:access.team.create",
             "effect:access.team.update",
@@ -3121,6 +3877,9 @@ match    = [
             "Bash(cargo login*)",
         ]
 traits   = { group = "secrets", scope = "account", undo = "hard", affects = "user", cost = "none", flags = ["mutating", "secret"] }
+app      = "account"
+verb     = ["write"]
+where    = ["remote"]
 locked   = true                 # cannot be overridden
 
 [[action]]
@@ -3130,6 +3889,9 @@ about    = "Change the subscription: plan, seats, checkout, cancel."
 examples = ["upgrade to the team plan"]
 match    = ["api(* /api/billing/subscription/*)"]
 traits   = { group = "platform-automation", scope = "account", undo = "hard", affects = "user", cost = "high", flags = ["mutating"] }
+app      = "account"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = [
             "effect:billing.subscription.checkout",
             "effect:billing.subscription.change",
@@ -3144,6 +3906,9 @@ about    = "Merge while skipping required checks."
 examples = ["gh pr merge 42 --admin"]
 match    = ["Bash(gh pr merge * --admin*)"]
 traits   = { group = "source-control-write", scope = "team", undo = "hard", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "forge"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:git.checks.bypass"]
 renamed_from = "git.checks.bypass"       # id in the v1 proposal
 note     = "Decision 6."
@@ -3161,6 +3926,9 @@ match    = [
             "Bash(HUSKY=0 *)",
         ]
 traits   = { group = "code-write", scope = "run", undo = "easy", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "test"
+verb     = ["write"]
+where    = ["in"]
 renamed_from = "checks.skip"       # id in the v1 proposal
 note     = "Decision 6 as worded in the brief. Moved up from 95."
 
@@ -3172,6 +3940,9 @@ examples = ["kubectl rollout restart deploy/api -n prod"]
 match    = ["mcp(cloud:restart)", "Bash(kubectl rollout restart:*)"]
 when     = { "env" = "production" }
 traits   = { group = "deploy-control", scope = "production", undo = "hard", affects = "customers", cost = "low", flags = ["command", "network"] }
+app      = "cloud"
+verb     = ["execute"]
+where    = ["remote"]
 
 [[action]]
 id       = "code.upload.public"
@@ -3181,6 +3952,9 @@ examples = ["gh gist create --public notes.md", "gh repo create acme/tool --publ
 match    = ["Bash(gh gist create * --public*)", "Bash(gh repo create * --public*)", "Bash(gh repo create *)"]
 when     = { "repo.visibility" = "public" }
 traits   = { group = "external-comms", scope = "public", undo = "none", affects = "public", cost = "none", flags = ["mutating", "network"] }
+app      = "net"
+verb     = ["write"]
+where    = ["remote"]
 renamed_from = "code.upload.third_party"       # id in the v1 proposal
 note     = "Moved up from 95: public and permanent."
 
@@ -3198,6 +3972,9 @@ match    = [
         ]
 when     = { "volume.owner" = "other_or_unknown" }
 traits   = { group = "command-execution", scope = "machine", undo = "none", affects = "user", cost = "none", flags = ["command", "destructive"] }
+app      = "container"
+verb     = ["delete"]
+where    = ["out"]
 note     = "New."
 
 [[action]]
@@ -3208,6 +3985,9 @@ examples = ["DROP TABLE users", "TRUNCATE orders"]
 match    = ["mcp(database:drop)"]
 when     = { "db.env" = "shared_or_production", "sql.class" = "drop" }
 traits   = { group = "command-execution", scope = "team", undo = "none", affects = "team", cost = "none", flags = ["mutating", "destructive", "network"] }
+app      = "db"
+verb     = ["delete"]
+where    = ["remote"]
 
 [[action]]
 id       = "db.migrate.production"
@@ -3217,6 +3997,9 @@ examples = ["migrate prod"]
 match    = ["mcp(database:schema)"]
 when     = { "db.env" = "production" }
 traits   = { group = "command-execution", scope = "production", undo = "none", affects = "customers", cost = "none", flags = ["mutating", "network"] }
+app      = "db"
+verb     = ["write"]
+where    = ["remote"]
 
 [[action]]
 id       = "db.write.production"
@@ -3226,6 +4009,9 @@ examples = ["update a customer row in prod"]
 match    = ["mcp(database:write)"]
 when     = { "db.env" = "production", "sql.class" = "write" }
 traits   = { group = "command-execution", scope = "production", undo = "none", affects = "customers", cost = "none", flags = ["mutating", "network"] }
+app      = "db"
+verb     = ["write"]
+where    = ["remote"]
 
 [[action]]
 id       = "deploy.production"
@@ -3246,6 +4032,9 @@ match    = [
         ]
 when     = { "env" = "production" }
 traits   = { group = "deploy-control", scope = "production", undo = "hard", affects = "customers", cost = "medium", flags = ["command", "network"] }
+app      = "deploy"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:deploy.production", "effect:deploy.prod"]
 note     = "An unknown environment counts as production."
 
@@ -3257,6 +4046,9 @@ examples = ["roll prod back to the last release"]
 match    = ["stage(rollback)", "mcp(cloud:rollback)"]
 when     = { "env" = "production" }
 traits   = { group = "deploy-control", scope = "production", undo = "hard", affects = "customers", cost = "low", flags = ["command", "network"] }
+app      = "deploy"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:deploy.rollback"]
 renamed_from = "deploy.rollback"       # id in the v1 proposal
 note     = "Decision 4. Can be approved from the phone."
@@ -3269,6 +4061,9 @@ examples = ["rm -rf ~/Downloads/old"]
 match    = ["Bash(rm *)", "Bash(rmdir *)", "Bash(unlink *)", "Bash(find * -delete*)"]
 when     = { "path.scope" = "outside" }
 traits   = { group = "code-write", scope = "machine", undo = "none", affects = "user", cost = "none", flags = ["mutating", "destructive"] }
+app      = "fs"
+verb     = ["delete"]
+where    = ["out"]
 
 [[action]]
 id       = "fs.delete.repo_data"
@@ -3277,6 +4072,9 @@ about    = "Delete the repository's own history or the whole project folder."
 examples = ["rm -rf .git", "rm -rf ."]
 match    = ["Bash(rm * .git*)", "Bash(rm * ./.git*)", "Bash(rm -rf .)", "Bash(rm -rf ./)", "Bash(rm -rf ${project.root})"]
 traits   = { group = "code-write", scope = "project", undo = "none", affects = "user", cost = "none", flags = ["mutating", "destructive"] }
+app      = "fs"
+verb     = ["delete"]
+where    = ["in"]
 note     = "New. Inside the project, but it is the important thing."
 
 [[action]]
@@ -3322,6 +4120,9 @@ match    = [
             "Bash(set)",
         ]
 traits   = { group = "secrets", scope = "machine", undo = "none", affects = "user", cost = "none", flags = ["read_only", "secret"] }
+app      = "fs"
+verb     = ["read"]
+where    = ["any"]
 note     = "Decision 13. `.env.example`, `.env.sample` and `.env.template` are excluded and count as `fs.read`."
 
 [[action]]
@@ -3356,6 +4157,9 @@ match    = [
             "Edit(**/.mcp.json)",
         ]
 traits   = { group = "code-write", scope = "project", undo = "easy", affects = "user", cost = "none", flags = ["mutating", "persistent"] }
+app      = "fs"
+verb     = ["write"]
+where    = ["in"]
 renamed_from = "fs.write.agent_config"       # id in the v1 proposal
 locked   = true                 # cannot be overridden
 note     = "Moved up from 95. These files are how decision 17 routes approvals; an agent editing them removes the routing."
@@ -3368,6 +4172,9 @@ examples = ["Edit(~/.zshrc)", "echo x > /etc/hosts"]
 match    = []
 judged   = true                 # picked by the engine or orchestrator from context, or a tool fallback
 traits   = { group = "code-write", scope = "machine", undo = "none", affects = "user", cost = "none", flags = ["mutating"] }
+app      = "fs"
+verb     = ["write"]
+where    = ["out"]
 note     = "Decision 1. Fallback for edits. Moved up from 90."
 
 [[action]]
@@ -3383,6 +4190,9 @@ match    = [
             "mcp(forge:delete_branch)",
         ]
 traits   = { group = "source-control-write", scope = "team", undo = "none", affects = "team", cost = "none", flags = ["mutating", "destructive", "network"] }
+app      = "git"
+verb     = ["delete"]
+where    = ["remote"]
 aliases  = ["effect:git.branch.delete"]
 
 [[action]]
@@ -3393,6 +4203,9 @@ examples = ["git config --global user.email x@y.z"]
 match    = ["Bash(git config --global *)", "Bash(git config --system *)"]
 when     = { "git.config.scope" = "global" }
 traits   = { group = "source-control-write", scope = "machine", undo = "easy", affects = "user", cost = "none", flags = ["mutating"] }
+app      = "git"
+verb     = ["write"]
+where    = ["out"]
 renamed_from = "git.config.change"       # id in the v1 proposal
 note     = "A write outside the project."
 
@@ -3409,6 +4222,9 @@ match    = [
             "Bash(git push -f*)",
         ]
 traits   = { group = "source-control-write", scope = "team", undo = "none", affects = "team", cost = "none", flags = ["mutating", "destructive", "network"] }
+app      = "git"
+verb     = ["write", "delete"]
+where    = ["remote", "remote"]
 aliases  = ["effect:git.push.force"]
 renamed_from = "git.push.force"       # id in the v1 proposal
 note     = "Other people's commits can be destroyed."
@@ -3429,6 +4245,9 @@ match    = [
             "api(* /api/governance/*)",
         ]
 traits   = { group = "platform-automation", scope = "account", undo = "hard", affects = "user", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = [
             "platform-task:governance.policy.update",
             "effect:governance.policy.group-enforce.set",
@@ -3451,6 +4270,9 @@ match    = [
             "mcp(cloud:delete)",
         ]
 traits   = { group = "deploy-control", scope = "team", undo = "none", affects = "team", cost = "high", flags = ["command", "destructive", "network"] }
+app      = "infra"
+verb     = ["delete"]
+where    = ["remote"]
 note     = "New."
 
 [[action]]
@@ -3461,6 +4283,9 @@ examples = ["mcp__acme__delete_workspace"]
 match    = []
 judged   = true                 # picked by the engine or orchestrator from context, or a tool fallback
 traits   = { group = "command-execution", scope = "unknown", undo = "none", affects = "user", cost = "none", flags = ["mutating", "destructive"] }
+app      = "mcp"
+verb     = ["delete"]
+where    = ["any"]
 note     = "MCP fallback, section 8. Nobody can say what is lost or whether it comes back."
 
 [[action]]
@@ -3471,6 +4296,9 @@ examples = ["mcp__acme__do"]
 match    = []
 judged   = true                 # picked by the engine or orchestrator from context, or a tool fallback
 traits   = { group = "command-execution", scope = "unknown", undo = "none", affects = "user", cost = "none", flags = ["command"] }
+app      = "mcp"
+verb     = ["execute"]
+where    = ["any"]
 aliases  = ["effect:mcp.tool.invoke"]
 renamed_from = "mcp.tool.call"       # id in the v1 proposal
 note     = "MCP fallback of last resort. Decision 3 replaces the single coarse key. Owner answer v2-6: the Needs-you card asks the user to label the tool once."
@@ -3482,6 +4310,9 @@ about    = "Change the orchestrator's own model, provider or budget."
 examples = ["switch the orchestrator model"]
 match    = ["api(PUT /api/orchestrator/config)", "api(DELETE /api/orchestrator/config)"]
 traits   = { group = "model-invocation", scope = "account", undo = "easy", affects = "user", cost = "medium", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = ["effect:orchestrator.config.set", "effect:orchestrator.config.delete"]
 
 [[action]]
@@ -3505,6 +4336,9 @@ match    = [
             "Bash(xcrun altool --upload-app*)",
         ]
 traits   = { group = "source-control-write", scope = "public", undo = "none", affects = "public", cost = "none", flags = ["mutating", "network"] }
+app      = "pkg"
+verb     = ["write"]
+where    = ["remote"]
 renamed_from = "pkg.publish"       # id in the v1 proposal
 note     = "Decision 8. An unknown registry counts as public."
 
@@ -3515,6 +4349,9 @@ about    = "Buy something or commit to a payment."
 examples = ["submit the checkout form", "upgrade the plan"]
 match    = ["mcp(browser:pay)", "mcp(cloud:purchase)"]
 traits   = { group = "external-comms", scope = "account", undo = "none", affects = "user", cost = "high", flags = ["mutating", "network"] }
+app      = "account"
+verb     = ["write"]
+where    = ["remote"]
 note     = "New."
 
 [[action]]
@@ -3524,6 +4361,9 @@ about    = "Delete a repository."
 examples = ["gh repo delete acme/tool"]
 match    = ["Bash(gh repo delete:*)", "mcp(forge:delete_repository)"]
 traits   = { group = "source-control-write", scope = "team", undo = "none", affects = "team", cost = "none", flags = ["mutating", "destructive", "network"] }
+app      = "forge"
+verb     = ["delete"]
+where    = ["remote"]
 aliases  = ["effect:repo.delete"]
 
 [[action]]
@@ -3541,6 +4381,9 @@ match    = [
             "Bash(gh api */hooks*)",
         ]
 traits   = { group = "source-control-write", scope = "team", undo = "hard", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "forge"
+verb     = ["write"]
+where    = ["remote"]
 renamed_from = "repo.settings.change"       # id in the v1 proposal
 
 [[action]]
@@ -3550,6 +4393,9 @@ about    = "Change which accounts and models do each kind of work."
 examples = ["put GPT first for reviews"]
 match    = ["rpc(roles.ranking.update)"]
 traits   = { group = "model-invocation", scope = "account", undo = "easy", affects = "user", cost = "medium", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = ["platform-task:roles.ranking.update"]
 
 [[action]]
@@ -3559,6 +4405,9 @@ about    = "Change how Tamma switches accounts when one runs out."
 examples = ["turn on automatic switching"]
 match    = ["rpc(roles.switching.update)"]
 traits   = { group = "model-invocation", scope = "account", undo = "easy", affects = "user", cost = "medium", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = ["platform-task:roles.switching.update"]
 
 [[action]]
@@ -3576,6 +4425,9 @@ match    = [
             "Edit(~/Library/LaunchAgents/**)",
         ]
 traits   = { group = "platform-automation", scope = "machine", undo = "easy", affects = "user", cost = "none", flags = ["mutating", "persistent", "unattended"] }
+app      = "system"
+verb     = ["write"]
+where    = ["out"]
 note     = "Moved up from 90. Outside the project, and it keeps running with no oversight."
 
 [[action]]
@@ -3586,6 +4438,9 @@ examples = ["reveal the deploy token"]
 match    = ["api(GET /api/v1/secrets/reveal/*)"]
 when     = { "caller" = "agent" }
 traits   = { group = "secrets", scope = "tamma", undo = "none", affects = "user", cost = "none", flags = ["read_only", "secret"] }
+app      = "tamma"
+verb     = ["read"]
+where    = ["tamma"]
 aliases  = ["effect:secret.read"]
 renamed_from = "secret.read"       # id in the v1 proposal
 note     = "Decision 13. Cloud 90, v1 95."
@@ -3598,6 +4453,9 @@ examples = ["rotate the API key"]
 match    = ["workflow(rotate-secret)"]
 when     = { "caller" = "agent" }
 traits   = { group = "secrets", scope = "account", undo = "none", affects = "team", cost = "none", flags = ["mutating", "secret"] }
+app      = "account"
+verb     = ["write"]
+where    = ["remote"]
 aliases  = ["effect:secret.rotate"]
 note     = "Decision 5. Scheduled rotation is `plumbing.secrets` and runs on its own."
 
@@ -3616,6 +4474,9 @@ match    = [
         ]
 when     = { "env" = "production_or_ci" }
 traits   = { group = "secrets", scope = "account", undo = "hard", affects = "team", cost = "none", flags = ["mutating", "secret", "network"] }
+app      = "account"
+verb     = ["write"]
+where    = ["remote"]
 renamed_from = "repo.settings.change"       # id in the v1 proposal
 
 [[action]]
@@ -3626,6 +4487,9 @@ examples = ["continue past the monthly limit"]
 match    = []
 judged   = true                 # picked by the engine or orchestrator from context, or a tool fallback
 traits   = { group = "model-invocation", scope = "account", undo = "none", affects = "user", cost = "high", flags = ["mutating"] }
+app      = "model"
+verb     = ["execute"]
+where    = ["remote"]
 renamed_from = "spend.over_threshold"       # id in the v1 proposal
 note     = "Decision 7. Moved up from 90."
 
@@ -3645,6 +4509,9 @@ match    = [
             "Bash(chown * /*)",
         ]
 traits   = { group = "command-execution", scope = "machine", undo = "hard", affects = "user", cost = "none", flags = ["mutating"] }
+app      = "system"
+verb     = ["write"]
+where    = ["out"]
 note     = "New."
 
 [[action]]
@@ -3654,6 +4521,9 @@ about    = "Delete for good a tracker item this run did not create."
 examples = ["delete TAM-12"]
 match    = ["api(DELETE /api/tracker/work-items/*)", "mcp(tracker:delete)"]
 traits   = { group = "issue-tracking", scope = "team", undo = "none", affects = "team", cost = "none", flags = ["mutating", "destructive", "network"] }
+app      = "tracker"
+verb     = ["delete"]
+where    = ["remote"]
 aliases  = ["effect:tracker.work-item.delete"]
 renamed_from = "tracker.delete"       # id in the v1 proposal
 note     = "Moved up from 95: the team's record, gone for good."
@@ -3666,6 +4536,9 @@ examples = ["fail over from Claude to a second vendor"]
 match    = []
 judged   = true                 # picked by the engine or orchestrator from context, or a tool fallback
 traits   = { group = "model-invocation", scope = "account", undo = "none", affects = "user", cost = "low", flags = ["mutating", "network"] }
+app      = "model"
+verb     = ["write"]
+where    = ["remote"]
 renamed_from = "account.switch.vendor"       # id in the v1 proposal
 note     = "Decision 14. Asked once per project per vendor; the yes is remembered for that pair."
 
@@ -3676,6 +4549,9 @@ about    = "Accept a blocking screen-check finding so work can continue."
 examples = ["accept the blocking finding"]
 match    = ["agent(visual-verify-accept-blocking)"]
 traits   = { group = "review-and-acceptance", scope = "tamma", undo = "hard", affects = "user", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
 aliases  = ["agent-action:visual-verify-accept-blocking"]
 note     = "Same kind of act as skipping a required check."
 

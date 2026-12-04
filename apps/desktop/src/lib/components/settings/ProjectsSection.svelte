@@ -15,15 +15,19 @@
   import type { MessageKey } from "../../i18n/catalog.en";
   import RepoHygieneChanges from "./RepoHygieneChanges.svelte";
   import ProjectsRootSetting from "./ProjectsRootSetting.svelte";
+  import ToolInstallHelp from "../tools/ToolInstallHelp.svelte";
+  import { missingToolFromError, type SystemToolId } from "../../tools/install-links";
 
   let { show = undefined }: { show?: "projects" | "worktrees" } = $props();
 
   let editing = $state<string|null>(null);
   let name = $state("");
   let error = $state("");
+  let missingTool = $state<SystemToolId | null>(null);
   let warning = $state("");
   async function change(op: import("../../ipc/daemon-ops").DaemonOp) {
     error = "";
+    missingTool = null;
     try {
       await daemon.call(op);
       editing = null;
@@ -34,6 +38,7 @@
     const { notice } = await thisComputer.pickFolder();
     warning = notice?.level === "info" ? notice.message : "";
     error = notice?.level === "error" ? notice.message : "";
+    missingTool = notice?.level === "error" ? (notice.missingTool ?? null) : null;
   }
 
   const worktrees = $derived(show !== "projects" && daemon.connection.phase === "connected"
@@ -118,6 +123,7 @@
   async function makeGitRepo(projectId: string, projectName: string) {
     if (gitBusy[projectId]) return;
     error = "";
+    missingTool = null;
     warning = "";
     gitBusy[projectId] = true;
     try {
@@ -125,6 +131,7 @@
       warning = identity ?? i18n.t("project.git.init.done", { name: projectName });
     } catch (e) {
       error = addProjectError(e);
+      missingTool = missingToolFromError(e);
     } finally {
       delete gitBusy[projectId];
     }
@@ -170,6 +177,7 @@
     <ProjectsRootSetting />
     {#if warning}<p role="status" class="text-[13px]">{warning}</p>{/if}
     {#if error}<p role="alert" class="text-danger">{error}</p>{/if}
+    {#if missingTool}<ToolInstallHelp tool={missingTool} compact />{/if}
     <ul class="card max-h-[32rem] divide-y divide-line overflow-y-auto text-[13px]" aria-label="Projects" data-testid="projects-list">
       {#each projects as project (project.id)}
         <li class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-2.5">
@@ -299,6 +307,12 @@
           <div class="card px-4 py-3 text-[13px] text-muted">{i18n.t("worktrees.empty")}</div>
         {/each}
       </div>
-    {:catch}<p class="text-[13px] text-muted">{i18n.t("worktrees.unavailable")}</p>{/await}
+    {:catch worktreeErr}
+      {@const wtMissing = missingToolFromError(worktreeErr)}
+      <div class="flex flex-col gap-2">
+        <p class="text-[13px] text-muted">{i18n.t("worktrees.unavailable")}</p>
+        {#if wtMissing}<ToolInstallHelp tool={wtMissing} compact />{/if}
+      </div>
+    {/await}
   {/if}
 </section>

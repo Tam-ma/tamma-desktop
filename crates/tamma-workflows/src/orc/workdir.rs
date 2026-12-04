@@ -54,19 +54,34 @@ pub fn checkout_id(project: &str) -> String {
 
 /// One turn's exclusive hold on the orch worktree, released when dropped. `path` is `None`
 /// when no checkout can be made (no workspace service, not a Git folder, no commit yet, or Git
-/// failed): the turn then runs without a folder, never in the project folder.
+/// failed): the turn then runs without a folder, never in the project folder. `scratch_dir` is
+/// a private per-turn temp folder (`0700` on Unix) created inside the worktree's scratch area
+/// and removed when this guard drops.
 #[derive(Debug)]
 pub struct OrcWorkdir {
     pub path: Option<PathBuf>,
+    pub scratch_dir: Option<PathBuf>,
+    _scratch_guard: Option<tamma_core::private_dir::PrivateDirGuard>,
     lease: Option<Arc<Lease>>,
 }
 
 impl Drop for OrcWorkdir {
     fn drop(&mut self) {
+        let _ = self.scratch_dir.take();
+        // Drop the fd-anchored guard BEFORE releasing the orch worktree lease so the next turn
+        // never observes this turn's temp dir mid-teardown.
+        let _ = self._scratch_guard.take();
         if let Some(lease) = &self.lease {
             lease.give_back();
         }
     }
+}
+
+/// Creates a private (`0700` on Unix) per-turn temp subdir inside `parent`, anchored to `parent`'s
+/// open directory fd so `Drop` unlinks it without re-resolving ancestor paths.
+fn create_turn_temp_subdir(parent: &Path) -> Option<tamma_core::private_dir::PrivateDirGuard> {
+    let name = format!("turn-{}", uuid::Uuid::now_v7());
+    tamma_core::private_dir::PrivateDirGuard::create_new(parent, &name).ok()
 }
 
 /// Waits for the project's orch worktree, then finds or makes it (refreshing it when clean)
@@ -75,6 +90,8 @@ pub fn acquire(ws: Option<&tamma_git::Workspace>, project: &str, root: &Path) ->
     let Some(ws) = ws else {
         return OrcWorkdir {
             path: None,
+            scratch_dir: None,
+            _scratch_guard: None,
             lease: None,
         };
     };
@@ -89,6 +106,8 @@ pub fn acquire(ws: Option<&tamma_git::Workspace>, project: &str, root: &Path) ->
     // From here the lease is released on every path when `held` drops.
     let mut held = OrcWorkdir {
         path: None,
+        scratch_dir: None,
+        _scratch_guard: None,
         lease: Some(lease),
     };
     let existing = ws.list(Some(root)).ok().and_then(|l| {
@@ -112,5 +131,13 @@ pub fn acquire(ws: Option<&tamma_git::Workspace>, project: &str, root: &Path) ->
         },
     };
     held.path = ws.active_path(&rec.worktree_id).ok();
+    if let Some(guard) = ws
+        .scratch_dir(&rec.worktree_id)
+        .ok()
+        .and_then(|base| create_turn_temp_subdir(&base))
+    {
+        held.scratch_dir = Some(guard.path().to_path_buf());
+        held._scratch_guard = Some(guard);
+    }
     held
 }

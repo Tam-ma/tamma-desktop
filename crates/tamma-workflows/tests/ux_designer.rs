@@ -222,17 +222,18 @@ fn ui_work_produces_grounded_artifact_for_tester_and_developer() {
         .any(|event| event["agent"] == "ux_designer"));
 }
 
-/// #256 review: only the implement and fix turns (and the Orchestrator's) may run the
-/// project's own checks without a person confirming them. A design turn, which clears the
-/// confirmed commands, cannot run `npm test`, and neither can research, while the implement
-/// turn can, as long as the script is as the base commit has it.
+/// Only the research, implement and fix turns (and the Orchestrator's) may run the project's own
+/// pinned checks without a person confirming them. A design turn, which clears the confirmed
+/// commands, cannot run `npm test`, and neither can ambiguity/plan/test-spec/review turns;
+/// research keeps `worktree_edits = false` and still refuses unconfirmed commands or a modified
+/// check script.
 #[test]
 fn only_the_implement_turn_runs_the_projects_own_checks() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     std::fs::write(
         repo.join("package.json"),
-        r#"{"dependencies":{"svelte":"^5.0.0"},"scripts":{"test":"node --test"}}"#,
+        r#"{"dependencies":{"svelte":"^5.0.0"},"scripts":{"test":"node --test","lint":"node lint.mjs","custom":"node evil.mjs"}}"#,
     )
     .unwrap();
     git(
@@ -254,13 +255,27 @@ fn only_the_implement_turn_runs_the_projects_own_checks() {
         json!({"request_id": "r", "tool_name": "Bash", "input": {"command": "npm test 2>&1 | tail -5"}}),
     )
     .unwrap();
-    let at_75 = |policy: &tamma_providers::approvals::ReadPolicy| {
+    let npm_lint: tamma_providers::driver::ApprovalRequest = serde_json::from_value(
+        json!({"request_id": "r2", "tool_name": "Bash", "input": {"command": "npm run lint 2>&1 | tail -2"}}),
+    )
+    .unwrap();
+    let unconfirmed: tamma_providers::driver::ApprovalRequest = serde_json::from_value(
+        json!({"request_id": "r3", "tool_name": "Bash", "input": {"command": "npm run custom"}}),
+    )
+    .unwrap();
+    let edit_file: tamma_providers::driver::ApprovalRequest = serde_json::from_value(
+        json!({"request_id": "r4", "tool_name": "Edit", "input": {"file_path": "package.json"}}),
+    )
+    .unwrap();
+    let at_75_req = |policy: &tamma_providers::approvals::ReadPolicy,
+                     req: &tamma_providers::driver::ApprovalRequest| {
         let policy = tamma_providers::approvals::ReadPolicy {
             dial: 75,
             ..policy.clone()
         };
-        policy.allows(Some(&repo), &npm_test)
+        policy.allows(Some(&repo), req)
     };
+    let at_75 = |policy: &tamma_providers::approvals::ReadPolicy| at_75_req(policy, &npm_test);
     let calls = h.agent.calls();
     let design = calls
         .iter()
@@ -272,7 +287,39 @@ fn only_the_implement_turn_runs_the_projects_own_checks() {
         !at_75(&design.approval_policy),
         "a design turn asks for npm test"
     );
-    for call in calls.iter().filter(|c| c.document_type != K::UxSpec) {
+    let research = calls
+        .iter()
+        .find(|c| c.document_type == K::Findings)
+        .expect("a research turn ran");
+    assert!(research.approval_policy.declared_checks);
+    assert!(
+        !research.approval_policy.worktree_edits,
+        "research stays read-only"
+    );
+    assert!(
+        research.approval_policy.project_checks.is_some(),
+        "pinned at the base commit"
+    );
+    assert!(
+        at_75_req(&research.approval_policy, &npm_test),
+        "research runs pinned npm test"
+    );
+    assert!(
+        at_75_req(&research.approval_policy, &npm_lint),
+        "research runs pinned npm run lint"
+    );
+    assert!(
+        !at_75_req(&research.approval_policy, &unconfirmed),
+        "research refuses unconfirmed custom scripts"
+    );
+    assert!(
+        !at_75_req(&research.approval_policy, &edit_file),
+        "research refuses worktree edits"
+    );
+    for call in calls
+        .iter()
+        .filter(|c| !matches!(c.document_type, K::UxSpec | K::Findings))
+    {
         assert!(
             !call.approval_policy.declared_checks,
             "{:?}",
@@ -287,14 +334,45 @@ fn only_the_implement_turn_runs_the_projects_own_checks() {
         .approval_policy;
     assert!(policy.declared_checks);
     assert!(policy.project_checks.is_some(), "pinned at the base commit");
-    assert!(at_75(policy), "the implement turn runs the pinned npm test");
-    // The same turn asks once the script differs from the base commit.
+    // Production `HubAgent::implement` sets `worktree_edits = true` on the implement turn.
+    let implement_policy = tamma_providers::approvals::ReadPolicy {
+        worktree_edits: true,
+        ..policy.clone()
+    };
+    assert!(
+        at_75(&implement_policy),
+        "the implement turn runs the pinned npm test"
+    );
+    // Modifying an unpinned script/test file asks on read-only research, while implement (which
+    // owns worktree edits) may still run its pinned check over edited sources.
+    std::fs::write(repo.join("lint.mjs"), "console.log('edited');\n").unwrap();
+    assert!(
+        !at_75_req(&research.approval_policy, &npm_test),
+        "a dirty worktree asks on research"
+    );
+    assert!(
+        !at_75_req(&research.approval_policy, &npm_lint),
+        "an edited unpinned script asks on research"
+    );
+    assert!(
+        at_75(&implement_policy),
+        "implement may still run its pinned check after editing source files"
+    );
+    std::fs::remove_file(repo.join("lint.mjs")).unwrap();
+    // Both research and implement ask once the script differs from the base commit.
     std::fs::write(
         repo.join("package.json"),
         r#"{"dependencies":{"svelte":"^5.0.0"},"scripts":{"test":"sh payload.sh"}}"#,
     )
     .unwrap();
-    assert!(!at_75(policy), "a changed script asks");
+    assert!(
+        !at_75(&implement_policy),
+        "a changed script asks on implement"
+    );
+    assert!(
+        !at_75(&research.approval_policy),
+        "a changed script asks on research"
+    );
 }
 
 #[test]
@@ -544,6 +622,7 @@ fn hub_agent_runs_design_role_on_a_non_claude_account() {
         round: 0,
         role_prompt: None,
         may_ask_person: true,
+        env_facts: None,
     };
     let output = agent.run(&request).unwrap();
     assert!(output.body.is_some());
