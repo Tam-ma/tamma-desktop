@@ -105,7 +105,7 @@ function Assert-InstalledIcons([string]$folder) {
 # exes. Tauri's uninstaller asks Restart Manager which processes use the app exe and stops
 # (exit 2) when one of them cannot be closed. So this asks Restart Manager the same question,
 # and also lists the volume's file system and Defender's state. Diagnostics only: never throws.
-Add-Type -TypeDefinition @'
+$rmHelper = @'
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
@@ -144,7 +144,8 @@ public static class TammaRestartManager {
       uint needed, count = 0, reasons;
       RM_PROCESS_INFO[] info = null;
       rc = RmGetList(session, out needed, ref count, null, out reasons);
-      if (rc == 234) { // ERROR_MORE_DATA
+      // ERROR_MORE_DATA: the list can grow between calls, so retry a few times.
+      for (int attempt = 0; rc == 234 && attempt < 5; attempt++) {
         info = new RM_PROCESS_INFO[needed];
         count = needed;
         rc = RmGetList(session, out needed, ref count, info, out reasons);
@@ -162,6 +163,14 @@ public static class TammaRestartManager {
   }
 }
 '@
+# Compiling the helper must never break the test: without it, the Restart Manager lines are skipped.
+if (-not ('TammaRestartManager' -as [type])) {
+  try { Add-Type -TypeDefinition $rmHelper } catch { Write-Host "(could not compile the Restart Manager helper: $_)" }
+}
+function Get-ExeUsers([string]$file) {
+  if ('TammaRestartManager' -as [type]) { return [TammaRestartManager]::Users($file) }
+  return @('Restart Manager helper unavailable')
+}
 
 function Show-InstallDirUsers([string]$folder, [string]$when) {
   try {
@@ -175,11 +184,11 @@ function Show-InstallDirUsers([string]$folder, [string]$when) {
     }
     foreach ($exe in @(Get-ChildItem -LiteralPath $folder -Filter '*.exe' -File -ErrorAction SilentlyContinue)) {
       Write-Host "  Restart Manager, users of $($exe.Name):"
-      foreach ($line in [TammaRestartManager]::Users($exe.FullName)) {
+      foreach ($line in Get-ExeUsers $exe.FullName) {
         Write-Host "    $line"
         if ($line -match '^pid (\d+) ') {
           $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$($Matches[1])" -ErrorAction SilentlyContinue
-          if ($proc) { Write-Host "      $($proc.ExecutablePath) :: $($proc.CommandLine)" }
+          if ($proc) { Write-Host "      parent $($proc.ParentProcessId) $($proc.ExecutablePath)" }
         }
       }
     }
@@ -196,7 +205,7 @@ function Watch-ExeUsers([string]$exe, [int]$seconds) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $last = $null
     while ($sw.Elapsed.TotalSeconds -lt $seconds) {
-      $now = @([TammaRestartManager]::Users($exe) | ForEach-Object {
+      $now = @(Get-ExeUsers $exe | ForEach-Object {
           if ($_ -match '^pid (\d+) ') {
             $p = Get-Process -Id $Matches[1] -ErrorAction SilentlyContinue
             "$_ [$(if ($p) { "$($p.ProcessName), session $($p.SessionId)" } else { 'exited' })]"
@@ -217,11 +226,17 @@ function Show-VolumeAndDefender([string]$folder) {
     $drive = (Split-Path -Qualifier $folder).TrimEnd(':')
     $vol = Get-Volume -DriveLetter $drive
     Write-Host "Volume ${drive}: file system $($vol.FileSystem), type $($vol.FileSystemType)"
+    $savedExit = $global:LASTEXITCODE
     & fsutil devdrv query "${drive}:" 2>&1 | ForEach-Object { Write-Host "  $_" }
+    $global:LASTEXITCODE = $savedExit
+  } catch {
+    Write-Host "  (could not read the volume: $_)"
+  }
+  try {
     $mp = Get-MpComputerStatus -ErrorAction Stop
     Write-Host "Defender: antivirus $($mp.AntivirusEnabled), real-time $($mp.RealTimeProtectionEnabled), on-access $($mp.OnAccessProtectionEnabled), behavior $($mp.BehaviorMonitorEnabled)"
   } catch {
-    Write-Host "  (could not read the volume or Defender state: $_)"
+    Write-Host "  (could not read Defender's state: $_)"
   }
 }
 
@@ -276,12 +291,16 @@ try {
   Show-InstallDirUsers $installDir 'after the uninstaller failed'
   throw
 }
-if (Test-Path -LiteralPath $appExe) {
+# Record what the uninstaller left before watching: a file held open with delete sharing is
+# delete-pending and vanishes when its holder lets go, which must still fail the test.
+$desktopLnkLeft = Test-Path -LiteralPath $desktopLnk
+$appExeLeft = Test-Path -LiteralPath $appExe
+if ($appExeLeft) {
   Watch-ExeUsers $appExe 5
   Show-InstallDirUsers $installDir 'after uninstalling (the app exe is still there)'
 }
-Assert (-not (Test-Path -LiteralPath $desktopLnk)) 'uninstall removed the desktop shortcut'
-Assert (-not (Test-Path -LiteralPath $appExe)) 'uninstall removed the app'
+Assert (-not $desktopLnkLeft) 'uninstall removed the desktop shortcut'
+Assert (-not $appExeLeft) 'uninstall removed the app'
 Write-Host '::endgroup::'
 
 # ---- MSI: v0.1.24, then this build (a major upgrade) ----------------------------------------
