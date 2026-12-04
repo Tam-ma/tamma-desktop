@@ -3746,6 +3746,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "serde_yaml_ng",
  "sha2",
  "shlex",
  "tamma-computer-use",

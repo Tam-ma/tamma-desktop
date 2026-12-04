@@ -41,10 +41,11 @@ pub use env_facts::{
 pub use local_hosts::RunListenerTarget;
 pub use matcher::{
     check_shell_command, classify_call, classify_call_with, classify_call_with_map, classify_step,
-    classify_step_with, classify_step_with_map, git_index_may_hold_secrets, is_sensitive_path,
-    scan_search_dir_for_protection, shell_part_argvs, shell_plain_list,
-    shell_without_data_heredocs, strip_shell_wrappers, Classification, FactSet, MatchContext,
-    PartDecision, ShellCheckResult, StrippedShellWrappers, ToolCall, ACTION_MISSING, SHELL_OPAQUE,
+    classify_step_with, classify_step_with_map, git_index_may_hold_secrets, is_harmless_env_var,
+    is_sensitive_path, join_shell_parts, scan_search_dir_for_protection, shell_part_argvs,
+    shell_parts, shell_plain_list, shell_without_data_heredocs, strip_shell_wrappers,
+    Classification, FactSet, MatchContext, PartDecision, ShellCheckResult, ShellPart,
+    StrippedShellWrappers, ToolCall, ACTION_MISSING, SHELL_OPAQUE,
 };
 pub use normalize::assignment_is_local as is_safe_local_var_name;
 pub use risky_services::{

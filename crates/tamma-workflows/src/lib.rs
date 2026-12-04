@@ -35,6 +35,7 @@ pub mod evidence;
 pub mod git_commit_push;
 pub mod governance;
 pub mod handoff;
+pub mod hook_commands;
 pub mod inputs;
 pub mod intake;
 pub mod issue_sources;

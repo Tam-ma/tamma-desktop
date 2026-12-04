@@ -200,18 +200,30 @@ describe("repository check in Projects", () => {
     inbox = [{
       task_id: "task-hooks", kind: "action", state: "pending", revision: 1, project_id: "shop", workflow_id: "wf-h",
       title: "Run the commit hooks the agent changed?", summary: "The agent changed 1 file its commit hooks use.",
-      subject: { kind: "git-commit-push", id: "hooks", files: 1, hook_files: [".husky/pre-commit"] },
+      subject: {
+        kind: "git-commit-push", id: "hooks", files: 1, hook_files: [".husky/pre-commit"], hook_level: 85,
+        hook_commands: {
+          hooks: ["pre-commit"], level: 85,
+          commands: [
+            { hook: "pre-commit", via: [".husky/pre-commit"], command: "npx lint-staged", action_id: "shell.run", level: 85 },
+            { hook: "pre-commit", via: [".husky/pre-commit", "lint-staged *.ts"], command: "eslint --fix staged-file", action_id: "shell.run", level: 85 },
+          ],
+          opaque: [{ hook: "pre-commit", via: [".pre-commit-config.yaml"], code: "remote_repo" }],
+        },
+      },
     }];
     await daemon.refreshTasks({ state: "pending", workflowId: "wf-h" });
     const loaded = daemon.state.decisions.find((d) => d.id === "task-hooks")!;
     expect(loaded.hookFiles).toEqual([".husky/pre-commit"]);
+    expect(loaded.hookCommands?.map((c) => c.command)).toEqual(["npx lint-staged", "eslint --fix staged-file"]);
+    expect(loaded.hookOpaque).toBe(1);
+    expect(loaded.hookLevel).toBe(85);
     expect(loaded.commitPushHooks).toBe(true);
     render(DecisionCard, { props: { decision: loaded } });
-    const note = screen.getByTestId("commit-push-hooks").textContent ?? "";
-    expect(note).toContain("outside a sandbox");
-    expect(note).toContain("for this run only");
-    expect(note).toContain("Changed during the agent's run");
-    expect(note).not.toContain("The agent changed files");
+    expect(screen.getByTestId("commit-push-hooks").textContent).toContain("decline to go ahead with the commit or push without running any hook");
+    expect(screen.getByTestId("commit-push-hook-commands").textContent).toContain("eslint --fix staged-file");
+    expect(screen.getByTestId("commit-push-hook-commands").textContent).toContain("Level 85");
+    expect(screen.getByTestId("commit-push-hook-opaque").textContent).toContain("1");
     expect(screen.getByTestId("commit-push-hook-files").textContent).toContain(".husky/pre-commit");
     expect(screen.queryByTestId("commit-push-note")).toBeNull();
     inbox = [];

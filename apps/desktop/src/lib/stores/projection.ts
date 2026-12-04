@@ -1433,6 +1433,9 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
             ? { commitPushOnly: true }
             : {}),
         ...(existing?.hookFiles ? { hookFiles: existing.hookFiles } : {}),
+        ...(existing?.hookCommands ? { hookCommands: existing.hookCommands } : {}),
+        ...(existing?.hookOpaque !== undefined ? { hookOpaque: existing.hookOpaque } : {}),
+        ...(existing?.hookLevel !== undefined ? { hookLevel: existing.hookLevel } : {}),
         ...(p["escalated"] === true || taskKind === "escalation" || existing?.escalated ? { escalated: true } : {}),
         ...(taskKind === "clarification" && clarificationQuestions(subject).length
           ? { questions: clarificationQuestions(subject) }
