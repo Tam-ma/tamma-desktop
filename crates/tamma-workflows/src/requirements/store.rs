@@ -355,11 +355,11 @@ pub(crate) struct LocalData {
 /// How long after an earlier run stopped a follow-up in the same thread still inherits it.
 pub(crate) const FOLLOW_UP_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 
-/// The run just before this one in the same thread and project, when it stopped before it
-/// was approved (escalated, or halted with nobody answering): a follow-up request keeps what
-/// it settled. Only that run counts (a completed or cancelled run in between ends the
-/// chain), and only when it came from the same origin, was started by the same person, and
-/// stopped within [`FOLLOW_UP_WINDOW_MS`] of this run's start.
+/// The run just before this one in the same thread and project, when it has not been approved
+/// yet (active, escalated, or halted): a follow-up request keeps what it settled. Only that run
+/// counts (a completed or cancelled run in between ends the chain), and only when it came from
+/// the same origin, was started by the same person, and was last updated within
+/// [`FOLLOW_UP_WINDOW_MS`] of this run's start.
 pub(crate) fn earlier_in_thread(
     conn: &Connection,
     row: &RequirementsRunRow,
@@ -392,7 +392,7 @@ pub(crate) fn earlier_in_thread(
     let Some((run_id, status, origin, work, stopped_at)) = previous else {
         return Ok(None);
     };
-    let follows = matches!(status.as_str(), "escalated" | "halted")
+    let follows = matches!(status.as_str(), "active" | "escalated" | "halted")
         && origin == row.origin
         && row.started_at_ms.saturating_sub(stopped_at) <= FOLLOW_UP_WINDOW_MS
         && started_by(work.as_deref())?.as_deref() == Some(mine.as_str());

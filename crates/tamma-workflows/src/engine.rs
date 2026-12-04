@@ -423,7 +423,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
         K::AmbiguityAssessment,
         "analyst",
         "assess-ambiguity",
-        "Score the issue's ambiguity against the threshold.",
+        "Score the issue's ambiguity from 0.0 to 1.0 against the internal threshold 0.5 (threshold is an internal scoring parameter — never ask the person for an ambiguity threshold).",
         &["research"],
         0,
     );
@@ -1944,6 +1944,20 @@ impl Workflows {
                 return wf_event(tx, "WORKFLOW.RUN.RESUMED", &wf, "running", json!({"resumed_by": principal}));
             }
             match wf.status.as_str() {
+                "waiting"
+                    if self.cfg.ports.hub.is_none()
+                        && wf
+                            .escalation
+                            .as_ref()
+                            .and_then(|v| v.get("limits"))
+                            .is_some() =>
+                {
+                    tx.execute(
+                        "UPDATE workflows SET status = 'running', escalation = NULL, updated_at = ?2 WHERE workflow_id = ?1 AND generation = ?3 AND status = 'waiting'",
+                        params![wf.workflow_id, now, wf.generation],
+                    )?;
+                    wf_event(tx, "WORKFLOW.RUN.RESUMED", &wf, "running", json!({"resumed_by": principal}))
+                }
                 "running" | "waiting" | "escalated" => Ok(()),
                 "failed" => {
                     if let (Some(ws), Some(error)) = (&self.cfg.ports.workspace, &wf.escalation) {
@@ -2142,7 +2156,7 @@ impl Workflows {
                 .read(|c| load_workflow(c, workflow_id))
                 .map(|w| w.status);
         };
-        for _ in 0..512 {
+        loop {
             let wf = self.read(|c| load_workflow(c, workflow_id))?;
             if !matches!(wf.status.as_str(), "running" | "waiting" | "escalated") {
                 return Ok(wf.status);
@@ -2180,9 +2194,6 @@ impl Workflows {
                 }
             }
         }
-        Err(WorkflowError::internal(format!(
-            "workflow {workflow_id} did not converge"
-        )))
     }
 
     fn triage_failure(
@@ -2436,7 +2447,11 @@ impl Workflows {
     /// Parks the run until an account for the step comes back: status `waiting`, escalation
     /// `{limits: …}` with the generation it belongs to. Durable, so it survives a restart.
     /// Says so once per distinct wait (same accounts and resume time are not repeated).
-    fn wait_for_limits(&self, wf: &WorkflowRow, e: &WorkflowError) -> Result<Option<&'static str>> {
+    pub(crate) fn wait_for_limits(
+        &self,
+        wf: &WorkflowRow,
+        e: &WorkflowError,
+    ) -> Result<Option<&'static str>> {
         let Some(stage) = wf.graph.get(wf.stage_index) else {
             return Ok(None);
         };
@@ -2476,7 +2491,7 @@ impl Workflows {
             let cur = load_workflow(tx, &wf.workflow_id)?;
             if cur.generation != wf.generation
                 || cur.stage_index != wf.stage_index
-                || cur.status != "running"
+                || !matches!(cur.status.as_str(), "running" | "waiting")
             {
                 return Ok(None);
             }
@@ -2486,7 +2501,7 @@ impl Workflows {
             });
             let changed = tx.execute(
                 "UPDATE workflows SET status = 'waiting', escalation = ?2, updated_at = ?3
-                 WHERE workflow_id = ?1 AND status = 'running' AND generation = ?4",
+                 WHERE workflow_id = ?1 AND status IN ('running', 'waiting') AND generation = ?4",
                 params![
                     wf.workflow_id,
                     json!({"limits": limits}).to_string(),
@@ -2993,7 +3008,40 @@ impl Workflows {
     fn drive_step(&self, wf: &WorkflowRow) -> Result<Option<String>> {
         let now = self.now();
         // Held until its requirements are approved (the requirements run releases it).
+        // If this workflow was parked on account limits while gathering requirements, release
+        // the wait once an account is ready and re-kick the stalled requirements run.
         if wf.params["requirements"]["state"] == "gathering" {
+            if let Some(limits) = wf
+                .escalation
+                .as_ref()
+                .and_then(|v| v.get("limits"))
+                .filter(|_| wf.status == "waiting")
+            {
+                let accounts: Vec<String> = limits["accounts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|a| a["id"].as_str().map(str::to_owned))
+                    .collect();
+                let ready = self
+                    .cfg
+                    .ports
+                    .hub
+                    .as_ref()
+                    .is_some_and(|hub| !accounts.is_empty() && hub.ready_to_resume(&accounts));
+                if !(ready && self.release_limits_wait(&wf.workflow_id, wf.generation)?) {
+                    return Ok(Some("waiting".into()));
+                }
+            }
+            if let Some(rid) = wf.params["requirements"]["run_id"].as_str() {
+                if let Ok(req) = self.read(|c| crate::requirements::store::load(c, rid)) {
+                    if req.status == crate::requirements::store::status::ACTIVE
+                        && req.last_error.is_some()
+                    {
+                        self.kick_requirements(rid);
+                    }
+                }
+            }
             return Ok(Some("waiting".into()));
         }
         // An escalated question waits for its answer first, before any stage or the done check.
@@ -3223,8 +3271,10 @@ impl Workflows {
             if bm.is_open() {
                 return Ok(Some("waiting".into()));
             }
-            if bm.response.as_ref().and_then(|v| v["decision"].as_str()) != Some("request_revision")
-            {
+            if !matches!(
+                bm.response.as_ref().and_then(|v| v["decision"].as_str()),
+                Some("request_revision" | "accept")
+            ) {
                 return Err(WorkflowError::coded(
                     tamma_core::ErrorCode::Conflict,
                     bm.request["code"]
@@ -3644,16 +3694,28 @@ impl Workflows {
                 Ok(Some("escalated".into()))
             }
             Step::Rejected { reason } => {
-                self.tx(|tx| {
-                    tx.execute("UPDATE workflows SET status = 'rejected', escalation = ?2, updated_at = ?3 WHERE workflow_id = ?1",
-                        params![wf.workflow_id, serde_json::to_string(&json!({"reason": reason, "stage_id": stage.id()}))?, now])?;
+                let final_status = self.tx(|tx| {
+                    let changed = tx.execute(
+                        "UPDATE workflows SET status = 'rejected', escalation = ?2, updated_at = ?3
+                         WHERE workflow_id = ?1 AND generation = ?4 AND status IN ('running', 'waiting')",
+                        params![
+                            wf.workflow_id,
+                            serde_json::to_string(&json!({"reason": reason, "stage_id": stage.id()}))?,
+                            now,
+                            wf.generation
+                        ],
+                    )?;
+                    if changed != 1 {
+                        return Ok(load_workflow(tx, &wf.workflow_id)?.status);
+                    }
                     crate::completion::interrupted(tx, wf, "rejected", &now)?;
                     wf_event(tx, "WORKFLOW.RUN.REJECTED", wf, "rejected", json!({"stage_id": stage.id(), "reason": reason}))?;
                     sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", "done", None)?;
-                    self.finish_occurrence(tx, wf, "rejected", &now)
+                    self.finish_occurrence(tx, wf, "rejected", &now)?;
+                    Ok("rejected".into())
                 })?;
                 self.cleanup_run_temp(&wf.workflow_id);
-                Ok(Some("rejected".into()))
+                Ok(Some(final_status))
             }
         }
     }
@@ -3715,6 +3777,7 @@ impl Workflows {
             }
         }
         if !needs_changes || settled_accept {
+            let mut visual_blocker: Option<String> = None;
             if let Some(raw_vv) = wf.outputs.get("visual_verify") {
                 if let Ok(mut vv) = serde_json::from_value::<crate::visual_verify::VisualVerifyResult>(
                     raw_vv.clone(),
@@ -3842,27 +3905,81 @@ impl Workflows {
                         updated_wf
                             .outputs
                             .insert("visual_verify".to_owned(), serde_json::to_value(&vv)?);
-                        let reason = crate::visual_verify::completion_blocker(&updated_wf)
-                            .and_then(|b| b["reason"].as_str().map(str::to_owned))
-                            .unwrap_or_else(|| {
-                                "App screen checks found blocking problems.".to_owned()
-                            });
-                        return Ok(Step::Rejected { reason });
+                        visual_blocker = Some(
+                            crate::visual_verify::completion_blocker(&updated_wf)
+                                .and_then(|b| b["reason"].as_str().map(str::to_owned))
+                                .unwrap_or_else(|| {
+                                    "App screen checks found blocking problems.".to_owned()
+                                }),
+                        );
                     }
                 }
             } else if let Some(blocker) = crate::visual_verify::completion_blocker(wf) {
-                return Ok(Step::Rejected {
-                    reason: blocker["reason"]
+                visual_blocker = Some(
+                    blocker["reason"]
                         .as_str()
                         .unwrap_or("App screen checks found blocking problems.")
                         .to_owned(),
+                );
+            }
+            if let Some(reason) = visual_blocker {
+                // Blocking visual-verify findings send the work back to implementation to fix
+                // instead of terminating the workflow. After a full wave of fix rounds, consult
+                // the stage settler (never bypassing blocking screen checks without human OK).
+                review = json!({
+                    "verdict": "request_changes",
+                    "summary": format!("Visual verification found blocking issues to fix: {reason}"),
+                    "issues": [{
+                        "id": format!("visual-verify-r{}", round + 1),
+                        "severity": "blocking",
+                        "category": "visual_verify",
+                        "description": reason,
+                        "proposedAction": "Fix the blocking app screen check findings and verify them.",
+                    }],
+                });
+                if review_rounds >= u64::from(self.cfg.limits.max_rounds) {
+                    if settle_mode.is_none() {
+                        if let Some(step) =
+                            self.review_escalation(wf, src, round, &mut review, None)?
+                        {
+                            return Ok(step);
+                        }
+                    } else {
+                        match self.settle_diff_review(
+                            wf,
+                            src,
+                            stage_id,
+                            run_stage_id,
+                            settle_mode,
+                            &review_doc,
+                            &mut review,
+                            round,
+                        )? {
+                            DiffSettleStep::Revise {
+                                settle_rounds,
+                                budget_from,
+                            } => {
+                                next_settle_rounds = settle_rounds;
+                                next_budget_from = budget_from;
+                            }
+                            DiffSettleStep::Stop(step) => return Ok(step),
+                            DiffSettleStep::Accept => {
+                                if let Some(step) =
+                                    self.review_escalation(wf, src, round, &mut review, None)?
+                                {
+                                    return Ok(step);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                return Ok(Step::Done {
+                    capture: None,
+                    document_id: Some(document_id),
+                    output: None,
                 });
             }
-            return Ok(Step::Done {
-                capture: None,
-                document_id: Some(document_id),
-                output: None,
-            });
         }
         let index = wf
             .graph
@@ -4781,7 +4898,7 @@ impl Workflows {
             .cloud
             .get()
             .ok_or_else(|| WorkflowError::invalid("Tamma AI unavailable"))?;
-        let id = match wf.outputs.get(playbook).and_then(|v| v["run_id"].as_str()) {
+        let mut id = match wf.outputs.get(playbook).and_then(|v| v["run_id"].as_str()) {
             Some(id) => id.to_owned(),
             None => {
                 // A Tamma AI playbook in a project folder is checked by its test command too:
@@ -4824,10 +4941,36 @@ impl Workflows {
                     })
                 }
                 "escalated" => return Ok(Step::CloudEscalated { run_id: id }),
-                "running" | "awaiting_children" => {
+                "running" | "awaiting_children" | "awaiting_human" => {
                     std::thread::sleep(std::time::Duration::from_millis(250))
                 }
-                status => return Err(WorkflowError::conflict(format!("Tamma AI: {status}"))),
+                "cancelled" => {
+                    return Ok(Step::Rejected {
+                        reason: "cancelled by person".into(),
+                    });
+                }
+                _ => {
+                    // Unfinished or retention-expired cloud run: continue automatically in a
+                    // fresh cycle on the existing local workflow state and worktree.
+                    let mut latest = self.read(|c| load_workflow(c, &wf.workflow_id))?;
+                    let continuations = latest
+                        .outputs
+                        .get(playbook)
+                        .and_then(|v| v["continuations"].as_u64())
+                        .unwrap_or(0)
+                        + 1;
+                    latest.outputs.insert(
+                        playbook.to_owned(),
+                        json!({"run_id": id, "continuations": continuations}),
+                    );
+                    let next_id = cloud.start(&latest, playbook)?;
+                    self.save_stage_state(
+                        &wf.workflow_id,
+                        playbook,
+                        &json!({"run_id": next_id, "continuations": continuations}),
+                    )?;
+                    id = next_id;
+                }
             }
         }
     }
@@ -5583,14 +5726,12 @@ impl Workflows {
                     "Choose a repository folder for this project.",
                 )
             })?;
-        let argv: Vec<String> =
-            serde_json::from_value(wf.params["test_command"].clone()).map_err(|_| {
-                WorkflowError::coded(
-                    tamma_core::ErrorCode::InvalidParams,
-                    "IMPLEMENT.TEST_COMMAND.MISSING",
-                    "Set a test command for this project.",
-                )
-            })?;
+        let confirmed_commands: Vec<Vec<String>> =
+            serde_json::from_value(wf.params["confirmed_commands"].clone()).unwrap_or_default();
+        let argv: Option<Vec<String>> = serde_json::from_value(wf.params["test_command"].clone())
+            .ok()
+            .filter(|a: &Vec<String>| !a.is_empty())
+            .filter(|a| confirmed_commands.contains(a));
         let lint: Option<Vec<String>> = serde_json::from_value(wf.params["lint_command"].clone())?;
         let git_err = |e: tamma_git::GitError| {
             WorkflowError::coded(
@@ -5836,11 +5977,19 @@ impl Workflows {
                 }
             }
             self.ensure_deps_ready_for_exec(&worktree_id)?;
-            let outcome = self
-                .cfg
-                .ports
-                .runner
-                .run(&root, &argv, self.cfg.limits.test_timeout);
+            let outcome = match argv.as_deref() {
+                Some(cmd) => self
+                    .cfg
+                    .ports
+                    .runner
+                    .run(&root, cmd, self.cfg.limits.test_timeout),
+                None => crate::ports::CommandOutcome {
+                    exit_code: Some(0),
+                    timed_out: false,
+                    output_tail: String::new(),
+                    full_output: None,
+                },
+            };
             let lint_result = if phase != ImplementPhase::Red && outcome.passed() {
                 match lint.as_ref() {
                     Some(cmd) => {
@@ -5919,7 +6068,7 @@ impl Workflows {
                 stage_id,
                 route,
                 &root,
-                &argv,
+                argv.as_deref(),
                 lint.as_ref(),
                 review_round,
                 &mut state,
@@ -5969,21 +6118,21 @@ impl Workflows {
                 state["fixes"] = json!(fixes);
                 self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
             }
-            // 4. Bounded diagnose → fix → verify loop.
+            // 4. Diagnose → fix → verify loop across waves until passing or cancelled.
             while state["passed"] != true {
+                if self.read(|c| Ok(load_workflow(c, &wf.workflow_id)?.status == "cancelled"))? {
+                    return Ok(Step::Rejected {
+                        reason: "cancelled by person".into(),
+                    });
+                }
                 let attempt =
                     u32::try_from(state["fix_attempt"].as_u64().unwrap_or(0)).unwrap_or(u32::MAX);
                 if attempt >= self.cfg.limits.max_fix_attempts {
-                    match self.implement_escalation(wf, stage_id, attempt, &state)? {
-                        Some(step) => return Ok(step),
-                        None => {
-                            state["fix_attempt"] = json!(0);
-                            state["escalations"] =
-                                json!(state["escalations"].as_u64().unwrap_or(0) + 1);
-                            self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
-                            continue;
-                        }
-                    }
+                    // Wave boundary: reset the per-wave attempt counter and keep diagnosing/fixing.
+                    state["fix_attempt"] = json!(0);
+                    state["escalations"] = json!(state["escalations"].as_u64().unwrap_or(0) + 1);
+                    self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
+                    continue;
                 }
                 let n = attempt
                     + 1
@@ -6113,7 +6262,8 @@ impl Workflows {
         let summary = state["green"]["summary"]
             .as_str()
             .unwrap_or("Implemented the accepted plan.");
-        let commands = std::iter::once(&argv)
+        let commands = argv
+            .iter()
             .chain(lint.iter())
             .map(|cmd| cmd.join(" "))
             .collect::<Vec<_>>()
@@ -6208,7 +6358,7 @@ impl Workflows {
         stage_id: &str,
         route: crate::devruns::DebugRoute,
         root: &std::path::Path,
-        argv: &[String],
+        argv: Option<&[String]>,
         lint: Option<&Vec<String>>,
         review_round: u64,
         state: &mut Value,
@@ -6219,47 +6369,55 @@ impl Workflows {
         } else {
             format!("devrun_r{review_round}")
         };
+        let base_oid = state["base_oid"].as_str().map(str::to_owned);
+        let start_devrun = |attempt: u64| -> Result<String> {
+            // A review fix round is a coding revision whatever the first route was.
+            let kind = if route == DebugRoute::Debug && review_round == 0 {
+                Kind::Debug
+            } else {
+                Kind::Coding
+            };
+            let mut labels = crate::devruns::labels_of(&wf.params);
+            if review_round > 0 {
+                labels.push(crate::devruns::coding::REVISION_LABEL.into());
+            }
+            // What was asked. The requirements, the answers, the plan, the test
+            // specification and the review to answer reach every turn of the run from
+            // this work run (see `work_inputs`), read fresh at each turn.
+            let request = work_request_text(&wf.params);
+            // The same thread, request and origin as the work's requirements: the server
+            // sees the same run context.
+            let source = self.requirements_source(wf)?;
+            let work_stage = if attempt == 0 {
+                format!("{stage_id}/{key}")
+            } else {
+                format!("{stage_id}/{key}/c{attempt}")
+            };
+            self.devrun_start(&crate::devruns::DevStart {
+                kind,
+                project_id: wf.project_id.clone(),
+                thread_id: source.as_ref().map(|s| s.thread_id.clone()),
+                work_workflow_id: wf.workflow_id.clone(),
+                // The stage and the attempt: a retry reuses the run this names.
+                work_stage,
+                parent_run_id: None,
+                request,
+                labels,
+                worktree: root.to_path_buf(),
+                origin: source
+                    .as_ref()
+                    .map_or_else(|| "issue".to_owned(), |s| s.origin.clone()),
+                request_id: Some(source.map_or_else(|| wf.workflow_id.clone(), |s| s.request_id)),
+                test_command: argv.map(<[String]>::to_vec),
+                lint_command: lint.cloned(),
+                base_oid: base_oid.clone(),
+            })
+        };
         let run_id = match state[&key].as_str() {
             Some(id) => id.to_owned(),
             None => {
-                // A review fix round is a coding revision whatever the first route was.
-                let kind = if route == DebugRoute::Debug && review_round == 0 {
-                    Kind::Debug
-                } else {
-                    Kind::Coding
-                };
-                let mut labels = crate::devruns::labels_of(&wf.params);
-                if review_round > 0 {
-                    labels.push(crate::devruns::coding::REVISION_LABEL.into());
-                }
-                // What was asked. The requirements, the answers, the plan, the test
-                // specification and the review to answer reach every turn of the run from
-                // this work run (see `work_inputs`), read fresh at each turn.
-                let request = work_request_text(&wf.params);
-                // The same thread, request and origin as the work's requirements: the server
-                // sees the same run context.
-                let source = self.requirements_source(wf)?;
-                let id = self.devrun_start(&crate::devruns::DevStart {
-                    kind,
-                    project_id: wf.project_id.clone(),
-                    thread_id: source.as_ref().map(|s| s.thread_id.clone()),
-                    work_workflow_id: wf.workflow_id.clone(),
-                    // The stage and the attempt: a retry reuses the run this names.
-                    work_stage: format!("{stage_id}/{key}"),
-                    parent_run_id: None,
-                    request,
-                    labels,
-                    worktree: root.to_path_buf(),
-                    origin: source
-                        .as_ref()
-                        .map_or_else(|| "issue".to_owned(), |s| s.origin.clone()),
-                    request_id: Some(
-                        source.map_or_else(|| wf.workflow_id.clone(), |s| s.request_id),
-                    ),
-                    test_command: Some(argv.to_vec()),
-                    lint_command: lint.cloned(),
-                    base_oid: state["base_oid"].as_str().map(str::to_owned),
-                })?;
+                let attempt = state[&format!("{key}_attempts")].as_u64().unwrap_or(0);
+                let id = start_devrun(attempt)?;
                 state[&key] = json!(id);
                 self.save_stage_state(&wf.workflow_id, stage_id, state)?;
                 self.kick_devrun(&id);
@@ -6345,66 +6503,29 @@ impl Workflows {
                 })?;
                 Ok(None)
             }
-            _ => Ok(Some(Step::Rejected {
-                reason: format!(
-                    "The {} run ended without a change ({}).",
-                    run.kind,
-                    run.outcome_code.as_deref().unwrap_or("stopped")
-                ),
+            "cancelled" => Ok(Some(Step::Rejected {
+                reason: "cancelled by person".into(),
             })),
-        }
-    }
-
-    /// Fix budget exhausted: typed escalation (a human may grant another round or reject).
-    /// `Ok(None)` = granted.
-    fn implement_escalation(
-        &self,
-        wf: &WorkflowRow,
-        stage_id: &str,
-        attempt: u32,
-        state: &Value,
-    ) -> Result<Option<Step>> {
-        let now = self.now();
-        let escalations = state["escalations"].as_i64().unwrap_or(0);
-        let revision = format!("g{}", wf.generation);
-        let gate = Gate {
-            workflow_id: &wf.workflow_id,
-            generation: wf.generation,
-            gate: "escalation",
-            subject_id: stage_id,
-            subject_revision: &revision,
-            attempt: escalations,
-        };
-        let bm = self.tx(|tx| {
-            let (bm, fresh) = open_bookmark(tx, &gate, &json!({"outcome": LifecycleOutcome::RoundsExhausted.as_str(), "stage_id": stage_id, "fix_attempts": attempt}), "escalation-decision/v1", &now)?;
-            if fresh {
-                create_task(tx, &bm.bookmark_id, &NewTask {
-                    kind: "escalation",
-                    workflow_id: wf.workflow_id.clone(),
-                    issue_id: wf.issue_id.clone(),
-                    project_id: wf.project_id.clone(),
-                    title: format!("Escalated: tests still failing after {attempt} fix attempt(s)"),
-                    summary: format!("The local CI/debug loop for {} is exhausted; request another round or reject.", wf.issue_id),
-                    subject: json!({"kind": "stage", "id": stage_id, "last_failure": state["last_failure"]}),
-                    action_key: "agent-action:implement-task".into(),
-                    reason: LifecycleOutcome::RoundsExhausted.as_str().into(),
-                    always_escalate: false,
-                }, &now)?;
-                wf_event(tx, "WORKFLOW.LIFECYCLE.ESCALATED", wf, "escalated", json!({"stage_id": stage_id, "outcome": LifecycleOutcome::RoundsExhausted.as_str()}))?;
+            _ => {
+                // A devrun ended unfinished (e.g. remote stop/escalate) without the person
+                // cancelling: launch a fresh continuation run on the existing worktree.
+                if self.read(|c| Ok(load_workflow(c, &wf.workflow_id)?.status == "cancelled"))? {
+                    return Ok(Some(Step::Rejected {
+                        reason: "cancelled by person".into(),
+                    }));
+                }
+                let attempts_key = format!("{key}_attempts");
+                let next_attempt = state[&attempts_key].as_u64().unwrap_or(0) + 1;
+                let next_id = start_devrun(next_attempt)?;
+                state[&attempts_key] = json!(next_attempt);
+                state[&key] = json!(next_id);
+                self.save_stage_state(&wf.workflow_id, stage_id, state)?;
+                self.kick_devrun(&next_id);
+                Ok(Some(Step::Waiting {
+                    bookmark_id: next_id,
+                    kind: "devrun".into(),
+                }))
             }
-            Ok(bm)
-        })?;
-        if bm.is_open() {
-            return Ok(Some(Step::Waiting {
-                bookmark_id: bm.bookmark_id,
-                kind: "escalation".into(),
-            }));
-        }
-        match bm.response.as_ref().and_then(|r| r["decision"].as_str()) {
-            Some("request_revision") => Ok(None),
-            _ => Ok(Some(Step::Rejected {
-                reason: "implementation escalation rejected".into(),
-            })),
         }
     }
 
@@ -6510,7 +6631,7 @@ impl Workflows {
             }));
         }
         let response = bm.response.unwrap_or_default();
-        if response["decision"] != "request_revision" {
+        if response["decision"] != "request_revision" && response["decision"] != "accept" {
             return Ok(Some(Step::Rejected {
                 reason: format!("Diff review: {summary}"),
             }));

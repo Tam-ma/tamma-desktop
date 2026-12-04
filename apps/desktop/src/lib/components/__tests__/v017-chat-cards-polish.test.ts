@@ -80,6 +80,18 @@ describe("v0.1.7 copy polish", () => {
     expect(state.subThreads.find(t => t.workflowId === "wf1")).toMatchObject({projectId: "shop", title: label, status: "running"});
   });
 
+  it("supersedes earlier pending start proposals when a newer proposal arrives in the same project", () => {
+    const state = initialDaemonState();
+    applyStoredEvents(state, [
+      ev("ORC.TOOL.APPROVAL_REQUIRED", { projectId: "shop", proposalId: "p1", flowKind: "adl.plan" }),
+      ev("ORC.TOOL.APPROVAL_REQUIRED", { projectId: "shop", proposalId: "p2", flowKind: "adl.issue-to-pr" }),
+    ], false, []);
+    const thread = state.threads["shop"] ?? [];
+    expect(thread).toHaveLength(2);
+    expect(thread[0]).toMatchObject({ id: "p1", proposalId: null, label: "Superseded by a newer proposal" });
+    expect(thread[1]).toMatchObject({ id: "p2", proposalId: "p2", label: "Ready to start" });
+  });
+
   it("fetches start card details via local IPC, ignores any event proposal payload, and maps legacy stage/review titles", async () => {
     const state = daemon.state;
     applyStoredEvents(

@@ -269,27 +269,13 @@ fn worktree_boundary_and_fix_budget_are_enforced() {
     );
     drop(wf);
 
-    // Exhausted fix budget → typed escalation; a human grants one more round.
+    // Fix loop keeps diagnosing and fixing across wave boundaries until tests pass.
     let wf = h.open();
     wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
     h.runner.outcomes(&[false, false, false, false, true]);
     let s = adl(&wf, &repo, false);
-    assert_eq!(s["status"], "waiting", "{s}");
-    let id = s["workflow_id"].as_str().unwrap();
-    let task = pending_task(&wf, id);
-    assert_eq!(task["kind"], "escalation");
-    assert_eq!(task["reason"], "RoundsExhausted");
-    let r = respond(
-        &wf,
-        &task,
-        "request_revision",
-        json!({"feedback": "Try the boundary case."}),
-    );
-    common::assert_ended(&common::status(
-        &wf,
-        r["workflow"]["workflow_id"].as_str().unwrap(),
-    ));
+    common::assert_ended(&common::status(&wf, s["workflow_id"].as_str().unwrap()));
     assert_eq!(
         h.agent
             .calls()
@@ -340,24 +326,20 @@ fn cancel_closes_gates_and_blocks_stale_responses() {
 }
 
 #[test]
-fn missing_test_command_explains_how_to_resume_work() {
-    let (h, repo) = Harness::new().with_git();
+fn missing_repo_path_explains_how_to_resume_work() {
+    let (h, _repo) = Harness::new().with_git();
     let wf = h.open();
     wf.governance_dial_set(json!({"value":100}), "local:test")
         .unwrap();
     let status = wf
-        .workflow_start(
-            json!({"definition_id":"adl.issue-to-pr","repo_path":repo}),
-            "local:test",
-        )
+        .workflow_start(json!({"definition_id":"adl.issue-to-pr"}), "local:test")
         .unwrap();
     let failure = &status["escalation"];
-    assert_eq!(failure["code"], "IMPLEMENT.TEST_COMMAND.MISSING");
-    // Earlier stages ran in the run's own worktree, so the failure also names its checkpoint.
+    assert_eq!(failure["code"], "IMPLEMENT.REPO.MISSING");
     assert!(failure["message"]
         .as_str()
         .unwrap()
-        .starts_with("Set a test command for this project."));
+        .starts_with("Choose a repository folder for this project."));
     assert!(status["stages"]
         .as_array()
         .unwrap()

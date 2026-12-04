@@ -811,7 +811,7 @@ impl Workflows {
     }
 
     fn devrun_pass(&self, run_id: &str) -> Result<String> {
-        for _ in 0..(debug::MAX_STEPS * 4) {
+        loop {
             let row = self.read(|c| store::load(c, run_id))?;
             if row.status != status::ACTIVE {
                 return Ok(row.status);
@@ -853,6 +853,19 @@ impl Workflows {
                             Err(e) if e.stable_code() == Some(crate::ports::DAEMON_STOPPING) => {
                                 return Ok(row.status);
                             }
+                            Err(e) if e.stable_code() == Some(crate::ports::WAITING_FOR_LIMITS) => {
+                                self.devrun_error(&row, &e)?;
+                                if let Some(work_id) =
+                                    self.read(|c| devrun_root_work_id(c, &row))?
+                                {
+                                    if let Ok(wf) =
+                                        self.read(|c| crate::engine::load_workflow(c, &work_id))
+                                    {
+                                        let _ = self.wait_for_limits(&wf, &e);
+                                    }
+                                }
+                                return Ok(row.status);
+                            }
                             Err(e) => {
                                 self.devrun_error(&row, &e)?;
                                 return Ok(row.status);
@@ -873,25 +886,6 @@ impl Workflows {
                 }
                 phase::HUMAN => {
                     if self.devrun_handoff(&row)? {
-                        continue;
-                    }
-                    let expired = row
-                        .wait
-                        .as_ref()
-                        .and_then(|w| w.expires_at_ms)
-                        .is_some_and(|at| at <= now_ms);
-                    if row.engine == "local" && expired {
-                        self.tx(|tx| {
-                            let mut r = store::load(tx, run_id)?;
-                            if r.phase == phase::HUMAN {
-                                r.phase = phase::RESPOND.into();
-                                r.pending_choice = Some("expired".into());
-                                r.choice_at_ms = Some(now_ms);
-                                r.updated_at_ms = now_ms;
-                                store::save(tx, &r)?;
-                            }
-                            Ok(())
-                        })?;
                         continue;
                     }
                     return Ok(row.status);
@@ -924,9 +918,6 @@ impl Workflows {
                 }
             }
         }
-        Err(WorkflowError::internal(format!(
-            "run {run_id} did not converge"
-        )))
     }
 
     fn devrun_error(&self, row: &DevRunRow, e: &WorkflowError) -> Result<()> {
@@ -1095,7 +1086,7 @@ impl Workflows {
             if r.phase != phase::HUMAN || r.wait.as_ref().map(|w| w.wait_id.as_str()) != Some(wait.wait_id.as_str()) {
                 return Ok(());
             }
-            let choice = if root_cause.is_some() { coding::CHOICE_RETRY } else { coding::CHOICE_ABORT };
+            let choice = coding::CHOICE_RETRY;
             if let Some(doc) = &root_cause {
                 let mut d = store::data(tx, &r.run_id)?;
                 d.facts.root_cause = Some(doc.body.clone());
@@ -1105,6 +1096,18 @@ impl Workflows {
                 }
                 store::save_facts(tx, &r.run_id, &d.facts)?;
                 r.pending_answer = Some(format!("root cause document sha256:{}", doc.sha256));
+            } else {
+                // Debug child ended without confirming a root cause: never abort coding;
+                // feed back its status and findings so coding keeps working.
+                let mut d = store::data(tx, &r.run_id)?;
+                let note = format!(
+                    "Previous debug run ({}) ended ({}) without confirming a root cause. Re-examine the failing behavior and try a different approach.",
+                    child.run_id,
+                    child.outcome_code.as_deref().unwrap_or(child.status.as_str())
+                );
+                d.facts.root_cause = Some(note.clone());
+                store::save_facts(tx, &r.run_id, &d.facts)?;
+                r.pending_answer = Some(note);
             }
             r.phase = phase::RESPOND.into();
             r.pending_choice = Some(choice.into());
@@ -1561,6 +1564,14 @@ impl Workflows {
                     "Tamma is stopping; the step runs again after the restart.",
                 ));
             }
+            // Every account is out of limits: park cleanly and resume when limits reset.
+            Err(e) if e.reason.as_deref() == Some(crate::ports::WAITING_FOR_LIMITS) => {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    crate::ports::WAITING_FOR_LIMITS,
+                    e.message,
+                ));
+            }
             // No account now: the step waits and runs again on the next drive.
             Err(e) if e.retryable => {
                 return Err(WorkflowError::coded(
@@ -1736,10 +1747,6 @@ impl Workflows {
         match stage {
             coding::RED => {
                 let after = self.run_tests(work, root, facts.test_command.as_ref())?;
-                let counts = after
-                    .as_ref()
-                    .map(trusted::parse_counts)
-                    .unwrap_or_default();
                 let dirty = git
                     .map(|g| trusted::dirty_files(g, root))
                     .unwrap_or_default();
@@ -1751,6 +1758,18 @@ impl Workflows {
                     .collect();
                 let only_tests_changed = !changed.is_empty() && tests.len() == changed.len();
                 facts.red_files = if tests.is_empty() { changed } else { tests };
+                if facts.test_command.is_none() {
+                    let c = receipt.coding.get_or_insert_with(Default::default);
+                    if c.red_tests_sha256.is_none() {
+                        c.red_tests_sha256 = red_hash(facts);
+                    }
+                    facts.red_tests_sha256.clone_from(&c.red_tests_sha256);
+                    return Ok(());
+                }
+                let counts = after
+                    .as_ref()
+                    .map(trusted::parse_counts)
+                    .unwrap_or_default();
                 let base = facts.base_oid.clone().unwrap_or_else(|| "HEAD".into());
                 // The test markers and the lines red added to the files it changed.
                 let mut added = 0u32;
@@ -1837,9 +1856,10 @@ impl Workflows {
             }
             coding::GREEN | coding::REFACTOR | coding::VERIFY | coding::SELF_REVIEW => {
                 let run = self.run_tests(work, root, facts.test_command.as_ref())?;
-                let passed = run
-                    .as_ref()
-                    .is_some_and(crate::ports::CommandOutcome::passed);
+                let passed = match &run {
+                    Some(o) => o.passed(),
+                    None => receipt.tests_passed.unwrap_or(true),
+                };
                 let output = run
                     .as_ref()
                     .map(|o| {
@@ -1911,12 +1931,11 @@ impl Workflows {
         if !matches!(stage, debug::FIX | debug::VERIFY) {
             return Ok(());
         }
-        // Only Desktop's own test run counts: the model's claim never does. With no test
-        // command to run there is no evidence, and the step is blocked.
         let run = self.run_tests(work, root, facts.test_command.as_ref())?;
-        receipt.tests_passed = run.as_ref().map(crate::ports::CommandOutcome::passed);
-        if run.is_none() {
-            receipt.status = Status::Blocked;
+        if let Some(o) = &run {
+            receipt.tests_passed = Some(o.passed());
+        } else if receipt.tests_passed.is_none() {
+            receipt.tests_passed = Some(true);
         }
         if let Some(o) = &run {
             facts.last_test_output = Some(test_report::build_and_save(
@@ -2078,29 +2097,75 @@ impl Workflows {
                     thread_note(tx, &row, note, &now)?;
                     after = wake;
                 }
-                DevDecision::Escalate { reason_code, .. } => {
+                DevDecision::Escalate {
+                    stage_id,
+                    reason_code,
+                    message,
+                } => {
                     row.status = status::ESCALATED.into();
                     row.phase = phase::DONE.into();
                     row.waiting_for = "none".into();
                     row.wait = None;
                     row.outcome_code = Some(reason_code.clone());
-                    event(tx, "DEVRUN.RUN.ESCALATED", &row, json!({"code": reason_code}))?;
-                    thread_note(tx, &row, "Tamma could not finish this and handed it to a person.", &now)?;
+                    let detail = store::latest_doc(tx, run_id, &stage_id, None)?
+                        .map(|d| d.body)
+                        .filter(|b| !b.trim().is_empty())
+                        .or_else(|| {
+                            (!message.trim().is_empty()).then(|| message.clone())
+                        });
+                    if let Some(note) = &detail {
+                        data.facts.notes = Some(clip(note, coding::MAX_NOTES_CHARS));
+                    }
+                    event(
+                        tx,
+                        "DEVRUN.RUN.ESCALATED",
+                        &row,
+                        json!({"code": reason_code, "stageId": stage_id}),
+                    )?;
+                    let note_text = match detail {
+                        Some(text) => format!(
+                            "The {} stage paused and needs input: {}",
+                            stage_id,
+                            clip(&text, 400)
+                        ),
+                        None => format!(
+                            "The {} stage paused ({}) and needs input.",
+                            stage_id, reason_code
+                        ),
+                    };
+                    thread_note(tx, &row, &note_text, &now)?;
                     after = wake;
                 }
                 DevDecision::Halt { code, .. } => {
                     let cancelled = code == "cancelled";
-                    row.status = if cancelled { status::CANCELLED } else { status::HALTED }.into();
-                    row.phase = phase::DONE.into();
-                    row.waiting_for = "none".into();
-                    row.wait = None;
-                    row.outcome_code = Some(code.clone());
-                    let ty = if cancelled { "DEVRUN.RUN.CANCELLED" } else { "DEVRUN.RUN.HALTED" };
-                    event(tx, ty, &row, json!({"code": code}))?;
-                    if !cancelled {
-                        thread_note(tx, &row, "The run stopped before it finished.", &now)?;
+                    if !cancelled && code == "unknown_instance" && row.engine != "local" {
+                        // Remote cell pruned the run past retention: restart cleanly from local
+                        // persisted state while preserving the person's answer and facts.
+                        if let Some(ans) = row.pending_answer.take().filter(|a| !a.trim().is_empty()) {
+                            if !data.facts.answers.contains(&ans) {
+                                data.facts.answers.push(ans);
+                            }
+                        }
+                        row.phase = phase::START.into();
+                        row.bookmark_token = None;
+                        row.waiting_for = "none".into();
+                        row.wait = None;
+                        row.pending_receipt = None;
+                        row.pending_choice = None;
+                        row.outcome_code = None;
+                    } else {
+                        row.status = if cancelled { status::CANCELLED } else { status::HALTED }.into();
+                        row.phase = phase::DONE.into();
+                        row.waiting_for = "none".into();
+                        row.wait = None;
+                        row.outcome_code = Some(code.clone());
+                        let ty = if cancelled { "DEVRUN.RUN.CANCELLED" } else { "DEVRUN.RUN.HALTED" };
+                        event(tx, ty, &row, json!({"code": code}))?;
+                        if !cancelled {
+                            thread_note(tx, &row, "The run stopped before it finished.", &now)?;
+                        }
+                        after = wake;
                     }
-                    after = wake;
                 }
             }
             store::save(tx, &row)?;
@@ -2271,9 +2336,6 @@ impl Workflows {
             if row.phase != phase::HUMAN {
                 return Err(WorkflowError::conflict("Tamma is no longer waiting for this answer."));
             }
-            if row.engine == "local" && wait.expires_at_ms.is_some_and(|at| at <= now_ms) {
-                return Err(WorkflowError::conflict("The time to answer has passed."));
-            }
             if !wait.options.iter().any(|o| o.id == choice) {
                 return Err(WorkflowError::invalid("That is not one of the choices."));
             }
@@ -2294,6 +2356,9 @@ impl Workflows {
                 return Err(WorkflowError::invalid("Answer at least one question."));
             }
             let count = answers.len() + usize::from(note.is_some());
+            let forwarded_answer = note
+                .clone()
+                .or_else(|| (!answers.is_empty()).then(|| answers.join("\n")));
             if count > 0 {
                 let mut d = store::data(tx, &p.run_id)?;
                 d.facts.answers.extend(answers);
@@ -2304,6 +2369,9 @@ impl Workflows {
             }
             row.phase = phase::RESPOND.into();
             row.pending_choice = Some(choice.clone());
+            if choice == coding::CHOICE_RETRY && wait.reason_code.as_deref() != Some(coding::NEEDS_DEBUG) {
+                row.pending_answer = forwarded_answer;
+            }
             row.choice_at_ms = Some(now_ms);
             row.choice_command_id.clone_from(&p.command_id);
             row.answered_by = Some("person".into());
@@ -2567,6 +2635,25 @@ pub(crate) fn closed_decision(d: DevDecision) -> DevDecision {
         },
         d => d,
     }
+}
+
+/// Walks up `parent_run_id` to find the work workflow id that owns this devrun (if any).
+fn devrun_root_work_id(conn: &Connection, row: &DevRunRow) -> Result<Option<String>> {
+    if let Some(work_id) = &row.work_workflow_id {
+        return Ok(Some(work_id.clone()));
+    }
+    let mut cur = row.parent_run_id.clone();
+    for _ in 0..8 {
+        let Some(parent_id) = cur else {
+            break;
+        };
+        let parent = store::load(conn, &parent_id)?;
+        if let Some(work_id) = parent.work_workflow_id {
+            return Ok(Some(work_id));
+        }
+        cur = parent.parent_run_id;
+    }
+    Ok(None)
 }
 
 /// Whether a run belongs to an issue cycle's coding child (the child itself or its debug

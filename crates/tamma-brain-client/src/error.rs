@@ -146,7 +146,7 @@ impl BrainClientError {
         matches!(
             self,
             BrainClientError::Api {
-                code: Some(ErrorCode::NotFound),
+                code: Some(ErrorCode::NotFound | ErrorCode::UnknownInstance),
                 ..
             }
         )

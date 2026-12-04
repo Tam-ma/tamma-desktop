@@ -434,41 +434,37 @@ impl Workflows {
         Ok(())
     }
 
-    /// The run ends not done for want of a confirmed test command.
-    fn test_command_not_done_stop(&self, wf: &WorkflowRow) -> Result<Stage> {
+    /// Clears an unconfirmed `test_command` from the run params so it can never be executed,
+    /// while letting the run continue without stopping unfinished work.
+    fn clear_unconfirmed_test_command(&self, wf: &WorkflowRow) -> Result<Stage> {
+        if wf.params["test_command"].is_null() {
+            return Ok(Stage::Ready);
+        }
+        let now = self.now();
         self.tx(|tx| {
-            ev(
-                "WORKFLOW.RUN.NOT_DONE",
-                json!({
-                    "workflow_id": wf.workflow_id,
-                    "project_id": wf.project_id,
-                    "status": "rejected",
-                    "failed_checks": [FAILED_CHECK],
-                    "message": crate::done_gates::not_done_message(&[FAILED_CHECK.to_owned()]),
-                }),
-            )
-            .tag("workflowId", &wf.workflow_id)
-            .tag("projectId", &wf.project_id)
-            .emit(tx)
+            tx.execute(
+                "UPDATE workflows SET params = json_set(params, '$.test_command', json('null')), updated_at = ?2
+                 WHERE workflow_id = ?1",
+                params![wf.workflow_id, now],
+            )?;
+            Ok(())
         })?;
-        Ok(Stage::Stop(Step::Rejected {
-            reason: crate::done_gates::NOT_DONE.into(),
-        }))
+        Ok(Stage::Updated)
     }
 
     /// The test command stage of a run about to do work its project's test command checks.
     /// The command a run uses is the person's answer only, from Tamma's runtime config:
     /// whatever the caller passed (`workflow.start`, the Orchestrator, the CLI) is at most a
     /// suggestion on the card. [`Stage::Ready`] when the run's params already carry the
-    /// confirmed command, [`Stage::Updated`] when they were just set to it; otherwise the step
-    /// that waits on the card or ends the run not done (`person: false` never waits).
+    /// confirmed command (or none is confirmed and work proceeds without running an unconfirmed
+    /// command), [`Stage::Updated`] when they were just updated, or [`Stage::Stop`] to wait on
+    /// an interactive confirmation card.
     pub(crate) fn test_command_gate(&self, wf: &WorkflowRow) -> Result<Stage> {
         let Some(repo) = wf.params["repo_path"].as_str().map(Path::new) else {
             return Ok(Stage::Ready);
         };
-        // Without a store nothing can ask the person: a test command nobody confirmed (one a
-        // caller passed) never runs, and the run ends not done. A confirmed one (the host's
-        // own confirmed list) runs; with none at all, the run's checks say what is missing.
+        // Without a store nothing can ask the person: never run a command nobody confirmed,
+        // and never terminate unfinished work — clear any unconfirmed command and continue.
         if !self.has_test_command_store() {
             let passed: Option<Vec<String>> =
                 serde_json::from_value(wf.params["test_command"].clone())
@@ -477,7 +473,7 @@ impl Workflows {
             let confirmed: Vec<Vec<String>> =
                 serde_json::from_value(wf.params["confirmed_commands"].clone()).unwrap_or_default();
             return match passed {
-                Some(argv) if !confirmed.contains(&argv) => self.test_command_not_done_stop(wf),
+                Some(argv) if !confirmed.contains(&argv) => self.clear_unconfirmed_test_command(wf),
                 _ => Ok(Stage::Ready),
             };
         }
@@ -531,7 +527,7 @@ impl Workflows {
                 })?;
                 Ok(Stage::Updated)
             }
-            TestCommandState::Declined => self.test_command_not_done_stop(wf),
+            TestCommandState::Declined => self.clear_unconfirmed_test_command(wf),
             TestCommandState::Asked {
                 task_id,
                 bookmark_id,

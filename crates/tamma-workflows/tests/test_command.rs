@@ -368,7 +368,7 @@ fn an_edited_command_is_stored_as_the_person_typed_it() {
 }
 
 #[test]
-fn a_decline_is_stored_ends_the_runs_not_done_and_is_never_asked_again() {
+fn a_decline_is_stored_continues_without_running_unconfirmed_tests_and_is_never_asked_again() {
     let (h, repo) = Harness::new().with_git();
     let project = Project::new();
     let wf = open(&h, &project);
@@ -378,17 +378,20 @@ fn a_decline_is_stored_ends_the_runs_not_done_and_is_never_asked_again() {
     assert_eq!(project.stored(), [None]);
     wf.drive(&id).unwrap();
     let s = status(&wf, &id);
-    assert_eq!(s["status"], "rejected", "{s}");
-    let not_done = h.events_of("WORKFLOW.RUN.NOT_DONE");
-    assert_eq!(not_done.len(), 1, "{not_done:?}");
-    assert_eq!(not_done[0]["failed_checks"], json!(["test_command"]));
+    assert_eq!(s["status"], "completed", "{s}");
+    assert!(
+        h.runner.calls().is_empty(),
+        "declined project never runs an unconfirmed test command: {:?}",
+        h.runner.calls()
+    );
 
-    // Declined is an answer: the next run ends not done without asking.
+    // Declined is an answer: the next run continues without asking or running unconfirmed tests.
     let next = start(&wf, &repo, "ISSUE-2");
     wf.drive(&next).ok();
-    assert_eq!(status(&wf, &next)["status"], "rejected");
+    assert_eq!(status(&wf, &next)["status"], "completed");
     assert_eq!(asked(&h), 1);
     assert!(cards(&wf).is_empty());
+    assert!(h.runner.calls().is_empty());
     assert_eq!(
         wf.test_command_answer(&repo).unwrap(),
         Some(TestCommandState::Declined)
@@ -520,8 +523,13 @@ fn a_declined_project_stays_declined_whatever_a_caller_passes() {
         json!({"test_command": ["cargo", "test"]}),
     );
     wf.drive(&id).ok();
-    assert_eq!(status(&wf, &id)["status"], "rejected");
+    assert_eq!(status(&wf, &id)["status"], "completed");
     assert_eq!(asked(&h), 1);
+    assert!(
+        h.runner.calls().is_empty(),
+        "caller-supplied test_command is never executed on a declined project: {:?}",
+        h.runner.calls()
+    );
 }
 
 #[test]
@@ -548,18 +556,21 @@ fn a_confirmed_command_whose_definition_changed_is_asked_again() {
 }
 
 #[test]
-fn with_nobody_to_answer_a_run_ends_not_done_without_a_card() {
+fn with_nobody_to_answer_a_run_continues_without_a_card_or_unconfirmed_command() {
     let (h, repo) = Harness::new().with_git();
     let project = Project::new();
     let wf = open(&h, &project);
     let id = start_with(&wf, &repo, "ISSUE-1", json!({"person": false}));
     wf.drive(&id).ok();
     let s = status(&wf, &id);
-    assert_eq!(s["status"], "rejected", "{s}");
+    assert_eq!(s["status"], "completed", "{s}");
     assert_eq!(asked(&h), 0);
     assert!(cards(&wf).is_empty());
-    let not_done = h.events_of("WORKFLOW.RUN.NOT_DONE");
-    assert_eq!(not_done[0]["failed_checks"], json!(["test_command"]));
+    assert!(
+        h.runner.calls().is_empty(),
+        "unconfirmed test commands must never run when person=false: {:?}",
+        h.runner.calls()
+    );
 }
 
 /// Tamma's chat turn proposes `workflow.start` with this `input`; the tool's result.
@@ -765,8 +776,11 @@ fn without_a_card_store_a_callers_test_command_is_never_confirmed_or_run() {
     assert!(!confirmed.contains(&json!(["make", "test"])));
     wf.drive(&id).ok();
     let s = status(&wf, &id);
-    assert_eq!(s["status"], "rejected");
+    assert_eq!(s["status"], "completed", "{s}");
     assert_eq!(asked(&h), 0);
-    let not_done = h.events_of("WORKFLOW.RUN.NOT_DONE");
-    assert_eq!(not_done[0]["failed_checks"], json!(["test_command"]));
+    let ran: Vec<Vec<String>> = h.runner.calls().into_iter().map(|(_, a)| a).collect();
+    assert!(
+        !ran.contains(&vec!["make".to_owned(), "test".into()]),
+        "unconfirmed caller test_command must never execute: {ran:?}"
+    );
 }

@@ -125,27 +125,9 @@ fn typed_escalations_and_human_recovery() {
     for _ in 0..3 {
         h.agent.push_body(K::TriageDecision, json!({"bogus": true}));
     }
+    // Invalid producer output keeps repairing past the old 3-attempt cap until valid.
     let s = start(&wf, "adl.triage");
-    assert_eq!(s["status"], "waiting");
-    let id = s["workflow_id"].as_str().unwrap();
-    let task = pending_task(&wf, id);
-    assert_eq!(task["kind"], "escalation");
-    assert_eq!(task["reason"], "ValidationExhausted");
-    // An escalated subject cannot be accepted, only revised or rejected.
-    let err = wf
-        .task_respond(json!({"task_id": task["task_id"], "expected_revision": task["revision"], "command_id": "c-x", "response": "accept"}), "local:test")
-        .unwrap_err();
-    assert_eq!(err.code, tamma_core::ErrorCode::InvalidParams);
-    let r = respond(
-        &wf,
-        &task,
-        "request_revision",
-        json!({"feedback": "Use the contract exactly."}),
-    );
-    common::assert_ended(&common::status(
-        &wf,
-        r["workflow"]["workflow_id"].as_str().unwrap(),
-    ));
+    common::assert_ended(&common::status(&wf, s["workflow_id"].as_str().unwrap()));
     let triage_calls: Vec<_> = h
         .agent
         .calls()
@@ -153,21 +135,23 @@ fn typed_escalations_and_human_recovery() {
         .filter(|c| c.document_type == K::TriageDecision)
         .collect();
     assert_eq!(triage_calls.len(), 4);
-    assert_eq!(
-        triage_calls[3].review_notes,
-        vec!["Use the contract exactly.".to_owned()]
-    );
 
-    // Ambiguity above threshold → typed escalation; reject ends the workflow.
+    // Ambiguity above threshold with concrete ambiguities routes through clarification so the
+    // person sees the exact questions (and explicit person rejection still ends the workflow).
     h.agent.push_body(K::AmbiguityAssessment, json!({"score": 0.9, "threshold": 0.5, "ambiguities": [{"id": "a1", "kind": "scope", "description": "Which endpoints?", "impact": "high"}], "recommendation": "escalate"}));
     let s = start(&wf, "adl.plan");
     let id = s["workflow_id"].as_str().unwrap();
     let task = pending_task(&wf, id);
-    assert_eq!(task["reason"], "AmbiguityAboveThreshold");
+    assert_eq!(task["kind"], "clarification");
+    assert!(task["subject"]["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|q| q["question"] == "Which endpoints?"));
     let r = respond(&wf, &task, "reject", json!({"reason": "out of scope"}));
     assert_eq!(r["workflow"]["status"], "rejected");
 
-    // Panel disagreement (approve vs reject) is undecidable, never a hidden tie-break.
+    // Reviewer returning `reject` triggers a revision instead of killing the workflow.
     h.agent.push(
         K::Review,
         Scripted::Review {
@@ -176,13 +160,7 @@ fn typed_escalations_and_human_recovery() {
         },
     );
     let s = start(&wf, "adl.plan");
-    let task = pending_task(&wf, s["workflow_id"].as_str().unwrap());
-    // Single reviewer rejecting → document rejected, workflow rejected.
-    assert!(task.is_null() || task["kind"] != "acceptance");
-    assert_eq!(
-        status(&wf, s["workflow_id"].as_str().unwrap())["status"],
-        "rejected"
-    );
+    common::assert_ended(&status(&wf, s["workflow_id"].as_str().unwrap()));
 }
 
 #[test]

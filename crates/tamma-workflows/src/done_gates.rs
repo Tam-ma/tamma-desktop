@@ -850,7 +850,7 @@ pub(crate) fn answers(conn: &Connection, wf: &WorkflowRow) -> Result<Answers> {
         }
         let request: Value = serde_json::from_str(&request).unwrap_or(Value::Null);
         let response: Value = serde_json::from_str(&response).unwrap_or(Value::Null);
-        if response["decision"] != "request_revision" {
+        if response["decision"] != "request_revision" && response["decision"] != "accept" {
             continue;
         }
         let note = response["feedback"].as_str().unwrap_or_default();

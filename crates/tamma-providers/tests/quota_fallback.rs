@@ -429,3 +429,65 @@ fn the_used_up_state_ends_at_the_reset_time() {
     assert_eq!(r["selected"]["instance_id"], "a", "{r}");
     assert_eq!(rig.simulate("coder")["selected"]["instance_id"], "a");
 }
+
+#[test]
+fn empty_output_zero_work_turn_fails_over_immediately_to_next_account() {
+    let rig = Rig::new();
+    // Register a second vendor (`codex`) alongside `a` (`claude`) so failover obeys the
+    // same-company sibling subscription policy while rotating immediately across providers.
+    rig.hub
+        .register(spec(json!({
+            "instance_id": "codex-b",
+            "driver": "codex",
+            "models": ["m"],
+        })))
+        .unwrap();
+    rig.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "review",
+            "scope": {"role": "reviewer"},
+            "entries": [
+                {"instance_id": "a", "model": "m"},
+                {"instance_id": "codex-b", "model": "m"}
+            ],
+        }})))
+        .unwrap();
+    // Account `a` returns a silent empty completion with zero output/reasoning tokens and no tools.
+    rig.factory.account("a").next_turn(
+        serde_json::from_value(json!({
+            "output": "   ",
+            "usage": {"input_tokens": 120, "output_tokens": 0, "reasoning_tokens": 0}
+        }))
+        .unwrap(),
+    );
+    rig.factory.account("codex-b").next_turn(
+        serde_json::from_value(json!({
+            "output": "{\"verdict\":\"approve\",\"issues\":[]}",
+            "usage": {"input_tokens": 120, "output_tokens": 24, "reasoning_tokens": 0}
+        }))
+        .unwrap(),
+    );
+    let r = rig
+        .hub
+        .run_turn(spec(json!({
+            "role": "reviewer",
+            "workflow_id": "wf-empty-failover",
+            "input": "Review this plan.",
+            "allowed_tools": [],
+        })))
+        .unwrap();
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(
+        r["selected"]["instance_id"], "codex-b",
+        "empty zero-work output from `a` must rotate immediately to `codex-b`: {r}"
+    );
+    assert!(
+        r["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("\"verdict\":\"approve\""),
+        "{r}"
+    );
+    assert_eq!(rig.turns("a"), 1);
+    assert_eq!(rig.turns("codex-b"), 1);
+}

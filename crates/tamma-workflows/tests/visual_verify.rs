@@ -762,8 +762,8 @@ fn fake_broker_reviewer_and_user_can_accept_findings_while_unaccepted_blockers_s
         )
         .unwrap();
     assert_eq!(
-        s1["status"], "rejected",
-        "negated/quoted prose must NEVER accept blocking findings: {s1}"
+        s1["status"], "waiting",
+        "negated/quoted prose must NEVER accept blocking findings (stays waiting for fixes/person, never completes): {s1}"
     );
     assert_eq!(s1["outputs"]["visual_verify"]["blocks_completion"], true);
     assert_eq!(
@@ -1370,8 +1370,8 @@ fn fake_broker_preview_command_requires_own_governance_gate_and_discloses_full_e
         )
         .unwrap();
     assert_eq!(
-        s3["status"], "rejected",
-        "oversized preview_command (> 512 chars) must be refused and block completion: {s3}"
+        s3["status"], "waiting",
+        "oversized preview_command (> 512 chars) must be refused and block completion without terminating: {s3}"
     );
     let vv3 = &s3["outputs"]["visual_verify"];
     assert_eq!(vv3["blocks_completion"], true, "{vv3}");
@@ -1427,8 +1427,8 @@ fn fake_broker_null_origins_never_compare_as_same_origin() {
         )
         .unwrap();
     assert_eq!(
-        s["status"], "rejected",
-        "opaque/null origin navigation must fail and block completion: {s}"
+        s["status"], "waiting",
+        "opaque/null origin navigation must fail and block completion without terminating: {s}"
     );
     let urls = fake.navigated_urls();
     assert!(
@@ -1676,7 +1676,7 @@ fn headless_overflow_ancestors_catch_offscreen_controls_without_focusing_them() 
         .unwrap();
     let vv = &s["outputs"]["visual_verify"];
     assert_chrome_ran(vv);
-    assert_eq!(s["status"], "rejected", "{s}");
+    assert_eq!(s["status"], "waiting", "{s}");
     let layout_text: String = vv["findings"]
         .as_array()
         .unwrap()
@@ -1872,7 +1872,7 @@ fn broken_layout_detected_feeds_review_and_blocks_completion() {
     let vv = &s["outputs"]["visual_verify"];
     assert_chrome_ran(vv);
     // Failing visual checks must block "done" when diff_review does not accept the findings.
-    assert_eq!(s["status"], "rejected", "{s}");
+    assert_eq!(s["status"], "waiting", "{s}");
     assert!(
         h.forge.performed().is_empty(),
         "failing visual checks must block push/PR/merge"
@@ -1977,7 +1977,7 @@ fn console_error_detected_and_blocks_completion() {
 
     let vv = &s["outputs"]["visual_verify"];
     assert_chrome_ran(vv);
-    assert_eq!(s["status"], "rejected", "{s}");
+    assert_eq!(s["status"], "waiting", "{s}");
     assert!(h.forge.performed().is_empty());
 
     assert_eq!(vv["passed"], false, "{vv}");

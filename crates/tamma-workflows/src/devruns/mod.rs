@@ -328,8 +328,7 @@ impl DevBackend for LocalBackend {
                 let s: debug::State = serde_json::from_str(token).map_err(|_| unreadable())?;
                 match &s.pending {
                     Some(w) if w.wait_id == wait_id => {
-                        let expired = w.expires_at_ms <= now_ms;
-                        Self::advance_debug(&s.apply_human((!expired).then_some(choice)))
+                        Self::advance_debug(&s.apply_human(Some(choice)))
                     }
                     _ => Self::advance_debug(&s),
                 }
@@ -338,12 +337,7 @@ impl DevBackend for LocalBackend {
                 let s: coding::State = serde_json::from_str(token).map_err(|_| unreadable())?;
                 match &s.pending {
                     Some(w) if w.wait_id == wait_id => {
-                        let expired = w.expires_at_ms <= now_ms;
-                        Self::advance_coding(&s.apply_human(
-                            (!expired).then_some(choice),
-                            answer,
-                            now_ms,
-                        ))
+                        Self::advance_coding(&s.apply_human(Some(choice), answer, now_ms))
                     }
                     _ => Self::advance_coding(&s),
                 }

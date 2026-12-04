@@ -400,35 +400,6 @@ fn output_violation() -> Violation {
     )
 }
 
-fn design_failure_message(violations: &[Violation]) -> String {
-    let mut details = Vec::new();
-    for violation in violations {
-        let detail = match violation.code.as_str() {
-            "OUTPUT.NOT_JSON" => "the design reply was not valid JSON".to_owned(),
-            _ if violation.message == "required" => {
-                "a required document field is missing".to_owned()
-            }
-            _ if violation.message.trim().is_empty() => {
-                "the design reply does not match the document contract".to_owned()
-            }
-            _ => violation.message.trim().trim_end_matches('.').to_owned(),
-        };
-        if !details.contains(&detail) {
-            details.push(detail);
-        }
-        if details.len() == 6 {
-            break;
-        }
-    }
-    if details.is_empty() {
-        details.push("the design brief is missing required information".into());
-    }
-    format!(
-        "The design brief is still incomplete after one retry: {}.",
-        details.join("; ")
-    )
-}
-
 /// The input set of a produce turn and what its run has. A revision has the review it
 /// answers; a review of a change has the change.
 fn produce_inputs(
@@ -1088,7 +1059,6 @@ fn lifecycle_event(
 enum Verdict {
     Approve,
     RequestChanges,
-    Reject,
     Undecidable,
 }
 
@@ -1104,16 +1074,9 @@ fn aggregate(verdicts: &[Option<(String, bool)>]) -> Verdict {
         .flatten()
         .map(|(v, blocking)| (v.as_str(), *blocking))
         .collect();
-    let rejects = vs.iter().filter(|(v, _)| *v == "reject").count();
-    if rejects == vs.len() {
-        return Verdict::Reject;
-    }
-    if rejects > 0 {
-        return Verdict::Undecidable;
-    }
     if vs
         .iter()
-        .any(|(v, blocking)| *v == "request_changes" || *blocking)
+        .any(|(v, blocking)| *v == "reject" || *v == "request_changes" || *blocking)
     {
         Verdict::RequestChanges
     } else {
@@ -1192,9 +1155,24 @@ impl Workflows {
             )?;
             Ok(())
         })?;
-        // Every iteration commits progress; the bound is a defensive guard against a phase
-        // reducer bug (each budget is itself bounded by `Limits`).
-        for _ in 0..256 {
+        // Keep stepping until the stage reaches a terminal outcome, pauses on a wait
+        // (human gate or account limits), or the person cancels the workflow.
+        loop {
+            let cancelled: bool = self.read(|c| {
+                let st: Option<String> = c
+                    .query_row(
+                        "SELECT status FROM workflows WHERE workflow_id = ?1",
+                        [&ctx.workflow_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                Ok(st.as_deref() == Some("cancelled"))
+            })?;
+            if cancelled {
+                return Ok(StageOutcome::Rejected {
+                    reason: "cancelled by person".into(),
+                });
+            }
             let run = self.read(|c| load_run(c, &run_id))?;
             let step = match run.phase {
                 Phase::Produce => self.step_produce(ctx, spec, run)?,
@@ -1219,9 +1197,6 @@ impl Workflows {
                 return Ok(outcome);
             }
         }
-        Err(WorkflowError::internal(format!(
-            "lifecycle run {run_id} did not converge"
-        )))
     }
 
     /// Mirrors and plan acceptance share one durable sequence, even when timestamps tie.
@@ -1366,6 +1341,40 @@ impl Workflows {
         })
     }
 
+    /// When the workflow already has approved requirements with no unanswered open points,
+    /// short-circuit `ambiguity-assessment` with a synthetic zero-LLM-turn `"proceed"` document
+    /// so we never reopen or contradict requirements the person just approved.
+    fn approved_requirements_ambiguity(&self, ctx: &StageCtx) -> Result<Option<AgentOutput>> {
+        let approved = self.read(|conn| {
+            let Ok(wf) = crate::engine::load_workflow(conn, &ctx.workflow_id) else {
+                return Ok(None);
+            };
+            crate::requirements::driver::approved_requirements(conn, &wf)
+        })?;
+        let Some(req) = approved else {
+            return Ok(None);
+        };
+        if !crate::requirements::stages::open_points(&req.document).is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(AgentOutput {
+            body: Some(json!({
+                "score": 0.0,
+                "threshold": 0.5,
+                "ambiguities": [],
+                "recommendation": "proceed",
+            })),
+            provider: None,
+            raw: String::new(),
+            provider_instance_id: None,
+            native_thread_id: None,
+            account_label: None,
+            output_tokens: 0,
+            model: None,
+            reviewer_independence: None,
+        }))
+    }
+
     fn step_produce(
         &self,
         ctx: &StageCtx,
@@ -1408,7 +1417,7 @@ impl Workflows {
                 &spec.stage_id,
                 ctx.issue_is_bug,
             )?,
-            may_ask_person: true,
+            may_ask_person: spec.document_type != DocumentTypeKey::AmbiguityAssessment,
             env_facts: Some(
                 ctx.approval_policy
                     .environment_facts_note(ctx.cwd.as_deref()),
@@ -1426,6 +1435,12 @@ impl Workflows {
         {
             if let Some(output) = self.read(|conn| op_output(conn, &op_id))? {
                 output
+            } else if let Some(output) = self.approved_requirements_ambiguity(ctx)? {
+                let now = self.now();
+                self.tx(|tx| {
+                    op_dispatch(tx, &op_id, &run.run_id, "produce", &now)?;
+                    op_complete(tx, &op_id, &output, &now)
+                })?
             } else if let Some(output) = clarity::assess(self.cfg.ports.decisions.as_ref(), ctx) {
                 let now = self.now();
                 self.tx(|tx| {
@@ -1455,8 +1470,6 @@ impl Workflows {
         self.cfg.faults.hit("lifecycle.produce.after_commit")?;
         let body = output.get("body").filter(|b| b.is_object()).cloned();
         let now = self.now();
-        let limits = self.cfg.limits.clone();
-        let mut ux_failure = None;
         let escalated = self.tx(|tx| {
             // A stop reply ("the inputs are not enough" / "a person has to decide") is a
             // question for the person, not an invalid document: no repair round.
@@ -1540,48 +1553,6 @@ impl Workflows {
                         "violation_codes": codes,
                     }),
                 )?;
-                let max_repairs = if spec.role == crate::ux_design::ROLE {
-                    1
-                } else {
-                    limits.max_repairs
-                };
-                if run.repair_attempt >= max_repairs {
-                    if spec.role == crate::ux_design::ROLE {
-                        let message = design_failure_message(&report.violations);
-                        run.phase = Phase::Rejected;
-                        run.context.reject_reason = Some(message.clone());
-                        run.context.violations = report.violations.clone();
-                        save_run(
-                            tx,
-                            &run,
-                            Some(LifecycleOutcome::ValidationExhausted.as_str()),
-                            &now,
-                        )?;
-                        ux_failure = Some(
-                            WorkflowError::coded(
-                                tamma_core::ErrorCode::Conflict,
-                                "UX_DESIGN.BRIEF_INVALID",
-                                message,
-                            )
-                            .with_data(json!({
-                                "code": "UX_DESIGN.BRIEF_INVALID",
-                                "violations": report.violations,
-                                "retries": 1,
-                            })),
-                        );
-                        return Ok(true);
-                    }
-                    self.escalate(
-                        tx,
-                        ctx,
-                        spec,
-                        &mut run,
-                        LifecycleOutcome::ValidationExhausted,
-                        json!({"violations": report.violations}),
-                        &now,
-                    )?;
-                    return Ok(true);
-                }
                 run.repair_attempt += 1;
                 run.context.previous = body.clone();
                 run.context.violations = report.violations;
@@ -1663,17 +1634,33 @@ impl Workflows {
             if spec.document_type == DocumentTypeKey::AmbiguityAssessment {
                 match body["recommendation"].as_str() {
                     Some("escalate") => {
-                        self.escalate(
-                            tx,
-                            ctx,
-                            spec,
-                            &mut run,
-                            LifecycleOutcome::AmbiguityAboveThreshold,
-                            json!({
-                                "score": body["score"], "threshold": body["threshold"],
-                            }),
-                            &now,
-                        )?;
+                        let has_ambiguities = body["ambiguities"]
+                            .as_array()
+                            .is_some_and(|a| !a.is_empty());
+                        if has_ambiguities {
+                            // Route concrete ambiguities through clarification so the person sees
+                            // the exact open questions, answers them, and planning continues.
+                            self.open_clarification(tx, ctx, spec, &mut run, &body, &now)?;
+                        } else {
+                            let score = body["score"].as_f64().unwrap_or(1.0);
+                            let threshold = body["threshold"].as_f64().unwrap_or(0.5);
+                            self.escalate(
+                                tx,
+                                ctx,
+                                spec,
+                                &mut run,
+                                LifecycleOutcome::AmbiguityAboveThreshold,
+                                json!({
+                                    "score": body["score"],
+                                    "threshold": body["threshold"],
+                                    "ambiguities": body["ambiguities"],
+                                    "reason": format!(
+                                        "Ambiguity score ({score:.2}) exceeded threshold ({threshold:.2}) without specific questions listed. Add guidance or request a revision."
+                                    ),
+                                }),
+                                &now,
+                            )?;
+                        }
                         return Ok(true);
                     }
                     Some("clarify") => {
@@ -1692,9 +1679,6 @@ impl Workflows {
             Ok(false)
         })?;
         self.cfg.faults.hit("lifecycle.validate.after_commit")?;
-        if let Some(error) = ux_failure {
-            return Err(error);
-        }
         let _ = escalated;
         Ok(None)
     }
@@ -1859,6 +1843,7 @@ impl Workflows {
             } else {
                 HashSet::new()
             };
+            let req_template = req.clone();
             let retry = (!answered.is_empty()).then(|| req.clone());
             let mut out = self.call_agent(
                 &op_id,
@@ -1888,6 +1873,35 @@ impl Workflows {
                 Some(b)
             };
             let mut body = valid_body(&out);
+            let mut repair_idx = 0u32;
+            while body.is_none() && repair_idx < 2 {
+                repair_idx += 1;
+                let mut again = req_template.clone();
+                again.op_id = format!("{op_id}:invalid:{repair_idx}");
+                again.attempt = repair_idx;
+                again.previous = out.get("body").cloned();
+                again.violations = vec![Violation::new(
+                    "REVIEW.INVALID",
+                    "/".into(),
+                    format!(
+                        "Your previous review was empty or did not match the review schema for subject {} (revision {}). Return a valid review JSON object.",
+                        subject.id, subject.revision
+                    ),
+                    true,
+                )];
+                let repaired = self.call_agent(
+                    &again.op_id.clone(),
+                    &run.run_id,
+                    "review",
+                    again,
+                    None,
+                    Some((&turn_set, &turn_available)),
+                )?;
+                if let Some(b) = valid_body(&repaired) {
+                    body = Some(b);
+                    out = repaired;
+                }
+            }
             // An answered issue raised again without a reason: one repair turn asks the
             // reviewer to drop it or say why the answer fails. Only a valid repaired review
             // that still gives no reason can demote it; anything else keeps it blocking.
@@ -2002,7 +2016,8 @@ impl Workflows {
         }
         let now = self.now();
         self.tx(|tx| {
-            if verdict == Verdict::Undecidable {
+            let undecidable = verdict == Verdict::Undecidable;
+            if undecidable && spec.settle.is_none() && bodies.is_empty() {
                 return self.escalate(
                     tx,
                     ctx,
@@ -2012,6 +2027,10 @@ impl Workflows {
                     json!({
                         "reviewers": spec.reviewers,
                         "valid_reviews": bodies.len(),
+                        "reason": format!(
+                            "None of the {} reviewer(s) returned a valid structured review after repair retries.",
+                            spec.reviewers
+                        ),
                     }),
                     &now,
                 );
@@ -2032,10 +2051,36 @@ impl Workflows {
                     issues.push(issue);
                 }
             }
-            let verdict_wire = match verdict {
+            if undecidable && issues.is_empty() {
+                summaries.push(format!(
+                    "Only {} of {} reviewer(s) returned a valid structured review.",
+                    bodies.len(),
+                    spec.reviewers
+                ));
+                issues.push(json!({
+                    "id": "review-incomplete",
+                    "severity": "blocking",
+                    "category": "other",
+                    "description": format!(
+                        "{} of {} reviewer(s) did not return a valid structured review after repair retries.",
+                        spec.reviewers.saturating_sub(bodies.len() as u32),
+                        spec.reviewers
+                    ),
+                }));
+            }
+            let effective_verdict = if undecidable {
+                if spec.settle.is_none() && !bodies.is_empty() {
+                    let valid_only: Vec<_> = verdicts.iter().filter(|v| v.is_some()).cloned().collect();
+                    aggregate(&valid_only)
+                } else {
+                    Verdict::RequestChanges
+                }
+            } else {
+                verdict
+            };
+            let verdict_wire = match effective_verdict {
                 Verdict::Approve => "approve",
-                Verdict::RequestChanges => "request_changes",
-                _ => "reject",
+                _ => "request_changes",
             };
             let review_body = json!({
                 "subject": subject.to_value(),
@@ -2090,7 +2135,11 @@ impl Workflows {
                 review_event,
             )?;
             run.last_review_id = Some(env.document_id.clone());
-            match verdict {
+            if undecidable && spec.settle.is_some() {
+                run.phase = Phase::Settle;
+                return save_run(tx, &run, None, &now);
+            }
+            match effective_verdict {
                 Verdict::Approve => {
                     set_state(
                         tx,
@@ -2110,7 +2159,7 @@ impl Workflows {
                     run.phase = Phase::Accept;
                     save_run(tx, &run, None, &now)
                 }
-                Verdict::RequestChanges => {
+                _ => {
                     emit_doc(
                         tx,
                         "DOCUMENT.REVISION.REQUESTED",
@@ -2124,20 +2173,13 @@ impl Workflows {
                         .saturating_sub(run.context.review_budget_from)
                         .saturating_sub(run.context.needs_person_rounds);
                     if review_rounds >= self.cfg.limits.max_rounds {
-                        // The stage's settler decides whether it is good enough.
+                        // The stage's settler decides whether it is good enough or asks for
+                        // another revision wave. Without a settler, start a fresh revision wave.
                         if spec.settle.is_some() {
                             run.phase = Phase::Settle;
                             return save_run(tx, &run, None, &now);
                         }
-                        return self.escalate(
-                            tx,
-                            ctx,
-                            spec,
-                            &mut run,
-                            LifecycleOutcome::RoundsExhausted,
-                            json!({"review_id": env.document_id}),
-                            &now,
-                        );
+                        run.context.review_budget_from = run.round;
                     }
                     run.round += 1;
                     run.context.previous = Some(doc.envelope.body.clone());
@@ -2146,26 +2188,6 @@ impl Workflows {
                         run.context.notes.push(String::new());
                     }
                     run.phase = Phase::Produce;
-                    save_run(tx, &run, None, &now)
-                }
-                _ => {
-                    set_state(
-                        tx,
-                        &doc_id,
-                        DocumentState::Rejected,
-                        "review rejected",
-                        None,
-                        &now,
-                    )?;
-                    emit_doc(
-                        tx,
-                        "DOCUMENT.REVIEW.REJECTED",
-                        &doc.envelope,
-                        DocumentState::Rejected,
-                        json!({"review_id": env.document_id}),
-                    )?;
-                    run.phase = Phase::Rejected;
-                    run.context.reject_reason = Some("review rejected the document".into());
                     save_run(tx, &run, None, &now)
                 }
             }
@@ -2464,8 +2486,22 @@ impl Workflows {
             model: pin,
             options: None,
         });
-        let Ok(reply) = reply else {
-            return Ok(None);
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(err)
+                if matches!(
+                    err.reason.as_deref(),
+                    Some(crate::ports::WAITING_FOR_LIMITS | crate::ports::DAEMON_STOPPING)
+                ) =>
+            {
+                let code = err.reason.as_deref().unwrap_or("LIFECYCLE.PROVIDER.FAILED");
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Internal,
+                    code,
+                    err.message,
+                ));
+            }
+            Err(_) => return Ok(None),
         };
         let now = self.now();
         self.tx(|tx| {
@@ -2981,6 +3017,87 @@ impl Workflows {
                     )?;
                     run.phase = Phase::Done;
                 }
+                ("escalation", "accept") => {
+                    if bm.request["outcome"] == LifecycleOutcome::NeedsPerson.as_str() {
+                        run.round += 1;
+                        run.repair_attempt = 0;
+                        run.context.violations.clear();
+                        run.context.needs_person_rounds += 1;
+                        if let Some(question) = bm.request["evidence"]["question"].as_str() {
+                            run.context
+                                .notes
+                                .push(format!("{}{question}", crate::ports::PERSON_ASKED));
+                        }
+                        let answer = feedback
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Approved. Proceed with your proposed resolution.");
+                        run.context
+                            .notes
+                            .push(format!("{}{answer}", crate::ports::PERSON_ANSWERED));
+                        run.phase = Phase::Produce;
+                    } else if bm.request["outcome"] == LifecycleOutcome::RoundsExhausted.as_str()
+                        && bm.request["evidence"]["settle"]["action"] == settle::REVISE
+                    {
+                        if let Some(doc) = &doc {
+                            run.context.previous = Some(doc.envelope.body.clone());
+                        }
+                        run.round += 1;
+                        run.repair_attempt = 0;
+                        run.context.violations.clear();
+                        let review = match bm.request["evidence"]["review_id"].as_str() {
+                            Some(id) => get_document(tx, id)?,
+                            None => None,
+                        };
+                        let mut notes = review
+                            .map(|r| review_issue_notes(&r.envelope.body))
+                            .unwrap_or_default();
+                        notes.extend(feedback.iter().map(|f| format!("{PERSON_NOTE}{f}")));
+                        if notes.is_empty() {
+                            notes.push(String::new());
+                        }
+                        run.context.notes = notes;
+                        run.context.settle_rounds += 1;
+                        run.phase = Phase::Produce;
+                    } else if let Some(doc) = doc
+                        .as_ref()
+                        .filter(|d| d.state.can_transition(DocumentState::Accepted))
+                    {
+                        set_state(
+                            tx,
+                            &doc.envelope.document_id,
+                            DocumentState::Accepted,
+                            "accepted",
+                            None,
+                            &now,
+                        )?;
+                        emit_doc(
+                            tx,
+                            "DOCUMENT.ACCEPT.RECORDED",
+                            &doc.envelope,
+                            DocumentState::Accepted,
+                            json!({
+                                "accepted_by": bm.consumed_by, "bookmark_id": bookmark_id,
+                            }),
+                        )?;
+                        run.phase = Phase::Done;
+                    } else {
+                        if let Some(doc) = &doc {
+                            run.context.previous = Some(doc.envelope.body.clone());
+                        }
+                        run.round += 1;
+                        run.repair_attempt = 0;
+                        run.context.violations.clear();
+                        let answer = feedback
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Approved. Continue.");
+                        run.context.notes = vec![answer.to_owned()];
+                        run.phase = Phase::Produce;
+                    }
+                }
                 ("clarification", "accept") => {
                     let questions = bm.request["questions"].as_array();
                     let answers: Vec<Value> = response["answers"]
@@ -3320,11 +3437,13 @@ impl Workflows {
                     LifecycleOutcome::NeedsPerson => {
                         format!("{} needs your answer", spec.document_type.name())
                     }
-                    _ => format!(
-                        "Escalated: {} ({})",
-                        spec.document_type.name(),
-                        outcome.as_str()
-                    ),
+                    LifecycleOutcome::ReviewUndecidable => {
+                        format!("{} review needs your decision", spec.document_type.name())
+                    }
+                    LifecycleOutcome::ValidationExhausted => {
+                        format!("{} needs your input", spec.document_type.name())
+                    }
+                    _ => format!("{} needs your decision", spec.document_type.name()),
                 },
                 summary: match evidence["question"].as_str() {
                     Some(question) if outcome == LifecycleOutcome::NeedsPerson => format!(
@@ -3335,11 +3454,35 @@ impl Workflows {
                         .as_str()
                         .unwrap_or_default()
                         .to_owned(),
-                    _ => format!(
-                        "Stage {} stopped with {}; request a revision or reject.",
-                        spec.stage_id,
-                        outcome.as_str()
-                    ),
+                    _ if evidence["reason"].is_string() => evidence["reason"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    _ => match outcome {
+                        LifecycleOutcome::ReviewUndecidable => format!(
+                            "The review for {} could not reach a valid decision ({} of {} reviewer(s) responded cleanly). Request a revision or reject.",
+                            spec.stage_id,
+                            evidence["valid_reviews"].as_u64().unwrap_or(0),
+                            evidence["reviewers"].as_u64().unwrap_or(1)
+                        ),
+                        LifecycleOutcome::RoundsExhausted => format!(
+                            "Stage {} still has open review items after multiple rounds. Request a revision or reject.",
+                            spec.stage_id
+                        ),
+                        LifecycleOutcome::ValidationExhausted => format!(
+                            "Stage {} could not produce a valid {}. Request a revision or reject.",
+                            spec.stage_id,
+                            plain_document_subject(spec.document_type)
+                        ),
+                        LifecycleOutcome::AmbiguityAboveThreshold => format!(
+                            "Stage {} found open ambiguities that need your input before continuing.",
+                            spec.stage_id
+                        ),
+                        _ => format!(
+                            "Stage {} needs your decision to continue. Request a revision or reject.",
+                            spec.stage_id
+                        ),
+                    },
                 },
                 subject: json!({"kind": "lifecycle", "id": run.run_id, "document_id": run.current_document_id, "evidence": evidence}),
                 action_key: spec.document_type.action_key(),
@@ -3862,10 +4005,13 @@ mod tests {
             aggregate(&[v("approve"), v("request_changes")]),
             Verdict::RequestChanges
         );
-        assert_eq!(aggregate(&[v("reject"), v("reject")]), Verdict::Reject);
+        assert_eq!(
+            aggregate(&[v("reject"), v("reject")]),
+            Verdict::RequestChanges
+        );
         assert_eq!(
             aggregate(&[v("reject"), v("approve")]),
-            Verdict::Undecidable
+            Verdict::RequestChanges
         );
         assert_eq!(aggregate(&[v("approve"), None]), Verdict::Undecidable);
         assert_eq!(

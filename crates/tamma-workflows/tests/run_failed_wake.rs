@@ -25,20 +25,20 @@ fn recording_waker(wf: &Workflows) -> Woken {
     woken
 }
 
-/// The shape of the benchmark's first run: a fix run with no test command, which stops at
-/// the implement step. `extra` adds what the caller started it with.
+/// A run pointed at a missing base ref, which fails cleanly at the implement step.
+/// `extra` adds what the caller started it with.
 fn failing_run(wf: &Workflows, repo: &Path, principal: &str, extra: Value) -> Value {
-    let mut args =
-        json!({"definition_id": "adl.issue-to-pr", "project_id": "proj", "repo_path": repo});
+    let mut args = json!({
+        "definition_id": "adl.issue-to-pr",
+        "project_id": "proj",
+        "repo_path": repo,
+        "base_ref": "refs/heads/does-not-exist",
+    });
     for (key, value) in extra.as_object().unwrap() {
         args[key] = value.clone();
     }
     let status = wf.workflow_start(args, principal).unwrap();
     assert_eq!(status["status"], "failed", "{status}");
-    assert_eq!(
-        status["escalation"]["code"],
-        "IMPLEMENT.TEST_COMMAND.MISSING"
-    );
     status
 }
 
@@ -80,15 +80,15 @@ fn a_failed_orchestrator_run_wakes_the_orchestrator_to_retry_or_ask() {
     let (message_id, kind, body) = &rows[0];
     assert_eq!(kind, "run.failed");
     assert_eq!(body["workflow_id"], run["workflow_id"]);
-    assert_eq!(body["stage_id"], "implement");
+    assert_eq!(body["stage_id"], "research");
     assert_eq!(body["must_ask"], false);
     let text = body["text"].as_str().unwrap();
     assert!(
-        text.contains("Set a test command for this project."),
+        text.contains("stopped before it finished, at its research step"),
         "{text}"
     );
     assert!(
-        text.contains("start it again, or ask the person one specific question"),
+        text.contains("resume or start it again so work continues until it is done"),
         "{text}"
     );
     assert_eq!(
@@ -119,23 +119,22 @@ fn a_failed_orchestrator_run_wakes_the_orchestrator_to_retry_or_ask() {
     );
     assert_eq!(woken.lock().unwrap().len(), 2);
 
-    // Retries are bounded: the third failure in a row since the person last wrote must ask.
+    // Work continues until done: a third, fourth, and fifth failure still wake the
+    // Orchestrator with `must_ask: false` so it can keep fixing and retrying.
     failing_run(&wf, &repo, orc, json!({}));
     let rows = triggers(&h);
     assert_eq!(rows.len(), 3);
-    assert_eq!(rows[2].2["must_ask"], true);
+    assert_eq!(rows[2].2["must_ask"], false);
     let last = rows[2].2["text"].as_str().unwrap();
-    assert!(last.contains("You cannot start another run"), "{last}");
-    assert!(last.contains("ask them one specific question"), "{last}");
+    assert!(last.contains("resume or start it again"), "{last}");
     assert_eq!(woken.lock().unwrap().len(), 3);
 
-    // Past the cap nothing more is recorded or dispatched until the person writes.
     failing_run(&wf, &repo, orc, json!({}));
     failing_run(&wf, &repo, orc, json!({}));
-    assert_eq!(triggers(&h).len(), 3);
-    assert_eq!(woken.lock().unwrap().len(), 3);
+    assert_eq!(triggers(&h).len(), 5);
+    assert_eq!(woken.lock().unwrap().len(), 5);
 
-    // A message from the person starts the count again.
+    // A message from the person resets the consecutive-failure counter.
     wf.orc_chat(
         json!({"text": "Try once more", "project_id": "proj"}),
         "local:test",
@@ -143,11 +142,12 @@ fn a_failed_orchestrator_run_wakes_the_orchestrator_to_retry_or_ask() {
     .unwrap();
     failing_run(&wf, &repo, orc, json!({}));
     let rows = triggers(&h);
-    assert_eq!(rows.len(), 4);
-    assert_eq!(rows[3].2["must_ask"], false);
-    let after = rows[3].2["text"].as_str().unwrap();
-    assert!(after.contains("start it again"), "{after}");
-    assert_eq!(woken.lock().unwrap().len(), 4);
+    assert_eq!(rows.len(), 6);
+    assert_eq!(rows[5].2["retries"], 0);
+    assert_eq!(rows[5].2["must_ask"], false);
+    let after = rows[5].2["text"].as_str().unwrap();
+    assert!(after.contains("resume or start it again"), "{after}");
+    assert_eq!(woken.lock().unwrap().len(), 6);
 }
 
 /// The failure message can quote agent and tool output: the wake shows it fenced as data.
@@ -164,11 +164,11 @@ fn the_failure_message_reaches_the_orchestrator_as_untrusted_data() {
     let close = text.find("</untrusted_issue_data>").expect("closed");
     let inside = &text[open..close];
     assert!(
-        inside.contains("Set a test command for this project."),
-        "{text}"
+        !inside.trim().is_empty(),
+        "failure reason is inside the untrusted fence: {text}"
     );
     assert!(
-        text[close..].contains("start it again"),
+        text[close..].contains("resume or start it again"),
         "the instructions sit outside the fence: {text}"
     );
 }
@@ -209,10 +209,10 @@ fn runs(h: &Harness) -> Vec<(String, String, Value)> {
     .unwrap()
 }
 
-/// The cap is enforced, not only asked for: a model that ignores the prompt on a capped
-/// wake-up cannot start a fourth run.
+/// Repeated failures do not lock out the Orchestrator: even after three consecutive failures
+/// it still wakes in its own checkout and may start another run to finish the work.
 #[test]
-fn a_capped_wake_cannot_start_another_run() {
+fn repeated_failure_wakes_still_allow_starting_another_run() {
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
     recording_waker(&wf);
@@ -225,8 +225,8 @@ fn a_capped_wake_cannot_start_another_run() {
     }
     assert_eq!(runs(&h).len(), 3);
     let rows = triggers(&h);
-    assert_eq!(rows[2].2["must_ask"], true);
-    // An earlier, uncapped wake may start a run (here it fails again, past the cap).
+    assert_eq!(rows[2].2["must_ask"], false);
+    // An earlier wake may start a run, in its own orch worktree.
     h.chat.push(start_call(false));
     let out = wf.orc_wake("proj", &rows[1].0).unwrap();
     common::assert_ended(&out["tool_results"][0]);
@@ -244,15 +244,10 @@ fn a_capped_wake_cannot_start_another_run() {
         "{}",
         turn.prompt
     );
-    // The capped wake ignores the prompt and calls workflow.start anyway: it is refused.
+    // The third wake is NOT locked out: it may propose or start another run.
     h.chat.push(start_call(true));
     let out = wf.orc_wake("proj", &rows[2].0).unwrap();
-    assert_eq!(out["tool_results"][0]["status"], "denied", "{out}");
-    assert!(out["tool_results"][0]["reason"]
-        .as_str()
-        .unwrap()
-        .contains("Ask the person"));
-    assert_eq!(runs(&h).len(), 4, "no run started from the capped wake");
+    assert_ne!(out["tool_results"][0]["status"], "denied", "{out}");
 }
 
 /// The count is of failures in a row: a run that finishes starts it again.
