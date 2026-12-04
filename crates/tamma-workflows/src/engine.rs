@@ -15,12 +15,12 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::docs::{parse, require_document};
+use crate::docs::{emit_doc, parse, require_document};
 use crate::documents::{DocumentTypeKey, LifecycleOutcome, ReferenceSets};
 use crate::error::{Result, WorkflowError};
 use crate::events::ev;
 use crate::governance::Decision;
-use crate::lifecycle::{Settle, StageCtx, StageOutcome, StageSpec};
+use crate::lifecycle::{settle, Settle, StageCtx, StageOutcome, StageSpec};
 use crate::ports::{contained, EffectRequest, ImplementPhase, ImplementRequest, Subject};
 use crate::service::{lock, new_id, receipt_lookup, receipt_store, stable_id, Workflows};
 use crate::tasks::{cancel_tasks, create_task, get_bookmark, open_bookmark, Gate, NewTask};
@@ -228,6 +228,25 @@ impl StageDef {
         }
     }
 
+    /// Whether this stage has a bounded review loop (either a reviewed lifecycle stage or a
+    /// diff review of an implementation stage).
+    pub fn has_review_cap(&self) -> bool {
+        matches!(
+            self,
+            StageDef::Lifecycle { spec, review_of } if spec.reviewers > 0 || review_of.is_some()
+        )
+    }
+
+    /// A stage with a review cap must say who settles it when its rounds run out.
+    pub fn settle_declared(&self) -> bool {
+        match self {
+            StageDef::Lifecycle { spec, review_of } => {
+                (spec.reviewers == 0 && review_of.is_none()) || spec.settle.is_some()
+            }
+            _ => true,
+        }
+    }
+
     pub(crate) fn agent(&self) -> &str {
         match self {
             StageDef::Cloud { .. } => "Tamma AI",
@@ -358,6 +377,18 @@ pub(crate) fn require_settle_declared(spec: &StageSpec) -> Result<()> {
     )))
 }
 
+/// A workflow stage with a review cap (plan review, diff review, etc.) that declares no
+/// settler cannot start.
+pub(crate) fn require_stage_settle_declared(stage: &StageDef) -> Result<()> {
+    if stage.settle_declared() {
+        return Ok(());
+    }
+    Err(WorkflowError::internal(format!(
+        "stage {} has a review cap but declares no settler",
+        stage.id()
+    )))
+}
+
 /// The debugger's diagnosis stage for a failed local test run (`n`-th attempt).
 fn diagnose_spec(stage_id: &str, n: u32, plan_stage: &str, test_spec_stage: &str) -> StageSpec {
     StageSpec {
@@ -418,14 +449,17 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
         &["plan"],
         0,
     );
-    let mut diff_review = lc(
-        "diff_review",
-        K::Review,
-        "reviewer",
-        "review-diff",
-        "Review the exact implementation diff against the plan and test spec.",
-        &["plan", "test_spec"],
-        0,
+    let mut diff_review = settled(
+        lc(
+            "diff_review",
+            K::Review,
+            "reviewer",
+            "review-diff",
+            "Review the exact implementation diff against the plan and test spec.",
+            &["plan", "test_spec"],
+            0,
+        ),
+        Settle::Team,
     );
     if let StageDef::Lifecycle { review_of, .. } = &mut diff_review {
         *review_of = Some("implement".into());
@@ -553,6 +587,101 @@ fn row_to_workflow(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkflowRow> {
     })
 }
 
+/// A run's pending person tasks: its own, and the project's test command card while the run
+/// waits on it (the card is the project's, not the run's own).
+fn pending_tasks(c: &Connection, wf: &WorkflowRow) -> Result<Vec<String>> {
+    let mut stmt = c.prepare(
+        "SELECT task_id FROM tasks WHERE workflow_id = ?1 AND state = 'pending' ORDER BY created_at",
+    )?;
+    let mut tasks: Vec<String> = stmt
+        .query_map([&wf.workflow_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if let Some(card) = wf.outputs.get("test_command_wait").and_then(Value::as_str) {
+        let pending: bool = c
+            .query_row(
+                "SELECT state = 'pending' FROM tasks WHERE task_id = ?1",
+                [card],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if pending && !tasks.iter().any(|t| t == card) {
+            tasks.push(card.to_owned());
+        }
+    }
+    Ok(tasks)
+}
+
+/// What a status reads live, outside the store: the tool approvals a work run's turns wait on a
+/// person for, and the debug and coding runs a driver holds now.
+pub(crate) struct CodingLive {
+    pub approvals: usize,
+    pub driving: std::collections::HashSet<String>,
+}
+
+/// The closed reason a stalled coding run gives: its last call failed and no driver holds it
+/// (the message itself stays in the store).
+pub(crate) const CODING_STALLED_CALL_FAILED: &str = "call_failed";
+
+/// The work run's coding (or debug) run while one is active, as status readers see it: which
+/// step it is on, whether it works on its own now, whether it stalled, whether it asks the
+/// person something, and how many tool approvals its turns wait on a person for. Ids, step
+/// names, closed codes and counts only.
+fn coding_view(c: &Connection, wf: &WorkflowRow, live: &CodingLive) -> Result<Option<Value>> {
+    if !matches!(wf.status.as_str(), "running" | "waiting") {
+        return Ok(None);
+    }
+    let runs = crate::devruns::store::open_for_work(c, &wf.workflow_id)?;
+    // The latest active run does the work: a debug hand-off while its coding run waits on it.
+    let Some(current) = runs.last() else {
+        return Ok(None);
+    };
+    let asks = |r: &crate::devruns::DevRunRow| {
+        r.phase == crate::devruns::store::phase::HUMAN && r.waiting_for == "human"
+    };
+    let waiting_for_person = runs.iter().any(asks);
+    // A failed call leaves the run active with its error: nothing drives it until a resume.
+    let stalled = !waiting_for_person
+        && runs
+            .iter()
+            .any(|r| r.last_error.is_some() && !live.driving.contains(&r.run_id));
+    let approvals = live.approvals;
+    let kind = crate::devruns::Kind::parse(&current.kind).unwrap_or(crate::devruns::Kind::Coding);
+    Ok(Some(json!({
+        "run_id": current.run_id,
+        "kind": current.kind,
+        "step": current.stage,
+        "step_label": kind.stage_label(&current.stage, asks(current)),
+        "running": !waiting_for_person && !stalled && approvals == 0,
+        "waiting_for_person": waiting_for_person,
+        "pending_approvals": approvals,
+        "stalled": stalled,
+        "stalled_reason": stalled.then_some(CODING_STALLED_CALL_FAILED),
+    })))
+}
+
+/// What a waiting run waits on: `person` (a task or card, a coding run's question, or a tool
+/// approval), `coding` (only its coding run, which works on its own now), `stalled` (its
+/// coding run stopped on a failed call and nothing drives it), or nothing known here (an
+/// account's limits, a requirements run). `None` while the run is not waiting.
+fn waiting_on(wf: &WorkflowRow, tasks: bool, coding: Option<&Value>) -> Option<&'static str> {
+    if wf.status != "waiting" {
+        return None;
+    }
+    let coding_asks = coding.is_some_and(|c| {
+        c["waiting_for_person"] == true || c["pending_approvals"].as_u64().unwrap_or(0) > 0
+    });
+    if tasks || coding_asks {
+        Some("person")
+    } else if coding.is_some_and(|c| c["stalled"] == true) {
+        Some("stalled")
+    } else if coding.is_some_and(|c| c["running"] == true) {
+        Some("coding")
+    } else {
+        None
+    }
+}
+
 pub(crate) fn load_workflow(conn: &Connection, id: &str) -> Result<WorkflowRow> {
     conn.query_row(
         &format!("{SELECT_WORKFLOW} WHERE workflow_id = ?1"),
@@ -566,6 +695,9 @@ pub(crate) fn load_workflow(conn: &Connection, id: &str) -> Result<WorkflowRow> 
 /// Result of one engine step.
 pub(crate) enum Step {
     RevisitImplementation,
+    /// The workflow was cancelled, retried, or moved on while this step ran: emit nothing
+    /// and stop driving this stale pass.
+    Stale,
     Done {
         capture: Option<Value>,
         document_id: Option<String>,
@@ -595,6 +727,112 @@ impl From<StageOutcome> for Step {
             StageOutcome::Rejected { reason } => Step::Rejected { reason },
         }
     }
+}
+
+/// Result of diff review settle inside [`Workflows::apply_diff_verdict`].
+enum DiffSettleStep {
+    /// Accepted (self-accepted or person-accepted at the acceptance gate); proceed past diff review.
+    Accept,
+    /// Revisit implementation with updated budget counters (if any).
+    Revise {
+        settle_rounds: Option<u32>,
+        budget_from: Option<u64>,
+    },
+    /// Already revisited atomically, waiting on a gate, or rejected.
+    Stop(Step),
+}
+
+/// The implementer's accepted turn for the current diff: the last passing fix turn (or the
+/// passing green turn if no fixes ran), or for a devrun-backed implement stage the last
+/// recorded author of the round's completed devrun. Returns `None` when no accepted turn
+/// with both an account and a model is recorded.
+fn diff_author_route(
+    conn: &Connection,
+    state: &Value,
+) -> Result<Option<tamma_providers::hub::ModelPin>> {
+    if let Some(devrun_id) = state["green"]["devrun_id"].as_str() {
+        let mut authors = crate::devruns::authors(conn, devrun_id)?;
+        if let Some((instance_id, model)) = authors.pop() {
+            return Ok((!instance_id.is_empty() && !model.is_empty())
+                .then_some(tamma_providers::hub::ModelPin { instance_id, model }));
+        }
+        return Ok(state["devrun_authors"]
+            .as_array()
+            .and_then(|a| a.last())
+            .and_then(crate::lifecycle::route_of));
+    }
+    if let Some(last_passing_fix) = state["fixes"]
+        .as_array()
+        .and_then(|fixes| fixes.iter().rev().find(|f| f["passed"] == true))
+    {
+        return Ok(crate::lifecycle::route_of(last_passing_fix));
+    }
+    if state["green"]["passed"] == true {
+        return Ok(crate::lifecycle::route_of(&state["green"]));
+    }
+    Ok(None)
+}
+
+/// Whether `s` is a full lowercase hex Git object id (40-char SHA-1 or 64-char SHA-256).
+fn is_full_hex_oid(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn revisit_implementation_tx(
+    tx: &rusqlite::Transaction<'_>,
+    wf: &WorkflowRow,
+    src: &str,
+    index: usize,
+    round: u64,
+    review: Value,
+    document_id: &str,
+    next_settle_rounds: Option<u32>,
+    next_budget_from: Option<u64>,
+) -> Result<bool> {
+    let cur = load_workflow(tx, &wf.workflow_id)?;
+    if cur.generation != wf.generation
+        || cur.stage_index != wf.stage_index
+        || cur.status != "running"
+    {
+        return Ok(false);
+    }
+    let mut outputs = cur.outputs.clone();
+    outputs[src]["review_round"] = json!(round + 1);
+    if let Some(sr) = next_settle_rounds {
+        outputs[src]["settle_rounds"] = json!(sr);
+    }
+    if let Some(bf) = next_budget_from {
+        outputs[src]["review_budget_from"] = json!(bf);
+    }
+    if let Some(obj) = outputs[src].as_object_mut() {
+        obj.remove("diff_settle");
+    }
+    outputs[src]["pending_review"] = review;
+    outputs[src]["pending_review_id"] = json!(document_id);
+    let changed = tx.execute(
+        "UPDATE workflows SET outputs=?2, stage_index=?3 WHERE workflow_id=?1
+         AND stage_index=?4 AND generation=?5 AND status='running'",
+        params![
+            wf.workflow_id,
+            serde_json::to_string(&outputs)?,
+            index,
+            wf.stage_index,
+            wf.generation
+        ],
+    )?;
+    if changed == 1 {
+        sub_thread(
+            tx,
+            wf,
+            &wf.graph[index],
+            "SUBTHREAD.STATUS.CHANGED",
+            "running",
+            None,
+        )?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 struct DriveClaim<'a> {
@@ -1205,9 +1443,7 @@ impl Workflows {
         .skip_record();
         // Every stage with a review cap says who settles it; a run never starts without.
         for stage in &stages {
-            if let StageDef::Lifecycle { spec, .. } = stage {
-                require_settle_declared(spec)?;
-            }
+            require_stage_settle_declared(stage)?;
         }
         let mut initial_outputs = serde_json::Map::new();
         if let Some(record) = &design_skip {
@@ -1230,11 +1466,24 @@ impl Workflows {
             }
             self.require_git_identity(repo)?;
         }
+        // A caller's test command is never confirmed by being passed. Where the host asks the
+        // person (it has a test command store), it is a suggestion for the project's test
+        // command card until the person answers it (see `crate::test_command`), and only the
+        // person's fingerprint-checked answer is confirmed. Without one, nothing can confirm
+        // it: the Orchestrator's proposed command is dropped (fails closed), and any other
+        // caller's runs unconfirmed, so every use of it asks. Only a test harness opts out
+        // (`test-fixtures`).
+        let asks_person = self.has_test_command_store();
+        if approved_proposal && !asks_person {
+            p.test_command = None;
+        }
         let mut confirmed: Vec<Vec<String>> = [
-            &p.test_command,
-            &p.lint_command,
-            &p.build_command,
-            &p.preview_command,
+            p.test_command
+                .as_ref()
+                .filter(|_| self.caller_test_command_confirmed()),
+            p.lint_command.as_ref(),
+            p.build_command.as_ref(),
+            p.preview_command.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -1242,6 +1491,10 @@ impl Workflows {
         .collect();
         if let (Some(repo), Some(resolve)) = (&repo_path, lock(&self.project_config).clone()) {
             let config = resolve(repo)?;
+            if let Some(argv) = crate::test_command::confirmed_in(&config) {
+                p.test_command.get_or_insert_with(|| argv.clone());
+                confirmed.push(argv);
+            }
             let trusted: Vec<Vec<String>> =
                 serde_json::from_value(config["confirmed_commands"].clone()).unwrap_or_default();
             for (command, key) in [
@@ -1255,7 +1508,12 @@ impl Workflows {
                         Some(serde_json::from_value(config[key].clone()).map_err(|_| {
                             WorkflowError::invalid(format!("invalid project.{key}"))
                         })?);
-                    if let Some(argv) = command.as_ref().filter(|a| trusted.contains(a)) {
+                    // Where the host asks the person, the test command is confirmed above, from
+                    // the person's answer only; without a card the host's own list confirms it.
+                    if let Some(argv) = command
+                        .as_ref()
+                        .filter(|a| (key != "test_command" || !asks_person) && trusted.contains(a))
+                    {
                         confirmed.push(argv.clone());
                     }
                 }
@@ -1386,9 +1644,36 @@ impl Workflows {
         Ok(status)
     }
 
-    /// `workflow.status`.
+    /// Tool approvals the live turns of a work run's coding and debug runs wait on a person
+    /// for (a count; nothing of what was asked).
+    fn coding_approvals(&self, workflow_id: &str) -> usize {
+        self.cfg
+            .ports
+            .dev_agent
+            .as_ref()
+            .map_or(0, |agent| agent.pending_approvals(workflow_id))
+    }
+
+    /// The debug and coding runs a driver holds now.
+    fn devruns_driving(&self) -> std::collections::HashSet<String> {
+        lock(&self.driving).keys().cloned().collect()
+    }
+
+    /// What [`coding_view`] reads live for one work run (outside the store's connection).
+    fn coding_live(&self, workflow_id: &str) -> CodingLive {
+        CodingLive {
+            approvals: self.coding_approvals(workflow_id),
+            driving: self.devruns_driving(),
+        }
+    }
+
+    /// `workflow.status`. `waiting_on` says what a waiting run waits on (`person`, `coding`, or
+    /// `stalled`: its coding run stopped on a failed call and nothing runs it, until
+    /// `workflow.resume` starts it again) and `coding` the state of its active coding or debug
+    /// run, if any.
     pub fn workflow_status(&self, raw: Value) -> Result<Value> {
         let p: WorkflowRef = parse(raw)?;
+        let live = self.coding_live(&p.workflow_id);
         let mut status = self.read(|c| {
             let wf = load_workflow(c, &p.workflow_id)?;
             let stages: Vec<Value> = wf
@@ -1431,19 +1716,11 @@ impl Workflows {
                 .collect();
             let mut stmt = c.prepare("SELECT bookmark_id FROM bookmarks WHERE workflow_id = ?1 AND closed_at IS NULL ORDER BY opened_at")?;
             let open: Vec<String> = stmt.query_map([&wf.workflow_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-            let mut stmt = c.prepare("SELECT task_id FROM tasks WHERE workflow_id = ?1 AND state = 'pending' ORDER BY created_at")?;
-            let mut tasks: Vec<String> = stmt.query_map([&wf.workflow_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-            // Waiting on the project's test command card (the project's, not the run's own).
-            if let Some(card) = wf.outputs.get("test_command_wait").and_then(Value::as_str) {
-                let pending: bool = c
-                    .query_row("SELECT state = 'pending' FROM tasks WHERE task_id = ?1", [card], |r| r.get(0))
-                    .optional()?
-                    .unwrap_or(false);
-                if pending && !tasks.iter().any(|t| t == card) {
-                    tasks.push(card.to_owned());
-                }
-            }
+            let tasks = pending_tasks(c, &wf)?;
+            let coding = coding_view(c, &wf, &live)?;
             let mut v = serde_json::to_value(&wf)?;
+            v["waiting_on"] = json!(waiting_on(&wf, !tasks.is_empty(), coding.as_ref()));
+            v["coding"] = json!(coding);
             v["completion_check"] = v["outputs"]["completion_check"].clone();
             v["review_history"] = crate::review_history::read(c, &wf)?;
             v["step_titles"] = json!(crate::review_history::workflow_step_titles(c, &wf.workflow_id)?);
@@ -1490,20 +1767,39 @@ impl Workflows {
     pub fn workflow_list(&self, raw: Value) -> Result<Value> {
         let p: ListParams = parse(raw)?;
         let limit = i64::try_from(p.limit.unwrap_or(50).clamp(1, 200)).unwrap_or(50);
-        self.read(|c| {
+        let workflows = self.read(|c| {
             let mut stmt = c.prepare(&format!(
                 "{SELECT_WORKFLOW} WHERE (?1 IS NULL OR status = ?1) ORDER BY created_at DESC, workflow_id LIMIT ?2"
             ))?;
-            let rows: Vec<Value> = stmt
+            let rows = stmt
                 .query_map(params![p.status, limit], row_to_workflow)?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-                .into_iter()
-                .map(|w| json!({
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })?;
+        // Live turns and drivers are read outside the store's connection.
+        let driving = self.devruns_driving();
+        let live: Vec<CodingLive> = workflows
+            .iter()
+            .map(|w| CodingLive {
+                approvals: match w.status.as_str() {
+                    "running" | "waiting" => self.coding_approvals(&w.workflow_id),
+                    _ => 0,
+                },
+                driving: driving.clone(),
+            })
+            .collect();
+        self.read(|c| {
+            let mut rows = Vec::with_capacity(workflows.len());
+            for (w, live) in workflows.iter().zip(live) {
+                let coding = coding_view(c, w, &live)?;
+                let tasks = w.status == "waiting" && !pending_tasks(c, w)?.is_empty();
+                rows.push(json!({
                     "workflow_id": w.workflow_id, "definition_id": w.definition_id, "status": w.status,
                     "issue_id": w.issue_id, "project_id": w.project_id, "dry_run": w.dry_run,
                     "stage": w.graph.get(w.stage_index).map(StageDef::id), "updated_at": w.updated_at,
-                }))
-                .collect();
+                    "waiting_on": waiting_on(w, tasks, coding.as_ref()), "coding": coding,
+                }));
+            }
             let definitions: Vec<Value> = catalog()
                 .into_iter()
                 .map(|d| json!({"id": d.id, "version": d.version, "title": d.title, "description": d.description, "stages": d.stages.iter().map(StageDef::id).collect::<Vec<_>>()}))
@@ -3003,6 +3299,7 @@ impl Workflows {
                             serde_json::from_value(output["author_models"].clone())
                                 .unwrap_or_default();
                     }
+                    let canonical_stage_id = spec.stage_id.clone();
                     let round = review_of
                         .as_ref()
                         .and_then(|src| wf.outputs[src]["review_round"].as_u64())
@@ -3054,9 +3351,16 @@ impl Workflows {
                                 document_id: Some(document_id),
                             }
                         }
-                        (Some(src), StageOutcome::Accepted { document_id }) => {
-                            self.apply_diff_verdict(wf, src, document_id, round)?
-                        }
+                        (Some(src), StageOutcome::Accepted { document_id }) => self
+                            .apply_diff_verdict(
+                                wf,
+                                src,
+                                &canonical_stage_id,
+                                &spec.stage_id,
+                                spec.settle,
+                                document_id,
+                                round,
+                            )?,
                         (_, outcome) => outcome.into(),
                     }
                 }
@@ -3093,6 +3397,10 @@ impl Workflows {
         let now = self.now();
         match step {
             Step::RevisitImplementation => Ok(None),
+            Step::Stale => {
+                let cur = self.read(|c| load_workflow(c, &wf.workflow_id))?;
+                Ok(Some(cur.status))
+            }
             Step::Done {
                 capture,
                 document_id,
@@ -3162,13 +3470,24 @@ impl Workflows {
                 Ok(None)
             }
             Step::Waiting { bookmark_id, kind } => {
+                let live = (kind == "devrun").then(|| self.coding_live(&wf.workflow_id));
                 self.tx(|tx| {
                     let changed = tx.execute(
                         "UPDATE workflows SET status = 'waiting', updated_at = ?2 WHERE workflow_id = ?1 AND status = 'running'",
                         params![wf.workflow_id, now],
                     )?;
                     if changed == 1 {
-                        wf_event(tx, "WORKFLOW.RUN.WAITING", wf, "waiting", json!({"stage_id": stage.id(), "bookmark_id": bookmark_id, "gate": kind}))?;
+                        let mut payload = json!({"stage_id": stage.id(), "bookmark_id": bookmark_id, "gate": kind});
+                        if let Some(live) = &live {
+                            // Waiting on its own coding run is not waiting on the person: say
+                            // which (the run's own waits and approvals have their own events).
+                            let waiting = WorkflowRow { status: "waiting".into(), ..wf.clone() };
+                            if let Some(coding) = coding_view(tx, &waiting, live)? {
+                                payload["waiting_on"] = json!(waiting_on(&waiting, false, Some(&coding)));
+                                payload["coding"] = json!({"kind": coding["kind"], "step": coding["step"]});
+                            }
+                        }
+                        wf_event(tx, "WORKFLOW.RUN.WAITING", wf, "waiting", payload)?;
                         sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", "waiting", None)?;
                     }
                     Ok(())
@@ -3222,17 +3541,19 @@ impl Workflows {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_diff_verdict(
         &self,
         wf: &WorkflowRow,
         src: &str,
+        stage_id: &str,
+        run_stage_id: &str,
+        settle_mode: Option<Settle>,
         document_id: String,
         round: u64,
     ) -> Result<Step> {
-        let mut review = self
-            .read(|c| require_document(c, &document_id))?
-            .envelope
-            .body;
+        let review_doc = self.read(|c| require_document(c, &document_id))?;
+        let mut review = review_doc.envelope.body.clone();
         let needs_changes = crate::lifecycle::review_triage::needs_round(
             self.cfg.ports.decisions.as_ref(),
             || document_id.parse().ok(),
@@ -3240,14 +3561,43 @@ impl Workflows {
             wf.outputs[src].get("previous_review"),
         );
         // A reject is a review that wants changes, like request_changes: it goes back to
-        // implementation with its findings. Once the round budget is spent, a person decides
-        // whether to grant another round; the run never ends on the reviewer's word alone.
-        if needs_changes && round >= u64::from(self.cfg.limits.max_rounds) {
-            if let Some(step) = self.review_escalation(wf, src, round, &mut review)? {
-                return Ok(step);
+        // implementation with its findings. Once the round budget is spent, the stage's
+        // declared settler decides (or a person, for legacy runs without a settler); the run
+        // never ends on the reviewer's word alone.
+        let review_budget_from = wf.outputs[src]["review_budget_from"].as_u64().unwrap_or(0);
+        let review_rounds = round.saturating_sub(review_budget_from);
+        let mut next_settle_rounds: Option<u32> = None;
+        let mut next_budget_from: Option<u64> = None;
+        let mut settled_accept = false;
+        if needs_changes && review_rounds >= u64::from(self.cfg.limits.max_rounds) {
+            if settle_mode.is_none() {
+                if let Some(step) = self.review_escalation(wf, src, round, &mut review, None)? {
+                    return Ok(step);
+                }
+            } else {
+                match self.settle_diff_review(
+                    wf,
+                    src,
+                    stage_id,
+                    run_stage_id,
+                    settle_mode,
+                    &review_doc,
+                    &mut review,
+                    round,
+                )? {
+                    DiffSettleStep::Accept => settled_accept = true,
+                    DiffSettleStep::Revise {
+                        settle_rounds,
+                        budget_from,
+                    } => {
+                        next_settle_rounds = settle_rounds;
+                        next_budget_from = budget_from;
+                    }
+                    DiffSettleStep::Stop(step) => return Ok(step),
+                }
             }
         }
-        if !needs_changes {
+        if !needs_changes || settled_accept {
             if let Some(raw_vv) = wf.outputs.get("visual_verify") {
                 if let Ok(mut vv) = serde_json::from_value::<crate::visual_verify::VisualVerifyResult>(
                     raw_vv.clone(),
@@ -3402,35 +3752,424 @@ impl Workflows {
             .iter()
             .position(|s| matches!(s, StageDef::Implement {stage_id,..} if stage_id == src))
             .ok_or_else(|| WorkflowError::internal("missing implementation stage"))?;
-        let mut outputs = wf.outputs.clone();
-        outputs[src]["review_round"] = json!(round + 1);
-        outputs[src]["pending_review"] = review;
-        outputs[src]["pending_review_id"] = json!(document_id);
-        self.tx(|tx| {
-            let changed = tx.execute(
-                "UPDATE workflows SET outputs=?2, stage_index=?3 WHERE workflow_id=?1
-                 AND stage_index=?4 AND generation=?5 AND status='running'",
-                params![
-                    wf.workflow_id,
-                    serde_json::to_string(&outputs)?,
-                    index,
-                    wf.stage_index,
-                    wf.generation
-                ],
-            )?;
-            if changed == 1 {
-                sub_thread(
-                    tx,
-                    wf,
-                    &wf.graph[index],
-                    "SUBTHREAD.STATUS.CHANGED",
-                    "running",
-                    None,
-                )?;
-            }
-            Ok(())
+        let revisited = self.tx(|tx| {
+            revisit_implementation_tx(
+                tx,
+                wf,
+                src,
+                index,
+                round,
+                review,
+                &document_id,
+                next_settle_rounds,
+                next_budget_from,
+            )
         })?;
+        if !revisited {
+            return Ok(Step::Stale);
+        }
         Ok(Step::RevisitImplementation)
+    }
+
+    /// The data given to diff settle turns (fenced as untrusted data in the prompt; never
+    /// written to `DOCUMENT.REVIEW.SETTLED`): commit ids, bounded git diff, checks,
+    /// implementer summary and review summary.
+    fn diff_settle_document(&self, wf: &WorkflowRow, src: &str, review: &Value) -> Value {
+        let output = wf.outputs.get(src);
+        let head = output.and_then(|o| o["head"].as_str()).unwrap_or_default();
+        let base = output
+            .and_then(|o| o["base_oid"].as_str())
+            .unwrap_or_default();
+        const MAX_DIFF: usize = 32 * 1024;
+        let diff = output
+            .and_then(|o| o["worktree_id"].as_str())
+            .zip(self.cfg.ports.workspace.as_ref())
+            .filter(|_| is_full_hex_oid(base) && is_full_hex_oid(head))
+            .and_then(|(id, ws)| {
+                let root = ws.active_path(id).ok()?;
+                let (out, truncated) = ws
+                    .git()
+                    .cmd(&root)
+                    .args([
+                        "diff",
+                        "--no-color",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--end-of-options",
+                        base,
+                        head,
+                        "--",
+                    ])
+                    .run_allow_fail_bounded(MAX_DIFF)
+                    .ok()?;
+                (out.success() || truncated).then(|| {
+                    let text = out.text();
+                    if truncated {
+                        format!("{text}\n…[truncated]")
+                    } else {
+                        text
+                    }
+                })
+            });
+        json!({
+            "base_oid": base,
+            "head": head,
+            "diff": diff,
+            "checks": output.and_then(implement_checks),
+            "implementer": output.and_then(implementer_summaries),
+            "review_summary": review["summary"],
+        })
+    }
+
+    /// Runs the settle step when a diff review hits its round cap and still asks for changes:
+    /// reuses `Workflows::execute_settle` (team votes strictly pinned to accepted turns + red
+    /// flag / no-majority Orchestrator fallback), emits `DOCUMENT.REVIEW.SETTLED`, commits the
+    /// decision durably, and routes accepts through the fresh acceptance gate (`route_acceptance`).
+    #[allow(clippy::too_many_arguments)]
+    fn settle_diff_review(
+        &self,
+        wf: &WorkflowRow,
+        src: &str,
+        stage_id: &str,
+        run_stage_id: &str,
+        settle_mode: Option<Settle>,
+        review_doc: &crate::docs::StoredDocument,
+        review: &mut Value,
+        round: u64,
+    ) -> Result<DiffSettleStep> {
+        enum CommitResult {
+            Stale,
+            Revisited,
+            Saved(Value),
+        }
+        let doc_id = &review_doc.envelope.document_id;
+        let committed = wf.outputs[src]
+            .get("diff_settle")
+            .filter(|s| s["round"] == json!(round) && s["document_id"] == json!(doc_id))
+            .cloned();
+        let settled_state = match committed {
+            Some(existing) => existing,
+            None => {
+                let settle_rounds =
+                    u32::try_from(wf.outputs[src]["settle_rounds"].as_u64().unwrap_or(0))
+                        .unwrap_or(u32::MAX);
+                let options = settle::options(settle_rounds);
+                let open = settle::open_issues(review);
+                let run_id = crate::lifecycle::run_id(&wf.workflow_id, run_stage_id, wf.generation);
+                let subject = wf.outputs[src]
+                    .get("subject")
+                    .cloned()
+                    .unwrap_or_else(|| review["subject"].clone());
+                let subject_id = subject["id"].as_str().unwrap_or_default();
+                let history = self.read(|c| {
+                    crate::lifecycle::diff_settle_history(c, &wf.workflow_id, subject_id)
+                })?;
+                let request = work_request_text(&wf.params);
+                let document = self.diff_settle_document(wf, src, review);
+                let members = if settle_mode == Some(Settle::Team) {
+                    let (author, reviewer) = self.read(|c| {
+                        Ok((
+                            diff_author_route(c, &wf.outputs[src])?,
+                            crate::lifecycle::diff_reviewer_route(c, &run_id, doc_id, &subject)?,
+                        ))
+                    })?;
+                    vec![
+                        ("orchestrator".into(), Some(None)),
+                        ("author".into(), author.map(Some)),
+                        ("reviewer-1".into(), reviewer.map(Some)),
+                    ]
+                } else {
+                    Vec::new()
+                };
+                let outcome = self.execute_settle(&settle::RunInput {
+                    mode: settle_mode,
+                    project_id: &wf.project_id,
+                    workflow_id: &wf.workflow_id,
+                    run_id: &run_id,
+                    round,
+                    document_name: "diff",
+                    request: &request,
+                    document: &document,
+                    review,
+                    history: &history,
+                    options,
+                    members,
+                })?;
+                let mode = settle_mode.map_or("none", Settle::as_str);
+                let risk = settle::risk(review);
+                let action = settle::action_for(settle::Target::Diff, outcome.answer.choice, risk);
+                // Published summary uses fixed closed-code text only (no model free text or
+                // paths). The model's reason stays in `lifecycle_ops` and the local task body.
+                let summary = settle::diff_escalation_summary(
+                    stage_id,
+                    outcome.decided_by,
+                    outcome.answer.choice,
+                    &outcome.answer.reason,
+                );
+                let now = self.now();
+                let implement_index = wf
+                    .graph
+                    .iter()
+                    .position(
+                        |s| matches!(s, StageDef::Implement { stage_id, .. } if stage_id == src),
+                    )
+                    .ok_or_else(|| WorkflowError::internal("missing implementation stage"))?;
+                let commit = self.tx(|tx| {
+                    let gate = action.map(|a| crate::policy::decide(tx, a)).transpose()?;
+                    let needs_person = gate
+                        .as_ref()
+                        .is_some_and(|g| g.decision != Decision::Automated);
+                    let state_val = json!({
+                        "round": round,
+                        "document_id": doc_id,
+                        "mode": mode,
+                        "decided_by": outcome.decided_by,
+                        "decision": outcome.answer.choice.as_str(),
+                        "reason": outcome.answer.reason,
+                        "action": action,
+                        "needs_person": needs_person,
+                        "summary": summary,
+                    });
+                    let updated =
+                        if outcome.answer.choice == settle::Choice::Revise && !needs_person {
+                            revisit_implementation_tx(
+                                tx,
+                                wf,
+                                src,
+                                implement_index,
+                                round,
+                                review.clone(),
+                                doc_id,
+                                Some(settle_rounds + 1),
+                                None,
+                            )?
+                        } else {
+                            let cur = load_workflow(tx, &wf.workflow_id)?;
+                            if cur.generation != wf.generation
+                                || cur.stage_index != wf.stage_index
+                                || cur.status != "running"
+                            {
+                                false
+                            } else {
+                                let mut outputs = cur.outputs.clone();
+                                outputs[src]["diff_settle"] = state_val.clone();
+                                let changed = tx.execute(
+                                    "UPDATE workflows SET outputs = ?2, updated_at = ?3
+                                 WHERE workflow_id = ?1 AND generation = ?4 AND stage_index = ?5
+                                   AND status = 'running'",
+                                    params![
+                                        wf.workflow_id,
+                                        serde_json::to_string(&outputs)?,
+                                        now,
+                                        wf.generation,
+                                        wf.stage_index
+                                    ],
+                                )?;
+                                changed == 1
+                            }
+                        };
+                    if !updated {
+                        return Ok(CommitResult::Stale);
+                    }
+                    let record = settle::event_record(
+                        stage_id,
+                        doc_id,
+                        round,
+                        mode,
+                        outcome.decided_by,
+                        &outcome.answer,
+                        action,
+                        gate.as_ref(),
+                        needs_person,
+                        risk,
+                        options,
+                        settle_rounds,
+                        &open,
+                        outcome.team.as_ref(),
+                    );
+                    emit_doc(
+                        tx,
+                        settle::EVENT,
+                        &review_doc.envelope,
+                        review_doc.state,
+                        record,
+                    )?;
+                    if outcome.answer.choice == settle::Choice::Revise && !needs_person {
+                        Ok(CommitResult::Revisited)
+                    } else {
+                        Ok(CommitResult::Saved(state_val))
+                    }
+                })?;
+                match commit {
+                    CommitResult::Stale => return Ok(DiffSettleStep::Stop(Step::Stale)),
+                    CommitResult::Revisited => {
+                        self.cfg.faults.hit("engine.diff_settle.after_commit")?;
+                        return Ok(DiffSettleStep::Stop(Step::RevisitImplementation));
+                    }
+                    CommitResult::Saved(state_val) => {
+                        self.cfg.faults.hit("engine.diff_settle.after_commit")?;
+                        state_val
+                    }
+                }
+            }
+        };
+
+        let decision = settled_state["decision"].as_str().unwrap_or("person");
+        let action = settled_state["action"].as_str();
+        match decision {
+            "accept" => {
+                // Fail closed: an accept without one of the three DIFF_ACCEPT_* actions must
+                // route to the person rather than falling back to `doc.accept.review` alone.
+                let Some(settle_action) = action.filter(|a| settle::is_diff_accept_action(a))
+                else {
+                    let fallback = json!({
+                        "mode": settled_state["mode"],
+                        "decided_by": "rule",
+                        "decision": "person",
+                        "action": Value::Null,
+                        "summary": settle::diff_escalation_summary(
+                            stage_id,
+                            "rule",
+                            settle::Choice::Person,
+                            settle::UNREADABLE,
+                        ),
+                    });
+                    if let Some(step) =
+                        self.review_escalation(wf, src, round, review, Some(&fallback))?
+                    {
+                        return Ok(DiffSettleStep::Stop(step));
+                    }
+                    return Ok(DiffSettleStep::Revise {
+                        settle_rounds: Some(0),
+                        budget_from: Some(round + 1),
+                    });
+                };
+                let now = self.now();
+                let revision = format!("{}:settle", review_doc.envelope.revision);
+                let gate = Gate {
+                    workflow_id: &wf.workflow_id,
+                    generation: wf.generation,
+                    gate: "accept",
+                    subject_id: doc_id,
+                    subject_revision: &revision,
+                    attempt: i64::try_from(round).unwrap_or(i64::MAX),
+                };
+                // Checked again fresh at routing alongside `doc.accept.review`; the stricter governs.
+                let request = json!({
+                    "document_id": doc_id,
+                    "document_type": DocumentTypeKey::Review.wire(),
+                    "lineage_id": review_doc.envelope.lineage_id,
+                    "revision": review_doc.envelope.revision,
+                    "review_id": doc_id,
+                    "stage_id": stage_id,
+                    "issue_id": wf.issue_id,
+                    "project_id": wf.project_id,
+                    "settle_action": settle_action,
+                });
+                let bookmark_id = self.tx(|tx| {
+                    let cur = load_workflow(tx, &wf.workflow_id)?;
+                    if cur.generation != wf.generation
+                        || cur.stage_index != wf.stage_index
+                        || cur.status != "running"
+                    {
+                        return Ok(None);
+                    }
+                    let (bm, fresh) =
+                        open_bookmark(tx, &gate, &request, "acceptance-decision/v1", &now)?;
+                    if fresh {
+                        let mut body = request.clone();
+                        body["decision"] = json!("review");
+                        crate::orc::record_message(
+                            tx,
+                            &crate::orc::OrcMessage {
+                                channel: crate::orc::agent::CHANNEL,
+                                direction: "inbound",
+                                project_id: &wf.project_id,
+                                kind: "decision.request",
+                                body,
+                                correlation_id: Some(&wf.workflow_id),
+                                causation_id: Some(&bm.bookmark_id),
+                            },
+                            &now,
+                        )?;
+                        wf_event(
+                            tx,
+                            "WORKFLOW.ACCEPTANCE.REQUESTED",
+                            wf,
+                            "waiting",
+                            json!({"document_id": doc_id, "bookmark_id": bm.bookmark_id}),
+                        )?;
+                    }
+                    Ok(Some(bm.bookmark_id))
+                })?;
+                let Some(bookmark_id) = bookmark_id else {
+                    return Ok(DiffSettleStep::Stop(Step::Stale));
+                };
+                self.route_acceptance(&bookmark_id)?;
+                let bm = self
+                    .read(|c| get_bookmark(c, &bookmark_id))?
+                    .ok_or_else(|| {
+                        WorkflowError::internal(format!("bookmark {bookmark_id} vanished"))
+                    })?;
+                if bm.is_open() {
+                    return Ok(DiffSettleStep::Stop(Step::Waiting {
+                        bookmark_id,
+                        kind: "acceptance".into(),
+                    }));
+                }
+                let response = bm.response.unwrap_or_default();
+                match response["decision"].as_str() {
+                    Some("accept") => Ok(DiffSettleStep::Accept),
+                    Some("request_revision") => {
+                        if let Some(feedback) = response["feedback"]
+                            .as_str()
+                            .filter(|f| !f.trim().is_empty())
+                        {
+                            review[crate::ports::PERSON_FEEDBACK] =
+                                json!(crate::ports::person_feedback(feedback));
+                        }
+                        Ok(DiffSettleStep::Revise {
+                            settle_rounds: None,
+                            budget_from: None,
+                        })
+                    }
+                    _ => {
+                        let summary = review["summary"].as_str().unwrap_or_default();
+                        Ok(DiffSettleStep::Stop(Step::Rejected {
+                            reason: format!("Diff review: {summary}"),
+                        }))
+                    }
+                }
+            }
+            "revise" => {
+                // Un-gated revise already revisited above; reaching here means the dial asked first.
+                if let Some(step) =
+                    self.review_escalation(wf, src, round, review, Some(&settled_state))?
+                {
+                    return Ok(DiffSettleStep::Stop(step));
+                }
+                let cur_settle_rounds =
+                    u32::try_from(wf.outputs[src]["settle_rounds"].as_u64().unwrap_or(0))
+                        .unwrap_or(u32::MAX);
+                // Approving a gated revise grants exactly that one round inside the same budget.
+                Ok(DiffSettleStep::Revise {
+                    settle_rounds: Some(cur_settle_rounds + 1),
+                    budget_from: None,
+                })
+            }
+            _ => {
+                if let Some(step) =
+                    self.review_escalation(wf, src, round, review, Some(&settled_state))?
+                {
+                    return Ok(DiffSettleStep::Stop(step));
+                }
+                // Person's decision after RoundsExhausted starts a fresh review budget.
+                Ok(DiffSettleStep::Revise {
+                    settle_rounds: Some(0),
+                    budget_from: Some(round + 1),
+                })
+            }
+        }
     }
 
     /// A stage turn's approval policy: the dial, the person's confirmed commands, and the
@@ -5107,6 +5846,24 @@ impl Workflows {
     /// The implement stage through a debug or coding run (see [`crate::devruns`]). `Some`: the
     /// stage waits for the run or ends with it; `None`: the run finished and `state` holds its
     /// result for sealing.
+    /// Tries again the open coding and debug runs of a work run that stopped on a failed
+    /// call and that nothing drives (stalled): a debug hand-off first, then its coding run.
+    /// `true` when one was started again (`workflow.resume` goes through here).
+    fn kick_stalled_devruns(&self, work_id: &str) -> Result<bool> {
+        let open = self.read(|c| crate::devruns::store::open_for_work(c, work_id))?;
+        let driving = self.devruns_driving();
+        let stalled: Vec<String> = open
+            .into_iter()
+            .rev()
+            .filter(|r| r.last_error.is_some() && !driving.contains(&r.run_id))
+            .map(|r| r.run_id)
+            .collect();
+        for id in &stalled {
+            self.kick_devrun(id);
+        }
+        Ok(!stalled.is_empty())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn implement_via_devrun(
         &self,
@@ -5172,7 +5929,10 @@ impl Workflows {
                 id
             }
         };
-        let run = self.read(|c| crate::devruns::store::load(c, &run_id))?;
+        let mut run = self.read(|c| crate::devruns::store::load(c, &run_id))?;
+        if run.status == "active" && self.kick_stalled_devruns(&wf.workflow_id)? {
+            run = self.read(|c| crate::devruns::store::load(c, &run_id))?;
+        }
         match run.status.as_str() {
             "active" => Ok(Some(Step::Waiting {
                 bookmark_id: run_id,
@@ -5233,13 +5993,17 @@ impl Workflows {
                     state["previous_review"] = feedback;
                 }
                 self.save_stage_state(&wf.workflow_id, stage_id, state)?;
-                // The run woke this work run: it runs on from here.
+                // The run woke this work run: it runs on from here (said, so a view that showed
+                // it coding follows).
                 let now = self.now();
                 self.tx(|tx| {
-                    tx.execute(
+                    let changed = tx.execute(
                         "UPDATE workflows SET status = 'running', updated_at = ?2 WHERE workflow_id = ?1 AND status = 'waiting'",
                         params![wf.workflow_id, now],
                     )?;
+                    if changed == 1 {
+                        emit_resumed_event(tx, &load_workflow(tx, &wf.workflow_id)?, "devrun")?;
+                    }
                     Ok(())
                 })?;
                 Ok(None)
@@ -5317,6 +6081,7 @@ impl Workflows {
         src: &str,
         round: u64,
         review: &mut Value,
+        settle: Option<&Value>,
     ) -> Result<Option<Step>> {
         let now = self.now();
         let revision = format!("g{}", wf.generation);
@@ -5334,8 +6099,52 @@ impl Workflows {
             .unwrap_or("request_changes")
             .to_owned();
         let summary = review["summary"].as_str().unwrap_or_default().to_owned();
+        let task_summary = settle
+            .and_then(|s| s["summary"].as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                format!(
+                    "Review: {}. Request another fix round, or reject to stop this work.",
+                    summary.chars().take(600).collect::<String>()
+                )
+            });
+        let mut request = json!({
+            "outcome": LifecycleOutcome::RoundsExhausted.as_str(),
+            "stage_id": src,
+            "review_rounds": round,
+            "verdict": verdict,
+        });
+        let mut subject = json!({
+            "kind": "stage",
+            "id": src,
+            "review_rounds": round,
+            "verdict": verdict,
+            "issues": review["issues"],
+        });
+        if let Some(s) = settle {
+            request["settle"] = s.clone();
+            // `reason` stays on the local task body for on-device display; `tasks::event_subject`
+            // strips it (and raw `issues`) before emitting `LAWH.DECISION.PUBLISHED`.
+            let mut settle_subject = json!({
+                "mode": s["mode"],
+                "decided_by": s["decided_by"],
+                "decision": s["decision"],
+                "action": s["action"],
+            });
+            if let Some(reason) = s.get("reason").filter(|r| r.is_string()) {
+                settle_subject["reason"] = reason.clone();
+            }
+            subject["settle"] = settle_subject;
+        }
         let bm = self.tx(|tx| {
-            let (bm, fresh) = open_bookmark(tx, &gate, &json!({"outcome": LifecycleOutcome::RoundsExhausted.as_str(), "stage_id": src, "review_rounds": round, "verdict": verdict}), "escalation-decision/v1", &now)?;
+            let cur = load_workflow(tx, &wf.workflow_id)?;
+            if cur.generation != wf.generation
+                || cur.stage_index != wf.stage_index
+                || cur.status != "running"
+            {
+                return Ok(None);
+            }
+            let (bm, fresh) = open_bookmark(tx, &gate, &request, "escalation-decision/v1", &now)?;
             if fresh {
                 let reviewer = if verdict == "reject" { "rejected the changes" } else { "still asks for changes" };
                 create_task(tx, &bm.bookmark_id, &NewTask {
@@ -5344,16 +6153,19 @@ impl Workflows {
                     issue_id: wf.issue_id.clone(),
                     project_id: wf.project_id.clone(),
                     title: format!("Escalated: the reviewer {reviewer} after {round} fix round(s)"),
-                    summary: format!("Review: {}. Request another fix round, or reject to stop this work.", summary.chars().take(600).collect::<String>()),
-                    subject: json!({"kind": "stage", "id": src, "review_rounds": round, "verdict": verdict, "issues": review["issues"]}),
+                    summary: task_summary.clone(),
+                    subject: subject.clone(),
                     action_key: "agent-action:implement-task".into(),
                     reason: LifecycleOutcome::RoundsExhausted.as_str().into(),
                     always_escalate: false,
                 }, &now)?;
                 wf_event(tx, "WORKFLOW.LIFECYCLE.ESCALATED", wf, "escalated", json!({"stage_id": src, "outcome": LifecycleOutcome::RoundsExhausted.as_str(), "review_rounds": round, "verdict": verdict}))?;
             }
-            Ok(bm)
+            Ok(Some(bm))
         })?;
+        let Some(bm) = bm else {
+            return Ok(Some(Step::Stale));
+        };
         if bm.is_open() {
             return Ok(Some(Step::Waiting {
                 bookmark_id: bm.bookmark_id,
@@ -5887,34 +6699,118 @@ impl Workflows {
 mod settle_declarations {
     use super::*;
 
-    /// Every stage a run can get with a review cap declares its settler: the catalog, the
-    /// design stage a run may add, and the diagnosis stage a failed test run adds.
+    /// Every stage a run can get with a review cap declares its settler: the catalog (both
+    /// plan review and diff review), the design stage a run may add, and the diagnosis stage
+    /// a failed test run adds.
     #[test]
     fn every_reviewed_stage_declares_its_settler() {
-        let mut specs: Vec<StageSpec> = catalog()
+        let stages: Vec<StageDef> = catalog()
             .into_iter()
             .flat_map(|d| d.stages)
             .chain([crate::ux_design::stage()])
-            .filter_map(|s| match s {
-                StageDef::Lifecycle { spec, .. } => Some(*spec),
-                _ => None,
-            })
             .collect();
-        specs.push(diagnose_spec("implement", 1, "plan", "test_spec"));
-        assert!(specs.iter().any(|s| s.reviewers > 0));
-        for spec in &specs {
+        assert!(stages.iter().any(StageDef::has_review_cap));
+        assert!(
+            stages.iter().any(|s| matches!(
+                s,
+                StageDef::Lifecycle {
+                    review_of: Some(_),
+                    ..
+                }
+            )),
+            "catalog includes a diff-review stage"
+        );
+        for stage in &stages {
             assert!(
-                require_settle_declared(spec).is_ok(),
+                require_stage_settle_declared(stage).is_ok(),
                 "{} has a review cap and no settler",
-                spec.stage_id
+                stage.id()
             );
         }
-        let mut missing = specs
+        let diag = diagnose_spec("implement", 1, "plan", "test_spec");
+        assert!(require_settle_declared(&diag).is_ok());
+        // A plan-review stage without a settler is refused.
+        let mut missing_plan = stages
+            .iter()
+            .find(|s| matches!(s, StageDef::Lifecycle { spec, .. } if spec.reviewers > 0))
+            .cloned()
+            .expect("a reviewed plan stage");
+        if let StageDef::Lifecycle { spec, .. } = &mut missing_plan {
+            spec.settle = None;
+        }
+        assert!(require_stage_settle_declared(&missing_plan).is_err());
+        // A diff-review stage without a settler is refused.
+        let mut missing_diff = stages
             .into_iter()
-            .find(|s| s.reviewers > 0)
-            .expect("a reviewed stage");
-        missing.settle = None;
-        assert!(require_settle_declared(&missing).is_err());
+            .find(|s| {
+                matches!(
+                    s,
+                    StageDef::Lifecycle {
+                        review_of: Some(_),
+                        ..
+                    }
+                )
+            })
+            .expect("a diff-review stage");
+        if let StageDef::Lifecycle { spec, .. } = &mut missing_diff {
+            spec.settle = None;
+        }
+        assert!(require_stage_settle_declared(&missing_diff).is_err());
+    }
+
+    #[test]
+    fn diff_author_route_uses_last_passing_turn_and_fails_closed_without_model() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Only green passed: takes green's route.
+        let green_only = json!({
+            "green": {"passed": true, "provider_instance_id": "acct-g", "model": "m-g"},
+            "fixes": [],
+        });
+        let p = diff_author_route(&conn, &green_only).unwrap().unwrap();
+        assert_eq!(
+            (p.instance_id.as_str(), p.model.as_str()),
+            ("acct-g", "m-g")
+        );
+
+        // Passing fix followed by failing fix: takes the last passing fix.
+        let with_fixes = json!({
+            "green": {"passed": true, "provider_instance_id": "acct-g", "model": "m-g"},
+            "fixes": [
+                {"passed": true, "provider_instance_id": "acct-f1", "model": "m-f1"},
+                {"passed": false, "provider_instance_id": "acct-f2", "model": "m-f2"},
+            ],
+        });
+        let p = diff_author_route(&conn, &with_fixes).unwrap().unwrap();
+        assert_eq!(
+            (p.instance_id.as_str(), p.model.as_str()),
+            ("acct-f1", "m-f1")
+        );
+
+        // Last passing fix has no model: fails closed (does not fall back to green's model).
+        let missing_model = json!({
+            "green": {"passed": true, "provider_instance_id": "acct-g", "model": "m-g"},
+            "fixes": [
+                {"passed": true, "provider_instance_id": "acct-f1", "model": null},
+            ],
+        });
+        assert!(diff_author_route(&conn, &missing_model).unwrap().is_none());
+    }
+
+    #[test]
+    fn diff_oid_check_accepts_only_full_hex_commit_ids() {
+        assert!(is_full_hex_oid(&"a".repeat(40)));
+        assert!(is_full_hex_oid(&"0123456789abcdef".repeat(4)));
+        for bad in [
+            "",
+            "HEAD",
+            "HEAD~1",
+            "--output=/tmp/pwn",
+            "abc123",
+            &"A".repeat(40),
+            &format!("{}g", "a".repeat(39)),
+        ] {
+            assert!(!is_full_hex_oid(bad), "{bad:?} must be refused");
+        }
     }
 
     #[test]
