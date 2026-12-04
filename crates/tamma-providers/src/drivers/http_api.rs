@@ -1477,6 +1477,7 @@ async fn stream_turn(
         usage_from_session_log: false,
         // One HTTP completion per turn.
         single_request: true,
+        tool_activity: false,
     })
 }
 

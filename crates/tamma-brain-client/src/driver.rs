@@ -29,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::client::RemoteWorkflowBrain;
-use crate::device::{now_ms, sha256_hex};
+use crate::device::sha256_hex;
 use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::{
     event_kind, is_delivery_action, limits, ActionOutcome, AnsweredBy, AwaitHumanDirective,
@@ -336,10 +336,6 @@ pub fn status_for_error(e: &BrainClientError) -> &'static str {
 
 type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Extra time after a wait's `expires_at_ms` before the driver gives up on it locally (the
-/// cell's own timer normally closes it first and the events say so).
-const WAIT_GRACE_MS: u64 = 5_000;
-
 /// How often a paused run reads its events by default.
 pub const DEFAULT_EVENT_POLL: Duration = Duration::from_secs(15);
 
@@ -471,7 +467,13 @@ impl HumanWaits {
             return Vec::new();
         };
         let mut v: Vec<PendingHuman> = g.values().map(|s| s.pending.clone()).collect();
-        v.sort_by(|a, b| (a.expires_at_ms, &a.run_id).cmp(&(b.expires_at_ms, &b.run_id)));
+        v.sort_by(|a, b| {
+            (a.expires_at_ms == 0, a.expires_at_ms, &a.run_id).cmp(&(
+                b.expires_at_ms == 0,
+                b.expires_at_ms,
+                &b.run_id,
+            ))
+        });
         v
     }
 
@@ -1080,7 +1082,8 @@ impl RemoteRunDriver {
         }
         let pending = PendingHuman::from_directive(run_id, wait);
         let wait_id = pending.wait_id.clone();
-        let deadline = pending.expires_at_ms.saturating_add(WAIT_GRACE_MS);
+        // `expires_at_ms == 0` means no deadline; human waits never expire locally.
+        let _has_deadline = pending.expires_at_ms > 0;
         let mut rx = self.waits.register(pending);
         let _guard = WaitGuard {
             waits: &self.waits,
@@ -1090,11 +1093,7 @@ impl RemoteRunDriver {
         tracing::debug!(run_id = %run_id, wait_id = %wait_id, "brain run waiting for an answer");
         let mut after_seq = 0u32;
         loop {
-            let left = deadline.saturating_sub(now_ms());
-            if left == 0 {
-                return Ok(None);
-            }
-            let tick = self.event_poll.min(Duration::from_millis(left));
+            let tick = self.event_poll;
             tokio::select! {
                 _ = self.cancel.cancelled() => return Err(BrainClientError::Cancelled),
                 got = &mut rx => {
@@ -1106,7 +1105,7 @@ impl RemoteRunDriver {
                     return res.map(Some);
                 }
                 _ = tokio::time::sleep(tick) => {
-                    if self.wait_closed_by_cell(run_token, &wait_id, &mut after_seq).await {
+                    if self.wait_closed_by_cell(run_token, &wait_id, &mut after_seq).await? {
                         return Ok(None);
                     }
                 }
@@ -1140,20 +1139,24 @@ impl RemoteRunDriver {
         res
     }
 
-    /// Reads the run's new events; `true` once the cell closed this wait itself (its timer
-    /// expired it, or the run finished). A failed read just waits for the next tick.
+    /// Reads the run's new events; `Ok(true)` once the cell closed this wait itself (its timer
+    /// expired it, or the run finished). Propagates `unknown_instance` (HTTP 404 retention
+    /// pruning) so callers can restart cleanly from local state; transient read failures wait
+    /// for the next tick.
     async fn wait_closed_by_cell(
         &self,
         run_token: &str,
         wait_id: &str,
         after_seq: &mut u32,
-    ) -> bool {
+    ) -> BrainResult<bool> {
         let req = RunEventsRequest {
             run_token: run_token.to_owned(),
             after_seq: *after_seq,
         };
-        let Ok(resp) = self.cancellable(self.brain.run_events(&req)).await else {
-            return false;
+        let resp = match self.cancellable(self.brain.run_events(&req)).await {
+            Ok(resp) => resp,
+            Err(err) if err.code() == Some(ErrorCode::UnknownInstance) => return Err(err),
+            Err(_) => return Ok(false),
         };
         let mut closed = false;
         for e in resp.events.iter().take(limits::MAX_RUN_EVENTS) {
@@ -1165,7 +1168,7 @@ impl RemoteRunDriver {
                 closed = true;
             }
         }
-        closed
+        Ok(closed)
     }
 
     async fn cancellable<T, F>(&self, fut: F) -> BrainResult<T>
@@ -1429,5 +1432,64 @@ mod tests {
             status_for_error(&BrainClientError::Transport("x".into())),
             status::FAILED
         );
+    }
+
+    #[test]
+    fn zero_expires_at_ms_means_no_deadline_and_sorts_after_timed_waits() {
+        let waits = HumanWaits::default();
+        let no_deadline = PendingHuman::from_directive(
+            "run-no-deadline",
+            AwaitHumanDirective {
+                wait_id: "w-zero".into(),
+                step_seq: 1,
+                stage_id: "implement".into(),
+                kind: HumanWaitKind::Escalation,
+                reason_code: Some("retries_exhausted".into()),
+                question: "How should we proceed?".into(),
+                options: vec![
+                    WaitOption {
+                        id: "retry".into(),
+                        label: "Continue with my answer".into(),
+                    },
+                    WaitOption {
+                        id: "abort".into(),
+                        label: "Stop this work".into(),
+                    },
+                ],
+                action_key: None,
+                expires_at_ms: 0,
+                questions: Vec::new(),
+            },
+        );
+        let timed = PendingHuman::from_directive(
+            "run-timed",
+            AwaitHumanDirective {
+                wait_id: "w-timed".into(),
+                step_seq: 1,
+                stage_id: "merge".into(),
+                kind: HumanWaitKind::ActionApproval,
+                reason_code: None,
+                question: "Merge?".into(),
+                options: vec![WaitOption {
+                    id: "approve".into(),
+                    label: "Approve".into(),
+                }],
+                action_key: Some("merge".into()),
+                expires_at_ms: 1_900_000_000_000,
+                questions: Vec::new(),
+            },
+        );
+        assert_eq!(no_deadline.expires_at_ms, 0);
+        assert_eq!(
+            no_deadline.reason_code.as_deref(),
+            Some("retries_exhausted")
+        );
+        let _rx1 = waits.register(no_deadline);
+        let _rx2 = waits.register(timed);
+        let ordered = waits.all();
+        assert_eq!(ordered.len(), 2);
+        assert_eq!(ordered[0].wait_id, "w-timed");
+        assert_eq!(ordered[1].wait_id, "w-zero");
+        assert_eq!(ordered[1].expires_at_ms, 0);
     }
 }

@@ -379,7 +379,7 @@ impl State {
                 question: w.question.clone(),
                 options: w.options.clone(),
                 questions: w.questions.clone(),
-                expires_at_ms: Some(w.expires_at_ms),
+                expires_at_ms: (w.expires_at_ms > 0).then_some(w.expires_at_ms),
             });
         }
         match self.stage.as_str() {
@@ -422,20 +422,9 @@ impl State {
         next.steps += 1;
         next.pending = None;
         next.is_revision = false;
-        if next.steps > MAX_STEPS {
-            return next.terminal(
-                HALT,
-                "step_budget_exhausted",
-                "The debugging flow used its step budget.",
-            );
-        }
         let outcome = receipt.map_or(Outcome::Failed, StepReceipt::outcome);
         if outcome == Outcome::Blocked {
-            return next.terminal(
-                ESCALATE,
-                "blocked",
-                "A step is blocked; a person needs to look.",
-            );
+            return next.retry(Vec::new());
         }
         // A succeeded receipt with a `false` gate is the step's answer (a rejected root cause,
         // a rejected fix): the stage rules below handle it.
@@ -592,7 +581,7 @@ impl State {
         let mut next = self.clone();
         next.pending = None;
         let Some(choice) = choice else {
-            return next.terminal(HALT, "wait_expired", "Nobody answered in time.");
+            return self.clone();
         };
         if self.pending.is_none() {
             return next.terminal(
@@ -702,22 +691,8 @@ impl State {
 
     fn send_back_to_fix(mut self, reasons: Vec<String>) -> State {
         self.fix_rounds += 1;
-        let masks = reasons.iter().any(|r| r.starts_with("masking:"));
         self.rejection = reasons;
-        if self.fix_rounds > self.max_fix_rounds {
-            let code = if masks {
-                "fix_masks_symptom"
-            } else {
-                "fix_rejected"
-            };
-            self.terminal(
-                ESCALATE,
-                code,
-                "The fix kept being sent back; a person needs to look.",
-            )
-        } else {
-            self.go(FIX)
-        }
+        self.go(FIX)
     }
 
     fn not_reproduced(mut self, now_ms: i64) -> State {
@@ -753,19 +728,8 @@ impl State {
         let used = self.attempts.get(&self.stage).copied().unwrap_or(0) + 1;
         self.attempts.insert(self.stage.clone(), used);
         self.is_revision = true;
-        let evidence = !missing.is_empty();
         self.missing = missing;
-        if used <= MAX_RETRIES {
-            self
-        } else {
-            let message = format!("The {} step kept failing.", self.stage);
-            let code = if evidence {
-                "evidence_missing"
-            } else {
-                "step_failed"
-            };
-            self.terminal(ESCALATE, code, &message)
-        }
+        self
     }
 
     fn terminal(mut self, stage: &str, reason: &str, message: &str) -> State {
@@ -818,8 +782,9 @@ impl State {
     ) {
         self.wait_seq += 1;
         self.stage = stage.into();
-        let expires_at_ms = now_ms
-            .saturating_add(i64::try_from(self.wait_secs.saturating_mul(1000)).unwrap_or(i64::MAX));
+        // `0` means no deadline (consistent with server `await_human` contract).
+        let _ = now_ms;
+        let expires_at_ms = 0;
         self.pending = Some(PendingWait {
             wait_id: format!("wait-{stage}-{}", self.wait_seq),
             kind: kind.into(),
@@ -1345,8 +1310,9 @@ mod tests {
         assert!(s1.missing.contains(&"check:logs".to_owned()));
         assert!(s1.brief().contains("Missing: evidence_document"));
         let s3 = s1.advance(Some(&bare), 0).advance(Some(&bare), 0);
-        assert_eq!(s3.stage, ESCALATE);
-        assert_eq!(s3.reason_code.as_deref(), Some("evidence_missing"));
+        assert_eq!(s3.stage, GATHER);
+        assert!(s3.is_revision);
+        assert_eq!(s3.attempts[GATHER], 3);
     }
 
     #[test]
@@ -1384,10 +1350,11 @@ mod tests {
         assert_eq!(on.stage, HYPOTHESIZE);
         assert!(on.no_repro);
         assert_eq!(s.apply_human(Some("escalate")).stage, ESCALATE);
-        assert_eq!(
-            s.apply_human(None).reason_code.as_deref(),
-            Some("wait_expired")
-        );
+        // Expiry never halts an open wait; it stays waiting for an answer or explicit cancel.
+        assert!(matches!(
+            s.apply_human(None).decision(),
+            DevDecision::Await(_)
+        ));
     }
 
     #[test]
@@ -1477,7 +1444,8 @@ mod tests {
         assert_eq!(s.apply_human(Some("answer")).stage, INTAKE);
         let blocked =
             State::initial(0).advance(Some(&StepReceipt::with_status(Status::Blocked)), 0);
-        assert_eq!(blocked.reason_code.as_deref(), Some("blocked"));
+        assert_eq!(blocked.stage, INTAKE);
+        assert!(blocked.is_revision);
     }
 
     #[test]

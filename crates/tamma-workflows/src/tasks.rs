@@ -349,20 +349,22 @@ fn options_for(kind: &str, escalated: bool) -> Value {
             {"id": "reject", "label": "Cancel", "votes": 0, "recommended": false},
         ]);
     }
+    let accept_label = if kind == "escalation" {
+        "Approve and continue"
+    } else {
+        "Accept"
+    };
     let all = [
-        ("accept", "Accept"),
+        ("accept", accept_label),
         ("request_revision", "Request revision"),
         ("reject", "Reject"),
         ("escalate", "Escalate"),
     ];
     Value::Array(
         all.iter()
-            .filter(|(id, _)| {
-                !(kind == "escalation" && *id == "accept")
-                    && !((kind == "escalation" || escalated) && *id == "escalate")
-            })
+            .filter(|(id, _)| !((kind == "escalation" || escalated) && *id == "escalate"))
             .map(|(id, label)| {
-                json!({"id": id, "label": label, "votes": 0, "recommended": *id == "accept" || (kind == "escalation" && *id == "request_revision")})
+                json!({"id": id, "label": label, "votes": 0, "recommended": *id == "accept"})
             })
             .collect(),
     )
@@ -771,9 +773,6 @@ impl Workflows {
                 }
                 TaskResponse::RequestRevision if p.feedback.as_deref().is_none_or(|f| f.trim().is_empty()) => {
                     return Err(WorkflowError::invalid("request_revision requires nonempty feedback"));
-                }
-                TaskResponse::Accept if task.kind == "escalation" => {
-                    return Err(WorkflowError::invalid("an escalated subject cannot be accepted; request a revision or reject it"));
                 }
                 TaskResponse::Accept if task.kind == "clarification" && p.answers.as_ref().and_then(Value::as_array).is_none_or(Vec::is_empty) => {
                     return Err(WorkflowError::invalid("clarification answers are required"));

@@ -403,7 +403,7 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
                     crate::inputs::fenced("tamma-retry-note", note, DATA_MAX)
                 ));
             }
-            contract.push_str("Reply with one JSON object: issueId and criteria as the guidance says, plus \"summary\" (one paragraph: what is being built), \"outOfScope\" (a list of what this work does not include) and \"assumptions\" (a list of every assumption made, each a concrete decision of what the system does; never one left to the implementer, to be decided later or to existing patterns; empty when none) and \"openPoints\" (a list of every point only the person can settle and has not; never guess one; empty when none).\n");
+            contract.push_str("Reply with one JSON object: issueId and criteria as the guidance says, plus \"summary\" (one paragraph: what is being built), \"outOfScope\" (a list of what this work does not include — NEVER put any feature, requirement, or deliverable explicitly requested in the user's request or brief into outOfScope) and \"assumptions\" (a list of every assumption made, each a concrete decision of what the system does; never one left to the implementer, to be decided later or to existing patterns; empty when none) and \"openPoints\" (a list of every point only the person can settle and has not; never guess one; empty when none).\n");
             contract.push_str(&format!(
                 "Keep the whole document under {} KiB: one short statement per criterion and no repetition. Every later stage reads it whole, so a longer one is sent back to be written shorter.\n",
                 MAX_DOCUMENT_BYTES / 1024
@@ -599,7 +599,22 @@ fn read_assess(inp: &StageInputs, body: &Value, stop: Option<String>) -> StageOu
     } else {
         Verdict::Clarify
     };
-    let seeds: Vec<String> = points.into_iter().map(|(s, _)| s).collect();
+    let mut seeds: Vec<String> = points.into_iter().map(|(s, _)| s).collect();
+    if verdict == Verdict::Escalate {
+        if let Some(rationale) = body["rationale"]
+            .as_str()
+            .or_else(|| body["reason"].as_str())
+            .map(|s| clip(s, 1000))
+            .filter(|s| !s.is_empty())
+        {
+            if !seeds.iter().any(|s| s.trim() == rationale.trim()) {
+                seeds.push(rationale);
+            }
+        }
+        if seeds.is_empty() && !inp.seeds.is_empty() {
+            seeds.clone_from(&inp.seeds);
+        }
+    }
     let cause_unknown = inp.is_bug.then_some(body["causeUnknown"] == true);
     let mut out = StageOutput::of(ReqReceipt {
         verdict: Some(verdict),
@@ -940,14 +955,18 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
         }
     }
     if let Some(e) = &inp.earlier {
-        for p in &e.open_points {
-            if !open.iter().any(|o| o.trim() == p.trim())
-                && !inp
-                    .answers
-                    .iter()
-                    .any(|r| r.note.is_some() || !r.answers.is_empty())
-            {
-                open.push(p.clone());
+        let has_answers = inp
+            .answers
+            .iter()
+            .any(|r| r.note.is_some() || !r.answers.is_empty());
+        let same_request = inp.request.trim() == e.request.trim();
+        // Only carry forward earlier open points when this is an identical retry forced to
+        // write on assumptions with no new request text or answers that could have settled them.
+        if inp.assumed && !skipped && !has_answers && same_request {
+            for p in &e.open_points {
+                if !open.iter().any(|o| o.trim() == p.trim()) {
+                    open.push(p.clone());
+                }
             }
         }
     }

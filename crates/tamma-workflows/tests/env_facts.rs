@@ -188,6 +188,11 @@ fn devrun_turns_receive_matrix_env_facts_outside_flow_step_definitions() {
         json!({"status": "failed", "document": "Red report", "fail_reason": "assertion", "checks": []}),
         &[],
     );
+    dev_agent.fail(
+        Kind::Coding,
+        coding::RED,
+        tamma_workflows::ports::PortError::retryable("pause after red"),
+    );
 
     let run_id = wf
         .devrun_start(&DevStart {
@@ -265,10 +270,21 @@ fn ux_design_turn_does_not_advertise_automatic_project_checks() {
         "export function App() { return <button>Save</button>; }\n",
     )
     .unwrap();
+    std::fs::write(
+        repo.join("src/theme.css"),
+        ":root { --fixture-accent: #315b7d; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/FixtureButton.svelte"),
+        "<button class=\"fixture-button\"><slot /></button>\n",
+    )
+    .unwrap();
     common::git(&repo, &["add", "-A"]);
     common::git(&repo, &["commit", "-q", "--no-verify", "-m", "add ui"]);
 
     let wf = h.open();
+    h.agent.push_body(K::UxSpec, common::design_brief());
     wf.governance_dial_set(json!({"value": 75}), "local:test")
         .unwrap();
     let _ = wf

@@ -6027,6 +6027,7 @@ impl ProviderHub {
             };
 
             if let Some(e) = exec {
+                e.reset_tool_activity();
                 e.sandbox_controller().reset_for_attempt();
                 if let Some((sb, run_root, scratch)) = dispatch.sandbox_candidate.take() {
                     match sb.build_policy(&run_root, &scratch) {
@@ -6074,6 +6075,30 @@ impl ProviderHub {
                 None => dispatch.driver.run_turn(&dispatch.ctx, &dispatch.request),
             })
             .map_err(|e| stopped_only_by_tamma(e, exec));
+
+            // Only fail over on empty zero-work output for strictly tool-disabled turns or
+            // read-only review turns where we have positive proof that no tool activity ran.
+            // Never replay a turn that may have executed side-effecting tools.
+            let tool_activity = exec.is_some_and(TurnExecutionContext::take_tool_activity)
+                || matches!(&result, Ok(o) if o.tool_activity);
+            let safe_to_replay = spec.allowed_tools.as_deref() == Some(&[]) || is_review(&spec);
+            let empty_no_work = safe_to_replay
+                && !tool_activity
+                && matches!(
+                    &result,
+                    Ok(outcome)
+                        if outcome.output.trim().is_empty()
+                            && outcome.usage.output_tokens == 0
+                            && outcome.usage.reasoning_tokens == 0
+                );
+            let result = if empty_no_work {
+                Err(ProviderError::new(
+                    ErrorKind::Unavailable,
+                    "provider completed with empty output",
+                ))
+            } else {
+                result
+            };
 
             let observed = exec.map(|e| e.take_rate_limits()).unwrap_or_default();
             let now = self.now();
@@ -6135,7 +6160,7 @@ impl ProviderHub {
                     }
                     return Ok(v);
                 }
-                Err(err) => {
+                Err(mut err) => {
                     let rotate = self.settle_failure(
                         inner,
                         &spec,
@@ -6143,7 +6168,12 @@ impl ProviderHub {
                         &err,
                         now,
                         &mut budget_excluded,
+                        empty_no_work,
+                        tool_activity,
                     )?;
+                    if tool_activity {
+                        err.outcome_uncertain = true;
+                    }
                     attempts.push(json!({"instance_id": dispatch.selection.instance_id, "outcome": "failed", "error": err}));
                     if !rotate {
                         let quota = (err.kind == ErrorKind::QuotaExhausted).then(|| {
@@ -6162,7 +6192,7 @@ impl ProviderHub {
                             "error": err,
                             "selected": dispatch.selection,
                             "attempts": attempts,
-                            "reconcile_required": err.outcome_uncertain,
+                            "reconcile_required": err.outcome_uncertain || tool_activity,
                             "quota": quota,
                         }));
                     }
@@ -6619,6 +6649,7 @@ impl ProviderHub {
     }
 
     /// Applies a failed attempt. Returns whether the coordinator should fail over.
+    #[allow(clippy::too_many_arguments)]
     fn settle_failure(
         &self,
         inner: &mut Inner,
@@ -6627,6 +6658,8 @@ impl ProviderHub {
         err: &ProviderError,
         now: i64,
         budget_excluded: &mut BTreeSet<String>,
+        force_rotate: bool,
+        tool_activity: bool,
     ) -> Result<bool, HubError> {
         let inst = inner
             .state
@@ -6717,13 +6750,19 @@ impl ProviderHub {
                     true
                 }
                 ErrorKind::RateLimited | ErrorKind::Unavailable => {
-                    inner.state.usage_mut(&inst).record_transient(
+                    let tripped = inner.state.usage_mut(&inst).record_transient(
                         now,
                         policy.transient_failures_to_trip,
                         i64::try_from(policy.transient_window_secs).unwrap_or(300) * 1000,
                         i64::try_from(policy.cooldown_secs).unwrap_or(300) * 1000,
                         err.retry_after_ms,
-                    )
+                    );
+                    if force_rotate {
+                        budget_excluded.insert(inst.instance_id.fold_key());
+                        true
+                    } else {
+                        tripped
+                    }
                 }
                 ErrorKind::AuthExpired => {
                     inner.seen_signed_in.remove(&inst.instance_id.fold_key());
@@ -6763,6 +6802,8 @@ impl ProviderHub {
                 | ErrorKind::Unknown => false,
             }
         };
+        // Never replay/rotate a turn onto another account after tool activity ran.
+        let rotate = rotate && !tool_activity;
         let mut events = vec![ProviderEvent::new(
             ev::TURN_FAILED,
             json!({

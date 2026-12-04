@@ -463,6 +463,16 @@ pub struct Facts {
     /// The model's notes of the last step (shown in the next revision prompt).
     #[serde(default)]
     pub notes: Option<String>,
+    /// Monotonic continuation counter incremented whenever a retention-pruned remote run
+    /// (`unknown_instance`) is restarted from local state so `start` uses a fresh idempotency key.
+    #[serde(default)]
+    pub restart_seq: u32,
+    /// Consecutive `unknown_instance` restarts without reaching an active remote step or wait.
+    #[serde(default)]
+    pub consecutive_unknown_instance: u32,
+    /// Earliest timestamp (ms) before retrying another remote restart after repeated 404s.
+    #[serde(default)]
+    pub retry_after_ms: Option<i64>,
     /// Turns of step `interrupted_step` that were stopped before they finished; each ran the
     /// step again without a receipt (capped by the driver).
     #[serde(default)]

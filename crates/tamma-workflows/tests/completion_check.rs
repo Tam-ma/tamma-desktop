@@ -1083,8 +1083,8 @@ fn interrupted_cancel_and_fail_emit_not_finished_completion_check() {
         .iter()
         .any(|c| c["id"] == "end_state" && c["ok"] == false));
 
-    // 2. Failed workflow (missing test command).
-    let (h2, repo2) = Harness::new().with_git();
+    // 2. Failed workflow (missing repository folder).
+    let (h2, _repo2) = Harness::new().with_git();
     let wf2 = open_with_local_forge(&h2, None, Some(CompletionChat::all_done()));
     wf2.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
@@ -1093,8 +1093,7 @@ fn interrupted_cancel_and_fail_emit_not_finished_completion_check() {
             json!({
                 "definition_id": "adl.issue-to-pr",
                 "project_id": "shop",
-                "repo_path": repo2.to_string_lossy(),
-                "brief": "Fix without configured test command."
+                "brief": "Fix without configured repository."
             }),
             "local:test",
         )
@@ -1107,29 +1106,27 @@ fn interrupted_cancel_and_fail_emit_not_finished_completion_check() {
         .iter()
         .any(|c| c["id"] == "end_state" && c["ok"] == false));
 
-    // 3. Rejected workflow (reviewer rejects plan).
+    // 3. Rejected workflow (person rejects plan acceptance gate).
     let (h3, repo3) = Harness::new().with_git();
     let wf3 = open_with_local_forge(&h3, None, Some(CompletionChat::all_done()));
-    wf3.governance_dial_set(json!({"value": 100}), "local:test")
+    wf3.governance_dial_set(json!({"value": 0}), "local:test")
         .unwrap();
-    h3.agent.push(
-        K::Review,
-        Scripted::Review {
-            verdict: "reject".into(),
-            issues: vec![],
-        },
-    );
-    let rejected = wf3
+    let waiting = wf3
         .workflow_start(
             json!({
                 "definition_id": "adl.plan",
                 "project_id": "shop",
                 "repo_path": repo3.to_string_lossy(),
-                "brief": "Plan rejected by reviewer."
+                "brief": "Plan rejected by person."
             }),
             "local:test",
         )
         .unwrap();
+    assert_eq!(waiting["status"], "waiting");
+    let wf3_id = waiting["workflow_id"].as_str().unwrap();
+    let task = common::pending_task(&wf3, wf3_id);
+    common::respond(&wf3, &task, "reject", json!({"reason": "Stop here."}));
+    let rejected = wf3.workflow_status(json!({"workflow_id": wf3_id})).unwrap();
     assert_eq!(rejected["status"], "rejected");
     assert_eq!(rejected["completion_check"]["verdict"], "not_finished");
     assert!(rejected["completion_check"]["checks"]

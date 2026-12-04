@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -785,6 +786,10 @@ pub struct TurnOutcome {
     /// The turn was exactly one model request (its prompt size is known per request).
     #[serde(default)]
     pub single_request: bool,
+    /// True if any tool or command activity was observed during the turn (including drivers that
+    /// manage their own internal execution context such as non-streaming ACP).
+    #[serde(default)]
+    pub tool_activity: bool,
 }
 
 /// Confirmed reset-credit redemption outcomes.
@@ -1277,6 +1282,8 @@ pub struct TurnExecutionContext {
     pub sink: Arc<dyn TurnEventSink>,
     /// Rate-limit state the tool reported during the turn (copied off the event stream).
     rate_limits: Arc<Mutex<Vec<ObservedRateLimit>>>,
+    /// True once any tool call event has been streamed during the current attempt.
+    tool_activity: Arc<AtomicBool>,
     /// `None` fails closed: every approval request is denied.
     pub approvals: Option<Arc<dyn ApprovalHandler>>,
     pub cancel: TurnControl,
@@ -1324,27 +1331,33 @@ pub struct ObservedRateLimit {
 struct RateLimitTap {
     inner: Arc<dyn TurnEventSink>,
     seen: Arc<Mutex<Vec<ObservedRateLimit>>>,
+    tool_activity: Arc<AtomicBool>,
 }
 
 impl TurnEventSink for RateLimitTap {
     fn on_event(&self, event: TurnEvent) {
-        if let TurnEvent::RateLimitObserved {
-            status,
-            window_id,
-            resets_at_ms,
-            utilization,
-        } = &event
-        {
-            if let Ok(mut seen) = self.seen.lock() {
-                if seen.len() < 256 {
-                    seen.push(ObservedRateLimit {
-                        status: status.clone(),
-                        window_id: window_id.clone(),
-                        resets_at_ms: *resets_at_ms,
-                        utilization: *utilization,
-                    });
+        match &event {
+            TurnEvent::RateLimitObserved {
+                status,
+                window_id,
+                resets_at_ms,
+                utilization,
+            } => {
+                if let Ok(mut seen) = self.seen.lock() {
+                    if seen.len() < 256 {
+                        seen.push(ObservedRateLimit {
+                            status: status.clone(),
+                            window_id: window_id.clone(),
+                            resets_at_ms: *resets_at_ms,
+                            utilization: *utilization,
+                        });
+                    }
                 }
             }
+            TurnEvent::ToolCallStarted { .. } | TurnEvent::ToolCallCompleted { .. } => {
+                self.tool_activity.store(true, Ordering::Relaxed);
+            }
+            _ => {}
         }
         self.inner.on_event(event);
     }
@@ -1353,12 +1366,15 @@ impl TurnEventSink for RateLimitTap {
 impl TurnExecutionContext {
     pub fn new(sink: Arc<dyn TurnEventSink>) -> Self {
         let rate_limits = Arc::new(Mutex::new(Vec::new()));
+        let tool_activity = Arc::new(AtomicBool::new(false));
         let sink: Arc<dyn TurnEventSink> = Arc::new(RateLimitTap {
             inner: sink,
             seen: rate_limits.clone(),
+            tool_activity: tool_activity.clone(),
         });
         TurnExecutionContext {
             rate_limits,
+            tool_activity,
             sink,
             approvals: None,
             cancel: TurnControl::new(),
@@ -1439,6 +1455,22 @@ impl TurnExecutionContext {
             .lock()
             .map(|mut v| std::mem::take(&mut *v))
             .unwrap_or_default()
+    }
+
+    /// Resets per-attempt tool activity tracking before a dispatch attempt starts.
+    pub fn reset_tool_activity(&self) {
+        self.tool_activity.store(false, Ordering::Relaxed);
+    }
+
+    /// Returns whether any tool call event has streamed during the current attempt without
+    /// clearing the flag.
+    pub fn saw_tool_activity(&self) -> bool {
+        self.tool_activity.load(Ordering::Relaxed)
+    }
+
+    /// Returns and resets whether any tool call event streamed during the last attempt.
+    pub fn take_tool_activity(&self) -> bool {
+        self.tool_activity.swap(false, Ordering::Relaxed)
     }
 
     /// Next pending steer message, if any (non-blocking).
@@ -1689,6 +1721,7 @@ mod streaming_tests {
                 usage_reported: None,
                 usage_from_session_log: false,
                 single_request: false,
+                tool_activity: false,
             })
         }
     }

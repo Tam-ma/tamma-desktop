@@ -239,6 +239,8 @@ pub type ProjectRepos = Arc<dyn Fn(&str) -> Result<Vec<PathBuf>> + Send + Sync>;
 pub type ProjectConfig = Arc<dyn Fn(&std::path::Path) -> Result<Value> + Send + Sync>;
 
 pub type Kicker = Arc<dyn Fn(String) + Send + Sync>;
+/// Asks the host to wake a workflow or devrun after `delay_ms` milliseconds.
+pub type DelayedKicker = Arc<dyn Fn(String, u64) + Send + Sync>;
 /// Asks the host to wake a receiving project's Tamma for a peer message in the background.
 pub type PeerWaker = Arc<dyn Fn(String, String) + Send + Sync>;
 
@@ -307,6 +309,7 @@ pub struct Workflows {
     /// Resolves a stage's SaaS role+action prompt (installed by the host).
     pub(crate) role_prompts: Mutex<Option<crate::role_prompts::RolePromptSource>>,
     kicker: Mutex<Option<Kicker>>,
+    delayed_kicker: Mutex<Option<DelayedKicker>>,
     peer_waker: Mutex<Option<PeerWaker>>,
     pub(crate) cloud: std::sync::OnceLock<Arc<dyn CloudPlanner>>,
     /// Runs a woken project's Tamma (installed by the host; `None` = wakes wait for recovery).
@@ -375,6 +378,7 @@ impl Workflows {
             project_repos: Mutex::new(None),
             project_host: Mutex::new(None),
             kicker: Mutex::new(None),
+            delayed_kicker: Mutex::new(None),
             peer_waker: Mutex::new(None),
             cloud: Default::default(),
             waker: Mutex::new(None),
@@ -523,6 +527,20 @@ impl Workflows {
     /// Installs the background driver used by non-waiting starts, responses and schedules.
     pub fn set_kicker(&self, kicker: Kicker) {
         *lock(&self.kicker) = Some(kicker);
+    }
+
+    /// Installs a delayed wake scheduler used by cloud and devrun exponential backoff waits.
+    pub fn set_delayed_kicker(&self, kicker: DelayedKicker) {
+        *lock(&self.delayed_kicker) = Some(kicker);
+    }
+
+    /// Requests a delayed background wake after `delay_ms` milliseconds (no-op without a host
+    /// scheduler; periodic `backoff_tick` still sweeps due waits).
+    pub(crate) fn kick_after(&self, id: &str, delay_ms: u64) {
+        let kicker = lock(&self.delayed_kicker).clone();
+        if let Some(k) = kicker {
+            k(id.to_owned(), delay_ms);
+        }
     }
 
     /// Test harnesses only: on this engine (which has no test command card to ask the person
@@ -836,6 +854,12 @@ impl Workflows {
             0
         };
         if self.cfg.resume_on_recover {
+            if let Err(e) = self.backoff_tick() {
+                tracing::warn!(error = %e, "backoff recovery tick failed");
+            }
+            if let Err(e) = self.rearm_pending_backoffs() {
+                tracing::warn!(error = %e, "re-arming pending backoff wakes failed");
+            }
             for wf in self.running_workflows()? {
                 match self.drive(&wf) {
                     Ok(status) => {

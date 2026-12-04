@@ -38,11 +38,12 @@
   let answers = $state<Record<string, string>>({});
   let note = $state("");
   let sending = $state<string | null>(null);
-  /** The wait's time ran out (a local run): tammad answers it; the card reads where it went. */
+  /** A finite deadline passed; refresh to check server status, but never lock out late answers. */
   let expired = $state(false);
 
   $effect(() => {
-    const at = wait?.expiresAtMs ?? null;
+    const raw = wait?.expiresAtMs ?? null;
+    const at = raw !== null && raw > 0 ? raw : null;
     expired = at !== null && at <= Date.now();
     if (at === null || expired) return;
     const t = setTimeout(() => {
@@ -51,7 +52,7 @@
     }, Math.min(at - Date.now(), 2_147_000_000));
     return () => clearTimeout(t);
   });
-  const locked = $derived(sending !== null || expired);
+  const locked = $derived(sending !== null);
 
   // A new wait (or another run) starts with empty answers.
   let lastWait = "";

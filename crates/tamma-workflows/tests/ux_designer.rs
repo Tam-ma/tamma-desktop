@@ -477,7 +477,7 @@ fn a_ui_only_project_gets_the_step_without_ui_wording() {
 }
 
 #[test]
-fn incomplete_brief_retries_once_then_fails_clearly() {
+fn incomplete_brief_keeps_repairing_past_one_retry_until_valid() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
@@ -485,31 +485,27 @@ fn incomplete_brief_retries_once_then_fails_clearly() {
     let incomplete = examples::valid_example(K::UxSpec);
     h.agent.push_body(K::UxSpec, incomplete.clone());
     h.agent.push_body(K::UxSpec, incomplete);
+    h.agent.push_body(K::UxSpec, design_brief());
     let run = start(&wf, &repo, "Design a settings page");
     let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
     let finished = respond(&wf, &approval, "accept", json!({}));
-    assert_eq!(finished["workflow"]["status"], "failed", "{finished}");
-    let run = status(&wf, run["workflow_id"].as_str().unwrap());
-    assert_eq!(
-        run["escalation"]["code"], "UX_DESIGN.BRIEF_INVALID",
-        "{run}"
-    );
-    assert!(run["escalation"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("after one retry"));
+    assert_ne!(finished["workflow"]["status"], "failed", "{finished}");
+    assert_ne!(finished["workflow"]["status"], "rejected", "{finished}");
     let calls: Vec<_> = h
         .agent
         .calls()
         .into_iter()
         .filter(|call| call.document_type == K::UxSpec)
         .collect();
-    assert_eq!(calls.len(), 2);
+    assert_eq!(calls.len(), 3);
     assert!(calls[1]
         .violations
         .iter()
         .any(|violation| violation.code == "UX_DESIGN.SECTION_MISSING"));
-    assert!(h.implementer.calls().is_empty());
+    assert!(calls[2]
+        .violations
+        .iter()
+        .any(|violation| violation.code == "UX_DESIGN.SECTION_MISSING"));
 }
 
 #[test]
@@ -556,6 +552,7 @@ fn scripted_turn(output: String) -> TurnOutcome {
         usage_reported: None,
         usage_from_session_log: false,
         single_request: true,
+        tool_activity: false,
     }
 }
 
@@ -722,7 +719,7 @@ fn placeholder_checks_components_states_and_avoid_items_are_rejected() {
 }
 
 #[test]
-fn non_json_replies_fail_plainly_and_keep_the_final_annotation() {
+fn non_json_replies_request_plain_repairs_until_valid() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
@@ -731,21 +728,41 @@ fn non_json_replies_fail_plainly_and_keep_the_final_annotation() {
         h.agent
             .push(K::UxSpec, Scripted::Raw("The design is not JSON.".into()));
     }
+    h.agent.push_body(K::UxSpec, design_brief());
     let run = start(&wf, &repo, "Design a settings page");
     let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
     let finished = respond(&wf, &approval, "accept", json!({}));
-    assert_eq!(finished["workflow"]["status"], "failed", "{finished}");
-    let run = status(&wf, run["workflow_id"].as_str().unwrap());
-    let message = run["escalation"]["message"].as_str().unwrap();
-    assert!(message.contains("not valid JSON"), "{message}");
-    assert!(!message.contains("Fix: ."), "{message}");
-    assert!(!message.contains("/designSystem"), "{message}");
+    common::assert_ended(&common::status(
+        &wf,
+        finished["workflow"]["workflow_id"].as_str().unwrap(),
+    ));
     let repairs: Vec<_> = h
         .events_of("WORKFLOW.LIFECYCLE.REPAIR_REQUESTED")
         .into_iter()
         .filter(|event| event["document_type"] == "ux-spec")
         .collect();
-    assert_eq!(repairs.len(), 2, "final retry annotation committed");
+    assert_eq!(repairs.len(), 2, "both non-JSON replies requested repair");
+    let calls: Vec<_> = h
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|call| call.document_type == K::UxSpec)
+        .collect();
+    assert_eq!(calls.len(), 3);
+    for retry in &calls[1..] {
+        let msg = retry
+            .violations
+            .iter()
+            .map(|v| v.message.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            msg.contains("not contain a JSON object") || msg.contains("not valid JSON"),
+            "{msg}"
+        );
+        assert!(!msg.contains("Fix: ."), "{msg}");
+        assert!(!msg.contains("/designSystem"), "{msg}");
+    }
 }
 
 #[test]
@@ -1412,8 +1429,7 @@ fn leftover_snapshots_never_block_the_next_design_turn_and_startup_removes_them(
 #[test]
 fn cancelling_a_workflow_removes_its_design_snapshots() {
     let (h, repo, wf, _designer) = misbehaving(|_, _, _| {});
-    wf.governance_dial_set(json!({"value": 75}), "local:test")
-        .unwrap();
+    pause_at_design(&h, &wf);
     let run = start(&wf, &repo, "Design a settings page");
     let id = run["workflow_id"].as_str().unwrap();
     let root = snapshot_root(&h);

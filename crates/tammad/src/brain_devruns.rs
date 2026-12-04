@@ -125,6 +125,10 @@ fn advance(r: NextStepResponse) -> DevAdvance {
 /// the run halts and the person sees why.
 fn refused(token: &str, e: BrainClientError) -> Result<DevAdvance> {
     let (code, message) = match e.code() {
+        Some(ErrorCode::UnknownInstance) => (
+            "unknown_instance",
+            "The remote run expired past retention; restarting from local state.",
+        ),
         Some(ErrorCode::StaleStep | ErrorCode::ReplayDetected) => (
             "step_lost",
             "Tamma AI moved past this step and its answer was lost. Start the run again.",
@@ -151,7 +155,9 @@ fn refused(token: &str, e: BrainClientError) -> Result<DevAdvance> {
 /// there, as before, and the cancel counts as done (no retry, nothing shown to the person).
 fn cancel_refused(token: &str, e: BrainClientError) -> Result<DevAdvance> {
     let message = match e.code() {
-        Some(ErrorCode::InstanceFinished) => "The run had already finished on Tamma AI.",
+        Some(ErrorCode::InstanceFinished | ErrorCode::UnknownInstance) => {
+            "The run had already finished on Tamma AI."
+        }
         Some(ErrorCode::NotARoot) => {
             tracing::info!("Tamma AI cannot cancel a child run yet; it expires there");
             "Tamma AI ends this run when it expires."

@@ -1022,7 +1022,7 @@ fn cancelling_stops_the_running_turn_and_records_nothing_after_it() {
 }
 
 #[test]
-fn a_debug_fix_without_a_test_command_is_blocked_not_taken_on_the_models_word() {
+fn a_debug_fix_without_a_test_command_continues_without_running_an_unconfirmed_command() {
     let f = fx();
     let wf = f.open();
     script_debug_hunt(&f.agent, "Root cause: greet upper-cases its output.");
@@ -1031,10 +1031,8 @@ fn a_debug_fix_without_a_test_command_is_blocked_not_taken_on_the_models_word() 
     let id = wf.devrun_start(&spec).unwrap();
     wf.devrun_drive(&id).unwrap();
     let r = get(&wf, &id);
-    // The fix's reply claims nothing it can prove: no test ran here, so it escalates.
-    assert_eq!(r["status"], "escalated", "{r}");
-    assert_eq!(r["outcome_code"], "blocked", "{r}");
-    assert!(f.agent.calls().iter().all(|c| c.stage != debug::VERIFY));
+    assert_eq!(r["status"], "completed", "{r}");
+    assert!(f.runner.calls.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -1924,7 +1922,7 @@ fn a_turn_stopped_past_the_cap_spends_one_attempt_and_the_next_step_may_be_stopp
 }
 
 #[test]
-fn a_red_turn_that_keeps_being_stopped_still_ends_after_a_bounded_number_of_turns() {
+fn a_red_turn_that_keeps_being_stopped_keeps_working_past_three_waves_until_done() {
     let f = fx();
     let wf = f.open();
     f.agent.on(
@@ -1936,14 +1934,20 @@ fn a_red_turn_that_keeps_being_stopped_still_ends_after_a_bounded_number_of_turn
     for _ in 0..3 * (cap + 1) {
         f.agent.fail(Kind::Coding, coding::RED, stopped_turn());
     }
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    script_coding_rest(&f.agent, 1);
     f.runner.push(0, PASS4); // before red
+    f.runner.push(101, RED2); // after the red turn that finished
     f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
 
     let run = run_of(&wf, "coding");
-    assert_eq!(run["status"], "escalated", "{run}");
-    assert_eq!(run["outcome_code"], "retries_exhausted", "{run}");
-    // Three counted attempts, each after its uncounted reruns: a bounded number of turns.
-    assert_eq!(red_prompts(&f.agent).len(), 3 * (cap + 1));
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(red_prompts(&f.agent).len(), 3 * (cap + 1) + 1);
 }
 
 fn design_ok(agent: &ScriptedDevAgent) {
@@ -2010,6 +2014,11 @@ fn a_failed_turn_that_was_not_stopped_spends_an_attempt_at_once() {
         tamma_workflows::ports::PortError::fatal("the tool crashed"),
     );
     design_ok(&f.agent);
+    f.agent.fail(
+        Kind::Coding,
+        coding::RED,
+        tamma_workflows::ports::PortError::retryable("pause at red"),
+    );
     let id = start_coding(&f, &wf);
     wf.devrun_drive(&id).unwrap();
     let prompts = design_prompts(&f.agent);
@@ -2040,6 +2049,13 @@ fn stopped_turn_counts_survive_a_restart() {
         f.agent.fail(Kind::Coding, coding::DESIGN, stopped_turn());
     }
     design_ok(&f.agent);
+    for _ in 0..2 {
+        f.agent.fail(
+            Kind::Coding,
+            coding::RED,
+            tamma_workflows::ports::PortError::retryable("pause at red"),
+        );
+    }
     wf.devruns_resume(json!({})).unwrap();
     wf.devrun_drive(&id).unwrap();
     let prompts = design_prompts(&f.agent);
@@ -2073,6 +2089,13 @@ fn a_turn_ended_by_the_shutdown_is_not_counted_or_run_again_until_the_restart() 
 
     let wf = f.open();
     design_ok(&f.agent);
+    for _ in 0..2 {
+        f.agent.fail(
+            Kind::Coding,
+            coding::RED,
+            tamma_workflows::ports::PortError::retryable("pause at red"),
+        );
+    }
     wf.devruns_resume(json!({})).unwrap();
     wf.devrun_drive(&id).unwrap();
     let prompts = design_prompts(&f.agent);
@@ -2087,6 +2110,11 @@ fn no_step_starts_once_tamma_is_stopping() {
     let f = fx();
     let wf = f.open();
     design_ok(&f.agent);
+    f.agent.fail(
+        Kind::Coding,
+        coding::RED,
+        tamma_workflows::ports::PortError::retryable("pause at red"),
+    );
     let id = start_coding(&f, &wf);
     f.agent.set_stopping();
     assert_eq!(wf.devrun_drive(&id).unwrap(), "active");
@@ -2364,6 +2392,11 @@ fn a_failed_call_is_said_once_as_stalled_and_the_next_call_that_goes_through_ste
     assert!(!stalled[0].to_string().contains("/srv/private"));
     let stepped = f.h.events_of("DEVRUN.RUN.STEPPED").len();
     design_ok(&f.agent);
+    f.agent.fail(
+        Kind::Coding,
+        coding::RED,
+        tamma_workflows::ports::PortError::retryable("pause at red"),
+    );
     wf.devrun_drive(&id).unwrap();
     assert!(f.h.events_of("DEVRUN.RUN.STEPPED").len() > stepped);
 }

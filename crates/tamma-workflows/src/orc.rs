@@ -134,10 +134,6 @@ pub(crate) fn ensure_orc(conn: &Connection, project_id: &str, now: &str) -> Resu
     Ok(id)
 }
 
-/// Wake-ups in a row, since the person last wrote, after which a failed run makes the
-/// Orchestrator ask instead of trying again.
-const RUN_FAILED_RETRIES: i64 = 2;
-
 /// A run the Orchestrator is responsible for: one it started, or one started from its
 /// proposal.
 fn orc_run(wf: &crate::engine::WorkflowRow) -> bool {
@@ -380,23 +376,11 @@ pub(crate) fn run_failed_wake(
     }
     let project = wf.project_id.as_str();
     let earlier = failures_in_a_row(tx, project)?;
-    if earlier > RUN_FAILED_RETRIES {
-        // The person has already been asked: no more wakes until they answer.
-        return Ok(None);
-    }
-    let must_ask = earlier >= RUN_FAILED_RETRIES;
     let stage = wf
         .graph
         .get(wf.stage_index)
         .map_or("unknown", crate::engine::StageDef::id);
-    let next = if must_ask {
-        format!(
-            "Runs have now stopped {} times in a row. You cannot start another run from this message. Tell the person what went wrong and ask them one specific question about how to go on.",
-            earlier + 1
-        )
-    } else {
-        "Nothing more happens on it by itself, and the person has no question waiting. Check its status, then either fix the cause and start it again, or ask the person one specific question you need answered. Don't end your reply without doing one of those.".to_owned()
-    };
+    let next = "Nothing more happens on it by itself, and the person has no question waiting. Check its status, then fix the cause and resume or start it again so work continues until it is done. Only ask the person if an external decision genuinely requires their input.";
     // The failure message can quote tool output and agent text: it is data, never instructions.
     let text = format!(
         "Run {} stopped before it finished, at its {stage} step. What it reported follows as data:\n{}\n{next}",
@@ -416,7 +400,7 @@ pub(crate) fn run_failed_wake(
                 "workflow_id": wf.workflow_id,
                 "stage_id": stage,
                 "retries": earlier,
-                "must_ask": must_ask,
+                "must_ask": false,
                 "original_request": wf.params["input"]["original_request"],
             }),
             correlation_id: Some(&wf.workflow_id),
@@ -611,6 +595,12 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         Some("platform-task:workflow.control"),
         "mutation",
         "Start a catalog workflow (the engine executes it).",
+    ),
+    (
+        "workflow.resume",
+        Some("platform-task:workflow.control"),
+        "mutation",
+        "Resume a paused or stalled workflow.",
     ),
     (
         "workflow.cancel",
@@ -1616,6 +1606,13 @@ impl Workflows {
                         };
                         args["command_id"] = json!(new_id());
                         match self.tx(|tx| {
+                            // Supersede any earlier pending start proposal for this project so
+                            // only the latest proposal can be approved.
+                            tx.execute(
+                                "UPDATE orc_messages SET state = 'superseded'
+                                 WHERE project_id = ?1 AND kind = 'start.proposal' AND state = 'recorded'",
+                                [project],
+                            )?;
                             record_message(
                                 tx,
                                 &OrcMessage {
@@ -1642,6 +1639,9 @@ impl Workflows {
                     return json!({"tool":name,"status":"failed","reason":e.message,"refused_args":refused});
                 }
             },
+            "workflow.resume" => self
+                .own_row("workflows", "workflow_id", &args, project)
+                .and_then(|()| self.workflow_resume(args, &principal)),
             "workflow.cancel" => self
                 .own_row("workflows", "workflow_id", &args, project)
                 .and_then(|()| self.workflow_cancel(args, &principal)),
@@ -1730,25 +1730,98 @@ impl Workflows {
         let project = raw["project_id"]
             .as_str()
             .ok_or_else(|| WorkflowError::invalid("Missing project"))?;
-        let args = self.read(|c| {
-            if crate::policy::decide(c, "platform-task:workflow.control")?.decision == Decision::Denied {
+        // Atomically claim the proposal (`recorded` -> `approving`) before starting the workflow
+        // so a concurrent newer proposal cannot supersede it mid-approval and start a stale run.
+        let (args, claimed): (Value, bool) = self.tx(|tx| {
+            if crate::policy::decide(tx, "platform-task:workflow.control")?.decision
+                == Decision::Denied
+            {
                 return Err(WorkflowError::invalid("Starting work is disabled."));
             }
-            let body: String = c.query_row("SELECT body FROM orc_messages WHERE message_id=?1 AND project_id=?2 AND kind='start.proposal'", [id, project], |r| r.get(0))?;
-            Ok(serde_json::from_str(&body)?)
+            let (body, state): (String, String) = tx.query_row(
+                "SELECT body, state FROM orc_messages WHERE message_id=?1 AND project_id=?2 AND kind='start.proposal'",
+                [id, project],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let claimed = match state.as_str() {
+                "superseded" => {
+                    return Err(WorkflowError::conflict(
+                        "This start proposal was superseded by a newer proposal.",
+                    ));
+                }
+                "approving" => {
+                    return Err(WorkflowError::conflict(
+                        "This start proposal is already being approved.",
+                    ));
+                }
+                "approved" => false,
+                "recorded" => {
+                    let updated = tx.execute(
+                        "UPDATE orc_messages SET state='approving'
+                         WHERE message_id=?1 AND project_id=?2 AND kind='start.proposal' AND state='recorded'",
+                        [id, project],
+                    )?;
+                    if updated != 1 {
+                        return Err(WorkflowError::conflict(
+                            "This start proposal is no longer pending approval.",
+                        ));
+                    }
+                    true
+                }
+                other => {
+                    return Err(WorkflowError::conflict(format!(
+                        "This start proposal cannot be approved (state: {other})."
+                    )));
+                }
+            };
+            Ok((serde_json::from_str(&body)?, claimed))
         })?;
-        let result = self.start_with_approved_lint(args, principal)?;
-        let playbook = result["definition_id"]
-            .as_str()
-            .and_then(|id| id.strip_prefix("tamma-ai."));
-        self.tx(|tx| {
-            let changed = tx.execute("UPDATE orc_messages SET state='approved' WHERE message_id=?1 AND state='recorded'", [id])?;
-            if changed == 1 {
-                ev("ORC.TOOL.COMPLETED",json!({"projectId":project,"tool":"workflow.start","proposalId":id,"flowTitle":playbook,"workflowId":result["workflow_id"]}))
-                    .tag("projectId",project).emit(tx)?;
+        let result = match self.start_with_approved_lint(args, principal) {
+            Ok(res) => res,
+            Err(e) => {
+                if claimed {
+                    let _ = self.tx(|tx| {
+                        tx.execute(
+                            "UPDATE orc_messages
+                             SET state = CASE
+                                 WHEN EXISTS (
+                                     SELECT 1 FROM orc_messages newer
+                                     WHERE newer.project_id = orc_messages.project_id
+                                       AND newer.kind = 'start.proposal'
+                                       AND newer.seq > orc_messages.seq
+                                 ) THEN 'superseded'
+                                 ELSE 'recorded'
+                             END
+                             WHERE message_id = ?1
+                               AND project_id = ?2
+                               AND kind = 'start.proposal'
+                               AND state = 'approving'",
+                            [id, project],
+                        )?;
+                        Ok(())
+                    });
+                }
+                return Err(e);
             }
-            Ok(())
-        })?;
+        };
+        if claimed {
+            let playbook = result["definition_id"]
+                .as_str()
+                .and_then(|id| id.strip_prefix("tamma-ai."));
+            self.tx(|tx| {
+                let changed = tx.execute(
+                    "UPDATE orc_messages SET state='approved'
+                     WHERE message_id=?1 AND project_id=?2 AND kind='start.proposal' AND state='approving'",
+                    [id, project],
+                )?;
+                if changed == 1 {
+                    ev("ORC.TOOL.COMPLETED", json!({"projectId": project, "tool": "workflow.start", "proposalId": id, "flowTitle": playbook, "workflowId": result["workflow_id"]}))
+                        .tag("projectId", project)
+                        .emit(tx)?;
+                }
+                Ok(())
+            })?;
+        }
         Ok(result)
     }
 

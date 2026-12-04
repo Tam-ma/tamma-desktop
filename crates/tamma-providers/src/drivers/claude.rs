@@ -781,6 +781,7 @@ fn merge_outcome(prev: TurnOutcome, next: TurnOutcome) -> TurnOutcome {
         },
         usage_from_session_log: false,
         single_request: false,
+        tool_activity: prev.tool_activity || next.tool_activity,
     }
 }
 
@@ -806,7 +807,11 @@ pub(crate) fn drive_session_restricted(
     limits: SessionLimits,
     allowed_tools: Option<&[String]>,
 ) -> Result<TurnOutcome, ProviderError> {
-    let result = drive_inner(&mut peer, wire, opening, exec, limits, allowed_tools);
+    let mut result = drive_inner(&mut peer, wire, opening, exec, limits, allowed_tools);
+    let saw_tools = exec.saw_tool_activity();
+    if let Ok(o) = &mut result {
+        o.tool_activity |= saw_tools;
+    }
     match &result {
         Ok(o) => exec.sink.on_event(TurnEvent::TurnCompleted(o.clone())),
         Err(e) => exec.sink.on_event(TurnEvent::TurnFailed(e.clone())),
@@ -1513,7 +1518,14 @@ impl ProviderDriver for ClaudeDriver {
         req: &TurnRequest,
     ) -> Result<TurnOutcome, ProviderError> {
         let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
-        self.run_turn_streaming(ctx, req, &exec)
+        let mut result = self.run_turn_streaming(ctx, req, &exec);
+        let saw_tools = exec.saw_tool_activity();
+        match &mut result {
+            Ok(o) => o.tool_activity |= saw_tools,
+            Err(e) if saw_tools => e.outcome_uncertain = true,
+            Err(_) => {}
+        }
+        result
     }
 
     fn run_turn_streaming(

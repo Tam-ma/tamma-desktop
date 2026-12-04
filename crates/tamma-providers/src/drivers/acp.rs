@@ -1208,6 +1208,7 @@ impl AcpDriver {
                 usage_reported: Some(st.reported()),
                 usage_from_session_log: false,
                 single_request: false,
+                tool_activity: false,
             };
             if !st.reported().any() {
                 self.fill_from_session_log(
@@ -1547,7 +1548,14 @@ impl ProviderDriver for AcpDriver {
         req: &TurnRequest,
     ) -> Result<TurnOutcome, ProviderError> {
         let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
-        self.run_turn_streaming(ctx, req, &exec)
+        let mut result = self.run_turn_streaming(ctx, req, &exec);
+        let saw_tools = exec.saw_tool_activity();
+        match &mut result {
+            Ok(o) => o.tool_activity |= saw_tools,
+            Err(e) if saw_tools => e.outcome_uncertain = true,
+            Err(_) => {}
+        }
+        result
     }
 
     fn run_turn_streaming(

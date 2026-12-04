@@ -28,7 +28,9 @@
   let error = $state<string | null>(null);
   let note = $state("");
 
-  const remaining = $derived(wait.expiresAtMs === null ? null : wait.expiresAtMs - now);
+  const remaining = $derived(
+    wait.expiresAtMs === null || wait.expiresAtMs <= 0 ? null : wait.expiresAtMs - now,
+  );
   const expired = $derived(remaining !== null && remaining <= 0);
   const title = $derived(
     wait.kind === "action_approval" && wait.actionKey

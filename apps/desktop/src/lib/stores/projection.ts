@@ -963,6 +963,14 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!projectId) return;
       const proposalId = str(p, "proposalId");
       const pending = ev.type === "ORC.TOOL.APPROVAL_REQUIRED";
+      if (pending && proposalId && state.threads[projectId]) {
+        for (const existing of state.threads[projectId]) {
+          if (existing.kind === "activity" && existing.proposalId && existing.proposalId !== proposalId) {
+            existing.proposalId = null;
+            existing.label = "Superseded by a newer proposal";
+          }
+        }
+      }
       // Events carry ids and closed codes only (never paths, commands, or free text);
       // OrcRow fetches proposal details through the local-only `orc_start_proposal` IPC.
       const flowLabel = plainFlowKind(str(p, "flowKind")) ?? plainFlowTitle(str(p, "flowTitle"));

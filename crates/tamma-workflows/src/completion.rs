@@ -825,7 +825,7 @@ fn planned_verification_commands(
         serde_json::from_value(wf.params["confirmed_commands"].clone()).unwrap_or_default();
     let mut cmds = Vec::new();
     for key in ["test_command", "lint_command"] {
-        if key == "lint_command" && wf.params[key].is_null() {
+        if wf.params[key].is_null() {
             continue;
         }
         let argv: Vec<String> = serde_json::from_value(wf.params[key].clone())

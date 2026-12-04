@@ -384,6 +384,7 @@ pub fn claude_result_after(v: &Value, rejected: bool) -> Result<TurnOutcome, Pro
         usage_reported: Some(claude_usage_reported(&usage)),
         usage_from_session_log: false,
         single_request: false,
+        tool_activity: false,
     })
 }
 
@@ -463,6 +464,7 @@ pub fn parse_codex_events(stdout: &str) -> Result<TurnOutcome, ProviderError> {
         usage_reported: Some(reported),
         usage_from_session_log: false,
         single_request: false,
+        tool_activity: false,
     })
 }
 

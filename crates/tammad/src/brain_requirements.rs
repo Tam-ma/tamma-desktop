@@ -208,7 +208,9 @@ pub(crate) fn wait(a: &AwaitHumanDirective) -> ReqWait {
             .map(|o| WaitChoice::new(&o.id, &o.label))
             .collect(),
         questions: questions(&a.questions),
-        expires_at_ms: i64::try_from(a.expires_at_ms).ok(),
+        expires_at_ms: (a.expires_at_ms > 0)
+            .then(|| i64::try_from(a.expires_at_ms).ok())
+            .flatten(),
     }
 }
 
@@ -225,7 +227,10 @@ fn active_wait(a: &ActiveWait) -> ReqWait {
             .map(|o| WaitChoice::new(&o.id, &o.label))
             .collect(),
         questions: questions(&a.questions),
-        expires_at_ms: a.expires_at_ms.and_then(|v| i64::try_from(v).ok()),
+        expires_at_ms: a
+            .expires_at_ms
+            .filter(|v| *v > 0)
+            .and_then(|v| i64::try_from(v).ok()),
     }
 }
 
@@ -326,15 +331,35 @@ impl RequirementsBackend for BrainRequirements {
             stage_id: stage_id.to_owned(),
             receipt: wire_receipt(receipt),
         };
-        self.block(self.service.requirements_next_step(&req))
-            .map(advance)
-            .map_err(remote_error)
+        match self.block(self.service.requirements_next_step(&req)) {
+            Ok(r) => Ok(advance(r)),
+            Err(e) if e.code() == Some(ErrorCode::UnknownInstance) => Ok(Advance {
+                token: token.to_owned(),
+                decision: ReqDecision::Halt {
+                    code: "unknown_instance".into(),
+                    message: "The remote requirements run expired; continuing from local state."
+                        .into(),
+                },
+                remote_run_id: None,
+            }),
+            Err(e) => Err(remote_error(e)),
+        }
     }
 
     fn respond(&self, token: &str, wait_id: &str, choice: &str, _: i64) -> Result<Advance> {
-        self.block(self.service.requirements_respond(token, wait_id, choice))
-            .map(advance)
-            .map_err(remote_error)
+        match self.block(self.service.requirements_respond(token, wait_id, choice)) {
+            Ok(r) => Ok(advance(r)),
+            Err(e) if e.code() == Some(ErrorCode::UnknownInstance) => Ok(Advance {
+                token: token.to_owned(),
+                decision: ReqDecision::Halt {
+                    code: "unknown_instance".into(),
+                    message: "The remote requirements run expired; continuing from local state."
+                        .into(),
+                },
+                remote_run_id: None,
+            }),
+            Err(e) => Err(remote_error(e)),
+        }
     }
 
     fn cancel(&self, token: &str) -> Result<Advance> {
@@ -343,12 +368,16 @@ impl RequirementsBackend for BrainRequirements {
                 r.decision = cancel_answer(r.decision)?;
                 Ok(advance(r))
             }
-            // Already finished on the server, or a child run its root ends: nothing left to
-            // end from here.
+            // Already finished or retention-pruned on the server, or a child run its root ends:
+            // nothing left to end from here.
             Err(e)
                 if matches!(
                     e.code(),
-                    Some(ErrorCode::InstanceFinished | ErrorCode::NotARoot)
+                    Some(
+                        ErrorCode::InstanceFinished
+                            | ErrorCode::NotARoot
+                            | ErrorCode::UnknownInstance
+                    )
                 ) =>
             {
                 Ok(Advance {

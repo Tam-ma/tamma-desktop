@@ -661,7 +661,8 @@ impl Workflows {
     }
 
     fn requirements_pass(&self, run_id: &str) -> Result<String> {
-        for _ in 0..(policy::MAX_STEPS * 3) {
+        let mut consecutive_stage_failures = 0u32;
+        loop {
             let row = self.read(|c| store::load(c, run_id))?;
             if row.status != status::ACTIVE {
                 return Ok(row.status);
@@ -675,6 +676,7 @@ impl Workflows {
             };
             let now_ms = self.now_ms();
             let token = row.bookmark_token.clone().unwrap_or_default();
+            let mut stage_failed = false;
             let call = match row.phase.as_str() {
                 phase::START => {
                     let ctx = self.read(|c| wire_context(c, &row))?;
@@ -683,11 +685,30 @@ impl Workflows {
                 phase::STEP => {
                     let receipt: ReqReceipt = match &row.pending_receipt {
                         Some(sent) => serde_json::from_str(sent)?,
-                        None => match self.requirements_run_stage(&row)? {
-                            Some(r) => r,
-                            None => continue,
+                        None => match self.requirements_run_stage(&row) {
+                            Ok(Some(r)) => r,
+                            Ok(None) => continue,
+                            Err(e) if e.stable_code() == Some(crate::ports::DAEMON_STOPPING) => {
+                                return Ok(row.status);
+                            }
+                            Err(e) if e.stable_code() == Some(crate::ports::WAITING_FOR_LIMITS) => {
+                                self.requirements_error(&row, &e)?;
+                                if let Some(work_id) = &row.work_workflow_id {
+                                    if let Ok(wf) =
+                                        self.read(|c| crate::engine::load_workflow(c, work_id))
+                                    {
+                                        let _ = self.wait_for_limits(&wf, &e);
+                                    }
+                                }
+                                return Ok(row.status);
+                            }
+                            Err(e) => return Err(e),
                         },
                     };
+                    stage_failed = matches!(
+                        receipt.status,
+                        super::ReceiptStatus::Failed | super::ReceiptStatus::NeedsRevision
+                    );
                     backend.next_step(&token, row.step_seq, &row.stage, &receipt, now_ms)
                 }
                 phase::RESPOND => {
@@ -698,41 +719,39 @@ impl Workflows {
                     backend.respond(&token, wait_id.unwrap_or_default(), choice, at)
                 }
                 phase::HUMAN => {
-                    let expired = row
-                        .wait
-                        .as_ref()
-                        .and_then(|w| w.expires_at_ms)
-                        .is_some_and(|at| at <= now_ms);
-                    if row.engine == "local" && expired {
-                        self.tx(|tx| {
-                            let mut r = store::load(tx, run_id)?;
-                            if r.phase == phase::HUMAN {
-                                r.phase = phase::RESPOND.into();
-                                r.pending_choice = Some("expired".into());
-                                r.choice_at_ms = Some(now_ms);
-                                r.choice_command_id = None;
-                                r.updated_at_ms = now_ms;
-                                store::save(tx, &r)?;
-                            }
-                            Ok(())
-                        })?;
-                        continue;
-                    }
                     return Ok(row.status);
                 }
                 _ => return Ok(row.status),
             };
             match call {
-                Ok(advance) => self.requirements_apply(run_id, advance)?,
+                Ok(advance) => {
+                    self.requirements_apply(run_id, advance)?;
+                    if stage_failed {
+                        consecutive_stage_failures = consecutive_stage_failures.saturating_add(1);
+                        if consecutive_stage_failures >= 3 {
+                            self.requirements_error(
+                                &row,
+                                &WorkflowError::internal(
+                                    "Requirements stage failed repeatedly; pausing before retrying.",
+                                ),
+                            )?;
+                            return Ok(status::ACTIVE.into());
+                        }
+                        if consecutive_stage_failures >= 2 {
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                100 * u64::from(consecutive_stage_failures),
+                            ));
+                        }
+                    } else {
+                        consecutive_stage_failures = 0;
+                    }
+                }
                 Err(e) => {
                     self.requirements_error(&row, &e)?;
                     return Ok(row.status);
                 }
             }
         }
-        Err(WorkflowError::internal(format!(
-            "requirements run {run_id} did not converge"
-        )))
     }
 
     fn requirements_error(&self, row: &RequirementsRunRow, e: &WorkflowError) -> Result<()> {
@@ -854,6 +873,22 @@ impl Workflows {
                     prompt: stages::prompt(&row.stage, role_prompt.as_deref(), &inp),
                 };
                 let reply = self.cfg.ports.requirements.turn(&turn);
+                if let Err(err) = &reply {
+                    if matches!(
+                        err.reason.as_deref(),
+                        Some(crate::ports::WAITING_FOR_LIMITS | crate::ports::DAEMON_STOPPING)
+                    ) {
+                        let code = err
+                            .reason
+                            .as_deref()
+                            .unwrap_or(crate::ports::WAITING_FOR_LIMITS);
+                        return Err(WorkflowError::coded(
+                            tamma_core::ErrorCode::Conflict,
+                            code,
+                            err.message.clone(),
+                        ));
+                    }
+                }
                 stages::read_reply(&row.stage, &inp, reply)
             }
         };
@@ -1090,31 +1125,58 @@ impl Workflows {
                     }
                 }
                 ReqDecision::Escalate { reason_code, .. } => {
-                    row.status = status::ESCALATED.into();
-                    row.phase = phase::DONE.into();
-                    row.waiting_for = "none".into();
-                    row.wait = None;
-                    row.outcome_code = Some(reason_code.clone());
-                    if let Some(work) = row.work_workflow_id.clone() {
-                        after = WorkAfter::Cancel(work, "The request needs a person to settle its requirements.");
+                    // Never cancel parent work on requirements escalation. If a remote engine
+                    // returned Escalate, continue locally so the person is asked concretely or
+                    // given a requirements draft to approve/revise.
+                    if row.engine != "local" {
+                        row.engine = "local".into();
+                        row.remote_run_id = None;
+                        row.phase = phase::START.into();
+                        row.bookmark_token = None;
+                        row.waiting_for = "none".into();
+                        row.wait = None;
+                        row.pending_receipt = None;
+                        row.pending_choice = None;
+                        row.outcome_code = None;
+                    } else {
+                        row.status = status::ESCALATED.into();
+                        row.phase = phase::DONE.into();
+                        row.waiting_for = "none".into();
+                        row.wait = None;
+                        row.outcome_code = Some(reason_code.clone());
+                        event(tx, "REQUIREMENTS.RUN.ESCALATED", &row, json!({"code": reason_code}))?;
                     }
-                    event(tx, "REQUIREMENTS.RUN.ESCALATED", &row, json!({"code": reason_code}))?;
-                    thread_note(tx, &row, "Tamma could not settle the requirements and handed the request to a person. Nothing was started.", &now)?;
                 }
                 ReqDecision::Halt { code, .. } => {
                     let cancelled = code == "cancelled";
-                    row.status = if cancelled { status::CANCELLED } else { status::HALTED }.into();
-                    row.phase = phase::DONE.into();
-                    row.waiting_for = "none".into();
-                    row.wait = None;
-                    row.outcome_code = Some(code.clone());
-                    if let Some(work) = row.work_workflow_id.clone() {
-                        after = WorkAfter::Cancel(work, "The requirements run ended before the work was planned.");
-                    }
-                    let ty = if cancelled { "REQUIREMENTS.RUN.CANCELLED" } else { "REQUIREMENTS.RUN.HALTED" };
-                    event(tx, ty, &row, json!({"code": code}))?;
-                    if !cancelled {
-                        thread_note(tx, &row, "The requirements run stopped before the work was planned. Nothing was started.", &now)?;
+                    if cancelled {
+                        row.status = status::CANCELLED.into();
+                        row.phase = phase::DONE.into();
+                        row.waiting_for = "none".into();
+                        row.wait = None;
+                        row.outcome_code = Some(code.clone());
+                        if let Some(work) = row.work_workflow_id.clone() {
+                            after = WorkAfter::Cancel(work, "The requirements run was cancelled.");
+                        }
+                        event(tx, "REQUIREMENTS.RUN.CANCELLED", &row, json!({"code": code}))?;
+                    } else if row.engine != "local" {
+                        // A remote step/wait halt never cancels parent work: continue locally.
+                        row.engine = "local".into();
+                        row.remote_run_id = None;
+                        row.phase = phase::START.into();
+                        row.bookmark_token = None;
+                        row.waiting_for = "none".into();
+                        row.wait = None;
+                        row.pending_receipt = None;
+                        row.pending_choice = None;
+                        row.outcome_code = None;
+                    } else {
+                        row.status = status::HALTED.into();
+                        row.phase = phase::DONE.into();
+                        row.waiting_for = "none".into();
+                        row.wait = None;
+                        row.outcome_code = Some(code.clone());
+                        event(tx, "REQUIREMENTS.RUN.HALTED", &row, json!({"code": code}))?;
                     }
                 }
             }
@@ -1333,11 +1395,6 @@ impl Workflows {
                     "Tamma is no longer waiting for this answer.",
                 ));
             }
-            if row.engine == "local" && wait.expires_at_ms.is_some_and(|at| at <= now_ms) {
-                return Err(WorkflowError::conflict(
-                    "The time to answer these questions has passed.",
-                ));
-            }
             if !wait.options.iter().any(|o| o.id == choice) {
                 return Err(WorkflowError::invalid("That is not one of the choices."));
             }
@@ -1357,7 +1414,9 @@ impl Workflows {
             }
             let mut data = store::data(tx, run_id)?;
             let count = answers.len() + usize::from(note.is_some());
-            if choice == policy::CHOICE_ANSWER {
+            if choice == policy::CHOICE_ANSWER
+                || (choice == "retry" && (!answers.is_empty() || note.is_some()))
+            {
                 data.answers.push(AnswerRound {
                     round: row.round,
                     answers,
@@ -1610,44 +1669,35 @@ impl Workflows {
         })
     }
 
-    /// The server no longer has a run this computer waits on (it ended or expired there).
-    /// Only a run still waiting at the same wait, with no answer on its way, ends: an answer
-    /// given meanwhile is replayed instead (its reply says how the run ended). `true`: ended.
+    /// The server no longer has a run this computer waits on (e.g. pruned past cell retention).
+    /// Instead of halting the requirements run and cancelling the parent workflow, transition it
+    /// cleanly onto local recovery (preserving all local request/answer state) so work continues.
     fn requirements_end_missing(&self, run_id: &str, wait_id: Option<&str>) -> Result<bool> {
         let now_ms = self.now_ms();
-        let after = self.tx(|tx| {
+        self.tx(|tx| {
             let mut row = store::load(tx, run_id)?;
             let same_wait = row.wait.as_ref().map(|w| w.wait_id.as_str()) == wait_id;
             if row.status != status::ACTIVE
                 || row.phase != phase::HUMAN
                 || !same_wait
                 || row.pending_choice.is_some()
+                || row.engine == "local"
             {
-                return Ok(None);
+                return Ok(false);
             }
-            row.status = status::HALTED.into();
-            row.phase = phase::DONE.into();
+            row.engine = "local".into();
+            row.remote_run_id = None;
+            row.phase = phase::START.into();
+            row.bookmark_token = None;
             row.waiting_for = "none".into();
             row.wait = None;
-            row.outcome_code = Some("ended_on_server".into());
+            row.pending_receipt = None;
+            row.pending_choice = None;
+            row.outcome_code = None;
             row.updated_at_ms = now_ms;
             store::save(tx, &row)?;
-            event(
-                tx,
-                "REQUIREMENTS.RUN.HALTED",
-                &row,
-                json!({"code": "ended_on_server"}),
-            )?;
-            Ok(Some(match row.work_workflow_id.clone() {
-                Some(w) => WorkAfter::Cancel(w, "The requirements run ended on Tamma AI."),
-                None => WorkAfter::Nothing,
-            }))
-        })?;
-        let ended = after.is_some();
-        if let Some(after) = after {
-            self.requirements_after(after);
-        }
-        Ok(ended)
+            Ok(false)
+        })
     }
 
     /// Settles a requirements run and its work run that a crash left half-ended: a run that
@@ -1660,7 +1710,7 @@ impl Workflows {
                  WHERE (?1 IS NULL OR r.project_id = ?1)
                    AND ((r.status = 'active'
                          AND w.status IN ('cancelled', 'completed', 'dry_run_completed'))
-                     OR (r.status IN ('cancelled', 'halted', 'escalated')
+                     OR (r.status = 'cancelled'
                          AND w.status IN ('waiting', 'running', 'escalated')
                          AND json_extract(w.params, '$.requirements.state') = 'gathering'))",
             )?;

@@ -98,7 +98,10 @@ function normalizeWait(v: unknown): RequirementsWait | null {
       (x) => x.id,
     ).slice(0, 8),
     questions: normalizeQuestions(o["questions"]),
-    expiresAtMs: nOrNull(o["expires_at_ms"]),
+    expiresAtMs: (() => {
+      const rawExpires = nOrNull(o["expires_at_ms"]);
+      return rawExpires !== null && rawExpires > 0 ? rawExpires : null;
+    })(),
   };
 }
 

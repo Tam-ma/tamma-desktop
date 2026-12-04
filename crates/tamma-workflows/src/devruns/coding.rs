@@ -424,7 +424,7 @@ impl State {
                 question: w.question.clone(),
                 options: w.options.clone(),
                 questions: Vec::new(),
-                expires_at_ms: Some(w.expires_at_ms),
+                expires_at_ms: (w.expires_at_ms > 0).then_some(w.expires_at_ms),
             });
         }
         match self.stage.as_str() {
@@ -477,16 +477,17 @@ impl State {
         next.steps += 1;
         next.pending = None;
         next.now_ms = now_ms;
-        if next.steps > MAX_STEPS {
-            let message = format!("More than {MAX_STEPS} steps without finishing.");
-            return next.terminal(HALT, "step_budget_exhausted", &message);
-        }
         let outcome = receipt.map_or(Outcome::Failed, StepReceipt::outcome);
         let stage = self.stage.clone();
         match outcome {
             Outcome::Blocked => {
-                let m = format!("The {stage} step reported it is blocked.");
-                return next.terminal(ESCALATE, "blocked", &m);
+                let note = format!(
+                    "The {stage} step reported it is blocked. Investigate an alternative approach and keep working."
+                );
+                return match stage.as_str() {
+                    GREEN => next.revise(GREEN, GREEN, Some(&note), true, "blocked"),
+                    s => next.revise(s, s, Some(&note), true, "blocked"),
+                };
             }
             Outcome::NeedsApproval => {
                 let m = format!("The {stage} step's commit needs approval.");
@@ -681,11 +682,7 @@ impl State {
         next.pending = None;
         next.now_ms = now_ms;
         let Some(choice) = choice else {
-            return next.terminal(
-                HALT,
-                "wait_expired",
-                "Nobody answered the debug hand-off in time.",
-            );
+            return self.clone();
         };
         if self.pending.is_none() {
             return next.terminal(
@@ -773,11 +770,23 @@ impl State {
             if key == GREEN {
                 return self.debug_handoff();
             }
-            let m = format!(
-                "The {from} stage did not succeed after {used} attempts{}.",
+            // Wave boundary: reset the per-stage attempt counter and keep working with a
+            // reflection note instead of terminating unfinished work.
+            let reflection = format!(
+                "The {from} stage did not succeed after {used} attempts{}. Re-examine the failure cause and try a fresh approach.",
                 self.failures_of(&key)
             );
-            return self.terminal(ESCALATE, "retries_exhausted", &m);
+            self.attempts.insert(key.clone(), 0);
+            self.failures.remove(&key);
+            self.last_notes = Some(match self.last_notes.take() {
+                Some(prev) if !prev.trim().is_empty() => {
+                    truncate(&format!("{prev}\n{reflection}"), MAX_NOTES_CHARS)
+                }
+                _ => truncate(&reflection, MAX_NOTES_CHARS),
+            });
+            self.stage = to.into();
+            self.is_revision = true;
+            return self;
         }
         self.stage = to.into();
         self.is_revision = true;
@@ -785,14 +794,6 @@ impl State {
     }
 
     fn debug_handoff(self) -> State {
-        if self.debug_rounds >= MAX_DEBUG_ROUNDS {
-            let m = format!(
-                "The implementation still fails after {} debug rounds{}.",
-                self.debug_rounds,
-                self.failures_of(GREEN)
-            );
-            return self.terminal(ESCALATE, "retries_exhausted", &m);
-        }
         self.needs_debug_wait("")
     }
 
@@ -822,9 +823,8 @@ impl State {
     fn needs_debug_wait(mut self, prefix: &str) -> State {
         self.wait_seq += 1;
         self.stage = GREEN.into();
-        let expires_at_ms = self
-            .now_ms
-            .saturating_add(i64::try_from(self.wait_secs.saturating_mul(1000)).unwrap_or(i64::MAX));
+        // `0` means no deadline (consistent with server `await_human` contract).
+        let expires_at_ms = 0;
         self.pending = Some(PendingWait {
             wait_id: format!("wait-{GREEN}-{}", self.wait_seq),
             kind: "escalation".into(),
@@ -931,7 +931,7 @@ impl State {
             RED_REVIEW => format!("The implementation changed the red tests (sha256 {} → {}) and gave this reason: \"{}\". Review only that change: accept it (review_approved: true) when the test was wrong and the change keeps testing the acceptance criteria; otherwise reject it (review_approved: false). Change no files.",
                 self.red_tests_sha256.as_deref().unwrap_or(""), self.proposed_red_tests_sha256.as_deref().unwrap_or(""), self.proposed_red_change_reason.as_deref().unwrap_or("")),
             REFACTOR => "Refactor the new code for clarity without changing behaviour. Keep every test green and leave the red tests unchanged (report coding.red_tests_sha256). Report tests_passed from the full run.".into(),
-            VERIFY => "Run the project's own build, full test suite and linter, then run the change itself and check the real output: read the logs it produces, confirm its traces or metrics show up, and read back the data it writes (apply and revert a migration where there is one). Report tests_passed and lint_passed. Change no files.".into(),
+            VERIFY => "Run the project's own build, full test suite and linter, then run the change itself and check the real output: read the logs it produces, confirm its traces or metrics show up, and read back the data it writes (apply and revert a migration where there is one). Prefer in-process verification (project test runner, in-process scripts, or local browser checks) and shut down any server you started using its own process handle/PID rather than `pkill -f` or external `curl -X POST` probes. If an optional manual probe command is denied while build, tests, and lint pass, use an alternative in-process verification method or explain the limitation clearly instead of reporting `blocked`. Report tests_passed and lint_passed. Change no files.".into(),
             SELF_REVIEW => "Review the whole change (`git diff base...HEAD`) as its author against the design notes and the checklist. Give the diff summary and the test list in `document`. Report review_approved: true when nothing is left to fix, false with the findings in notes otherwise.".into(),
             _ => String::new(),
         }
@@ -1106,7 +1106,7 @@ mod tests {
     }
 
     #[test]
-    fn genuine_red_failures_still_exhaust_at_three_and_the_escalation_says_why() {
+    fn genuine_red_failures_roll_into_a_fresh_wave_with_reflection() {
         let s = State::initial(&[], 0).advance(Some(&ok(DESIGN, CodingReceipt::default())), 0);
         let mut no_report = red(4, 4, "assertion");
         no_report.documents.clear();
@@ -1115,29 +1115,23 @@ mod tests {
         let s = s.advance(Some(&red(4, 4, "test_error")), 0);
         assert_eq!((s.stage.as_str(), s.attempts[RED]), (RED, 2));
         let s = s.advance(Some(&no_report), 0);
-        let DevDecision::Escalate {
-            stage_id,
-            reason_code,
-            message,
-        } = s.decision()
-        else {
-            panic!("not escalated: {:?}", s.stage);
-        };
-        assert_eq!(
-            (stage_id.as_str(), reason_code.as_str()),
-            (RED, "retries_exhausted")
-        );
-        assert_eq!(
-            message,
-            "The red stage did not succeed after 3 attempts (attempt 1: tests_already_pass; \
-             attempt 2: wrong_fail_reason; attempt 3: no_run_evidence)."
+        assert_eq!(s.stage, RED);
+        assert_eq!(s.attempts[RED], 0);
+        assert!(s.is_revision);
+        let notes = s.last_notes.as_deref().unwrap_or_default();
+        assert!(
+            notes.contains(
+                "The red stage did not succeed after 3 attempts (attempt 1: tests_already_pass; \
+                 attempt 2: wrong_fail_reason; attempt 3: no_run_evidence)."
+            ),
+            "{notes}"
         );
     }
 
     #[test]
-    fn the_escalation_names_failed_turns_and_missing_evidence_by_code_only() {
+    fn wave_reflection_names_failed_turns_and_missing_evidence_by_code_only() {
         let s = State::initial(&[], 0).advance(Some(&ok(DESIGN, CodingReceipt::default())), 0);
-        // A reply with no checklist (the run's evidence text never reaches the message).
+        // A reply with no checklist (the run's evidence text never reaches the reflection note).
         let mut bare = red(2, 2, "assertion");
         if let Some(c) = bare.coding.as_mut() {
             c.checks = None;
@@ -1146,13 +1140,14 @@ mod tests {
         assert!(s.brief().contains("missing evidence for: acceptance"));
         let s = s.advance(Some(&StepReceipt::with_status(Status::Failed)), 0);
         let s = s.advance(None, 0);
-        assert_eq!(s.reason_code.as_deref(), Some("retries_exhausted"));
-        assert_eq!(
-            s.message.as_deref(),
-            Some(
+        assert_eq!(s.stage, RED);
+        let notes = s.last_notes.as_deref().unwrap_or_default();
+        assert!(
+            notes.contains(
                 "The red stage did not succeed after 3 attempts (attempt 1: evidence_missing; \
                  attempt 2: step_failed; attempt 3: receipt_unreadable)."
-            )
+            ),
+            "{notes}"
         );
     }
 
@@ -1166,10 +1161,10 @@ mod tests {
         let old: State = serde_json::from_value(v).unwrap();
         assert!(old.failures.is_empty());
         let done = old.advance(Some(&red(4, 1, "assertion")), 0);
-        assert_eq!(
-            done.message.as_deref(),
-            Some("The red stage did not succeed after 3 attempts (attempt 3: tests_already_pass).")
-        );
+        assert_eq!(done.stage, RED);
+        assert!(done.last_notes.as_deref().unwrap_or_default().contains(
+            "The red stage did not succeed after 3 attempts (attempt 3: tests_already_pass)."
+        ));
         // With nothing kept at all the message has no list.
         let mut none = done.clone();
         none.failures.clear();

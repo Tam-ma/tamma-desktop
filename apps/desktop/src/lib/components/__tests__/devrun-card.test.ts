@@ -137,7 +137,7 @@ describe("DevRunCard", () => {
     expect(screen.getByTestId("devrun-status")).toHaveTextContent(en["devruns.status.coding.escalated"]);
   });
 
-  it("locks an expired wait and reads where the run went", async () => {
+  it("refreshes when a finite wait deadline passes while keeping the wait answerable", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     const at = Date.now() + 60_000;
     const run = debugRun("dbg-a", "w-1", {});
@@ -149,10 +149,22 @@ describe("DevRunCard", () => {
     expect(screen.queryByTestId("devrun-expired")).toBeNull();
     const lists = sent.filter((o) => o.op === "devruns_list").length;
     await vi.advanceTimersByTimeAsync(61_000);
-    expect(screen.getByTestId("devrun-expired")).toHaveTextContent(en["devruns.expired"]);
-    expect(screen.getByTestId("devrun-answer")).toBeDisabled();
-    expect(screen.getAllByTestId("devrun-choice").every((b) => (b as HTMLButtonElement).disabled)).toBe(true);
     expect(sent.filter((o) => o.op === "devruns_list").length).toBeGreaterThan(lists);
+    // Backend accepts late answers, so pending controls stay enabled.
+    expect(screen.getByTestId("devrun-answer")).toBeEnabled();
+    expect(screen.getAllByTestId("devrun-choice").every((b) => !(b as HTMLButtonElement).disabled)).toBe(true);
     vi.useRealTimers();
+  });
+
+  it("treats expires_at_ms === 0 as no deadline on DevRunCard", () => {
+    const run = debugRun("dbg-zero", "w-zero", {});
+    (run.wait as Record<string, unknown>)["expires_at_ms"] = 0;
+    serve(() => ({ ...run, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    const normalized = normalizeRun(run)!;
+    expect(normalized.wait?.expiresAtMs).toBeNull();
+    render(DevRunCard, { props: { run: normalized } });
+    expect(screen.queryByTestId("devrun-expired")).toBeNull();
+    expect(screen.getByTestId("devrun-answer")).toBeEnabled();
+    expect(screen.getAllByTestId("devrun-choice").every((b) => !(b as HTMLButtonElement).disabled)).toBe(true);
   });
 });

@@ -185,26 +185,19 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
             "local:test",
         )
         .unwrap();
-    assert_eq!(
-        s["status"], "rejected",
-        "a unanimous review reject rejects the document"
-    );
+    // A reviewer reject revises the plan instead of terminating; person rejection rejects it.
+    let t = pending_task(&wf, s["workflow_id"].as_str().unwrap());
+    let r = respond(&wf, &t, "reject", json!({"reason": "person rejected"}));
+    assert_eq!(r["workflow"]["status"], "rejected");
     for _ in 0..3 {
         h.agent.push_body(K::TriageDecision, json!({}));
     }
-    let s = wf
+    let _s = wf
         .workflow_start(
             json!({"definition_id": "adl.triage", "project_id": "proj"}),
             "local:test",
         )
         .unwrap();
-    let t = pending_task(&wf, s["workflow_id"].as_str().unwrap());
-    respond(
-        &wf,
-        &t,
-        "request_revision",
-        json!({"feedback": "Follow the contract."}),
-    );
     h.agent.push_body(
         K::AmbiguityAssessment,
         json!({"score": 0.9, "threshold": 0.5, "ambiguities": [], "recommendation": "escalate"}),

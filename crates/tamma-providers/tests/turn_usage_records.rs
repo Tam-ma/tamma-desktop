@@ -29,6 +29,7 @@ fn outcome(model: Option<&str>, usage: TokenUsage, reported: Option<UsageReporte
         usage_reported: reported,
         usage_from_session_log: false,
         single_request: false,
+        tool_activity: false,
     }
 }
 

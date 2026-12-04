@@ -1154,6 +1154,8 @@ pub enum ErrorCode {
     Unauthorized,
     Forbidden,
     NotFound,
+    /// Retention-pruned or missing workflow instance on the Brain cell (HTTP 404).
+    UnknownInstance,
     InvalidRunToken,
     RunTokenExpired,
     ReplayDetected,
@@ -1187,6 +1189,7 @@ impl ErrorCode {
             ErrorCode::Unauthorized => "unauthorized",
             ErrorCode::Forbidden => "forbidden",
             ErrorCode::NotFound => "not_found",
+            ErrorCode::UnknownInstance => "unknown_instance",
             ErrorCode::InvalidRunToken => "invalid_run_token",
             ErrorCode::RunTokenExpired => "run_token_expired",
             ErrorCode::ReplayDetected => "replay_detected",
@@ -1464,5 +1467,20 @@ mod tests {
         };
         let shown = format!("{d:?}");
         assert!(!shown.contains("MARKER"), "{shown}");
+    }
+
+    #[test]
+    fn unknown_instance_parses_and_marks_run_missing() {
+        let code: ErrorCode = serde_json::from_value(json!("unknown_instance")).unwrap();
+        assert_eq!(code, ErrorCode::UnknownInstance);
+        assert_eq!(code.stable(), "BRAIN.UNKNOWN_INSTANCE");
+        let err = crate::error::BrainClientError::Api {
+            status: 404,
+            code: Some(code),
+            message: "pruned past retention".into(),
+            retry_after_ms: None,
+        };
+        assert!(err.is_run_missing());
+        assert_eq!(err.code(), Some(ErrorCode::UnknownInstance));
     }
 }

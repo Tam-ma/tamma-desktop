@@ -602,11 +602,13 @@ async fn plan_review_prefers_another_account_and_never_blocks_with_one() {
             );
         }
         if !with_codex {
-            factory
-                .account("a")
-                .fail_next_turn(ProviderError::unsupported(
-                    "Review fixture stopped after dispatch",
-                ));
+            for _ in 0..2 {
+                factory
+                    .account("a")
+                    .fail_next_turn(ProviderError::unsupported(
+                        "Review fixture stopped after dispatch",
+                    ));
+            }
         }
         client
             .call("governance.dial.set", json!({"value":100}))

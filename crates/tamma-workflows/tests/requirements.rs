@@ -1711,14 +1711,15 @@ fn a_follow_up_run_in_the_thread_inherits_the_earlier_run() {
         json!({"score": 0.7, "confidence": 0.8, "rationale": "Conflicts with the rate lock.", "escalate": true,
             "ambiguities": [{"id": "A2", "description": "Is a correction audited?", "severity": "high"}]}),
     );
-    let (_, first) = start(&wf, "Let admins correct exchange rates");
+    let (first_work, first) = start(&wf, "Let admins correct exchange rates");
     answer_all(&wf, &first, "EUR only");
     assert_eq!(
         get(&wf, &first)["status"],
-        "escalated",
-        "{}",
+        "active",
+        "Verdict::Escalate keeps the requirements run active instead of cancelling: {}",
         get(&wf, &first)
     );
+    assert_ne!(common::status(&wf, &first_work)["status"], "cancelled");
 
     // Run 2: one line.
     let (_, second) = start(&wf, "Just go ahead with it.");
@@ -1811,14 +1812,15 @@ fn a_nudge_after_an_escalated_ticket_keeps_its_bugs_and_rules() {
         json!({"score": 0.7, "confidence": 0.8, "rationale": "Rounding is still open.", "escalate": true,
             "ambiguities": [{"id": "A1", "description": "How are converted cents rounded?", "severity": "high"}]}),
     );
-    let (_, first) = start(&wf, TICKET);
+    let (first_work, first) = start(&wf, TICKET);
     answer_all(&wf, &first, "Follow the ticket.");
     assert_eq!(
         get(&wf, &first)["status"],
-        "escalated",
-        "{}",
+        "active",
+        "Verdict::Escalate keeps the requirements run active instead of cancelling: {}",
         get(&wf, &first)
     );
+    assert_ne!(common::status(&wf, &first_work)["status"], "cancelled");
 
     // Run 2: the one-line nudge. Its first draft drops the bugs and defers the open point.
     model.push(
@@ -1953,7 +1955,7 @@ fn escalate_one(wf: &Workflows, model: &Model, principal: &str, origin: &str) ->
         principal,
     )
     .unwrap();
-    assert_eq!(get(wf, &run)["status"], "escalated", "{}", get(wf, &run));
+    assert_eq!(get(wf, &run)["status"], "active", "{}", get(wf, &run));
     run
 }
 

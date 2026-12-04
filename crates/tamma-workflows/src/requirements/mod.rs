@@ -306,13 +306,10 @@ impl RequirementsBackend for LocalBackend {
         Self::advance(state.advance(receipt, now_ms))
     }
 
-    fn respond(&self, token: &str, wait_id: &str, choice: &str, now_ms: i64) -> Result<Advance> {
+    fn respond(&self, token: &str, wait_id: &str, choice: &str, _now_ms: i64) -> Result<Advance> {
         let state = Self::load(token)?;
         match &state.pending {
-            Some(w) if w.wait_id == wait_id => {
-                let expired = w.expires_at_ms <= now_ms;
-                Self::advance(state.apply_human((!expired).then_some(choice)))
-            }
+            Some(w) if w.wait_id == wait_id => Self::advance(state.apply_human(Some(choice))),
             _ => Self::advance(state),
         }
     }

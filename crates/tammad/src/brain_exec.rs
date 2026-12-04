@@ -1522,6 +1522,16 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
             // again on the wire).
             tamma_brain_client::scrub::split_request(request)
         };
+        let continuations = workflow
+            .outputs
+            .get(playbook)
+            .and_then(|v| v["continuations"].as_u64())
+            .unwrap_or(0);
+        let client_request_id = if continuations == 0 {
+            workflow.workflow_id.clone()
+        } else {
+            format!("{}:c{continuations}", workflow.workflow_id)
+        };
         let params = tamma_brain_client::RunStartParams {
             workflow_id: handoff
                 .as_ref()
@@ -1532,7 +1542,7 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
                 labels: None,
                 language: None,
             },
-            client_request_id: Some(workflow.workflow_id.clone()),
+            client_request_id: Some(client_request_id),
             wait: false,
         };
         let root = workflow.params["repo_path"].as_str().map(PathBuf::from);
@@ -1587,8 +1597,14 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
             })
             .map_err(workflow_error)?;
         let status = run["status"].as_str().unwrap_or("failed");
-        if !matches!(status, "running" | "awaiting_children" | "completed") {
+        if !matches!(
+            status,
+            "running" | "awaiting_children" | "awaiting_human" | "completed"
+        ) {
             if let Some(code) = run["last_error_code"].as_str() {
+                if code == "BRAIN.UNKNOWN_INSTANCE" {
+                    return Ok("expired".to_owned());
+                }
                 return Err(workflow_error_code(code));
             }
         }
