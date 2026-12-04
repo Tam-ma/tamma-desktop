@@ -913,21 +913,31 @@ fn refused_start_keys(normalized: &Value) -> Vec<String> {
             // an object).
             ("input", Some(input), Some(fields)) => refused_input_keys(fields, input)
                 .into_iter()
-                .map(|k| format!("input.{k}"))
+                .map(|k| format!("input.{}", shown_key(k)))
                 .collect::<Vec<_>>(),
-            _ => vec![k.clone()],
+            _ => vec![shown_key(k)],
         })
         .take(16)
-        // Redact first: a cut could leave a token too short for the patterns to recognise.
-        .map(|k| {
-            tamma_core::redact::redact_known_tokens(&k)
-                .chars()
-                .take(64)
-                .collect::<String>()
-        })
         .collect();
     refused.sort_unstable();
+    refused.dedup();
     refused
+}
+
+/// A refused key as events and the model see it: a plain name (`[A-Za-z0-9_.-]`, at most 64
+/// characters, no known token in it) as it is; anything else (a path, text, a token) only as
+/// [`tamma_core::redact::REDACTED`].
+fn shown_key(key: &str) -> String {
+    let plain = (1..=64).contains(&key.len())
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        && tamma_core::redact::redact_known_tokens(key) == key;
+    if plain {
+        key.to_owned()
+    } else {
+        tamma_core::redact::REDACTED.to_owned()
+    }
 }
 
 /// Builds the `workflow.start` params for an orc tool call, rejecting any field outside
@@ -1421,14 +1431,17 @@ impl Workflows {
             return Ok(false);
         };
         let config = resolve(Path::new(path))?;
-        Ok(config["confirmed_commands"]
-            .as_array()
-            .is_some_and(|confirmed| {
-                checks
-                    .into_iter()
-                    .flatten()
-                    .all(|argv| confirmed.contains(argv))
-            }))
+        // A test command counts only as the person's own answer to the test command card,
+        // while what it runs is what it ran when confirmed (never another command's slot).
+        let test_ok = checks[0].is_none_or(|argv| {
+            crate::test_command::confirmed_in(&config).is_some_and(|c| json!(c) == *argv)
+        });
+        let lint_ok = checks[1].is_none_or(|argv| {
+            config["confirmed_commands"]
+                .as_array()
+                .is_some_and(|confirmed| confirmed.contains(argv))
+        });
+        Ok(test_ok && lint_ok)
     }
 
     /// `project.jev_reasoning`: the per-project switch for the `jev.decide` tool (off by default).
@@ -2542,6 +2555,32 @@ mod refused_key_tests {
         assert!(
             !shown.contains(&token[..6]),
             "no token prefix survives: {shown}"
+        );
+    }
+
+    #[test]
+    fn only_plain_key_names_are_shown() {
+        let token = format!("{}{}{}", "gh", "p_", "A".repeat(36));
+        let refused = refused_start_keys(&json!({
+            "definition_id": "adl.triage",
+            "zeta-1.x": 1,
+            "/home/someone/repo": 1,
+            &token: 1,
+            "input": {"/etc/passwd": 1, "build_command": 1, "x y": 1},
+        }));
+        assert_eq!(
+            refused,
+            [
+                "input.[REDACTED]",
+                "input.build_command",
+                "[REDACTED]",
+                "zeta-1.x"
+            ]
+            .map(str::to_owned)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
         );
     }
 }

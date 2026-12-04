@@ -368,7 +368,7 @@ export function limitsWaitText(w: { accounts: string[]; resumesAt: number | null
   return i18n.t("limits.runWaitingUnknown", { account });
 }
 
-/** A coding (or debug) run's step in words; a step the catalog does not know says "coding". */
+/** A coding (or debug) run's step in words; `null` for a step the catalog does not know. */
 export function codingStepLabel(kind: string, step: string | null): string | null {
   const key = `devruns.stage.${kind === "debug" ? "debug" : "coding"}.${step ?? ""}`;
   return key in en ? i18n.t(key as MessageKey) : null;
@@ -376,26 +376,92 @@ export function codingStepLabel(kind: string, step: string | null): string | nul
 
 /** The run chip of a run that waits only on its own coding run: "coding · writing failing tests". */
 export function codingWaitText(wait: { kind: string; step: string | null }): string {
+  const debug = wait.kind === "debug";
   const step = codingStepLabel(wait.kind, wait.step);
-  return step ? i18n.t("devruns.workCoding", { step }) : i18n.t("devruns.workCodingPlain");
+  if (step) return i18n.t(debug ? "devruns.work.debug" : "devruns.work.coding", { step });
+  return i18n.t(debug ? "devruns.work.debugPlain" : "devruns.work.codingPlain");
+}
+
+/** The pending tool approvals a run's turns (its stages', its coding and debug runs') wait on you for. */
+export function runApprovalCount(
+  run: Pick<WorkflowRunState, "workflowId" | "projectId">,
+  approvals: readonly { projectId: string; subThreadId: string | null }[],
+): number {
+  return approvals.filter((a) => a.projectId === run.projectId && (a.subThreadId ?? "").startsWith(`${run.workflowId}:`)).length;
 }
 
 /**
- * The `workflow.status` lines about the run's coding run: busy coding (not waiting for you), or
- * waiting for you on a question or tool approvals. Nothing when it has no active coding run.
+ * A run's state chip: a pending tool approval or an escalation waits on you, whatever else it
+ * does; a run waiting only on its own coding run is coding; otherwise its status.
+ */
+export function runChipText(run: WorkflowRunState, approvals: number): string {
+  if (run.status === "escalated") return i18n.t("decision.needsYou");
+  if (approvals > 0 && (run.status === "running" || run.status === "waiting")) {
+    return approvals === 1 ? i18n.t("devruns.work.approvalOne") : i18n.t("devruns.work.approvals", { count: approvals });
+  }
+  if (run.status === "waiting" && run.codingWait) return codingWaitText(run.codingWait);
+  return run.status;
+}
+
+/**
+ * The `workflow.status` lines about the run's coding run: busy (not waiting for you), stalled,
+ * or waiting for you on a question or tool approvals. Nothing when it has no active coding run.
  */
 export function codingStatusLines(status: { waiting_on?: unknown; coding?: unknown }): string[] {
   const c = status.coding && typeof status.coding === "object" ? (status.coding as Payload) : null;
   if (!c) return [];
+  const debug = c["kind"] === "debug";
   const lines: string[] = [];
   const approvals = typeof c["pending_approvals"] === "number" ? c["pending_approvals"] : 0;
-  if (c["waiting_for_person"] === true) lines.push(i18n.t("devruns.workView.question"));
-  if (approvals > 0) lines.push(i18n.t("devruns.workView.approvals", { count: approvals }));
+  if (c["waiting_for_person"] === true) lines.push(i18n.t(debug ? "devruns.workView.question.debug" : "devruns.workView.question.coding"));
+  if (approvals === 1) lines.push(i18n.t("devruns.workView.approvalOne"));
+  else if (approvals > 1) lines.push(i18n.t("devruns.workView.approvals", { count: approvals }));
+  if (!lines.length && c["stalled"] === true) lines.push(i18n.t("devruns.workView.stalled"));
   if (!lines.length && status.waiting_on === "coding") {
-    const step = codingStepLabel(str(c, "kind") ?? "coding", str(c, "step"));
-    lines.push(i18n.t("devruns.workView.coding", { step: step ?? i18n.t("devruns.workCodingPlain") }));
+    const step = codingStepLabel(str(c, "kind") ?? "coding", str(c, "step")) ?? i18n.t(debug ? "devruns.work.debugPlain" : "devruns.work.codingPlain");
+    lines.push(i18n.t(debug ? "devruns.workView.debug" : "devruns.workView.coding", { step }));
   }
   return lines;
+}
+
+/**
+ * The work run a coding (or debug) run works for follows it: its step while it works, waiting on
+ * you while it asks you something, and nothing of it once the coding run ends.
+ */
+function followCodingRun(state: DaemonState, type: string, p: Payload): void {
+  const workId = str(p, "workId");
+  const run = workId ? state.workflowRuns[workId] : undefined;
+  if (!run || run.status !== "waiting") return;
+  const current = { kind: str(p, "kind") ?? "coding", step: str(p, "stage") };
+  const root = !str(p, "parentRunId");
+  switch (type) {
+    case "DEVRUN.RUN.WAITING":
+      // A coding run waiting on its own debug hand-off still works; anything else asks you.
+      if (str(p, "reasonCode") === "needs_debug") {
+        if (run.codingWait) run.codingWait = current;
+      } else if (run.codingWait) {
+        run.codingAsks = current;
+        delete run.codingWait;
+      }
+      break;
+    case "DEVRUN.RUN.COMPLETED":
+    case "DEVRUN.RUN.ESCALATED":
+    case "DEVRUN.RUN.HALTED":
+    case "DEVRUN.RUN.CANCELLED":
+      // A debug hand-off's end hands back to its coding run (whose answer follows).
+      if (root) {
+        delete run.codingWait;
+        delete run.codingAsks;
+      }
+      break;
+    default:
+      // Started, stepped, answered, or a hand-off started: working on its own again.
+      if (run.codingWait || run.codingAsks) {
+        run.codingWait = current;
+        delete run.codingAsks;
+      }
+  }
+  syncProjectWorkflowStatus(state, run.projectId);
 }
 
 function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void {
@@ -913,6 +979,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       // Debug and coding runs: events carry ids, stages and counts only; the run is read from tammad.
       const projectId = str(p, "projectId") ?? tag(ev, "projectId");
       if (projectId) effects.push({ type: "devruns.refresh", projectId });
+      followCodingRun(state, ev.type, p);
       return;
     }
     case "ORC.MESSAGE.SUBMITTED":
@@ -1534,6 +1601,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       }
       // Waiting on its own coding run is not waiting on you (older events carry no `waiting_on`).
       const coding = p["coding"] && typeof p["coding"] === "object" ? (p["coding"] as Payload) : null;
+      delete run.codingAsks;
       if (!isEscalated && p["waiting_on"] === "coding") {
         run.codingWait = { kind: (coding && str(coding, "kind")) ?? "coding", step: coding ? str(coding, "step") : null };
       } else {
@@ -1567,6 +1635,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       delete run.reason;
       delete run.waitingForLimits;
       delete run.codingWait;
+      delete run.codingAsks;
       const stageId = str(p, "stage_id") ?? run.currentStageId;
       if (stageId) {
         run.currentStageId = stageId;
@@ -1598,6 +1667,10 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
     case "WORKFLOW.STAGE.COMPLETED": {
       const run = ensureWorkflowRun(state, ev, p, "running");
       if (!run) return;
+      // A stage that completes leaves whatever it waited on: the run goes on.
+      if (run.status === "waiting") run.status = "running";
+      delete run.codingWait;
+      delete run.codingAsks;
       const stageId = str(p, "stage_id");
       if (stageId) {
         const meta = workflowStageMeta(stageId);

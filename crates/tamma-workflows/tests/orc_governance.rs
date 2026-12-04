@@ -560,6 +560,35 @@ fn a_proposed_test_command_in_input_is_kept_as_a_suggestion_for_the_person() {
         proposed["proposal"]["input"].get("test_command").is_none(),
         "{r}"
     );
+    // With no test command card on this host, nothing could ask the person: the approved
+    // start drops the proposed test command instead of running it (fails closed).
+    let started = wf
+        .orc_approve_start(
+            json!({"proposal_id": proposed["proposal_id"], "project_id": "proj"}),
+            "local-uid:501",
+        )
+        .unwrap();
+    let conn = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let params: String = conn
+        .query_row(
+            "SELECT params FROM workflows WHERE workflow_id = ?1",
+            [started["workflow_id"].as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let params: serde_json::Value = serde_json::from_str(&params).unwrap();
+    assert_eq!(params["test_command"], serde_json::Value::Null, "{params}");
+    assert!(
+        !params["confirmed_commands"]
+            .to_string()
+            .contains("\"test\""),
+        "{params}"
+    );
+    assert_eq!(
+        params["lint_command"],
+        json!(["cargo", "clippy"]),
+        "{params}"
+    );
 }
 
 #[test]

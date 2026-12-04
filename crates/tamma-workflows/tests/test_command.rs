@@ -562,21 +562,14 @@ fn with_nobody_to_answer_a_run_ends_not_done_without_a_card() {
     assert_eq!(not_done[0]["failed_checks"], json!(["test_command"]));
 }
 
-#[test]
-fn a_test_command_tamma_proposes_only_fills_in_the_card_for_the_person() {
-    let (h, repo) = Harness::new().with_git();
-    let project = Project::new();
-    let chat = Arc::new(ClaimsDone::default());
-    let wf = open_with_chat(&h, &project, chat.clone());
-    let folder = repo.clone();
-    wf.set_project_folder(Arc::new(move |_| Ok(Some(folder.clone()))));
-    // Tamma proposes both checks inside `input`, as a model copying an earlier proposal does.
+/// Tamma's chat turn proposes `workflow.start` with this `input`; the tool's result.
+fn propose(chat: &ClaimsDone, wf: &Workflows, input: Value) -> Value {
     chat.queued.lock().unwrap().push(ChatReply {
         text: "Starting.".into(),
         tool_calls: vec![ToolCall {
             tool: "workflow.start".into(),
             args: json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-1", "brief": "Fix pageCount.",
-                "input": {"test_command": ["node", "--test"], "lint_command": ["npm", "run", "lint"]}}),
+                "input": input}),
         }],
         provider_instance_id: Some("tamma-chat".into()),
         output_tokens: 5,
@@ -588,7 +581,115 @@ fn a_test_command_tamma_proposes_only_fills_in_the_card_for_the_person() {
             "local:test",
         )
         .unwrap();
-    let proposed = &r["tool_results"][0];
+    r["tool_results"][0].clone()
+}
+
+/// A run's confirmed commands, as its stage turns' approval policies read them.
+fn confirmed_commands(h: &Harness, id: &str) -> Vec<Value> {
+    let conn = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let params: String = conn
+        .query_row(
+            "SELECT params FROM workflows WHERE workflow_id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    serde_json::from_str::<Value>(&params).unwrap()["confirmed_commands"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+/// A project whose person confirmed `argv` (`fresh`: what it runs is what it ran then).
+fn confirmed_project(argv: &[&str], fresh: bool) -> Arc<Project> {
+    let project = Project::new();
+    {
+        let mut c = project.config.lock().unwrap();
+        c["test_command"] = json!(argv);
+        c["confirmed_commands"] = json!([argv]);
+        c["test_command_confirmed"] = json!(argv);
+        c["test_command_fingerprint"] = json!("a".repeat(64));
+        c["test_command_current_fingerprint"] = json!(if fresh { "a" } else { "b" }.repeat(64));
+    }
+    project
+}
+
+fn open_with_folder(
+    h: &Harness,
+    project: &Arc<Project>,
+    repo: &Path,
+) -> (Workflows, Arc<ClaimsDone>) {
+    let chat = Arc::new(ClaimsDone::default());
+    let wf = open_with_chat(h, project, chat.clone());
+    let folder = repo.to_path_buf();
+    wf.set_project_folder(Arc::new(move |_| Ok(Some(folder.clone()))));
+    (wf, chat)
+}
+
+#[test]
+fn a_proposed_test_command_starts_on_its_own_only_when_it_is_the_persons_current_answer() {
+    // Fresh: the person's answer, unchanged since: Tamma may start with it.
+    let (h, repo) = Harness::new().with_git();
+    let (wf, chat) = open_with_folder(&h, &confirmed_project(&["node", "--test"], true), &repo);
+    let r = propose(&chat, &wf, json!({"test_command": ["node", "--test"]}));
+    assert_eq!(r["status"], "completed", "{r}");
+
+    // What it runs changed since it was confirmed: a proposal for the person, not a start.
+    let (h, repo) = Harness::new().with_git();
+    let (wf, chat) = open_with_folder(&h, &confirmed_project(&["node", "--test"], false), &repo);
+    let r = propose(&chat, &wf, json!({"test_command": ["node", "--test"]}));
+    assert_eq!(r["status"], "approval_required", "{r}");
+
+    // Confirmed in another slot only (the lint command), never the person's test answer.
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new();
+    project.config.lock().unwrap()["confirmed_commands"] = json!([["npm", "run", "lint"]]);
+    let (wf, chat) = open_with_folder(&h, &project, &repo);
+    let r = propose(&chat, &wf, json!({"test_command": ["npm", "run", "lint"]}));
+    assert_eq!(r["status"], "approval_required", "{r}");
+}
+
+#[test]
+fn a_proposed_test_command_never_replaces_the_persons_answer_before_the_card() {
+    let (h, repo) = Harness::new().with_git();
+    let (wf, chat) = open_with_folder(&h, &confirmed_project(&["node", "--test"], true), &repo);
+    let r = propose(&chat, &wf, json!({"test_command": ["make", "test"]}));
+    assert_eq!(r["status"], "approval_required", "{r}");
+    let started = wf
+        .orc_approve_start(
+            json!({"proposal_id": r["proposal_id"], "project_id": "shop"}),
+            PERSON,
+        )
+        .unwrap();
+    let id = started["workflow_id"].as_str().unwrap().to_owned();
+    let (a, b) = (json!(["node", "--test"]), json!(["make", "test"]));
+    let commands = confirmed_commands(&h, &id);
+    assert!(
+        commands.contains(&a) && !commands.contains(&b),
+        "{commands:?}"
+    );
+    wf.drive(&id).unwrap();
+    let calls = h.agent.calls();
+    assert!(!calls.is_empty());
+    for call in calls {
+        let policy = json!(call.approval_policy.commands);
+        let policy = policy.as_array().unwrap();
+        assert!(policy.contains(&a) && !policy.contains(&b), "{policy:?}");
+    }
+}
+
+#[test]
+fn a_test_command_tamma_proposes_only_fills_in_the_card_for_the_person() {
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new();
+    let (wf, chat) = open_with_folder(&h, &project, &repo);
+    // Tamma proposes both checks inside `input`, as a model copying an earlier proposal does.
+    let r = propose(
+        &chat,
+        &wf,
+        json!({"test_command": ["node", "--test"], "lint_command": ["npm", "run", "lint"]}),
+    );
+    let proposed = &r;
     assert_eq!(proposed["status"], "approval_required", "{r}");
     let started = wf
         .orc_approve_start(
@@ -597,9 +698,24 @@ fn a_test_command_tamma_proposes_only_fills_in_the_card_for_the_person() {
         )
         .unwrap();
     let id = started["workflow_id"].as_str().unwrap().to_owned();
+    // Approving the start confirmed no test command: the run's commands and every stage turn's
+    // approval policy before the card leave it out.
+    let node = json!(["node", "--test"]);
+    assert!(!confirmed_commands(&h, &id).contains(&node));
     wf.drive(&id).unwrap();
-    // Approving the start confirmed no test command: the run waits on the card, which offers
-    // the proposed command first, for the person to confirm or change.
+    assert!(!h.agent.calls().is_empty());
+    for call in h.agent.calls() {
+        assert!(
+            !json!(call.approval_policy.commands)
+                .as_array()
+                .unwrap()
+                .contains(&node),
+            "{:?} ran with the proposed command confirmed",
+            call.document_type
+        );
+    }
+    // The run waits on the card, which offers the proposed command first, for the person to
+    // confirm or change.
     let s = status(&wf, &id);
     assert_eq!(s["status"], "waiting", "{s}");
     assert_eq!(s["waiting_on"], "person", "{s}");

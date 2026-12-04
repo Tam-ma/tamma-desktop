@@ -2256,6 +2256,49 @@ fn a_work_run_busy_coding_says_so_and_a_pending_approval_says_it_waits_on_the_pe
     let v = wait_view(&wf, &work);
     assert_eq!(v["coding"], Value::Null, "{v}");
     assert_eq!(v["waiting_on"], Value::Null, "{v}");
+    // The work run goes on from its coding run, and says so.
+    wf.drive(&work).unwrap();
+    assert!(f
+        .h
+        .events_of("WORKFLOW.RUN.RESUMED")
+        .iter()
+        .any(|e| e["resumed_by"] == "devrun"));
+    assert_past_implement(&wf, &work);
     // The events and the status carry ids, steps and counts only.
     assert_no_leaks(&f.h, &[SECRET_TASK]);
+}
+
+#[test]
+fn a_coding_run_stopped_on_a_failed_call_is_reported_stalled_not_coding() {
+    let f = fx();
+    let wf = Arc::new(f.open());
+    // Nothing drives the coding run in the background here.
+    wf.set_kicker(Arc::new(|_: String| {}));
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let run_id = run_of(&wf, "coding")["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "coding");
+    // A call failed (a backend that went away): the run stays active with its error.
+    let conn =
+        rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let secret = "backend at /srv/private failed";
+    conn.execute(
+        "UPDATE dev_runs SET last_error = ?2 WHERE run_id = ?1",
+        [&run_id, secret],
+    )
+    .unwrap();
+    let v = wait_view(&wf, &work);
+    assert_eq!(v["waiting_on"], "stalled", "{v}");
+    assert_eq!(v["coding"]["running"], false, "{v}");
+    assert_eq!(v["coding"]["stalled"], true, "{v}");
+    assert_eq!(v["coding"]["stalled_reason"], "call_failed", "{v}");
+    // The error's text stays in the store.
+    let full = wf.workflow_status(json!({"workflow_id": work})).unwrap();
+    assert!(!full.to_string().contains("/srv/private"), "{full}");
+    // Cleared by the next call that goes through: coding again.
+    conn.execute(
+        "UPDATE dev_runs SET last_error = NULL WHERE run_id = ?1",
+        [&run_id],
+    )
+    .unwrap();
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "coding");
 }

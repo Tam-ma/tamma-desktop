@@ -1876,11 +1876,19 @@ impl Workflows {
                 } else if let Some(work) = work {
                     let now = self.now();
                     let woke = self.tx(|tx| {
-                        tx.execute(
+                        let changed = tx.execute(
                             "UPDATE workflows SET status = 'running', updated_at = ?2
                              WHERE workflow_id = ?1 AND status = 'waiting'",
                             params![work, now],
                         )?;
+                        // Said, so a view that showed the work run coding follows it on.
+                        if changed == 1 {
+                            crate::engine::emit_resumed_event(
+                                tx,
+                                &load_workflow(tx, &work)?,
+                                "devrun",
+                            )?;
+                        }
                         Ok(())
                     });
                     if let Err(e) = woke {
