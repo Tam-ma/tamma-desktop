@@ -156,7 +156,11 @@ impl Risk {
     }
 }
 
+/// Fail closed: a review whose `issues` is missing or not a list is read as protected.
 pub(crate) fn risk(review: &Value) -> Risk {
+    if !review["issues"].is_array() {
+        return Risk::Protected;
+    }
     let open = open_issues(review);
     if open.iter().any(|i| protected(i)) {
         Risk::Protected
@@ -382,6 +386,14 @@ mod tests {
             "a minor security note is a follow-up"
         );
         assert_eq!(risk(&review(json!([]))), Risk::Minor);
+        // Malformed issues fail closed.
+        for issues in [Value::Null, json!("none"), json!({"a": 1})] {
+            assert_eq!(risk(&review(issues.clone())), Risk::Protected, "{issues}");
+        }
+        assert_eq!(
+            risk(&json!({"verdict": "request_changes"})),
+            Risk::Protected
+        );
         assert_eq!(
             action(Choice::Accept, Risk::Protected),
             Some(ACCEPT_PROTECTED)

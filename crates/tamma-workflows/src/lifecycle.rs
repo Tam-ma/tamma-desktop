@@ -240,9 +240,10 @@ struct RunContext {
     /// The last settle decision: round, decision, who decided and why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     settled: Option<Value>,
-    /// A settle accepted above the dial: the acceptance gate asks the person (the action).
+    /// A settle's accept: its action. The acceptance gate checks it again, with a fresh
+    /// policy read, next to the document's own acceptance action.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    settle_ask: Option<String>,
+    settle_accept: Option<String>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -618,6 +619,40 @@ fn demote_repeats(review: &mut Value, ids: &[String]) -> HashSet<String> {
 /// Each earlier review of the document's lineage, oldest first: its verdict and open
 /// blocking and major issues as `{id, severity, category}`, and how many of the previous
 /// review's open issues it no longer lists.
+/// The policy an acceptance gate routes on: the document's acceptance action, and for a
+/// settle's accept also the settle's action, each read fresh. The stricter governs: the
+/// one that is not automated (a denial first), else the higher level. Both must be
+/// automated to accept without the person. A person reviewer never self-accepts.
+fn acceptance_policy(
+    conn: &Connection,
+    bm: &crate::tasks::Bookmark,
+    key: DocumentTypeKey,
+) -> Result<(String, crate::governance::ResolvedThreshold, bool)> {
+    let doc_key = key.action_key();
+    let doc = crate::policy::decide(conn, &doc_key)?;
+    let (action_key, mut resolved) = match bm.request["settle_action"].as_str() {
+        Some(settle_key) => {
+            let settle = crate::policy::decide(conn, settle_key)?;
+            let rank = |r: &crate::governance::ResolvedThreshold| match r.decision {
+                Decision::Denied => 2,
+                Decision::Human => 1,
+                Decision::Automated => 0,
+            };
+            if (rank(&settle), settle.min_autonomy) >= (rank(&doc), doc.min_autonomy) {
+                (settle_key.to_owned(), settle)
+            } else {
+                (doc_key, doc)
+            }
+        }
+        None => (doc_key, doc),
+    };
+    let user_review = bm.request["user_review"] == true;
+    if user_review {
+        resolved.decision = Decision::Human;
+    }
+    Ok((action_key, resolved, user_review))
+}
+
 fn settle_history(conn: &Connection, workflow_id: &str, lineage_id: &str) -> Result<Vec<Value>> {
     let mut stmt = conn.prepare(
         "SELECT envelope FROM documents WHERE workflow_id = ?1 AND document_type = 'review'
@@ -2128,8 +2163,9 @@ impl Workflows {
                         DocumentState::Reviewed,
                         json!({"review_id": review_id, "settled": true}),
                     )?;
-                    // Above the dial: the acceptance gate asks the person.
-                    run.context.settle_ask = action.filter(|_| needs_person).map(str::to_owned);
+                    // The acceptance gate checks the action again: above the dial (then or
+                    // by the time it routes) it asks the person.
+                    run.context.settle_accept = action.map(str::to_owned);
                     run.phase = Phase::Accept;
                     save_run(tx, &run, None, &now)
                 }
@@ -2167,6 +2203,7 @@ impl Workflows {
                 ),
             }
         })?;
+        self.cfg.faults.hit("lifecycle.settle.after_commit")?;
         Ok(None)
     }
 
@@ -2277,8 +2314,8 @@ impl Workflows {
             if run.context.user_review {
                 request["user_review"] = json!(true);
             }
-            if let Some(action) = run.context.settle_ask.take() {
-                // A settle's accept above the dial: the person accepts.
+            if let Some(action) = run.context.settle_accept.take() {
+                // A settle's accept: routing checks this action as well as the document's.
                 request["settle_action"] = json!(action);
             }
             let (bm, fresh) = open_bookmark(tx, &gate, &request, "acceptance-decision/v1", &now)?;
@@ -2366,11 +2403,7 @@ impl Workflows {
                 }
                 let doc = require_document(c, &bm.subject_id)?;
                 let key = doc.envelope.document_type;
-                let mut resolved = crate::policy::decide(c, &key.action_key())?;
-                let user_review = bm.request["user_review"] == true;
-                if user_review || bm.request["settle_action"].is_string() {
-                    resolved.decision = Decision::Human;
-                }
+                let (action_key, resolved, user_review) = acceptance_policy(c, &bm, key)?;
                 let project_id = bm.request["project_id"]
                     .as_str()
                     .filter(|s| !s.is_empty())
@@ -2386,10 +2419,11 @@ impl Workflows {
                         .filter(|s| !s.is_empty())
                     })
                     .unwrap_or_else(|| crate::orc::DEFAULT_PROJECT.to_owned());
-                let req = crate::decision::acceptance_request(
+                let req = crate::decision::acceptance_request_for(
                     &project_id,
                     &bm.workflow_id,
                     key,
+                    &action_key,
                     &resolved,
                     &bm.subject_id,
                     doc.envelope.revision,
@@ -2429,14 +2463,12 @@ impl Workflows {
             }
             let doc = require_document(tx, &bm.subject_id)?;
             let key = doc.envelope.document_type;
-            let mut resolved = crate::policy::decide(tx, &key.action_key())?;
-            let user_review = bm.request["user_review"] == true;
-            let settle_action = bm.request["settle_action"].as_str().map(str::to_owned);
-            if user_review || settle_action.is_some() {
-                // The person is the reviewer, or a settle's accept is above the dial: never
-                // accept on their behalf.
-                resolved.decision = Decision::Human;
-            }
+            let (action_key, resolved, user_review) = acceptance_policy(tx, &bm, key)?;
+            // The settle's accept governs (it is the stricter of the two).
+            let settle_action = bm.request["settle_action"]
+                .as_str()
+                .filter(|a| *a == action_key)
+                .map(str::to_owned);
             // Routed by the requesting project's own agent (created on first use).
             let project_id = bm.request["project_id"]
                 .as_str()
@@ -2454,10 +2486,11 @@ impl Workflows {
                 })
                 .unwrap_or_else(|| crate::orc::DEFAULT_PROJECT.to_owned());
             let orc = crate::orc::ensure_orc(tx, &project_id, &now)?;
-            let req = crate::decision::acceptance_request(
+            let req = crate::decision::acceptance_request_for(
                 &project_id,
                 &bm.workflow_id,
                 key,
+                &action_key,
                 &resolved,
                 &bm.subject_id,
                 doc.envelope.revision,
@@ -2496,7 +2529,7 @@ impl Workflows {
                 direction: "outbound",
                 project_id: &project_id,
                 kind: "decision.route",
-                body: json!({"bookmark_id": bookmark_id, "decision": decision, "subject": decision_subject(key), "documentType": key.wire(), "decisionKind": req.kind, "auditId": audit.audit_id, "threshold": resolved.min_autonomy, "dial": resolved.dial}),
+                body: json!({"bookmark_id": bookmark_id, "decision": decision, "subject": decision_subject(key), "documentType": key.wire(), "decisionKind": req.kind, "auditId": audit.audit_id, "action": action_key, "threshold": resolved.min_autonomy, "dial": resolved.dial}),
                 correlation_id: Some(&bm.workflow_id),
                 causation_id: Some(bookmark_id),
             }, &now)?;
@@ -2508,6 +2541,7 @@ impl Workflows {
                 "documentId": bm.subject_id,
                 "documentType": key.wire(),
                 "decision": decision,
+                "action": action_key,
                 "dial": resolved.dial,
                 "threshold": resolved.min_autonomy,
                 "alwaysEscalate": resolved.always_escalate,
@@ -2520,6 +2554,7 @@ impl Workflows {
                 consume_bookmark(tx, bookmark_id, &principal, &json!({
                     "decision": "accept",
                     "by": principal,
+                    "action": action_key,
                     "dial": resolved.dial,
                     "threshold": resolved.min_autonomy,
                 }), &now)?;
@@ -2533,7 +2568,7 @@ impl Workflows {
             let task_reason = if user_review {
                 "you are the reviewer".into()
             } else if let Some(action) = &settle_action {
-                format!("the review rounds ran out; accepting it is {action}, above your automation level")
+                format!("the review rounds ran out; accepting it is {action}, at level {}, above your automation level", resolved.min_autonomy)
             } else if resolved.decision == Decision::Denied {
                 "action disabled by policy".into()
             } else if governed.decider == crate::decision::DeciderKind::FastDecisions {
@@ -2725,6 +2760,26 @@ impl Workflows {
                         );
                     } else if gate == "escalation"
                         && bm.request["outcome"] == LifecycleOutcome::RoundsExhausted.as_str()
+                        && bm.request["evidence"]["settle"]["action"] == settle::REVISE
+                    {
+                        // The settler chose the extra revision and the automation level asked
+                        // first: the person's approval grants exactly that one round, inside
+                        // the same budget, with the open issues and their note.
+                        let review = match bm.request["evidence"]["review_id"].as_str() {
+                            Some(id) => get_document(tx, id)?,
+                            None => None,
+                        };
+                        let mut notes = review
+                            .map(|r| review_issue_notes(&r.envelope.body))
+                            .unwrap_or_default();
+                        notes.extend(feedback.iter().map(|f| format!("{PERSON_NOTE}{f}")));
+                        if notes.is_empty() {
+                            notes.push(String::new());
+                        }
+                        run.context.notes = notes;
+                        run.context.settle_rounds += 1;
+                    } else if gate == "escalation"
+                        && bm.request["outcome"] == LifecycleOutcome::RoundsExhausted.as_str()
                     {
                         // The person wants another try after the review rounds ran out: the
                         // reviewer's open issues stay in front of the author (their note comes
@@ -2745,6 +2800,18 @@ impl Workflows {
                         run.context.review_budget_from = run.round;
                         run.context.needs_person_rounds = 0;
                         run.context.settle_rounds = 0;
+                    } else if gate == "accept" && bm.request["settle_action"].is_string() {
+                        // The person sent a settle's accept back: the review's open issues stay
+                        // in front of the author, then their note.
+                        let review = match bm.request["review_id"].as_str() {
+                            Some(id) => get_document(tx, id)?,
+                            None => None,
+                        };
+                        let mut notes = review
+                            .map(|r| review_issue_notes(&r.envelope.body))
+                            .unwrap_or_default();
+                        notes.extend(feedback.iter().cloned());
+                        run.context.notes = notes;
                     } else {
                         run.context.notes = feedback.clone().into_iter().collect();
                     }
