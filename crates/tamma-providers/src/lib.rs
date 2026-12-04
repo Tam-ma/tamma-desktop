@@ -56,6 +56,7 @@ pub mod ids;
 pub mod launch_env;
 pub mod lease;
 pub mod limits;
+pub mod local_service;
 pub mod mcp_config;
 pub mod own_scope;
 mod persist;

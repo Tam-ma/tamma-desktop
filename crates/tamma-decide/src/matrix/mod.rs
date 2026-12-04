@@ -9,6 +9,7 @@ pub mod command_map_fixtures;
 pub mod local_hosts;
 mod matcher;
 mod normalize;
+pub mod risky_services;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;
@@ -33,6 +34,13 @@ pub use matcher::{
     classify_step_with, classify_step_with_map, git_index_may_hold_secrets, shell_part_argvs,
     Classification, FactSet, MatchContext, PartDecision, ShellCheckResult, ToolCall,
     ACTION_MISSING, SHELL_OPAQUE,
+};
+pub use risky_services::{
+    classify_tcp_listener, classify_unidentified_port, classify_unix_socket, is_container_exe,
+    is_relay_or_tunnel_exe, is_tamma_executable, match_control_socket, match_risky_by_exe,
+    match_risky_by_port, ListenerFacts, LocalServiceClass, NetTargetEvent, PortClass, PortRange,
+    RiskyKind, RiskyServiceEntry, TammaEndpoints, CONTAINER_EXECUTABLES, RELAY_TUNNEL_EXECUTABLES,
+    RISKY_SERVICES,
 };
 
 /// Embedded shipped v2 action matrix TOML.

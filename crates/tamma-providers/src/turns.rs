@@ -771,6 +771,7 @@ impl ApprovalHandler for RegistryApprovals {
                 let shape = ActionShape::for_action(&action_id, &[]);
                 let audit = AuditEvent {
                     shape,
+                    net_target: None,
                     audit_id: uuid::Uuid::now_v7().to_string(),
                     event_type: DECISION_MADE_EVENT.to_owned(),
                     project_id: self.turn.project_id.clone().unwrap_or_default(),

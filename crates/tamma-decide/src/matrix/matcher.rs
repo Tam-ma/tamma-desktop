@@ -157,6 +157,8 @@ pub struct MatchContext {
     pub preview_commands: Vec<Vec<String>>,
     /// TCP ports a process started by this run listens on (for `net.request.local`).
     pub run_ports: Vec<u16>,
+    /// Closed-code `net_target` metadata populated by the listener probe (never paths/hosts/ports).
+    pub net_target: Option<super::risky_services::NetTargetEvent>,
     pub sandbox_verified: bool,
     pub facts: FactSet,
     pub log_fallbacks: bool,
@@ -188,6 +190,7 @@ impl Default for MatchContext {
             test_commands: Vec::new(),
             preview_commands: Vec::new(),
             run_ports: Vec::new(),
+            net_target: None,
             sandbox_verified: false,
             facts: FactSet::new(),
             log_fallbacks: true,
@@ -348,6 +351,11 @@ impl MatchContext {
         self
     }
 
+    pub fn with_net_target(mut self, net_target: super::risky_services::NetTargetEvent) -> Self {
+        self.net_target = Some(net_target);
+        self
+    }
+
     pub fn with_sandbox_verified(mut self, verified: bool) -> Self {
         self.sandbox_verified = verified;
         self
@@ -439,6 +447,8 @@ pub struct Classification {
     pub fallback_hit: Option<FallbackHit>,
     /// One entry per part of a shell command (empty for other tools): what each part is and why.
     pub part_decisions: Vec<PartDecision>,
+    /// Closed-code network target metadata for `curl`/`wget` requests (design §7).
+    pub net_target: Option<super::risky_services::NetTargetEvent>,
 }
 
 /// Stable code for a shell part whose program, or program and subcommand, the command map does
@@ -758,6 +768,7 @@ fn unknown_classification(parts: u16) -> Classification {
         command_shape: None,
         fallback_hit: None,
         part_decisions: Vec::new(),
+        net_target: None,
     }
 }
 
@@ -809,6 +820,7 @@ fn build_classification(
         command_shape: None,
         fallback_hit: None,
         part_decisions: Vec::new(),
+        net_target: None,
     }
 }
 
@@ -874,7 +886,14 @@ fn fact_value_matches(action_id: &str, fact_key: &str, actual: &str, expected: &
         // Shared or production database matches `shared_or_production`.
         ("db.env", "shared_or_production") => matches!(actual, "shared" | "production"),
         // `browser.*.local` uses `url.host = "local"`; treat `"loopback"` and `"local"` as equivalent.
-        ("url.host", "local") | ("url.host", "loopback") => matches!(actual, "loopback" | "local"),
+        // Run-owned Unix sockets also satisfy `net.request.local` / `net.request.local.write`
+        // (gated by `local.service = "run"`).
+        ("url.host", "local") => matches!(actual, "loopback" | "local"),
+        ("url.host", "loopback") => {
+            matches!(actual, "loopback" | "local")
+                || (actual == "unix"
+                    && matches!(action_id, "net.request.local" | "net.request.local.write"))
+        }
         _ => false,
     }
 }
@@ -4771,6 +4790,9 @@ fn classify_bash(
         });
     }
     whole.part_decisions = parts;
+    if whole.net_target.is_none() {
+        whole.net_target = ctx.net_target.clone();
+    }
     whole
 }
 
@@ -11069,6 +11091,7 @@ fn classify_bash_segment(
     if eff_ctx.sandbox_verified && !facts.contains_key("sandbox") {
         facts.set("sandbox", "verified");
     }
+    let mut http_event_kind: Option<&'static str> = None;
     if let Some(ref ha) = http_analysis {
         if !facts.contains_key("request.body") {
             facts.set("request.body", ha.method.request_body_fact());
@@ -11078,17 +11101,34 @@ fn classify_bash_segment(
                 facts.set("url.host", cls.as_fact_str());
             }
         }
-        if !facts.contains_key("local.service")
-            && !ha.unclassifiable
-            && ha.all_canonical_loopback()
-            && ha
-                .urls
-                .iter()
-                .all(|u| u.port.is_some_and(|p| eff_ctx.run_ports.contains(&p)))
-        {
-            facts.set("local.service", "run");
-            if !facts.contains_key("process.owner") {
-                facts.set("process.owner", "run");
+        if !facts.contains_key("local.service") {
+            if let Some(ref sock) = ha.unix_socket {
+                let tamma = super::risky_services::TammaEndpoints {
+                    ports: Vec::new(),
+                    state_root: eff_ctx.state_root.clone(),
+                };
+                let (svc, kind) = super::risky_services::classify_unix_socket(
+                    &sock.path,
+                    sock.is_abstract,
+                    eff_ctx.run_root.as_deref(),
+                    eff_ctx.scratch_root.as_deref(),
+                    eff_ctx.home_dir.as_deref(),
+                    &tamma,
+                    false,
+                );
+                facts.set("local.service", svc.as_fact_str());
+                http_event_kind = kind;
+            } else if !ha.unclassifiable
+                && ha.all_canonical_loopback()
+                && ha
+                    .urls
+                    .iter()
+                    .all(|u| u.port.is_some_and(|p| eff_ctx.run_ports.contains(&p)))
+            {
+                facts.set("local.service", "run");
+                if !facts.contains_key("process.owner") {
+                    facts.set("process.owner", "run");
+                }
             }
         }
     }
@@ -12697,12 +12737,13 @@ fn classify_bash_segment(
     if let Some(ref ha) = http_analysis {
         let url_host = facts.get("url.host").unwrap_or("unknown");
         let local_service = facts.get("local.service").unwrap_or("unidentified");
-        let is_run_server = url_host == "loopback"
-            && local_service == "run"
-            && ha
-                .urls
-                .iter()
-                .all(|u| u.host_class == super::local_hosts::UrlHostClass::Loopback);
+        let is_run_server = local_service == "run"
+            && ((url_host == "loopback"
+                && ha
+                    .urls
+                    .iter()
+                    .all(|u| u.host_class == super::local_hosts::UrlHostClass::Loopback))
+                || (url_host == "unix" && ha.unix_socket.is_some()));
 
         let mut push_net_action = |action_id: &str| {
             if let Some(act) = matrix.action_by_id(action_id) {
@@ -12776,6 +12817,43 @@ fn classify_bash_segment(
     }
 
     drop(consider);
+
+    // Attach closed-code `net_target` telemetry for `curl`/`wget` segments (design §7).
+    if let Some(ref ha) = http_analysis {
+        if !ha.urls.is_empty() || ha.unix_socket.is_some() {
+            best.net_target = Some(if let Some(ref provided) = eff_ctx.net_target {
+                provided.clone()
+            } else {
+                let class = facts.get("url.host").unwrap_or("unknown").to_owned();
+                let (family, port_class) = if ha.unix_socket.is_some() {
+                    (super::local_hosts::TargetFamily::Unix, None)
+                } else {
+                    let first = ha.urls.first();
+                    let fam = first.map_or(super::local_hosts::TargetFamily::Both, |u| u.family);
+                    let pc = first
+                        .and_then(|u| u.port)
+                        .and_then(super::risky_services::PortClass::from_port);
+                    (fam, pc)
+                };
+                let ident_result = if class == "loopback"
+                    && facts.get("local.service").unwrap_or("unidentified") == "unidentified"
+                {
+                    "no_listener"
+                } else {
+                    "ok"
+                };
+                super::risky_services::NetTargetEvent {
+                    class,
+                    kind: http_event_kind.map(str::to_owned),
+                    method: ha.method.as_str().to_owned(),
+                    ident: "none".to_owned(),
+                    ident_result: ident_result.to_owned(),
+                    family: family.as_str().to_owned(),
+                    port_class,
+                }
+            });
+        }
+    }
 
     if eff_ctx.is_path_budget_exceeded() {
         return unknown_classification(1);

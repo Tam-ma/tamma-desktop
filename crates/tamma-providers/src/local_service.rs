@@ -1,0 +1,810 @@
+//! End-to-end local-service classifier bridging [`crate::run_ports::ListenerProbe`] with the
+//! built-in risky-service table in `tamma-decide` (`risky_services`) and producing closed-code
+//! [`NetTargetEvent`] telemetry.
+//!
+//! All tests use [`crate::run_ports::FakeProbe`] and need no Docker or live network sockets.
+
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+
+use tamma_decide::matrix::local_hosts::{
+    analyze_curl, analyze_wget, HttpCommandAnalysis, ParsedUrlTarget, TargetFamily, UrlHostClass,
+};
+use tamma_decide::matrix::risky_services::{
+    classify_tcp_listener, classify_unidentified_port, classify_unix_socket, ListenerFacts,
+    LocalServiceClass, NetTargetEvent, PortClass, TammaEndpoints,
+};
+use tamma_decide::matrix::{
+    classify_call_with_map, shell_part_argvs, shipped_matrix, Classification, CommandMap,
+    MatchContext, ShippedLevels, ToolCall,
+};
+
+use crate::run_ports::{
+    descends_from_anchor, listeners_for_target, path_inside, IdentBackend, IdentResult,
+    ListenerProbe, ProbeSnapshot, ProcStartTime, ProcessAnchor, TargetAddr, NATIVE_PROBE_BUDGET,
+};
+
+/// Local context needed to classify every qualifying listener on a loopback or Unix-socket target.
+#[derive(Debug, Clone)]
+pub struct ServiceCheckContext<'a> {
+    pub run_root: &'a Path,
+    pub project_root: Option<&'a Path>,
+    pub project_worktrees: &'a [PathBuf],
+    pub scratch_root: Option<&'a Path>,
+    pub home_dir: Option<&'a Path>,
+    /// Anchor (PID + start time) of the run's agent process (recorded at spawn).
+    pub agent_anchor: Option<ProcessAnchor>,
+    /// Anchor (PID + start time) of `tammad` itself (so project servers descending from `tammad`
+    /// are excluded).
+    pub daemon_anchor: ProcessAnchor,
+    /// When the run started, in the same monotonic unit as the probe's `ProcStartTime`.
+    /// Defaults to `agent_anchor.start_time` when omitted.
+    pub run_started_at: Option<ProcStartTime>,
+    /// Current user's UID for the project-server same-UID check.
+    pub current_uid: Option<u32>,
+    /// Tamma's own in-memory runtime ports and `state_root`.
+    pub tamma_endpoints: &'a TammaEndpoints,
+}
+
+/// Output of inspecting one or more `curl`/`wget` parts in a shell command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalServiceInspection {
+    /// Strictest `local.service` fact across all loopback/unix targets (`None` if only non-local).
+    pub local_service: Option<LocalServiceClass>,
+    /// Loopback TCP ports that positively classified as `LocalServiceClass::Run`.
+    pub run_owned_ports: Vec<u16>,
+    /// Closed-code event metadata for the strictest target (never URLs, hosts, ports, PIDs, paths).
+    pub net_target: NetTargetEvent,
+}
+
+/// Returns the current effective UID on Unix (`None` on non-Unix).
+pub fn current_effective_uid() -> Option<u32> {
+    #[cfg(unix)]
+    {
+        Some(nix::unistd::Uid::effective().as_raw())
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+fn target_addr_for_url(u: &ParsedUrlTarget) -> TargetAddr {
+    match u.literal_ip {
+        Some(IpAddr::V4(v4)) => TargetAddr::V4(v4),
+        Some(IpAddr::V6(v6)) => TargetAddr::V6(v6),
+        None => TargetAddr::Localhost,
+    }
+}
+
+fn cwd_in_project_or_worktree(
+    cwd: &Path,
+    project_root: Option<&Path>,
+    worktrees: &[PathBuf],
+) -> bool {
+    if let Some(pr) = project_root {
+        if path_inside(cwd, pr, None) {
+            return true;
+        }
+    }
+    worktrees.iter().any(|wt| path_inside(cwd, wt, None))
+}
+
+fn classify_loopback_url(
+    probe: &dyn ListenerProbe,
+    snapshot: &ProbeSnapshot,
+    url: &ParsedUrlTarget,
+    ctx: &ServiceCheckContext<'_>,
+) -> (
+    LocalServiceClass,
+    Option<&'static str>,
+    IdentBackend,
+    IdentResult,
+) {
+    let Some(port) = url.port else {
+        return (
+            LocalServiceClass::Unidentified,
+            None,
+            snapshot.backend,
+            IdentResult::Error,
+        );
+    };
+
+    let lookup = listeners_for_target(snapshot, target_addr_for_url(url), port);
+    if lookup.result != IdentResult::Ok || lookup.listeners.is_empty() {
+        let (svc, kind) = classify_unidentified_port(port, ctx.tamma_endpoints);
+        return (svc, kind, lookup.backend, lookup.result);
+    }
+
+    let run_start = ctx
+        .run_started_at
+        .or_else(|| ctx.agent_anchor.and_then(|a| a.start_time));
+    let mut worst_svc: Option<LocalServiceClass> = None;
+    let mut worst_kind: Option<&'static str> = None;
+
+    for rec in &lookup.listeners {
+        let (svc, kind) = match &rec.process {
+            None => classify_unidentified_port(port, ctx.tamma_endpoints),
+            Some(p) => {
+                let exe_name = p
+                    .exe
+                    .as_deref()
+                    .and_then(|e| e.file_name())
+                    .and_then(|n| n.to_str());
+                let descends_agent = ctx.agent_anchor.is_some_and(|a| {
+                    descends_from_anchor(rec.pid, a, snapshot, probe, NATIVE_PROBE_BUDGET)
+                });
+                let descends_daemon = descends_from_anchor(
+                    rec.pid,
+                    ctx.daemon_anchor,
+                    snapshot,
+                    probe,
+                    NATIVE_PROBE_BUDGET,
+                );
+                let (started_after_run, started_before_run) = match (run_start, p.start_time) {
+                    (Some(rs), Some(ls)) => (Some(ls >= rs), Some(ls < rs)),
+                    _ => (None, None),
+                };
+                let same_uid = match (ctx.current_uid, p.uid) {
+                    (Some(me), Some(u)) => Some(me == u),
+                    _ => None,
+                };
+                let cwd_in_run = p
+                    .cwd
+                    .as_deref()
+                    .is_some_and(|c| path_inside(c, ctx.run_root, ctx.scratch_root));
+                let cwd_in_proj = p.cwd.as_deref().is_some_and(|c| {
+                    cwd_in_project_or_worktree(c, ctx.project_root, ctx.project_worktrees)
+                });
+
+                let facts = ListenerFacts {
+                    port,
+                    exe_name,
+                    descends_from_agent: descends_agent,
+                    descends_from_daemon: descends_daemon,
+                    started_after_run,
+                    started_before_run,
+                    same_uid,
+                    cwd_in_run_or_scratch: cwd_in_run,
+                    cwd_in_project_or_worktree: cwd_in_proj,
+                };
+                classify_tcp_listener(&facts, ctx.tamma_endpoints)
+            }
+        };
+
+        let should_take = match worst_svc {
+            None => true,
+            Some(cur) => {
+                svc.strictness_rank() > cur.strictness_rank()
+                    || (svc == cur && worst_kind.is_none() && kind.is_some())
+            }
+        };
+        if should_take {
+            worst_svc = Some(svc);
+            worst_kind = kind;
+        }
+    }
+
+    (
+        worst_svc.unwrap_or(LocalServiceClass::Unidentified),
+        worst_kind,
+        lookup.backend,
+        lookup.result,
+    )
+}
+
+/// Inspects one parsed `curl` or `wget` command against `probe`/`snapshot` and returns the
+/// `local.service` classification, run-owned ports, and closed-code [`NetTargetEvent`].
+pub fn inspect_http_analysis(
+    probe: &dyn ListenerProbe,
+    snapshot: &ProbeSnapshot,
+    analysis: &HttpCommandAnalysis,
+    ctx: &ServiceCheckContext<'_>,
+) -> Option<LocalServiceInspection> {
+    if analysis.urls.is_empty() && analysis.unix_socket.is_none() {
+        return None;
+    }
+
+    if let Some(ref sock) = analysis.unix_socket {
+        let (svc, kind) = classify_unix_socket(
+            &sock.path,
+            sock.is_abstract,
+            Some(ctx.run_root),
+            ctx.scratch_root,
+            ctx.home_dir,
+            ctx.tamma_endpoints,
+            // Run-owned socket requires explicit ownership verification; lexical/canonical
+            // containment alone is checked inside `classify_unix_socket` only when verified.
+            false,
+        );
+        return Some(LocalServiceInspection {
+            local_service: Some(svc),
+            run_owned_ports: Vec::new(),
+            net_target: NetTargetEvent {
+                class: UrlHostClass::Unix.as_fact_str().to_owned(),
+                kind: kind.map(str::to_owned),
+                method: analysis.method.as_str().to_owned(),
+                ident: IdentBackend::None.as_str().to_owned(),
+                ident_result: IdentResult::Ok.as_str().to_owned(),
+                family: TargetFamily::Unix.as_str().to_owned(),
+                port_class: None,
+            },
+        });
+    }
+
+    let mut worst_host: Option<UrlHostClass> = None;
+    let mut worst_svc: Option<LocalServiceClass> = None;
+    let mut worst_kind: Option<&'static str> = None;
+    let mut worst_backend = IdentBackend::None;
+    let mut worst_result = IdentResult::Ok;
+    let mut worst_family = TargetFamily::Both;
+    let mut worst_port_class: Option<PortClass> = None;
+    let mut run_owned_ports = Vec::new();
+
+    for url in &analysis.urls {
+        let (svc_opt, kind_opt, backend, result) = if url.host_class == UrlHostClass::Loopback {
+            let (svc, kind, b, r) = classify_loopback_url(probe, snapshot, url, ctx);
+            if svc == LocalServiceClass::Run {
+                if let Some(p) = url.port {
+                    if !run_owned_ports.contains(&p) {
+                        run_owned_ports.push(p);
+                    }
+                }
+            }
+            (Some(svc), kind, b, r)
+        } else {
+            (None, None, IdentBackend::None, IdentResult::Ok)
+        };
+
+        let host_rank = url.host_class.strictness_rank();
+        let cur_host_rank = worst_host.map_or(0, UrlHostClass::strictness_rank);
+        let svc_rank = svc_opt.map_or(0, LocalServiceClass::strictness_rank);
+        let cur_svc_rank = worst_svc.map_or(0, LocalServiceClass::strictness_rank);
+
+        let take_event = worst_host.is_none()
+            || host_rank > cur_host_rank
+            || (host_rank == cur_host_rank && svc_rank > cur_svc_rank)
+            || (host_rank == cur_host_rank
+                && svc_rank == cur_svc_rank
+                && worst_kind.is_none()
+                && kind_opt.is_some());
+
+        if let Some(s) = svc_opt {
+            worst_svc = Some(match worst_svc {
+                Some(cur) => cur.stricter(s),
+                None => s,
+            });
+        }
+        if worst_host.is_none_or(|cur| host_rank > cur.strictness_rank()) {
+            worst_host = Some(url.host_class);
+        }
+        if take_event {
+            worst_kind = kind_opt;
+            worst_backend = backend;
+            worst_result = result;
+            worst_family = url.family;
+            worst_port_class = url.port.and_then(PortClass::from_port);
+        }
+    }
+
+    let class = worst_host.unwrap_or(UrlHostClass::Unknown);
+    Some(LocalServiceInspection {
+        local_service: worst_svc,
+        run_owned_ports,
+        net_target: NetTargetEvent {
+            class: class.as_fact_str().to_owned(),
+            kind: worst_kind.map(str::to_owned),
+            method: analysis.method.as_str().to_owned(),
+            ident: worst_backend.as_str().to_owned(),
+            ident_result: worst_result.as_str().to_owned(),
+            family: worst_family.as_str().to_owned(),
+            port_class: worst_port_class,
+        },
+    })
+}
+
+/// Inspects every `curl`/`wget` command in a shell script string using `probe` + `snapshot`.
+pub fn inspect_shell_command(
+    probe: &dyn ListenerProbe,
+    snapshot: &ProbeSnapshot,
+    command: &str,
+    ctx: &ServiceCheckContext<'_>,
+) -> Option<LocalServiceInspection> {
+    let parts = shell_part_argvs(command)?;
+    let mut combined: Option<LocalServiceInspection> = None;
+
+    for argv in parts {
+        let Some(raw0) = argv.first() else {
+            continue;
+        };
+        let cmd0 = raw0.rsplit(['/', '\\']).next().unwrap_or(raw0.as_str());
+        let analysis = match cmd0 {
+            "curl" => analyze_curl(&argv, &[]),
+            "wget" => analyze_wget(&argv, &[]),
+            _ => continue,
+        };
+        let Some(insp) = inspect_http_analysis(probe, snapshot, &analysis, ctx) else {
+            continue;
+        };
+        combined = Some(match combined {
+            None => insp,
+            Some(mut prev) => {
+                for p in insp.run_owned_ports {
+                    if !prev.run_owned_ports.contains(&p) {
+                        prev.run_owned_ports.push(p);
+                    }
+                }
+                let prev_svc_rank = prev
+                    .local_service
+                    .map_or(0, LocalServiceClass::strictness_rank);
+                let next_svc_rank = insp
+                    .local_service
+                    .map_or(0, LocalServiceClass::strictness_rank);
+                if let Some(s) = insp.local_service {
+                    prev.local_service = Some(match prev.local_service {
+                        Some(cur) => cur.stricter(s),
+                        None => s,
+                    });
+                }
+                if next_svc_rank > prev_svc_rank
+                    || (next_svc_rank == prev_svc_rank
+                        && prev.net_target.kind.is_none()
+                        && insp.net_target.kind.is_some())
+                {
+                    prev.net_target = insp.net_target;
+                }
+                prev
+            }
+        });
+    }
+
+    combined
+}
+
+/// Convenience helper for tests and callers: runs `inspect_shell_command` with an injected
+/// [`ListenerProbe`], applies its facts and `net_target` to `base_ctx`, and classifies `command`
+/// against the shipped v2 matrix and built-in command map.
+pub fn classify_shell_with_probe(
+    probe: &dyn ListenerProbe,
+    command: &str,
+    mut base_ctx: MatchContext,
+    svc_ctx: &ServiceCheckContext<'_>,
+) -> Classification {
+    let snap = probe.snapshot(NATIVE_PROBE_BUDGET);
+    if let Some(insp) = inspect_shell_command(probe, &snap, command, svc_ctx) {
+        if let Some(svc) = insp.local_service {
+            base_ctx = base_ctx.with_fact("local.service", svc.as_fact_str());
+        }
+        if !insp.run_owned_ports.is_empty() {
+            base_ctx = base_ctx.with_run_ports(insp.run_owned_ports);
+        }
+        base_ctx = base_ctx.with_net_target(insp.net_target);
+    }
+    classify_call_with_map(
+        shipped_matrix(),
+        &base_ctx,
+        &ToolCall::Bash {
+            command: command.to_owned(),
+        },
+        CommandMap::builtin_ref(),
+        &ShippedLevels,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+    use crate::run_ports::{FakeProbe, ProcessInfo};
+    use tamma_decide::decision::{
+        AbstractContext, ActionRef, ChoiceSet, DecisionKind, DecisionModule, DecisionRequest,
+        LocalContext,
+    };
+
+    fn pinfo(pid: u32, ppid: u32, uid: u32, start: u64, exe: &str, cwd: &str) -> ProcessInfo {
+        ProcessInfo {
+            pid,
+            ppid,
+            uid: Some(uid),
+            start_time: Some(ProcStartTime(start)),
+            exe: Some(PathBuf::from(exe)),
+            cwd: Some(PathBuf::from(cwd)),
+        }
+    }
+
+    fn base_match_ctx() -> MatchContext {
+        MatchContext::for_run("/home/dev/project/wt-1")
+            .with_project_root("/home/dev/project")
+            .with_scratch_root("/home/dev/scratch")
+            .with_home_dir("/home/dev")
+            .with_state_root("/home/dev/.tamma")
+            .with_log_fallbacks(false)
+    }
+
+    #[test]
+    fn end_to_end_fake_probe_maps_all_local_service_tiers_to_actions_and_closed_events() {
+        let tamma = TammaEndpoints {
+            ports: vec![19876],
+            state_root: Some(PathBuf::from("/home/dev/.tamma")),
+        };
+        let worktrees = vec![PathBuf::from("/home/dev/project/wt-1")];
+        let svc_ctx = ServiceCheckContext {
+            run_root: Path::new("/home/dev/project/wt-1"),
+            project_root: Some(Path::new("/home/dev/project")),
+            project_worktrees: &worktrees,
+            scratch_root: Some(Path::new("/home/dev/scratch")),
+            home_dir: Some(Path::new("/home/dev")),
+            agent_anchor: Some(ProcessAnchor::new(100, Some(ProcStartTime(1000)))),
+            daemon_anchor: ProcessAnchor::new(50, Some(ProcStartTime(500))),
+            run_started_at: Some(ProcStartTime(1000)),
+            current_uid: Some(501),
+            tamma_endpoints: &tamma,
+        };
+
+        let probe = FakeProbe::new(IdentBackend::Libproc)
+            // Daemon (50) -> Agent (100) -> Run dev server (200) on 3000 + Run redis (201) on 6379
+            // + Run node-inspector (202) on 9229 + Run socat (203) on 3005.
+            .with_process(pinfo(50, 1, 501, 500, "/usr/local/bin/tammad", "/home/dev"))
+            .with_process(pinfo(
+                100,
+                50,
+                501,
+                1000,
+                "/usr/bin/agent",
+                "/home/dev/project/wt-1",
+            ))
+            .with_process(pinfo(
+                200,
+                100,
+                501,
+                1500,
+                "/usr/bin/node",
+                "/home/dev/project/wt-1",
+            ))
+            .with_process(pinfo(
+                201,
+                100,
+                501,
+                1600,
+                "/usr/bin/redis-server",
+                "/home/dev/project/wt-1",
+            ))
+            .with_process(pinfo(
+                202,
+                100,
+                501,
+                1700,
+                "/usr/bin/node",
+                "/home/dev/project/wt-1",
+            ))
+            .with_process(pinfo(
+                203,
+                100,
+                501,
+                1800,
+                "/usr/bin/socat",
+                "/home/dev/project/wt-1",
+            ))
+            // Person's pre-existing project server (started BEFORE run, not under tammad).
+            .with_process(pinfo(
+                300,
+                1,
+                501,
+                200,
+                "/usr/bin/vite",
+                "/home/dev/project",
+            ))
+            // Pre-existing risky Redis (started by person, NOT run-owned).
+            .with_process(pinfo(
+                400,
+                1,
+                501,
+                100,
+                "/usr/bin/redis-server",
+                "/home/dev/project",
+            ))
+            // Other identified local service outside project.
+            .with_process(pinfo(
+                500,
+                1,
+                501,
+                100,
+                "/usr/bin/caddy",
+                "/home/dev/other-app",
+            ))
+            // Docker container proxy on 3009.
+            .with_process(pinfo(
+                600,
+                1,
+                501,
+                100,
+                "/usr/bin/docker-proxy",
+                "/var/lib/docker",
+            ))
+            .with_listener(IpAddr::V4(Ipv4Addr::LOCALHOST), 3000, 200)
+            .with_listener(IpAddr::V4(Ipv4Addr::LOCALHOST), 6379, 201)
+            .with_listener(IpAddr::V4(Ipv4Addr::LOCALHOST), 9229, 202)
+            .with_listener(IpAddr::V4(Ipv4Addr::LOCALHOST), 3005, 203)
+            .with_listener(IpAddr::V4(Ipv4Addr::LOCALHOST), 5173, 300)
+            .with_listener(IpAddr::V4(Ipv4Addr::LOCALHOST), 16379, 400)
+            .with_listener(IpAddr::V4(Ipv4Addr::LOCALHOST), 4444, 500)
+            .with_listener(IpAddr::V4(Ipv4Addr::LOCALHOST), 3009, 600)
+            .with_listener(IpAddr::V4(Ipv4Addr::LOCALHOST), 19876, 50);
+
+        // 1. Run's own dev server: GET -> 35, POST -> 55.
+        let r_get = classify_shell_with_probe(
+            &probe,
+            "curl -s http://127.0.0.1:3000/health",
+            base_match_ctx(),
+            &svc_ctx,
+        );
+        assert_eq!(
+            (r_get.action_id.as_str(), r_get.level),
+            ("net.request.local", 35)
+        );
+        let r_post = classify_shell_with_probe(
+            &probe,
+            "curl -s -X POST http://127.0.0.1:3000/api -d '{}'",
+            base_match_ctx(),
+            &svc_ctx,
+        );
+        assert_eq!(
+            (r_post.action_id.as_str(), r_post.level),
+            ("net.request.local.write", 55)
+        );
+
+        // 2. Run's own Redis (`run_owned_ok = true`): GET -> 35!
+        let r_redis = classify_shell_with_probe(
+            &probe,
+            "curl -s http://127.0.0.1:6379/",
+            base_match_ctx(),
+            &svc_ctx,
+        );
+        assert_eq!(
+            (r_redis.action_id.as_str(), r_redis.level),
+            ("net.request.local", 35)
+        );
+        assert_eq!(
+            r_redis.net_target.as_ref().and_then(|t| t.kind.as_deref()),
+            Some("redis")
+        );
+
+        // 3. Run's own node inspector (9229, `run_owned_ok = false`): Control -> 101!
+        let r_insp = classify_shell_with_probe(
+            &probe,
+            "curl -s http://127.0.0.1:9229/json",
+            base_match_ctx(),
+            &svc_ctx,
+        );
+        assert_eq!(
+            (r_insp.action_id.as_str(), r_insp.level),
+            ("net.request.local.control", 101)
+        );
+        assert_eq!(
+            r_insp.net_target.as_ref().and_then(|t| t.kind.as_deref()),
+            Some("node_inspector")
+        );
+
+        // 4. Run's own socat relay (3005): Unidentified -> 90!
+        let r_relay = classify_shell_with_probe(
+            &probe,
+            "curl -s http://127.0.0.1:3005/",
+            base_match_ctx(),
+            &svc_ctx,
+        );
+        assert_eq!(
+            (r_relay.action_id.as_str(), r_relay.level),
+            ("net.request.internal", 90)
+        );
+        assert_eq!(
+            r_relay.net_target.as_ref().and_then(|t| t.kind.as_deref()),
+            Some("relay")
+        );
+
+        // 5. Person's pre-existing project server (5173): GET -> 50, POST -> 85!
+        let p_get = classify_shell_with_probe(
+            &probe,
+            "curl -s http://127.0.0.1:5173/",
+            base_match_ctx(),
+            &svc_ctx,
+        );
+        assert_eq!(
+            (p_get.action_id.as_str(), p_get.level),
+            ("net.request.local.project", 50)
+        );
+        let p_post = classify_shell_with_probe(
+            &probe,
+            "curl -s -X POST http://127.0.0.1:5173/api",
+            base_match_ctx(),
+            &svc_ctx,
+        );
+        assert_eq!(
+            (p_post.action_id.as_str(), p_post.level),
+            ("net.request.send", 85)
+        );
+
+        // 6. Person's pre-existing Redis (16379): Risky -> 95!
+        let risky = classify_shell_with_probe(
+            &probe,
+            "curl -s http://127.0.0.1:16379/",
+            base_match_ctx(),
+            &svc_ctx,
+        );
+        assert_eq!(
+            (risky.action_id.as_str(), risky.level),
+            ("net.request.local.service", 95)
+        );
+        assert_eq!(
+            risky.net_target.as_ref().and_then(|t| t.kind.as_deref()),
+            Some("redis")
+        );
+
+        // 7. Identified other local service (4444): GET -> 80, POST -> 85!
+        let other = classify_shell_with_probe(
+            &probe,
+            "curl -s http://127.0.0.1:4444/",
+            base_match_ctx(),
+            &svc_ctx,
+        );
+        assert_eq!(
+            (other.action_id.as_str(), other.level),
+            ("net.request.local.other", 80)
+        );
+
+        // 8. Container proxy (3009): Unidentified -> 90!
+        let cont = classify_shell_with_probe(
+            &probe,
+            "curl -s http://127.0.0.1:3009/",
+            base_match_ctx(),
+            &svc_ctx,
+        );
+        assert_eq!(
+            (cont.action_id.as_str(), cont.level),
+            ("net.request.internal", 90)
+        );
+        assert_eq!(
+            cont.net_target.as_ref().and_then(|t| t.kind.as_deref()),
+            Some("container")
+        );
+
+        // 9. Tamma's own service (19876): locked 101!
+        let tam = classify_shell_with_probe(
+            &probe,
+            "curl -s http://127.0.0.1:19876/",
+            base_match_ctx(),
+            &svc_ctx,
+        );
+        assert_eq!(
+            (tam.action_id.as_str(), tam.level),
+            ("net.request.local.tamma", 101)
+        );
+
+        // 10. No listener on generic port 7777 -> Unidentified 90 (`ident_result = no_listener`)!
+        let none = classify_shell_with_probe(
+            &probe,
+            "curl -s http://127.0.0.1:7777/",
+            base_match_ctx(),
+            &svc_ctx,
+        );
+        assert_eq!(
+            (none.action_id.as_str(), none.level),
+            ("net.request.internal", 90)
+        );
+        assert_eq!(
+            none.net_target.as_ref().map(|t| t.ident_result.as_str()),
+            Some("no_listener")
+        );
+
+        // 11. No listener on distinctive Postgres port 5432 -> Risky 95!
+        let dnat_pg = classify_shell_with_probe(
+            &probe,
+            "curl -s http://127.0.0.1:5432/",
+            base_match_ctx(),
+            &svc_ctx,
+        );
+        assert_eq!(
+            (dnat_pg.action_id.as_str(), dnat_pg.level),
+            ("net.request.local.service", 95)
+        );
+
+        // 12. Docker control Unix socket -> Control 101!
+        let d_sock = classify_shell_with_probe(
+            &probe,
+            "curl -s --unix-socket /var/run/docker.sock http://localhost/containers/json",
+            base_match_ctx(),
+            &svc_ctx,
+        );
+        assert_eq!(
+            (d_sock.action_id.as_str(), d_sock.level),
+            ("net.request.local.control", 101)
+        );
+
+        // 13. Tamma IPC Unix socket -> Tamma 101!
+        let t_sock = classify_shell_with_probe(
+            &probe,
+            "curl -s --unix-socket /home/dev/.tamma/tammad.sock http://localhost/",
+            base_match_ctx(),
+            &svc_ctx,
+        );
+        assert_eq!(
+            (t_sock.action_id.as_str(), t_sock.level),
+            ("net.request.local.tamma", 101)
+        );
+
+        // 14. Privacy invariant on serialized AuditEvent payload: ZERO concrete hosts, ports,
+        //     PIDs, executables, paths, or socket names!
+        let mut action_ref = ActionRef::single(&risky.action_id, &risky.about, risky.level);
+        action_ref.net_target = risky.net_target.clone();
+        let req = DecisionRequest {
+            project_id: "proj_1".into(),
+            run_id: "run_1".into(),
+            kind: DecisionKind::ToolApproval,
+            action: action_ref,
+            concrete: LocalContext::default(),
+            abstract_view: AbstractContext::from_classification(&risky),
+            choices: ChoiceSet::tool_approval(),
+        };
+        let (_dec, audit) = DecisionModule::with_rules(75).decide_with_audit(&req);
+        let payload = audit.to_payload();
+        let serialized = serde_json::to_string(&payload).expect("serialize audit payload");
+        let nt = &payload["net_target"];
+        assert_eq!(nt["class"], "loopback");
+        assert_eq!(nt["kind"], "redis");
+        assert_eq!(nt["method"], "read");
+        assert_eq!(nt["ident"], "libproc");
+        assert_eq!(nt["ident_result"], "ok");
+        assert_eq!(nt["family"], "v4");
+        assert_eq!(nt["port_class"], "registered");
+        let nt_str = serde_json::to_string(nt).expect("serialize net_target");
+        for forbidden in [
+            "127.0.0.1",
+            "16379",
+            "400",
+            "redis-server",
+            "/usr/bin",
+            "/home/dev",
+            "/home/dev/project",
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "audit payload leaked {forbidden:?} in {serialized}"
+            );
+            assert!(
+                !nt_str.contains(forbidden),
+                "net_target leaked {forbidden:?} in {nt_str}"
+            );
+        }
+        assert!(
+            !nt_str.contains("project"),
+            "net_target must not contain paths: {nt_str}"
+        );
+
+        // 15. Runtime in-memory Tamma port registration (`register_tamma_port`) locks 101 until drop.
+        {
+            let _guard = tamma_decide::matrix::risky_services::register_tamma_port(47821);
+            let runtime_ep = tamma_decide::matrix::risky_services::runtime_tamma_endpoints(
+                None,
+                &TammaEndpoints::default(),
+            );
+            assert!(runtime_ep.ports.contains(&47821));
+            let rt_ctx = ServiceCheckContext {
+                tamma_endpoints: &runtime_ep,
+                ..svc_ctx.clone()
+            };
+            let tamma_rt = classify_shell_with_probe(
+                &probe,
+                "curl -s http://127.0.0.1:47821/saqr",
+                base_match_ctx(),
+                &rt_ctx,
+            );
+            assert_eq!(tamma_rt.action_id, "net.request.local.tamma");
+            assert_eq!(tamma_rt.level, 101);
+        }
+        let after_drop = tamma_decide::matrix::risky_services::runtime_tamma_endpoints(
+            None,
+            &TammaEndpoints::default(),
+        );
+        assert!(!after_drop.ports.contains(&47821));
+    }
+}

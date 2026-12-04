@@ -85,6 +85,19 @@ pub struct ReadPolicy {
     /// that a loopback listener belongs to this run rather than another run or a reused PID.
     #[serde(skip)]
     pub agent_anchor: Option<crate::run_ports::ProcessAnchor>,
+    /// Project root (distinct from the run worktree) used to recognize pre-existing project
+    /// servers started by the person before the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<PathBuf>,
+    /// Known worktrees of the project for pre-existing project-server recognition.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_worktrees: Vec<PathBuf>,
+    /// In-memory Tamma runtime endpoints (daemon state_root, gateway/relay/CDP ports).
+    #[serde(skip)]
+    pub tamma_endpoints: tamma_decide::matrix::TammaEndpoints,
+    /// When the run started (in the same monotonic unit as the listener probe).
+    #[serde(skip)]
+    pub run_started_at: Option<crate::run_ports::ProcStartTime>,
 }
 
 impl ReadPolicy {
@@ -168,6 +181,7 @@ impl ReadPolicy {
         .with_sandbox_verified(self.sandbox_verified);
 
         let mut shape_parts: Vec<PartDecision> = Vec::new();
+        let mut net_target: Option<tamma_decide::matrix::NetTargetEvent> = None;
         let (entry, mut abstract_view) = match req.tool_name.as_str() {
             "Read" => {
                 let raw_path = req.input["file_path"].as_str().unwrap_or("");
@@ -301,6 +315,7 @@ impl ReadPolicy {
                     _ => (self.classify_shell(&match_ctx, command), false),
                 };
                 shape_parts = cls.part_decisions.clone();
+                net_target = cls.net_target.clone();
                 let mut abs = AbstractContext::from_classification(&cls);
                 // A read-only turn runs a shell part that changes or runs something in the
                 // folder only as Edit would: it asks. The confirmed test command still runs.
@@ -433,6 +448,7 @@ impl ReadPolicy {
                 primary: entry,
                 additional: floor.into_iter().chain(outside).chain(spend).collect(),
                 parts: shape_parts,
+                net_target,
             },
             concrete: LocalContext {
                 subject_id: Some(req.request_id.clone()),
@@ -673,12 +689,53 @@ impl ReadPolicy {
         if let Some(s) = &scratch {
             ctx = ctx.with_scratch_root(s);
         }
-        if crate::run_ports::mentions_loopback(command) {
-            ctx = ctx.with_run_ports(crate::run_ports::listening_for_anchor(
-                root,
-                scratch.as_deref(),
-                self.agent_anchor,
-            ));
+        if let Some(pr) = &self.project_root {
+            ctx = ctx.with_project_root(pr);
+        }
+        let tamma_endpoints = tamma_decide::matrix::risky_services::runtime_tamma_endpoints(
+            tamma_decide::env_floor::state_root(),
+            &self.tamma_endpoints,
+        );
+        if let Some(sr) = &tamma_endpoints.state_root {
+            ctx = ctx.with_state_root(sr);
+        }
+        if crate::run_ports::mentions_loopback(command)
+            || command.contains("curl")
+            || command.contains("wget")
+        {
+            let snap = crate::run_ports::cached_os_snapshot();
+            let svc_ctx = crate::local_service::ServiceCheckContext {
+                run_root: root,
+                project_root: self.project_root.as_deref().or(Some(root)),
+                project_worktrees: &self.project_worktrees,
+                scratch_root: scratch.as_deref(),
+                home_dir: ctx.home_dir.as_deref(),
+                agent_anchor: self.agent_anchor,
+                daemon_anchor: crate::run_ports::ProcessAnchor::current_process(),
+                run_started_at: self.run_started_at,
+                current_uid: crate::local_service::current_effective_uid(),
+                tamma_endpoints: &tamma_endpoints,
+            };
+            if let Some(insp) = crate::local_service::inspect_shell_command(
+                &crate::run_ports::OsListenerProbe,
+                &snap,
+                command,
+                &svc_ctx,
+            ) {
+                if let Some(svc) = insp.local_service {
+                    ctx = ctx.with_fact("local.service", svc.as_fact_str());
+                }
+                if !insp.run_owned_ports.is_empty() {
+                    ctx = ctx.with_run_ports(insp.run_owned_ports);
+                }
+                ctx = ctx.with_net_target(insp.net_target);
+            } else if crate::run_ports::mentions_loopback(command) {
+                ctx = ctx.with_run_ports(crate::run_ports::listening_for_anchor(
+                    root,
+                    scratch.as_deref(),
+                    self.agent_anchor,
+                ));
+            }
         }
         ctx
     }

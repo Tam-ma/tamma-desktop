@@ -203,6 +203,7 @@ fn announce(addr: SocketAddr, host: &str) -> Result<Discovery, Error> {
 async fn listen(host: Arc<SaqrHost>, svc: Arc<Saqr>, lan: &Lan) -> Result<(), Error> {
     let listener = TcpListener::bind(SocketAddr::new(lan.bind, lan.port)).await?;
     let mut addr = listener.local_addr()?;
+    let _tamma_port = tamma_decide::matrix::risky_services::register_tamma_port(addr.port());
     if addr.ip().is_unspecified() {
         let candidates: Vec<IpAddr> = if_addrs::get_if_addrs()?
             .into_iter()

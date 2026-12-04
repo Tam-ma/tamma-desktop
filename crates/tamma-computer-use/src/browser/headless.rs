@@ -5,11 +5,11 @@
 //! browser processes are placed in their own process group and terminated as a whole group
 //! on every error path, on `close_tab`, and on `Drop`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -160,6 +160,33 @@ pub fn is_sandbox_launch_failure(stderr: &str) -> bool {
     mentions_sandbox && mentions_perm
 }
 
+static ACTIVE_CDP_PORTS: OnceLock<Mutex<BTreeMap<u16, usize>>> = OnceLock::new();
+
+fn active_cdp_map() -> &'static Mutex<BTreeMap<u16, usize>> {
+    ACTIVE_CDP_PORTS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn register_cdp_port(port: u16) {
+    let mut map = lock(active_cdp_map());
+    *map.entry(port).or_insert(0) += 1;
+}
+
+fn unregister_cdp_port(port: u16) {
+    let mut map = lock(active_cdp_map());
+    if let Some(count) = map.get_mut(&port) {
+        if *count <= 1 {
+            map.remove(&port);
+        } else {
+            *count -= 1;
+        }
+    }
+}
+
+/// Returns the loopback TCP ports of all currently running Tamma headless browser CDP instances.
+pub fn active_cdp_ports() -> Vec<u16> {
+    lock(active_cdp_map()).keys().copied().collect()
+}
+
 /// RAII guard for a Chromium process spawned in its own process group.
 ///
 /// Guarantees that the browser AND every helper/renderer/GPU subprocess it spawned are
@@ -169,6 +196,7 @@ struct ChromeProcessGuard {
     child: Child,
     pid: u32,
     stderr_buf: Arc<Mutex<String>>,
+    cdp_port: Option<u16>,
 }
 
 impl ChromeProcessGuard {
@@ -213,7 +241,15 @@ impl ChromeProcessGuard {
             child,
             pid,
             stderr_buf,
+            cdp_port: None,
         })
+    }
+
+    fn set_cdp_port(&mut self, port: u16) {
+        if let Some(prev) = self.cdp_port.replace(port) {
+            unregister_cdp_port(prev);
+        }
+        register_cdp_port(port);
     }
 
     fn stderr_text(&self) -> String {
@@ -267,6 +303,9 @@ impl ChromeProcessGuard {
 
 impl Drop for ChromeProcessGuard {
     fn drop(&mut self) {
+        if let Some(port) = self.cdp_port.take() {
+            unregister_cdp_port(port);
+        }
         self.terminate_group();
     }
 }
@@ -644,6 +683,7 @@ fn wait_and_connect_cdp(
                             .min(Duration::from_secs(5))
                             .max(Duration::from_millis(250));
                         if let Ok(cdp) = CdpClient::connect(&ws_url, remaining) {
+                            process.set_cdp_port(port);
                             return Ok(cdp);
                         }
                     }

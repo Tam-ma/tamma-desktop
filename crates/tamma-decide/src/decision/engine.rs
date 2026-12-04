@@ -347,6 +347,7 @@ impl DecisionModule {
             decider,
             count: 1,
             shape: ActionShape::for_action(&action_id, &req.action.parts),
+            net_target: req.action.net_target.clone(),
         };
         self.audit_sink.emit(&audit);
 

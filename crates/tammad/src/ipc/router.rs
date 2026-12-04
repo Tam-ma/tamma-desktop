@@ -152,6 +152,10 @@ impl ServerState {
         let agent_pids = tamma_core::agent_pids::AgentPidRegistry::new();
         // The environment access floor reads the person's labels from this root.
         tamma_decide::env_floor::set_state_root(state_root.path());
+        // Register Tamma's headless browser CDP port provider so `local.tamma` locks it at 101.
+        tamma_decide::matrix::risky_services::register_tamma_ports_provider(
+            tamma_computer_use::browser::active_cdp_ports,
+        );
         ServerState {
             notice_cache: Default::default(),
             decisions: None,
