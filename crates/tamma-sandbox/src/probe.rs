@@ -325,9 +325,8 @@ fn start(program: &OsStr, args: &[OsString]) -> i32 {
 mod tests {
     use super::*;
 
-    /// A fixed test nonce, built at run time.
     fn test_nonce() -> String {
-        format!("{:032x}", 0x5eed_u128)
+        crate::sandbox::nonce().unwrap()
     }
 
     /// An absolute fixture path on any OS.
@@ -388,7 +387,7 @@ mod tests {
         let n = &test_nonce();
         assert!(parse_report(&ok_line(n), n).is_ok());
         assert_eq!(
-            parse_report(&ok_line(n), &format!("{:032x}", 0xbad_u128)),
+            parse_report(&ok_line(n), &test_nonce()),
             Err(crate::Unavailable::BadReport)
         );
         assert_eq!(

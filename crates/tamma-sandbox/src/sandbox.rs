@@ -352,7 +352,7 @@ impl VerifiedChild {
     }
 }
 
-fn nonce() -> Result<String, Unavailable> {
+pub(crate) fn nonce() -> Result<String, Unavailable> {
     let mut b = [0u8; 16];
     getrandom::getrandom(&mut b).map_err(|_| Unavailable::SpawnFailed)?;
     Ok(hex::encode(b))
