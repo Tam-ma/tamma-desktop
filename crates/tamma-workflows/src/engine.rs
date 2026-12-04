@@ -4225,8 +4225,15 @@ impl Workflows {
         wf: &WorkflowRow,
     ) -> Result<tamma_providers::approvals::ReadPolicy> {
         let mut policy = self.approval_policy(wf)?;
+        policy.worktree_edits = true;
         policy.declared_checks = policy.project_checks.is_some();
         Ok(policy)
+    }
+
+    /// Loads the effective autonomy policy (with the tutorial gate applied) for callers that
+    /// evaluate policy decisions directly (such as Brain execution turns).
+    pub fn effective_autonomy_policy(&self) -> Result<crate::governance::AutonomyPolicy> {
+        self.read(crate::policy::load_policy)
     }
 
     /// Where a stage's turn runs: the run's own managed worktree, made now when an earlier
@@ -5491,6 +5498,8 @@ impl Workflows {
             })?;
             let mut context = asked.request.clone();
             context.extend(asked.answers.iter().cloned());
+            let approval_policy = self.implement_policy(wf)?;
+            let env_facts = Some(approval_policy.environment_facts_note(Some(&root)));
             let mut report = self
                 .cfg
                 .ports
@@ -5500,7 +5509,8 @@ impl Workflows {
                     requirements: asked.approved.as_ref().map(|a| a.text()),
                     checks,
                     open_review,
-                    approval_policy: self.implement_policy(wf)?,
+                    env_facts,
+                    approval_policy,
                     project_id: wf.project_id.clone(),
                     workflow_id: wf.workflow_id.clone(),
                     worktree_path: root.clone(),

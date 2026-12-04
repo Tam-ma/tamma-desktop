@@ -3825,20 +3825,31 @@ fn strip_process_substitutions(segment: &str) -> String {
     let mut out = String::with_capacity(segment.len());
     let mut i = 0usize;
     let mut quote: Option<u8> = None;
+    // The end of the whole character that starts at byte `i`: `i` moves by whole characters,
+    // so slicing never lands inside one.
+    let char_end = |i: usize| -> usize {
+        segment
+            .get(i..)
+            .and_then(|s| s.chars().next())
+            .map_or(i + 1, |c| i + c.len_utf8())
+            .min(segment.len())
+    };
 
     while i < bytes.len() {
         let b = bytes[i];
         if let Some(q) = quote {
             if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
-                out.push_str(&segment[i..i + 2]);
-                i += 2;
+                let end = char_end(i + 1);
+                out.push_str(&segment[i..end]);
+                i = end;
                 continue;
             }
             if b == q {
                 quote = None;
             }
-            out.push(b as char);
-            i += 1;
+            let end = char_end(i);
+            out.push_str(&segment[i..end]);
+            i = end;
             continue;
         }
         if b == b'$' && bytes.get(i + 1) == Some(&b'\'') {
@@ -3855,8 +3866,9 @@ fn strip_process_substitutions(segment: &str) -> String {
             continue;
         }
         if b == b'\\' && i + 1 < bytes.len() {
-            out.push_str(&segment[i..i + 2]);
-            i += 2;
+            let end = char_end(i + 1);
+            out.push_str(&segment[i..end]);
+            i = end;
             continue;
         }
         if b == b'\'' || b == b'"' {
@@ -3888,8 +3900,9 @@ fn strip_process_substitutions(segment: &str) -> String {
             i = j;
             continue;
         }
-        out.push(b as char);
-        i += 1;
+        let end = char_end(i);
+        out.push_str(&segment[i..end]);
+        i = end;
     }
     out
 }
@@ -4267,6 +4280,15 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
     let mut tok_dynamic = false;
     let mut tok_starts_var = false;
     let mut tok_starts_glob = false;
+    // The character at byte `i` and its length. `i` only ever moves by whole characters, so
+    // it stays on a character boundary: a multi-byte character is pushed whole, never as
+    // its bytes, and slicing at `i` cannot panic.
+    let at = |i: usize| -> (char, usize) {
+        segment
+            .get(i..)
+            .and_then(|s| s.chars().next())
+            .map_or(('\u{FFFD}', 1), |c| (c, c.len_utf8()))
+    };
 
     let flush = |out: &mut Vec<RawShellToken>,
                  cur: &mut String,
@@ -4311,13 +4333,15 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
             i += 2;
             while i < bytes.len() && bytes[i] != b'\'' {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    cur.push(bytes[i] as char);
-                    cur.push(bytes[i + 1] as char);
-                    i += 2;
+                    let (c, n) = at(i + 1);
+                    cur.push('\\');
+                    cur.push(c);
+                    i += 1 + n;
                     continue;
                 }
-                cur.push(bytes[i] as char);
-                i += 1;
+                let (c, n) = at(i);
+                cur.push(c);
+                i += n;
             }
             if i < bytes.len() {
                 cur.push('\'');
@@ -4339,8 +4363,9 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
                         continue;
                     }
                 }
-                cur.push(bytes[i] as char);
-                i += 1;
+                let (c, n) = at(i);
+                cur.push(c);
+                i += n;
             }
             if i < bytes.len() {
                 i += 1;
@@ -4356,8 +4381,9 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
             has_token = true;
             i += 1;
             while i < bytes.len() && bytes[i] != b'\'' {
-                cur.push(bytes[i] as char);
-                i += 1;
+                let (c, n) = at(i);
+                cur.push(c);
+                i += n;
             }
             if i < bytes.len() {
                 i += 1;
@@ -4382,8 +4408,9 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
                     }
                     tok_dynamic = true;
                 }
-                cur.push(bytes[i] as char);
-                i += 1;
+                let (c, n) = at(i);
+                cur.push(c);
+                i += n;
             }
             if i < bytes.len() {
                 i += 1;
@@ -4392,8 +4419,9 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
         }
         if b == b'\\' && i + 1 < bytes.len() {
             has_token = true;
-            cur.push(bytes[i + 1] as char);
-            i += 2;
+            let (c, n) = at(i + 1);
+            cur.push(c);
+            i += 1 + n;
             continue;
         }
         // Check unquoted redirection operators (longest match first).
@@ -4431,8 +4459,9 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
             tok_dynamic = true;
         }
         has_token = true;
-        cur.push(b as char);
-        i += 1;
+        let (c, n) = at(i);
+        cur.push(c);
+        i += n;
     }
     flush(
         &mut out,
@@ -4789,9 +4818,30 @@ pub fn shell_part_argvs(command: &str) -> Option<Vec<Vec<String>>> {
     )
 }
 
+/// The shell text the readers outside the matcher see (#315's floor, the governance check,
+/// #315's backslash check): the command with each heredoc that is only data taken out, so a
+/// body written to a file is never read as commands. A heredoc a program reads (`python3 -`,
+/// `bash`, `cat <<EOF | sh`) stays. `None` when the part-by-part pass does not read the
+/// command: the caller reads it as written, failing closed.
+pub fn shell_without_data_heredocs(command: &str) -> Option<super::DataHeredocs> {
+    if command.len() > MAX_BASH_SCRIPT_BYTES {
+        return None;
+    }
+    super::normalize::without_data_heredocs(command)
+}
+
+/// The command as a plain list of simple commands (`;`, `&&`, `||`, `|`), as the part-by-part
+/// pass lexes it. `None` for anything more: line breaks, comments, groups, heredocs, `&`.
+pub fn shell_plain_list(command: &str) -> Option<Vec<super::PlainStage>> {
+    if command.len() > MAX_BASH_SCRIPT_BYTES {
+        return None;
+    }
+    super::normalize::plain_list(command)
+}
+
 /// Actions that run code the agent chose in the run folder. Without a verified sandbox they are
 /// raised to `shell.run` (H6); remove an id here to let it follow the dial again.
-const UNSANDBOXED_CODE: &[&str] = &["shell.run.local", "process.server"];
+pub(crate) const UNSANDBOXED_CODE: &[&str] = &["shell.run.local", "process.server"];
 
 /// Git map forms that may run a repository hook: anything that commits, moves `HEAD`,
 /// checks files out or updates a ref (`reference-transaction`). Plain reads run none.
@@ -6259,6 +6309,7 @@ fn classify_bash_depth(
         // folder (or a command already allowed to run anything there) does not floor later parts.
         let mut seg_in_run_only = !map.is_empty();
         let mut seg_runs_code = false;
+        let seg_has_file_redirect = segment_has_file_redirect(seg_clean);
         for cand_cwd in &active_cwds {
             current_ctx.cwd = cand_cwd.clone();
             let seg_cls = classify_bash_segment(
@@ -6284,8 +6335,14 @@ fn classify_bash_depth(
             seg_in_run_only &= seg_cls.scope == ActionScope::Run
                 && !seg_cls.elevated
                 && S1_IN_RUN_ACTIONS.contains(&seg_cls.action_id.as_str());
+            // A later segment carrying an output or input file redirect (`> out.txt`, `< lnk`)
+            // is never exempt from S1, because an earlier segment may have staged a symlink at
+            // that target (e.g. pointing at an in-run `.env` file, which `tamma-sandbox` permits
+            // reading and writing). Similarly, file-naming `fs.read` / `git.read` / `fs.write`
+            // segments after `prior_ran_code` remain floored by S1 even when `sandbox_verified`.
             seg_exempt_from_s1 &= seg_cls.scope == ActionScope::Run
                 && !seg_cls.elevated
+                && !seg_has_file_redirect
                 && (S1_EXEMPT_AFTER.contains(&seg_cls.action_id.as_str())
                     || current_ctx.sandbox_verified
                         && UNSANDBOXED_CODE.contains(&seg_cls.action_id.as_str()));
@@ -6302,7 +6359,7 @@ fn classify_bash_depth(
         prior_ran_code |= seg_runs_code;
         match classify_s1_segment_state_role(matrix, seg_clean) {
             SegmentStateRole::None => {}
-            SegmentStateRole::GitAddOrCommit if seg_in_run_only => {}
+            SegmentStateRole::GitAddOrCommit if seg_in_run_only && !seg_runs_code => {}
             SegmentStateRole::GitAddOrCommit => prior_git_stage_or_commit = true,
             SegmentStateRole::Mutates
                 if seg_in_run_only
@@ -6622,9 +6679,24 @@ fn segment_reads_no_files(matrix: &ActionMatrix, seg_clean: &str) -> bool {
 }
 
 /// Parts that already run any code in the run folder: a state change before them cannot make
-/// them reach further, so S1 does not floor them. The confirmed test command always; an agent's
-/// own script only inside a verified sandbox (see [`UNSANDBOXED_CODE`]).
+/// them reach further (unless the part carries a shell file redirect), so S1 does not floor them.
+/// The confirmed test command always; an agent's own script only inside a verified sandbox (see
+/// [`UNSANDBOXED_CODE`]).
 const S1_EXEMPT_AFTER: &[&str] = &["test.run"];
+
+/// Whether a segment carries an output or input file redirection (other than `/dev/null`,
+/// `/dev/stdout`, `/dev/stderr`, or `/dev/stdin`).
+fn segment_has_file_redirect(seg_clean: &str) -> bool {
+    let parsed = parse_segment_redirects(seg_clean);
+    parsed
+        .output_targets
+        .iter()
+        .any(|t| !matches!(t.as_str(), "/dev/null" | "/dev/stdout" | "/dev/stderr"))
+        || parsed
+            .input_targets
+            .iter()
+            .any(|t| !matches!(t.as_str(), "/dev/null" | "/dev/stdin"))
+}
 
 /// Whether a segment can create a link (`ln`, `cp -s`, `cp -l`), which a later read could follow
 /// out of the folder.

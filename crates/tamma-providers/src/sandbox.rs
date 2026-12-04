@@ -1177,9 +1177,10 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
             }
         }
 
-        // Put the launcher itself in its own process group and synchronously register its PGID
-        // BEFORE spawning the confined child so teardown can always sweep it. Fail closed if
-        // process-group registration or kernel start-token capture fails.
+        // Put the launcher itself in its own dedicated process group and synchronously register
+        // its PGID BEFORE spawning the confined child. The confined child inherits this
+        // already-registered process group (`inherit_process_group(true)`), eliminating any
+        // fork-to-registration gap so turn teardown can never orphan a confined process.
         let self_pid = std::process::id();
         let _ = nix::unistd::setpgid(nix::unistd::Pid::from_raw(0), nix::unistd::Pid::from_raw(0));
         let wrapper_pgid =
@@ -1187,29 +1188,21 @@ fn run_confined(cfg: &LauncherConfig, cmd_args: &[OsString]) -> Result<i32, Unav
         if wrapper_pgid != self_pid {
             return Err(Unavailable::StateDir);
         }
-        let _wrapper_pgid_guard = register_active_pgid(&cfg.pgids_dir, wrapper_pgid, true)?;
-
-        // Register the confined child's PGID synchronously inside `on_spawn` immediately after the
-        // OS spawns the child and BEFORE waiting on the sandbox probe report, closing any window
-        // where teardown kills the launcher before the child PGID is on disk.
-        let child_guard_slot: Arc<Mutex<Option<ActivePgidGuard>>> = Arc::new(Mutex::new(None));
-        let child_guard_hook = Arc::clone(&child_guard_slot);
-        let pgids_dir = cfg.pgids_dir.clone();
-        cmd.on_spawn(move |child_pgid| {
-            let guard = register_active_pgid(&pgids_dir, child_pgid, false)?;
-            *child_guard_hook.lock().unwrap_or_else(|p| p.into_inner()) = Some(guard);
-            Ok(())
-        });
+        let _wrapper_pgid_guard = register_active_pgid(&cfg.pgids_dir, wrapper_pgid)?;
+        cmd.inherit_process_group(true);
 
         let mut verified = cmd.spawn()?;
         let _receipt = verified.receipt();
-        let _child_pgid_guard = child_guard_slot
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
         // Record the per-turn wrapper-seen handshake into the pre-created `(dev, ino)`-verified
-        // marker AFTER `tamma-sandbox` has confirmed confinement AND the child PGID is registered.
-        write_verified_seen_marker(&cfg.seen_marker, cfg.seen_marker_id, &cfg.seen_nonce)?;
+        // marker AFTER `tamma-sandbox` has confirmed confinement. If the handshake channel was
+        // tampered with, immediately kill and reap the confined child before failing closed.
+        if let Err(e) =
+            write_verified_seen_marker(&cfg.seen_marker, cfg.seen_marker_id, &cfg.seen_nonce)
+        {
+            let _ = verified.child().kill();
+            let _ = verified.child().wait();
+            return Err(e);
+        }
         let mut out = std::io::stdout().lock();
         let mut buf = [0u8; 4096];
         loop {
@@ -1341,28 +1334,74 @@ fn owned_by_current_user(_meta: &std::fs::Metadata) -> bool {
 struct ActivePgidGuard {
     path: PathBuf,
     pgid: u32,
-    is_self_group: bool,
 }
 
 #[cfg(unix)]
 impl Drop for ActivePgidGuard {
     fn drop(&mut self) {
-        if self.is_self_group {
+        // Only remove the process-group record once no other process besides this exiting
+        // launcher remains in `self.pgid`. If background descendants (e.g. `sleep 60 &`) outlived
+        // the confined command, keep the record so turn teardown sweeps them.
+        if !group_has_other_member(self.pgid, std::process::id()) {
             let _ = std::fs::remove_file(&self.path);
-            return;
         }
-        // Only remove a confined child's PGID record once the kernel confirms zero processes
-        // remain in that process group (`ESRCH`). If background descendants (e.g. `sleep 60 &`)
-        // outlived the leader, keep the record so turn teardown sweeps them.
-        if let Ok(pgid_i32) = i32::try_from(self.pgid) {
-            if matches!(
-                nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid_i32), None),
-                Err(nix::errno::Errno::ESRCH)
-            ) {
-                let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Returns `true` if any process other than `self_pid` still belongs to process group `pgid`
+/// (or fail-safe `true` if inspection fails so teardown still sweeps the group).
+#[cfg(target_os = "linux")]
+fn group_has_other_member(pgid: u32, self_pid: u32) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return true;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+        if let ProcessIdentityLookup::Found {
+            pgid: proc_pgid, ..
+        } = process_identity(pid)
+        {
+            if proc_pgid == pgid {
+                return true;
             }
         }
     }
+    false
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn group_has_other_member(pgid: u32, self_pid: u32) -> bool {
+    let Ok(out) = std::process::Command::new("/bin/ps")
+        .args(["-g", &pgid.to_string(), "-o", "pid="])
+        .env_clear()
+        .env("PATH", "/bin:/usr/bin")
+        .output()
+    else {
+        return true;
+    };
+    if !out.status.success() {
+        return true;
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match trimmed.parse::<u32>() {
+            Ok(pid) if pid == self_pid => {}
+            _ => return true,
+        }
+    }
+    false
 }
 
 #[cfg(unix)]
@@ -1382,11 +1421,7 @@ enum ProcessIdentityLookup {
 }
 
 #[cfg(unix)]
-fn register_active_pgid(
-    pgids_dir: &Path,
-    pgid: u32,
-    is_self_group: bool,
-) -> Result<ActivePgidGuard, Unavailable> {
+fn register_active_pgid(pgids_dir: &Path, pgid: u32) -> Result<ActivePgidGuard, Unavailable> {
     let my_uid = nix::unistd::geteuid().as_raw();
     let wrapper_pid = std::process::id();
     let ProcessIdentityLookup::Found {
@@ -1414,14 +1449,9 @@ fn register_active_pgid(
         wrapper_start_token,
     };
     let bytes = serde_json::to_vec(&rec).map_err(|_| Unavailable::StateDir)?;
-    let prefix = if is_self_group { "wrapper" } else { "child" };
-    let path = pgids_dir.join(format!("{prefix}-{pgid}.json"));
+    let path = pgids_dir.join(format!("pgid-{pgid}.json"));
     write_private_file_atomic(&path, &bytes, 0o600)?;
-    Ok(ActivePgidGuard {
-        path,
-        pgid,
-        is_self_group,
-    })
+    Ok(ActivePgidGuard { path, pgid })
 }
 
 #[cfg(unix)]
@@ -1597,7 +1627,7 @@ fn process_identity(pid: u32) -> ProcessIdentityLookup {
     let Some((_, after_comm)) = stat.rsplit_once(')') else {
         return ProcessIdentityLookup::Error;
     };
-    let fields: Vec<&str> = after_comm.trim().split_whitespace().collect();
+    let fields: Vec<&str> = after_comm.split_whitespace().collect();
     // After `comm)`, field 0 is state, 1 is ppid, 2 is pgrp, ..., 19 is starttime (clock ticks).
     let (Some(ppid), Some(pgid), Some(starttime)) = (
         fields.get(1).and_then(|s| s.parse::<u32>().ok()),

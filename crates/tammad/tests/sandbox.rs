@@ -1252,7 +1252,7 @@ fn marker_replacement_and_fifo_latch_controller_unverified_without_blocking() {
     }
 
     // 3. Replacing `seen_marker` with a new empty `0o600` file (new inode) causes the launcher
-    //    to fail closed and prevents `ctl.is_verified()` from ever flipping to `true`.
+    //    to kill & reap the confined child, fail closed, and keep `ctl.is_verified()` false.
     {
         let receipt = sb.verify_turn(&policy).unwrap();
         let guard = sb.prepare_launcher(&policy, &read_only, None).unwrap();
@@ -1270,15 +1270,33 @@ fn marker_replacement_and_fifo_latch_controller_unverified_without_blocking() {
         std::fs::set_permissions(&repl, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::rename(&repl, guard.seen_marker()).unwrap();
 
+        let sleep_pid_file = f.run.join("seen-fail-sleep.pid");
+        let start = std::time::Instant::now();
         let out = std::process::Command::new(guard.script_path())
             .current_dir(&f.run)
-            .arg("echo ok")
+            .arg(format!(
+                "echo $$ > '{}'; exec /bin/sleep 60",
+                sleep_pid_file.display()
+            ))
             .output()
             .unwrap();
         assert_eq!(
             out.status.code(),
             Some(tamma_sandbox::probe::EXIT_CHECK_FAILED)
         );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "seen_marker failure must kill the confined sleep immediately"
+        );
+        if let Ok(text) = std::fs::read_to_string(&sleep_pid_file) {
+            if let Ok(pid) = text.trim().parse::<u32>() {
+                let alive = std::process::Command::new("/bin/kill")
+                    .args(["-0", &pid.to_string()])
+                    .status()
+                    .is_ok_and(|s| s.success());
+                assert!(!alive, "confined child {pid} survived seen_marker failure");
+            }
+        }
         assert!(!ctl.is_verified());
         assert!(ctl.is_latched_failed());
     }

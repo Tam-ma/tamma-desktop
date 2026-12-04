@@ -192,6 +192,7 @@ impl Sandbox {
             sentinel,
             kind: self.backend.kind(),
             report_timeout: self.report_timeout,
+            inherit_process_group: false,
             on_spawn: None,
         })
     }
@@ -213,6 +214,7 @@ pub struct SandboxedCommand {
     sentinel: TcpListener,
     kind: BackendKind,
     report_timeout: Duration,
+    inherit_process_group: bool,
     on_spawn: Option<OnSpawnHook>,
 }
 
@@ -225,16 +227,25 @@ impl std::fmt::Debug for SandboxedCommand {
             .field("cwd", &self.cwd)
             .field("kind", &self.kind)
             .field("report_timeout", &self.report_timeout)
+            .field("inherit_process_group", &self.inherit_process_group)
             .field("has_on_spawn", &self.on_spawn.is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl SandboxedCommand {
+    /// When `true`, skips calling `setpgid(0, 0)` on the confined child so it inherits the
+    /// caller's already-registered dedicated process group with zero spawn-to-registration gap.
+    /// Defaults to `false` (each spawn gets its own process group).
+    pub fn inherit_process_group(&mut self, inherit: bool) -> &mut Self {
+        self.inherit_process_group = inherit;
+        self
+    }
+
     /// Registers a hook invoked immediately after the OS spawns the confined process (in its own
-    /// process group `child_pid` on Unix) and **before** waiting for the probe's report. If the
-    /// hook returns `Err(err)`, the spawned process group is killed immediately and [`Self::spawn`]
-    /// fails closed with `err`.
+    /// process group `child_pid` on Unix unless [`Self::inherit_process_group`] is set) and
+    /// **before** waiting for the probe's report. If the hook returns `Err(err)`, the spawned
+    /// process is killed immediately and [`Self::spawn`] fails closed with `err`.
     pub fn on_spawn<F>(&mut self, hook: F) -> &mut Self
     where
         F: FnOnce(u32) -> Result<(), Unavailable> + 'static,
@@ -295,20 +306,21 @@ impl SandboxedCommand {
         }
         self.command.stdout(Stdio::piped());
         #[cfg(unix)]
-        {
+        if !self.inherit_process_group {
             use std::os::unix::process::CommandExt;
             // Its own process group, so a failed spawn takes every descendant with it.
             self.command.process_group(0);
         }
+        let inherit_pg = self.inherit_process_group;
         let mut child = self.command.spawn().map_err(|_| Unavailable::SpawnFailed)?;
         if let Some(hook) = self.on_spawn.take() {
             if let Err(err) = hook(child.id()) {
-                kill(&mut child);
+                kill_spawned(&mut child, inherit_pg);
                 return Err(err);
             }
         }
         let Some(stdout) = child.stdout.take() else {
-            kill(&mut child);
+            kill_spawned(&mut child, inherit_pg);
             return Err(Unavailable::SpawnFailed);
         };
         let (tx, rx) = mpsc::channel();
@@ -336,9 +348,10 @@ impl SandboxedCommand {
                     spawn_id: self.nonce,
                     backend: self.kind,
                 },
+                inherited_group: inherit_pg,
             }),
             Err(e) => {
-                kill(&mut child);
+                kill_spawned(&mut child, inherit_pg);
                 Err(e)
             }
         }
@@ -371,9 +384,11 @@ fn is_loader_var(key: &OsStr) -> bool {
         .contains(&k.as_str())
 }
 
-/// Kills the child's whole process group (Unix), then the child, and reaps it.
-fn kill(child: &mut Child) {
-    kill_group(child.id());
+/// Kills the spawned child (and its whole process group when it owns one), then reaps it.
+fn kill_spawned(child: &mut Child, inherited_group: bool) {
+    if !inherited_group {
+        kill_group(child.id());
+    }
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -433,6 +448,7 @@ pub struct VerifiedChild {
     child: Child,
     stdout: BufReader<ChildStdout>,
     receipt: Confined,
+    inherited_group: bool,
 }
 
 impl VerifiedChild {
@@ -451,9 +467,10 @@ impl VerifiedChild {
         &mut self.child
     }
 
-    /// Kills the command and everything it started (its process group, on Unix).
+    /// Kills the command and everything it started (its process group, on Unix, unless it
+    /// inherited the caller's process group).
     pub fn kill(&mut self) {
-        kill(&mut self.child);
+        kill_spawned(&mut self.child, self.inherited_group);
     }
 
     /// Reads stdout (and stderr, if piped) to the end and waits.
