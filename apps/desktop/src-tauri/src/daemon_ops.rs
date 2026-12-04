@@ -792,6 +792,17 @@ pub enum DaemonOp {
         project_id: String,
         enabled: bool,
     },
+    /// The pre-commit secret check: the global switch and each project's state (codes only).
+    SecretHookStatus,
+    /// "Block secret files in my own commits" for every project.
+    SecretHookSet {
+        enabled: bool,
+    },
+    /// One project's own switch; `None` follows the global one again.
+    ProjectSecretHookSet {
+        project_id: String,
+        enabled: Option<bool>,
+    },
     /// The latest repository check for a project (enums and counts only).
     RepoHygieneStatus {
         project_id: String,
@@ -2939,6 +2950,19 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("enabled".into(), json!(enabled));
             "project.jev_reasoning.set"
         }
+        DaemonOp::SecretHookStatus => "secret_hook.status",
+        DaemonOp::SecretHookSet { enabled } => {
+            m.insert("enabled".into(), json!(enabled));
+            "secret_hook.set"
+        }
+        DaemonOp::ProjectSecretHookSet {
+            project_id,
+            enabled,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("enabled".into(), json!(enabled));
+            "project.secret_hook.set"
+        }
         DaemonOp::RepoHygieneStatus { project_id } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             "repo.hygiene.status"
@@ -4588,6 +4612,15 @@ mod tests {
             (
                 json!({"op":"project_jev_reasoning_set","project_id":"p","enabled":true}),
                 "project.jev_reasoning.set",
+            ),
+            (json!({"op":"secret_hook_status"}), "secret_hook.status"),
+            (
+                json!({"op":"secret_hook_set","enabled":false}),
+                "secret_hook.set",
+            ),
+            (
+                json!({"op":"project_secret_hook_set","project_id":"p","enabled":null}),
+                "project.secret_hook.set",
             ),
             (json!({"op":"roles_get"}), "provider.roles.get"),
             (

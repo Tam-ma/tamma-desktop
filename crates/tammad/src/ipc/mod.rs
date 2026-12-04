@@ -14,6 +14,7 @@ pub(crate) mod providers;
 pub mod router;
 pub mod rpc;
 mod saqr;
+mod secret_hooks;
 mod terminal;
 mod threads;
 pub mod transport;
@@ -34,6 +35,8 @@ pub(crate) use native::{
 pub use native::{ConsentProof, ATTESTATION_FILE, ATTESTATION_PARAM};
 pub(crate) use providers::event_sink as provider_event_sink;
 pub use saqr::SaqrHost;
+pub use secret_hooks::SecretHooks;
+pub(crate) use secret_hooks::open_projects as secret_hooks_open_projects;
 pub(crate) use saqr::SaqrPeerTransport;
 pub(crate) use terminal::event_sink as terminal_event_sink;
 pub(crate) use threads::{kicker as thread_kicker, ThreadGovernance};

@@ -264,6 +264,21 @@ jobs:
       # A Desktop-launched daemon stops with its app on Windows (real binary, real parent).
       - run: cargo test --locked -p tammad --test process_windows
 
+  precommit-hook-windows:
+    name: Pre-commit secret check (Windows)
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Install, chain and remove with Windows paths (LF only, quoted forward-slash path).
+      - run: cargo test --locked -p tamma-git --test secret_hook
+      # Real `git commit`s run the hook through Git for Windows' sh and the built tamma.exe.
+      - run: cargo test --locked -p tamma-cli --test hook_pre_commit
+
   # apps/desktop/src-tauri is its own Cargo project (not a workspace member).
   # Two static jobs (not a matrix) so the Windows check is always created and
   # reports as skipped when it doesn't run.

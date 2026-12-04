@@ -179,6 +179,9 @@ export type DaemonOp =
   | { op: "project_git_init"; project_id: string }
   | { op: "project_jev_reasoning_get"; project_id: string }
   | { op: "project_jev_reasoning_set"; project_id: string; enabled: boolean }
+  | { op: "secret_hook_status" }
+  | { op: "secret_hook_set"; enabled: boolean }
+  | { op: "project_secret_hook_set"; project_id: string; enabled: boolean | null }
   | { op: "repo_hygiene_status"; project_id: string }
   | { op: "repo_hygiene_run"; project_id: string; trigger: "project-opened" | "chat-request" }
   | { op: "repo_hygiene_proposal"; workflow_id: string }

@@ -205,6 +205,11 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         // `git.init` from Desktop is the person's own click ("Make this a Git repo"), never an
         // agent's: Tamma asks for one through `project_create` with `git`, which the dial gates.
         "project.git_init" => Some("make a project's folder a Git repository"),
+        // The check that keeps secret files out of the person's own commits: only the person
+        // turns it off, never an agent (it would take the guard off its own commits).
+        "secret_hook.set" | "project.secret_hook.set" => {
+            Some("turn the pre-commit secret check on or off")
+        }
         // An agent must never rewrite the prompts other agents run with.
         "config.prompt_set" | "config.prompt_reset" => Some("change agent prompts"),
         "decision.key.set" | "decision.key.clear" | "decision.key.verify" => {

@@ -3385,6 +3385,7 @@ dependencies = [
  "tamma-brain-client",
  "tamma-connectors",
  "tamma-core",
+ "tamma-git",
  "tamma-mcp",
  "tamma-providers",
  "tamma-saqr",

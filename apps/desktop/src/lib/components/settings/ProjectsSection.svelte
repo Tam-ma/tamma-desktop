@@ -15,6 +15,7 @@
   import type { MessageKey } from "../../i18n/catalog.en";
   import RepoHygieneChanges from "./RepoHygieneChanges.svelte";
   import ProjectsRootSetting from "./ProjectsRootSetting.svelte";
+  import { secretHookLine, type SecretHookStatus } from "../../stores/secret-hook";
 
   let { show = undefined }: { show?: "projects" | "worktrees" } = $props();
 
@@ -104,6 +105,56 @@
       input.checked = jev[projectId] === true;
     }
   }
+  // The pre-commit secret check: one global switch, and each project's own. The daemon answers
+  // states and reason codes only. Adding a project installs it in the background, so a project
+  // without a state yet is read again shortly.
+  let hooks = $state<SecretHookStatus | null>(null);
+  let hooksError = $state("");
+  let hooksBusy = $state(false);
+  let hooksGeneration = 0;
+  let hooksRetry: ReturnType<typeof setTimeout> | undefined;
+  async function loadHooks(retries = 5) {
+    const generation = ++hooksGeneration;
+    clearTimeout(hooksRetry);
+    try {
+      const next = await daemon.secretHookStatus();
+      if (generation !== hooksGeneration) return;
+      hooks = next;
+      hooksError = "";
+      const pending = registeredIds.split("\n").filter(Boolean).some((id) => !next.projects[id]?.state);
+      if (pending && retries > 0) hooksRetry = setTimeout(() => void loadHooks(retries - 1), 1000);
+    } catch (e) {
+      if (generation === hooksGeneration) hooksError = message(e);
+    }
+  }
+  $effect(() => {
+    if (show === "worktrees" || daemon.connection.phase !== "connected") return;
+    void registeredIds;
+    untrack(() => void loadHooks());
+    return () => clearTimeout(hooksRetry);
+  });
+  async function changeHooks(run: () => Promise<SecretHookStatus>) {
+    error = "";
+    const generation = ++hooksGeneration;
+    hooksBusy = true;
+    try {
+      const next = await run();
+      if (generation === hooksGeneration) hooks = next;
+    } catch (e) {
+      error = message(e);
+    } finally {
+      hooksBusy = false;
+    }
+  }
+  async function setGlobalHook(input: HTMLInputElement) {
+    await changeHooks(() => daemon.setSecretHook(input.checked));
+    // Show what is in effect, also when the change was refused.
+    input.checked = hooks?.enabled ?? true;
+  }
+  async function setProjectHook(projectId: string, input: HTMLInputElement) {
+    await changeHooks(() => daemon.setProjectSecretHook(projectId, input.checked));
+    input.checked = hooks?.projects[projectId]?.enabled ?? hooks?.enabled ?? true;
+  }
   // Git per project: read from the folder for a project Tamma hasn't said about yet, so
   // "Make this a Git repo" shows only for a project without Git.
   $effect(() => {
@@ -168,6 +219,18 @@
     {#if show === undefined}<h3 class="text-[13px] font-semibold">Projects</h3>{/if}
     <button type="button" class="btn self-start" disabled={!daemon.isLive} onclick={() => void pickProject()} data-testid="projects-add">{i18n.t("project.add")}</button>
     <ProjectsRootSetting />
+    <div class="flex flex-col gap-1 text-[13px]" data-testid="secret-hook-global">
+      <label class="flex items-center gap-2">
+        <input type="checkbox" role="switch" checked={hooks?.enabled ?? true} aria-checked={hooks?.enabled ?? true}
+          disabled={!daemon.isLive || hooksBusy || hooks === null} aria-busy={hooks === null && !hooksError}
+          aria-describedby="secret-hook-global-hint"
+          onchange={(e) => void setGlobalHook(e.currentTarget)}
+          data-testid="secret-hook-global-switch" />
+        <span class="font-medium">{i18n.t("secretHook.global")}</span>
+      </label>
+      <p id="secret-hook-global-hint" class="text-xs text-faint">{i18n.t("secretHook.globalHint")}</p>
+      {#if hooksError}<p role="alert" class="text-xs text-danger" data-testid="secret-hook-error">{i18n.t("secretHook.loadFailed", { reason: hooksError })}</p>{/if}
+    </div>
     {#if warning}<p role="status" class="text-[13px]">{warning}</p>{/if}
     {#if error}<p role="alert" class="text-danger">{error}</p>{/if}
     <ul class="card max-h-[32rem] divide-y divide-line overflow-y-auto text-[13px]" aria-label="Projects" data-testid="projects-list">
@@ -223,6 +286,27 @@
                   onclick={() => void loadJev(project.id)} data-testid="project-jev-reasoning-retry-{project.id}">{i18n.t("project.jevReasoningRetryShort")}</button>
               {/if}
             </div>
+            {#if project.git !== false}
+              {@const hook = hooks?.projects[project.id]}
+              {@const hookLine = secretHookLine(hook)}
+              {@const hookOn = hook?.enabled ?? hooks?.enabled ?? true}
+              <div class="flex basis-full flex-wrap items-center gap-x-2 gap-y-0.5 text-xs" data-testid="secret-hook-row-{project.id}" data-state={hook?.state ?? "none"}>
+                <label class="flex items-center gap-2">
+                  <input type="checkbox" role="switch" checked={hookOn} aria-checked={hookOn}
+                    disabled={!daemon.isLive || hooksBusy || hooks === null}
+                    aria-label={i18n.t("secretHook.projectLabel", { name: project.name })}
+                    onchange={(e) => void setProjectHook(project.id, e.currentTarget)}
+                    data-testid="secret-hook-{project.id}" />
+                  <span class="text-muted">{i18n.t("secretHook.project")}</span>
+                </label>
+                {#if hookLine}<span class={hookLine.warn ? "text-warn" : "text-faint"} data-testid="secret-hook-state-{project.id}">{i18n.t(hookLine.key)}</span>{/if}
+                {#if hook && hook.project !== null}
+                  <button type="button" class="text-xs" disabled={!daemon.isLive || hooksBusy}
+                    onclick={() => void changeHooks(() => daemon.setProjectSecretHook(project.id, null))}
+                    data-testid="secret-hook-follow-{project.id}">{i18n.t("secretHook.followGlobal")}</button>
+                {/if}
+              </div>
+            {/if}
             <div class="flex basis-full items-center gap-2 text-xs" data-testid="repo-hygiene-{project.id}" data-outcome={h?.outcome ?? "none"}>
               <span class="text-muted">{i18n.t("hygiene.title")}</span>
               {#if meta}<span class="chip !h-5 text-2xs {meta.cls}" data-testid="repo-hygiene-chip">{i18n.t(meta.key)}</span>{/if}

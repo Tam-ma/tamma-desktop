@@ -103,6 +103,10 @@ pub struct DaemonConfig {
     /// Inject the `tamma mcp` control-plane bridge into every provider turn when
     /// `providers.default_mcp_servers` is empty and the `tamma` CLI can be located (Wave 13D).
     pub inject_tamma_mcp: bool,
+    /// The bundled `tamma` CLI that the default-on pre-commit secret check runs in local
+    /// projects (default: the `tamma` next to this executable, never `PATH` or
+    /// `TAMMA_CLI_BIN`). `None` installs no hook.
+    pub secret_hook_cli: Option<PathBuf>,
 }
 
 /// Environment variable naming the `tamma` CLI used for the injected MCP bridge.
@@ -254,6 +258,7 @@ impl DaemonConfig {
             hold_lock_after_drain: false,
             health: crate::telemetry::HealthConfig::default(),
             inject_tamma_mcp: true,
+            secret_hook_cli: resolve_tamma_cli(None, std::env::current_exe().ok()),
             brain: tamma_brain_client::BrainConfig::for_state_root(state_root.path()),
             state_root,
         }
@@ -731,7 +736,13 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         .iter()
         .filter_map(|p| std::fs::canonicalize(p).ok())
         .collect();
+    server_state.secret_hooks = Some(Arc::new(crate::ipc::SecretHooks::new(
+        server_state.state_root.path(),
+        config.secret_hook_cli.clone(),
+    )));
     let state = Arc::new(server_state);
+    // Opening the projects: each gets (or loses) the pre-commit secret check, in the background.
+    crate::ipc::secret_hooks_open_projects(&state);
     if let Some(host) = &state.saqr {
         let _ = host.state.set(Arc::downgrade(&state));
     }

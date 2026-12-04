@@ -132,6 +132,9 @@ pub struct ServerState {
     pub brain: Option<Arc<tamma_brain_client::BrainService>>,
     /// The Tamma Desktop GitHub App (connect, repo bindings, updates); `None` without Brain state.
     pub github: Option<Arc<tamma_brain_client::GithubApp>>,
+    /// The default-on pre-commit secret check in local projects; `None` in embedders that
+    /// don't set it up.
+    pub secret_hooks: Option<Arc<super::SecretHooks>>,
     /// Live streaming provider turns (`provider.turn.*`, Wave 13D).
     pub turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
     instance_id: uuid::Uuid,
@@ -186,6 +189,7 @@ impl ServerState {
             extra_agent_pids: Mutex::new(std::collections::HashSet::new()),
             brain: None,
             github: None,
+            secret_hooks: None,
             turns,
             health: Arc::new(crate::telemetry::HealthEngine::new(
                 crate::telemetry::HealthConfig::default(),
@@ -576,7 +580,8 @@ impl Conn {
                 || super::saqr::handles(m)
                 || super::native::handles(m)
                 || super::health::handles(m)
-                || super::brain::handles(m) =>
+                || super::brain::handles(m)
+                || super::secret_hooks::handles(m) =>
             {
                 let Ok(permit) = self.inflight.clone().try_acquire_owned() else {
                     self.out
@@ -967,6 +972,9 @@ async fn dispatch(
     }
     if super::brain::handles(method) {
         return super::brain::dispatch(state, peer, method, raw).await;
+    }
+    if super::secret_hooks::handles(method) {
+        return super::secret_hooks::dispatch(state, method, raw).await;
     }
     match method {
         "daemon.activity" => {
