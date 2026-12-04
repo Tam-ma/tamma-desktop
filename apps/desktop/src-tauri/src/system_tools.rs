@@ -5,7 +5,7 @@
 //! and standard install folders that `tool_path` allows (never project folders,
 //! worktrees, `~/.tamma`, world-writable, or relative folders).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -96,8 +96,39 @@ fn excluded_roots(env: &[(String, String)]) -> Vec<PathBuf> {
     roots
 }
 
+/// Returns whether `p` is inside any caller-excluded tool root.
+fn is_excluded(p: &Path, excluded: &[PathBuf]) -> bool {
+    tamma_core::tool_path::inside_any(p, excluded)
+}
+
+fn is_executable_file(path: &Path, is_windows: bool, pathext: &[String]) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    if is_windows {
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            return false;
+        };
+        let dotted = format!(".{}", ext.to_ascii_lowercase());
+        return pathext.iter().any(|p| p == &dotted);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn allowed_path(path: PathBuf, excluded: &[PathBuf]) -> Option<PathBuf> {
     if !tamma_core::tool_path::is_local_absolute(&path)
+        || is_excluded(&path, excluded)
         || !tamma_core::tool_path::usable_program(&path)
         || !path
             .parent()
@@ -105,7 +136,51 @@ fn allowed_path(path: PathBuf, excluded: &[PathBuf]) -> Option<PathBuf> {
     {
         return None;
     }
+    let real = std::fs::canonicalize(&path).ok()?;
+    if !tamma_core::tool_path::is_local_absolute(&real)
+        || is_excluded(&real, excluded)
+        || !real
+            .parent()
+            .is_some_and(|d| tamma_core::tool_path::usable_entry(d, excluded))
+    {
+        return None;
+    }
     Some(path)
+}
+
+/// Searches usable `PATH` and standard install folders for `program`, enforcing `excluded`
+/// on every candidate and its canonical target so rejected entries never shadow valid ones
+/// later on `PATH`.
+fn resolve_bare_in_env(
+    program: &str,
+    env: &[(String, String)],
+    excluded: &[PathBuf],
+    is_windows: bool,
+    reject_batch_shim: bool,
+) -> Option<PathBuf> {
+    let pathext = if is_windows {
+        crate::providers::windows_pathext(env)
+    } else {
+        Vec::new()
+    };
+    let candidates = crate::providers::candidate_filenames(program, &pathext, is_windows);
+    for dir in crate::providers::search_dirs(env, is_windows) {
+        if !tamma_core::tool_path::usable_entry(&dir, excluded) {
+            continue;
+        }
+        for name in &candidates {
+            let candidate = dir.join(name);
+            if reject_batch_shim && crate::providers::is_windows_batch_shim(&candidate) {
+                continue;
+            }
+            if is_executable_file(&candidate, is_windows, &pathext) {
+                if let Some(allowed) = allowed_path(candidate, excluded) {
+                    return Some(allowed);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn resolve_windows_program_files(
@@ -125,13 +200,10 @@ fn resolve_windows_program_files(
         for part in rel {
             candidate.push(part);
         }
-        if candidate.is_file()
-            && candidate
-                .parent()
-                .is_some_and(|d| tamma_core::tool_path::usable_entry(d, excluded))
-            && tamma_core::tool_path::usable_program(&candidate)
-        {
-            return Some(candidate);
+        if candidate.is_file() {
+            if let Some(allowed) = allowed_path(candidate, excluded) {
+                return Some(allowed);
+            }
         }
     }
     None
@@ -153,7 +225,9 @@ fn resolve_chromium_in_env(
         ] {
             let p = PathBuf::from(candidate);
             if p.is_file() {
-                return Some(p);
+                if let Some(allowed) = allowed_path(p, excluded) {
+                    return Some(allowed);
+                }
             }
         }
     }
@@ -182,7 +256,7 @@ fn resolve_chromium_in_env(
     };
     names
         .iter()
-        .find_map(|name| crate::providers::resolve_executable_in_env(name, env, is_windows))
+        .find_map(|name| resolve_bare_in_env(name, env, excluded, is_windows, false))
 }
 
 /// Resolves one known non-provider tool in `env` without running any process.
@@ -193,30 +267,28 @@ pub fn resolve_system_tool_in_env(
     is_windows: bool,
     is_macos: bool,
 ) -> Option<PathBuf> {
-    let found = match id {
-        "git" => {
-            // Mirror `project_create::resolve_git`, parameterized by `is_windows` for tests.
-            let mut git = crate::providers::resolve_executable_in_env("git", env, is_windows);
-            if git.is_none() && is_windows {
-                git = resolve_windows_program_files(env, &["Git", "cmd", "git.exe"], excluded);
-            }
-            git.filter(|p| !crate::providers::is_windows_batch_shim(p))
-        }
-        "gh" => crate::connectors::resolve_gh_binary_in_env(env, is_windows),
-        "node" => {
-            crate::providers::resolve_executable_in_env("node", env, is_windows).or_else(|| {
-                is_windows
-                    .then(|| resolve_windows_program_files(env, &["nodejs", "node.exe"], excluded))
-                    .flatten()
-            })
-        }
-        "npm" => {
-            crate::providers::resolve_executable_in_env("npm", env, is_windows).or_else(|| {
-                is_windows
-                    .then(|| resolve_windows_program_files(env, &["nodejs", "npm.cmd"], excluded))
-                    .flatten()
-            })
-        }
+    match id {
+        "git" => resolve_bare_in_env("git", env, excluded, is_windows, true).or_else(|| {
+            is_windows
+                .then(|| resolve_windows_program_files(env, &["Git", "cmd", "git.exe"], excluded))
+                .flatten()
+                .filter(|p| !crate::providers::is_windows_batch_shim(p))
+        }),
+        "gh" => resolve_bare_in_env("gh", env, excluded, is_windows, false).or_else(|| {
+            is_windows
+                .then(|| resolve_windows_program_files(env, &["GitHub CLI", "gh.exe"], excluded))
+                .flatten()
+        }),
+        "node" => resolve_bare_in_env("node", env, excluded, is_windows, false).or_else(|| {
+            is_windows
+                .then(|| resolve_windows_program_files(env, &["nodejs", "node.exe"], excluded))
+                .flatten()
+        }),
+        "npm" => resolve_bare_in_env("npm", env, excluded, is_windows, false).or_else(|| {
+            is_windows
+                .then(|| resolve_windows_program_files(env, &["nodejs", "npm.cmd"], excluded))
+                .flatten()
+        }),
         "python" => {
             let names: &[&str] = if is_windows {
                 &["python", "python3"]
@@ -225,12 +297,11 @@ pub fn resolve_system_tool_in_env(
             };
             names
                 .iter()
-                .find_map(|n| crate::providers::resolve_executable_in_env(n, env, is_windows))
+                .find_map(|n| resolve_bare_in_env(n, env, excluded, is_windows, false))
         }
         "chromium" => resolve_chromium_in_env(env, excluded, is_windows, is_macos),
-        other => crate::providers::resolve_executable_in_env(other, env, is_windows),
-    };
-    found.and_then(|p| allowed_path(p, excluded))
+        other => resolve_bare_in_env(other, env, excluded, is_windows, false),
+    }
 }
 
 /// Inspects the given known tools in `env` (pure filesystem check; never executes them).
@@ -312,12 +383,6 @@ pub async fn detect_system_tools(
     })
     .await
     .map_err(|_| CommandError::new("SYSTEM_TOOL.DETECT_FAILED", "Could not check tools"))
-}
-
-/// Returns whether a path looks like an excluded tool root (for tests).
-#[cfg(test)]
-fn is_excluded(p: &std::path::Path, excluded: &[PathBuf]) -> bool {
-    tamma_core::tool_path::inside_any(p, excluded)
 }
 
 #[cfg(test)]
@@ -463,6 +528,110 @@ mod tests {
         assert_eq!(
             resolve_system_tool_in_env("node", &env, &excluded, true, false),
             None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlink_into_excluded_root_and_continues_searching() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir =
+            tempfile::tempdir_in(tamma_core::tool_path::neutral_temp_root().unwrap()).unwrap();
+        let excluded_dir = dir.path().join("excluded");
+        let first_bin = dir.path().join("first-bin");
+        let second_bin = dir.path().join("second-bin");
+        for d in [&excluded_dir, &first_bin, &second_bin] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let target = excluded_dir.join("node");
+        std::fs::write(&target, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let link = first_bin.join("node");
+        symlink(&target, &link).unwrap();
+
+        let valid = second_bin.join("node");
+        std::fs::write(&valid, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&valid, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let excluded = vec![
+            PathBuf::from("/usr"),
+            PathBuf::from("/bin"),
+            PathBuf::from("/opt"),
+            PathBuf::from("/sbin"),
+            PathBuf::from("/nix"),
+            dir.path().join(".tamma"),
+            excluded_dir.clone(),
+        ];
+
+        // Symlink alone in a trusted dir pointing into an excluded root is rejected.
+        let env_link_only = vec![
+            ("PATH".into(), first_bin.display().to_string()),
+            ("HOME".into(), dir.path().display().to_string()),
+        ];
+        assert_eq!(
+            resolve_system_tool_in_env("node", &env_link_only, &excluded, false, false),
+            None
+        );
+
+        // With a valid candidate later on PATH, resolution skips the symlink and finds it.
+        let env_both = vec![
+            (
+                "PATH".into(),
+                format!("{}:{}", first_bin.display(), second_bin.display()),
+            ),
+            ("HOME".into(), dir.path().display().to_string()),
+        ];
+        assert_eq!(
+            resolve_system_tool_in_env("node", &env_both, &excluded, false, false),
+            Some(valid)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn excluded_dir_earlier_on_path_does_not_shadow_later_valid_candidate() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            tempfile::tempdir_in(tamma_core::tool_path::neutral_temp_root().unwrap()).unwrap();
+        let excluded_bin = dir.path().join("excluded-bin");
+        let valid_bin = dir.path().join("valid-bin");
+        for d in [&excluded_bin, &valid_bin] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let shadowed = excluded_bin.join("node");
+        std::fs::write(&shadowed, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&shadowed, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let valid = valid_bin.join("node");
+        std::fs::write(&valid, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&valid, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = vec![
+            (
+                "PATH".into(),
+                format!("{}:{}", excluded_bin.display(), valid_bin.display()),
+            ),
+            ("HOME".into(), dir.path().display().to_string()),
+        ];
+        let excluded = vec![
+            PathBuf::from("/usr"),
+            PathBuf::from("/bin"),
+            PathBuf::from("/opt"),
+            PathBuf::from("/sbin"),
+            PathBuf::from("/nix"),
+            dir.path().join(".tamma"),
+            excluded_bin,
+        ];
+        assert_eq!(
+            resolve_system_tool_in_env("node", &env, &excluded, false, false),
+            Some(valid)
         );
     }
 }

@@ -579,7 +579,7 @@
                   Install <code class="font-mono text-fg">{selectedMeta.defaultBinary}</code> or enter its full path below. You can still finish adding this instance now.
                   {/if}
                 </p>
-                {#if missingPrereq && missingPrereq.id in SYSTEM_TOOL_INSTALLS}
+                {#if missingPrereq && Object.hasOwn(SYSTEM_TOOL_INSTALLS, missingPrereq.id)}
                   {@const prereqId = missingPrereq.id as SystemToolId}
                   <p class="text-xs text-warn" data-testid="wizard-missing-prereq">
                     {i18n.t("tool.install.nodeNeededForHint", { tool: SYSTEM_TOOL_INSTALLS[prereqId].label })}

@@ -48,6 +48,9 @@
 
   let docsError = $state<string | null>(null);
   let copiedCommand = $state<string | null>(null);
+  let copyStatus = $state<string | null>(null);
+  let copyFailed = $state(false);
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
 
   async function openDocs(): Promise<void> {
     if (!info) return;
@@ -60,10 +63,23 @@
   }
 
   async function copyCommand(command: string): Promise<void> {
-    if (!(await copyText(command))) return;
+    if (copyTimer !== null) {
+      clearTimeout(copyTimer);
+      copyTimer = null;
+    }
+    const ok = await copyText(command);
+    if (!ok) {
+      copiedCommand = null;
+      copyFailed = true;
+      copyStatus = i18n.t("tool.install.copyFailedStatus", { command });
+      return;
+    }
     copiedCommand = command;
-    setTimeout(() => {
+    copyFailed = false;
+    copyStatus = i18n.t("tool.install.copiedStatus", { command });
+    copyTimer = setTimeout(() => {
       if (copiedCommand === command) copiedCommand = null;
+      copyTimer = null;
     }, 1500);
   }
 </script>
@@ -127,6 +143,7 @@
                 <button
                   type="button"
                   class="btn btn-sm btn-ghost !h-6 !px-2 text-2xs"
+                  aria-label={i18n.t("tool.install.copyCommandAria", { tool: info.spec.label, command: item.command })}
                   data-testid="tool-install-copy-{tool}"
                   onclick={() => void copyCommand(item.command)}
                 >
@@ -136,6 +153,14 @@
             </li>
           {/each}
         </ul>
+        <p
+          class={copyFailed ? "text-2xs text-warn" : "sr-only"}
+          role="status"
+          aria-live="polite"
+          data-testid="tool-install-copy-status-{tool}"
+        >
+          {copyStatus ?? ""}
+        </p>
       </div>
     {/if}
 

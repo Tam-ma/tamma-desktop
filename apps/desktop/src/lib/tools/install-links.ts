@@ -188,7 +188,7 @@ export const SYSTEM_TOOL_INSTALLS: Readonly<Record<SystemToolId, SystemToolInsta
       linux: {
         docsUrl: "https://pnpm.io/installation",
         commands: [
-          { command: "corepack enable pnpm", labelKey: "tool.install.cmd.corepack", textOnly: true },
+          { command: "npm install -g pnpm", labelKey: "tool.install.cmd.npm", textOnly: true },
         ],
       },
     },
@@ -202,19 +202,20 @@ export const SYSTEM_TOOL_INSTALLS: Readonly<Record<SystemToolId, SystemToolInsta
       macos: {
         docsUrl: "https://yarnpkg.com/getting-started/install",
         commands: [
-          { command: "corepack enable", labelKey: "tool.install.cmd.corepack" },
+          { command: "brew install yarn", labelKey: "tool.install.cmd.homebrew" },
+          { command: "npm install -g yarn", labelKey: "tool.install.cmd.npm" },
         ],
       },
       windows: {
         docsUrl: "https://yarnpkg.com/getting-started/install",
         commands: [
-          { command: "corepack enable", labelKey: "tool.install.cmd.corepack" },
+          { command: "npm install -g yarn", labelKey: "tool.install.cmd.npm" },
         ],
       },
       linux: {
         docsUrl: "https://yarnpkg.com/getting-started/install",
         commands: [
-          { command: "corepack enable", labelKey: "tool.install.cmd.corepack", textOnly: true },
+          { command: "npm install -g yarn", labelKey: "tool.install.cmd.npm", textOnly: true },
         ],
       },
     },
@@ -252,7 +253,7 @@ export const SYSTEM_TOOL_INSTALLS: Readonly<Record<SystemToolId, SystemToolInsta
       macos: {
         docsUrl: "https://www.rust-lang.org/tools/install",
         commands: [
-          { command: "brew install rustup", labelKey: "tool.install.cmd.homebrew" },
+          { command: "brew install rust", labelKey: "tool.install.cmd.homebrew" },
         ],
       },
       windows: {
@@ -351,29 +352,29 @@ export const SYSTEM_TOOL_INSTALLS: Readonly<Record<SystemToolId, SystemToolInsta
 export const ALL_SYSTEM_TOOL_INSTALLS: readonly SystemToolInstallSpec[] =
   Object.values(SYSTEM_TOOL_INSTALLS);
 
-const TOOL_ALIASES: Readonly<Record<string, SystemToolId>> = {
-  git: "git",
-  node: "node",
-  nodejs: "node",
-  npm: "npm",
-  npx: "npm",
-  gh: "gh",
-  pnpm: "pnpm",
-  yarn: "yarn",
-  bun: "bun",
-  cargo: "cargo",
-  rustc: "cargo",
-  python: "python",
-  python3: "python",
-  py: "python",
-  uv: "uv",
-  uvx: "uv",
-  chromium: "chromium",
-  chrome: "chromium",
-  "google-chrome": "chromium",
-  "google-chrome-stable": "chromium",
-  "chromium-browser": "chromium",
-};
+const TOOL_ALIASES = new Map<string, SystemToolId>([
+  ["git", "git"],
+  ["node", "node"],
+  ["nodejs", "node"],
+  ["npm", "npm"],
+  ["npx", "npm"],
+  ["gh", "gh"],
+  ["pnpm", "pnpm"],
+  ["yarn", "yarn"],
+  ["bun", "bun"],
+  ["cargo", "cargo"],
+  ["rustc", "cargo"],
+  ["python", "python"],
+  ["python3", "python"],
+  ["py", "python"],
+  ["uv", "uv"],
+  ["uvx", "uv"],
+  ["chromium", "chromium"],
+  ["chrome", "chromium"],
+  ["google-chrome", "chromium"],
+  ["google-chrome-stable", "chromium"],
+  ["chromium-browser", "chromium"],
+]);
 
 /** Resolves the current OS from `shell_info.platform` or browser userAgent. */
 export function resolveToolOs(
@@ -393,7 +394,7 @@ export function resolveToolOs(
 export function canonicalSystemToolId(raw: string | null | undefined): SystemToolId | null {
   if (!raw) return null;
   const base = raw.trim().replace(/^.*[/\\]/, "").replace(/\.(exe|cmd|bat)$/i, "").toLowerCase();
-  return TOOL_ALIASES[base] ?? null;
+  return TOOL_ALIASES.get(base) ?? null;
 }
 
 /** Looks up the reviewed install spec and OS-specific entry for a non-provider tool. */

@@ -59,6 +59,14 @@ describe("compiled-in non-provider tool install table", () => {
     const winGit = SYSTEM_TOOL_INSTALLS.git.byOs.windows.commands.map((c) => c.command);
     expect(winGit).toContain("winget install --id Git.Git -e");
 
+    // macOS Cargo uses Homebrew's `rust` formula (on PATH) instead of keg-only `rustup`;
+    // Yarn and Linux pnpm do not assume Corepack (omitted in Node 25+).
+    expect(SYSTEM_TOOL_INSTALLS.cargo.byOs.macos.commands.map((c) => c.command)).toContain("brew install rust");
+    expect(SYSTEM_TOOL_INSTALLS.pnpm.byOs.linux.commands.map((c) => c.command)).toContain("npm install -g pnpm");
+    expect(SYSTEM_TOOL_INSTALLS.yarn.byOs.macos.commands.map((c) => c.command)).toContain("brew install yarn");
+    expect(SYSTEM_TOOL_INSTALLS.yarn.byOs.windows.commands.map((c) => c.command)).toContain("npm install -g yarn");
+    expect(SYSTEM_TOOL_INSTALLS.yarn.byOs.linux.commands.map((c) => c.command)).toContain("npm install -g yarn");
+
     // Every Linux command in the table is text-only (never auto-run or launched).
     for (const spec of ALL_SYSTEM_TOOL_INSTALLS) {
       for (const cmd of spec.byOs.linux.commands) {
@@ -116,5 +124,14 @@ describe("compiled-in non-provider tool install table", () => {
     expect(missingToolFromMessage("`npm.cmd` was not found on the system path")).toBe("npm");
     expect(missingToolFromMessage("`cargo` was not found on the system path")).toBe("cargo");
     expect(missingToolFromMessage("ordinary failure")).toBeNull();
+  });
+
+  it("ignores prototype keys in alias and error-message lookups without crashing", () => {
+    for (const key of ["constructor", "toString", "valueOf", "__proto__", "hasOwnProperty"]) {
+      expect(canonicalSystemToolId(key), key).toBeNull();
+      expect(systemToolInstallFor(key, "macos"), key).toBeNull();
+      expect(missingToolFromMessage(`\`${key}\` was not found on the system path`), key).toBeNull();
+      expect(missingToolFromError(new Error(`\`${key}\` was not found`)), key).toBeNull();
+    }
   });
 });

@@ -56,7 +56,7 @@
   });
 
   function specFor(id: string) {
-    return id in SYSTEM_TOOL_INSTALLS ? SYSTEM_TOOL_INSTALLS[id as SystemToolId] : null;
+    return Object.hasOwn(SYSTEM_TOOL_INSTALLS, id) ? SYSTEM_TOOL_INSTALLS[id as SystemToolId] : null;
   }
 </script>
 

@@ -362,6 +362,38 @@ describe("non-provider missing-tool install surfaces", () => {
     expect(openedUrls).toEqual([]);
   });
 
+  it("gives each copy button a distinct accessible name and announces copy success and failure", async () => {
+    const writeText = vi.fn<(text: string) => Promise<void>>(async () => {});
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    render(ToolInstallHelp, { props: { tool: "git", os: "macos" } });
+    const xcodeBtn = screen.getByRole("button", {
+      name: "Copy Git install command: xcode-select --install",
+    });
+    const brewBtn = screen.getByRole("button", {
+      name: "Copy Git install command: brew install git",
+    });
+    expect(xcodeBtn).toBeInTheDocument();
+    expect(brewBtn).toBeInTheDocument();
+
+    const status = screen.getByTestId("tool-install-copy-status-git");
+    expect(status).toHaveAttribute("role", "status");
+    expect(status).toHaveAttribute("aria-live", "polite");
+
+    await userEvent.click(brewBtn);
+    expect(writeText).toHaveBeenCalledWith("brew install git");
+    await waitFor(() => expect(status).toHaveTextContent("Copied brew install git to clipboard."));
+
+    writeText.mockRejectedValueOnce(new Error("denied"));
+    await userEvent.click(xcodeBtn);
+    await waitFor(() =>
+      expect(status).toHaveTextContent("Couldn't copy xcode-select --install. Select the command above to copy it manually."),
+    );
+  });
+
   it("renders Arabic labels while keeping install commands LTR", () => {
     i18n.setExperimental(["arabic"]);
     i18n.setLocale("ar");
