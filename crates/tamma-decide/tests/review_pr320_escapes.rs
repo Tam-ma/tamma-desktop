@@ -1062,11 +1062,18 @@ fn r4_2_awk_argv_and_other_names_ask() {
             "awk '{ print $1 }' /etc/passwd",
             "awk '{ length = 1 }' src/a.js",
             "awk 'substr > 1 { print }' src/a.js",
-            // POSIX AWK positional `name=value` operands bypass `-v` guards: must ask.
+            // POSIX/GNU AWK positional `name=value` / `ns::name=value` operands and unanchored
+            // globs (which can expand to `FS=x` or `FS=dir/file`) must ask.
             "awk '{print}' FS=: src/a.js",
             "awk '{print}' ARGC=0",
             "awk '{print}' ENVIRON=1 src/a.js",
             "awk '{print}' x=1 src/a.js",
+            "awk '{print}' awk::FS=: src/a.js",
+            "awk '{print}' ns::var=1 src/a.js",
+            "awk '{print}' *",
+            "awk '{print}' foo*",
+            "awk '{print}' F*/a.js",
+            "awk '{print}' [A-Z]*",
         ],
     );
     // Deeply nested AWK expressions must fail closed (depth budget) without stack overflow.
@@ -1106,6 +1113,8 @@ fn r4_2_awk_argv_and_other_names_ask() {
             "awk 'length > 100 {print FILENAME\": \"FNR\": \"$0}' src/a.js",
             "awk '/^failing tests:/{f=1} f' src/a.js",
             "awk '{print $1}' ./foo=bar",
+            "awk '{print $1}' ./*",
+            "awk '{print $1}' src/*.js",
             "for f in src/*.js; do awk -v f=$f 'length($0)>100 {print f\":\"NR\": \"$0}' $f; done",
         ],
     );
@@ -1154,6 +1163,14 @@ fn safe_while_ifs_read_and_dynamic_file_read_guards() {
             "echo x | read status",
             "echo x | read pipestatus",
             "echo x | read argv",
+            "echo x | read argc",
+            "echo x | read ARGC",
+            "echo x | read ppid",
+            "echo x | read PPID",
+            "echo x | read argv0",
+            "echo x | read username",
+            "echo x | read epochseconds",
+            "echo x | read try_block_error",
             "echo x | read reply",
             "echo x | read optind",
             "echo x | read optarg",

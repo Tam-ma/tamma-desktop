@@ -703,6 +703,7 @@ impl FormValidationHost for LexicalHost {
             ArgKind::PathOrStdio => value == "-" || value == "/dev/null" || lexical_path_ok(value),
             ArgKind::AwkFileOperand => {
                 !is_awk_operand_assignment(value)
+                    && !is_unanchored_awk_glob(value)
                     && (value == "-" || value == "/dev/null" || lexical_path_ok(value))
             }
             ArgKind::EmptyText => value.is_empty(),
@@ -1097,19 +1098,32 @@ pub fn is_non_neg_decimal(value: &str) -> bool {
     }
 }
 
-/// True when an AWK file operand has the POSIX AWK `name=value` variable assignment shape
-/// (`[A-Za-z_][A-Za-z0-9_]*=...`). POSIX AWK interprets such operands as variable assignments
-/// rather than filenames; a filename containing `=` must be written with a path prefix such as
-/// `./foo=bar`.
-pub fn is_awk_operand_assignment(value: &str) -> bool {
-    let Some((name, _)) = value.split_once('=') else {
-        return false;
-    };
-    let mut bytes = name.bytes();
+fn is_awk_ident(s: &str) -> bool {
+    let mut bytes = s.bytes();
     bytes
         .next()
         .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// True when an AWK file operand has the POSIX AWK `name=value` or GNU AWK namespace-qualified
+/// `ns::name=value` variable assignment shape. POSIX/GNU AWK interprets such operands as variable
+/// assignments rather than filenames; a filename containing `=` must be written with a path prefix
+/// such as `./foo=bar`.
+pub fn is_awk_operand_assignment(value: &str) -> bool {
+    let Some((lhs, _)) = value.split_once('=') else {
+        return false;
+    };
+    !lhs.is_empty() && lhs.split("::").all(is_awk_ident)
+}
+
+/// True when an AWK file operand contains glob metacharacters (`*`, `?`, `[`) in its first path
+/// segment (before any `/`), so it is not anchored by `/`, `./`, `../`, or a literal directory
+/// prefix such as `test/*.js`. Unanchored globs like `*`, `foo*`, or `F*/bar` can expand in the
+/// working directory to `FS=x` or `FS=dir/file`, which AWK executes as a variable assignment.
+pub fn is_unanchored_awk_glob(value: &str) -> bool {
+    let first_segment = value.split('/').next().unwrap_or(value);
+    first_segment.contains(['*', '?', '['])
 }
 
 /// Load-time lexical check for `ArgKind::AwkVarAssign` (`examples` in `command-map-v1.toml`).

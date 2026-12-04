@@ -3330,27 +3330,28 @@ impl Workflows {
                         // Research stays read-only (`worktree_edits = false`) and may run the
                         // project's pinned checks (`npm test`, `npm run lint`, etc.) within the
                         // dial only while the checkout is clean relative to its starting base
-                        // commit; unconfirmed commands, changed scripts, and any uncommitted edits
-                        // to unpinned test/script files still ask.
-                        let clean_base = self
+                        // commit (no unsafe Git filters, no `assume-unchanged`/`skip-worktree`
+                        // entries, no uncommitted or newly-ignored changes).
+                        let baseline = self
                             .cfg
                             .ports
                             .workspace
                             .as_deref()
-                            .and_then(|ws| Some((ws, existing_checkout(ws, wf).ok().flatten()?)))
-                            .is_some_and(|(ws, record)| {
-                                crate::check_pin::is_clean_at_base(
-                                    ws.git(),
+                            .and_then(|ws| existing_checkout(ws, wf).ok().flatten())
+                            .and_then(|record| {
+                                crate::check_pin::clean_ignored_baseline(
                                     &record.worktree_path,
                                     &record.resolved_base_oid,
                                 )
                             });
-                        ctx.approval_policy.declared_checks = clean_base
-                            && ctx
-                                .approval_policy
-                                .project_checks
-                                .as_ref()
-                                .is_some_and(|c| c.base_oid.is_some());
+                        if let (Some(pin), Some(baseline)) =
+                            (ctx.approval_policy.project_checks.as_mut(), baseline)
+                        {
+                            if pin.base_oid.is_some() {
+                                pin.ignored_baseline = Some(baseline);
+                                ctx.approval_policy.declared_checks = true;
+                            }
+                        }
                     }
                     if spec.role == crate::ux_design::ROLE {
                         ctx.approval_policy.commands.clear();

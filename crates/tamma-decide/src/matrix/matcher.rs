@@ -10888,6 +10888,7 @@ impl FormValidationHost for MatcherFormHost<'_> {
             }
             ArgKind::AwkFileOperand => {
                 !super::command_map::is_awk_operand_assignment(value)
+                    && !super::command_map::is_unanchored_awk_glob(value)
                     && (value == "-"
                         || value == "/dev/null"
                         || self.validate_path_in_project(value, false, false))

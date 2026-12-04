@@ -48,29 +48,15 @@ pub(crate) fn at_commit(git: &tamma_git::Git, cwd: &Path, oid: &str) -> Option<P
     Some(pin)
 }
 
-/// True when `cwd` is on `base_oid` with no staged, unstaged, or untracked non-ignored changes.
-/// Fail-closed: any Git error returns `false`.
-pub(crate) fn is_clean_at_base(git: &tamma_git::Git, cwd: &Path, base_oid: &str) -> bool {
-    let Ok(Some(head)) = git.head(cwd) else {
-        return false;
-    };
-    if head != base_oid {
-        return false;
-    }
-    git.cmd(cwd)
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.untrackedCache=false",
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=all",
-            "--ignored=no",
-        ])
-        .run_allow_fail()
-        .ok()
-        .is_some_and(|out| out.success() && out.stdout.is_empty())
+/// Verifies `cwd` is clean at `base_oid` (checking for unsafe Git clean/process/smudge filters
+/// BEFORE `git status`, rejecting `assume-unchanged`/`skip-worktree` index flags, and verifying
+/// zero tracked/untracked modifications) and returns the baseline fingerprint of any pre-existing
+/// gitignored entries. Fail-closed: any error or dirty state returns `None`.
+pub(crate) fn clean_ignored_baseline(
+    cwd: &Path,
+    base_oid: &str,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    tamma_providers::project_checks::capture_clean_ignored_baseline(cwd, base_oid)
 }
 
 /// The checks pinned at the run's base commit, for its stage turns.

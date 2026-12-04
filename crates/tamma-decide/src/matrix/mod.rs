@@ -22,12 +22,12 @@ use crate::state::ToolKind;
 pub use command_map::{
     awk_program_is_safe, awk_var_assign_name_ok, build_command_shape, is_awk_operand_assignment,
     is_non_neg_decimal, is_non_neg_int, is_safe_awk_user_var, is_safe_shape_option_name,
-    redact_option_for_shape, ArgKind, CommandFormSpec, CommandMap, CommandMapError, CommandMapSpec,
-    CommandShape, DoubleDashPolicy, DroppedForm, FormExamples, FormGuard, MapRejectionReason,
-    OptionArity, OptionDefSpec, PositionalRepeat, PositionalSlotSpec, PositionalsSpec,
-    VerifiedCommandMap, BUILTIN_COMMAND_MAP_TOML, COMMAND_MAP_DOMAIN, COMMAND_MAP_KIND,
-    COMMAND_MAP_SCHEMA_VERSION, MAX_COMMAND_MAP_BYTES, MAX_COMMAND_MAP_FORMS,
-    PROD_COMMAND_MAP_KEYS,
+    is_unanchored_awk_glob, redact_option_for_shape, ArgKind, CommandFormSpec, CommandMap,
+    CommandMapError, CommandMapSpec, CommandShape, DoubleDashPolicy, DroppedForm, FormExamples,
+    FormGuard, MapRejectionReason, OptionArity, OptionDefSpec, PositionalRepeat,
+    PositionalSlotSpec, PositionalsSpec, VerifiedCommandMap, BUILTIN_COMMAND_MAP_TOML,
+    COMMAND_MAP_DOMAIN, COMMAND_MAP_KIND, COMMAND_MAP_SCHEMA_VERSION, MAX_COMMAND_MAP_BYTES,
+    MAX_COMMAND_MAP_FORMS, PROD_COMMAND_MAP_KEYS,
 };
 pub use matcher::{
     check_shell_command, classify_call, classify_call_with, classify_call_with_map, classify_step,

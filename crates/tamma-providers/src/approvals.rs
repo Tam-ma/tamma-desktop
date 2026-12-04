@@ -610,17 +610,24 @@ impl ReadPolicy {
     }
 
     /// On a read-only turn (`!worktree_edits`), declared project checks (`npm test`, `cargo test`,
-    /// ...) may auto-run only while the checkout is clean relative to its pinned `base_oid`:
-    /// `project_checks` hashes manifests and configs, not test sources or invoked scripts, so any
-    /// uncommitted modification or untracked file on a read-only turn fails closed and asks.
+    /// ...) may auto-run only while the checkout is clean relative to its pinned `base_oid` and
+    /// ignored-file baseline (no unsafe Git filters, no `assume-unchanged`/`skip-worktree` index
+    /// flags, no uncommitted or newly-ignored changes): `project_checks` hashes manifests and
+    /// configs, not test sources or invoked scripts, so any worktree mutation asks.
     fn read_only_declared_checks_clean(&self, root: &Path) -> bool {
         if self.worktree_edits {
             return true;
         }
         self.project_checks
             .as_ref()
-            .and_then(|c| c.base_oid.as_deref())
-            .is_some_and(|base_oid| worktree_clean_at_base(root, base_oid))
+            .and_then(|c| {
+                c.base_oid
+                    .as_deref()
+                    .map(|oid| (oid, c.ignored_baseline.as_ref()))
+            })
+            .is_some_and(|(base_oid, baseline)| {
+                crate::project_checks::worktree_clean_at_base(root, base_oid, baseline)
+            })
     }
 
     /// The commands `test.run` may match: what a person confirmed and, on turns that declare
@@ -2018,51 +2025,6 @@ fn git_output(cwd: &Path, args: &[&str], codes: &[i32]) -> Option<(i32, Vec<u8>)
     codes.contains(&code).then_some((code, out.stdout))
 }
 
-/// True when `root` is a Git checkout whose `HEAD` equals `base_oid` and which has no staged,
-/// unstaged, or untracked non-ignored changes (and no clean filter / fsmonitor hook configured).
-/// Fail-closed: any Git error returns `false`.
-fn worktree_clean_at_base(root: &Path, base_oid: &str) -> bool {
-    if git_programs(root).other {
-        return false;
-    }
-    let Some((_, head_bytes)) = git_output(
-        root,
-        &[
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.untrackedCache=false",
-            "rev-parse",
-            "--verify",
-            "HEAD",
-        ],
-        &[0],
-    ) else {
-        return false;
-    };
-    let Ok(head) = std::str::from_utf8(&head_bytes) else {
-        return false;
-    };
-    if head.trim() != base_oid {
-        return false;
-    }
-    git_output(
-        root,
-        &[
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.untrackedCache=false",
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=all",
-            "--ignored=no",
-        ],
-        &[0],
-    )
-    .is_some_and(|(_, stdout)| stdout.is_empty())
-}
-
 /// The programs git would start in `cwd`. When git can't tell, both kinds count.
 fn git_programs(cwd: &Path) -> GitPrograms {
     let unknown = GitPrograms {
@@ -2200,7 +2162,7 @@ const MAX_ATTRIBUTE_WALK: usize = 50_000;
 /// Whether any attributes git reads in `cwd` names one of `filters` (`filter=<name>`, also in
 /// a macro): the `.gitattributes` files of the work tree, the repository's
 /// `info/attributes`, and the global and system files. `None` when Tamma can't tell.
-fn filters_named(cwd: &Path, filters: &[String]) -> Option<bool> {
+pub(crate) fn filters_named(cwd: &Path, filters: &[String]) -> Option<bool> {
     let names = |text: &str| {
         text.split_whitespace().any(|w| {
             w.strip_prefix("filter=")
@@ -2266,7 +2228,9 @@ fn filters_named(cwd: &Path, filters: &[String]) -> Option<bool> {
             let name = entry.file_name();
             if kind.is_dir() && name != ".git" {
                 stack.push(entry.path());
-            } else if kind.is_file() && name == ".gitattributes" && read(&entry.path())? {
+            } else if name == ".gitattributes"
+                && (kind.is_symlink() || (kind.is_file() && read(&entry.path())?))
+            {
                 return Some(true);
             }
         }
@@ -4614,6 +4578,8 @@ mod review_pr320_round4 {
                 "awk '/^failing tests:/{f=1} f' test/a.js",
                 "awk 'length > 100 {print FILENAME\": \"FNR\": \"$0}' test/a.js",
                 "awk -v x=1 '{print x}' test/a.js",
+                "awk '{print $1}' ./*",
+                "awk '{print $1}' test/*.js",
             ],
         );
         repo.asks(
@@ -4631,6 +4597,10 @@ mod review_pr320_round4 {
                 "awk '{print $1}' /etc/passwd",
                 "awk '{print}' FS=: test/a.js",
                 "awk '{print}' ARGC=0",
+                "awk '{print}' awk::FS=: test/a.js",
+                "awk '{print}' ns::var=1 test/a.js",
+                "awk '{print}' *",
+                "awk '{print}' foo*",
                 &deep_awk,
             ],
         );
@@ -4660,6 +4630,8 @@ mod review_pr320_round4 {
                 "while IFS=: read path rest; do echo \"$path:$rest\"; done",
                 "echo x | read fpath",
                 "echo x | read module_path",
+                "echo x | read ARGC",
+                "echo x | read PPID",
             ],
         );
 

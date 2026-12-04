@@ -821,11 +821,14 @@ pub(crate) fn awk_runs(args: &[String]) -> bool {
         if !tamma_decide::matrix::awk_program_is_safe(&a) {
             return true;
         }
-        // POSIX AWK interprets `name=value` in the file operand list as a variable assignment
-        // (bypassing `-v`'s special-variable guard). Require `./foo=bar` for literal `=` paths.
-        return args[i + 1..]
-            .iter()
-            .any(|op| tamma_decide::matrix::is_awk_operand_assignment(&unliteral(op)));
+        // POSIX/GNU AWK interprets `name=value` and `ns::name=value` in the file operand list as
+        // variable assignments (bypassing `-v`'s special-variable guard), and unanchored globs
+        // (`*`, `foo*`, `F*/bar`) can expand to such assignments in CWD. Require `./foo=bar` /
+        // `./*` / `dir/*`.
+        return args[i + 1..].iter().any(|op| {
+            tamma_decide::matrix::is_awk_operand_assignment(&unliteral(op))
+                || tamma_decide::matrix::is_unanchored_awk_glob(op)
+        });
     }
     false
 }
@@ -3251,6 +3254,8 @@ mod tests {
             "awk '/^failing tests:/{f=1} f' src/a.txt",
             "awk 'length > 100 {print FILENAME\": \"FNR\": \"$0}' test/a.js",
             "awk '{print $1}' ./foo=bar",
+            "awk '{print $1}' ./*",
+            "awk '{print $1}' test/*.js",
             "for f in test/*.js test/support/*.js; do awk -v f=$f 'length($0)>100 {print f\":\"NR\": \"$0}' $f; done",
         ] {
             assert_eq!(check(cmd, WT), Reach::Clear, "{cmd}");
@@ -3268,6 +3273,11 @@ mod tests {
             "awk '{print}' FS=: src/a.txt",
             "awk '{print}' ARGC=0",
             "awk '{print}' ENVIRON=1 src/a.txt",
+            "awk '{print}' awk::FS=: src/a.txt",
+            "awk '{print}' ns::var=1 src/a.txt",
+            "awk '{print}' *",
+            "awk '{print}' foo*",
+            "awk '{print}' F*/a.txt",
             "awk -f script.awk src/a.txt",
             "awk -i inplace '{print}' src/a.txt",
             "awk -l filefuncs '{print}' src/a.txt",
@@ -3306,6 +3316,10 @@ mod tests {
             "while IFS=: read status; do echo \"$status\"; done",
             "while IFS=: read precmd_functions; do echo \"$precmd_functions\"; done",
             "while IFS=: read ld_preload; do echo \"$ld_preload\"; done",
+            "while IFS=: read ARGC; do echo \"$ARGC\"; done",
+            "while IFS=: read PPID; do echo \"$PPID\"; done",
+            "while IFS=: read argc; do echo \"$argc\"; done",
+            "while IFS=: read ppid; do echo \"$ppid\"; done",
             "while IFS=: read -a arr; do echo \"$arr\"; done",
             "read -t 'a[$(id)]' x",
             "read -t 'PATH=0' x",
