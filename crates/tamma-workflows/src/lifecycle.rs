@@ -618,6 +618,79 @@ fn demote_repeats(review: &mut Value, ids: &[String]) -> HashSet<String> {
 /// Each earlier review of the document's lineage, oldest first: its verdict and open
 /// blocking and major issues as `{id, severity, category}`, and how many of the previous
 /// review's open issues it no longer lists.
+/// What the settle turns are told was asked: the stage's brief and the run's extra lines.
+fn settle_request(ctx: &StageCtx, spec: &StageSpec) -> String {
+    let mut request = spec.brief.clone();
+    for line in &ctx.brief_extra {
+        request.push('\n');
+        request.push_str(line);
+    }
+    request
+}
+
+/// The accounts and models a team votes on: the author of `document_id` and each reviewer
+/// of its last review round in this run, from their accepted turns only. `None` where no
+/// accepted turn with a known account exists.
+struct TeamRoutes {
+    author: Option<tamma_providers::hub::ModelPin>,
+    reviewers: Vec<Option<tamma_providers::hub::ModelPin>>,
+}
+
+fn route_of(output: &Value) -> Option<tamma_providers::hub::ModelPin> {
+    let instance_id = output["provider_instance_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())?;
+    Some(tamma_providers::hub::ModelPin {
+        instance_id: instance_id.to_owned(),
+        model: output["model"].as_str().unwrap_or_default().to_owned(),
+    })
+}
+
+fn team_routes(
+    conn: &Connection,
+    run_id: &str,
+    round: u32,
+    reviewer_count: u32,
+    document_id: &str,
+) -> Result<TeamRoutes> {
+    // The produce turn that made this document: the op is linked to it once it was stored.
+    let author = conn
+        .query_row(
+            "SELECT output FROM lifecycle_ops
+             WHERE run_id = ?1 AND kind = 'produce' AND status = 'done' AND document_id = ?2
+             ORDER BY rowid DESC LIMIT 1",
+            params![run_id, document_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+        .and_then(|o| serde_json::from_str::<Value>(&o).ok())
+        .and_then(|o| route_of(&o));
+    // Each reviewer's turn of this round, by its fixed op id: the repair turn when it gave a
+    // valid review, else the first turn when that did. A turn whose review was not accepted
+    // gives no route.
+    let mut reviewers = Vec::new();
+    for i in 0..reviewer_count {
+        let op = format!("{run_id}:review:r{round}:{document_id}:{i}");
+        let mut route = None;
+        for op_id in [format!("{op}:repeat"), op] {
+            let Some(out) = op_output(conn, &op_id)? else {
+                continue;
+            };
+            let accepted = out.get("body").filter(|b| b.is_object()).is_some_and(|b| {
+                b["subject"]["id"] == document_id
+                    && validate_body(DocumentTypeKey::Review, b, &ReferenceSets::default()).ok
+            });
+            if accepted {
+                route = route_of(&out);
+                break;
+            }
+        }
+        reviewers.push(route);
+    }
+    Ok(TeamRoutes { author, reviewers })
+}
+
 fn settle_history(conn: &Connection, workflow_id: &str, lineage_id: &str) -> Result<Vec<Value>> {
     let mut stmt = conn.prepare(
         "SELECT envelope FROM documents WHERE workflow_id = ?1 AND document_type = 'review'
@@ -2030,9 +2103,13 @@ impl Workflows {
             ))
         })?;
         let options = settle::options(run.context.settle_rounds);
+        let open = settle::open_issues(&review);
+        // The team's votes and red flags, for the event.
+        let mut team: Option<Value> = None;
         let (answer, decided_by) = match spec.settle {
             Some(Settle::Orchestrator) => {
-                let answer = self.settle_turn(ctx, spec, &run, &doc, &review, &history, options)?;
+                let answer =
+                    self.settle_turn(ctx, spec, &run, &doc, &review, &history, options, None)?;
                 // Code decided when the turn failed or its answer was not allowed.
                 let by = if answer.by_rule {
                     "rule"
@@ -2041,13 +2118,18 @@ impl Workflows {
                 };
                 (answer, by)
             }
+            Some(Settle::Team) => {
+                let (answer, by, record) =
+                    self.settle_team(ctx, spec, &run, &doc, &review, &history, options)?;
+                team = Some(record);
+                (answer, by)
+            }
             None => (
                 settle::Answer::rule(false, "This stage declares no settler."),
                 "rule",
             ),
         };
         let mode = spec.settle.map_or("none", Settle::as_str);
-        let open = settle::open_issues(&review);
         let risk = settle::risk(&review);
         let action = settle::action(answer.choice, risk);
         let now = self.now();
@@ -2059,12 +2141,7 @@ impl Workflows {
             let needs_person = gate
                 .as_ref()
                 .is_some_and(|g| g.decision != Decision::Automated);
-            emit_doc(
-                tx,
-                settle::EVENT,
-                &doc.envelope,
-                doc.state,
-                json!({
+            let mut record = json!({
                     "stage_id": spec.stage_id,
                     "review_id": review_id,
                     "round": run.round,
@@ -2083,8 +2160,13 @@ impl Workflows {
                     "open_count": open.len(),
                     "protected_count": open.iter().filter(|i| settle::protected(i)).count(),
                     "open_issues": settle::issue_refs(&open),
-                }),
-            )?;
+            });
+            if let (Some(team), Some(record)) = (&team, record.as_object_mut()) {
+                for (k, v) in team.as_object().into_iter().flatten() {
+                    record.insert(k.clone(), v.clone());
+                }
+            }
+            emit_doc(tx, settle::EVENT, &doc.envelope, doc.state, record)?;
             run.context.settled = Some(json!({
                 "round": run.round,
                 "decision": answer.choice.as_str(),
@@ -2094,7 +2176,10 @@ impl Workflows {
                 "needs_person": needs_person,
             }));
             let who = match decided_by {
-                "orchestrator" => "the Orchestrator",
+                "majority" => "the team's majority",
+                "orchestrator" | "orchestrator_red_flag" | "orchestrator_no_majority" => {
+                    "the Orchestrator"
+                }
                 _ => "Tamma",
             };
             let escalate = |run: &mut Run, summary: String| {
@@ -2171,7 +2256,8 @@ impl Workflows {
     }
 
     /// The Orchestrator's settle turn, journaled like every model turn: a committed answer
-    /// is never asked again. A failed turn is the person's.
+    /// is never asked again. A failed turn is the person's. With `team`, the Orchestrator
+    /// decides for a team that could not (why, and the votes).
     #[allow(clippy::too_many_arguments)]
     fn settle_turn(
         &self,
@@ -2182,46 +2268,75 @@ impl Workflows {
         review: &Value,
         history: &[Value],
         options: settle::Options,
+        team: Option<(settle::Fallback, &[settle::Vote])>,
     ) -> Result<settle::Answer> {
-        let op_id = format!("{}:settle:r{}", run.run_id, run.round);
-        if let Some(out) = self.read(|c| op_output(c, &op_id))? {
-            return Ok(settle::read(
-                out["text"].as_str().unwrap_or_default(),
-                options,
-            ));
-        }
-        let mut request = spec.brief.clone();
-        for line in &ctx.brief_extra {
-            request.push('\n');
-            request.push_str(line);
-        }
         let open = settle::open_issues(review);
-        let prompt = settle::prompt(
-            spec.document_type.name(),
-            &request,
-            &doc.envelope.body,
-            history,
-            &open,
-            options,
-        );
+        let request = settle_request(ctx, spec);
+        let name = spec.document_type.name();
+        let prompt = || match team {
+            None => settle::prompt(name, &request, &doc.envelope.body, history, &open, options),
+            Some((why, votes)) => settle::fallback_prompt(
+                name,
+                &request,
+                &doc.envelope.body,
+                history,
+                &open,
+                options,
+                why,
+                votes,
+            ),
+        };
+        let turn = self.settle_chat(
+            ctx,
+            run,
+            &format!("{}:settle:r{}", run.run_id, run.round),
+            // Its own turn key: the project's chat key may hold an Orchestrator turn.
+            &format!("{}:settle", ctx.workflow_id),
+            prompt,
+            None,
+        )?;
+        Ok(match turn {
+            Some((text, _)) => settle::read(&text, options),
+            None => settle::Answer::rule(true, "The settle turn failed."),
+        })
+    }
+
+    /// One journaled settle chat turn with no tools: the committed `(text, account)` when
+    /// `op_id` already ran, else a new turn on `pin` (strict: no other account or model may
+    /// answer) or the Orchestrator's routing. `None` when the turn failed.
+    fn settle_chat(
+        &self,
+        ctx: &StageCtx,
+        run: &Run,
+        op_id: &str,
+        turn_key: &str,
+        prompt: impl FnOnce() -> String,
+        pin: Option<tamma_providers::hub::ModelPin>,
+    ) -> Result<Option<(String, Option<String>)>> {
+        if let Some(out) = self.read(|c| op_output(c, op_id))? {
+            return Ok(Some((
+                out["text"].as_str().unwrap_or_default().to_owned(),
+                out["instance_id"].as_str().map(str::to_owned),
+            )));
+        }
         let now = self.now();
-        self.tx(|tx| op_dispatch(tx, &op_id, &run.run_id, "settle", &now))?;
+        self.tx(|tx| op_dispatch(tx, op_id, &run.run_id, "settle", &now))?;
         let reply = self.cfg.ports.chat.reply(&crate::ports::ChatRequest {
-            message_id: op_id.clone(),
+            message_id: op_id.to_owned(),
             project_id: ctx.project_id.clone(),
             cwd: None,
             approval_policy: Default::default(),
             text: "Settle the review".into(),
-            prompt,
+            prompt: prompt(),
             allowed_tools: Some(Vec::new()),
-            // Its own turn key: the project's chat key may hold an Orchestrator turn.
-            workflow_id: Some(format!("{}:settle", ctx.workflow_id)),
+            workflow_id: Some(turn_key.to_owned()),
             run_id: Some(ctx.workflow_id.clone()),
-            model: None,
+            strict_pin: pin.is_some(),
+            model: pin,
             options: None,
         });
         let Ok(reply) = reply else {
-            return Ok(settle::Answer::rule(true, "The settle turn failed."));
+            return Ok(None);
         };
         let now = self.now();
         self.tx(|tx| {
@@ -2230,14 +2345,138 @@ impl Workflows {
                  WHERE op_id = ?1",
                 params![
                     op_id,
-                    serde_json::to_string(&json!({"text": reply.text}))?,
+                    serde_json::to_string(
+                        &json!({"text": reply.text, "instance_id": reply.provider_instance_id})
+                    )?,
                     reply.provider_instance_id,
                     now
                 ],
             )?;
             Ok(())
         })?;
-        Ok(settle::read(&reply.text, options))
+        Ok(Some((reply.text, reply.provider_instance_id)))
+    }
+
+    /// The team's settle: the Orchestrator, the author and each reviewer vote, each in its
+    /// own journaled turn (`<run>:settle:r<round>:vote:<slot>`); the author and the reviewers
+    /// on the account and model of their accepted turns in this run, strictly. A strict
+    /// majority of all members decides unless there is a red flag; a red flag, a tie or too
+    /// few valid votes goes to the Orchestrator alone ([`Self::settle_turn`]), whose invalid
+    /// answer is the person's. Returns the answer, who decided and the event's team record.
+    #[allow(clippy::too_many_arguments)]
+    fn settle_team(
+        &self,
+        ctx: &StageCtx,
+        spec: &StageSpec,
+        run: &Run,
+        doc: &StoredDocument,
+        review: &Value,
+        history: &[Value],
+        options: settle::Options,
+    ) -> Result<(settle::Answer, &'static str, Value)> {
+        let open = settle::open_issues(review);
+        let request = settle_request(ctx, spec);
+        let routes = self.read(|c| {
+            team_routes(
+                c,
+                &run.run_id,
+                run.round,
+                spec.reviewers,
+                &doc.envelope.document_id,
+            )
+        })?;
+        let mut members: Vec<(String, Option<Option<tamma_providers::hub::ModelPin>>)> =
+            vec![("orchestrator".into(), Some(None))];
+        members.push(("author".into(), routes.author.map(Some)));
+        for (n, route) in routes.reviewers.into_iter().enumerate() {
+            members.push((format!("reviewer-{}", n + 1), route.map(Some)));
+        }
+        let mut votes = Vec::new();
+        for (slot, route) in members {
+            let Some(pin) = route else {
+                votes.push(settle::Vote::invalid(
+                    &slot,
+                    "No accepted turn of this member is known.",
+                ));
+                continue;
+            };
+            let expected = pin.as_ref().map(|p| p.instance_id.clone());
+            let turn = self.settle_chat(
+                ctx,
+                run,
+                &format!("{}:settle:r{}:vote:{slot}", run.run_id, run.round),
+                &format!("{}:settle:{slot}", ctx.workflow_id),
+                || {
+                    settle::vote_prompt(
+                        &slot,
+                        spec.document_type.name(),
+                        &request,
+                        &doc.envelope.body,
+                        history,
+                        &open,
+                        options,
+                    )
+                },
+                pin,
+            )?;
+            votes.push(match turn {
+                None => settle::Vote::invalid(&slot, "The vote turn failed."),
+                // A pinned member's vote answered by another account is not its vote.
+                Some((_, instance)) if expected.is_some() && instance != expected => {
+                    settle::Vote::invalid(&slot, "Another account answered this vote.")
+                }
+                Some((text, _)) => settle::read_vote(&slot, &text, options, &open),
+            });
+        }
+        let (flag_slots, flag_ids) = settle::red_flags(&open, &votes);
+        let review_flag = open.iter().any(|i| settle::protected(i));
+        let result = settle::tally(&votes, review_flag || !flag_slots.is_empty());
+        let (answer, by) = match result {
+            settle::Tally::Majority(choice) => {
+                let reason = votes
+                    .iter()
+                    .filter(|v| v.choice == Some(choice) && !v.invalid)
+                    .map(|v| format!("{}: {}", v.slot, v.reason))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                (
+                    settle::Answer {
+                        choice,
+                        reason: settle::bounded(&reason),
+                        invalid: false,
+                        by_rule: false,
+                    },
+                    "majority",
+                )
+            }
+            settle::Tally::Orchestrator(why) => {
+                let answer = self.settle_turn(
+                    ctx,
+                    spec,
+                    run,
+                    doc,
+                    review,
+                    history,
+                    options,
+                    Some((why, &votes)),
+                )?;
+                let by = match (answer.by_rule, why) {
+                    (true, _) => "rule",
+                    (false, settle::Fallback::RedFlag) => "orchestrator_red_flag",
+                    (false, settle::Fallback::NoMajority) => "orchestrator_no_majority",
+                };
+                (answer, by)
+            }
+        };
+        let record = json!({
+            "votes": votes.iter().map(settle::Vote::record).collect::<Vec<_>>(),
+            "members": votes.len(),
+            "valid_votes": votes.iter().filter(|v| !v.invalid).count(),
+            "review_red_flag": review_flag,
+            "red_flag_slots": flag_slots,
+            "red_flag_issue_ids": flag_ids,
+        });
+        Ok((answer, by, record))
     }
 
     /// Opens the mandatory acceptance gate (always — even at dial 100), then lets the resident
@@ -3078,6 +3317,118 @@ fn acceptance_summary(key: DocumentTypeKey) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A team member votes on the account of its accepted turn only: the reviewer's repair
+    /// turn when its review was valid, else its first turn; a review of another document or
+    /// an invalid one gives no route.
+    #[test]
+    fn team_routes_come_from_accepted_turns_only() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE lifecycle_ops (op_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, kind TEXT NOT NULL,
+               status TEXT NOT NULL, output TEXT, violations TEXT, document_id TEXT, provider TEXT,
+               created_at TEXT NOT NULL, updated_at TEXT NOT NULL);",
+        )
+        .unwrap();
+        let op = |op_id: &str, kind: &str, status: &str, doc: Option<&str>, out: Value| {
+            conn.execute(
+                "INSERT INTO lifecycle_ops (op_id, run_id, kind, status, output, document_id, created_at, updated_at)
+                 VALUES (?1, 'run', ?2, ?3, ?4, ?5, 't', 't')",
+                params![op_id, kind, status, out.to_string(), doc],
+            )
+            .unwrap();
+        };
+        let review = |doc: &str| {
+            json!({"subject": {"kind": "document", "id": doc, "revision": "1"},
+                   "verdict": "request_changes", "summary": "s",
+                   "issues": [{"id": "A", "severity": "major", "category": "correctness",
+                               "description": "d", "proposedAction": "p"}]})
+        };
+        let out = |instance: &str, body: Value| json!({"provider_instance_id": instance, "model": "m", "body": body});
+        op(
+            "run:produce:a",
+            "produce",
+            "done",
+            Some("doc"),
+            out("author-acct", json!({})),
+        );
+        op(
+            "run:produce:b",
+            "produce",
+            "done",
+            Some("other"),
+            out("wrong", json!({})),
+        );
+        // Reviewer 1: a valid first turn and an invalid repair turn.
+        op(
+            "run:review:r2:doc:0",
+            "review",
+            "done",
+            None,
+            out("rev-1", review("doc")),
+        );
+        op(
+            "run:review:r2:doc:0:repeat",
+            "review",
+            "done",
+            None,
+            out("rev-1-repair", json!({"verdict": 3})),
+        );
+        // Reviewer 2: a valid repair turn after a first turn.
+        op(
+            "run:review:r2:doc:1",
+            "review",
+            "done",
+            None,
+            out("rev-2", review("doc")),
+        );
+        op(
+            "run:review:r2:doc:1:repeat",
+            "review",
+            "done",
+            None,
+            out("rev-2-repair", review("doc")),
+        );
+        // Reviewer 3: reviewed another document; reviewer 4: not done.
+        op(
+            "run:review:r2:doc:2",
+            "review",
+            "done",
+            None,
+            out("rev-3", review("other")),
+        );
+        op(
+            "run:review:r2:doc:3",
+            "review",
+            "dispatched",
+            None,
+            out("rev-4", review("doc")),
+        );
+        // An earlier round's turn does not count.
+        op(
+            "run:review:r1:doc:2",
+            "review",
+            "done",
+            None,
+            out("old", review("doc")),
+        );
+        let routes = team_routes(&conn, "run", 2, 4, "doc").unwrap();
+        assert_eq!(routes.author.unwrap().instance_id, "author-acct");
+        let ids: Vec<Option<String>> = routes
+            .reviewers
+            .into_iter()
+            .map(|r| r.map(|p| p.instance_id))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                Some("rev-1".to_owned()),
+                Some("rev-2-repair".to_owned()),
+                None,
+                None
+            ]
+        );
+    }
 
     #[test]
     fn each_blocking_issue_needs_a_fixed_or_out_of_scope_answer() {

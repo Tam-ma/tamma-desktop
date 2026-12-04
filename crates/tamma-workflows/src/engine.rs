@@ -403,7 +403,9 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             &["research", "ambiguity"],
             1,
         ),
-        Settle::Orchestrator,
+        // Every flow's reviewed stages settle as a team: a majority unless there is a red
+        // flag, then the Orchestrator.
+        Settle::Team,
     );
     let test_spec = lc(
         "test_spec",

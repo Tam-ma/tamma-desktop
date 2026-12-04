@@ -1546,6 +1546,10 @@ pub struct ChatRequest {
     /// Reasoning options for that model (the hub checks them against what it advertises).
     #[serde(default)]
     pub options: Option<tamma_providers::driver::TurnOptions>,
+    /// Run on `model` or fail: never fall back to another account or model. A settle vote
+    /// is a member's own, so it may not be answered by someone else.
+    #[serde(default)]
+    pub strict_pin: bool,
 }
 
 /// A tool call proposed by the model (executed only through the governed gateway).
@@ -1610,6 +1614,7 @@ impl ChatModel for HubChat {
         }
         spec.model = req.model.clone();
         spec.options = req.options.clone();
+        spec.strict_pin = req.strict_pin;
         // The chat never moves to another account on its own when its account runs out: it
         // says why and offers the next one (automatic in an unattended folder).
         spec.quota_switch = tamma_providers::hub::QuotaSwitch::Offer;
