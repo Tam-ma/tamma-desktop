@@ -1059,6 +1059,7 @@ pub type ScriptedFiles = Vec<(String, String)>;
 pub struct ScriptedImplementer {
     queues: Mutex<HashMap<ImplementPhase, VecDeque<ScriptedFiles>>>,
     calls: Mutex<Vec<ImplementRequest>>,
+    route: Mutex<Option<(String, Option<String>)>>,
 }
 
 impl ScriptedImplementer {
@@ -1073,6 +1074,16 @@ impl ScriptedImplementer {
                 .map(|(p, c)| ((*p).to_owned(), (*c).to_owned()))
                 .collect(),
         );
+    }
+
+    /// Runs implementer turns on `instance_id` and `model`.
+    pub fn set_route(&self, instance_id: &str, model: &str) {
+        *lock(&self.route) = Some((instance_id.to_owned(), Some(model.to_owned())));
+    }
+
+    /// Runs implementer turns on `instance_id` with no recorded model.
+    pub fn set_route_without_model(&self, instance_id: &str) {
+        *lock(&self.route) = Some((instance_id.to_owned(), None));
     }
 
     pub fn calls(&self) -> Vec<ImplementRequest> {
@@ -1095,6 +1106,12 @@ pub fn contained(root: &Path, rel: &str) -> Option<PathBuf> {
 impl Implementer for ScriptedImplementer {
     fn implement(&self, req: &ImplementRequest) -> Result<ImplementReport, PortError> {
         lock(&self.calls).push(req.clone());
+        let (instance_id, model) = lock(&self.route).clone().unwrap_or_else(|| {
+            (
+                "scripted-implementer".into(),
+                Some("scripted-implementer-model".into()),
+            )
+        });
         let files = lock(&self.queues)
             .get_mut(&req.phase)
             .and_then(VecDeque::pop_front)
@@ -1112,8 +1129,8 @@ impl Implementer for ScriptedImplementer {
         Ok(ImplementReport {
             derived: false,
             provider: Some("Scripted implementer".into()),
-            provider_instance_id: Some("scripted-implementer".into()),
-            model: None,
+            provider_instance_id: Some(instance_id),
+            model,
             summary: format!("{:?} wrote {} file(s)", req.phase, changed.len()),
             changed_files: changed,
         })
