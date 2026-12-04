@@ -39,7 +39,7 @@ use crate::device::{
 };
 use crate::error::{BrainClientError, BrainResult};
 use crate::oidc::{IssuerClient, IssuerEndpoints, IssuerPoll, IssuerVault, RefreshFailure};
-use crate::protocol::SeatTier;
+use crate::protocol::{SeatTier, DEVICE_KEY_HEADER, DPOP_HEADER};
 use crate::store::BrainStore;
 
 /// Shared, rotatable handle to the installation's Ed25519 device identity.
@@ -145,6 +145,20 @@ pub mod auth_paths {
     pub const SIGN_IN_CONFIG: &str = "/api/v1/sign-in/config";
     /// Trades the sign-in service's access token for a seat.
     pub const OIDC_EXCHANGE: &str = "/api/v1/device/oidc/exchange";
+    /// Owner-made test seat: one-time enrollment code + device key proof (no browser).
+    pub const TEST_SEAT_ENROLL: &str = "/api/v1/test-seats/enroll";
+}
+
+/// Prefix of a test-seat enrollment code.
+pub const ENROLLMENT_CODE_PREFIX: &str = "tse_";
+
+/// Whether `v` has the shape of a test-seat enrollment code (`tse_` + 43 base64url chars).
+pub fn is_enrollment_code(v: &str) -> bool {
+    v.len() == ENROLLMENT_CODE_PREFIX.len() + 43
+        && v.starts_with(ENROLLMENT_CODE_PREFIX)
+        && v[ENROLLMENT_CODE_PREFIX.len()..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// Largest response body accepted from the identity portal.
@@ -275,6 +289,15 @@ impl Drop for ApprovedSeat {
 }
 
 #[derive(Serialize)]
+struct EnrollRequest<'a> {
+    enrollment_code: &'a str,
+    device_id: &'a str,
+    key_thumbprint: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<&'a str>,
+}
+
+#[derive(Serialize)]
 struct RefreshRequest<'a> {
     refresh_token: &'a str,
     device_id: &'a str,
@@ -367,7 +390,7 @@ fn valid_user_code(c: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b' '))
 }
 
-fn valid_opaque(v: &str) -> bool {
+pub(crate) fn valid_opaque(v: &str) -> bool {
     !v.is_empty()
         && v.len() <= MAX_BEARER_CHARS
         && !v.chars().any(|c| c.is_whitespace() || c.is_control())
@@ -442,7 +465,32 @@ impl DeviceAuthClient {
             device_id: device.device_id(),
             key_thumbprint: &thumb,
         };
-        self.post_single_use(auth_paths::TOKEN_REFRESH, &req).await
+        // Proof that this device holds its key, bound to the refresh value. A test seat's
+        // refresh requires it; the portal ignores it for everyone else.
+        let proof = KeyProof::new(device, auth_paths::TOKEN_REFRESH, current)?;
+        self.send(auth_paths::TOKEN_REFRESH, &req, true, Some(&proof))
+            .await
+    }
+
+    /// `POST /api/v1/test-seats/enroll`: signs an owner-made test seat in on this device with
+    /// a one-time enrollment code, proving possession of the device key the seat is bound to.
+    /// The code is single use, so a failure after sending is `OutcomeUnknown`.
+    pub async fn enroll_test_seat(
+        &self,
+        enrollment_code: &str,
+        device: &DeviceIdentity,
+        label: Option<&str>,
+    ) -> BrainResult<ApprovedSeat> {
+        let thumb = device.thumbprint();
+        let req = EnrollRequest {
+            enrollment_code,
+            device_id: device.device_id(),
+            key_thumbprint: &thumb,
+            label,
+        };
+        let proof = KeyProof::new(device, auth_paths::TEST_SEAT_ENROLL, enrollment_code)?;
+        self.send(auth_paths::TEST_SEAT_ENROLL, &req, true, Some(&proof))
+            .await
     }
 
     /// `POST /api/v1/token/revoke`.
@@ -495,7 +543,7 @@ impl DeviceAuthClient {
             key_thumbprint: &thumb,
             label,
         };
-        self.post_single_use(auth_paths::OIDC_EXCHANGE, &req).await
+        self.send(auth_paths::OIDC_EXCHANGE, &req, true, None).await
     }
 
     async fn post<Req: Serialize, Resp: DeserializeOwned>(
@@ -503,26 +551,19 @@ impl DeviceAuthClient {
         path: &'static str,
         body: &Req,
     ) -> BrainResult<Resp> {
-        self.send(path, body, false).await
+        self.send(path, body, false, None).await
     }
 
-    /// [`Self::post`] for a request that uses up what it carries (a refresh value): only a
+    /// With `single_use`, for a request that uses up what it carries (a refresh value): only a
     /// failure to connect, when nothing was sent, is `Transport`. A failure after sending (a
     /// timeout waiting for the answer, a dropped connection, an unreadable body) is
     /// `OutcomeUnknown`, since the portal may have acted on it.
-    async fn post_single_use<Req: Serialize, Resp: DeserializeOwned>(
-        &self,
-        path: &'static str,
-        body: &Req,
-    ) -> BrainResult<Resp> {
-        self.send(path, body, true).await
-    }
-
     async fn send<Req: Serialize, Resp: DeserializeOwned>(
         &self,
         path: &'static str,
         body: &Req,
         single_use: bool,
+        proof: Option<&KeyProof>,
     ) -> BrainResult<Resp> {
         let lost = |e: BrainClientError| match e {
             BrainClientError::Transport(r) if single_use => BrainClientError::OutcomeUnknown(r),
@@ -531,22 +572,24 @@ impl DeviceAuthClient {
         let payload = Zeroizing::new(
             serde_json::to_vec(body).map_err(|e| BrainClientError::Invalid(e.to_string()))?,
         );
-        let resp = self
+        let mut request = self
             .http
             .post(format!("{}{}", self.base_url, path))
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-            .header(CACHE_CONTROL, HeaderValue::from_static("no-store"))
-            .body(payload.to_vec())
-            .send()
-            .await
-            .map_err(|e| {
-                let err = BrainClientError::Transport(transport_reason(&e));
-                if e.is_connect() {
-                    err
-                } else {
-                    lost(err)
-                }
-            })?;
+            .header(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        if let Some(p) = proof {
+            request = request
+                .header(DEVICE_KEY_HEADER, p.public_key.as_str())
+                .header(DPOP_HEADER, p.proof.as_str());
+        }
+        let resp = request.body(payload.to_vec()).send().await.map_err(|e| {
+            let err = BrainClientError::Transport(transport_reason(&e));
+            if e.is_connect() {
+                err
+            } else {
+                lost(err)
+            }
+        })?;
         let status = resp.status();
         let bytes = Zeroizing::new(
             read_bounded(resp, MAX_AUTH_RESPONSE_BYTES)
@@ -559,6 +602,23 @@ impl DeviceAuthClient {
                 .map_err(|_| BrainClientError::Protocol(format!("{path}: unexpected response")));
         }
         Err(api_error(status.as_u16(), &bytes))
+    }
+}
+
+/// A proof, signed by the device key, that binds one request to the secret it carries
+/// (`ath = b64url(sha256(secret))`), with the raw public key beside it: the identity portal
+/// keeps only the key's thumbprint.
+struct KeyProof {
+    public_key: String,
+    proof: Zeroizing<String>,
+}
+
+impl KeyProof {
+    fn new(device: &DeviceIdentity, path: &str, secret: &str) -> BrainResult<Self> {
+        Ok(KeyProof {
+            public_key: device.public_key_b64(),
+            proof: Zeroizing::new(device.sign_dpop("POST", path, secret, now_ms(), None)?),
+        })
     }
 }
 

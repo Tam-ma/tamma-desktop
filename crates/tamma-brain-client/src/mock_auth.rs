@@ -8,6 +8,10 @@
 //! family) and revoked values stop working. Requests are bounded before parsing (shared
 //! parser with [`crate::mock::MockBrain`]).
 //!
+//! Owner-made test seats: [`MockAuthServer::issue_enrollment_code`] hands out a one-time code
+//! that `/api/v1/test-seats/enroll` accepts once, with a proof signed by the device key it
+//! binds. That seat's refreshes then need the same kind of proof, over the refresh value.
+//!
 //! Minted seat values are compact `h.<claims>.s` strings whose claims carry `seat_tier` and
 //! `cnf.jkt` (the device key thumbprint); each one is added to the shared
 //! [`SeatLedger`] so a [`crate::mock::MockBrain`] built on the same ledger accepts it.
@@ -21,11 +25,13 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 
+use ed25519_dalek::{Signature, VerifyingKey};
+
 use crate::auth_flow::auth_paths;
-use crate::device::{b64e, now_ms};
+use crate::device::{access_hash, b64d, b64e, key_thumbprint, now_ms, DpopClaims};
 use crate::mock::{read_request, Request, SeatLedger, Seen};
 use crate::mock_issuer::IssuerLink;
-use crate::protocol::SeatTier;
+use crate::protocol::{SeatTier, DEVICE_KEY_HEADER, DPOP_HEADER};
 
 /// Mock portal behaviour.
 #[derive(Debug, Clone)]
@@ -94,6 +100,8 @@ struct RefreshEntry {
     device_id: String,
     thumb: String,
     active: bool,
+    /// A test seat's device key: its refreshes must carry a proof signed with it.
+    test_seat_key: Option<VerifyingKey>,
 }
 
 #[derive(Debug, Default)]
@@ -126,6 +134,10 @@ struct AuthState {
     exchange_denials: VecDeque<String>,
     /// Error answers `(status, error)` for the next exchanges, after the token is used.
     exchange_failures: VecDeque<(u16, String)>,
+    /// Test-seat enrollment codes: code → used.
+    enrollment_codes: HashMap<String, bool>,
+    /// `token/refresh` calls that carried a key proof (customers' included).
+    refresh_proofs: usize,
 }
 
 /// Running mock portal.
@@ -262,6 +274,26 @@ impl MockAuthServer {
                 }
             }
         });
+    }
+
+    /// The owner issues a one-time test-seat enrollment code (`tse_` + 43 base64url chars).
+    pub fn issue_enrollment_code(&self) -> String {
+        let mut raw = [0u8; 32];
+        getrandom::getrandom(&mut raw).unwrap_or_default();
+        let code = ["tse_", &b64e(&raw)].concat();
+        let _ = self.with(|s| s.enrollment_codes.insert(code.clone(), false));
+        code
+    }
+
+    /// Every enrollment code issued (for leak assertions).
+    pub fn enrollment_codes(&self) -> Vec<String> {
+        self.with(|s| s.enrollment_codes.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// How many `token/refresh` calls carried a key proof.
+    pub fn refresh_proofs(&self) -> usize {
+        self.with(|s| s.refresh_proofs).unwrap_or(0)
     }
 
     /// The user code of the most recent sign-in.
@@ -448,7 +480,13 @@ fn random_hex() -> String {
 }
 
 /// Mints a seat value + refresh value for one device and records both.
-fn mint(ctx: &Ctx, st: &mut AuthState, device_id: &str, thumb: &str) -> (String, String, Value) {
+fn mint(
+    ctx: &Ctx,
+    st: &mut AuthState,
+    device_id: &str,
+    thumb: &str,
+    test_seat_key: Option<VerifyingKey>,
+) -> (String, String, Value) {
     let opts = ctx.opts.lock().map(|o| o.clone()).unwrap_or_default();
     st.counter += 1;
     let mut claims = json!({
@@ -459,6 +497,9 @@ fn mint(ctx: &Ctx, st: &mut AuthState, device_id: &str, thumb: &str) -> (String,
     });
     if let Some(tid) = &opts.tenant {
         claims["tid"] = json!(tid);
+    }
+    if test_seat_key.is_some() {
+        claims["test_seat"] = json!(true);
     }
     if let Some(email) = &opts.email {
         claims["email"] = json!(email);
@@ -473,6 +514,7 @@ fn mint(ctx: &Ctx, st: &mut AuthState, device_id: &str, thumb: &str) -> (String,
             device_id: device_id.to_owned(),
             thumb: thumb.to_owned(),
             active: true,
+            test_seat_key,
         },
     );
     ctx.ledger.allow(&seat);
@@ -486,6 +528,34 @@ fn mint(ctx: &Ctx, st: &mut AuthState, device_id: &str, thumb: &str) -> (String,
         meta["email"] = json!(email);
     }
     (seat, rot, meta)
+}
+
+/// The device key behind a valid key proof for `path`, bound to `secret`
+/// (`ath = b64url(sha256(secret))`), whose thumbprint is `thumb` and which names `device_id`.
+fn key_proof(
+    req: &Request,
+    path: &str,
+    thumb: &str,
+    device_id: &str,
+    secret: &str,
+) -> Option<VerifyingKey> {
+    let raw: [u8; 32] = b64d(req.headers.get(DEVICE_KEY_HEADER)?)?.try_into().ok()?;
+    let key = VerifyingKey::from_bytes(&raw).ok()?;
+    if key_thumbprint(&key) != thumb {
+        return None;
+    }
+    let (payload_b64, sig_b64) = req.headers.get(DPOP_HEADER)?.split_once('.')?;
+    let claims: DpopClaims = serde_json::from_slice(&b64d(payload_b64)?).ok()?;
+    let sig: [u8; 64] = b64d(sig_b64)?.try_into().ok()?;
+    key.verify_strict(payload_b64.as_bytes(), &Signature::from_bytes(&sig))
+        .ok()?;
+    let fresh = now_ms().abs_diff(claims.iat_ms) <= 60_000;
+    (claims.htm == "POST"
+        && claims.htu == path
+        && claims.device_id == device_id
+        && claims.ath == access_hash(secret)
+        && fresh)
+        .then_some(key)
 }
 
 fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
@@ -602,7 +672,7 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
                 },
                 Decision::Expired => (200, json!({"status": "expired"})),
                 Decision::Approved => {
-                    let (seat, rot, mut out) = mint(ctx, &mut st, &device_id, &thumb);
+                    let (seat, rot, mut out) = mint(ctx, &mut st, &device_id, &thumb, None);
                     out["status"] = json!("approved");
                     out["seat_jwt"] = json!(seat);
                     out["refresh_token"] = json!(rot);
@@ -621,10 +691,27 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
             if let Some((status, code)) = st.refresh_failures.pop_front() {
                 return fail(status, &code);
             }
+            if req.headers.contains_key(DPOP_HEADER) {
+                st.refresh_proofs += 1;
+            }
             let entry = match st.refresh.get_mut(&presented) {
                 Some(e) if e.device_id == device_id && e.thumb == thumb => e,
                 _ => return fail(401, "INVALID_GRANT"),
             };
+            // A test seat's refresh must prove the device key; the value stays unused if not.
+            if let Some(k) = entry.test_seat_key {
+                let ok = key_proof(
+                    req,
+                    auth_paths::TOKEN_REFRESH,
+                    &thumb,
+                    &device_id,
+                    &presented,
+                )
+                .is_some_and(|got| got == k);
+                if !ok {
+                    return fail(401, "INVALID_PROOF");
+                }
+            }
             if !entry.active {
                 // Reuse of a rotated value: revoke the whole family for this device.
                 st.reuse_detected = true;
@@ -634,7 +721,8 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
                 return fail(401, "REFRESH_REUSED");
             }
             entry.active = false;
-            let (seat, rot, mut out) = mint(ctx, &mut st, &device_id, &thumb);
+            let key = entry.test_seat_key;
+            let (seat, rot, mut out) = mint(ctx, &mut st, &device_id, &thumb, key);
             if let Some(o) = out.as_object_mut() {
                 o.remove("brain_url");
             }
@@ -665,10 +753,36 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
             st.labels.push(body["label"].as_str().map(str::to_owned));
             st.device_ids.push(device_id.clone());
             st.exchanged_users.push(user.id);
-            let (seat, rot, mut out) = mint(ctx, &mut st, &device_id, &thumb);
+            let (seat, rot, mut out) = mint(ctx, &mut st, &device_id, &thumb, None);
             out["status"] = json!("approved");
             out["seat_jwt"] = json!(seat);
             out["refresh_token"] = json!(rot);
+            if out["brain_url"].is_null() {
+                if let Some(o) = out.as_object_mut() {
+                    o.remove("brain_url");
+                }
+            }
+            (200, out)
+        }
+        auth_paths::TEST_SEAT_ENROLL => {
+            let code = field(&body, "enrollment_code").to_owned();
+            let Some(key) = key_proof(req, auth_paths::TEST_SEAT_ENROLL, &thumb, &device_id, &code)
+            else {
+                return fail(401, "INVALID_PROOF");
+            };
+            if st.enrollment_codes.get(&code) != Some(&false) {
+                return fail(400, "INVALID_GRANT");
+            }
+            if st.revoked_devices.contains(&device_id) {
+                return (409, json!({"error": "denied", "reason": "device_revoked"}));
+            }
+            st.enrollment_codes.insert(code, true);
+            st.device_ids.push(device_id.clone());
+            let (seat, rot, mut out) = mint(ctx, &mut st, &device_id, &thumb, Some(key));
+            out["status"] = json!("approved");
+            out["seat_jwt"] = json!(seat);
+            out["refresh_token"] = json!(rot);
+            out["test_seat"] = json!(true);
             if out["brain_url"].is_null() {
                 if let Some(o) = out.as_object_mut() {
                     o.remove("brain_url");

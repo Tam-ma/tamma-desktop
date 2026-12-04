@@ -61,10 +61,10 @@ pub use error::{BrainClientError, BrainResult, BORROWED_SEAT, ENTITLEMENT_REQUIR
 pub use github_app::{GithubApp, GithubAppConfig, GithubHost, LocalRepo};
 pub use oidc::{IssuerVault, MemoryVault, NoVault};
 pub use service::{
-    borrowed_seat_value, BrainConfig, BrainService, ConfigureParams, LoginIdParams,
-    LoginStartParams, RegisterParams, RevokeParams, RunEventsParams, RunIdParams, RunListParams,
-    RunPendingParams, RunRespondParams, RunStartParams, SetSessionParams, BORROWED_SEAT_ENV,
-    BRAIN_URL_ENV, MODE_FREE, MODE_PAID,
+    borrowed_seat_value, BrainConfig, BrainService, ConfigureParams, EnrollTestSeatParams,
+    LoginIdParams, LoginStartParams, RegisterParams, RevokeParams, RunEventsParams, RunIdParams,
+    RunListParams, RunPendingParams, RunRespondParams, RunStartParams, SetSessionParams,
+    BORROWED_SEAT_ENV, BRAIN_URL_ENV, MODE_FREE, MODE_PAID,
 };
 pub use store::{BrainSettings, BrainStore, RunRecord, DEFAULT_BRAIN_URL};
 pub use triage::{

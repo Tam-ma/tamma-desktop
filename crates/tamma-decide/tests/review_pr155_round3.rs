@@ -132,9 +132,13 @@ fn complexity_caps_return_unknown_101_never_85() {
     seg257.push_str("rm -rf ~");
     assert_eq!(bash(&seg257), ("unknown".into(), 101));
 
-    // rm -rf ~ followed by > 16 KB padding
-    let padded = format!("rm -rf ~; # {}", "a".repeat(17_000));
+    // rm -rf ~ followed by > 16 KB of command text
+    let padded = format!("rm -rf ~; echo {}", "a ".repeat(9_000));
     assert_eq!(bash(&padded), ("unknown".into(), 101));
+    // A comment, like a heredoc body, is not command text: the cap counts what runs, and what
+    // runs here is `rm -rf ~`, which asks at 101 on its own.
+    let commented = format!("rm -rf ~; # {}", "a".repeat(17_000));
+    assert_eq!(bash(&commented), ("fs.delete.outside".into(), 101));
 
     // 65+ distinct substitutions with rm last
     let mut subs65 = String::from("echo ");
