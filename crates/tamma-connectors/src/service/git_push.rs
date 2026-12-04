@@ -77,6 +77,12 @@ fn publish(
             "fetch and integrate the remote base first",
         ));
     }
+    // Exactly what the pack carries, commit by commit, through the staged-secret guard before
+    // anything is sent.
+    tamma_git::hygiene::guard(
+        &tamma_git::hygiene::range_changes(git, wt, Some(exclude), head)?,
+        tamma_git::hygiene::Guarded::Push,
+    )?;
     let pack = git
         .cmd(wt)
         .args(["pack-objects", "--stdout", "--revs"])
@@ -106,10 +112,13 @@ fn publish(
 
 impl Connectors {
     /// Publish a reviewed local commit through the bound GitHub account and HTTPS transport.
+    /// `git` is the run worktree's guarded git (its settings as recorded, no hook, no filter).
+    #[allow(clippy::too_many_arguments)]
     pub fn push_workflow_branch(
         &self,
         account: &str,
         slug: &str,
+        git: &Git,
         wt: &Path,
         branch: &str,
         head: &str,
@@ -138,7 +147,6 @@ impl Connectors {
                 "push requires an active github.com binding",
             ));
         }
-        let git = Git::system()?;
         self.with_api(
             &account,
             Some(&format!("https://github.com/{slug}.git")),
@@ -151,7 +159,7 @@ impl Connectors {
                     budget_key: api.budget_key.clone(),
                     ..*api
                 };
-                publish(&api, &git, wt, branch, head, base)
+                publish(&api, git, wt, branch, head, base)
             },
         )
     }
@@ -271,5 +279,59 @@ mod tests {
         assert_eq!(git.resolve_commit(&remote.0, branch).unwrap().oid, head);
         let base = git.resolve_commit(&remote.0, "main").unwrap().oid;
         assert!(publish(&api, &git, repo, branch, &base, "main").is_err());
+    }
+
+    #[test]
+    fn a_secret_anywhere_in_the_push_range_is_never_sent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let git = Git::system().unwrap();
+        git.cmd(repo).args(["init", "-b", "main"]).run().unwrap();
+        let commit = |msg: &str| {
+            git.cmd(repo)
+                .checkpoint_identity()
+                .args(["-c", "commit.gpgsign=false", "commit", "--no-verify", "-q"])
+                .args(["--allow-empty", "-m", msg])
+                .run()
+                .unwrap()
+        };
+        commit("base");
+        git.cmd(repo)
+            .args(["clone", "--bare", ".", "remote.git"])
+            .run()
+            .unwrap();
+        // Committed, then deleted again: the commit that added it is still in the range.
+        std::fs::write(repo.join(".env"), "TOKEN=canary-value\n").unwrap();
+        git.cmd(repo).args(["add", "--", ".env"]).run().unwrap();
+        commit("add");
+        git.cmd(repo)
+            .args(["rm", "-q", "--", ".env"])
+            .run()
+            .unwrap();
+        commit("remove");
+        let head = git.head(repo).unwrap().unwrap();
+        let remote = ReceivePack(repo.join("remote.git"));
+        let api = Api {
+            transport: &remote,
+            base: "https://github.com/example/repo.git".into(),
+            auth: Auth::Basic {
+                username: "fixture".into(),
+            },
+            secret: &Secret::new("fixture").unwrap(),
+            budgets: &Budgets::new(),
+            budget_key: "fixture".into(),
+        };
+        let branch = "refs/heads/tamma/example";
+        let err = publish(&api, &git, repo, branch, &head, "main").unwrap_err();
+        assert_eq!(err.stable_code(), Some("REPO.BLOCKED_SECRET"));
+        let data = err.data.clone().unwrap();
+        assert_eq!(data["step_id"], "push");
+        assert_eq!(data["outcome"], "blocked-secret");
+        assert_eq!(data["counts"]["secret"], 1);
+        assert!(!format!("{err} {data}").contains(".env"));
+        assert!(
+            git.resolve_commit(&remote.0, branch).is_err(),
+            "nothing was sent"
+        );
     }
 }

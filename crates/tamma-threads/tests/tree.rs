@@ -1626,3 +1626,59 @@ fn a_delegated_worktree_keeps_the_roots_git_settings_baseline() {
         .unwrap();
     assert!(repo_guard::guard(git, checkout, Some(&fx.repo), Some(&child)).is_ok());
 }
+
+#[test]
+fn merge_back_never_commits_a_secret_and_names_no_file() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let parent = ok(
+        &t,
+        "thread.create",
+        json!({"title": "Ship payments", "role": "orc", "project_id": "payments", "repo_path": fx.repo_str(), "workspace_mode": "shared"}),
+    )["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let d = ok(
+        &t,
+        "thread.delegate",
+        json!({"parent_thread_id": parent, "role": "developer", "task": "Implement the ledger", "isolation": "worktree"}),
+    );
+    let child = d["thread"]["thread_id"].as_str().unwrap().to_owned();
+    let wt = std::path::PathBuf::from(d["thread"]["worktree_path"].as_str().unwrap());
+    fx.factory
+        .account("claude-work")
+        .next_turn(outcome("Done."));
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    assert_eq!(state(&t, &child), "completed");
+    let head = common::git(&wt, &["rev-parse", "HEAD"]);
+
+    std::fs::write(wt.join("ledger.rs"), "pub fn post() {}\n").unwrap();
+    std::fs::write(wt.join("canary-name.env"), "TOKEN=canary-value\n").unwrap();
+    let e = t
+        .call("thread.merge_back", "test", json!({"thread_id": child}))
+        .unwrap_err();
+    assert_eq!(e.stable_code(), Some("REPO.BLOCKED_SECRET"));
+    let data = e.data.clone().unwrap();
+    assert_eq!(data["outcome"], "blocked-secret");
+    assert_eq!(data["counts"]["secret"], 1);
+    assert!(
+        !format!("{e} {data}").contains("canary"),
+        "blocked-secret leaked canary"
+    );
+    assert_eq!(
+        common::git(&wt, &["rev-parse", "HEAD"]),
+        head,
+        "nothing committed"
+    );
+    assert!(get(&t, &parent)["context"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| c["kind"] != "merge_back"));
+
+    // Without the secret file the same merge back goes through.
+    std::fs::remove_file(wt.join("canary-name.env")).unwrap();
+    let m = ok(&t, "thread.merge_back", json!({"thread_id": child}));
+    assert_eq!(m["replayed"], false);
+}
