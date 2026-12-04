@@ -506,6 +506,14 @@ pub(crate) fn create_task(
 /// (raw reviewer issues and model reasons) stay on this computer: the card reads them from the
 /// local task inbox, while `LAWH.DECISION.PUBLISHED` carries closed-code metadata only.
 fn event_subject(subject: &Value) -> Value {
+    if subject["kind"] == crate::git_commit_push::DEFINITION_ID {
+        // The names of changed hook files are on the card only.
+        let mut out = subject.clone();
+        if let Some(o) = out.as_object_mut() {
+            o.remove("hook_files");
+        }
+        return out;
+    }
     if subject["kind"] == "requirements" {
         let mut out = subject.clone();
         if let Some(questions) = out["questions"].as_array_mut() {

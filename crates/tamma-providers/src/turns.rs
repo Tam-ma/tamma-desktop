@@ -315,6 +315,7 @@ struct LiveTurn {
     workflow_id: String,
     started_at_ms: i64,
     control: TurnControl,
+    agent_anchor: crate::run_ports::TurnAnchorSlot,
     state: Mutex<TurnState>,
     changed: Condvar,
     /// Dropped once the turn finishes, releasing whatever the notifier holds (e.g. the
@@ -370,9 +371,11 @@ impl LiveTurn {
         // incoming `policy.sandbox_verified = true` can never override an inactive controller,
         // failed verification, or unsupported driver.
         let sandbox_verified = !self.sandbox.is_latched_failed() && self.sandbox.is_verified();
+        let agent_anchor = self.agent_anchor.get();
         let xdg = self.xdg_config_home.lock().ok().and_then(|g| g.clone());
         let xdg_changed = xdg.is_some() && xdg != self.policy.xdg_config_home;
         if confirmed_checks.is_none()
+            && agent_anchor.is_none()
             && !xdg_changed
             && sandbox_verified == self.policy.sandbox_verified
         {
@@ -382,6 +385,7 @@ impl LiveTurn {
                 project_checks: confirmed_checks
                     .cloned()
                     .or_else(|| self.policy.project_checks.clone()),
+                agent_anchor: agent_anchor.or(self.policy.agent_anchor),
                 xdg_config_home: xdg.or_else(|| self.policy.xdg_config_home.clone()),
                 sandbox_verified,
                 ..self.policy.clone()
@@ -1050,6 +1054,7 @@ impl ActiveTurnRegistry {
         let turn_id = uuid::Uuid::now_v7().to_string();
 
         let sandbox = Arc::new(crate::sandbox::TurnSandboxController::new());
+        let agent_anchor = crate::run_ports::TurnAnchorSlot::new();
         let xdg_slot: Arc<Mutex<Option<std::path::PathBuf>>> =
             Arc::new(Mutex::new(spec.approval_policy.xdg_config_home.clone()));
         let turn = Arc::new(LiveTurn {
@@ -1065,6 +1070,7 @@ impl ActiveTurnRegistry {
             sub_thread_id: sub_thread_id.map(str::to_owned),
             started_at_ms: now_ms(),
             control: control.clone(),
+            agent_anchor: agent_anchor.clone(),
             state: Mutex::new(TurnState {
                 reviews: HashMap::new(),
                 readonly_auto_allowed: BTreeMap::new(),
@@ -1094,6 +1100,7 @@ impl ActiveTurnRegistry {
             .with_control(control)
             .with_person_wait(clock.clone())
             .with_sandbox_controller(sandbox)
+            .with_agent_anchor(agent_anchor)
             .with_xdg_config_home_slot(xdg_slot)
             // The registry's own bound fires first so the resolution is recorded.
             .with_approval_timeout(timeout + Duration::from_secs(2));

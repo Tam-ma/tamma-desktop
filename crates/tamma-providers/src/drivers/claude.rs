@@ -79,6 +79,10 @@ pub(crate) trait PeerProcess: Send {
     fn kill(&mut self);
     /// Waits up to `timeout` for exit; `true` when the peer has exited.
     fn wait_for(&mut self, timeout: Duration) -> bool;
+    /// OS process ID of the peer when backed by a child process.
+    fn pid(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// A running peer: writable stdin, a channel of stdout lines (disconnect = EOF), process control
@@ -130,6 +134,10 @@ impl Peer {
         self.stdin.is_some()
     }
 
+    fn pid(&self) -> Option<u32> {
+        self.process.pid()
+    }
+
     fn take_stderr(&mut self) -> String {
         self.stderr
             .take()
@@ -152,6 +160,10 @@ impl PeerProcess for ChildProcess {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+
+    fn pid(&self) -> Option<u32> {
+        Some(self.child.id())
     }
 
     fn wait_for(&mut self, timeout: Duration) -> bool {
@@ -1594,6 +1606,9 @@ impl ProviderDriver for ClaudeDriver {
             Ok(p) => p,
             Err(e) => return fail(e),
         };
+        if let Some(pid) = peer.pid() {
+            exec.record_agent_pid(pid);
+        }
         // Arm `TurnSandboxController` after the wrapper is mounted and Claude has spawned with
         // `CLAUDE_CODE_SHELL_PREFIX`. `sandbox_verified` stays `false` until the live wrapper
         // writes `seen_marker` with `seen_nonce` on its first confined command, proving the

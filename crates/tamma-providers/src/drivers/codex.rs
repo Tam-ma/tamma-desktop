@@ -1772,6 +1772,9 @@ impl CodexDriver {
             }
             Acquire::NoAppServer(e) => return Err(e),
         };
+        if let Some(pid) = conn.pid() {
+            exec.record_agent_pid(pid);
+        }
         let (result, reusable) = self.app_server_turn(&mut conn, ctx, req, exec);
         if reusable {
             self.release(ctx, conn);
@@ -1853,6 +1856,9 @@ impl CodexDriver {
             agent_pids: ctx.agent_pids.clone(),
         };
         let mut conn = RpcConn::new(self.launcher.launch(&launch)?, false);
+        if let Some(pid) = conn.pid() {
+            exec.record_agent_pid(pid);
+        }
         conn.close_stdin();
         let started = Instant::now();
         let mut kept = String::new();

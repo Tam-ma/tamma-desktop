@@ -364,6 +364,7 @@ pub(crate) struct CompiledForm {
     pub command: String,
     pub subcommand: Vec<String>,
     pub action_id: String,
+    pub read_only: bool,
     pub min_level: Option<u8>,
     pub allow_short_clusters: bool,
     pub short_numeric_flag: bool,
@@ -461,8 +462,14 @@ pub(crate) enum SegmentMapOutcome {
 /// Host callbacks used by the generic matcher to validate typed arguments and form guards
 /// without coupling [`CommandMap`] directly to filesystem or git internals.
 pub(crate) trait FormValidationHost {
-    fn validate_arg(&self, kind: &ArgKind, value: &str) -> bool;
-    fn check_guard(&self, guard: FormGuard, argv: &[String], positionals: &[&str]) -> bool;
+    fn validate_arg(&self, kind: &ArgKind, value: &str, read_only: bool) -> bool;
+    fn check_guard(
+        &self,
+        guard: FormGuard,
+        argv: &[String],
+        positionals: &[&str],
+        read_only: bool,
+    ) -> bool;
     fn check_action_when(&self, action_id: &str) -> bool;
 }
 
@@ -701,7 +708,7 @@ fn lexical_path_ok(value: &str) -> bool {
 }
 
 impl FormValidationHost for LexicalHost {
-    fn validate_arg(&self, kind: &ArgKind, value: &str) -> bool {
+    fn validate_arg(&self, kind: &ArgKind, value: &str, _read_only: bool) -> bool {
         match kind {
             ArgKind::PathInProject
             | ArgKind::GitConfigFileInProject
@@ -741,7 +748,13 @@ impl FormValidationHost for LexicalHost {
             _ => !value.is_empty(),
         }
     }
-    fn check_guard(&self, _guard: FormGuard, _argv: &[String], _positionals: &[&str]) -> bool {
+    fn check_guard(
+        &self,
+        _guard: FormGuard,
+        _argv: &[String],
+        _positionals: &[&str],
+        _read_only: bool,
+    ) -> bool {
         true
     }
     fn check_action_when(&self, _action_id: &str) -> bool {
@@ -1746,11 +1759,15 @@ fn validate_and_compile_form(
     let spec_verb = spec.verb.clone();
     let spec_where = spec.where_.clone();
     let examples = spec.examples.clone();
+    let read_only = !spec_verb.is_empty()
+        && spec_verb.iter().all(|v| *v == ActionVerb::Read)
+        && matches!(spec.action_id.as_str(), "fs.read" | "git.read");
     let compiled = CompiledForm {
         id: spec.id,
         command: spec.command,
         subcommand: spec.subcommand,
         action_id: spec.action_id,
+        read_only,
         min_level: spec.min_level,
         allow_short_clusters: spec.allow_short_clusters,
         short_numeric_flag: spec.short_numeric_flag,
@@ -2132,7 +2149,7 @@ fn match_compiled_form(
                         let Some(ref vk) = opt.value_kind else {
                             return Err(MapRejectionReason::ArityMismatch);
                         };
-                        if !host.validate_arg(vk, val) {
+                        if !host.validate_arg(vk, val, form.read_only) {
                             return Err(MapRejectionReason::PositionalKindFailed);
                         }
                         seen_options.insert(opt.canonical_name.as_str());
@@ -2159,7 +2176,7 @@ fn match_compiled_form(
                     let Some(ref vk) = opt.value_kind else {
                         return Err(MapRejectionReason::ArityMismatch);
                     };
-                    if !host.validate_arg(vk, val) {
+                    if !host.validate_arg(vk, val, form.read_only) {
                         return Err(MapRejectionReason::PositionalKindFailed);
                     }
                     seen_options.insert(opt.canonical_name.as_str());
@@ -2187,7 +2204,7 @@ fn match_compiled_form(
                         let Some(ref vk) = opt.value_kind else {
                             return Err(MapRejectionReason::ArityMismatch);
                         };
-                        if !host.validate_arg(vk, val) {
+                        if !host.validate_arg(vk, val, form.read_only) {
                             return Err(MapRejectionReason::PositionalKindFailed);
                         }
                         seen_options.insert(opt.canonical_name.as_str());
@@ -2231,7 +2248,7 @@ fn match_compiled_form(
                     let Some(ref vk) = opt.value_kind else {
                         return Err(MapRejectionReason::ArityMismatch);
                     };
-                    if !host.validate_arg(vk, val) {
+                    if !host.validate_arg(vk, val, form.read_only) {
                         return Err(MapRejectionReason::PositionalKindFailed);
                     }
                     seen_options.insert(opt.canonical_name.as_str());
@@ -2255,7 +2272,7 @@ fn match_compiled_form(
                 let Some(ref vk) = opt.value_kind else {
                     return Err(MapRejectionReason::ArityMismatch);
                 };
-                if !host.validate_arg(vk, attached) {
+                if !host.validate_arg(vk, attached, form.read_only) {
                     return Err(MapRejectionReason::PositionalKindFailed);
                 }
                 seen_options.insert(opt.canonical_name.as_str());
@@ -2302,11 +2319,11 @@ fn match_compiled_form(
                         let Some(val) = argv.get(i + 1).map(String::as_str) else {
                             return Err(MapRejectionReason::ArityMismatch);
                         };
-                        if !host.validate_arg(vk, val) {
+                        if !host.validate_arg(vk, val, form.read_only) {
                             return Err(MapRejectionReason::PositionalKindFailed);
                         }
                         consumed_next = true;
-                    } else if !host.validate_arg(vk, tail) {
+                    } else if !host.validate_arg(vk, tail, form.read_only) {
                         return Err(MapRejectionReason::PositionalKindFailed);
                     }
                     seen_options.insert(opt.canonical_name.as_str());
@@ -2345,11 +2362,16 @@ fn match_compiled_form(
         let mut combined = Vec::with_capacity(pre_dd_pos.len() + post_dd_pos.len());
         combined.extend_from_slice(&pre_dd_pos);
         combined.extend_from_slice(&post_dd_pos);
-        match_positional_slots(&form.positionals.any, &combined, host)?;
+        match_positional_slots(&form.positionals.any, &combined, host, form.read_only)?;
         combined
     } else {
-        match_positional_slots(&form.positionals.pre_dd, &pre_dd_pos, host)?;
-        match_positional_slots(&form.positionals.post_dd, &post_dd_pos, host)?;
+        match_positional_slots(&form.positionals.pre_dd, &pre_dd_pos, host, form.read_only)?;
+        match_positional_slots(
+            &form.positionals.post_dd,
+            &post_dd_pos,
+            host,
+            form.read_only,
+        )?;
         let mut combined = Vec::with_capacity(pre_dd_pos.len() + post_dd_pos.len());
         combined.extend_from_slice(&pre_dd_pos);
         combined.extend_from_slice(&post_dd_pos);
@@ -2358,7 +2380,7 @@ fn match_compiled_form(
 
     // 5. Evaluate form guards (static + option-added).
     for guard in form.guards.iter().chain(dynamic_guards.iter()) {
-        if !host.check_guard(*guard, argv, &all_pos) {
+        if !host.check_guard(*guard, argv, &all_pos, form.read_only) {
             return Err(MapRejectionReason::GuardFailed);
         }
     }
@@ -2381,6 +2403,7 @@ fn match_positional_slots(
     slots: &[PositionalSlotSpec],
     args: &[&str],
     host: &dyn FormValidationHost,
+    read_only: bool,
 ) -> Result<(), MapRejectionReason> {
     if slots.is_empty() {
         return if args.is_empty() {
@@ -2403,7 +2426,7 @@ fn match_positional_slots(
             return Err(MapRejectionReason::PositionalCountMismatch);
         }
         for arg in args {
-            if !host.validate_arg(&slot.kind, arg) {
+            if !host.validate_arg(&slot.kind, arg, read_only) {
                 return Err(MapRejectionReason::PositionalKindFailed);
             }
         }
@@ -2422,6 +2445,7 @@ fn match_positional_slots(
     }
 
     // Multi-slot bounded DP/recursion (forms have at most a handful of slots).
+    #[allow(clippy::too_many_arguments)]
     fn rec(
         slots: &[PositionalSlotSpec],
         min_after: &[usize],
@@ -2429,6 +2453,7 @@ fn match_positional_slots(
         si: usize,
         ai: usize,
         host: &dyn FormValidationHost,
+        read_only: bool,
         saw_kind_fail: &mut bool,
     ) -> bool {
         if si == slots.len() {
@@ -2474,7 +2499,7 @@ fn match_positional_slots(
         // Pre-validate prefix up to max_take (greedy/bounded: stop at first invalid arg for this slot).
         let mut valid_up_to = 0usize;
         while valid_up_to < max_take {
-            if host.validate_arg(&slot.kind, args[ai + valid_up_to]) {
+            if host.validate_arg(&slot.kind, args[ai + valid_up_to], read_only) {
                 valid_up_to += 1;
             } else {
                 *saw_kind_fail = true;
@@ -2492,6 +2517,7 @@ fn match_positional_slots(
                 si + 1,
                 ai + take,
                 host,
+                read_only,
                 saw_kind_fail,
             ) {
                 return true;
@@ -2501,7 +2527,16 @@ fn match_positional_slots(
     }
 
     let mut saw_kind_fail = false;
-    if rec(slots, &min_after, args, 0, 0, host, &mut saw_kind_fail) {
+    if rec(
+        slots,
+        &min_after,
+        args,
+        0,
+        0,
+        host,
+        read_only,
+        &mut saw_kind_fail,
+    ) {
         Ok(())
     } else if saw_kind_fail {
         Err(MapRejectionReason::PositionalKindFailed)

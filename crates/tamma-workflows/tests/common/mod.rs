@@ -89,6 +89,7 @@ impl Harness {
             self.base.join("state").join("workflows"),
             agent_pids.clone(),
         );
+        cfg.state_root = Some(self.base.join("state"));
         cfg.ports = Ports {
             agent: self.agent.clone(),
             implementer: self.implementer.clone(),
