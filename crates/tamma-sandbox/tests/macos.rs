@@ -324,11 +324,179 @@ fn toolchains_run_confined() {
             "x",
         ])
         .is_ok_and(|o| o.status.success());
-    if !made {
-        return; // No command line tools on this machine.
-    }
+    assert!(made, "git could not make the fixture repository");
     let sb = sandbox(&f);
     let p = policy(&f).build().unwrap();
     let (code, out, err) = sh(&sb, &p, "/usr/bin/git log --format=%s && (/usr/bin/git init -q . 2>/dev/null && echo rewritten || echo refused)");
     assert_eq!((code, out.as_str()), (0, "x\nrefused\n"), "{err}");
+}
+
+/// Keeps a pseudo-terminal open outside the sandbox and prints its name.
+fn hold_terminal() -> (std::process::Child, String) {
+    let mut child = std::process::Command::new("/usr/bin/python3")
+        .args([
+            "-c",
+            "import os,pty,sys,time\nm,s=pty.openpty()\nprint(os.ttyname(s),flush=True)\ntime.sleep(30)",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut name = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(child.stdout.as_mut().unwrap()),
+        &mut name,
+    )
+    .unwrap();
+    (child, name.trim().to_owned())
+}
+
+#[test]
+fn other_terminals_are_out_of_reach() {
+    let f = fixture();
+    let (mut holder, tty) = hold_terminal();
+    assert!(tty.starts_with("/dev/ttys"), "{tty}");
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    for script in [
+        format!("printf '\\033]0;x\\007' > {tty}"),
+        format!("/bin/cat {tty} & sleep 0.2; kill $! 2>/dev/null; wait $!"),
+        "echo x > /dev/tty".to_owned(),
+        "ls /dev".to_owned(),
+    ] {
+        let (code, out, _) = sh(&sb, &p, &format!("{script}; echo rc=$?"));
+        assert_eq!(code, 0);
+        assert!(!out.contains("rc=0"), "{script}: {out}");
+    }
+    // The few device files toolchains need still work.
+    let (code, out, _) = sh(
+        &sb,
+        &p,
+        "head -c 4 /dev/urandom | wc -c; echo x > /dev/null && echo ok",
+    );
+    assert_eq!(
+        (code, out.split_whitespace().collect::<Vec<_>>()),
+        (0, vec!["4", "ok"])
+    );
+    let _ = holder.kill();
+    let _ = holder.wait();
+}
+
+#[test]
+fn a_linked_dot_git_and_a_worktree_gitdir_stay_unwritable() {
+    let f = fixture();
+    // `.git` is a link to a folder inside the run.
+    let real = f.run.join("real-git");
+    std::fs::create_dir_all(real.join("hooks")).unwrap();
+    std::os::unix::fs::symlink(&real, f.run.join(".git")).unwrap();
+    // A second run whose `.git` file points into its scratch folder.
+    let gitdir = f.scratch.join("gitdir");
+    std::fs::create_dir_all(gitdir.join("hooks")).unwrap();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    for target in [
+        real.join("hooks").join("pre-commit"),
+        f.run.join(".git").join("config"),
+    ] {
+        let (code, _, _) = sh(&sb, &p, &format!("echo x > '{}'", target.display()));
+        assert_ne!(code, 0, "{}", target.display());
+        assert!(!target.exists());
+    }
+    std::fs::remove_file(f.run.join(".git")).unwrap();
+    std::fs::write(
+        f.run.join(".git"),
+        format!("gitdir: {}\n", gitdir.display()),
+    )
+    .unwrap();
+    let p = policy(&f).build().unwrap();
+    let target = gitdir.join("hooks").join("pre-commit");
+    let (code, _, _) = sh(&sb, &p, &format!("echo x > '{}'", target.display()));
+    assert_ne!(code, 0);
+    assert!(!target.exists());
+    // Elsewhere in scratch is still writable.
+    let (code, _, err) = sh(
+        &sb,
+        &p,
+        &format!("echo x > '{}'", f.scratch.join("ok").display()),
+    );
+    assert_eq!(code, 0, "{err}");
+}
+
+#[test]
+fn env_folders_and_any_letter_case_are_unreadable_outside_the_run() {
+    let f = fixture();
+    let tool = f.home.join(".nvm");
+    std::fs::create_dir_all(tool.join(".env.d")).unwrap();
+    std::fs::write(tool.join(".env.d").join("x"), "SECRET").unwrap();
+    std::fs::write(tool.join(".ENV"), "SECRET").unwrap();
+    std::fs::write(tool.join("ok"), "fine").unwrap();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    for target in [tool.join(".env.d").join("x"), tool.join(".ENV")] {
+        let (code, out, _) = sh(&sb, &p, &format!("cat '{}'", target.display()));
+        assert_ne!(code, 0, "{}", target.display());
+        assert_eq!(out, "");
+    }
+    let (code, out, _) = sh(&sb, &p, &format!("cat '{}'", tool.join("ok").display()));
+    assert_eq!((code, out.as_str()), (0, "fine"));
+}
+
+#[test]
+fn a_linked_toolchain_folder_keeps_its_credentials_unreadable() {
+    let f = fixture();
+    let real = f.home.join("elsewhere").join("cargo");
+    std::fs::create_dir_all(real.join("bin")).unwrap();
+    std::fs::write(real.join("bin").join("tool"), "tool").unwrap();
+    std::fs::write(real.join("credentials.toml"), "token").unwrap();
+    std::fs::write(real.join("config.toml"), "token").unwrap();
+    std::os::unix::fs::symlink(&real, f.home.join(".cargo")).unwrap();
+    let sb = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    let (code, out, _) = sh(
+        &sb,
+        &p,
+        &format!("cat '{}'", f.home.join(".cargo/bin/tool").display()),
+    );
+    assert_eq!((code, out.as_str()), (0, "tool"));
+    for name in ["credentials.toml", "config.toml"] {
+        for target in [f.home.join(".cargo").join(name), real.join(name)] {
+            let (code, out, _) = sh(&sb, &p, &format!("cat '{}'", target.display()));
+            assert_ne!(code, 0, "{}", target.display());
+            assert_eq!(out, "");
+        }
+    }
+}
+
+#[test]
+fn a_state_root_inside_a_denied_folder_works() {
+    let f = fixture();
+    let state = f
+        .home
+        .join("Library")
+        .join("Application Support")
+        .join("Tamma");
+    let run = state.join("worktrees").join("r");
+    let scratch = state.join("scratch").join("r");
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+    let sb = Sandbox::start(&SandboxConfig {
+        probe: PathBuf::from(env!("CARGO_BIN_EXE_tamma-sandbox-probe")),
+        state_root: state.clone(),
+        home: f.home.clone(),
+    })
+    .expect("self-test");
+    let p = Policy::builder(
+        Purpose::AgentCommand,
+        RunPaths {
+            run_root: run,
+            scratch,
+            home: f.home.clone(),
+            state_root: state.clone(),
+        },
+    )
+    .build()
+    .unwrap();
+    let (code, out, err) = sh(&sb, &p, "echo hi > a && cat a");
+    assert_eq!((code, out.as_str()), (0, "hi\n"), "{err}");
+    let (code, _, _) = sh(&sb, &p, &format!("ls '{}'", state.display()));
+    assert_ne!(code, 0);
 }

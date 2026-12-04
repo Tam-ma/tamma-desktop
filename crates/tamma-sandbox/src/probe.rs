@@ -173,7 +173,7 @@ pub(crate) fn parse_args(args: &[OsString]) -> Option<ProbeArgs> {
         nonce,
         canary: canary.filter(|p| p.is_absolute())?,
         write_canary: write_canary.filter(|p| p.is_absolute())?,
-        sentinel_port: port?,
+        sentinel_port: port.filter(|p| *p != 0)?,
         backend_args,
         mode,
     })
