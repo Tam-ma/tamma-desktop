@@ -333,7 +333,9 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: apps/desktop/src-tauri
+          workspaces: |
+            apps/desktop/src-tauri
+            . -> target
       # As in the Rust job: a check never runs a program from a world-writable folder.
       - name: Keep tool folders private
         run: |
@@ -351,6 +353,11 @@ jobs:
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings
           cargo test
+      # The desktop host against a real tammad process, not one started inside the test.
+      - name: Smoke test against a real tammad
+        run: |
+          cargo build --locked -p tammad --bin tammad
+          scripts/ci/real-tammad-smoke.sh
 
   desktop-tauri-windows:
     name: Desktop Host (windows-latest)
@@ -379,7 +386,9 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: apps/desktop/src-tauri
+          workspaces: |
+            apps/desktop/src-tauri
+            . -> target
       # Tamma drops folders other accounts can change from the PATH it gives the programs it
       # starts. The runner's tool cache is one (under C:\, Authenticated Users may modify it),
       # so the fake provider's `python` and the fixture checks' `node` run from per-user copies,
@@ -401,3 +410,8 @@ jobs:
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings
           cargo test
+      # The desktop host against a real tammad process, not one started inside the test.
+      - name: Smoke test against a real tammad
+        run: |
+          cargo build --locked -p tammad --bin tammad
+          scripts/ci/real-tammad-smoke.sh

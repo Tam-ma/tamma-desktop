@@ -35,6 +35,7 @@ use serde_json::Value;
 
 pub use driver::{
     labels_of, route_for, DebugRoute, DevChild, DevRunsConfig, DevStart, CAUSE_UNKNOWN_LABEL,
+    MAX_INTERRUPTED_TURNS,
 };
 pub use receipt::{DocKind, DocSummary, StepReceipt};
 pub use store::DevRunRow;

@@ -1074,7 +1074,7 @@ impl AcpDriver {
                     return (Err(cancelled()), false);
                 }
             }
-            if now.duration_since(started) >= self.limits.turn_timeout {
+            if exec.working_time(now, started) >= self.limits.turn_timeout {
                 conn.kill();
                 return (
                     Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain()),

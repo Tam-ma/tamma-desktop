@@ -4,7 +4,9 @@
 //! `tamma-brain`. Every Brain method checks the local switch first and fails with
 //! `ENTITLEMENT.TAMMA_AI_REQUIRED` before building a request. The only exceptions are the
 //! explicit, user-initiated browser sign-in / sign-out (`brain.login.*`, `brain.logout`), which
-//! talk to the Tamma Desktop identity portal (`auth_url`), never to the Brain.
+//! talk to the Tamma Desktop identity portal (`auth_url`), never to the Brain. The background
+//! seat refresh ([`crate::seat_refresh`]) also talks only to the portal, and only while
+//! Tamma AI is ON.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -39,6 +41,11 @@ use crate::triage::{sanitize_desktop_triage_issue, CellRunPresence, DESKTOP_TRIA
 /// Environment variable overriding the Brain origin (operator / dev override).
 pub const BRAIN_URL_ENV: &str = "TAMMA_BRAIN_URL";
 
+/// Environment variable that marks this app as using a copy of another computer's sign-in
+/// (device files plus a seat-only session). Exactly `1` turns it on; anything else is off.
+/// Read only from the daemon's process environment, never from config files.
+pub const BORROWED_SEAT_ENV: &str = "TAMMA_BORROWED_SEAT";
+
 /// Mode names reported by `brain.status`.
 pub const MODE_FREE: &str = "free_basic_local";
 pub const MODE_PAID: &str = "paid_tamma_ai";
@@ -59,6 +66,13 @@ pub struct BrainConfig {
     pub retry: RetryPolicy,
     /// How often a run paused on a question reads its events (tests shrink it).
     pub event_poll: std::time::Duration,
+    /// The sign-in and device belong to another computer (`TAMMA_BORROWED_SEAT=1`): sign-in,
+    /// sign-out, unlinking and GitHub disconnect are refused, and the seat is never refreshed
+    /// in the background.
+    pub borrowed_seat: bool,
+    /// Retry delays of the background seat refresh after a transient failure (tests shrink
+    /// them).
+    pub refresh_backoff: Vec<std::time::Duration>,
 }
 
 impl BrainConfig {
@@ -71,10 +85,13 @@ impl BrainConfig {
             http: HttpSettings::default(),
             retry: RetryPolicy::default(),
             event_poll: DEFAULT_EVENT_POLL,
+            borrowed_seat: false,
+            refresh_backoff: crate::seat_refresh::DEFAULT_REFRESH_BACKOFF.to_vec(),
         }
     }
 
-    /// `TAMMA_HOME/brain`, honouring a non-empty `TAMMA_BRAIN_URL` / `TAMMA_AUTH_URL`.
+    /// `TAMMA_HOME/brain`, honouring a non-empty `TAMMA_BRAIN_URL` / `TAMMA_AUTH_URL` and
+    /// `TAMMA_BORROWED_SEAT=1`.
     pub fn for_state_root(root: &Path) -> Self {
         let env = |k: &str| {
             std::env::var(k)
@@ -85,8 +102,14 @@ impl BrainConfig {
         let mut cfg = Self::new(root.join("brain"));
         cfg.url_override = env(BRAIN_URL_ENV);
         cfg.auth_url_override = env(AUTH_URL_ENV);
+        cfg.borrowed_seat = borrowed_seat_value(std::env::var(BORROWED_SEAT_ENV).ok().as_deref());
         cfg
     }
+}
+
+/// Whether a `TAMMA_BORROWED_SEAT` value turns borrowed-seat mode on: exactly `1`.
+pub fn borrowed_seat_value(v: Option<&str>) -> bool {
+    v == Some("1")
 }
 
 // ── IPC params (closed shapes) ──────────────────────────────────────────────────────────────
@@ -289,6 +312,18 @@ pub struct BrainService {
     /// Serializes seat refreshes (a refresh value is single-use) and session writes.
     refresh_lock: Arc<tokio::sync::Mutex<()>>,
     login: LoginSlot,
+    /// Wakes the background seat refresher when the session or settings change.
+    seat_changed: Arc<tokio::sync::Notify>,
+    /// Whether the background refresher was started (it runs once).
+    refresher_started: std::sync::atomic::AtomicBool,
+    /// Stops the background refresher (at shutdown, or when the service is dropped).
+    refresher_cancel: CancellationToken,
+}
+
+impl Drop for BrainService {
+    fn drop(&mut self) {
+        self.refresher_cancel.cancel();
+    }
 }
 
 impl std::fmt::Debug for BrainService {
@@ -326,9 +361,14 @@ impl BrainService {
         let device = DeviceSlot::new(
             cfg.dir.clone(),
             Arc::new(DeviceIdentity::load_or_create(&cfg.dir)?),
-        );
+        )
+        .borrowed(cfg.borrowed_seat);
         let session = SessionStore::new(&cfg.dir);
+        // Also woken when any refresh ends.
+        let seat_changed = session.changed();
         let http = build_http(&cfg.http)?;
+        let shutdown = CancellationToken::new();
+        let refresher_cancel = shutdown.child_token();
         Ok(BrainService {
             standalone_finished: None,
             engine_observer: None,
@@ -340,11 +380,68 @@ impl BrainService {
             exec: RwLock::new(exec),
             active: Arc::new(Mutex::new(HashMap::new())),
             waits: HumanWaits::default(),
-            shutdown: CancellationToken::new(),
+            shutdown,
             tasks: tokio_util::task::TaskTracker::new(),
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             login: Arc::new(Mutex::new(None)),
+            seat_changed,
+            refresher_started: std::sync::atomic::AtomicBool::new(false),
+            refresher_cancel,
         })
+    }
+
+    /// Starts the background seat refresh ([`crate::seat_refresh`]): the stored seat is renewed
+    /// about a minute before it expires. Never with `TAMMA_BORROWED_SEAT=1`. Stops at
+    /// [`Self::shutdown`] or when the service is dropped. Needs a Tokio runtime. Starting it
+    /// again does nothing.
+    pub fn start_seat_refresher(self: &Arc<Self>) {
+        if self.cfg.borrowed_seat
+            || self
+                .refresher_started
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        self.tasks.spawn(crate::seat_refresh::run(
+            Arc::downgrade(self),
+            self.seat_changed.clone(),
+            self.refresher_cancel.clone(),
+            self.cfg.refresh_backoff.clone(),
+        ));
+    }
+
+    /// Tells the background refresher to look at the stored session again.
+    fn seat_changed(&self) {
+        self.seat_changed.notify_one();
+    }
+
+    /// When the stored session is next due for a background refresh.
+    pub(crate) fn refresh_plan(&self) -> crate::seat_refresh::Plan {
+        use crate::seat_refresh::Plan;
+        if self.cfg.borrowed_seat || !self.planning_enabled().unwrap_or(false) {
+            return Plan::Idle;
+        }
+        if self.session.refreshing() {
+            // A request's refresh is out (its value is off disk until it ends).
+            return Plan::Busy;
+        }
+        let Ok(Some(s)) = self.current_session() else {
+            return Plan::Idle;
+        };
+        let auth = self.auth_url().ok().map(|(a, _)| a);
+        let bound = s.auth_origin.is_some() && s.auth_origin == auth;
+        match (s.refresh_token.is_some() && bound, s.expires_at_ms) {
+            (true, Some(e)) => Plan::for_expiry(e),
+            _ => Plan::Idle,
+        }
+    }
+
+    /// One background refresh, through the same path and lock as a request's lazy one.
+    pub(crate) async fn refresh_ahead(&self) -> BrainResult<crate::auth_flow::RefreshAhead> {
+        if self.cfg.borrowed_seat {
+            return Ok(crate::auth_flow::RefreshAhead::NotRefreshable);
+        }
+        self.seat_auth()?.refresh_ahead().await
     }
 
     /// Registers the callback told, once per started run, which engine it runs on.
@@ -399,6 +496,19 @@ impl BrainService {
 
     pub fn device(&self) -> Arc<DeviceIdentity> {
         self.device.current()
+    }
+
+    /// Whether this app uses another computer's sign-in (`TAMMA_BORROWED_SEAT=1`).
+    pub fn borrowed_seat(&self) -> bool {
+        self.cfg.borrowed_seat
+    }
+
+    /// Refuses (fail closed) an action that would change the borrowed sign-in or device.
+    pub(crate) fn refuse_if_borrowed(&self) -> BrainResult<()> {
+        if self.cfg.borrowed_seat {
+            return Err(BrainClientError::BorrowedSeat);
+        }
+        Ok(())
     }
 
     /// Effective Brain origin and where it came from (`env` | `config`).
@@ -504,9 +614,11 @@ impl BrainService {
             .as_ref()
             .is_some_and(|ss| ss.tamma_ai_enabled.unwrap_or(s.seat_tier != SeatTier::Free));
         let expires = session.as_ref().and_then(|ss| ss.expires_at_ms);
-        let refreshable = session
-            .as_ref()
-            .is_some_and(|ss| ss.refresh_token.is_some());
+        // While a refresh is out its value is not on disk; the seat is still refreshable.
+        let refreshable = !self.cfg.borrowed_seat
+            && session
+                .as_ref()
+                .is_some_and(|ss| ss.refresh_token.is_some() || self.session.refreshing());
         let email = session.as_ref().and_then(|ss| ss.email.clone());
         let signed_in = session.is_some();
         drop(session);
@@ -539,6 +651,8 @@ impl BrainService {
             "auth_url_source": auth_source,
             "active_login": self.login_view(),
             "active_runs": self.active_count(),
+            // Sign-in, sign-out, unlinking and GitHub disconnect are refused.
+            "borrowed_seat": self.cfg.borrowed_seat,
             "updated_at": s.updated_at,
         }))
     }
@@ -574,6 +688,8 @@ impl BrainService {
                 }
             }
         }
+        // Tamma AI on/off and the Brain origin decide whether the seat is refreshed.
+        self.seat_changed();
         self.status()
     }
 
@@ -615,24 +731,36 @@ impl BrainService {
         if self.current_session()?.is_none() {
             return Err(BrainClientError::NotSignedIn);
         }
-        let auth = self
-            .auth_url()
-            .ok()
-            .map(|(a, _)| DeviceAuthClient::new(self.http.clone(), a));
-        let seat = Arc::new(SeatAuth::new(
-            self.session.clone(),
-            url.clone(),
-            auth,
-            self.device.clone(),
-            self.store.clone(),
-            self.refresh_lock.clone(),
-        ));
+        let seat = Arc::new(self.seat_auth()?);
         Ok(RemoteWorkflowBrain::with_seat_auth(
             self.http.clone(),
             url,
             self.device.current(),
             seat,
             self.store.clone(),
+        ))
+    }
+
+    /// The stored session as a managed bearer for the effective Brain origin: the one refresh
+    /// path, shared by requests and the background refresher.
+    ///
+    /// A borrowed seat gets no portal client: its refresh value (if the files hold one) is
+    /// never sent, by a request or otherwise.
+    fn seat_auth(&self) -> BrainResult<SeatAuth> {
+        let (url, _) = self.brain_url()?;
+        let auth = self
+            .auth_url()
+            .ok()
+            .filter(|_| !self.cfg.borrowed_seat)
+            .map(|(a, _)| DeviceAuthClient::new(self.http.clone(), a));
+        Ok(SeatAuth::new(
+            self.session.clone(),
+            url,
+            auth,
+            self.device.clone(),
+            self.store.clone(),
+            self.refresh_lock.clone(),
+            self.tasks.clone(),
         ))
     }
 
@@ -643,6 +771,8 @@ impl BrainService {
     /// code and verification link (never the device code). A pending sign-in is returned
     /// as is (one flow at a time).
     pub async fn login_start(&self, p: LoginStartParams) -> BrainResult<Value> {
+        // A sign-in would replace the other computer's sign-in (same device id).
+        self.refuse_if_borrowed()?;
         let label = valid_label(p.label)?;
         if let Some(v) = self
             .login_view()
@@ -705,6 +835,7 @@ impl BrainService {
             login_id,
             cancel,
             initial_retried,
+            seat_changed: self.seat_changed.clone(),
             cancel_runs: Arc::new(move || {
                 if let Ok(a) = active.lock() {
                     for t in a.values() {
@@ -758,6 +889,9 @@ impl BrainService {
     /// `brain.logout`: cancels a pending sign-in and live runs, revokes the refresh value at
     /// the identity portal it is bound to (best effort), and removes the session.
     pub async fn logout(&self) -> BrainResult<Value> {
+        // The session and device files belong to whoever lent them: nothing is cleared,
+        // revoked or rotated.
+        self.refuse_if_borrowed()?;
         if let Ok(slot) = self.login.lock() {
             if let Some(e) = slot.as_ref() {
                 e.cancel.cancel();
@@ -804,6 +938,7 @@ impl BrainService {
         // GitHub updates belong to the seat that connected them (its cursor would acknowledge
         // another seat's events).
         self.store.gh_reset()?;
+        self.seat_changed();
         let mut v = self.status()?;
         v["signed_out"] = json!(existed);
         v["revoked"] = json!(revoked);
@@ -820,6 +955,7 @@ impl BrainService {
         }
         drop(previous);
         self.session.save(&origin, &p.seat_jwt)?;
+        self.seat_changed();
         // The tier the edge router reads from the seat value wins over the caller's hint: it
         // picks the engine.
         let tier = unverified_seat_tier(&p.seat_jwt)
@@ -851,6 +987,7 @@ impl BrainService {
         self.store.set_device_registered(false)?;
         self.store.set_seat_tier(SeatTier::Free)?;
         self.store.gh_reset()?;
+        self.seat_changed();
         let mut v = self.status()?;
         v["cleared"] = json!(existed);
         Ok(v)
@@ -875,6 +1012,8 @@ impl BrainService {
 
     /// `brain.device.revoke` (`POST /v1/devices/revoke`), defaulting to this device.
     pub async fn revoke_device(&self, p: RevokeParams) -> BrainResult<Value> {
+        // Revoking would tombstone the other computer's device.
+        self.refuse_if_borrowed()?;
         self.require_enabled()?;
         let device = self.device.current();
         let target = match p.device_id {

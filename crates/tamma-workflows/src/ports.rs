@@ -54,6 +54,9 @@ pub const WAITING_FOR_LIMITS: &str = "provider_turn.waiting_for_limits";
 /// A step that stopped because the daemon is stopping: the run is not failed, it goes on
 /// after the restart.
 pub const DAEMON_STOPPING: &str = "WORKFLOW.DAEMON_STOPPING";
+/// The reason of a provider turn that was stopped before it finished (a person's stop, the
+/// daemon stopping, a cancel while it waited for an approval): not the agent's own failure.
+pub const TURN_CANCELLED: &str = "cancelled";
 /// Marks the wait details (JSON) at the end of a [`WAITING_FOR_LIMITS`] message, so they
 /// survive the message prefixes stages add.
 const LIMITS_WAIT_MARKER: &str = " limits-wait:";
@@ -378,11 +381,24 @@ impl HubAgent {
     ) -> Self {
         HubAgent { hub, turns }
     }
+    /// A turn that ends (or is refused) while the daemon stops was stopped by the shutdown:
+    /// its error says [`DAEMON_STOPPING`], so the step stays as it is for the restart.
     fn run_owned(
         &self,
         spec: tamma_providers::hub::TurnSpec,
         sub_thread_id: &str,
     ) -> Result<Value, PortError> {
+        let stopping = |e: PortError| {
+            if self.turns.is_stopping() {
+                PortError {
+                    reason: Some(DAEMON_STOPPING.into()),
+                    retryable: false,
+                    ..e
+                }
+            } else {
+                e
+            }
+        };
         let v = self
             .turns
             .run_owned(&self.hub, spec, Some(sub_thread_id), None)
@@ -393,9 +409,10 @@ impl HubAgent {
                     .and_then(|data| data["reason"].as_str())
                     .map(str::to_owned),
                 ..PortError::retryable(e.message)
-            })?;
+            })
+            .map_err(stopping)?;
         if v["status"] != "completed" {
-            return Err(crate::engine::provider_failure(&v));
+            return Err(stopping(crate::engine::provider_failure(&v)));
         }
         Ok(v)
     }
@@ -539,6 +556,10 @@ impl crate::requirements::stages::RequirementsModel for HubRequirements {
 /// routed by the stage (`implementer` for stages that edit), under the work run's approval
 /// policy. The prompt and the reply stay on this computer.
 impl crate::devruns::stages::DevAgent for HubAgent {
+    fn is_stopping(&self) -> bool {
+        self.turns.is_stopping()
+    }
+
     fn cancel_turns(&self, workflow_id: &str, kind: crate::devruns::Kind) {
         self.turns
             .cancel_sub_thread(workflow_id, &format!("{workflow_id}:{}", kind.as_str()));
@@ -909,6 +930,10 @@ impl ImplementRequest {
         }
         if let Some(brief) = &self.design_brief {
             prompt.push_str(&crate::ux_design::render_design_brief(brief));
+        }
+        if let Some(note) = crate::evidence::note(&self.approval_policy) {
+            prompt.push('\n');
+            prompt.push_str(&note);
         }
         crate::role_prompts::compose(self.role_prompt.as_deref(), prompt)
     }

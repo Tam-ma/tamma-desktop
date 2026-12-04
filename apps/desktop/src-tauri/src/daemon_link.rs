@@ -2133,7 +2133,9 @@ pub fn completed_event(project_id: &str, completed: bool) -> Result<NewEvent, Co
     check_id("projectId", project_id)?;
     Ok(event(
         "PROJECT.COMPLETION.FLAGGED",
-        json!({"projectId": project_id, "completed": completed}),
+        // The daemon's projects table is keyed by `project_id`; the app's own projection reads
+        // `projectId` (as on the daemon's other `PROJECT.*` events).
+        json!({"project_id": project_id, "projectId": project_id, "completed": completed}),
         &[("project", project_id)],
     ))
 }
@@ -2674,6 +2676,43 @@ exit 0
             .unwrap_err();
         assert_eq!(e.code, "DAEMON.NOT_CONNECTED");
         let _ = std::fs::remove_dir_all(&daemon.root);
+    }
+
+    /// The mock daemon above takes any event; a real one folds `PROJECT.*` events into its
+    /// projects table and refuses one without `project_id`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_project_marked_completed_is_committed_by_a_real_daemon() {
+        #[cfg(unix)]
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(windows)]
+        let home = tempfile::tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(home.path()).unwrap();
+        let mut config = tammad::DaemonConfig::new(root);
+        config.inject_tamma_mcp = false;
+        let daemon = tammad::start(config).await.unwrap();
+        let (client, _notes) = DaemonClient::connect(
+            &daemon_client::discover_endpoint(home.path()).unwrap(),
+            "0.1.0",
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let link = DaemonLink::default();
+        link.inner.lock().await.client = Some(client.clone());
+
+        let receipt = link
+            .submit(completed_event("shop", true).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(receipt.state, ReceiptState::Committed, "{receipt:?}");
+        let events = client.replay(0, 128).await.unwrap().events;
+        let flagged = events
+            .iter()
+            .find(|e| e["type"] == "PROJECT.COMPLETION.FLAGGED")
+            .expect("the completion event");
+        assert_eq!(flagged["payload"]["projectId"], "shop");
+        assert_eq!(flagged["payload"]["completed"], true);
+        daemon.shutdown().await;
     }
 
     #[cfg(unix)]
@@ -3497,15 +3536,16 @@ exit 0
         assert!(!g.restarting);
     }
 
-    /// Opt-in smoke test against a REAL running `tammad`:
+    /// Smoke test against a REAL running `tammad`:
     /// `TAMMA_DESKTOP_LIVE_HOME=<state root> cargo test -- --ignored real_tammad`
-    /// (set `TAMMA_DESKTOP_LIVE_SHUTDOWN=1` to also exercise the confirmed drain).
+    /// (set `TAMMA_DESKTOP_LIVE_SHUTDOWN=1` to also exercise the confirmed drain). CI runs it
+    /// through `scripts/ci/real-tammad-smoke.sh`, which starts the daemon.
     #[tokio::test]
     #[ignore = "needs a running tammad; set TAMMA_DESKTOP_LIVE_HOME"]
     async fn real_tammad_smoke() {
-        let Some(home) = std::env::var_os("TAMMA_DESKTOP_LIVE_HOME") else {
-            return;
-        };
+        // Asked for by name, it never passes without having talked to a daemon.
+        let home = std::env::var_os("TAMMA_DESKTOP_LIVE_HOME")
+            .expect("set TAMMA_DESKTOP_LIVE_HOME to the state root of a running tammad");
         let root = PathBuf::from(home);
         let endpoint = daemon_client::discover_endpoint(&root).expect("endpoint");
         let (client, mut notes) = DaemonClient::connect(&endpoint, "0.1.0", Duration::from_secs(3))

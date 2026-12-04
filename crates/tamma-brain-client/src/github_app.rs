@@ -1104,6 +1104,8 @@ impl GithubApp {
     /// the local state. The installation itself stays on GitHub until the user uninstalls the
     /// app there.
     pub async fn disconnect(&self) -> BrainResult<Value> {
+        // The repositories are bound to the other computer's seat.
+        self.brain.refuse_if_borrowed()?;
         let _ = self.connect_cancel();
         let _sync = self.sync_lock.lock().await;
         let mut unbound = 0usize;

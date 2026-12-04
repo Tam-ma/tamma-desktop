@@ -902,6 +902,57 @@ fn fix_turns(h: &Harness) -> Vec<tamma_workflows::ports::ImplementRequest> {
         .collect()
 }
 
+/// The fixer reads the done checks' evidence and Tamma's own check output from the run's
+/// evidence folder, a read root of its turn; neither the folder nor its content reaches an
+/// event.
+#[test]
+fn the_done_evidence_is_readable_by_the_runs_agents_and_stays_here() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open(&h);
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.implementer.on(
+        ImplementPhase::Fix,
+        &[("src/lib.rs", "pub fn ok() { /* fixed */ }\n")],
+    );
+    // Red fails, green passes, the check before merge fails, then everything passes.
+    h.runner.outcomes(&[false, true, false, true, true, true]);
+    let s = start(&h, &wf, &repo, Start::default());
+    all_done(&s);
+    let id = id_of(&s);
+    let dir = wf.run_evidence(&id).unwrap();
+    assert_eq!(
+        dir,
+        h.base
+            .join("state/workflows/runs")
+            .join(&id)
+            .join("evidence")
+    );
+    let kept: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("done-evidence.json")).unwrap())
+            .unwrap();
+    assert_eq!(kept, evidence(&h, &id));
+    let checks: Vec<String> = std::fs::read_dir(dir.join("checks"))
+        .unwrap()
+        .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+        .collect();
+    assert!(
+        checks.iter().any(|c| c.contains("test result:")),
+        "{checks:?}"
+    );
+    // The fix turn had the folder as a read root, and its prompt says where it is.
+    let fixes = fix_turns(&h);
+    assert_eq!(fixes.len(), 1);
+    assert_eq!(
+        fixes[0].approval_policy.read_roots,
+        std::slice::from_ref(&dir)
+    );
+    assert!(fixes[0]
+        .render_prompt()
+        .contains(&dir.display().to_string()));
+    nothing_leaks(&h, &[&dir.display().to_string(), "/runs/"]);
+}
+
 #[test]
 fn a_check_failing_before_merge_gets_one_automatic_fix_round_limited_to_it() {
     let (h, repo) = Harness::new().with_git();

@@ -116,7 +116,9 @@ struct PathEvalState {
     git_packed_refs_cache: HashMap<PathBuf, Option<Arc<HashSet<String>>>>,
     git_index_check_cache: HashMap<PathBuf, IndexCheckOutcome>,
     total_tree_walk_entries: usize,
-    walk_started: Option<std::time::Instant>,
+    /// When the walks of this classification must stop, together: set by the first walk to
+    /// `ctx.walk_budget` from then.
+    walk_deadline: Option<std::time::Instant>,
 }
 
 const MAX_TOTAL_EXPANDED_PATHS: usize = 512;
@@ -124,7 +126,10 @@ const MAX_TOTAL_PATH_EVALS: usize = 2048;
 const MAX_SYMLINK_WALK_ENTRIES: usize = 512;
 // M5: High entry cap so the 150ms time cap is what binds on real `node_modules` trees.
 const MAX_TREE_WALK_ENTRIES: usize = 500_000;
-const MAX_WALK_DURATION_MS: u128 = 150;
+const MAX_WALK_DURATION: std::time::Duration = std::time::Duration::from_millis(150);
+/// The most a test may give the walks (`MatchContext::with_walk_budget`).
+#[cfg(any(test, feature = "test-fixtures"))]
+const MAX_TEST_WALK_DURATION: std::time::Duration = std::time::Duration::from_secs(600);
 // L4: Hard caps on git config parsing (per file / total remotes + url rules) and packed-refs.
 const MAX_GIT_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_GIT_CONFIG_ENTRIES: usize = 10_000;
@@ -163,6 +168,10 @@ pub struct MatchContext {
     eval_state: Arc<Mutex<PathEvalState>>,
     /// Entry cap for the recursive tree walk (defaults to `MAX_TREE_WALK_ENTRIES`).
     tree_walk_entry_cap: usize,
+    /// How long one classification's walks may take together (defaults to `MAX_WALK_DURATION`).
+    /// Test builds only: a shipped build always uses `MAX_WALK_DURATION`.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    walk_budget: std::time::Duration,
 }
 
 impl Default for MatchContext {
@@ -184,6 +193,8 @@ impl Default for MatchContext {
             home_tainted: false,
             eval_state: Arc::new(Mutex::new(PathEvalState::default())),
             tree_walk_entry_cap: MAX_TREE_WALK_ENTRIES,
+            #[cfg(any(test, feature = "test-fixtures"))]
+            walk_budget: MAX_WALK_DURATION,
         }
     }
 }
@@ -228,6 +239,30 @@ impl MatchContext {
     pub fn with_tree_walk_entry_cap(mut self, cap: usize) -> Self {
         self.tree_walk_entry_cap = cap;
         self
+    }
+
+    /// Tests that check what a walk finds, not how fast it is, give it more time than the
+    /// 150 ms a classification gets, so a slow test machine does not change the answer. Not in
+    /// shipped builds (the `test-fixtures` feature), where the deadline is always 150 ms.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    #[doc(hidden)]
+    pub fn with_walk_budget(mut self, budget: std::time::Duration) -> Self {
+        self.walk_budget = budget.min(MAX_TEST_WALK_DURATION);
+        self
+    }
+
+    /// The deadline for walks that start now.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    fn walk_deadline_from_now(&self) -> std::time::Instant {
+        let now = std::time::Instant::now();
+        now.checked_add(self.walk_budget)
+            .unwrap_or_else(|| now + MAX_WALK_DURATION)
+    }
+
+    /// The deadline for walks that start now.
+    #[cfg(not(any(test, feature = "test-fixtures")))]
+    fn walk_deadline_from_now(&self) -> std::time::Instant {
+        std::time::Instant::now() + MAX_WALK_DURATION
     }
 
     /// Returns a fresh working clone with canonicalized existing roots and a clean per-call cache/budget.
@@ -8122,11 +8157,10 @@ fn walk_for_escaping_symlinks(
         })
     };
 
-    let walk_started = ctx
-        .eval_state
-        .lock()
-        .ok()
-        .map(|mut s| *s.walk_started.get_or_insert_with(std::time::Instant::now));
+    let walk_deadline = ctx.eval_state.lock().ok().map(|mut s| {
+        *s.walk_deadline
+            .get_or_insert_with(|| ctx.walk_deadline_from_now())
+    });
 
     let mut seen_roots: BTreeSet<PathBuf> = BTreeSet::new();
     for op in operands {
@@ -8186,8 +8220,7 @@ fn walk_for_escaping_symlinks(
                 for entry in entries.flatten() {
                     visited_entries += 1;
                     let timed_out = (visited_entries & 255) == 0
-                        && walk_started
-                            .is_some_and(|t| t.elapsed().as_millis() >= MAX_WALK_DURATION_MS);
+                        && walk_deadline.is_some_and(|d| std::time::Instant::now() >= d);
                     if visited_entries > MAX_SYMLINK_WALK_ENTRIES || timed_out {
                         if root_outcome == SymlinkWalkOutcome::Clean {
                             root_outcome = SymlinkWalkOutcome::Outside;
@@ -8370,7 +8403,7 @@ fn gitignore_may_unignore_dotfile(path: &Path) -> bool {
 /// invocations with no `--hidden`/`-.`/`-u`/`-g` flags and no `.rgignore`/`.ignore` or
 /// negating `.gitignore` files).
 /// Cached per `(root, follow_links, skip_dotfiles)` in `PathEvalState` and bounded by
-/// `ctx.tree_walk_entry_cap` (500k) and `MAX_WALK_DURATION_MS` (150ms).
+/// `ctx.tree_walk_entry_cap` (500k) and `ctx.walk_budget` (`MAX_WALK_DURATION`, 150ms).
 fn walk_single_root_for_sensitive_files(
     matrix: &ActionMatrix,
     ctx: &MatchContext,
@@ -8420,17 +8453,19 @@ fn walk_single_root_for_sensitive_files(
     }
 
     let entry_cap = ctx.tree_walk_entry_cap;
-    let (prior_entries, walk_started) = ctx
+    let (prior_entries, walk_deadline) = ctx
         .eval_state
         .lock()
         .ok()
         .map(|mut s| {
-            let started = *s.walk_started.get_or_insert_with(std::time::Instant::now);
-            (s.total_tree_walk_entries, started)
+            let deadline = *s
+                .walk_deadline
+                .get_or_insert_with(|| ctx.walk_deadline_from_now());
+            (s.total_tree_walk_entries, deadline)
         })
-        .unwrap_or_else(|| (0, std::time::Instant::now()));
+        .unwrap_or_else(|| (0, ctx.walk_deadline_from_now()));
 
-    if prior_entries >= entry_cap || walk_started.elapsed().as_millis() >= MAX_WALK_DURATION_MS {
+    if prior_entries >= entry_cap || std::time::Instant::now() >= walk_deadline {
         if let Ok(mut s) = ctx.eval_state.lock() {
             s.tree_walk_cache.insert(
                 (root_key, follow_links, skip_dotfiles),
@@ -8455,8 +8490,8 @@ fn walk_single_root_for_sensitive_files(
         for entry in entries.flatten() {
             local_entries += 1;
             let over_count = prior_entries.saturating_add(local_entries) > entry_cap;
-            let timed_out = (local_entries & 255) == 0
-                && walk_started.elapsed().as_millis() >= MAX_WALK_DURATION_MS;
+            let timed_out =
+                (local_entries & 255) == 0 && std::time::Instant::now() >= walk_deadline;
             if over_count || timed_out {
                 outcome = TreeWalkOutcome::OverBudget;
                 break 'bfs;
@@ -11972,7 +12007,7 @@ fn is_valid_git_config_key(s: &str) -> bool {
 }
 
 /// H25 + M1: Loads and caches `<common_dir>/packed-refs` once per classification (capped at 4 MiB,
-/// bounded by the 150 ms `walk_started` deadline, stored in an `Arc<HashSet<String>>` so lookups
+/// bounded by the shared walk deadline (150 ms), stored in an `Arc<HashSet<String>>` so lookups
 /// are O(1) with zero cloning). Returns `None` on I/O error / size overflow / deadline so callers
 /// fail closed.
 fn load_repo_packed_refs(repo: &GitRepoInfo, ctx: &MatchContext) -> Option<Arc<HashSet<String>>> {
@@ -11985,14 +12020,17 @@ fn load_repo_packed_refs(repo: &GitRepoInfo, ctx: &MatchContext) -> Option<Arc<H
         return hit;
     }
 
-    let walk_started = ctx
+    let walk_deadline = ctx
         .eval_state
         .lock()
         .ok()
-        .map(|mut s| *s.walk_started.get_or_insert_with(std::time::Instant::now))
-        .unwrap_or_else(std::time::Instant::now);
+        .map(|mut s| {
+            *s.walk_deadline
+                .get_or_insert_with(|| ctx.walk_deadline_from_now())
+        })
+        .unwrap_or_else(|| ctx.walk_deadline_from_now());
 
-    if walk_started.elapsed().as_millis() >= MAX_WALK_DURATION_MS {
+    if std::time::Instant::now() >= walk_deadline {
         if let Ok(mut s) = ctx.eval_state.lock() {
             s.git_packed_refs_cache
                 .insert(repo.common_dir.clone(), None);
@@ -12010,9 +12048,7 @@ fn load_repo_packed_refs(repo: &GitRepoInfo, ctx: &MatchContext) -> Option<Arc<H
             .and_then(|content| {
                 let mut refs = HashSet::new();
                 for (line_idx, line) in content.lines().enumerate() {
-                    if (line_idx & 1023) == 0
-                        && walk_started.elapsed().as_millis() >= MAX_WALK_DURATION_MS
-                    {
+                    if (line_idx & 1023) == 0 && std::time::Instant::now() >= walk_deadline {
                         return None;
                     }
                     let t = line.trim();
@@ -12056,7 +12092,7 @@ fn parse_git_config_into(
     remotes: &mut BTreeMap<String, (Vec<String>, Vec<String>)>,
     instead_of: &mut Vec<(String, String)>,
     push_instead_of: &mut Vec<(String, String)>,
-    walk_started: std::time::Instant,
+    walk_deadline: std::time::Instant,
 ) -> bool {
     const MAX_GIT_CONFIG_LINE_BYTES: usize = 64 * 1024;
 
@@ -12069,7 +12105,7 @@ fn parse_git_config_into(
     if path == Path::new("/dev/null") {
         return false;
     }
-    if walk_started.elapsed().as_millis() >= MAX_WALK_DURATION_MS {
+    if std::time::Instant::now() >= walk_deadline {
         return true;
     }
     let meta = match std::fs::metadata(path) {
@@ -12097,7 +12133,7 @@ fn parse_git_config_into(
     let mut pending = String::new();
     let mut continuing = false;
     for (phys_idx, phys) in content.lines().enumerate() {
-        if (phys_idx & 1023) == 0 && walk_started.elapsed().as_millis() >= MAX_WALK_DURATION_MS {
+        if (phys_idx & 1023) == 0 && std::time::Instant::now() >= walk_deadline {
             return true;
         }
         if !continuing {
@@ -12137,7 +12173,7 @@ fn parse_git_config_into(
 
     let mut section = Section::None;
     for (line_idx, line) in logical_lines.iter().enumerate() {
-        if (line_idx & 1023) == 0 && walk_started.elapsed().as_millis() >= MAX_WALK_DURATION_MS {
+        if (line_idx & 1023) == 0 && std::time::Instant::now() >= walk_deadline {
             return true;
         }
         let mut rem = line.trim();
@@ -12313,12 +12349,15 @@ fn load_global_git_url_rules(
         }
     }
 
-    let walk_started = ctx
+    let walk_deadline = ctx
         .eval_state
         .lock()
         .ok()
-        .map(|mut s| *s.walk_started.get_or_insert_with(std::time::Instant::now))
-        .unwrap_or_else(std::time::Instant::now);
+        .map(|mut s| {
+            *s.walk_deadline
+                .get_or_insert_with(|| ctx.walk_deadline_from_now())
+        })
+        .unwrap_or_else(|| ctx.walk_deadline_from_now());
 
     let mut rules = GitGlobalUrlRules::default();
     let mut dummy_remotes = BTreeMap::new();
@@ -12399,7 +12438,7 @@ fn load_global_git_url_rules(
                 &mut dummy_remotes,
                 &mut rules.instead_of,
                 &mut rules.push_instead_of,
-                walk_started,
+                walk_deadline,
             ) {
                 rules.failed_closed = true;
                 break;
@@ -12479,12 +12518,15 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
         return hit;
     }
 
-    let walk_started = ctx
+    let walk_deadline = ctx
         .eval_state
         .lock()
         .ok()
-        .map(|mut s| *s.walk_started.get_or_insert_with(std::time::Instant::now))
-        .unwrap_or_else(std::time::Instant::now);
+        .map(|mut s| {
+            *s.walk_deadline
+                .get_or_insert_with(|| ctx.walk_deadline_from_now())
+        })
+        .unwrap_or_else(|| ctx.walk_deadline_from_now());
 
     let mut cfg = GitConfigRemotes::default();
     if parse_git_config_into(
@@ -12494,7 +12536,7 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
         &mut cfg.remotes,
         &mut cfg.instead_of,
         &mut cfg.push_instead_of,
-        walk_started,
+        walk_deadline,
     ) {
         cfg.failed_closed = true;
     }
@@ -12507,7 +12549,7 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
             &mut cfg.remotes,
             &mut cfg.instead_of,
             &mut cfg.push_instead_of,
-            walk_started,
+            walk_deadline,
         )
     {
         cfg.failed_closed = true;
@@ -12567,12 +12609,15 @@ fn evaluate_configured_remote_url_risk(
 ) -> RemoteUrlRisk {
     let cfg = load_repo_git_config_remotes(repo, ctx);
     let global_rules = load_global_git_url_rules(cmd_env, ctx);
-    let walk_started = ctx
+    let walk_deadline = ctx
         .eval_state
         .lock()
         .ok()
-        .map(|mut s| *s.walk_started.get_or_insert_with(std::time::Instant::now))
-        .unwrap_or_else(std::time::Instant::now);
+        .map(|mut s| {
+            *s.walk_deadline
+                .get_or_insert_with(|| ctx.walk_deadline_from_now())
+        })
+        .unwrap_or_else(|| ctx.walk_deadline_from_now());
 
     let mut worst = if cfg.failed_closed || global_rules.failed_closed {
         RemoteUrlRisk::InsideProjectOrLocal
@@ -12618,7 +12663,7 @@ fn evaluate_configured_remote_url_risk(
         }
     } else {
         for (idx, (urls, pushurls)) in cfg.remotes.values().enumerate() {
-            if (idx & 255) == 0 && walk_started.elapsed().as_millis() >= MAX_WALK_DURATION_MS {
+            if (idx & 255) == 0 && std::time::Instant::now() >= walk_deadline {
                 return worse_remote_url_risk(worst, RemoteUrlRisk::InsideProjectOrLocal);
             }
             for u in urls {
@@ -12692,7 +12737,7 @@ fn is_verified_configured_git_remote_for(remote: &str, is_push: bool, ctx: &Matc
 }
 
 /// M9 + M10 + H19: Byte-safe, fail-closed pure-Rust parser of `.git/index` (v2/v3/v4, capped at
-/// 32 MiB / 200k entries, charged to `walk_started` 150 ms budget, cached per `git_dir`).
+/// 32 MiB / 200k entries, charged to the shared walk deadline (150 ms), cached per `git_dir`).
 /// Used ONLY for `git diff --cached`/`--staged` and H19 `git push`.
 fn repo_index_check_sensitive(repo: &GitRepoInfo, ctx: &MatchContext) -> IndexCheckOutcome {
     if let Some(cached) = ctx
@@ -12703,13 +12748,16 @@ fn repo_index_check_sensitive(repo: &GitRepoInfo, ctx: &MatchContext) -> IndexCh
     {
         return cached;
     }
-    let walk_started = ctx
+    let walk_deadline = ctx
         .eval_state
         .lock()
         .ok()
-        .map(|mut s| *s.walk_started.get_or_insert_with(std::time::Instant::now))
-        .unwrap_or_else(std::time::Instant::now);
-    let outcome = scan_git_index_for_sensitive_paths(&repo.git_dir.join("index"), walk_started);
+        .map(|mut s| {
+            *s.walk_deadline
+                .get_or_insert_with(|| ctx.walk_deadline_from_now())
+        })
+        .unwrap_or_else(|| ctx.walk_deadline_from_now());
+    let outcome = scan_git_index_for_sensitive_paths(&repo.git_dir.join("index"), walk_deadline);
     if let Ok(mut s) = ctx.eval_state.lock() {
         s.git_index_check_cache
             .insert(repo.git_dir.clone(), outcome);
@@ -12719,12 +12767,12 @@ fn repo_index_check_sensitive(repo: &GitRepoInfo, ctx: &MatchContext) -> IndexCh
 
 fn scan_git_index_for_sensitive_paths(
     index_path: &Path,
-    walk_started: std::time::Instant,
+    walk_deadline: std::time::Instant,
 ) -> IndexCheckOutcome {
     const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
     const MAX_INDEX_ENTRIES: u32 = 200_000;
 
-    if walk_started.elapsed().as_millis() >= MAX_WALK_DURATION_MS {
+    if std::time::Instant::now() >= walk_deadline {
         return IndexCheckOutcome::MayContainSensitive;
     }
 
@@ -12757,7 +12805,7 @@ fn scan_git_index_for_sensitive_paths(
     let mut prev_path: Vec<u8> = Vec::new();
 
     for entry_idx in 0..count {
-        if (entry_idx & 255) == 0 && walk_started.elapsed().as_millis() >= MAX_WALK_DURATION_MS {
+        if (entry_idx & 255) == 0 && std::time::Instant::now() >= walk_deadline {
             return IndexCheckOutcome::MayContainSensitive;
         }
         let Some(fixed_end) = offset.checked_add(62) else {
@@ -12864,7 +12912,7 @@ fn scan_git_index_for_sensitive_paths(
     }
     let ext_limit = data.len() - 20;
     while offset < ext_limit {
-        if walk_started.elapsed().as_millis() >= MAX_WALK_DURATION_MS {
+        if std::time::Instant::now() >= walk_deadline {
             return IndexCheckOutcome::MayContainSensitive;
         }
         let Some(hdr_end) = offset.checked_add(8) else {

@@ -501,7 +501,16 @@ async fn pty_rpc_reattach_fencing_and_cleanup() {
         .unwrap_err();
     assert_eq!(code(&err), Some(ErrorCode::Conflict));
 
-    let types = event_types(&mut c).await;
+    // The exit is recorded through the store's writer, which may commit it just after the
+    // viewers were told: wait for it.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let types = loop {
+        let types = event_types(&mut c).await;
+        if types.iter().any(|t| t == "TERMINAL.EXIT.RECORDED") || Instant::now() >= deadline {
+            break types;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     for expected in [
         "TERMINAL.SPAWN.SUCCEEDED",
         "TERMINAL.SPAWN.FAILED",

@@ -590,10 +590,13 @@ fn m4_m5_m7_m8_medium_fixes() {
             std::fs::write(dir.join(format!("f{f:02}.js")), "").unwrap();
         }
     }
+    // This checks the entry cap, not the 150 ms walk deadline: a slow test machine may take
+    // longer than that over 21k entries, so the walk gets more time here.
     let c_nm = MatchContext::for_run(&nm_run)
         .with_project_root(&nm_run)
         .with_home_dir(&home)
-        .with_log_fallbacks(false);
+        .with_log_fallbacks(false)
+        .with_walk_budget(std::time::Duration::from_secs(60));
     table_with(
         &c_nm,
         "M5 21k clean node_modules stays fs.read (1)",
