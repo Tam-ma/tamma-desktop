@@ -3108,47 +3108,80 @@ fn join_argv_with_basename(argv: &[String]) -> String {
         .join(" ")
 }
 
-/// Extracts the inner command run by `xargs [flags...] <cmd> [args...]`.
-fn xargs_inner_argv(rest: &[String]) -> Option<&[String]> {
-    let mut j = 1usize;
-    while j < rest.len() {
-        let arg = rest[j].as_str();
+struct XargsTemplate<'a> {
+    argv: &'a [String],
+    replacement: Option<&'a str>,
+    // GNU treats a separate operand to -e/-l as the command, whereas other xargs variants
+    // may consume it. A template we might have parsed in the wrong place cannot be checked.
+    ambiguous_operand: bool,
+}
+
+/// Reads `xargs [flags...] <cmd> [args...]`, including the token used for substitution.
+fn xargs_template(rest: &[String]) -> Option<XargsTemplate<'_>> {
+    let mut index = 1;
+    let mut replacement = None;
+    let mut ambiguous_operand = false;
+    while let Some(arg) = rest.get(index).map(String::as_str) {
         if arg == "--" {
-            j += 1;
+            index += 1;
             break;
         }
-        if !arg.starts_with('-') {
+        if !arg.starts_with('-') || arg == "-" {
             break;
         }
-        j += 1;
-        // Flags that consume a separate argument token.
-        if matches!(
-            arg,
-            "-I" | "-L"
-                | "-l"
-                | "-n"
-                | "-P"
-                | "-d"
-                | "-E"
-                | "-e"
-                | "-s"
-                | "-J"
-                | "-R"
-                | "-a"
-                | "--replace"
-                | "--max-lines"
-                | "--max-args"
-                | "--max-procs"
-                | "--delimiter"
-                | "--eof"
-                | "--max-chars"
-                | "--arg-file"
-        ) && j < rest.len()
-        {
-            j += 1;
+        index += 1;
+        if let Some(long) = arg.strip_prefix("--") {
+            let (name, attached) = long
+                .split_once('=')
+                .map_or((long, None), |(name, value)| (name, Some(value)));
+            match name {
+                "replace" => replacement = Some(attached.unwrap_or("{}")),
+                "max-lines" | "eof" => {}
+                "max-args" | "max-procs" | "delimiter" | "max-chars" | "arg-file"
+                | "process-slot-var" => {
+                    if attached.is_none() {
+                        rest.get(index)?;
+                        index += 1;
+                    }
+                }
+                "null" | "no-run-if-empty" | "interactive" | "verbose" | "exit" | "open-tty"
+                | "show-limits"
+                    if attached.is_none() => {}
+                _ => return None,
+            }
+            continue;
+        }
+        let flags = &arg[1..];
+        for (offset, flag) in flags.bytes().enumerate() {
+            if b"0oprtx".contains(&flag) {
+                continue;
+            }
+            if !b"ILlnPdEesSJRa".contains(&flag) {
+                return None;
+            }
+            // A value-taking flag ends the bundle. Its value is the remaining bytes or the
+            // next argument. The flags already checked are ASCII, so this boundary is UTF-8 safe.
+            let attached = &flags[offset + 1..];
+            let value = if attached.is_empty() {
+                ambiguous_operand |= matches!(flag, b'e' | b'l');
+                let value = rest.get(index)?.as_str();
+                index += 1;
+                value
+            } else {
+                attached
+            };
+            if matches!(flag, b'I' | b'J') {
+                replacement = Some(value);
+            }
+            break;
         }
     }
-    rest.get(j..).filter(|argv| !argv.is_empty())
+    let argv = rest.get(index..)?;
+    (!argv.is_empty() && replacement != Some("")).then_some(XargsTemplate {
+        argv,
+        replacement,
+        ambiguous_operand,
+    })
 }
 
 /// One wrapper's own option grammar: `Some(true)` for an option that takes the next word as its
@@ -3520,7 +3553,8 @@ fn strip_wrappers_argv(
             }
         } else if first == "xargs" {
             opaque = true;
-            opaque_inner_script = xargs_inner_argv(&rest).map(join_argv_with_basename);
+            opaque_inner_script =
+                xargs_template(&rest).map(|template| join_argv_with_basename(template.argv));
         }
     }
 
@@ -5457,17 +5491,30 @@ fn collect_shell_git_writes(
         let wrapper = wrapper.strip_suffix(".exe").unwrap_or(&wrapper);
         if wrapper == "xargs" {
             // Stdin can append arguments or replace part of the template at runtime.
-            let template = xargs_inner_argv(&stripped.argv)?;
-            let inner = strip_wrappers_argv(matrix, template.to_vec(), None);
-            if !inner.extra_scripts.is_empty()
-                || inner.argv.first().is_some_and(|word| {
-                    let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
-                    let base = base.to_ascii_lowercase();
-                    let base = base.strip_suffix(".exe").unwrap_or(&base);
-                    is_git_executable(base)
-                        || is_shell_binary(base)
-                        || matches!(base, "eval" | "xargs")
+            let template = xargs_template(&stripped.argv)?;
+            let inner = strip_wrappers_argv(matrix, template.argv.to_vec(), None);
+            let program = inner.argv.first()?;
+            let wrapper_args = template.argv.strip_suffix(inner.argv.as_slice())?;
+            let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
+            let base = base.to_ascii_lowercase();
+            let base = base.strip_suffix(".exe").unwrap_or(&base);
+            let is_wrapper = matrix
+                .wrappers
+                .strip
+                .iter()
+                .chain(&matrix.wrappers.elevate)
+                .chain(&matrix.wrappers.opaque)
+                .filter_map(|entry| entry.split_whitespace().next())
+                .any(|name| name.eq_ignore_ascii_case(base));
+            if template.ambiguous_operand
+                || program.starts_with('{')
+                || template.replacement.is_some_and(|token| {
+                    program.contains(token) || wrapper_args.iter().any(|arg| arg.contains(token))
                 })
+                || !inner.extra_scripts.is_empty()
+                || is_wrapper
+                || is_git_executable(base)
+                || is_shell_binary(base)
             {
                 return None;
             }

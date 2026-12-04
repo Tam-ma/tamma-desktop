@@ -370,6 +370,39 @@ fn an_alias_from_git_config_is_looked_up() {
 }
 
 #[test]
+fn xargs_git_templates_with_runtime_arguments_fail_closed() {
+    let r = repo();
+    for cmd in [
+        "echo git commit -m x | xargs nice",
+        "echo git commit -m x | xargs nohup",
+        "echo git commit -m x | xargs time",
+        "echo git commit -m x | xargs sudo",
+        "echo git commit -m x | xargs command",
+        "echo git commit -m x | xargs timeout 10",
+        "echo git commit -m x | xargs stdbuf -o0",
+        "echo git commit -m x | xargs env",
+        "echo git commit -m x | xargs env A=1",
+        "echo git commit -m x | xargs exec",
+        "echo git | xargs -I{} env {} commit -m x",
+        "echo git | xargs -I{} {} commit -m x",
+        "echo git | xargs -In env ls",
+        "echo git | xargs -J CMD env CMD commit -m x",
+        "echo git | xargs --replace=CMD CMD commit -m x",
+        "echo git | xargs --replace {} commit -m x",
+        "echo x | xargs -tn 1 git commit -m",
+        "echo x | xargs -0n 1 git commit -m",
+        "echo x | xargs -0I {} git commit -m {}",
+        "echo x | xargs -I{} -S 255 git commit -m {}",
+        "echo x | xargs --process-slot-var SLOT git commit -m",
+        "echo x | xargs --process-slot-var=SLOT git commit -m",
+        "echo x | xargs --unknown flag git commit -m",
+        "echo x | xargs -l git commit -m",
+    ] {
+        assert!(matches!(check(cmd, Some(&r.dir)), Err(Blocked::Unreadable)));
+    }
+}
+
+#[test]
 fn other_commands_are_untouched() {
     let r = repo();
     for cmd in [
@@ -389,6 +422,11 @@ fn other_commands_are_untouched() {
         "git --git-dir=.git status",
         "git diff --name-only | xargs grep foo",
         "git diff --name-only | xargs grep git",
+        "git diff --name-only | xargs -tn 1 grep git",
+        "git diff --name-only | xargs -0I {} grep git {}",
+        "git diff --name-only | xargs -I{} -S 255 grep git {}",
+        "git diff --name-only | xargs --process-slot-var SLOT grep git",
+        "git diff --name-only | xargs --process-slot-var=SLOT grep git",
     ] {
         assert!(check(cmd, Some(&r.dir)).is_ok());
     }
