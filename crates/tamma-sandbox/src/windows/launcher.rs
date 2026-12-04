@@ -9,13 +9,17 @@
 //!
 //! It only ever starts the probe (its own binary, in `run` or `noop` mode), never another
 //! program, and never writes to stdout: the first line there is the probe's report, or nothing.
+//! Windows profile bootstrap variables belong to the launcher. The probe receives a separate
+//! Unicode environment block assembled from the policy and caller's command environment.
 
 #![allow(unsafe_code)]
 
-use std::ffi::OsString;
-use std::io::Write;
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::io::{Read, Write};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Console::{
@@ -29,6 +33,98 @@ use super::sid::{ContainerSid, ProfileMode};
 use super::{acl, checked_targets, is_reparse, plain, run_container_name, spawn, PROBE_ZONE};
 use crate::probe::{EXIT_USAGE, MARKER, VERSION};
 use crate::winplan;
+use crate::Unavailable;
+
+const CHILD_ENV_PREFIX: &str = "TAMMA_SANDBOX_CHILD_";
+const CHILD_CWD: &str = "TAMMA_SANDBOX_CWD";
+const DIAGNOSTIC_PREFIX: &str = "windows sandbox launcher: ";
+const PROFILE_ENV: &[&str] = &[
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "ProgramData",
+    "ALLUSERSPROFILE",
+    "TMP",
+    "TEMP",
+];
+
+/// Supply Windows shell and Userenv with their normal bootstrap paths. Scope all
+/// caller-provided variables to the child and start the unconfined launcher in System32.
+pub(crate) fn configure<'a>(
+    command: &mut Command,
+    cwd: &Path,
+    env: impl Iterator<Item = (&'a OsStr, &'a OsStr)>,
+) -> Result<(), Unavailable> {
+    let windows = windows_dir().map_err(|_| Unavailable::SpawnFailed)?;
+    let system32 = windows.join("System32");
+    let path = std::env::join_paths([&system32, &windows]).map_err(|_| Unavailable::SpawnFailed)?;
+    command
+        .current_dir(&system32)
+        .env("SystemRoot", &windows)
+        .env("windir", &windows)
+        .env("ComSpec", system32.join("cmd.exe"))
+        .env("PATH", &path)
+        .env(CHILD_CWD, cwd)
+        .env(format!("{CHILD_ENV_PREFIX}PATH"), path);
+    if let Some(drive) = windows.components().next() {
+        command.env("SystemDrive", drive.as_os_str());
+    }
+    for &key in PROFILE_ENV {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    for (key, value) in env {
+        let key = key.to_str().ok_or(Unavailable::EnvRejected)?;
+        if key.is_empty() || key.contains(['=', '\0']) || wide(value).contains(&0) {
+            return Err(Unavailable::EnvRejected);
+        }
+        command.env(format!("{CHILD_ENV_PREFIX}{key}"), value);
+    }
+    Ok(())
+}
+
+/// Build the sorted, double-NUL-terminated UTF-16 block for CreateProcessW.
+fn child_environment() -> Result<Vec<u16>, OsError> {
+    let mut vars = BTreeMap::new();
+    for (key, value) in std::env::vars_os() {
+        if let Some(key) = key
+            .to_str()
+            .and_then(|key| key.strip_prefix(CHILD_ENV_PREFIX))
+        {
+            vars.insert(key.to_uppercase(), value);
+        }
+    }
+    // Use the OS's value for Winsock, so a wrong SystemRoot cannot make the loopback
+    // check pass just because the network stack failed to initialize.
+    let windows = windows_dir()?.into_os_string();
+    vars.insert("SYSTEMROOT".to_owned(), windows.clone());
+    vars.insert("WINDIR".to_owned(), windows);
+    let mut block = Vec::new();
+    for (key, value) in vars {
+        block.extend(key.encode_utf16());
+        block.push(b'=' as u16);
+        block.extend(wide_z(&value)?);
+    }
+    block.push(0);
+    Ok(block)
+}
+
+/// Surface the launcher's closed diagnostic after the failed self-test exits.
+pub(crate) fn log_startup_failure(path: &Path) {
+    let Ok(log) = std::fs::File::open(path) else {
+        return;
+    };
+    let mut bytes = Vec::new();
+    if log.take(256).read_to_end(&mut bytes).is_ok() {
+        if let Some(line) = String::from_utf8_lossy(&bytes)
+            .lines()
+            .find(|line| line.starts_with(DIAGNOSTIC_PREFIX))
+        {
+            let _ = writeln!(std::io::stderr().lock(), "{line}");
+        }
+    }
+}
 
 /// Exit code when the launcher could not set up or check the sandbox (no report was written).
 pub const EXIT_LAUNCH_FAILED: i32 = 122;
@@ -202,8 +298,7 @@ pub(crate) fn run_mutex(container: &str) -> Result<HeldMutex, OsError> {
 
 /// Steps 1–4: guard, container, probe copy, grants (with deny zones).
 pub(crate) fn prepare(a: &LaunchArgs) -> Result<Prepared, OsError> {
-    let (run_root, scratch) =
-        checked_targets(&a.state_root, &a.home, &a.run_root, &a.scratch).map_err(OsError::new)?;
+    let (run_root, scratch) = checked_targets(&a.state_root, &a.home, &a.run_root, &a.scratch)?;
     let me = std::env::current_exe().map_err(OsError::from)?;
     if !same_file(Path::new(&a.probe[0]), &me) {
         return Err(OsError::new("probe_not_self"));
@@ -270,21 +365,24 @@ fn std_handles() -> [HANDLE; 3] {
 
 /// Steps 5–7: creates the checked probe and waits for it. Returns its exit code.
 pub(crate) fn run(p: &Prepared, a: &LaunchArgs) -> Result<i32, OsError> {
-    // Winsock needs `SystemRoot`: without it (the environment is cleared) or with a wrong one, the
-    // probe's loopback check would fail for the wrong reason and pass. Always the OS's own value;
-    // the probe and the command inherit this environment.
-    let windows = windows_dir()?;
-    std::env::set_var("SystemRoot", &windows);
-    std::env::set_var("windir", &windows);
+    let environment = child_environment()?;
     let job = Job::new()?;
     let exe = plain(&p.probe_copy);
     let program = wide(exe.as_os_str());
     let args: Vec<Vec<u16>> = a.probe[1..].iter().map(|s| wide(s)).collect();
     let line = winplan::command_line(&program, &args).map_err(OsError::new)?;
     let application = wide_z(exe.as_os_str())?;
-    let cwd = std::env::current_dir().map_err(OsError::from)?;
+    let cwd = PathBuf::from(std::env::var_os(CHILD_CWD).ok_or(OsError::new("child_cwd_missing"))?);
     let cwd = wide_z(plain(&cwd).as_os_str())?;
-    let process = spawn::create(&p.sid, &job, &application, line, &cwd, std_handles())?;
+    let process = spawn::create(
+        &p.sid,
+        &job,
+        &application,
+        line,
+        &cwd,
+        std_handles(),
+        Some(&environment),
+    )?;
     // SAFETY: a process handle we own.
     if unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
         job.terminate();
@@ -306,11 +404,18 @@ pub fn main_with(args: &[OsString]) -> i32 {
     let Some(a) = parse(args) else {
         return EXIT_USAGE;
     };
-    let p = match prepare(&a) {
-        Ok(p) => p,
-        Err(_) => return EXIT_LAUNCH_FAILED,
-    };
     // The profile, grants and probe copy stay for the run's other spawns; `revoke_run` removes
     // them when the run ends.
-    run(&p, &a).unwrap_or(EXIT_LAUNCH_FAILED)
+    match prepare(&a).and_then(|p| run(&p, &a)) {
+        Ok(code) => code,
+        Err(err) => {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "{DIAGNOSTIC_PREFIX}{} (0x{:08x})",
+                err.op,
+                err.code
+            );
+            EXIT_LAUNCH_FAILED
+        }
+    }
 }

@@ -149,6 +149,7 @@ fn run_in_job(
             log.as_raw_handle(),
             log.as_raw_handle(),
         ],
+        None,
     )
     .unwrap_or_else(|err| panic!("launching {program:?} in {cwd:?}: {err:?}"));
     if !wait {
@@ -355,6 +356,13 @@ fn the_container_writes_only_its_run_and_cannot_touch_a_deny_zone() {
     assert_eq!(code, Some(0));
     assert!(!f.run.join("ok.txt").exists());
 
+    assert_eq!(cmd(&sid, &f.run, "echo inside>ok.txt"), 0);
+    if cmd(&sid, &f.run, r"del /q .\ok.txt") == 0 {
+        assert!(!created.exists());
+    } else {
+        eprintln!("cmd.exe refused to delete the file after the native API succeeded");
+    }
+
     // `run` is `<home>\.tamma\worktrees\run-1`; `outside` is `<home>\other-project`.
     let _ = cmd(&sid, &f.run, r"echo x>..\..\..\other-project\w.txt");
     assert!(!f.outside.join("w.txt").exists(), "wrote outside the run");
@@ -470,6 +478,38 @@ fn a_non_tamma_allow_does_not_restore_write_access_to_a_zone() {
 }
 
 #[test]
+fn parent_acl_updates_cannot_give_a_zone_an_inherited_write_grant() {
+    let f = fixture();
+    let git = f.run.join(".git");
+    let ordinary = f.run.join("ordinary.txt");
+    std::fs::write(&git, "gitdir: elsewhere").unwrap();
+    std::fs::write(&ordinary, "ordinary file").unwrap();
+    let name = run_container_name(&f.run).unwrap();
+    let sid = ContainerSid::open(&name, ProfileMode::Derived).unwrap();
+    let zones = plan(&f.run, std::slice::from_ref(&git));
+    acl::apply(&f.run, sid.psid(), &zones).unwrap();
+
+    let out = std::process::Command::new(system32().join("icacls.exe"))
+        .arg(plain(&f.run))
+        .args(["/grant", "*S-1-15-2-1:(OI)(CI)(F)"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "icacls failed: {:?}", out);
+    assert_eq!(
+        acl::grant_matches(
+            &ordinary,
+            sid.psid(),
+            &zones.expect(&ordinary, false).unwrap()
+        )
+        .unwrap_err()
+        .op,
+        "conflicting_package_grant"
+    );
+    assert!(acl::grant_matches(&git, sid.psid(), &zones.expect(&git, false).unwrap()).unwrap());
+    acl::revoke(&f.run, sid.psid()).unwrap();
+}
+
+#[test]
 fn plans_refuse_paths_they_cannot_compare() {
     let f = fixture();
     assert!(acl::Plan::new(&[&f.run], &[PathBuf::from(r"\\server\share\.git")]).is_err());
@@ -540,30 +580,30 @@ fn grant_targets_must_be_strictly_inside_the_state_root() {
     assert_eq!(ok.0, std::fs::canonicalize(&f.run).unwrap());
     assert_eq!(
         checked_targets(&f.state, &f.home, &f.outside, &f.scratch),
-        Err("grant_outside_allowed_root")
+        Err(OsError::new("grant_outside_allowed_root"))
     );
     assert_eq!(
         checked_targets(&f.state, &f.home, &f.state, &f.scratch),
-        Err("grant_outside_allowed_root")
+        Err(OsError::new("grant_outside_allowed_root"))
     );
     // Tamma's sandbox folder holds the canary: never granted.
     std::fs::create_dir_all(f.state.join("sandbox")).unwrap();
     std::fs::write(f.state.join("sandbox").join("canary"), "c").unwrap();
     assert_eq!(
         checked_targets(&f.state, &f.home, &f.state.join("sandbox"), &f.scratch),
-        Err("grant_covers_protected")
+        Err(OsError::new("grant_covers_protected"))
     );
     // One target inside the other mixes two grant plans: refused.
     std::fs::create_dir_all(f.run.join("nested")).unwrap();
     assert_eq!(
         checked_targets(&f.state, &f.home, &f.run, &f.run.join("nested")),
-        Err("grant_targets_nested")
+        Err(OsError::new("grant_targets_nested"))
     );
     // A junction inside the state root that points outside resolves to its target.
     make_junction(&f.state.join("sneaky"), &f.outside);
     assert_eq!(
         checked_targets(&f.state, &f.home, &f.state.join("sneaky"), &f.scratch),
-        Err("grant_outside_allowed_root")
+        Err(OsError::new("grant_outside_allowed_root"))
     );
 }
 

@@ -130,12 +130,12 @@ pub(crate) fn plain(path: &Path) -> PathBuf {
 /// The folders a grant may never cover, besides the person's profile and Tamma's sandbox folder.
 /// Asked from the OS (known folders, `GetSystemWindowsDirectoryW`), never from the environment,
 /// which the caller controls (`prepare` clears it). Fails closed when a mandatory one is missing.
-fn system_protected() -> Result<Vec<PathBuf>, &'static str> {
+fn system_protected() -> Result<Vec<PathBuf>, OsError> {
     use windows_sys::Win32::UI::Shell::{
         FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_ProgramData, FOLDERID_ProgramFiles,
         FOLDERID_ProgramFilesX86, FOLDERID_RoamingAppData,
     };
-    let mut out = vec![ffi::windows_dir().map_err(|_| "protected_folder_missing")?];
+    let mut out = vec![ffi::windows_dir()?];
     for id in [
         &FOLDERID_Profile,
         &FOLDERID_RoamingAppData,
@@ -143,7 +143,7 @@ fn system_protected() -> Result<Vec<PathBuf>, &'static str> {
         &FOLDERID_ProgramData,
         &FOLDERID_ProgramFiles,
     ] {
-        out.push(ffi::known_folder(id).map_err(|_| "protected_folder_missing")?);
+        out.push(ffi::known_folder(id)?);
     }
     // Not on every edition.
     out.extend(ffi::known_folder(&FOLDERID_ProgramFilesX86).ok());
@@ -161,8 +161,8 @@ pub(crate) fn checked_targets(
     home: &Path,
     run_root: &Path,
     scratch: &Path,
-) -> Result<(PathBuf, PathBuf), &'static str> {
-    let allowed = folded(state_root).ok_or("state_root_shape")?;
+) -> Result<(PathBuf, PathBuf), OsError> {
+    let allowed = folded(state_root).ok_or_else(|| OsError::new("state_root_shape"))?;
     let mut protected: Vec<String> = system_protected()?
         .iter()
         .filter_map(|p| folded(p))
@@ -172,22 +172,31 @@ pub(crate) fn checked_targets(
     let guard = GrantGuard::new([allowed.as_str()], protected.iter().map(String::as_str));
     let mut out = Vec::new();
     for dir in [run_root, scratch] {
-        let canon = std::fs::canonicalize(dir).map_err(|_| "grant_path_missing")?;
+        let canon = std::fs::canonicalize(dir).map_err(|err| OsError {
+            op: "grant_path_missing",
+            code: OsError::from(err).code,
+        })?;
         if !canon.is_dir() {
-            return Err("grant_not_a_folder");
+            return Err(OsError::new("grant_not_a_folder"));
         }
-        let s = canon.to_str().ok_or("grant_path_not_utf8")?;
-        guard.check(s)?;
+        let s = canon
+            .to_str()
+            .ok_or_else(|| OsError::new("grant_path_not_utf8"))?;
+        guard.check(s).map_err(OsError::new)?;
         out.push(canon);
     }
-    let scratch = out.pop().ok_or("grant_path_missing")?;
-    let run = out.pop().ok_or("grant_path_missing")?;
+    let scratch = out
+        .pop()
+        .ok_or_else(|| OsError::new("grant_path_missing"))?;
+    let run = out
+        .pop()
+        .ok_or_else(|| OsError::new("grant_path_missing"))?;
     // One inside the other would mix two grant plans on the same objects.
     let (r, s) = (folded(&run), folded(&scratch));
     match (r, s) {
         (Some(r), Some(s)) if !winplan::is_within(&r, &s) && !winplan::is_within(&s, &r) => {}
-        (Some(_), Some(_)) => return Err("grant_targets_nested"),
-        _ => return Err("grant_path_shape"),
+        (Some(_), Some(_)) => return Err(OsError::new("grant_targets_nested")),
+        _ => return Err(OsError::new("grant_path_shape")),
     }
     Ok((run, scratch))
 }

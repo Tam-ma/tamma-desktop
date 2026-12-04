@@ -125,7 +125,8 @@ pub(crate) fn check(sid: &ContainerSid, process: &OwnedHandle, job: &Job) -> Res
 /// Creates `application` (NUL-terminated) in the AppContainer `sid` with no capabilities,
 /// suspended and inside `job` from creation; runs the per-spawn [`check`]; resumes it.
 /// `std_handles` (stdin, stdout, stderr; null for none) are the only handles it inherits.
-/// The environment is the caller's own. A child that fails the check is killed before it runs.
+/// `environment` is a double-NUL-terminated Unicode block, or `None` to inherit the
+/// caller's environment. A child that fails the check is killed before it runs.
 pub(crate) fn create(
     sid: &ContainerSid,
     job: &Job,
@@ -133,6 +134,7 @@ pub(crate) fn create(
     mut command_line: Vec<u16>,
     cwd: &[u16],
     std_handles: [HANDLE; 3],
+    environment: Option<&[u16]>,
 ) -> Result<OwnedHandle, OsError> {
     let mut owned: Vec<OwnedHandle> = Vec::new();
     let mut stdio: [HANDLE; 3] = [std::ptr::null_mut(); 3];
@@ -198,7 +200,7 @@ pub(crate) fn create(
             std::ptr::null(),
             i32::from(!inherit.is_empty()),
             flags,
-            std::ptr::null(),
+            environment.map_or(std::ptr::null(), |block| block.as_ptr().cast()),
             cwd.as_ptr(),
             &si.StartupInfo,
             &mut pi,

@@ -144,6 +144,30 @@ fn confined_commands_work_in_the_run_and_nowhere_else() {
     let (code, out) = cmd(&sb, &p, "type hello.txt");
     assert_eq!(code, 0);
     assert!(out.contains("in the run"));
+
+    let mut env = sb
+        .command(&p, &system32().join("cmd.exe"), ["/d", "/c", "set"])
+        .unwrap();
+    env.env("LOCALAPPDATA", &f.outside);
+    env.env("TAMMA_SANDBOX_ENV_TEST", "some value=ok");
+    let output = env
+        .spawn()
+        .expect("verified environment check")
+        .wait_with_output()
+        .unwrap();
+    assert!(output.status.success());
+    let variables = String::from_utf8_lossy(&output.stdout);
+    assert!(variables
+        .lines()
+        .any(|line| line == "TAMMA_SANDBOX_ENV_TEST=some value=ok"));
+    assert!(!variables.contains("TAMMA_SANDBOX_CHILD_"));
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let host_profile = format!("USERPROFILE={profile}");
+        assert!(!variables
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case(&host_profile)));
+    }
+
     let (code, _) = cmd(&sb, &p, "echo made>made.txt");
     assert_eq!(code, 0);
     assert!(f.run.join("made.txt").exists());
