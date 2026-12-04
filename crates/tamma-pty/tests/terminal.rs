@@ -17,7 +17,7 @@ const TTL: Duration = Duration::from_secs(30);
 
 fn workspace() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
-    let canonical = std::fs::canonicalize(dir.path()).unwrap();
+    let canonical = tamma_core::paths::canonicalize(dir.path()).unwrap();
     (dir, canonical)
 }
 

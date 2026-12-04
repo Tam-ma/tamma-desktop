@@ -571,6 +571,8 @@ fn hub_agent_runs_design_role_on_a_non_claude_account() {
     config.ambient = AmbientEnv::Fixed(vec![
         ("PATH".into(), "/usr/bin:/bin".into()),
         ("HOME".into(), home.to_string_lossy().into_owned()),
+        // The home folder on Windows.
+        ("USERPROFILE".into(), home.to_string_lossy().into_owned()),
     ]);
     let hub = Arc::new(
         ProviderHub::open(
@@ -890,6 +892,8 @@ fn non_claude_write_attempt_is_detected_in_a_disposable_snapshot() {
     provider_config.ambient = AmbientEnv::Fixed(vec![
         ("PATH".into(), "/usr/bin:/bin".into()),
         ("HOME".into(), home.to_string_lossy().into_owned()),
+        // The home folder on Windows.
+        ("USERPROFILE".into(), home.to_string_lossy().into_owned()),
     ]);
     let hub = Arc::new(
         ProviderHub::open(

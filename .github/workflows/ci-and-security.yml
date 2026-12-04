@@ -304,6 +304,49 @@ jobs:
       - run: cargo clippy --locked -p tamma-sandbox --all-targets -- -D warnings
       - run: cargo test --locked -p tamma-sandbox
 
+  rust-workspace-windows:
+    name: Rust Tests (Windows, full workspace)
+    needs: changes
+    # Windows on PRs only when Rust (platform) code changed; always on main.
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # As in the Desktop Host job: Tamma drops folders other accounts can change from the PATH
+      # it gives the programs it starts, so node and python run from per-user copies.
+      - name: Run node and python from per-user folders
+        shell: pwsh
+        run: |
+          foreach ($tool in 'node', 'python') {
+            $from = Split-Path (Get-Command $tool).Source
+            if ($from -like "$env:USERPROFILE*") { continue }
+            $to = Join-Path $env:LOCALAPPDATA "Tamma CI\$tool"
+            Copy-Item $from $to -Recurse
+            $to >> $env:GITHUB_PATH
+          }
+      # Every target that does not build on Windows, in one pass.
+      - name: Build all tests
+        run: cargo check --locked --workspace --all-targets --keep-going
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      # One process per test with a time limit (see .config/nextest.toml): a test that hangs
+      # fails by itself and the rest of the suite still runs.
+      - name: Test
+        env:
+          TAMMA_REQUIRE_HEADLESS_CHROME: "1"
+        run: cargo nextest run --locked --workspace --profile ci
+      # nextest does not run doc tests.
+      - name: Doc tests
+        if: success() || failure()
+        run: cargo test --locked --workspace --doc
+
   # apps/desktop/src-tauri is its own Cargo project (not a workspace member).
   # Two static jobs (not a matrix) so the Windows check is always created and
   # reports as skipped when it doesn't run.
