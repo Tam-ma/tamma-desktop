@@ -40,6 +40,11 @@ const SCRUBBED_ENV: &[&str] = &[
     "GIT_PAGER",
     "GIT_SEQUENCE_EDITOR",
     "GIT_SSH_COMMAND",
+    // Programs git would start for a connection (ssh, or a proxy for `git://`).
+    "GIT_SSH",
+    "GIT_PROXY_COMMAND",
+    // Overrides every `protocol.*.allow` setting, `-c` ones included.
+    "GIT_ALLOW_PROTOCOL",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT",
     "GIT_GLOB_PATHSPECS",
@@ -68,6 +73,9 @@ pub const CHECKPOINT_IDENT_EMAIL: &str = "checkpoint@tamma.invalid";
 pub struct Git {
     binary: PathBuf,
     version: String,
+    /// Options every command from this value starts with (after Tamma's own), for a guarded
+    /// repository ([`crate::repo_guard`]).
+    defaults: Vec<OsString>,
 }
 
 /// Captured process output.
@@ -98,8 +106,48 @@ pub struct GitCmd<'a> {
     env: Vec<(OsString, OsString)>,
     stdin: Option<Vec<u8>>,
     timeout: Option<Duration>,
-    hook_env: bool,
+    hook_env: Option<HookEnv>,
+    stderr_limit: usize,
 }
+
+/// The environment of a command that runs the project's hooks: only [`HOOK_ENV`] (and
+/// `SSH_AUTH_SOCK` for a push, which needs the person's SSH agent).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookEnv {
+    Commit,
+    Push,
+}
+
+/// Inherited variables a hook may see. Everything else (Tamma's tokens, the agent's own
+/// variables, anything secret-looking) is dropped.
+const HOOK_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "TERM",
+    "SHELL",
+    "TMPDIR",
+    // Where the person's own git settings are (identity, signing).
+    "XDG_CONFIG_HOME",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+];
+#[cfg(windows)]
+const HOOK_PLATFORM_ENV: &[&str] = &[
+    "SystemRoot",
+    "ComSpec",
+    "PATHEXT",
+    "USERPROFILE",
+    "TEMP",
+    "TMP",
+    "APPDATA",
+    "LOCALAPPDATA",
+];
+#[cfg(not(windows))]
+const HOOK_PLATFORM_ENV: &[&str] = &[];
 
 impl Git {
     /// The system `git`, resolved once to an absolute path from the `PATH` entries a tool may
@@ -143,7 +191,11 @@ impl Git {
             ));
         }
         let version = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        Ok(Git { binary, version })
+        Ok(Git {
+            binary,
+            version,
+            defaults: Vec::new(),
+        })
     }
 
     pub fn version(&self) -> &str {
@@ -155,6 +207,19 @@ impl Git {
         &self.binary
     }
 
+    /// The same git, with `options` (`-c key=value` pairs) before every command's own
+    /// arguments.
+    pub fn with_defaults<I, S>(&self, options: I) -> Git
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut git = self.clone();
+        git.defaults
+            .extend(options.into_iter().map(|o| o.as_ref().to_owned()));
+        git
+    }
+
     /// Starts a command running in `cwd`.
     pub fn cmd(&self, cwd: &Path) -> GitCmd<'_> {
         GitCmd {
@@ -164,7 +229,8 @@ impl Git {
             env: Vec::new(),
             stdin: None,
             timeout: None,
-            hook_env: false,
+            hook_env: None,
+            stderr_limit: MAX_STDERR,
         }
     }
 
@@ -334,28 +400,6 @@ fn find_git() -> Option<PathBuf> {
         .find(|p| p.is_file() && tamma_core::tool_path::usable_program(p))
 }
 
-/// Inherited variables a hook never sees: Tamma's own, and anything that looks like a token,
-/// key or password. Hooks are the project's programs, run on its behalf.
-fn hook_hidden(key: &OsStr) -> bool {
-    let k = key.to_string_lossy().to_ascii_uppercase();
-    if k == "SSH_AUTH_SOCK" || k == "GPG_AGENT_INFO" {
-        return false;
-    }
-    k.starts_with("TAMMA")
-        || [
-            "TOKEN",
-            "SECRET",
-            "PASSWORD",
-            "PASSWD",
-            "API_KEY",
-            "APIKEY",
-            "_KEY",
-            "CREDENTIAL",
-        ]
-        .iter()
-        .any(|w| k.contains(w))
-}
-
 /// Ends `child` and every process it started (its process group on Unix).
 pub(crate) fn kill_tree(child: &mut std::process::Child) {
     #[cfg(unix)]
@@ -386,10 +430,16 @@ impl<'a> GitCmd<'a> {
         self
     }
 
-    /// For a command that runs the project's hooks: Tamma's variables and anything that looks
-    /// like a secret are taken out of the environment.
-    pub fn hook_env(mut self) -> Self {
-        self.hook_env = true;
+    /// For a command that runs the project's hooks: the environment is only [`HOOK_ENV`] (and
+    /// the SSH agent for a push).
+    pub fn hook_env(mut self, kind: HookEnv) -> Self {
+        self.hook_env = Some(kind);
+        self
+    }
+
+    /// Keeps up to `limit` bytes of stderr (default 4 KiB).
+    pub fn keep_stderr(mut self, limit: usize) -> Self {
+        self.stderr_limit = limit;
         self
     }
 
@@ -449,19 +499,24 @@ impl<'a> GitCmd<'a> {
     fn build(&self) -> Command {
         let mut cmd = Command::new(&self.git.binary);
         cmd.current_dir(&self.cwd);
+        if let Some(kind) = self.hook_env {
+            cmd.env_clear();
+            let ssh: &[&str] = match kind {
+                HookEnv::Push => &["SSH_AUTH_SOCK"],
+                HookEnv::Commit => &[],
+            };
+            for key in HOOK_ENV.iter().chain(HOOK_PLATFORM_ENV).chain(ssh) {
+                if let Some(value) = std::env::var_os(key) {
+                    cmd.env(key, value);
+                }
+            }
+        }
         // The latest tool PATH (refreshed since start when a tool moved).
         if let Some(path) = tamma_core::tool_path::current_path() {
             cmd.env("PATH", path);
         }
         for key in SCRUBBED_ENV {
             cmd.env_remove(key);
-        }
-        if self.hook_env {
-            for (key, _) in std::env::vars_os() {
-                if hook_hidden(&key) {
-                    cmd.env_remove(key);
-                }
-            }
         }
         // On Windows, programs git starts by name (hooks' tools, ssh, credential helpers) are
         // never taken from the working folder (a worktree).
@@ -494,6 +549,7 @@ impl<'a> GitCmd<'a> {
             "-c",
             "core.pager=cat",
         ]);
+        cmd.args(&self.git.defaults);
         cmd.args(&self.args);
         cmd.stdin(if self.stdin.is_some() {
             Stdio::piped()
@@ -572,7 +628,7 @@ impl<'a> GitCmd<'a> {
             let _ = w.join();
         }
         let mut stderr = String::from_utf8_lossy(&stderr).trim().to_owned();
-        truncate_utf8(&mut stderr, MAX_STDERR);
+        truncate_utf8(&mut stderr, self.stderr_limit);
         Ok(GitOutput {
             stdout,
             stderr,

@@ -1712,6 +1712,7 @@ export const en = {
   "commitPush.hookLevel": "Level {level}",
   "commitPush.hookOpaque": "Parts Tamma can't read: {count}. Each counts as level 85, or as always asking when Tamma stopped at a limit.",
   "commitPush.hookFilesChanged": "Hook files the agent changed:",
+  "commitPush.approvePushNote": "Tamma checked the files in the commits to push by name and found no secret files. An agent asked for this, and only you can answer it.",
   "worktrees.unassigned": "Other worktrees",
   "worktrees.dirty": "Uncommitted changes",
   "worktrees.clean": "Clean",

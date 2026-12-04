@@ -110,6 +110,10 @@ const LIMIT: Arg = Arg {
     description: "Maximum rows to return.",
 };
 
+/// How long `tamma_git_commit` / `tamma_git_push` wait: the commit's hooks and the push's
+/// (10 minutes each, `tamma_git::hygiene::HOOK_TIMEOUT`), and a minute for git itself.
+pub const GIT_TOOL_TIMEOUT_MS: u64 = 2 * 600_000 + 60_000;
+
 /// A daemon method exposed through an argument allowlist.
 #[derive(Debug)]
 pub struct ToolDef {
@@ -721,6 +725,9 @@ impl<C: ControlPlane> McpServer<C> {
         }
         let timeout = if def.wait_timeout {
             args["timeout_ms"].as_u64().unwrap_or(120000).min(600000) + 10000
+        } else if matches!(def.name, "tamma_git_commit" | "tamma_git_push") {
+            // A commit's hooks and then a push's each get up to 10 minutes.
+            GIT_TOOL_TIMEOUT_MS
         } else {
             30000
         };

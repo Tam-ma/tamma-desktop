@@ -1427,6 +1427,11 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           : existing?.commitPushHooks
             ? { commitPushHooks: true }
             : {}),
+        ...(subject && str(subject, "kind") === "git-commit-push" && subject["commit"] === false
+          ? { commitPushOnly: true }
+          : existing?.commitPushOnly
+            ? { commitPushOnly: true }
+            : {}),
         ...(existing?.hookFiles ? { hookFiles: existing.hookFiles } : {}),
         ...(existing?.hookCommands ? { hookCommands: existing.hookCommands } : {}),
         ...(existing?.hookOpaque !== undefined ? { hookOpaque: existing.hookOpaque } : {}),

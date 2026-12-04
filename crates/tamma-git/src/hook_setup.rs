@@ -1,20 +1,25 @@
-//! The project's commit hooks, and whether an agent changed them (`git-commit-push`).
+//! The project's hooks, and what changed in their setup during an agent's run
+//! (`git-commit-push`).
 //!
-//! Hooks belong to the person or their team, so Tamma runs them for an agent's commit as the
-//! person's own `git commit` would, unless the agent changed the hook setup during its run.
-//! "Changed" is decided by content against two references:
+//! Hooks run code from the project: their own programs, and the tools, configs and scripts
+//! those run, over files the agent wrote. So Tamma never runs them for an agent without the
+//! person's OK (`repo.commit.hooks_changed`) until a verified sandbox exists. What [`check`]
+//! finds only shapes that question: whether any hook would run, which setup files changed in
+//! this run (by name, for the person's card on this computer only), and a digest an answer
+//! covers.
 //!
-//! * tracked setup files (`.husky/**`, `lefthook*`, `.pre-commit-config.yaml`, lint-staged and
-//!   simple-git-hooks configs, `package.json`'s hook and dependency fields, lockfiles, and the
-//!   files of a tracked hooks folder) against the run's base commit;
-//! * the hook programs in the hooks folder that git actually runs (`git rev-parse --git-path
-//!   hooks`, which follows `core.hooksPath` from every config scope) that aren't tracked:
-//!   against the same folder in the original checkout when that is a different folder, else
-//!   against the [`HookBaseline`] recorded when the agent's checkout was made.
+//! "Changed" is decided by content against:
 //!
-//! Anything that can't be checked against one of those counts as changed (fail closed).
-//! Hook programs and config files are read to compare them; secret files never are. Names
-//! found here stay on this computer: they go on the person's approval card and nowhere else.
+//! * the run's base commit, for setup files (`.husky/**`, `lefthook*`, `.pre-commit-config.yaml`,
+//!   lint-staged and simple-git-hooks configs, `package.json`, lockfiles, and the files of a
+//!   hooks folder inside the checkout), tracked or not, ignored or not;
+//! * the [`HookBaseline`] recorded when the agent's checkout was made, for the hook programs
+//!   git runs that aren't tracked (else the same folder in the original checkout, when that is
+//!   a different folder).
+//!
+//! A different hooks folder from the baseline's, a setup file that is a link (or under one),
+//! and anything that can't be checked count as changed (fail closed). Links are never
+//! followed: a link counts by where it points. Files with secret names are never read.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -35,30 +40,18 @@ const LOCKFILES: &[&str] = &[
     "bun.lockb",
 ];
 
-/// `package.json` fields that set up hooks, or the tools and dependencies they run.
-const PACKAGE_FIELDS: &[&str] = &[
-    "scripts",
-    "lint-staged",
-    "simple-git-hooks",
-    "husky",
-    "gitHooks",
-    "ghooks",
-    "pre-commit",
-    "precommit",
-    "config",
-    "dependencies",
-    "devDependencies",
-    "optionalDependencies",
-    "peerDependencies",
-    "overrides",
-    "resolutions",
-    "pnpm",
-    "workspaces",
-    "packageManager",
-];
-
 /// Largest setup file compared (a bigger one counts as changed).
 const MAX_SETUP_BYTES: u64 = 64 * 1024 * 1024;
+
+/// How deep the hooks folder is read: its files, and one folder down (husky's `_/h`). A
+/// folder deeper than that can't be checked.
+const MAX_HOOK_DEPTH: usize = 2;
+
+/// Most entries read from the hooks folder; past it, the rest can't be checked.
+const MAX_HOOK_ENTRIES: usize = 2_000;
+
+/// What something that can't be checked holds: it never compares equal (see [`same`]).
+const UNVERIFIABLE: &str = "unverifiable";
 
 /// The hook programs in a checkout's hooks folder when its agent's run began, with the commit
 /// it began at. Local only (kept in the threads database).
@@ -70,18 +63,21 @@ pub struct HookBaseline {
     pub hooks_dir: Option<String>,
     /// Hook name → digest.
     pub hooks: BTreeMap<String, String>,
+    /// The checkout's git folders and guarded settings ([`crate::repo_guard`]).
+    #[serde(default)]
+    pub repo: Option<crate::repo_guard::RepoState>,
 }
 
-/// Whether the hooks may run as they are.
+/// What [`check`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HookVerdict {
-    /// No hook would run.
-    NoHooks,
-    /// Hooks would run, and nothing in their setup changed in this run.
-    Unchanged,
-    /// Hooks would run and their setup changed (or can't be checked): the files, by name,
-    /// and a digest of what they hold now (an answer about them covers exactly that).
-    Changed { files: Vec<String>, digest: String },
+pub struct HookCheck {
+    /// A hook program is in the folder git runs hooks from.
+    pub present: bool,
+    /// Setup files that changed in this run or can't be checked, by name. Local only.
+    pub changed: Vec<String>,
+    /// The hook programs and setup as they are now: an answer about running them covers
+    /// exactly this.
+    pub digest: String,
 }
 
 /// The folder git runs hooks from in `checkout` (absolute).
@@ -120,34 +116,66 @@ pub fn git_dirs(git: &Git, checkout: &Path) -> Result<Vec<PathBuf>> {
     Ok(dirs)
 }
 
-/// The hook programs in `dir`: every entry but `*.sample`, by name, with a digest of its
-/// content and whether it may be run. A missing folder has none.
+/// The hook programs in `dir`: every entry but `*.sample` and dot files, by name, with a digest
+/// of its content and whether it may be run. A missing folder has none. Links are never
+/// followed; a folder is read [`MAX_HOOK_DEPTH`] deep and [`MAX_HOOK_ENTRIES`] wide at most.
 fn hook_files(dir: &Path) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return out;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".sample") || name.starts_with('.') {
-            continue;
-        }
-        let path = entry.path();
-        if path.is_dir() {
-            // Husky's own runner files live one level down (`_/h`): compare those too.
-            for (sub, digest) in hook_files(&path) {
-                out.insert(format!("{name}/{sub}"), digest);
+    fn walk(
+        dir: &Path,
+        prefix: &str,
+        depth: usize,
+        budget: &mut usize,
+        out: &mut BTreeMap<String, String>,
+    ) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if *budget == 0 {
+                out.insert(format!("{prefix}…"), UNVERIFIABLE.into());
+                return;
             }
-            continue;
+            *budget -= 1;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".sample") || name.starts_with('.') {
+                continue;
+            }
+            let key = format!("{prefix}{name}");
+            match entry.file_type() {
+                // Husky's own runner files live one level down (`_/h`): compare those too.
+                Ok(t) if t.is_dir() => {
+                    if depth + 1 < MAX_HOOK_DEPTH {
+                        walk(&entry.path(), &format!("{key}/"), depth + 1, budget, out);
+                    } else {
+                        out.insert(key, UNVERIFIABLE.into());
+                    }
+                }
+                _ => {
+                    let digest = file_digest(&entry.path()).unwrap_or_else(unreadable);
+                    out.insert(key, digest);
+                }
+            }
         }
-        out.insert(name, file_digest(&path).unwrap_or_else(unreadable));
     }
+    let mut out = BTreeMap::new();
+    let mut budget = MAX_HOOK_ENTRIES;
+    walk(dir, "", 0, &mut budget, &mut out);
     out
 }
 
-/// A digest no other file can have: something that couldn't be read never compares equal.
+/// What something that couldn't be read holds.
 fn unreadable() -> String {
-    format!("unreadable:{}", uuid::Uuid::new_v4())
+    UNVERIFIABLE.into()
+}
+
+/// Whether two digests show the same content: something that can't be checked never does.
+fn same(a: Option<&str>, b: Option<&str>) -> bool {
+    a == b && a != Some(UNVERIFIABLE)
+}
+
+/// A secret file name: never opened.
+fn secret_name(path: &Path) -> bool {
+    tamma_sensitive_paths::is_secret_path(path)
 }
 
 fn sha(bytes: &[u8]) -> String {
@@ -170,23 +198,15 @@ fn text_digest(bytes: &[u8]) -> String {
     sha(&out)
 }
 
+/// A hook program's digest. A link counts by where it points (never what is there); a secret
+/// file name is never opened.
 fn file_digest(path: &Path) -> Option<String> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() {
         let target = std::fs::read_link(path).ok()?;
-        // Where it points, and what is there now.
-        let content = std::fs::metadata(path)
-            .ok()
-            .filter(|m| m.is_file() && m.len() <= MAX_SETUP_BYTES)
-            .and_then(|_| std::fs::read(path).ok())
-            .map(|b| text_digest(&b))
-            .unwrap_or_default();
-        return Some(format!(
-            "link:{}:{content}",
-            sha(target.to_string_lossy().as_bytes())
-        ));
+        return Some(format!("link:{}", sha(target.to_string_lossy().as_bytes())));
     }
-    if !meta.is_file() || meta.len() > MAX_SETUP_BYTES {
+    if !meta.is_file() || meta.len() > MAX_SETUP_BYTES || secret_name(path) {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
@@ -228,42 +248,33 @@ fn is_setup_path(path: &str, hooks_rel: Option<&str>) -> bool {
         || LOCKFILES.contains(&name)
 }
 
-/// The fields of a `package.json` that matter here, as one digest.
-fn package_digest(bytes: &[u8]) -> String {
-    let Ok(serde_json::Value::Object(all)) = serde_json::from_slice::<serde_json::Value>(bytes)
-    else {
-        return format!("invalid:{}", text_digest(bytes));
-    };
-    let picked: BTreeMap<&str, &serde_json::Value> = PACKAGE_FIELDS
-        .iter()
-        .filter_map(|k| all.get(*k).map(|v| (*k, v)))
-        .collect();
-    sha(serde_json::to_string(&picked)
-        .unwrap_or_default()
-        .as_bytes())
-}
-
-fn digest_of(path: &str, bytes: &[u8]) -> String {
-    if path.rsplit('/').next() == Some("package.json") {
-        package_digest(bytes)
-    } else {
-        text_digest(bytes)
-    }
-}
-
 /// A setup file as it is in the checkout now (`None`: not there).
 fn digest_now(checkout: &Path, path: &str) -> Option<String> {
+    // A folder on the way that is a link: the file is wherever that points (never followed).
+    let mut at = checkout.to_path_buf();
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    for part in parts.iter().take(parts.len().saturating_sub(1)) {
+        at.push(part);
+        let meta = std::fs::symlink_metadata(&at).ok()?;
+        if meta.file_type().is_symlink() {
+            let target = std::fs::read_link(&at).ok()?;
+            return Some(format!("link:{}", sha(target.to_string_lossy().as_bytes())));
+        }
+        if !meta.is_dir() {
+            return None;
+        }
+    }
     let full = checkout.join(path);
     let meta = std::fs::symlink_metadata(&full).ok()?;
     if meta.file_type().is_symlink() {
         let target = std::fs::read_link(&full).ok()?;
         return Some(format!("link:{}", sha(target.to_string_lossy().as_bytes())));
     }
-    if !meta.is_file() || meta.len() > MAX_SETUP_BYTES {
+    if !meta.is_file() || meta.len() > MAX_SETUP_BYTES || secret_name(&full) {
         return Some(unreadable());
     }
     match std::fs::read(&full) {
-        Ok(bytes) => Some(digest_of(path, &bytes)),
+        Ok(bytes) => Some(text_digest(&bytes)),
         Err(_) => Some(unreadable()),
     }
 }
@@ -290,7 +301,7 @@ fn digest_base(git: &Git, checkout: &Path, base: &str, path: &str) -> Result<Opt
             sha(String::from_utf8_lossy(&blob.stdout).as_bytes())
         )
     } else {
-        digest_of(path, &blob.stdout)
+        text_digest(&blob.stdout)
     }))
 }
 
@@ -310,120 +321,174 @@ pub fn baseline(git: &Git, checkout: &Path) -> Result<HookBaseline> {
         base: crate::hygiene::head_commit(git, checkout)?,
         hooks_dir: Some(dir.to_string_lossy().into_owned()),
         hooks: hook_files(&dir),
+        repo: Some(crate::repo_guard::snapshot(git, checkout)?),
     })
 }
 
-/// Whether the hooks git would run in `checkout` may run as they are. `original` is the
-/// person's own checkout the agent's was made from (when it is another folder).
-pub fn verify(
+/// Setup files on disk that git doesn't list (ignored ones too): at the checkout's top, and
+/// in `.husky`, `.lefthook*` and a hooks folder inside the checkout. Links are listed, never
+/// followed.
+fn on_disk(top: &Path, hooks_rel: Option<&str>) -> BTreeSet<String> {
+    fn walk(top: &Path, rel: &str, out: &mut BTreeSet<String>, budget: &mut usize) {
+        let Ok(entries) = std::fs::read_dir(top.join(rel)) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if *budget == 0 {
+                return;
+            }
+            *budget -= 1;
+            let path = format!("{rel}/{}", entry.file_name().to_string_lossy());
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => walk(top, &path, out, budget),
+                _ => {
+                    out.insert(path);
+                }
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    let mut budget = 10_000;
+    let Ok(entries) = std::fs::read_dir(top) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        if dir && (name == ".husky" || name.starts_with(".lefthook")) {
+            walk(top, &name, &mut out, &mut budget);
+        } else if !dir && is_setup_path(&name, hooks_rel) {
+            out.insert(name);
+        }
+    }
+    if let Some(rel) = hooks_rel.filter(|r| !r.is_empty() && !r.starts_with(".git")) {
+        walk(top, rel, &mut out, &mut budget);
+    }
+    out
+}
+
+/// What the hooks git would run in `checkout` are now, and what changed in their setup (see
+/// the module docs). `original` is the person's own checkout the agent's was made from.
+pub fn check(
     git: &Git,
     checkout: &Path,
     baseline: Option<&HookBaseline>,
     original: Option<&Path>,
-) -> Result<HookVerdict> {
+) -> Result<HookCheck> {
     let top = std::fs::canonicalize(checkout)?;
     let dir = hooks_dir(git, &top)?;
+    let dir_text = dir.to_string_lossy().into_owned();
     let now = hook_files(&dir);
-    if now.is_empty() {
-        return Ok(HookVerdict::NoHooks);
-    }
     let hooks_rel = dir
         .strip_prefix(&top)
         .ok()
         .map(|p| p.to_string_lossy().replace('\\', "/"));
     // Name → what it holds now.
     let mut changed: BTreeMap<String, String> = BTreeMap::new();
+    let mut state: BTreeMap<String, String> = BTreeMap::new();
 
-    // Tracked setup files, against the base commit.
-    let listed = list(
-        git,
-        &top,
-        &[
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ],
-    )?;
-    let mut paths: BTreeSet<String> = listed
+    // A different hooks folder from the one recorded (or none recorded): changed.
+    if baseline.and_then(|b| b.hooks_dir.as_deref()) != Some(dir_text.as_str()) {
+        changed.insert("core.hooksPath".into(), sha(dir_text.as_bytes()));
+    }
+
+    // Setup files: tracked, untracked and ignored, against the base commit.
+    let tracked: BTreeSet<String> = list(git, &top, &["ls-files", "-z", "--cached"])?
         .into_iter()
         .filter(|p| is_setup_path(p, hooks_rel.as_deref()))
         .collect();
-    let tracked_now = paths.clone();
-    match baseline.and_then(|b| b.base.as_deref()) {
-        Some(base) => {
-            for p in list(
-                git,
-                &top,
-                &[
-                    "ls-tree",
-                    "-r",
-                    "-z",
-                    "--name-only",
-                    "--end-of-options",
-                    base,
-                ],
-            )? {
-                if is_setup_path(&p, hooks_rel.as_deref()) {
-                    paths.insert(p);
-                }
-            }
-            for p in &paths {
-                let current = digest_now(&top, p);
-                if current != digest_base(git, &top, base, p)? {
-                    changed.insert(p.clone(), current.unwrap_or_else(|| "missing".into()));
-                }
-            }
-        }
-        // Nothing to check them against.
-        None => {
-            for p in &paths {
-                let current = digest_now(&top, p).unwrap_or_else(|| "missing".into());
-                changed.insert(p.clone(), current);
+    let mut paths: BTreeSet<String> = list(
+        git,
+        &top,
+        &["ls-files", "-z", "--others", "--exclude-standard"],
+    )?
+    .into_iter()
+    .filter(|p| is_setup_path(p, hooks_rel.as_deref()))
+    .collect();
+    paths.extend(on_disk(&top, hooks_rel.as_deref()));
+    // Untracked files in the hooks folder are hook programs, compared below.
+    let in_hooks = |p: &str| {
+        hooks_rel
+            .as_deref()
+            .is_some_and(|h| !h.is_empty() && p.starts_with(&format!("{h}/")))
+    };
+    paths.retain(|p| !in_hooks(p));
+    paths.extend(tracked.iter().cloned());
+    let base = baseline.and_then(|b| b.base.as_deref());
+    if let Some(base) = base {
+        for p in list(
+            git,
+            &top,
+            &[
+                "ls-tree",
+                "-r",
+                "-z",
+                "--name-only",
+                "--end-of-options",
+                base,
+            ],
+        )? {
+            if is_setup_path(&p, hooks_rel.as_deref()) {
+                paths.insert(p);
             }
         }
     }
+    for p in &paths {
+        let current = digest_now(&top, p);
+        let shown = current.clone().unwrap_or_else(|| "missing".into());
+        state.insert(p.clone(), shown.clone());
+        let link = current.as_deref().is_some_and(|d| d.starts_with("link:"));
+        let differs = match base {
+            Some(base) => !same(
+                current.as_deref(),
+                digest_base(git, &top, base, p)?.as_deref(),
+            ),
+            None => true,
+        };
+        if link || differs {
+            changed.insert(p.clone(), shown);
+        }
+    }
 
-    // The hook programs git runs that the base commit doesn't hold.
+    // The hook programs git runs that aren't tracked: against the baseline (which always
+    // wins), else the original checkout's own folder.
     let shown = |name: &str| match &hooks_rel {
         Some(rel) if !rel.is_empty() => format!("{rel}/{name}"),
         _ => format!("hooks/{name}"),
     };
-    let untracked: Vec<(&String, &String)> = now
-        .iter()
-        .filter(|(name, _)| !tracked_now.contains(&shown(name)))
-        .collect();
-    let original_hooks = match original {
-        Some(o) => {
+    let recorded = baseline.filter(|b| b.hooks_dir.as_deref() == Some(dir_text.as_str()));
+    let original_hooks = match (recorded, original) {
+        (None, Some(o)) => {
             let other = hooks_dir(git, o)?;
             (other != dir).then(|| hook_files(&other))
         }
-        None => None,
+        _ => None,
     };
-    let recorded = baseline.filter(|b| b.hooks_dir.as_deref() == Some(&*dir.to_string_lossy()));
-    for (name, digest) in untracked {
-        let same = match (&original_hooks, recorded) {
-            (Some(theirs), _) => theirs.get(name) == Some(digest),
-            (None, Some(b)) => b.hooks.get(name) == Some(digest),
+    for (name, digest) in &now {
+        state.insert(shown(name), digest.clone());
+        if tracked.contains(&shown(name)) {
+            continue;
+        }
+        let unchanged = match (recorded, &original_hooks) {
+            (Some(b), _) => same(b.hooks.get(name).map(String::as_str), Some(digest)),
+            (None, Some(theirs)) => same(theirs.get(name).map(String::as_str), Some(digest)),
             (None, None) => false,
         };
-        if !same {
+        if !unchanged {
             changed.insert(shown(name), digest.clone());
         }
     }
-    if changed.is_empty() {
-        return Ok(HookVerdict::Unchanged);
-    }
-    let mut all = String::new();
-    for (name, digest) in &changed {
+
+    let mut all = format!("{dir_text}\0");
+    for (name, digest) in state.iter().chain(changed.iter()) {
         all.push_str(name);
         all.push('\0');
         all.push_str(digest);
         all.push('\0');
     }
-    Ok(HookVerdict::Changed {
-        files: changed.into_keys().collect(),
+    Ok(HookCheck {
+        present: !now.is_empty(),
+        changed: changed.into_keys().collect(),
         digest: sha(all.as_bytes()),
     })
 }
@@ -453,16 +518,6 @@ mod tests {
         for p in ["src/main.rs", "README.md", "husky.md", "githooksx/a"] {
             assert!(!is_setup_path(p, Some("githooks")), "{p}");
         }
-    }
-
-    #[test]
-    fn package_json_compares_only_hook_and_dependency_fields() {
-        let a = br#"{"name":"a","version":"1.0.0","scripts":{"t":"x"}}"#;
-        let b = br#"{"name":"a","version":"2.0.0","scripts":{"t":"x"}}"#;
-        let c = br#"{"name":"a","version":"1.0.0","scripts":{"t":"y"}}"#;
-        assert_eq!(package_digest(a), package_digest(b));
-        assert_ne!(package_digest(a), package_digest(c));
-        assert_ne!(package_digest(b"{"), package_digest(a));
     }
 
     #[test]

@@ -17,7 +17,7 @@ pub use tamma_sensitive_paths::Category;
 use tamma_sensitive_paths::{classify, collapse_root};
 
 use crate::error::{GitError, Result};
-use crate::runner::{split_nul, Git, GitCmd};
+use crate::runner::{split_nul, Git, GitCmd, HookEnv};
 
 /// Every hygiene `git` call. Paths are literal: `routes/[id]/.env` must not match
 /// `routes/i/.env` as a glob.
@@ -767,7 +767,7 @@ pub fn current_branch(git: &Git, repo: &Path) -> Result<String> {
 pub struct PushTarget {
     /// A remote `git remote` lists.
     pub remote: String,
-    /// Its push URL(s), one per line.
+    /// Its push URL: the only one it has (a remote with more fails).
     pub url: String,
     /// The local branch (`main`).
     pub branch: String,
@@ -804,10 +804,11 @@ impl PushTarget {
 }
 
 /// The current branch, its remote (`branch.<name>.remote`, else `origin`, and only a remote
-/// `git remote` lists) and the remote branch of the same name. The remote is asked which
-/// branch is its default and what it holds now (`ls-remote`): no local tracking ref is
-/// trusted, since anything in the checkout can write one. A detached `HEAD`, an unknown
-/// remote or a remote that can't be reached fails.
+/// `git remote` lists), that remote's one push URL and the branch of the same name there. The
+/// push URL itself is asked which branch is its default and what it holds now (`ls-remote`):
+/// no local tracking ref is trusted, since anything in the checkout can write one, and a fetch
+/// URL may be another repository. A detached `HEAD`, an unknown remote, a remote with more than
+/// one push URL, a `<helper>::` URL or a remote that can't be reached fails.
 pub fn push_target(git: &Git, repo: &Path) -> Result<PushTarget> {
     let branch = current_branch(git, repo)?;
     let remote = config_get(git, repo, &format!("branch.{branch}.remote"))?
@@ -819,12 +820,45 @@ pub fn push_target(git: &Git, repo: &Path) -> Result<PushTarget> {
     if !remotes.lines().any(|r| r.trim() == remote) {
         return Err(GitError::NotFound("a remote to push to".into()));
     }
-    let url = cmd(git, repo)
-        .args(["remote", "get-url", "--push", &remote])
+    let urls = cmd(git, repo)
+        .args(["remote", "get-url", "--push", "--all", "--", &remote])
         .run()?
         .text();
-    if url.trim().is_empty() {
-        return Err(GitError::NotFound("a remote to push to".into()));
+    let urls: Vec<&str> = urls
+        .lines()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .collect();
+    let [url] = urls.as_slice() else {
+        return Err(GitError::Conflict(
+            "the remote has no push URL, or more than one".into(),
+        ));
+    };
+    let url = (*url).to_owned();
+    // A remote helper (`<transport>::<address>`) is a program; a leading dash is an option.
+    let before_slash = url.split('/').next().unwrap_or_default();
+    if url.starts_with('-') || before_slash.contains("::") {
+        return Err(GitError::Conflict(
+            "the remote's push URL is not usable".into(),
+        ));
+    }
+    // `url.<base>.insteadOf` / `pushInsteadOf`, in any scope, would rewrite the URL again when
+    // it is given to `ls-remote` and to `push`, and differently for each: the check could see
+    // one repository and the push reach another. Only a URL no rule rewrites is used.
+    let rules = config_values(git, repo, r"^url\..*\.(insteadof|pushinsteadof)$")?;
+    if rules.iter().any(|base| url.starts_with(base.as_str())) {
+        return Err(GitError::Conflict(
+            "the remote's push URL is rewritten by url settings".into(),
+        ));
+    }
+    // A `git://` URL starts `core.gitProxy` when one is set in any scope (a list setting `-c`
+    // can't empty).
+    if url.to_ascii_lowercase().starts_with("git://")
+        && !config_values(git, repo, r"^core\.gitproxy$")?.is_empty()
+    {
+        return Err(GitError::Conflict(
+            "a git:// push URL would start a proxy program".into(),
+        ));
     }
     // As `push.default=simple`: always the branch of the same name. A branch started from
     // `origin/main` tracks `main`, and following that would push a feature onto `main`.
@@ -836,7 +870,15 @@ pub fn push_target(git: &Git, repo: &Path) -> Result<PushTarget> {
         .trim()
         .to_owned();
     let listed = cmd(git, repo)
-        .args(["ls-remote", "--symref", &remote, "HEAD", &dest])
+        .args([
+            "ls-remote",
+            "--symref",
+            "--upload-pack=git-upload-pack",
+            "--",
+            &url,
+            "HEAD",
+            &dest,
+        ])
         .timeout(std::time::Duration::from_secs(60))
         .run()?
         .text();
@@ -865,6 +907,27 @@ pub fn push_target(git: &Git, repo: &Path) -> Result<PushTarget> {
         default_branch,
         remote_tips,
     })
+}
+
+/// The values of every setting, in any scope, whose key matches `pattern` (git's extended
+/// regular expression over the lower-case key). A setting with no value counts as empty.
+fn config_values(git: &Git, repo: &Path, pattern: &str) -> Result<Vec<String>> {
+    let out = cmd(git, repo)
+        .args(["config", "-z", "--get-regexp", pattern])
+        .run_allow_fail()?;
+    // Exit code 1: none set.
+    if !matches!(out.code, Some(0 | 1)) {
+        return Err(GitError::Conflict("the settings could not be read".into()));
+    }
+    Ok(split_nul(&out.stdout)
+        .filter(|r| !r.is_empty())
+        .map(|r| {
+            let r = String::from_utf8_lossy(r);
+            r.split_once('\n')
+                .map(|(_, v)| v.to_owned())
+                .unwrap_or_default()
+        })
+        .collect())
 }
 
 /// What a push would send: its commits and the paths they add or change. Local only.
@@ -955,8 +1018,9 @@ pub fn changes_of(git: &Git, repo: &Path, commits: &[String]) -> Result<ChangeSe
 /// Whether a commit or a push runs the project's hooks.
 #[derive(Debug, Clone, Copy)]
 pub enum Hooks<'a> {
-    /// As the person's own `git commit` would, with Tamma's variables and secret-looking ones
-    /// out of the environment and [`HOOK_TIMEOUT`].
+    /// As the person's own `git commit` would, with only an allowlisted environment
+    /// ([`HookEnv`]: no Tamma or agent variables, and the SSH agent only for a push) and
+    /// [`HOOK_TIMEOUT`].
     Run,
     /// None run: `core.hooksPath` points at `empty_dir` (an empty folder Tamma owns) and
     /// `--no-verify` is passed.
@@ -972,9 +1036,12 @@ pub enum Ran<T> {
     Failed(String),
 }
 
-fn with_hooks<'a>(git: &'a Git, repo: &Path, hooks: Hooks<'_>) -> GitCmd<'a> {
+fn with_hooks<'a>(git: &'a Git, repo: &Path, hooks: Hooks<'_>, env: HookEnv) -> GitCmd<'a> {
     match hooks {
-        Hooks::Run => cmd(git, repo).hook_env().timeout(HOOK_TIMEOUT),
+        Hooks::Run => cmd(git, repo)
+            .hook_env(env)
+            .timeout(HOOK_TIMEOUT)
+            .keep_stderr(MAX_RUN_OUTPUT),
         Hooks::Off { empty_dir } => cmd(git, repo).arg("-c").arg({
             let mut v = std::ffi::OsString::from("core.hooksPath=");
             v.push(empty_dir.as_os_str());
@@ -1009,7 +1076,8 @@ pub fn commit_index(
     message: &str,
     hooks: Hooks<'_>,
 ) -> Result<Ran<String>> {
-    let mut c = with_hooks(git, repo, hooks).args(["commit", "-q", "--cleanup=strip"]);
+    let mut c =
+        with_hooks(git, repo, hooks, HookEnv::Commit).args(["commit", "-q", "--cleanup=strip"]);
     if matches!(hooks, Hooks::Off { .. }) {
         c = c.arg("--no-verify");
     }
@@ -1042,51 +1110,140 @@ pub fn head_commit(git: &Git, repo: &Path) -> Result<Option<String>> {
         .filter(|s| !s.is_empty()))
 }
 
-/// Takes back a commit Tamma made (`new`), if `HEAD` still points at it: the branch returns
-/// to `old` and the index keeps the staged files, as `git reset --soft` would. No hook runs.
+/// Takes back commits on `branch` (`refs/heads/<branch>`, never `HEAD`), if it still points
+/// at `new`: it returns to `old` and the index keeps what is staged, as `git reset --soft`
+/// would. No hook runs.
 pub fn undo_commit(
     git: &Git,
     repo: &Path,
+    branch: &str,
     new: &str,
     old: Option<&str>,
     empty_hooks: &Path,
 ) -> Result<()> {
+    if !safe_name(branch) {
+        return Err(GitError::Conflict("HEAD is not on a branch".into()));
+    }
+    let name = format!("refs/heads/{branch}");
     let c = with_hooks(
         git,
         repo,
         Hooks::Off {
             empty_dir: empty_hooks,
         },
+        HookEnv::Commit,
     )
     .args(["update-ref", "-m", "tamma: take back a blocked commit"]);
     match old {
-        Some(old) => c.args(["HEAD", old, new]).run()?,
-        None => c.args(["-d", "HEAD", new]).run()?,
+        Some(old) => c.args([name.as_str(), old, new]).run()?,
+        None => c.args(["-d", name.as_str(), new]).run()?,
     };
     Ok(())
 }
 
-/// Pushes exactly `target.tip` to `target.dest` on `target.remote`. Never forces, never pushes
-/// submodules or tags along with it.
-pub fn push(git: &Git, repo: &Path, target: &PushTarget, hooks: Hooks<'_>) -> Result<Ran<()>> {
-    let mut c = with_hooks(git, repo, hooks).args([
+/// Pushes exactly `target.tip` to `target.dest` at `target.url` (the push URL checked, not
+/// whatever the remote's settings say by then). Never forces, never pushes submodules or tags
+/// along with it. After it, the remote's tracking branch shows the push when the remote keeps
+/// the usual ones; that update runs no hook (`empty_hooks`, as [`Hooks::Off`]).
+///
+/// A remote that is a folder on this computer runs its `receive-pack` here, in that
+/// repository: it runs with that repository's hooks, automatic maintenance, file-system
+/// monitor and alternate-refs command switched off, and never updates a checked-out branch.
+pub fn push(
+    git: &Git,
+    repo: &Path,
+    target: &PushTarget,
+    hooks: Hooks<'_>,
+    empty_hooks: &Path,
+) -> Result<Ran<()>> {
+    let receive_pack = if is_local_url(&target.url) {
+        local_receive_pack(git, empty_hooks)
+    } else {
+        "git-receive-pack".to_owned()
+    };
+    let mut c = with_hooks(git, repo, hooks, HookEnv::Push).args([
         "push",
         "--porcelain",
         "--recurse-submodules=no",
         "--no-follow-tags",
+        &format!("--receive-pack={receive_pack}"),
     ]);
     if matches!(hooks, Hooks::Off { .. }) {
         c = c.arg("--no-verify");
     }
     let out = c
         .args([
-            target.remote.as_str(),
+            "--",
+            target.url.as_str(),
             &format!("{}:{}", target.tip, target.dest),
         ])
         .run_allow_fail()?;
-    Ok(if out.success() {
-        Ran::Done(())
-    } else {
-        Ran::Failed(run_output(&out))
-    })
+    if !out.success() {
+        return Ok(Ran::Failed(run_output(&out)));
+    }
+    let usual = format!("+refs/heads/*:refs/remotes/{}/*", target.remote);
+    let fetch = cmd(git, repo)
+        .args([
+            "config",
+            "--get-all",
+            &format!("remote.{}.fetch", target.remote),
+        ])
+        .run_allow_fail()?
+        .text();
+    if fetch.lines().any(|l| l.trim() == usual) {
+        // `update-ref` runs the `reference-transaction` hook: never here.
+        let off = Hooks::Off {
+            empty_dir: empty_hooks,
+        };
+        let _ = with_hooks(git, repo, off, HookEnv::Commit)
+            .args([
+                "update-ref",
+                "-m",
+                "tamma: pushed",
+                &format!("refs/remotes/{}/{}", target.remote, target.branch),
+                &target.tip,
+            ])
+            .run();
+    }
+    Ok(Ran::Done(()))
+}
+
+/// Whether git would reach `url` as a folder on this computer (`file://`, or a path: no
+/// `scheme://` and no `host:` before the first `/`).
+fn is_local_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("file://") {
+        return true;
+    }
+    if url.contains("://") {
+        return false;
+    }
+    let first = url.split('/').next().unwrap_or_default();
+    // `C:\…` / `C:/…` is a Windows path, not `host:path`.
+    let drive = first.len() == 2 && first.as_bytes()[0].is_ascii_alphabetic();
+    !first.contains(':') || drive
+}
+
+/// The `receive-pack` command for a remote on this computer (git runs it with the shell).
+fn local_receive_pack(git: &Git, empty_hooks: &Path) -> String {
+    fn quote(s: &str) -> String {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+    let bin = git.binary().to_string_lossy().replace('\\', "/");
+    let hooks = empty_hooks.to_string_lossy().replace('\\', "/");
+    let mut cmd = quote(&bin);
+    for opt in [
+        format!("core.hooksPath={hooks}"),
+        "core.fsmonitor=false".into(),
+        "core.alternateRefsCommand=".into(),
+        "receive.autogc=false".into(),
+        "gc.auto=0".into(),
+        "maintenance.auto=false".into(),
+        "receive.denyCurrentBranch=refuse".into(),
+    ] {
+        cmd.push_str(" -c ");
+        cmd.push_str(&quote(&opt));
+    }
+    cmd.push_str(" receive-pack");
+    cmd
 }

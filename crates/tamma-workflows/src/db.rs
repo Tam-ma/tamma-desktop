@@ -637,8 +637,8 @@ fn migrate_13(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     Ok(())
 }
 
-/// Schema 14: the local record of `git-commit-push` runs. The commit message and the
-/// fingerprints live only here, never in run outputs, events or anything sent off this computer.
+/// Schema 14: the local record of `git-commit-push` runs. The commit message, the hook file
+/// names and the fingerprints live only here, never in run outputs, events or anything sent off this computer.
 fn migrate_14(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS git_commit_push_runs (
@@ -654,12 +654,24 @@ fn migrate_14(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
             approved_plan TEXT,
             announced TEXT,
             pre_commit_head TEXT,
+            pre_commit_branch TEXT,
+            commit_expect TEXT,
             committing INTEGER NOT NULL DEFAULT 0,
             commit_oid TEXT,
             commit_files INTEGER,
+            hook_files TEXT,
             created_at TEXT NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS git_commit_push_runs_workflow ON git_commit_push_runs(workflow_id);",
+        CREATE INDEX IF NOT EXISTS git_commit_push_runs_workflow ON git_commit_push_runs(workflow_id);
+        -- However a run ends (finished, failed or cancelled), its message and the hook file
+        -- names are not kept.
+        CREATE TRIGGER IF NOT EXISTS git_commit_push_runs_ended
+        AFTER UPDATE OF status ON workflows
+        WHEN NEW.status NOT IN ('running', 'waiting', 'escalated', 'pending')
+        BEGIN
+            UPDATE git_commit_push_runs SET message = NULL, hook_files = NULL
+            WHERE workflow_id = NEW.workflow_id;
+        END;",
     )?;
     Ok(())
 }

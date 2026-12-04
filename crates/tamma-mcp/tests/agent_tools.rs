@@ -429,3 +429,29 @@ fn builtin_tools_route_to_the_project_gate_with_the_agent_credential() {
     assert_eq!(plane.calls[6].1["path_glob"], "src/**/*.rs");
     assert_eq!(plane.calls[6].1["label"], "Rust sources");
 }
+
+/// L-1: a commit or push waits long enough for the project's hooks (10 minutes each) instead
+/// of the usual 30 seconds.
+#[test]
+fn git_tools_wait_long_enough_for_hooks() {
+    let mut server = McpServer::with_token(
+        Plane::default(),
+        ToolPolicy::agent(),
+        Some(TOKEN.to_owned()),
+    );
+    let mut requests = init_requests();
+    requests.push(call_request(2, "tamma_git_commit", json!({"message": "m"})));
+    requests.push(call_request(3, "tamma_git_push", json!({})));
+    requests.push(call_request(4, "tamma_providers_limits", json!({})));
+    run(&mut server, &requests);
+    let timeouts = server.into_plane().timeouts;
+    assert_eq!(
+        timeouts[..2],
+        [
+            tamma_mcp::GIT_TOOL_TIMEOUT_MS,
+            tamma_mcp::GIT_TOOL_TIMEOUT_MS
+        ]
+    );
+    const { assert!(tamma_mcp::GIT_TOOL_TIMEOUT_MS >= 2 * 600_000) };
+    assert_eq!(timeouts[2], 30_000);
+}

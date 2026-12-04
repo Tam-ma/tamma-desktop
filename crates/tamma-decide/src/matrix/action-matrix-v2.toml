@@ -684,7 +684,7 @@ examples = ["tamma_git_commit", "tamma_git_push"]
 match    = ["mcp__tamma__tamma_git_commit", "mcp__tamma__tamma_git_push"]
 traits   = { group = "platform-automation", scope = "tamma", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
 app      = "tamma"
-verb     = ["write"]
+verb     = ["execute"]
 where    = ["tamma"]
 aliases  = ["tool:git.commit_push"]
 note     = "Only starts the run. The workflow's approve step asks at `repo.commit` (40), `repo.push` (60) or `git.push.default` (97), after the staged-secret check; asking here too would ask twice."

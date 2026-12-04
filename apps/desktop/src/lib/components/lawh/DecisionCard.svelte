@@ -283,7 +283,7 @@
         </ul>
       {/if}
     </div>
-  {:else if decision.commitPush}<p class="mt-2 text-xs text-muted" data-testid="commit-push-note">{i18n.t("commitPush.approveNote")}</p>{/if}
+  {:else if decision.commitPush}<p class="mt-2 text-xs text-muted" data-testid="commit-push-note">{i18n.t(decision.commitPushOnly ? "commitPush.approvePushNote" : "commitPush.approveNote")}</p>{/if}
   {#if decision.documentBody || decision.documentId}
     {#if decision.workflowId && (decision.documentType === "plan" || decision.documentType === "review")}
       <ReviewThread workflowId={decision.workflowId} kind={decision.documentType === "plan" ? "plan" : "diff"} documentId={decision.documentId} />

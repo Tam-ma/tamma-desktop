@@ -16,14 +16,15 @@
 //!   staged (path, mode, blob) triples, and for a push the remote, its URL, the destination,
 //!   whether it is the default branch, the tip and the commits it would send. Anything else
 //!   is a new question; the old answer is void (and its card is closed).
-//! * `commit` takes the lock and works the plan out again: a different plan asks again. When
-//!   hooks would run ([`tamma_git::hook_setup`]), what they run is read into commands and
-//!   classified through the command map ([`crate::hook_commands`]); running them is its own
-//!   question (`effect:repo.commit.hooks_changed`) at the highest of those levels (85 for
-//!   anything that can't be read), and a no commits with no hook run. The check runs again at
-//!   every step, so a setup that changed after an answer is asked about again. Every commit in
-//!   `before..after` is checked after; a secret (or a commit of another shape) is taken back.
-//!   A restart mid-commit finishes or takes back what it finds.
+//! * `commit` takes the lock and works the plan out again, asking again if it changed. The
+//!   hook reader ([`crate::hook_commands`]) classifies what would run. The hook gate asks at
+//!   the highest level, and a no commits with hooks disabled. An answer covers the setup and
+//!   commands as checked. After the commit, each commit in `before..after` is checked: a
+//!   secret, a commit of another shape, or an unapproved path is taken back by compare-and-swap
+//!   on the starting branch. A failed commit that moved the branch is also taken back. On
+//!   restart, recovery touches nothing when the branch moved elsewhere.
+//! * The checkout guard ([`tamma_git::repo_guard`]) verifies the original git folders and
+//!   protected settings before operations that can launch another program.
 //! * `push` takes the lock, asks the remote again, checks the range again and pushes only
 //!   what was approved (the target, and the approved commits plus the new one); anything else
 //!   asks again. Never forced; no submodules or tags ride along.
@@ -37,7 +38,7 @@
 //! carries counts and closed codes. A failed commit's or push's own output goes to the agent that asked,
 //! in its tool answer, and nowhere else.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -50,7 +51,7 @@ use crate::events::ev;
 use crate::hook_commands::{HookInput, HookOp, HookReport};
 use crate::repo_hygiene::LocalOp;
 use crate::Workflows;
-use tamma_git::hook_setup::{HookBaseline, HookVerdict};
+use tamma_git::hook_setup::HookBaseline;
 use tamma_git::hygiene::{
     self as hy, ChangeSet, CheckOutcome, Counts, Hooks, PushRange, PushTarget, Ran, Report,
 };
@@ -102,6 +103,19 @@ pub const STEP_OUTCOMES: &[(&str, &[&str])] = &[
         &["pushed", "not-requested", "blocked-secret", "failed"],
     ),
     ("report", &["reported"]),
+];
+
+/// Why a step stopped (`reason` in its output and in the run's status).
+pub const REASONS: &[&str] = &[
+    "unavailable",
+    "unsafe-config",
+    "detached",
+    "nothing-to-commit",
+    "secret",
+    "declined",
+    "hook-failed",
+    "git",
+    "changed",
 ];
 
 /// The run outcomes (`waiting-approval` is the paused status, not a final one).
@@ -247,15 +261,18 @@ fn run_counts(wf: &WorkflowRow) -> Counts {
 
 /// A failed commit's or push's output, for the agent's tool answer only. In memory: never
 /// stored, logged or sent.
-static RUN_OUTPUT: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+static RUN_OUTPUT: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// Most outputs kept at once; past it, the oldest goes.
+const KEPT_OUTPUTS: usize = 64;
 
 fn keep_output(workflow_id: &str, text: String) {
     let mut all = RUN_OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
-    let all = all.get_or_insert_with(HashMap::new);
-    if all.len() >= 64 {
-        all.clear();
+    all.retain(|(id, _)| id != workflow_id);
+    if all.len() >= KEPT_OUTPUTS {
+        all.remove(0);
     }
-    all.insert(workflow_id.to_owned(), text);
+    all.push((workflow_id.to_owned(), text));
 }
 
 /// Serialises starts: two calls for one checkout never both start a run.
@@ -270,9 +287,40 @@ struct RunRow {
     original: Option<PathBuf>,
     baseline: Option<HookBaseline>,
     pre_commit_head: Option<String>,
+    pre_commit_branch: Option<String>,
+    commit_expect: Option<Expect>,
     committing: bool,
     commit_oid: Option<String>,
     commit_files: u64,
+}
+
+/// What a commit may record, saved before it starts: the approved staged set's fingerprint
+/// (when no hook runs, the commit holds exactly that) and its paths, hashed (a hook may change
+/// an approved file, never add another). Local only.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct Expect {
+    fingerprint: Option<String>,
+    paths: BTreeSet<String>,
+}
+
+impl Expect {
+    fn of(staged: &ChangeSet, hooks_run: bool) -> Self {
+        Expect {
+            fingerprint: (!hooks_run).then(|| staged.fingerprint()),
+            paths: staged.entries.iter().map(|e| sha(&[&e.path])).collect(),
+        }
+    }
+
+    /// Whether `recorded` is what this allows.
+    fn allows(&self, recorded: &ChangeSet) -> bool {
+        self.fingerprint
+            .as_ref()
+            .is_none_or(|fp| recorded.fingerprint() == *fp)
+            && recorded
+                .entries
+                .iter()
+                .all(|e| self.paths.contains(&sha(&[&e.path])))
+    }
 }
 
 /// The agent's checkout, verified: its own top level, with the workspace that locks it.
@@ -384,19 +432,30 @@ impl Workflows {
         wf.params["input"]["intent"].as_str().unwrap_or_default()
     }
 
-    /// The agent's checkout. `None` (fail closed) without the workspace that locks it, or when
-    /// the folder isn't the top level of a repository (git would walk up to a parent one).
-    fn cp_checkout(&self, wf: &WorkflowRow) -> Option<Checkout> {
-        let ws = self.cfg.ports.workspace.clone()?;
-        let repo = std::fs::canonicalize(wf.params["repo_path"].as_str()?).ok()?;
-        let git = ws.git().clone();
-        let id = tamma_git::RepoIdentity::discover(&git, &repo).ok()?;
-        (std::fs::canonicalize(&id.toplevel).ok()? == repo).then_some(Checkout {
-            repo,
-            git,
-            ws,
-            id,
-        })
+    /// The agent's checkout, with the git its commands run with. Fails closed
+    /// (`unavailable`) without the workspace that locks it, or when the folder isn't the top
+    /// level of a repository (git would walk up to a parent one); `unsafe-config` when its git
+    /// folders or its own settings fail [`tamma_git::repo_guard`].
+    fn cp_checkout(&self, wf: &WorkflowRow) -> std::result::Result<Checkout, &'static str> {
+        const UNAVAILABLE: &str = "unavailable";
+        let ws = self.cfg.ports.workspace.clone().ok_or(UNAVAILABLE)?;
+        let repo = wf.params["repo_path"]
+            .as_str()
+            .and_then(|p| std::fs::canonicalize(p).ok())
+            .ok_or(UNAVAILABLE)?;
+        let plain = ws.git().clone();
+        let id = tamma_git::RepoIdentity::discover(&plain, &repo).map_err(|_| UNAVAILABLE)?;
+        if std::fs::canonicalize(&id.toplevel).ok().as_ref() != Some(&repo) {
+            return Err(UNAVAILABLE);
+        }
+        let row = self
+            .cp_row(wf)
+            .map_err(|_| UNAVAILABLE)?
+            .ok_or(UNAVAILABLE)?;
+        let recorded = row.baseline.as_ref().and_then(|b| b.repo.as_ref());
+        let git = tamma_git::repo_guard::guard(&plain, &repo, row.original.as_deref(), recorded)
+            .map_err(|_| "unsafe-config")?;
+        Ok(Checkout { repo, git, ws, id })
     }
 
     fn cp_row(&self, wf: &WorkflowRow) -> Result<Option<RunRow>> {
@@ -404,7 +463,8 @@ impl Workflows {
         self.read(|c| {
             Ok(c.query_row(
                 "SELECT message, approved_fingerprint, approved_plan, announced, original_path,
-                        hook_baseline, pre_commit_head, committing, commit_oid, commit_files
+                        hook_baseline, pre_commit_head, committing, commit_oid, commit_files,
+                        pre_commit_branch, commit_expect
                  FROM git_commit_push_runs WHERE intent_id = ?1",
                 [&intent],
                 |r| {
@@ -423,6 +483,8 @@ impl Workflows {
                         committing: r.get::<_, i64>(7)? != 0,
                         commit_oid: r.get(8)?,
                         commit_files: r.get::<_, Option<i64>>(9)?.unwrap_or(0).max(0) as u64,
+                        pre_commit_branch: r.get(10)?,
+                        commit_expect: json(11)?.and_then(|v| serde_json::from_value(v).ok()),
                     })
                 },
             )
@@ -437,6 +499,9 @@ impl Workflows {
             "approved_plan",
             "announced",
             "pre_commit_head",
+            "pre_commit_branch",
+            "commit_expect",
+            "hook_files",
             "committing",
             "commit_oid",
             "commit_files",
@@ -543,11 +608,9 @@ impl Workflows {
     }
 
     fn cp_stage(&self, wf: &WorkflowRow) -> Result<Step> {
-        if self.cp_row(wf)?.is_none() {
-            return failed("unavailable");
-        }
-        let Some(co) = self.cp_checkout(wf) else {
-            return failed("unavailable");
+        let co = match self.cp_checkout(wf) {
+            Ok(co) => co,
+            Err(reason) => return failed(reason),
         };
         if trigger_of(wf) == "agent-push" {
             return Ok(done(json!({"outcome": "nothing-to-commit"})));
@@ -577,7 +640,7 @@ impl Workflows {
             }
             _ => return report(Report::failed()),
         };
-        let Some(co) = self.cp_checkout(wf) else {
+        let Ok(co) = self.cp_checkout(wf) else {
             return report(Report::failed());
         };
         // A staged secret is reported whether or not the push can be worked out.
@@ -732,22 +795,13 @@ impl Workflows {
         op: HookOp,
         staged: &[String],
     ) -> Result<HookChoice> {
-        // The setup check: whether hooks run at all, and which setup files the agent changed.
-        let verdict = tamma_git::hook_setup::verify(
+        let Ok(check) = tamma_git::hook_setup::check(
             &co.git,
             &co.repo,
             row.baseline.as_ref(),
             row.original.as_deref(),
-        )
-        .unwrap_or_else(|_| HookVerdict::Changed {
-            files: vec!["hooks".into()],
-            digest: "unverifiable".into(),
-        });
-        let (changed, setup_digest) = match verdict {
-            // Nothing would run: keep it so even if a hook appears meanwhile.
-            HookVerdict::NoHooks => return Ok(HookChoice::Off),
-            HookVerdict::Unchanged => (Vec::new(), "unchanged".to_owned()),
-            HookVerdict::Changed { files, digest } => (files, digest),
+        ) else {
+            return Ok(HookChoice::Stop(failed("unavailable")?));
         };
         // Read every time: a setup that changed since the last check is checked again.
         let report = match hook_report(co, op, staged) {
@@ -796,50 +850,40 @@ impl Workflows {
                 HookOp::Push => "push",
             }
         ));
-        if !changed.is_empty() {
+        if !check.changed.is_empty() {
             text.push_str(&format!(
                 " The agent changed {} the hooks use in this run.",
-                plural(changed.len(), "file", "files")
+                plural(check.changed.len(), "file", "files")
             ));
         }
-        // The commands and names go on the card only: events get counts and codes.
+        let names = (!check.changed.is_empty()).then(|| json!(check.changed).to_string());
+        self.cp_update(wf, &[("hook_files", names.into())])?;
+        let (stage, title, operation) = match op {
+            HookOp::Commit => ("approve.hooks", "Run this repo's commit hooks?", "commit"),
+            HookOp::Push => ("approve.push-hooks", "Run this repo's push hooks?", "push"),
+        };
         let subject = json!({
             "kind": DEFINITION_ID,
             "id": "hooks",
             "action_key": HOOKS_KEY,
             "workflow_id": wf.workflow_id,
             "op": op,
-            "files": changed.len(),
-            "hook_files": changed,
+            "files": check.changed.len(),
+            "push": op == HookOp::Push,
             "hook_level": level,
             "hook_action": report.top_action(),
             "hook_commands": report.card(),
             "trigger": trigger_of(wf),
         });
-        let revision = sha(&[
-            match op {
-                HookOp::Commit => "commit",
-                HookOp::Push => "push",
-            },
-            &setup_digest,
-            &report.digest,
-            &level.to_string(),
-        ]);
+        let revision = sha(&[operation, &check.digest, &report.digest, &level.to_string()]);
         let gate = self.action_gate_at_level(
-            wf,
-            "approve.hooks",
-            HOOKS_KEY,
-            level,
-            "Run the project's git hooks?",
-            &text,
-            subject,
-            &revision,
+            wf, stage, HOOKS_KEY, level, title, &text, subject, &revision,
         )?;
         Ok(match gate {
             None => HookChoice::Run,
             Some(Step::Rejected { .. }) => HookChoice::Off,
             Some(Step::Waiting { bookmark_id, kind }) => {
-                self.cp_supersede(wf, "approve.hooks", &bookmark_id)?;
+                self.cp_supersede(wf, stage, &bookmark_id)?;
                 self.cp_announce_waiting(wf, &bookmark_id)?;
                 HookChoice::Stop(Step::Waiting { bookmark_id, kind })
             }
@@ -912,7 +956,7 @@ impl Workflows {
             return Ok(done(json!({"outcome": "not-needed"})));
         }
         let unavailable = || Ok(done(json!({"outcome": "not-needed", "error": true})));
-        let Some(co) = self.cp_checkout(wf) else {
+        let Ok(co) = self.cp_checkout(wf) else {
             return unavailable();
         };
         let Some(plan) = self.cp_plan(&co, commit, push)? else {
@@ -943,8 +987,9 @@ impl Workflows {
         if !commit_needed(wf) || outcome(wf, "approve") != Some("approved") {
             return Ok(done(json!({"skipped": true})));
         }
-        let Some(co) = self.cp_checkout(wf) else {
-            return failed("unavailable");
+        let co = match self.cp_checkout(wf) {
+            Ok(co) => co,
+            Err(reason) => return failed(reason),
         };
         let _guard = co.ws.locks().lock(&co.id);
         let Some(row) = self.cp_row(wf)? else {
@@ -1001,13 +1046,19 @@ impl Workflows {
             HookChoice::Run => true,
             HookChoice::Off => false,
         };
+        let Ok(branch) = hy::current_branch(&co.git, &co.repo) else {
+            return failed("detached");
+        };
         let Ok(before) = hy::head_commit(&co.git, &co.repo) else {
             return failed("unavailable");
         };
+        let expect = Expect::of(&staged, hooks_run);
         self.cp_update(
             wf,
             &[
                 ("pre_commit_head", before.clone().unwrap_or_default().into()),
+                ("pre_commit_branch", branch.clone().into()),
+                ("commit_expect", serde_json::to_string(&expect)?.into()),
                 ("committing", 1_i64.into()),
             ],
         )?;
@@ -1016,42 +1067,94 @@ impl Workflows {
         } else {
             Hooks::Off { empty_dir: &empty }
         };
-        let ran = hy::commit_index(&co.git, &co.repo, &message, hooks);
-        let after = match ran {
-            Ok(Ran::Done(after)) => after,
+        match hy::commit_index(&co.git, &co.repo, &message, hooks) {
+            Ok(Ran::Done(after)) => {
+                self.cp_finish(wf, &co, &empty, &branch, before, after, &expect)
+            }
             other => {
                 if let Ok(Ran::Failed(text)) = other {
                     keep_output(&wf.workflow_id, text);
                 }
-                // A failed commit can still have moved HEAD (a hook that commits): check it.
-                match hy::head_commit(&co.git, &co.repo) {
-                    Ok(now) if now == before => {
-                        self.cp_update(wf, &[("committing", 0_i64.into())])?;
-                        return failed(if hooks_run { "hook-failed" } else { "git" });
-                    }
-                    Ok(Some(moved)) => moved,
-                    _ => return failed("unavailable"),
-                }
+                self.cp_after_failure(wf, &co, &empty, &branch, before, hooks_run)
             }
-        };
-        // Without hooks the commit holds exactly what was approved; hooks may reformat.
-        let expect = (!hooks_run).then(|| staged.fingerprint());
-        self.cp_finish(wf, &co, &empty, before, after, expect, true)
+        }
     }
 
-    /// After a commit: every commit in `before..after` is checked. A secret, a commit of
-    /// another shape (when `strict`) or a set other than `expect` is taken back.
+    /// The branch's tip now, if `HEAD` is still on `branch` (`Err` otherwise: touch nothing).
+    fn cp_on_branch(co: &Checkout, branch: &str) -> std::result::Result<Option<String>, ()> {
+        if hy::current_branch(&co.git, &co.repo).ok().as_deref() != Some(branch) {
+            return Err(());
+        }
+        hy::head_commit(&co.git, &co.repo).map_err(|_| ())
+    }
+
+    /// What `before..moved` adds, checked by name (`None`: it can't be read).
+    fn cp_check_moved(co: &Checkout, before: Option<&str>, moved: &str) -> Option<Report> {
+        let commits = hy::commits_between(&co.git, &co.repo, before, moved).ok()?;
+        let changes = hy::changes_of(&co.git, &co.repo, &commits).ok()?;
+        Some(changes.check(CheckOutcome::SecretStaged).0)
+    }
+
+    /// `git commit` failed (a hook said no, or git did). If the branch moved anyway (a hook
+    /// that commits), what it holds is checked and taken back: a failed commit is never kept.
+    #[allow(clippy::too_many_arguments)]
+    fn cp_after_failure(
+        &self,
+        wf: &WorkflowRow,
+        co: &Checkout,
+        empty: &Path,
+        branch: &str,
+        before: Option<String>,
+        hooks_run: bool,
+    ) -> Result<Step> {
+        let reason = if hooks_run { "hook-failed" } else { "git" };
+        let clear = || self.cp_update(wf, &[("committing", 0_i64.into())]);
+        let now = match Self::cp_on_branch(co, branch) {
+            Ok(now) => now,
+            Err(()) => {
+                // HEAD left the branch: nothing is touched.
+                clear()?;
+                return failed("changed");
+            }
+        };
+        let Some(moved) = now.filter(|now| Some(now) != before.as_ref()) else {
+            clear()?;
+            return failed(reason);
+        };
+        let report = Self::cp_check_moved(co, before.as_deref(), &moved);
+        if hy::undo_commit(&co.git, &co.repo, branch, &moved, before.as_deref(), empty).is_err() {
+            tracing::warn!("a failed commit could not be taken back");
+        }
+        clear()?;
+        match report {
+            Some(r) if r.counts.secret > 0 => Ok(done(json!({
+                "outcome": "failed",
+                "reason": "secret",
+                "counts": r.counts,
+            }))),
+            Some(_) => failed(reason),
+            None => failed("changed"),
+        }
+    }
+
+    /// After a commit: `before..after` must be exactly one commit on `branch` whose first parent
+    /// is `before`, with no secret, holding what `expect` allows. Anything else is taken back
+    /// (on `branch`, by compare-and-swap); if `HEAD` left the branch, nothing is touched.
     #[allow(clippy::too_many_arguments)]
     fn cp_finish(
         &self,
         wf: &WorkflowRow,
         co: &Checkout,
         empty: &Path,
+        branch: &str,
         before: Option<String>,
         after: String,
-        expect: Option<String>,
-        strict: bool,
+        expect: &Expect,
     ) -> Result<Step> {
+        if Self::cp_on_branch(co, branch).ok().flatten().as_ref() != Some(&after) {
+            self.cp_update(wf, &[("committing", 0_i64.into())])?;
+            return failed("changed");
+        }
         let commits = hy::commits_between(&co.git, &co.repo, before.as_deref(), &after);
         let parent = hy::first_parent(&co.git, &co.repo, &after);
         let one = matches!(&commits, Ok(c) if c.len() == 1 && c[0] == after)
@@ -1066,14 +1169,10 @@ impl Workflows {
             .ok()
             .map(|r| r.check(CheckOutcome::SecretStaged).0);
         let secret = report.as_ref().is_none_or(|r| r.counts.secret > 0);
-        let shape = !strict || one;
-        let same = match (&expect, &recorded) {
-            (Some(fp), Ok(r)) => r.fingerprint() == *fp,
-            (None, _) => true,
-            _ => false,
-        };
-        if secret || !shape || !same {
-            if hy::undo_commit(&co.git, &co.repo, &after, before.as_deref(), empty).is_err() {
+        let allowed = recorded.as_ref().is_ok_and(|r| expect.allows(r));
+        if secret || !one || !allowed {
+            if hy::undo_commit(&co.git, &co.repo, branch, &after, before.as_deref(), empty).is_err()
+            {
                 tracing::warn!("a blocked commit could not be taken back");
             }
             self.cp_update(wf, &[("committing", 0_i64.into())])?;
@@ -1098,8 +1197,9 @@ impl Workflows {
         Ok(done(json!({"outcome": "committed", "files": files})))
     }
 
-    /// A restart found a commit started and not recorded. `HEAD` unmoved: nothing happened,
-    /// carry on (`None`). Moved: check `pre_commit_head..HEAD`, then take it back or keep it.
+    /// A restart found a commit started and not recorded. `HEAD` off the branch it started on,
+    /// or the branch behind or beside where it started: fail, touching nothing. Unmoved: nothing
+    /// happened, carry on (`None`). Ahead: finish it as [`Self::cp_finish`] would.
     fn cp_recover(
         &self,
         wf: &WorkflowRow,
@@ -1107,19 +1207,36 @@ impl Workflows {
         empty: &Path,
         row: &RunRow,
     ) -> Result<Option<Step>> {
+        let clear = || self.cp_update(wf, &[("committing", 0_i64.into())]);
         let pre = row.pre_commit_head.clone().filter(|s| !s.is_empty());
-        let Ok(head) = hy::head_commit(&co.git, &co.repo) else {
-            return Ok(Some(failed("unavailable")?));
+        let Some(branch) = row.pre_commit_branch.as_deref() else {
+            clear()?;
+            return Ok(Some(failed("changed")?));
         };
-        match head {
-            Some(head) if Some(&head) != pre.as_ref() => {
-                Ok(Some(self.cp_finish(wf, co, empty, pre, head, None, false)?))
+        let head = match Self::cp_on_branch(co, branch) {
+            Ok(head) => head,
+            Err(()) => {
+                clear()?;
+                return Ok(Some(failed("changed")?));
             }
-            _ => {
-                self.cp_update(wf, &[("committing", 0_i64.into())])?;
-                Ok(None)
-            }
+        };
+        if head == pre {
+            clear()?;
+            return Ok(None);
         }
+        let ahead = match (&pre, &head) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some(p), Some(h)) => co.git.is_ancestor(&co.repo, p, h).unwrap_or(false),
+        };
+        let (true, Some(head)) = (ahead, head) else {
+            clear()?;
+            return Ok(Some(failed("changed")?));
+        };
+        let expect = row.commit_expect.clone().unwrap_or_default();
+        Ok(Some(
+            self.cp_finish(wf, co, empty, branch, pre, head, &expect)?,
+        ))
     }
 
     fn cp_push(&self, wf: &WorkflowRow) -> Result<Step> {
@@ -1139,8 +1256,9 @@ impl Workflows {
         if !ready {
             return Ok(done(json!({"skipped": true})));
         }
-        let Some(co) = self.cp_checkout(wf) else {
-            return failed("unavailable");
+        let co = match self.cp_checkout(wf) {
+            Ok(co) => co,
+            Err(reason) => return failed(reason),
         };
         let _guard = co.ws.locks().lock(&co.id);
         let Some(row) = self.cp_row(wf)? else {
@@ -1201,7 +1319,7 @@ impl Workflows {
             Hooks::Off { empty_dir: &empty }
         };
         let counts = range.changes.check(CheckOutcome::SecretTracked).0.counts;
-        match hy::push(&co.git, &co.repo, target, hooks) {
+        match hy::push(&co.git, &co.repo, target, hooks, &empty) {
             Ok(Ran::Done(())) => Ok(done(json!({"outcome": "pushed", "counts": counts}))),
             Ok(Ran::Failed(text)) => {
                 keep_output(&wf.workflow_id, text);
@@ -1220,7 +1338,8 @@ impl Workflows {
         self.tx(|tx| {
             crate::tasks::cancel_tasks(tx, &wf.workflow_id, &now)?;
             tx.execute(
-                "UPDATE git_commit_push_runs SET message = NULL WHERE intent_id = ?1",
+                "UPDATE git_commit_push_runs SET message = NULL, hook_files = NULL
+                 WHERE intent_id = ?1",
                 [&intent],
             )?;
             Ok(())
@@ -1368,13 +1487,40 @@ impl Workflows {
         })
     }
 
+    /// `task.inbox` for Tamma Desktop on this computer: [`Self::task_inbox`], plus the names of
+    /// changed hook files on a pending hooks question. Never for a paired device, an agent or
+    /// the orchestrator: they get [`Self::task_inbox`].
+    pub fn task_inbox_local(&self, raw: Value) -> Result<Value> {
+        let mut inbox = self.task_inbox_with_local_hook_details(raw, true)?;
+        for task in inbox["tasks"].as_array_mut().into_iter().flatten() {
+            let hooks = task["subject"]["kind"] == DEFINITION_ID
+                && task["subject"]["id"] == "hooks"
+                && task["state"] == "pending";
+            let Some(workflow_id) = task["workflow_id"].as_str().filter(|_| hooks) else {
+                continue;
+            };
+            let workflow_id = workflow_id.to_owned();
+            let names: Option<String> = self.read(|c| {
+                Ok(c.query_row(
+                    "SELECT hook_files FROM git_commit_push_runs WHERE workflow_id = ?1",
+                    [&workflow_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten())
+            })?;
+            if let Some(list) = names.and_then(|n| serde_json::from_str::<Value>(&n).ok()) {
+                task["subject"]["hook_files"] = list;
+            }
+        }
+        Ok(inbox)
+    }
+
     /// The output of a run's failed commit or push, once, for the agent's tool answer.
     pub fn git_commit_push_take_output(&self, workflow_id: &str) -> Option<String> {
-        RUN_OUTPUT
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_mut()?
-            .remove(workflow_id)
+        let mut all = RUN_OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
+        let at = all.iter().position(|(id, _)| id == workflow_id)?;
+        Some(all.remove(at).1)
     }
 
     /// `repo.commit_push.status {workflow_id}`: enums and counts only. This is what the agent
@@ -1404,6 +1550,11 @@ impl Workflows {
             _ => "failed".to_owned(),
         };
         let counts = run_counts(&wf);
+        // Why it stopped, as one of a fixed set of words.
+        let why = ["stage", "commit", "push"]
+            .iter()
+            .find_map(|s| reason(&wf, s))
+            .filter(|r| REASONS.contains(r));
         let steps: Vec<Value> = definition()
             .stages
             .iter()
@@ -1419,6 +1570,7 @@ impl Workflows {
             "outcome": outcome,
             "trigger": trigger_of(&wf),
             "push": push_asked(&wf),
+            "reason": why,
             "counts": {
                 "secret": counts.secret,
                 "generated": counts.generated,
@@ -1484,4 +1636,23 @@ fn receipt(run_id: &str, step_id: &str, outcome: &str, counts: [u64; 3]) -> Valu
         "rules_added": 0,
         "files_untracked": 0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{keep_output, KEPT_OUTPUTS, RUN_OUTPUT};
+
+    /// L-1: past the limit, the oldest output goes; the others stay.
+    #[test]
+    fn the_oldest_kept_output_goes_first() {
+        for i in 0..=KEPT_OUTPUTS {
+            keep_output(&format!("wf-evict-{i}"), "x".into());
+        }
+        let all = RUN_OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
+        let has = |id: &str| all.iter().any(|(k, _)| k == id);
+        assert!(!has("wf-evict-0"));
+        assert!(has("wf-evict-1"));
+        assert!(has(&format!("wf-evict-{KEPT_OUTPUTS}")));
+        assert_eq!(all.len(), KEPT_OUTPUTS);
+    }
 }

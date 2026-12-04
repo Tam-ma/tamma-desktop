@@ -1713,6 +1713,7 @@ export const ar: Record<MessageKey, string> = {
   "commitPush.hookLevel": "المستوى {level}",
   "commitPush.hookOpaque": "أجزاء لا يستطيع Tamma قراءتها: {count}. يُحسب كلٌّ منها بالمستوى 85، أو يُسأل عنه دائمًا إذا توقف Tamma عند حدّ.",
   "commitPush.hookFilesChanged": "ملفات الخطافات التي غيّرها الوكيل:",
+  "commitPush.approvePushNote": "فحص Tamma أسماء الملفات في الإيداعات المراد دفعها ولم يجد ملفات سرية. طلب ذلك وكيل، وأنت وحدك من يجيب عنه.",
   "worktrees.unassigned": "أشجار عمل أخرى",
   "worktrees.dirty": "تغييرات غير محفوظة",
   "worktrees.clean": "نظيف",

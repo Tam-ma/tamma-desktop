@@ -151,6 +151,23 @@ describe("repository check in Projects", () => {
     expect(daemon.state.decisions.find((d) => d.id === "task-cp")?.commitPush).toBe(true);
   });
 
+  it("says what was checked on a push-only card: the commits, not staged files", () => {
+    applyStoredEvents(daemon.state, [{
+      seq: "31", event_id: "e31", type: "LAWH.DECISION.PUBLISHED", tags: [], at: "2026-12-01T00:00:00Z",
+      payload: {
+        decisionId: "task-push", source: "task", projectId: "shop", workflowId: "wf-p", taskKind: "action",
+        title: "Push the agent's commits?", summary: "Push 2 commits to its remote.", url: "", severity: "normal", options: [],
+        subject: { kind: "git-commit-push", id: "approve", files: 2, commit: false, push: true },
+      },
+    } as never], false, []);
+    const card = daemon.state.decisions.find((d) => d.id === "task-push")!;
+    expect(card.commitPushOnly).toBe(true);
+    render(DecisionCard, { props: { decision: card } });
+    const note = screen.getByTestId("commit-push-note").textContent ?? "";
+    expect(note).toContain("commits to push");
+    expect(note).not.toContain("staged");
+  });
+
   it("says a push-only run waits for an OK without counting staged files", async () => {
     daemon.state.projects = [project("shop", "Shop")];
     render(ProjectsSection, { show: "projects" });

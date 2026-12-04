@@ -264,8 +264,11 @@ fn git_tool_call(
     };
     let workflow_id = started["workflow_id"].as_str().unwrap_or_default();
     let output = wf.git_commit_push_take_output(workflow_id);
-    let note = match (&output, outcome) {
-        (Some(_), "failed") => "The commit or push failed; its output is below. Fix what it reports, stage the fix, and try again.",
+    let note = match (&output, outcome, started["reason"].as_str()) {
+        (Some(_), "failed", _) => "The commit or push failed; its output is below. Fix what it reports, stage the fix, and try again.",
+        (None, "failed", Some("unsafe-config")) => "Stopped: this checkout's git folder, or its own git settings, now name a program for git to run (an SSH command, credential helper, signing program, filter, include, hooks path, or another git folder) that wasn't there when your checkout was made. Nothing was committed or pushed. Undo that change, or ask the person.",
+        (None, "failed", Some("changed")) => "Stopped: the branch changed while the commit was being made (a hook or another command moved it), so the commit was taken back or left alone. Nothing was pushed.",
+        (None, "failed", Some("detached")) => "HEAD is not on a branch. Check out a branch, then try again.",
         _ => note,
     };
     let mut answer = serde_json::json!({
@@ -280,6 +283,7 @@ fn git_tool_call(
         "outcome": outcome,
         "push": started["push"],
         "steps": started["steps"],
+        "reason": started["reason"],
         "note": note,
     });
     if let Some(output) = output {
@@ -368,6 +372,10 @@ pub(crate) async fn dispatch(
             return wf
                 .task_respond_from(raw, &principal, desktop)
                 .map_err(rpc_error);
+        }
+        if method == "task.inbox" && desktop {
+            // Only Tamma Desktop on this computer sees the names on a hooks question.
+            return wf.task_inbox_local(raw).map_err(rpc_error);
         }
         if method == "governance.dial.request" {
             return wf

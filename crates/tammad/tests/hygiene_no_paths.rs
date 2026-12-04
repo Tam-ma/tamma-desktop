@@ -23,10 +23,12 @@ fn git(dir: &std::path::Path, args: &[&str]) {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
         .unwrap();
+    // Name only the git subcommand: the other arguments can be secret file names.
     assert!(
         out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
+        "git {} failed (exit {:?})",
+        args.first().copied().unwrap_or_default(),
+        out.status.code()
     );
 }
 
@@ -638,6 +640,77 @@ async fn an_agents_commit_never_lets_a_file_name_or_its_message_out() {
         .await
         .unwrap();
     answers.push(("push".into(), pushed));
+
+    // M-1: a hooks question. The agent added a hook file (with a canary name) in its run:
+    // only Tamma Desktop's own inbox on this computer names it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let hooks = repo.join(".git/hooks");
+        for (name, script) in [
+            ("pre-commit", "#!/bin/sh\neslint .\n"),
+            ("CANARY_HYG_7Q-helper", "#!/bin/sh\nexit 0\n"),
+        ] {
+            std::fs::write(hooks.join(name), script).unwrap();
+            std::fs::set_permissions(hooks.join(name), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        c.call("governance.dial.set", json!({"value": 75}))
+            .await
+            .unwrap();
+        std::fs::write(repo.join("more.txt"), "x").unwrap();
+        git(&repo, &["add", "more.txt"]);
+        let asked = c
+            .call(
+                "orc.tool.git.commit",
+                json!({"agent_token": token, "message": message}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(asked["outcome"], "waiting-approval", "{asked}");
+        let hooks_run = asked["workflow_id"].as_str().unwrap().to_owned();
+        answers.push(("hooks asked".into(), asked));
+        let task = open_task(&mut c, &hooks_run).await;
+        assert_eq!(
+            task["action_key"], "effect:repo.commit.hooks_changed",
+            "{task}"
+        );
+        assert!(
+            task["subject"]["hook_files"]
+                .to_string()
+                .contains("CANARY_HYG_7Q-helper"),
+            "Desktop's own inbox names the changed hook: {task}"
+        );
+        assert!(
+            task["subject"]["hook_commands"]
+                .to_string()
+                .contains("eslint ."),
+            "Desktop's own inbox shows the classified command: {task}"
+        );
+        // Anyone else asking (an agent's connection, the orchestrator): no names or commands.
+        let mut agent_side = Client::connect_and_hello(d.endpoint(), "agent-mcp")
+            .await
+            .unwrap();
+        let theirs = agent_side
+            .call("task.inbox", json!({"workflow_id": hooks_run}))
+            .await
+            .unwrap();
+        assert!(
+            theirs.to_string().contains("hooks_changed"),
+            "the question is there: {theirs}"
+        );
+        assert!(!theirs.to_string().contains("eslint ."), "{theirs}");
+        answers.push(("agent's task.inbox".into(), theirs));
+        drop(agent_side);
+        c.call(
+            "task.respond",
+            json!({"task_id": task["task_id"], "expected_revision": task["revision"], "command_id": "hooks-decline", "response": "reject"}),
+        )
+        .await
+        .unwrap();
+        let done = wait_for_commit(&mut c, &hooks_run, "committed").await;
+        answers.push(("hooks done".into(), done));
+    }
 
     for (name, method, params) in [
         (
