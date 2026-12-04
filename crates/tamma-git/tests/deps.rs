@@ -2200,6 +2200,39 @@ fn source_install_verification_catches_missing_or_mismatched_npm_and_pnpm_packag
         MatchEvaluation::Matched(_)
     ));
 
+    // Conversely, an unexpected nested `src/node_modules/...` inside the INSTALLED `file:` copy
+    // MUST fail closed (`InstallLockfileMismatch`)!
+    std::fs::create_dir_all(file_store.join("src/node_modules/hidden-sub")).unwrap();
+    std::fs::write(
+        file_store.join("src/node_modules/hidden-sub/index.js"),
+        "module.exports = 'injected';\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &pnpm_file_repo,
+            &pnpm_file_wt.worktree_path,
+            Some(&pnpm_file_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
+    std::fs::remove_dir_all(file_store.join("src/node_modules")).unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &pnpm_file_repo,
+            &pnpm_file_wt.worktree_path,
+            Some(&pnpm_file_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::Matched(_)
+    ));
+
     // Additional pnpm `file:` edge cases:
     //  a) `snapshots:`-only `file:` entry (not duplicated in `packages:` or root importer),
     //  b) two required `file:` entries sharing `(name, version)` with distinct source dirs
@@ -2321,6 +2354,34 @@ fn source_install_verification_catches_missing_or_mismatched_npm_and_pnpm_packag
         MatchEvaluation::Matched(_)
     ));
 
+    // Removing the registry copy `dup-lib@1.0.0` while both local `file:` copies remain MUST fail
+    // (`InstallLockfileMismatch`) — local copies cannot satisfy a missing registry package!
+    std::fs::remove_dir_all(edge_repo.join("node_modules/.pnpm/dup-lib@1.0.0")).unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &edge_repo,
+            &edge_wt.worktree_path,
+            Some(&edge_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
+    install_store("dup-lib@1.0.0", "dup-lib", "1.0.0", "from-registry");
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &edge_repo,
+            &edge_wt.worktree_path,
+            Some(&edge_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::Matched(_)
+    ));
+
     // `snapshots:`-only `file:` entry: tampered copy rejected, exact matching copy accepted!
     let snap_dir = install_store(
         "snap-only@file+packages+snap-only",
@@ -2385,6 +2446,101 @@ fn source_install_verification_catches_missing_or_mismatched_npm_and_pnpm_packag
             &edge_repo,
             &edge_wt.worktree_path,
             Some(&edge_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::Matched(_)
+    ));
+
+    // Two byte-identical required `file:` sources at distinct paths MUST require 2 distinct
+    // installed copies (a single installed copy cannot satisfy both!).
+    let ident_repo = base.join("pnpm-byte-identical-file-sources");
+    init_repo(&ident_repo);
+    std::fs::write(ident_repo.join(".gitignore"), "node_modules/\n").unwrap();
+    for dir in ["packages/id-a", "packages/id-b"] {
+        std::fs::create_dir_all(ident_repo.join(dir)).unwrap();
+        std::fs::write(
+            ident_repo.join(dir).join("package.json"),
+            r#"{"name":"id-lib","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ident_repo.join(dir).join("index.js"),
+            "module.exports = 'identical-content';\n",
+        )
+        .unwrap();
+    }
+    std::fs::write(ident_repo.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    std::fs::write(
+        ident_repo.join("pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\nimporters:\n  '.': {}\npackages:\n  id-lib@file:packages/id-a:\n    resolution: {directory: packages/id-a, type: directory}\n  id-lib@file:packages/id-b:\n    resolution: {directory: packages/id-b, type: directory}\n",
+    )
+    .unwrap();
+    commit_all(&ident_repo, "init");
+
+    let ident_wt = ws
+        .create(&CreateRequest {
+            repo_path: ident_repo.clone(),
+            workflow_id: "wf-pnpm-ident".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    std::fs::create_dir_all(ident_repo.join("node_modules/.pnpm")).unwrap();
+    std::fs::write(
+        ident_repo.join("node_modules/.modules.yaml"),
+        "layoutVersion: 5\nstoreDir: /store\npendingBuilds: []\n",
+    )
+    .unwrap();
+
+    let copy_a =
+        ident_repo.join("node_modules/.pnpm/id-lib@file+packages+id-a/node_modules/id-lib");
+    std::fs::create_dir_all(&copy_a).unwrap();
+    std::fs::write(
+        copy_a.join("package.json"),
+        r#"{"name":"id-lib","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        copy_a.join("index.js"),
+        "module.exports = 'identical-content';\n",
+    )
+    .unwrap();
+    // Only 1 installed copy for 2 distinct required byte-identical sources -> InstallLockfileMismatch!
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &ident_repo,
+            &ident_wt.worktree_path,
+            Some(&ident_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
+
+    // Adding the 2nd distinct installed copy -> Matched!
+    let copy_b =
+        ident_repo.join("node_modules/.pnpm/id-lib@file+packages+id-b/node_modules/id-lib");
+    std::fs::create_dir_all(&copy_b).unwrap();
+    std::fs::write(
+        copy_b.join("package.json"),
+        r#"{"name":"id-lib","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        copy_b.join("index.js"),
+        "module.exports = 'identical-content';\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &ident_repo,
+            &ident_wt.worktree_path,
+            Some(&ident_wt.resolved_base_oid),
             probe.as_ref(),
         ),
         MatchEvaluation::Matched(_)

@@ -1615,10 +1615,19 @@ fn resolve_pnpm_local_target(
 }
 
 /// Computes a deterministic map of `rel_path -> sha256` for every regular file in a local package
-/// directory (excluding real `node_modules` directories at every depth and root `.git`). Fails
-/// closed (`None`) on any symlink, special file, unreadable entry, oversized file, or entry-count
-/// overflow.
-fn hash_local_pkg_tree(root: &Path) -> Option<BTreeMap<String, [u8; 32]>> {
+/// directory.
+/// - When `skip_nested_node_modules` is `true` (source directory): skips real `node_modules`
+///   directories at every depth (matching pnpm's directory fetcher) and root `.git`.
+/// - When `skip_nested_node_modules` is `false` (installed directory): skips only root-level
+///   `node_modules` (already scanned by `scan_pnpm_installed_packages`) and root `.git`, and
+///   fails closed (`None`) if any nested `node_modules` directory exists inside the installed copy.
+///
+/// Always fails closed (`None`) on any symlink, special file, unreadable entry, oversized file,
+/// or entry-count overflow.
+fn hash_local_pkg_tree(
+    root: &Path,
+    skip_nested_node_modules: bool,
+) -> Option<BTreeMap<String, [u8; 32]>> {
     let canon_root = tamma_core::paths::canonicalize(root).ok()?;
     if !canon_root.is_dir() {
         return None;
@@ -1639,9 +1648,18 @@ fn hash_local_pkg_tree(root: &Path) -> Option<BTreeMap<String, [u8; 32]>> {
             if meta.file_type().is_symlink() {
                 return None;
             }
-            // pnpm's directory fetcher skips `node_modules` directories at every depth (and root `.git`).
-            if meta.is_dir() && (name == "node_modules" || (prefix.is_empty() && name == ".git")) {
-                continue;
+            if meta.is_dir() {
+                if prefix.is_empty() && (name == "node_modules" || name == ".git") {
+                    continue;
+                }
+                if name == "node_modules" {
+                    if skip_nested_node_modules {
+                        continue;
+                    }
+                    // pnpm's directory fetcher never copies nested `node_modules` into an
+                    // installed package; finding one inside an installed copy fails closed.
+                    return None;
+                }
             }
             let rel = if prefix.is_empty() {
                 name
@@ -1680,12 +1698,13 @@ fn hash_local_pkg_tree(root: &Path) -> Option<BTreeMap<String, [u8; 32]>> {
 }
 
 /// Verifies that an installed pnpm `file:` package directory matches the exact file set and
-/// SHA-256 contents of its declared local source directory (ignoring nested `node_modules` and
-/// `.git`), rejecting copies from a different directory even if `package.json` shares `(name, version)`.
+/// SHA-256 contents of its declared local source directory (ignoring `node_modules` at every
+/// depth on the source side, while failing closed on nested `node_modules` inside the installed
+/// copy), rejecting copies from a different directory even if `package.json` shares `(name, version)`.
 fn installed_dir_matches_local_source(installed_dir: &Path, source_dir: &Path) -> bool {
     let (Some(inst), Some(src)) = (
-        hash_local_pkg_tree(installed_dir),
-        hash_local_pkg_tree(source_dir),
+        hash_local_pkg_tree(installed_dir, false),
+        hash_local_pkg_tree(source_dir, true),
     ) else {
         return false;
     };
@@ -2202,23 +2221,39 @@ fn verify_pnpm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str)
             }
         }
     }
-    for (name, ver) in &expected_registry_pkgs {
-        if !installed.contains_key(&(name.clone(), ver.clone())) {
-            return false;
-        }
-    }
-    // Every required `file:` entry MUST individually have a matching installed copy (or direct
-    // local link) matching its exact canonical source directory — so two required `file:` entries
-    // sharing `(name, version)` cannot be satisfied by a single source's copy.
+    // 1-to-1 distinct matching: each installed package directory (or direct local link) can
+    // satisfy at most ONE required `file:` source, and any directory claimed by a required `file:`
+    // source cannot double-count to satisfy a required registry package of the same `(name, version)`.
+    let mut consumed_installed_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut consumed_local_links: HashSet<(String, PathBuf)> = HashSet::new();
     for (name, ver, target_dir) in &required_file_sources {
-        let satisfied_by_link = matched_locals.contains(&(name.clone(), target_dir.clone()));
-        let satisfied_by_copy = installed
+        let link_key = (name.clone(), target_dir.clone());
+        if matched_locals.contains(&link_key) && consumed_local_links.insert(link_key) {
+            continue;
+        }
+        let matched_copy = installed
             .get(&(name.clone(), ver.clone()))
-            .is_some_and(|dirs| {
-                dirs.iter()
-                    .any(|inst_dir| installed_dir_matches_local_source(inst_dir, target_dir))
-            });
-        if !satisfied_by_link && !satisfied_by_copy {
+            .and_then(|dirs| {
+                dirs.iter().find(|inst_dir| {
+                    !consumed_installed_dirs.contains(*inst_dir)
+                        && installed_dir_matches_local_source(inst_dir, target_dir)
+                })
+            })
+            .cloned();
+        let Some(claimed_dir) = matched_copy else {
+            return false;
+        };
+        consumed_installed_dirs.insert(claimed_dir);
+    }
+    for (name, ver) in &expected_registry_pkgs {
+        let has_unclaimed_registry_dir =
+            installed
+                .get(&(name.clone(), ver.clone()))
+                .is_some_and(|dirs| {
+                    dirs.iter()
+                        .any(|inst_dir| !consumed_installed_dirs.contains(inst_dir))
+                });
+        if !has_unclaimed_registry_dir {
             return false;
         }
     }
