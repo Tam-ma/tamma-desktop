@@ -1547,12 +1547,14 @@ fn parse_pnpm_package_key(raw: &str) -> Option<(String, String)> {
     }
 }
 
-/// Reads a `package.json`'s `version` field from `path`, verifying that its canonical location
-/// stays strictly inside `allowed_root` (safe for pnpm's internal relative symlinks inside
-/// `node_modules/.pnpm`).
-fn read_installed_pkg_version_inside(allowed_root: &Path, pkg_json: &Path) -> Option<String> {
+/// Reads a `package.json`'s `(name, version)` from `pkg_json`, verifying that its canonical
+/// location stays strictly inside at least one directory in `allowed_roots`.
+fn read_installed_pkg_name_version_inside(
+    allowed_roots: &[&Path],
+    pkg_json: &Path,
+) -> Option<(Option<String>, String)> {
     let real = tamma_core::paths::canonicalize(pkg_json).ok()?;
-    if !real.starts_with(allowed_root) || !real.is_file() {
+    if !allowed_roots.iter().any(|root| real.starts_with(root)) || !real.is_file() {
         return None;
     }
     let file = std::fs::File::open(&real).ok()?;
@@ -1566,7 +1568,19 @@ fn read_installed_pkg_version_inside(allowed_root: &Path, pkg_json: &Path) -> Op
         return None;
     }
     let val: serde_json::Value = serde_json::from_slice(&buf).ok()?;
-    val.get("version")?.as_str().map(str::to_owned)
+    let ver = val.get("version")?.as_str()?.to_owned();
+    let name = val
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    Some((name, ver))
+}
+
+/// Reads a `package.json`'s `version` field from `path`, verifying that its canonical location
+/// stays strictly inside `allowed_root` (safe for pnpm's internal relative symlinks inside
+/// `node_modules/.pnpm`).
+fn read_installed_pkg_version_inside(allowed_root: &Path, pkg_json: &Path) -> Option<String> {
+    read_installed_pkg_name_version_inside(&[allowed_root], pkg_json).map(|(_, ver)| ver)
 }
 
 /// Resolves a pnpm `link:` or `file:` relative target declared by `importer_rel` into a canonical
@@ -1609,7 +1623,11 @@ fn scan_pnpm_installed_packages(
 ) -> Option<HashSet<(String, String)>> {
     let mut installed = HashSet::new();
     let mut visited = 0usize;
-    let mut nm_stack: Vec<PathBuf> = vec![canonical_nm.to_path_buf()];
+    // Each entry is `(nm_dir_to_scan, scope_root)` where `scope_root` bounds canonical paths
+    // discovered under that `node_modules` directory (`canonical_nm` normally, or the resolved
+    // linked local package dir when descending into a workspace/local package's nested `node_modules`).
+    let mut nm_stack: Vec<(PathBuf, PathBuf)> =
+        vec![(canonical_nm.to_path_buf(), canonical_nm.to_path_buf())];
     let mut visited_nm_dirs: HashSet<PathBuf> = HashSet::new();
     let mut visited_pkg_dirs: HashSet<PathBuf> = HashSet::new();
 
@@ -1647,14 +1665,14 @@ fn scan_pnpm_installed_packages(
                 }
                 if se_name == "node_modules" {
                     // Hoisted virtual store directory `node_modules/.pnpm/node_modules/`.
-                    nm_stack.push(se_path);
+                    nm_stack.push((se_path, canonical_nm.to_path_buf()));
                 } else {
                     let inner_nm = se_path.join("node_modules");
                     let inner_meta = std::fs::symlink_metadata(&inner_nm).ok()?;
                     if inner_meta.file_type().is_symlink() || !inner_meta.is_dir() {
                         return None;
                     }
-                    nm_stack.push(inner_nm);
+                    nm_stack.push((inner_nm, canonical_nm.to_path_buf()));
                 }
             }
         }
@@ -1663,10 +1681,13 @@ fn scan_pnpm_installed_packages(
     }
 
     // Recursively inspect every `node_modules` directory (including nested `<pkg>/node_modules/`
-    // under both real and symlinked internal packages), using canonical visited sets to prevent cycles.
-    while let Some(nm_dir) = nm_stack.pop() {
+    // under both real, symlinked internal, and linked local packages), using canonical visited sets
+    // to prevent cycles.
+    while let Some((nm_dir, scope_root)) = nm_stack.pop() {
         let canon_nm_dir = tamma_core::paths::canonicalize(&nm_dir).ok()?;
-        if !canon_nm_dir.starts_with(canonical_nm) || !canon_nm_dir.is_dir() {
+        if (!canon_nm_dir.starts_with(canonical_nm) && !canon_nm_dir.starts_with(&scope_root))
+            || !canon_nm_dir.is_dir()
+        {
             return None;
         }
         if !visited_nm_dirs.insert(canon_nm_dir.clone()) {
@@ -1717,28 +1738,53 @@ fn scan_pnpm_installed_packages(
                 if !pkg_meta.is_dir() && !pkg_meta.file_type().is_symlink() {
                     return None;
                 }
+                let resolved_pkg = tamma_core::paths::canonicalize(&pkg_path).ok()?;
+                if !resolved_pkg.is_dir() {
+                    return None;
+                }
                 // Validate declared workspace/local (`link:` / `file:`) dependencies against their
-                // exact canonical target path inside `project_root` — never skip by name alone!
+                // exact canonical target path inside `project_root`, AND still queue their nested
+                // `node_modules` directory so extras cannot hide inside a linked package!
                 if let Some(allowed_targets) = allowed_locals.get(&pkg_name) {
-                    let resolved = tamma_core::paths::canonicalize(&pkg_path).ok()?;
-                    if allowed_targets.contains(&resolved) {
+                    if allowed_targets.contains(&resolved_pkg) {
+                        if visited_pkg_dirs.insert(resolved_pkg.clone()) {
+                            let nested = resolved_pkg.join("node_modules");
+                            match std::fs::symlink_metadata(&nested) {
+                                Ok(nm_meta) => {
+                                    if nm_meta.file_type().is_symlink() || !nm_meta.is_dir() {
+                                        return None;
+                                    }
+                                    nm_stack.push((nested, resolved_pkg));
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(_) => return None,
+                            }
+                        }
                         continue;
                     }
-                    // A symlink/target outside `canonical_nm` that doesn't match the declared
-                    // workspace/local target fails closed.
-                    if pkg_meta.file_type().is_symlink() || !resolved.starts_with(canonical_nm) {
+                    // A symlink/target outside `canonical_nm` (and outside the current local scope)
+                    // that doesn't match the declared workspace/local target fails closed.
+                    if pkg_meta.file_type().is_symlink()
+                        && !resolved_pkg.starts_with(canonical_nm)
+                        && !resolved_pkg.starts_with(&scope_root)
+                    {
+                        return None;
+                    }
+                    if !resolved_pkg.starts_with(canonical_nm)
+                        && !resolved_pkg.starts_with(&scope_root)
+                    {
                         return None;
                     }
                 }
-                let ver = read_installed_pkg_version_inside(
-                    canonical_nm,
+                let (_, ver) = read_installed_pkg_name_version_inside(
+                    &[canonical_nm, scope_root.as_path()],
                     &pkg_path.join("package.json"),
                 )?;
                 installed.insert((pkg_name, ver));
                 // Resolve both real directories and internal symlinks (guarded by `visited_pkg_dirs`
                 // to prevent cycles) and descend recursively into any nested `<pkg>/node_modules`.
-                let resolved_pkg = tamma_core::paths::canonicalize(&pkg_path).ok()?;
-                if !resolved_pkg.starts_with(canonical_nm) || !resolved_pkg.is_dir() {
+                if !resolved_pkg.starts_with(canonical_nm) && !resolved_pkg.starts_with(&scope_root)
+                {
                     return None;
                 }
                 if visited_pkg_dirs.insert(resolved_pkg.clone()) {
@@ -1748,7 +1794,12 @@ fn scan_pnpm_installed_packages(
                             if nm_meta.file_type().is_symlink() || !nm_meta.is_dir() {
                                 return None;
                             }
-                            nm_stack.push(nested);
+                            let next_scope = if resolved_pkg.starts_with(canonical_nm) {
+                                canonical_nm.to_path_buf()
+                            } else {
+                                scope_root.clone()
+                            };
+                            nm_stack.push((nested, next_scope));
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                         Err(_) => return None,
@@ -1839,10 +1890,18 @@ fn verify_pnpm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str)
         }
     }
 
+    struct PnpmDirectLocal {
+        name: String,
+        target_dir: PathBuf,
+        is_file: bool,
+        is_optional: bool,
+    }
+
     // Collect direct dependencies from `importers['.']` (or top-level `dependencies`/`devDependencies`),
     // plus resolved canonical target paths for any `link:` / `file:` workspace/local deps.
     let mut direct_deps: Vec<(String, String)> = Vec::new();
-    let mut required_direct_locals: Vec<(String, PathBuf)> = Vec::new();
+    let mut root_direct_locals: Vec<PnpmDirectLocal> = Vec::new();
+    let mut unresolvable_optional_locals: HashSet<String> = HashSet::new();
     let mut allowed_locals: BTreeMap<String, HashSet<PathBuf>> = BTreeMap::new();
     let mut unresolvable_required_local = false;
     let mut collect_importer_deps =
@@ -1850,7 +1909,7 @@ fn verify_pnpm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str)
          importer: &serde_yaml_ng::Value,
          record_direct: bool,
          direct: &mut Vec<(String, String)>,
-         req_locals: &mut Vec<(String, PathBuf)>,
+         direct_locals: &mut Vec<PnpmDirectLocal>,
          allowed: &mut HashSet<(String, String)>,
          locals: &mut BTreeMap<String, HashSet<PathBuf>>| {
             for (section, is_optional) in [
@@ -1872,6 +1931,7 @@ fn verify_pnpm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str)
                             || ver.starts_with("workspace:")
                             || ver.starts_with("file:")
                         {
+                            let is_file = ver.starts_with("file:");
                             if let Some(target_dir) =
                                 resolve_pnpm_local_target(&canonical_project, importer_rel, ver)
                             {
@@ -1879,11 +1939,35 @@ fn verify_pnpm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str)
                                     .entry(name.to_owned())
                                     .or_default()
                                     .insert(target_dir.clone());
-                                if record_direct && !is_optional {
-                                    req_locals.push((name.to_owned(), target_dir));
+                                // For pnpm `file:` installs (hard-linked/copied into `.pnpm/`),
+                                // also allow the matching `(name, version)` declared in the local
+                                // target's `package.json`.
+                                if is_file {
+                                    if let Some((Some(pkg_n), pkg_v)) =
+                                        read_installed_pkg_name_version_inside(
+                                            &[canonical_project.as_path()],
+                                            &target_dir.join("package.json"),
+                                        )
+                                    {
+                                        if pkg_n == name {
+                                            allowed.insert((name.to_owned(), pkg_v));
+                                        }
+                                    }
                                 }
-                            } else if record_direct && !is_optional {
-                                unresolvable_required_local = true;
+                                if record_direct {
+                                    direct_locals.push(PnpmDirectLocal {
+                                        name: name.to_owned(),
+                                        target_dir,
+                                        is_file,
+                                        is_optional,
+                                    });
+                                }
+                            } else if record_direct {
+                                if is_optional {
+                                    unresolvable_optional_locals.insert(name.to_owned());
+                                } else {
+                                    unresolvable_required_local = true;
+                                }
                             }
                             continue;
                         }
@@ -1912,7 +1996,7 @@ fn verify_pnpm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str)
                 imp_val,
                 is_root,
                 &mut direct_deps,
-                &mut required_direct_locals,
+                &mut root_direct_locals,
                 &mut allowed_pkgs,
                 &mut allowed_locals,
             );
@@ -1923,7 +2007,7 @@ fn verify_pnpm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str)
             &lock,
             true,
             &mut direct_deps,
-            &mut required_direct_locals,
+            &mut root_direct_locals,
             &mut allowed_pkgs,
             &mut allowed_locals,
         );
@@ -1954,15 +2038,51 @@ fn verify_pnpm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str)
             return false;
         }
     }
-    // Every required root `link:` / `file:` dependency MUST actually be present in `node_modules/`
-    // and resolve to its exact declared canonical target inside `project_root`.
-    for (name, expected_target) in &required_direct_locals {
-        let direct_path = canonical_nm.join(name);
-        let Ok(resolved) = tamma_core::paths::canonicalize(&direct_path) else {
+    // Any unresolvable root optional local dep must not be present on disk.
+    for name in &unresolvable_optional_locals {
+        if std::fs::symlink_metadata(canonical_nm.join(name)).is_ok() {
             return false;
-        };
-        if &resolved != expected_target {
-            return false;
+        }
+    }
+    // Every root direct `link:` / `file:` dependency (required, or optional when present on disk)
+    // MUST match the root importer's OWN declared target (exact canonical target for `link:`, or
+    // either exact canonical target or matching installed `package.json` name+version inside
+    // `canonical_nm` for pnpm `file:` installs).
+    for local in &root_direct_locals {
+        let direct_path = canonical_nm.join(&local.name);
+        match std::fs::symlink_metadata(&direct_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !local.is_optional {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+            Ok(_) => {
+                let Ok(resolved) = tamma_core::paths::canonicalize(&direct_path) else {
+                    return false;
+                };
+                if resolved == local.target_dir {
+                    continue;
+                }
+                if local.is_file && resolved.starts_with(&canonical_nm) {
+                    let Some((Some(exp_name), exp_ver)) = read_installed_pkg_name_version_inside(
+                        &[canonical_project.as_path()],
+                        &local.target_dir.join("package.json"),
+                    ) else {
+                        return false;
+                    };
+                    let Some((Some(act_name), act_ver)) = read_installed_pkg_name_version_inside(
+                        &[canonical_nm.as_path()],
+                        &direct_path.join("package.json"),
+                    ) else {
+                        return false;
+                    };
+                    if exp_name == local.name && act_name == local.name && act_ver == exp_ver {
+                        continue;
+                    }
+                }
+                return false;
+            }
         }
     }
 

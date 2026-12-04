@@ -413,7 +413,7 @@ const DEPS_PENDING_DATA_ALLOWLIST: &[&str] = &[
     "project_config_escalation",
 ];
 
-fn allowlisted_error_data(code: Option<&str>, data: Option<&Value>) -> Option<Value> {
+pub(crate) fn allowlisted_error_data(code: Option<&str>, data: Option<&Value>) -> Option<Value> {
     if code != Some("IMPLEMENT.DEPS.PENDING") {
         return None;
     }

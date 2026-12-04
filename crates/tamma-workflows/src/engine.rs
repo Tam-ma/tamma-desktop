@@ -679,8 +679,11 @@ fn coding_view(c: &Connection, wf: &WorkflowRow, live: &CodingLive) -> Result<Op
             if let Some(code) = &facts.last_error_code {
                 obj.insert("last_error_code".into(), json!(code));
             }
-            if let Some(data) = &facts.last_error_data {
-                obj.insert("last_error_data".into(), data.clone());
+            if let Some(data) = crate::devruns::driver::allowlisted_error_data(
+                facts.last_error_code.as_deref(),
+                facts.last_error_data.as_ref(),
+            ) {
+                obj.insert("last_error_data".into(), data);
             }
         }
     }

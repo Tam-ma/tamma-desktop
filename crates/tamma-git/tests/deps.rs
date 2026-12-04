@@ -1982,6 +1982,157 @@ fn source_install_verification_catches_missing_or_mismatched_npm_and_pnpm_packag
             ..
         }
     ));
+
+    // pnpm `file:` install hard-linked/copied into `.pnpm/` + optional root local dep targeting
+    // verification (must match ROOT importer's target, not another importer's target) + nested
+    // `node_modules` inside a linked local package.
+    let pnpm_file_repo = base.join("pnpm-file-and-optional-local");
+    init_repo(&pnpm_file_repo);
+    std::fs::write(pnpm_file_repo.join(".gitignore"), "node_modules/\n").unwrap();
+    std::fs::create_dir_all(pnpm_file_repo.join("packages/file-lib")).unwrap();
+    std::fs::create_dir_all(pnpm_file_repo.join("packages/opt-root")).unwrap();
+    std::fs::create_dir_all(pnpm_file_repo.join("packages/opt-other")).unwrap();
+    std::fs::create_dir_all(pnpm_file_repo.join("packages/sub")).unwrap();
+    std::fs::write(
+        pnpm_file_repo.join("packages/file-lib/package.json"),
+        r#"{"name":"file-lib","version":"0.2.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        pnpm_file_repo.join("packages/opt-root/package.json"),
+        r#"{"name":"opt-lib","version":"0.1.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        pnpm_file_repo.join("packages/opt-other/package.json"),
+        r#"{"name":"opt-lib","version":"0.1.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(pnpm_file_repo.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    std::fs::write(
+        pnpm_file_repo.join("pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\nimporters:\n  '.':\n    dependencies:\n      file-lib:\n        specifier: file:packages/file-lib\n        version: file:packages/file-lib\n    optionalDependencies:\n      opt-lib:\n        specifier: link:packages/opt-root\n        version: link:packages/opt-root\n  'packages/sub':\n    dependencies:\n      opt-lib:\n        specifier: link:../opt-other\n        version: link:../opt-other\n",
+    )
+    .unwrap();
+    commit_all(&pnpm_file_repo, "init");
+
+    let pnpm_file_wt = ws
+        .create(&CreateRequest {
+            repo_path: pnpm_file_repo.clone(),
+            workflow_id: "wf-pnpm-file".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    let file_store =
+        pnpm_file_repo.join("node_modules/.pnpm/file+packages+file-lib/node_modules/file-lib");
+    std::fs::create_dir_all(&file_store).unwrap();
+    std::fs::write(
+        pnpm_file_repo.join("node_modules/.modules.yaml"),
+        "layoutVersion: 5\nstoreDir: /store\npendingBuilds: []\n",
+    )
+    .unwrap();
+    std::fs::write(
+        file_store.join("package.json"),
+        r#"{"name":"file-lib","version":"0.2.0"}"#,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        ".pnpm/file+packages+file-lib/node_modules/file-lib",
+        pnpm_file_repo.join("node_modules/file-lib"),
+    )
+    .unwrap();
+    // Valid copied `file:` install + legitimately absent optional `opt-lib` -> Matched!
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &pnpm_file_repo,
+            &pnpm_file_wt.worktree_path,
+            Some(&pnpm_file_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::Matched(_)
+    ));
+
+    // Tampered version inside `.pnpm/` for `file:` install -> InstallLockfileMismatch!
+    std::fs::write(
+        file_store.join("package.json"),
+        r#"{"name":"file-lib","version":"9.9.9"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &pnpm_file_repo,
+            &pnpm_file_wt.worktree_path,
+            Some(&pnpm_file_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
+    std::fs::write(
+        file_store.join("package.json"),
+        r#"{"name":"file-lib","version":"0.2.0"}"#,
+    )
+    .unwrap();
+
+    // Optional root local dep pointing to ANOTHER importer's target (`packages/opt-other`)
+    // MUST be rejected!
+    std::os::unix::fs::symlink(
+        "../packages/opt-other",
+        pnpm_file_repo.join("node_modules/opt-lib"),
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &pnpm_file_repo,
+            &pnpm_file_wt.worktree_path,
+            Some(&pnpm_file_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
+    std::fs::remove_file(pnpm_file_repo.join("node_modules/opt-lib")).unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &pnpm_file_repo,
+            &pnpm_file_wt.worktree_path,
+            Some(&pnpm_file_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::Matched(_)
+    ));
+
+    // Nested `node_modules/hidden-extra` inside a copied `file:` package -> rejected!
+    let nested_in_file = file_store.join("node_modules/hidden-extra");
+    std::fs::create_dir_all(&nested_in_file).unwrap();
+    std::fs::write(
+        nested_in_file.join("package.json"),
+        r#"{"name":"hidden-extra","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &pnpm_file_repo,
+            &pnpm_file_wt.worktree_path,
+            Some(&pnpm_file_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
 }
 
 #[cfg(unix)]
