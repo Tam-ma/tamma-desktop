@@ -8,10 +8,13 @@
   import TamStamp from "../components/primitives/TamStamp.svelte";
   import ActivityReplay from "./ActivityReplay.svelte";
   import {
+    activityActionLabel,
+    activityTitle,
     compareActivitySeq,
     mergeActivityItems,
     normalizeActivityPage,
     normalizeActivityUpdates,
+    requestFacetLabel,
     type ActivityFacets,
     type ActivityFilterKind,
     type ActivityItem,
@@ -207,7 +210,7 @@
           <select class="h-8 rounded-control border border-border bg-bg px-2 text-xs text-fg" bind:value={runFilter} aria-label={i18n.t("activity.filterRun")} data-testid="activity-run-filter">
             <option value="">{i18n.t("activity.allRuns")}</option>
             {#each facets.runs as run (run.id)}
-              <option value={run.id}>{run.label}</option>
+              <option value={run.id}>{requestFacetLabel(run.label)}</option>
             {/each}
           </select>
         </label>
@@ -264,7 +267,7 @@
                 {/if}
                 <div class="min-w-0 flex-1">
                   <button type="button" class="flex w-full items-start gap-2 text-start" onclick={() => (expanded[item.id] = !expanded[item.id])} aria-expanded={expanded[item.id] === true}>
-                    <span class="min-w-0 flex-1 text-[13px] font-medium leading-5">{item.title}</span>
+                    <span class="min-w-0 flex-1 text-[13px] font-medium leading-5">{activityTitle(item.title)}</span>
                     <Icon name={expanded[item.id] ? "chevronUp" : "chevronDown"} size={13} class="mt-0.5 text-faint" />
                   </button>
                   <div class="mt-1 flex flex-wrap items-center gap-x-2 text-2xs text-faint">
@@ -278,7 +281,7 @@
                     <div class="mt-3 border-t border-line pt-3" data-testid="activity-details">
                       {#if item.decision}
                         <dl class="grid gap-x-5 gap-y-3 text-xs sm:grid-cols-2">
-                          <div><dt class="text-faint">{i18n.t("activity.action")}</dt><dd class="mt-0.5 font-medium">{item.decision.action}</dd></div>
+                          <div><dt class="text-faint">{i18n.t("activity.action")}</dt><dd class="mt-0.5 font-medium">{activityActionLabel(item.decision.action)}</dd></div>
                           {#if item.decision.shape}<div class="sm:col-span-2"><dt class="text-faint">{i18n.t("activity.shape")}</dt><dd class="mt-0.5 font-mono" dir="ltr">{item.decision.shape}</dd></div>{/if}
                           {#if item.decision.scope}<div><dt class="text-faint">{i18n.t("activity.scope")}</dt><dd class="mt-0.5" dir="ltr">{item.decision.scope}</dd></div>{/if}
                           {#if item.decision.cost}<div><dt class="text-faint">{i18n.t("activity.cost")}</dt><dd class="mt-0.5" dir="ltr">{item.decision.cost}</dd></div>{/if}

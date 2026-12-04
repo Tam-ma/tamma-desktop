@@ -499,7 +499,7 @@ function appliedOutcomeClause(record: DecisionEvaluationRecord): string {
     case "P6":
       if (record.chosenAction === "retry_once") return "so it retried once";
       if (record.chosenAction === "ask") return "so it asked how you want to continue";
-      return "so it stopped the run";
+      return "so it paused the work";
     case "P7":
       return record.chosenAction === "notify"
         ? "so it sent a notification"

@@ -19,7 +19,6 @@
   import { linkButtonKey, safeCode } from "../../brain/account-state";
   import { accountUrl, denialMessageKey, isReconnectingReason, isTerminalRunStatus, runStatusKey, shortThumb } from "../../brain/tamma-ai";
   import { i18n } from "../../i18n/i18n.svelte";
-  import type { MessageKey } from "../../i18n/catalog.en";
   import { isCompletionAllDone } from "../../workflows/completion";
   import BrainWaitCard from "../canvas/BrainWaitCard.svelte";
   import RunCompletionCard from "../canvas/RunCompletionCard.svelte";
@@ -241,6 +240,9 @@
         run.status === "retired" ||
         run.status === "escalated" ||
         run.status === "running" ||
+        run.status === "waiting" ||
+        run.status === "waiting_for_limits" ||
+        run.status === "rejected" ||
         run.status === "awaiting_children" ||
         run.status === "awaiting_human"}
       {@const allDone = !runBlocked && isCompletionAllDone(completion)}
@@ -276,7 +278,7 @@
                   ? i18n.t("completion.readyToMerge")
                   : unchecked
                     ? i18n.t("tammaAi.run.status.unchecked")
-                    : i18n.t(runStatusKey(run.status) as MessageKey)}
+                    : i18n.t(runStatusKey(run.status))}
           </span>
         </div>
         {#if completion && (!runBlocked || completion.verdict === "not_finished")}
