@@ -678,6 +678,19 @@ where    = ["in", "tamma"]
 aliases  = ["agent-action:audit-secrets", "platform-task:repo.hygiene.check"]
 
 [[action]]
+id       = "repo.commit_push.request"
+level    = 10
+about    = "An agent asks Tamma to commit or push its checkout through the checked commit workflow. The commit and the push keep their own levels."
+examples = ["tamma_git_commit", "tamma_git_push"]
+match    = ["mcp__tamma__tamma_git_commit", "mcp__tamma__tamma_git_push"]
+traits   = { group = "platform-automation", scope = "tamma", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["execute"]
+where    = ["tamma"]
+aliases  = ["tool:git.commit_push"]
+note     = "Only starts the run. The workflow's approve step asks at `repo.commit` (40), `repo.push` (60) or `git.push.default` (97), after the staged-secret check; asking here too would ask twice."
+
+[[action]]
 id       = "agent.design"
 level    = 10
 about    = "Draft a design document: system design, API contract, data model, UI spec, user flow."
@@ -1612,6 +1625,20 @@ verb     = ["write"]
 where    = ["in"]
 
 [[action]]
+id       = "repo.commit"
+level    = 40
+about    = "Commit an agent's staged changes in its checkout, after the check that no secret file is staged."
+examples = ["an agent's tamma_git_commit call"]
+match    = []
+judged   = true                 # picked by the git-commit-push workflow
+traits   = { group = "source-control-write", scope = "project", undo = "easy", affects = "user", cost = "none", flags = ["mutating"] }
+app      = "git"
+verb     = ["write"]
+where    = ["in"]
+aliases  = ["effect:repo.commit"]
+note     = "Above `git.commit` (30): the checkout's branch can be the person's own. A staged secret blocks the commit at every level."
+
+[[action]]
 id       = "git.merge.local"
 level    = 40
 about    = "Merge another branch into the run's own branch, locally."
@@ -2321,6 +2348,20 @@ where    = ["remote"]
 aliases  = ["effect:git.push"]
 carved_from = ["tool:git_operations.write"]
 note     = "Decision 2."
+
+[[action]]
+id       = "repo.push"
+level    = 60
+about    = "Push an agent's branch to its remote (not the default branch), after the check that no pushed commit adds a secret file."
+examples = ["an agent's tamma_git_push call on a feature branch"]
+match    = []
+judged   = true                 # picked by the git-commit-push workflow
+traits   = { group = "source-control-write", scope = "remote_own", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
+app      = "git"
+verb     = ["write"]
+where    = ["remote"]
+aliases  = ["effect:repo.push"]
+note     = "Same level as `git.push`. Never forced; a push onto the remote's default branch is `git.push.default`."
 
 [[action]]
 id       = "git.release.draft"
@@ -3053,6 +3094,20 @@ verb     = ["write"]
 where    = ["in"]
 aliases  = ["effect:repo.untrack"]
 note     = "A tracked secret stays in history: the check asks the person to replace that secret."
+
+[[action]]
+id       = "repo.commit.hooks_changed"
+level    = 85
+about    = "Run the project's commit or push hooks for an agent's commit or push. Hooks run code from the project outside a sandbox."
+examples = ["an agent asks to commit in a repo with a .husky/pre-commit hook"]
+match    = []
+judged   = true                 # picked by the git-commit-push workflow
+traits   = { group = "source-control-write", scope = "project", undo = "hard", affects = "user", cost = "none", flags = ["mutating"] }
+app      = "git"
+verb     = ["write", "execute"]
+where    = ["in", "any"]
+aliases  = ["effect:repo.commit.hooks_changed"]
+note     = "Fixed at 85, so the default dial asks, while Tamma has no sandbox for hooks; whether the agent changed them only shapes the card. A no still commits (or pushes) with no hook run; the staged-secret check runs either way."
 
 [[action]]
 id       = "deploy.staging"
@@ -3996,7 +4051,8 @@ traits   = { group = "source-control-write", scope = "team", undo = "hard", affe
 app      = "git"
 verb     = ["write"]
 where    = ["remote"]
-note     = "New. A merge to default (95) without the review step."
+aliases  = ["effect:repo.push.default"]
+note     = "New. A merge to default (95) without the review step. The git-commit-push workflow asks with `effect:repo.push.default`."
 
 [[action]]
 id       = "access.change"

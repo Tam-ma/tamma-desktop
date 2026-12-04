@@ -753,6 +753,14 @@ impl Threads {
             }
             Ok(response)
         })?;
+        // An agent working in the person's own checkout: its hook setup as it is now.
+        if let (Some("shared"), Some(created), Some(repo)) = (
+            out["workspace_mode"].as_str(),
+            out["thread_id"].as_str(),
+            repo.as_deref(),
+        ) {
+            self.record_hook_baseline(created, std::path::Path::new(repo), None);
+        }
         // The checkout is a side effect after the row committed (a restart retries it).
         match (out["workspace_mode"].as_str(), out["thread_id"].as_str()) {
             (Some("worktree"), Some(created)) => self.checkout(created),
@@ -792,7 +800,15 @@ impl Threads {
                 ],
             )?;
             Ok(())
-        })
+        })?;
+        if let Some(path) = &path {
+            self.record_hook_baseline(
+                thread_id,
+                std::path::Path::new(path),
+                Some(std::path::Path::new(repo)),
+            );
+        }
+        Ok(())
     }
 
     /// One thread's view, or `None` when there is no such thread.

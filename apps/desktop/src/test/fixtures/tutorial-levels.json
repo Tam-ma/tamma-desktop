@@ -85,6 +85,12 @@
       "locked": false
     },
     {
+      "about": "An agent asks Tamma to commit or push its checkout through the checked commit workflow. The commit and the push keep their own levels.",
+      "id": "repo.commit_push.request",
+      "level": 10,
+      "locked": false
+    },
+    {
       "about": "Draft a design document: system design, API contract, data model, UI spec, user flow.",
       "id": "agent.design",
       "level": 10,
@@ -469,6 +475,12 @@
       "locked": false
     },
     {
+      "about": "Commit an agent's staged changes in its checkout, after the check that no secret file is staged.",
+      "id": "repo.commit",
+      "level": 40,
+      "locked": false
+    },
+    {
       "about": "Merge another branch into the run's own branch, locally.",
       "id": "git.merge.local",
       "level": 40,
@@ -799,6 +811,12 @@
       "locked": false
     },
     {
+      "about": "Push an agent's branch to its remote (not the default branch), after the check that no pushed commit adds a secret file.",
+      "id": "repo.push",
+      "level": 60,
+      "locked": false
+    },
+    {
       "about": "Create a draft release. Not public until published.",
       "id": "git.release.draft",
       "level": 60,
@@ -1119,6 +1137,12 @@
     {
       "about": "Stop git tracking files a repository check found (git rm --cached). The files stay on disk and nothing is committed.",
       "id": "repo.untrack",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "Run the project's commit or push hooks for an agent's commit or push. Hooks run code from the project outside a sandbox.",
+      "id": "repo.commit.hooks_changed",
       "level": 85,
       "locked": false
     },

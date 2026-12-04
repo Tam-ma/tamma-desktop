@@ -18605,6 +18605,29 @@ mod tests {
                 expect_elevated: false,
                 expect_fallback: true,
             },
+            // Tamma's commit tools only start the checked workflow; its approve step asks.
+            Case {
+                name: "tamma_git_commit -> repo.commit_push.request (10)",
+                call: ToolCall::Mcp {
+                    tool_name: "mcp__tamma__tamma_git_commit".into(),
+                },
+                ctx: test_ctx(),
+                expected_id: "repo.commit_push.request",
+                expected_level: 10,
+                expect_elevated: false,
+                expect_fallback: false,
+            },
+            Case {
+                name: "tamma_git_push -> repo.commit_push.request (10)",
+                call: ToolCall::Mcp {
+                    tool_name: "mcp__tamma__tamma_git_push".into(),
+                },
+                ctx: test_ctx(),
+                expected_id: "repo.commit_push.request",
+                expected_level: 10,
+                expect_elevated: false,
+                expect_fallback: false,
+            },
         ];
 
         for case in cases {

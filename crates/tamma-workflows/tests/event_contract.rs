@@ -488,6 +488,18 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
         )
         .unwrap();
     assert_eq!(checked["outcome"], "fixed", "{checked}");
+
+    // An agent's commit: the staged file's name and the message never reach an event.
+    std::fs::write(repo.join("CANARY_HYG_7Q.txt"), "x").unwrap();
+    common::git(repo, &["add", "CANARY_HYG_7Q.txt"]);
+    let committed = wf
+        .git_commit_push_start(
+            json!({"project_id": "proj", "repo_path": repo_s, "trigger": "agent-commit",
+                   "message": "CANARY_HYG_7Q message", "wait": true}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(committed["outcome"], "committed", "{committed}");
     drop(wf);
     // The wake was recorded with no host to run it; mark it as cut off mid-turn.
     rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite"))
@@ -653,6 +665,16 @@ fn every_emitted_event_appends_to_a_real_store() {
             r["trackedSecret"].as_u64()
         ),
         (Some(1), Some(1), Some(0), Some(0))
+    );
+    let c = first("REPO.COMMIT_PUSH.RECORDED");
+    assert!(c["projectId"].is_string() && c["workflowId"].is_string());
+    assert_eq!(
+        (
+            c["outcome"].as_str(),
+            c["secret"].as_u64(),
+            c["files"].as_u64()
+        ),
+        (Some("committed"), Some(0), Some(1))
     );
     // A turn's input set: ids, kinds and counts only.
     let recorded: Vec<Value> = events

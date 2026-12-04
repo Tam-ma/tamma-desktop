@@ -17,6 +17,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +31,8 @@ const SCRUBBED_ENV: &[&str] = &[
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_COMMON_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_REPLACE_REF_BASE",
     "GIT_NAMESPACE",
     "GIT_PREFIX",
     "GIT_CEILING_DIRECTORIES",
@@ -39,6 +42,11 @@ const SCRUBBED_ENV: &[&str] = &[
     "GIT_PAGER",
     "GIT_SEQUENCE_EDITOR",
     "GIT_SSH_COMMAND",
+    // Programs git would start for a connection (ssh, or a proxy for `git://`).
+    "GIT_SSH",
+    "GIT_PROXY_COMMAND",
+    // Overrides every `protocol.*.allow` setting, `-c` ones included.
+    "GIT_ALLOW_PROTOCOL",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT",
     "GIT_GLOB_PATHSPECS",
@@ -67,6 +75,9 @@ pub const CHECKPOINT_IDENT_EMAIL: &str = "checkpoint@tamma.invalid";
 pub struct Git {
     binary: PathBuf,
     version: String,
+    /// Options every command from this value starts with (after Tamma's own), for a guarded
+    /// repository ([`crate::repo_guard`]).
+    defaults: Vec<OsString>,
 }
 
 /// Captured process output.
@@ -96,12 +107,73 @@ pub struct GitCmd<'a> {
     args: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
     stdin: Option<Vec<u8>>,
+    timeout: Option<Duration>,
+    hook_env: Option<HookEnv>,
+    stderr_limit: usize,
 }
 
+/// The environment of a command that runs the project's hooks: only [`HOOK_ENV`] (and
+/// `SSH_AUTH_SOCK` for a push, which needs the person's SSH agent).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookEnv {
+    Commit,
+    Push,
+}
+
+/// Inherited variables a hook may see. Everything else (Tamma's tokens, the agent's own
+/// variables, anything secret-looking) is dropped.
+const HOOK_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "TERM",
+    "SHELL",
+    "TMPDIR",
+    // Where the person's own git settings are (identity, signing).
+    "XDG_CONFIG_HOME",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+];
+#[cfg(windows)]
+const HOOK_PLATFORM_ENV: &[&str] = &[
+    "SystemRoot",
+    "ComSpec",
+    "PATHEXT",
+    "USERPROFILE",
+    "TEMP",
+    "TMP",
+    "APPDATA",
+    "LOCALAPPDATA",
+];
+#[cfg(not(windows))]
+const HOOK_PLATFORM_ENV: &[&str] = &[];
+
 impl Git {
-    /// Detects `git` on `PATH`.
+    /// The system `git`, resolved once to an absolute path from the `PATH` entries a tool may
+    /// come from ([`tamma_core::tool_path::usable_entry`]): never a relative entry, a project's
+    /// `node_modules`, a folder others can write to, or Tamma's own worktrees. The path is kept
+    /// while that program is still there.
     pub fn system() -> Result<Git> {
-        Self::with_binary(PathBuf::from("git"))
+        use std::sync::Mutex;
+        static RESOLVED: Mutex<Option<PathBuf>> = Mutex::new(None);
+        let cached = RESOLVED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|p| p.is_file());
+        let binary = match cached {
+            Some(p) => p,
+            None => {
+                let found = find_git()
+                    .ok_or_else(|| GitError::GitUnavailable("git was not found on PATH".into()))?;
+                *RESOLVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(found.clone());
+                found
+            }
+        };
+        Self::with_binary(binary)
     }
 
     /// Uses an explicit binary (verified with `git --version`).
@@ -121,11 +193,33 @@ impl Git {
             ));
         }
         let version = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        Ok(Git { binary, version })
+        Ok(Git {
+            binary,
+            version,
+            defaults: Vec::new(),
+        })
     }
 
     pub fn version(&self) -> &str {
         &self.version
+    }
+
+    /// The program every command runs.
+    pub fn binary(&self) -> &Path {
+        &self.binary
+    }
+
+    /// The same git, with `options` (`-c key=value` pairs) before every command's own
+    /// arguments.
+    pub fn with_defaults<I, S>(&self, options: I) -> Git
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut git = self.clone();
+        git.defaults
+            .extend(options.into_iter().map(|o| o.as_ref().to_owned()));
+        git
     }
 
     /// Starts a command running in `cwd`.
@@ -136,6 +230,9 @@ impl Git {
             args: Vec::new(),
             env: Vec::new(),
             stdin: None,
+            timeout: None,
+            hook_env: None,
+            stderr_limit: MAX_STDERR,
         }
     }
 
@@ -288,7 +385,66 @@ impl Git {
     }
 }
 
+/// The first `git` program in a usable `PATH` entry, as an absolute path.
+fn find_git() -> Option<PathBuf> {
+    let path = tamma_core::tool_path::current_path()
+        .or_else(|| std::env::var("PATH").ok())
+        .unwrap_or_default();
+    let excluded = tamma_core::tool_path::excluded_roots();
+    let names: &[&str] = if cfg!(windows) {
+        &["git.exe"]
+    } else {
+        &["git"]
+    };
+    std::env::split_paths(&path)
+        .filter(|dir| tamma_core::tool_path::usable_entry(dir, &excluded))
+        .flat_map(|dir| names.iter().map(move |n| dir.join(n)))
+        .find(|p| p.is_file() && tamma_core::tool_path::usable_program(p))
+}
+
+/// Ends `child` and every process it started (its process group on Unix).
+pub(crate) fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::{killpg, Signal};
+        use nix::unistd::Pid;
+        if let Ok(pgid) = i32::try_from(child.id()) {
+            let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 impl<'a> GitCmd<'a> {
+    /// Runs with a time limit: past it, the command and everything it started are stopped and
+    /// the run fails (no exit code).
+    pub fn timeout(mut self, limit: Duration) -> Self {
+        self.timeout = Some(limit);
+        self
+    }
+
+    /// For a command that runs the project's hooks: the environment is only [`HOOK_ENV`] (and
+    /// the SSH agent for a push).
+    pub fn hook_env(mut self, kind: HookEnv) -> Self {
+        self.hook_env = Some(kind);
+        self
+    }
+
+    /// Keeps up to `limit` bytes of stderr (default 4 KiB).
+    pub fn keep_stderr(mut self, limit: usize) -> Self {
+        self.stderr_limit = limit;
+        self
+    }
+
     pub fn arg(mut self, arg: impl AsRef<OsStr>) -> Self {
         self.args.push(arg.as_ref().to_owned());
         self
@@ -345,6 +501,18 @@ impl<'a> GitCmd<'a> {
     fn build(&self) -> Command {
         let mut cmd = Command::new(&self.git.binary);
         cmd.current_dir(&self.cwd);
+        if let Some(kind) = self.hook_env {
+            cmd.env_clear();
+            let ssh: &[&str] = match kind {
+                HookEnv::Push => &["SSH_AUTH_SOCK"],
+                HookEnv::Commit => &[],
+            };
+            for key in HOOK_ENV.iter().chain(HOOK_PLATFORM_ENV).chain(ssh) {
+                if let Some(value) = std::env::var_os(key) {
+                    cmd.env(key, value);
+                }
+            }
+        }
         // The latest tool PATH (refreshed since start when a tool moved).
         if let Some(path) = tamma_core::tool_path::current_path() {
             cmd.env("PATH", path);
@@ -361,6 +529,7 @@ impl<'a> GitCmd<'a> {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_LITERAL_PATHSPECS", "1")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
             .env("GIT_EDITOR", "true")
             .env("GIT_MERGE_AUTOEDIT", "no")
             .env("GIT_ASKPASS", "")
@@ -370,6 +539,9 @@ impl<'a> GitCmd<'a> {
         }
         cmd.args([
             "--no-pager",
+            "--no-replace-objects",
+            "-c",
+            "core.useReplaceRefs=false",
             "-c",
             "core.quotepath=off",
             "-c",
@@ -383,6 +555,7 @@ impl<'a> GitCmd<'a> {
             "-c",
             "core.pager=cat",
         ]);
+        cmd.args(&self.git.defaults);
         cmd.args(&self.args);
         cmd.stdin(if self.stdin.is_some() {
             Stdio::piped()
@@ -397,6 +570,11 @@ impl<'a> GitCmd<'a> {
     /// Runs and returns output regardless of exit status.
     pub fn run_allow_fail(self) -> Result<GitOutput> {
         let mut cmd = self.build();
+        #[cfg(unix)]
+        if self.timeout.is_some() {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         let mut child = cmd
             .spawn()
             .map_err(|e| GitError::GitUnavailable(e.to_string()))?;
@@ -407,16 +585,60 @@ impl<'a> GitCmd<'a> {
             })),
             _ => None,
         };
-        let out = child.wait_with_output()?;
+        let (stdout, stderr, code) = match self.timeout {
+            None => {
+                let out = child.wait_with_output()?;
+                (out.stdout, out.stderr, out.status.code())
+            }
+            Some(limit) => {
+                let read = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+                    std::thread::spawn(move || {
+                        let mut buf = Vec::new();
+                        if let Some(mut p) = pipe {
+                            let _ = p.read_to_end(&mut buf);
+                        }
+                        buf
+                    })
+                };
+                let out_reader = read(
+                    child
+                        .stdout
+                        .take()
+                        .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+                );
+                let err_reader = read(
+                    child
+                        .stderr
+                        .take()
+                        .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+                );
+                let deadline = Instant::now() + limit;
+                let code = loop {
+                    if let Some(status) = child.try_wait()? {
+                        break status.code();
+                    }
+                    if Instant::now() >= deadline {
+                        kill_tree(&mut child);
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                };
+                let mut stderr = err_reader.join().unwrap_or_default();
+                if code.is_none() {
+                    stderr.extend_from_slice(b"\nTimed out.");
+                }
+                (out_reader.join().unwrap_or_default(), stderr, code)
+            }
+        };
         if let Some(w) = writer {
             let _ = w.join();
         }
-        let mut stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        truncate_utf8(&mut stderr, MAX_STDERR);
+        let mut stderr = String::from_utf8_lossy(&stderr).trim().to_owned();
+        truncate_utf8(&mut stderr, self.stderr_limit);
         Ok(GitOutput {
-            stdout: out.stdout,
+            stdout,
             stderr,
-            code: out.status.code(),
+            code,
         })
     }
 
