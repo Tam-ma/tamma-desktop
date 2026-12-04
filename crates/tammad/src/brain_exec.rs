@@ -257,11 +257,11 @@ Return a JSON object with:
 - "issues": array of every unaddressed issue or comment (empty array [] only when there are none), each with {"id": string, "severity": "blocking" | "major" | "minor", "description": string}."#,
             );
         }
-        // The run's own records, its commits, and (when running in a managed worktree) the
-        // project's original checkout, from the run as stored now (not the row this executor
-        // started with): what the step may read besides the worktree.
+        // The run's own records, private temp folder, commits, and (when running in a managed
+        // worktree) the project's original checkout, from the run as stored now (not the row this
+        // executor started with): what the step may read besides the worktree.
         let in_worktree = self.worktree.get().is_some();
-        let (evidence, original_checkout, revisions) =
+        let (evidence, original_checkout, revisions, scratch_dir) =
             match (self.workflows.upgrade(), self.workflow.as_ref()) {
                 (Some(w), Some(wf)) => (
                     w.run_evidence(&wf.workflow_id),
@@ -269,16 +269,22 @@ Return a JSON object with:
                         .then(|| w.run_original_checkout(&wf.workflow_id))
                         .flatten(),
                     w.run_revisions(&wf.workflow_id),
+                    w.run_scratch_dir(&wf.workflow_id),
                 ),
-                _ => (None, None, Vec::new()),
+                _ => (None, None, Vec::new(), None),
             };
-        let access = read_access(
+        let mut access = read_access(
             evidence,
             original_checkout,
             revisions,
             delivery.change.as_ref(),
         );
+        access.scratch_dir = scratch_dir;
         if let Some(note) = tamma_workflows::evidence::note(&access) {
+            input.push_str("\n\n");
+            input.push_str(&note);
+        }
+        if let Some(note) = tamma_workflows::evidence::temp_dir_note(&access) {
             input.push_str("\n\n");
             input.push_str(&note);
         }
@@ -299,7 +305,10 @@ Return a JSON object with:
         workflow_id.truncate(128);
         let spec = TurnSpec {
             required_session: None,
-            approval_policy: Default::default(),
+            approval_policy: tamma_providers::approvals::ReadPolicy {
+                scratch_dir: access.scratch_dir.clone(),
+                ..Default::default()
+            },
             cwd: Some(cwd),
             workflow_id,
             input: input.to_string(),

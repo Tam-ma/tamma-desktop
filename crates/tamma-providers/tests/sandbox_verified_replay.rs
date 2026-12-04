@@ -125,7 +125,8 @@ fn unsandboxed_still_asks_at_101_for_inline_heredocs_awk_and_loops() {
         "python3 - <<'EOF'\nprint(1)\nEOF",
         r#"python3 -c "print(1)""#,
         r#"node -e "console.log(1)""#,
-        "awk -v f=src/split.js 'length($0)>100 {print f\":\"NR}' src/split.js",
+        "awk 'BEGIN { getline x < f }' src/split.js",
+        "awk -v f=\"$UNKNOWN\" '{print f}' src/split.js",
         "npm run lint 2>&1 | while IFS=: read f l rest; do sed -n \"${l}p\" $f; done",
     ];
     for cmd in cases {
@@ -441,7 +442,7 @@ fn sandbox_verified_still_blocks_explicit_state_root_sensitive_paths_and_outside
 /// Self-contained replay of the `tabby-currency` benchmark command shapes: verifies that
 /// `sandbox_verified: true` eliminates every spurious `shell_reach` `fs.read.outside` (101)
 /// floor override while keeping `sandbox_verified: false` behavior 100% unchanged and preserving
-/// all matcher-level guards (read-only turns, `/tmp` outside writes, S1 taint, `awk -v`).
+/// all matcher-level guards (read-only turns, `/tmp` outside writes, S1 taint, opaque loops).
 #[test]
 fn tabby_currency_benchmark_shapes_replay() {
     let f = SandboxFixture::new("tabby-shapes");
@@ -466,11 +467,25 @@ fn tabby_currency_benchmark_shapes_replay() {
     // Commands that previously hit shell_reach 101 AND drop to auto-allow (<=75) under
     // sandbox_verified=true: python3 heredoc + lint (#6), standalone python3 heredoc,
     // pipe-filtered node --test, and standalone node -e. (Data heredoc `cat >> ... <<'EOF'`
-    // is already allowed unsandboxed via #353 and remains allowed when sandboxed.)
-    let data_heredoc = "cat >> test/split.test.js <<'EOF'\ntest('ac19', () => {});\nEOF";
-    assert!(ed(false).allows(Some(&f.wt), &bash(data_heredoc)));
-    assert!(ed(true).allows(Some(&f.wt), &bash(data_heredoc)));
-    assert!(!has_shell_reach_101(&ed(true), data_heredoc));
+    // is already allowed unsandboxed via #353, and safe `awk -v` in a `for f in test/*.js`
+    // loop (#8) is already allowed unsandboxed via #382; both remain allowed when sandboxed.)
+    for already_allowed in [
+        "cat >> test/split.test.js <<'EOF'\ntest('ac19', () => {});\nEOF",
+        "for f in test/*.js; do awk -v f=$f 'length($0)>100 {print f\":\"NR}' $f; done",
+    ] {
+        assert!(
+            ed(false).allows(Some(&f.wt), &bash(already_allowed)),
+            "expected allowed unsandboxed: {already_allowed}"
+        );
+        assert!(
+            ed(true).allows(Some(&f.wt), &bash(already_allowed)),
+            "expected allowed sandboxed: {already_allowed}"
+        );
+        assert!(
+            !has_shell_reach_101(&ed(true), already_allowed),
+            "no shell_reach 101 under sandbox: {already_allowed}"
+        );
+    }
 
     let now_allowed = [
         "python3 - <<'EOF'\np='test/split.test.js'\nopen(p,'a').write('\\n')\nEOF\nnpm run lint 2>&1 | tail -3",
@@ -496,7 +511,7 @@ fn tabby_currency_benchmark_shapes_replay() {
     }
 
     // Commands whose shell_reach 101 floor is removed under sandbox_verified=true, while other
-    // policy/matcher guards properly still ask (read-only turn #2, dynamic loop #7, awk -v #8,
+    // policy/matcher guards properly still ask (read-only turn #2, dynamic loop #7,
     // /tmp write #14, and S1WriteThenRead after inline code).
     let still_guarded: Vec<(bool, String)> = vec![
         (
@@ -506,10 +521,6 @@ fn tabby_currency_benchmark_shapes_replay() {
         (
             true,
             "npm run lint 2>&1 | grep max-len | while IFS=: read f l rest; do echo \"== $f:$l\"; sed -n \"${l}p\" $f; done".into(),
-        ),
-        (
-            true,
-            "for f in test/*.js; do awk -v f=$f 'length($0)>100 {print f\":\"NR}' $f; done".into(),
         ),
         (
             true,

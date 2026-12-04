@@ -208,3 +208,428 @@ fn a_turn_in_another_repositorys_orch_worktree_does_not_block_a_refresh() {
     ));
     assert_eq!(git(&path_b, &["rev-parse", "HEAD"]), landed);
 }
+
+#[test]
+fn orch_workdir_creates_private_temp_dir_and_removes_it_on_drop() {
+    let (h, repo) = Harness::new().with_git();
+    let ws = h.workspace.as_ref().unwrap();
+    let held = tamma_workflows::orc::workdir::acquire(Some(ws), "proj-temp", &repo);
+    let temp = held
+        .scratch_dir
+        .clone()
+        .expect("orch workdir creates per-turn private temp dir");
+    assert!(temp.is_dir());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::symlink_metadata(&temp)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+    std::fs::write(temp.join("note.txt"), "hi").unwrap();
+    drop(held);
+    assert!(
+        !temp.exists(),
+        "per-turn temp dir must be cleaned up on drop"
+    );
+}
+
+#[test]
+fn terminal_workflow_cleans_retained_worktree_scratch_and_reconciles_on_startup() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 44}), "local:test")
+        .unwrap();
+
+    // Start two workflows that both create managed worktrees and pause at the plan gate.
+    let start = |issue: &str| {
+        wf.workflow_start(
+            json!({"definition_id": "adl.issue-to-pr", "issue_id": issue, "project_id": "proj",
+                "repo_path": repo, "test_command": ["cargo", "test"], "title": issue}),
+            "local:test",
+        )
+        .unwrap()["workflow_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let rejected_id = start("ISSUE-REJECT");
+    let active_id = start("ISSUE-ACTIVE");
+
+    let ws = h.workspace.as_ref().unwrap();
+    let find_wt = |wf_id: &str| {
+        ws.list(None)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.workflow_id == wf_id)
+            .expect("workflow has managed worktree")
+    };
+    let rejected_wt = find_wt(&rejected_id);
+    let active_wt = find_wt(&active_id);
+
+    // Ensure both worktrees have scratch folders (and fallback run tmp dirs).
+    let rejected_scratch = ws.scratch_dir(&rejected_wt.worktree_id).unwrap();
+    let active_scratch = ws.scratch_dir(&active_wt.worktree_id).unwrap();
+    std::fs::write(rejected_scratch.join("log.txt"), "rejected").unwrap();
+    std::fs::write(active_scratch.join("log.txt"), "active").unwrap();
+
+    // Reject the first workflow via its plan gate: its checkout is retained, yet its private
+    // scratch folder MUST be removed on terminal transition.
+    let task = pending_task(&wf, &rejected_id);
+    wf.task_respond(
+        json!({
+            "task_id": task["task_id"],
+            "expected_revision": task["revision"],
+            "command_id": "cmd-reject-1",
+            "response": "reject",
+            "reason": "stop"
+        }),
+        "local:test",
+    )
+    .unwrap();
+    assert!(
+        !rejected_scratch.exists(),
+        "rejected workflow must remove its worktree scratch folder even when checkout stays"
+    );
+    assert!(
+        active_scratch.exists(),
+        "active workflow scratch folder must stay intact"
+    );
+
+    // Simulate a crash leaving behind both worktree scratch and fallback `runs/<id>/tmp` for the
+    // terminal workflow; reopening Workflows must reconcile and remove only the terminal one.
+    let leftover_scratch = ws.scratch_dir(&rejected_wt.worktree_id).unwrap();
+    let leftover_tmp = h
+        .base
+        .join("state/workflows/runs")
+        .join(&rejected_id)
+        .join("tmp");
+    let active_tmp = h
+        .base
+        .join("state/workflows/runs")
+        .join(&active_id)
+        .join("tmp");
+    std::fs::create_dir_all(&leftover_tmp).unwrap();
+    std::fs::create_dir_all(&active_tmp).unwrap();
+    std::fs::write(leftover_scratch.join("stale.txt"), "x").unwrap();
+    std::fs::write(leftover_tmp.join("stale.txt"), "x").unwrap();
+    std::fs::write(active_tmp.join("live.txt"), "y").unwrap();
+
+    drop(wf);
+    let _reopened = h.open();
+    assert!(
+        !leftover_scratch.exists(),
+        "startup reconciliation must clean leftover worktree scratch for terminal runs"
+    );
+    assert!(
+        !leftover_tmp.exists(),
+        "startup reconciliation must clean leftover runs/<id>/tmp for terminal runs"
+    );
+    assert!(
+        active_scratch.exists() && active_tmp.exists(),
+        "startup reconciliation must preserve active runs' temp folders"
+    );
+}
+
+#[test]
+fn cancel_cleans_up_temp_even_when_cloud_cancel_errors() {
+    #[derive(Debug)]
+    struct FailingCancelCloud;
+
+    impl tamma_workflows::service::CloudPlanner for FailingCancelCloud {
+        fn enabled(&self) -> tamma_workflows::Result<bool> {
+            Ok(true)
+        }
+        fn validate_request(&self, _request: &str) -> tamma_workflows::Result<()> {
+            Ok(())
+        }
+        fn start(
+            &self,
+            _workflow: &tamma_workflows::engine::WorkflowRow,
+            _playbook: &str,
+        ) -> tamma_workflows::Result<String> {
+            Ok("cloud-run-err".into())
+        }
+        fn status(&self, _run_id: &str) -> tamma_workflows::Result<String> {
+            Ok("escalated".into())
+        }
+        fn cancel(&self, _run_id: &str) -> tamma_workflows::Result<()> {
+            Err(tamma_workflows::WorkflowError::internal(
+                "simulated cloud cancel failure",
+            ))
+        }
+    }
+
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.set_cloud_planner(std::sync::Arc::new(FailingCancelCloud));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let id = wf
+        .workflow_start(
+            json!({
+                "definition_id": "tamma-ai.issue-to-pr",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "brief": "Add a greeting.",
+                "title": "Add greeting",
+            }),
+            "local:test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Ensure the run has a private scratch/tmp folder before cancel.
+    let scratch = wf.run_scratch_dir(&id).expect("run has scratch dir");
+    std::fs::write(scratch.join("log.txt"), "before cancel").unwrap();
+    let fallback_tmp = h.base.join("state/workflows/runs").join(&id).join("tmp");
+    std::fs::create_dir_all(&fallback_tmp).unwrap();
+    std::fs::write(fallback_tmp.join("log.txt"), "fallback").unwrap();
+
+    // Cancel propagates the cloud error, yet still runs local temp + worktree cleanup.
+    let err = wf
+        .workflow_cancel(json!({"workflow_id": id, "reason": "abort"}), "local:test")
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("simulated cloud cancel failure"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !scratch.exists(),
+        "scratch dir must be removed even when cloud.cancel fails"
+    );
+    assert!(
+        !fallback_tmp.exists(),
+        "fallback runs/<id>/tmp must be removed even when cloud.cancel fails"
+    );
+}
+
+#[test]
+fn concurrent_cancel_replay_waits_for_active_cancel_before_temp_removal() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    #[derive(Debug, Default)]
+    struct Gate {
+        state: Mutex<(bool, bool)>,
+        cv: Condvar,
+    }
+
+    #[derive(Debug)]
+    struct BlockingCancelCloud(Arc<Gate>);
+
+    impl tamma_workflows::service::CloudPlanner for BlockingCancelCloud {
+        fn enabled(&self) -> tamma_workflows::Result<bool> {
+            Ok(true)
+        }
+        fn validate_request(&self, _request: &str) -> tamma_workflows::Result<()> {
+            Ok(())
+        }
+        fn start(
+            &self,
+            _workflow: &tamma_workflows::engine::WorkflowRow,
+            _playbook: &str,
+        ) -> tamma_workflows::Result<String> {
+            Ok("cloud-run-blocking".into())
+        }
+        fn status(&self, _run_id: &str) -> tamma_workflows::Result<String> {
+            Ok("escalated".into())
+        }
+        fn cancel(&self, _run_id: &str) -> tamma_workflows::Result<()> {
+            let mut st = self.0.state.lock().unwrap();
+            st.0 = true;
+            self.0.cv.notify_all();
+            while !st.1 {
+                st = self.0.cv.wait(st).unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    let (h, repo) = Harness::new().with_git();
+    let wf = Arc::new(h.open());
+    let gate = Arc::new(Gate::default());
+    wf.set_cloud_planner(Arc::new(BlockingCancelCloud(gate.clone())));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let id = wf
+        .workflow_start(
+            json!({
+                "definition_id": "tamma-ai.issue-to-pr",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "brief": "Add a greeting.",
+                "title": "Add greeting",
+            }),
+            "local:test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let scratch = wf.run_scratch_dir(&id).expect("run has scratch dir");
+    std::fs::write(scratch.join("live.txt"), "still in flight").unwrap();
+
+    // Thread 1 wins the cancel and blocks inside `cloud.cancel` (after stopping local turns).
+    let wf_t1 = wf.clone();
+    let id_t1 = id.clone();
+    let t1 = std::thread::spawn(move || {
+        wf_t1
+            .workflow_cancel(
+                json!({"workflow_id": id_t1, "reason": "first"}),
+                "local:test",
+            )
+            .unwrap()
+    });
+
+    // Wait until Thread 1 has entered `cloud.cancel`.
+    {
+        let mut st = gate.state.lock().unwrap();
+        while !st.0 {
+            st = gate.cv.wait(st).unwrap();
+        }
+    }
+
+    // Concurrent replay of `workflow.cancel` (`!performed`) MUST NOT remove the temp dir while
+    // Thread 1's cancel teardown is still in flight.
+    wf.workflow_cancel(json!({"workflow_id": id, "reason": "replay"}), "local:test")
+        .unwrap();
+    assert!(
+        scratch.join("live.txt").is_file(),
+        "concurrent cancel replay must not remove temp dir while first cancel is in flight"
+    );
+
+    // Release Thread 1; once its cancel completes, the temp dir is cleaned up.
+    {
+        let mut st = gate.state.lock().unwrap();
+        st.1 = true;
+        gate.cv.notify_all();
+    }
+    t1.join().unwrap();
+    assert!(
+        !scratch.exists(),
+        "first cancel must remove temp dir once cloud.cancel finishes"
+    );
+}
+
+#[test]
+fn cancel_defers_temp_cleanup_until_active_driver_exits() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    #[derive(Debug, Default)]
+    struct Gate {
+        state: Mutex<(bool, bool)>,
+        cv: Condvar,
+    }
+
+    #[derive(Debug)]
+    struct SlowExitingCloud(Arc<Gate>);
+
+    impl tamma_workflows::service::CloudPlanner for SlowExitingCloud {
+        fn enabled(&self) -> tamma_workflows::Result<bool> {
+            Ok(true)
+        }
+        fn validate_request(&self, _request: &str) -> tamma_workflows::Result<()> {
+            Ok(())
+        }
+        fn start(
+            &self,
+            _workflow: &tamma_workflows::engine::WorkflowRow,
+            _playbook: &str,
+        ) -> tamma_workflows::Result<String> {
+            Ok("cloud-run-slow-exit".into())
+        }
+        fn status(&self, _run_id: &str) -> tamma_workflows::Result<String> {
+            let mut st = self.0.state.lock().unwrap();
+            st.0 = true;
+            self.0.cv.notify_all();
+            while !st.1 {
+                st = self.0.cv.wait(st).unwrap();
+            }
+            Ok("escalated".into())
+        }
+        fn cancel(&self, _run_id: &str) -> tamma_workflows::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (h, repo) = Harness::new().with_git();
+    let wf = Arc::new(h.open());
+    let gate = Arc::new(Gate::default());
+    wf.set_cloud_planner(Arc::new(SlowExitingCloud(gate.clone())));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+
+    // Start without driving so we can drive on a background thread while holding DriveClaim.
+    let id = wf
+        .workflow_start(
+            json!({
+                "definition_id": "tamma-ai.issue-to-pr",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "brief": "Add a greeting.",
+                "title": "Add greeting",
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let scratch = wf.run_scratch_dir(&id).expect("run has scratch dir");
+    std::fs::write(scratch.join("in_use.txt"), "driver still running").unwrap();
+    let snap_dir = h
+        .base
+        .join("state/workflows/design-snapshots")
+        .join(format!("{id}.snap-1"));
+    std::fs::create_dir_all(&snap_dir).unwrap();
+    std::fs::write(snap_dir.join("page.html"), "<main>ok</main>").unwrap();
+
+    let wf_driver = wf.clone();
+    let id_driver = id.clone();
+    let driver = std::thread::spawn(move || wf_driver.drive(&id_driver).unwrap());
+
+    // Wait until the driver thread is actively inside the stage (holding DriveClaim).
+    {
+        let mut st = gate.state.lock().unwrap();
+        while !st.0 {
+            st = gate.cv.wait(st).unwrap();
+        }
+    }
+
+    // Cancel while the driver is still running: temp dir AND design snapshot MUST stay intact
+    // until the driver exits!
+    wf.workflow_cancel(json!({"workflow_id": id, "reason": "stop"}), "local:test")
+        .unwrap();
+    assert!(
+        scratch.join("in_use.txt").is_file(),
+        "cancel must not delete temp dir while the local driver/turn is still exiting"
+    );
+    assert!(
+        snap_dir.join("page.html").is_file(),
+        "cancel must not delete design snapshot while the local driver/turn is still exiting"
+    );
+
+    // Let the driver exit; deferred full cancel_cleanup runs automatically on DriveClaim::finish.
+    {
+        let mut st = gate.state.lock().unwrap();
+        st.1 = true;
+        gate.cv.notify_all();
+    }
+    driver.join().unwrap();
+    assert!(
+        !scratch.exists(),
+        "deferred cancel_cleanup must remove scratch dir as soon as the active driver exits"
+    );
+    assert!(
+        !snap_dir.exists(),
+        "deferred cancel_cleanup must remove design snapshot as soon as the active driver exits"
+    );
+}
