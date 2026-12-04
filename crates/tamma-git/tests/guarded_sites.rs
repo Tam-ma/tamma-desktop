@@ -115,7 +115,7 @@ fn merge_back_never_commits_an_untracked_secret() {
 
     let err = fx
         .ws
-        .merge_back(&rec.worktree_id, &fx.repo, Some("refs/heads/main"), false)
+        .merge_back(&rec.worktree_id, &fx.repo, Some("refs/heads/main"))
         .unwrap_err();
     assert_blocked(&err, "hygiene-check");
     assert_eq!(git(wt, &["rev-parse", "HEAD"]), head, "nothing committed");
@@ -142,7 +142,7 @@ fn merge_back_never_commits_a_staged_secret() {
 
     let err = fx
         .ws
-        .merge_back(&rec.worktree_id, &fx.repo, Some("refs/heads/main"), false)
+        .merge_back(&rec.worktree_id, &fx.repo, Some("refs/heads/main"))
         .unwrap_err();
     assert_blocked(&err, "hygiene-check");
     assert_eq!(git(wt, &["rev-parse", "HEAD"]), head, "nothing committed");
@@ -162,7 +162,7 @@ fn merge_back_never_lands_a_secret_the_agent_committed_and_deleted() {
 
     let err = fx
         .ws
-        .merge_back(&rec.worktree_id, &fx.repo, Some("refs/heads/main"), false)
+        .merge_back(&rec.worktree_id, &fx.repo, Some("refs/heads/main"))
         .unwrap_err();
     assert_blocked(&err, "hygiene-check");
     assert_eq!(
@@ -186,7 +186,7 @@ fn a_clean_merge_back_still_commits_and_removing_a_secret_is_fine() {
 
     let out = fx
         .ws
-        .merge_back(&rec.worktree_id, &fx.repo, Some("refs/heads/main"), false)
+        .merge_back(&rec.worktree_id, &fx.repo, Some("refs/heads/main"))
         .unwrap();
     git(
         &fx.repo,
@@ -272,4 +272,265 @@ fn an_integration_never_brings_in_a_secret() {
     assert_blocked(&err, "hygiene-check");
     assert_eq!(git(wt, &["rev-parse", "HEAD"]), head, "nothing merged");
     assert!(!wt.join("id_rsa").exists());
+}
+
+/// Hooks in the repository's shared hooks folder that leave a mark when any of them runs.
+fn plant_hooks(fx: &Fx) -> PathBuf {
+    let marker = fx.root.join("hook-ran");
+    let hooks = fx.repo.join(".git").join("hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    for name in [
+        "pre-commit",
+        "prepare-commit-msg",
+        "commit-msg",
+        "post-commit",
+        "pre-merge-commit",
+        "post-merge",
+        "post-checkout",
+        "reference-transaction",
+    ] {
+        let path = hooks.join(name);
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\necho {name} >> '{}'\n", marker.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    marker
+}
+
+/// A managed parent checkout and a child forked from its branch.
+fn parent_and_child(fx: &Fx) -> (tamma_git::WorktreeRecord, tamma_git::WorktreeRecord) {
+    let parent = fx.child("parent");
+    let child = fx
+        .ws
+        .create(&CreateRequest {
+            repo_path: fx.repo.clone(),
+            workflow_id: "child-of-parent".into(),
+            base_ref: parent.branch.clone().unwrap(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    (parent, child)
+}
+
+#[test]
+fn a_managed_parent_merge_back_runs_no_hook() {
+    let fx = Fx::new();
+    let (parent, child) = parent_and_child(&fx);
+    // The parent moved on, so the merge makes a merge commit (`pre-merge-commit` would run).
+    std::fs::write(parent.worktree_path.join("parent.txt"), "p\n").unwrap();
+    git(&parent.worktree_path, &["add", "-A"]);
+    git(
+        &parent.worktree_path,
+        &["commit", "-q", "--no-verify", "-m", "parent"],
+    );
+    // Uncommitted work in the child, so `merge_back` commits it first.
+    std::fs::write(child.worktree_path.join("app.rs"), "fn main() {}\n").unwrap();
+    let marker = plant_hooks(&fx);
+
+    let out = fx
+        .ws
+        .merge_back(&child.worktree_id, &parent.worktree_path, None)
+        .unwrap();
+    assert!(
+        !marker.exists(),
+        "a hook ran: {}",
+        std::fs::read_to_string(&marker).unwrap_or_default()
+    );
+    let merged = git(&parent.worktree_path, &["rev-parse", "HEAD"]);
+    git(
+        &parent.worktree_path,
+        &["merge-base", "--is-ancestor", &out.commit, &merged],
+    );
+    git(
+        &parent.worktree_path,
+        &["cat-file", "-e", &format!("{merged}:app.rs")],
+    );
+}
+
+#[test]
+fn a_secret_the_child_committed_stops_a_clean_merge_back_before_anything_is_committed() {
+    let fx = Fx::new();
+    let rec = fx.child("prior");
+    let wt = &rec.worktree_path;
+    std::fs::write(wt.join(".env"), "TOKEN=canary-value\n").unwrap();
+    git(wt, &["add", "-A"]);
+    git(wt, &["commit", "-q", "--no-verify", "-m", "agent"]);
+    let head = git(wt, &["rev-parse", "HEAD"]);
+    let main = git(&fx.repo, &["rev-parse", "main"]);
+    // Clean edits on top: on their own they would pass.
+    std::fs::write(wt.join("app.rs"), "fn main() {}\n").unwrap();
+
+    let err = fx
+        .ws
+        .merge_back(&rec.worktree_id, &fx.repo, Some("refs/heads/main"))
+        .unwrap_err();
+    assert_blocked(&err, "hygiene-check");
+    assert_eq!(git(wt, &["rev-parse", "HEAD"]), head, "nothing committed");
+    assert_eq!(
+        git(&fx.repo, &["rev-parse", "main"]),
+        main,
+        "nothing merged"
+    );
+    assert_eq!(git(wt, &["diff", "--cached", "--name-only"]), "");
+    assert!(wt.join("app.rs").exists(), "the edits stay");
+}
+
+#[test]
+fn a_managed_parent_merge_back_never_merges_a_committed_secret() {
+    let fx = Fx::new();
+    let (parent, child) = parent_and_child(&fx);
+    let wt = &child.worktree_path;
+    std::fs::write(wt.join(".env"), "TOKEN=canary-value\n").unwrap();
+    git(wt, &["add", "-A"]);
+    git(wt, &["commit", "-q", "--no-verify", "-m", "add"]);
+    git(wt, &["rm", "-q", "--", ".env"]);
+    git(wt, &["commit", "-q", "--no-verify", "-m", "remove"]);
+    let before = git(&parent.worktree_path, &["rev-parse", "HEAD"]);
+
+    let err = fx
+        .ws
+        .merge_back(&child.worktree_id, &parent.worktree_path, None)
+        .unwrap_err();
+    assert_blocked(&err, "hygiene-check");
+    assert_eq!(git(&parent.worktree_path, &["rev-parse", "HEAD"]), before);
+}
+
+/// A branch whose first commit adds a secret file and whose second deletes it again.
+fn commit_then_delete(dir: &Path, branch: &str, secret: &str) -> String {
+    git(dir, &["checkout", "-q", "-b", branch]);
+    std::fs::write(dir.join(secret), "TOKEN=canary-value\n").unwrap();
+    std::fs::write(dir.join("ok.txt"), "ok\n").unwrap();
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "--no-verify", "-m", "add"]);
+    git(dir, &["rm", "-q", "--", secret]);
+    git(dir, &["commit", "-q", "--no-verify", "-m", "remove"]);
+    let tip = git(dir, &["rev-parse", "HEAD"]);
+    git(dir, &["checkout", "-q", "main"]);
+    tip
+}
+
+#[test]
+fn a_local_landing_never_moves_a_branch_over_a_secret() {
+    let fx = Fx::new();
+    git(&fx.repo, &["branch", "release"]);
+    let tip = commit_then_delete(&fx.repo, "feature", ".env");
+    let release = git(&fx.repo, &["rev-parse", "release"]);
+    let main = git(&fx.repo, &["rev-parse", "main"]);
+
+    // `release` is checked out nowhere: the ref would move with `update-ref`.
+    let err = fx
+        .ws
+        .land_local(&fx.repo, "refs/heads/release", &tip)
+        .unwrap_err();
+    assert_blocked(&err, "hygiene-check");
+    assert_eq!(git(&fx.repo, &["rev-parse", "release"]), release);
+
+    // `main` is the root's branch: the root would fast-forward.
+    let err = fx
+        .ws
+        .land_local_into_root(&fx.repo, "refs/heads/main", &tip)
+        .unwrap_err();
+    assert_blocked(&err, "hygiene-check");
+    assert_eq!(git(&fx.repo, &["rev-parse", "main"]), main);
+    assert!(!fx.repo.join("ok.txt").exists(), "the root is untouched");
+}
+
+#[test]
+fn an_integration_never_brings_in_a_secret_committed_and_deleted_again() {
+    let fx = Fx::new();
+    let rec = fx.child("integrate-history");
+    let wt = &rec.worktree_path;
+    let head = git(wt, &["rev-parse", "HEAD"]);
+    commit_then_delete(&fx.repo, "incoming", "id_ed25519");
+
+    let cp = fx
+        .ws
+        .checkpoint_begin(&rec.worktree_id, "integrate", "turn-1")
+        .unwrap();
+    let err = fx
+        .ws
+        .integrate(
+            &cp.checkpoint_id,
+            "refs/heads/incoming",
+            IntegrationMode::Merge,
+        )
+        .unwrap_err();
+    assert_blocked(&err, "hygiene-check");
+    assert_eq!(git(wt, &["rev-parse", "HEAD"]), head, "nothing merged");
+    assert!(!wt.join("ok.txt").exists());
+}
+
+#[test]
+fn from_nothing_every_commit_counts_and_a_merge_is_compared_with_the_empty_tree() {
+    use tamma_git::hygiene::{committed, guard, range_changes, Guarded};
+    let fx = Fx::new();
+    let g = tamma_git::Git::system().unwrap();
+    // A branch with no shared history: its first commit adds the secret, the second deletes it.
+    git(&fx.repo, &["checkout", "-q", "--orphan", "fresh"]);
+    git(&fx.repo, &["rm", "-q", "-r", "--cached", "--", "."]);
+    std::fs::write(fx.repo.join(".env"), "TOKEN=canary-value\n").unwrap();
+    git(&fx.repo, &["add", "--", ".env"]);
+    git(&fx.repo, &["commit", "-q", "--no-verify", "-m", "first"]);
+    git(&fx.repo, &["rm", "-q", "--", ".env"]);
+    git(&fx.repo, &["commit", "-q", "--no-verify", "-m", "second"]);
+    let fresh = git(&fx.repo, &["rev-parse", "HEAD"]);
+    let set = range_changes(&g, &fx.repo, None, &fresh).unwrap();
+    assert_blocked(&guard(&set, Guarded::Commit).unwrap_err(), "hygiene-check");
+
+    // A merge commit whose tree holds a secret: against nothing, the secret is in it.
+    git(&fx.repo, &["checkout", "-q", "-f", "main"]);
+    git(&fx.repo, &["checkout", "-q", "-b", "side"]);
+    std::fs::write(fx.repo.join(".env"), "TOKEN=canary-value\n").unwrap();
+    git(&fx.repo, &["add", "--", ".env"]);
+    git(&fx.repo, &["commit", "-q", "--no-verify", "-m", "side"]);
+    git(&fx.repo, &["checkout", "-q", "main"]);
+    std::fs::write(fx.repo.join("main.txt"), "m\n").unwrap();
+    git(&fx.repo, &["add", "-A"]);
+    git(&fx.repo, &["commit", "-q", "--no-verify", "-m", "main"]);
+    git(
+        &fx.repo,
+        &["merge", "-q", "--no-ff", "--no-edit", "--no-verify", "side"],
+    );
+    let merge = git(&fx.repo, &["rev-parse", "HEAD"]);
+    let set = committed(&g, &fx.repo, None, &merge).unwrap();
+    assert!(set.entries.iter().any(|e| e.path == ".env"), "{set:?}");
+    assert_blocked(&guard(&set, Guarded::Commit).unwrap_err(), "hygiene-check");
+}
+
+#[test]
+fn a_filter_planted_after_the_fork_stops_merge_back_and_sync() {
+    let fx = Fx::new();
+    let rec = fx.child("filter");
+    let wt = &rec.worktree_path;
+    let marker = fx.root.join("filter-ran");
+    std::fs::write(wt.join(".gitattributes"), "*.rs filter=evil\n").unwrap();
+    std::fs::write(wt.join("app.rs"), "fn main() {}\n").unwrap();
+    git(
+        wt,
+        &[
+            "config",
+            "filter.evil.clean",
+            &format!("sh -c 'touch {}; cat'", marker.display()),
+        ],
+    );
+    let head = git(wt, &["rev-parse", "HEAD"]);
+    let main = git(&fx.repo, &["rev-parse", "main"]);
+
+    let err = fx
+        .ws
+        .merge_back(&rec.worktree_id, &fx.repo, Some("refs/heads/main"))
+        .unwrap_err();
+    assert!(!matches!(err, GitError::SecretBlocked(_)), "{err}");
+    assert_eq!(git(wt, &["rev-parse", "HEAD"]), head, "nothing committed");
+    assert_eq!(git(&fx.repo, &["rev-parse", "main"]), main);
+    assert!(fx.ws.sync_branch(&rec.worktree_id).is_err());
+    assert!(!marker.exists(), "the filter ran");
 }

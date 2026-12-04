@@ -321,13 +321,16 @@ impl Workspace {
             &mut attribution,
         )?;
 
-        // The names the integration brings in go through the staged-secret guard first.
+        // Every commit the integration brings in goes through the staged-secret guard first,
+        // commit by commit; before the first commit, every commit of the target. Then the merge
+        // runs with no hook, no filter and the worktree's settings as recorded.
+        let git = self.guarded_git(&rec)?;
         crate::hygiene::guard(
-            &crate::hygiene::merge_adds(&self.git, wt, pre.head.as_deref(), &target.oid)?,
+            &crate::hygiene::range_changes(&git, wt, pre.head.as_deref(), &target.oid)?,
             crate::hygiene::Guarded::Commit,
         )?;
-        let mut cmd = self.git.cmd(wt).args(["merge", "--no-edit", "--no-verify"]);
-        if !self.git.has_identity(wt)? {
+        let mut cmd = git.cmd(wt).args(["merge", "--no-edit", "--no-verify"]);
+        if !git.has_identity(wt)? {
             cmd = cmd.checkpoint_identity();
         }
         cmd = match mode {

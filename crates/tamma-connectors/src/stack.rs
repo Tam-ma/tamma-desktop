@@ -154,6 +154,22 @@ pub fn restack_leg(
     validate_branch(branch)?;
     std::fs::create_dir_all(scratch)?;
     let tmp: PathBuf = scratch.join(format!("restack-{}", uuid::Uuid::new_v4().simple()));
+    // No hook runs (the checkout's `post-checkout`, `pre-rebase`, `post-rewrite`, … are the
+    // project's programs, and anything in a checkout could have changed them), and only the
+    // usual transports. `core.hooksPath` names a path below a file, so nothing can be there.
+    let no_hooks = scratch.join(".no-hooks");
+    if !std::fs::symlink_metadata(&no_hooks).is_ok_and(|m| m.is_file()) {
+        let _ = std::fs::remove_dir_all(&no_hooks);
+        std::fs::write(&no_hooks, b"")?;
+    }
+    let mut hooks_off = std::ffi::OsString::from("core.hooksPath=");
+    hooks_off.push(no_hooks.join("none").as_os_str());
+    let git = &git.with_defaults(
+        tamma_git::repo_guard::SAFE_OPTIONS
+            .iter()
+            .map(std::ffi::OsString::from)
+            .chain([std::ffi::OsString::from("-c"), hooks_off]),
+    );
     git.cmd(repo)
         .args(["worktree", "add", "--detach", "--end-of-options"])
         .arg(&tmp)
@@ -188,7 +204,14 @@ pub fn restack_leg(
     }
     let rebase = git
         .cmd(&tmp)
-        .args(["rebase", "--no-autostash", "--onto", new_base, old_base])
+        .args([
+            "rebase",
+            "--no-autostash",
+            "--no-verify",
+            "--onto",
+            new_base,
+            old_base,
+        ])
         .run_allow_fail();
     let rebase = match rebase {
         Ok(out) => out,

@@ -2310,8 +2310,7 @@ impl Threads {
                 v["replayed"] = json!(true);
                 return Ok(v);
             }
-            let checkout = crate::messaging::checkout_of(tx, &child.thread_id)?;
-            let diff = self.merge_workspace(&child, &parent_row, checkout)?;
+            let diff = self.merge_workspace(&child, &parent_row)?;
             let documents = documents_of(tx, &child.thread_id)?;
             let transfer_id = Uuid::now_v7().to_string();
             let payload = json!({
@@ -2354,12 +2353,7 @@ impl Threads {
         })
     }
 
-    fn merge_workspace(
-        &self,
-        child: &ThreadRow,
-        parent: &ThreadRow,
-        checkout: Option<crate::messaging::AgentCheckout>,
-    ) -> Result<Value> {
+    fn merge_workspace(&self, child: &ThreadRow, parent: &ThreadRow) -> Result<Value> {
         if child.workspace_mode != "worktree" {
             return Ok(json!({"files_changed":0,"files":[],"workspace_mode":child.workspace_mode}));
         }
@@ -2380,23 +2374,7 @@ impl Threads {
         let target = child.options["target_branch"]
             .as_str()
             .or(parent.branch.as_deref());
-        // The project's hooks run for the merge-back commit only when the agent left their
-        // setup as it found it (the rule of the agent's own commits); otherwise none runs.
-        let run_hooks = checkout
-            .and_then(|co| {
-                let baseline = co
-                    .hook_baseline
-                    .and_then(|b| serde_json::from_value(b).ok());
-                tamma_git::hook_setup::verify(
-                    ws.git(),
-                    &co.path,
-                    baseline.as_ref(),
-                    co.original.as_deref(),
-                )
-                .ok()
-            })
-            .is_some_and(|v| v == tamma_git::hook_setup::HookVerdict::Unchanged);
-        let merged = ws.merge_back(id, std::path::Path::new(parent_path), target, run_hooks)?;
+        let merged = ws.merge_back(id, std::path::Path::new(parent_path), target)?;
         let oid = merged.commit;
         let rec = ws.get(id)?;
         let paths = ws

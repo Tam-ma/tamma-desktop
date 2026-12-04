@@ -44,14 +44,13 @@ impl WorkflowForge {
         repo: &std::path::Path,
         project_id: &str,
     ) -> Result<Option<(Arc<Connectors>, String, String)>, PortError> {
-        let remote = self
-            .workspace
-            .git()
-            .cmd(repo)
-            .args(["remote", "get-url", "--push", "origin"])
-            .run_allow_fail()
-            .map_err(git_error)?;
-        let origin = remote.text();
+        let git = self.workspace.git();
+        let remotes = git.cmd(repo).arg("remote").run().map_err(git_error)?.text();
+        if !remotes.lines().any(|r| r.trim() == "origin") {
+            return Ok(None);
+        }
+        // Exactly one push URL, or nothing is pushed (fail closed).
+        let origin = tamma_git::hygiene::push_url(git, repo, "origin").map_err(git_error)?;
         let Some(slug) = origin
             .strip_prefix("https://github.com/")
             .or_else(|| origin.strip_prefix("git@github.com:"))
@@ -203,6 +202,20 @@ impl Forge for WorkflowForge {
                 "implementation worktree switched branches",
             ));
         }
+        // The run worktree's own git: its settings as recorded, no hook, no filter.
+        let guarded = ws.guarded_git(&record).map_err(git_error)?;
+        if req.action_key == "effect:git.push" {
+            // Every commit the push would carry over the base goes through the staged-secret
+            // guard before the run's branch moves (the push itself checks again, against what
+            // the remote has).
+            let base_tip = guarded
+                .resolve_commit(&wt, &format!("refs/heads/{base}"))
+                .ok()
+                .map(|r| r.oid);
+            tamma_git::hygiene::range_changes(&guarded, &wt, base_tip.as_deref(), head)
+                .and_then(|set| tamma_git::hygiene::guard(&set, tamma_git::hygiene::Guarded::Push))
+                .map_err(git_error)?;
+        }
         if matches!(
             req.action_key.as_str(),
             "effect:git.push" | "effect:forge.pr.merge"
@@ -239,11 +252,13 @@ impl Forge for WorkflowForge {
                 let parent = current
                     .head
                     .ok_or_else(|| PortError::fatal("Missing worktree HEAD"))?;
-                git.cmd(&wt)
+                guarded
+                    .cmd(&wt)
                     .args(["update-ref", branch, head, &parent])
                     .run()
                     .map_err(git_error)?;
-                git.cmd(&wt)
+                guarded
+                    .cmd(&wt)
                     .args(["read-tree", head])
                     .run()
                     .map_err(git_error)?;
@@ -376,7 +391,7 @@ impl Forge for WorkflowForge {
         };
         match req.action_key.as_str() {
             "effect:git.push" => {
-                svc.push_workflow_branch(&account, &slug, &wt, branch, head, base)
+                svc.push_workflow_branch(&account, &slug, &guarded, &wt, branch, head, base)
                     .map_err(connector_error)?;
                 Ok(
                     json!({"mode": "github", "repo":slug, "account_id":account, "pushed": branch, "head": head}),

@@ -112,10 +112,13 @@ fn publish(
 
 impl Connectors {
     /// Publish a reviewed local commit through the bound GitHub account and HTTPS transport.
+    /// `git` is the run worktree's guarded git (its settings as recorded, no hook, no filter).
+    #[allow(clippy::too_many_arguments)]
     pub fn push_workflow_branch(
         &self,
         account: &str,
         slug: &str,
+        git: &Git,
         wt: &Path,
         branch: &str,
         head: &str,
@@ -144,7 +147,6 @@ impl Connectors {
                 "push requires an active github.com binding",
             ));
         }
-        let git = Git::system()?;
         self.with_api(
             &account,
             Some(&format!("https://github.com/{slug}.git")),
@@ -157,7 +159,7 @@ impl Connectors {
                     budget_key: api.budget_key.clone(),
                     ..*api
                 };
-                publish(&api, &git, wt, branch, head, base)
+                publish(&api, git, wt, branch, head, base)
             },
         )
     }

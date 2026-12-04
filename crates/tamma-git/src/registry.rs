@@ -93,6 +93,11 @@ pub(crate) struct Manifest {
     /// Object databases that still own sealed checkpoints after a merged checkout is removed.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub archived_repos: std::collections::BTreeMap<String, PathBuf>,
+    /// Each managed worktree's git folders and own guarded settings when it was made
+    /// ([`crate::repo_guard`]), by worktree id. Local only: kept out of [`WorktreeRecord`],
+    /// which clients see.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub repo_states: std::collections::BTreeMap<String, crate::repo_guard::RepoState>,
 }
 
 impl Manifest {

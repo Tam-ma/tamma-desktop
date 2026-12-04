@@ -148,3 +148,98 @@ fn a_push_the_guard_stops_ends_the_run_blocked_secret() {
         }
     }
 }
+
+/// Keeps the run row the cloud stage started with, so the test can call Brain's commit.
+#[derive(Debug, Default)]
+struct Cloud(std::sync::Mutex<Option<tamma_workflows::engine::WorkflowRow>>);
+
+impl tamma_workflows::service::CloudPlanner for Cloud {
+    fn enabled(&self) -> tamma_workflows::Result<bool> {
+        Ok(true)
+    }
+    fn validate_request(&self, _request: &str) -> tamma_workflows::Result<()> {
+        Ok(())
+    }
+    fn start(
+        &self,
+        workflow: &tamma_workflows::engine::WorkflowRow,
+        _playbook: &str,
+    ) -> tamma_workflows::Result<String> {
+        *self.0.lock().unwrap() = Some(workflow.clone());
+        Ok("cell-run-1".into())
+    }
+    fn status(&self, _run_id: &str) -> tamma_workflows::Result<String> {
+        Ok("completed".into())
+    }
+    fn cancel(&self, _run_id: &str) -> tamma_workflows::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn brain_commit_never_records_a_secret_the_agent_committed_itself() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    let cloud = std::sync::Arc::new(Cloud::default());
+    wf.set_cloud_planner(cloud.clone());
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    wf.workflow_start(
+        json!({"definition_id": "tamma-ai.issue-to-pr", "project_id": "proj",
+               "repo_path": repo.to_string_lossy(), "brief": "Add a greeting.",
+               "title": "Add greeting"}),
+        "local:test",
+    )
+    .unwrap();
+    let row = cloud
+        .0
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the cloud stage started");
+    let ws = h.workspace.clone().unwrap();
+    let rec = match ws
+        .list(None)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.workflow_id == row.workflow_id)
+    {
+        Some(rec) => rec,
+        None => ws
+            .create(&tamma_git::CreateRequest {
+                repo_path: repo.clone(),
+                workflow_id: row.workflow_id.clone(),
+                base_ref: "refs/heads/main".into(),
+                mode: tamma_git::CheckoutMode::Branch,
+                start_from_origin: false,
+            })
+            .unwrap(),
+    };
+    let wt = &rec.worktree_path;
+    // The agent commits a secret file itself, then leaves clean edits for Brain's commit.
+    std::fs::write(wt.join(".env"), "TOKEN=canary-value\n").unwrap();
+    common::git(wt, &["add", "-A"]);
+    common::git(wt, &["commit", "-q", "--no-verify", "-m", "agent"]);
+    let agent_head = common::git(wt, &["rev-parse", "HEAD"]);
+    std::fs::write(wt.join("greeting.rs"), "pub fn greet() {}\n").unwrap();
+    let main = common::git(&repo, &["rev-parse", "main"]);
+
+    let err = wf.cloud_commit(&row, "turn-1").unwrap_err();
+    assert!(err.is_blocked_secret(), "{err}");
+    let data = err.data.clone().unwrap();
+    assert_eq!(data["step_id"], "hygiene-check");
+    assert_eq!(data["counts"]["secret"], 1);
+    assert!(!format!("{err} {data}").contains(".env"), "{err} {data}");
+    assert_eq!(common::git(wt, &["rev-parse", "HEAD"]), agent_head);
+    assert_eq!(common::git(&repo, &["rev-parse", "main"]), main);
+    // Nothing was recorded for the run: no head to push or land.
+    let run = common::status(&wf, &row.workflow_id);
+    assert!(run["outputs"]["implement"]["head"].is_null(), "{run}");
+    // A local landing of the agent's commit is stopped as well.
+    let landed = ws.land_local_into_root(&repo, "refs/heads/main", &agent_head);
+    assert!(
+        matches!(landed, Err(tamma_git::GitError::SecretBlocked(_))),
+        "{landed:?}"
+    );
+    assert_eq!(common::git(&repo, &["rev-parse", "main"]), main);
+}

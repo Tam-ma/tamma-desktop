@@ -4611,15 +4611,27 @@ impl Workflows {
         let head = if let Some(head) = &cp.reviewed_commit {
             head.clone()
         } else {
-            // What the commit records, through the staged-secret guard first.
-            tamma_git::hygiene::guard(
-                &tamma_git::hygiene::committed(ws.git(), &root, Some(parent), &snap.tree)
-                    .map_err(WorkflowError::from_git)?,
-                tamma_git::hygiene::Guarded::Commit,
-            )
-            .map_err(WorkflowError::from_git)?;
-            let head = ws
-                .git()
+            // Through the staged-secret guard first: every commit already on the worktree
+            // since its base (an agent may commit there itself), commit by commit, and what
+            // this commit records. Then `commit-tree` runs with the worktree's settings as
+            // recorded (no signing program it planted, no hook, no filter).
+            let git = ws.guarded_git(&rec).map_err(WorkflowError::from_git)?;
+            for set in [
+                tamma_git::hygiene::range_changes(
+                    &git,
+                    &root,
+                    Some(&rec.resolved_base_oid),
+                    parent,
+                ),
+                tamma_git::hygiene::committed(&git, &root, Some(parent), &snap.tree),
+            ] {
+                tamma_git::hygiene::guard(
+                    &set.map_err(WorkflowError::from_git)?,
+                    tamma_git::hygiene::Guarded::Commit,
+                )
+                .map_err(WorkflowError::from_git)?;
+            }
+            let head = git
                 .cmd(&root)
                 .repository_identity()
                 .map_err(git_err)?
@@ -5657,15 +5669,19 @@ impl Workflows {
             .as_str()
             .ok_or_else(|| WorkflowError::conflict("Missing implementation base"))?;
         // What the commit records against its base, through the staged-secret guard first: a
-        // secret file ends the run `blocked-secret` and nothing is committed.
+        // secret file ends the run `blocked-secret` and nothing is committed. `commit-tree`
+        // runs with the worktree's settings as recorded (no planted signing program).
+        let git = ws
+            .get(&worktree_id)
+            .and_then(|rec| ws.guarded_git(&rec))
+            .map_err(WorkflowError::from_git)?;
         tamma_git::hygiene::guard(
-            &tamma_git::hygiene::committed(ws.git(), &root, Some(base), tree)
+            &tamma_git::hygiene::committed(&git, &root, Some(base), tree)
                 .map_err(WorkflowError::from_git)?,
             tamma_git::hygiene::Guarded::Commit,
         )
         .map_err(WorkflowError::from_git)?;
-        let head = ws
-            .git()
+        let head = git
             .cmd(&root)
             .repository_identity()
             .map_err(git_err)?
