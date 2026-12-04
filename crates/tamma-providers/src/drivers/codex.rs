@@ -1251,6 +1251,8 @@ impl CodexTurn {
 /// every question; no answer within the approval bound (or cancellation) answers nothing.
 fn await_question_answer(params: &Value, exec: &TurnExecutionContext) -> Value {
     let deadline = Instant::now() + exec.approval_timeout;
+    // The person's time to answer is left out of the turn's time limit once answered.
+    let wait = exec.person_wait().begin();
     let answer = loop {
         if exec.cancel.is_cancelled() || Instant::now() >= deadline {
             break None;
@@ -1260,6 +1262,11 @@ fn await_question_answer(params: &Value, exec: &TurnExecutionContext) -> Value {
         }
         std::thread::sleep(POLL);
     };
+    if answer.is_some() {
+        wait.answered();
+    } else {
+        drop(wait);
+    }
     let mut answers = Map::new();
     if let Some(text) = answer {
         for q in params
@@ -1587,7 +1594,7 @@ impl CodexDriver {
                     return (Err(cancelled()), false);
                 }
             }
-            if now.duration_since(started) >= self.limits.turn_timeout {
+            if exec.working_time(now, started) >= self.limits.turn_timeout {
                 conn.kill();
                 return (
                     Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain()),
@@ -1843,7 +1850,7 @@ impl CodexDriver {
                 conn.kill();
                 return Err(cancelled());
             }
-            if started.elapsed() >= self.limits.turn_timeout {
+            if exec.working_time(Instant::now(), started) >= self.limits.turn_timeout {
                 conn.kill();
                 return Err(
                     ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain()

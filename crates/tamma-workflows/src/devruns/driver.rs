@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -244,6 +244,13 @@ fn clip(text: &str, max: usize) -> String {
 
 /// The most of a diff a stage prompt carries.
 const MAX_DIFF: usize = 48 * 1024;
+/// How many times one step runs again after its turn was stopped before it finished (a
+/// person's stop, the daemon stopping, a cancel during an approval wait). Such a turn is not
+/// the agent's failure, so it spends none of the stage's attempts; past this cap the stopped
+/// turn counts as a failed attempt, so a turn that keeps being stopped cannot loop forever.
+pub const MAX_INTERRUPTED_TURNS: u32 = 2;
+/// The note the next attempt reads after a stopped turn counted as a failed attempt.
+const STOPPED_TURN_NOTE: &str = "The previous turn was stopped before it finished.";
 
 /// The start of `text`, at most `max` bytes (a diff is read from its start).
 fn head(text: &str, max: usize) -> String {
@@ -269,6 +276,22 @@ fn tail(text: &str) -> String {
         start += 1;
     }
     text[start..].to_owned()
+}
+
+/// Whether the work run a dev run works for was cancelled (a failed work run can be resumed,
+/// and its runs with it). A run with no local work run never counts as ended here.
+fn work_ended(conn: &Connection, row: &DevRunRow) -> Result<bool> {
+    let Some(work) = row.work_workflow_id.as_deref() else {
+        return Ok(false);
+    };
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT status FROM workflows WHERE workflow_id = ?1",
+            params![work],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(status.as_deref() == Some("cancelled"))
 }
 
 fn kind_of(row: &DevRunRow) -> Kind {
@@ -724,7 +747,11 @@ impl Workflows {
         loop {
             let result = self.devrun_pass(run_id);
             let mut driving = lock(&self.driving);
-            if result.is_ok() && driving.get_mut(run_id).is_some_and(std::mem::take) {
+            // A stopping daemon starts no further pass.
+            if result.is_ok()
+                && driving.get_mut(run_id).is_some_and(std::mem::take)
+                && !self.devrun_stopping()
+            {
                 continue;
             }
             driving.remove(run_id);
@@ -748,6 +775,17 @@ impl Workflows {
             if row.status != status::ACTIVE {
                 return Ok(row.status);
             }
+            // The daemon is stopping: no call, turn or test run starts; the step stays for
+            // the restart.
+            if self.devrun_stopping() {
+                return Ok(row.status);
+            }
+            // The work run it works for ended (a cancel that has not reached this run yet):
+            // it ends too instead of starting another turn.
+            if self.read(|c| work_ended(c, &row))? {
+                self.devrun_cancel_run(&row.run_id, "work", false, false)?;
+                continue;
+            }
             let kind = kind_of(&row);
             let backend = match self.dev_backend(kind, &row.engine) {
                 Ok(b) => b,
@@ -770,6 +808,10 @@ impl Workflows {
                         None => match self.devrun_run_stage(&row) {
                             Ok(Some(r)) => r,
                             Ok(None) => continue,
+                            // Stopped by the shutdown: the step stays for the restart.
+                            Err(e) if e.stable_code() == Some(crate::ports::DAEMON_STOPPING) => {
+                                return Ok(row.status);
+                            }
                             Err(e) => {
                                 self.devrun_error(&row, &e)?;
                                 return Ok(row.status);
@@ -1317,8 +1359,18 @@ impl Workflows {
         if self.read(|c| store::load(c, &row.run_id))?.status != status::ACTIVE {
             return Ok(None);
         }
+        let mut stopped = false;
         let reply = match reply {
             Ok(reply) => reply,
+            // The daemon is stopping: nothing is counted or recorded, and no new turn starts
+            // here; the step runs after the restart.
+            Err(e) if e.reason.as_deref() == Some(crate::ports::DAEMON_STOPPING) => {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    crate::ports::DAEMON_STOPPING,
+                    "Tamma is stopping; the step runs again after the restart.",
+                ));
+            }
             // No account now: the step waits and runs again on the next drive.
             Err(e) if e.retryable => {
                 return Err(WorkflowError::coded(
@@ -1327,9 +1379,30 @@ impl Workflows {
                     e.message,
                 ))
             }
+            // Stopped before it finished while the run goes on: nothing is measured or
+            // recorded, and the step runs again without spending an attempt (up to a cap).
+            // Past the cap it is one failed attempt, said as such, with no test run.
+            Err(e) if e.reason.as_deref() == Some(crate::ports::TURN_CANCELLED) => {
+                if self.devrun_turn_interrupted(row)? {
+                    return Ok(None);
+                }
+                stopped = true;
+                stages::DevReply::default()
+            }
             Err(_) => stages::DevReply::default(),
         };
-        let mut parsed = stages::read_reply(kind, &stage, row.round, &reply.raw, &facts);
+        let mut parsed = if stopped {
+            let mut facts = facts.clone();
+            facts.notes = Some(STOPPED_TURN_NOTE.into());
+            stages::Parsed {
+                receipt: Some(StepReceipt::with_status(Status::Failed)),
+                documents: Vec::new(),
+                facts,
+                questions: Vec::new(),
+            }
+        } else {
+            stages::read_reply(kind, &stage, row.round, &reply.raw, &facts)
+        };
         let mut receipt = parsed
             .receipt
             .take()
@@ -1341,8 +1414,9 @@ impl Workflows {
                 facts.authors.push(author);
             }
         }
-        // The values the flows trust: measured here.
+        // The values the flows trust: measured here (a stopped turn left nothing to measure).
         match kind {
+            _ if stopped => {}
             Kind::Coding => self.measure_coding(
                 &stage,
                 &root,
@@ -1412,6 +1486,39 @@ impl Workflows {
             store::save_facts(tx, &row.run_id, &facts)?;
             Ok(Some(receipt))
         })
+    }
+
+    /// Whether the daemon is stopping (the dev agent's provider turns are being stopped).
+    fn devrun_stopping(&self) -> bool {
+        self.cfg
+            .ports
+            .dev_agent
+            .as_ref()
+            .is_some_and(|a| a.is_stopping())
+    }
+
+    /// Counts a stopped turn of the row's step. `true`: the step may run again uncounted (a
+    /// run that ended, or whose work run ended, is not counted: the next pass stops it).
+    fn devrun_turn_interrupted(&self, row: &DevRunRow) -> Result<bool> {
+        let again = self.tx(|tx| {
+            let r = store::load(tx, &row.run_id)?;
+            if r.status != status::ACTIVE || r.step_seq != row.step_seq || work_ended(tx, &r)? {
+                return Ok(true);
+            }
+            let mut facts = store::data(tx, &row.run_id)?.facts;
+            if facts.interrupted_step != row.step_seq {
+                facts.interrupted_step = row.step_seq;
+                facts.interrupted_turns = 0;
+            }
+            if facts.interrupted_turns >= MAX_INTERRUPTED_TURNS {
+                return Ok(false);
+            }
+            facts.interrupted_turns += 1;
+            store::save_facts(tx, &row.run_id, &facts)?;
+            Ok(true)
+        })?;
+        tracing::info!(run_id = %row.run_id, step = row.step_seq, again, "devrun turn stopped before it finished");
+        Ok(again)
     }
 
     #[allow(clippy::too_many_arguments)]

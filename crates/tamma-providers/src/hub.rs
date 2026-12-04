@@ -639,6 +639,21 @@ fn pin_error_reason(err: &ProviderError) -> String {
     .to_owned()
 }
 
+/// A turn is `Cancelled` only when Tamma stopped it (its control was cancelled). A tool that
+/// aborted the turn on its own (an ACP `cancelled` stop, a Codex `interrupted` turn, an
+/// OpenCode `MessageAbortedError`, a Pi `aborted` stop) failed for its own reasons: callers
+/// treat a cancelled turn as not the agent's failure and run it again.
+fn stopped_only_by_tamma(
+    mut err: ProviderError,
+    exec: Option<&crate::driver::TurnExecutionContext>,
+) -> ProviderError {
+    if err.kind == ErrorKind::Cancelled && !exec.is_some_and(|e| e.cancel.is_cancelled()) {
+        err.kind = ErrorKind::Unknown;
+        err.message = format!("the tool stopped the turn on its own: {}", err.message);
+    }
+    err
+}
+
 /// Why a pinned account could not run, in the words the chat shows.
 fn pin_fallback_phrase(reason: &str) -> &'static str {
     match reason {
@@ -5944,7 +5959,8 @@ impl ProviderHub {
                     .driver
                     .run_turn_streaming(&dispatch.ctx, &dispatch.request, e),
                 None => dispatch.driver.run_turn(&dispatch.ctx, &dispatch.request),
-            });
+            })
+            .map_err(|e| stopped_only_by_tamma(e, exec));
 
             let observed = exec.map(|e| e.take_rate_limits()).unwrap_or_default();
             let now = self.now();
