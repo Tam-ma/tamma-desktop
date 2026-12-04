@@ -1922,15 +1922,15 @@ fn every_stage_with_a_review_cap_declares_its_settler() {
     let mut capped = 0;
     for def in catalog() {
         for stage in &def.stages {
-            if let StageDef::Lifecycle { spec, .. } = stage {
-                assert!(
-                    spec.settle_declared(),
-                    "{} stage {} has a review cap but no settle declaration",
-                    def.id,
-                    spec.stage_id
-                );
-                if spec.reviewers > 0 {
-                    capped += 1;
+            assert!(
+                stage.settle_declared(),
+                "{} stage {} has a review cap but no settle declaration",
+                def.id,
+                stage.id()
+            );
+            if stage.has_review_cap() {
+                capped += 1;
+                if let StageDef::Lifecycle { spec, .. } = stage {
                     assert_eq!(
                         spec.settle,
                         Some(Settle::Team),
@@ -1942,5 +1942,8 @@ fn every_stage_with_a_review_cap_declares_its_settler() {
             }
         }
     }
-    assert!(capped >= 2, "both flows' plan stages are reviewed");
+    assert!(
+        capped >= 3,
+        "both flows' plan stages and the diff review stage are reviewed"
+    );
 }

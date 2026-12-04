@@ -59,6 +59,12 @@ pub const ACCEPT_PROTECTED: &str = "review.settle.accept_protected";
 pub const ACCEPT_MAJOR: &str = "review.settle.accept_major";
 /// Accept while only minor or nit issues are open.
 pub const ACCEPT_MINOR: &str = "review.settle.accept_minor";
+/// Accept a diff while a security, safety or correctness issue (or one of unknown category) is open.
+pub const DIFF_ACCEPT_PROTECTED: &str = "review.settle.diff.accept_protected";
+/// Accept a diff while only other blocking or major issues are open.
+pub const DIFF_ACCEPT_MAJOR: &str = "review.settle.diff.accept_major";
+/// Accept a diff while only minor or nit issues are open.
+pub const DIFF_ACCEPT_MINOR: &str = "review.settle.diff.accept_minor";
 /// Grant the one extra revision round.
 pub const REVISE: &str = "review.settle.revise";
 
@@ -185,15 +191,152 @@ pub(crate) fn risk(review: &Value) -> Risk {
     }
 }
 
-/// The action-matrix action of a settle decision; the person's own choice has none.
-pub(crate) fn action(choice: Choice, risk: Risk) -> Option<&'static str> {
-    match (choice, risk) {
-        (Choice::Accept, Risk::Protected) => Some(ACCEPT_PROTECTED),
-        (Choice::Accept, Risk::Major) => Some(ACCEPT_MAJOR),
-        (Choice::Accept, Risk::Minor) => Some(ACCEPT_MINOR),
-        (Choice::Revise, _) => Some(REVISE),
-        (Choice::Person, _) => None,
+/// What is being settled: a document review (plan, etc.) or an implementation diff review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Target {
+    Document,
+    Diff,
+}
+
+/// The action-matrix action of a settle decision for `target`; the person's own choice has none.
+pub(crate) fn action_for(target: Target, choice: Choice, risk: Risk) -> Option<&'static str> {
+    match (target, choice, risk) {
+        (Target::Document, Choice::Accept, Risk::Protected) => Some(ACCEPT_PROTECTED),
+        (Target::Document, Choice::Accept, Risk::Major) => Some(ACCEPT_MAJOR),
+        (Target::Document, Choice::Accept, Risk::Minor) => Some(ACCEPT_MINOR),
+        (Target::Diff, Choice::Accept, Risk::Protected) => Some(DIFF_ACCEPT_PROTECTED),
+        (Target::Diff, Choice::Accept, Risk::Major) => Some(DIFF_ACCEPT_MAJOR),
+        (Target::Diff, Choice::Accept, Risk::Minor) => Some(DIFF_ACCEPT_MINOR),
+        (_, Choice::Revise, _) => Some(REVISE),
+        (_, Choice::Person, _) => None,
     }
+}
+
+/// The action-matrix action of a document settle decision; the person's own choice has none.
+pub(crate) fn action(choice: Choice, risk: Risk) -> Option<&'static str> {
+    action_for(Target::Document, choice, risk)
+}
+
+/// Each earlier review body, oldest first: its verdict, open issues as `{id, severity, category}`,
+/// and how many of the previous review's open issues it no longer lists.
+pub(crate) fn history_from_bodies(bodies: impl IntoIterator<Item = Value>) -> Vec<Value> {
+    let mut history = Vec::new();
+    let mut previous: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for body in bodies {
+        let open = open_issues(&body);
+        let ids: std::collections::HashSet<String> = open
+            .iter()
+            .filter_map(|i| i["id"].as_str().map(str::to_owned))
+            .collect();
+        history.push(json!({
+            "review": history.len() + 1,
+            "verdict": body["verdict"],
+            "open": issue_refs(&open),
+            "closed_since_previous": previous.difference(&ids).count(),
+        }));
+        previous = ids;
+    }
+    history
+}
+
+/// The escalation card summary for a settle decision that asks the person. When `decided_by`
+/// is `"rule"`, `reason` is always one of the fixed rule messages, never model text.
+pub(crate) fn escalation_summary(
+    stage_id: &str,
+    decided_by: &str,
+    choice: Choice,
+    reason: &str,
+) -> String {
+    let who = match decided_by {
+        "majority" => "the team's majority",
+        "orchestrator" | "orchestrator_red_flag" | "orchestrator_no_majority" => "the Orchestrator",
+        _ => "Tamma",
+    };
+    match choice {
+        Choice::Revise => format!(
+            "Stage {stage_id}: the review rounds ran out and {who} chose one more revision round: {reason} Your automation level asks you first. Request a revision to allow it, or reject."
+        ),
+        Choice::Person if decided_by == "rule" => {
+            format!("Stage {stage_id}: the review rounds ran out. {reason} Request a revision or reject.")
+        }
+        Choice::Person => format!(
+            "Stage {stage_id}: the review rounds ran out and {who} handed it to you. {reason} Request a revision or reject."
+        ),
+        Choice::Accept => reason.to_owned(),
+    }
+}
+
+/// The structured payload for [`EVENT`]: ids, counts, slots, red flags, voter count and
+/// `decided_by` only. Carries no free text, diff text, paths, file names or account names.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn event_record(
+    stage_id: &str,
+    review_id: &str,
+    round: u64,
+    mode: &str,
+    decided_by: &str,
+    answer: &Answer,
+    action: Option<&str>,
+    gate: Option<&crate::governance::ResolvedThreshold>,
+    needs_person: bool,
+    risk: Risk,
+    options: Options,
+    extra_rounds_used: u32,
+    open: &[&Value],
+    team: Option<&Value>,
+) -> Value {
+    let mut record = json!({
+        "stage_id": stage_id,
+        "review_id": review_id,
+        "round": round,
+        "mode": mode,
+        "decided_by": decided_by,
+        "decision": answer.choice.as_str(),
+        "invalid_answer": answer.invalid,
+        "action": action,
+        "action_level": gate.map(|g| g.min_autonomy),
+        "dial": gate.map(|g| g.dial),
+        "needs_person": needs_person,
+        "risk": risk.as_str(),
+        "revise_allowed": options.revise,
+        "extra_rounds_used": extra_rounds_used,
+        "extra_rounds_max": EXTRA_ROUNDS,
+        "open_count": open.len(),
+        "protected_count": open.iter().filter(|i| protected(i)).count(),
+        "open_issues": issue_refs(open),
+    });
+    if let (Some(team), Some(record)) = (team, record.as_object_mut()) {
+        for (k, v) in team.as_object().into_iter().flatten() {
+            record.insert(k.clone(), v.clone());
+        }
+    }
+    record
+}
+
+/// Inputs to the shared settle runner (`Workflows::execute_settle`).
+pub(crate) struct RunInput<'a> {
+    pub mode: Option<Settle>,
+    pub project_id: &'a str,
+    pub workflow_id: &'a str,
+    /// `lifecycle_runs.run_id` used to journal settle turns in `lifecycle_ops`.
+    pub run_id: &'a str,
+    pub round: u64,
+    pub document_name: &'a str,
+    pub request: &'a str,
+    pub document: &'a Value,
+    pub review: &'a Value,
+    pub history: &'a [Value],
+    pub options: Options,
+    /// Team members (`(slot, route)`): `Some(None)` = unpinned (Orchestrator),
+    /// `Some(Some(pin))` = strictly pinned member, `None` = no accepted turn route known.
+    pub members: Vec<(String, Option<Option<tamma_providers::hub::ModelPin>>)>,
+}
+
+/// Output of the shared settle runner (`Workflows::execute_settle`).
+pub(crate) struct RunOutcome {
+    pub answer: Answer,
+    pub decided_by: &'static str,
+    pub team: Option<Value>,
 }
 
 /// `{id, severity, category}` of each open issue: what the event and the history carry.
@@ -732,6 +875,26 @@ mod tests {
         assert_eq!(action(Choice::Accept, Risk::Minor), Some(ACCEPT_MINOR));
         assert_eq!(action(Choice::Revise, Risk::Protected), Some(REVISE));
         assert_eq!(action(Choice::Person, Risk::Protected), None);
+        assert_eq!(
+            action_for(Target::Diff, Choice::Accept, Risk::Protected),
+            Some(DIFF_ACCEPT_PROTECTED)
+        );
+        assert_eq!(
+            action_for(Target::Diff, Choice::Accept, Risk::Major),
+            Some(DIFF_ACCEPT_MAJOR)
+        );
+        assert_eq!(
+            action_for(Target::Diff, Choice::Accept, Risk::Minor),
+            Some(DIFF_ACCEPT_MINOR)
+        );
+        assert_eq!(
+            action_for(Target::Diff, Choice::Revise, Risk::Protected),
+            Some(REVISE)
+        );
+        assert_eq!(
+            action_for(Target::Diff, Choice::Person, Risk::Protected),
+            None
+        );
         assert!(options(0).revise);
         assert!(!options(1).revise);
     }
