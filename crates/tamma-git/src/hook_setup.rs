@@ -748,7 +748,7 @@ mod tests {
             std::fs::write(&path, edited)?;
             assert_eq!(
                 check_with_cli(&git, &repo, Some(&before_move), None, Some(&new))?.changed,
-                ["hooks/pre-commit"]
+                [".git/hooks/pre-commit"]
             );
             std::fs::write(&path, clean)?;
             secret_hook::remove(&record)?;
