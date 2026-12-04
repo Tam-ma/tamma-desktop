@@ -1017,7 +1017,7 @@ fn drive(
                 return Err(cancelled());
             }
         }
-        if now.duration_since(started) >= limits.turn_timeout {
+        if exec.working_time(now, started) >= limits.turn_timeout {
             peer.control.kill();
             return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
         }

@@ -45,6 +45,9 @@ pub fn tamma_cmd(home: &Path, args: &[&str]) -> Command {
         .env_remove("TAMMA_DAEMON_BIN")
         .env_remove(tamma_core::AGENT_SESSION_ENV)
         .env("TAMMA_NO_BOOTSTRAP", "1")
+        // A test that bootstraps starts a debug-build daemon, often beside many other tests:
+        // it may take longer than the 10 s a person's cold start gets.
+        .env(tamma_cli::session::BOOTSTRAP_TIMEOUT_ENV, "60")
         .env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1");
     cmd
 }
@@ -306,5 +309,15 @@ pub async fn seed(c: &mut Client) {
             wf_tag("wf-1"),
         )
         .await;
+    }
+}
+
+/// Writes `input` to a command's stdin, then closes it. A command that refuses before it reads
+/// its stdin may already have exited, so a broken pipe is expected; anything else fails.
+pub fn give_stdin(mut stdin: std::process::ChildStdin, input: &[u8]) {
+    use std::io::Write as _;
+    match stdin.write_all(input) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => panic!("stdin: {e}"),
+        _ => {}
     }
 }

@@ -929,6 +929,7 @@ export const ar: Record<MessageKey, string> = {
   "tammaAi.signOut": "تسجيل الخروج",
   "tammaAi.requestLength": "Shorten your request to 4,256 characters or fewer for Tamma AI.",
   "tammaAi.revoke": "إلغاء ربط هذا الحاسوب",
+  "tammaAi.borrowed": "يستخدم هذا التطبيق تسجيل دخول Tamma AI الخاص بحاسوب آخر، لذا لا يمكنه تسجيل الدخول أو الخروج أو إلغاء الربط أو فصل GitHub.",
   "tammaAi.conn.expired": "انتهت صلاحية تسجيل دخولك. سجّل الدخول مجددًا.",
   "tammaAi.conn.linkFailed": "تم تسجيل الدخول. تعذّر ربط هذا الحاسوب.",
   "tammaAi.conn.linkedLocal": "مربوط. Tamma AI متوقف، لذا يجري التخطيط على هذا الحاسوب.",

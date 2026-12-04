@@ -21,6 +21,7 @@
 //!   channel only records: outcomes are decided here exactly as before.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -655,6 +656,9 @@ impl TurnEventSink for RegistrySink {
     }
 }
 
+/// The `data.reason` of a turn refused because the daemon is stopping.
+pub const DAEMON_STOPPING: &str = "daemon_stopping";
+
 /// Told to the harness when the environment access floor refuses a request.
 pub const ENV_REFUSAL: &str = "refused by Tamma's environment access rules: this reaches a \
 production (or unlabeled) server or database, or Tamma's own settings, and no one can allow \
@@ -667,6 +671,9 @@ Reading it is fine; to change it, open a thread in that project and hand the wor
 struct RegistryApprovals {
     turn: Arc<LiveTurn>,
     timeout: Duration,
+    /// The turn's person-wait clock: a parked ask counts while it waits and, once closed,
+    /// only when the person answered it.
+    clock: Arc<crate::driver::PersonWaitClock>,
 }
 
 impl ApprovalHandler for RegistryApprovals {
@@ -694,6 +701,7 @@ impl ApprovalHandler for RegistryApprovals {
             return ApprovalDecision::deny("the turn is no longer running");
         };
         let deadline = Instant::now() + self.timeout;
+        let wait = self.clock.begin();
         let (decision, cause) = loop {
             match rx.recv_timeout(APPROVAL_POLL) {
                 Ok(d) => break (d, "operator"),
@@ -715,6 +723,11 @@ impl ApprovalHandler for RegistryApprovals {
                 break (ApprovalDecision::deny("approval timed out"), "timeout");
             }
         };
+        if cause == "operator" {
+            wait.answered();
+        } else {
+            drop(wait);
+        }
         let (removed, meta) = {
             let mut st = self.turn.lock();
             let removed = st.pending.remove(&req.request_id).is_some();
@@ -778,6 +791,8 @@ pub struct ActiveTurnRegistry {
     store: EventSink,
     /// The daemon's link to each project's Tamma; attached once workflows are open.
     agent: OnceLock<Arc<dyn AgentChannel>>,
+    /// Set by [`Self::cancel_all`] (the daemon is stopping): no new turn starts after it.
+    stopping: AtomicBool,
 }
 
 impl std::fmt::Debug for ActiveTurnRegistry {
@@ -796,7 +811,14 @@ impl ActiveTurnRegistry {
             turns: Mutex::new(HashMap::new()),
             store,
             agent: OnceLock::new(),
+            stopping: AtomicBool::new(false),
         }
+    }
+
+    /// Whether the daemon is stopping ([`Self::cancel_all`] ran): turns that end now were
+    /// stopped by the shutdown, and new ones are refused.
+    pub fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
     }
 
     /// Attaches the project agent channel (first call wins). Turns registered afterwards
@@ -914,7 +936,19 @@ impl ActiveTurnRegistry {
             thread_execution,
             None,
         )?;
-        let result = hub.run_turn_streaming(spec, &exec);
+        let mut result = hub.run_turn_streaming(spec, &exec);
+        // Only Tamma's own stop makes a turn `cancelled` (the hub already maps a tool's own
+        // abort to a failure; this keeps the guarantee for every result shape).
+        if !turn.control.is_cancelled() {
+            if let Ok(v) = result.as_mut() {
+                if v["error"]["kind"] == "cancelled" {
+                    v["error"]["kind"] = json!("unknown");
+                }
+                if v["status"] == "cancelled" {
+                    v["status"] = json!("failed");
+                }
+            }
+        }
         Self::finish(&turn, &result);
         result
     }
@@ -942,6 +976,13 @@ impl ActiveTurnRegistry {
             .filter(|p| !p.is_empty())
             .or_else(|| agent.as_ref()?.project_for(&spec.workflow_id));
         let mut map = self.lock();
+        if self.is_stopping() {
+            return Err(HubError::new(
+                tamma_core::ErrorCode::Conflict,
+                "Tamma is stopping; no new turn starts.",
+            )
+            .with_data(json!({"reason": DAEMON_STOPPING})));
+        }
         Self::prune(&mut map);
         let running: Vec<&Arc<LiveTurn>> = map
             .values()
@@ -1007,14 +1048,17 @@ impl ActiveTurnRegistry {
             turn: turn.clone(),
             approval_timeout: interactive.then_some(timeout),
         };
+        let clock = Arc::new(crate::driver::PersonWaitClock::default());
         let mut exec = TurnExecutionContext::new(Arc::new(sink))
             .with_control(control)
+            .with_person_wait(clock.clone())
             // The registry's own bound fires first so the resolution is recorded.
             .with_approval_timeout(timeout + Duration::from_secs(2));
         if interactive {
             exec = exec.with_approvals(Arc::new(RegistryApprovals {
                 turn: turn.clone(),
                 timeout,
+                clock,
             }));
         }
         if let Some(existing) = thread_execution {
@@ -1327,9 +1371,11 @@ impl ActiveTurnRegistry {
         json!({"turns": turns})
     }
 
-    /// Cancels every running turn (daemon shutdown).
+    /// Cancels every running turn and refuses new ones (daemon shutdown).
     pub fn cancel_all(&self) {
-        for t in self.lock().values() {
+        let map = self.lock();
+        self.stopping.store(true, Ordering::SeqCst);
+        for t in map.values() {
             t.control.cancel();
         }
     }
@@ -1414,6 +1460,82 @@ mod tests {
             assert!(!exec.decide(&req).is_allow());
             if !cancel {
                 assert!(turn.lock().pending.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn after_cancel_all_no_new_turn_starts() {
+        let registry = ActiveTurnRegistry::new(Arc::new(|_| {}));
+        let spec: TurnStartSpec =
+            serde_json::from_value(json!({"workflow_id":"w", "input":"test"})).unwrap();
+        let register = |r: &ActiveTurnRegistry| {
+            r.register(
+                Arc::new(tamma_decide::RulesEngine),
+                &spec.turn_spec(),
+                None,
+                true,
+                Duration::from_millis(10),
+                None,
+                None,
+            )
+        };
+        let (turn, _exec) = register(&registry).unwrap();
+        assert!(!registry.is_stopping());
+        registry.cancel_all();
+        assert!(turn.control.is_cancelled());
+        assert!(registry.is_stopping());
+        // Even for another workflow: the daemon is stopping.
+        let err = register(&registry).err().unwrap();
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d["reason"].as_str()),
+            Some(DAEMON_STOPPING)
+        );
+    }
+
+    #[test]
+    fn a_persons_answer_is_person_wait_and_a_timed_out_ask_is_not() {
+        for answer in [true, false] {
+            let registry = Arc::new(ActiveTurnRegistry::new(Arc::new(|_| {})));
+            let weak = Arc::downgrade(&registry);
+            let notify: TurnNotifier = Arc::new(move |id, event| {
+                if answer && kind_of(&event.event) == "approval_requested" {
+                    let weak = weak.clone();
+                    let id = id.to_owned();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(80));
+                        let _ = weak.upgrade().unwrap().respond(
+                            &id,
+                            "1",
+                            ApprovalChoice::AllowOnce,
+                            None,
+                        );
+                    });
+                }
+            });
+            let spec: TurnStartSpec =
+                serde_json::from_value(json!({"workflow_id":"w", "input":"test"})).unwrap();
+            let (_turn, exec) = registry
+                .register(
+                    Arc::new(tamma_decide::RulesEngine),
+                    &spec.turn_spec(),
+                    None,
+                    true,
+                    Duration::from_millis(400),
+                    None,
+                    Some(notify),
+                )
+                .unwrap();
+            let req: ApprovalRequest =
+                serde_json::from_value(json!({"tool_name":"Write","request_id":"1"})).unwrap();
+            exec.sink
+                .on_event(TurnEvent::ApprovalRequested(req.clone()));
+            assert_eq!(exec.decide(&req).is_allow(), answer);
+            let waited = exec.person_wait().waited(Instant::now());
+            if answer {
+                assert!(waited >= Duration::from_millis(60), "{waited:?}");
+            } else {
+                assert_eq!(waited, Duration::ZERO);
             }
         }
     }
