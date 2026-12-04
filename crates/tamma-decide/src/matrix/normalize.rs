@@ -1477,6 +1477,18 @@ impl State {
             }
             self.newline_value = false;
             let e = self.expand(w);
+            // Line breaks only at the start of a written argument (`node -e "<LF>code"`) end
+            // nothing: the argument reads as it would without them. Any other line break, and
+            // any in the command name or a variable's value, still fails closed below.
+            if n > 0 && !self.newline_value {
+                if let Some(l) = literal(&e) {
+                    let t = l.trim_start_matches(['\n', '\r']);
+                    if t.len() != l.len() && !t.is_empty() && !t.contains(['\n', '\r']) {
+                        text.push_str(&canonical(&quote(t))?);
+                        continue;
+                    }
+                }
+            }
             if self.newline_value || has_line_break(&e) {
                 match (plain_text_word(&words, n), literal(&e)) {
                     (true, Some(l)) => {
@@ -1975,6 +1987,13 @@ mod tests {
         assert_eq!(f(r#"grep -n "a\|b" src"#).unwrap(), r"grep -n 'a\|b' src");
         // Code with a line break is not flattened; printed text and a commit message are.
         assert_eq!(f("node -e 'a\nb'"), None);
+        // Line breaks only at the start read as if absent; any later one still fails closed.
+        assert_eq!(f("node -e \"\nconst s=1\"").unwrap(), "node -e 'const s=1'");
+        assert_eq!(f("node -e '\r\n\nx'").unwrap(), "node -e x");
+        assert_eq!(f("node -e '\na\nb'"), None);
+        assert_eq!(f("node -e '\na\n'"), None);
+        assert_eq!(f("node -e '\n'"), None);
+        assert_eq!(f("'\nnode' -e x"), None);
         assert_eq!(f("env sed -n '1p\nw x' a"), None);
         assert_eq!(f("echo 'a\nb'").unwrap(), "echo 'a b'");
     }

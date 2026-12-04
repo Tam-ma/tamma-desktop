@@ -1203,3 +1203,69 @@ fn r4_l2_curl_remote_name_is_a_write() {
     }
     runs(&run, &ctx, &["curl -s http://127.0.0.1:8792/x"]);
 }
+
+/// tabby-currency v0.1.33, command 3: inline code that starts with a line break is read as
+/// inline code (`shell.run.local`, raised to 85 without a sandbox), not left unread (101). It
+/// still asks at 75; only the reason changes. A line break anywhere else still leaves it unread.
+#[test]
+fn a_leading_line_break_in_inline_code_is_read() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    let read = [
+        "git status --short; node -e \"\nconst s=require('./src/split.js'); console.log(s)\"; echo done",
+        "node -e \"\nconsole.log(1)\"",
+        "node -e '\n\nconsole.log(1)'",
+        "python3 -c \"\nprint(1)\"",
+        "node -e \"\r\nconsole.log(1)\"",
+    ];
+    asks(&run, &ctx, &read);
+    for cmd in read {
+        let cls = run.bash(cmd);
+        assert_eq!(
+            (cls.action_id.as_str(), cls.level),
+            ("shell.run.local", 85),
+            "{cmd}"
+        );
+        assert!(
+            cls.part_decisions
+                .iter()
+                .any(|p| p.action_id == "shell.run.local"
+                    && p.raised_by.as_deref() == Some("no_sandbox")),
+            "{cmd}: {:?}",
+            cls.part_decisions
+        );
+        // The same decision as without the leading line break.
+        let plain = cmd
+            .replace("\"\r\n", "\"")
+            .replace("\"\n", "\"")
+            .replace("'\n\n", "'");
+        let without = run.bash(&plain);
+        assert_eq!(
+            (cls.action_id.as_str(), cls.level),
+            (without.action_id.as_str(), without.level),
+            "{cmd} vs {plain}"
+        );
+    }
+    // Nothing widens: a line break after the start, a command name that starts with one, or a
+    // value with one stays unread.
+    for cmd in [
+        "node -e \"\nconst a=1\nconsole.log(a)\"",
+        "node -e \"\nconsole.log(1)\n\"",
+        "'\nnode' -e x",
+        "sed -n \"\n1p\nw /tmp/x\" a",
+        "X=\"\nconsole.log(1)\"; node -e \"$X\"",
+    ] {
+        let cls = run.bash(cmd);
+        assert_eq!(
+            cls.level, 101,
+            "{cmd}: {} {:?}",
+            cls.action_id, cls.part_decisions
+        );
+    }
+    // In a verified sandbox it follows the dial like any inline code.
+    runs(
+        &run,
+        &ctx.clone().with_sandbox_verified(true),
+        &["node -e \"\nconsole.log(1)\""],
+    );
+}
