@@ -61,6 +61,9 @@ pub enum Unavailable {
     /// The program is not an absolute path, or the working folder is outside the run.
     #[error("sandbox.program_rejected")]
     ProgramRejected,
+    /// The caller set a dynamic-loader variable (`DYLD_*`, `LD_*`, …).
+    #[error("sandbox.env_rejected")]
+    EnvRejected,
     /// The wrapped command could not start.
     #[error("sandbox.spawn_failed")]
     SpawnFailed,
@@ -91,6 +94,7 @@ impl Unavailable {
             Unavailable::PolicyInvalid => "sandbox.policy_invalid",
             Unavailable::PolicyNotExpressible => "sandbox.policy_not_expressible",
             Unavailable::ProgramRejected => "sandbox.program_rejected",
+            Unavailable::EnvRejected => "sandbox.env_rejected",
             Unavailable::SpawnFailed => "sandbox.spawn_failed",
             Unavailable::NoReport => "sandbox.no_report",
             Unavailable::Timeout => "sandbox.timeout",

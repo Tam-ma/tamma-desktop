@@ -19,6 +19,10 @@ getrandom.workspace = true
 hex.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# Owner checks (`geteuid`) and killing a spawn's whole process group (`killpg`).
+nix = { workspace = true, features = ["signal", "user", "process"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 
