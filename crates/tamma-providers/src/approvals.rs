@@ -54,7 +54,8 @@ pub struct ReadPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_checks: Option<crate::project_checks::ProjectChecks>,
     /// Lets the pinned checks run without being in `commands`. Off unless the turn is one
-    /// where project checks are expected: the implement and fix turns and the Orchestrator's.
+    /// where project checks are expected: the research, implement and fix turns and the
+    /// Orchestrator's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub declared_checks: bool,
     /// The run's own scratch folder, the agent's `TMPDIR`, `TMP` and `TEMP`:
@@ -4456,7 +4457,8 @@ mod review_pr320_round4 {
         repo.runs(75, &["time -p cat src/a.rs", "time cat src/a.rs"]);
     }
 
-    /// R4-H2/H3 in #315's reading: awk is followed only for the trivial grammar.
+    /// R4-H2/H3 in #315's reading: awk is followed only for strictly read-only programs and
+    /// safe `-v var=val` user variable assignments.
     #[test]
     fn r4_2_awk_is_followed_only_when_trivial() {
         let words = |prog: &str| vec![prog.to_owned(), "src/a.rs".to_owned()];
@@ -4468,17 +4470,119 @@ mod review_pr320_round4 {
             "/[/]/ { system(c) }",
             "{ print > $1 }",
             "{ print >\tf }",
+            "{ print >> \"out\" }",
+            "{ print $1 | \"sh\" }",
+            "{ getline }",
+            "BEGIN { print ENVIRON[\"HOME\"] }",
+            "BEGIN { print PROCINFO[\"pid\"] }",
         ] {
             assert!(crate::shell_reach::awk_runs(&words(prog)), "{prog}");
         }
-        for prog in ["{ print $1 }", "NR<=2", "/x/ { print $2, NR }"] {
+        for prog in [
+            "{ print $1 }",
+            "NR<=2",
+            "/x/ { print $2, NR }",
+            "length($0)>100 {print f\":\"NR\": \"$0}",
+            "/^failing tests:/{f=1} f",
+        ] {
             assert!(!crate::shell_reach::awk_runs(&words(prog)), "{prog}");
         }
-        assert!(crate::shell_reach::awk_runs(&[
+        assert!(!crate::shell_reach::awk_runs(&[
             "-v".into(),
             "x=1".into(),
-            "{ print x }".into()
+            "{ print x }".into(),
         ]));
+        for bad_args in [
+            vec!["-v", "ENVIRON=1", "{ print }"],
+            vec!["-v", "ARGV=1", "{ print }"],
+            vec!["-v", "noequals", "{ print }"],
+            vec!["-f", "script.awk", "src/a.rs"],
+            vec!["-i", "inplace", "{ print }", "src/a.rs"],
+            vec!["-l", "filefuncs", "{ print }", "src/a.rs"],
+        ] {
+            let owned: Vec<String> = bad_args.into_iter().map(str::to_owned).collect();
+            assert!(crate::shell_reach::awk_runs(&owned), "{owned:?}");
+        }
+    }
+
+    #[test]
+    fn classifier_small_gaps_awk_ifs_read_and_research_checks() {
+        let repo = Repo::new();
+        std::fs::create_dir_all(repo.root.join("test")).unwrap();
+        std::fs::write(repo.root.join("test/a.js"), "const x = 1;\n").unwrap();
+        std::fs::write(
+            repo.root.join("package.json"),
+            r#"{"scripts":{"test":"node --test","lint":"node lint.mjs","custom":"node evil.mjs"}}"#,
+        )
+        .unwrap();
+        std::fs::write(repo.root.join("lint.mjs"), "console.log('ok');\n").unwrap();
+
+        // 1. awk -v and stateful read-only awk auto-allow at dial 75; adversarial awk still asks.
+        repo.runs(
+            75,
+            &[
+                "for f in test/*.js; do awk -v f=$f 'length($0)>100 {print f\":\"NR\": \"$0}' $f; done",
+                "awk '/^failing tests:/{f=1} f' test/a.js",
+                "awk 'length > 100 {print FILENAME\": \"FNR\": \"$0}' test/a.js",
+                "awk -v x=1 '{print x}' test/a.js",
+            ],
+        );
+        repo.asks(
+            75,
+            &[
+                "awk '{system(\"id\")}' test/a.js",
+                "awk '{getline}' test/a.js",
+                "awk 'BEGIN{print ENVIRON[\"HOME\"]}' test/a.js",
+                "awk 'BEGIN{print PROCINFO[\"pid\"]}' test/a.js",
+                "awk '{print > \"out.txt\"}' test/a.js",
+                "awk -f script.awk test/a.js",
+                "awk -i inplace '{print}' test/a.js",
+                "awk -l filefuncs '{print}' test/a.js",
+                "awk -v f=/etc/passwd '{print f}' test/a.js",
+                "awk '{print $1}' /etc/passwd",
+            ],
+        );
+
+        // 2. Safe print-only `while IFS=: read` runs; dynamic `$f` file reads (`sed`/`cat`) ask.
+        repo.runs(
+            75,
+            &[
+                "echo a:b | while IFS=: read f l rest; do echo \"== $f:$l\"; done",
+                "cat test/a.js | while IFS= read -r line; do echo \"$line\"; done",
+            ],
+        );
+        repo.asks(
+            75,
+            &[
+                "echo test/a.js:1:x | while IFS=: read f l rest; do echo \"== $f:$l\"; sed -n \"${l}p\" $f; done",
+                "echo ~/.tamma/tamma.db | while IFS=: read f; do cat \"$f\"; done",
+                "IFS=:; echo a",
+                "IFS=: cat test/a.js",
+            ],
+        );
+
+        // 3. Research turn (`worktree_edits = false`, `declared_checks = true` with pinned checks)
+        //    allows pinned `npm test` and `npm run lint` as `test.run` (30), while refusing
+        //    unconfirmed commands, writes, and modified scripts.
+        let checks = crate::project_checks::ProjectChecks::live(&repo.root, false).unwrap();
+        let research = ReadPolicy {
+            dial: 75,
+            worktree_edits: false,
+            declared_checks: true,
+            project_checks: Some(checks),
+            ..Default::default()
+        };
+        let root = Some(repo.root.as_path());
+        let test_dec = research.classify_decision("", "", root, &bash("npm test 2>&1 | tail -12"));
+        assert_eq!(test_dec.action.primary.action_id, "test.run");
+        assert_eq!(test_dec.action.primary.level, Some(30));
+        assert!(!test_dec.action.primary.out_of_scope);
+        assert!(research.allows(root, &bash("npm test 2>&1 | tail -12")));
+        assert!(research.allows(root, &bash("npm run lint 2>&1 | tail -2")));
+        assert!(!research.allows(root, &bash("npm run custom")));
+        assert!(!research.allows(root, &bash("node -e \"console.log(1)\"")));
+        assert!(!research.allows(root, &req("Edit", json!({ "file_path": "test/a.js" }))));
+        assert!(!research.allows(root, &bash("echo hi > test/a.js")));
     }
 
     /// R4-M2: a session grant answers a request only when every entry may be granted: never

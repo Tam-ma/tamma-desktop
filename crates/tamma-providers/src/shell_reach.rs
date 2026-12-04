@@ -511,7 +511,6 @@ const UNFOLLOWED: &[&str] = &[
     "case",
     "select",
     "coproc",
-    "read",
     "mapfile",
     "readarray",
     "getopts",
@@ -758,23 +757,53 @@ fn inline_code(program: &str, args: &[String]) -> Option<bool> {
     Some(!operand && !args.iter().any(|a| info.contains(&a.as_str())))
 }
 
-/// An awk program that is not trivial (the command map's grammar: patterns, and actions that
-/// only print fields, `NR`, `NF`, numbers and strings), or one this reading can't see
-/// (`-f file`, `-v`, other options). Anything else may run commands, read other files
-/// (`ARGV`, `getline`) or write (`print > f`), so it is not followed (#320, fourth review).
+/// An awk program that is not strictly read-only (the command map's grammar: patterns, safe
+/// scalar state assignments, and actions that only print operands), or one with options this
+/// reading does not allow (`-f file`, `-i inplace`, `-l ext`, invalid `-v`, etc.). Anything else
+/// may run commands, read other files (`ARGV`, `getline`) or write (`print > f`), so it asks.
+///
+/// `-v var=val` is allowed only when `var` is a safe user variable name (not `ARGV`, `ENVIRON`,
+/// `PROCINFO`, etc.); the `val` part is still checked by [`Walk::arg`] against the state-root
+/// fence (and fails closed if it expands from an unknown shell variable).
 pub(crate) fn awk_runs(args: &[String]) -> bool {
     let mut i = 0;
+    let mut after_dd = false;
     while let Some(a) = args.get(i) {
         let a = unliteral(a);
-        if a == "-F" {
-            i += 2;
-            continue;
-        }
-        if a.starts_with("-F") || a == "--" {
+        if !after_dd && a == "--" {
+            after_dd = true;
             i += 1;
             continue;
         }
-        if a.starts_with('-') {
+        if !after_dd && a.starts_with('-') {
+            if a == "-F" {
+                if args.get(i + 1).is_none() {
+                    return true;
+                }
+                i += 2;
+                continue;
+            }
+            if a.starts_with("-F") {
+                i += 1;
+                continue;
+            }
+            if a == "-v" {
+                let Some(val) = args.get(i + 1) else {
+                    return true;
+                };
+                if tamma_decide::matrix::awk_var_assign_name_ok(&unliteral(val)).is_none() {
+                    return true;
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(rest) = a.strip_prefix("-v") {
+                if tamma_decide::matrix::awk_var_assign_name_ok(rest).is_none() {
+                    return true;
+                }
+                i += 1;
+                continue;
+            }
             return true;
         }
         return !tamma_decide::matrix::awk_program_is_safe(&a);
@@ -1813,6 +1842,70 @@ impl Walk<'_> {
         })
     }
 
+    /// Handles `read` (optionally with a command-scoped `IFS=...` prefix directly on `read`):
+    /// validates safe options (`-r`, `-s`, `-p`/`-t`/`-n`/`-d` with argument) and local target
+    /// variable names (never `SHELL_STATE`), and unbinds every target variable from `self.vars` so
+    /// later commands that open a file via `$var` still fail closed (`Reach::Ask`) while pure
+    /// print-only loop bodies (`while IFS=: read f l; do echo "$f:$l"; done`) stay `Reach::Clear`.
+    fn handle_read(&mut self, ifs_assigns: &[(&str, &str)], args: &[String]) {
+        for &(_, val) in ifs_assigns {
+            if self.expand(val).is_none() {
+                return self.unfollowed(args);
+            }
+            self.arg(val, Use::Assign, false);
+        }
+        let mut i = 0;
+        let mut vars: Vec<String> = Vec::new();
+        while let Some(a) = args.get(i) {
+            let plain = unliteral(a);
+            if vars.is_empty() && plain.starts_with('-') {
+                let Some(short) = plain.strip_prefix('-') else {
+                    return self.unfollowed(args);
+                };
+                if short.is_empty() || short.starts_with('-') {
+                    return self.unfollowed(args);
+                }
+                if short.chars().all(|c| matches!(c, 'r' | 's')) {
+                    i += 1;
+                    continue;
+                }
+                if matches!(short, "p" | "t" | "n" | "d") {
+                    let Some(val) = args.get(i + 1) else {
+                        return self.unfollowed(args);
+                    };
+                    if self.expand(val).is_none() {
+                        return self.unfollowed(args);
+                    }
+                    self.arg(val, Use::Print, false);
+                    i += 2;
+                    continue;
+                }
+                if short.starts_with(['p', 't', 'n', 'd']) {
+                    if self.expand(a).is_none() {
+                        return self.unfollowed(args);
+                    }
+                    self.arg(a, Use::Print, false);
+                    i += 1;
+                    continue;
+                }
+                return self.unfollowed(args);
+            }
+            let key = plain.to_ascii_lowercase();
+            if !is_name(&plain) || SHELL_STATE.contains(&key.as_str()) {
+                return self.unfollowed(args);
+            }
+            vars.push(key);
+            i += 1;
+        }
+        if vars.is_empty() {
+            self.vars.remove("reply");
+        } else {
+            for key in vars {
+                self.vars.remove(&key);
+            }
+        }
+    }
+
     fn command(&mut self, s: &Simple) {
         // Redirect targets are always opened.
         for (kind, target) in &s.redirects {
@@ -1823,16 +1916,55 @@ impl Walk<'_> {
             }
         }
         let mut words: &[String] = &s.words;
-        // Leading assignments set variables for what follows.
+        // Strip leading shell grammar keywords (`while`, `if`, `then`, `do`, ...) before leading
+        // command-scoped assignments so `while IFS=: read f l` sees `IFS=:` on `read`.
+        while let Some((first, rest)) = words.split_first() {
+            let lower = first.to_ascii_lowercase();
+            if matches!(
+                base_name(&lower),
+                "if" | "then"
+                    | "else"
+                    | "elif"
+                    | "do"
+                    | "while"
+                    | "until"
+                    | "!"
+                    | "done"
+                    | "fi"
+                    | "esac"
+            ) {
+                words = rest;
+            } else {
+                break;
+            }
+        }
+        // Collect leading assignments. A command-scoped `IFS=...` prefix directly on the `read`
+        // builtin does not mutate the shell's `IFS` for later commands and is handled by
+        // `handle_read`; all other assignments go through `set_var` as before.
+        let mut leading_assigns: Vec<(&str, &str)> = Vec::new();
         while let Some((first, rest)) = words.split_first() {
             if let Some((name, value)) = assignment(first) {
-                self.set_var(name, value);
+                leading_assigns.push((name, value));
             } else if odd_assignment(first) {
                 self.unfollowed(std::slice::from_ref(first));
             } else {
                 break;
             }
             words = rest;
+        }
+        let is_direct_read = words
+            .first()
+            .is_some_and(|w| unliteral(w) == "read" && !w.contains('/'));
+        if is_direct_read
+            && !leading_assigns.is_empty()
+            && leading_assigns
+                .iter()
+                .all(|(n, _)| n.eq_ignore_ascii_case("ifs"))
+        {
+            return self.handle_read(&leading_assigns, &words[1..]);
+        }
+        for (name, value) in leading_assigns {
+            self.set_var(name, value);
         }
         // Keywords and wrappers in front of the program.
         loop {
@@ -1965,6 +2097,7 @@ impl Walk<'_> {
             "printf" if args.iter().any(|a| a.starts_with("-v")) => {
                 return self.unfollowed(args);
             }
+            "read" => return self.handle_read(&[], args),
             p if UNFOLLOWED.contains(&p) => return self.unfollowed(args),
             // A shell runs a script file like any program, or text not followed here.
             p if SHELLS.contains(&p) && args.first().is_none_or(|a| a.starts_with(['-', '+'])) => {
@@ -3043,5 +3176,70 @@ mod tests {
         ] {
             assert!(!lex(text, true).1, "{text}");
         }
+    }
+
+    #[test]
+    fn awk_v_and_stateful_readonly_awk_reach() {
+        for cmd in [
+            "awk -v x=1 '{print x}' src/a.txt",
+            "awk -vx=1 '{print x}' src/a.txt",
+            "awk '/^failing tests:/{f=1} f' src/a.txt",
+            "awk 'length > 100 {print FILENAME\": \"FNR\": \"$0}' test/a.js",
+            "for f in test/*.js test/support/*.js; do awk -v f=$f 'length($0)>100 {print f\":\"NR\": \"$0}' $f; done",
+        ] {
+            assert_eq!(check(cmd, WT), Reach::Clear, "{cmd}");
+        }
+        for cmd in [
+            "awk -v f=~/.tamma/tamma.db '{print f}' src/a.txt",
+            "awk '{print $1}' ~/.tamma/tamma.db",
+        ] {
+            assert_eq!(check(cmd, WT), Reach::Refuse, "{cmd}");
+        }
+        for cmd in [
+            "awk -v f=$UNKNOWN '{print f}' src/a.txt",
+            "awk -v ENVIRON=1 '{print}' src/a.txt",
+            "awk -v ARGV=1 '{print}' src/a.txt",
+            "awk -f script.awk src/a.txt",
+            "awk -i inplace '{print}' src/a.txt",
+            "awk -l filefuncs '{print}' src/a.txt",
+            "awk '{getline}' src/a.txt",
+            "awk '{print $1 > \"out\"}' src/a.txt",
+            "awk '{print $1 | \"sh\"}' src/a.txt",
+            "awk 'BEGIN{print ENVIRON[\"HOME\"]}' src/a.txt",
+            "awk 'BEGIN{print PROCINFO[\"pid\"]}' src/a.txt",
+        ] {
+            assert_eq!(check(cmd, WT), Reach::Ask, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn while_ifs_read_reach_guards_dynamic_paths() {
+        for cmd in [
+            "echo a:b | while IFS=: read f l rest; do echo \"== $f:$l\"; done",
+            "cat src/a.txt | while IFS= read -r line; do echo \"$line\"; done",
+            "npm run lint 2>&1 | grep max-len | while IFS=: read f l rest; do echo \"== $f:$l\"; done",
+        ] {
+            assert_eq!(check(cmd, WT), Reach::Clear, "{cmd}");
+        }
+        // Dynamic file read / sed script from `read` vars must still Ask, even if `f` was bound before!
+        for cmd in [
+            "npm run lint 2>&1 | grep max-len | while IFS=: read f l rest; do echo \"== $f:$l\"; sed -n \"${l}p\" $f; done",
+            "f=src/a.txt; while IFS=: read f; do cat \"$f\"; done",
+            "IFS=:; echo hi",
+            "IFS=: cat src/a.txt",
+            "IFS=$X read f",
+            "while IFS=: read HOME; do echo \"$HOME\"; done",
+            "while IFS=: read -a arr; do echo \"$arr\"; done",
+        ] {
+            assert_eq!(check(cmd, WT), Reach::Ask, "{cmd}");
+        }
+        assert_eq!(check("IFS=~/.tamma/tamma.db read f", WT), Reach::Refuse);
+        assert_eq!(
+            check(
+                "while IFS=: read f < ~/.tamma/tamma.db; do echo \"$f\"; done",
+                WT
+            ),
+            Reach::Refuse
+        );
     }
 }

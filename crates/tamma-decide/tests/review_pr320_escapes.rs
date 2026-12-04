@@ -586,15 +586,9 @@ fn r2_4_line_breaks_and_awk_slashes() {
             "awk '/#\"/ { system(\"id\") }' src/a.js",
         ],
     );
-    // Fourth review: awk runs only trivial programs, so arithmetic and counters now ask.
-    asks(
-        &run,
-        &ctx,
-        &[
-            "awk '{ print $1 / 2 }' src/a.js",
-            "awk '/x/ { n++ } END { print n }' src/a.js",
-        ],
-    );
+    // Arithmetic division still asks; safe scalar counters (`n++`) now run.
+    asks(&run, &ctx, &["awk '{ print $1 / 2 }' src/a.js"]);
+    runs(&run, &ctx, &["awk '/x/ { n++ } END { print n }' src/a.js"]);
     runs(
         &run,
         &ctx,
@@ -1030,9 +1024,11 @@ fn r3_13_help_is_not_a_read() {
     runs(&run, &ctx, &["git log --oneline", "git show --stat HEAD"]);
 }
 
-/// R4-H2: awk runs only trivial programs (patterns, and actions that print fields, `NR`,
-/// `NF`, numbers and strings). `ARGV`/`ARGC` (which pick the files awk reads), variables,
-/// `-v` and any other name ask.
+/// R4-H2: awk allows only strictly read-only programs (patterns, pure scalar variable updates
+/// like `{f=1}`/`{n++}`, pure string/int functions like `length($0)`, safe `-v var=val` user
+/// assignments, and `print`/`printf` of operands). `ARGV`/`ARGC`, `ENVIRON`, `PROCINFO`,
+/// `getline`, `system`, pipes, redirections, `-f`, `-i inplace`, `-l`, and outside/sensitive `-v`
+/// paths all ask.
 #[test]
 fn r4_2_awk_argv_and_other_names_ask() {
     let run = Run::new();
@@ -1044,10 +1040,28 @@ fn r4_2_awk_argv_and_other_names_ask() {
             r#"awk 'BEGIN { ARGV[1] = ".." "/..." "/tamma.db" } { print }' src/a.js"#,
             r#"awk 'BEGIN{ARGV[1]="/etc/passwd"}{print}' src/a.js"#,
             "awk '{ ARGC = 1 } { print }' src/a.js",
-            "awk -v x=1 '{ print x }' src/a.js",
-            "awk '{ n++ } END { print n }' src/a.js",
-            "awk '{ print length($0) }' src/a.js",
             "awk '{ print ENVIRON[\"HOME\"] }' src/a.js",
+            "awk '{ print PROCINFO[\"pid\"] }' src/a.js",
+            "awk '{ getline }' src/a.js",
+            "awk '{ getline x < \"/etc/passwd\"; print x }' src/a.js",
+            "awk '{ \"id\" | getline x; print x }' src/a.js",
+            "awk '{ print $1 >> \"out.txt\" }' src/a.js",
+            "awk '{ print $1 | \"sh\" }' src/a.js",
+            "awk '{ print $1 |& \"sh\" }' src/a.js",
+            "awk '{ f=1; print $0 > f }' src/a.js",
+            "awk -v ENVIRON=1 '{ print }' src/a.js",
+            "awk -v ARGV=1 '{ print }' src/a.js",
+            "awk -v PROCINFO=1 '{ print }' src/a.js",
+            "awk -v f=/etc/passwd '{ print f }' src/a.js",
+            "awk -v f=../../secret '{ print f }' src/a.js",
+            "awk -v f=~/.tamma/tamma.db '{ print f }' src/a.js",
+            "awk -v f=.env '{ print f }' src/a.js",
+            "awk -f script.awk src/a.js",
+            "awk -i inplace '{ print }' src/a.js",
+            "awk -l filefuncs '{ print }' src/a.js",
+            "awk '{ print $1 }' /etc/passwd",
+            "awk '{ length = 1 }' src/a.js",
+            "awk 'substr > 1 { print }' src/a.js",
         ],
     );
     runs(
@@ -1060,6 +1074,51 @@ fn r4_2_awk_argv_and_other_names_ask() {
             "awk '/foo|bar/ { print }' src/a.js",
             "awk 'END { print NR }' src/a.js",
             "awk '$2 == \"x\" && NF > 3 { printf \"%s\\n\", $1 }' src/a.js",
+            "awk -v x=1 '{ print x }' src/a.js",
+            "awk -vx=1 '{ print x }' src/a.js",
+            "awk '{ n++ } END { print n }' src/a.js",
+            "awk '{ print length($0) }' src/a.js",
+            "awk -v f=src/a.js 'length($0)>100 {print f\":\"NR\": \"$0}' src/a.js",
+            "awk 'length > 100 {print FILENAME\": \"FNR\": \"$0}' src/a.js",
+            "awk '/^failing tests:/{f=1} f' src/a.js",
+            "for f in src/*.js; do awk -v f=$f 'length($0)>100 {print f\":\"NR\": \"$0}' $f; done",
+        ],
+    );
+}
+
+/// Command-scoped `IFS=...` directly on `read` is safe for print-only loop bodies, while
+/// standalone `IFS=:`, `IFS=:` on other commands, wrapper forms, dangerous target names, and
+/// dynamic file-reading bodies (`sed -n "${l}p" $f` / `cat $f`) all continue to ask.
+#[test]
+fn safe_while_ifs_read_and_dynamic_file_read_guards() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    runs(
+        &run,
+        &ctx,
+        &[
+            "echo a:b | while IFS=: read f l rest; do echo \"== $f:$l\"; done",
+            "cat src/a.js | while IFS= read -r line; do echo \"$line\"; done",
+            "echo a:b | IFS=: read -r f l",
+        ],
+    );
+    asks(
+        &run,
+        &ctx,
+        &[
+            // Standalone IFS mutation or IFS on a non-read command or via a wrapper.
+            "IFS=:; echo a",
+            "IFS=: cat src/a.js",
+            "IFS=: env read f",
+            "IFS=$X read f",
+            // Reading into shell-state variables.
+            "echo x | IFS=: read PATH",
+            "echo x | IFS=: read IFS",
+            "echo x | IFS=: read HOME",
+            // Dynamic file read and dynamic sed script in loop body (ask #7): must stay guarded
+            // without a verified OS sandbox (#316).
+            "echo src/a.js:1:x | while IFS=: read f l rest; do echo \"== $f:$l\"; sed -n \"${l}p\" $f; done",
+            "echo /etc/passwd | while IFS=: read f; do cat \"$f\"; done",
         ],
     );
 }

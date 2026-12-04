@@ -1323,9 +1323,10 @@ where = ["in"]
 options_after_positionals = false
 options = [
   { names = ["-F"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-v"], arity = "separate_or_attached", value_kind = { kind = "awk_var_assign" } },
 ]
 positionals = { any = [{ kind = { kind = "awk_program" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_or_stdio" }, repeat = { type = "zero_or_more" } }] }
-examples = { match = ["awk '{print $1}' data.csv", "awk -F, 'NR<=2' data.csv"], not_match = ["awk '{system(\"ls\")}'", "awk '{print > \"out\"}'", "awk -v x=1 '{print x}' data.csv", "awk 'BEGIN { ARGV[1] = \"..\" } { print }' data.csv", "awk '/[/]/ { print $1 > $1 }' data.csv"] }
+examples = { match = ["awk '{print $1}' data.csv", "awk -F, 'NR<=2' data.csv", "awk -v x=1 '{print x}' data.csv", "awk -v f=src/app.js 'length($0)>100 {print f\":\"NR\": \"$0}' src/app.js", "awk 'length > 100 {print FILENAME\": \"FNR\": \"$0}' src/app.js", "awk '/^ERROR/{f=1} f' data.csv"], not_match = ["awk '{system(\"ls\")}'", "awk '{print > \"out\"}'", "awk '{print >> \"out\"}'", "awk '{print $1 | \"sh\"}'", "awk '{getline}' data.csv", "awk 'BEGIN { ARGV[1] = \"..\" } { print }' data.csv", "awk 'BEGIN { print ENVIRON[\"HOME\"] }' data.csv", "awk 'BEGIN { print PROCINFO[\"pid\"] }' data.csv", "awk '/[/]/ { print $1 > $1 }' data.csv", "awk -v ENVIRON=1 '{print}' data.csv", "awk -v f=/etc/passwd '{print f}' data.csv", "awk -f script.awk data.csv", "awk -i inplace '{print}' data.csv", "awk -l filefuncs '{print}' data.csv"] }
 
 [[form]]
 id = "sed.read"
