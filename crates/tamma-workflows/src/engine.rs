@@ -4311,7 +4311,8 @@ impl Workflows {
             .or_else(|| self.run_temp_dir(&wf.workflow_id).ok());
         // The run's own records (rewritten from the store for this turn) and, for a worktree
         // run, the project's original checkout (read only).
-        let mut read_roots: Vec<PathBuf> = self.refresh_evidence(wf).into_iter().collect();
+        let evidence_dir = self.refresh_evidence(wf);
+        let mut read_roots: Vec<PathBuf> = evidence_dir.iter().cloned().collect();
         if let Some(orig) = checkout
             .as_ref()
             .and_then(|(ws, record)| self.original_checkout_for(ws, record))
@@ -4337,6 +4338,7 @@ impl Workflows {
             // Only true when the active OS sandbox mounts a per-run private `/tmp` (Linux mount
             // namespace); macOS Seatbelt leaves this false so literal `/tmp` stays outside.
             private_tmp_mounted: false,
+            evidence_dir,
             read_roots,
             revisions: crate::evidence::revisions(
                 wf,

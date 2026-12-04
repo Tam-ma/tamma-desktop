@@ -1639,13 +1639,14 @@ fn read_access(
             }
         }
     }
-    let mut read_roots: Vec<std::path::PathBuf> = evidence.into_iter().collect();
+    let mut read_roots: Vec<std::path::PathBuf> = evidence.iter().cloned().collect();
     if let Some(orig) = original_checkout {
         if !read_roots.contains(&orig) {
             read_roots.push(orig);
         }
     }
     tamma_providers::approvals::ReadPolicy {
+        evidence_dir: evidence,
         read_roots,
         revisions,
         ..Default::default()
@@ -2357,5 +2358,29 @@ mod tests {
                 assert!(!note.contains(banned), "banned `{banned}` in:\n{note}");
             }
         }
+    }
+
+    #[test]
+    fn read_access_does_not_misidentify_checkout_ending_in_runs_evidence() {
+        let spoofed_checkout = std::path::PathBuf::from("/home/dev/work/runs/wf-42/evidence");
+        let access_no_ev = super::read_access(None, Some(spoofed_checkout.clone()), vec![], None);
+        assert_eq!(access_no_ev.evidence_dir, None);
+        assert_eq!(access_no_ev.read_roots, vec![spoofed_checkout.clone()]);
+        assert!(tamma_workflows::evidence::note(&access_no_ev).is_none());
+
+        let real_ev = std::path::PathBuf::from("/home/dev/.tamma/workflows/runs/wf-42/evidence");
+        let access_with_ev = super::read_access(
+            Some(real_ev.clone()),
+            Some(spoofed_checkout.clone()),
+            vec![],
+            None,
+        );
+        assert_eq!(
+            access_with_ev.evidence_dir.as_deref(),
+            Some(real_ev.as_path())
+        );
+        let note = tamma_workflows::evidence::note(&access_with_ev).expect("evidence note");
+        assert!(note.contains(&real_ev.display().to_string()));
+        assert!(!note.contains(&spoofed_checkout.display().to_string()));
     }
 }

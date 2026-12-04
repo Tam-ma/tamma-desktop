@@ -373,24 +373,15 @@ pub fn revisions(wf: &WorkflowRow, base: Option<&str>) -> Vec<String> {
     out
 }
 
-/// True when `path` has the layout of a run's own evidence folder (`…/runs/<id>/evidence`).
-fn is_evidence_dir(path: &Path) -> bool {
-    path.file_name() == Some(std::ffi::OsStr::new("evidence"))
-        && path
-            .parent()
-            .and_then(Path::file_name)
-            .and_then(|id| id.to_str())
-            .is_some_and(plain)
-        && path
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::file_name)
-            == Some(std::ffi::OsStr::new("runs"))
-}
-
 /// What a turn is told about the run's records (`None` without a folder).
+/// Uses the policy's explicit `evidence_dir` (and requires it to be present in `read_roots`),
+/// never guessing from path suffixes so an original checkout ending in `runs/<id>/evidence` is
+/// never misidentified as Tamma's own records.
 pub fn note(policy: &tamma_providers::approvals::ReadPolicy) -> Option<String> {
-    let dir = policy.read_roots.iter().find(|p| is_evidence_dir(p))?;
+    let dir = policy
+        .evidence_dir
+        .as_deref()
+        .filter(|d| policy.read_roots.iter().any(|r| r == d))?;
     Some(format!(
         "Tamma's own records for this run are in {} (read only): the test and lint output Tamma ran itself, the coding and debug reports, and the done checks' evidence. Read them with your file-read or search tool, or with cat, ls, head, tail or grep (in a shell command, put the path in single quotes). They are what Tamma measured, not what a step reported. To read the run's commits, give git diff, git show and git log --no-ext-diff --no-textconv and full commit ids (git log takes one range, base..head), with any paths after --.",
         dir.display()
@@ -870,7 +861,7 @@ mod tests {
     }
 
     #[test]
-    fn evidence_note_selects_only_evidence_folder_not_original_checkout() {
+    fn evidence_note_selects_only_explicit_evidence_dir_even_when_checkout_matches_suffix() {
         let orig = PathBuf::from("/home/dev/project");
         let only_orig = tamma_providers::approvals::ReadPolicy {
             read_roots: vec![orig.clone()],
@@ -878,13 +869,27 @@ mod tests {
         };
         assert!(note(&only_orig).is_none());
 
+        // Regression: an original checkout whose path happens to end in `runs/<id>/evidence`
+        // MUST NOT be misidentified as Tamma's own records when `evidence_dir` is absent.
+        let spoofed_checkout = PathBuf::from("/home/dev/workspace/runs/wf-1/evidence");
+        let checkout_with_evidence_suffix = tamma_providers::approvals::ReadPolicy {
+            evidence_dir: None,
+            read_roots: vec![spoofed_checkout.clone()],
+            ..Default::default()
+        };
+        assert!(note(&checkout_with_evidence_suffix).is_none());
+
+        // When both an explicit `evidence_dir` and a suffix-matching original checkout are
+        // present, `note` describes ONLY the explicit `evidence_dir`.
         let ev = PathBuf::from("/home/dev/.tamma/workflows/runs/wf-1/evidence");
         let both = tamma_providers::approvals::ReadPolicy {
-            read_roots: vec![orig, ev.clone()],
+            evidence_dir: Some(ev.clone()),
+            read_roots: vec![spoofed_checkout.clone(), orig, ev.clone()],
             ..Default::default()
         };
         let text = note(&both).expect("evidence note");
         assert!(text.contains(&ev.display().to_string()));
+        assert!(!text.contains(&spoofed_checkout.display().to_string()));
         assert!(!text.contains("/home/dev/project"));
     }
 

@@ -79,6 +79,10 @@ pub struct ReadPolicy {
     /// backends that do not remap `/tmp` (such as macOS Seatbelt) keep literal `/tmp` outside.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private_tmp_mounted: bool,
+    /// The run's own evidence folder under Tamma's data home, when present (also included in
+    /// `read_roots` for read access). Stored explicitly so prompt notes never guess by path shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_dir: Option<PathBuf>,
     /// Folders the turn may read but never write, besides its root: the run's own evidence
     /// folder under Tamma's data home (the checks Tamma ran, the run's reports) and, for a
     /// worktree run, the project's original checkout. A folder that holds or sits inside the
@@ -214,6 +218,7 @@ impl ReadPolicy {
             None => self.scratch(),
         };
         let eff_sandbox = self.effective_sandbox_verified(req);
+        let private_tmp_active = self.private_tmp_mounted && eff_sandbox && scratch.is_some();
         let mut match_ctx = match (&canonical_root, &validated_cwd) {
             (Some(r), Some(cwd)) => MatchContext::for_run(r).with_cwd(cwd),
             (Some(r), None) => MatchContext::for_run(r),
@@ -222,7 +227,7 @@ impl ReadPolicy {
         .with_read_roots(readable_roots.clone())
         .with_test_commands(self.commands.clone())
         .with_sandbox_verified(eff_sandbox)
-        .with_private_tmp_mounted(self.private_tmp_mounted && eff_sandbox);
+        .with_private_tmp_mounted(private_tmp_active);
         if let Some(s) = &scratch {
             match_ctx = match_ctx.with_scratch_root(s);
         }
@@ -233,21 +238,49 @@ impl ReadPolicy {
                 let raw_path = req.input["file_path"].as_str().unwrap_or("");
                 // Validate BOTH requested and canonical spellings so symlink aliases (such as
                 // `.env.example -> .env` or `.env -> benign.txt`) never suppress secret rules and
-                // symlink escapes out of the run folder or a read root never degrade to an
-                // overridable level-90 outside read. Preserve raw `/tmp/..` traversals so
-                // canonicalize cannot hide a `..` escape above `/tmp`.
-                let tmp_climbs_out =
-                    looks_like_tmp_path(raw_path) && sandboxed_tmp_rel(raw_path).is_none();
+                // symlink escapes out of the run folder, read root, or private scratch never
+                // degrade to an overridable level-90 outside read. Preserve raw `/tmp/..`
+                // traversals so canonicalize cannot hide a `..` escape above `/tmp`, and when a
+                // per-run private `/tmp` is mounted translate `/tmp/<raw_rel>` into `scratch`
+                // instead of inspecting the host's `/tmp`.
+                let is_tmp = looks_like_tmp_path(raw_path);
+                let tmp_parts = sandboxed_tmp_parts(raw_path);
+                let tmp_climbs_out = is_tmp && tmp_parts.is_none();
+                let mounted_tmp_request = eff_sandbox && self.private_tmp_mounted && is_tmp;
+                let missing_mounted_scratch = mounted_tmp_request && scratch.is_none();
                 let (cls, escaped_root) = match (&canonical_root, &validated_cwd) {
+                    // Mounted `/tmp` without a validated scratch dir: never inspect host `/tmp`;
+                    // fail closed via raw classification (`private_tmp_active == false`, so
+                    // `/tmp/...` classifies as `fs.read.outside` / `fs.read.secrets`).
+                    _ if missing_mounted_scratch => (
+                        classify_call(
+                            matrix,
+                            &match_ctx,
+                            &ToolCall::Read {
+                                path: raw_path.to_owned(),
+                            },
+                        ),
+                        false,
+                    ),
                     (Some(root_c), Some(cwd)) if !raw_path.is_empty() && !tmp_climbs_out => {
-                        let joined = cwd.join(raw_path);
-                        let canon = tamma_core::paths::canonicalize(&joined).ok();
-                        let escaped = escaped_root_via_symlink(
-                            &joined,
-                            canon.as_deref(),
-                            root_c,
-                            &readable_roots,
-                        );
+                        let (canon, escaped) = if let (true, Some(s), Some((_, raw_rel, _))) =
+                            (mounted_tmp_request, scratch.as_deref(), tmp_parts)
+                        {
+                            let mapped = s.join(raw_rel);
+                            let canon = tamma_core::paths::canonicalize(&mapped).ok();
+                            let escaped = escaped_scratch_via_symlink(s, raw_rel, canon.as_deref());
+                            (canon, escaped)
+                        } else {
+                            let joined = cwd.join(raw_path);
+                            let canon = tamma_core::paths::canonicalize(&joined).ok();
+                            let escaped = escaped_root_via_symlink(
+                                &joined,
+                                canon.as_deref(),
+                                root_c,
+                                &readable_roots,
+                            );
+                            (canon, escaped)
+                        };
                         let raw_cls = classify_call(
                             matrix,
                             &match_ctx,
@@ -298,10 +331,12 @@ impl ReadPolicy {
                 };
                 let mut abs = AbstractContext::from_classification(&cls);
                 // Outside-project reads (90) and toolchain reads (20) are governed by their
-                // own v2 levels (Decision 13 & v2-3), while missing root or symlink escape fails
-                // closed.
-                let out_of_scope =
-                    canonical_root.is_none() || validated_cwd.is_none() || escaped_root;
+                // own v2 levels (Decision 13 & v2-3), while missing root, missing mounted scratch,
+                // or symlink escape fails closed.
+                let out_of_scope = canonical_root.is_none()
+                    || validated_cwd.is_none()
+                    || escaped_root
+                    || missing_mounted_scratch;
                 if out_of_scope {
                     abs.traits.insert(ActionTrait::OutOfScope);
                 }
@@ -321,10 +356,10 @@ impl ReadPolicy {
             // an unknown tool (a person decides).
             "Grep" | "Glob" if self.scope_kind(root, req) == ScopeKind::ReadOnly => {
                 let from = req.input["path"].as_str().unwrap_or(".");
-                let tmp_climbs_out = looks_like_tmp_path(from) && sandboxed_tmp_rel(from).is_none();
-                let sandboxed_tmp = (eff_sandbox && self.private_tmp_mounted)
-                    .then(|| sandboxed_tmp_rel(from))
-                    .flatten();
+                let is_tmp = looks_like_tmp_path(from);
+                let tmp_parts = sandboxed_tmp_parts(from);
+                let tmp_climbs_out = is_tmp && tmp_parts.is_none();
+                let mounted_tmp_request = eff_sandbox && self.private_tmp_mounted && is_tmp;
                 let raw_cls = classify_call(
                     matrix,
                     &match_ctx,
@@ -332,16 +367,32 @@ impl ReadPolicy {
                         path: from.to_owned(),
                     },
                 );
-                let canon_from = if tmp_climbs_out {
-                    None
-                } else if let Some((_, ref norm_rel)) = sandboxed_tmp {
-                    scratch
-                        .as_ref()
-                        .and_then(|s| tamma_core::paths::canonicalize(s.join(norm_rel)).ok())
+                let (canon_from, escaped_scratch) = if tmp_climbs_out {
+                    (None, false)
+                } else if mounted_tmp_request {
+                    match (scratch.as_deref(), tmp_parts) {
+                        (Some(s), Some((_, raw_rel, _))) => {
+                            // Map `/tmp/<raw_rel>` onto `scratch` WITHOUT lexically collapsing
+                            // `..` first so a symlink followed by `..` resolves on disk and any
+                            // escape outside `scratch` fails closed.
+                            let mapped = s.join(raw_rel);
+                            let canon = tamma_core::paths::canonicalize(&mapped).ok();
+                            let escaped = escaped_scratch_via_symlink(s, raw_rel, canon.as_deref());
+                            if escaped {
+                                (None, true)
+                            } else {
+                                (canon, false)
+                            }
+                        }
+                        // Mounted `/tmp` without a validated scratch dir: fail closed (never
+                        // skip the protection scan or inspect host `/tmp`).
+                        _ => (None, false),
+                    }
                 } else {
-                    validated_cwd
+                    let canon = validated_cwd
                         .as_ref()
-                        .and_then(|cwd| tamma_core::paths::canonicalize(cwd.join(from)).ok())
+                        .and_then(|cwd| tamma_core::paths::canonicalize(cwd.join(from)).ok());
+                    (canon, false)
                 };
                 let mut cls = if let Some(ref c) = canon_from {
                     let c_cls = classify_call(
@@ -356,16 +407,15 @@ impl ReadPolicy {
                     } else {
                         c_cls
                     }
-                } else if sandboxed_tmp.is_some() && scratch.is_none() {
-                    raw_cls
                 } else {
-                    classify_call(
+                    let fallback = classify_call(
                         matrix,
                         &match_ctx,
                         &ToolCall::ActionId {
                             id: "unknown".into(),
                         },
-                    )
+                    );
+                    stricter_classification(fallback, raw_cls)
                 };
                 let pat_key = if req.tool_name == "Glob" {
                     "pattern"
@@ -395,10 +445,16 @@ impl ReadPolicy {
                         }
                     }
                 }
-                (
-                    ActionEntry::known(&cls.action_id, &cls.about, cls.level),
-                    AbstractContext::from_classification(&cls),
-                )
+                let mut abs = AbstractContext::from_classification(&cls);
+                let mut entry = ActionEntry::known(&cls.action_id, &cls.about, cls.level);
+                if escaped_scratch {
+                    abs.traits.insert(ActionTrait::OutOfScope);
+                    entry = entry.with_out_of_scope(true).with_force_human(
+                        true,
+                        Some(DecisionReason::new(ReasonCode::PolicyHumanRequired)),
+                    );
+                }
+                (entry, abs)
             }
             "Edit" | "Write" | "MultiEdit" => {
                 let raw_path = req.input["file_path"].as_str().unwrap_or("");
@@ -941,7 +997,9 @@ impl ReadPolicy {
             .with_read_roots(roots.iter().cloned())
             .with_test_commands(self.confirmed_commands(root))
             .with_sandbox_verified(sandbox_verified)
-            .with_private_tmp_mounted(self.private_tmp_mounted && sandbox_verified);
+            .with_private_tmp_mounted(
+                self.private_tmp_mounted && sandbox_verified && scratch.is_some(),
+            );
         if let Some(s) = &scratch {
             ctx = ctx.with_scratch_root(s);
         }
@@ -2307,8 +2365,9 @@ fn looks_like_tmp_path(arg: &str) -> bool {
 }
 
 /// Matches a literal `/tmp/...` or `/private/tmp/...` path whose components never climb above
-/// that root via `..`. Returns `(tmp_root, normalized_relative_path)`. Always `None` on Windows.
-fn sandboxed_tmp_rel(arg: &str) -> Option<(&'static Path, PathBuf)> {
+/// that root via `..`. Returns `(tmp_root, raw_relative_path, normalized_relative_path)`.
+/// Always `None` on Windows.
+fn sandboxed_tmp_parts(arg: &str) -> Option<(&'static Path, &Path, PathBuf)> {
     if cfg!(windows) {
         return None;
     }
@@ -2337,77 +2396,86 @@ fn sandboxed_tmp_rel(arg: &str) -> Option<(&'static Path, PathBuf)> {
                 Component::RootDir | Component::Prefix(_) => return None,
             }
         }
-        return Some((root, norm_rel));
+        return Some((root, rel, norm_rel));
     }
     None
 }
 
+/// True when `scratch.join(raw_rel)` resolves outside `scratch` or traverses any symlink inside
+/// `scratch` whose target leaves `scratch` (including dangling symlinks and `<symlink>/..`).
+fn escaped_scratch_via_symlink(scratch: &Path, raw_rel: &Path, canon: Option<&Path>) -> bool {
+    if canon.is_some_and(|c| !c.starts_with(scratch)) {
+        return true;
+    }
+    let mut cur = scratch.to_path_buf();
+    for comp in raw_rel.components() {
+        match comp {
+            Component::CurDir => continue,
+            Component::Normal(part) => cur.push(part),
+            Component::ParentDir => cur.push(".."),
+            Component::RootDir | Component::Prefix(_) => return true,
+        }
+        if std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink())
+            && !tamma_core::paths::canonicalize(&cur).is_ok_and(|c| c.starts_with(scratch))
+        {
+            return true;
+        }
+        if let Ok(c) = tamma_core::paths::canonicalize(&cur) {
+            if !c.starts_with(scratch) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// True when `arg` is a literal `/tmp/...` or `/private/tmp/...` write target inside the
-/// sandboxed private `/tmp` (no `..` escaping `/tmp`, no `.git`, no escaping symlinks).
+/// sandboxed private `/tmp` backed by a validated `scratch` folder (no `..` escaping `/tmp`,
+/// no `.git`, no escaping symlinks).
 fn writable_sandboxed_tmp(scratch: Option<&Path>, arg: &str) -> bool {
-    let Some((tmp_root, norm_rel)) = sandboxed_tmp_rel(arg) else {
+    let Some(s) = scratch else {
+        return false;
+    };
+    let Some((_, raw_rel, norm_rel)) = sandboxed_tmp_parts(arg) else {
         return false;
     };
     if norm_rel.as_os_str().is_empty() {
         return false;
     }
-    if norm_rel.components().any(|c| match c {
-        Component::Normal(name) => name
-            .to_string_lossy()
-            .trim_end_matches(['.', ' '])
-            .eq_ignore_ascii_case(".git"),
-        _ => true,
-    }) {
+    let has_git = |p: &Path| {
+        p.components().any(|c| match c {
+            Component::Normal(name) => name
+                .to_string_lossy()
+                .trim_end_matches(['.', ' '])
+                .eq_ignore_ascii_case(".git"),
+            Component::CurDir | Component::ParentDir => false,
+            Component::RootDir | Component::Prefix(_) => true,
+        })
+    };
+    if has_git(raw_rel) || has_git(&norm_rel) {
         return false;
     }
-    if let Some(s) = scratch {
-        let mapped = s.join(&norm_rel);
-        if !writable(s, s, &mapped.to_string_lossy()) {
-            return false;
-        }
+    let mapped = s.join(raw_rel);
+    let canon = tamma_core::paths::canonicalize(&mapped).ok();
+    if escaped_scratch_via_symlink(s, raw_rel, canon.as_deref()) {
+        return false;
     }
-    if let Ok(canon_root) = tamma_core::paths::canonicalize(tmp_root) {
-        let mut cur = canon_root.clone();
-        for comp in norm_rel.components() {
-            let Component::Normal(name) = comp else {
-                return false;
-            };
-            cur.push(name);
-            match std::fs::symlink_metadata(&cur) {
-                Ok(meta)
-                    if !meta.is_symlink()
-                        && tamma_core::paths::canonicalize(&cur).is_ok_and(|p| p == cur) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                _ => return false,
-            }
-        }
-    }
-    true
+    writable(s, s, &mapped.to_string_lossy())
 }
 
 /// True when `arg` is a literal `/tmp` / `/tmp/...` or `/private/tmp` / `/private/tmp/...`
-/// read target inside the sandboxed private `/tmp` (no `..` escaping `/tmp`, no escaping symlinks).
+/// read target inside the sandboxed private `/tmp` backed by a validated `scratch` folder
+/// (no `..` escaping `/tmp`, no escaping symlinks).
 fn readable_sandboxed_tmp(scratch: Option<&Path>, arg: &str) -> bool {
-    let Some((tmp_root, norm_rel)) = sandboxed_tmp_rel(arg) else {
+    let Some(s) = scratch else {
         return false;
     };
-    if let Some(s) = scratch {
-        let mapped = s.join(&norm_rel);
-        if std::fs::symlink_metadata(&mapped).is_ok()
-            && !tamma_core::paths::canonicalize(&mapped).is_ok_and(|p| p.starts_with(s))
-        {
-            return false;
-        }
-    }
-    if let Ok(canon_root) = tamma_core::paths::canonicalize(tmp_root) {
-        let target = canon_root.join(&norm_rel);
-        if std::fs::symlink_metadata(&target).is_ok()
-            && !tamma_core::paths::canonicalize(&target).is_ok_and(|p| p.starts_with(&canon_root))
-        {
-            return false;
-        }
-    }
-    true
+    let Some((_, raw_rel, _)) = sandboxed_tmp_parts(arg) else {
+        return false;
+    };
+    let mapped = s.join(raw_rel);
+    let canon = tamma_core::paths::canonicalize(&mapped).ok();
+    !escaped_scratch_via_symlink(s, raw_rel, canon.as_deref())
 }
 
 /// A search pattern that stays under the folder it starts from: relative, with no `..` part
