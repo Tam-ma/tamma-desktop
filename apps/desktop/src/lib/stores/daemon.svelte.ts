@@ -63,6 +63,7 @@ import {
   type SubThread,
 } from "../ipc/types";
 import { EventBatcher, type BatcherOptions } from "./batcher";
+import { parseSecretHookStatus, type SecretHookStatus } from "./secret-hook";
 import { startErrorCode, type StartErrorCode } from "../welcome/start-error";
 import { clarificationQuestions } from "../lawh/clarification";
 import { commandCandidates } from "../lawh/test-command";
@@ -560,6 +561,21 @@ export class DaemonStore {
   /** Turns it on or off; returns the value now in effect. Consent and a key are still needed. */
   async setProjectJevReasoning(projectId: string, enabled: boolean): Promise<boolean> {
     return b(obj(await this.call({ op: "project_jev_reasoning_set", project_id: projectId, enabled }))["enabled"]);
+  }
+
+  /** The pre-commit secret check: the global switch and each project's state (codes only). */
+  async secretHookStatus(): Promise<SecretHookStatus> {
+    return parseSecretHookStatus(await this.call({ op: "secret_hook_status" }));
+  }
+
+  /** "Block secret files in my own commits" for every project; returns what is now in effect. */
+  async setSecretHook(enabled: boolean): Promise<SecretHookStatus> {
+    return parseSecretHookStatus(await this.call({ op: "secret_hook_set", enabled }));
+  }
+
+  /** One project's own switch (null follows the global one again). */
+  async setProjectSecretHook(projectId: string, enabled: boolean | null): Promise<SecretHookStatus> {
+    return parseSecretHookStatus(await this.call({ op: "project_secret_hook_set", project_id: projectId, enabled }));
   }
 
   /**

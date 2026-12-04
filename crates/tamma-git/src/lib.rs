@@ -13,6 +13,8 @@
 //! * [`diff`] — bounded, paged, normalized turn diff hunks shared by unified and split views.
 //! * [`restore`] — guarded rollback that refuses before writing.
 //! * [`hygiene`] — a name-only scan for files that should not be in git (never opens a file).
+//! * [`secret_hook`] — the default-on pre-commit hook that blocks secret files in the person's
+//!   own commits (names only).
 //! * [`repo_guard`] — what an agent's checkout may make git run (its git folders and own
 //!   settings), for `git-commit-push`.
 //! * [`hook_setup`] — the project's hooks, and whether an agent changed them.
@@ -32,6 +34,7 @@ pub mod repo_guard;
 pub mod repo_lock;
 pub mod restore;
 pub mod runner;
+pub mod secret_hook;
 pub mod setup;
 pub mod sync;
 pub mod worktrees;

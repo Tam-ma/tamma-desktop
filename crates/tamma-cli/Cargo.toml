@@ -18,6 +18,7 @@ path = "src/lib.rs"
 
 [dependencies]
 tamma-core.workspace = true
+tamma-git.workspace = true
 tamma-mcp.workspace = true
 tamma-store.workspace = true
 tammad.workspace = true

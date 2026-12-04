@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use tamma_decide::matrix::{check_shell_command, shipped_matrix, CommandMap, MatchContext};
-use tamma_workflows::hook_commands::{resolve, HookInput, HookOp, HookReport, Opaque};
+use tamma_git::secret_hook::{self, BundledCli};
+use tamma_workflows::hook_commands::{
+    resolve, resolve_with_cli, HookInput, HookOp, HookReport, Opaque,
+};
 
 /// husky 9.1.7's runner (`.husky/_/h`), as published.
 const HUSKY_RUNNER: &str = include_str!("fixtures/husky/h-9.1.7");
@@ -69,19 +72,26 @@ impl Repo {
     }
 
     fn report(&self, sandbox_verified: bool) -> HookReport {
+        self.report_with_cli(sandbox_verified, BundledCli::current().as_ref())
+    }
+
+    fn report_with_cli(&self, sandbox_verified: bool, cli: Option<&BundledCli>) -> HookReport {
         let g = tamma_git::Git::system().unwrap();
         let dir = tamma_git::hook_setup::hooks_dir(&g, &self.path).unwrap();
         let git_dirs = tamma_git::hook_setup::git_dirs(&g, &self.path).unwrap();
-        resolve(&HookInput {
-            top: &self.path,
-            hooks_dir: &dir,
-            git_dirs: &git_dirs,
-            op: HookOp::Commit,
-            staged: &["src/a.ts".to_owned()],
-            home: Some(self.base.join("home")),
-            xdg_config: None,
-            sandbox_verified,
-        })
+        resolve_with_cli(
+            &HookInput {
+                top: &self.path,
+                hooks_dir: &dir,
+                git_dirs: &git_dirs,
+                op: HookOp::Commit,
+                staged: &["src/a.ts".to_owned()],
+                home: Some(self.base.join("home")),
+                xdg_config: None,
+                sandbox_verified,
+            },
+            cli,
+        )
     }
 
     /// The level the command map gives `cmd` run by the agent in the checkout.
@@ -101,6 +111,47 @@ impl Repo {
         self.write(".husky/pre-commit", body);
         git(&self.path, &["config", "core.hooksPath", ".husky/_"]);
     }
+}
+
+#[test]
+fn verified_managed_hooks_leave_only_user_commands_to_classify() {
+    let r = repo();
+    let app = r.base.join("app");
+    std::fs::create_dir(&app).unwrap();
+    let cli = app.join(if cfg!(windows) { "tamma.exe" } else { "tamma" });
+    std::fs::write(&cli, b"fixture").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let trusted = BundledCli::beside(&cli).unwrap();
+    let literal = secret_hook::cli_literal(&cli, cfg!(windows)).unwrap();
+    let hook = r.write(
+        ".git/hooks/pre-commit",
+        &secret_hook::created_script(&literal),
+    );
+    assert!(!r.report_with_cli(false, Some(&trusted)).any());
+    assert!(r.report_with_cli(false, None).any());
+
+    let other = r.base.join("other").join(cli.file_name().unwrap());
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    std::fs::copy(&cli, &other).unwrap();
+    let other_literal = secret_hook::cli_literal(&other, cfg!(windows)).unwrap();
+    std::fs::write(&hook, secret_hook::created_script(&other_literal)).unwrap();
+    assert!(r.report_with_cli(false, Some(&trusted)).any());
+
+    r.write("web/package.json", r#"{"scripts":{"check":"git status"}}"#);
+    let user = "cd web\nnpm run check\n";
+    std::fs::write(&hook, format!("#!/bin/sh\n{user}")).unwrap();
+    let plain = r.report_with_cli(false, Some(&trusted));
+    assert!(plain.commands.iter().any(|c| c.command == "git status"));
+    let block = secret_hook::block(&literal, false);
+    std::fs::write(&hook, format!("#!/bin/sh\n{block}{user}")).unwrap();
+    let chained = r.report_with_cli(false, Some(&trusted));
+    assert_eq!(chained.commands, plain.commands);
+    assert_eq!(chained.opaque, plain.opaque);
+    assert_eq!(chained.level(), plain.level());
 }
 
 fn commands(r: &HookReport) -> Vec<&str> {

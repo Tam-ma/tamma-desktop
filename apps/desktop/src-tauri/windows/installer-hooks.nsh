@@ -52,6 +52,16 @@
 
 !macro NSIS_HOOK_PREUNINSTALL
   !insertmacro TAMMA_STOP_APP_AND_SERVICE
+  ; Take Tamma's pre-commit secret check out of the person's projects before its `tamma.exe`
+  ; goes. Only what Tamma added is removed: a hook file Tamma created and still unchanged, or
+  ; Tamma's marked block in the person's own hook. Their settings stay, so an update that runs
+  ; this puts the hooks back when Tamma opens the projects again. A failure never stops the
+  ; uninstall (the hook fails open once `tamma.exe` is gone).
+  ${If} ${FileExists} "$INSTDIR\tamma.exe"
+    DetailPrint "Removing Tamma's pre-commit hooks from your projects..."
+    nsExec::Exec /TIMEOUT=30000 '"$INSTDIR\tamma.exe" hooks remove --all'
+    Pop $0
+  ${EndIf}
 !macroend
 
 ; ---------------------------------------------------------------------------------------------

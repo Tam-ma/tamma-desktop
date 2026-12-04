@@ -184,6 +184,8 @@ pub struct MatchContext {
     home_tainted: bool,
     /// Per-classification path-expansion budget and `canonicalize`/`symlink_metadata` cache.
     eval_state: Arc<Mutex<PathEvalState>>,
+    #[cfg(test)]
+    bundled_cli: Option<tamma_git::secret_hook::BundledCli>,
     /// Entry cap for the recursive tree walk (defaults to `MAX_TREE_WALK_ENTRIES`).
     tree_walk_entry_cap: usize,
     /// How long one classification's walks may take together (defaults to `MAX_WALK_DURATION`).
@@ -215,6 +217,8 @@ impl Default for MatchContext {
             pwd_tainted: false,
             home_tainted: false,
             eval_state: Arc::new(Mutex::new(PathEvalState::default())),
+            #[cfg(test)]
+            bundled_cli: None,
             tree_walk_entry_cap: MAX_TREE_WALK_ENTRIES,
             #[cfg(any(test, feature = "test-fixtures"))]
             walk_budget: MAX_WALK_DURATION,
@@ -5413,6 +5417,23 @@ fn git_hooks_present(ctx: &MatchContext) -> bool {
                 #[cfg(not(unix))]
                 let runs = meta.is_file();
                 if runs {
+                    if name == "pre-commit" {
+                        let cli = tamma_git::secret_hook::BundledCli::current();
+                        #[cfg(test)]
+                        let cli = ctx.bundled_cli.clone().or(cli);
+                        let excluded: Vec<_> = [
+                            ctx.project_root.as_deref(),
+                            ctx.run_root.as_deref(),
+                            Some(repo.common_dir.as_path()),
+                            Some(repo.git_dir.as_path()),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                        if cli.is_some_and(|cli| cli.is_pure_hook(&repo.common_dir, &excluded)) {
+                            continue;
+                        }
+                    }
                     return true;
                 }
             }
@@ -17908,6 +17929,82 @@ mod tests {
             ),
         ] {
             assert_eq!(windows_protection_spelling(raw), expected);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn only_the_verified_pure_pre_commit_hook_is_ignored() {
+        use tamma_git::secret_hook::{self, BundledCli};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = tamma_core::paths::canonicalize(temp.path()).unwrap();
+        let repo = root.join("repo");
+        let hooks = repo.join(".git/hooks");
+        let home = root.join("home");
+        let app = root.join("app");
+        for dir in [&hooks, &home, &app] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(repo.join("README.md"), b"fixture\n").unwrap();
+        let write = |path: &Path, bytes: &[u8]| {
+            std::fs::write(path, bytes).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        };
+        let cli = app.join(if cfg!(windows) { "tamma.exe" } else { "tamma" });
+        write(&cli, b"fixture");
+        let mut ctx = MatchContext::for_run(&repo)
+            .with_home_dir(&home)
+            .with_log_fallbacks(false);
+        ctx.bundled_cli = BundledCli::beside(&cli);
+        assert!(ctx.bundled_cli.is_some());
+        let classify = |cmd| {
+            check_shell_command(shipped_matrix(), CommandMap::builtin_ref(), &ctx, cmd)
+                .classification
+                .level
+        };
+        let commands = [
+            "git add README.md",
+            "git status",
+            "git add README.md && git status",
+        ];
+        let normal = commands.map(classify);
+        assert!(!git_hooks_present(&ctx));
+        assert!(normal.into_iter().all(|level| level < 85), "{normal:?}");
+
+        let hook = hooks.join("pre-commit");
+        let literal = secret_hook::cli_literal(&cli, cfg!(windows)).unwrap();
+        let pure = secret_hook::created_script(&literal);
+        write(&hook, pure.as_bytes());
+        assert!(!git_hooks_present(&ctx));
+        assert_eq!(commands.map(classify), normal);
+
+        let other = root.join("other");
+        write(&other, b"fixture");
+        let other = secret_hook::cli_literal(&other, cfg!(windows)).unwrap();
+        for script in [
+            secret_hook::created_script(&other),
+            pure.replace("hook pre-commit", "hook pre-commit unexpected"),
+            format!(
+                "#!/bin/sh\n{}echo lint\n",
+                secret_hook::block(&literal, false)
+            ),
+        ] {
+            write(&hook, script.as_bytes());
+            assert!(git_hooks_present(&ctx));
+            assert!(classify(commands[0]) >= 85);
+        }
+        #[cfg(unix)]
+        {
+            let target = root.join("linked-hook");
+            write(&target, pure.as_bytes());
+            std::fs::remove_file(&hook).unwrap();
+            std::os::unix::fs::symlink(target, &hook).unwrap();
+            assert!(git_hooks_present(&ctx));
         }
     }
 
