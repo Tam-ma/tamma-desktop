@@ -1284,6 +1284,12 @@ impl Workflows {
             work: work_text,
         };
         let edits = stages::edits(kind, &stage);
+        let approval_policy = self.devrun_policy(work.as_ref(), edits)?;
+        let mut prompt = stages::prompt(kind, &stage, role_prompt.as_deref(), &brief, &inp);
+        if let Some(note) = crate::evidence::note(&approval_policy) {
+            prompt.push_str("\n\n");
+            prompt.push_str(&note);
+        }
         let turn = DevTurn {
             op_id,
             workflow_id: work_id,
@@ -1294,8 +1300,8 @@ impl Workflows {
             role,
             action,
             routing_role: stages::routing_role(kind, &stage).into(),
-            prompt: stages::prompt(kind, &stage, role_prompt.as_deref(), &brief, &inp),
-            approval_policy: self.devrun_policy(work.as_ref(), edits)?,
+            prompt,
+            approval_policy,
         };
         let agent = self.cfg.ports.dev_agent.clone().ok_or_else(|| {
             WorkflowError::invalid("No agent can run debugging and coding steps.")

@@ -122,7 +122,7 @@ fn set_escalation_field(tx: &Connection, wf: &WorkflowRow, key: &str, value: Val
     Ok(())
 }
 
-fn existing_checkout(
+pub(crate) fn existing_checkout(
     ws: &tamma_git::Workspace,
     wf: &WorkflowRow,
 ) -> tamma_git::Result<Option<tamma_git::WorktreeRecord>> {
@@ -3388,12 +3388,15 @@ impl Workflows {
         &self,
         wf: &WorkflowRow,
     ) -> Result<tamma_providers::approvals::ReadPolicy> {
-        let project_checks = match &self.cfg.ports.workspace {
-            Some(ws) => existing_checkout(ws, wf)
-                .ok()
-                .flatten()
-                .and_then(|record| crate::check_pin::for_run(ws, &record)),
-            None => None,
+        let record = self
+            .cfg
+            .ports
+            .workspace
+            .as_ref()
+            .and_then(|ws| existing_checkout(ws, wf).ok().flatten());
+        let project_checks = match (&self.cfg.ports.workspace, &record) {
+            (Some(ws), Some(record)) => crate::check_pin::for_run(ws, record),
+            _ => None,
         };
         Ok(tamma_providers::approvals::ReadPolicy {
             own_scope: None,
@@ -3403,6 +3406,12 @@ impl Workflows {
                 .unwrap_or_default(),
             project_checks,
             declared_checks: false,
+            // The run's own records, rewritten from the store for this turn, and its commits.
+            read_roots: self.refresh_evidence(wf).into_iter().collect(),
+            revisions: crate::evidence::revisions(
+                wf,
+                record.as_ref().map(|r| r.resolved_base_oid.as_str()),
+            ),
         })
     }
 
@@ -3476,12 +3485,16 @@ impl Workflows {
         }
         let available = self.available_inputs(wf)?;
         let cwd = self.stage_cwd(wf)?;
+        let approval_policy = self.approval_policy(wf)?;
+        if let Some(note) = crate::evidence::note(&approval_policy) {
+            extra.push(note);
+        }
         Ok(StageCtx {
             definition_id: wf.definition_id.clone(),
             manifest,
             available,
             turn_integrity: None,
-            approval_policy: self.approval_policy(wf)?,
+            approval_policy,
             cwd,
             review_authors: Vec::new(),
             review_author_models: Vec::new(),

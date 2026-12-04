@@ -257,6 +257,20 @@ Return a JSON object with:
 - "issues": array of every unaddressed issue or comment (empty array [] only when there are none), each with {"id": string, "severity": "blocking" | "major" | "minor", "description": string}."#,
             );
         }
+        // The run's own records and its commits, from the run as stored now (not the row this
+        // executor started with): what the step may read besides the worktree.
+        let (evidence, revisions) = match (self.workflows.upgrade(), self.workflow.as_ref()) {
+            (Some(w), Some(wf)) => (
+                w.run_evidence(&wf.workflow_id),
+                w.run_revisions(&wf.workflow_id),
+            ),
+            _ => (None, Vec::new()),
+        };
+        let access = read_access(evidence, revisions, delivery.change.as_ref());
+        if let Some(note) = tamma_workflows::evidence::note(&access) {
+            input.push_str("\n\n");
+            input.push_str(&note);
+        }
         let mut workflow_id = format!("brain-{}", ctx.run_id);
         workflow_id.truncate(128);
         let spec = TurnSpec {
@@ -310,14 +324,14 @@ Return a JSON object with:
             // tool argument against the same path and command rules as local implementation.
             worktree_edits: permissions.write,
             commands,
-            ..Default::default()
+            ..access
         };
         let workflows = self.workflows.clone();
         let workflow = self.workflow.clone();
         let cancel = ctx.cancel.clone();
         let execution = tamma_providers::driver::TurnExecutionContext::default()
             .with_approvals(Arc::new(FnApprovals(move |request: &ApprovalRequest| {
-                if cancel.is_cancelled() || !policy.in_scope(scope.as_deref(), request) {
+                if cancel.is_cancelled() || !within_bounds(&policy, scope.as_deref(), request) {
                     return ApprovalDecision::deny(
                         "Outside the approved project worktree or commands.",
                     );
@@ -537,6 +551,10 @@ Return a JSON object with:
         }
         if !matches_commit() {
             return CallOutcome::failed("verify_gate.changed_checkout");
+        }
+        // Later steps (the repairer, the reviewer) read what Tamma measured here.
+        if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
+            let _ = w.keep_live_evidence(&wf.workflow_id, "checks", &delivery.check_output);
         }
         let ok = build_ok && tests.unwrap_or(true) && lint.unwrap_or(true);
         delivery.verified = ok
@@ -1416,6 +1434,41 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
     }
 }
 
+/// The bounds every tool call of a Tamma AI step keeps, as a local turn does: in scope (the
+/// worktree, the run's evidence folder and commits, the confirmed commands), and nothing the
+/// environment floor refuses (Tamma's own data, the labels, a server it must not reach) or
+/// puts before a person (paths Tamma can't resolve): the step has no one to ask.
+fn within_bounds(
+    policy: &tamma_providers::approvals::ReadPolicy,
+    scope: Option<&std::path::Path>,
+    request: &ApprovalRequest,
+) -> bool {
+    policy.in_scope(scope, request)
+        && !policy.refused(scope, request)
+        && !policy.floor_holds(scope, request)
+}
+
+/// What a Tamma AI step may read besides its worktree: the run's evidence folder and the
+/// run's commits, with the change's base and head.
+fn read_access(
+    evidence: Option<std::path::PathBuf>,
+    mut revisions: Vec<String>,
+    change: Option<&Value>,
+) -> tamma_providers::approvals::ReadPolicy {
+    if let Some(change) = change {
+        for key in ["base_oid", "head"] {
+            if let Some(rev) = change[key].as_str() {
+                revisions.push(rev.to_owned());
+            }
+        }
+    }
+    tamma_providers::approvals::ReadPolicy {
+        read_roots: evidence.into_iter().collect(),
+        revisions,
+        ..Default::default()
+    }
+}
+
 /// Adds `(account, model)` to the authors unless that exact pair is already there: one account
 /// that wrote with two models is two authors (each model is excluded from reviewing).
 fn record_author(
@@ -1447,6 +1500,113 @@ mod tests {
         assert_eq!(models, ["sonnet", "opus"]);
     }
     use super::*;
+
+    /// The Tamma AI path checks each tool call as a local turn does: the run's evidence
+    /// folder and its commits are readable, nothing else of Tamma's is (refused, not only out
+    /// of scope), and nothing there is writable.
+    #[test]
+    fn a_tamma_ai_step_reads_its_runs_evidence_and_commits_only() {
+        use tamma_decide::env_floor;
+        let tmp = tempfile::tempdir().unwrap();
+        env_floor::set_state_root(&std::fs::canonicalize(tmp.path()).unwrap());
+        // The floor's root for this process (another test may have pinned its own first).
+        let state = std::fs::canonicalize(env_floor::state_root().unwrap()).unwrap();
+        let wt = state.join("worktrees/brain-ev");
+        let runs = state.join("workflows/runs");
+        let evidence = runs.join("brain-ev-a/evidence");
+        let other = runs.join("brain-ev-b/evidence");
+        for dir in [&wt, &evidence, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("checks.txt"), "1 failed").unwrap();
+        }
+        let store = state.join("workflows/workflows.sqlite");
+        if !store.exists() {
+            std::fs::write(&store, "").unwrap();
+        }
+        let (b, h) = (
+            "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+            "0f1e2d3c4b5a69788796a5b4c3d2e1f0a9b8c7d6",
+        );
+        let g = "--no-ext-diff --no-textconv";
+        let change = serde_json::json!({"base_oid": b, "head": h});
+        let policy = super::read_access(Some(evidence.clone()), Vec::new(), Some(&change));
+        let req = |tool: &str, input: Value| ApprovalRequest {
+            request_id: "r".into(),
+            tool_name: tool.into(),
+            input,
+            tool_use_id: None,
+            suggestions: None,
+        };
+        let path = |p: &std::path::Path| p.join("checks.txt").to_string_lossy().into_owned();
+        // Quoted: on Windows `Bash` is Git Bash, where an unquoted `\` is an escape.
+        let shell = |c: String| req("Bash", serde_json::json!({ "command": c }));
+        let ok = |r: &ApprovalRequest| super::within_bounds(&policy, Some(&wt), r);
+        for r in [
+            req("Read", serde_json::json!({"file_path": path(&evidence)})),
+            shell(format!("cat '{}'", path(&evidence))),
+            shell(format!("git diff {g} {b} {h}")),
+            shell(format!("git log {g} --oneline {b}..{h}")),
+            req(
+                "Grep",
+                serde_json::json!({"pattern": "failed", "path": evidence.to_string_lossy()}),
+            ),
+            req(
+                "Glob",
+                serde_json::json!({"pattern": "*.txt", "path": evidence.to_string_lossy()}),
+            ),
+            req("Grep", serde_json::json!({"pattern": "failed"})),
+        ] {
+            assert!(ok(&r), "{:?}", r.input);
+        }
+        let refused = [
+            req("Read", serde_json::json!({"file_path": path(&other)})),
+            req(
+                "Read",
+                serde_json::json!({"file_path": store.to_string_lossy()}),
+            ),
+            shell(format!("cat '{}'", path(&other))),
+            shell(format!("cat '{}'", store.display())),
+            shell("cat ../../workflows/workflows.sqlite".into()),
+            req(
+                "Grep",
+                serde_json::json!({"pattern": "x", "path": state.to_string_lossy()}),
+            ),
+            req(
+                "Write",
+                serde_json::json!({"file_path": path(&evidence), "content": "0"}),
+            ),
+        ];
+        for r in &refused {
+            assert!(!ok(r), "{:?}", r.input);
+            assert!(policy.refused(Some(&wt), r), "{:?}", r.input);
+        }
+        for r in [
+            shell(format!("git diff {b} {h}")),
+            shell(format!("git show {g} {}", &h[..12])),
+            shell(format!(
+                "git diff {g} 1234567890abcdef1234567890abcdef12345678"
+            )),
+            req(
+                "Glob",
+                serde_json::json!({"pattern": "../**", "path": evidence.to_string_lossy()}),
+            ),
+        ] {
+            assert!(!ok(&r), "{:?}", r.input);
+        }
+        // What the floor puts before a person is out too: a step has no one to ask.
+        let above = state.parent().unwrap();
+        let search = shell("rg secret".into());
+        assert!(policy.in_scope(Some(above), &search));
+        assert!(!policy.refused(Some(above), &search));
+        assert!(!super::within_bounds(&policy, Some(above), &search));
+        // Without a run there is nothing to read beyond the worktree.
+        let bare = super::read_access(None, Vec::new(), None);
+        assert!(!super::within_bounds(
+            &bare,
+            Some(&wt),
+            &req("Read", serde_json::json!({"file_path": path(&evidence)}))
+        ));
+    }
 
     #[test]
     fn provider_turn_restrictions_fail_closed() {
