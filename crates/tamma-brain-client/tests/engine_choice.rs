@@ -405,3 +405,229 @@ async fn a_repeat_requirements_cancel_answers_halt_again_with_either_token() {
         .unwrap_err();
     assert_eq!(e.code(), Some(ErrorCode::InstanceFinished));
 }
+
+fn bearer_with_claims(claims_json: &str) -> String {
+    let claims = tamma_brain_client::device::b64e(claims_json.as_bytes());
+    ["h.", claims.as_str(), ".s"].concat()
+}
+
+#[tokio::test]
+async fn free_seat_loaded_via_set_session_reports_entitlement_from_jwt_claim() {
+    let cases = [
+        (r#"{"seat_tier":"free","tamma_ai_enabled":true}"#, true),
+        (r#"{"seat_tier":"free","tamma_ai_enabled":false}"#, false),
+        (r#"{"seat_tier":"pro","tamma_ai_enabled":"true"}"#, false),
+        (r#"{"seat_tier":"free"}"#, false),
+        (r#"{"seat_tier":"pro"}"#, true),
+    ];
+    for (claims, expected_entitled) in cases {
+        let jwt = bearer_with_claims(claims);
+        let dir = tempfile::tempdir().unwrap();
+        let svc =
+            BrainService::open(BrainConfig::new(dir.path().join("brain")), Arc::new(Ok)).unwrap();
+        let params: SetSessionParams = serde_json::from_value(json!({"seat_jwt": jwt})).unwrap();
+        let st = svc.set_session(params).await.unwrap();
+        assert_eq!(st["tamma_ai_entitled"], expected_entitled, "{claims}: {st}");
+    }
+
+    // A 4-segment token with `seat_tier: "pro"` and `tamma_ai_enabled: false` must NOT be
+    // treated as entitled (even if the caller passes a `seat_tier: "pro"` hint).
+    let four_seg = format!(
+        "{}.extra",
+        bearer_with_claims(r#"{"seat_tier":"pro","tamma_ai_enabled":false}"#)
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let svc = BrainService::open(BrainConfig::new(dir.path().join("brain")), Arc::new(Ok)).unwrap();
+    let params: SetSessionParams = serde_json::from_value(json!({
+        "seat_jwt": four_seg,
+        "seat_tier": "pro"
+    }))
+    .unwrap();
+    let st = svc.set_session(params).await.unwrap();
+    assert_eq!(st["tamma_ai_entitled"], false, "{st}");
+}
+
+#[tokio::test]
+async fn set_session_and_configure_respect_entitlement_consent_and_retry() {
+    // 1. Unentitled seat (`tamma_ai_enabled: false`): neither `set_session` with
+    //    `auto_register_device: true` nor `configure_and_register` contacts the Brain.
+    let unentitled_jwt = bearer_with_claims(r#"{"seat_tier":"free","tamma_ai_enabled":false}"#);
+    let mock = MockBrain::start(&unentitled_jwt, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = BrainService::open(BrainConfig::new(dir.path().join("brain")), Arc::new(Ok)).unwrap();
+    svc.configure(ConfigureParams {
+        tamma_ai_enabled: Some(true),
+        brain_url: Some(mock.url()),
+        engine: None,
+    })
+    .unwrap();
+    svc.accept_workflow_consent().unwrap();
+    let session: SetSessionParams = serde_json::from_value(json!({
+        "seat_jwt": unentitled_jwt,
+        "auto_register_device": true
+    }))
+    .unwrap();
+    let st = svc.set_session(session).await.unwrap();
+    assert_eq!(st["tamma_ai_entitled"], false, "{st}");
+    assert_eq!(st["device_registered"], false, "{st}");
+    svc.configure_and_register(ConfigureParams {
+        tamma_ai_enabled: Some(true),
+        brain_url: None,
+        engine: None,
+    })
+    .await
+    .unwrap();
+    svc.configure_and_register(configure(Some(Engine::Lite)))
+        .await
+        .unwrap();
+    assert_eq!(mock.request_count(), 0);
+
+    // 2. Entitled free seat (`tamma_ai_enabled: true`): `accept_workflow_consent` is pure local
+    //    I/O; enabling via `configure_and_register` auto-registers, and retrying
+    //    `configure_and_register(tamma_ai_enabled: Some(true))` while already enabled also
+    //    retries registration after a prior miss/failure.
+    let entitled_jwt = bearer_with_claims(r#"{"seat_tier":"free","tamma_ai_enabled":true}"#);
+    let mock = MockBrain::start(&entitled_jwt, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = BrainService::open(BrainConfig::new(dir.path().join("brain")), Arc::new(Ok)).unwrap();
+    svc.configure(ConfigureParams {
+        tamma_ai_enabled: Some(false),
+        brain_url: Some(mock.url()),
+        engine: None,
+    })
+    .unwrap();
+    let session: SetSessionParams =
+        serde_json::from_value(json!({"seat_jwt": entitled_jwt})).unwrap();
+    svc.set_session(session).await.unwrap();
+    // Enable before consent: zero network calls.
+    let st = svc
+        .configure_and_register(ConfigureParams {
+            tamma_ai_enabled: Some(true),
+            brain_url: None,
+            engine: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(st["tamma_ai_enabled"], true);
+    assert_eq!(st["device_registered"], false);
+    assert_eq!(mock.request_count(), 0, "consent not yet accepted");
+
+    // Accepting consent is pure local state (zero network calls).
+    let consent = svc.accept_workflow_consent().unwrap();
+    assert_eq!(consent["accepted"], true);
+    assert_eq!(
+        mock.request_count(),
+        0,
+        "consent must make zero network calls"
+    );
+
+    // Retrying `configure_and_register(tamma_ai_enabled: Some(true))` while already enabled
+    // registers on `/v1/devices/register` and allows starting a Lite run.
+    let st = svc
+        .configure_and_register(ConfigureParams {
+            tamma_ai_enabled: Some(true),
+            brain_url: None,
+            engine: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(st["tamma_ai_entitled"], true, "{st}");
+    assert_eq!(st["device_registered"], true, "{st}");
+    assert_eq!(st["engine"], "lite", "{st}");
+    assert_eq!(mock.count("/v1/devices/register"), 1);
+    assert_eq!(mock.count("/v1/lite/devices/register"), 0);
+    let run = svc.run_start(start("feature.v1")).await.unwrap();
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(mock.count("/v1/workflows/start"), 1);
+    assert_eq!(mock.count("/v1/lite/workflows/start"), 0);
+}
+
+#[tokio::test]
+async fn disabling_tamma_ai_mid_lite_registration_skips_the_second_full_post() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let (lite_arrived_tx, lite_arrived_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_lite_tx, release_lite_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let dir = tempfile::tempdir().unwrap();
+    let svc = Arc::new(
+        BrainService::open(BrainConfig::new(dir.path().join("brain")), Arc::new(Ok)).unwrap(),
+    );
+    let device_id = svc.device().device_id().to_owned();
+    let thumb = svc.device().thumbprint();
+    let server_paths = seen_paths.clone();
+    let server = tokio::spawn(async move {
+        let mut arrived = Some(lite_arrived_tx);
+        let mut release = Some(release_lite_rx);
+        while let std::result::Result::Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]);
+            let path = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("")
+                .to_owned();
+            server_paths.lock().unwrap().push(path.clone());
+            if path == "/v1/lite/devices/register" {
+                if let Some(tx) = arrived.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release.take() {
+                    let _ = rx.await;
+                }
+            }
+            let body = json!({
+                "device_id": device_id,
+                "key_thumbprint": thumb,
+                "registered_at_ms": 1_700_000_000_000u64,
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    svc.configure(ConfigureParams {
+        tamma_ai_enabled: Some(true),
+        brain_url: Some(format!("http://{addr}")),
+        engine: Some(Engine::Lite),
+    })
+    .unwrap();
+    svc.accept_workflow_consent().unwrap();
+    let fixture = bearer("pro");
+    let session: SetSessionParams = serde_json::from_value(json!({"seat_jwt": fixture})).unwrap();
+    svc.set_session(session).await.unwrap();
+
+    let svc_for_reg = svc.clone();
+    let reg_task =
+        tokio::spawn(async move { svc_for_reg.register_device(RegisterParams::default()).await });
+    // Wait until the first POST (`/v1/lite/devices/register`) is in flight, then turn Tamma AI off.
+    lite_arrived_rx.await.unwrap();
+    svc.configure(ConfigureParams {
+        tamma_ai_enabled: Some(false),
+        brain_url: None,
+        engine: None,
+    })
+    .unwrap();
+    release_lite_tx.send(()).unwrap();
+    reg_task.await.unwrap().unwrap();
+    server.abort();
+
+    let paths = seen_paths.lock().unwrap().clone();
+    assert_eq!(
+        paths,
+        vec!["/v1/lite/devices/register".to_owned()],
+        "turning Tamma AI off mid-flight must prevent the follow-up Full registration POST"
+    );
+    assert_eq!(svc.status().unwrap()["full_registered"], false);
+}

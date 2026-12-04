@@ -787,6 +787,11 @@ async fn browser_sign_in_over_ipc_registers_refreshes_and_signs_out() {
         "browser sign-in must wait for consent to register"
     );
     c.call("brain.workflow_consent", json!({})).await.unwrap();
+    assert_eq!(
+        mock.request_count(),
+        0,
+        "brain.workflow_consent must be a pure local write"
+    );
     c.call("brain.device.register", json!({"label":"CI laptop"}))
         .await
         .unwrap();
@@ -922,7 +927,7 @@ async fn chat_fixture(
     Arc<tamma_workflows::ports::ScriptedChat>,
 ) {
     use tamma_workflows::ports::ScriptedChat;
-    let fixture = "h.e30.s";
+    let fixture = "h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s";
     let mock = MockBrain::start(fixture, MARKER).await.unwrap();
     let home = Home::new();
     let mut cfg = home.config();
