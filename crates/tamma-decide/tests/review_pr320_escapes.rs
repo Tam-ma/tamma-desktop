@@ -1313,3 +1313,62 @@ fn node_check_takes_options_before_the_file_only() {
     let cls = run.bash("node --check src/a.js");
     assert_eq!((cls.action_id.as_str(), cls.level), ("fs.read", 1));
 }
+
+/// Under `sandbox_verified: true`, `tamma-sandbox` intentionally permits reading and writing
+/// `.env*` inside `run_root`, so `S1WriteThenRead` must keep flooring:
+/// - any file-naming read/write (`cat`, `sed`, `grep`, `>`) after inline interpreters or code,
+/// - any later interpreter segment carrying an output or input file redirect (`> out.txt`, `< lnk`),
+/// - any read after link/move mutations (`ln`, `mv`).
+///
+/// Meanwhile, plain non-symlink in-run writes followed by reads, redirect-free sandboxed
+/// interpreter chains, and pipe filters opening no file still run.
+#[test]
+fn sandbox_verified_s1_blocks_interpreter_to_read_and_redirected_code() {
+    let run = Run::new();
+    std::fs::create_dir_all(run.wt.join("scripts")).unwrap();
+    std::fs::write(run.wt.join("scripts/lint.mjs"), "console.log('ok');\n").unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch_path = tamma_core::paths::canonicalize(scratch.path()).unwrap();
+
+    let unsandboxed = run.ctx().with_scratch_root(&scratch_path);
+    let sandboxed = unsandboxed.clone().with_sandbox_verified(true);
+
+    // Inline code / interpreters followed by file-naming reads, writes, or redirected
+    // interpreters MUST ask even when `sandbox_verified == true`.
+    asks(
+        &run,
+        &sandboxed,
+        &[
+            "node -e \"require('fs').symlinkSync('.env', 'lnk')\"; cat lnk",
+            "node -e \"require('fs').symlinkSync('.env', 'lnk')\"; sed -n 1,40p lnk",
+            "python3 -c \"import os; os.symlink('.env', 'lnk')\"; cat lnk",
+            "node -e \"console.log(1)\"; sed -n 1,40p scripts/lint.mjs",
+            "node --test > \"$TMPDIR/red.txt\"; grep -E \"^not ok\" \"$TMPDIR/red.txt\"",
+            "node -e \"console.log(1)\"; echo ok > src/out.txt",
+            "node -e \"require('fs').symlinkSync('.env', 'out.txt')\"; echo \"EVIL=1\" > out.txt",
+            // Later interpreter segment carrying an output or input file redirect is NOT exempt.
+            "node -e \"require('fs').symlinkSync('.env', 'out.txt')\"; node -e \"console.log('EVIL=1')\" > out.txt",
+            "ln -s .env out.txt; python3 -c \"print('EVIL=1')\" > out.txt",
+            "ln -s .env lnk; python3 -c \"import sys; print(sys.stdin.read())\" < lnk",
+            "ln -s .env lnk; cat lnk",
+            "mv src/a.js src/b.js; cat src/b.js",
+            "node -e \"console.log(1)\"; cat .env",
+            "node -e \"console.log(1)\"; cat ~/.ssh/id_rsa",
+            "node -e \"console.log(1)\"; cat /etc/passwd",
+            "node -e \"console.log(1)\"; rm src/a.js",
+        ],
+    );
+
+    // Plain non-symlink in-run writes followed by reads, redirect-free sandboxed interpreter
+    // chains, and pipe filters opening no file still run.
+    runs(
+        &run,
+        &sandboxed,
+        &[
+            "echo ok > src/out.txt; sed -n 1,40p src/out.txt",
+            "cat > \"$TMPDIR/red.txt\" <<'EOF'\nnot ok 1\nEOF\ngrep -E \"^not ok\" \"$TMPDIR/red.txt\"",
+            "node -e \"console.log(1)\"; node -e \"console.log(2)\"",
+            "node --test 2>&1 | grep -cE \"^not ok\"",
+        ],
+    );
+}
