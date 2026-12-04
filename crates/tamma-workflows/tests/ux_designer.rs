@@ -552,6 +552,7 @@ fn scripted_turn(output: String) -> TurnOutcome {
         usage_reported: None,
         usage_from_session_log: false,
         single_request: true,
+        tool_activity: false,
     }
 }
 
