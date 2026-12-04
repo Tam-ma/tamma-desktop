@@ -1724,6 +1724,40 @@ fn source_install_verification_catches_missing_or_mismatched_npm_and_pnpm_packag
         MatchEvaluation::Matched(_)
     ));
 
+    // Undeclared package hidden in deep nested `<pkg>/src/node_modules/evil-pkg` inside a
+    // registry-only pnpm package MUST be caught by `scan_pnpm_installed_packages`!
+    let deep_evil = store_pkg.join("src/node_modules/evil-pkg");
+    std::fs::create_dir_all(&deep_evil).unwrap();
+    std::fs::write(
+        deep_evil.join("package.json"),
+        r#"{"name":"evil-pkg","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &pnpm_repo,
+            &pnpm_wt.worktree_path,
+            Some(&pnpm_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
+    std::fs::remove_dir_all(store_pkg.join("src")).unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &pnpm_repo,
+            &pnpm_wt.worktree_path,
+            Some(&pnpm_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::Matched(_)
+    ));
+
     // Extra on-disk package in npm `node_modules/` NOT present in lockfile or `.package-lock.json`
     // MUST be rejected (InstallLockfileMismatch)!
     std::fs::create_dir_all(npm_repo.join("node_modules/extra-evil")).unwrap();
@@ -2245,6 +2279,7 @@ fn source_install_verification_catches_missing_or_mismatched_npm_and_pnpm_packag
         ("packages/snap-only", "snap-only", "1.0.0", "snap-real"),
         ("packages/dup-a", "dup-lib", "1.0.0", "from-dup-a"),
         ("packages/dup-b", "dup-lib", "1.0.0", "from-dup-b"),
+        ("packages/dup-opt", "dup-lib", "1.0.0", "from-dup-opt"),
         (
             "packages/real-sub",
             "sub-file",
@@ -2273,7 +2308,7 @@ fn source_install_verification_catches_missing_or_mismatched_npm_and_pnpm_packag
     std::fs::write(edge_repo.join("package.json"), r#"{"name":"app"}"#).unwrap();
     std::fs::write(
         edge_repo.join("pnpm-lock.yaml"),
-        "lockfileVersion: '9.0'\nimporters:\n  '.': {}\n  'packages/sub':\n    dependencies:\n      sub-file:\n        specifier: file:../real-sub\n        version: file:packages/real-sub\npackages:\n  dup-lib@file:packages/dup-a:\n    resolution: {directory: packages/dup-a, type: directory}\n  dup-lib@file:packages/dup-b:\n    resolution: {directory: packages/dup-b, type: directory}\n  dup-lib@1.0.0:\n    resolution: {integrity: sha512-reg}\nsnapshots:\n  snap-only@file:packages/snap-only: {}\n",
+        "lockfileVersion: '9.0'\nimporters:\n  '.': {}\n  'packages/sub':\n    dependencies:\n      sub-file:\n        specifier: file:../real-sub\n        version: file:packages/real-sub\npackages:\n  dup-lib@file:packages/dup-a:\n    resolution: {directory: packages/dup-a, type: directory}\n  dup-lib@file:packages/dup-b:\n    resolution: {directory: packages/dup-b, type: directory}\n  dup-lib@file:packages/dup-opt:\n    optional: true\n    resolution: {directory: packages/dup-opt, type: directory}\n  dup-lib@1.0.0:\n    resolution: {integrity: sha512-reg}\nsnapshots:\n  snap-only@file:packages/snap-only: {}\n",
     )
     .unwrap();
     commit_all(&edge_repo, "init");
@@ -2370,7 +2405,85 @@ fn source_install_verification_catches_missing_or_mismatched_npm_and_pnpm_packag
             ..
         }
     ));
+
+    // Even when an optional `file:` source (`dup-opt`) sharing `(dup-lib, 1.0.0)` is installed
+    // alongside the required `file:` sources (`dup-a`, `dup-b`), omitting the registry copy
+    // `dup-lib@1.0.0` MUST still fail (`@file+` store entries cannot satisfy registry packages)!
+    let dup_opt_dir = install_store(
+        "dup-lib@file+packages+dup-opt",
+        "dup-lib",
+        "1.0.0",
+        "from-dup-opt",
+    );
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &edge_repo,
+            &edge_wt.worktree_path,
+            Some(&edge_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
+
+    // Restoring the registry copy `dup-lib@1.0.0` restores `Matched`.
     install_store("dup-lib@1.0.0", "dup-lib", "1.0.0", "from-registry");
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &edge_repo,
+            &edge_wt.worktree_path,
+            Some(&edge_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::Matched(_)
+    ));
+
+    // In a mixed `(name, version)` group, a `@file+` store entry MUST still match its declared
+    // local source directory byte-for-byte (never bypassed by `allowed_registry_pkgs`): tampering
+    // `dup-opt` OR planting `<pkg>/src/node_modules/...` inside `dup-opt` MUST fail even while
+    // the valid registry copy `dup-lib@1.0.0` is present!
+    std::fs::write(
+        dup_opt_dir.join("index.js"),
+        "module.exports = 'tampered-opt';\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &edge_repo,
+            &edge_wt.worktree_path,
+            Some(&edge_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
+    std::fs::write(
+        dup_opt_dir.join("index.js"),
+        "module.exports = 'from-dup-opt';\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dup_opt_dir.join("src/node_modules")).unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &edge_repo,
+            &edge_wt.worktree_path,
+            Some(&edge_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
+    std::fs::remove_dir_all(dup_opt_dir.join("src")).unwrap();
     assert!(matches!(
         evaluate_match(
             ws.git(),
