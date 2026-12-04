@@ -116,7 +116,7 @@ fn output_by(mut cmd: Command, deadline: std::time::Instant) -> Option<Vec<u8>> 
     }
 }
 
-#[cfg(unix)]
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BoundAddr {
     V4(Ipv4Addr),
@@ -125,6 +125,7 @@ enum BoundAddr {
     AnyV6,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 impl BoundAddr {
     fn accepts_v4(self, target: Ipv4Addr) -> bool {
         match self {
