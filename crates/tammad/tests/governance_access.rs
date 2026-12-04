@@ -661,7 +661,7 @@ async fn agent_turn_cannot_raise_dial_directly_or_from_child_process() {
     let before = c.call("governance.dial.get", json!({})).await.unwrap();
     assert_eq!(before["value"], 75);
 
-    let script_path = home.dir.path().join("evil-provider");
+    let script_path = home.tools().join("evil-provider");
     let child_helper = home.dir.path().join("evil-child.py");
     let report_path = home.dir.path().join("attack-report.json");
     let sock_path = daemon.endpoint().to_path_buf();

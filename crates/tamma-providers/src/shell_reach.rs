@@ -758,32 +758,26 @@ fn inline_code(program: &str, args: &[String]) -> Option<bool> {
     Some(!operand && !args.iter().any(|a| info.contains(&a.as_str())))
 }
 
-/// An awk program that runs commands, reads other files or writes (`system`, `getline`, `|`,
-/// `print > f`), or one this reading can't see (`-f file`, other options).
-fn awk_runs(args: &[String]) -> bool {
+/// An awk program that is not trivial (the command map's grammar: patterns, and actions that
+/// only print fields, `NR`, `NF`, numbers and strings), or one this reading can't see
+/// (`-f file`, `-v`, other options). Anything else may run commands, read other files
+/// (`ARGV`, `getline`) or write (`print > f`), so it is not followed (#320, fourth review).
+pub(crate) fn awk_runs(args: &[String]) -> bool {
     let mut i = 0;
     while let Some(a) = args.get(i) {
         let a = unliteral(a);
-        if a == "-v" || a == "-F" {
+        if a == "-F" {
             i += 2;
             continue;
         }
-        if a.starts_with("-F") || a.starts_with("-v") || a == "--" {
+        if a.starts_with("-F") || a == "--" {
             i += 1;
             continue;
         }
         if a.starts_with('-') {
             return true;
         }
-        let redirect = a.match_indices('>').any(|(k, _)| {
-            let after = a[k + 1..].trim_start_matches(['>', ' ']);
-            !a[k + 1..].starts_with('=')
-                && after
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c == '"' || c == '(' || c == '_' || c.is_alphabetic())
-        });
-        return a.contains("system") || a.contains("getline") || a.contains('|') || redirect;
+        return !tamma_decide::matrix::awk_program_is_safe(&a);
     }
     false
 }
@@ -1847,8 +1841,15 @@ impl Walk<'_> {
             };
             let lower = first.to_ascii_lowercase();
             match base_name(&lower) {
-                "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "time"
-                | "done" | "fi" | "esac" => words = rest,
+                "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "done"
+                | "fi" | "esac" => words = rest,
+                // The `time` keyword takes `-p` alone; `/usr/bin/time -o FILE` (or `-a`,
+                // `--output`, `-f`) writes or reads more than the program: not followed.
+                "time" => match rest.first() {
+                    Some(f) if f == "-p" || f == "--" => words = &rest[1..],
+                    Some(f) if f.starts_with('-') => return self.unfollowed(rest),
+                    _ => words = rest,
+                },
                 "export" | "local" | "readonly" => {
                     // `export X=~/.tamma`: assignments.
                     for w in rest {
