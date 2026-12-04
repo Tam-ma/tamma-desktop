@@ -1553,6 +1553,10 @@ mod tests {
             &leaving,
             "#!/bin/sh\n/usr/bin/perl -e 'setpgrp(0, 0); exec @ARGV or die' /bin/sleep 30 &\necho $! > \"$HOME/holder.pid\"\nexec /bin/sh -c \"$3\"\n",
         );
+        // The call marks its reader as left somewhere inside `login_shell_path`, so the reader
+        // cannot stop before `called_at + LEFT_READER_LIMIT`. Timing from after the call returns
+        // instead flakes on a slow machine, where the call itself takes part of the limit.
+        let called_at = std::time::Instant::now();
         let got = login_shell_path(&leaving, tmp.path(), &[], Duration::from_secs(5));
         assert_eq!(got, LoginShell::Failed("the login shell printed no PATH"));
         assert!(holder_pid.is_file(), "the program never started");
@@ -1576,7 +1580,11 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(left_at.elapsed() >= LEFT_READER_LIMIT / 2);
+        let took = called_at.elapsed();
+        assert!(
+            took >= LEFT_READER_LIMIT,
+            "the left reader stopped early: {took:?}"
+        );
         assert_eq!(
             login_shell_path(&good, tmp.path(), &[], Duration::from_secs(5)),
             LoginShell::Found("/home/dev/bin:/usr/bin".into())
