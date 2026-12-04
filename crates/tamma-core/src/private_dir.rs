@@ -82,6 +82,8 @@ pub struct PrivateDirGuard {
     path: PathBuf,
     #[cfg(unix)]
     parent_fd: Option<rustix::fd::OwnedFd>,
+    #[cfg(unix)]
+    expected_identity: (u64, u64),
     #[cfg(not(unix))]
     parent_path: PathBuf,
     name: String,
@@ -119,7 +121,11 @@ impl Drop for PrivateDirGuard {
         {
             if let Some(parent_fd) = self.parent_fd.take() {
                 use rustix::fd::AsFd as _;
-                let _ = unix::remove_child_dir_at(parent_fd.as_fd(), &self.name);
+                let _ = unix::remove_child_dir_at(
+                    parent_fd.as_fd(),
+                    &self.name,
+                    Some(self.expected_identity),
+                );
             }
         }
         #[cfg(not(unix))]
@@ -142,7 +148,7 @@ mod unix {
     use std::io;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
-    use std::path::{Path, PathBuf};
+    use std::path::{Component, Path, PathBuf};
 
     const MAX_REMOVE_DEPTH: usize = 128;
 
@@ -157,6 +163,28 @@ mod unix {
             }
             _ => io::Error::from(e),
         }
+    }
+
+    fn stat_identity(st: &rustix::fs::Stat) -> (u64, u64) {
+        #[allow(clippy::unnecessary_cast)]
+        (st.st_dev as u64, st.st_ino as u64)
+    }
+
+    /// On macOS, `/var` and `/tmp` are OS-level root symlinks to `/private/var` and `/private/tmp`
+    /// (`tempfile::tempdir()` returns `/var/folders/...`). Normalizing only these immutable
+    /// system prefixes allows component-by-component `O_NOFOLLOW` traversal from `/` without ever
+    /// following user-controlled or workspace symlinks.
+    fn normalize_root_system_prefix(root: &Path) -> PathBuf {
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(rest) = root.strip_prefix("/var") {
+                return Path::new("/private/var").join(rest);
+            }
+            if let Ok(rest) = root.strip_prefix("/tmp") {
+                return Path::new("/private/tmp").join(rest);
+            }
+        }
+        root.to_path_buf()
     }
 
     fn verify_owned_dir(fd: BorrowedFd<'_>, require_0700: bool) -> io::Result<rustix::fs::Stat> {
@@ -183,22 +211,61 @@ mod unix {
         Ok(st)
     }
 
-    fn open_root_nofollow(root: &Path, create_missing: bool) -> io::Result<Option<OwnedFd>> {
-        match openat(CWD, root, dir_open_flags(), Mode::empty()) {
-            Ok(fd) => {
-                verify_owned_dir(fd.as_fd(), false)?;
-                Ok(Some(fd))
+    /// Walks `root` component-by-component from `/` (or `.` if relative) using `openat(...,
+    /// O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` and `mkdirat` for missing components when
+    /// `create_missing` is true. Rejects symlinks and `..` components at every level.
+    fn open_root_nofollow(
+        root: &Path,
+        create_missing: bool,
+    ) -> io::Result<Option<(OwnedFd, PathBuf)>> {
+        let normalized = normalize_root_system_prefix(root);
+        let mut cur = if normalized.is_absolute() {
+            openat(CWD, "/", dir_open_flags(), Mode::empty()).map_err(map_open_err)?
+        } else {
+            openat(CWD, ".", dir_open_flags(), Mode::empty()).map_err(map_open_err)?
+        };
+        let mut walked = if normalized.is_absolute() {
+            PathBuf::from("/")
+        } else {
+            PathBuf::new()
+        };
+        let mut saw_component = false;
+        for comp in normalized.components() {
+            match comp {
+                Component::RootDir | Component::CurDir => {}
+                Component::ParentDir | Component::Prefix(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "private temp root contains disallowed traversal component",
+                    ));
+                }
+                Component::Normal(seg) => {
+                    saw_component = true;
+                    cur = match openat(cur.as_fd(), seg, dir_open_flags(), Mode::empty()) {
+                        Ok(fd) => fd,
+                        Err(Errno::NOENT) if !create_missing => return Ok(None),
+                        Err(Errno::NOENT) => {
+                            match mkdirat(cur.as_fd(), seg, Mode::from_bits_truncate(0o755)) {
+                                Ok(()) | Err(Errno::EXIST) => {}
+                                Err(e) => return Err(map_open_err(e)),
+                            }
+                            openat(cur.as_fd(), seg, dir_open_flags(), Mode::empty())
+                                .map_err(map_open_err)?
+                        }
+                        Err(e) => return Err(map_open_err(e)),
+                    };
+                    walked.push(seg);
+                }
             }
-            Err(Errno::NOENT) if !create_missing => Ok(None),
-            Err(Errno::NOENT) => {
-                std::fs::create_dir_all(root)?;
-                let fd =
-                    openat(CWD, root, dir_open_flags(), Mode::empty()).map_err(map_open_err)?;
-                verify_owned_dir(fd.as_fd(), false)?;
-                Ok(Some(fd))
-            }
-            Err(e) => Err(map_open_err(e)),
         }
+        if !saw_component {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "private temp root cannot be filesystem root",
+            ));
+        }
+        verify_owned_dir(cur.as_fd(), false)?;
+        Ok(Some((cur, walked)))
     }
 
     fn open_or_create_intermediate(parent: BorrowedFd<'_>, seg: &str) -> io::Result<OwnedFd> {
@@ -224,11 +291,9 @@ mod unix {
     fn open_or_create_private_leaf(
         parent: BorrowedFd<'_>,
         seg: &str,
-        must_be_new: bool,
     ) -> io::Result<(OwnedFd, rustix::fs::Stat)> {
         match mkdirat(parent, seg, Mode::from_bits_truncate(0o700)) {
-            Ok(()) => {}
-            Err(Errno::EXIST) if !must_be_new => {}
+            Ok(()) | Err(Errno::EXIST) => {}
             Err(e) => return Err(map_open_err(e)),
         }
         let leaf = openat(parent, seg, dir_open_flags(), Mode::empty()).map_err(map_open_err)?;
@@ -239,22 +304,20 @@ mod unix {
         Ok((leaf, st))
     }
 
-    /// Resolves the canonical path for `root/<segments...>` and verifies that it points to the
-    /// exact same `(st_dev, st_ino)` as the already-verified open `leaf_stat`.
-    fn verified_canonical_path(
-        root: &Path,
+    /// Builds `walked_root/<segments...>` and verifies that `symlink_metadata` matches the exact
+    /// `(st_dev, st_ino)` of the already-verified open `leaf_stat` without following symlinks.
+    fn verified_walked_path(
+        walked_root: &Path,
         segments: &[&str],
         leaf_stat: &rustix::fs::Stat,
     ) -> io::Result<PathBuf> {
-        let mut path = crate::paths::canonicalize(root)?;
+        let mut path = walked_root.to_path_buf();
         for seg in segments {
             path.push(seg);
         }
         let meta = std::fs::symlink_metadata(&path)?;
-        #[allow(clippy::unnecessary_cast)]
-        let same_inode =
-            meta.dev() == (leaf_stat.st_dev as u64) && meta.ino() == (leaf_stat.st_ino as u64);
-        if !meta.file_type().is_dir() || !same_inode {
+        let (exp_dev, exp_ino) = stat_identity(leaf_stat);
+        if !meta.file_type().is_dir() || meta.dev() != exp_dev || meta.ino() != exp_ino {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "private temp directory changed during verification",
@@ -264,7 +327,7 @@ mod unix {
     }
 
     pub(super) fn ensure_private_dir(root: &Path, segments: &[&str]) -> io::Result<PathBuf> {
-        let Some(mut cur) = open_root_nofollow(root, true)? else {
+        let Some((mut cur, walked_root)) = open_root_nofollow(root, true)? else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "private temp root missing",
@@ -274,41 +337,62 @@ mod unix {
         for seg in intermediates {
             cur = open_or_create_intermediate(cur.as_fd(), seg)?;
         }
-        let (_leaf, leaf_stat) = open_or_create_private_leaf(cur.as_fd(), last[0], false)?;
-        verified_canonical_path(root, segments, &leaf_stat)
+        let (_leaf, leaf_stat) = open_or_create_private_leaf(cur.as_fd(), last[0])?;
+        verified_walked_path(&walked_root, segments, &leaf_stat)
     }
 
     pub(super) fn create_guarded_subdir(parent: &Path, name: &str) -> io::Result<PrivateDirGuard> {
-        let Some(parent_fd) = open_root_nofollow(parent, false)? else {
+        let Some((parent_fd, walked_parent)) = open_root_nofollow(parent, false)? else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "private temp parent does not exist",
             ));
         };
-        let (_leaf, leaf_stat) = match open_or_create_private_leaf(parent_fd.as_fd(), name, true) {
-            Ok(res) => res,
+        // Strictly create a brand-new directory: on `EEXIST` return immediately and NEVER remove
+        // or touch the pre-existing entry.
+        match mkdirat(parent_fd.as_fd(), name, Mode::from_bits_truncate(0o700)) {
+            Ok(()) => {}
+            Err(Errno::EXIST) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "private subdirectory already exists",
+                ));
+            }
+            Err(e) => return Err(map_open_err(e)),
+        }
+        let leaf = openat(parent_fd.as_fd(), name, dir_open_flags(), Mode::empty())
+            .map_err(map_open_err)?;
+        let initial_stat = verify_owned_dir(leaf.as_fd(), false)?;
+        let identity = stat_identity(&initial_stat);
+        let leaf_stat = match fchmod(leaf.as_fd(), Mode::from_bits_truncate(0o700))
+            .map_err(map_open_err)
+            .and_then(|()| verify_owned_dir(leaf.as_fd(), true))
+        {
+            Ok(st) => st,
             Err(e) => {
-                // Best-effort cleanup if mkdirat succeeded before fchmod/fstat failed.
-                let _ = remove_child_dir_at(parent_fd.as_fd(), name);
+                drop(leaf);
+                let _ = remove_child_dir_at(parent_fd.as_fd(), name, Some(identity));
                 return Err(e);
             }
         };
-        let path = match verified_canonical_path(parent, &[name], &leaf_stat) {
+        drop(leaf);
+        let path = match verified_walked_path(&walked_parent, &[name], &leaf_stat) {
             Ok(p) => p,
             Err(e) => {
-                let _ = remove_child_dir_at(parent_fd.as_fd(), name);
+                let _ = remove_child_dir_at(parent_fd.as_fd(), name, Some(identity));
                 return Err(e);
             }
         };
         Ok(PrivateDirGuard {
             path,
             parent_fd: Some(parent_fd),
+            expected_identity: identity,
             name: name.to_owned(),
         })
     }
 
     pub(super) fn remove_private_dir(root: &Path, segments: &[&str]) -> io::Result<()> {
-        let Some(mut cur) = open_root_nofollow(root, false)? else {
+        let Some((mut cur, _)) = open_root_nofollow(root, false)? else {
             return Ok(());
         };
         let (intermediates, last) = segments.split_at(segments.len() - 1);
@@ -322,16 +406,28 @@ mod unix {
                 Err(e) => return Err(map_open_err(e)),
             };
         }
-        remove_child_dir_at(cur.as_fd(), last[0])
+        remove_child_dir_at(cur.as_fd(), last[0], None)
     }
 
-    pub(super) fn remove_child_dir_at(parent_fd: BorrowedFd<'_>, name: &str) -> io::Result<()> {
+    pub(super) fn remove_child_dir_at(
+        parent_fd: BorrowedFd<'_>,
+        name: &str,
+        expected_identity: Option<(u64, u64)>,
+    ) -> io::Result<()> {
         let child_fd = match openat(parent_fd, name, dir_open_flags(), Mode::empty()) {
             Ok(fd) => fd,
             Err(Errno::NOENT) => return Ok(()),
             Err(e) => return Err(map_open_err(e)),
         };
         let st = verify_owned_dir(child_fd.as_fd(), false)?;
+        if let Some(expected) = expected_identity {
+            if stat_identity(&st) != expected {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "private temp directory inode changed before removal",
+                ));
+            }
+        }
         if (st.st_mode & 0o700) != 0o700 {
             fchmod(child_fd.as_fd(), Mode::from_bits_truncate(0o700)).map_err(map_open_err)?;
         }
@@ -407,7 +503,7 @@ mod unix {
     }
 
     pub(super) fn list_real_child_names(root: &Path, segments: &[&str]) -> io::Result<Vec<String>> {
-        let Some(mut cur) = open_root_nofollow(root, false)? else {
+        let Some((mut cur, _)) = open_root_nofollow(root, false)? else {
             return Ok(Vec::new());
         };
         for seg in segments {
@@ -551,11 +647,9 @@ mod non_unix {
             cur = next;
         }
         let mut out = Vec::new();
-        for entry in std::fs::read_dir(&cur)? {
-            if let Ok(entry) = entry {
-                if let Ok(name) = entry.file_name().into_string() {
-                    out.push(name);
-                }
+        for entry in std::fs::read_dir(&cur)?.flatten() {
+            if let Ok(name) = entry.file_name().into_string() {
+                out.push(name);
             }
         }
         Ok(out)
@@ -659,6 +753,52 @@ mod tests {
         assert!(
             decoy.join("turn-1/keep.txt").is_file(),
             "guard must never follow swapped ancestor symlink into decoy"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_traversal_rejects_symlinked_intermediate_ancestor_and_guard_protects_existing_and_replaced_inodes(
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = crate::paths::canonicalize(tmp.path()).unwrap();
+        let real_target = base.join("real_target");
+        std::fs::create_dir_all(real_target.join("ws/scratch/wt-1")).unwrap();
+        std::fs::write(real_target.join("ws/scratch/wt-1/keep.txt"), "precious").unwrap();
+
+        // Intermediate symlink INSIDE the configured root path (`base/link_ancestor/ws`) must be
+        // rejected on both create and remove without touching `real_target`.
+        std::os::unix::fs::symlink(&real_target, base.join("link_ancestor")).unwrap();
+        let symlinked_root = base.join("link_ancestor/ws");
+        assert!(ensure_private_dir(&symlinked_root, &["scratch", "wt-2"]).is_err());
+        assert!(remove_private_dir(&symlinked_root, &["scratch", "wt-1"]).is_err());
+        assert!(
+            real_target.join("ws/scratch/wt-1/keep.txt").is_file(),
+            "component-by-component root traversal must refuse symlinked intermediate ancestors"
+        );
+
+        // EEXIST on `PrivateDirGuard::create_new` MUST NOT delete the pre-existing directory!
+        let scratch = base.join("scratch_guard");
+        std::fs::create_dir_all(scratch.join("existing")).unwrap();
+        std::fs::write(scratch.join("existing/keep.txt"), "must survive").unwrap();
+        let err = PrivateDirGuard::create_new(&scratch, "existing").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(
+            scratch.join("existing/keep.txt").is_file(),
+            "EEXIST in PrivateDirGuard::create_new must never delete existing directory"
+        );
+
+        // If a guarded subdir is removed and replaced with a new directory (different inode) at
+        // the same name before Drop, `PrivateDirGuard::drop` MUST NOT delete the replacement!
+        let guard = PrivateDirGuard::create_new(&scratch, "turn-swap").unwrap();
+        let p = guard.path().to_path_buf();
+        std::fs::remove_dir(&p).unwrap();
+        std::fs::create_dir(&p).unwrap();
+        std::fs::write(p.join("replacement.txt"), "new owner").unwrap();
+        drop(guard);
+        assert!(
+            p.join("replacement.txt").is_file(),
+            "PrivateDirGuard::drop must verify (st_dev, st_ino) and never delete a replaced dir"
         );
     }
 }

@@ -516,3 +516,105 @@ fn concurrent_cancel_replay_waits_for_active_cancel_before_temp_removal() {
         "first cancel must remove temp dir once cloud.cancel finishes"
     );
 }
+
+#[test]
+fn cancel_defers_temp_cleanup_until_active_driver_exits() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    #[derive(Debug, Default)]
+    struct Gate {
+        state: Mutex<(bool, bool)>,
+        cv: Condvar,
+    }
+
+    #[derive(Debug)]
+    struct SlowExitingCloud(Arc<Gate>);
+
+    impl tamma_workflows::service::CloudPlanner for SlowExitingCloud {
+        fn enabled(&self) -> tamma_workflows::Result<bool> {
+            Ok(true)
+        }
+        fn validate_request(&self, _request: &str) -> tamma_workflows::Result<()> {
+            Ok(())
+        }
+        fn start(
+            &self,
+            _workflow: &tamma_workflows::engine::WorkflowRow,
+            _playbook: &str,
+        ) -> tamma_workflows::Result<String> {
+            Ok("cloud-run-slow-exit".into())
+        }
+        fn status(&self, _run_id: &str) -> tamma_workflows::Result<String> {
+            let mut st = self.0.state.lock().unwrap();
+            st.0 = true;
+            self.0.cv.notify_all();
+            while !st.1 {
+                st = self.0.cv.wait(st).unwrap();
+            }
+            Ok("escalated".into())
+        }
+        fn cancel(&self, _run_id: &str) -> tamma_workflows::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (h, repo) = Harness::new().with_git();
+    let wf = Arc::new(h.open());
+    let gate = Arc::new(Gate::default());
+    wf.set_cloud_planner(Arc::new(SlowExitingCloud(gate.clone())));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+
+    // Start without driving so we can drive on a background thread while holding DriveClaim.
+    let id = wf
+        .workflow_start(
+            json!({
+                "definition_id": "tamma-ai.issue-to-pr",
+                "project_id": "proj",
+                "repo_path": repo.to_string_lossy(),
+                "brief": "Add a greeting.",
+                "title": "Add greeting",
+                "wait": false,
+            }),
+            "local:test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let scratch = wf.run_scratch_dir(&id).expect("run has scratch dir");
+    std::fs::write(scratch.join("in_use.txt"), "driver still running").unwrap();
+
+    let wf_driver = wf.clone();
+    let id_driver = id.clone();
+    let driver = std::thread::spawn(move || wf_driver.drive(&id_driver).unwrap());
+
+    // Wait until the driver thread is actively inside the stage (holding DriveClaim).
+    {
+        let mut st = gate.state.lock().unwrap();
+        while !st.0 {
+            st = gate.cv.wait(st).unwrap();
+        }
+    }
+
+    // Cancel while the driver is still running: temp dir MUST stay intact until the driver exits!
+    wf.workflow_cancel(json!({"workflow_id": id, "reason": "stop"}), "local:test")
+        .unwrap();
+    assert!(
+        scratch.join("in_use.txt").is_file(),
+        "cancel must not delete temp dir while the local driver/turn is still exiting"
+    );
+
+    // Let the driver exit; deferred cleanup runs automatically on DriveClaim::finish.
+    {
+        let mut st = gate.state.lock().unwrap();
+        st.1 = true;
+        gate.cv.notify_all();
+    }
+    driver.join().unwrap();
+    assert!(
+        !scratch.exists(),
+        "deferred temp cleanup must remove scratch dir as soon as the active driver exits"
+    );
+}

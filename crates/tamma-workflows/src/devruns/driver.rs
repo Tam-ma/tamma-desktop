@@ -760,8 +760,14 @@ impl Workflows {
             }
             // A cancel that came while this driver ran: its waiter wakes now that it stopped.
             let wake = lock(&self.devrun_wake_on_exit).remove(run_id);
+            let deferred = lock(&self.deferred_temp_cleanups)
+                .remove(run_id)
+                .unwrap_or_default();
             self.drive_done.notify_all();
             drop(driving);
+            for wf_id in deferred {
+                let _ = self.cleanup_or_defer_run_temp(&wf_id);
+            }
             if let Some((work, parent)) = wake {
                 self.devrun_after(After::Wake { work, parent });
             }
@@ -2185,7 +2191,7 @@ impl Workflows {
         if let (Some((workflow, kind)), Some(agent)) = (turns, self.cfg.ports.dev_agent.as_ref()) {
             agent.cancel_turns(&workflow, kind);
         }
-        self.remove_run_temp_dir(run_id);
+        let _ = self.cleanup_or_defer_run_temp(run_id);
         for child in &children {
             self.devrun_cancel_run(child, by, false, false)?;
         }

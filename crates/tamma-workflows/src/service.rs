@@ -323,6 +323,10 @@ pub struct Workflows {
     /// cloud runs, and removing temp/worktree state). Replayed cancels check this so they never
     /// delete a run's temp dir while the first cancel is still stopping local turns.
     pub(crate) workflow_cancels_in_flight: Mutex<std::collections::HashSet<String>>,
+    /// Deferred private temp cleanups keyed by an active driver id (`driving` key): when a cancel
+    /// cannot remove temp folders yet because a local driver/turn is still exiting, that driver
+    /// runs the cleanup immediately upon releasing its slot.
+    pub(crate) deferred_temp_cleanups: Mutex<HashMap<String, Vec<String>>>,
 }
 
 impl std::fmt::Debug for Workflows {
@@ -375,6 +379,7 @@ impl Workflows {
             local_device: Mutex::new(None),
             devrun_cancels_in_flight: Mutex::new(HashMap::new()),
             workflow_cancels_in_flight: Mutex::new(std::collections::HashSet::new()),
+            deferred_temp_cleanups: Mutex::new(HashMap::new()),
         };
         svc.reconcile_terminal_temp_dirs();
         Ok(svc)

@@ -505,6 +505,62 @@ impl Workflows {
         }
     }
 
+    /// Driver ids in `self.driving` that may still be using `workflow_id`'s temp/scratch folder:
+    /// `workflow_id` itself plus any child devrun owned by it.
+    fn driver_ids_for_run(&self, workflow_id: &str) -> Vec<String> {
+        let mut ids = vec![workflow_id.to_owned()];
+        if let Ok(children) = self.read(|c| {
+            let mut stmt = c.prepare("SELECT run_id FROM dev_runs WHERE work_workflow_id = ?1")?;
+            let rows = stmt
+                .query_map([workflow_id], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        }) {
+            ids.extend(children);
+        }
+        ids
+    }
+
+    /// Waits up to `timeout` for any active local driver of `workflow_id` (or its child devruns)
+    /// to finish exiting after cancellation.
+    pub(crate) fn wait_for_drivers_to_exit(&self, workflow_id: &str, timeout: std::time::Duration) {
+        let watched = self.driver_ids_for_run(workflow_id);
+        let deadline = std::time::Instant::now() + timeout;
+        let mut driving = self.driving.lock().unwrap_or_else(|e| e.into_inner());
+        while watched.iter().any(|id| driving.contains_key(id)) {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            driving = match self.drive_done.wait_timeout(driving, left) {
+                Ok((g, _)) => g,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+    }
+
+    /// Removes `workflow_id`'s private temp folders immediately if no local driver/turn for it is
+    /// still active; otherwise defers cleanup onto the active driver's exit and returns `true`.
+    pub(crate) fn cleanup_or_defer_run_temp(&self, workflow_id: &str) -> bool {
+        let watched = self.driver_ids_for_run(workflow_id);
+        {
+            let driving = self.driving.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(busy) = watched.iter().find(|id| driving.contains_key(*id)) {
+                let mut deferred = self
+                    .deferred_temp_cleanups
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let list = deferred.entry(busy.clone()).or_default();
+                if !list.iter().any(|existing| existing == workflow_id) {
+                    list.push(workflow_id.to_owned());
+                }
+                return true;
+            }
+        }
+        self.cleanup_run_temp(workflow_id);
+        false
+    }
+
     /// Reconciles leftover private temp folders on startup: removes `<workflows_dir>/runs/<id>/tmp`
     /// and managed worktree scratch folders for any run already in a terminal database state.
     pub(crate) fn reconcile_terminal_temp_dirs(&self) {

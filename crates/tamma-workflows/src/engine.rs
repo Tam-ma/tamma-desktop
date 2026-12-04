@@ -868,8 +868,15 @@ impl<'a> DriveClaim<'a> {
         }
         self.wf.cfg.ports.agent.end_drive(&self.id);
         driving.remove(&self.id);
+        let deferred = lock(&self.wf.deferred_temp_cleanups)
+            .remove(&self.id)
+            .unwrap_or_default();
         self.active = false;
         self.wf.drive_done.notify_all();
+        drop(driving);
+        for wf_id in deferred {
+            let _ = self.wf.cleanup_or_defer_run_temp(&wf_id);
+        }
         true
     }
 }
@@ -2016,12 +2023,10 @@ impl Workflows {
             Ok((response, true))
         })?;
         if !performed {
-            // Only clean up leftover temp state on an idempotent replay once no cancel teardown or
-            // workflow driver is active for this run (e.g. after a crash before cleanup finished).
-            let active = lock(&self.workflow_cancels_in_flight).contains(&p.workflow_id)
-                || lock(&self.driving).contains_key(&p.workflow_id);
-            if !active {
-                self.cleanup_run_temp(&p.workflow_id);
+            // Only clean up leftover temp state on an idempotent replay once no cancel teardown is
+            // active; `cleanup_or_defer_run_temp` also defers if a local driver is still exiting.
+            if !lock(&self.workflow_cancels_in_flight).contains(&p.workflow_id) {
+                let _ = self.cleanup_or_defer_run_temp(&p.workflow_id);
             }
             return Ok(result);
         }
@@ -2035,6 +2040,10 @@ impl Workflows {
         } else {
             None
         };
+        // Give any local driver/turn that just received cancellation a chance to unwind cleanly
+        // before removing its temp/worktree files; if still exiting, `cancel_cleanup` defers temp
+        // removal until the driver exits.
+        self.wait_for_drivers_to_exit(&p.workflow_id, std::time::Duration::from_secs(2));
         self.cancel_cleanup(&p.workflow_id);
         if let Some(err) = cloud_err {
             return Err(err);
@@ -2736,7 +2745,7 @@ impl Workflows {
     /// not be done stays in place and the run history records why.
     fn cancel_cleanup(&self, workflow_id: &str) {
         crate::design_snapshot::remove_for_workflow(&self.cfg.dir, workflow_id);
-        self.cleanup_run_temp(workflow_id);
+        let temp_deferred = self.cleanup_or_defer_run_temp(workflow_id);
         let row = self
             .cfg
             .ports
@@ -2749,6 +2758,13 @@ impl Workflows {
                 .record_cancel_cleanup(workflow_id, json!({"outcome": "nothing_to_remove"}));
         };
         let mut summary = json!({"worktree_id": row.worktree_id, "branch": row.branch});
+        if temp_deferred {
+            return self.record_kept_checkout(
+                workflow_id,
+                summary,
+                "a local turn is still exiting; temp cleanup deferred until it stops".into(),
+            );
+        }
         // As in a failed run: after a turn changed the live project's Git settings, no Git
         // command runs in any checkout of it (checked before the branch is looked at).
         let tampered = self
