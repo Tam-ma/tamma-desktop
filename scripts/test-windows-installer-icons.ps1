@@ -188,6 +188,30 @@ function Show-InstallDirUsers([string]$folder, [string]$when) {
   }
 }
 
+# After a failed uninstall: whoever held the app exe may let go within moments, so sample
+# Restart Manager every 100 ms for a few seconds and print each change, with the process name.
+function Watch-ExeUsers([string]$exe, [int]$seconds) {
+  try {
+    if (-not (Test-Path -LiteralPath $exe)) { return }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $last = $null
+    while ($sw.Elapsed.TotalSeconds -lt $seconds) {
+      $now = @([TammaRestartManager]::Users($exe) | ForEach-Object {
+          if ($_ -match '^pid (\d+) ') {
+            $p = Get-Process -Id $Matches[1] -ErrorAction SilentlyContinue
+            "$_ [$(if ($p) { "$($p.ProcessName), session $($p.SessionId)" } else { 'exited' })]"
+          } else { $_ } }) -join ' | '
+      if ($now -ne $last) {
+        Write-Host ('  +{0,5:n0} ms {1}: {2}' -f $sw.Elapsed.TotalMilliseconds, (Split-Path $exe -Leaf), $now)
+        $last = $now
+      }
+      Start-Sleep -Milliseconds 100
+    }
+  } catch {
+    Write-Host "  (could not watch $exe's users: $_)"
+  }
+}
+
 function Show-VolumeAndDefender([string]$folder) {
   try {
     $drive = (Split-Path -Qualifier $folder).TrimEnd(':')
@@ -248,10 +272,14 @@ Show-InstallDirUsers $installDir 'before uninstalling'
 try {
   Invoke-Program (Join-Path $installDir 'uninstall.exe') @('/S', "_?=$installDir")
 } catch {
+  Watch-ExeUsers $appExe 5
   Show-InstallDirUsers $installDir 'after the uninstaller failed'
   throw
 }
-if (Test-Path -LiteralPath $appExe) { Show-InstallDirUsers $installDir 'after uninstalling (the app exe is still there)' }
+if (Test-Path -LiteralPath $appExe) {
+  Watch-ExeUsers $appExe 5
+  Show-InstallDirUsers $installDir 'after uninstalling (the app exe is still there)'
+}
 Assert (-not (Test-Path -LiteralPath $desktopLnk)) 'uninstall removed the desktop shortcut'
 Assert (-not (Test-Path -LiteralPath $appExe)) 'uninstall removed the app'
 Write-Host '::endgroup::'
