@@ -2093,7 +2093,7 @@ pub(crate) fn reach(
     windows: bool,
     bash: bool,
 ) -> Reach {
-    let read = |escapes: bool| {
+    let read_text = |text: &str, escapes: bool| {
         let mut walk = Walk {
             fence,
             windows,
@@ -2106,13 +2106,19 @@ pub(crate) fn reach(
             stack: Vec::new(),
             reach: Cell::new(Reach::Clear),
         };
-        walk.run(command);
+        walk.run(text);
         walk.reach.get()
     };
+    let read = |escapes: bool| read_text(command, escapes);
     if !windows {
         read(true)
     } else if bash {
-        read(false).max(read(true))
+        // Git Bash's own reading, and the one where every `\\` it would drop is a separator
+        // (`C:\x` read as `C:\x`, not `C:x`). Quoted text and escapes such as `\"` and `\$`
+        // inside double quotes mean what Git Bash makes of them in both.
+        let literal = tamma_core::win_path::literal_backslash_reading(command)
+            .map_or(Reach::Clear, |t| read_text(&t, true));
+        read(true).max(literal)
     } else {
         // cmd, PowerShell or a shell Tamma can't name: their own reading, and what a POSIX
         // reading refuses too (a tool may run Git Bash under another name).

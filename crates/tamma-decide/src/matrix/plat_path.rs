@@ -81,12 +81,14 @@ pub(super) fn normalized(path: &Path) -> Option<PathBuf> {
 /// Not used on other OSes.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(super) fn place(raw: &str, cwd: Option<&Path>) -> Option<(PathBuf, bool)> {
-    let cwd = match cwd {
-        Some(c) => Some(c.to_str()?),
-        None => None,
-    };
-    let (p, stream) = win_place(raw, cwd, &disk_canon)?;
+    let (p, stream) = win_place(raw, cwd.and_then(Path::to_str), &disk_canon)?;
     Some((PathBuf::from(p), stream))
+}
+
+/// True when `p` is a full Windows path (`C:\…`, `\\host\share\…`, `\\?\C:\…`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn is_windows_path(p: &Path) -> bool {
+    p.to_str().and_then(WinPath::parse).is_some()
 }
 
 /// The result of resolving a path on disk.
@@ -131,10 +133,11 @@ pub(super) fn win_place(
     cwd: Option<&str>,
     canon: &dyn Fn(&WinPath) -> Canon,
 ) -> Option<(String, bool)> {
-    let base = match cwd {
-        Some(c) => Some(WinPath::parse(c)?),
-        None => None,
-    };
+    // A relative path needs a working folder that is a full Windows path; a full path does
+    // not.
+    let base = cwd.and_then(WinPath::parse);
+    // An empty word (`cd ''`) stays in the working folder, as `Path::join` has it.
+    let raw = if raw.is_empty() { "." } else { raw };
     let r = win_path::resolve(raw, base.as_ref())?;
     let path = if r.short_name {
         expand_short_names(r.path, canon)?
@@ -222,6 +225,16 @@ mod tests {
         assert_eq!(win_place(r"\\?\C:\run\..\x", cwd, &none), None);
         assert_eq!(win_place("/etc/passwd", cwd, &none), None);
         assert_eq!(win_place("a.rs", None, &none), None);
+        assert_eq!(win_place("a.rs", Some("/repo"), &none), None);
+        assert_eq!(win_place("", cwd, &none), Some((r"C:\run".into(), false)));
+        assert_eq!(
+            win_place("./...", cwd, &none),
+            Some((r"C:\run".into(), false))
+        );
+        assert_eq!(
+            win_place(r"D:\x", Some("/repo"), &none),
+            Some((r"D:\x".into(), false))
+        );
     }
 
     #[test]

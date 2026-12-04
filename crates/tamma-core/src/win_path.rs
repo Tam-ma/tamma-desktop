@@ -187,6 +187,12 @@ pub fn resolve(raw: &str, base: Option<&WinPath>) -> Option<Resolved> {
             }
             continue;
         }
+        // A last part of three or more dots (Go's `./...`) loses its dots: it names the
+        // folder itself or a name in it, inside that folder either way, and taking the
+        // folder is the stricter reading.
+        if !verbatim && is_last && dots_only(piece) {
+            continue;
+        }
         let (name, stream) = match piece.split_once(':') {
             Some((name, _)) if is_last => (name, true),
             Some(_) => return None,
@@ -233,6 +239,12 @@ pub fn resolve(raw: &str, base: Option<&WinPath>) -> Option<Resolved> {
 struct Flags {
     stream: bool,
     short_name: bool,
+}
+
+/// Three or more dots, then perhaps spaces.
+fn dots_only(piece: &str) -> bool {
+    let dots = piece.trim_end_matches(' ');
+    dots.len() >= 3 && dots.bytes().all(|b| b == b'.')
 }
 
 /// `C:\rest` or `UNC\host\share\rest` after `\\?\`.
@@ -530,11 +542,17 @@ mod tests {
         for raw in [
             r"C:\run\.ssh.\id",
             r"C:\run\dir \x",
-            r"C:\run\...",
+            r"C:\run\...\x",
             r"C:\run\ \x",
+            r"C:\run\.. ",
+            r"C:\run\ ",
         ] {
             assert_eq!(resolve(raw, None), None, "{raw}");
         }
+        // Go's `./...`: the folder itself.
+        assert_eq!(shown(r"C:\run\...").as_deref(), Some(r"C:\run"));
+        assert_eq!(shown("C:/run/.... ").as_deref(), Some(r"C:\run"));
+        assert_eq!(shown(r"\\?\C:\run\..."), None);
     }
 
     #[test]

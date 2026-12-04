@@ -2949,6 +2949,10 @@ mod tests {
             ),
         ] {
             for cmd in commands {
+                // `link` is made only on Unix; elsewhere `link/outside` is a plain name inside.
+                if !cfg!(unix) && cmd.contains("link/") {
+                    continue;
+                }
                 req.input = json!({"command":cmd});
                 assert_eq!(policy.allows(Some(&root), &req), expected, "{cmd}");
             }

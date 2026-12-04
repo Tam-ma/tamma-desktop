@@ -130,8 +130,9 @@ fn reviewers_and_implementers_read_the_runs_records_and_diff_but_nothing_else() 
     let reviewer_at_75 = at(policy, false);
     for r in [
         read(&file),
-        shell(format!("cat {}", file.display())),
-        shell(format!("ls {}", dir.display())),
+        // Spelled with `/`: an unquoted Windows path is never a read in scope (#315).
+        shell(format!("cat {}", file.to_string_lossy().replace('\\', "/"))),
+        shell(format!("ls {}", dir.to_string_lossy().replace('\\', "/"))),
         shell(format!("git diff {G} {base} {head}")),
         shell(format!("git diff {G} --stat {base}..{head}")),
         shell(format!("git log {G} --oneline {base}..{head}")),
