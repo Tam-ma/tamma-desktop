@@ -1263,6 +1263,8 @@ fn a_team_majority_accepts_unprotected_majors_and_the_dial_decides_whether_to_as
         "the review itself is kept as written"
     );
     assert_eq!(last["issues"][0]["id"], "DOCS_2");
+    let finalized = common::status(&wf, id);
+    assert_eq!(finalized["review_history"][2]["settled"], "accept");
 
     let h = Harness::new();
     let wf = h.open();
@@ -1274,6 +1276,13 @@ fn a_team_majority_accepts_unprotected_majors_and_the_dial_decides_whether_to_as
     let task = pending_task(&wf, s["workflow_id"].as_str().unwrap());
     assert_eq!(task["kind"], "acceptance", "{task}");
     assert_eq!(settled(&h)[0]["needs_person"], true);
+    let id = s["workflow_id"].as_str().unwrap();
+    assert!(common::status(&wf, id)["review_history"][2]["settled"].is_null());
+    respond(&wf, &task, "accept", json!({}));
+    assert_eq!(
+        common::status(&wf, id)["review_history"][2]["settled"],
+        "accept"
+    );
 }
 
 /// One member's red flag on an open issue hands the decision to the Orchestrator, even

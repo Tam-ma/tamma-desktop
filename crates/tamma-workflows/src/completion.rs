@@ -265,22 +265,17 @@ fn ready_to_merge(wf: &WorkflowRow, checks: &[Check], waiting: bool) -> Option<V
     })
 }
 
-/// A `nit` on a review that approved: the reviewer accepted the work with it as optional
-/// polish, and the lifecycle moved on without a revision that could answer it. Every other
-/// issue still needs a response:
-/// - any issue on a review that did not approve;
-/// - a `blocking`, `major` or `minor` issue, even on one that did;
-/// - every issue on a review that sent the work back for another round (review triage can
-///   escalate a nit on an approving review), or that has a blocking issue.
-fn accepted_nit(review: &Value, issue: &Value) -> bool {
+/// Minor and nit findings on an approving round are follow-ups when the round has no
+/// blocking or major findings and triage did not send the work back for revision.
+fn accepted_non_blocking(review: &Value, issue: &Value) -> bool {
     review["verdict"] == "approve"
         && review["revision_requested"] != true
         && !review["issues"]
             .as_array()
             .into_iter()
             .flatten()
-            .any(|i| i["severity"] == "blocking")
-        && issue["severity"] == "nit"
+            .any(|i| matches!(i["severity"].as_str(), Some("blocking" | "major")))
+        && matches!(issue["severity"].as_str(), Some("minor" | "nit"))
 }
 
 fn next_step_for(failure: &Check, open_review_comments: usize) -> Value {
@@ -2071,12 +2066,13 @@ impl Workflows {
         let reviews = history.as_array().map(Vec::as_slice).unwrap_or_default();
         let mut open_comments = reviews
             .iter()
+            .filter(|r| r["settled"] != "accept")
             .flat_map(|r| {
                 r["issues"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter(move |issue| !accepted_nit(r, issue))
+                    .filter(move |issue| !accepted_non_blocking(r, issue))
                     .filter(move |issue| {
                         !r["responses"]
                             .as_array()
@@ -2111,6 +2107,7 @@ impl Workflows {
             StageDef::Lifecycle { spec, .. } => spec.reviewers > 0,
             _ => true,
         });
+        let approved = |r: &Value| r["verdict"] == "approve" || r["settled"] == "accept";
         let review = if open_comments == 1 {
             Err("1 review comment still needs a response.".into())
         } else if open_comments > 1 {
@@ -2118,9 +2115,7 @@ impl Workflows {
                 "{open_comments} review comments still need a response."
             ))
         } else if read_only {
-            if !requires_review_in_graph
-                || reviews.last().is_some_and(|r| r["verdict"] == "approve")
-            {
+            if !requires_review_in_graph || reviews.last().is_some_and(approved) {
                 Ok(())
             } else {
                 Err("The latest review has not approved the deliverable.".into())
@@ -2128,7 +2123,7 @@ impl Workflows {
         } else if !cloud_review_ok
             && !reviews
                 .last()
-                .is_some_and(|r| r["verdict"] == "approve" && r["kind"] == "diff")
+                .is_some_and(|r| approved(r) && r["kind"] == "diff")
         {
             Err("The latest change review has not approved the result.".into())
         } else {
@@ -2863,32 +2858,43 @@ mod tests {
     }
 
     #[test]
-    fn only_a_nit_on_an_approved_review_is_accepted() {
+    fn minor_and_nit_follow_ups_require_an_unconditional_approval() {
         let issue = |severity: &str| json!({"id": "c-1", "severity": severity});
         let review = |verdict: &str| json!({"verdict": verdict});
-        assert!(accepted_nit(&review("approve"), &issue("nit")));
+        for severity in ["minor", "nit"] {
+            assert!(accepted_non_blocking(&review("approve"), &issue(severity)));
+        }
         // A review that did not approve: even its nits need a response.
         for verdict in ["request_changes", "reject", "comment", ""] {
-            assert!(!accepted_nit(&review(verdict), &issue("nit")), "{verdict}");
-        }
-        assert!(!accepted_nit(&json!({}), &issue("nit")));
-        // An approved review's real findings still need a response.
-        for severity in ["blocking", "major", "minor", "should-fix", ""] {
             assert!(
-                !accepted_nit(&review("approve"), &issue(severity)),
+                !accepted_non_blocking(&review(verdict), &issue("nit")),
+                "{verdict}"
+            );
+        }
+        assert!(!accepted_non_blocking(&json!({}), &issue("nit")));
+        // An approved review's real findings still need a response.
+        for severity in ["blocking", "major", "should-fix", ""] {
+            assert!(
+                !accepted_non_blocking(&review("approve"), &issue(severity)),
                 "{severity}"
             );
         }
-        assert!(!accepted_nit(&review("approve"), &json!({"id": "c-1"})));
+        assert!(!accepted_non_blocking(
+            &review("approve"),
+            &json!({"id": "c-1"})
+        ));
         // An approving review that sent the work back for a round, or that has a blocking
         // issue, has no accepted nits.
         let escalated = json!({"verdict": "approve", "revision_requested": true});
-        assert!(!accepted_nit(&escalated, &issue("nit")));
-        let with_blocker = json!({"verdict": "approve",
-            "issues": [{"id": "c-1", "severity": "nit"}, {"id": "c-2", "severity": "blocking"}]});
-        assert!(!accepted_nit(&with_blocker, &issue("nit")));
+        assert!(!accepted_non_blocking(&escalated, &issue("nit")));
+        for severity in ["blocking", "major"] {
+            let with_blocker = json!({"verdict": "approve",
+                "issues": [{"id": "c-1", "severity": "nit"}, {"id": "c-2", "severity": severity}]});
+            assert!(!accepted_non_blocking(&with_blocker, &issue("nit")));
+            assert!(!accepted_non_blocking(&with_blocker, &issue("minor")));
+        }
         let plain = json!({"verdict": "approve", "revision_requested": false,
             "issues": [{"id": "c-1", "severity": "nit"}]});
-        assert!(accepted_nit(&plain, &issue("nit")));
+        assert!(accepted_non_blocking(&plain, &issue("nit")));
     }
 }

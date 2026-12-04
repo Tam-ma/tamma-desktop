@@ -815,11 +815,24 @@ fn affirmed(note: &str) -> Vec<&str> {
 }
 
 /// Whether a principal is a person (not the Orchestrator or a cancellation).
-fn by_person(principal: &str) -> bool {
+pub(crate) fn by_person(principal: &str) -> bool {
     !principal.is_empty()
         && !principal.starts_with("orc:")
         && principal != "cancelled"
         && !principal.starts_with("system")
+}
+
+pub(crate) fn confirms_commands(note: &str) -> bool {
+    static CONFIRM: OnceLock<Regex> = OnceLock::new();
+    let confirm =
+        CONFIRM.get_or_init(|| Regex::new(r"(?i)\bconfirm(?:s|ed)?\b").expect("confirm pattern"));
+    affirmed(note).iter().any(|s| confirm.is_match(s))
+}
+
+pub(crate) fn needs_command_confirmation(request: &Value) -> bool {
+    request["needs_confirmation"]
+        .as_array()
+        .is_some_and(|commands| !commands.is_empty())
 }
 
 /// The answers people gave to this run's not-done questions. A reply to "check again" whose
@@ -839,9 +852,6 @@ pub(crate) fn answers(conn: &Connection, wf: &WorkflowRow) -> Result<Answers> {
             r.get::<_, String>(3)?,
         ))
     })?;
-    static CONFIRM: OnceLock<Regex> = OnceLock::new();
-    let confirm =
-        CONFIRM.get_or_init(|| Regex::new(r"(?i)\bconfirm(?:s|ed)?\b").expect("confirm pattern"));
     let mut out = Answers::default();
     for row in rows {
         let (request, response, by, at) = row?;
@@ -865,7 +875,7 @@ pub(crate) fn answers(conn: &Connection, wf: &WorkflowRow) -> Result<Answers> {
                 out.manual.push((id.to_owned(), by.clone(), at.clone()));
             }
         }
-        if said.iter().any(|s| confirm.is_match(s)) {
+        if response["confirm_commands"] == true || confirms_commands(note) {
             let revision = request["revision"].as_str().unwrap_or_default().to_owned();
             for digest in request["needs_confirmation"]
                 .as_array()
@@ -1126,11 +1136,18 @@ pub(crate) fn hold(
     check: &Value,
     now: &str,
 ) -> Result<Option<String>> {
-    let mut failed: Vec<String> = check["checks"]
+    let mut failures: Vec<&Value> = check["checks"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|c| c["ok"] != true)
+        .collect();
+    let skipped = |c: &Value| c["reason"] == "Skipped until earlier checks pass.";
+    if failures.iter().any(|c| !skipped(c)) {
+        failures.retain(|c| !skipped(c));
+    }
+    let mut failed: Vec<String> = failures
+        .iter()
         .filter_map(|c| c["id"].as_str().map(str::to_owned))
         .collect();
     if failed.is_empty() {
@@ -1172,9 +1189,16 @@ pub(crate) fn hold(
         "counts": evidence["counts"],
     });
     let (bm, _) = open_bookmark(tx, &gate, &request, "not-done/v1", now)?;
-    let mut summary = format!(
-        "{message}. Tamma checked this run itself and it is not done. Fix it and check again, or stop the run."
-    );
+    let mut summary =
+        format!("{message}. Fix the failing checks and check again, or stop the run.");
+    for check in failures.into_iter().filter(|c| !skipped(c)) {
+        if let (Some(id), Some(reason)) = (check["id"].as_str(), check["reason"].as_str()) {
+            let reason = tamma_core::redact::sanitize(reason, 240);
+            if !reason.trim().is_empty() {
+                summary.push_str(&format!("\n{id}: {reason}"));
+            }
+        }
+    }
     if let Some(ids) = criteria_missing.as_array().filter(|a| !a.is_empty()) {
         let ids: Vec<&str> = ids.iter().filter_map(Value::as_str).collect();
         summary.push_str(&format!(
@@ -1190,7 +1214,7 @@ pub(crate) fn hold(
             ("s", "are", "them")
         };
         summary.push_str(&format!(
-            " {n} check or run command{s} changed in this change or {are} not confirmed yet; the run's details list {them}. Reply \"confirm\" to let Tamma run {them} for this commit."
+            " {n} check or run command{s} changed or {are} still waiting for confirmation. The run details list {them}. Choose Confirm and re-check to run {them} for this commit."
         ));
     }
     let task = create_task(
@@ -1203,7 +1227,7 @@ pub(crate) fn hold(
             project_id: wf.project_id.clone(),
             title: message.clone(),
             summary,
-            subject: json!({"kind": NOT_DONE, "failed_checks": failed}),
+            subject: json!({"kind": NOT_DONE, "failed_checks": failed, "needs_confirmation": !needs_confirmation.is_empty()}),
             action_key: crate::completion::COMPLETION_ACTION_KEY.into(),
             reason: message.clone(),
             always_escalate: true,

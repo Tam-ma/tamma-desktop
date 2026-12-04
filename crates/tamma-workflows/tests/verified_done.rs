@@ -10,41 +10,13 @@ mod common;
 use std::path::Path;
 use std::sync::Arc;
 
-use common::{git, Harness};
+use common::{git, Harness, LocalMergeForge};
 use serde_json::{json, Value};
 use tamma_workflows::ports::{
-    ChatModel, ChatReply, ChatRequest, EffectRequest, Forge, ImplementPhase, PortError,
+    Agent, AgentOutput, AgentRequest, ChatModel, ChatReply, ChatRequest, ImplementPhase, PortError,
+    ScriptedAgent,
 };
 use tamma_workflows::{WorkflowEvent, Workflows};
-
-/// A local merge: a real `git merge --ff-only` into the base branch.
-#[derive(Debug)]
-struct LocalMergeForge;
-
-impl Forge for LocalMergeForge {
-    fn skip(&self, req: &EffectRequest) -> Result<Option<Value>, PortError> {
-        if matches!(
-            req.action_key.as_str(),
-            "effect:git.push" | "effect:forge.pr.create"
-        ) {
-            return Ok(Some(
-                json!({"mode": "local", "skipped": req.action_key, "reason": "no remote"}),
-            ));
-        }
-        Ok(None)
-    }
-
-    fn reconcile(&self, _effect_key: &str) -> Option<Value> {
-        None
-    }
-
-    fn perform(&self, req: &EffectRequest) -> Result<Value, PortError> {
-        let repo = req.repo_path.as_deref().unwrap();
-        let head = req.head.as_deref().unwrap();
-        git(repo, &["merge", "--ff-only", head]);
-        Ok(json!({"mode": "local", "merged": true, "base": "main", "head": head}))
-    }
-}
 
 /// Tamma's chat model, claiming every item and plan task is done.
 #[derive(Debug)]
@@ -85,7 +57,12 @@ impl ChatModel for ClaimsDone {
 }
 
 fn open(h: &Harness) -> Workflows {
+    open_with_agent(h, h.agent.clone())
+}
+
+fn open_with_agent(h: &Harness, agent: Arc<dyn Agent>) -> Workflows {
     let mut cfg = h.config();
+    cfg.ports.agent = agent;
     cfg.ports.forge = Arc::new(LocalMergeForge);
     cfg.ports.chat = Arc::new(ClaimsDone);
     let events = h.events.clone();
@@ -216,7 +193,7 @@ fn failed(s: &Value) -> Vec<String> {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|c| c["ok"] != true)
+        .filter(|c| c["ok"] != true && c["reason"] != "Skipped until earlier checks pass.")
         .map(|c| c["id"].as_str().unwrap().to_owned())
         .collect()
 }
@@ -489,12 +466,8 @@ fn a_check_script_the_change_edited_runs_only_after_a_person_confirms_it() {
     assert!(!summary.contains("npm"), "{summary}");
 
     // A person confirms it for this commit: it runs and the run is done.
-    let after = answer(
-        &wf,
-        &id_of(&s),
-        "request_revision",
-        "Confirm the new test script.",
-    );
+    assert_eq!(task["options"][0]["label"], "Confirm and re-check");
+    let after = answer(&wf, &id_of(&s), "accept", "");
     // It runs before the merge and again on the landed commit.
     assert_eq!(checked(&h), 2);
     all_done(&after);
@@ -587,6 +560,34 @@ fn a_test_count_requirement_is_counted_from_the_diff_not_the_model() {
             );
         }
     }
+}
+
+#[test]
+fn checking_a_failed_test_count_again_reruns_the_cached_suite() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open(&h);
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(&[false, true, true, true, true]);
+    let started = start(&h, &wf, &repo, Start::default());
+    let id = id_of(&started);
+    let merge = common::pending_task(&wf, &id);
+    assert_eq!(merge["action_key"], "effect:forge.pr.merge");
+    // The initial suite passed before merge. A new request arrives while merge is waiting,
+    // so completion is the first time the test count must satisfy it.
+    wf.record_turn_input(&id, "test-count", "Also add 2 new tests for paging.")
+        .unwrap();
+    common::respond(&wf, &merge, "accept", json!({}));
+    let held = status(&wf, &id);
+    let task = not_done(&h, &wf, &held, &["test_count"]);
+    assert_eq!(task["subject"]["failed_checks"], json!(["test_count"]));
+    assert_eq!(held["outputs"]["completion_test_cache"]["passed"], true);
+    let calls_before = h.runner.calls().len();
+    let again = answer(&wf, &id, "request_revision", "");
+    not_done(&h, &wf, &again, &["test_count"]);
+    assert_eq!(h.runner.calls().len(), calls_before + 1);
 }
 
 // --- 2. Every acceptance criterion has evidence. ------------------------------------------
@@ -852,13 +853,44 @@ fn re_running_the_tests_from_the_card_checks_again_and_can_finish_the_run() {
     h.runner.outcomes(&[false, true, true, false, true]);
     let s = start(&h, &wf, &repo, Start::default());
     let task = not_done(&h, &wf, &s, &["tests_on_base"]);
-    let after = wf
-        .workflow_resume(
-            json!({"workflow_id": id_of(&s), "force_retest": true}),
+    assert_eq!(task["subject"]["failed_checks"], json!(["tests_on_base"]));
+    assert!(task["summary"].as_str().unwrap().contains("tests_on_base:"));
+    assert_eq!(
+        task["options"],
+        json!([
+            {"id": "request_revision", "label": "Check again", "votes": 0, "recommended": true},
+            {"id": "reject", "label": "Stop run", "votes": 0, "recommended": false},
+        ])
+    );
+    let published = h.events_of("LAWH.DECISION.PUBLISHED");
+    let card = published
+        .iter()
+        .find(|e| e["decisionId"] == task["task_id"])
+        .unwrap();
+    assert_eq!(card["options"], task["options"]);
+    let mut cached = s["outputs"]["completion_test_cache"].clone();
+    assert_eq!(cached["passed"], false);
+    cached["passed"] = json!(true);
+    cached["results"] = json!([]);
+    db(&h).execute(
+        "UPDATE workflows SET outputs = json_set(outputs, '$.completion_test_cache', json(?2)) WHERE workflow_id = ?1",
+        rusqlite::params![id_of(&s), cached.to_string()],
+    ).unwrap();
+    let calls_before = h.runner.calls().len();
+    let error = wf
+        .task_respond(
+            json!({
+                "task_id": task["task_id"], "expected_revision": task["revision"],
+                "command_id": "legacy-accept", "response": "accept",
+            }),
             "local:test",
         )
-        .unwrap();
+        .unwrap_err();
+    assert!(error.to_string().contains("No commands need confirmation"));
+    assert_eq!(not_done_task(&wf, &id_of(&s))["task_id"], task["task_id"]);
+    let after = answer(&wf, &id_of(&s), "request_revision", "");
     all_done(&after);
+    assert_eq!(h.runner.calls().len(), calls_before + 1);
     // The question it answered is gone.
     let open: Vec<Value> = wf.task_inbox(json!({"workflow_id": id_of(&s)})).unwrap()["tasks"]
         .as_array()
@@ -904,13 +936,41 @@ fn fix_turns(h: &Harness) -> Vec<tamma_workflows::ports::ImplementRequest> {
         .collect()
 }
 
+#[derive(Debug)]
+struct ReviewEvidence {
+    agent: Arc<ScriptedAgent>,
+    snapshots: std::sync::Mutex<Vec<(String, bool)>>,
+}
+
+impl Agent for ReviewEvidence {
+    fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError> {
+        if let Some(diff) = req.subject.as_ref().filter(|s| s.kind == "diff") {
+            let dir = req
+                .approval_policy
+                .read_roots
+                .iter()
+                .find(|p| p.ends_with("evidence"))
+                .expect("review evidence root");
+            self.snapshots.lock().unwrap().push((
+                diff.revision.clone(),
+                dir.join("done-evidence.json").exists(),
+            ));
+        }
+        self.agent.run(req)
+    }
+}
+
 /// The fixer reads the done checks' evidence and Tamma's own check output from the run's
 /// evidence folder, a read root of its turn; neither the folder nor its content reaches an
 /// event.
 #[test]
 fn the_done_evidence_is_readable_by_the_runs_agents_and_stays_here() {
     let (h, repo) = Harness::new().with_git();
-    let wf = open(&h);
+    let agent = Arc::new(ReviewEvidence {
+        agent: h.agent.clone(),
+        snapshots: Default::default(),
+    });
+    let wf = open_with_agent(&h, agent.clone());
     h.implementer
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
     h.implementer.on(
@@ -921,6 +981,12 @@ fn the_done_evidence_is_readable_by_the_runs_agents_and_stays_here() {
     h.runner.outcomes(&[false, true, false, true, true, true]);
     let s = start(&h, &wf, &repo, Start::default());
     all_done(&s);
+    let snapshots = agent.snapshots.lock().unwrap();
+    let [(first, false), (second, false)] = snapshots.as_slice() else {
+        panic!("unexpected review evidence: {snapshots:?}");
+    };
+    assert_ne!(first, second);
+    assert_eq!(s["outputs"]["premerge_check"]["revision"], second.as_str());
     let id = id_of(&s);
     let dir = wf.run_evidence(&id).unwrap();
     assert_eq!(

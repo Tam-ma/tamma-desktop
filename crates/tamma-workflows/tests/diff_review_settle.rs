@@ -306,6 +306,26 @@ fn diff_cap_reached_team_majority_accepts_and_advances_to_delivery() {
     let stored = wf.document_get(json!({"document_id": review_id})).unwrap();
     assert_eq!(stored["envelope"]["body"]["verdict"], "request_changes");
     assert_eq!(stored["envelope"]["body"]["issues"][0]["id"], "DOCS_2");
+    assert_eq!(
+        run["review_history"].as_array().unwrap().last().unwrap()["settled"],
+        "accept"
+    );
+
+    // Runs saved before the finalized output was added still have the settlement and
+    // the stage-completed receipt in the outbox.
+    let id = run["workflow_id"].as_str().unwrap();
+    let db = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    db.execute(
+        "UPDATE workflows SET outputs = json_remove(outputs, '$.diff_review.settled_reviews')
+         WHERE workflow_id = ?1",
+        [id],
+    )
+    .unwrap();
+    let legacy = status(&wf, id);
+    assert_eq!(
+        legacy["review_history"].as_array().unwrap().last().unwrap()["settled"],
+        "accept"
+    );
 
     // Delivery ran (push, pr, merge).
     assert!(!h.forge.performed().is_empty());
@@ -618,6 +638,23 @@ fn dial_gates_each_diff_accept_level_and_rechecks_fresh_at_acceptance() {
             "{task}"
         );
         assert_eq!(settled_events(&h)[0]["needs_person"], true);
+        let pending = status(&wf, id);
+        assert!(pending["review_history"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["settled"]
+            .is_null());
+        respond(&wf, &task, "accept", json!({}));
+        let accepted = status(&wf, id);
+        assert_eq!(
+            accepted["review_history"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["settled"],
+            "accept"
+        );
     }
     {
         let (h, repo) = Harness::new().with_git();

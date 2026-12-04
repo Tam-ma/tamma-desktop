@@ -421,8 +421,7 @@ fn unaddressed_review_comment_blocks_done_with_singular_button_label() {
     h.implementer
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
     h.runner.outcomes(&[false, true, true]);
-    // First review is for plan (clean approve); second review is diff review with 1 non-blocking
-    // issue left unaddressed.
+    // The diff review approves but leaves one major issue unanswered.
     h.agent.push(
         K::Review,
         Scripted::Review {
@@ -436,7 +435,7 @@ fn unaddressed_review_comment_blocks_done_with_singular_button_label() {
             verdict: "approve".into(),
             issues: vec![json!({
                 "id": "note-1",
-                "severity": "minor",
+                "severity": "major",
                 "category": "style",
                 "description": "Rename temporary variable.",
                 "proposedAction": "Use a clearer name."
@@ -789,28 +788,8 @@ impl Forge for PrMergeForge {
             })),
             "effect:forge.pr.merge" => {
                 let merge_sha = if self.real_merge_commit {
-                    // Create a real merge commit distinct from `head`.
-                    let base_oid = git(repo, &["rev-parse", &format!("refs/heads/{base}")]);
-                    let tree = git(repo, &["rev-parse", &format!("{head}^{{tree}}")]);
-                    git(
-                        repo,
-                        &[
-                            "-c",
-                            "user.name=GitHub",
-                            "-c",
-                            "user.email=merge@example.invalid",
-                            "-c",
-                            "commit.gpgsign=false",
-                            "commit-tree",
-                            &tree,
-                            "-p",
-                            &base_oid,
-                            "-p",
-                            head,
-                            "-m",
-                            "Merge pull request #7",
-                        ],
-                    )
+                    git(repo, &["merge", "--no-ff", "--no-edit", head]);
+                    git(repo, &["rev-parse", &format!("refs/heads/{base}")])
                 } else {
                     "ffffffffffffffffffffffffffffffffffffffff".to_owned()
                 };
@@ -873,6 +852,16 @@ fn pr_mode_verifies_landed_merge_commit_and_fails_closed_when_unresolvable() {
         .unwrap()
         .iter()
         .any(|c| c["id"] == "tests_on_base" && c["ok"] == false));
+    let landed = git(&repo, &["rev-parse", "main"]);
+    assert_ne!(s1["outputs"]["implement"]["head"], landed);
+    let evidence_dir = wf
+        .run_evidence(s1["workflow_id"].as_str().unwrap())
+        .unwrap();
+    let done: Value = serde_json::from_str(
+        &std::fs::read_to_string(evidence_dir.join("done-evidence.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(done["revision"], landed);
 
     // 2. Unresolvable merge_sha -> fails closed (never falls back to PR head).
     let (h2, repo2) = Harness::new().with_git();
@@ -1667,12 +1656,10 @@ fn failed_check_ids(check: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The v0.1.22 benchmark run: an approved plan review with one nit, an approved diff review
-/// with one nit, and a local merge the person approved at automation level 75. The reviewers
-/// accepted both nits as optional polish, so they are not unanswered comments: the check,
-/// run after the merge is recorded, reaches `all_done`.
+/// An approved plan with a minor finding and an approved diff with a nit can both
+/// proceed to a local merge and finish.
 #[test]
-fn approved_reviews_with_nits_and_an_approved_local_merge_reach_all_done() {
+fn approved_reviews_with_minor_and_nit_findings_reach_all_done() {
     let (h, repo) = Harness::new().with_git();
     let wf = open_with_local_forge(&h, None, Some(CompletionChat::all_done()));
     wf.governance_dial_set(json!({"value": 75}), "local:test")
@@ -1684,7 +1671,7 @@ fn approved_reviews_with_nits_and_an_approved_local_merge_reach_all_done() {
         K::Review,
         Scripted::Review {
             verdict: "approve".into(),
-            issues: vec![review_issue("verify-files-list", "nit")],
+            issues: vec![review_issue("verify-files-list", "minor")],
         },
     );
     h.agent.push(
@@ -1753,81 +1740,6 @@ fn approved_reviews_with_nits_and_an_approved_local_merge_reach_all_done() {
         merged_at < stage_done_at && stage_done_at < checked_at,
         "{order:?}"
     );
-}
-
-/// Only a nit on an approved review is accepted. A `minor` issue next to it on the same
-/// approved review still needs a response, and is the only one counted.
-#[test]
-fn an_approved_reviews_minor_issue_still_blocks_beside_an_accepted_nit() {
-    let (h, repo) = Harness::new().with_git();
-    let wf = open_with_local_forge(&h, None, Some(CompletionChat::all_done()));
-    wf.governance_dial_set(json!({"value": 100}), "local:test")
-        .unwrap();
-    h.implementer
-        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
-    h.runner.outcomes(&[false, true, true]);
-    h.agent.push(
-        K::Review,
-        Scripted::Review {
-            verdict: "approve".into(),
-            issues: vec![review_issue("plan-nit", "nit")],
-        },
-    );
-    h.agent.push(
-        K::Review,
-        Scripted::Review {
-            verdict: "approve".into(),
-            issues: vec![
-                review_issue("diff-nit", "nit"),
-                review_issue("diff-minor", "minor"),
-            ],
-        },
-    );
-
-    let st = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
-    assert_ended(&st);
-    let check = &st["completion_check"];
-    assert_eq!(check["verdict"], "not_finished", "{check}");
-    assert_eq!(check["summary"], "1 review comment still needs a response.");
-    assert_eq!(check["next_step"]["action"], "address_review");
-    // Tamma's item check never ran: the plan tasks and the ask say they were skipped.
-    let reasons: BTreeMap<String, String> = check["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|c| c["ok"] == false)
-        .map(|c| {
-            (
-                c["id"].as_str().unwrap().to_owned(),
-                c["reason"].as_str().unwrap_or_default().to_owned(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        reasons.keys().map(String::as_str).collect::<Vec<_>>(),
-        [
-            "acceptance",
-            "ask_completed",
-            "review",
-            "run_command",
-            "tasks",
-            "test_count",
-            "tests_kept",
-            "tests_on_base"
-        ],
-        "{check}"
-    );
-    for id in [
-        "tasks",
-        "ask_completed",
-        "tests_on_base",
-        "tests_kept",
-        "test_count",
-        "acceptance",
-        "run_command",
-    ] {
-        assert_eq!(reasons[id], "Skipped until earlier checks pass.", "{check}");
-    }
 }
 
 /// Jev P5 acting: it classifies the first issue of a review as blocking and asks for another

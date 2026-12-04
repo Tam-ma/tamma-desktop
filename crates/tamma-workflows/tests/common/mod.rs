@@ -9,12 +9,42 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 use tamma_providers::clock::ManualClock;
 use tamma_workflows::ports::{
-    RecordingForge, ScriptedAgent, ScriptedChat, ScriptedImplementer, ScriptedRunner,
+    EffectRequest, Forge, PortError, RecordingForge, ScriptedAgent, ScriptedChat,
+    ScriptedImplementer, ScriptedRunner,
 };
 use tamma_workflows::{Faults, Ports, WorkflowEvent, Workflows, WorkflowsConfig};
 
 /// 2026-11-28T00:00:00Z.
 pub const T0: i64 = 1_795_824_000_000;
+
+/// A local merge: a real `git merge --ff-only` into the base branch.
+#[derive(Debug)]
+pub struct LocalMergeForge;
+
+impl Forge for LocalMergeForge {
+    fn skip(&self, req: &EffectRequest) -> Result<Option<Value>, PortError> {
+        if matches!(
+            req.action_key.as_str(),
+            "effect:git.push" | "effect:forge.pr.create"
+        ) {
+            return Ok(Some(
+                json!({"mode": "local", "skipped": req.action_key, "reason": "no remote"}),
+            ));
+        }
+        Ok(None)
+    }
+
+    fn reconcile(&self, _effect_key: &str) -> Option<Value> {
+        None
+    }
+
+    fn perform(&self, req: &EffectRequest) -> Result<Value, PortError> {
+        let repo = req.repo_path.as_deref().unwrap();
+        let head = req.head.as_deref().unwrap();
+        git(repo, &["merge", "--ff-only", head]);
+        Ok(json!({"mode": "local", "merged": true, "base": "main", "head": head}))
+    }
+}
 
 pub struct Harness {
     pub tmp: tempfile::TempDir,
