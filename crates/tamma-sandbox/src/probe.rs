@@ -210,6 +210,15 @@ pub(crate) fn parse_report(line: &str, nonce: &str) -> Result<(), crate::Unavail
 /// The probe's entry point. Call with the process arguments after the program name; returns
 /// the exit code (in run mode it only returns when the command could not start).
 pub fn main_with(args: &[OsString]) -> i32 {
+    // Windows: the unconfined launcher that puts the probe in its AppContainer and job.
+    #[cfg(windows)]
+    if args.len() > 2
+        && args[0] == MARKER
+        && args[1] == VERSION
+        && args[2] == crate::windows::LAUNCH
+    {
+        return crate::windows::launcher::main_with(&args[3..]);
+    }
     let Some(a) = parse_args(args) else {
         return EXIT_USAGE;
     };
@@ -315,7 +324,18 @@ fn start(program: &OsStr, args: &[OsString]) -> i32 {
 fn start(program: &OsStr, args: &[OsString]) -> i32 {
     // No `exec`: run the command as a child (it inherits the confinement) and pass its exit
     // code on.
-    match std::process::Command::new(program).args(args).status() {
+    let mut command = std::process::Command::new(program);
+    command.args(args);
+    #[cfg(windows)]
+    if let Some(scratch) = std::env::var_os("TMPDIR") {
+        // Windows uses and can rewrite these entries while creating the AppContainer.
+        // The policy's TMPDIR is preserved and keeps the workload's files in run scratch.
+        command
+            .env("LOCALAPPDATA", &scratch)
+            .env("TEMP", &scratch)
+            .env("TMP", &scratch);
+    }
+    match command.status() {
         Ok(s) => s.code().unwrap_or(EXIT_EXEC_FAILED),
         Err(_) => EXIT_EXEC_FAILED,
     }

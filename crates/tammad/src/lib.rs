@@ -29,6 +29,8 @@ pub mod tool_path;
 pub mod win_env;
 #[cfg(windows)]
 pub mod win_short_path;
+#[cfg(windows)]
+pub mod win_std_handles;
 mod workflow_forge;
 mod workflow_issues;
 

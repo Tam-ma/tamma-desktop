@@ -4344,6 +4344,7 @@ impl Workflows {
                 wf,
                 checkout.as_ref().map(|(_, r)| r.resolved_base_oid.as_str()),
             ),
+            ..Default::default()
         })
     }
 

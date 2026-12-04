@@ -137,7 +137,10 @@ impl DaemonExecutor {
                 let projects = self.projects.as_ref()?.upgrade()?;
                 projects.sole_project_path().ok()?.map(PathBuf::from)
             })?;
-        std::fs::canonicalize(path).ok().filter(|p| p.is_dir())
+        // A plain drive path on Windows, which git and the tools a step runs understand.
+        tamma_core::paths::canonicalize(path)
+            .ok()
+            .filter(|p| p.is_dir())
     }
 
     fn commands(&self) -> Vec<Vec<String>> {

@@ -6,7 +6,7 @@
 //! * [`Policy`] — the limits for one command, built from the run's folders and its
 //!   [`Purpose`] (agent command, git hook, setup step, dependency install).
 //! * [`Backend`] — one OS mechanism: macOS Seatbelt ([`macos`]), Linux bwrap with Landlock and
-//!   seccomp ([`linux`]); Windows follows.
+//!   seccomp (`linux`), or Windows AppContainer (`windows`).
 //! * [`Sandbox`] — a backend that passed the self-test on this machine.
 //! * [`SandboxedCommand::spawn`] — the per-spawn check: the [`probe`] runs inside the sandbox,
 //!   checks the limits from there (a canary it must not read or write, a loopback port it must
@@ -17,6 +17,8 @@
 //! spawn without a good report all mean "not confined". Errors and events carry closed codes
 //! only, never paths.
 
+#![deny(unsafe_code)]
+
 pub mod backend;
 pub mod defaults;
 #[cfg(target_os = "linux")]
@@ -26,6 +28,10 @@ pub mod macos;
 pub mod policy;
 pub mod probe;
 mod sandbox;
+#[cfg(windows)]
+pub mod windows;
+#[cfg(any(windows, test))]
+mod winplan;
 
 pub use backend::{
     platform_backend, platform_backends, Backend, BackendKind, ProbeLaunch, Unavailable,
