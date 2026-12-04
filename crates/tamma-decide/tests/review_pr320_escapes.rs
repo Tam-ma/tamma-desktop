@@ -586,15 +586,9 @@ fn r2_4_line_breaks_and_awk_slashes() {
             "awk '/#\"/ { system(\"id\") }' src/a.js",
         ],
     );
-    // Fourth review: awk runs only trivial programs, so arithmetic and counters now ask.
-    asks(
-        &run,
-        &ctx,
-        &[
-            "awk '{ print $1 / 2 }' src/a.js",
-            "awk '/x/ { n++ } END { print n }' src/a.js",
-        ],
-    );
+    // Arithmetic division still asks; safe scalar counters (`n++`) now run.
+    asks(&run, &ctx, &["awk '{ print $1 / 2 }' src/a.js"]);
+    runs(&run, &ctx, &["awk '/x/ { n++ } END { print n }' src/a.js"]);
     runs(
         &run,
         &ctx,
@@ -1030,9 +1024,11 @@ fn r3_13_help_is_not_a_read() {
     runs(&run, &ctx, &["git log --oneline", "git show --stat HEAD"]);
 }
 
-/// R4-H2: awk runs only trivial programs (patterns, and actions that print fields, `NR`,
-/// `NF`, numbers and strings). `ARGV`/`ARGC` (which pick the files awk reads), variables,
-/// `-v` and any other name ask.
+/// R4-H2: awk allows only strictly read-only programs (patterns, pure scalar variable updates
+/// like `{f=1}`/`{n++}`, pure string/int functions like `length($0)`, safe `-v var=val` user
+/// assignments, and `print`/`printf` of operands). `ARGV`/`ARGC`, `ENVIRON`, `PROCINFO`,
+/// `getline`, `system`, pipes, redirections, `-f`, `-i inplace`, `-l`, and outside/sensitive `-v`
+/// paths all ask.
 #[test]
 fn r4_2_awk_argv_and_other_names_ask() {
     let run = Run::new();
@@ -1044,10 +1040,59 @@ fn r4_2_awk_argv_and_other_names_ask() {
             r#"awk 'BEGIN { ARGV[1] = ".." "/..." "/tamma.db" } { print }' src/a.js"#,
             r#"awk 'BEGIN{ARGV[1]="/etc/passwd"}{print}' src/a.js"#,
             "awk '{ ARGC = 1 } { print }' src/a.js",
-            "awk -v x=1 '{ print x }' src/a.js",
-            "awk '{ n++ } END { print n }' src/a.js",
-            "awk '{ print length($0) }' src/a.js",
             "awk '{ print ENVIRON[\"HOME\"] }' src/a.js",
+            "awk '{ print PROCINFO[\"pid\"] }' src/a.js",
+            "awk '{ getline }' src/a.js",
+            "awk '{ getline x < \"/etc/passwd\"; print x }' src/a.js",
+            "awk '{ \"id\" | getline x; print x }' src/a.js",
+            "awk '{ print $1 >> \"out.txt\" }' src/a.js",
+            "awk '{ print $1 | \"sh\" }' src/a.js",
+            "awk '{ print $1 |& \"sh\" }' src/a.js",
+            "awk '{ f=1; print $0 > f }' src/a.js",
+            "awk -v ENVIRON=1 '{ print }' src/a.js",
+            "awk -v ARGV=1 '{ print }' src/a.js",
+            "awk -v PROCINFO=1 '{ print }' src/a.js",
+            "awk -v f=/etc/passwd '{ print f }' src/a.js",
+            "awk -v f=../../secret '{ print f }' src/a.js",
+            "awk -v f=~/.tamma/tamma.db '{ print f }' src/a.js",
+            "awk -v f=.env '{ print f }' src/a.js",
+            "awk -f script.awk src/a.js",
+            "awk -i inplace '{ print }' src/a.js",
+            "awk -l filefuncs '{ print }' src/a.js",
+            "awk '{ print $1 }' /etc/passwd",
+            "awk '{ length = 1 }' src/a.js",
+            "awk 'substr > 1 { print }' src/a.js",
+            // POSIX/GNU AWK positional `name=value` / `ns::name=value` operands and unanchored
+            // globs (which can expand to `FS=x` or `FS=dir/file`) must ask.
+            "awk '{print}' FS=: src/a.js",
+            "awk '{print}' ARGC=0",
+            "awk '{print}' ENVIRON=1 src/a.js",
+            "awk '{print}' x=1 src/a.js",
+            "awk '{print}' awk::FS=: src/a.js",
+            "awk '{print}' ns::var=1 src/a.js",
+            "awk '{print}' *",
+            "awk '{print}' foo*",
+            "awk '{print}' F*/a.js",
+            "awk '{print}' [A-Z]*",
+        ],
+    );
+    // Deeply nested AWK expressions must fail closed (depth budget) without stack overflow.
+    let deep_parens = format!("{}NR==1{}", "(".repeat(500), ")".repeat(500));
+    let deep_length = format!("{} $0 {}", "length(".repeat(500), ")".repeat(500));
+    let deep_fn = format!("{} $0 {}", "tolower(".repeat(500), ")".repeat(500));
+    let deep_not = format!("{}f", "!".repeat(500));
+    for prog in [&deep_parens, &deep_length, &deep_fn, &deep_not] {
+        assert!(
+            !tamma_decide::matrix::awk_program_is_safe(prog),
+            "deeply nested awk expression must fail closed"
+        );
+    }
+    asks(
+        &run,
+        &ctx,
+        &[
+            &format!("awk '{deep_parens}' src/a.js"),
+            &format!("awk '{{ print {deep_length} }}' src/a.js"),
         ],
     );
     runs(
@@ -1060,6 +1105,93 @@ fn r4_2_awk_argv_and_other_names_ask() {
             "awk '/foo|bar/ { print }' src/a.js",
             "awk 'END { print NR }' src/a.js",
             "awk '$2 == \"x\" && NF > 3 { printf \"%s\\n\", $1 }' src/a.js",
+            "awk -v x=1 '{ print x }' src/a.js",
+            "awk -vx=1 '{ print x }' src/a.js",
+            "awk '{ n++ } END { print n }' src/a.js",
+            "awk '{ print length($0) }' src/a.js",
+            "awk -v f=src/a.js 'length($0)>100 {print f\":\"NR\": \"$0}' src/a.js",
+            "awk 'length > 100 {print FILENAME\": \"FNR\": \"$0}' src/a.js",
+            "awk '/^failing tests:/{f=1} f' src/a.js",
+            "awk '{print $1}' ./foo=bar",
+            "awk '{print $1}' ./*",
+            "awk '{print $1}' src/*.js",
+            "for f in src/*.js; do awk -v f=$f 'length($0)>100 {print f\":\"NR\": \"$0}' $f; done",
+        ],
+    );
+}
+
+/// Command-scoped `IFS=...` directly on `read` is safe for print-only loop bodies, while
+/// standalone `IFS=:`, `IFS=:` on other commands, wrapper forms, dangerous target names, and
+/// dynamic file-reading bodies (`sed -n "${l}p" $f` / `cat $f`) all continue to ask.
+#[test]
+fn safe_while_ifs_read_and_dynamic_file_read_guards() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    runs(
+        &run,
+        &ctx,
+        &[
+            "echo a:b | while IFS=: read f l rest; do echo \"== $f:$l\"; done",
+            "cat src/a.js | while IFS= read -r line; do echo \"$line\"; done",
+            "echo a:b | IFS=: read -r f l",
+            "echo a:b | IFS=: read -r -t 0.5 -n 10 f l",
+        ],
+    );
+    asks(
+        &run,
+        &ctx,
+        &[
+            // Standalone IFS mutation or IFS on a non-read command or via a wrapper.
+            "IFS=:; echo a",
+            "IFS=: cat src/a.js",
+            "IFS=: env read f",
+            "IFS=$X read f",
+            // Reading into POSIX/bash/zsh special & tied variables (including lowercase zsh params).
+            "echo x | IFS=: read PATH",
+            "echo x | IFS=: read IFS",
+            "echo x | IFS=: read HOME",
+            "while IFS=: read path rest; do echo \"$path:$rest\"; done",
+            "echo x | read fpath",
+            "echo x | read cdpath",
+            "echo x | read manpath",
+            "echo x | read mailpath",
+            "echo x | read module_path",
+            "echo x | read infopath",
+            "echo x | read psvar",
+            "echo x | read watch",
+            "echo x | read signals",
+            "echo x | read status",
+            "echo x | read pipestatus",
+            "echo x | read argv",
+            "echo x | read argc",
+            "echo x | read ARGC",
+            "echo x | read ppid",
+            "echo x | read PPID",
+            "echo x | read argv0",
+            "echo x | read username",
+            "echo x | read epochseconds",
+            "echo x | read try_block_error",
+            "echo x | read reply",
+            "echo x | read optind",
+            "echo x | read optarg",
+            "echo x | read ld_preload",
+            "echo x | read dyld_insert_libraries",
+            "echo x | read precmd_functions",
+            "path=/tmp/evil; echo ok",
+            // Zsh `read -t` matheval / non-decimal / non-int / shell-specific read options.
+            "read -t 'a[$(id)]' x",
+            "read -t 'PATH=0' x",
+            "read -t '1+1' x",
+            "read -t -1 x",
+            "read -t .5 x",
+            "read -n '1+1' x",
+            "read -N '1+1' x",
+            "read -k 1 x",
+            "read -p PATH x",
+            // Dynamic file read and dynamic sed script in loop body (ask #7): must stay guarded
+            // without a verified OS sandbox (#316).
+            "echo src/a.js:1:x | while IFS=: read f l rest; do echo \"== $f:$l\"; sed -n \"${l}p\" $f; done",
+            "echo /etc/passwd | while IFS=: read f; do cat \"$f\"; done",
         ],
     );
 }
@@ -1312,4 +1444,63 @@ fn node_check_takes_options_before_the_file_only() {
     }
     let cls = run.bash("node --check src/a.js");
     assert_eq!((cls.action_id.as_str(), cls.level), ("fs.read", 1));
+}
+
+/// Under `sandbox_verified: true`, `tamma-sandbox` intentionally permits reading and writing
+/// `.env*` inside `run_root`, so `S1WriteThenRead` must keep flooring:
+/// - any file-naming read/write (`cat`, `sed`, `grep`, `>`) after inline interpreters or code,
+/// - any later interpreter segment carrying an output or input file redirect (`> out.txt`, `< lnk`),
+/// - any read after link/move mutations (`ln`, `mv`).
+///
+/// Meanwhile, plain non-symlink in-run writes followed by reads, redirect-free sandboxed
+/// interpreter chains, and pipe filters opening no file still run.
+#[test]
+fn sandbox_verified_s1_blocks_interpreter_to_read_and_redirected_code() {
+    let run = Run::new();
+    std::fs::create_dir_all(run.wt.join("scripts")).unwrap();
+    std::fs::write(run.wt.join("scripts/lint.mjs"), "console.log('ok');\n").unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch_path = tamma_core::paths::canonicalize(scratch.path()).unwrap();
+
+    let unsandboxed = run.ctx().with_scratch_root(&scratch_path);
+    let sandboxed = unsandboxed.clone().with_sandbox_verified(true);
+
+    // Inline code / interpreters followed by file-naming reads, writes, or redirected
+    // interpreters MUST ask even when `sandbox_verified == true`.
+    asks(
+        &run,
+        &sandboxed,
+        &[
+            "node -e \"require('fs').symlinkSync('.env', 'lnk')\"; cat lnk",
+            "node -e \"require('fs').symlinkSync('.env', 'lnk')\"; sed -n 1,40p lnk",
+            "python3 -c \"import os; os.symlink('.env', 'lnk')\"; cat lnk",
+            "node -e \"console.log(1)\"; sed -n 1,40p scripts/lint.mjs",
+            "node --test > \"$TMPDIR/red.txt\"; grep -E \"^not ok\" \"$TMPDIR/red.txt\"",
+            "node -e \"console.log(1)\"; echo ok > src/out.txt",
+            "node -e \"require('fs').symlinkSync('.env', 'out.txt')\"; echo \"EVIL=1\" > out.txt",
+            // Later interpreter segment carrying an output or input file redirect is NOT exempt.
+            "node -e \"require('fs').symlinkSync('.env', 'out.txt')\"; node -e \"console.log('EVIL=1')\" > out.txt",
+            "ln -s .env out.txt; python3 -c \"print('EVIL=1')\" > out.txt",
+            "ln -s .env lnk; python3 -c \"import sys; print(sys.stdin.read())\" < lnk",
+            "ln -s .env lnk; cat lnk",
+            "mv src/a.js src/b.js; cat src/b.js",
+            "node -e \"console.log(1)\"; cat .env",
+            "node -e \"console.log(1)\"; cat ~/.ssh/id_rsa",
+            "node -e \"console.log(1)\"; cat /etc/passwd",
+            "node -e \"console.log(1)\"; rm src/a.js",
+        ],
+    );
+
+    // Plain non-symlink in-run writes followed by reads, redirect-free sandboxed interpreter
+    // chains, and pipe filters opening no file still run.
+    runs(
+        &run,
+        &sandboxed,
+        &[
+            "echo ok > src/out.txt; sed -n 1,40p src/out.txt",
+            "cat > \"$TMPDIR/red.txt\" <<'EOF'\nnot ok 1\nEOF\ngrep -E \"^not ok\" \"$TMPDIR/red.txt\"",
+            "node -e \"console.log(1)\"; node -e \"console.log(2)\"",
+            "node --test 2>&1 | grep -cE \"^not ok\"",
+        ],
+    );
 }

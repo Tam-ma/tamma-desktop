@@ -868,8 +868,19 @@ impl<'a> DriveClaim<'a> {
         }
         self.wf.cfg.ports.agent.end_drive(&self.id);
         driving.remove(&self.id);
+        let deferred = lock(&self.wf.deferred_cleanups)
+            .remove(&self.id)
+            .unwrap_or_default();
         self.active = false;
         self.wf.drive_done.notify_all();
+        drop(driving);
+        for (wf_id, full_cancel) in deferred {
+            if full_cancel {
+                self.wf.cancel_cleanup(&wf_id);
+            } else {
+                let _ = self.wf.cleanup_or_defer_run_temp(&wf_id);
+            }
+        }
         true
     }
 }
@@ -1863,6 +1874,7 @@ impl Workflows {
                             json!({"reason": "run_expired", "marker_removed": true, "resumed_by": principal}),
                         )
                     })?;
+                    self.cleanup_run_temp(&p.workflow_id);
                     return self.workflow_status(json!({"workflow_id": p.workflow_id}));
                 }
                 crate::triage_markers::TriageReconcileOutcome::RemovalFailed { .. } => {
@@ -1956,6 +1968,18 @@ impl Workflows {
         let p: WorkflowRef = parse(raw)?;
         let now = self.now();
         let normalized = json!({"workflow_id": p.workflow_id, "reason": p.reason});
+        struct CancelInFlightGuard<'a> {
+            wf: &'a Workflows,
+            id: Option<String>,
+        }
+        impl Drop for CancelInFlightGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(id) = self.id.take() {
+                    lock(&self.wf.workflow_cancels_in_flight).remove(&id);
+                }
+            }
+        }
+        let mut cancel_guard = CancelInFlightGuard { wf: self, id: None };
         let mut cloud_id = None;
         // The response and whether this call performed the cancel.
         let (result, performed) = self.tx(|tx| {
@@ -1995,20 +2019,39 @@ impl Workflows {
                 let (digest, _) = receipt_lookup(tx, "workflow.cancel", cid, &normalized)?;
                 receipt_store(tx, "workflow.cancel", cid, &digest, &response)?;
             }
+            // Mark cancel teardown in-flight BEFORE releasing the SQLite commit so any concurrent
+            // cancel replay observing `status == 'cancelled'` will not delete the run's temp dir
+            // while local turns are still being stopped. `cancel_guard` cleans up if commit fails.
+            lock(&self.workflow_cancels_in_flight).insert(wf.workflow_id.clone());
+            cancel_guard.id = Some(wf.workflow_id.clone());
             Ok((response, true))
         })?;
         if !performed {
+            // Only clean up leftover temp state on an idempotent replay once no cancel teardown is
+            // active; `cleanup_or_defer_run_temp` also defers if a local driver is still exiting.
+            if !lock(&self.workflow_cancels_in_flight).contains(&p.workflow_id) {
+                let _ = self.cleanup_or_defer_run_temp(&p.workflow_id);
+            }
             return Ok(result);
         }
-        if let (Some(cloud), Some(id)) = (self.cloud.get(), cloud_id) {
-            cloud.cancel(&id)?;
-        }
-        // The runs working for it end first, so a turn the cancel stops is never taken for an
-        // interruption and run again in the worktree the cleanup removes.
+        // Stop local runs working for this workflow FIRST (before any blocking cloud RPC or
+        // filesystem cleanup) so no live turn sees its temp/worktree vanish mid-execution.
         self.requirements_cancel_for_work(&p.workflow_id);
         self.devruns_cancel_for_work(&p.workflow_id);
         self.cfg.ports.agent.cancel(&p.workflow_id);
+        let cloud_err = if let (Some(cloud), Some(id)) = (self.cloud.get(), cloud_id) {
+            cloud.cancel(&id).err()
+        } else {
+            None
+        };
+        // Give any local driver/turn that just received cancellation a chance to unwind cleanly
+        // before removing its temp/worktree files; if still exiting, `cancel_cleanup` defers temp
+        // removal until the driver exits.
+        self.wait_for_drivers_to_exit(&p.workflow_id, std::time::Duration::from_secs(2));
         self.cancel_cleanup(&p.workflow_id);
+        if let Some(err) = cloud_err {
+            return Err(err);
+        }
         Ok(result)
     }
 
@@ -2695,6 +2738,7 @@ impl Workflows {
                 Ok(())
             })?;
         }
+        self.cleanup_run_temp(&wf.workflow_id);
         Ok(())
     }
 
@@ -2703,8 +2747,16 @@ impl Workflows {
     /// touched; its branch is kept when it was pushed, has a pull request, or could not be
     /// checked. The cancel is already committed, so nothing here can fail it: whatever could
     /// not be done stays in place and the run history records why.
-    fn cancel_cleanup(&self, workflow_id: &str) {
+    pub(crate) fn cancel_cleanup(&self, workflow_id: &str) {
+        // Defer ALL cancel cleanup (design snapshot, private temp/scratch, and worktree capture +
+        // removal) if a local driver/turn for this run is still exiting; the exiting driver calls
+        // `cancel_cleanup` once it finishes so nothing is deleted mid-turn and checkouts are still
+        // cleaned up normally once the turn stops.
+        if self.defer_cleanup_if_driving(workflow_id, true) {
+            return;
+        }
         crate::design_snapshot::remove_for_workflow(&self.cfg.dir, workflow_id);
+        self.cleanup_run_temp(workflow_id);
         let row = self
             .cfg
             .ports
@@ -2949,6 +3001,7 @@ impl Workflows {
                     }
                     Ok(load_workflow(tx, &wf.workflow_id)?.status)
                 })?;
+                self.cleanup_run_temp(&wf.workflow_id);
                 return Ok(Some(status));
             }
             // The completion check runs tests and a model check: it waits for the tutorial too.
@@ -2980,6 +3033,7 @@ impl Workflows {
                         }
                         Ok(())
                     })?;
+                    self.cleanup_run_temp(&wf.workflow_id);
                     return Ok(Some("rejected".into()));
                 }
                 Some(_) => {
@@ -3009,6 +3063,7 @@ impl Workflows {
                     }
                     Ok(())
                 })?;
+                self.cleanup_run_temp(&wf.workflow_id);
                 return Ok(Some("rejected".into()));
             }
             let assessment = self.completion(wf)?;
@@ -3056,6 +3111,7 @@ impl Workflows {
             })?;
             if status.as_deref() == Some("completed") && all_done.get() {
                 self.clean_up_merged_branch(wf);
+                self.cleanup_run_temp(&wf.workflow_id);
             }
             if let Some(message_id) = wake.into_inner() {
                 if self.unprompted_work_allowed()? {
@@ -3095,6 +3151,7 @@ impl Workflows {
                 wf_event(tx, "WORKFLOW.RUN.COMPLETED", wf, "dry_run_completed", json!({"planned_stages": planned.len(), "dry_run": true}))?;
                 self.finish_occurrence(tx, wf, "completed", &now)
             })?;
+            self.cleanup_run_temp(&wf.workflow_id);
             return Ok(Some("dry_run_completed".into()));
         }
         // Waiting for an account's usage to reset: it stays parked until the hub says one of
@@ -3326,6 +3383,33 @@ impl Workflows {
                         snapshot_note = snapshot.evidence_note().map(str::to_owned);
                         ctx.turn_integrity = Some(snapshot);
                     }
+                    if spec.role == "researcher" && review_of.is_none() {
+                        // Research stays read-only (`worktree_edits = false`) and may run the
+                        // project's pinned checks (`npm test`, `npm run lint`, etc.) within the
+                        // dial only while the checkout is clean relative to its starting base
+                        // commit (no unsafe Git filters, no `assume-unchanged`/`skip-worktree`
+                        // entries, no uncommitted or newly-ignored changes).
+                        let baseline = self
+                            .cfg
+                            .ports
+                            .workspace
+                            .as_deref()
+                            .and_then(|ws| existing_checkout(ws, wf).ok().flatten())
+                            .and_then(|record| {
+                                crate::check_pin::clean_ignored_baseline(
+                                    &record.worktree_path,
+                                    &record.resolved_base_oid,
+                                )
+                            });
+                        if let (Some(pin), Some(baseline)) =
+                            (ctx.approval_policy.project_checks.as_mut(), baseline)
+                        {
+                            if pin.base_oid.is_some() {
+                                pin.ignored_baseline = Some(baseline);
+                                ctx.approval_policy.declared_checks = true;
+                            }
+                        }
+                    }
                     if spec.role == crate::ux_design::ROLE {
                         ctx.approval_policy.commands.clear();
                         ctx.approval_policy.declared_checks = false;
@@ -3536,6 +3620,7 @@ impl Workflows {
                     sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", "done", None)?;
                     self.finish_occurrence(tx, wf, "rejected", &now)
                 })?;
+                self.cleanup_run_temp(&wf.workflow_id);
                 Ok(Some("rejected".into()))
             }
         }
@@ -4174,8 +4259,8 @@ impl Workflows {
 
     /// A stage turn's approval policy: the dial, the person's confirmed commands, and the
     /// project's checks pinned at the run's base commit, so a confirmed check whose script an
-    /// agent changed asks. Only the implement and fix turns declare the pinned checks
-    /// ([`Self::implement_policy`]).
+    /// agent changed asks. Only the research, implement, and fix turns declare the pinned checks
+    /// (plus the Orchestrator).
     pub(crate) fn approval_policy(
         &self,
         wf: &WorkflowRow,
@@ -4189,10 +4274,13 @@ impl Workflows {
         let project_checks = checkout
             .as_ref()
             .and_then(|(ws, record)| crate::check_pin::for_run(ws, record));
-        // A4: the run's own scratch folder, the agent's TMPDIR, removed with the checkout.
+        // A4: the run's own private temp folder (0700), passed as TMPDIR/TEMP/TMP and removed on
+        // run teardown. Uses the worktree's scratch folder when a checkout exists, otherwise a
+        // per-run temp folder under Tamma's workflow run directory.
         let scratch_dir = checkout
             .as_ref()
-            .and_then(|(ws, record)| ws.scratch_dir(&record.worktree_id).ok());
+            .and_then(|(ws, record)| ws.scratch_dir(&record.worktree_id).ok())
+            .or_else(|| self.run_temp_dir(&wf.workflow_id).ok());
         Ok(tamma_providers::approvals::ReadPolicy {
             own_scope: None,
             dial: self.read(crate::policy::load_policy)?.global_dial,
@@ -4207,6 +4295,9 @@ impl Workflows {
             // #316 sets this once the turn's OS sandbox is checked to have applied. Until
             // then, code the run wrote or passed inline asks (owner decision, dial 75).
             sandbox_verified: false,
+            // Only true when the active OS sandbox mounts a per-run private `/tmp` (Linux mount
+            // namespace); macOS Seatbelt leaves this false so literal `/tmp` stays outside.
+            private_tmp_mounted: false,
             // The run's own records, rewritten from the store for this turn, and its commits.
             read_roots: self.refresh_evidence(wf).into_iter().collect(),
             revisions: crate::evidence::revisions(
@@ -4222,8 +4313,15 @@ impl Workflows {
         wf: &WorkflowRow,
     ) -> Result<tamma_providers::approvals::ReadPolicy> {
         let mut policy = self.approval_policy(wf)?;
+        policy.worktree_edits = true;
         policy.declared_checks = policy.project_checks.is_some();
         Ok(policy)
+    }
+
+    /// Loads the effective autonomy policy (with the tutorial gate applied) for callers that
+    /// evaluate policy decisions directly (such as Brain execution turns).
+    pub fn effective_autonomy_policy(&self) -> Result<crate::governance::AutonomyPolicy> {
+        self.read(crate::policy::load_policy)
     }
 
     /// Where a stage's turn runs: the run's own managed worktree, made now when an earlier
@@ -4288,6 +4386,9 @@ impl Workflows {
         let cwd = self.stage_cwd(wf)?;
         let approval_policy = self.approval_policy(wf)?;
         if let Some(note) = crate::evidence::note(&approval_policy) {
+            extra.push(note);
+        }
+        if let Some(note) = crate::evidence::temp_dir_note(&approval_policy) {
             extra.push(note);
         }
         Ok(StageCtx {
@@ -5488,6 +5589,8 @@ impl Workflows {
             })?;
             let mut context = asked.request.clone();
             context.extend(asked.answers.iter().cloned());
+            let approval_policy = self.implement_policy(wf)?;
+            let env_facts = Some(approval_policy.environment_facts_note(Some(&root)));
             let mut report = self
                 .cfg
                 .ports
@@ -5497,7 +5600,8 @@ impl Workflows {
                     requirements: asked.approved.as_ref().map(|a| a.text()),
                     checks,
                     open_review,
-                    approval_policy: self.implement_policy(wf)?,
+                    env_facts,
+                    approval_policy,
                     project_id: wf.project_id.clone(),
                     workflow_id: wf.workflow_id.clone(),
                     worktree_path: root.clone(),
@@ -6328,6 +6432,7 @@ impl Workflows {
                 }
                 Ok(())
             })?;
+            self.cleanup_run_temp(&wf.workflow_id);
             return Ok(Some(Some("rejected".into())));
         }
         let result = match moved {
