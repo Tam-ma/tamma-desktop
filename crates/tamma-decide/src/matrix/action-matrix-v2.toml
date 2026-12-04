@@ -1306,6 +1306,18 @@ verb     = ["read"]
 where    = ["remote"]
 
 [[action]]
+id       = "review.settle.revise"
+level    = 30
+about    = "Give a reviewed document one more revision round after its review rounds ran out."
+examples = ["the team settles the plan review: one more revision"]
+match    = ["stage(settle.revise)"]
+traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "nobody", cost = "low", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
+note     = "New. At most one extra round per review budget; it only spends one more model round on the run's own document."
+
+[[action]]
 id       = "agent.delegate"
 level    = 35
 about    = "Start a sub-agent or a review panel."
@@ -1882,6 +1894,18 @@ verb     = ["execute"]
 where    = ["in"]
 
 [[action]]
+id       = "review.settle.accept_minor"
+level    = 45
+about    = "Accept a document whose review rounds ran out when only minor or nit issues are open."
+examples = ["the team settles the plan review: accept with minor follow-ups"]
+match    = ["stage(settle.accept-minor)"]
+traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
+note     = "New. The same level as accepting a plan (doc.accept.plan): nothing the reviewer blocks on is left."
+
+[[action]]
 id       = "agent.configure_cicd"
 level    = 50
 about    = "Plan and write CI/CD pipeline changes. The file edits are `fs.write.ci`."
@@ -2368,6 +2392,18 @@ app      = "tracker"
 verb     = ["write"]
 where    = ["remote"]
 aliases  = ["effect:tracker.project.update"]
+
+[[action]]
+id       = "review.settle.accept_major"
+level    = 60
+about    = "Accept a document whose review rounds ran out while blocking or major issues are open, none of them security, safety or correctness."
+examples = ["the team settles the plan review: accept with test and documentation follow-ups"]
+match    = ["stage(settle.accept-major)"]
+traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
+note     = "New. Above plain acceptance because the reviewer still objects; the open issues stay as follow-ups."
 
 [[action]]
 id       = "deps.upgrade.major"
@@ -3473,6 +3509,18 @@ verb     = ["delete"]
 where    = ["remote"]
 aliases  = ["effect:tracker.project.delete"]
 renamed_from = "tracker.delete"       # id in the v1 proposal
+
+[[action]]
+id       = "review.settle.accept_protected"
+level    = 90
+about    = "Accept a document whose review rounds ran out while a security, safety or correctness issue (or one of unknown category) is open."
+examples = ["the team settles the plan review: accept with a correctness issue open"]
+match    = ["stage(settle.accept-protected)"]
+traits   = { group = "review-and-acceptance", scope = "tamma", undo = "easy", affects = "team", cost = "none", flags = ["mutating"] }
+app      = "tamma"
+verb     = ["write"]
+where    = ["tamma"]
+note     = "New. Work would be built on a known defect; asks at the default dial (75)."
 
 [[action]]
 id       = "checks.weaken"

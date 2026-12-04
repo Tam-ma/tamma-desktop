@@ -137,12 +137,37 @@ pub fn acceptance_request(
     revision: u32,
     stage_id: Option<&str>,
 ) -> DecisionRequest {
+    acceptance_request_for(
+        project_id,
+        run_id,
+        document_type,
+        &document_type.action_key(),
+        resolved,
+        document_id,
+        revision,
+        stage_id,
+    )
+}
+
+/// [`acceptance_request`] governed by `action_key` (its `resolved` policy) instead of the
+/// document type's own acceptance action: a settle's accept, when it is the stricter.
+#[allow(clippy::too_many_arguments)]
+pub fn acceptance_request_for(
+    project_id: impl Into<String>,
+    run_id: impl Into<String>,
+    document_type: DocumentTypeKey,
+    action_key: &str,
+    resolved: &ResolvedThreshold,
+    document_id: impl Into<String>,
+    revision: u32,
+    stage_id: Option<&str>,
+) -> DecisionRequest {
     let kind = if document_type == DocumentTypeKey::Plan {
         DecisionKind::PlanAcceptance
     } else {
         DecisionKind::ReviewAcceptance
     };
-    let legacy_key = document_type.action_key();
+    let legacy_key = action_key.to_owned();
     let matrix_action = shipped_matrix().resolve_action(&legacy_key);
     let action_id = matrix_action
         .map(|a| a.id.clone())
