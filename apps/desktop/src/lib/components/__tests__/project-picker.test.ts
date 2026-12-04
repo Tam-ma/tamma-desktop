@@ -79,7 +79,10 @@ describe("Add project… picker button flow", () => {
   });
 
   it("surfaces picker or daemon errors cleanly and disables the button when offline", async () => {
-    vi.spyOn(daemon, "call").mockRejectedValueOnce(new Error("Folder picker closed"));
+    vi.spyOn(daemon, "call").mockImplementation(async (op) => {
+      if (op.op === "project_add") throw new Error("Folder picker closed");
+      return { enabled: true, projects: {} };
+    });
 
     render(ProjectsSection, { props: { show: "projects" } });
     await userEvent.click(screen.getByRole("button", { name: "Add project…" }));
