@@ -1710,7 +1710,7 @@ export const en = {
   "commitPush.hooksNote": "Tamma read what the project's git hooks would run and asks at the level of the riskiest command. Approve to run the hooks, or decline to go ahead with the commit or push without running any hook. Tamma checks for secret files by name either way.",
   "commitPush.hookCommands": "What the hooks run:",
   "commitPush.hookLevel": "Level {level}",
-  "commitPush.hookOpaque": "Parts Tamma can't read: {count}. Each counts as level 85, or as always asking when Tamma stopped at a limit.",
+  "commitPush.hookOpaque": "Parts Tamma couldn't resolve: {count}. Uninspectable programs and inspection limits always require approval.",
   "commitPush.hookFilesChanged": "Hook files the agent changed:",
   "commitPush.approvePushNote": "Tamma checked the files in the commits to push by name and found no secret files. An agent asked for this, and only you can answer it.",
   "worktrees.unassigned": "Other worktrees",

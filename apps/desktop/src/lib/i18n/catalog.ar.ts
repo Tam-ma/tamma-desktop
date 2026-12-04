@@ -1711,7 +1711,7 @@ export const ar: Record<MessageKey, string> = {
   "commitPush.hooksNote": "قرأ Tamma ما ستشغّله خطافات git في المشروع، ويسأل بمستوى أخطر أمر فيها. وافق لتشغيل الخطافات، أو ارفض لمتابعة الإيداع أو الدفع دون تشغيل أي خطاف. يفحص Tamma أسماء الملفات بحثًا عن ملفات سرية في الحالتين.",
   "commitPush.hookCommands": "ما تشغّله الخطافات:",
   "commitPush.hookLevel": "المستوى {level}",
-  "commitPush.hookOpaque": "أجزاء لا يستطيع Tamma قراءتها: {count}. يُحسب كلٌّ منها بالمستوى 85، أو يُسأل عنه دائمًا إذا توقف Tamma عند حدّ.",
+  "commitPush.hookOpaque": "أجزاء لم يتمكن Tamma من تحليلها: {count}. تلزم الموافقة دائمًا عند تعذّر فحص برنامج أو بلوغ أحد حدود الفحص.",
   "commitPush.hookFilesChanged": "ملفات الخطافات التي غيّرها الوكيل:",
   "commitPush.approvePushNote": "فحص Tamma أسماء الملفات في الإيداعات المراد دفعها ولم يجد ملفات سرية. طلب ذلك وكيل، وأنت وحدك من يجيب عنه.",
   "worktrees.unassigned": "أشجار عمل أخرى",

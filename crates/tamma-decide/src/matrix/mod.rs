@@ -38,10 +38,10 @@ pub use env_facts::{
 };
 pub use matcher::{
     check_shell_command, classify_call, classify_call_with, classify_call_with_map, classify_step,
-    classify_step_with, classify_step_with_map, git_index_may_hold_secrets, join_shell_parts,
-    shell_part_argvs, shell_parts, shell_plain_list, shell_without_data_heredocs, Classification,
-    FactSet, MatchContext, PartDecision, ShellCheckResult, ShellPart, ToolCall, ACTION_MISSING,
-    SHELL_OPAQUE,
+    classify_step_with, classify_step_with_map, git_index_may_hold_secrets, is_harmless_env_var,
+    join_shell_parts, shell_part_argvs, shell_parts, shell_plain_list, shell_without_data_heredocs,
+    Classification, FactSet, MatchContext, PartDecision, ShellCheckResult, ShellPart, ToolCall,
+    ACTION_MISSING, SHELL_OPAQUE,
 };
 pub use normalize::assignment_is_local as is_safe_local_var_name;
 

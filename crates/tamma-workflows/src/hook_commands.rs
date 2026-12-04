@@ -24,17 +24,16 @@
 //! false, so anything that runs project code is raised as the command map raises it
 //! (`raised_by: no_sandbox`, 85).
 //!
-//! Anything that can't be resolved is [`Opaque`] and asks at [`OPAQUE_LEVEL`] (85): a binary,
-//! another interpreter, a remote pre-commit repository, a JavaScript config, a dynamic
-//! construct, an unknown runner, a file outside the repository (a symlink out of it is never
-//! followed), or a depth, size or count limit.
+//! Dynamic constructs and remote pre-commit repositories have an opaque floor of 85.
+//! Uninspectable files, unsupported runners or configs, and inspection limits always
+//! require approval.
 //!
 //! Reads stay inside the checkout (and, for the hook programs themselves, the repository's git
 //! folders), each capped at [`MAX_FILE_BYTES`]. Nothing is executed. Commands and names stay
 //! on this computer: they go on the person's card only; events get [`HookReport::summary`]
 //! (closed codes and counts).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
@@ -42,8 +41,8 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tamma_decide::matrix::{
-    check_shell_command, join_shell_parts, shell_parts, shipped_matrix, CommandMap, MatchContext,
-    ShellPart,
+    check_shell_command, is_harmless_env_var, join_shell_parts, shell_parts, shipped_matrix,
+    CommandMap, MatchContext, ShellPart,
 };
 
 /// Largest file read (a bigger one is [`Opaque::Size`]).
@@ -54,10 +53,10 @@ pub const MAX_DEPTH: usize = 6;
 pub const MAX_FILES: usize = 96;
 /// Most commands listed for one check.
 pub const MAX_COMMANDS: usize = 256;
-/// The level of anything that can't be resolved.
+/// The fallback floor for dynamic constructs and remote pre-commit repositories.
 pub const OPAQUE_LEVEL: u8 = 85;
-/// The level when a limit stopped the reading (what is past it could be anything).
-pub const LIMIT_LEVEL: u8 = 101;
+/// The level when a program cannot be inspected or a limit stops the reading.
+pub const LIMIT_LEVEL: u8 = tamma_decide::decision::ALWAYS_HUMAN;
 /// Most folders searched for lint-staged configs (the staged files' folders and their parents).
 const MAX_CONFIG_DIRS: usize = 512;
 /// Stands in for the file names a tool appends (staged files, the message file).
@@ -137,11 +136,11 @@ impl Opaque {
         }
     }
 
-    /// The level it asks at: [`LIMIT_LEVEL`] for a limit (depth, count), else [`OPAQUE_LEVEL`].
+    /// The level it asks at. An uninspectable program or a limit always needs approval.
     pub const fn level(self) -> u8 {
         match self {
-            Self::Depth | Self::Limit => LIMIT_LEVEL,
-            _ => OPAQUE_LEVEL,
+            Self::Dynamic | Self::RemoteRepo => OPAQUE_LEVEL,
+            _ => LIMIT_LEVEL,
         }
     }
 }
@@ -301,9 +300,16 @@ pub fn resolve(input: &HookInput<'_>) -> HookReport {
     let inside = dir.starts_with(&r.top) || r.git_dirs.iter().any(|g| dir.starts_with(g));
     if !inside {
         // A hooks folder outside the repository (a global `core.hooksPath`) is never listed.
-        if dir.is_dir() {
-            r.report.hooks.push("hooks".to_owned());
-            r.opaque("hooks", &[], Opaque::Outside);
+        match std::fs::metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {
+                r.report.hooks.push("hooks".to_owned());
+                r.opaque("hooks", &[], Opaque::Outside);
+            }
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                r.report.hooks.push("hooks".to_owned());
+                r.opaque("hooks", &[], Opaque::Unreadable);
+            }
+            _ => {}
         }
         r.report.digest = hex::encode(r.hash.finalize());
         return r.report;
@@ -360,8 +366,14 @@ fn hook_entries(dir: &Path, op: HookOp) -> Vec<(String, PathBuf)> {
                     .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(hook))
         });
         let path = dir.join(hook);
-        if !listed && std::fs::symlink_metadata(&path).is_ok() && !path.is_dir() {
-            out.push(((*hook).to_owned(), path));
+        if !listed {
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if !meta.is_dir() => out.push(((*hook).to_owned(), path)),
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                    out.push(((*hook).to_owned(), path));
+                }
+                _ => {}
+            }
         }
     }
     out.sort();
@@ -400,9 +412,9 @@ enum Bins {
 /// Commands a shell runs itself, never looked up in `PATH`.
 const SH_BUILTINS: &[&str] = &[
     ":", ".", "[", "alias", "break", "builtin", "cd", "command", "continue", "echo", "eval",
-    "exec", "exit", "export", "false", "getopts", "hash", "local", "printf", "pwd", "read",
-    "readonly", "return", "set", "shift", "source", "test", "times", "trap", "true", "type",
-    "ulimit", "umask", "unalias", "unset", "wait",
+    "exec", "exit", "export", "false", "getopts", "hash", "local", "popd", "printf", "pushd",
+    "pwd", "read", "readonly", "return", "set", "shift", "source", "test", "times", "trap", "true",
+    "type", "ulimit", "umask", "unalias", "unset", "wait",
 ];
 
 /// How a read went.
@@ -448,10 +460,8 @@ const HUSKY_SOURCE_LINES: &[&str] = &[
 const PRE_COMMIT_SHIM_HEAD: &str = "#!/usr/bin/env bash\n# File generated by pre-commit: https://pre-commit.com\n# ID: 138fd403232d2ddd5efb44317e38bf03\n\n# start templated\n";
 const PRE_COMMIT_SHIM_TAIL: &str = "# end templated\n\nHERE=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\nARGS+=(--hook-dir \"$HERE\" -- \"$@\")\n\nif [ -x \"$INSTALL_PYTHON\" ]; then\n    exec \"$INSTALL_PYTHON\" -mpre_commit \"${ARGS[@]}\"\nelif command -v pre-commit > /dev/null; then\n    exec pre-commit \"${ARGS[@]}\"\nelse\n    echo '`pre-commit` not found.  Did you forget to activate your virtualenv?' 1>&2\n    exit 1\nfi\n";
 
-/// Every line of lefthook's generated hook (its published template, without a `rc` file or a
-/// custom `lefthook` path), trimmed, in order. A shim is recognized when its lines are these in
-/// this order (some may be left out, as older versions do) and it ends with
-/// `call_lefthook run "<hook>" "$@"`.
+/// Nonblank lines of the supported lefthook template, without an RC file or a custom
+/// executable path. The hook-specific final line is checked separately.
 const LEFTHOOK_LINES: &[&str] = &[
     "#!/bin/sh",
     "if [ \"$LEFTHOOK_VERBOSE\" = \"1\" -o \"$LEFTHOOK_VERBOSE\" = \"true\" ]; then",
@@ -548,50 +558,6 @@ const BUN_BUILTINS: &[&str] = &[
 
 /// Flags of `npm`/`pnpm`/`yarn`/`bun` around `run` that don't change which script runs.
 const PM_BENIGN_FLAGS: &[&str] = &["-s", "--silent", "--if-present"];
-
-/// Variables that change what a command runs (a prefix `NAME=value` or `env NAME=value`).
-const RISKY_VARS: &[&str] = &[
-    "PATH",
-    "BASH_ENV",
-    "ENV",
-    "SHELL",
-    "HOME",
-    "XDG_CONFIG_HOME",
-    "IFS",
-    "CDPATH",
-    "PS4",
-    "PROMPT_COMMAND",
-    "SHELLOPTS",
-    "BASHOPTS",
-    "GLOBIGNORE",
-    "ZDOTDIR",
-    "PERL5OPT",
-    "PERL5LIB",
-    "RUBYOPT",
-    "RUBYLIB",
-];
-
-/// Variable name prefixes that change what a command runs (compared ignoring case).
-const RISKY_VAR_PREFIXES: &[&str] = &[
-    "NODE_",
-    "NPM_CONFIG_",
-    "YARN_",
-    "PNPM_",
-    "BUN_",
-    "COREPACK_",
-    "LD_",
-    "DYLD_",
-    "GIT_",
-    "LEFTHOOK",
-    "HUSKY",
-    "PRE_COMMIT",
-    "PYTHON",
-];
-
-fn risky_var(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    RISKY_VARS.contains(&upper.as_str()) || RISKY_VAR_PREFIXES.iter().any(|p| upper.starts_with(p))
-}
 
 /// pnpm's and yarn's own commands: `pnpm <name>` runs a script only when `<name>` is none of these.
 const PM_BUILTINS: &[&str] = &[
@@ -810,22 +776,19 @@ fn yaml_has_refs(text: &str) -> bool {
             }
             block = None;
         }
-        if yaml_line_has_ref(line) {
+        let (has_ref, block_header) = yaml_line(line);
+        if has_ref {
             return true;
         }
-        let value = line.trim_end();
-        let tail = value.trim_end_matches(|c: char| c == '-' || c == '+' || c.is_ascii_digit());
-        if (tail.ends_with('|') || tail.ends_with('>'))
-            && (tail.len() == 1 || tail[..tail.len() - 1].ends_with([' ', '\t']))
-        {
+        if block_header {
             block = Some(indent);
         }
     }
     false
 }
 
-/// Whether one YAML line has `&` or `*` where a node starts.
-fn yaml_line_has_ref(line: &str) -> bool {
+/// Scan a line for a node reference or a block scalar header outside quotes and comments.
+fn yaml_line(line: &str) -> (bool, bool) {
     let b = line.as_bytes();
     let space = |i: usize| b.get(i).is_none_or(|c| *c == b' ' || *c == b'\t');
     let mut i = 0;
@@ -849,9 +812,21 @@ fn yaml_line_has_ref(line: &str) -> bool {
         if start {
             match c {
                 b' ' | b'\t' | b'[' | b'{' => {}
-                b'&' | b'*' => return true,
-                b'#' => return false,
+                b'&' | b'*' => return (true, false),
+                b'#' => break,
                 b'-' | b'?' if space(i + 1) => {}
+                b'|' | b'>' if yaml_value_position(&line[..i]) => {
+                    let tail = &line[i + 1..];
+                    let suffix = tail
+                        .trim_start_matches(|c: char| matches!(c, '+' | '-') || c.is_ascii_digit());
+                    if suffix.is_empty()
+                        || (suffix.starts_with([' ', '\t'])
+                            && (suffix.trim().is_empty() || suffix.trim_start().starts_with('#')))
+                    {
+                        return (false, true);
+                    }
+                    start = false;
+                }
                 b'!' => {
                     // A tag: the node goes on after it.
                     while i < b.len() && !space(i) {
@@ -869,14 +844,22 @@ fn yaml_line_has_ref(line: &str) -> bool {
             continue;
         }
         match c {
-            b'#' if space(i.wrapping_sub(1)) => return false,
+            b'#' if space(i.wrapping_sub(1)) => break,
             b':' if space(i + 1) => start = true,
             b',' | b'[' | b'{' => start = true,
             _ => {}
         }
         i += 1;
     }
-    false
+    (false, false)
+}
+
+fn yaml_value_position(prefix: &str) -> bool {
+    let prefix = prefix.trim_end();
+    (prefix.ends_with(':') && !prefix.starts_with(['-', '?']))
+        || prefix.strip_suffix('-').is_some_and(|before| {
+            before.is_empty() || (before.ends_with([' ', '\t']) && before.trim_end().ends_with(':'))
+        })
 }
 
 /// YAML text as JSON, refusing anchors and aliases ([`yaml_has_refs`]).
@@ -960,9 +943,13 @@ impl Resolver<'_> {
         let label = self.label(path);
         self.hash.update(label.as_bytes());
         self.hash.update([0]);
-        let Ok(meta) = std::fs::symlink_metadata(path) else {
-            self.hash.update(b"missing\0");
-            return Got::Missing;
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.hash.update(b"missing\0");
+                return Got::Missing;
+            }
+            Err(_) => return Got::Opaque(Opaque::Unreadable),
         };
         let Ok(canon) = std::fs::canonicalize(path) else {
             return Got::Opaque(if meta.file_type().is_symlink() {
@@ -1082,8 +1069,21 @@ impl Resolver<'_> {
         }
         if lefthook_shim(&text, hook) {
             let top = self.top.clone();
+            if self.local_lefthook(&top) {
+                self.command_at(
+                    hook,
+                    &via,
+                    &format!("lefthook run {hook}"),
+                    Some(&top),
+                    true,
+                );
+                return self.opaque(hook, &via, Opaque::Unsupported);
+            }
             self.command(hook, &via, &format!("lefthook run {hook}"), Some(&top));
             return self.lefthook(hook, &via, hook, 1);
+        }
+        if text.lines().any(|line| line.trim() == "call_lefthook()") {
+            return self.opaque(hook, &via, Opaque::Unsupported);
         }
         let top = self.top.clone();
         self.script(hook, &via, &text, Some(top), Some(dir.to_path_buf()), 0);
@@ -1113,6 +1113,13 @@ impl Resolver<'_> {
         if !runner.is_some_and(|d| HUSKY_RUNNERS.contains(&d.as_str())) {
             return self.opaque(hook, &via, Opaque::Unsupported);
         }
+        let top = self.top.clone();
+        if self.find_bin("sh", &top) {
+            let mut via = via;
+            via.push("node_modules/.bin/sh".to_owned());
+            self.command_at(hook, &via, "sh -e", Some(&top), true);
+            return self.opaque(hook, &via, Opaque::Unsupported);
+        }
         let home = self.husky_home_files(false);
         if !self.home_files_absent(hook, &via, home) {
             return;
@@ -1126,7 +1133,6 @@ impl Resolver<'_> {
         via.push(label);
         match self.read(&user, false) {
             Got::Text(text) => {
-                let top = self.top.clone();
                 // The runner runs it with `sh -e`, whatever its first line says, with
                 // `node_modules/.bin` first in `PATH`.
                 let body = text
@@ -1301,11 +1307,18 @@ impl Resolver<'_> {
             if self.limit_hit {
                 break;
             }
-            if matches!(part.argv.first().map(String::as_str), Some("cd"))
-                && part.dynamic.first() == Some(&false)
-            {
+            let words = words_of(&part.argv, &part.dynamic);
+            let resolved = self.unwrap(&words, cwd.as_deref(), self.bins, false);
+            let shell_command = resolved.as_ref().ok().and_then(|w| w.shell_command());
+            let invalidate_cwd = resolved.is_err()
+                || matches!(
+                    shell_command,
+                    Some("cd" | "pushd" | "popd" | "source" | ".")
+                );
+            if shell_command == Some("cd") {
                 // A `cd` moves what follows only when it surely runs, at the top level.
                 let sure = plain
+                    && part.argv.first().is_some_and(|arg| arg == "cd")
                     && matches!(part.sep, "" | ";")
                     && parts.get(i + 1).is_none_or(|p| p.sep != "|");
                 let next = if sure {
@@ -1321,7 +1334,10 @@ impl Resolver<'_> {
                 whole.push((part.sep, part.text.clone()));
                 continue;
             }
-            let (level, text) = self.part(hook, via, part, cwd.as_deref(), depth);
+            let (level, text) = self.part(hook, via, part, resolved, cwd.as_deref(), depth);
+            if invalidate_cwd {
+                cwd = None;
+            }
             top_level = top_level.max(level);
             whole.push((part.sep, text));
         }
@@ -1342,22 +1358,20 @@ impl Resolver<'_> {
         hook: &str,
         via: &[String],
         part: &ShellPart,
+        resolved: Result<Unwrapped<'_, '_>, Opaque>,
         cwd: Option<&Path>,
         depth: usize,
     ) -> (u8, String) {
-        let all = words_of(&part.argv, &part.dynamic);
-        let words = match unwrap_command(&all) {
+        let Unwrapped { words, project, .. } = match resolved {
             Ok(w) => w,
             Err(code) => {
                 self.opaque(hook, via, code);
                 return (self.command(hook, via, &part.text, cwd), part.text.clone());
             }
         };
-        let Some(&(name, dynamic)) = words.first() else {
+        let Some(&(_, dynamic)) = words.first() else {
             return (self.command(hook, via, &part.text, cwd), part.text.clone());
         };
-        let bins = self.bins;
-        let project = !dynamic && self.shadowed(name, cwd, bins);
         if !project {
             match self.launched(hook, via, part, words, cwd) {
                 Launch::NotLauncher => {}
@@ -1373,11 +1387,17 @@ impl Resolver<'_> {
                         .map(|(w, d)| quote(w, *d))
                         .collect::<Vec<_>>()
                         .join(" ");
-                    let level = self.command_at(hook, via, &text, cwd, project);
                     let inner = words_ref(&inner);
-                    match unwrap_command(&inner) {
-                        Ok(w) => self.hand_off(hook, via, w, &text, cwd, depth),
+                    let resolved = self.unwrap(&inner, cwd, Bins::Direct, true);
+                    let project = project || resolved.as_ref().is_ok_and(|w| w.project);
+                    let level = self.command_at(hook, via, &text, cwd, project);
+                    match resolved {
+                        Ok(w) => self.hand_off(hook, via, w.words, &text, cwd, depth),
                         Err(code) => self.opaque(hook, via, code),
+                    }
+                    if words.len() != part.argv.len() {
+                        let original = self.command(hook, via, &part.text, cwd);
+                        return (level.max(original), part.text.clone());
                     }
                     return (level, text);
                 }
@@ -1388,6 +1408,23 @@ impl Resolver<'_> {
             self.hand_off(hook, via, words, &part.text, cwd, depth);
         }
         (level, part.text.clone())
+    }
+
+    fn unwrap<'a, 'w>(
+        &mut self,
+        words: &'a [(&'w str, bool)],
+        cwd: Option<&Path>,
+        bins: Bins,
+        direct: bool,
+    ) -> Result<Unwrapped<'a, 'w>, Opaque> {
+        unwrap_command(words, direct, |name, direct| {
+            let lookup = if direct && bins == Bins::Shell {
+                Bins::Direct
+            } else {
+                bins
+            };
+            self.shadowed(name, cwd, lookup)
+        })
     }
 
     /// Where a `cd` leaves the script (`None`: somewhere not known).
@@ -1457,7 +1494,15 @@ impl Resolver<'_> {
             .iter()
             .map(|(w, d)| ((*w).to_owned(), *d))
             .collect();
-        if self.bin_installed(bin, cwd) {
+        let declared_bin = if no_install && matches!(words[0].0, "npx" | "npm") {
+            match self.package_bin(bin, cwd) {
+                Ok(found) => found,
+                Err(code) => return self.rejected(hook, via, code),
+            }
+        } else {
+            false
+        };
+        if declared_bin || self.bin_installed(bin, cwd) {
             // The project's own program.
             return Launch::Run {
                 words: inner,
@@ -1493,7 +1538,6 @@ impl Resolver<'_> {
         if bins == Bins::System
             || name.is_empty()
             || name.contains(['/', '\\'])
-            || is_assignment(name)
             || (bins == Bins::Shell && SH_BUILTINS.contains(&name))
         {
             return false;
@@ -1510,37 +1554,76 @@ impl Resolver<'_> {
         let mut dir = dir.to_path_buf();
         loop {
             let candidate = dir.join("node_modules").join(".bin").join(name);
-            let there = std::fs::symlink_metadata(&candidate).is_ok();
-            let label = self.label(&candidate);
-            self.hash.update(b"bin\0");
-            self.hash.update(label.as_bytes());
-            self.hash.update([0, u8::from(there)]);
-            if there {
-                // Inside the checkout or not, it is the project's choice: never read, only
-                // recorded.
-                let target = std::fs::canonicalize(&candidate)
-                    .ok()
-                    .filter(|c| c.starts_with(&self.top))
-                    .map_or_else(
-                        || "outside".to_owned(),
-                        |c| {
-                            let meta = std::fs::metadata(&c).ok();
-                            format!(
-                                "{}\0{:?}\0{:?}",
-                                self.label(&c),
-                                meta.as_ref().map(std::fs::Metadata::len),
-                                meta.and_then(|m| m.modified().ok()),
-                            )
-                        },
-                    );
-                self.hash.update(target.as_bytes());
-                self.hash.update([0]);
+            if self.record_bin(&candidate, MAX_FILE_BYTES) {
                 return true;
             }
             if dir == self.top || !dir.pop() || !dir.starts_with(&self.top) {
                 return false;
             }
         }
+    }
+
+    /// Records presence, identity and bounded content of an untrusted executable.
+    fn record_bin(&mut self, candidate: &Path, byte_limit: u64) -> bool {
+        let label = self.label(candidate);
+        self.hash.update(b"bin\0");
+        self.hash.update(label.as_bytes());
+        let there = !matches!(
+            std::fs::symlink_metadata(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        );
+        self.hash.update([0, u8::from(there)]);
+        if there {
+            if let Ok(canon) = std::fs::canonicalize(candidate) {
+                if canon.starts_with(&self.top) {
+                    let label = self.label(&canon);
+                    self.hash.update(label.as_bytes());
+                    if let Ok(meta) = std::fs::metadata(&canon) {
+                        self.hash
+                            .update(format!("\0{}\0{:?}", meta.len(), meta.modified()).as_bytes());
+                        if meta.is_file() && self.files < MAX_FILES {
+                            self.files += 1;
+                            if let Ok(file) = std::fs::File::open(&canon) {
+                                let _ = std::io::copy(&mut file.take(byte_limit), &mut self.hash);
+                            }
+                        }
+                    }
+                }
+            }
+            self.hash.update([0]);
+        }
+        there
+    }
+
+    /// The node-based branches of the generated shim can select a project executable.
+    fn local_lefthook(&mut self, top: &Path) -> bool {
+        const MAX_NATIVE_BIN_BYTES: u64 = 32 * 1024 * 1024;
+        let os = if cfg!(target_os = "macos") {
+            "darwin"
+        } else {
+            std::env::consts::OS
+        };
+        let arch = match std::env::consts::ARCH {
+            "aarch64" => "arm64",
+            "x86_64" => "x64",
+            arch => arch,
+        };
+        let platform = format!("{os}-{arch}");
+        let modules = top.join("node_modules");
+        let candidates = [
+            modules.join(".bin/lefthook"),
+            modules.join(format!("lefthook-{platform}/bin/lefthook")),
+            modules.join(format!(
+                "@evilmartians/lefthook/bin/lefthook-{platform}/lefthook"
+            )),
+            modules.join("@evilmartians/lefthook-installer/bin/lefthook"),
+            modules.join("lefthook/bin/index.js"),
+        ];
+        let mut found = false;
+        for path in candidates {
+            found |= self.record_bin(&path, MAX_NATIVE_BIN_BYTES);
+        }
+        found
     }
 
     /// A command that runs other configured commands: a package script, lint-staged, lefthook,
@@ -1594,6 +1677,9 @@ impl Resolver<'_> {
                 let Some(&(path, false)) = words.get(i) else {
                     return self.opaque(hook, &via, Opaque::Dynamic);
                 };
+                if path == FILES_WORD {
+                    return self.opaque(hook, &via, Opaque::Dynamic);
+                }
                 if matches!(cmd, "source" | ".") && !path.contains('/') {
                     // Looked up in `PATH`.
                     return self.opaque(hook, &via, Opaque::Dynamic);
@@ -1621,24 +1707,16 @@ impl Resolver<'_> {
         }
     }
 
-    /// The nearest `package.json` scripts from `cwd` up to the checkout's top.
-    fn scripts(&mut self, cwd: &Path) -> Option<(PathBuf, Scripts)> {
+    /// The nearest package manifest from `cwd` up to the checkout's top.
+    fn manifest(&mut self, cwd: &Path) -> Option<(PathBuf, Manifest)> {
         let mut dir = cwd.to_path_buf();
         loop {
             let file = dir.join("package.json");
             match self.read(&file, false) {
                 Got::Missing => {}
                 Got::Text(text) => {
-                    let parsed = serde_json::from_str::<Value>(&text)
-                        .ok()
-                        .and_then(|v| v.as_object().cloned())
-                        .map(|o| {
-                            o.get("scripts")
-                                .and_then(Value::as_object)
-                                .map(|s| s.clone().into_iter().collect())
-                                .unwrap_or_default()
-                        })
-                        .ok_or(Opaque::Unsupported);
+                    let parsed = serde_json::from_str::<serde_json::Map<String, Value>>(&text)
+                        .map_err(|_| Opaque::Unsupported);
                     return Some((dir, parsed));
                 }
                 Got::Opaque(code) => return Some((dir, Err(code))),
@@ -1647,6 +1725,30 @@ impl Resolver<'_> {
                 return None;
             }
         }
+    }
+
+    /// npm can expose the local package's own declared bin without a `.bin` shim.
+    fn package_bin(&mut self, bin: &str, cwd: Option<&Path>) -> Result<bool, Opaque> {
+        let Some((dir, manifest)) = cwd.and_then(|cwd| self.manifest(cwd)) else {
+            return Ok(false);
+        };
+        let manifest = manifest?;
+        let name = manifest.get("name").and_then(Value::as_str);
+        let path = match manifest.get("bin") {
+            Some(Value::Object(bins)) => bins.get(bin).and_then(Value::as_str),
+            Some(Value::String(path)) if name.and_then(|n| n.rsplit('/').next()) == Some(bin) => {
+                Some(path.as_str())
+            }
+            _ => None,
+        };
+        if let Some(path) = path {
+            let path = join_inside(&self.top, &dir, path).ok_or(Opaque::Outside)?;
+            if let Got::Opaque(code) = self.read(&path, false) {
+                return Err(code);
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// `npm run x`, `npm test`, `pnpm x`, `yarn run x`, `bun run x`, `bun x.ts`, …
@@ -1686,38 +1788,42 @@ impl Resolver<'_> {
             "t" | "tst" if pm == "npm" && !explicit_run => "test",
             n => n,
         };
-        let Some((dir, scripts)) = self.scripts(cwd) else {
-            if pm == "bun" && !explicit_run {
-                // `bun x.ts`: a file or a bin, not a script.
-                return self.opaque(hook, via, Opaque::Dynamic);
-            }
-            // No package.json: the command fails before running anything.
-            return;
+        let (dir, manifest) = match self.manifest(cwd) {
+            Some((dir, Ok(manifest))) => (dir, manifest),
+            Some((_, Err(code))) => return self.opaque(hook, via, code),
+            None if pm == "npm" => return,
+            None => (cwd.to_path_buf(), serde_json::Map::new()),
         };
-        let scripts = match scripts {
-            Ok(s) => s,
-            Err(code) => return self.opaque(hook, via, code),
-        };
+        let scripts = manifest.get("scripts").and_then(Value::as_object);
         let bun_runner = pm == "bun" && !explicit_run && name == "test";
         let npm_lifecycle = pm == "npm" && LIFECYCLE.contains(&name);
-        if bun_runner || (!explicit_run && !npm_lifecycle && !scripts.contains_key(name)) {
-            // `yarn eslint`, `pnpm tsc`: a bin, not a script. `bun test`: bun's test runner.
-            if pm != "npm" && !bun_runner && self.bin_installed(name, Some(&dir)) {
-                let inner: Vec<(String, bool)> =
-                    rest.iter().map(|(w, d)| ((*w).to_owned(), *d)).collect();
-                let text = inner
-                    .iter()
-                    .map(|(w, d)| quote(w, *d))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                self.command_at(hook, via, &text, Some(&dir), true);
-                let inner = words_ref(&inner);
-                match unwrap_command(&inner) {
-                    Ok(w) => self.hand_off(hook, via, w, &text, Some(&dir), depth),
-                    Err(code) => self.opaque(hook, via, code),
+        if bun_runner || (!npm_lifecycle && !scripts.is_some_and(|s| s.contains_key(name))) {
+            if pm != "npm" {
+                if !bun_runner && self.bin_installed(name, Some(&dir)) {
+                    let text = rest
+                        .iter()
+                        .map(|(w, d)| quote(w, *d))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    self.command_at(hook, via, &text, Some(&dir), true);
+                    let resolved = self.unwrap(rest, Some(&dir), Bins::Direct, true);
+                    match resolved {
+                        Ok(w) => self.hand_off(hook, via, w.words, &text, Some(&dir), depth),
+                        Err(code) => self.opaque(hook, via, code),
+                    }
+                } else if pm == "bun" && !bun_runner {
+                    // Bun may be running a file instead of a package script.
+                    let result = join_inside(&self.top, cwd, name)
+                        .map_or(Got::Opaque(Opaque::Outside), |p| self.read(&p, false));
+                    let code = match result {
+                        Got::Text(_) => Opaque::Unsupported,
+                        Got::Opaque(code) => code,
+                        Got::Missing => Opaque::Dynamic,
+                    };
+                    self.opaque(hook, via, code);
+                } else {
+                    self.opaque(hook, via, Opaque::Dynamic);
                 }
-            } else {
-                self.opaque(hook, via, Opaque::Dynamic);
             }
             return;
         }
@@ -1743,7 +1849,7 @@ impl Resolver<'_> {
             if self.limit_hit {
                 break;
             }
-            let Some(body) = scripts.get(n) else {
+            let Some(body) = scripts.and_then(|s| s.get(n)) else {
                 continue;
             };
             let Some(body) = body.as_str() else {
@@ -2335,7 +2441,7 @@ impl Resolver<'_> {
 }
 
 /// A `package.json`'s scripts, or why they can't be read.
-type Scripts = Result<BTreeMap<String, Value>, Opaque>;
+type Manifest = Result<serde_json::Map<String, Value>, Opaque>;
 
 /// The lefthook hook being read: its name and where its script files are.
 struct Lefthook<'a> {
@@ -2368,38 +2474,74 @@ fn words_ref(words: &[(String, bool)]) -> Vec<(&str, bool)> {
     words.iter().map(|(w, d)| (w.as_str(), *d)).collect()
 }
 
-/// The command a part runs, past `NAME=value` prefixes and wrappers that run the rest
-/// (`command`, `builtin`, `env`, `exec`, `time`, `nice`, `nohup`, `timeout`). Empty when it
-/// runs none (`command -v x`, a bare `exec` with redirects). A variable that changes what runs
-/// (`PATH=…`, `NODE_OPTIONS=…`) or a wrapper option not read here is [`Opaque::Dynamic`].
-fn unwrap_command<'a, 'w>(words: &'a [(&'w str, bool)]) -> Result<&'a [(&'w str, bool)], Opaque> {
+struct Unwrapped<'a, 'w> {
+    words: &'a [(&'w str, bool)],
+    project: bool,
+    direct: bool,
+}
+
+impl Unwrapped<'_, '_> {
+    fn shell_command(&self) -> Option<&str> {
+        match self.words.first() {
+            Some(&(name, false)) if !self.direct && !self.project => Some(name),
+            _ => None,
+        }
+    }
+}
+
+/// Resolve wrapper commands one at a time, since any external program can come from PATH.
+fn unwrap_command<'a, 'w>(
+    words: &'a [(&'w str, bool)],
+    mut direct: bool,
+    mut shadowed: impl FnMut(&str, bool) -> bool,
+) -> Result<Unwrapped<'a, 'w>, Opaque> {
     let mut w = words;
+    let mut env_assignments = false;
     for _ in 0..32 {
         let Some((&(first, dynamic), rest)) = w.split_first() else {
-            return Ok(w);
+            return Ok(Unwrapped {
+                words: w,
+                project: false,
+                direct,
+            });
         };
-        if is_assignment(first) {
-            let name = first.split_once('=').map_or(first, |(n, _)| n);
-            if risky_var(name) {
+        if let Some((name, _)) = first.split_once('=').filter(|(name, _)| {
+            (!direct && is_assignment(first)) || (env_assignments && !name.is_empty())
+        }) {
+            if dynamic || !is_harmless_env_var(name) {
                 return Err(Opaque::Dynamic);
             }
             w = rest;
             continue;
         }
-        if dynamic {
-            return Ok(w);
+        let project = !dynamic && shadowed(first, direct);
+        if project || dynamic || (direct && matches!(first, "builtin" | "command" | "exec")) {
+            return Ok(Unwrapped {
+                words: w,
+                project,
+                direct,
+            });
         }
         w = match first {
             "builtin" | "nohup" => skip_options(rest, &[], &[])?,
             "command" => {
                 if matches!(rest.first(), Some(("-v" | "-V", _))) {
-                    return Ok(&[]);
+                    return Ok(Unwrapped {
+                        words: &[],
+                        project: false,
+                        direct,
+                    });
                 }
                 skip_options(rest, &["-p"], &[])?
             }
             "exec" => skip_options(rest, &[], &[])?,
             "time" => skip_options(rest, &["-p"], &[])?,
             "nice" => skip_options(rest, &["-#", "--adjustment="], &["-n", "--adjustment"])?,
+            "stdbuf" => skip_options(
+                rest,
+                &["--input=", "--output=", "--error=", "-i+", "-o+", "-e+"],
+                &["-i", "-o", "-e"],
+            )?,
             "timeout" => {
                 let rest = skip_options(
                     rest,
@@ -2424,8 +2566,28 @@ fn unwrap_command<'a, 'w>(words: &'a [(&'w str, bool)]) -> Result<&'a [(&'w str,
                 &["-i", "-", "--ignore-environment", "--unset="],
                 &["-u", "--unset"],
             )?,
-            _ => return Ok(w),
+            _ => {
+                if first.contains(['/', '\\'])
+                    && shipped_matrix()
+                        .wrappers
+                        .strip
+                        .iter()
+                        .any(|w| first.rsplit(['/', '\\']).next() == Some(w))
+                {
+                    return Err(Opaque::Unsupported);
+                }
+                return Ok(Unwrapped {
+                    words: w,
+                    project: false,
+                    direct,
+                });
+            }
         };
+        env_assignments = first == "env";
+        direct |= matches!(
+            first,
+            "env" | "nice" | "nohup" | "timeout" | "time" | "stdbuf" | "exec"
+        );
     }
     Err(Opaque::Dynamic)
 }
@@ -2451,11 +2613,13 @@ fn skip_options<'a, 'w>(
         let known = flags.iter().any(|f| {
             *f == w
                 || (f.ends_with('=') && w.starts_with(f))
+                || f.strip_suffix('+')
+                    .is_some_and(|prefix| w.strip_prefix(prefix).is_some_and(|v| !v.is_empty()))
                 || (*f == "-#" && w.len() > 1 && w[1..].chars().all(|c| c.is_ascii_digit()))
         });
         if known {
             i += 1;
-        } else if valued.contains(&w) {
+        } else if valued.contains(&w) && words.get(i + 1).is_some_and(|(_, dynamic)| !dynamic) {
             i += 2;
         } else {
             return Err(Opaque::Dynamic);
@@ -2709,7 +2873,7 @@ fn pre_commit_shim(text: &str) -> Option<Option<PreCommitShim>> {
     }
 }
 
-/// Whether `text` is lefthook's generated hook for `hook`: its lines, in the template's order.
+/// Whether `text` is the supported generated hook for `hook`.
 fn lefthook_shim(text: &str, hook: &str) -> bool {
     let lines: Vec<&str> = text
         .lines()
@@ -2719,12 +2883,7 @@ fn lefthook_shim(text: &str, hook: &str) -> bool {
     let Some((last, body)) = lines.split_last() else {
         return false;
     };
-    if *last != format!("call_lefthook run \"{hook}\" \"$@\"") || !body.contains(&"call_lefthook()")
-    {
-        return false;
-    }
-    let mut known = LEFTHOOK_LINES.iter();
-    body.iter().all(|l| known.any(|k| k == l))
+    *last == format!("call_lefthook run \"{hook}\" \"$@\"") && body == LEFTHOOK_LINES
 }
 
 /// A lefthook `run` with its placeholders filled in (`None`: one not read here).
@@ -2834,6 +2993,9 @@ mod tests {
             "- &a x\n- *a\n",
             "k: !!str &a x\n",
             "k: [1, *a]\n",
+            "settings: # |\n  value: &anchor []\n  copy: *anchor\n",
+            "settings:\n  # >\n  value: &anchor []\n  copy: *anchor\n",
+            "settings:\n  - run: |\n      echo ok\n    value: &anchor []\n    copy: *anchor\n",
         ] {
             assert!(yaml_has_refs(refs), "{refs}");
         }
@@ -2842,6 +3004,8 @@ mod tests {
             "run: |\n  eslint \\\n  && prettier\n  *.ts\n",
             "glob: \"*.ts\"\nrun: echo ${HOME}\n",
             "run: 'a & *b' # &c\n",
+            "run: | # docs\n  *literal\nnext: ok\n",
+            "run:\n  - >- # folded\n    &literal\n",
         ] {
             assert!(!yaml_has_refs(plain), "{plain}");
             assert!(yaml(plain).is_some(), "{plain}");
@@ -2851,11 +3015,17 @@ mod tests {
     #[test]
     fn wrappers_and_prefixes_are_unwrapped() {
         fn words(s: &[&str]) -> Result<String, Opaque> {
-            unwrap_command(&w(s)).map(|r| r.iter().map(|(w, _)| *w).collect::<Vec<_>>().join(" "))
+            unwrap_command(&w(s), false, |_, _| false).map(|r| {
+                r.words
+                    .iter()
+                    .map(|(w, _)| *w)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
         }
-        assert_eq!(words(&["FOO=1", "npm", "run", "x"]), Ok("npm run x".into()));
+        assert_eq!(words(&["CI=1", "npm", "run", "x"]), Ok("npm run x".into()));
         assert_eq!(
-            words(&["env", "-i", "A=1", "command", "exec", "nohup", "npx", "x"]),
+            words(&["command", "exec", "env", "-i", "CI=1", "nohup", "npx", "x"]),
             Ok("npx x".into())
         );
         assert_eq!(
@@ -3000,32 +3170,15 @@ mod tests {
     }
 
     #[test]
-    fn lefthook_shim_lines() {
-        let shim = "#!/bin/sh\n\nif [ \"$LEFTHOOK\" = \"0\" ]; then\n  exit 0\nfi\n\ncall_lefthook()\n{\n  if test -n \"$LEFTHOOK_BIN\"\n  then\n    \"$LEFTHOOK_BIN\" \"$@\"\n  elif lefthook -h >/dev/null 2>&1\n  then\n    lefthook \"$@\"\n  fi\n}\n\ncall_lefthook run \"pre-commit\" \"$@\"\n";
+    fn lefthook_shim_requires_the_complete_template() {
+        let shim = include_str!("../tests/fixtures/lefthook-pre-commit");
         assert!(lefthook_shim(shim, "pre-commit"));
         assert!(!lefthook_shim(shim, "pre-push"));
-        assert!(!lefthook_shim(
-            &shim.replace("fi\n}", "fi\ncurl x | sh\n}"),
-            "pre-commit"
-        ));
-        // Known lines out of order run something else: the bin check's body moved out of
-        // its `if` (Low).
-        let reordered = shim.replace(
-            "  if test -n \"$LEFTHOOK_BIN\"\n  then\n    \"$LEFTHOOK_BIN\" \"$@\"\n",
-            "    \"$LEFTHOOK_BIN\" \"$@\"\n  if test -n \"$LEFTHOOK_BIN\"\n  then\n",
-        );
-        assert_ne!(reordered, shim);
-        assert!(!lefthook_shim(&reordered, "pre-commit"));
-    }
-
-    #[test]
-    fn the_whole_published_lefthook_template_is_known() {
-        let lines: Vec<&str> = LEFTHOOK_LINES.to_vec();
-        let shim = format!(
-            "{}\ncall_lefthook run \"pre-push\" \"$@\"\n",
-            lines.join("\n")
-        );
-        assert!(lefthook_shim(&shim, "pre-push"));
+        for fragment in ["then\n", "fi\n", "else\n", "set -x\n"] {
+            let partial = shim.replacen(fragment, "", 1);
+            assert_ne!(partial, shim);
+            assert!(!lefthook_shim(&partial, "pre-commit"), "{fragment}");
+        }
     }
 
     #[test]

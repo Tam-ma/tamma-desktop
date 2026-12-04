@@ -613,7 +613,7 @@ export interface LawhDecision {
   hookFiles?: string[];
   /** What the hooks would run, command by command, with each one's level: read from the task inbox only. */
   hookCommands?: HookCommand[];
-  /** How many parts of the hook setup Tamma couldn't read (each asks at 85). */
+  /** How many parts of the hook setup Tamma couldn't resolve. */
   hookOpaque?: number;
   /** The level the hooks question asks at: the highest of the commands. */
   hookLevel?: number;

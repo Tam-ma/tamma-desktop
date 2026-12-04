@@ -3081,7 +3081,7 @@ app      = "git"
 verb     = ["execute"]
 where    = ["in"]
 aliases  = ["effect:repo.commit.hooks_changed"]
-note     = "85 is the fallback. The workflow reads the hooks into the commands they run, classifies each through the command map, and asks at the highest level (85 for anything it can't read). A no still commits (or pushes), with no hook run; the staged-secret check runs either way."
+note     = "The workflow classifies the commands the hooks run and asks at the highest level. Uninspectable files, unsupported runners or configs, and inspection limits always require approval. A no still commits (or pushes), with no hook run; the staged-secret check runs either way."
 
 [[action]]
 id       = "deploy.staging"

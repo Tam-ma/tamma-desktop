@@ -2687,7 +2687,7 @@ fn is_safe_read_ifs_prefix(
 
 /// Short allowlist of display/locale/logging environment variables that cannot redirect execution,
 /// config loading, or target paths. Any env prefix NOT on this allowlist floors at >= 85.
-fn is_harmless_env_var(name: &str) -> bool {
+pub fn is_harmless_env_var(name: &str) -> bool {
     name.starts_with("LC_")
         || matches!(
             name,

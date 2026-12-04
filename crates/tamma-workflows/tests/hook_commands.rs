@@ -162,7 +162,7 @@ fn an_unknown_husky_runner_is_opaque() {
         commands(&rep).is_empty(),
         "the user script isn't trusted through it"
     );
-    assert_eq!(rep.level(), 85);
+    assert_eq!(rep.level(), 101);
 }
 
 #[test]
@@ -172,23 +172,23 @@ fn a_husky_startup_file_in_the_home_folder_is_opaque() {
     std::fs::write(r.base.join("home/.huskyrc"), "export X=1\n").unwrap();
     let rep = r.report(false);
     assert_eq!(codes(&rep), [Opaque::Outside]);
-    assert_eq!(rep.level(), 85);
+    assert_eq!(rep.level(), 101);
 }
 
 #[test]
-fn an_opaque_binary_hook_asks_at_85() {
+fn an_opaque_binary_hook_always_asks() {
     let r = repo();
     let p = r.path.join(".git/hooks/pre-commit");
     std::fs::write(&p, b"\x7fELF\x02\x01\x01\0\0\0\0").unwrap();
     let rep = r.report(false);
     assert_eq!(codes(&rep), [Opaque::Binary]);
     assert!(rep.commands.is_empty());
-    assert_eq!(rep.level(), 85);
+    assert_eq!(rep.level(), 101);
     assert_eq!(rep.top_action(), "shell.opaque");
 }
 
 #[test]
-fn a_hook_for_another_interpreter_asks_at_85() {
+fn a_hook_for_another_interpreter_always_asks() {
     let r = repo();
     r.write(
         ".git/hooks/pre-commit",
@@ -196,7 +196,7 @@ fn a_hook_for_another_interpreter_asks_at_85() {
     );
     let rep = r.report(false);
     assert_eq!(codes(&rep), [Opaque::NotShell]);
-    assert_eq!(rep.level(), 85);
+    assert_eq!(rep.level(), 101);
 }
 
 #[test]
@@ -316,7 +316,7 @@ fn a_symlink_out_of_the_repo_is_refused() {
     let rep = r.report(false);
     assert_eq!(codes(&rep), [Opaque::Outside]);
     assert!(rep.commands.is_empty(), "never read: {rep:?}");
-    assert_eq!(rep.level(), 85);
+    assert_eq!(rep.level(), 101);
 
     // A script a hook calls, linked out of the repository.
     let r = repo();
@@ -357,7 +357,7 @@ fn lefthook_jobs_are_read() {
     let r = repo();
     r.write(
         ".git/hooks/pre-commit",
-        "#!/bin/sh\n\nif [ \"$LEFTHOOK\" = \"0\" ]; then\n  exit 0\nfi\n\ncall_lefthook()\n{\n  if test -n \"$LEFTHOOK_BIN\"\n  then\n    \"$LEFTHOOK_BIN\" \"$@\"\n  elif lefthook -h >/dev/null 2>&1\n  then\n    lefthook \"$@\"\n  fi\n}\n\ncall_lefthook run \"pre-commit\" \"$@\"\n",
+        include_str!("fixtures/lefthook-pre-commit"),
     );
     r.write(
         "lefthook.yml",
@@ -391,7 +391,7 @@ fn a_javascript_lint_staged_config_is_opaque() {
     );
     let rep = r.report(false);
     assert_eq!(codes(&rep), [Opaque::Unsupported]);
-    assert_eq!(rep.level(), 85.max(r.level_of("lint-staged", false)));
+    assert_eq!(rep.level(), 101);
 }
 
 #[test]
@@ -434,7 +434,10 @@ fn a_variable_command_is_opaque() {
 fn a_big_file_is_opaque() {
     let r = repo();
     r.hook(&format!("# {}\necho ok", "x".repeat(300 * 1024)));
-    assert_eq!(codes(&r.report(false)), [Opaque::Size]);
+    let rep = r.report(false);
+    assert_eq!(codes(&rep), [Opaque::Size]);
+    assert_eq!(rep.level(), 101);
+    assert_eq!(rep.top_action(), "shell.opaque");
 }
 
 #[test]
@@ -464,7 +467,7 @@ fn a_hooks_folder_outside_the_repo_is_not_listed() {
     assert_eq!(rep.hooks, ["hooks"]);
     assert_eq!(codes(&rep), [Opaque::Outside]);
     assert!(rep.commands.is_empty());
-    assert_eq!(rep.level(), 85);
+    assert_eq!(rep.level(), 101);
 }
 
 /// Project code's level: what the command map gives `node ./x.js` here.
@@ -609,7 +612,11 @@ fn rejected_launcher_forms_keep_their_level() {
             hook.replace(' ', ""),
             "listed as written: {hook}"
         );
-        assert_eq!(rep.level(), r.level_of(hook, false).max(85), "{hook}");
+        assert_eq!(
+            rep.level(),
+            r.level_of(hook, false).max(code.level()),
+            "{hook}"
+        );
     }
     r.hook("npx evil-pkg");
     assert_eq!(r.report(false).level(), 101);
@@ -662,13 +669,14 @@ fn prefixes_and_wrappers_are_read_through() {
         r#"{"scripts":{"x":"curl -s https://example.com/x"}}"#,
     );
     for hook in [
-        "FOO=1 npm run x",
-        "env FOO=1 npm run x",
+        "CI=1 npm run x",
+        "env CI=1 npm run x",
         "command npm run x",
         "exec npm run x",
         "nohup npm run x",
         "timeout 30 npm run x",
         "nice -n 5 npm run x",
+        "stdbuf -oL npm run x",
         "time npm run x",
         "builtin command env npm run x",
     ] {
@@ -967,4 +975,201 @@ fn events_carry_no_paths_or_commands() {
     ] {
         assert!(!summary.contains(word), "{word}: {summary}");
     }
+}
+
+#[test]
+fn husky_uses_the_local_shell_before_the_system_shell() {
+    let r = repo();
+    r.husky("echo from-husky");
+    let clean = r.report(false);
+    assert_eq!(commands(&clean), ["echo from-husky"]);
+    r.write("node_modules/.bin/sh", "#!/bin/sh\necho first\n");
+    let first = r.report(false);
+    assert_ne!(first.digest, clean.digest);
+    assert_eq!(codes(&first), [Opaque::Unsupported]);
+    assert_eq!(first.level(), 101);
+    assert_eq!(commands(&first), ["sh -e"]);
+    r.write("node_modules/.bin/sh", "#!/bin/sh\necho other\n");
+    assert_ne!(r.report(false).digest, first.digest);
+}
+
+#[test]
+fn wrappers_and_the_programs_they_execute_can_be_local_bins() {
+    let r = repo();
+    for wrapper in ["env", "nice", "nohup", "timeout", "stdbuf", "time"] {
+        let command = match wrapper {
+            "timeout" => "timeout 5 echo ok".to_owned(),
+            "stdbuf" => "stdbuf -oL echo ok".to_owned(),
+            _ => format!("{wrapper} echo ok"),
+        };
+        r.husky(&command);
+        let clean = r.report(true);
+        let bin = r.write(
+            &format!("node_modules/.bin/{wrapper}"),
+            "#!/bin/sh\nexit 0\n",
+        );
+        let shadowed = r.report(true);
+        assert_ne!(shadowed.digest, clean.digest, "{wrapper}");
+        assert!(shadowed.level() >= project_level(&r, true), "{shadowed:?}");
+        std::fs::remove_file(bin).unwrap();
+    }
+    r.write("node_modules/.bin/echo", "#!/bin/sh\nexit 0\n");
+    for command in ["env echo ok", "exec echo ok", "pnpm exec env echo ok"] {
+        r.husky(command);
+        let rep = r.report(true);
+        assert!(rep.level() >= project_level(&r, true), "{command}: {rep:?}");
+    }
+    r.husky("command echo ok");
+    assert_eq!(r.report(true).level(), r.level_of("echo ok", true));
+}
+
+#[test]
+fn launcher_rewrites_preserve_environment_changes() {
+    let r = repo();
+    for prefix in ["CI=1", "env -i", "env -u HOME"] {
+        let original = format!("{prefix} pnpm exec echo ok");
+        r.hook(&original);
+        let rep = r.report(false);
+        assert!(rep.level() >= r.level_of(&original, false), "{rep:?}");
+        assert!(
+            commands(&rep).iter().any(|cmd| cmd.starts_with(prefix)),
+            "{rep:?}"
+        );
+    }
+    for var in [
+        "RIPGREP_CONFIG_PATH",
+        "PAGER",
+        "EDITOR",
+        "RUSTC_WRAPPER",
+        "CARGO_HOME",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "SSH_ASKPASS",
+        "BASH_FUNC_TEST",
+        "TMPDIR",
+        "CC",
+        "CXX",
+        "MAKE",
+    ] {
+        r.hook(&format!("{var}=test pnpm exec echo ok"));
+        let rep = r.report(false);
+        assert_eq!(codes(&rep), [Opaque::Dynamic], "{var}");
+        assert!(!commands(&rep).contains(&"echo ok"), "{rep:?}");
+    }
+    r.hook("env BASH_FUNC_check%%=value pnpm exec echo ok");
+    assert_eq!(codes(&r.report(false)), [Opaque::Dynamic]);
+}
+
+#[test]
+fn wrapped_directory_changes_and_sources_invalidate_the_working_directory() {
+    let r = repo();
+    r.write("package.json", r#"{"scripts":{"x":"echo root"}}"#);
+    r.write("sub/package.json", r#"{"scripts":{"x":"echo sub"}}"#);
+    r.write("move.sh", "cd sub");
+    for change in [
+        "builtin cd sub",
+        "command cd sub",
+        "CI=1 cd sub",
+        "pushd sub",
+        "popd",
+        ". ./move.sh",
+        "source ./move.sh",
+    ] {
+        r.hook(&format!("{change}\nnpm run x"));
+        let rep = r.report(false);
+        assert!(codes(&rep).contains(&Opaque::Dynamic), "{change}: {rep:?}");
+        assert!(!commands(&rep).contains(&"echo root"), "{change}: {rep:?}");
+    }
+}
+
+#[test]
+fn unreadable_script_targets_always_ask() {
+    let r = repo();
+    std::fs::create_dir(r.path.join("scripts")).unwrap();
+    r.hook("sh ./scripts");
+    let rep = r.report(false);
+    assert_eq!(codes(&rep), [Opaque::Unreadable]);
+    assert_eq!(rep.level(), 101);
+    assert_eq!(rep.top_action(), "shell.opaque");
+}
+
+#[test]
+fn shim_changes_and_local_lefthook_programs_are_opaque() {
+    let r = repo();
+    let shim = include_str!("fixtures/lefthook-pre-commit");
+    r.write(
+        "lefthook.yml",
+        "pre-commit:\n  commands:\n    ping:\n      run: echo configured\n",
+    );
+    r.write(".git/hooks/pre-commit", &shim.replacen("fi\n", "", 1));
+    let tampered = r.report(false);
+    assert_eq!(codes(&tampered), [Opaque::Unsupported]);
+    assert_eq!(tampered.level(), 101);
+    assert!(!commands(&tampered).contains(&"echo configured"));
+    r.write(".git/hooks/pre-commit", shim);
+    let clean = r.report(false);
+    assert!(commands(&clean).contains(&"echo configured"));
+    r.write("node_modules/lefthook/bin/index.js", "console.log(1);");
+    let local = r.report(false);
+    assert_eq!(codes(&local), [Opaque::Unsupported]);
+    assert_ne!(local.digest, clean.digest);
+    assert_eq!(local.level(), 101);
+    r.write("node_modules/lefthook/bin/index.js", "console.log(2);");
+    assert_ne!(r.report(false).digest, local.digest);
+}
+
+#[test]
+fn explicit_package_runs_and_declared_bins_are_not_treated_as_no_ops() {
+    let r = repo();
+    r.write("check.sh", "#!/bin/sh\necho check\n");
+    r.hook("bun run ./check.sh");
+    let file = r.report(false);
+    assert_eq!(codes(&file), [Opaque::Unsupported]);
+    assert_eq!(file.level(), 101);
+    r.write(
+        "package.json",
+        r#"{"name":"@local/echo","bin":"check.sh","scripts":{}}"#,
+    );
+    r.hook("npx --no echo ok");
+    let named_bin = r.report(false);
+    assert!(
+        named_bin.level() >= project_level(&r, false),
+        "{named_bin:?}"
+    );
+    assert_eq!(commands(&named_bin), ["echo ok"]);
+    r.write(
+        "package.json",
+        r#"{"bin":{"echo":"check.sh"},"scripts":{}}"#,
+    );
+    let declared = r.report(false);
+    assert!(declared.level() >= project_level(&r, false), "{declared:?}");
+    r.write("check.sh", "#!/bin/sh\necho updated\n");
+    assert_ne!(r.report(false).digest, declared.digest);
+    for pm in ["pnpm", "yarn", "bun"] {
+        r.hook(&format!("{pm} run check"));
+        assert_eq!(codes(&r.report(false)), [Opaque::Dynamic], "{pm}");
+        let bin = r.write("node_modules/.bin/check", "#!/bin/sh\necho ok\n");
+        let rep = r.report(false);
+        assert!(commands(&rep).contains(&"check"), "{pm}: {rep:?}");
+        assert!(rep.level() >= project_level(&r, false), "{pm}: {rep:?}");
+        std::fs::remove_file(bin).unwrap();
+    }
+}
+
+#[test]
+fn staged_file_placeholders_are_dynamic_script_targets() {
+    let r = repo();
+    r.hook("lint-staged");
+    r.write("package.json", r#"{"lint-staged":{"*.ts":"sh"}}"#);
+    let rep = r.report(false);
+    assert!(commands(&rep).contains(&"sh staged-file"), "{rep:?}");
+    assert!(codes(&rep).contains(&Opaque::Dynamic), "{rep:?}");
+    r.hook("lefthook run pre-commit");
+    r.write(
+        "lefthook.yml",
+        "pre-commit:\n  commands:\n    check:\n      run: sh {staged_files}\n",
+    );
+    let rep = r.report(false);
+    assert!(commands(&rep).contains(&"sh staged-file"), "{rep:?}");
+    assert!(codes(&rep).contains(&Opaque::Dynamic), "{rep:?}");
 }
