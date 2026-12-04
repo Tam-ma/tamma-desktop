@@ -1810,6 +1810,115 @@ fn source_install_verification_catches_missing_or_mismatched_npm_and_pnpm_packag
         ),
         MatchEvaluation::Matched(_)
     ));
+
+    // Nested `<pkg>/node_modules/extra` inside a pnpm package MUST be rejected!
+    let nested_evil = store_pkg.join("node_modules/nested-evil");
+    std::fs::create_dir_all(&nested_evil).unwrap();
+    std::fs::write(
+        nested_evil.join("package.json"),
+        r#"{"name":"nested-evil","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &pnpm_repo,
+            &pnpm_wt.worktree_path,
+            Some(&pnpm_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
+    std::fs::remove_dir_all(store_pkg.join("node_modules")).unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &pnpm_repo,
+            &pnpm_wt.worktree_path,
+            Some(&pnpm_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::Matched(_)
+    ));
+
+    // Workspace/local pnpm dep: a rogue package/symlink with the declared local name that does NOT
+    // resolve to the declared target directory MUST be rejected (never skipped by name alone)!
+    let pnpm_ws_repo = base.join("pnpm-local-validation");
+    init_repo(&pnpm_ws_repo);
+    std::fs::write(pnpm_ws_repo.join(".gitignore"), "node_modules/\n").unwrap();
+    std::fs::create_dir_all(pnpm_ws_repo.join("packages/my-lib")).unwrap();
+    std::fs::write(
+        pnpm_ws_repo.join("packages/my-lib/package.json"),
+        r#"{"name":"my-lib","version":"0.0.1"}"#,
+    )
+    .unwrap();
+    std::fs::write(pnpm_ws_repo.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    std::fs::write(
+        pnpm_ws_repo.join("pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\nimporters:\n  '.':\n    dependencies:\n      my-lib:\n        specifier: workspace:*\n        version: link:packages/my-lib\n      bare-ws:\n        specifier: workspace:*\n        version: workspace:*\n",
+    )
+    .unwrap();
+    commit_all(&pnpm_ws_repo, "init");
+
+    let pnpm_ws_wt = ws
+        .create(&CreateRequest {
+            repo_path: pnpm_ws_repo.clone(),
+            workflow_id: "wf-pnpm-local".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    std::fs::create_dir_all(pnpm_ws_repo.join("node_modules")).unwrap();
+    std::fs::write(
+        pnpm_ws_repo.join("node_modules/.modules.yaml"),
+        "layoutVersion: 5\nstoreDir: /store\npendingBuilds: []\n",
+    )
+    .unwrap();
+    // Spoofed `node_modules/my-lib` directory (NOT pointing to `packages/my-lib`) -> rejected!
+    std::fs::create_dir_all(pnpm_ws_repo.join("node_modules/my-lib")).unwrap();
+    std::fs::write(
+        pnpm_ws_repo.join("node_modules/my-lib/package.json"),
+        r#"{"name":"my-lib","version":"9.9.9"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &pnpm_ws_repo,
+            &pnpm_ws_wt.worktree_path,
+            Some(&pnpm_ws_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
+    std::fs::remove_dir_all(pnpm_ws_repo.join("node_modules/my-lib")).unwrap();
+    // Spoofed `node_modules/bare-ws` for unresolvable `workspace:*` -> rejected!
+    std::fs::create_dir_all(pnpm_ws_repo.join("node_modules/bare-ws")).unwrap();
+    std::fs::write(
+        pnpm_ws_repo.join("node_modules/bare-ws/package.json"),
+        r#"{"name":"bare-ws","version":"9.9.9"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &pnpm_ws_repo,
+            &pnpm_ws_wt.worktree_path,
+            Some(&pnpm_ws_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
 }
 
 #[cfg(unix)]
@@ -1944,6 +2053,33 @@ fn private_copy_post_check_and_venv_python_symlink_hardening() {
     let copy_dst2 = base.join("isolated-venv-copy-sh");
     let copy_err2 = copy_tree_isolated(&py_repo.join(".venv"), &copy_dst2).unwrap_err();
     assert_eq!(copy_err2.kind(), std::io::ErrorKind::PermissionDenied);
+
+    // 4. Unix literal backslash filename `.venv/bin\python3` MUST NOT spoof `.venv/bin/python3`!
+    std::fs::remove_file(&venv_py).unwrap();
+    let outside_dir = base.join("trusted-py-bin");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    std::fs::set_permissions(&outside_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let outside_py = outside_dir.join("python3");
+    std::fs::write(&outside_py, "#!/bin/sh\necho py\n").unwrap();
+    std::fs::set_permissions(&outside_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let spoofed_backslash = py_repo.join(".venv").join(r"bin\python3");
+    std::os::unix::fs::symlink(&outside_py, &spoofed_backslash).unwrap();
+    let copy_dst3 = base.join("isolated-venv-copy-backslash");
+    let copy_err3 = copy_tree_isolated(&py_repo.join(".venv"), &copy_dst3).unwrap_err();
+    assert_eq!(copy_err3.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &py_repo,
+            &py_wt.worktree_path,
+            Some(&py_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
 }
 
 #[cfg(unix)]

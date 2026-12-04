@@ -5308,15 +5308,19 @@ mod review_pr320_round4 {
                             ..Default::default()
                         };
                         let facts = policy.environment_facts(Some(&repo.root));
-                        assert_eq!(facts.confirmed_checks, confirmed_checks);
+                        // #382: `ProjectChecks::live` carries no `base_oid`, so read-only turns
+                        // (`!worktree_edits`) intentionally withhold declared checks until pinned
+                        // to a clean Git commit.
+                        let expected_confirmed = confirmed_checks && worktree_edits;
+                        assert_eq!(facts.confirmed_checks, expected_confirmed);
                         assert!(facts.has_checkout);
-                        if !confirmed_checks {
+                        if !expected_confirmed {
                             assert!(facts.entry("test.run").is_none());
                         }
                         for (action_id, sample) in samples {
                             let Some(entry) = facts.entry(action_id) else {
                                 assert_eq!(*action_id, "test.run");
-                                assert!(!confirmed_checks);
+                                assert!(!expected_confirmed);
                                 continue;
                             };
                             let (decision, _) =

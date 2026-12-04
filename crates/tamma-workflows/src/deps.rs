@@ -515,6 +515,7 @@ impl Workflows {
                             ),
                         )
                         .with_data(json!({
+                            "code": "IMPLEMENT.DEPS.PENDING",
                             "reason": "IMPLEMENT.DEPS.PENDING",
                             "worktree_id": worktree_id,
                             "ecosystem": deps.ecosystem,

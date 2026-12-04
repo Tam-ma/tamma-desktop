@@ -385,35 +385,15 @@ impl Workspace {
         };
         match self.spawn_deps_install(rec, project_root, plan) {
             Ok(child) => {
-                let gen_id = self.next_deps_install_gen();
-                if let Some((_, mut prev_child)) = self
-                    .running_deps_installs()
-                    .insert(rec.worktree_id.clone(), (gen_id, child))
-                {
-                    kill_tree(&mut prev_child);
-                }
-                record.pending_reason = Some("installing".into());
-                record.install_gen = Some(gen_id);
-                // Persist `install_gen` BEFORE spawning the watcher so a fast completion can never
-                // race ahead of `set_deps_record`, and a trailing write can never clobber `Ready`.
-                if let Err(err) = self.set_deps_record(&rec.worktree_id, record.clone()) {
-                    let removed = {
-                        let mut running = self.running_deps_installs();
-                        if running
-                            .get(&rec.worktree_id)
-                            .is_some_and(|(g, _)| *g == gen_id)
-                        {
-                            running.remove(&rec.worktree_id).map(|(_, c)| c)
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(mut child) = removed {
-                        kill_tree(&mut child);
-                    }
-                    self.notify_deps_done();
-                    return Err(err);
-                }
+                // Serialize `gen_id` allocation, manifest `install_gen` persistence, and
+                // `running_deps_installs` registration under the `running_deps_installs` lock
+                // (lock order: `running_deps_installs` -> `manifest`), so a slower older
+                // registration can NEVER overwrite a newer `install_gen` and strand `"installing"`.
+                let Some(gen_id) =
+                    self.register_deps_install(&rec.worktree_id, child, &mut record)?
+                else {
+                    return Ok(record);
+                };
                 let ws = hooks.ws.clone();
                 let id = rec.worktree_id.clone();
                 let expected_digest = plan.plan_digest.clone();
@@ -430,7 +410,21 @@ impl Workspace {
                             .get(&rec.worktree_id)
                             .is_some_and(|(g, _)| *g == gen_id)
                         {
-                            running.remove(&rec.worktree_id).map(|(_, c)| c)
+                            let child = running.remove(&rec.worktree_id).map(|(_, c)| c);
+                            record.outcome = DepsOutcome::Failed;
+                            record.pending_reason = None;
+                            record.install_gen = None;
+                            let _ = self.mutate(|m| {
+                                if let Some(wt) = m.worktree_mut(&rec.worktree_id) {
+                                    if wt.deps.as_ref().and_then(|d| d.install_gen) == Some(gen_id)
+                                    {
+                                        wt.deps = Some(record.clone());
+                                        wt.updated_at = tamma_core::now_rfc3339();
+                                    }
+                                }
+                                Ok(())
+                            });
+                            child
                         } else {
                             None
                         }
@@ -439,10 +433,6 @@ impl Workspace {
                         kill_tree(&mut child);
                     }
                     self.notify_deps_done();
-                    record.outcome = DepsOutcome::Failed;
-                    record.pending_reason = None;
-                    record.install_gen = None;
-                    self.set_deps_record(&rec.worktree_id, record.clone())?;
                 }
             }
             Err(_) => {
@@ -458,6 +448,44 @@ impl Workspace {
             }
         }
         Ok(record)
+    }
+
+    /// Atomically allocates the next monotonic `install_gen`, persists `record` to the manifest
+    /// (refusing to overwrite a newer `install_gen`), and inserts `(gen_id, child)` into
+    /// `running_deps_installs` while holding `running_deps_installs`. Kills any superseded child
+    /// after releasing the lock.
+    fn register_deps_install(
+        &self,
+        worktree_id: &str,
+        mut child: Child,
+        record: &mut DepsRecord,
+    ) -> Result<Option<u64>> {
+        let mut running = self.running_deps_installs();
+        let gen_id = self.next_deps_install_gen();
+        record.pending_reason = Some("installing".into());
+        record.install_gen = Some(gen_id);
+        match persist_deps_install_gen(self, worktree_id, gen_id, record.clone()) {
+            Ok(true) => {
+                let prev = running.insert(worktree_id.to_owned(), (gen_id, child));
+                drop(running);
+                if let Some((_, mut prev_child)) = prev {
+                    kill_tree(&mut prev_child);
+                }
+                Ok(Some(gen_id))
+            }
+            Ok(false) => {
+                drop(running);
+                kill_tree(&mut child);
+                self.notify_deps_done();
+                Ok(None)
+            }
+            Err(err) => {
+                drop(running);
+                kill_tree(&mut child);
+                self.notify_deps_done();
+                Err(err)
+            }
+        }
     }
 
     /// Re-checks the worktree's lockfile, manifest, and ecosystem config/hook hashes at the start
@@ -1072,6 +1100,36 @@ fn watch_deps_install(
     ws.notify_deps_done();
 }
 
+/// Atomically persists a pending `"installing"` `DepsRecord` with `install_gen = Some(gen_id)`
+/// ONLY if the manifest does not already hold a strictly newer `install_gen`. Prevents an older
+/// registration from overwriting a newer install and stranding the record in `"installing"`.
+fn persist_deps_install_gen(
+    ws: &Workspace,
+    worktree_id: &str,
+    gen_id: u64,
+    record: DepsRecord,
+) -> Result<bool> {
+    let mut persisted = false;
+    ws.mutate(|m| {
+        let Some(rec) = m.worktree_mut(worktree_id) else {
+            return Ok(());
+        };
+        if rec
+            .deps
+            .as_ref()
+            .and_then(|d| d.install_gen)
+            .is_some_and(|existing| existing > gen_id)
+        {
+            return Ok(());
+        }
+        rec.deps = Some(record);
+        rec.updated_at = tamma_core::now_rfc3339();
+        persisted = true;
+        Ok(())
+    })?;
+    Ok(persisted)
+}
+
 /// Atomically transitions a worktree's `DepsRecord` out of `"installing"` ONLY if it still
 /// matches the exact `(gen_id, expected_plan_digest, "installing")` tuple that this watcher
 /// started for. Prevents a stale watcher from marking a newer install of the same plan as `Ready`.
@@ -1305,5 +1363,53 @@ mod tests {
         assert_eq!(after_current.mode, DepsMode::Installed);
         assert_eq!(after_current.pending_reason, None);
         assert_eq!(after_current.install_gen, None);
+
+        // Monotonic registration guard: an older gen_id (4) can NEVER overwrite a newer gen_id (5).
+        let gen5 = DepsRecord {
+            mode: DepsMode::None,
+            ecosystem: Ecosystem::Npm,
+            outcome: DepsOutcome::Pending,
+            pending_reason: Some("installing".into()),
+            install_gen: Some(5),
+            ..DepsRecord::default()
+        };
+        assert!(persist_deps_install_gen(&ws, &rec.worktree_id, 5, gen5).expect("persist gen 5"));
+        let stale_gen4 = DepsRecord {
+            mode: DepsMode::None,
+            ecosystem: Ecosystem::Npm,
+            outcome: DepsOutcome::Pending,
+            pending_reason: Some("installing".into()),
+            install_gen: Some(4),
+            ..DepsRecord::default()
+        };
+        assert!(
+            !persist_deps_install_gen(&ws, &rec.worktree_id, 4, stale_gen4)
+                .expect("reject stale gen 4")
+        );
+        assert_eq!(
+            ws.get(&rec.worktree_id)
+                .expect("get wt")
+                .deps
+                .expect("deps")
+                .install_gen,
+            Some(5)
+        );
+        let gen6 = DepsRecord {
+            mode: DepsMode::None,
+            ecosystem: Ecosystem::Npm,
+            outcome: DepsOutcome::Pending,
+            pending_reason: Some("installing".into()),
+            install_gen: Some(6),
+            ..DepsRecord::default()
+        };
+        assert!(persist_deps_install_gen(&ws, &rec.worktree_id, 6, gen6).expect("persist gen 6"));
+        assert_eq!(
+            ws.get(&rec.worktree_id)
+                .expect("get wt")
+                .deps
+                .expect("deps")
+                .install_gen,
+            Some(6)
+        );
     }
 }

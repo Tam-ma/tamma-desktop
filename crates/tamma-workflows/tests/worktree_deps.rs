@@ -720,4 +720,54 @@ fn devrun_propagates_deps_pending_instead_of_swallowing_into_failed_test() {
         last_error.contains("deps.change") && last_error.contains("level 85"),
         "expected structured dep approval details in last_error, got: {last_error}"
     );
+    // Closed error code and structured approval payload MUST be preserved on devrun status!
+    assert_eq!(
+        run["last_error_code"].as_str(),
+        Some("IMPLEMENT.DEPS.PENDING")
+    );
+    assert_eq!(
+        run["last_error_data"]["reason"].as_str(),
+        Some("IMPLEMENT.DEPS.PENDING")
+    );
+    assert_eq!(
+        run["last_error_data"]["worktree_id"].as_str(),
+        Some(rec.worktree_id.as_str())
+    );
+    assert_eq!(run["last_error_data"]["ecosystem"].as_str(), Some("npm"));
+    assert_eq!(
+        run["last_error_data"]["action_id"].as_str(),
+        Some("deps.change")
+    );
+    assert_eq!(run["last_error_data"]["action_level"].as_u64(), Some(85));
+    assert_eq!(run["last_error_data"]["script_packages"].as_u64(), Some(1));
+
+    // `devruns.get` exposes the exact same structured code & payload.
+    let detail = wf_svc.devruns_get(json!({ "run_id": run_id })).unwrap();
+    assert_eq!(
+        detail["last_error_code"].as_str(),
+        Some("IMPLEMENT.DEPS.PENDING")
+    );
+    assert_eq!(
+        detail["last_error_data"]["action_id"].as_str(),
+        Some("deps.change")
+    );
+
+    // `DEVRUN.RUN.STALLED` event carries `reasonCode: "deps_pending"`, `errorCode: "IMPLEMENT.DEPS.PENDING"`,
+    // and the allowlisted closed approval details without paths or package names!
+    let stalled = h.events_of("DEVRUN.RUN.STALLED");
+    assert_eq!(stalled.len(), 1);
+    assert_eq!(stalled[0]["reasonCode"].as_str(), Some("deps_pending"));
+    assert_eq!(
+        stalled[0]["errorCode"].as_str(),
+        Some("IMPLEMENT.DEPS.PENDING")
+    );
+    assert_eq!(
+        stalled[0]["worktree_id"].as_str(),
+        Some(rec.worktree_id.as_str())
+    );
+    assert_eq!(stalled[0]["ecosystem"].as_str(), Some("npm"));
+    assert_eq!(stalled[0]["action_id"].as_str(), Some("deps.change"));
+    assert_eq!(stalled[0]["action_level"].as_u64(), Some(85));
+    assert_eq!(stalled[0]["script_packages"].as_u64(), Some(1));
+    assert!(!stalled[0].to_string().contains("native-addon"));
 }

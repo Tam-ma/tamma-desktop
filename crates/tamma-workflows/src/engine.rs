@@ -623,6 +623,10 @@ pub(crate) struct CodingLive {
 /// (the message itself stays in the store).
 pub(crate) const CODING_STALLED_CALL_FAILED: &str = "call_failed";
 
+/// The closed reason a stalled coding run gives when worktree dependency install approval is
+/// required (`IMPLEMENT.DEPS.PENDING`) before running tests.
+pub(crate) const CODING_STALLED_DEPS_PENDING: &str = "deps_pending";
+
 /// The work run's coding (or debug) run while one is active, as status readers see it: which
 /// step it is on, whether it works on its own now, whether it stalled, whether it asks the
 /// person something, and how many tool approvals its turns wait on a person for. Ids, step
@@ -645,9 +649,21 @@ fn coding_view(c: &Connection, wf: &WorkflowRow, live: &CodingLive) -> Result<Op
         && runs
             .iter()
             .any(|r| r.last_error.is_some() && !live.driving.contains(&r.run_id));
+    let current_facts = stalled
+        .then(|| crate::devruns::store::data(c, &current.run_id).ok())
+        .flatten()
+        .map(|d| d.facts);
+    let stalled_deps_pending = current_facts
+        .as_ref()
+        .is_some_and(|f| f.last_error_code.as_deref() == Some("IMPLEMENT.DEPS.PENDING"));
+    let stalled_reason = stalled.then_some(if stalled_deps_pending {
+        CODING_STALLED_DEPS_PENDING
+    } else {
+        CODING_STALLED_CALL_FAILED
+    });
     let approvals = live.approvals;
     let kind = crate::devruns::Kind::parse(&current.kind).unwrap_or(crate::devruns::Kind::Coding);
-    Ok(Some(json!({
+    let mut out = json!({
         "run_id": current.run_id,
         "kind": current.kind,
         "step": current.stage,
@@ -656,8 +672,19 @@ fn coding_view(c: &Connection, wf: &WorkflowRow, live: &CodingLive) -> Result<Op
         "waiting_for_person": waiting_for_person,
         "pending_approvals": approvals,
         "stalled": stalled,
-        "stalled_reason": stalled.then_some(CODING_STALLED_CALL_FAILED),
-    })))
+        "stalled_reason": stalled_reason,
+    });
+    if stalled_deps_pending {
+        if let (Some(obj), Some(facts)) = (out.as_object_mut(), current_facts.as_ref()) {
+            if let Some(code) = &facts.last_error_code {
+                obj.insert("last_error_code".into(), json!(code));
+            }
+            if let Some(data) = &facts.last_error_data {
+                obj.insert("last_error_data".into(), data.clone());
+            }
+        }
+    }
+    Ok(Some(out))
 }
 
 /// What a waiting run waits on: `person` (a task or card, a coding run's question, or a tool
