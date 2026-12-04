@@ -188,13 +188,13 @@ describe("a tool Tamma can't find", () => {
       installed: false,
       auth_state: "unknown",
       auth_detail: "The desktop app is installed, but not its command-line tool `agy`.",
-      searched: ["C:\\Users\\dev\\AppData\\Local\\agy\\bin"],
+      searched: ["D:\\Profiles\\dev\\AppData\\Local\\agy\\bin"],
       app_installed: true,
       checked_at_ms: 1,
     });
     expect(det?.appInstalled).toBe(true);
     expect(det?.otherAppCopy).toBe(false);
-    expect(det?.searched).toEqual(["C:\\Users\\dev\\AppData\\Local\\agy\\bin"]);
+    expect(det?.searched).toEqual(["D:\\Profiles\\dev\\AppData\\Local\\agy\\bin"]);
     const summary = getProviderSummary({ enabled: true, driver: "antigravity" }, det!);
     expect(summary.headline).toContain("agy");
     expect(summary.headline).not.toContain("PATH");
