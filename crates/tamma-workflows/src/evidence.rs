@@ -139,16 +139,20 @@ fn files_of(
 ) -> Result<BTreeMap<String, String>> {
     let mut files = BTreeMap::new();
     files.insert("README.txt".to_owned(), README.to_owned());
-    let head = wf.graph[..wf.stage_index.min(wf.graph.len())]
-        .iter()
-        .rev()
-        .find_map(|stage| match stage {
-            crate::engine::StageDef::Implement { stage_id, .. } => {
-                wf.outputs.get(stage_id)?.get("head")?.as_str()
-            }
-            _ => None,
-        });
+    let completed_stages = &wf.graph[..wf.stage_index.min(wf.graph.len())];
+    let head = completed_stages.iter().rev().find_map(|stage| match stage {
+        crate::engine::StageDef::Implement { stage_id, .. } => {
+            wf.outputs.get(stage_id)?.get("head")?.as_str()
+        }
+        _ => None,
+    });
     let current = |value: &Value| head.is_none_or(|head| value["revision"] == head);
+    // Completion verifies the landed commit, which can differ from the reviewed head.
+    let after_merge = wf.stage_index >= wf.graph.len()
+        || completed_stages.iter().any(|stage| matches!(
+            stage,
+            crate::engine::StageDef::Effect { action_key, .. } if action_key == "effect:forge.pr.merge"
+        ));
     for (stage, v) in &wf.outputs {
         if stage == "done_evidence" || (stage == "premerge_check" && !current(v)) {
             continue;
@@ -158,7 +162,7 @@ fn files_of(
     if let Some(done) = wf
         .outputs
         .get("done_evidence")
-        .filter(|d| !d.is_null() && current(d))
+        .filter(|d| !d.is_null() && (after_merge || current(d)))
     {
         files.insert(
             "done-evidence.json".to_owned(),

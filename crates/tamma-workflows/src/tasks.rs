@@ -1075,7 +1075,10 @@ impl Workflows {
                                 || (crate::done_gates::needs_command_confirmation(&bm.request)
                                     && p.feedback.as_deref().is_some_and(crate::done_gates::confirms_commands))
                                 || bm.request["failed_checks"].as_array().is_some_and(|checks| {
-                                    checks.iter().any(|c| matches!(c.as_str(), Some("tests_on_base" | "tests_on_head")))
+                                    checks.iter().any(|c| matches!(
+                                        c.as_str(),
+                                        Some("tests_on_base" | "tests_on_head" | "test_count" | "run_command")
+                                    ))
                                 });
                             let sql = if retest {
                                 "UPDATE workflows SET outputs = json_remove(outputs, '$.completion_check', '$.completion_test_cache') WHERE workflow_id = ?1"

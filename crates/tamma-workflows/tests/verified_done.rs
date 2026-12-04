@@ -562,6 +562,34 @@ fn a_test_count_requirement_is_counted_from_the_diff_not_the_model() {
     }
 }
 
+#[test]
+fn checking_a_failed_test_count_again_reruns_the_cached_suite() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open(&h);
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(&[false, true, true, true, true]);
+    let started = start(&h, &wf, &repo, Start::default());
+    let id = id_of(&started);
+    let merge = common::pending_task(&wf, &id);
+    assert_eq!(merge["action_key"], "effect:forge.pr.merge");
+    // The initial suite passed before merge. A new request arrives while merge is waiting,
+    // so completion is the first time the test count must satisfy it.
+    wf.record_turn_input(&id, "test-count", "Also add 2 new tests for paging.")
+        .unwrap();
+    common::respond(&wf, &merge, "accept", json!({}));
+    let held = status(&wf, &id);
+    let task = not_done(&h, &wf, &held, &["test_count"]);
+    assert_eq!(task["subject"]["failed_checks"], json!(["test_count"]));
+    assert_eq!(held["outputs"]["completion_test_cache"]["passed"], true);
+    let calls_before = h.runner.calls().len();
+    let again = answer(&wf, &id, "request_revision", "");
+    not_done(&h, &wf, &again, &["test_count"]);
+    assert_eq!(h.runner.calls().len(), calls_before + 1);
+}
+
 // --- 2. Every acceptance criterion has evidence. ------------------------------------------
 
 const REQUIREMENTS: &str = "# Requirements\n\n## What is being built\n\nCSV export\n\n## Acceptance criteria\n\n- AC-1: A CSV downloads\n- AC-2: Admins receive the file by mail\n\n## Out of scope\n\n- PDF\n";

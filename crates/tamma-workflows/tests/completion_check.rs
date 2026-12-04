@@ -788,28 +788,8 @@ impl Forge for PrMergeForge {
             })),
             "effect:forge.pr.merge" => {
                 let merge_sha = if self.real_merge_commit {
-                    // Create a real merge commit distinct from `head`.
-                    let base_oid = git(repo, &["rev-parse", &format!("refs/heads/{base}")]);
-                    let tree = git(repo, &["rev-parse", &format!("{head}^{{tree}}")]);
-                    git(
-                        repo,
-                        &[
-                            "-c",
-                            "user.name=GitHub",
-                            "-c",
-                            "user.email=merge@example.invalid",
-                            "-c",
-                            "commit.gpgsign=false",
-                            "commit-tree",
-                            &tree,
-                            "-p",
-                            &base_oid,
-                            "-p",
-                            head,
-                            "-m",
-                            "Merge pull request #7",
-                        ],
-                    )
+                    git(repo, &["merge", "--no-ff", "--no-edit", head]);
+                    git(repo, &["rev-parse", &format!("refs/heads/{base}")])
                 } else {
                     "ffffffffffffffffffffffffffffffffffffffff".to_owned()
                 };
@@ -872,6 +852,16 @@ fn pr_mode_verifies_landed_merge_commit_and_fails_closed_when_unresolvable() {
         .unwrap()
         .iter()
         .any(|c| c["id"] == "tests_on_base" && c["ok"] == false));
+    let landed = git(&repo, &["rev-parse", "main"]);
+    assert_ne!(s1["outputs"]["implement"]["head"], landed);
+    let evidence_dir = wf
+        .run_evidence(s1["workflow_id"].as_str().unwrap())
+        .unwrap();
+    let done: Value = serde_json::from_str(
+        &std::fs::read_to_string(evidence_dir.join("done-evidence.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(done["revision"], landed);
 
     // 2. Unresolvable merge_sha -> fails closed (never falls back to PR head).
     let (h2, repo2) = Harness::new().with_git();
