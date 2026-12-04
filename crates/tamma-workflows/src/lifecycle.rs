@@ -69,6 +69,13 @@ pub struct StageSpec {
     pub settle: Option<Settle>,
 }
 
+impl StageSpec {
+    /// A stage with a review cap must say who settles it when its rounds run out.
+    pub fn settle_declared(&self) -> bool {
+        self.reviewers == 0 || self.settle.is_some()
+    }
+}
+
 pub(crate) trait TurnIntegrity: std::fmt::Debug + Send + Sync {
     fn verify(&self) -> Result<()>;
 }
@@ -233,6 +240,9 @@ struct RunContext {
     /// The last settle decision: round, decision, who decided and why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     settled: Option<Value>,
+    /// A settle accepted above the dial: the acceptance gate asks the person (the action).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settle_ask: Option<String>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -536,13 +546,25 @@ fn changed_since(previous: Option<&Value>, now: &Value) -> bool {
     previous.is_none_or(|p| without_answers(p) != without_answers(now))
 }
 
-/// Issues the rule never demotes: a security, safety or correctness blocker stays blocking
-/// until a reviewer closes it; the rule only stops a loop, it never approves one.
+/// Review categories that may be waived: the repeat rule may demote such an issue to a
+/// follow-up, and a settle may accept with it open.
+const WAIVABLE_CATEGORIES: [&str; 5] = [
+    "performance",
+    "maintainability",
+    "style",
+    "test",
+    "documentation",
+];
+
+/// Issues the rule never demotes (and a settle never accepts): every category that is not
+/// waivable, in any case and spacing. Security, safety and correctness, `other`, unknown and
+/// missing categories stay blocking until a reviewer closes them; the rule only stops a loop,
+/// it never approves one.
 fn never_demoted(issue: &Value) -> bool {
-    matches!(
-        issue["category"].as_str(),
-        Some("security" | "safety" | "correctness")
-    )
+    !issue["category"]
+        .as_str()
+        .map(|c| c.trim().to_ascii_lowercase())
+        .is_some_and(|c| WAIVABLE_CATEGORIES.contains(&c.as_str()))
 }
 
 /// The issues of `review` that were answered (`answered`) and come back without a
@@ -591,64 +613,6 @@ fn demote_repeats(review: &mut Value, ids: &[String]) -> HashSet<String> {
         demoted.insert(id);
     }
     demoted
-}
-
-/// The accounts and models of a team: the author of `document_id` and each reviewer of
-/// it in this run (the last turn of each).
-struct TeamRoutes {
-    author: Option<tamma_providers::hub::ModelPin>,
-    reviewers: HashMap<usize, tamma_providers::hub::ModelPin>,
-}
-
-fn route_of(output: &Value) -> Option<tamma_providers::hub::ModelPin> {
-    let instance_id = output["provider_instance_id"]
-        .as_str()
-        .filter(|s| !s.is_empty())?;
-    Some(tamma_providers::hub::ModelPin {
-        instance_id: instance_id.to_owned(),
-        model: output["model"].as_str().unwrap_or_default().to_owned(),
-    })
-}
-
-fn team_routes(conn: &Connection, run: &Run, document_id: &str) -> Result<TeamRoutes> {
-    let author = conn
-        .query_row(
-            "SELECT output FROM lifecycle_ops
-             WHERE run_id = ?1 AND kind = 'produce' AND status = 'done' AND document_id = ?2
-             ORDER BY rowid DESC LIMIT 1",
-            params![run.run_id, document_id],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?
-        .and_then(|o| serde_json::from_str::<Value>(&o).ok())
-        .and_then(|o| route_of(&o));
-    // Review turns are `<run>:review:r<round>:<document>:<index>`, a repair adds `:repeat`.
-    let prefix = format!("{}:review:", run.run_id);
-    let mut stmt = conn.prepare(
-        "SELECT op_id, output FROM lifecycle_ops
-         WHERE run_id = ?1 AND kind = 'review' AND status = 'done'
-           AND json_extract(output, '$.body.subject.id') = ?2
-         ORDER BY rowid",
-    )?;
-    let rows = stmt.query_map(params![run.run_id, document_id], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-    })?;
-    let mut reviewers = HashMap::new();
-    for row in rows {
-        let (op_id, output) = row?;
-        let index = op_id
-            .strip_prefix(&prefix)
-            .and_then(|rest| rest.strip_suffix(":repeat").or(Some(rest)))
-            .and_then(|rest| rest.rsplit(':').next())
-            .and_then(|i| i.parse::<usize>().ok());
-        let route = serde_json::from_str::<Value>(&output)
-            .ok()
-            .and_then(|o| route_of(&o));
-        if let (Some(index), Some(route)) = (index, route) {
-            reviewers.insert(index + 1, route);
-        }
-    }
-    Ok(TeamRoutes { author, reviewers })
 }
 
 /// Each earlier review of the document's lineage, oldest first: its verdict and open
@@ -2040,8 +2004,10 @@ impl Workflows {
     }
 
     /// The review rounds ran out and the reviewer still asks for changes: the stage's
-    /// declared settler decides between accept, one more revision and the person, within
-    /// what [`settle::options`] allows. Anything else goes to the person.
+    /// declared settler decides between accept, one more revision and the person. Accept and
+    /// revise are actions of the action matrix: at the run's dial they go ahead or ask the
+    /// person first (accept at the acceptance gate, revise on the escalation card). No valid
+    /// decision goes to the person.
     fn step_settle(
         &self,
         ctx: &StageCtx,
@@ -2063,69 +2029,88 @@ impl Workflows {
                 settle_history(c, &ctx.workflow_id, &run.lineage_id)?,
             ))
         })?;
-        let options = settle::options(&review, run.context.settle_rounds);
-        let mut team: Option<(Vec<settle::Vote>, bool)> = None;
-        let (answer, by) = match spec.settle {
-            Some(Settle::Orchestrator) if options.any() => (
-                self.settle_turn(
-                    ctx, spec, &run, &doc, &review, &history, options, None, None,
-                )?,
-                "orchestrator",
-            ),
-            Some(Settle::Team) if options.any() => {
-                let (answer, votes, quorum) =
-                    self.settle_team(ctx, spec, &run, &doc, &review, &history, options)?;
-                team = Some((votes, quorum));
-                (answer, "team")
+        let options = settle::options(run.context.settle_rounds);
+        let (answer, decided_by) = match spec.settle {
+            Some(Settle::Orchestrator) => {
+                let answer = self.settle_turn(ctx, spec, &run, &doc, &review, &history, options)?;
+                // Code decided when the turn failed or its answer was not allowed.
+                let by = if answer.by_rule {
+                    "rule"
+                } else {
+                    "orchestrator"
+                };
+                (answer, by)
             }
-            Some(_) => (
-                settle::Answer::person(
-                    false,
-                    if settle::open_issues(&review).is_empty() {
-                        "The reviewer still asks for changes and the extra revision round is spent."
-                    } else {
-                        "A security, safety or correctness issue is still open and the extra revision round is spent."
-                    },
-                ),
-                "rule",
-            ),
             None => (
-                settle::Answer::person(false, "This stage declares no settler."),
+                settle::Answer::rule(false, "This stage declares no settler."),
                 "rule",
             ),
         };
         let mode = spec.settle.map_or("none", Settle::as_str);
         let open = settle::open_issues(&review);
+        let risk = settle::risk(&review);
+        let action = settle::action(answer.choice, risk);
         let now = self.now();
         self.tx(|tx| {
-            let mut record = json!({
+            // The automation level decides whether the settler's accept or revise goes ahead.
+            let gate = action
+                .map(|a| crate::policy::decide(tx, a))
+                .transpose()?;
+            let needs_person = gate
+                .as_ref()
+                .is_some_and(|g| g.decision != Decision::Automated);
+            emit_doc(
+                tx,
+                settle::EVENT,
+                &doc.envelope,
+                doc.state,
+                json!({
                     "stage_id": spec.stage_id,
                     "review_id": review_id,
                     "round": run.round,
                     "mode": mode,
-                    "by": by,
+                    "decided_by": decided_by,
                     "decision": answer.choice.as_str(),
-                    "accept_allowed": options.accept,
-                    "revise_allowed": options.revise,
-                    "accept_refused": answer.accept_refused,
                     "invalid_answer": answer.invalid,
+                    "action": action,
+                    "action_level": gate.as_ref().map(|g| g.min_autonomy),
+                    "dial": gate.as_ref().map(|g| g.dial),
+                    "needs_person": needs_person,
+                    "risk": risk.as_str(),
+                    "revise_allowed": options.revise,
                     "extra_rounds_used": run.context.settle_rounds,
                     "extra_rounds_max": settle::EXTRA_ROUNDS,
                     "open_count": open.len(),
                     "protected_count": open.iter().filter(|i| settle::protected(i)).count(),
                     "open_issues": settle::issue_refs(&open),
-            });
-            if let Some((votes, quorum)) = &team {
-                record["votes"] = votes.iter().map(settle::Vote::record).collect();
-                record["quorum"] = json!(quorum);
-            }
-            emit_doc(tx, settle::EVENT, &doc.envelope, doc.state, record)?;
+                }),
+            )?;
             run.context.settled = Some(json!({
                 "round": run.round,
                 "decision": answer.choice.as_str(),
-                "by": by,
+                "decided_by": decided_by,
                 "reason": answer.reason,
+                "action": action,
+                "needs_person": needs_person,
             }));
+            let who = match decided_by {
+                "orchestrator" => "the Orchestrator",
+                _ => "Tamma",
+            };
+            let escalate = |run: &mut Run, summary: String| {
+                self.escalate(
+                    tx,
+                    ctx,
+                    spec,
+                    run,
+                    LifecycleOutcome::RoundsExhausted,
+                    json!({
+                        "review_id": review_id,
+                        "settle": {"mode": mode, "decided_by": decided_by, "decision": answer.choice.as_str(), "action": action, "summary": summary},
+                    }),
+                    &now,
+                )
+            };
             match answer.choice {
                 settle::Choice::Accept => {
                     set_state(
@@ -2143,10 +2128,12 @@ impl Workflows {
                         DocumentState::Reviewed,
                         json!({"review_id": review_id, "settled": true}),
                     )?;
+                    // Above the dial: the acceptance gate asks the person.
+                    run.context.settle_ask = action.filter(|_| needs_person).map(str::to_owned);
                     run.phase = Phase::Accept;
                     save_run(tx, &run, None, &now)
                 }
-                settle::Choice::Revise => {
+                settle::Choice::Revise if !needs_person => {
                     run.context.settle_rounds += 1;
                     run.round += 1;
                     run.context.previous = Some(doc.envelope.body.clone());
@@ -2157,26 +2144,34 @@ impl Workflows {
                     run.phase = Phase::Produce;
                     save_run(tx, &run, None, &now)
                 }
-                settle::Choice::Person => self.escalate(
-                    tx,
-                    ctx,
-                    spec,
+                settle::Choice::Revise => escalate(
                     &mut run,
-                    LifecycleOutcome::RoundsExhausted,
-                    json!({
-                        "review_id": review_id,
-                        "settle": {"mode": mode, "by": by, "reason": answer.reason},
-                    }),
-                    &now,
+                    format!(
+                        "Stage {}: the review rounds ran out and {who} chose one more revision round: {} Your automation level asks you first. Request a revision to allow it, or reject.",
+                        spec.stage_id, answer.reason
+                    ),
+                ),
+                settle::Choice::Person if decided_by == "rule" => escalate(
+                    &mut run,
+                    format!(
+                        "Stage {}: the review rounds ran out. {} Request a revision or reject.",
+                        spec.stage_id, answer.reason
+                    ),
+                ),
+                settle::Choice::Person => escalate(
+                    &mut run,
+                    format!(
+                        "Stage {}: the review rounds ran out and {who} handed it to you. {} Request a revision or reject.",
+                        spec.stage_id, answer.reason
+                    ),
                 ),
             }
         })?;
         Ok(None)
     }
 
-    /// The Orchestrator's settle turn (`member` `None`) or one team member's vote, on the
-    /// member's own account and model (`pin`). Journaled like every model turn: a committed
-    /// answer is never asked again. A failed turn is the person's.
+    /// The Orchestrator's settle turn, journaled like every model turn: a committed answer
+    /// is never asked again. A failed turn is the person's.
     #[allow(clippy::too_many_arguments)]
     fn settle_turn(
         &self,
@@ -2187,13 +2182,8 @@ impl Workflows {
         review: &Value,
         history: &[Value],
         options: settle::Options,
-        member: Option<&str>,
-        pin: Option<tamma_providers::hub::ModelPin>,
     ) -> Result<settle::Answer> {
-        let op_id = match member {
-            None => format!("{}:settle:r{}", run.run_id, run.round),
-            Some(m) => format!("{}:settle:r{}:{m}", run.run_id, run.round),
-        };
+        let op_id = format!("{}:settle:r{}", run.run_id, run.round);
         if let Some(out) = self.read(|c| op_output(c, &op_id))? {
             return Ok(settle::read(
                 out["text"].as_str().unwrap_or_default(),
@@ -2207,7 +2197,6 @@ impl Workflows {
         }
         let open = settle::open_issues(review);
         let prompt = settle::prompt(
-            member,
             spec.document_type.name(),
             &request,
             &doc.envelope.body,
@@ -2226,16 +2215,13 @@ impl Workflows {
             prompt,
             allowed_tools: Some(Vec::new()),
             // Its own turn key: the project's chat key may hold an Orchestrator turn.
-            workflow_id: Some(match member {
-                None => format!("{}:settle", ctx.workflow_id),
-                Some(m) => format!("{}:settle:{m}", ctx.workflow_id),
-            }),
+            workflow_id: Some(format!("{}:settle", ctx.workflow_id)),
             run_id: Some(ctx.workflow_id.clone()),
-            model: pin,
+            model: None,
             options: None,
         });
         let Ok(reply) = reply else {
-            return Ok(settle::Answer::person(true, "The settle turn failed."));
+            return Ok(settle::Answer::rule(true, "The settle turn failed."));
         };
         let now = self.now();
         self.tx(|tx| {
@@ -2252,64 +2238,6 @@ impl Workflows {
             Ok(())
         })?;
         Ok(settle::read(&reply.text, options))
-    }
-
-    /// The team's settle: the Orchestrator, the author and each reviewer vote, each on its
-    /// own route; [`settle::tally`] decides. A member whose route is not known has no vote,
-    /// so there is no quorum and the person decides.
-    #[allow(clippy::too_many_arguments)]
-    fn settle_team(
-        &self,
-        ctx: &StageCtx,
-        spec: &StageSpec,
-        run: &Run,
-        doc: &StoredDocument,
-        review: &Value,
-        history: &[Value],
-        options: settle::Options,
-    ) -> Result<(settle::Answer, Vec<settle::Vote>, bool)> {
-        let routes = self.read(|c| team_routes(c, run, &doc.envelope.document_id))?;
-        let mut members: Vec<(String, Option<Option<tamma_providers::hub::ModelPin>>)> =
-            vec![("orchestrator".into(), Some(None))];
-        members.push((spec.role.clone(), routes.author.map(Some)));
-        for i in 0..spec.reviewers.max(1) as usize {
-            members.push((
-                format!("reviewer-{}", i + 1),
-                routes.reviewers.get(&(i + 1)).cloned().map(Some),
-            ));
-        }
-        let mut votes = Vec::new();
-        for (member, route) in members {
-            let answer = match route {
-                Some(pin) => self.settle_turn(
-                    ctx,
-                    spec,
-                    run,
-                    doc,
-                    review,
-                    history,
-                    options,
-                    Some(&member),
-                    pin,
-                )?,
-                None => settle::Answer::person(true, "No route is known for this member."),
-            };
-            votes.push(settle::Vote { member, answer });
-        }
-        let (choice, quorum) = settle::tally(&votes, options);
-        let reason = votes
-            .iter()
-            .map(|v| format!("{}: {}", v.member, v.answer.reason))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let answer = settle::Answer {
-            choice,
-            reason,
-            accept_refused: votes.iter().any(|v| v.answer.accept_refused),
-            invalid: !quorum,
-            objections: Vec::new(),
-        };
-        Ok((answer, votes, quorum))
     }
 
     /// Opens the mandatory acceptance gate (always — even at dial 100), then lets the resident
@@ -2348,6 +2276,10 @@ impl Workflows {
             });
             if run.context.user_review {
                 request["user_review"] = json!(true);
+            }
+            if let Some(action) = run.context.settle_ask.take() {
+                // A settle's accept above the dial: the person accepts.
+                request["settle_action"] = json!(action);
             }
             let (bm, fresh) = open_bookmark(tx, &gate, &request, "acceptance-decision/v1", &now)?;
             if fresh {
@@ -2436,7 +2368,7 @@ impl Workflows {
                 let key = doc.envelope.document_type;
                 let mut resolved = crate::policy::decide(c, &key.action_key())?;
                 let user_review = bm.request["user_review"] == true;
-                if user_review {
+                if user_review || bm.request["settle_action"].is_string() {
                     resolved.decision = Decision::Human;
                 }
                 let project_id = bm.request["project_id"]
@@ -2499,8 +2431,10 @@ impl Workflows {
             let key = doc.envelope.document_type;
             let mut resolved = crate::policy::decide(tx, &key.action_key())?;
             let user_review = bm.request["user_review"] == true;
-            if user_review {
-                // The person is the reviewer: never accept on their behalf.
+            let settle_action = bm.request["settle_action"].as_str().map(str::to_owned);
+            if user_review || settle_action.is_some() {
+                // The person is the reviewer, or a settle's accept is above the dial: never
+                // accept on their behalf.
                 resolved.decision = Decision::Human;
             }
             // Routed by the requesting project's own agent (created on first use).
@@ -2598,6 +2532,8 @@ impl Workflows {
             }
             let task_reason = if user_review {
                 "you are the reviewer".into()
+            } else if let Some(action) = &settle_action {
+                format!("the review rounds ran out; accepting it is {action}, above your automation level")
             } else if resolved.decision == Decision::Denied {
                 "action disabled by policy".into()
             } else if governed.decider == crate::decision::DeciderKind::FastDecisions {
@@ -2999,12 +2935,10 @@ impl Workflows {
                         "Stage {} asks: {question} Answer it to run the stage again, or reject.",
                         spec.stage_id
                     ),
-                    _ if evidence["settle"].is_object() => format!(
-                        "Stage {}: the review rounds ran out and the {} handed it to you. {} Request a revision or reject.",
-                        spec.stage_id,
-                        evidence["settle"]["mode"].as_str().unwrap_or("orchestrator"),
-                        evidence["settle"]["reason"].as_str().unwrap_or_default()
-                    ),
+                    _ if evidence["settle"]["summary"].is_string() => evidence["settle"]["summary"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
                     _ => format!(
                         "Stage {} stopped with {}; request a revision or reject.",
                         spec.stage_id,
