@@ -2270,10 +2270,72 @@ fn source_install_verification_catches_missing_or_mismatched_npm_and_pnpm_packag
         MatchEvaluation::Matched(_)
     ));
 
+    // Installed `file:` copy anomalies aligned with `collect_nested_node_modules_dirs`:
+    // (a) regular file named `Node_Modules`, (b) root `.git` directory, and
+    // (c) nested `src/Node_Modules` directory MUST all fail closed (`InstallLockfileMismatch`)!
+    std::fs::write(file_store.join("Node_Modules"), "not-a-dir").unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &pnpm_file_repo,
+            &pnpm_file_wt.worktree_path,
+            Some(&pnpm_file_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
+    std::fs::remove_file(file_store.join("Node_Modules")).unwrap();
+
+    std::fs::create_dir_all(file_store.join(".git")).unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &pnpm_file_repo,
+            &pnpm_file_wt.worktree_path,
+            Some(&pnpm_file_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
+    std::fs::remove_dir_all(file_store.join(".git")).unwrap();
+
+    std::fs::create_dir_all(file_store.join("src/Node_Modules")).unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &pnpm_file_repo,
+            &pnpm_file_wt.worktree_path,
+            Some(&pnpm_file_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
+    std::fs::remove_dir_all(file_store.join("src/Node_Modules")).unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &pnpm_file_repo,
+            &pnpm_file_wt.worktree_path,
+            Some(&pnpm_file_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::Matched(_)
+    ));
+
     // Additional pnpm `file:` edge cases:
     //  a) `snapshots:`-only `file:` entry (not duplicated in `packages:` or root importer),
-    //  b) two required `file:` entries sharing `(name, version)` with distinct source dirs
-    //     + a registry package with the exact same `(name, version)`,
+    //  b) two required `file:` entries sharing `(dup-lib, 1.0.0)` with distinct source dirs
+    //     coexisting with separate-version (`dup-lib@2.0.0`) and separate-name (`reg-other@1.0.0`)
+    //     registry packages,
     //  c) non-root importer `file:` resolved relative to lockfile dir (rejecting importer-relative decoy).
     let edge_repo = base.join("pnpm-file-edge-cases");
     init_repo(&edge_repo);
@@ -2282,7 +2344,6 @@ fn source_install_verification_catches_missing_or_mismatched_npm_and_pnpm_packag
         ("packages/snap-only", "snap-only", "1.0.0", "snap-real"),
         ("packages/dup-a", "dup-lib", "1.0.0", "from-dup-a"),
         ("packages/dup-b", "dup-lib", "1.0.0", "from-dup-b"),
-        ("packages/dup-opt", "dup-lib", "1.0.0", "from-dup-opt"),
         (
             "packages/real-sub",
             "sub-file",
@@ -2311,7 +2372,7 @@ fn source_install_verification_catches_missing_or_mismatched_npm_and_pnpm_packag
     std::fs::write(edge_repo.join("package.json"), r#"{"name":"app"}"#).unwrap();
     std::fs::write(
         edge_repo.join("pnpm-lock.yaml"),
-        "lockfileVersion: '9.0'\nimporters:\n  '.': {}\n  'packages/sub':\n    dependencies:\n      sub-file:\n        specifier: file:../real-sub\n        version: file:packages/real-sub\npackages:\n  dup-lib@file:packages/dup-a:\n    resolution: {directory: packages/dup-a, type: directory}\n  dup-lib@file:packages/dup-b:\n    resolution: {directory: packages/dup-b, type: directory}\n  dup-lib@file:packages/dup-opt:\n    optional: true\n    resolution: {directory: packages/dup-opt, type: directory}\n  dup-lib@1.0.0:\n    resolution: {integrity: sha512-reg}\nsnapshots:\n  snap-only@file:packages/snap-only: {}\n",
+        "lockfileVersion: '9.0'\nimporters:\n  '.': {}\n  'packages/sub':\n    dependencies:\n      sub-file:\n        specifier: file:../real-sub\n        version: file:packages/real-sub\npackages:\n  dup-lib@file:packages/dup-a:\n    resolution: {directory: packages/dup-a, type: directory}\n  dup-lib@file:packages/dup-b:\n    resolution: {directory: packages/dup-b, type: directory}\n  dup-lib@2.0.0:\n    resolution: {integrity: sha512-reg-v2}\n  reg-other@1.0.0:\n    resolution: {integrity: sha512-reg-other}\nsnapshots:\n  snap-only@file:packages/snap-only: {}\n",
     )
     .unwrap();
     commit_all(&edge_repo, "init");
@@ -2359,7 +2420,8 @@ fn source_install_verification_catches_missing_or_mismatched_npm_and_pnpm_packag
         "1.0.0",
         "from-dup-a",
     );
-    install_store("dup-lib@1.0.0", "dup-lib", "1.0.0", "from-registry");
+    install_store("dup-lib@2.0.0", "dup-lib", "2.0.0", "from-registry-v2");
+    install_store("reg-other@1.0.0", "reg-other", "1.0.0", "from-reg-other");
     assert!(matches!(
         evaluate_match(
             ws.git(),
@@ -2374,7 +2436,8 @@ fn source_install_verification_catches_missing_or_mismatched_npm_and_pnpm_packag
         }
     ));
 
-    // Install `dup-b` as well: both required `file:` sources AND registry `dup-lib@1.0.0` coexist -> Matched!
+    // Install `dup-b` as well: both required `file:` sources (`1.0.0`) AND separate-version /
+    // separate-name registry packages (`dup-lib@2.0.0`, `reg-other@1.0.0`) coexist -> Matched!
     install_store(
         "dup-lib@file+packages+dup-b",
         "dup-lib",
@@ -2392,9 +2455,8 @@ fn source_install_verification_catches_missing_or_mismatched_npm_and_pnpm_packag
         MatchEvaluation::Matched(_)
     ));
 
-    // Removing the registry copy `dup-lib@1.0.0` while both local `file:` copies remain MUST fail
-    // (`InstallLockfileMismatch`) — local copies cannot satisfy a missing registry package!
-    std::fs::remove_dir_all(edge_repo.join("node_modules/.pnpm/dup-lib@1.0.0")).unwrap();
+    // Removing the registry package `dup-lib@2.0.0` fails closed, and restoring it passes.
+    std::fs::remove_dir_all(edge_repo.join("node_modules/.pnpm/dup-lib@2.0.0")).unwrap();
     assert!(matches!(
         evaluate_match(
             ws.git(),
@@ -2408,32 +2470,7 @@ fn source_install_verification_catches_missing_or_mismatched_npm_and_pnpm_packag
             ..
         }
     ));
-
-    // Even when an optional `file:` source (`dup-opt`) sharing `(dup-lib, 1.0.0)` is installed
-    // alongside the required `file:` sources (`dup-a`, `dup-b`), omitting the registry copy
-    // `dup-lib@1.0.0` MUST still fail (`@file+` store entries cannot satisfy registry packages)!
-    let dup_opt_dir = install_store(
-        "dup-lib@file+packages+dup-opt",
-        "dup-lib",
-        "1.0.0",
-        "from-dup-opt",
-    );
-    assert!(matches!(
-        evaluate_match(
-            ws.git(),
-            &edge_repo,
-            &edge_wt.worktree_path,
-            Some(&edge_wt.resolved_base_oid),
-            probe.as_ref(),
-        ),
-        MatchEvaluation::NoMatch {
-            reason: NoMatchReason::InstallLockfileMismatch,
-            ..
-        }
-    ));
-
-    // Restoring the registry copy `dup-lib@1.0.0` restores `Matched`.
-    install_store("dup-lib@1.0.0", "dup-lib", "1.0.0", "from-registry");
+    install_store("dup-lib@2.0.0", "dup-lib", "2.0.0", "from-registry-v2");
     assert!(matches!(
         evaluate_match(
             ws.git(),
@@ -2445,91 +2482,78 @@ fn source_install_verification_catches_missing_or_mismatched_npm_and_pnpm_packag
         MatchEvaluation::Matched(_)
     ));
 
-    // In a mixed `(name, version)` group, a `@file+` store entry MUST still match its declared
-    // local source directory byte-for-byte (never bypassed by `allowed_registry_pkgs`): tampering
-    // `dup-opt` OR planting `<pkg>/src/node_modules/...` inside `dup-opt` MUST fail even while
-    // the valid registry copy `dup-lib@1.0.0` is present!
+    // Mixed `(name, version)` collision: when a lockfile declares BOTH a registry package AND a
+    // local `file:` package sharing the exact same `(name, version)`, the fast-path reuse check
+    // MUST fail closed (`InstallLockfileMismatch`) even when both are installed cleanly on disk!
+    let mixed_repo = base.join("pnpm-mixed-reg-file-collision");
+    init_repo(&mixed_repo);
+    std::fs::write(mixed_repo.join(".gitignore"), "node_modules/\n").unwrap();
+    std::fs::create_dir_all(mixed_repo.join("packages/dup-a")).unwrap();
     std::fs::write(
-        dup_opt_dir.join("index.js"),
-        "module.exports = 'tampered-opt';\n",
+        mixed_repo.join("packages/dup-a/package.json"),
+        r#"{"name":"dup-lib","version":"1.0.0"}"#,
     )
     .unwrap();
-    assert!(matches!(
-        evaluate_match(
-            ws.git(),
-            &edge_repo,
-            &edge_wt.worktree_path,
-            Some(&edge_wt.resolved_base_oid),
-            probe.as_ref(),
-        ),
-        MatchEvaluation::NoMatch {
-            reason: NoMatchReason::InstallLockfileMismatch,
-            ..
-        }
-    ));
     std::fs::write(
-        dup_opt_dir.join("index.js"),
-        "module.exports = 'from-dup-opt';\n",
+        mixed_repo.join("packages/dup-a/index.js"),
+        "module.exports = 'from-dup-a';\n",
     )
     .unwrap();
-    std::fs::create_dir_all(dup_opt_dir.join("src/node_modules")).unwrap();
-    assert!(matches!(
-        evaluate_match(
-            ws.git(),
-            &edge_repo,
-            &edge_wt.worktree_path,
-            Some(&edge_wt.resolved_base_oid),
-            probe.as_ref(),
-        ),
-        MatchEvaluation::NoMatch {
-            reason: NoMatchReason::InstallLockfileMismatch,
-            ..
-        }
-    ));
-    std::fs::remove_dir_all(dup_opt_dir.join("src")).unwrap();
-    assert!(matches!(
-        evaluate_match(
-            ws.git(),
-            &edge_repo,
-            &edge_wt.worktree_path,
-            Some(&edge_wt.resolved_base_oid),
-            probe.as_ref(),
-        ),
-        MatchEvaluation::Matched(_)
-    ));
+    std::fs::write(mixed_repo.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    std::fs::write(
+        mixed_repo.join("pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\nimporters:\n  '.': {}\npackages:\n  dup-lib@file:packages/dup-a:\n    resolution: {directory: packages/dup-a, type: directory}\n  dup-lib@1.0.0:\n    resolution: {integrity: sha512-reg}\n",
+    )
+    .unwrap();
+    commit_all(&mixed_repo, "init");
 
-    // A truncated/hashed pnpm-10 `.pnpm/<shortened_hash>` store key in a mixed `(name, version)`
-    // group cannot be unambiguously classified as registry vs `file:` and MUST fail closed!
-    install_store(
-        "dup-lib_truncated_deadbeef",
-        "dup-lib",
-        "1.0.0",
-        "ambiguous-truncated",
-    );
-    assert!(matches!(
-        evaluate_match(
-            ws.git(),
-            &edge_repo,
-            &edge_wt.worktree_path,
-            Some(&edge_wt.resolved_base_oid),
-            probe.as_ref(),
-        ),
-        MatchEvaluation::NoMatch {
-            reason: NoMatchReason::InstallLockfileMismatch,
-            ..
-        }
-    ));
-    std::fs::remove_dir_all(edge_repo.join("node_modules/.pnpm/dup-lib_truncated_deadbeef"))
+    let mixed_wt = ws
+        .create(&CreateRequest {
+            repo_path: mixed_repo.clone(),
+            workflow_id: "wf-pnpm-mixed-collision".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
         .unwrap();
+    std::fs::create_dir_all(mixed_repo.join("node_modules/.pnpm")).unwrap();
+    std::fs::write(
+        mixed_repo.join("node_modules/.modules.yaml"),
+        "layoutVersion: 5\nstoreDir: /store\npendingBuilds: []\n",
+    )
+    .unwrap();
+    for (store_key, body) in [
+        ("dup-lib@file+packages+dup-a", "from-dup-a"),
+        ("dup-lib@1.0.0", "from-registry"),
+    ] {
+        let dir = mixed_repo
+            .join("node_modules/.pnpm")
+            .join(store_key)
+            .join("node_modules/dup-lib");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"dup-lib","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("index.js"),
+            format!("module.exports = '{body}';\n"),
+        )
+        .unwrap();
+    }
     assert!(matches!(
         evaluate_match(
             ws.git(),
-            &edge_repo,
-            &edge_wt.worktree_path,
-            Some(&edge_wt.resolved_base_oid),
+            &mixed_repo,
+            &mixed_wt.worktree_path,
+            Some(&mixed_wt.resolved_base_oid),
             probe.as_ref(),
         ),
-        MatchEvaluation::Matched(_)
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
     ));
 
     // `snapshots:`-only `file:` entry: tampered copy rejected, exact matching copy accepted!

@@ -1616,11 +1616,12 @@ fn resolve_pnpm_local_target(
 
 /// Computes a deterministic map of `rel_path -> sha256` for every regular file in a local package
 /// directory.
-/// - When `skip_nested_node_modules` is `true` (source directory): skips real `node_modules`
-///   directories at every depth (matching pnpm's directory fetcher) and root `.git`.
-/// - When `skip_nested_node_modules` is `false` (installed directory): skips only root-level
-///   `node_modules` (already scanned by `scan_pnpm_installed_packages`) and root `.git`, and
-///   fails closed (`None`) if any nested `node_modules` directory exists inside the installed copy.
+/// - When `skip_nested_node_modules` is `true` (source directory): skips root `.git` and real
+///   `node_modules` directories at every depth (matching pnpm's directory fetcher).
+/// - When `skip_nested_node_modules` is `false` (installed directory): does NOT skip `.git` (fails
+///   closed on root `.git`), and for any entry matching `node_modules` (ASCII case-insensitively):
+///   fails closed (`None`) if it is a symlink, non-directory, or at depth > 0, and skips only a
+///   real root-level `node_modules` directory (already scanned by `scan_pnpm_installed_packages`).
 ///
 /// Always fails closed (`None`) on any symlink, special file, unreadable entry, oversized file,
 /// or entry-count overflow.
@@ -1648,14 +1649,26 @@ fn hash_local_pkg_tree(
             if meta.file_type().is_symlink() {
                 return None;
             }
-            if meta.is_dir() {
-                if prefix.is_empty() && (name == "node_modules" || name == ".git") {
+            if skip_nested_node_modules {
+                if meta.is_dir()
+                    && (name == "node_modules" || (prefix.is_empty() && name == ".git"))
+                {
                     continue;
                 }
-                if name == "node_modules" && skip_nested_node_modules {
-                    continue;
+            } else {
+                if prefix.is_empty() && name.eq_ignore_ascii_case(".git") {
+                    // pnpm's directory fetcher omits `.git` from copied `file:` packages; seeing
+                    // one inside an installed copy fails closed even when empty.
+                    return None;
                 }
-                if name.eq_ignore_ascii_case("node_modules") && !skip_nested_node_modules {
+                if name.eq_ignore_ascii_case("node_modules") {
+                    if !meta.is_dir() {
+                        return None;
+                    }
+                    if prefix.is_empty() {
+                        // Root-level `<pkg>/node_modules` is scanned by `scan_pnpm_installed_packages`.
+                        continue;
+                    }
                     // pnpm's directory fetcher never copies nested `node_modules` into an
                     // installed package; finding one (under any ASCII casing) inside an
                     // installed copy fails closed.
@@ -1710,63 +1723,6 @@ fn installed_dir_matches_local_source(installed_dir: &Path, source_dir: &Path) -
         return false;
     };
     !inst.is_empty() && inst.contains_key("package.json") && inst == src
-}
-
-/// Extracts `<store_key>` when `inst_dir` lives inside `<canonical_nm>/.pnpm/<store_key>/...`
-/// (excluding `.pnpm/node_modules/...`, which is the hoisted virtual store directory).
-fn pnpm_store_key<'a>(canonical_nm: &Path, inst_dir: &'a Path) -> Option<&'a str> {
-    let rel = inst_dir.strip_prefix(canonical_nm).ok()?;
-    let mut comps = rel.components();
-    let Component::Normal(first) = comps.next()? else {
-        return None;
-    };
-    if first != ".pnpm" {
-        return None;
-    }
-    let Component::Normal(store_key) = comps.next()? else {
-        return None;
-    };
-    let key = store_key.to_str()?;
-    if key == "node_modules" {
-        return None;
-    }
-    Some(key)
-}
-
-/// Returns `true` when `inst_dir` lives inside a pnpm virtual-store `file:` entry under
-/// `<canonical_nm>/.pnpm/<store_key>/...`, where `<store_key>` has a `file+` version portion
-/// (e.g. `dup-lib@file+packages+dup-a`, `@scope+pkg@file+packages+foo`, or `file+packages+foo`).
-fn is_pnpm_file_store_entry(canonical_nm: &Path, inst_dir: &Path) -> bool {
-    let Some(store_key) = pnpm_store_key(canonical_nm, inst_dir) else {
-        return false;
-    };
-    if store_key.starts_with("file+") {
-        return true;
-    }
-    let rest = store_key.strip_prefix('@').unwrap_or(store_key);
-    rest.split_once('@')
-        .is_some_and(|(_, ver_part)| ver_part.starts_with("file+"))
-}
-
-/// Returns `true` ONLY when `inst_dir` lives inside `<canonical_nm>/.pnpm/<store_key>/...`
-/// with an explicit registry store key matching `<escaped_name>@<pkg_ver>` or
-/// `<escaped_name>@<pkg_ver>_<peers>`. Truncated/hashed pnpm-10 keys return `false` so mixed
-/// `(name, version)` groups fail closed and safely fall back to a fresh install.
-fn is_explicit_pnpm_registry_store_entry(
-    canonical_nm: &Path,
-    inst_dir: &Path,
-    pkg_name: &str,
-    pkg_ver: &str,
-) -> bool {
-    let Some(store_key) = pnpm_store_key(canonical_nm, inst_dir) else {
-        return false;
-    };
-    let escaped_name = pkg_name.replace('/', "+");
-    let reg_prefix = format!("{escaped_name}@{pkg_ver}");
-    store_key == reg_prefix
-        || store_key
-            .strip_prefix(&reg_prefix)
-            .is_some_and(|rest| rest.starts_with('_'))
 }
 
 /// Walks subdirectories of `pkg_dir` (without following symlinks) to discover every nested
@@ -2287,6 +2243,15 @@ fn verify_pnpm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str)
     if unresolvable_required_local {
         return false;
     }
+    // Fail closed whenever the lockfile declares BOTH a registry package AND a local `file:`
+    // package with the exact same `(name, version)`: safely fall back to a fresh install rather
+    // than guessing registry vs `file:` from `.pnpm/<store_key>` naming heuristics.
+    if allowed_file_sources
+        .keys()
+        .any(|pkg| allowed_registry_pkgs.contains(pkg))
+    {
+        return false;
+    }
 
     // Always scan on-disk `node_modules/`, `.pnpm/`, and nested `<pkg>/node_modules/` even when
     // the lockfile declares zero packages, rejecting any unexpected extra package on disk!
@@ -2295,79 +2260,28 @@ fn verify_pnpm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str)
     else {
         return false;
     };
-    let has_pnpm_store = canonical_nm.join(".pnpm").is_dir();
     for (pkg, inst_dirs) in &installed {
-        let (pkg_name, pkg_ver) = pkg;
-        let is_allowed_reg = allowed_registry_pkgs.contains(pkg);
-        let expected_sources = allowed_file_sources.get(pkg);
-        let is_mixed = is_allowed_reg && expected_sources.is_some();
+        if allowed_registry_pkgs.contains(pkg) {
+            // Pure registry `(name, version)` (guaranteed disjoint from `allowed_file_sources`).
+            continue;
+        }
+        let Some(expected_sources) = allowed_file_sources.get(pkg) else {
+            return false;
+        };
+        // Pure local `file:` `(name, version)`: every installed copy MUST match the exact file set
+        // and SHA-256 contents of one of its declared source dirs.
         for inst_dir in inst_dirs {
-            if is_mixed {
-                if pnpm_store_key(&canonical_nm, inst_dir).is_some() {
-                    if is_explicit_pnpm_registry_store_entry(
-                        &canonical_nm,
-                        inst_dir,
-                        pkg_name,
-                        pkg_ver,
-                    ) {
-                        continue;
-                    }
-                    if is_pnpm_file_store_entry(&canonical_nm, inst_dir) {
-                        let matches_source = expected_sources.is_some_and(|sources| {
-                            sources
-                                .iter()
-                                .any(|src| installed_dir_matches_local_source(inst_dir, src))
-                        });
-                        if !matches_source {
-                            return false;
-                        }
-                        continue;
-                    }
-                    // Ambiguous `.pnpm/<store_key>` (e.g. a pnpm-10 truncated/hashed key) in a
-                    // mixed `(name, version)` group cannot be classified safely: fail closed.
-                    return false;
-                } else if has_pnpm_store {
-                    // Under a `.pnpm` layout, an installed copy outside `.pnpm/<store_key>` in a
-                    // mixed group cannot be unambiguously classified as registry vs `file:`.
-                    return false;
-                } else {
-                    // Non-`.pnpm` hoisted layout: registry `(name, version)` is allowed here
-                    // (required `file:` sources are still checked below).
-                    continue;
-                }
-            } else if is_pnpm_file_store_entry(&canonical_nm, inst_dir) {
-                let Some(sources) = expected_sources else {
-                    return false;
-                };
-                let matches_source = sources
-                    .iter()
-                    .any(|src| installed_dir_matches_local_source(inst_dir, src));
-                if !matches_source {
-                    return false;
-                }
-            } else if is_allowed_reg {
-                // Pure registry `(name, version)` declared in lockfile.
-                continue;
-            } else {
-                // Only local `file:` sources are declared for this `(name, version)`: every
-                // installed copy MUST match the exact file set and SHA-256 contents of one of its
-                // declared source dirs.
-                let Some(sources) = expected_sources else {
-                    return false;
-                };
-                let matches_source = sources
-                    .iter()
-                    .any(|src| installed_dir_matches_local_source(inst_dir, src));
-                if !matches_source {
-                    return false;
-                }
+            let matches_source = expected_sources
+                .iter()
+                .any(|src| installed_dir_matches_local_source(inst_dir, src));
+            if !matches_source {
+                return false;
             }
         }
     }
     // 1-to-1 distinct matching: each installed package directory (or direct local link) can
-    // satisfy at most ONE required `file:` source, and any directory claimed by a required `file:`
-    // source (or not explicitly classified as a registry store entry under a `.pnpm` layout)
-    // cannot satisfy a required registry package of the same `(name, version)`.
+    // satisfy at most ONE required `file:` source (so two byte-identical `file:` sources at
+    // distinct paths require two distinct installed copies).
     let mut consumed_installed_dirs: HashSet<PathBuf> = HashSet::new();
     let mut consumed_local_links: HashSet<(String, PathBuf)> = HashSet::new();
     for (name, ver, target_dir) in &required_file_sources {
@@ -2378,20 +2292,10 @@ fn verify_pnpm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str)
         let matched_copy = installed
             .get(&(name.clone(), ver.clone()))
             .and_then(|dirs| {
-                // Prefer claiming a `.pnpm` `file+` store entry before falling back to any other
-                // matching copy, so a byte-identical registry copy is never spuriously consumed.
-                dirs.iter()
-                    .find(|inst_dir| {
-                        !consumed_installed_dirs.contains(*inst_dir)
-                            && is_pnpm_file_store_entry(&canonical_nm, inst_dir)
-                            && installed_dir_matches_local_source(inst_dir, target_dir)
-                    })
-                    .or_else(|| {
-                        dirs.iter().find(|inst_dir| {
-                            !consumed_installed_dirs.contains(*inst_dir)
-                                && installed_dir_matches_local_source(inst_dir, target_dir)
-                        })
-                    })
+                dirs.iter().find(|inst_dir| {
+                    !consumed_installed_dirs.contains(*inst_dir)
+                        && installed_dir_matches_local_source(inst_dir, target_dir)
+                })
             })
             .cloned();
         let Some(claimed_dir) = matched_copy else {
@@ -2400,27 +2304,7 @@ fn verify_pnpm_install_matches_lockfile(project_root: &Path, lockfile_rel: &str)
         consumed_installed_dirs.insert(claimed_dir);
     }
     for (name, ver) in &expected_registry_pkgs {
-        let has_unclaimed_registry_dir =
-            installed
-                .get(&(name.clone(), ver.clone()))
-                .is_some_and(|dirs| {
-                    dirs.iter().any(|inst_dir| {
-                        if consumed_installed_dirs.contains(inst_dir) {
-                            return false;
-                        }
-                        if has_pnpm_store {
-                            is_explicit_pnpm_registry_store_entry(
-                                &canonical_nm,
-                                inst_dir,
-                                name,
-                                ver,
-                            )
-                        } else {
-                            !is_pnpm_file_store_entry(&canonical_nm, inst_dir)
-                        }
-                    })
-                });
-        if !has_unclaimed_registry_dir {
+        if !installed.contains_key(&(name.clone(), ver.clone())) {
             return false;
         }
     }
@@ -5006,67 +4890,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pnpm_store_entry_classification_distinguishes_registry_file_and_truncated_keys() {
-        let nm = Path::new("/repo/node_modules");
+    fn hash_local_pkg_tree_installed_side_rejects_git_file_node_modules_and_nested_case_variants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src-pkg");
+        let inst = tmp.path().join("inst-pkg");
+        for dir in [&src, &inst] {
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(
+                dir.join("package.json"),
+                r#"{"name":"local-lib","version":"1.0.0"}"#,
+            )
+            .unwrap();
+            std::fs::write(dir.join("src/index.js"), "module.exports = 1;\n").unwrap();
+        }
+        // Source skips root `.git` and nested `src/node_modules`; installed skips root `node_modules`.
+        std::fs::create_dir_all(src.join(".git")).unwrap();
+        std::fs::write(src.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(src.join("src/node_modules/dev-only")).unwrap();
+        std::fs::write(
+            src.join("src/node_modules/dev-only/index.js"),
+            "module.exports = 0;\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(inst.join("node_modules")).unwrap();
+        assert!(installed_dir_matches_local_source(&inst, &src));
 
-        // Explicit registry store keys (unscoped, peer-suffixed, scoped).
-        let reg_plain = nm.join(".pnpm/dup-lib@1.0.0/node_modules/dup-lib");
-        let reg_peer = nm.join(".pnpm/dup-lib@1.0.0_react@18.0.0/node_modules/dup-lib");
-        let reg_scoped = nm.join(".pnpm/@scope+pkg@2.3.4_peer@1.0.0/node_modules/@scope/pkg");
-        assert!(is_explicit_pnpm_registry_store_entry(
-            nm, &reg_plain, "dup-lib", "1.0.0"
-        ));
-        assert!(!is_pnpm_file_store_entry(nm, &reg_plain));
-        assert!(is_explicit_pnpm_registry_store_entry(
-            nm, &reg_peer, "dup-lib", "1.0.0"
-        ));
-        assert!(is_explicit_pnpm_registry_store_entry(
-            nm,
-            &reg_scoped,
-            "@scope/pkg",
-            "2.3.4"
-        ));
-        assert!(!is_pnpm_file_store_entry(nm, &reg_scoped));
+        // (a) Regular file named `Node_Modules` inside installed copy fails closed.
+        std::fs::remove_dir_all(inst.join("node_modules")).unwrap();
+        std::fs::write(inst.join("Node_Modules"), "not a dir").unwrap();
+        assert!(!installed_dir_matches_local_source(&inst, &src));
+        std::fs::remove_file(inst.join("Node_Modules")).unwrap();
+        assert!(installed_dir_matches_local_source(&inst, &src));
 
-        // Explicit `file:` store keys (unscoped, scoped `@scope+pkg@file+...`, bare `file+...`).
-        let file_plain = nm.join(".pnpm/dup-lib@file+packages+dup-a/node_modules/dup-lib");
-        let file_scoped = nm.join(".pnpm/@scope+pkg@file+packages+pkg/node_modules/@scope/pkg");
-        let file_bare = nm.join(".pnpm/file+packages+dup-a/node_modules/dup-lib");
-        assert!(is_pnpm_file_store_entry(nm, &file_plain));
-        assert!(!is_explicit_pnpm_registry_store_entry(
-            nm,
-            &file_plain,
-            "dup-lib",
-            "1.0.0"
-        ));
-        assert!(is_pnpm_file_store_entry(nm, &file_scoped));
-        assert!(!is_explicit_pnpm_registry_store_entry(
-            nm,
-            &file_scoped,
-            "@scope/pkg",
-            "2.3.4"
-        ));
-        assert!(is_pnpm_file_store_entry(nm, &file_bare));
-        assert!(!is_explicit_pnpm_registry_store_entry(
-            nm, &file_bare, "dup-lib", "1.0.0"
-        ));
+        // (b) Root `.git` directory (even empty!) inside installed copy fails closed.
+        std::fs::create_dir_all(inst.join(".git")).unwrap();
+        assert!(!installed_dir_matches_local_source(&inst, &src));
+        std::fs::remove_dir_all(inst.join(".git")).unwrap();
+        assert!(installed_dir_matches_local_source(&inst, &src));
 
-        // Truncated/hashed pnpm-10 key: classified as NEITHER registry NOR `file:` -> fails closed!
-        let truncated = nm.join(".pnpm/very-long-pkg_deadbeef01234567/node_modules/very-long-pkg");
-        assert!(!is_pnpm_file_store_entry(nm, &truncated));
-        assert!(!is_explicit_pnpm_registry_store_entry(
-            nm,
-            &truncated,
-            "very-long-pkg",
-            "1.0.0"
-        ));
-
-        // Hoisted `.pnpm/node_modules` is not a store key.
-        let hoisted = nm.join(".pnpm/node_modules/dup-lib");
-        assert!(!is_pnpm_file_store_entry(nm, &hoisted));
-        assert!(!is_explicit_pnpm_registry_store_entry(
-            nm, &hoisted, "dup-lib", "1.0.0"
-        ));
+        // (c) Nested `src/Node_Modules` directory inside installed copy fails closed.
+        std::fs::create_dir_all(inst.join("src/Node_Modules")).unwrap();
+        assert!(!installed_dir_matches_local_source(&inst, &src));
+        std::fs::remove_dir_all(inst.join("src/Node_Modules")).unwrap();
+        assert!(installed_dir_matches_local_source(&inst, &src));
     }
 
     #[test]
