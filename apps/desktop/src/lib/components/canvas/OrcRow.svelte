@@ -9,7 +9,7 @@
   import { usage } from "../../stores/usage.svelte";
   import type { WorkflowRunState } from "../../ipc/types";
   import TryAgainButton from "../usage/TryAgainButton.svelte";
-  import { limitsWaitNow, limitsWaitText, plainDecisionTitle } from "../../stores/projection";
+  import { codingStatusLines, limitsWaitNow, limitsWaitText, plainDecisionTitle, runApprovalCount, runChipText } from "../../stores/projection";
   import { rolesPrompt } from "../../stores/rolesPrompt.svelte";
   import { ui } from "../../stores/ui.svelte";
   import { formatStatusLabel } from "../../workflows/completion";
@@ -25,6 +25,11 @@
   const time = (at: number) => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   const liveRun = $derived(item.kind === "activity" && item.runId ? (daemon.state.workflowRuns[item.runId] ?? null) : null);
   const liveStages = $derived(liveRun ? Object.values(liveRun.stages) : []);
+  /** Tool approvals the run's turns wait on you for (they win over "coding"). */
+  // Approvals wait on you only while the run is live (a stale entry after it ended counts for nothing).
+  const liveApprovals = $derived(
+    liveRun && (liveRun.status === "running" || liveRun.status === "waiting") ? runApprovalCount(liveRun, daemon.approvals) : 0,
+  );
   type LimitsWait = NonNullable<WorkflowRunState["waitingForLimits"]>;
   /** The accounts a run waits on that still exist and can run (removed or off accounts drop). */
   const waitAccounts = (w: LimitsWait) =>
@@ -45,8 +50,8 @@
         if (await rolesPrompt.ensure(item.projectId)) await daemon.call({op:"orc_approve_start",project_id:item.projectId,proposal_id:item.proposalId});
       }
       else if (item.runId) {
-        const run = await daemon.call({op:"workflow_status", workflow_id:item.runId}) as {status:string; stages:{stage_id:string;state:string}[]};
-        actionText = [formatStatusLabel(run.status), ...run.stages.map(s => s.stage_id + " · " + formatStatusLabel(s.state))].join("\n");
+        const run = await daemon.call({op:"workflow_status", workflow_id:item.runId}) as {status:string; stages:{stage_id:string;state:string}[]; waiting_on?: unknown; coding?: unknown};
+        actionText = [formatStatusLabel(run.status), ...codingStatusLines(run), ...run.stages.map(s => s.stage_id + " · " + formatStatusLabel(s.state))].join("\n");
       }
     } catch (cause) {
       if (!rolesPrompt.handle(cause, item.kind === "activity" ? item.projectId : undefined)) actionText = startFailureMessage(cause, "Could not confirm the result. Try again.");
@@ -66,11 +71,18 @@
     {#if liveRun}
       <div class="mt-1 flex flex-wrap items-center gap-1.5" data-testid="activity-run-stages">
         <span
-          class="chip !h-5 text-2xs {liveRun.status === 'escalated' ? 'border-warn/40 bg-warn/10 text-warn' : ''}"
+          class="chip !h-5 text-2xs {liveRun.status === 'escalated' || liveApprovals > 0 ? 'border-warn/40 bg-warn/10 text-warn' : ''}"
           data-testid="activity-run-state"
           data-status={liveRun.status}
+          data-waiting-on={liveApprovals > 0
+            ? "person"
+            : liveRun.status === "waiting" && liveRun.codingWait
+              ? "coding"
+              : liveRun.status === "waiting" && liveRun.codingStalled
+                ? "stalled"
+                : undefined}
         >
-          {liveRun.status === "escalated" ? i18n.t("decision.needsYou") : liveRun.status}
+          {runChipText(liveRun, liveApprovals)}
         </span>
         {#each liveStages as st (st.stageId)}
           <span class="chip !h-5 text-2xs">{st.title} · {st.status}</span>

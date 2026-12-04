@@ -889,7 +889,7 @@ pub fn install_long_path_expander(expand: LongPathExpander) {
 /// `path` with Windows' short (8.3) names expanded, so `FNM_MU~1` is checked as
 /// `fnm_multishells`. Elsewhere, and for a path with no `~` in a name, `path` itself (nothing
 /// is read). Without an expander installed, each name with a `~` is expanded by resolving the
-/// path up to it ([`std::fs::canonicalize`] gives long names); a name that is itself a link
+/// path up to it ([`std::fs::canonicalize`] gives long names); a name that is itself a link or junction
 /// can't be expanded that way, and a path that can't be expanded is `None`: it is dropped
 /// rather than trusted.
 pub fn long_form(path: &Path) -> Option<PathBuf> {
@@ -906,7 +906,7 @@ pub fn long_form(path: &Path) -> Option<PathBuf> {
         if let Component::Normal(name) = part {
             if name.to_string_lossy().contains('~') {
                 let meta = std::fs::symlink_metadata(&out).ok()?;
-                if meta.file_type().is_symlink() {
+                if meta.file_type().is_symlink() || is_reparse_point(&meta) {
                     return None;
                 }
                 out = std::fs::canonicalize(&out).ok()?;
@@ -914,6 +914,22 @@ pub fn long_form(path: &Path) -> Option<PathBuf> {
         }
     }
     Some(out)
+}
+
+/// Whether `meta` is of a Windows reparse point: a junction or other link that
+/// `is_symlink` doesn't report.
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
 }
 
 #[cfg(test)]
@@ -1045,7 +1061,9 @@ pub fn inside_any(path: &Path, roots: &[PathBuf]) -> bool {
 }
 
 /// [`inside_any`] with `path`'s real path already read (the roots' come from [`folder_facts`]).
-fn inside_any_with(path: &Path, real: Option<&Path>, roots: &[PathBuf]) -> bool {
+/// A caller that must refuse a path it can't resolve reads `real` itself and refuses on
+/// failure, rather than passing `None`.
+pub fn inside_any_with(path: &Path, real: Option<&Path>, roots: &[PathBuf]) -> bool {
     roots.iter().any(|root| {
         let real_root = folder_facts(root).real;
         [Some(path), real]
@@ -1055,19 +1073,31 @@ fn inside_any_with(path: &Path, real: Option<&Path>, roots: &[PathBuf]) -> bool 
     })
 }
 
-/// A program found by name may be run: neither it nor where its link points is inside the
-/// folders no tool comes from (Tamma's data folder, with its worktrees), and its link doesn't
-/// point into a folder that isn't the person's ([`not_the_persons`]).
+/// A program found by name may be run:
+///
+/// - the path as written (and with short names expanded) passes [`lexically_usable`]: so a
+///   program straight in a project's `node_modules/.bin` is never run;
+/// - where its link points is local, isn't a folder that isn't the person's
+///   ([`not_the_persons`]), isn't inside the folders no tool comes from (Tamma's data folder,
+///   with its worktrees);
+/// - neither the folder it is in nor the folder its link leads to can be changed by other
+///   accounts.
+///
+/// Where the link points may be inside `node_modules`: every `npm install -g` program is a link
+/// such as `bin/claude -> ../lib/node_modules/@anthropic-ai/claude-code/cli.js`.
 pub fn usable_program(path: &Path) -> bool {
-    if !is_local_absolute(path) || not_the_persons(path) || in_node_modules(path) {
+    if !lexically_usable(path) {
         return false;
     }
     let (Some(long), Ok(real)) = (long_form(path), std::fs::canonicalize(path)) else {
         return false;
     };
     lexically_usable(&long)
-        && lexically_usable(&real)
+        && is_local_absolute(&real)
+        && !not_the_persons(&real)
         && !inside_any_with(path, Some(&real), &excluded_roots())
+        && path.parent().is_some_and(|dir| !writable_by_others(dir))
+        && real.parent().is_some_and(|dir| !writable_by_others(dir))
 }
 
 static EXCLUDED: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
@@ -1879,8 +1909,9 @@ pub(crate) fn link_folder(target: &Path, link: &Path) -> PathBuf {
     {
         let made = std::process::Command::new("cmd")
             .args(["/d", "/c", "mklink", "/J"])
-            .arg(link)
-            .arg(target)
+            // `cmd.exe` reads a `/` in a path as a switch.
+            .arg(link.to_string_lossy().replace('/', "\\"))
+            .arg(target.to_string_lossy().replace('/', "\\"))
             .output()
             .expect("run mklink");
         assert!(made.status.success(), "mklink /J failed: {made:?}");
@@ -2924,8 +2955,9 @@ mod manager_tests {
         assert!(at(&root.join("mise-data").join("shims")).is_some());
     }
 
+    /// The folders on macOS and Linux (built from the variables, so checked on every system).
     #[test]
-    fn unix_version_manager_folders_are_searched() {
+    fn version_manager_folders_on_macos_and_linux_are_searched() {
         let tmp = neutral_tempdir();
         let home = tmp.path().join("home");
         let fnm_base = home.join(".local/share/fnm");
@@ -3038,6 +3070,40 @@ mod manager_tests {
         std::os::unix::fs::symlink(&copy, bin.join("agy")).unwrap();
         assert!(!usable_program(&bin.join("agy")));
         assert!(usable_program(&file(&bin.join("claude"))));
+    }
+
+    /// `npm install -g` (Homebrew, `/usr/local`, nvm, fnm, `~/.npm-global`) puts a link in
+    /// `bin` that points into `lib/node_modules`: it is the person's program and runs. A program
+    /// straight in a `node_modules` folder (a project's `.bin`) still doesn't, nor a link whose
+    /// target's folder anyone can change.
+    #[cfg(unix)]
+    #[test]
+    fn an_npm_global_link_into_node_modules_is_a_usable_program() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = neutral_tempdir();
+        let root = tmp.path().canonicalize().unwrap();
+        file(&root.join("lib/node_modules/@pkg/cli/cli.js"));
+        let bin = dir(&root.join("bin"));
+        std::os::unix::fs::symlink("../lib/node_modules/@pkg/cli/cli.js", bin.join("claude"))
+            .unwrap();
+        assert!(usable_program(&bin.join("claude")));
+
+        let project_bin = dir(&root.join("project/node_modules/.bin"));
+        assert!(!usable_program(&file(&project_bin.join("claude"))));
+
+        let open = dir(&root.join("open"));
+        file(&open.join("cli.js"));
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::os::unix::fs::symlink(open.join("cli.js"), bin.join("opencode")).unwrap();
+        assert!(!usable_program(&bin.join("opencode")));
+
+        // A link to a safe program, but in a folder anyone can change, isn't run either.
+        std::os::unix::fs::symlink(
+            root.join("lib/node_modules/@pkg/cli/cli.js"),
+            open.join("claude"),
+        )
+        .unwrap();
+        assert!(!usable_program(&open.join("claude")));
     }
 
     #[test]

@@ -473,7 +473,13 @@ pub fn resolve_chosen_program(
         .into_iter()
         .find(|c| is_executable_file(c, is_windows, &pathext))
         .ok_or(ChosenProgramError::NotRunnable)?;
-    if tamma_core::tool_path::inside_any(&found, excluded) {
+    // A program whose real path can't be read isn't run: where it leads is unknown.
+    let real = std::fs::canonicalize(&found).map_err(|_| ChosenProgramError::NotRunnable)?;
+    // A local link may lead to a network share (`\\?\UNC\…`): what it leads to must be local too.
+    if !tamma_core::tool_path::is_local_absolute(&real) {
+        return Err(ChosenProgramError::NotLocal);
+    }
+    if tamma_core::tool_path::inside_any_with(&found, Some(&real), excluded) {
         return Err(ChosenProgramError::InTammaFolder);
     }
     Ok(found)
@@ -652,26 +658,39 @@ pub fn is_windows_batch_shim(path: &Path) -> bool {
 /// file isn't an npm shim Tamma can run with its Node directly.
 pub const MULTILINE_THROUGH_BATCH: &str = "This tool is installed as a .cmd file, which can't be given a message with more than one line. Install its .exe version, or reinstall it with npm.";
 
-/// The error for a program [`launch_target`] refused to start (an argument with a line break
-/// through a `.cmd` file), with its reason code; `None` for any other failure.
+/// Why an npm `.cmd` shim is refused ([`NpmShimTarget::Refused`]): it is written by npm, but
+/// what it would run fails a check (outside its own `node_modules`, in a folder others can
+/// change, in Tamma's folder, not on this computer, or no safe Node for it). It is then never
+/// run through `cmd.exe` either.
+pub const REFUSED_NPM_SHIM: &str = "This tool's npm .cmd file points at a program Tamma doesn't run (outside its own install folder, or somewhere other accounts can change). Reinstall it with npm, or choose its program.";
+
+/// The error for a program [`launch_target`] refused to start, with its reason code when it
+/// has one: an argument with a line break through a `.cmd` file
+/// ([`MULTILINE_THROUGH_BATCH`]), or an npm shim whose target fails a check
+/// ([`REFUSED_NPM_SHIM`]); `None` for any other failure.
 pub fn refused_launch(e: &std::io::Error) -> Option<crate::driver::ProviderError> {
-    (e.kind() == std::io::ErrorKind::InvalidInput && e.to_string() == MULTILINE_THROUGH_BATCH).then(
-        || {
+    if e.kind() == std::io::ErrorKind::InvalidInput && e.to_string() == MULTILINE_THROUGH_BATCH {
+        return Some(
             crate::driver::ProviderError::new(
                 crate::driver::ErrorKind::CannotRun,
                 MULTILINE_THROUGH_BATCH,
             )
-            .with_code(crate::driver::ReasonCode::MultilineThroughBatchShim)
-        },
+            .with_code(crate::driver::ReasonCode::MultilineThroughBatchShim),
+        );
+    }
+    (e.kind() == std::io::ErrorKind::PermissionDenied && e.to_string() == REFUSED_NPM_SHIM).then(
+        || crate::driver::ProviderError::new(crate::driver::ErrorKind::CannotRun, REFUSED_NPM_SHIM),
     )
 }
 
 /// What Tamma starts for `program` with `args`: the program resolved like any other
 /// ([`resolve_executable_in_env`]; never a bare name left for the system to look up), and on
-/// Windows an npm `.cmd` shim is run as its own Node with its script ([`npm_shim_target`]), so
-/// `cmd.exe` never sees the arguments. A `.cmd` or `.bat` that isn't such a shim is refused
-/// when an argument has a line break ([`MULTILINE_THROUGH_BATCH`], `InvalidInput`); one that
-/// isn't found is `NotFound`.
+/// Windows an npm `.cmd` shim is replaced by what it runs ([`npm_shim_target`]): the package's
+/// own program, or Node with the package's script. So `cmd.exe` never sees the arguments. A
+/// `.cmd` or `.bat` that isn't such a shim is refused when an argument has a line break
+/// ([`MULTILINE_THROUGH_BATCH`], `InvalidInput`); an npm shim whose target fails a check is
+/// always refused ([`REFUSED_NPM_SHIM`], `PermissionDenied`), never run through `cmd.exe`; one
+/// that isn't found is `NotFound`.
 pub fn launch_target(
     program: &str,
     args: &[String],
@@ -686,9 +705,17 @@ pub fn launch_target(
     })?;
     let args_os = || args.iter().map(std::ffi::OsString::from);
     if is_windows && is_windows_batch_shim(&resolved) {
-        if let Some((node, script)) = npm_shim_target(&resolved, env, is_windows) {
-            let all = std::iter::once(script.into_os_string()).chain(args_os());
-            return Ok((node, all.collect()));
+        match npm_shim_target(&resolved, env, is_windows) {
+            NpmShimTarget::Run(target, leading) => {
+                return Ok((target, leading.into_iter().chain(args_os()).collect()));
+            }
+            NpmShimTarget::Refused => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    REFUSED_NPM_SHIM,
+                ));
+            }
+            NpmShimTarget::NotNpmShim => {}
         }
         if args.iter().any(|a| a.contains(['\n', '\r'])) {
             return Err(std::io::Error::new(
@@ -700,80 +727,196 @@ pub fn launch_target(
     Ok((resolved, args_os().collect()))
 }
 
-/// The script an npm `.cmd` shim runs, relative to the shim's folder: the quoted
-/// `"%dp0%\node_modules\…"` (or `%~dp0%`) path in it. Only a path inside `node_modules` made
-/// of plain names (no `..`, no variables).
-pub fn parse_npm_cmd_shim(text: &str) -> Option<PathBuf> {
-    use std::path::Component;
-    let mut found = None;
-    for prefix in ["\"%dp0%\\", "\"%~dp0\\"] {
-        let mut rest = text;
-        while let Some(at) = rest.find(prefix) {
-            let after = &rest[at + prefix.len()..];
-            let end = after.find('"')?;
-            let rel = &after[..end];
-            rest = &after[end..];
-            if !rel.to_ascii_lowercase().starts_with("node_modules\\") {
-                continue;
-            }
-            if rel.contains(['%', '/', ':', '*', '?', '<', '>', '|', '\0']) {
-                return None;
-            }
-            let path: PathBuf = rel.split('\\').collect();
-            let plain = path
-                .components()
-                .all(|c| matches!(c, Component::Normal(n) if !n.is_empty()));
-            if !plain
-                || rel
-                    .split('\\')
-                    .any(|n| n.is_empty() || n.trim_end_matches(['.', ' ']).is_empty())
-            {
-                return None;
-            }
-            // Every script the shim names must be the same one.
-            match &found {
-                Some(prev) if prev != &path => return None,
-                _ => found = Some(path),
-            }
-        }
-    }
-    found
+/// What an npm `.cmd` shim runs ([`parse_npm_cmd_shim`]), relative to the shim's folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NpmShim {
+    /// A script whose `#!` line names Node, run with Node:
+    /// `"%_prog%"  "%dp0%\node_modules\…\index.js" %*`.
+    Node(PathBuf),
+    /// A file with no `#!` line, run itself: `"%dp0%\node_modules\…\claude.exe"   %*`. Claude
+    /// Code's and OpenCode's npm packages install their `.exe` this way.
+    Direct(PathBuf),
 }
 
-/// The Node and script to run in place of the npm shim `shim` ([`parse_npm_cmd_shim`]): the
-/// script must be a file inside the shim's own `node_modules` (links resolved), and Node is the
-/// one beside the shim (as the shim prefers; a version manager's folder has it), else the one
-/// found by name like any tool. `None` for anything else, such as a hand-written `.cmd`.
-pub fn npm_shim_target(
-    shim: &Path,
+/// The lines every shim npm 7 and later writes (cmd-shim 4+) starts with.
+const NPM_SHIM_HEAD: [&str; 8] = [
+    "@ECHO off",
+    "GOTO start",
+    ":find_dp0",
+    "SET dp0=%~dp0",
+    "EXIT /b",
+    ":start",
+    "SETLOCAL",
+    "CALL :find_dp0",
+];
+
+/// The lines that pick Node in a shim for a Node script.
+const NPM_SHIM_NODE: [&str; 6] = [
+    "IF EXIST \"%dp0%\\node.exe\" (",
+    "  SET \"_prog=%dp0%\\node.exe\"",
+    ") ELSE (",
+    "  SET \"_prog=node\"",
+    "  SET PATHEXT=%PATHEXT:;.JS;=;%",
+    ")",
+];
+
+/// How a shim for a Node script starts Node.
+const NPM_SHIM_NODE_RUN: &str =
+    "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"";
+
+/// What an npm `.cmd` shim runs, read only from the exact text npm 7 and later (cmd-shim 4+)
+/// writes: its fixed lines, then either `"%dp0%\<file>" %*` (the file run itself) or the Node
+/// lines and `"%_prog%" "%dp0%\<script>" %*`. The file must be inside `node_modules`, named
+/// with plain names (no `..`, no variables). Anything else (extra arguments or variables from
+/// the package's `#!` line, an older npm's shim, a hand-written `.cmd`) is `None`.
+pub fn parse_npm_cmd_shim(text: &str) -> Option<NpmShim> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let rest = lines.strip_prefix(&NPM_SHIM_HEAD[..])?;
+    let (node, run) = match rest {
+        [last] => (false, *last),
+        [node_lines @ .., last] if node_lines == &NPM_SHIM_NODE[..] => {
+            (true, last.strip_prefix(NPM_SHIM_NODE_RUN)?)
+        }
+        _ => return None,
+    };
+    let quoted = run.trim_start_matches(' ').strip_prefix("\"%dp0%\\")?;
+    let (rel, tail) = quoted.split_once('"')?;
+    if tail.trim_matches(' ') != "%*" {
+        return None;
+    }
+    let path = plain_package_path(rel)?;
+    Some(if node {
+        NpmShim::Node(path)
+    } else {
+        NpmShim::Direct(path)
+    })
+}
+
+/// `rel` (`node_modules\…`) as a path, when it is made of plain names only.
+fn plain_package_path(rel: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    if !rel.to_ascii_lowercase().starts_with("node_modules\\")
+        || rel.contains(['%', '/', ':', '*', '?', '<', '>', '|', '"', '\0'])
+        || rel
+            .split('\\')
+            .any(|n| n.trim_end_matches(['.', ' ']).is_empty())
+    {
+        return None;
+    }
+    let path: PathBuf = rel.split('\\').collect();
+    path.components()
+        .all(|c| matches!(c, Component::Normal(_)))
+        .then_some(path)
+}
+
+/// What [`npm_shim_target`] found in a `.cmd` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NpmShimTarget {
+    /// Not a shim npm wrote (a hand-written `.cmd`): it runs as any other `.cmd`.
+    NotNpmShim,
+    /// Start this program with these arguments before the person's.
+    Run(PathBuf, Vec<std::ffi::OsString>),
+    /// A shim npm wrote (or one that can't be read), whose target fails a check: never run.
+    Refused,
+}
+
+/// What to start in place of the npm shim `shim` ([`parse_npm_cmd_shim`]), with the arguments
+/// that go before the person's. The file must be inside the shim's own `node_modules` (links
+/// resolved; `node_modules` itself may not lead out of the shim's folder), on this computer,
+/// outside Tamma's folders, and in a folder others can't change.
+/// - A file run itself must be a program (`.exe` or `.com`); it is started directly.
+/// - A Node script runs with the Node beside the shim (as the shim prefers; a version manager's
+///   folder has it) when that folder is usable, else the one found by name like any tool.
+///
+/// [`NpmShimTarget::NotNpmShim`] for a hand-written `.cmd`; [`NpmShimTarget::Refused`] for an
+/// npm shim that fails any check, or a `.cmd` that can't be read.
+pub fn npm_shim_target(shim: &Path, env: &[(String, String)], is_windows: bool) -> NpmShimTarget {
+    use NpmShimTarget::{NotNpmShim, Refused, Run};
+    const MAX_SHIM: u64 = 64 * 1024;
+    let Some(dir) = shim
+        .parent()
+        .filter(|d| tamma_core::tool_path::is_local_absolute(d))
+    else {
+        return Refused;
+    };
+    let Ok(meta) = std::fs::metadata(shim) else {
+        return Refused;
+    };
+    // npm's shims are a few hundred bytes; a large `.cmd` is someone's own script.
+    if meta.len() > MAX_SHIM {
+        return NotNpmShim;
+    }
+    let Ok(bytes) = std::fs::read(shim) else {
+        return Refused;
+    };
+    let Some(parsed) = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(parse_npm_cmd_shim)
+    else {
+        return NotNpmShim;
+    };
+    npm_shim_checked_target(dir, parsed, env, is_windows).map_or(Refused, |(p, a)| Run(p, a))
+}
+
+/// [`npm_shim_target`]'s checks for a shim npm wrote, in `dir`; `None` when one fails.
+fn npm_shim_checked_target(
+    dir: &Path,
+    parsed: NpmShim,
     env: &[(String, String)],
     is_windows: bool,
-) -> Option<(PathBuf, PathBuf)> {
-    const MAX_SHIM: u64 = 64 * 1024;
-    let dir = shim
-        .parent()
-        .filter(|d| tamma_core::tool_path::is_local_absolute(d))?;
-    if std::fs::metadata(shim).ok()?.len() > MAX_SHIM {
-        return None;
-    }
-    let text = std::fs::read_to_string(shim).ok()?;
-    let script = dir.join(parse_npm_cmd_shim(&text)?);
-    let modules = std::fs::canonicalize(dir.join("node_modules")).ok()?;
-    let real_script = std::fs::canonicalize(&script).ok()?;
-    if !real_script.starts_with(&modules) || !real_script.is_file() {
-        return None;
-    }
-    let beside = dir.join(if is_windows { "node.exe" } else { "node" });
-    let node = if beside.is_file() {
-        tamma_core::tool_path::usable_program(&beside).then_some(beside)?
-    } else {
-        resolve_executable_in_env("node", env, is_windows)?
+) -> Option<(PathBuf, Vec<std::ffi::OsString>)> {
+    use tamma_core::tool_path::{inside_any_with, is_local_absolute, writable_by_others};
+    let rel = match &parsed {
+        NpmShim::Node(rel) | NpmShim::Direct(rel) => rel,
     };
-    Some((node, script))
+    let file = dir.join(rel);
+    let excluded = tamma_core::tool_path::excluded_roots();
+    // `node_modules` itself may be a link or junction: it must stay inside the shim's folder.
+    let real_dir = std::fs::canonicalize(dir).ok()?;
+    let modules = std::fs::canonicalize(dir.join("node_modules")).ok()?;
+    let real = std::fs::canonicalize(&file).ok()?;
+    if !is_local_absolute(&real_dir)
+        || !is_local_absolute(&modules)
+        || !is_local_absolute(&real)
+        || !modules.starts_with(&real_dir)
+        || !real.starts_with(&modules)
+        || !real.is_file()
+        || inside_any_with(&file, Some(&real), &excluded)
+        || real.parent().is_none_or(writable_by_others)
+    {
+        return None;
+    }
+    match parsed {
+        NpmShim::Direct(_) => {
+            let program = file
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("com"));
+            program.then_some((file, Vec::new()))
+        }
+        NpmShim::Node(_) => {
+            // The Node beside the shim only in a folder others can't change (a shim may sit in
+            // an open folder such as `C:\Users\Public`); else the one found like any tool.
+            let beside = dir.join(if is_windows { "node.exe" } else { "node" });
+            let node = if beside.is_file()
+                && tamma_core::tool_path::usable_entry(dir, &excluded)
+                && tamma_core::tool_path::usable_program(&beside)
+            {
+                beside
+            } else {
+                resolve_executable_in_env("node", env, is_windows)?
+            };
+            Some((node, vec![file.into_os_string()]))
+        }
+    }
 }
 
 /// Builds a `std::process::Command` for `program` ([`launch_target`]: resolved, and an npm
-/// `.cmd` shim run as Node with its script) and applies `CREATE_NO_WINDOW` on Windows so
+/// `.cmd` shim replaced by what it runs) and applies `CREATE_NO_WINDOW` on Windows so
 /// background probes never flash a console window. Fails when the program isn't found, or
 /// can't take these arguments ([`MULTILINE_THROUGH_BATCH`]).
 pub fn build_command_no_window(
@@ -1015,9 +1158,14 @@ pub(crate) fn pi_auth(success: bool, output: &str) -> AuthStatus {
 }
 
 fn check_gemini_auth(env: &[(String, String)]) -> AuthStatus {
+    // Only local folders: a network share is never opened (it would get the person's sign-in).
     let folder = env_lookup(env, "GEMINI_HOME")
-        .map(PathBuf::from)
-        .or_else(|| home_from_env(env, cfg!(windows)).map(|h| h.join(".gemini")));
+        .and_then(tamma_core::tool_path::local_folder)
+        .or_else(|| {
+            home_from_env(env, cfg!(windows))
+                .filter(|h| tamma_core::tool_path::is_local_absolute(h))
+                .map(|h| h.join(".gemini"))
+        });
     if let Some(dir) = folder {
         for file in ["oauth_creds.json", "google_accounts.json"] {
             let p = dir.join(file);
@@ -1451,57 +1599,132 @@ example   small-model  16K      4K       no        no";
         assert_eq!(driver_binary_candidates(&DriverKind::Antigravity)[0], "agy");
     }
 
-    /// What npm 7+ (cmd-shim) writes for a package's program.
-    const NPM_SHIM: &str = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js\" %*\r\n";
+    /// The shims npm 10 (cmd-shim 7) writes for Claude Code's and OpenCode's packages, whose
+    /// `bin` is an `.exe` (no `#!` line: run itself), and for Gemini's, a Node script.
+    const CLAUDE_SHIM: &str = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\"   %*\r\n";
+    const OPENCODE_SHIM: &str = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\"%dp0%\\node_modules\\opencode-ai\\bin\\opencode.exe\"   %*\r\n";
+    const GEMINI_SHIM: &str = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\@google\\gemini-cli\\dist\\index.js\" %*\r\n";
+
+    fn package_path(parts: &[&str]) -> PathBuf {
+        std::iter::once("node_modules")
+            .chain(parts.iter().copied())
+            .collect()
+    }
 
     #[test]
-    fn an_npm_shims_script_is_read_from_it() {
-        let want: PathBuf = ["node_modules", "@anthropic-ai", "claude-code", "cli.js"]
-            .iter()
-            .collect();
-        assert_eq!(parse_npm_cmd_shim(NPM_SHIM), Some(want.clone()));
-        // Older npm: `%~dp0\`, named twice.
-        let old = "@IF EXIST \"%~dp0\\node.exe\" (\r\n  \"%~dp0\\node.exe\"  \"%~dp0\\node_modules\\@anthropic-ai\\claude-code\\cli.js\" %*\r\n) ELSE (\r\n  node  \"%~dp0\\node_modules\\@anthropic-ai\\claude-code\\cli.js\" %*\r\n)";
-        assert_eq!(parse_npm_cmd_shim(old), Some(want));
+    fn what_an_npm_shim_runs_is_read_from_it() {
+        assert_eq!(
+            parse_npm_cmd_shim(CLAUDE_SHIM),
+            Some(NpmShim::Direct(package_path(&[
+                "@anthropic-ai",
+                "claude-code",
+                "bin",
+                "claude.exe"
+            ])))
+        );
+        assert_eq!(
+            parse_npm_cmd_shim(OPENCODE_SHIM),
+            Some(NpmShim::Direct(package_path(&[
+                "opencode-ai",
+                "bin",
+                "opencode.exe"
+            ])))
+        );
+        assert_eq!(
+            parse_npm_cmd_shim(GEMINI_SHIM),
+            Some(NpmShim::Node(package_path(&[
+                "@google",
+                "gemini-cli",
+                "dist",
+                "index.js"
+            ])))
+        );
+        // Line endings don't matter.
+        assert!(parse_npm_cmd_shim(&CLAUDE_SHIM.replace("\r\n", "\n")).is_some());
+        let head = CLAUDE_SHIM.rsplit_once("\"%dp0%").unwrap().0;
+        let node_head = GEMINI_SHIM.rsplit_once("\"%_prog%\"").unwrap().0;
         // Anything else is not a shim Tamma runs itself.
         for text in [
-            "@ECHO off\r\n\"%~dp0echo-args.exe\" %*\r\n",
-            "\"%dp0%\\..\\elsewhere\\cli.js\" %*",
-            "\"%dp0%\\node_modules\\..\\..\\cli.js\" %*",
-            "\"%dp0%\\node_modules\\%OTHER%\\cli.js\" %*",
-            "\"%dp0%\\node_modules\\a\\cli.js\" \"%dp0%\\node_modules\\b\\cli.js\"",
-            "\"%dp0%\\node_modules\\C:\\cli.js\"",
-            "\"%dp0%\\node_modules\\a\\\\cli.js\"",
-            "\"%dp0%\\node_modules\\. \\cli.js\"",
-            "",
+            // A hand-written one.
+            "@ECHO off\r\n\"%~dp0echo-args.exe\" %*\r\n".to_owned(),
+            // An older npm's.
+            "@IF EXIST \"%~dp0\\node.exe\" (\r\n  \"%~dp0\\node.exe\"  \"%~dp0\\node_modules\\a\\cli.js\" %*\r\n) ELSE (\r\n  node  \"%~dp0\\node_modules\\a\\cli.js\" %*\r\n)".to_owned(),
+            // Outside `node_modules`, `..`, variables, odd names.
+            format!("{head}\"%dp0%\\..\\elsewhere\\a.exe\" %*"),
+            format!("{head}\"%dp0%\\node_modules\\..\\..\\a.exe\" %*"),
+            format!("{head}\"%dp0%\\node_modules\\%OTHER%\\a.exe\" %*"),
+            format!("{head}\"%dp0%\\node_modules\\C:\\a.exe\" %*"),
+            format!("{head}\"%dp0%\\node_modules\\a\\\\a.exe\" %*"),
+            format!("{head}\"%dp0%\\node_modules\\. \\a.exe\" %*"),
+            // Something more on the line, or another line.
+            format!("{head}\"%dp0%\\node_modules\\a\\a.exe\" --flag %*"),
+            format!("{head}\"%dp0%\\node_modules\\a\\a.exe\" %* & calc.exe"),
+            format!("{head}calc.exe\r\n\"%dp0%\\node_modules\\a\\a.exe\" %*"),
+            // Arguments or variables from the package's `#!` line.
+            format!("{node_head}\"%_prog%\" --inspect \"%dp0%\\node_modules\\a\\cli.js\" %*"),
+            format!("SET X=1\r\n{node_head}\"%_prog%\"  \"%dp0%\\node_modules\\a\\cli.js\" %*"),
+            String::new(),
         ] {
-            assert_eq!(parse_npm_cmd_shim(text), None, "{text}");
+            assert_eq!(parse_npm_cmd_shim(&text), None, "{text}");
         }
     }
 
-    /// A folder like `%APPDATA%\npm` (or a version manager's) with the npm shim `claude.cmd`,
-    /// its package, and optionally Node beside it.
-    fn npm_folder(root: &Path, node_beside: bool) -> (PathBuf, PathBuf) {
+    /// A folder like `%APPDATA%\npm` (or a version manager's) holding the npm shim `shim` and
+    /// the package file it names, and optionally Node beside it.
+    fn npm_folder(root: &Path, shim_text: &str, node_beside: bool) -> (PathBuf, PathBuf) {
         let dir = root.join("npm");
-        let script = dir.join("node_modules/@anthropic-ai/claude-code/cli.js");
-        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
-        std::fs::write(&script, "console.log('hi')").unwrap();
-        let shim = dir.join("claude.cmd");
-        std::fs::write(&shim, NPM_SHIM).unwrap();
+        let rel = match parse_npm_cmd_shim(shim_text).unwrap() {
+            NpmShim::Node(rel) | NpmShim::Direct(rel) => rel,
+        };
+        let file = dir.join(rel);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"MZ").unwrap();
+        let shim = dir.join("tool.cmd");
+        std::fs::write(&shim, shim_text).unwrap();
         if node_beside {
             std::fs::write(dir.join("node.exe"), b"MZ").unwrap();
         }
-        (shim, script)
+        (shim, file)
     }
 
-    /// On Windows a message with a line break never goes through `cmd.exe`: an npm shim runs
-    /// as its own Node with its script, and any other `.cmd` is refused with a reason code.
-    /// (Built with Windows' rules on every system: nothing is started.)
+    /// The main path: `claude.cmd` and `opencode.cmd` from a global npm install run their
+    /// package's `.exe` directly, with every argument as is. (Built with Windows' rules on
+    /// every system: nothing is started.)
+    #[test]
+    fn claude_and_opencode_from_npm_run_their_own_program() {
+        let env = vec![("PATHEXT".to_owned(), ".COM;.EXE;.BAT;.CMD".to_owned())];
+        for text in [CLAUDE_SHIM, OPENCODE_SHIM] {
+            let tmp = neutral_tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let (shim, exe) = npm_folder(&root, text, false);
+            let args = vec!["--version".to_owned(), "line one\nline two".to_owned()];
+            let (program, got) =
+                launch_target(&shim.display().to_string(), &args, &env, true).unwrap();
+            assert_eq!(program, exe);
+            assert_eq!(
+                got,
+                args.iter()
+                    .map(std::ffi::OsString::from)
+                    .collect::<Vec<_>>()
+            );
+            // A package file that isn't a program is not started this way.
+            let tmp = neutral_tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let script = text.replace(".exe\"", ".js\"");
+            let (shim, _) = npm_folder(&root, &script, false);
+            assert_eq!(npm_shim_target(&shim, &env, true), NpmShimTarget::Refused);
+            assert_refused(&shim, &env);
+        }
+    }
+
+    /// On Windows a message with a line break never goes through `cmd.exe`: an npm shim for a
+    /// Node script runs as its own Node with its script, and any other `.cmd` is refused with a
+    /// reason code.
     #[test]
     fn a_multi_line_message_never_goes_through_a_cmd_file() {
         let tmp = neutral_tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        let (shim, script) = npm_folder(&root, true);
+        let (shim, script) = npm_folder(&root, GEMINI_SHIM, true);
         let env = vec![("PATHEXT".to_owned(), ".COM;.EXE;.BAT;.CMD".to_owned())];
         let args = vec!["--prompt=line one\nline two".to_owned()];
         let (program, got) = launch_target(&shim.display().to_string(), &args, &env, true).unwrap();
@@ -1531,18 +1754,18 @@ example   small-model  16K      4K       no        no";
         assert!(refused_launch(&err).is_none());
     }
 
-    /// The shim's script must be in its own `node_modules`; without Node beside it, Node is
-    /// found like any tool, and without one at all the shim isn't run this way.
+    /// The shim's file must be in its own `node_modules`; without Node beside it, Node is found
+    /// like any tool, and without one at all the shim isn't run this way.
     #[test]
-    fn an_npm_shim_runs_only_its_own_script_with_a_node_found_safely() {
+    fn an_npm_shim_runs_only_its_own_file_with_a_node_found_safely() {
         let tmp = neutral_tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        let (shim, script) = npm_folder(&root, false);
+        let (shim, script) = npm_folder(&root, GEMINI_SHIM, false);
         let pathext = ("PATHEXT".to_owned(), ".COM;.EXE;.BAT;.CMD".to_owned());
         // No Node anywhere.
         assert_eq!(
             npm_shim_target(&shim, std::slice::from_ref(&pathext), true),
-            None
+            NpmShimTarget::Refused
         );
         // Node installed in its own folder, on `PATH`.
         let node_dir = root.join("nodejs");
@@ -1554,19 +1777,88 @@ example   small-model  16K      4K       no        no";
         ];
         assert_eq!(
             npm_shim_target(&shim, &env, true),
-            Some((node_dir.join("node.exe"), script.clone()))
+            NpmShimTarget::Run(
+                node_dir.join("node.exe"),
+                vec![script.clone().into_os_string()]
+            )
         );
         // A package folder that is a link out of `node_modules` is not followed.
         #[cfg(unix)]
         {
             let outside = root.join("outside");
             std::fs::create_dir_all(&outside).unwrap();
-            std::fs::write(outside.join("cli.js"), "x").unwrap();
+            std::fs::write(outside.join("index.js"), "x").unwrap();
             let package = script.parent().unwrap();
             std::fs::remove_dir_all(package).unwrap();
             std::os::unix::fs::symlink(&outside, package).unwrap();
-            assert_eq!(npm_shim_target(&shim, &env, true), None);
+            assert_eq!(npm_shim_target(&shim, &env, true), NpmShimTarget::Refused);
+            // Refused outright: not run through `cmd.exe` even for a one-line `--version`.
+            assert_refused(&shim, &env);
         }
+    }
+
+    /// The shim's `node_modules` may not itself be a link or junction that leads out of the
+    /// shim's folder, even when the package inside it looks right.
+    #[test]
+    fn an_npm_shim_whose_node_modules_leads_elsewhere_is_not_followed() {
+        let env = vec![("PATHEXT".to_owned(), ".COM;.EXE;.BAT;.CMD".to_owned())];
+        let tmp = neutral_tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (shim, exe) = npm_folder(&root, CLAUDE_SHIM, false);
+        assert_eq!(
+            npm_shim_target(&shim, &env, true),
+            NpmShimTarget::Run(exe, Vec::new())
+        );
+        let modules = shim.parent().unwrap().join("node_modules");
+        let elsewhere = root.join("elsewhere").join("node_modules");
+        std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+        std::fs::rename(&modules, &elsewhere).unwrap();
+        link_folder(&elsewhere, &modules);
+        assert_eq!(npm_shim_target(&shim, &env, true), NpmShimTarget::Refused);
+        // Refused outright: not run through `cmd.exe` even for a one-line `--version`.
+        assert_refused(&shim, &env);
+        unlink_folder(&modules);
+    }
+
+    /// Node beside a shim in a folder anyone can change isn't used: Node is found like any tool.
+    #[cfg(unix)]
+    #[test]
+    fn node_beside_a_shim_in_an_open_folder_is_not_used() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = neutral_tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (shim, script) = npm_folder(&root, GEMINI_SHIM, true);
+        let dir = shim.parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let pathext = ("PATHEXT".to_owned(), ".COM;.EXE;.BAT;.CMD".to_owned());
+        assert_eq!(
+            npm_shim_target(&shim, std::slice::from_ref(&pathext), true),
+            NpmShimTarget::Refused
+        );
+        let node_dir = root.join("nodejs");
+        std::fs::create_dir_all(&node_dir).unwrap();
+        std::fs::write(node_dir.join("node.exe"), b"MZ").unwrap();
+        let env = vec![pathext, ("PATH".to_owned(), node_dir.display().to_string())];
+        assert_eq!(
+            npm_shim_target(&shim, &env, true),
+            NpmShimTarget::Run(node_dir.join("node.exe"), vec![script.into_os_string()])
+        );
+    }
+
+    /// `launch_target` refuses the npm shim `shim` for a one-line `--version` too, with
+    /// [`REFUSED_NPM_SHIM`]: a rejected shim never falls back to `cmd.exe`.
+    fn assert_refused(shim: &Path, env: &[(String, String)]) {
+        let err = launch_target(
+            &shim.display().to_string(),
+            &["--version".to_owned()],
+            env,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        let refused = refused_launch(&err).unwrap();
+        assert_eq!(refused.kind, crate::driver::ErrorKind::CannotRun);
+        assert_eq!(refused.code, None);
     }
 
     /// Makes `link` a link to the folder `target`, as fnm's `aliases\default` is (a junction on
@@ -1579,8 +1871,9 @@ example   small-model  16K      4K       no        no";
         {
             let made = Command::new("cmd")
                 .args(["/d", "/c", "mklink", "/J"])
-                .arg(link)
-                .arg(target)
+                // `cmd.exe` reads a `/` in a path as a switch.
+                .arg(link.to_string_lossy().replace('/', "\\"))
+                .arg(target.to_string_lossy().replace('/', "\\"))
                 .output()
                 .unwrap();
             assert!(made.status.success(), "{made:?}");

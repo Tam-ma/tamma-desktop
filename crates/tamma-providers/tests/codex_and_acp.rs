@@ -1389,9 +1389,11 @@ fn acp_permission_requests_preserve_native_option_ids_and_fail_closed() {
         selected(run(with(ApprovalDecision::AllowOnce))),
         "proceed-once-7"
     );
+    // A shell request is never remembered for the session: "Approve and remember" keeps only
+    // that exact command in Tamma, so the harness is answered with its allow-once option.
     assert_eq!(
         selected(run(with(ApprovalDecision::AllowSession))),
-        "proceed-always-7"
+        "proceed-once-7"
     );
     assert_eq!(
         selected(run(with(ApprovalDecision::deny("no")))),

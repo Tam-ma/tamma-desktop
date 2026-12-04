@@ -1092,6 +1092,11 @@ impl<F: Fn(TurnEvent) + Send + Sync> TurnEventSink for FnSink<F> {
 /// Decides tool approvals for a session.
 pub trait ApprovalHandler: Send + Sync {
     fn decide(&self, req: &ApprovalRequest) -> ApprovalDecision;
+    /// Whether an earlier "allow for this session" may answer `req` without asking. A handler
+    /// with a policy re-checks refusals and requests that must ask a person.
+    fn session_grant_applies(&self, _req: &ApprovalRequest) -> bool {
+        true
+    }
 }
 
 /// The fail-closed default: every tool request is denied.
@@ -1395,6 +1400,13 @@ impl TurnExecutionContext {
             return next();
         }
         self.steer.as_ref()?.lock().ok()?.try_recv().ok()
+    }
+
+    /// Whether an earlier session grant may answer `req` (no handler: never).
+    pub fn session_grant_applies(&self, req: &ApprovalRequest) -> bool {
+        self.approvals
+            .as_ref()
+            .is_some_and(|h| h.session_grant_applies(req))
     }
 
     /// Asks the attached handler (or fails closed), bounded by `approval_timeout`.
