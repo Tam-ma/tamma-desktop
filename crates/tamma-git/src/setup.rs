@@ -124,10 +124,16 @@ impl Workspace {
             .clone()
     }
 
-    fn running_deps_installs(&self) -> std::sync::MutexGuard<'_, HashMap<String, Child>> {
+    fn running_deps_installs(&self) -> std::sync::MutexGuard<'_, HashMap<String, (u64, Child)>> {
         self.running_deps_installs
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn next_deps_install_gen(&self) -> u64 {
+        self.deps_install_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
     }
 
     fn notify_deps_done(&self) {
@@ -377,17 +383,36 @@ impl Workspace {
         };
         match self.spawn_deps_install(rec, project_root, plan) {
             Ok(child) => {
-                self.running_deps_installs()
-                    .insert(rec.worktree_id.clone(), child);
+                let gen_id = self.next_deps_install_gen();
+                if let Some((_, mut prev_child)) = self
+                    .running_deps_installs()
+                    .insert(rec.worktree_id.clone(), (gen_id, child))
+                {
+                    kill_tree(&mut prev_child);
+                }
                 record.pending_reason = Some("installing".into());
                 let ws = hooks.ws.clone();
                 let id = rec.worktree_id.clone();
+                let expected_digest = plan.plan_digest.clone();
                 let mode_after = plan.mode_after_install;
                 let spawned = std::thread::Builder::new()
                     .name("tamma-worktree-deps".into())
-                    .spawn(move || watch_deps_install(ws, id, mode_after));
+                    .spawn(move || {
+                        watch_deps_install(ws, id, gen_id, expected_digest, mode_after);
+                    });
                 if spawned.is_err() {
-                    if let Some(mut child) = self.running_deps_installs().remove(&rec.worktree_id) {
+                    let removed = {
+                        let mut running = self.running_deps_installs();
+                        if running
+                            .get(&rec.worktree_id)
+                            .is_some_and(|(g, _)| *g == gen_id)
+                        {
+                            running.remove(&rec.worktree_id).map(|(_, c)| c)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(mut child) = removed {
                         kill_tree(&mut child);
                     }
                     self.notify_deps_done();
@@ -449,7 +474,7 @@ impl Workspace {
         }
 
         // Stop any in-flight install for the stale inputs.
-        if let Some(mut child) = self.running_deps_installs().remove(worktree_id) {
+        if let Some((_, mut child)) = self.running_deps_installs().remove(worktree_id) {
             kill_tree(&mut child);
             self.notify_deps_done();
         }
@@ -808,7 +833,7 @@ impl Workspace {
             kill_tree(&mut child);
         }
         let deps_child = self.running_deps_installs().remove(worktree_id);
-        if let Some(mut child) = deps_child {
+        if let Some((_, mut child)) = deps_child {
             kill_tree(&mut child);
             self.notify_deps_done();
         }
@@ -957,23 +982,34 @@ fn watch(ws: Weak<Workspace>, id: String) {
     }
 }
 
-fn watch_deps_install(ws: Weak<Workspace>, id: String, mode_after_install: DepsMode) {
+fn watch_deps_install(
+    ws: Weak<Workspace>,
+    id: String,
+    gen_id: u64,
+    expected_plan_digest: String,
+    mode_after_install: DepsMode,
+) {
     let deadline = Instant::now() + SETUP_TIMEOUT;
     let (ws, outcome) = loop {
         let Some(ws) = ws.upgrade() else { return };
         let step = {
             let mut running = ws.running_deps_installs();
-            let Some(child) = running.get_mut(&id) else {
+            let Some((cur_gen, child)) = running.get_mut(&id) else {
                 ws.notify_deps_done();
                 return;
             };
+            // A newer install or recheck superseded this watcher: exit without touching state.
+            if *cur_gen != gen_id {
+                ws.notify_deps_done();
+                return;
+            }
             let step = match child.try_wait() {
                 Ok(Some(status)) => Some((Outcome::Exited(status), false)),
                 Ok(None) if Instant::now() >= deadline => Some((Outcome::TimedOut, true)),
                 Ok(None) => None,
                 Err(_) => Some((Outcome::WaitFailed, true)),
             };
-            step.map(|(outcome, kill)| (outcome, kill, running.remove(&id)))
+            step.map(|(outcome, kill)| (outcome, kill, running.remove(&id).map(|(_, child)| child)))
         };
         match step {
             Some((outcome, kill, child)) => {
@@ -993,17 +1029,48 @@ fn watch_deps_install(ws: Weak<Workspace>, id: String, mode_after_install: DepsM
         &format!("\n[tamma] deps install {outcome}\n"),
         false,
     );
-    if let Ok(rec) = ws.get(&id) {
-        let mut deps = rec.deps.unwrap_or_default();
+    // Atomically update the worktree record ONLY if it still matches the exact `plan_digest`
+    // and `"installing"` state this watcher started for, preventing a stale completion from
+    // overwriting a newer pending plan.
+    let mut updated = false;
+    let _ = ws.mutate(|m| {
+        let Some(rec) = m.worktree_mut(&id) else {
+            return Ok(());
+        };
+        let Some(deps) = rec.deps.as_mut() else {
+            return Ok(());
+        };
+        if deps.plan_digest.as_deref() != Some(expected_plan_digest.as_str())
+            || deps.pending_reason.as_deref() != Some("installing")
+        {
+            return Ok(());
+        }
         if outcome.ok() {
-            deps.mode = mode_after_install;
-            deps.outcome = DepsOutcome::Ready;
-            deps.dep_bin_pins = deps::compute_dep_bin_pins(&rec.worktree_path);
+            // Re-verify live inputs did not drift while the background install ran.
+            let live_inputs = deps::compute_inputs_sha256(
+                &rec.worktree_path,
+                deps.ecosystem,
+                deps.lockfile_rel.as_deref(),
+            );
+            if live_inputs.is_some() && live_inputs == deps.inputs_sha256 {
+                deps.mode = mode_after_install;
+                deps.outcome = DepsOutcome::Ready;
+                deps.dep_bin_pins = deps::compute_dep_bin_pins(&rec.worktree_path);
+                deps.pending_reason = None;
+            } else {
+                // Inputs drifted during background install: never mark Ready!
+                deps.outcome = DepsOutcome::Pending;
+                deps.pending_reason = Some("awaiting_approval".into());
+            }
         } else {
             deps.outcome = DepsOutcome::Failed;
+            deps.pending_reason = None;
         }
-        deps.pending_reason = None;
-        let _ = ws.set_deps_record(&id, deps);
+        rec.updated_at = tamma_core::now_rfc3339();
+        updated = true;
+        Ok(())
+    });
+    if updated {
         ws.emit_deps_event(&id);
     }
     ws.notify_deps_done();

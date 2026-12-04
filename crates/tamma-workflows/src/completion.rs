@@ -1351,11 +1351,9 @@ impl Workflows {
                 ));
             }
         }
-        if !commands.is_empty() {
+        for (key, argv) in commands {
             self.ensure_deps_ready_for_path(folder)
                 .map_err(|e| e.to_string())?;
-        }
-        for (key, argv) in commands {
             let outcome = self
                 .cfg
                 .ports
@@ -1476,12 +1474,10 @@ impl Workflows {
                 }
             }
         }
-        if !cmds.is_empty() || !allowed.is_empty() {
-            self.ensure_deps_ready_for_path(dir)
-                .map_err(|e| e.to_string())?;
-        }
         clean()?;
         for (i, argv) in cmds.iter().enumerate() {
+            self.ensure_deps_ready_for_path(dir)
+                .map_err(|e| e.to_string())?;
             let kind = if i == 0 { "test" } else { "lint" };
             let r = self
                 .cfg
@@ -1518,6 +1514,8 @@ impl Workflows {
             }
             // Each run command starts from the verified commit and must leave it as it was.
             clean()?;
+            self.ensure_deps_ready_for_path(dir)
+                .map_err(|e| e.to_string())?;
             let r = self
                 .cfg
                 .ports

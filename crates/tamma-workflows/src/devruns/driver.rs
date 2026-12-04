@@ -1072,13 +1072,62 @@ impl Workflows {
         Ok(policy)
     }
 
+    fn gate_devrun_deps(
+        &self,
+        work: Option<&crate::engine::WorkflowRow>,
+        root: &Path,
+    ) -> Result<()> {
+        let Some(ws) = &self.cfg.ports.workspace else {
+            return Ok(());
+        };
+        let Some(wt) = ws.worktree_containing(root) else {
+            return Ok(());
+        };
+        if let Some(wf) = work {
+            match self.before_step_deps_check(
+                wf,
+                &wt.worktree_id,
+                crate::deps::StepClass::TestOrRun,
+            )? {
+                crate::deps::DepsGate::Proceed => self.ensure_deps_ready_for_exec(&wt.worktree_id),
+                crate::deps::DepsGate::Wait {
+                    task_id,
+                    bookmark_id,
+                } => Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    "IMPLEMENT.DEPS.PENDING",
+                    "Worktree dependencies require install approval before running tests.",
+                )
+                .with_data(json!({
+                    "reason": "IMPLEMENT.DEPS.PENDING",
+                    "worktree_id": wt.worktree_id,
+                    "task_id": task_id,
+                    "bookmark_id": bookmark_id,
+                }))),
+                crate::deps::DepsGate::Declined => Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    "IMPLEMENT.DEPS.DECLINED",
+                    "Worktree dependency install was declined before running tests.",
+                )),
+                crate::deps::DepsGate::Failed(msg) => Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    "IMPLEMENT.DEPS.FAILED",
+                    msg,
+                )),
+            }
+        } else {
+            self.ensure_deps_ready_or_auto_install(&wt.worktree_id)
+        }
+    }
+
     fn run_tests(
         &self,
+        work: Option<&crate::engine::WorkflowRow>,
         root: &Path,
         cmd: Option<&Vec<String>>,
     ) -> Option<crate::ports::CommandOutcome> {
         cmd.filter(|c| !c.is_empty()).map(|c| {
-            if let Err(err) = self.ensure_deps_ready_for_path(root) {
+            if let Err(err) = self.gate_devrun_deps(work, root) {
                 let timed_out = err.data.as_ref().and_then(|d| d["reason"].as_str())
                     == Some("IMPLEMENT.DEPS.TIMEOUT");
                 return crate::ports::CommandOutcome {
@@ -1124,7 +1173,10 @@ impl Workflows {
         let git = self.cfg.ports.workspace.as_ref().map(|ws| ws.git().clone());
         // Red counts against the tests before red: measured once, before the first red turn.
         if kind == Kind::Coding && stage == coding::RED && facts.baseline.is_none() {
-            let before = self.run_tests(&root, facts.test_command.as_ref());
+            if facts.test_command.as_ref().is_some_and(|c| !c.is_empty()) {
+                self.gate_devrun_deps(work.as_ref(), &root)?;
+            }
+            let before = self.run_tests(work.as_ref(), &root, facts.test_command.as_ref());
             facts.baseline = Some(
                 before
                     .as_ref()
@@ -1450,6 +1502,7 @@ impl Workflows {
         match kind {
             _ if stopped => {}
             Kind::Coding => self.measure_coding(
+                work.as_ref(),
                 &stage,
                 &root,
                 git.as_ref(),
@@ -1458,6 +1511,7 @@ impl Workflows {
                 &mut parsed.documents,
             ),
             Kind::Debug => self.measure_debug(
+                work.as_ref(),
                 &stage,
                 &root,
                 git.as_ref(),
@@ -1556,6 +1610,7 @@ impl Workflows {
     #[allow(clippy::too_many_arguments)]
     fn measure_coding(
         &self,
+        work: Option<&crate::engine::WorkflowRow>,
         stage: &str,
         root: &Path,
         git: Option<&tamma_git::Git>,
@@ -1568,7 +1623,7 @@ impl Workflows {
         };
         match stage {
             coding::RED => {
-                let after = self.run_tests(root, facts.test_command.as_ref());
+                let after = self.run_tests(work, root, facts.test_command.as_ref());
                 let counts = after
                     .as_ref()
                     .map(trusted::parse_counts)
@@ -1663,7 +1718,7 @@ impl Workflows {
                 }
             }
             coding::GREEN | coding::REFACTOR | coding::VERIFY | coding::SELF_REVIEW => {
-                let run = self.run_tests(root, facts.test_command.as_ref());
+                let run = self.run_tests(work, root, facts.test_command.as_ref());
                 let passed = run
                     .as_ref()
                     .is_some_and(crate::ports::CommandOutcome::passed);
@@ -1687,7 +1742,8 @@ impl Workflows {
                     }
                     coding::VERIFY => {
                         stages::set_check(receipt, facts, stage, "tests", passed, &output);
-                        if let Some(lint) = self.run_tests(root, facts.lint_command.as_ref()) {
+                        if let Some(lint) = self.run_tests(work, root, facts.lint_command.as_ref())
+                        {
                             let ok = lint.passed();
                             facts.last_lint_output = Some(tail(&lint.output_tail));
                             facts.lint_passed = Some(ok);
@@ -1709,6 +1765,7 @@ impl Workflows {
     #[allow(clippy::too_many_arguments)]
     fn measure_debug(
         &self,
+        work: Option<&crate::engine::WorkflowRow>,
         stage: &str,
         root: &Path,
         git: Option<&tamma_git::Git>,
@@ -1721,7 +1778,7 @@ impl Workflows {
         }
         // Only Desktop's own test run counts: the model's claim never does. With no test
         // command to run there is no evidence, and the step is blocked.
-        let run = self.run_tests(root, facts.test_command.as_ref());
+        let run = self.run_tests(work, root, facts.test_command.as_ref());
         receipt.tests_passed = run.as_ref().map(crate::ports::CommandOutcome::passed);
         if run.is_none() {
             receipt.status = Status::Blocked;
@@ -1740,7 +1797,7 @@ impl Workflows {
                 docs.push((DocKind::Patch, diff));
             }
         } else {
-            if let Some(lint) = self.run_tests(root, facts.lint_command.as_ref()) {
+            if let Some(lint) = self.run_tests(work, root, facts.lint_command.as_ref()) {
                 facts.last_lint_output = Some(tail(&lint.output_tail));
                 receipt.lint_passed = Some(lint.passed());
             }

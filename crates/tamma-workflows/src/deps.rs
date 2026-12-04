@@ -449,4 +449,84 @@ impl Workflows {
         }
         Ok(())
     }
+
+    /// Standalone pre-execution gate (for devruns without a parent workflow row): re-checks
+    /// inputs, auto-runs installs when the policy resolver returns [`Decision::Automated`], and
+    /// surfaces an actionable `IMPLEMENT.DEPS.PENDING` error (with closed action/ecosystem/count
+    /// metadata) when human approval is required instead of silently deadlocking.
+    pub(crate) fn ensure_deps_ready_or_auto_install(&self, worktree_id: &str) -> Result<()> {
+        let Some(ws) = &self.cfg.ports.workspace else {
+            return Ok(());
+        };
+        let git_err = |e: tamma_git::GitError| {
+            WorkflowError::coded(
+                tamma_core::ErrorCode::Conflict,
+                "IMPLEMENT.DEPS.FAILED",
+                e.to_string(),
+            )
+        };
+        let _ = ws.recheck_deps(worktree_id).map_err(git_err)?;
+        let rec = ws.get(worktree_id).map_err(git_err)?;
+        let Some(mut deps) = rec.deps else {
+            return Ok(());
+        };
+        if deps.outcome == DepsOutcome::Pending
+            && deps.pending_reason.as_deref() != Some("installing")
+        {
+            for _ in 0..2 {
+                let action_id = deps
+                    .action_id
+                    .clone()
+                    .unwrap_or_else(|| DepsAction::InstallScripts.action_id().to_owned());
+                let level = deps
+                    .action_level
+                    .unwrap_or_else(|| DepsAction::InstallScripts.level());
+                let Some(plan_digest) = deps.plan_digest.clone() else {
+                    return Err(WorkflowError::coded(
+                        tamma_core::ErrorCode::Conflict,
+                        "IMPLEMENT.DEPS.FAILED",
+                        "Worktree dependency plan digest is missing; refusing to run install.",
+                    ));
+                };
+                match self.decide_action(&action_id)?.decision {
+                    Decision::Automated => {
+                        match ws
+                            .run_deps_install_for_plan(worktree_id, Some(&plan_digest))
+                            .map_err(git_err)?
+                        {
+                            DepsInstallRun::Completed(_) => break,
+                            DepsInstallRun::PlanChanged(updated) => {
+                                deps = updated;
+                                continue;
+                            }
+                        }
+                    }
+                    Decision::Denied => {
+                        let _ = ws.mark_deps_skipped(worktree_id);
+                        break;
+                    }
+                    Decision::Human => {
+                        return Err(WorkflowError::coded(
+                            tamma_core::ErrorCode::Conflict,
+                            "IMPLEMENT.DEPS.PENDING",
+                            format!(
+                                "Worktree {} dependency install ({action_id}, level {level}) requires human approval before running tests.",
+                                deps.ecosystem.as_str()
+                            ),
+                        )
+                        .with_data(json!({
+                            "reason": "IMPLEMENT.DEPS.PENDING",
+                            "worktree_id": worktree_id,
+                            "ecosystem": deps.ecosystem,
+                            "action_id": action_id,
+                            "action_level": level,
+                            "script_packages": deps.script_packages,
+                            "project_config_escalation": deps.project_config_escalation,
+                        })));
+                    }
+                }
+            }
+        }
+        self.ensure_deps_ready_for_exec(worktree_id)
+    }
 }

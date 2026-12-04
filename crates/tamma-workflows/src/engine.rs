@@ -5590,15 +5590,23 @@ impl Workflows {
                 .ports
                 .runner
                 .run(&root, &argv, self.cfg.limits.test_timeout);
-            let lint_result = lint
-                .as_ref()
-                .filter(|_| phase != ImplementPhase::Red && outcome.passed())
-                .map(|cmd| {
-                    self.cfg
-                        .ports
-                        .runner
-                        .run(&root, cmd, self.cfg.limits.test_timeout)
-                });
+            let lint_result = if phase != ImplementPhase::Red && outcome.passed() {
+                match lint.as_ref() {
+                    Some(cmd) => {
+                        // Re-check deps immediately before lint in case tests mutated inputs.
+                        self.ensure_deps_ready_for_exec(&worktree_id)?;
+                        Some(
+                            self.cfg
+                                .ports
+                                .runner
+                                .run(&root, cmd, self.cfg.limits.test_timeout),
+                        )
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
             let passed = outcome.passed() && lint_result.as_ref().is_none_or(|r| r.passed());
             if report.derived {
                 let snapshot = ws.snapshot(&root).map_err(git_err)?;

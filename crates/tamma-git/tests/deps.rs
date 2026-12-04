@@ -1363,3 +1363,367 @@ fn config_change_without_lockfile_change_invalidates_plan_digest_and_refuses_sta
         other => panic!("expected PlanChanged, got {other:?}"),
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn cow_clone_rejects_absolute_symlinks_pointing_back_into_project_root() {
+    use tamma_git::deps::execute_share;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let repo = base.join("repo");
+    init_repo(&repo);
+    std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+    std::fs::write(repo.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    let lock = r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/pkg":{"version":"1.0.0"}}}"#;
+    std::fs::write(repo.join("package-lock.json"), lock).unwrap();
+    commit_all(&repo, "init");
+
+    std::fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
+    std::fs::create_dir_all(repo.join("node_modules/.bin")).unwrap();
+    std::fs::write(repo.join("node_modules/.package-lock.json"), lock).unwrap();
+    std::fs::write(
+        repo.join("node_modules/pkg/package.json"),
+        r#"{"name":"pkg","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(repo.join("node_modules/pkg/cli.js"), "console.log(1);\n").unwrap();
+    // Plant an ABSOLUTE symlink pointing inside `repo/node_modules/pkg/cli.js`: a CoW clone
+    // (`cp -c -R -P`) would preserve this literal absolute target back into the original checkout!
+    let abs_link = repo.join("node_modules/.bin/pkg-cli");
+    std::os::unix::fs::symlink(repo.join("node_modules/pkg/cli.js"), &abs_link).unwrap();
+
+    let ws = Workspace::open(WorkspaceConfig::new(base.join("home/worktrees"))).unwrap();
+    let rec = ws
+        .create(&CreateRequest {
+            repo_path: repo.clone(),
+            workflow_id: "wf-abs-symlink".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+    let probe = FakeRuntimeProbe::matching();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &repo,
+            &rec.worktree_path,
+            Some(&rec.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
+
+    // Even calling `execute_share` directly MUST fail closed on an absolute symlink in source.
+    let plan = tamma_git::SharePlan {
+        ecosystem: Ecosystem::Npm,
+        lockfile_rel: "package-lock.json".into(),
+        lockfile_sha256: "abc".into(),
+        inputs_sha256: "def".into(),
+        dep_entries: vec!["node_modules".into()],
+        project_root: repo.clone(),
+    };
+    let backend = FakeShareBackend::cow(CowSupport::ApfsClonefile);
+    let err = execute_share(&plan, &rec.worktree_path, backend.as_ref(), false).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+    // Replacing it with a RELATIVE internal symlink (`../pkg/cli.js`) is safe and matches!
+    std::fs::remove_file(&abs_link).unwrap();
+    std::os::unix::fs::symlink("../pkg/cli.js", &abs_link).unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &repo,
+            &rec.worktree_path,
+            Some(&rec.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::Matched(_)
+    ));
+}
+
+#[test]
+fn poetry_never_runs_at_level_50_and_missing_files_counts_as_build() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let git_bin = tamma_git::Git::system().unwrap();
+
+    assert!(Ecosystem::Poetry.locked_install_argv().is_none());
+
+    // Even a wheel-only `poetry.lock` routes through level 85 (Poetry has no universal `--no-build`).
+    let wheel_only = base.join("poetry-wheels");
+    init_repo(&wheel_only);
+    std::fs::write(
+        wheel_only.join("pyproject.toml"),
+        "[tool.poetry]\nname = \"app\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        wheel_only.join("poetry.lock"),
+        r#"
+[[package]]
+name = "pure"
+version = "1.0.0"
+files = [
+  { file = "pure-1.0.0-py3-none-any.whl", hash = "sha256:abc" },
+]
+"#,
+    )
+    .unwrap();
+    commit_all(&wheel_only, "init");
+    let plan = plan_install(&git_bin, &wheel_only, None, false, "macos", "aarch64").unwrap();
+    assert_eq!(plan.action, DepsAction::InstallScripts);
+    assert_eq!(plan.action.level(), 85);
+
+    // A package entry missing `files` fails closed and increments `script_packages`.
+    let missing_files = base.join("poetry-missing-files");
+    init_repo(&missing_files);
+    std::fs::write(
+        missing_files.join("poetry.lock"),
+        r#"
+[[package]]
+name = "from-git-or-legacy"
+version = "0.1.0"
+"#,
+    )
+    .unwrap();
+    commit_all(&missing_files, "init");
+    assert_eq!(
+        count_script_or_build_packages(
+            &missing_files,
+            Ecosystem::Poetry,
+            "poetry.lock",
+            "macos",
+            "aarch64"
+        ),
+        Some(1)
+    );
+    let plan = plan_install(&git_bin, &missing_files, None, false, "macos", "aarch64").unwrap();
+    assert_eq!(plan.action, DepsAction::InstallScripts);
+    assert_eq!(plan.action.level(), 85);
+    assert_eq!(plan.script_packages, 1);
+}
+
+#[test]
+fn yarn_plugin_and_release_in_place_edit_changes_inputs_hash_and_plan_digest() {
+    use tamma_git::deps::compute_inputs_sha256;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let git_bin = tamma_git::Git::system().unwrap();
+    let repo = base.join("yarn-berry-plugins");
+    init_repo(&repo);
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"packageManager":"yarn@4.5.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(repo.join("yarn.lock"), "__metadata:\n  version: 8\n").unwrap();
+    std::fs::create_dir_all(repo.join(".yarn/plugins")).unwrap();
+    std::fs::create_dir_all(repo.join(".yarn/releases")).unwrap();
+    std::fs::write(
+        repo.join(".yarn/plugins/custom.cjs"),
+        "module.exports = { factory: () => ({}) };\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join(".yarn/releases/yarn-4.cjs"), "// release v1\n").unwrap();
+    commit_all(&repo, "init");
+
+    let h1 = compute_inputs_sha256(&repo, Ecosystem::YarnBerry, Some("yarn.lock")).unwrap();
+    let p1 = plan_install(&git_bin, &repo, None, false, "macos", "aarch64").unwrap();
+    assert_eq!(p1.action, DepsAction::InstallScripts);
+    assert_eq!(p1.action.level(), 85);
+
+    // Edit `.yarn/plugins/custom.cjs` in place (same filename!): MUST change both hashes.
+    std::fs::write(
+        repo.join(".yarn/plugins/custom.cjs"),
+        "module.exports = { factory: () => ({ hooks: 'pwned' }) };\n",
+    )
+    .unwrap();
+    let h2 = compute_inputs_sha256(&repo, Ecosystem::YarnBerry, Some("yarn.lock")).unwrap();
+    let p2 = plan_install(&git_bin, &repo, None, false, "macos", "aarch64").unwrap();
+    assert_ne!(h1, h2);
+    assert_ne!(p1.plan_digest, p2.plan_digest);
+
+    // Edit `.yarn/releases/yarn-4.cjs` in place (same filename!): MUST also change both hashes.
+    std::fs::write(repo.join(".yarn/releases/yarn-4.cjs"), "// release v2\n").unwrap();
+    let h3 = compute_inputs_sha256(&repo, Ecosystem::YarnBerry, Some("yarn.lock")).unwrap();
+    let p3 = plan_install(&git_bin, &repo, None, false, "macos", "aarch64").unwrap();
+    assert_ne!(h2, h3);
+    assert_ne!(p2.plan_digest, p3.plan_digest);
+}
+
+#[cfg(unix)]
+#[test]
+fn source_install_verification_catches_missing_or_mismatched_npm_and_pnpm_packages() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let ws = Workspace::open(WorkspaceConfig::new(base.join("home/worktrees"))).unwrap();
+    let probe = FakeRuntimeProbe::matching();
+
+    // 1. npm: marker matches lockfile JSON, but package directory is missing or wrong version on disk!
+    let npm_repo = base.join("npm-integrity");
+    init_repo(&npm_repo);
+    std::fs::write(npm_repo.join(".gitignore"), "node_modules/\n").unwrap();
+    std::fs::write(npm_repo.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    let npm_lock =
+        r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/lodash":{"version":"4.17.21"}}}"#;
+    std::fs::write(npm_repo.join("package-lock.json"), npm_lock).unwrap();
+    commit_all(&npm_repo, "init");
+
+    let npm_wt = ws
+        .create(&CreateRequest {
+            repo_path: npm_repo.clone(),
+            workflow_id: "wf-npm-int".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+
+    // Marker exists and matches JSON, but `node_modules/lodash` is MISSING on disk -> mismatch!
+    std::fs::create_dir_all(npm_repo.join("node_modules")).unwrap();
+    std::fs::write(npm_repo.join("node_modules/.package-lock.json"), npm_lock).unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &npm_repo,
+            &npm_wt.worktree_path,
+            Some(&npm_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
+
+    // Wrong version installed on disk (`4.17.20` vs `4.17.21`) -> mismatch!
+    std::fs::create_dir_all(npm_repo.join("node_modules/lodash")).unwrap();
+    std::fs::write(
+        npm_repo.join("node_modules/lodash/package.json"),
+        r#"{"name":"lodash","version":"4.17.20"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &npm_repo,
+            &npm_wt.worktree_path,
+            Some(&npm_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
+
+    // Exact matching package installed on disk -> Matched!
+    std::fs::write(
+        npm_repo.join("node_modules/lodash/package.json"),
+        r#"{"name":"lodash","version":"4.17.21"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &npm_repo,
+            &npm_wt.worktree_path,
+            Some(&npm_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::Matched(_)
+    ));
+
+    // 2. pnpm: `.modules.yaml` exists, but locked package missing or wrong version in `.pnpm` store!
+    let pnpm_repo = base.join("pnpm-integrity");
+    init_repo(&pnpm_repo);
+    std::fs::write(pnpm_repo.join(".gitignore"), "node_modules/\n").unwrap();
+    std::fs::write(pnpm_repo.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    std::fs::write(
+        pnpm_repo.join("pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\nimporters:\n  '.':\n    dependencies:\n      zod:\n        specifier: ^3.23.0\n        version: 3.23.0\npackages:\n  zod@3.23.0:\n    resolution: {integrity: sha512-x}\n",
+    )
+    .unwrap();
+    commit_all(&pnpm_repo, "init");
+
+    let pnpm_wt = ws
+        .create(&CreateRequest {
+            repo_path: pnpm_repo.clone(),
+            workflow_id: "wf-pnpm-int".into(),
+            base_ref: "main".into(),
+            mode: CheckoutMode::Branch,
+            start_from_origin: false,
+        })
+        .unwrap();
+
+    std::fs::create_dir_all(pnpm_repo.join("node_modules")).unwrap();
+    std::fs::write(
+        pnpm_repo.join("node_modules/.modules.yaml"),
+        "layoutVersion: 5\nstoreDir: /store\npendingBuilds: []\n",
+    )
+    .unwrap();
+    // Missing installed `zod@3.23.0` -> InstallLockfileMismatch!
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &pnpm_repo,
+            &pnpm_wt.worktree_path,
+            Some(&pnpm_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
+
+    // Wrong version (`3.22.0`) installed -> InstallLockfileMismatch!
+    let store_pkg = pnpm_repo.join("node_modules/.pnpm/zod@3.23.0/node_modules/zod");
+    std::fs::create_dir_all(&store_pkg).unwrap();
+    std::fs::write(
+        store_pkg.join("package.json"),
+        r#"{"name":"zod","version":"3.22.0"}"#,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        ".pnpm/zod@3.23.0/node_modules/zod",
+        pnpm_repo.join("node_modules/zod"),
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &pnpm_repo,
+            &pnpm_wt.worktree_path,
+            Some(&pnpm_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::NoMatch {
+            reason: NoMatchReason::InstallLockfileMismatch,
+            ..
+        }
+    ));
+
+    // Exact matching `3.23.0` installed -> Matched!
+    std::fs::write(
+        store_pkg.join("package.json"),
+        r#"{"name":"zod","version":"3.23.0"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_match(
+            ws.git(),
+            &pnpm_repo,
+            &pnpm_wt.worktree_path,
+            Some(&pnpm_wt.resolved_base_oid),
+            probe.as_ref(),
+        ),
+        MatchEvaluation::Matched(_)
+    ));
+}
