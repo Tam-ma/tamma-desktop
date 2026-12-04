@@ -741,6 +741,59 @@ fn unchanged_hooks_still_ask_and_a_yes_runs_them() {
     assert!(ran.exists(), "the hook ran");
 }
 
+/// Commit hooks and push hooks are separate questions in one run: a yes to the commit's never
+/// runs the push's (which get the SSH agent). A no to the push's pushes with no hook run.
+#[cfg(unix)]
+#[test]
+fn a_yes_to_commit_hooks_never_runs_push_hooks() {
+    let (h, repo) = Harness::new().with_git();
+    let remote = with_remote(&h.base, &repo);
+    let committed = h.base.join("pre-commit-ran");
+    let pushed = h.base.join("pre-push-ran");
+    hook(
+        &repo,
+        "pre-commit",
+        &format!("touch '{}'", committed.to_string_lossy()),
+    );
+    hook(
+        &repo,
+        "pre-push",
+        &format!("touch '{}'", pushed.to_string_lossy()),
+    );
+    let base = baseline(&repo);
+    let wf = h.open();
+    dial(&wf, 75);
+    std::fs::write(repo.join("notes.txt"), "x").unwrap();
+    git(&repo, &["add", "notes.txt"]);
+    let out = start_with(
+        &wf,
+        &repo,
+        "agent-commit",
+        true,
+        json!({"hook_baseline": base}),
+    );
+    assert_eq!(out["outcome"], "waiting-approval", "{out}");
+    let run = id(&out);
+    let task = local_pending(&wf, &run).pop().unwrap();
+    assert_eq!(task["title"], "Run this repo's commit hooks?");
+    common::respond(&wf, &task, "accept", json!({}));
+    assert!(committed.exists(), "the commit hook ran");
+    assert!(!pushed.exists(), "the push hook ran on the commit's yes");
+    let task = local_pending(&wf, &run).pop().expect("a second question");
+    assert_eq!(task["title"], "Run this repo's push hooks?");
+    assert_eq!(task["action_key"], "effect:repo.commit.hooks_changed");
+    common::respond(&wf, &task, "reject", json!({}));
+    let st = wf
+        .git_commit_push_status(json!({"workflow_id": run}))
+        .unwrap();
+    assert_eq!(st["outcome"], "pushed", "{st}");
+    assert!(!pushed.exists(), "a declined push hook ran");
+    assert_eq!(
+        git(&remote, &["rev-parse", "refs/heads/feature"]),
+        head(&repo)
+    );
+}
+
 /// A changed hook asks too; Desktop's own inbox names it, nothing else does (M-1). A no
 /// commits with no hook run.
 #[cfg(unix)]

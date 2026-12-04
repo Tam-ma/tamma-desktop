@@ -26,7 +26,14 @@ use crate::error::{GitError, Result};
 use crate::runner::{split_nul, Git};
 
 /// `-c` options for every guarded command: only the usual transports (no `ext::`, no
-/// `<helper>::` remote helpers), no `git://` proxy, no alternate-refs command.
+/// `<helper>::` remote helpers), no alternate-refs command, no file-system monitor program,
+/// and no automatic maintenance (a `git commit` would otherwise start `git maintenance run
+/// --auto`, whose repack runs `gc.recentObjectsHook`).
+///
+/// Settings git reads as lists (`core.gitProxy`, `gc.recentObjectsHook`) can't be emptied
+/// with `-c`: an empty value is one more entry, not a reset. Those are refused instead: in the
+/// checkout's own settings by [`guard`], and for a `git://` push URL by
+/// [`crate::hygiene::push_target`].
 pub const SAFE_OPTIONS: &[&str] = &[
     "-c",
     "protocol.allow=never",
@@ -43,9 +50,13 @@ pub const SAFE_OPTIONS: &[&str] = &[
     "-c",
     "protocol.ext.allow=never",
     "-c",
-    "core.gitProxy=",
-    "-c",
     "core.alternateRefsCommand=",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "gc.auto=0",
+    "-c",
+    "maintenance.auto=false",
 ];
 
 /// The checkout's git folders and guarded settings when the agent's checkout was made.
@@ -75,6 +86,7 @@ pub fn guarded(key: &str) -> bool {
                 | "worktree"
                 | "alternaterefscommand"
                 | "askpass"
+                | "fsmonitor"
         ),
         "credential" => name == "helper",
         "gpg" => matches!(name, "program" | "defaultkeycommand"),
@@ -82,9 +94,15 @@ pub fn guarded(key: &str) -> bool {
         "remote" => has_sub && matches!(name, "uploadpack" | "receivepack" | "vcs"),
         "protocol" => name == "allow",
         "filter" | "include" | "includeif" => true,
-        "diff" => has_sub && matches!(name, "command" | "textconv"),
+        "diff" => (has_sub && matches!(name, "command" | "textconv")) || key == "diff.external",
         "merge" => has_sub && name == "driver",
         "uploadpack" => name == "packobjectshook",
+        "gc" => name == "recentobjectshook",
+        // Rewrites the URL git talks to (`ls-remote` and `push` could reach different places).
+        "url" => has_sub && matches!(name, "insteadof" | "pushinsteadof"),
+        // Hooks named in settings (newer git): not covered by `core.hooksPath`.
+        "hook" => true,
+        "trailer" => has_sub && matches!(name, "command" | "cmd"),
         _ => false,
     }
 }
@@ -95,6 +113,7 @@ fn harmless(key: &str, value: &str) -> bool {
     let value = value.trim().to_ascii_lowercase();
     (key.ends_with(".gpgsign") && matches!(value.as_str(), "false" | "no" | "off" | "0"))
         || (key.starts_with("protocol.") && key.ends_with(".allow") && value == "never")
+        || (key == "core.fsmonitor" && matches!(value.as_str(), "false" | "no" | "off" | "0"))
 }
 
 /// The checkout's git folder and common git folder, canonical.
@@ -284,6 +303,13 @@ mod tests {
             "includeIf.gitdir:/x.path",
             "core.hooksPath",
             "core.worktree",
+            "core.fsmonitor",
+            "gc.recentObjectsHook",
+            "url.https://x.example/.insteadOf",
+            "url./tmp/decoy.pushInsteadOf",
+            "hook.lint.command",
+            "diff.external",
+            "trailer.sign.command",
         ] {
             assert!(guarded(k), "{k}");
         }
@@ -296,6 +322,8 @@ mod tests {
             "diff.renames",
             "merge.ff",
             "branch.main.remote",
+            "gc.auto",
+            "url.https://x.example/.other",
         ] {
             assert!(!guarded(k), "{k}");
         }

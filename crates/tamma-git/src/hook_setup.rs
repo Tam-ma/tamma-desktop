@@ -17,8 +17,9 @@
 //!   git runs that aren't tracked (else the same folder in the original checkout, when that is
 //!   a different folder).
 //!
-//! A different hooks folder from the baseline's, a setup file that is a link, and anything
-//! that can't be checked count as changed (fail closed). Secret files are never read.
+//! A different hooks folder from the baseline's, a setup file that is a link (or under one),
+//! and anything that can't be checked count as changed (fail closed). Links are never
+//! followed: a link counts by where it points. Files with secret names are never read.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -41,6 +42,16 @@ const LOCKFILES: &[&str] = &[
 
 /// Largest setup file compared (a bigger one counts as changed).
 const MAX_SETUP_BYTES: u64 = 64 * 1024 * 1024;
+
+/// How deep the hooks folder is read: its files, and one folder down (husky's `_/h`). A
+/// folder deeper than that can't be checked.
+const MAX_HOOK_DEPTH: usize = 2;
+
+/// Most entries read from the hooks folder; past it, the rest can't be checked.
+const MAX_HOOK_ENTRIES: usize = 2_000;
+
+/// What something that can't be checked holds: it never compares equal (see [`same`]).
+const UNVERIFIABLE: &str = "unverifiable";
 
 /// The hook programs in a checkout's hooks folder when its agent's run began, with the commit
 /// it began at. Local only (kept in the threads database).
@@ -84,34 +95,66 @@ pub fn hooks_dir(git: &Git, checkout: &Path) -> Result<PathBuf> {
     Ok(std::fs::canonicalize(&dir).unwrap_or(dir))
 }
 
-/// The hook programs in `dir`: every entry but `*.sample`, by name, with a digest of its
-/// content and whether it may be run. A missing folder has none.
+/// The hook programs in `dir`: every entry but `*.sample` and dot files, by name, with a digest
+/// of its content and whether it may be run. A missing folder has none. Links are never
+/// followed; a folder is read [`MAX_HOOK_DEPTH`] deep and [`MAX_HOOK_ENTRIES`] wide at most.
 fn hook_files(dir: &Path) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return out;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".sample") || name.starts_with('.') {
-            continue;
-        }
-        let path = entry.path();
-        if path.is_dir() {
-            // Husky's own runner files live one level down (`_/h`): compare those too.
-            for (sub, digest) in hook_files(&path) {
-                out.insert(format!("{name}/{sub}"), digest);
+    fn walk(
+        dir: &Path,
+        prefix: &str,
+        depth: usize,
+        budget: &mut usize,
+        out: &mut BTreeMap<String, String>,
+    ) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if *budget == 0 {
+                out.insert(format!("{prefix}…"), UNVERIFIABLE.into());
+                return;
             }
-            continue;
+            *budget -= 1;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".sample") || name.starts_with('.') {
+                continue;
+            }
+            let key = format!("{prefix}{name}");
+            match entry.file_type() {
+                // Husky's own runner files live one level down (`_/h`): compare those too.
+                Ok(t) if t.is_dir() => {
+                    if depth + 1 < MAX_HOOK_DEPTH {
+                        walk(&entry.path(), &format!("{key}/"), depth + 1, budget, out);
+                    } else {
+                        out.insert(key, UNVERIFIABLE.into());
+                    }
+                }
+                _ => {
+                    let digest = file_digest(&entry.path()).unwrap_or_else(unreadable);
+                    out.insert(key, digest);
+                }
+            }
         }
-        out.insert(name, file_digest(&path).unwrap_or_else(unreadable));
     }
+    let mut out = BTreeMap::new();
+    let mut budget = MAX_HOOK_ENTRIES;
+    walk(dir, "", 0, &mut budget, &mut out);
     out
 }
 
-/// A digest no other file can have: something that couldn't be read never compares equal.
+/// What something that couldn't be read holds.
 fn unreadable() -> String {
-    format!("unreadable:{}", uuid::Uuid::new_v4())
+    UNVERIFIABLE.into()
+}
+
+/// Whether two digests show the same content: something that can't be checked never does.
+fn same(a: Option<&str>, b: Option<&str>) -> bool {
+    a == b && a != Some(UNVERIFIABLE)
+}
+
+/// A secret file name: never opened.
+fn secret_name(path: &Path) -> bool {
+    tamma_sensitive_paths::is_secret_path(path)
 }
 
 fn sha(bytes: &[u8]) -> String {
@@ -134,23 +177,15 @@ fn text_digest(bytes: &[u8]) -> String {
     sha(&out)
 }
 
+/// A hook program's digest. A link counts by where it points (never what is there); a secret
+/// file name is never opened.
 fn file_digest(path: &Path) -> Option<String> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() {
         let target = std::fs::read_link(path).ok()?;
-        // Where it points, and what is there now.
-        let content = std::fs::metadata(path)
-            .ok()
-            .filter(|m| m.is_file() && m.len() <= MAX_SETUP_BYTES)
-            .and_then(|_| std::fs::read(path).ok())
-            .map(|b| text_digest(&b))
-            .unwrap_or_default();
-        return Some(format!(
-            "link:{}:{content}",
-            sha(target.to_string_lossy().as_bytes())
-        ));
+        return Some(format!("link:{}", sha(target.to_string_lossy().as_bytes())));
     }
-    if !meta.is_file() || meta.len() > MAX_SETUP_BYTES {
+    if !meta.is_file() || meta.len() > MAX_SETUP_BYTES || secret_name(path) {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
@@ -194,13 +229,27 @@ fn is_setup_path(path: &str, hooks_rel: Option<&str>) -> bool {
 
 /// A setup file as it is in the checkout now (`None`: not there).
 fn digest_now(checkout: &Path, path: &str) -> Option<String> {
+    // A folder on the way that is a link: the file is wherever that points (never followed).
+    let mut at = checkout.to_path_buf();
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    for part in parts.iter().take(parts.len().saturating_sub(1)) {
+        at.push(part);
+        let meta = std::fs::symlink_metadata(&at).ok()?;
+        if meta.file_type().is_symlink() {
+            let target = std::fs::read_link(&at).ok()?;
+            return Some(format!("link:{}", sha(target.to_string_lossy().as_bytes())));
+        }
+        if !meta.is_dir() {
+            return None;
+        }
+    }
     let full = checkout.join(path);
     let meta = std::fs::symlink_metadata(&full).ok()?;
     if meta.file_type().is_symlink() {
         let target = std::fs::read_link(&full).ok()?;
         return Some(format!("link:{}", sha(target.to_string_lossy().as_bytes())));
     }
-    if !meta.is_file() || meta.len() > MAX_SETUP_BYTES {
+    if !meta.is_file() || meta.len() > MAX_SETUP_BYTES || secret_name(&full) {
         return Some(unreadable());
     }
     match std::fs::read(&full) {
@@ -369,7 +418,10 @@ pub fn check(
         state.insert(p.clone(), shown.clone());
         let link = current.as_deref().is_some_and(|d| d.starts_with("link:"));
         let differs = match base {
-            Some(base) => current != digest_base(git, &top, base, p)?,
+            Some(base) => !same(
+                current.as_deref(),
+                digest_base(git, &top, base, p)?.as_deref(),
+            ),
             None => true,
         };
         if link || differs {
@@ -396,12 +448,12 @@ pub fn check(
         if tracked.contains(&shown(name)) {
             continue;
         }
-        let same = match (recorded, &original_hooks) {
-            (Some(b), _) => b.hooks.get(name) == Some(digest),
-            (None, Some(theirs)) => theirs.get(name) == Some(digest),
+        let unchanged = match (recorded, &original_hooks) {
+            (Some(b), _) => same(b.hooks.get(name).map(String::as_str), Some(digest)),
+            (None, Some(theirs)) => same(theirs.get(name).map(String::as_str), Some(digest)),
             (None, None) => false,
         };
-        if !same {
+        if !unchanged {
             changed.insert(shown(name), digest.clone());
         }
     }

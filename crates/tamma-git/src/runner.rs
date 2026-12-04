@@ -43,6 +43,8 @@ const SCRUBBED_ENV: &[&str] = &[
     // Programs git would start for a connection (ssh, or a proxy for `git://`).
     "GIT_SSH",
     "GIT_PROXY_COMMAND",
+    // Overrides every `protocol.*.allow` setting, `-c` ones included.
+    "GIT_ALLOW_PROTOCOL",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT",
     "GIT_GLOB_PATHSPECS",
