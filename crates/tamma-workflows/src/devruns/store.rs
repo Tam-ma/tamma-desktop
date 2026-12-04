@@ -469,6 +469,13 @@ pub struct Facts {
     pub interrupted_step: u32,
     #[serde(default)]
     pub interrupted_turns: u32,
+    /// Closed error code of the current stall (e.g. `IMPLEMENT.DEPS.PENDING`), cleared on recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_code: Option<String>,
+    /// Structured closed-code/count details of the current stall (e.g. pending dep approval metadata),
+    /// cleared on recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_data: Option<serde_json::Value>,
 }
 
 /// The local data of a run.

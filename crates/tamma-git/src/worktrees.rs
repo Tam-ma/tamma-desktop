@@ -618,6 +618,7 @@ impl Workspace {
             updated_at: now,
             note: None,
             setup: None,
+            deps: None,
         };
         // Durable intent before any Git I/O.
         self.mutate(|m| {
@@ -1034,6 +1035,15 @@ impl Workspace {
             }
             // A setup still running in the checkout would keep writing into it.
             self.stop_setup(&rec.worktree_id);
+            // Unlink read-only dependency symlinks cleanly before Git removes the worktree so
+            // the original checkout's dependencies are never touched. Abort if cleanup fails.
+            if let Some(deps) = &rec.deps {
+                if deps.mode == crate::deps::DepsMode::Linked {
+                    for rel in &deps.dep_entries {
+                        crate::deps::remove_worktree_dep_entry(&rec.worktree_path, rel)?;
+                    }
+                }
+            }
             let _ = self
                 .git
                 .cmd(repo_dir)
@@ -1310,6 +1320,22 @@ impl Workspace {
         Ok(true)
     }
 
+    /// Relative paths of Tamma-managed read-only dependency symlinks in `worktree`, if any.
+    /// Git's trailing-slash `.gitignore` rules (e.g. `node_modules/`) do not ignore symlinks,
+    /// so Tamma filters its own dependency symlinks out of dirty and snapshot checks.
+    pub(crate) fn linked_dep_entries_for(&self, worktree: &Path) -> Vec<String> {
+        let Some(rec) = self.worktree_containing(worktree) else {
+            return Vec::new();
+        };
+        if !same_path(&rec.worktree_path, worktree) {
+            return Vec::new();
+        }
+        match &rec.deps {
+            Some(d) if d.mode == crate::deps::DepsMode::Linked => d.dep_entries.clone(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Whether the checkout contains tracked or non-ignored untracked changes.
     pub fn is_dirty(&self, worktree: &Path) -> Result<bool> {
         let out = self
@@ -1317,7 +1343,26 @@ impl Workspace {
             .cmd(worktree)
             .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
             .run()?;
-        Ok(!out.stdout.is_empty())
+        if out.stdout.is_empty() {
+            return Ok(false);
+        }
+        let linked = self.linked_dep_entries_for(worktree);
+        if linked.is_empty() {
+            return Ok(true);
+        }
+        for entry in split_nul(&out.stdout) {
+            let Some(rest) = entry.strip_prefix(b"?? ") else {
+                return Ok(true);
+            };
+            let rel = String::from_utf8_lossy(rest);
+            let is_managed_link = linked.iter().any(|e| e == rel.as_ref())
+                && std::fs::symlink_metadata(worktree.join(rel.as_ref()))
+                    .is_ok_and(|m| m.file_type().is_symlink());
+            if !is_managed_link {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Commits `(ahead, behind)` of `HEAD` relative to `base_oid`.

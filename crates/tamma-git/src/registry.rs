@@ -187,6 +187,9 @@ pub struct WorktreeRecord {
     /// Result of the project setup command (absent when no setup hook is installed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup: Option<crate::setup::SetupStatus>,
+    /// Result of worktree dependency provisioning (cloned, linked, installed, pending, or none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deps: Option<crate::deps::DepsRecord>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
