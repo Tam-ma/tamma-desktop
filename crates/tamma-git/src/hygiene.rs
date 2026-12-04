@@ -809,7 +809,7 @@ impl PushTarget {
 /// no local tracking ref is trusted, since anything in the checkout can write one, and a fetch
 /// URL may be another repository. A detached `HEAD`, an unknown remote, a remote with more than
 /// one push URL, a `<helper>::` URL or a remote that can't be reached fails.
-pub fn push_target(git: &Git, repo: &Path) -> Result<PushTarget> {
+pub fn push_target(git: &Git, repo: &Path, empty_hooks: &Path) -> Result<PushTarget> {
     let branch = current_branch(git, repo)?;
     let remote = config_get(git, repo, &format!("branch.{branch}.remote"))?
         .unwrap_or_else(|| "origin".into());
@@ -869,11 +869,16 @@ pub fn push_target(git: &Git, repo: &Path) -> Result<PushTarget> {
         .text()
         .trim()
         .to_owned();
+    let upload_pack = if is_local_url(&url) {
+        local_pack(git, empty_hooks, "upload-pack")
+    } else {
+        "git-upload-pack".to_owned()
+    };
     let listed = cmd(git, repo)
         .args([
             "ls-remote",
             "--symref",
-            "--upload-pack=git-upload-pack",
+            &format!("--upload-pack={upload_pack}"),
             "--",
             &url,
             "HEAD",
@@ -1157,7 +1162,7 @@ pub fn push(
     empty_hooks: &Path,
 ) -> Result<Ran<()>> {
     let receive_pack = if is_local_url(&target.url) {
-        local_receive_pack(git, empty_hooks)
+        local_pack(git, empty_hooks, "receive-pack")
     } else {
         "git-receive-pack".to_owned()
     };
@@ -1211,39 +1216,81 @@ pub fn push(
 /// Whether git would reach `url` as a folder on this computer (`file://`, or a path: no
 /// `scheme://` and no `host:` before the first `/`).
 fn is_local_url(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    if lower.starts_with("file://") {
-        return true;
+    if let Some((scheme, _)) = url.split_once("://") {
+        let mut bytes = scheme.bytes();
+        if bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+            && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
+        {
+            return scheme.eq_ignore_ascii_case("file");
+        }
     }
-    if url.contains("://") {
-        return false;
-    }
-    let first = url.split('/').next().unwrap_or_default();
     // `C:\…` / `C:/…` is a Windows path, not `host:path`.
-    let drive = first.len() == 2 && first.as_bytes()[0].is_ascii_alphabetic();
-    !first.contains(':') || drive
+    let drive = cfg!(windows)
+        && matches!(url.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
+    drive || !url.split('/').next().unwrap_or_default().contains(':')
 }
 
-/// The `receive-pack` command for a remote on this computer (git runs it with the shell).
-fn local_receive_pack(git: &Git, empty_hooks: &Path) -> String {
+/// Options for the pack service in a local remote. Git runs it with the shell,
+/// and the service cannot rely on inheriting the caller's Git config overrides.
+fn local_pack(git: &Git, empty_hooks: &Path, service: &str) -> String {
     fn quote(s: &str) -> String {
         format!("'{}'", s.replace('\'', "'\\''"))
     }
     let bin = git.binary().to_string_lossy().replace('\\', "/");
     let hooks = empty_hooks.to_string_lossy().replace('\\', "/");
-    let mut cmd = quote(&bin);
+    let mut cmd = format!("{} --no-replace-objects", quote(&bin));
     for opt in [
         format!("core.hooksPath={hooks}"),
         "core.fsmonitor=false".into(),
         "core.alternateRefsCommand=".into(),
-        "receive.autogc=false".into(),
+        "core.useReplaceRefs=false".into(),
         "gc.auto=0".into(),
         "maintenance.auto=false".into(),
-        "receive.denyCurrentBranch=refuse".into(),
     ] {
         cmd.push_str(" -c ");
         cmd.push_str(&quote(&opt));
     }
-    cmd.push_str(" receive-pack");
+    if service == "receive-pack" {
+        cmd.push_str(" -c 'receive.autogc=false' -c 'receive.denyCurrentBranch=refuse'");
+    }
+    cmd.push(' ');
+    cmd.push_str(service);
     cmd
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+
+    #[test]
+    fn local_transport_requires_git_path_syntax() {
+        for path in ["/tmp/a://b.git", "./origin.git", "file:///tmp/repo.git"] {
+            assert!(is_local_url(path), "{path}");
+        }
+        for url in [
+            "https://example.invalid/repo",
+            "git+ssh://host/repo",
+            "host:repo",
+        ] {
+            assert!(!is_local_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn local_upload_pack_carries_its_own_config_overrides() {
+        let git = Git::system().unwrap_or_else(|err| panic!("system Git unavailable: {err}"));
+        let cmd = local_pack(&git, Path::new("empty hooks"), "upload-pack");
+        for arg in [
+            "--no-replace-objects",
+            "core.hooksPath=empty hooks",
+            "core.fsmonitor=false",
+            "core.alternateRefsCommand=",
+            "core.useReplaceRefs=false",
+            "gc.auto=0",
+            "maintenance.auto=false",
+        ] {
+            assert!(cmd.contains(arg), "{arg}");
+        }
+        assert!(cmd.ends_with(" upload-pack"));
+    }
 }

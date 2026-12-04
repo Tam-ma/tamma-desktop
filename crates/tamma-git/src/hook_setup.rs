@@ -90,15 +90,15 @@ pub fn hooks_dir(git: &Git, checkout: &Path) -> Result<PathBuf> {
     let dir = if raw.is_absolute() {
         raw
     } else {
-        checkout.join(raw)
+        std::fs::canonicalize(checkout)?.join(raw)
     };
-    Ok(std::fs::canonicalize(&dir).unwrap_or(dir))
+    Ok(dir)
 }
 
 /// The hook programs in `dir`: every entry but `*.sample` and dot files, by name, with a digest
 /// of its content and whether it may be run. A missing folder has none. Links are never
 /// followed; a folder is read [`MAX_HOOK_DEPTH`] deep and [`MAX_HOOK_ENTRIES`] wide at most.
-fn hook_files(dir: &Path) -> BTreeMap<String, String> {
+fn hook_files(checkout: &Path, dir: &Path) -> BTreeMap<String, String> {
     fn walk(
         dir: &Path,
         prefix: &str,
@@ -135,6 +135,28 @@ fn hook_files(dir: &Path) -> BTreeMap<String, String> {
                 }
             }
         }
+    }
+    // Inspect the path before read_dir. A symlink in the path means the
+    // hook setup requires approval, with a digest of the link alone.
+    let (mut path, tail) = match dir.strip_prefix(checkout) {
+        Ok(tail) => (checkout.to_path_buf(), tail),
+        Err(_) => (PathBuf::new(), dir),
+    };
+    for part in tail.components() {
+        path.push(part);
+        if matches!(
+            part,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir
+        ) {
+            continue;
+        }
+        let digest = match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => continue,
+            Ok(meta) if meta.is_symlink() => link_digest(&path).unwrap_or_else(unreadable),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
+            _ => unreadable(),
+        };
+        return BTreeMap::from([(String::new(), digest)]);
     }
     let mut out = BTreeMap::new();
     let mut budget = MAX_HOOK_ENTRIES;
@@ -177,13 +199,17 @@ fn text_digest(bytes: &[u8]) -> String {
     sha(&out)
 }
 
+fn link_digest(path: &Path) -> Option<String> {
+    let target = std::fs::read_link(path).ok()?;
+    Some(format!("link:{}", sha(target.to_string_lossy().as_bytes())))
+}
+
 /// A hook program's digest. A link counts by where it points (never what is there); a secret
 /// file name is never opened.
 fn file_digest(path: &Path) -> Option<String> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() {
-        let target = std::fs::read_link(path).ok()?;
-        return Some(format!("link:{}", sha(target.to_string_lossy().as_bytes())));
+        return link_digest(path);
     }
     if !meta.is_file() || meta.len() > MAX_SETUP_BYTES || secret_name(path) {
         return None;
@@ -236,8 +262,7 @@ fn digest_now(checkout: &Path, path: &str) -> Option<String> {
         at.push(part);
         let meta = std::fs::symlink_metadata(&at).ok()?;
         if meta.file_type().is_symlink() {
-            let target = std::fs::read_link(&at).ok()?;
-            return Some(format!("link:{}", sha(target.to_string_lossy().as_bytes())));
+            return link_digest(&at);
         }
         if !meta.is_dir() {
             return None;
@@ -246,8 +271,7 @@ fn digest_now(checkout: &Path, path: &str) -> Option<String> {
     let full = checkout.join(path);
     let meta = std::fs::symlink_metadata(&full).ok()?;
     if meta.file_type().is_symlink() {
-        let target = std::fs::read_link(&full).ok()?;
-        return Some(format!("link:{}", sha(target.to_string_lossy().as_bytes())));
+        return link_digest(&full);
     }
     if !meta.is_file() || meta.len() > MAX_SETUP_BYTES || secret_name(&full) {
         return Some(unreadable());
@@ -295,18 +319,18 @@ fn list(git: &Git, checkout: &Path, args: &[&str]) -> Result<Vec<String>> {
 /// What [`verify`] compares later: the hook programs in `checkout`'s hooks folder now, and
 /// the commit it is at. Taken when an agent's checkout is made.
 pub fn baseline(git: &Git, checkout: &Path) -> Result<HookBaseline> {
+    let checkout = &std::fs::canonicalize(checkout)?;
     let dir = hooks_dir(git, checkout)?;
     Ok(HookBaseline {
         base: crate::hygiene::head_commit(git, checkout)?,
         hooks_dir: Some(dir.to_string_lossy().into_owned()),
-        hooks: hook_files(&dir),
+        hooks: hook_files(checkout, &dir),
         repo: Some(crate::repo_guard::snapshot(git, checkout)?),
     })
 }
 
 /// Setup files on disk that git doesn't list (ignored ones too): at the checkout's top, and
-/// in `.husky`, `.lefthook*` and a hooks folder inside the checkout. Links are listed, never
-/// followed.
+/// in `.husky` and `.lefthook*`. Links are listed without following them.
 fn on_disk(top: &Path, hooks_rel: Option<&str>) -> BTreeSet<String> {
     fn walk(top: &Path, rel: &str, out: &mut BTreeSet<String>, budget: &mut usize) {
         let Ok(entries) = std::fs::read_dir(top.join(rel)) else {
@@ -340,9 +364,6 @@ fn on_disk(top: &Path, hooks_rel: Option<&str>) -> BTreeSet<String> {
             out.insert(name);
         }
     }
-    if let Some(rel) = hooks_rel.filter(|r| !r.is_empty() && !r.starts_with(".git")) {
-        walk(top, rel, &mut out, &mut budget);
-    }
     out
 }
 
@@ -357,7 +378,7 @@ pub fn check(
     let top = std::fs::canonicalize(checkout)?;
     let dir = hooks_dir(git, &top)?;
     let dir_text = dir.to_string_lossy().into_owned();
-    let now = hook_files(&dir);
+    let now = hook_files(&top, &dir);
     let hooks_rel = dir
         .strip_prefix(&top)
         .ok()
@@ -432,14 +453,16 @@ pub fn check(
     // The hook programs git runs that aren't tracked: against the baseline (which always
     // wins), else the original checkout's own folder.
     let shown = |name: &str| match &hooks_rel {
+        _ if name.is_empty() => "core.hooksPath".into(),
         Some(rel) if !rel.is_empty() => format!("{rel}/{name}"),
         _ => format!("hooks/{name}"),
     };
     let recorded = baseline.filter(|b| b.hooks_dir.as_deref() == Some(dir_text.as_str()));
     let original_hooks = match (recorded, original) {
         (None, Some(o)) => {
-            let other = hooks_dir(git, o)?;
-            (other != dir).then(|| hook_files(&other))
+            let o = std::fs::canonicalize(o)?;
+            let other = hooks_dir(git, &o)?;
+            (other != dir).then(|| hook_files(&o, &other))
         }
         _ => None,
     };
@@ -448,11 +471,12 @@ pub fn check(
         if tracked.contains(&shown(name)) {
             continue;
         }
-        let unchanged = match (recorded, &original_hooks) {
-            (Some(b), _) => same(b.hooks.get(name).map(String::as_str), Some(digest)),
-            (None, Some(theirs)) => same(theirs.get(name).map(String::as_str), Some(digest)),
-            (None, None) => false,
-        };
+        let unchanged = !name.is_empty()
+            && match (recorded, &original_hooks) {
+                (Some(b), _) => same(b.hooks.get(name).map(String::as_str), Some(digest)),
+                (None, Some(theirs)) => same(theirs.get(name).map(String::as_str), Some(digest)),
+                (None, None) => false,
+            };
         if !unchanged {
             changed.insert(shown(name), digest.clone());
         }

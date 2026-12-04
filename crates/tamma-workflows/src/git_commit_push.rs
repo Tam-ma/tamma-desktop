@@ -531,7 +531,10 @@ impl Workflows {
         };
         let (target, range) = match push {
             true => {
-                let Ok(t) = hy::push_target(&co.git, &co.repo) else {
+                let Ok(empty_hooks) = co.ws.empty_hooks_dir() else {
+                    return Ok(None);
+                };
+                let Ok(t) = hy::push_target(&co.git, &co.repo, &empty_hooks) else {
                     return Ok(None);
                 };
                 let Ok(r) = hy::push_range(&co.git, &co.repo, &t) else {
