@@ -28,6 +28,7 @@ pub(crate) mod driver;
 pub mod receipt;
 pub mod stages;
 pub(crate) mod store;
+pub mod test_report;
 pub mod trusted;
 
 use serde::{Deserialize, Serialize};
