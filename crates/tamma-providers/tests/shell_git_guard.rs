@@ -138,6 +138,45 @@ fn a_push_whose_commits_add_a_secret_file_is_blocked() {
 }
 
 #[test]
+fn a_checkout_setting_that_names_a_program_stops_the_push_check() {
+    let r = repo();
+    std::fs::write(r.dir.join("app.js"), "1\n").unwrap();
+    git(&r.dir, &["add", "app.js"]);
+    git(&r.dir, &["commit", "-qm", "app"]);
+    assert_eq!(check("git push", Some(&r.dir)), Ok(()));
+    // The check's `ls-remote` runs outside the agent's sandbox, so it never starts a program
+    // the checkout's own settings name (here one that would leave a mark if it ran).
+    let mark = r.dir.join("ran");
+    git(
+        &r.dir,
+        &[
+            "config",
+            "core.sshCommand",
+            &format!("touch {}", mark.display()),
+        ],
+    );
+    git(
+        &r.dir,
+        &["remote", "set-url", "origin", "ssh://example.invalid/x.git"],
+    );
+    assert_eq!(check("git push", Some(&r.dir)), Err(Blocked::CheckFailed));
+    assert!(!mark.exists());
+    // A commit check asks no remote: it still runs, with filter drivers off.
+    git(
+        &r.dir,
+        &[
+            "config",
+            "filter.x.clean",
+            &format!("touch {}", mark.display()),
+        ],
+    );
+    std::fs::write(r.dir.join(".gitattributes"), "*.js filter=x\n").unwrap();
+    std::fs::write(r.dir.join("app.js"), "2\n").unwrap();
+    assert_eq!(check("git commit -am x", Some(&r.dir)), Ok(()));
+    assert!(!mark.exists());
+}
+
+#[test]
 fn what_the_check_cannot_read_fails_closed() {
     let r = repo();
     for cmd in [

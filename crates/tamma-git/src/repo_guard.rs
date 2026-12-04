@@ -251,6 +251,21 @@ pub fn guard(
     Ok(git.with_defaults(SAFE_OPTIONS.iter().map(|s| s.to_string()).chain(filters)))
 }
 
+/// The git for checks Tamma runs on a checkout it has no record of (an agent's own `git
+/// commit` or `git push`, after the person allowed it): every filter driver switched off and
+/// [`SAFE_OPTIONS`]. With `network` (a check that asks the remote), any [`guarded`] setting in
+/// the repository's or worktree's own settings fails, since there is no record to tell the
+/// person's own setup from one an agent wrote. Errors name no path.
+pub fn for_checks(git: &Git, checkout: &Path, network: bool) -> Result<Git> {
+    if network && !own_settings(git, checkout)?.is_empty() {
+        return Err(GitError::Conflict(
+            "the checkout's own git settings name a program to run".into(),
+        ));
+    }
+    let filters = filters_off(git, checkout)?;
+    Ok(git.with_defaults(SAFE_OPTIONS.iter().map(|s| s.to_string()).chain(filters)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{guarded, harmless};

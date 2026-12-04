@@ -22,6 +22,7 @@ use std::path::{Component, Path, PathBuf};
 use tamma_decide::matrix::git_write::{GitWriteKind, ShellGitWrite, SHELL_GIT_STEER};
 use tamma_decide::matrix::shell_git_writes;
 use tamma_git::hygiene::{self as hy, CheckOutcome};
+use tamma_git::repo_guard;
 use tamma_git::Git;
 
 use crate::driver::{ApprovalDecision, ApprovalRequest};
@@ -186,7 +187,8 @@ fn check_write(git: &Git, w: &ShellGitWrite) -> Result<(), Blocked> {
             if w.after_other_work {
                 return Err(Blocked::Unreadable);
             }
-            let set = hy::commit_candidates(git, dir).map_err(|_| Blocked::CheckFailed)?;
+            let git = repo_guard::for_checks(git, dir, false).map_err(|_| Blocked::CheckFailed)?;
+            let set = hy::commit_candidates(&git, dir).map_err(|_| Blocked::CheckFailed)?;
             let (report, _) = set.check(CheckOutcome::SecretStaged);
             match report.counts.secret {
                 0 => Ok(()),
@@ -198,6 +200,10 @@ fn check_write(git: &Git, w: &ShellGitWrite) -> Result<(), Blocked> {
                 return Err(Blocked::Unreadable);
             }
             let targets = push_targets(&w.args).ok_or(Blocked::Unreadable)?;
+            // `ls-remote` runs here, outside the agent's sandbox: no program the checkout's
+            // own settings name.
+            let git = repo_guard::for_checks(git, dir, true).map_err(|_| Blocked::CheckFailed)?;
+            let git = &git;
             for (remote, src, dest) in targets {
                 let target = hy::push_target_for(
                     git,

@@ -835,17 +835,11 @@ impl PushTarget {
     }
 }
 
-/// The current branch, its remote (`branch.<name>.remote`, else `origin`, and only a remote
-/// `git remote` lists), that remote's one push URL and the branch of the same name there. The
-/// push URL itself is asked which branch is its default and what it holds now (`ls-remote`):
-/// no local tracking ref is trusted, since anything in the checkout can write one, and a fetch
-/// URL may be another repository. A detached `HEAD`, an unknown remote, a remote with more than
-/// one push URL, a `<helper>::` URL or a remote that can't be reached fails.
-pub fn push_target(git: &Git, repo: &Path) -> Result<PushTarget> {
-    let branch = current_branch(git, repo)?;
-    let remote = config_get(git, repo, &format!("branch.{branch}.remote"))?
-        .unwrap_or_else(|| "origin".into());
-    if !safe_remote(&remote) {
+/// A remote `git remote` lists, and its one push URL. A name Tamma won't pass on, an unknown
+/// remote, a remote with no push URL or more than one, a `<helper>::` URL or one that starts
+/// with a dash fails.
+fn remote_push_url(git: &Git, repo: &Path, remote: &str) -> Result<String> {
+    if !safe_remote(remote) {
         return Err(GitError::Conflict("the branch has no remote".into()));
     }
     let remotes = cmd(git, repo).args(["remote"]).run()?.text();
@@ -853,7 +847,7 @@ pub fn push_target(git: &Git, repo: &Path) -> Result<PushTarget> {
         return Err(GitError::NotFound("a remote to push to".into()));
     }
     let urls = cmd(git, repo)
-        .args(["remote", "get-url", "--push", "--all", "--", &remote])
+        .args(["remote", "get-url", "--push", "--all", "--", remote])
         .run()?
         .text();
     let urls: Vec<&str> = urls
@@ -874,24 +868,27 @@ pub fn push_target(git: &Git, repo: &Path) -> Result<PushTarget> {
             "the remote's push URL is not usable".into(),
         ));
     }
-    // As `push.default=simple`: always the branch of the same name. A branch started from
-    // `origin/main` tracks `main`, and following that would push a feature onto `main`.
-    let dest = format!("refs/heads/{branch}");
-    let tip = cmd(git, repo)
-        .args(["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"])
-        .run()?
-        .text()
-        .trim()
-        .to_owned();
+    Ok(url)
+}
+
+/// Asks the push URL itself (`ls-remote`) which branch is its default and what it holds now
+/// at `HEAD` and `dest`: no local tracking ref is trusted, since anything in the checkout can
+/// write one, and a fetch URL may be another repository.
+fn ask_remote(
+    git: &Git,
+    repo: &Path,
+    url: &str,
+    dest: &str,
+) -> Result<(Option<String>, Vec<String>)> {
     let listed = cmd(git, repo)
         .args([
             "ls-remote",
             "--symref",
             "--upload-pack=git-upload-pack",
             "--",
-            &url,
+            url,
             "HEAD",
-            &dest,
+            dest,
         ])
         .timeout(std::time::Duration::from_secs(60))
         .run()?
@@ -912,6 +909,30 @@ pub fn push_target(git: &Git, repo: &Path) -> Result<PushTarget> {
     }
     remote_tips.sort_unstable();
     remote_tips.dedup();
+    Ok((default_branch, remote_tips))
+}
+
+/// The current branch, its remote (`branch.<name>.remote`, else `origin`, and only a remote
+/// `git remote` lists), that remote's one push URL and the branch of the same name there. The
+/// push URL itself is asked which branch is its default and what it holds now (`ls-remote`):
+/// no local tracking ref is trusted, since anything in the checkout can write one, and a fetch
+/// URL may be another repository. A detached `HEAD`, an unknown remote, a remote with more than
+/// one push URL, a `<helper>::` URL or a remote that can't be reached fails.
+pub fn push_target(git: &Git, repo: &Path) -> Result<PushTarget> {
+    let branch = current_branch(git, repo)?;
+    let remote = config_get(git, repo, &format!("branch.{branch}.remote"))?
+        .unwrap_or_else(|| "origin".into());
+    let url = remote_push_url(git, repo, &remote)?;
+    // As `push.default=simple`: always the branch of the same name. A branch started from
+    // `origin/main` tracks `main`, and following that would push a feature onto `main`.
+    let dest = format!("refs/heads/{branch}");
+    let tip = cmd(git, repo)
+        .args(["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"])
+        .run()?
+        .text()
+        .trim()
+        .to_owned();
+    let (default_branch, remote_tips) = ask_remote(git, repo, &url, &dest)?;
     Ok(PushTarget {
         remote,
         url,
@@ -925,9 +946,9 @@ pub fn push_target(git: &Git, repo: &Path) -> Result<PushTarget> {
 
 /// Where a push from the agent's shell goes: `remote` (a remote `git remote` lists; `None`:
 /// as [`push_target`] picks it), `src` (a branch, `HEAD` or a commit id; `None`: `HEAD`) and
-/// `dest` (`refs/heads/…`; `None`: the branch of the same name). The remote is asked what it
-/// holds, as in [`push_target`]. A name Tamma won't pass on, or a `src` that isn't a branch
-/// with no `dest`, fails.
+/// `dest` (`refs/heads/…`; `None`: the branch of the same name). The remote's one push URL is
+/// asked what it holds, as in [`push_target`], with the same limits. A name Tamma won't pass
+/// on, or a commit id `src` with no `dest`, fails.
 pub fn push_target_for(
     git: &Git,
     repo: &Path,
@@ -949,20 +970,7 @@ pub fn push_target_for(
         None => config_get(git, repo, &format!("branch.{branch}.remote"))?
             .unwrap_or_else(|| "origin".into()),
     };
-    if !safe_remote(&remote) {
-        return Err(GitError::Conflict("the branch has no remote".into()));
-    }
-    let remotes = cmd(git, repo).args(["remote"]).run()?.text();
-    if !remotes.lines().any(|r| r.trim() == remote) {
-        return Err(GitError::NotFound("a remote to push to".into()));
-    }
-    let url = cmd(git, repo)
-        .args(["remote", "get-url", "--push", &remote])
-        .run()?
-        .text();
-    if url.trim().is_empty() {
-        return Err(GitError::NotFound("a remote to push to".into()));
-    }
+    let url = remote_push_url(git, repo, &remote)?;
     let dest = match dest {
         Some(d) => d.to_owned(),
         None if is_oid(src) => {
@@ -981,38 +989,7 @@ pub fn push_target_for(
         .text()
         .trim()
         .to_owned();
-    // Only the usual transports (no `ext::`), and the remote's own upload-pack, whatever the
-    // checkout's config says: this runs in Tamma, not in the agent's shell.
-    let listed = cmd(git, repo)
-        .env("GIT_ALLOW_PROTOCOL", "file:git:http:https:ssh")
-        .args([
-            "-c",
-            &format!("remote.{remote}.uploadpack=git-upload-pack"),
-            "ls-remote",
-            "--symref",
-            &remote,
-            "HEAD",
-            &dest,
-        ])
-        .timeout(std::time::Duration::from_secs(60))
-        .run()?
-        .text();
-    let mut default_branch = None;
-    let mut remote_tips = Vec::new();
-    for line in listed.lines() {
-        let Some((left, name)) = line.split_once('\t') else {
-            continue;
-        };
-        if let Some(target) = left.strip_prefix("ref: ") {
-            if name == "HEAD" {
-                default_branch = target.trim().strip_prefix("refs/heads/").map(str::to_owned);
-            }
-        } else if (name == "HEAD" || name == dest) && is_oid(left.trim()) {
-            remote_tips.push(left.trim().to_owned());
-        }
-    }
-    remote_tips.sort_unstable();
-    remote_tips.dedup();
+    let (default_branch, remote_tips) = ask_remote(git, repo, &url, &dest)?;
     Ok(PushTarget {
         remote,
         url,
