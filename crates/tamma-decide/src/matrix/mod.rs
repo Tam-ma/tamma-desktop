@@ -10,6 +10,7 @@ pub mod env_facts;
 pub mod local_hosts;
 mod matcher;
 mod normalize;
+mod plat_path;
 pub mod risky_services;
 
 pub use normalize::{DataHeredocs, PlainStage};

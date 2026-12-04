@@ -403,7 +403,7 @@ fn l5_gitconfig_bom_inline_key_and_line_continuation() {
         std::fs::create_dir_all(&outside).expect("test fs setup");
         let cfg = format!(
             "\u{feff}[url \"{}/\"]\n\tinsteadOf = https://github.com/\n",
-            outside.display()
+            slashed(&outside)
         );
         std::fs::write(home.join(".gitconfig"), cfg).expect("test fs setup");
         floor_with(
@@ -425,7 +425,7 @@ fn l5_gitconfig_bom_inline_key_and_line_continuation() {
         std::fs::create_dir_all(&outside).expect("test fs setup");
         let cfg = format!(
             "[url \"{}/\"] insteadOf = https://github.com/\n",
-            outside.display()
+            slashed(&outside)
         );
         std::fs::write(home.join(".gitconfig"), cfg).expect("test fs setup");
         floor_with(
@@ -447,7 +447,7 @@ fn l5_gitconfig_bom_inline_key_and_line_continuation() {
         std::fs::create_dir_all(&outside).expect("test fs setup");
         let cfg = format!(
             "[url \"{}/\"]\n\tinsteadOf = https://\\\ngithub.com/\n",
-            outside.display()
+            slashed(&outside)
         );
         std::fs::write(home.join(".gitconfig"), cfg).expect("test fs setup");
         floor_with(
@@ -486,7 +486,7 @@ fn l6_git_config_system_and_global_env_overrides() {
         &sys_cfg,
         format!(
             "[url \"{}/\"]\n\tinsteadOf = https://github.com/\n",
-            outside.display()
+            slashed(&outside)
         ),
     )
     .expect("test fs setup");
@@ -594,4 +594,10 @@ fn round14_over_raises_stash_show_ref_and_log_no_follow() {
             "git stash show -p stash@{0}",
         ],
     );
+}
+
+/// A path as a gitconfig value or subsection may hold it: `\` starts an escape there, so a
+/// Windows path is written with `/` (the same path to git). Unchanged on Unix.
+fn slashed(p: &std::path::Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
 }

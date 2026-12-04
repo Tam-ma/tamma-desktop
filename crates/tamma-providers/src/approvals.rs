@@ -2576,7 +2576,7 @@ fn command_list(command: &str, posix: bool) -> Option<Vec<(Condition, Vec<String
     }
     let mut list: Vec<(Condition, Vec<String>)> = Vec::new();
     for stage in shell_plain_list(command)? {
-        if !stage.words.iter().all(|w| plain_word(w)) {
+        if !stage.words.iter().all(|w| plain_word(w, cfg!(windows))) {
             return None;
         }
         let null_or_terminal = stage.redirs.iter().all(|(op, target)| {
@@ -2601,9 +2601,10 @@ fn command_list(command: &str, posix: bool) -> Option<Vec<(Condition, Vec<String
 }
 
 /// One word as #315's read check allows it (see [`command_list`]): unquoted letters, digits and
-/// `./_-`; single-quoted printable text; double-quoted printable text without `$`, a backquote
-/// or `!`, where `\` only stands before a character it leaves literal.
-fn plain_word(word: &str) -> bool {
+/// `./_-`; a Windows drive prefix like `C:/`; single-quoted printable text; double-quoted
+/// printable text without `$`, a backquote or `!`, where `\` only stands before a character
+/// it leaves literal.
+fn plain_word(word: &str, windows: bool) -> bool {
     let b = word.as_bytes();
     let mut quote: Option<u8> = None;
     let mut i = 0;
@@ -2613,6 +2614,10 @@ fn plain_word(word: &str) -> bool {
             None => match c {
                 b'\'' | b'"' => quote = Some(c),
                 c if c.is_ascii_alphanumeric() || b"./_-".contains(&c) => {}
+                b':' if windows
+                    && i == 1
+                    && b[0].is_ascii_alphabetic()
+                    && b.get(2) == Some(&b'/') => {}
                 _ => return false,
             },
             Some(q) if c == q => quote = None,
@@ -3482,6 +3487,7 @@ fn git_programs(cwd: &Path) -> GitPrograms {
         &[
             "config",
             "--includes",
+            "--show-scope",
             "--null",
             "--get-regexp",
             r"^(diff|filter)\.|^core\.fsmonitor$",
@@ -3495,13 +3501,21 @@ fn git_programs(cwd: &Path) -> GitPrograms {
         return found;
     }
     let mut filters = Vec::new();
-    // Each entry is `key\nvalue\0` (or `key\0` with no value): a name can't hide behind a
-    // blank. Git gives the section and the name in lower case, a driver's name as written.
-    for entry in stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
-        let Ok(entry) = std::str::from_utf8(entry) else {
+    // Each entry is `scope\0key\nvalue\0` (or `scope\0key\0` with no value): a name can't
+    // hide behind a blank. Git gives the section and the name in lower case, a driver's name
+    // as written.
+    let mut fields = stdout.split(|b| *b == 0);
+    while let Some(scope) = fields.next() {
+        if scope.is_empty() {
+            continue;
+        }
+        let Some(Ok(entry)) = fields.next().map(std::str::from_utf8) else {
             return unknown;
         };
         let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+        if cfg!(windows) && git_for_windows_default(scope, key, value) {
+            continue;
+        }
         if key.starts_with("diff.") {
             found.diff |=
                 key == "diff.external" || key.ends_with(".command") || key.ends_with(".textconv");
@@ -3532,6 +3546,15 @@ fn git_programs(cwd: &Path) -> GitPrograms {
         found.other = true;
     }
     found
+}
+
+/// Git for Windows' own system setting `diff.astextplain.textconv = astextplain`: the
+/// installer writes it, with attributes that use it for Office and PDF files. It runs Git's
+/// own text conversion script, like the `git-lfs` filters above, so it does not count as a
+/// program the repository's config names. The same key from any other scope, or with any
+/// other value, still counts. Checked only on Windows.
+fn git_for_windows_default(scope: &[u8], key: &str, value: &str) -> bool {
+    scope == b"system" && key == "diff.astextplain.textconv" && value.trim() == "astextplain"
 }
 
 /// Whether the repository's own config (local and worktree files, and what they include)
@@ -4756,6 +4779,17 @@ mod tests {
     }
 
     #[test]
+    fn a_drive_colon_starts_a_word_before_a_slash() {
+        for word in ["C:/x", "c:/x"] {
+            assert!(plain_word(word, true), "{word}");
+            assert!(!plain_word(word, false), "{word}");
+        }
+        for word in ["C:x", r"C:\x", "aC:/x", "C:/a:/b", ":/x", "C:"] {
+            assert!(!plain_word(word, true), "{word}");
+        }
+    }
+
+    #[test]
     fn command_lists_respect_each_possible_working_directory() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("repo");
@@ -4799,6 +4833,10 @@ mod tests {
             ("ls &&& ls", false),
             ("ls |& head", false),
         ] {
+            // The link is made only on Unix; without it `cd link` is a missing folder.
+            if !cfg!(unix) && command.contains("link") {
+                continue;
+            }
             let req = ApprovalRequest {
                 request_id: "id".into(),
                 tool_name: "Bash".into(),
@@ -5043,6 +5081,10 @@ mod tests {
             ),
         ] {
             for cmd in commands {
+                // `link` is made only on Unix; elsewhere `link/outside` is a plain name inside.
+                if !cfg!(unix) && cmd.contains("link/") {
+                    continue;
+                }
                 req.input = json!({"command":cmd});
                 assert_eq!(policy.allows(Some(&root), &req), expected, "{cmd}");
             }
@@ -6463,8 +6505,8 @@ mod review_pr320_round4 {
         for dial in [1, 75] {
             repo.asks(dial, &secrets);
         }
-        let ev = repo.evidence.join("checks.txt");
-        let ev = ev.to_string_lossy();
+        // Quoted: an unquoted Windows path is never a read in scope (#315).
+        let ev = format!("'{}'", repo.evidence.join("checks.txt").to_string_lossy());
         // `find` prints names and opens no file: the matcher decides it (`fs.read`), as it does
         // `ls -a`, with no lowering by #315's check.
         repo.runs(1, &["find . -type f", "ls -a"]);
