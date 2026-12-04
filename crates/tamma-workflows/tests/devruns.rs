@@ -55,6 +55,7 @@ impl CommandRunner for TextRunner {
             exit_code: Some(code),
             timed_out: false,
             output_tail: text,
+            full_output: None,
         }
     }
 }
@@ -335,7 +336,11 @@ fn coding_runs_test_first_and_trusts_the_runner_not_the_model() {
             call.prompt
         );
     }
-    assert!(!f.agent.calls()[0].prompt.contains("run folder"));
+    // Design asks for notes in `document`, not written to `design.md` in the run folder.
+    assert!(!f.agent.calls()[0].prompt.contains("design.md"));
+    assert!(!f.agent.calls()[0]
+        .prompt
+        .contains("Keep the notes in the run folder"));
     assert!(red.approval_policy.worktree_edits);
     assert!(!f.agent.calls()[0].approval_policy.worktree_edits);
     // The work run moved past implement with the run's change.
@@ -890,6 +895,7 @@ fn requirements_that_mark_the_cause_unknown_start_a_debug_run() {
     cfg.ports.requirements = Arc::new(Model);
     cfg.requirements.gate_work = true;
     let wf = Workflows::open(cfg, Arc::new(|_| Ok(()))).unwrap();
+    wf.confirm_caller_test_commands_for_tests();
     f.h.seed_finished_tutorial();
     wf.governance_dial_set(json!({"value": 90}), "local:test")
         .unwrap();
@@ -1818,4 +1824,786 @@ fn design_notes_are_required_before_red() {
         calls[1].prompt
     );
     assert!(calls[2].prompt.contains("Design: greet() returns hi"));
+}
+
+/// A provider turn stopped before it finished (a person's stop, the daemon stopping, a cancel
+/// while it waited for an approval).
+fn stopped_turn() -> tamma_workflows::ports::PortError {
+    tamma_workflows::ports::PortError {
+        reason: Some(tamma_workflows::ports::TURN_CANCELLED.into()),
+        ..tamma_workflows::ports::PortError::fatal("turn cancelled by the operator")
+    }
+}
+
+fn red_prompts(agent: &ScriptedDevAgent) -> Vec<String> {
+    agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.stage == coding::RED)
+        .map(|c| c.prompt)
+        .collect()
+}
+
+#[test]
+fn a_stopped_red_turn_runs_again_without_spending_an_attempt() {
+    let f = fx();
+    let wf = f.open();
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: greet() returns hi; errors are logged once.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    for _ in 0..tamma_workflows::devruns::MAX_INTERRUPTED_TURNS {
+        f.agent.fail(Kind::Coding, coding::RED, stopped_turn());
+    }
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4); // before red, measured once
+    f.runner.push(101, RED2); // after the red turn that finished
+    f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+
+    let run = run_of(&wf, "coding");
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(run["summary"]["tests_written"], 2);
+    let prompts = red_prompts(&f.agent);
+    assert_eq!(prompts.len(), 3);
+    // Each run of the step is the same first attempt: no revision note.
+    assert!(
+        prompts.iter().all(|p| !p.contains("## Revision")),
+        "{prompts:?}"
+    );
+    // The stopped turns ran no tests: the baseline and the finished red turn only, then on.
+    let calls = f.runner.calls.lock().unwrap().len();
+    assert!(calls >= 2, "{calls}");
+}
+
+#[test]
+fn a_turn_stopped_past_the_cap_spends_one_attempt_and_the_next_step_may_be_stopped_again() {
+    let f = fx();
+    let wf = f.open();
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: greet() returns hi; errors are logged once.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    let cap = tamma_workflows::devruns::MAX_INTERRUPTED_TURNS as usize;
+    // Past the cap the stopped turn counts as a failed attempt; the next step starts a new
+    // count.
+    for _ in 0..cap + 1 + cap {
+        f.agent.fail(Kind::Coding, coding::RED, stopped_turn());
+    }
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4); // before red
+    f.runner.push(101, RED2); // after the red turn that finished
+    f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+
+    let run = run_of(&wf, "coding");
+    assert_eq!(run["status"], "completed", "{run}");
+    let prompts = red_prompts(&f.agent);
+    assert_eq!(prompts.len(), 2 * cap + 2);
+    assert!(prompts[..=cap].iter().all(|p| !p.contains("## Revision")));
+    // Only the turn past the cap spent an attempt, and the next turn is told why.
+    assert!(prompts[cap + 1..]
+        .iter()
+        .all(|p| p.contains("## Revision 1")));
+    assert!(prompts[cap + 1].contains("The previous turn was stopped before it finished."));
+    assert!(!prompts[cap + 1].contains("not one JSON object"));
+    // The red run came from the turn that finished (the stopped one ran no tests).
+    assert_eq!(run["summary"]["tests_written"], 2);
+}
+
+#[test]
+fn a_red_turn_that_keeps_being_stopped_still_ends_after_a_bounded_number_of_turns() {
+    let f = fx();
+    let wf = f.open();
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: greet() returns hi; errors are logged once.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    let cap = tamma_workflows::devruns::MAX_INTERRUPTED_TURNS as usize;
+    for _ in 0..3 * (cap + 1) {
+        f.agent.fail(Kind::Coding, coding::RED, stopped_turn());
+    }
+    f.runner.push(0, PASS4); // before red
+    f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+
+    let run = run_of(&wf, "coding");
+    assert_eq!(run["status"], "escalated", "{run}");
+    assert_eq!(run["outcome_code"], "retries_exhausted", "{run}");
+    // Three counted attempts, each after its uncounted reruns: a bounded number of turns.
+    assert_eq!(red_prompts(&f.agent).len(), 3 * (cap + 1));
+}
+
+fn design_ok(agent: &ScriptedDevAgent) {
+    agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design notes.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+}
+
+fn design_prompts(agent: &ScriptedDevAgent) -> Vec<String> {
+    agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.stage == coding::DESIGN)
+        .map(|c| c.prompt)
+        .collect()
+}
+
+fn start_coding(f: &Fx, wf: &Workflows) -> String {
+    wf.devrun_start(&start_spec(
+        f,
+        Kind::Coding,
+        Some(vec!["cargo".into(), "test".into()]),
+    ))
+    .unwrap()
+}
+
+#[test]
+fn a_run_cancelled_while_its_turn_stops_ends_cancelled_without_a_rerun() {
+    let f = fx();
+    let wf = Arc::new(f.open());
+    f.agent.fail(Kind::Coding, coding::DESIGN, stopped_turn());
+    design_ok(&f.agent);
+    f.agent.hold(coding::DESIGN);
+    let id = start_coding(&f, &wf);
+    let driver = {
+        let (wf, id) = (wf.clone(), id.clone());
+        std::thread::spawn(move || wf.devrun_drive(&id))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !f.agent.holding() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the turn never started"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    wf.devruns_cancel(json!({"run_id": id}), "local:test")
+        .unwrap();
+    f.agent.release();
+    assert_eq!(driver.join().unwrap().unwrap(), "cancelled");
+    assert_eq!(design_prompts(&f.agent).len(), 1);
+    assert_eq!(get(&wf, &id)["status"], "cancelled");
+}
+
+#[test]
+fn a_failed_turn_that_was_not_stopped_spends_an_attempt_at_once() {
+    let f = fx();
+    let wf = f.open();
+    f.agent.fail(
+        Kind::Coding,
+        coding::DESIGN,
+        tamma_workflows::ports::PortError::fatal("the tool crashed"),
+    );
+    design_ok(&f.agent);
+    let id = start_coding(&f, &wf);
+    wf.devrun_drive(&id).unwrap();
+    let prompts = design_prompts(&f.agent);
+    assert!(!prompts[0].contains("## Revision"));
+    assert!(prompts[1].contains("## Revision 1"), "{}", prompts[1]);
+}
+
+#[test]
+fn stopped_turn_counts_survive_a_restart() {
+    let f = fx();
+    let wf = f.open();
+    let cap = tamma_workflows::devruns::MAX_INTERRUPTED_TURNS as usize;
+    f.agent.fail(Kind::Coding, coding::DESIGN, stopped_turn());
+    // No account for the next turn: the run waits with the step as it is.
+    f.agent.fail(
+        Kind::Coding,
+        coding::DESIGN,
+        tamma_workflows::ports::PortError::retryable("no account is free"),
+    );
+    let id = start_coding(&f, &wf);
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "active");
+    drop(wf);
+
+    let wf = f.open();
+    // One stop was counted before the restart: cap - 1 more are free, the next one counts.
+    for _ in 0..cap {
+        f.agent.fail(Kind::Coding, coding::DESIGN, stopped_turn());
+    }
+    design_ok(&f.agent);
+    wf.devruns_resume(json!({})).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let prompts = design_prompts(&f.agent);
+    assert_eq!(prompts.len(), 2 + cap + 1);
+    assert!(prompts[..prompts.len() - 1]
+        .iter()
+        .all(|p| !p.contains("## Revision")));
+    assert!(prompts[prompts.len() - 1].contains("## Revision 1"));
+}
+
+#[test]
+fn a_turn_ended_by_the_shutdown_is_not_counted_or_run_again_until_the_restart() {
+    let f = fx();
+    let wf = f.open();
+    f.agent.fail(
+        Kind::Coding,
+        coding::DESIGN,
+        tamma_workflows::ports::PortError {
+            reason: Some(tamma_workflows::ports::DAEMON_STOPPING.into()),
+            ..tamma_workflows::ports::PortError::fatal("Tamma is stopping")
+        },
+    );
+    let id = start_coding(&f, &wf);
+    assert_eq!(wf.devrun_drive(&id).unwrap(), "active");
+    // No second turn was started while stopping, and nothing was recorded.
+    assert_eq!(design_prompts(&f.agent).len(), 1);
+    let r = get(&wf, &id);
+    assert_eq!(r["stage"], "design", "{r}");
+    assert_eq!(r["step_seq"], 1, "{r}");
+    drop(wf);
+
+    let wf = f.open();
+    design_ok(&f.agent);
+    wf.devruns_resume(json!({})).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let prompts = design_prompts(&f.agent);
+    assert_eq!(prompts.len(), 2);
+    // The same first attempt, run again after the restart.
+    assert!(!prompts[1].contains("## Revision"));
+    assert_ne!(get(&wf, &id)["stage"], "design");
+}
+
+#[test]
+fn no_step_starts_once_tamma_is_stopping() {
+    let f = fx();
+    let wf = f.open();
+    design_ok(&f.agent);
+    let id = start_coding(&f, &wf);
+    f.agent.set_stopping();
+    assert_eq!(wf.devrun_drive(&id).unwrap(), "active");
+    assert!(f.agent.calls().is_empty());
+    assert!(f.runner.calls.lock().unwrap().is_empty());
+    // Nothing was recorded: the run starts its first step after the restart.
+    let r = get(&wf, &id);
+    assert_eq!(
+        (&r["status"], &r["step_seq"]),
+        (&json!("active"), &json!(0)),
+        "{r}"
+    );
+}
+
+/// A work run that waits for a person (nothing of it runs on its own).
+fn waiting_work(f: &Fx, wf: &Workflows) -> String {
+    wf.governance_dial_set(json!({"value": 0}), "local:test")
+        .unwrap();
+    let work = f.start(wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let status = wf.workflow_status(json!({"workflow_id": work})).unwrap()["status"].clone();
+    assert_eq!(status, "waiting", "the work run should wait for a person");
+    assert!(devruns(wf).is_empty());
+    work
+}
+
+/// Starts a coding run for `work` whose design turn is held, and drives it on a thread.
+fn held_coding_run(
+    f: &Fx,
+    wf: &Arc<Workflows>,
+    work: &str,
+) -> (
+    String,
+    std::thread::JoinHandle<tamma_workflows::Result<String>>,
+) {
+    f.agent.fail(Kind::Coding, coding::DESIGN, stopped_turn());
+    design_ok(&f.agent);
+    f.agent.hold(coding::DESIGN);
+    let id = wf
+        .devrun_start(&DevStart {
+            work_workflow_id: work.to_owned(),
+            ..start_spec(f, Kind::Coding, Some(vec!["cargo".into(), "test".into()]))
+        })
+        .unwrap();
+    let driver = {
+        let (wf, id) = (wf.clone(), id.clone());
+        std::thread::spawn(move || wf.devrun_drive(&id))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !f.agent.holding() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the turn never started"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    (id, driver)
+}
+
+#[test]
+fn cancelling_the_work_run_ends_its_coding_run_without_running_the_stopped_step_again() {
+    let f = fx();
+    let wf = Arc::new(f.open());
+    let work = waiting_work(&f, &wf);
+    let (id, driver) = held_coding_run(&f, &wf, &work);
+    wf.workflow_cancel(json!({"workflow_id": work}), "local:test")
+        .unwrap();
+    // The cancel stopped the step's turn: it ends as stopped.
+    f.agent.release();
+    assert_eq!(driver.join().unwrap().unwrap(), "cancelled");
+    assert_eq!(design_prompts(&f.agent).len(), 1);
+    assert_eq!(get(&wf, &id)["status"], "cancelled");
+}
+
+#[test]
+fn a_step_stopped_after_its_work_run_ended_is_not_run_again() {
+    // The window the work run's cancel leaves: the work run has ended, its coding run is
+    // still active, and the step's turn comes back stopped.
+    let f = fx();
+    let wf = Arc::new(f.open());
+    let work = waiting_work(&f, &wf);
+    let (id, driver) = held_coding_run(&f, &wf, &work);
+    let conn =
+        rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    conn.execute(
+        "UPDATE workflows SET status = 'cancelled' WHERE workflow_id = ?1",
+        [&work],
+    )
+    .unwrap();
+    f.agent.release();
+    assert_eq!(driver.join().unwrap().unwrap(), "cancelled");
+    assert_eq!(design_prompts(&f.agent).len(), 1);
+    assert_eq!(get(&wf, &id)["status"], "cancelled");
+}
+
+// ---------------------------------------------------------------------------------------
+// What a work run waits on while its coding run works: the coding run, not the person.
+
+fn wait_view(wf: &Workflows, work: &str) -> Value {
+    let s = wf.workflow_status(json!({"workflow_id": work})).unwrap();
+    let listed = wf.workflow_list(json!({})).unwrap()["workflows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workflow_id"] == work)
+        .cloned()
+        .unwrap();
+    // `workflow.list` (and so the `tamma_workflow_status` tool) says the same.
+    assert_eq!(listed["waiting_on"], s["waiting_on"]);
+    assert_eq!(listed["coding"], s["coding"]);
+    json!({"status": s["status"], "waiting_on": s["waiting_on"], "coding": s["coding"], "pending_tasks": s["pending_tasks"]})
+}
+
+#[test]
+fn a_work_run_busy_coding_says_so_and_a_pending_approval_says_it_waits_on_the_person() {
+    let f = fx();
+    let wf = Arc::new(f.open());
+    // Coding runs are driven in the background, as in the daemon.
+    wf.set_kicker(Arc::new(|_: String| {}));
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    f.agent.hold(coding::RED);
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let run = run_of(&wf, "coding");
+    let run_id = run["run_id"].as_str().unwrap().to_owned();
+
+    // The work run's status stays `waiting` (its gate is the coding run), and says what on.
+    let v = wait_view(&wf, &work);
+    assert_eq!(v["status"], "waiting");
+    assert_eq!(v["waiting_on"], "coding");
+    assert_eq!(v["pending_tasks"], json!([]));
+    let waiting = f.h.events_of("WORKFLOW.RUN.WAITING");
+    let event = waiting.last().unwrap();
+    assert_eq!(event["gate"], "devrun");
+    assert_eq!(event["waiting_on"], "coding");
+    assert_eq!(event["coding"]["kind"], "coding");
+    assert!(event["coding"]["step"].is_string());
+
+    let driver = {
+        let (wf, id) = (wf.clone(), run_id.clone());
+        std::thread::spawn(move || wf.devrun_drive(&id))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !f.agent.holding() {
+        assert!(std::time::Instant::now() < deadline, "red never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Busy on red: running, nothing asked of the person.
+    let v = wait_view(&wf, &work);
+    assert_eq!(v["waiting_on"], "coding");
+    assert_eq!(v["coding"]["run_id"], run_id.as_str());
+    assert_eq!(v["coding"]["kind"], "coding");
+    assert_eq!(v["coding"]["step"], coding::RED);
+    assert_eq!(v["coding"]["running"], true);
+    assert_eq!(v["coding"]["waiting_for_person"], false);
+    assert_eq!(v["coding"]["pending_approvals"], 0);
+
+    // The red turn asks a person to approve a tool call: now the run waits on the person.
+    f.agent.set_pending_approvals(1);
+    let v = wait_view(&wf, &work);
+    assert_eq!(v["status"], "waiting");
+    assert_eq!(v["waiting_on"], "person");
+    assert_eq!(v["coding"]["step"], coding::RED);
+    assert_eq!(v["coding"]["running"], false);
+    assert_eq!(v["coding"]["pending_approvals"], 1);
+
+    // Answered: coding again; then the run finishes and nothing is reported for it.
+    f.agent.set_pending_approvals(0);
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "coding");
+    f.agent.release();
+    assert_eq!(driver.join().unwrap().unwrap(), "completed");
+    let v = wait_view(&wf, &work);
+    assert_eq!(v["coding"], Value::Null);
+    assert_eq!(v["waiting_on"], Value::Null);
+    // The work run goes on from its coding run, and says so.
+    wf.drive(&work).unwrap();
+    assert!(f
+        .h
+        .events_of("WORKFLOW.RUN.RESUMED")
+        .iter()
+        .any(|e| e["resumed_by"] == "devrun"));
+    assert_past_implement(&wf, &work);
+    // The events and the status carry ids, steps and counts only.
+    assert_no_leaks(&f.h, &[SECRET_TASK]);
+}
+
+#[test]
+fn a_coding_run_stopped_on_a_failed_call_is_reported_stalled_not_coding() {
+    let f = fx();
+    let wf = Arc::new(f.open());
+    // Nothing drives the coding run in the background here.
+    wf.set_kicker(Arc::new(|_: String| {}));
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let run_id = run_of(&wf, "coding")["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "coding");
+    // A call failed (a backend that went away): the run stays active with its error.
+    let conn =
+        rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let secret = "backend at /srv/private failed";
+    conn.execute(
+        "UPDATE dev_runs SET last_error = ?2 WHERE run_id = ?1",
+        [&run_id, secret],
+    )
+    .unwrap();
+    let v = wait_view(&wf, &work);
+    assert_eq!(v["waiting_on"], "stalled");
+    assert_eq!(v["coding"]["running"], false);
+    assert_eq!(v["coding"]["stalled"], true);
+    assert_eq!(v["coding"]["stalled_reason"], "call_failed");
+    // The error's text stays in the store.
+    let full = wf.workflow_status(json!({"workflow_id": work})).unwrap();
+    assert!(!full.to_string().contains("/srv/private"));
+    // Cleared by the next call that goes through: coding again.
+    conn.execute(
+        "UPDATE dev_runs SET last_error = NULL WHERE run_id = ?1",
+        [&run_id],
+    )
+    .unwrap();
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "coding");
+}
+
+#[test]
+fn resuming_a_work_run_starts_its_stalled_coding_run_again() {
+    let f = fx();
+    let wf = Arc::new(f.open());
+    let kicked = Arc::new(Mutex::new(Vec::<String>::new()));
+    {
+        let kicked = kicked.clone();
+        wf.set_kicker(Arc::new(move |id: String| kicked.lock().unwrap().push(id)));
+    }
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let run_id = run_of(&wf, "coding")["run_id"].as_str().unwrap().to_owned();
+    // A run that is not stalled is left to its driver.
+    kicked.lock().unwrap().clear();
+    wf.workflow_resume(json!({"workflow_id": work}), "local:test")
+        .unwrap();
+    assert!(!kicked.lock().unwrap().contains(&run_id));
+    // A call failed and nothing drives the run any more: resume starts it again.
+    let conn =
+        rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    conn.execute(
+        "UPDATE dev_runs SET last_error = 'call failed' WHERE run_id = ?1",
+        [&run_id],
+    )
+    .unwrap();
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "stalled");
+    wf.workflow_resume(json!({"workflow_id": work}), "local:test")
+        .unwrap();
+    assert!(kicked.lock().unwrap().contains(&run_id));
+}
+
+#[test]
+fn a_failed_call_is_said_once_as_stalled_and_the_next_call_that_goes_through_steps_it_on() {
+    let f = fx();
+    let wf = f.open();
+    f.agent.fail(
+        Kind::Coding,
+        coding::DESIGN,
+        tamma_workflows::ports::PortError::retryable("no account at /srv/private is free"),
+    );
+    f.agent.fail(
+        Kind::Coding,
+        coding::DESIGN,
+        tamma_workflows::ports::PortError::retryable("no account at /srv/private is free"),
+    );
+    let id = start_coding(&f, &wf);
+    wf.devrun_drive(&id).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "active");
+    let stalled = f.h.events_of("DEVRUN.RUN.STALLED");
+    assert_eq!(stalled.len(), 1);
+    assert_eq!(stalled[0]["runId"], id.as_str());
+    assert_eq!(stalled[0]["reasonCode"], "call_failed");
+    assert!(!stalled[0].to_string().contains("/srv/private"));
+    let stepped = f.h.events_of("DEVRUN.RUN.STEPPED").len();
+    design_ok(&f.agent);
+    wf.devrun_drive(&id).unwrap();
+    assert!(f.h.events_of("DEVRUN.RUN.STEPPED").len() > stepped);
+}
+
+#[test]
+fn large_red_node_test_output_keeps_failures_and_readable_git_clean_full_file() {
+    use tamma_providers::approvals::ReadPolicy;
+    use tamma_providers::driver::ApprovalRequest;
+    use tamma_workflows::devruns::test_report::MAX_REPORT_BYTES;
+
+    let f = fx();
+    let wf = f.open();
+
+    // Baseline: 500 passing tests in Node spec format.
+    let baseline = "✔ existing_suite (12.0ms)\nℹ tests 500\nℹ suites 1\nℹ pass 500\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 120.0\n";
+    // Red: 2 newly added failing tests appear near the TOP of >32 KB of output, followed by
+    // 500 passing tests that would completely push the failures out of a raw 8 KB tail.
+    let mut red_out =
+        String::from("HEAD_TABBY: node --test test/currency.test.js\n▶ currency formatting\n");
+    red_out.push_str(
+        "  ✖ ac1_formats_negative_eur (2.45ms)\n    AssertionError [ERR_ASSERTION]: Expected '-€12.34' but received '€-12.34'\n        at TestContext.<anonymous> (file:///repo/test/currency.test.js:42:10)\n",
+    );
+    red_out.push_str(
+        "  ✖ ac2_rejects_unknown_currency (0.91ms)\n    AssertionError [ERR_ASSERTION]: Missing expected rejection for code XYZ\n        at TestContext.<anonymous> (file:///repo/test/currency.test.js:68:10)\n",
+    );
+    red_out.push_str("✖ currency formatting (4.10ms)\n▶ existing suite\n");
+    for i in 0..500 {
+        red_out.push_str(&format!(
+            "  ✔ existing_currency_test_case_{i:04}_with_verbose_output_padding (0.31ms)\n"
+        ));
+    }
+    red_out.push_str(
+        "✔ existing suite (190.0ms)\nℹ tests 502\nℹ suites 2\nℹ pass 500\nℹ fail 2\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 195.4\n",
+    );
+    assert!(red_out.len() > 32 * 1024);
+
+    let green_out = "ℹ tests 502\nℹ suites 2\nℹ pass 502\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 180.0\n";
+    f.runner.push(0, baseline);
+    f.runner.push(1, &red_out);
+    for _ in 0..4 {
+        f.runner.push(0, green_out);
+    }
+
+    let node_red_test = "import test from 'node:test';\n\
+        test('ac1_formats_negative_eur', () => { assert.strictEqual(fmt(-12.34, 'EUR'), '-€12.34'); });\n\
+        test('ac2_rejects_unknown_currency', () => { assert.throws(() => fmt(1, 'XYZ')); });\n";
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({
+            "status": "succeeded",
+            "document": "Design: format negative EUR with leading minus and reject unknown codes.",
+            "checks": ok_checks_coding(coding::DESIGN),
+        }),
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({
+            "status": "succeeded",
+            "fail_reason": "assertion",
+            "checks": ok_checks_coding(coding::RED),
+        }),
+        &[("tests/currency.test.js", node_red_test)],
+    );
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({
+            "status": "succeeded",
+            "checks": ok_checks_coding(coding::GREEN),
+        }),
+        &[(
+            "src/currency.js",
+            "export function fmt(v, c) { return `${v} ${c}`; }\n",
+        )],
+    );
+    for stage in [coding::REFACTOR, coding::VERIFY] {
+        f.agent.on(
+            Kind::Coding,
+            stage,
+            json!({"status": "succeeded", "checks": ok_checks_coding(stage)}),
+        );
+    }
+    f.agent.on(
+        Kind::Coding,
+        coding::SELF_REVIEW,
+        json!({
+            "status": "succeeded",
+            "review_approved": true,
+            "document": "Self-review ok.",
+            "checks": ok_checks_coding(coding::SELF_REVIEW),
+        }),
+    );
+
+    let work = f.start(&wf, "Tabby currency", json!({"labels": ["tamma:feature"]}));
+    let run = run_of(&wf, "coding");
+    assert_eq!(run["status"], "completed");
+    assert_eq!(run["summary"]["tests_written"], 2);
+    assert_eq!(run["summary"]["tests_failed"], 2);
+
+    // Inspect the red test_report document stored locally.
+    let run_id = run["run_id"].as_str().unwrap();
+    let detail = get(&wf, run_id);
+    let red_doc = detail["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["kind"] == "test_report" && d["stage"] == "red")
+        .expect("red test_report document");
+    let red_step_seq = red_doc["step_seq"].as_u64().unwrap() as u32;
+    let expected_rel = format!(
+        ".run-output/{}",
+        tamma_workflows::devruns::test_report::test_output_filename(run_id, "red", red_step_seq)
+    );
+    let red_body = red_doc["body"].as_str().unwrap();
+    assert!(
+        red_body.len() <= MAX_REPORT_BYTES,
+        "red report exceeded bound: {} > {}",
+        red_body.len(),
+        MAX_REPORT_BYTES
+    );
+    assert!(red_body.contains(&expected_rel), "{red_body}");
+    assert!(red_body.contains("ac1_formats_negative_eur"), "{red_body}");
+    assert!(
+        red_body.contains("Expected '-€12.34' but received '€-12.34'"),
+        "{red_body}"
+    );
+    assert!(
+        red_body.contains("ac2_rejects_unknown_currency"),
+        "{red_body}"
+    );
+    assert!(
+        red_body.contains("Missing expected rejection for code XYZ"),
+        "{red_body}"
+    );
+    assert!(red_body.contains("HEAD_TABBY: node --test"), "{red_body}");
+    assert!(red_body.contains("ℹ fail 2"), "{red_body}");
+
+    // The green stage prompt received the bounded report with both failing test names + file path.
+    let green_call = f
+        .agent
+        .calls()
+        .into_iter()
+        .find(|c| c.stage == coding::GREEN)
+        .expect("green turn");
+    assert!(green_call.prompt.contains("ac1_formats_negative_eur"));
+    assert!(green_call.prompt.contains("ac2_rejects_unknown_currency"));
+    assert!(green_call.prompt.contains(&expected_rel));
+
+    // The full untruncated >32 KB output file exists inside the run's worktree.
+    let wt = green_call.cwd.as_deref().expect("worktree cwd");
+    let full_file = wt.join(&expected_rel);
+    assert_eq!(std::fs::read_to_string(&full_file).unwrap(), red_out);
+
+    // At dial 75, the agent is allowed to read/search/inspect the full-output file inside the
+    // worktree without hitting `governance.change` (not even when grepping for `reject`).
+    let policy_75 = ReadPolicy {
+        dial: 75,
+        ..green_call.approval_policy.clone()
+    };
+    let req = |tool: &str, input: Value| -> ApprovalRequest {
+        serde_json::from_value(json!({"request_id": "r", "tool_name": tool, "input": input}))
+            .unwrap()
+    };
+    for r in [
+        req("Read", json!({"file_path": &expected_rel})),
+        req("Read", json!({"file_path": full_file.to_string_lossy()})),
+        req(
+            "Grep",
+            json!({"pattern": "AssertionError", "path": &expected_rel}),
+        ),
+        req("Bash", json!({"command": format!("cat {expected_rel}")})),
+        req(
+            "Bash",
+            json!({"command": format!("grep -n reject {expected_rel}")}),
+        ),
+        req(
+            "Bash",
+            json!({"command": format!("head -n 40 {expected_rel}")}),
+        ),
+        req(
+            "Bash",
+            json!({"command": format!("tail -n 40 {expected_rel}")}),
+        ),
+    ] {
+        assert!(
+            policy_75.allows(Some(wt), &r),
+            "dial 75 should allow {:?}: {:?}",
+            r.tool_name,
+            r.input
+        );
+        assert!(
+            !policy_75.refused(Some(wt), &r),
+            "must not be refused as governance.change: {:?}",
+            r.input
+        );
+    }
+
+    // `.run-output` stays untracked/ignored by git and never appears in `git status` or the
+    // sealed commit diff.
+    let git = f.h.workspace.as_ref().unwrap().git();
+    let status = git
+        .cmd(wt)
+        .args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+        ])
+        .run()
+        .unwrap();
+    let status_text = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        !status_text.contains(".run-output"),
+        "git status must not list .run-output: {status_text:?}"
+    );
+    let st = wf.workflow_status(json!({"workflow_id": work})).unwrap();
+    let changed_files = st["outputs"]["implement"]["changed_files"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !changed_files
+            .iter()
+            .any(|p| p.as_str().is_some_and(|s| s.contains(".run-output"))),
+        "sealed changed_files polluted with .run-output: {changed_files:?}"
+    );
+
+    // Privacy / event contract: no raw test output, local file path, or host path leaks into
+    // emitted events.
+    assert_no_leaks(
+        &f.h,
+        &[
+            "ac1_formats_negative_eur",
+            "Expected '-€12.34'",
+            "HEAD_TABBY",
+            ".run-output",
+            &wt.display().to_string(),
+        ],
+    );
 }

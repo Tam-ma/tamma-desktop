@@ -4,6 +4,10 @@
 //! * [`DeviceAuthClient`] speaks the portal's four endpoints (`/api/v1/device/start`,
 //!   `/api/v1/device/poll`, `/api/v1/token/refresh`, `/api/v1/token/revoke`) over the shared
 //!   pooled rustls client: no redirects, bounded responses, `cache-control: no-store`.
+//! * When the portal names an OpenID Connect sign-in service (`/api/v1/sign-in/config`), the
+//!   device code flow runs at that service instead ([`crate::oidc`]), and its access token is
+//!   traded once for a seat (`/api/v1/device/oidc/exchange`). The service's refresh token is
+//!   kept only in the OS keychain.
 //! * The `device_code`, seat value and refresh value live only in `Zeroizing` buffers inside
 //!   this process and in the `0600` session file. Nothing here returns them: the sign-in view
 //!   ([`LoginView`]) carries the user code and verification link only.
@@ -34,7 +38,8 @@ use crate::device::{
     SeatSession, SessionStore, MAX_BEARER_CHARS,
 };
 use crate::error::{BrainClientError, BrainResult};
-use crate::protocol::SeatTier;
+use crate::oidc::{IssuerClient, IssuerEndpoints, IssuerPoll, IssuerVault, RefreshFailure};
+use crate::protocol::{SeatTier, DEVICE_KEY_HEADER, DPOP_HEADER};
 use crate::store::BrainStore;
 
 /// Shared, rotatable handle to the installation's Ed25519 device identity.
@@ -43,6 +48,8 @@ pub(crate) struct DeviceSlot {
     dir: PathBuf,
     current: Arc<RwLock<Arc<DeviceIdentity>>>,
     rotate_lock: Arc<Mutex<()>>,
+    /// Another computer's device files (`TAMMA_BORROWED_SEAT=1`): never rotated.
+    borrowed: bool,
 }
 
 impl DeviceSlot {
@@ -51,7 +58,14 @@ impl DeviceSlot {
             dir,
             current: Arc::new(RwLock::new(initial)),
             rotate_lock: Arc::new(Mutex::new(())),
+            borrowed: false,
         }
+    }
+
+    /// Marks the device files as another computer's: [`Self::rotate`] then refuses.
+    pub(crate) fn borrowed(mut self, borrowed: bool) -> Self {
+        self.borrowed = borrowed;
+        self
     }
 
     pub(crate) fn current(&self) -> Arc<DeviceIdentity> {
@@ -63,6 +77,9 @@ impl DeviceSlot {
 
     /// Archives the previous `device.json` / `device.key` and swaps in a fresh identity.
     pub(crate) fn rotate(&self) -> BrainResult<Arc<DeviceIdentity>> {
+        if self.borrowed {
+            return Err(BrainClientError::BorrowedSeat);
+        }
         let _guard = self
             .rotate_lock
             .lock()
@@ -124,6 +141,24 @@ pub mod auth_paths {
     pub const DEVICE_POLL: &str = "/api/v1/device/poll";
     pub const TOKEN_REFRESH: &str = "/api/v1/token/refresh";
     pub const TOKEN_REVOKE: &str = "/api/v1/token/revoke";
+    /// Whether an OpenID Connect sign-in service is on, and which (see [`crate::oidc`]).
+    pub const SIGN_IN_CONFIG: &str = "/api/v1/sign-in/config";
+    /// Trades the sign-in service's access token for a seat.
+    pub const OIDC_EXCHANGE: &str = "/api/v1/device/oidc/exchange";
+    /// Owner-made test seat: one-time enrollment code + device key proof (no browser).
+    pub const TEST_SEAT_ENROLL: &str = "/api/v1/test-seats/enroll";
+}
+
+/// Prefix of a test-seat enrollment code.
+pub const ENROLLMENT_CODE_PREFIX: &str = "tse_";
+
+/// Whether `v` has the shape of a test-seat enrollment code (`tse_` + 43 base64url chars).
+pub fn is_enrollment_code(v: &str) -> bool {
+    v.len() == ENROLLMENT_CODE_PREFIX.len() + 43
+        && v.starts_with(ENROLLMENT_CODE_PREFIX)
+        && v[ENROLLMENT_CODE_PREFIX.len()..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// Largest response body accepted from the identity portal.
@@ -195,7 +230,16 @@ struct PollRequest<'a> {
     key_thumbprint: &'a str,
 }
 
-/// `POST /api/v1/device/poll` response.
+#[derive(Serialize)]
+struct ExchangeRequest<'a> {
+    access_token: &'a str,
+    device_id: &'a str,
+    key_thumbprint: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<&'a str>,
+}
+
+/// `POST /api/v1/device/poll` (and `/api/v1/device/oidc/exchange`) response.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum PollResponse {
@@ -242,6 +286,15 @@ impl Drop for ApprovedSeat {
         self.seat_jwt.zeroize();
         self.refresh_token.zeroize();
     }
+}
+
+#[derive(Serialize)]
+struct EnrollRequest<'a> {
+    enrollment_code: &'a str,
+    device_id: &'a str,
+    key_thumbprint: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -337,7 +390,7 @@ fn valid_user_code(c: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b' '))
 }
 
-fn valid_opaque(v: &str) -> bool {
+pub(crate) fn valid_opaque(v: &str) -> bool {
     !v.is_empty()
         && v.len() <= MAX_BEARER_CHARS
         && !v.chars().any(|c| c.is_whitespace() || c.is_control())
@@ -412,7 +465,32 @@ impl DeviceAuthClient {
             device_id: device.device_id(),
             key_thumbprint: &thumb,
         };
-        self.post(auth_paths::TOKEN_REFRESH, &req).await
+        // Proof that this device holds its key, bound to the refresh value. A test seat's
+        // refresh requires it; the portal ignores it for everyone else.
+        let proof = KeyProof::new(device, auth_paths::TOKEN_REFRESH, current)?;
+        self.send(auth_paths::TOKEN_REFRESH, &req, true, Some(&proof))
+            .await
+    }
+
+    /// `POST /api/v1/test-seats/enroll`: signs an owner-made test seat in on this device with
+    /// a one-time enrollment code, proving possession of the device key the seat is bound to.
+    /// The code is single use, so a failure after sending is `OutcomeUnknown`.
+    pub async fn enroll_test_seat(
+        &self,
+        enrollment_code: &str,
+        device: &DeviceIdentity,
+        label: Option<&str>,
+    ) -> BrainResult<ApprovedSeat> {
+        let thumb = device.thumbprint();
+        let req = EnrollRequest {
+            enrollment_code,
+            device_id: device.device_id(),
+            key_thumbprint: &thumb,
+            label,
+        };
+        let proof = KeyProof::new(device, auth_paths::TEST_SEAT_ENROLL, enrollment_code)?;
+        self.send(auth_paths::TEST_SEAT_ENROLL, &req, true, Some(&proof))
+            .await
     }
 
     /// `POST /api/v1/token/revoke`.
@@ -427,25 +505,97 @@ impl DeviceAuthClient {
         Ok(r.revoked)
     }
 
+    /// `GET /api/v1/sign-in/config`. A portal without the route (`404`) has no sign-in service.
+    pub async fn sign_in_config(&self) -> BrainResult<crate::oidc::SignInConfig> {
+        let path = auth_paths::SIGN_IN_CONFIG;
+        let resp = self
+            .http
+            .get(format!("{}{}", self.base_url, path))
+            .header(CACHE_CONTROL, HeaderValue::from_static("no-store"))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|e| BrainClientError::Transport(transport_reason(&e)))?;
+        let status = resp.status();
+        let bytes = read_bounded(resp, MAX_AUTH_RESPONSE_BYTES).await?;
+        if status.as_u16() == 404 {
+            return Ok(crate::oidc::SignInConfig::default());
+        }
+        if !status.is_success() {
+            return Err(api_error(status.as_u16(), &bytes));
+        }
+        serde_json::from_slice(&bytes)
+            .map_err(|_| BrainClientError::Protocol(format!("{path}: unexpected response")))
+    }
+
+    /// `POST /api/v1/device/oidc/exchange`: the sign-in service's access token for a seat
+    /// bound to this device. The portal uses each access token once.
+    pub async fn exchange(
+        &self,
+        access_token: &str,
+        device: &DeviceIdentity,
+        label: Option<&str>,
+    ) -> BrainResult<PollResponse> {
+        let thumb = device.thumbprint();
+        let req = ExchangeRequest {
+            access_token,
+            device_id: device.device_id(),
+            key_thumbprint: &thumb,
+            label,
+        };
+        self.send(auth_paths::OIDC_EXCHANGE, &req, true, None).await
+    }
+
     async fn post<Req: Serialize, Resp: DeserializeOwned>(
         &self,
         path: &'static str,
         body: &Req,
     ) -> BrainResult<Resp> {
+        self.send(path, body, false, None).await
+    }
+
+    /// With `single_use`, for a request that uses up what it carries (a refresh value): only a
+    /// failure to connect, when nothing was sent, is `Transport`. A failure after sending (a
+    /// timeout waiting for the answer, a dropped connection, an unreadable body) is
+    /// `OutcomeUnknown`, since the portal may have acted on it.
+    async fn send<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        path: &'static str,
+        body: &Req,
+        single_use: bool,
+        proof: Option<&KeyProof>,
+    ) -> BrainResult<Resp> {
+        let lost = |e: BrainClientError| match e {
+            BrainClientError::Transport(r) if single_use => BrainClientError::OutcomeUnknown(r),
+            e => e,
+        };
         let payload = Zeroizing::new(
             serde_json::to_vec(body).map_err(|e| BrainClientError::Invalid(e.to_string()))?,
         );
-        let resp = self
+        let mut request = self
             .http
             .post(format!("{}{}", self.base_url, path))
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-            .header(CACHE_CONTROL, HeaderValue::from_static("no-store"))
-            .body(payload.to_vec())
-            .send()
-            .await
-            .map_err(|e| BrainClientError::Transport(transport_reason(&e)))?;
+            .header(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        if let Some(p) = proof {
+            request = request
+                .header(DEVICE_KEY_HEADER, p.public_key.as_str())
+                .header(DPOP_HEADER, p.proof.as_str());
+        }
+        let resp = request.body(payload.to_vec()).send().await.map_err(|e| {
+            let err = BrainClientError::Transport(transport_reason(&e));
+            if e.is_connect() {
+                err
+            } else {
+                lost(err)
+            }
+        })?;
         let status = resp.status();
-        let bytes = Zeroizing::new(read_bounded(resp, MAX_AUTH_RESPONSE_BYTES).await?);
+        let bytes = Zeroizing::new(
+            read_bounded(resp, MAX_AUTH_RESPONSE_BYTES)
+                .await
+                .map_err(lost)?,
+        );
         if status.is_success() {
             // Never echo the decoder's message: it can quote response content.
             return serde_json::from_slice(&bytes)
@@ -455,7 +605,44 @@ impl DeviceAuthClient {
     }
 }
 
+/// A proof, signed by the device key, that binds one request to the secret it carries
+/// (`ath = b64url(sha256(secret))`), with the raw public key beside it: the identity portal
+/// keeps only the key's thumbprint.
+struct KeyProof {
+    public_key: String,
+    proof: Zeroizing<String>,
+}
+
+impl KeyProof {
+    fn new(device: &DeviceIdentity, path: &str, secret: &str) -> BrainResult<Self> {
+        Ok(KeyProof {
+            public_key: device.public_key_b64(),
+            proof: Zeroizing::new(device.sign_dpop("POST", path, secret, now_ms(), None)?),
+        })
+    }
+}
+
 // ── managed seat (silent refresh) ───────────────────────────────────────────────────────────
+
+/// Whether a failed refresh provably left its value unused: nothing was sent (a failure to
+/// connect), or the portal was too busy to look at it (`429`). Anything else, any other `4xx`
+/// included (a `408`, or a refusal after the portal used the value up), may have used it up,
+/// and a refused value is of no further use either.
+pub(crate) fn nothing_used_up(e: &BrainClientError) -> bool {
+    matches!(e, BrainClientError::Transport(_)) || matches!(e.http_status(), Some(429))
+}
+
+/// What a background refresh did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RefreshAhead {
+    Refreshed,
+    /// Not within a minute of expiry (another refresh got there first).
+    NotDue,
+    /// No refresh value, or one bound to another identity portal.
+    NotRefreshable,
+    /// Tamma AI is off.
+    Disabled,
+}
 
 /// The stored seat session used as a Brain bearer, refreshed silently.
 pub struct SeatAuth {
@@ -465,6 +652,8 @@ pub struct SeatAuth {
     device: DeviceSlot,
     store: Arc<BrainStore>,
     refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Runs each refresh's network-and-save step to the end, even if its caller is dropped.
+    tasks: tokio_util::task::TaskTracker,
 }
 
 impl std::fmt::Debug for SeatAuth {
@@ -484,6 +673,7 @@ impl SeatAuth {
         device: DeviceSlot,
         store: Arc<BrainStore>,
         refresh_lock: Arc<tokio::sync::Mutex<()>>,
+        tasks: tokio_util::task::TaskTracker,
     ) -> Self {
         SeatAuth {
             session,
@@ -492,7 +682,12 @@ impl SeatAuth {
             device,
             store,
             refresh_lock,
+            tasks,
         }
+    }
+
+    async fn lock(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.refresh_lock.clone().lock_owned().await
     }
 
     fn load(&self) -> BrainResult<SeatSession> {
@@ -519,7 +714,7 @@ impl SeatAuth {
             return Ok(s.seat_jwt);
         }
         let expected = crate::github_app::seat_key(&s.brain_origin, &s.seat_jwt);
-        let _guard = self.refresh_lock.lock().await;
+        let guard = self.lock().await;
         // Another request may have rotated it while we waited.
         let s = self.load()?;
         if crate::github_app::seat_key(&s.brain_origin, &s.seat_jwt) != expected {
@@ -528,7 +723,7 @@ impl SeatAuth {
         if !s.needs_refresh(now_ms()) || !self.can_refresh(&s) {
             return Ok(s.seat_jwt);
         }
-        match self.refresh(&s).await {
+        match self.refresh(&s, guard).await {
             Ok(fresh) => Ok(fresh),
             // Refreshed into another seat: this request belonged to the old one.
             Err(BrainClientError::Cancelled) => Err(BrainClientError::Cancelled),
@@ -540,13 +735,35 @@ impl SeatAuth {
         }
     }
 
+    /// Background refresh ([`crate::seat_refresh`]): the same refresh as [`Self::bearer`],
+    /// under the same lock, so a refresh value is never presented by both. Refreshes only
+    /// when the stored seat is due ([`SeatSession::needs_refresh`]), re-checked under the lock.
+    pub(crate) async fn refresh_ahead(&self) -> BrainResult<RefreshAhead> {
+        let guard = self.lock().await;
+        if !self.store.settings()?.tamma_ai_enabled {
+            return Ok(RefreshAhead::Disabled);
+        }
+        let s = self.load()?;
+        if !self.can_refresh(&s) {
+            return Ok(RefreshAhead::NotRefreshable);
+        }
+        if !s.needs_refresh(now_ms()) {
+            return Ok(RefreshAhead::NotDue);
+        }
+        match self.refresh(&s, guard).await {
+            // `Cancelled`: refreshed into another seat; the new session is stored all the same.
+            Ok(_) | Err(BrainClientError::Cancelled) => Ok(RefreshAhead::Refreshed),
+            Err(e) => Err(e),
+        }
+    }
+
     /// After the Brain rejected `rejected` with `401`: the newer stored value if another
     /// request already rotated it, otherwise a refreshed one (`None` when not refreshable).
     pub async fn after_unauthorized(
         &self,
         rejected: &str,
     ) -> BrainResult<Option<Zeroizing<String>>> {
-        let _guard = self.refresh_lock.lock().await;
+        let guard = self.lock().await;
         let s = self.load()?;
         if s.seat_jwt.as_str() != rejected {
             // Rotated meanwhile; if into another seat, this request doesn't go out as it.
@@ -560,23 +777,93 @@ impl SeatAuth {
         if !self.can_refresh(&s) {
             return Ok(None);
         }
-        self.refresh(&s).await.map(Some)
+        self.refresh(&s, guard).await.map(Some)
     }
 
-    /// Rotates the session (caller holds `refresh_lock`).
-    async fn refresh(&self, s: &SeatSession) -> BrainResult<Zeroizing<String>> {
+    /// Rotates the session (`guard` is the caller's hold on `refresh_lock`).
+    ///
+    /// A refresh value is single-use, so it is sent at most once: while it is out, the stored
+    /// session keeps no refresh value (a crash or a lost answer then leaves nothing to send
+    /// again). It is put back only when the failure provably used nothing up
+    /// ([`nothing_used_up`]: a failure to connect, or `429`). After any other failure the seat
+    /// is kept until it expires, without a refresh value: the person signs in again then. Every
+    /// write is skipped if the session changed while the refresh was out (sign-out, another
+    /// seat).
+    ///
+    /// The network-and-save step runs as its own task, holding the lock, so a caller that is
+    /// dropped meanwhile (a cancelled run, a woken poll) can't lose the rotated value. It is
+    /// bounded by the HTTP timeout.
+    async fn refresh(
+        &self,
+        s: &SeatSession,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> BrainResult<Zeroizing<String>> {
         let (Some(auth), Some(current)) = (&self.auth, &s.refresh_token) else {
             return Err(BrainClientError::NotSignedIn);
         };
+        let gen = self.session.generation();
+        // Written without the lock (`brain.auth.*`, `brain.configure`) since the caller loaded?
+        let unchanged = self
+            .load()
+            .ok()
+            .is_some_and(|now| now.refresh_token.as_ref() == Some(current));
+        if !unchanged {
+            return Err(BrainClientError::Cancelled);
+        }
+        let Some(out_gen) = self.session.save_session_if(gen, &s.without_refresh())? else {
+            return Err(BrainClientError::Cancelled);
+        };
+        let flight = Flight {
+            out: self.session.refresh_out(out_gen),
+            _guard: guard,
+            auth: auth.clone(),
+            current: current.clone(),
+            s: s.duplicate(),
+            out_gen,
+            session: self.session.clone(),
+            store: self.store.clone(),
+            device: self.device.clone(),
+        };
+        self.tasks
+            .spawn(flight.run())
+            .await
+            .unwrap_or_else(|_| Err(BrainClientError::Local("seat refresh stopped".into())))
+    }
+}
+
+/// One refresh in flight: the request and what it stores, owned so it can finish on its own.
+struct Flight {
+    out: crate::device::RefreshOut,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    auth: DeviceAuthClient,
+    current: Zeroizing<String>,
+    s: SeatSession,
+    out_gen: u64,
+    session: SessionStore,
+    store: Arc<BrainStore>,
+    device: DeviceSlot,
+}
+
+impl Flight {
+    async fn run(self) -> BrainResult<Zeroizing<String>> {
+        let s = &self.s;
+        let out_gen = self.out_gen;
         let device = self.device.current();
-        let mut r = match auth.refresh(current, &device).await {
+        let mut r = match self.auth.refresh(&self.current, &device).await {
             Ok(r) => r,
+            Err(e) if nothing_used_up(&e) => {
+                self.session.save_session_if(out_gen, s)?;
+                return Err(e);
+            }
             Err(e) => {
-                if rotatable_reason_from_error(&e).is_some() {
+                // The device was revoked: rotate it, unless the session changed meanwhile (a
+                // new sign-in keeps its device).
+                if rotatable_reason_from_error(&e).is_some() && self.session.generation() == out_gen
+                {
                     if let Ok(next_device) = self.device.rotate() {
-                        let _ = self.session.clear();
+                        let _ = self.session.clear_if(out_gen);
                         let _ = self.store.set_device_registered(false);
-                        // The device was revoked: GitHub updates of this seat stop.
+                        // GitHub updates of this seat stop.
                         let _ = self.store.gh_reset();
                         tracing::info!(
                             old_device_id = %device.device_id(),
@@ -584,6 +871,11 @@ impl SeatAuth {
                             "device identity rotated after refresh reported device revocation"
                         );
                     }
+                } else {
+                    tracing::warn!(
+                        code = %e.stable_code(),
+                        "seat refresh failed; its refresh value won't be sent again"
+                    );
                 }
                 return Err(e);
             }
@@ -591,6 +883,7 @@ impl SeatAuth {
         let seat = Zeroizing::new(std::mem::take(&mut r.seat_jwt));
         let next_refresh = Zeroizing::new(std::mem::take(&mut r.refresh_token));
         if !valid_opaque(&seat) || !valid_opaque(&next_refresh) {
+            // The portal answered `200`: the presented value is used up.
             return Err(BrainClientError::Protocol(
                 "token/refresh: malformed sign-in values".into(),
             ));
@@ -611,13 +904,18 @@ impl SeatAuth {
             tamma_ai_enabled: Some(r.tamma_ai_enabled),
             email,
         };
+        // The new value is stored first, so a later local failure can't lose it.
+        if self.session.save_session_if(out_gen, &next)?.is_none() {
+            tracing::info!("session changed during a seat refresh; the refreshed seat is dropped");
+            return Err(BrainClientError::Cancelled);
+        }
+        drop(self.out);
         let changed = crate::github_app::seat_changed(Some(s), &s.brain_origin, &next.seat_jwt);
         if changed {
-            // The refreshed value is another seat: forget the old seat's GitHub state first,
-            // so nothing of it is ever used with the new seat.
+            // The refreshed value is another seat: the old seat's GitHub state is forgotten
+            // (it is stored under the old seat's key, so the new seat never reads it).
             self.store.gh_reset()?;
         }
-        self.session.save_session(&next)?;
         // The tier the edge router reads from the seat value picks the engine (a move between
         // free and paid voids the ordinary registration, see `BrainStore::set_seat_tier`).
         self.store
@@ -724,6 +1022,29 @@ pub(crate) struct LoginFlow {
     pub initial_retried: bool,
     /// Cancels live remote runs (used when the Brain origin changes).
     pub cancel_runs: Arc<dyn Fn() + Send + Sync>,
+    /// Woken when the sign-in stores a new session (the background refresher re-plans).
+    pub seat_changed: Arc<tokio::sync::Notify>,
+    /// Set when the sign-in happens at an OpenID Connect sign-in service ([`Self::run_issuer`]).
+    pub issuer: Option<IssuerLogin>,
+}
+
+/// A sign-in at the OpenID Connect sign-in service the portal named.
+pub(crate) struct IssuerLogin {
+    pub client: IssuerClient,
+    pub vault: Arc<dyn IssuerVault>,
+}
+
+/// Where an issuer sign-in begins.
+pub(crate) enum IssuerStart {
+    /// Use the refresh token in the vault; on refusal, fall back to the device code flow.
+    Silent,
+    /// A device code flow already started by `login_start`.
+    Device {
+        endpoints: IssuerEndpoints,
+        device_code: Zeroizing<String>,
+        interval: u64,
+        deadline_ms: u64,
+    },
 }
 
 impl std::fmt::Debug for LoginFlow {
@@ -735,11 +1056,43 @@ impl std::fmt::Debug for LoginFlow {
     }
 }
 
-/// Validates the start response and returns `(device_code, view)`.
+/// Whether `uri` is on the same origin as `base` (the portal, or the sign-in service).
+fn require_origin(uri: &str, base: &str) -> BrainResult<()> {
+    let same = match (reqwest::Url::parse(uri), reqwest::Url::parse(base)) {
+        (Ok(u), Ok(b)) => u.origin() == b.origin(),
+        _ => false,
+    };
+    if same {
+        Ok(())
+    } else {
+        Err(BrainClientError::InvalidUrl(
+            "verification link must be on the sign-in origin".into(),
+        ))
+    }
+}
+
+/// Denial reason when the sign-in's email already belongs to another Tamma account (the
+/// person signs in to that account and links this method there; accounts are never merged).
+pub const EMAIL_IN_USE: &str = "email_in_use";
+
+fn is_email_in_use(e: &BrainClientError) -> bool {
+    matches!(e, BrainClientError::Api { status: 409, message, .. } if message == EMAIL_IN_USE)
+}
+
+/// Deletes the sign-in service's refresh token (a refusal that a silent retry can't fix).
+fn forget_issuer_token(iss: &IssuerLogin) {
+    if let Err(e) = iss.vault.delete(crate::oidc::VAULT_KEY) {
+        tracing::warn!(code = %e.stable_code(), "sign-in service vault delete failed");
+    }
+}
+
+/// Validates the start response and returns `(device_code, view)`. Both verification links
+/// must be on `origin` (the portal that started the sign-in, or the sign-in service).
 pub(crate) fn accept_start(
     mut started: DeviceStartResponse,
     allow_insecure_http: bool,
     login_id: String,
+    origin: &str,
 ) -> BrainResult<(Zeroizing<String>, LoginView, u64, u64)> {
     let device_code = Zeroizing::new(std::mem::take(&mut started.device_code));
     if !valid_opaque(&device_code) {
@@ -760,6 +1113,8 @@ pub(crate) fn accept_start(
         allow_insecure_http,
         &device_code,
     )?;
+    require_origin(&uri, origin)?;
+    require_origin(&complete, origin)?;
     let expires_in = started.expires_in.clamp(1, MAX_LOGIN_SECS);
     let expires_at_ms = now_ms().saturating_add(expires_in * 1000);
     let interval = started.interval.clamp(1, MAX_INTERVAL_SECS);
@@ -838,6 +1193,7 @@ impl LoginFlow {
                                 started,
                                 self.allow_insecure_http,
                                 self.login_id.clone(),
+                                self.auth.base_url(),
                             ) {
                                 Ok(v) => v,
                                 Err(e) => return Outcome::Failed(e.stable_code()),
@@ -877,6 +1233,204 @@ impl LoginFlow {
                     }
                 }
                 Err(e) => return Outcome::Failed(e.stable_code()),
+            }
+        }
+    }
+
+    /// Signs in at the OpenID Connect sign-in service, then trades its access token for a
+    /// seat at the portal.
+    pub(crate) async fn run_issuer(self, start: IssuerStart) {
+        let outcome = self.issuer_flow(start).await;
+        self.finish(outcome);
+    }
+
+    async fn issuer_flow(&self, start: IssuerStart) -> Outcome {
+        let Some(iss) = self.issuer.as_ref() else {
+            return Outcome::Failed("BRAIN.PROTOCOL".into());
+        };
+        let (endpoints, mut device_code, mut interval, deadline_ms) = match start {
+            IssuerStart::Device {
+                endpoints,
+                device_code,
+                interval,
+                deadline_ms,
+            } => (endpoints, device_code, interval, deadline_ms),
+            IssuerStart::Silent => {
+                let endpoints = tokio::select! {
+                    _ = self.cancel.cancelled() => return Outcome::Cancelled,
+                    r = iss.client.discover() => match r {
+                        Ok(ep) => ep,
+                        Err(e) => return Outcome::Failed(e.stable_code()),
+                    },
+                };
+                if let Some(outcome) = self.issuer_silent(iss, &endpoints).await {
+                    return outcome;
+                }
+                // No usable refresh token: sign in with a device code.
+                let started = tokio::select! {
+                    _ = self.cancel.cancelled() => return Outcome::Cancelled,
+                    r = iss.client.device_authorize(&endpoints) => r,
+                };
+                let accepted = started.and_then(|s| {
+                    accept_start(
+                        s,
+                        self.allow_insecure_http,
+                        self.login_id.clone(),
+                        iss.client.issuer(),
+                    )
+                });
+                match accepted {
+                    Ok((code, view, interval, deadline)) => {
+                        self.update_pending(view);
+                        (endpoints, code, interval, deadline)
+                    }
+                    Err(e) => return Outcome::Failed(e.stable_code()),
+                }
+            }
+        };
+        let mut failures = 0u32;
+        interval = interval.clamp(1, MAX_INTERVAL_SECS);
+        loop {
+            let secs = u32::try_from(interval).unwrap_or(60);
+            tokio::select! {
+                _ = self.cancel.cancelled() => return Outcome::Cancelled,
+                _ = tokio::time::sleep(self.poll_unit.saturating_mul(secs)) => {}
+            }
+            if now_ms() >= deadline_ms {
+                return Outcome::Expired;
+            }
+            let polled = tokio::select! {
+                _ = self.cancel.cancelled() => return Outcome::Cancelled,
+                r = iss.client.poll_device(&endpoints, &device_code) => r,
+            };
+            match polled {
+                Ok(IssuerPoll::Pending) => failures = 0,
+                Ok(IssuerPoll::SlowDown(asked)) => {
+                    failures = 0;
+                    interval = asked.unwrap_or(0).max(interval + 5).min(MAX_INTERVAL_SECS);
+                }
+                Ok(IssuerPoll::Denied) => return Outcome::Denied(None),
+                Ok(IssuerPoll::Expired) => return Outcome::Expired,
+                Ok(IssuerPoll::Tokens(tokens)) => {
+                    device_code.zeroize();
+                    return self.issuer_approved(iss, &endpoints, tokens).await;
+                }
+                Err(e)
+                    if e.is_transient()
+                        || matches!(e.http_status(), Some(429) | Some(500..=599)) =>
+                {
+                    failures += 1;
+                    if failures >= MAX_POLL_FAILURES {
+                        return Outcome::Failed(e.stable_code());
+                    }
+                }
+                Err(e) => return Outcome::Failed(e.stable_code()),
+            }
+        }
+    }
+
+    /// Signs in with the refresh token in the vault. `None`: there is none, or the service
+    /// refused it (it is deleted), so the person signs in again.
+    async fn issuer_silent(
+        &self,
+        iss: &IssuerLogin,
+        endpoints: &IssuerEndpoints,
+    ) -> Option<Outcome> {
+        let stored = iss.client.stored_refresh(iss.vault.as_ref())?;
+        let refreshed = tokio::select! {
+            _ = self.cancel.cancelled() => return Some(Outcome::Cancelled),
+            r = iss.client.refresh(endpoints, &stored) => r,
+        };
+        drop(stored);
+        match refreshed {
+            Ok(tokens) => Some(self.issuer_approved(iss, endpoints, tokens).await),
+            Err(RefreshFailure::Rejected) => {
+                // Expired, revoked, or reused (the service revoked the whole family).
+                if let Err(e) = iss.vault.delete(crate::oidc::VAULT_KEY) {
+                    tracing::warn!(code = %e.stable_code(), "sign-in service vault delete failed");
+                }
+                tracing::info!(login_id = %self.login_id, "sign-in service refused the stored sign-in; signing in again");
+                None
+            }
+            // Busy or unreachable: the token is kept for the next try.
+            Err(RefreshFailure::Retry(e)) => Some(Outcome::Failed(e.stable_code())),
+        }
+    }
+
+    /// Keeps the new refresh token in the vault and trades the access token for a seat. A
+    /// rotatable denial (this device was revoked) rotates the device and tries once more with
+    /// a fresh access token.
+    async fn issuer_approved(
+        &self,
+        iss: &IssuerLogin,
+        endpoints: &IssuerEndpoints,
+        mut tokens: crate::oidc::IssuerTokens,
+    ) -> Outcome {
+        let mut retried = self.initial_retried;
+        let mut device = self.device.current();
+        loop {
+            if let Some(rt) = tokens.refresh_token.as_deref() {
+                if let Err(e) = iss.client.store_refresh(iss.vault.as_ref(), rt) {
+                    tracing::warn!(code = %e.stable_code(), "sign-in service vault write failed");
+                }
+            }
+            let exchanged = tokio::select! {
+                _ = self.cancel.cancelled() => return Outcome::Cancelled,
+                r = self.auth.exchange(&tokens.access_token, &device, self.label.as_deref()) => r,
+            };
+            match exchanged {
+                Ok(PollResponse::Approved(seat)) => {
+                    return match self.complete(seat, &device).await {
+                        Ok(done) => Outcome::Completed(done),
+                        Err(e) => Outcome::Failed(e.stable_code()),
+                    }
+                }
+                Ok(PollResponse::Denied { reason }) => {
+                    let reason = sanitize_reason(reason);
+                    let rotatable = is_rotatable_denial_reason(reason.as_deref());
+                    let next = tokens.refresh_token.take();
+                    let (true, false, Some(rt)) = (rotatable, retried, next) else {
+                        // A final refusal: a silent retry would only be refused again.
+                        forget_issuer_token(iss);
+                        return Outcome::Denied(reason);
+                    };
+                    retried = true;
+                    let new_device = match self.device.rotate() {
+                        Ok(d) => d,
+                        Err(e) => return Outcome::Failed(e.stable_code()),
+                    };
+                    let _ = self.store.set_device_registered(false);
+                    tracing::info!(
+                        login_id = %self.login_id,
+                        reason = ?reason,
+                        old_device_id = %device.device_id(),
+                        new_device_id = %new_device.device_id(),
+                        "device identity rotated after denial; exchanging once more"
+                    );
+                    device = new_device;
+                    tokens = match iss.client.refresh(endpoints, &rt).await {
+                        Ok(t) => t,
+                        Err(RefreshFailure::Rejected) => {
+                            let _ = iss.vault.delete(crate::oidc::VAULT_KEY);
+                            return Outcome::Denied(reason);
+                        }
+                        Err(RefreshFailure::Retry(e)) => return Outcome::Failed(e.stable_code()),
+                    };
+                }
+                Ok(_) => return Outcome::Failed("BRAIN.PROTOCOL".into()),
+                Err(e) => {
+                    // The portal refused for good (`400`, `401`, `403`, `404`, `409`): keep
+                    // nothing that would retry silently. Busy or unreachable: keep the token.
+                    let permanent = matches!(e.http_status(), Some(400..=499))
+                        && !matches!(e.http_status(), Some(408 | 429));
+                    if permanent {
+                        forget_issuer_token(iss);
+                    }
+                    if is_email_in_use(&e) {
+                        return Outcome::Denied(Some(EMAIL_IN_USE.into()));
+                    }
+                    return Outcome::Failed(e.stable_code());
+                }
             }
         }
     }
@@ -940,6 +1494,7 @@ impl LoginFlow {
                 email: email.clone(),
             })?;
         }
+        self.seat_changed.notify_one();
         self.store
             .set_seat_tier(unverified_seat_tier(&seat_value).unwrap_or(seat.seat_tier))?;
         // A new seat may belong to another account: registration must be re-proven.
@@ -1077,6 +1632,7 @@ mod tests {
             device,
             store,
             lock.clone(),
+            tokio_util::task::TaskTracker::new(),
         );
         let held = lock.lock().await;
         let waiting = tokio::spawn(async move { auth.bearer().await });
@@ -1133,5 +1689,46 @@ mod tests {
             serde_json::from_str(r#"{"status":"slow_down","interval":9}"#).unwrap();
         assert!(matches!(p, PollResponse::SlowDown { interval: Some(9) }));
         assert!(serde_json::from_str::<PollResponse>(r#"{"status":"weird"}"#).is_err());
+    }
+
+    #[test]
+    fn a_borrowed_device_is_never_rotated() {
+        let Ok(dir) = tempfile::tempdir() else { return };
+        let identity =
+            DeviceIdentity::load_or_create(dir.path()).unwrap_or_else(|_| unreachable!());
+        let id = identity.device_id().to_owned();
+        let slot = DeviceSlot::new(dir.path().to_path_buf(), Arc::new(identity)).borrowed(true);
+        let files = |d: &std::path::Path| {
+            let mut names: Vec<_> = std::fs::read_dir(d)
+                .map(|r| r.flatten().map(|e| e.file_name()).collect())
+                .unwrap_or_default();
+            names.sort();
+            names
+        };
+        let before = files(dir.path());
+        assert!(matches!(slot.rotate(), Err(BrainClientError::BorrowedSeat)));
+        assert_eq!(slot.current().device_id(), id);
+        assert_eq!(files(dir.path()), before);
+    }
+
+    #[test]
+    fn only_a_connect_failure_or_a_429_leaves_the_refresh_value_unused() {
+        let api = |status| BrainClientError::Api {
+            status,
+            code: None,
+            message: String::new(),
+            retry_after_ms: None,
+        };
+        assert!(nothing_used_up(&BrainClientError::Transport(
+            "connection failed".into()
+        )));
+        assert!(nothing_used_up(&api(429)));
+        for status in [400, 401, 403, 408, 409, 422, 499, 500, 502, 503, 504] {
+            assert!(!nothing_used_up(&api(status)), "{status}");
+        }
+        assert!(!nothing_used_up(&BrainClientError::OutcomeUnknown(
+            "request timed out".into()
+        )));
+        assert!(!nothing_used_up(&BrainClientError::Protocol("x".into())));
     }
 }

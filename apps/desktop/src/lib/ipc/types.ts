@@ -108,6 +108,8 @@ export interface DaemonStatus {
   errorCode?: string | null;
   /** For `START.FOLDER_ACCESS` only: the configured folder macOS refused. Shown on screen, nowhere else. */
   errorFolder?: string | null;
+  /** Where the link stands; `stopped` once automatic restarts reached their limit (`START.STOPPED`). */
+  phase?: "connected" | "starting" | "disconnected" | "stopped";
   lifecycle: LifecycleState;
   daemon: DaemonInfo | null;
 }
@@ -501,6 +503,16 @@ export interface WorkflowRunState {
   reason?: string;
   /** Waiting for an account's usage to reset (every account for the step is out). */
   waitingForLimits?: { accounts: string[]; accountIds?: string[]; resumesAt: number | null; canAutoCheck?: boolean };
+  /**
+   * Waiting only on its own coding (or debug) run, which works on its own: busy, not waiting
+   * on you. The step is the one it was on when the run started waiting (the coding run's own
+   * card follows it).
+   */
+  codingWait?: { kind: string; step: string | null };
+  /** Its coding (or debug) run asks you something: the run waits on you until you answer. */
+  codingAsks?: { kind: string; step: string | null };
+  /** Its coding (or debug) run stopped on a failed call and nothing runs it: resume the run. */
+  codingStalled?: { kind: string; step: string | null };
   updatedAt: number;
 }
 
@@ -575,8 +587,13 @@ export interface LawhDecision {
   stepTitles?: Record<string, string>;
   /** True when this decision card represents an escalated ("Needs you") workflow gate. */
   escalated?: boolean;
-  /** A test command card's suggested commands (found from the project's files), as typed text. */
+  /**
+   * A test command card's suggested commands (found from the project's files), as typed text.
+   * Undefined until loaded from the task inbox (events never carry them); `[]` when none were found.
+   */
   testCommandCandidates?: string[];
+  /** A test command card whose commands could not be loaded (after retries): the person may retry or type one. */
+  testCommandLoadFailed?: boolean;
   /** A clarification task's open questions, each answered in its own field. */
   questions?: { id: string; text: string; impact: string | null }[];
 }
@@ -855,6 +872,8 @@ export type DaemonEvent =
   | { kind: "shell.deep_link"; route: DeepLinkRoute; requiresConfirmation: boolean }
   | { kind: "shell.deep_link_rejected"; code: string; message: string }
   | { kind: "shell.quit_prompt"; count: number }
+  /** The window went to the background: the quit prompt is no longer wanted. */
+  | { kind: "shell.quit_prompt_closed" }
   | { kind: "shell.thread"; id: string }
   | { kind: "shell.project_drop"; tokens: string[] }
   | { kind: "shell.menu"; action: MenuAction }
@@ -873,6 +892,16 @@ export interface GhCliStatus {
   loggedIn: boolean;
   login: string | null;
   host: string;
+  searched?: string[];
+}
+
+export interface SystemToolDetection {
+  id: string;
+  binaryName: string;
+  installed: boolean;
+  binaryPath?: string | null;
+  searched?: string[];
+  checkedAtMs: number;
 }
 
 export interface CliInstallTarget {
@@ -922,9 +951,10 @@ export interface FocusMainWindowResult {
 export interface CommandMap {
   // Native host commands (src-tauri/src/ipc.rs)
   shell_info: { args: NoArgs; result: ShellInfo };
-  daemon_status: { args: NoArgs; result: DaemonStatus };
+  /** `reportOnly` (the status bar's heartbeat) never connects or starts the service. */
+  daemon_status: { args: { reportOnly?: boolean }; result: DaemonStatus };
   validate_deep_link: { args: { url: string }; result: DaemonEvent };
-  quit_ui: { args: { choice?: "quit" | "background" }; result: null };
+  quit_ui: { args: { choice?: "quit" | "background" | "cancel" }; result: null };
   open_external: { args: { url: string }; result: null };
   open_externally: { args: { target: ExternalTarget }; result: null };
   focus_main_window: { args: NoArgs; result: FocusMainWindowResult };
@@ -941,6 +971,8 @@ export interface CommandMap {
   // GitHub CLI detection & consent-gated sign-in (src-tauri/src/connectors.rs)
   gh_cli_status: { args: { host?: string }; result: GhCliStatus };
   connector_connect_gh_cli: { args: { confirmed: boolean; host?: string; accountId?: string }; result: unknown };
+  // Non-provider system tool detection (src-tauri/src/system_tools.rs)
+  detect_system_tools: { args: { tools?: string[] }; result: SystemToolDetection[] };
   // Settings command-line tool installer (src-tauri/src/cli_install.rs)
   cli_install_status: { args: NoArgs; result: CliInstallStatus };
   cli_install: { args: { target?: string; confirmed: boolean }; result: CliInstallResult };
@@ -978,6 +1010,7 @@ export const SHELL_COMMANDS = [
   "project_clone_cancel",
   "gh_cli_status",
   "connector_connect_gh_cli",
+  "detect_system_tools",
   "cli_install_status",
   "cli_install",
   "daemon_attach",

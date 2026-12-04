@@ -4,9 +4,10 @@
 
 mod common;
 
-use common::{client, code, pty_json, stdout_json, tamma_async, tamma_cmd, tamma_pty_async, Home};
+use common::{
+    client, code, give_stdin, pty_json, stdout_json, tamma_async, tamma_cmd, tamma_pty_async, Home,
+};
 use serde_json::{json, Value};
-use std::io::Write as _;
 use std::process::Stdio;
 use tamma_cli::governance::{CODE_AGENT_FORBIDDEN, CODE_TTY_REQUIRED, CODE_USER_SESSION_REQUIRED};
 use tamma_core::CommandId;
@@ -33,7 +34,8 @@ async fn cli_without_tty_and_piped_yes_are_refused_while_readonly_keeps_working(
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+        // Refused without reading it: the command may be gone before the write.
+        give_stdin(child.stdin.take().unwrap(), b"y\n");
         child.wait_with_output().unwrap()
     })
     .await
@@ -179,7 +181,7 @@ async fn agent_turn_and_double_fork_orphan_pty_cannot_change_dial() {
     let mut c = client(&daemon).await;
 
     let tamma_bin = env!("CARGO_BIN_EXE_tamma");
-    let script_path = home.dir.path().join("agent-provider");
+    let script_path = home.tools().join("agent-provider");
     let report_path = home.dir.path().join("agent-cli-report.json");
     let orphan_report_path = home.dir.path().join("orphan-report.json");
     let home_dir = home.path().to_path_buf();

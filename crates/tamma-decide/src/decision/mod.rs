@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::matrix::{
-    shipped_matrix, ActionAffects, ActionCost, ActionScope, ActionUndo, Classification,
-    LevelSource, MatchedBy, MatrixAction,
+    shipped_matrix, ActionAffects, ActionCost, ActionScope, ActionUndo, ActionVerb, ActionWhere,
+    Classification, LevelSource, MatchedBy, MatrixAction, PartDecision,
 };
 use crate::state::{DecisionState, StageKind};
 
@@ -183,6 +183,10 @@ pub enum ReasonCode {
     ReadOnlySummary,
     /// A project's Tamma aimed a change outside its own project's repositories.
     OutsideProject,
+    /// A shell part whose program, or program and subcommand, the built-in command map does not
+    /// know. It asks at every dial value and counts as a failure; the fix is a map entry.
+    #[serde(rename = "ACTION.MISSING")]
+    ActionMissing,
 }
 
 impl ReasonCode {
@@ -221,6 +225,7 @@ impl ReasonCode {
             Self::OutsideProject => {
                 "outside-project: changes go through the other project's own thread"
             }
+            Self::ActionMissing => "ACTION.MISSING: no command-map entry for this program",
         }
     }
 }
@@ -694,6 +699,10 @@ pub struct ActionRef {
     pub primary: ActionEntry,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub additional: Vec<ActionEntry>,
+    /// For a shell request, each part's program, subcommand, action, level and reason (no
+    /// arguments, paths, hosts or URLs). Empty for other tools.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<PartDecision>,
 }
 
 impl ActionRef {
@@ -701,6 +710,7 @@ impl ActionRef {
         Self {
             primary: ActionEntry::known(action_id, label, level),
             additional: Vec::new(),
+            parts: Vec::new(),
         }
     }
 
@@ -708,6 +718,7 @@ impl ActionRef {
         Self {
             primary: entry,
             additional: Vec::new(),
+            parts: Vec::new(),
         }
     }
 
@@ -715,6 +726,7 @@ impl ActionRef {
         Self {
             primary: ActionEntry::unknown(action_id, label),
             additional: Vec::new(),
+            parts: Vec::new(),
         }
     }
 
@@ -722,6 +734,7 @@ impl ActionRef {
         Self {
             primary: ActionEntry::always_human(action_id, label),
             additional: Vec::new(),
+            parts: Vec::new(),
         }
     }
 
@@ -732,9 +745,16 @@ impl ActionRef {
             Some(primary) => Self {
                 primary,
                 additional: iter.collect(),
+                parts: Vec::new(),
             },
             None => Self::unknown("unknown", "Unknown action"),
         }
+    }
+
+    /// Records a shell request's parts (see [`PartDecision`]).
+    pub fn with_parts(mut self, parts: Vec<PartDecision>) -> Self {
+        self.parts = parts;
+        self
     }
 
     pub fn with_additional(mut self, entry: ActionEntry) -> Self {
@@ -1177,10 +1197,63 @@ pub struct AuditEvent {
     /// Number of aggregated occurrences (defaults to `1`; >1 for per-turn read-only summaries).
     #[serde(default = "default_count")]
     pub count: u32,
+    /// What the deciding action is: app, verb and where, scope and cost, and the shell parts.
+    /// `None` for an action the matrix does not list (`tool:…`, `unknown`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<ActionShape>,
 }
 
 fn default_count() -> u32 {
     1
+}
+
+/// What an action is, as an approval event and the Activity view show it: the app, each verb
+/// with where it lands, scope, cost, and for a shell request its parts. Ids, levels and
+/// program words only: never a path, host or URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionShape {
+    pub app: String,
+    pub verb: Vec<ActionVerb>,
+    #[serde(rename = "where")]
+    pub where_: Vec<ActionWhere>,
+    pub scope: ActionScope,
+    pub cost: ActionCost,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<PartDecision>,
+}
+
+impl ActionShape {
+    /// The shape of a shipped action, with the request's shell parts.
+    pub fn for_action(action_id: &str, parts: &[PartDecision]) -> Option<Self> {
+        let action = shipped_matrix().action_by_id(action_id)?;
+        Some(Self {
+            app: action.app.clone(),
+            verb: action.verb.clone(),
+            where_: action.where_.clone(),
+            scope: action.traits.scope,
+            cost: action.traits.cost,
+            parts: parts.to_vec(),
+        })
+    }
+
+    /// `git · read · remote (git.fetch, 25)`; several verbs are joined with ` + `.
+    pub fn display(&self, action_id: &str, level: u8) -> String {
+        let pairs: Vec<String> = self
+            .verb
+            .iter()
+            .zip(&self.where_)
+            .map(|(v, w)| format!("{} · {}", v.as_str(), w.as_str()))
+            .collect();
+        if pairs.is_empty() {
+            format!("{} ({action_id}, {level})", self.app)
+        } else {
+            format!(
+                "{} · {} ({action_id}, {level})",
+                self.app,
+                pairs.join(" + ")
+            )
+        }
+    }
 }
 
 impl AuditEvent {
@@ -1211,6 +1284,7 @@ impl AuditEvent {
             outcome,
             escalate: outcome == DecisionOutcome::Escalate,
             choice: Some(choice),
+            shape: None,
             reason,
             decider: DeciderKind::User,
             count: 1,
@@ -1244,7 +1318,14 @@ impl AuditEvent {
             reason: DecisionReason::read_only_summary(count),
             decider: DeciderKind::Rules,
             count,
+            shape: None,
         }
+    }
+
+    /// Records what the action is (see [`ActionShape`]).
+    pub fn with_shape(mut self, shape: Option<ActionShape>) -> Self {
+        self.shape = shape;
+        self
     }
 
     /// Overrides the recorded decider on this audit event (e.g. for aggregated read-only summaries).
@@ -1275,6 +1356,12 @@ impl AuditEvent {
         }
         if let Some(choice) = &self.choice {
             obj["choice"] = serde_json::Value::String(choice.as_str().to_owned());
+        }
+        if let Some(shape) = &self.shape {
+            if let Ok(v) = serde_json::to_value(shape) {
+                obj["shape"] = v;
+            }
+            obj["display"] = serde_json::Value::String(shape.display(&self.action_id, self.level));
         }
         obj
     }

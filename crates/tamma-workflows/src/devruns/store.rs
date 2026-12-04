@@ -187,7 +187,8 @@ pub(crate) fn load(conn: &Connection, run_id: &str) -> Result<DevRunRow> {
 /// The open runs of a work run (a cancelled work run ends them).
 pub(crate) fn open_for_work(conn: &Connection, work_id: &str) -> Result<Vec<DevRunRow>> {
     let mut stmt = conn.prepare(&format!(
-        "{SELECT} WHERE work_workflow_id = ?1 AND status = 'active' ORDER BY started_at_ms"
+        "{SELECT} WHERE work_workflow_id = ?1 AND status = 'active'
+         ORDER BY (parent_run_id IS NOT NULL), started_at_ms, rowid"
     ))?;
     let rows = stmt
         .query_map([work_id], row)?
@@ -462,6 +463,12 @@ pub struct Facts {
     /// The model's notes of the last step (shown in the next revision prompt).
     #[serde(default)]
     pub notes: Option<String>,
+    /// Turns of step `interrupted_step` that were stopped before they finished; each ran the
+    /// step again without a receipt (capped by the driver).
+    #[serde(default)]
+    pub interrupted_step: u32,
+    #[serde(default)]
+    pub interrupted_turns: u32,
 }
 
 /// The local data of a run.
@@ -595,4 +602,17 @@ pub(crate) fn save(conn: &Connection, r: &DevRunRow) -> Result<()> {
         ],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn facts_saved_before_the_stopped_turn_count_still_read() {
+        let old = r#"{"test_command":["npm","run","test"],"baseline":{"passed":true},"notes":"x"}"#;
+        let f: Facts = serde_json::from_str(old).unwrap();
+        assert_eq!((f.interrupted_step, f.interrupted_turns), (0, 0));
+        assert_eq!(f.notes.as_deref(), Some("x"));
+    }
 }

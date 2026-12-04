@@ -286,7 +286,9 @@
       {:else}
         <div class="flex flex-wrap gap-2">
           <button type="button" class="btn btn-sm" disabled={busy} onclick={checkAgain} data-testid="github-app-sync"><Icon name="refresh" size={13} />Check again</button>
-          <button type="button" class="btn btn-sm" disabled={busy} onclick={() => (confirmingDisconnect = true)} data-testid="github-app-disconnect"><Icon name="power" size={13} />Disconnect</button>
+          {#if !tammaAi.status?.borrowedSeat}
+            <button type="button" class="btn btn-sm" disabled={busy} onclick={() => (confirmingDisconnect = true)} data-testid="github-app-disconnect"><Icon name="power" size={13} />Disconnect</button>
+          {/if}
         </div>
       {/if}
     {:else if !connecting}

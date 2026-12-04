@@ -14,7 +14,8 @@ use tamma_brain_client::mock_auth::{MockAuthOptions, MockAuthServer};
 use tamma_brain_client::protocol::ExactCall;
 use tamma_brain_client::{
     BrainClientError, BrainConfig, BrainService, CallOutcome, ConfigureParams, ExactCallExecutor,
-    LoginIdParams, LoginStartParams, RetryPolicy, RunStartParams, StepContext,
+    LoginIdParams, LoginStartParams, RegisterParams, RetryPolicy, RevokeParams, RunStartParams,
+    StepContext, BORROWED_SEAT,
 };
 
 const MARKER: &str = "SENTINEL-16b-device-flow";
@@ -288,6 +289,8 @@ async fn denied_expired_and_cancelled_sign_ins() {
 async fn untrusted_verification_links_are_rejected() {
     for bad in [
         "http://portal.example/device",
+        // A well-formed link on another origin than the portal.
+        "https://portal.example/device",
         "https://portal.example/device?device_code=x",
         "https://portal.example/device?access_token=x",
         "javascript:alert(1)",
@@ -631,4 +634,168 @@ async fn re_registration_after_rotation_still_requires_workflow_consent() {
     .await
     .unwrap();
     assert_eq!(brain.count("/v1/devices/register"), 1);
+}
+
+// ── borrowed seat (`TAMMA_BORROWED_SEAT=1`) ─────────────────────────────────────────────────
+
+/// Opens the rig's state as a second app would: the same device files and session, with
+/// borrowed-seat mode on or off.
+fn reopen(r: &Rig, borrowed: bool) -> BrainService {
+    let mut cfg = BrainConfig::new(r.dir.path().join("brain"));
+    cfg.auth_url_override = Some(r.auth.url());
+    cfg.login_poll_unit = Duration::from_millis(10);
+    cfg.borrowed_seat = borrowed;
+    BrainService::open(cfg, Arc::new(Pass)).unwrap()
+}
+
+const SEAT_FILES: [&str; 3] = ["device.json", "device.key", "session.dat"];
+
+fn seat_files(brain_dir: &std::path::Path) -> Vec<Vec<u8>> {
+    SEAT_FILES
+        .iter()
+        .map(|f| std::fs::read(brain_dir.join(f)).unwrap())
+        .collect()
+}
+
+#[test]
+fn only_exactly_1_turns_borrowed_seat_on() {
+    assert!(tamma_brain_client::borrowed_seat_value(Some("1")));
+    for off in [
+        None,
+        Some(""),
+        Some("0"),
+        Some("true"),
+        Some(" 1"),
+        Some("1 "),
+        Some("yes"),
+    ] {
+        assert!(!tamma_brain_client::borrowed_seat_value(off), "{off:?}");
+    }
+}
+
+#[tokio::test]
+async fn borrowed_seat_refuses_sign_in_sign_out_and_unlink_without_network_or_file_changes() {
+    let r = rig(MockAuthOptions::default(), true).await;
+    signed_in(&r).await;
+    let brain_dir = r.dir.path().join("brain");
+    let before = seat_files(&brain_dir);
+    let svc = reopen(&r, true);
+    let status = svc.status().unwrap();
+    assert_eq!(status["borrowed_seat"], true);
+    assert_eq!(status["signed_in"], true);
+    assert_eq!(status["device_registered"], true);
+    let device_id = status["device_id"].as_str().unwrap().to_owned();
+    let auth_seen = r.auth.seen().len();
+    let brain_seen = r.brain.request_count();
+
+    let refused = |e: BrainClientError| {
+        assert_eq!(e, BrainClientError::BorrowedSeat);
+        assert_eq!(e.stable_code(), BORROWED_SEAT);
+        assert_eq!(BORROWED_SEAT, "BRAIN.BORROWED_SEAT");
+        assert!(e
+            .to_string()
+            .contains("another computer's Tamma AI sign-in"));
+    };
+    refused(svc.login_start(start(Some("bench"))).await.unwrap_err());
+    refused(svc.logout().await.unwrap_err());
+    refused(
+        svc.revoke_device(RevokeParams::default())
+            .await
+            .unwrap_err(),
+    );
+    refused(
+        svc.revoke_device(RevokeParams {
+            device_id: Some(device_id.clone()),
+        })
+        .await
+        .unwrap_err(),
+    );
+
+    // Nothing reached the portal or the Brain, and the lent files are untouched.
+    assert_eq!(r.auth.seen().len(), auth_seen);
+    assert_eq!(r.brain.request_count(), brain_seen);
+    assert_eq!(seat_files(&brain_dir), before);
+    assert!(archived_files(&brain_dir, "device.json.revoked-").is_empty());
+    assert!(archived_files(&brain_dir, "device.key.revoked-").is_empty());
+    let after = svc.status().unwrap();
+    assert_eq!(after["signed_in"], true);
+    assert_eq!(after["device_registered"], true);
+    assert_eq!(after["device_id"], device_id.as_str());
+    assert!(after["active_login"].is_null());
+
+    // Linking (an idempotent re-register) still works.
+    let v = svc
+        .register_device(RegisterParams::default())
+        .await
+        .unwrap();
+    assert_eq!(v["device_id"], device_id.as_str());
+    assert_eq!(seat_files(&brain_dir)[..2], before[..2]);
+}
+
+#[tokio::test]
+async fn without_borrowed_seat_a_reopened_app_signs_in_unlinks_and_signs_out_as_before() {
+    let r = rig(MockAuthOptions::default(), true).await;
+    signed_in(&r).await;
+    let brain_dir = r.dir.path().join("brain");
+    let svc = reopen(&r, false);
+    assert_eq!(svc.status().unwrap()["borrowed_seat"], false);
+
+    let starts = r.auth.started_device_ids().len();
+    let login = svc.login_start(start(None)).await.unwrap();
+    assert_eq!(login["status"], "pending");
+    assert_eq!(r.auth.started_device_ids().len(), starts + 1);
+    svc.login_cancel(id(&login)).unwrap();
+
+    let v = svc.revoke_device(RevokeParams::default()).await.unwrap();
+    assert_eq!(v["this_device"], true);
+    assert_eq!(v["revoked"], true);
+
+    let v = svc.logout().await.unwrap();
+    assert_eq!(v["signed_out"], true);
+    assert!(!brain_dir.join("session.dat").exists());
+    assert_eq!(archived_files(&brain_dir, "device.key.revoked-").len(), 1);
+}
+
+#[tokio::test]
+async fn a_borrowed_seat_never_sends_its_refresh_value_near_expiry_or_after_a_401() {
+    // The lent session still holds a refresh value, and its seat is due for a refresh.
+    let r = rig(
+        MockAuthOptions {
+            seat_lifetime_ms: 60_300,
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    signed_in(&r).await;
+    let brain_dir = r.dir.path().join("brain");
+    let before = seat_files(&brain_dir);
+    let svc = reopen(&r, true);
+    let status = svc.status().unwrap();
+    assert_eq!(status["seat_refreshable"], false);
+    let expires = status["seat_expires_at_ms"].as_u64().unwrap();
+    tokio::time::sleep(Duration::from_millis(
+        expires
+            .saturating_sub(60_000)
+            .saturating_sub(tamma_brain_client::device::now_ms())
+            + 100,
+    ))
+    .await;
+
+    // Near expiry: the request goes out with the current seat, unrefreshed.
+    svc.register_device(RegisterParams::default())
+        .await
+        .unwrap();
+    // After a 401: no refresh either, the request fails.
+    let current = r.auth.minted_seats().last().cloned().unwrap();
+    r.brain.ledger().revoke(&current);
+    assert!(svc
+        .register_device(RegisterParams::default())
+        .await
+        .is_err());
+
+    assert_eq!(r.auth.count(auth_paths::TOKEN_REFRESH), 0);
+    assert!(r.auth.presented_refresh().is_empty());
+    assert_eq!(seat_files(&brain_dir), before);
+    assert!(archived_files(&brain_dir, "device.json.revoked-").is_empty());
 }

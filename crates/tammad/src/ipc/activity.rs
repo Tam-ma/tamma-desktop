@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tamma_core::{ErrorCode, EventFilter, EventType, Seq, StoredEvent};
-use tamma_decide::decision::{DeciderKind, DecisionKind, ReasonCode, ALWAYS_HUMAN};
+use tamma_decide::decision::{ActionShape, DeciderKind, DecisionKind, ReasonCode, ALWAYS_HUMAN};
 use tamma_providers::turn_usage::TurnUsageRecord;
 use tamma_store::{EventQuery, ReplaySession, Store};
 
@@ -130,6 +130,17 @@ struct DecisionDetail {
     reason: String,
     answered_by: &'static str,
     outcome: &'static str,
+    /// `git · read · remote (git.fetch, 25)`: what the action is (B9). Ids, levels and program
+    /// words only, never a path, host or URL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shape: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cost: Option<&'static str>,
+    /// Each part of a shell request: `git status: git.read (1)`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    parts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -699,6 +710,61 @@ fn safe_action_label(action_id: Option<&str>) -> String {
     }
 }
 
+/// What a decision's action is, from the audit event's `shape`: only for an action the shipped
+/// matrix lists, rebuilt from its own fields (never shown as stored text).
+#[allow(clippy::type_complexity)]
+fn decision_shape(
+    p: &Map<String, Value>,
+    level: u8,
+) -> (
+    Option<String>,
+    Option<&'static str>,
+    Option<&'static str>,
+    Vec<String>,
+) {
+    let matrix = tamma_decide::matrix::shipped_matrix();
+    let Some(action) = string(p, &["actionId"]).and_then(|id| matrix.action_by_id(id)) else {
+        return (None, None, None, Vec::new());
+    };
+    let Some(shape) = p
+        .get("shape")
+        .cloned()
+        .and_then(|v| serde_json::from_value::<ActionShape>(v).ok())
+    else {
+        return (None, None, None, Vec::new());
+    };
+    let word = |w: &str| {
+        (!w.is_empty() && w.len() <= 40 && w.bytes().all(|b| b.is_ascii_graphic()))
+            .then(|| w.to_owned())
+    };
+    let parts = shape
+        .parts
+        .iter()
+        .take(16)
+        .filter_map(|part| {
+            let known = matrix.action_by_id(&part.action_id)?;
+            let program = word(&part.command)?;
+            let sub = part.subcommand.as_deref().and_then(word);
+            let name = sub.map_or(program.clone(), |s| format!("{program} {s}"));
+            Some(format!("{name}: {} ({})", known.id, part.level))
+        })
+        .collect();
+    let canonical = ActionShape {
+        app: action.app.clone(),
+        verb: action.verb.clone(),
+        where_: action.where_.clone(),
+        scope: action.traits.scope,
+        cost: action.traits.cost,
+        parts: Vec::new(),
+    };
+    (
+        Some(canonical.display(&action.id, level)),
+        Some(canonical.scope.as_str()),
+        Some(canonical.cost.as_str()),
+        parts,
+    )
+}
+
 fn choice_label(choice: Option<&str>) -> Option<String> {
     let label = match choice? {
         "allow_once" => "Allow once",
@@ -774,6 +840,9 @@ fn decision_reason(code: Option<&str>, level: u8, automation: u8, count: u32) ->
         }
         Some(ReasonCode::OutsideProject) => {
             "this changes another project; that project's own thread does it instead".into()
+        }
+        Some(ReasonCode::ActionMissing) => {
+            "Tamma does not know this command yet (ACTION.MISSING), so it asks you".into()
         }
         None => "the reason was not recorded.".into(),
     }
@@ -1067,6 +1136,31 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
                 .map(|m| tamma_core::redact::sanitize(m, 300))
                 .or(stage_detail),
         ),
+        // Waiting on its own coding run is not waiting on the person: it is coding.
+        "WORKFLOW.RUN.WAITING" if p.get("waiting_on").and_then(Value::as_str) == Some("coding") => {
+            // A fixed label for the step (never the payload's own text).
+            let step = p
+                .get("coding")
+                .and_then(|c| Some((c.get("kind")?.as_str()?, c.get("step")?.as_str()?)))
+                .map(|(kind, step)| {
+                    tamma_workflows::devruns::Kind::parse(kind)
+                        .unwrap_or(tamma_workflows::devruns::Kind::Coding)
+                        .stage_label(step, false)
+                });
+            let detail = match (stage_detail, step) {
+                (Some(stage), Some(step)) => Some(format!("{stage} · {step}")),
+                (stage, step) => stage.or(step.map(str::to_owned)),
+            };
+            item(
+                event,
+                project,
+                run,
+                payload_agent,
+                ActivityCategory::Run,
+                "Run is coding",
+                detail,
+            )
+        }
         "WORKFLOW.RUN.WAITING" => item(
             event,
             project,
@@ -1246,6 +1340,7 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
             };
             let choice = choice_label(string(p, &["choice"]));
             let reason = decision_reason(string(p, &["reasonCode"]), level, dial, count);
+            let (shape, scope, cost, parts) = decision_shape(p, level);
             let outcome = match p.get("outcome").and_then(Value::as_str) {
                 Some("escalate") => "Needs you",
                 Some("refuse") => "Refused",
@@ -1285,6 +1380,10 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
                 reason,
                 answered_by,
                 outcome,
+                shape,
+                scope,
+                cost,
+                parts,
             });
             decision
         }
@@ -1359,6 +1458,10 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
                 reason: "Resolved by you.".into(),
                 answered_by: "You",
                 outcome: "Answered",
+                shape: None,
+                scope: None,
+                cost: None,
+                parts: Vec::new(),
             });
             approval
         }
@@ -2729,6 +2832,45 @@ mod tests {
     }
 
     #[test]
+    fn a_run_waiting_on_its_coding_run_says_it_is_coding_not_waiting() {
+        let mut context = ProjectionContext::default();
+        let coding = project_event(
+            &mut context,
+            &case(
+                "WORKFLOW.RUN.WAITING",
+                json!({"stage_id": "implement", "gate": "devrun", "waiting_on": "coding",
+                       "coding": {"kind": "coding", "step": "red"}}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(coding.title, "Run is coding");
+        assert_eq!(coding.category, ActivityCategory::Run);
+        // A fixed expected text; nothing from the item is printed on failure.
+        assert!(coding.detail.as_deref() == Some("Step: Implementation · Writing failing tests"));
+        // A step the label table does not know is shown as plain coding, never as given.
+        let odd = project_event(
+            &mut context,
+            &case(
+                "WORKFLOW.RUN.WAITING",
+                json!({"stage_id": "implement", "gate": "devrun", "waiting_on": "coding",
+                       "coding": {"kind": "coding", "step": "private text"}}),
+            ),
+        )
+        .unwrap();
+        assert!(!odd.detail.unwrap().contains("private"));
+        // An older event without `waiting_on` keeps its wording.
+        let older = project_event(
+            &mut context,
+            &case(
+                "WORKFLOW.RUN.WAITING",
+                json!({"stage_id": "implement", "gate": "devrun"}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(older.title, "Run is waiting");
+    }
+
+    #[test]
     fn every_supported_event_kind_maps_to_plain_text() {
         let mut context = ProjectionContext::default();
         let mut cases = vec![
@@ -3932,6 +4074,91 @@ mod tests {
             assert_eq!(page["has_more"], false);
         }
         assert_eq!(projection.state.lock().unwrap().project_order.len(), order);
+    }
+
+    /// The benchmark below, cut down to a size every test run can afford and checking results
+    /// instead of timing them: past the point where history checkpoints are thinned, deep
+    /// pages, a long walk back and a run's replay still match a fold of the whole log.
+    #[test]
+    fn deep_pages_and_replays_match_a_full_fold_after_checkpoints_thin() {
+        let (_dir, store) = fixture();
+        let count = (MAX_HISTORY_CHECKPOINTS as u64 + 4) * HISTORY_CHECKPOINT_STRIDE;
+        append(&store, mixed_history(usize::try_from(count).unwrap()));
+        call(&store, "activity.list", Some(json!({"project_id": "pa"}))).unwrap();
+        let projection = projection_for(&store);
+        let (last, oldest, stride, checkpoints) = {
+            let state = projection.state.lock().unwrap();
+            (
+                state.last,
+                *state.projects["pa"].items.first_key_value().unwrap().0,
+                state.history.stride,
+                state.history.segments.len(),
+            )
+        };
+        assert!(
+            stride > HISTORY_CHECKPOINT_STRIDE,
+            "the checkpoints were never thinned ({checkpoints} of them)"
+        );
+        assert!(checkpoints <= MAX_HISTORY_CHECKPOINTS, "{checkpoints}");
+
+        // A page from the middle, with and without a kind filter.
+        let middle = Seq::new(last.get() / 2).unwrap();
+        for filters in [
+            json!({"project_id": "pa"}),
+            json!({"project_id": "pa", "kind": "decisions"}),
+        ] {
+            let mut params = filters.clone();
+            params["before_seq"] = json!(middle);
+            params["limit"] = json!(50);
+            let page = call(&store, "activity.list", Some(params)).unwrap();
+            let expected = full_fold(&store, filters.clone(), Some(middle));
+            assert!(expected.len() > 50, "{filters}");
+            assert_eq!(page["items"], json!(expected[..50]), "{filters}");
+            assert_eq!(page["has_more"], true, "{filters}");
+        }
+        // The unfiltered page starts at the checkpoint below it, not at the start of the log.
+        let page = call(
+            &store,
+            "activity.list",
+            Some(json!({"project_id": "pa", "before_seq": middle, "limit": 50})),
+        )
+        .unwrap();
+        assert_eq!(page["items"].as_array().unwrap().len(), 50);
+        assert!(
+            last_deep_scan() <= 2 * stride,
+            "scanned {} of {} events",
+            last_deep_scan(),
+            last.get()
+        );
+
+        // Twenty pages in a row below the retained tail, each going on where the last stopped.
+        let expected = full_fold(&store, json!({"project_id": "pa"}), Some(oldest));
+        assert!(expected.len() >= 20 * 50, "{}", expected.len());
+        let mut before = json!(oldest);
+        let mut walked = Vec::new();
+        for _ in 0..20 {
+            let page = call(
+                &store,
+                "activity.list",
+                Some(json!({"project_id": "pa", "before_seq": before, "limit": 50})),
+            )
+            .unwrap();
+            walked.extend(page["items"].as_array().unwrap().iter().cloned());
+            before = page["next_before_seq"].clone();
+        }
+        assert_eq!(walked.len(), 20 * 50);
+        assert_eq!(json!(walked), json!(expected[..walked.len()]));
+
+        // A run's replay, early and late in the log.
+        for run in ["run-0", "run-700"] {
+            let params = json!({"project_id": "pa", "run_id": run});
+            let replay = call(&store, "activity.replay", Some(params.clone())).unwrap();
+            let mut expected = full_fold(&store, params, None);
+            expected.reverse();
+            assert!(!expected.is_empty(), "{run}");
+            assert_eq!(replay["steps"], json!(expected), "{run}");
+            assert_eq!(replay["truncated"], false, "{run}");
+        }
     }
 
     /// Timings for the PR: `cargo test -p tammad --lib activity_timings -- --ignored --nocapture`.

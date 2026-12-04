@@ -743,6 +743,11 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     if let (Some(github), Some(_)) = (&state.github, config.schedule_tick) {
         github.start();
     }
+    // The stored Tamma AI seat is renewed before it expires, so an idle app keeps its sign-in
+    // (identity portal only, with Tamma AI on; never with `TAMMA_BORROWED_SEAT=1`).
+    if let (Some(brain), Some(_)) = (&state.brain, config.schedule_tick) {
+        brain.start_seat_refresher();
+    }
     start_watchdog(
         state.clone(),
         config.health.watchdog_interval,
@@ -1257,6 +1262,17 @@ async fn open_brain(
         .await
     {
         Ok(Ok(svc)) => {
+            // The sign-in service's refresh token lives in the OS keychain; a test binary keeps
+            // it in memory.
+            let vault: Arc<dyn tamma_brain_client::IssuerVault> =
+                if tamma_core::os_keychain::is_test_harness() {
+                    Arc::new(tamma_brain_client::MemoryVault::default())
+                } else {
+                    Arc::new(crate::sign_in_keychain::SignInKeychain::for_state_root(
+                        config.state_root.path(),
+                    ))
+                };
+            svc.set_issuer_vault(vault);
             let workflows = state
                 .workflows
                 .as_ref()

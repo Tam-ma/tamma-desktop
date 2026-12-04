@@ -257,13 +257,33 @@ fn spawn_stderr_reader(mut r: impl Read + Send + 'static) -> JoinHandle<String> 
 
 impl RpcLauncher for ProcessLauncher {
     fn launch(&self, launch: &RpcLaunch) -> Result<RpcChannel, ProviderError> {
-        let mut cmd = Command::new(&launch.program);
+        let program = &launch.program;
+        let not_started = |e: std::io::Error| {
+            crate::detect::refused_launch(&e).unwrap_or_else(|| {
+                let msg = if e.kind() == std::io::ErrorKind::NotFound {
+                    format!("`{program}` is not installed on the isolated PATH")
+                } else {
+                    format!("could not start `{program}`: {}", e.kind())
+                };
+                ProviderError::new(ErrorKind::Unavailable, msg)
+            })
+        };
+        let env: Vec<(String, String)> = launch
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        // Resolved like every program Tamma starts; an npm `.cmd` runs as its Node and script.
+        let (resolved, args) =
+            crate::detect::launch_target(program, &launch.args, &env, cfg!(windows))
+                .map_err(not_started)?;
+        let mut cmd = Command::new(resolved);
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(
             &mut cmd,
             crate::detect::WINDOWS_CREATE_NO_WINDOW,
         );
-        cmd.args(&launch.args)
+        cmd.args(args)
             .env_clear()
             .envs(&launch.env)
             .env(tamma_core::AGENT_SESSION_ENV, "1")
@@ -271,16 +291,8 @@ impl RpcLauncher for ProcessLauncher {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let program = &launch.program;
         ProviderError::seal_before_launch(&launch.agent_pids)?;
-        let mut child = cmd.spawn().map_err(|e| {
-            let msg = if e.kind() == std::io::ErrorKind::NotFound {
-                format!("`{program}` is not installed on the isolated PATH")
-            } else {
-                format!("could not start `{program}`: {}", e.kind())
-            };
-            ProviderError::new(ErrorKind::Unavailable, msg)
-        })?;
+        let mut child = cmd.spawn().map_err(not_started)?;
         let pid_guard = launch.agent_pids.register(child.id());
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
@@ -1251,6 +1263,8 @@ impl CodexTurn {
 /// every question; no answer within the approval bound (or cancellation) answers nothing.
 fn await_question_answer(params: &Value, exec: &TurnExecutionContext) -> Value {
     let deadline = Instant::now() + exec.approval_timeout;
+    // The person's time to answer is left out of the turn's time limit once answered.
+    let wait = exec.person_wait().begin();
     let answer = loop {
         if exec.cancel.is_cancelled() || Instant::now() >= deadline {
             break None;
@@ -1260,6 +1274,11 @@ fn await_question_answer(params: &Value, exec: &TurnExecutionContext) -> Value {
         }
         std::thread::sleep(POLL);
     };
+    if answer.is_some() {
+        wait.answered();
+    } else {
+        drop(wait);
+    }
     let mut answers = Map::new();
     if let Some(text) = answer {
         for q in params
@@ -1587,7 +1606,7 @@ impl CodexDriver {
                     return (Err(cancelled()), false);
                 }
             }
-            if now.duration_since(started) >= self.limits.turn_timeout {
+            if exec.working_time(now, started) >= self.limits.turn_timeout {
                 conn.kill();
                 return (
                     Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain()),
@@ -1705,6 +1724,7 @@ impl CodexDriver {
                 } else {
                     exec.decide(&req)
                 };
+                let decision = crate::approvals::narrow_session_grant(&req, decision);
                 conn.respond(id, json!({"decision": codex_decision(&decision)}));
             }
             "item/tool/requestUserInput" => {
@@ -1842,7 +1862,7 @@ impl CodexDriver {
                 conn.kill();
                 return Err(cancelled());
             }
-            if started.elapsed() >= self.limits.turn_timeout {
+            if exec.working_time(Instant::now(), started) >= self.limits.turn_timeout {
                 conn.kill();
                 return Err(
                     ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain()

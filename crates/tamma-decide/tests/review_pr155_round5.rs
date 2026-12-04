@@ -193,7 +193,7 @@ fn high3_git_transport_exec_flags_across_subcommands() {
 }
 
 #[test]
-fn medium1_brace_bomb_through_deep_symlink_chain_finishes_under_1s_and_returns_101() {
+fn medium1_brace_bomb_through_deep_symlink_chain_finishes_fast_and_returns_101() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
@@ -223,12 +223,15 @@ fn medium1_brace_bomb_through_deep_symlink_chain_finishes_under_1s_and_returns_1
             .with_home_dir("/home/dev")
             .with_log_fallbacks(false);
 
+        // A debug build on a shared runner: the bound catches an unbounded expansion (the
+        // budget stops it at 512 paths), not a slow machine. 1 s failed there at 1.3 s.
+        let limit = Duration::from_secs(5);
         let t0 = Instant::now();
         let cl = classify_fixture(shipped_matrix(), &real, &ToolCall::Bash { command: cmd });
         let dt = t0.elapsed();
         assert!(
-            dt < Duration::from_secs(1),
-            "brace bomb through 60-deep symlink chain took {dt:?}, must be < 1s"
+            dt < limit,
+            "brace bomb through 60-deep symlink chain took {dt:?}, must be < {limit:?}"
         );
         assert_eq!(
             (cl.action_id.as_str(), cl.level),
@@ -248,7 +251,7 @@ fn medium1_brace_bomb_through_deep_symlink_chain_finishes_under_1s_and_returns_1
             &ToolCall::Bash { command: sub_cmd },
         );
         assert!(
-            t1.elapsed() < Duration::from_secs(1),
+            t1.elapsed() < limit,
             "cached 20-deep chain took {:?}",
             t1.elapsed()
         );
@@ -447,7 +450,7 @@ fn low_osascript_git_switch_echo_sed_and_quoted_heredocs() {
         ],
     );
     table(
-        "echo, printf, true, :, read-only sed stay low; heredocs floor at 85 (round 7 A')",
+        "echo, printf, true, :, read-only sed stay low; a heredoc is its command (dial-75 A5)",
         &[
             ("echo hi", "fs.read", 1),
             ("printf '%s\\n' hi", "fs.read", 1),
@@ -457,11 +460,12 @@ fn low_osascript_git_switch_echo_sed_and_quoted_heredocs() {
             // sed is intentionally omitted from the initial command map -> 85; outside still -> 90.
             ("sed -n 1p src/x.rs", "shell.run", 85),
             ("sed -n 1p ~/.zshrc", "fs.read.outside", 90),
-            ("cat <<'EOF' > src/a.rs\nfn main() {}\nEOF", "shell.run", 85),
+            // A5: a quoted heredoc is data, so the part is the redirect's write in the folder.
+            ("cat <<'EOF' > src/a.rs\nfn main() {}\nEOF", "fs.write", 25),
             (
                 "cat > src/a.rs <<\"EOF\"\nfn main() {}\nEOF",
-                "shell.run",
-                85,
+                "fs.write",
+                25,
             ),
         ],
     );

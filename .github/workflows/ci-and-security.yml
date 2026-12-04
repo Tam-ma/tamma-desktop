@@ -227,6 +227,17 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
+      # #316: the Linux sandbox's escape tests must run, not skip. First as the runner comes
+      # (no bubblewrap: the Landlock + seccomp mechanism), then with bubblewrap installed and
+      # unprivileged user namespaces allowed, where the full level must pass too.
+      - name: Linux sandbox escape tests (both levels)
+        if: steps.check.outputs.has_cargo == 'true'
+        run: |
+          TAMMA_SANDBOX_REQUIRE=reduced cargo test -p tamma-sandbox --test linux
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          TAMMA_SANDBOX_REQUIRE=full,reduced cargo test -p tamma-sandbox --test linux
 
   connectors-windows:
     name: Connector HTTPS (Windows)
@@ -263,6 +274,35 @@ jobs:
       - run: cargo test --locked -p tamma-providers --lib detect::tests::windows
       # A Desktop-launched daemon stops with its app on Windows (real binary, real parent).
       - run: cargo test --locked -p tammad --test process_windows
+      # The command sandbox's AppContainer backend (#316): real AppContainer processes, Job
+      # Objects and ACEs in temp folders.
+      # TEST_PROFILES: Windows only starts processes in a registered AppContainer profile, so
+      # the spawn tests register profiles (in this throwaway runner's registry hive) and delete
+      # them; they skip on machines without it.
+      # REQUIRE_VERIFIED: a runner whose firewall lets the container reach loopback fails, never
+      # skips.
+      - run: cargo clippy --locked -p tamma-sandbox --all-targets -- -D warnings
+      - run: cargo test --locked -p tamma-sandbox -- --nocapture
+        env:
+          TAMMA_SANDBOX_TEST_PROFILES: "1"
+          TAMMA_SANDBOX_REQUIRE_VERIFIED: "1"
+
+  sandbox-macos:
+    name: Command Sandbox (macOS)
+    needs: changes
+    # macOS on PRs only when Rust (platform) code changed; always on main.
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # Seatbelt end to end: self-test, confined spawns, the per-spawn report (#316).
+      - run: cargo clippy --locked -p tamma-sandbox --all-targets -- -D warnings
+      - run: cargo test --locked -p tamma-sandbox
 
   # apps/desktop/src-tauri is its own Cargo project (not a workspace member).
   # Two static jobs (not a matrix) so the Windows check is always created and
@@ -298,7 +338,9 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: apps/desktop/src-tauri
+          workspaces: |
+            apps/desktop/src-tauri
+            . -> target
       # As in the Rust job: a check never runs a program from a world-writable folder.
       - name: Keep tool folders private
         run: |
@@ -316,6 +358,11 @@ jobs:
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings
           cargo test
+      # The desktop host against a real tammad process, not one started inside the test.
+      - name: Smoke test against a real tammad
+        run: |
+          cargo build --locked -p tammad --bin tammad
+          scripts/ci/real-tammad-smoke.sh
 
   desktop-tauri-windows:
     name: Desktop Host (windows-latest)
@@ -344,7 +391,9 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: apps/desktop/src-tauri
+          workspaces: |
+            apps/desktop/src-tauri
+            . -> target
       # Tamma drops folders other accounts can change from the PATH it gives the programs it
       # starts. The runner's tool cache is one (under C:\, Authenticated Users may modify it),
       # so the fake provider's `python` and the fixture checks' `node` run from per-user copies,
@@ -366,3 +415,8 @@ jobs:
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings
           cargo test
+      # The desktop host against a real tammad process, not one started inside the test.
+      - name: Smoke test against a real tammad
+        run: |
+          cargo build --locked -p tammad --bin tammad
+          scripts/ci/real-tammad-smoke.sh

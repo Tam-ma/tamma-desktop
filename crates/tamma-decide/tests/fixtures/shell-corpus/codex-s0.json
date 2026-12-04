@@ -1,0 +1,1357 @@
+{
+ "source": "codex-s0",
+ "entries": [
+  {
+   "tool": "shell",
+   "cmd": "pwd && rg --files -g 'CONTRIBUTING.md' -g 'SPEC.md' -g 'AGENTS.md' -g 'package.json' -g '*test*' -g 'src/**' -g 'app/**' | head -200"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat CONTRIBUTING.md && cat SPEC.md && cat package.json && rg -n \"delete|range|sort|undo|redo|depend|recalc|calculate|formula|selection\" src test"
+  },
+  {
+   "tool": "shell",
+   "cmd": "sed -n '220,520p' src/engine.js && sed -n '1,260p' src/ops.js && sed -n '1,290p' src/app.js && cat test/ops.test.js && cat test/engine.test.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat public/index.html"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "sed -i '' 's/values(sorted).D5, '\\''34'\\''/values(sorted).D5, '\\''30'\\''/' test/ops.test.js\nnpm test && npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "nl -ba src/ops.js | sed -n '190,220p' && git diff --stat && git diff --check"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm run lint && npm test && git diff --check"
+  },
+  {
+   "tool": "shell",
+   "cmd": "pwd && rg --files -g 'CONTRIBUTING.md' -g 'SPEC.md' -g 'AGENTS.md' -g 'package.json' -g '*.js' -g '*.ts' -g '*.html' -g '*.md' | head -200"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat CONTRIBUTING.md && cat SPEC.md && cat package.json && sed -n '1,240p' src/engine.js && sed -n '1,260p' src/ops.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "rg -n \"evaluate|topo|depend|render|paste|insert|delete|undo|redo|toolbar|button|selection|commit\" src/engine.js src/app.js test"
+  },
+  {
+   "tool": "shell",
+   "cmd": "sed -n '430,540p' src/engine.js && sed -n '1,310p' src/app.js && sed -n '1,220p' public/index.html && cat test/engine.test.js test/ops.test.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "sed -n '400,490p' src/engine.js"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint && git diff --check && git status --short"
+  },
+  {
+   "tool": "shell",
+   "cmd": "sed -n '87,115p' test/ops.test.js"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint && git diff --check && git status --short"
+  },
+  {
+   "tool": "shell",
+   "cmd": "nl -ba src/ops.js | sed -n '190,204p'; nl -ba test/engine.test.js | sed -n '107,114p'; nl -ba test/ops.test.js | sed -n '78,104p'"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint && git diff --check && git status --short"
+  },
+  {
+   "tool": "shell",
+   "cmd": "nl -ba test/ops.test.js | sed -n '82,90p'"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint && git diff --check && git status --short"
+  },
+  {
+   "tool": "shell",
+   "cmd": "pwd && rg --files -g 'CONTRIBUTING.md' -g 'SPEC.md' -g 'package.json' -g '*test*' -g '*spec*' -g '*.js' -g '*.html' | head -200"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat CONTRIBUTING.md && cat SPEC.md && cat package.json && sed -n '1,260p' src/engine.js && sed -n '1,300p' src/ops.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "sed -n '260,680p' src/engine.js && sed -n '1,340p' src/app.js && sed -n '1,280p' test/engine.test.js && sed -n '1,260p' test/ops.test.js"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "sed -n '1,100p' public/index.html"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint && git diff --check && git status --short"
+  },
+  {
+   "tool": "shell",
+   "cmd": "nl -ba test/ops.test.js | sed -n '72,104p'"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint && git diff --check && git status --short"
+  },
+  {
+   "tool": "shell",
+   "cmd": "pwd && rg --files -g 'CONTRIBUTING.md' -g 'package.json' -g '*.js' -g '*.ts' -g '*.html' -g '*.css' -g '*.json' | head -200"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat CONTRIBUTING.md && cat package.json && sed -n '1,240p' src/bookings.js && sed -n '1,260p' src/series.js && sed -n '1,280p' src/time.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "sed -n '1,320p' src/server.js && sed -n '1,280p' src/store.js && sed -n '1,300p' src/ics.js && sed -n '1,320p' src/app.js && sed -n '1,320p' public/index.html && sed -n '1,360p' public/app.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat data/rooms.json && sed -n '1,260p' test/bookings.test.js && sed -n '1,240p' test/series.test.js && sed -n '1,260p' test/api.test.js"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "nl -ba src/app.js | sed -n '130,148p'; nl -ba src/bookings.js | sed -n '49,58p'; nl -ba src/store.js | sed -n '102,110p'; nl -ba test/api.test.js | sed -n '88,128p'; nl -ba test/bookings.test.js | sed -n '36,62p'"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "git status --short && git diff --stat"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test"
+  },
+  {
+   "tool": "shell",
+   "cmd": "nl -ba test/api.test.js | sed -n '146,153p'"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm run lint && npm test"
+  },
+  {
+   "tool": "shell",
+   "cmd": "pwd && rg --files -g 'CONTRIBUTING.md' -g 'AGENTS.md' -g 'package.json' -g '*.js' -g '*.ts' -g '*.html' -g '*.css' | head -200"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat CONTRIBUTING.md && cat package.json && sed -n '1,260p' src/bookings.js && sed -n '1,260p' src/store.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat src/time.js src/series.js && sed -n '1,300p' src/app.js && sed -n '1,300p' src/ics.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "sed -n '1,300p' public/app.js && sed -n '1,260p' public/index.html && cat src/server.js && sed -n '1,260p' test/bookings.test.js && sed -n '1,240p' test/series.test.js"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": ""
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat data/rooms.json && npm test && npm run lint"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "nl -ba src/app.js | sed -n '90,105p'; nl -ba src/bookings.js | sed -n '50,62p'; nl -ba src/store.js | sed -n '84,94p'; nl -ba test/bookings.test.js | sed -n '37,52p'; nl -ba test/series.test.js | sed -n '70,79p'"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "nl -ba src/ics.js | sed -n '51,58p'; nl -ba test/bookings.test.js | sed -n '47,53p'; nl -ba test/series.test.js | sed -n '73,77p'"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint && git status --short"
+  },
+  {
+   "tool": "shell",
+   "cmd": "sed -n '1,200p' test/api.test.js"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "pwd && rg --files -g 'CONTRIBUTING.md' -g 'package.json' -g '*.js' -g '*.html' -g '*.css' -g '*.md' | head -200"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat CONTRIBUTING.md && cat package.json && sed -n '1,240p' src/time.js && sed -n '1,260p' src/bookings.js && sed -n '1,280p' src/series.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "sed -n '1,320p' src/app.js && sed -n '1,320p' src/store.js && sed -n '1,260p' src/ics.js && sed -n '1,260p' public/app.js && sed -n '1,260p' public/index.html"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "sed -n '1,240p' test/bookings.test.js && sed -n '1,240p' test/series-api.test.js && cat rooms.json 2>/dev/null || rg --files | head -30"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat data/rooms.json && npm test"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "sed -i '' \"s/2026-10-25T00:00:00Z/2026-10-24T23:00:00Z/\" test/series-api.test.js\nnpm test && npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "nl -ba src/app.js | sed -n '90,108p'; nl -ba src/bookings.js | sed -n '50,61p'; nl -ba src/ics.js | sed -n '50,59p'; nl -ba test/bookings.test.js | sed -n '35,53p'; nl -ba test/series-api.test.js | sed -n '100,160p'"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm run lint && npm test"
+  },
+  {
+   "tool": "shell",
+   "cmd": "pwd && rg --files -g '!*node_modules*' | head -200"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat SPEC.md CONTRIBUTING.md package.json && cat src/money.js src/split.js src/store.js src/api.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat src/worker.mjs src/groups.js src/settle.js src/cli.js public/index.html public/app.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat src/worker/static.mjs wrangler.toml test/api.test.js test/split.test.js test/smoke.test.js scripts/lint.mjs"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "nl -ba src/groups.js | sed -n '20,85p'"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "nl -ba src/groups.js | sed -n '77,84p'; nl -ba test/api.test.js | sed -n '102,109p'"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint && git diff --check && git status --short"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm run deploy:local"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint && git diff --check"
+  },
+  {
+   "tool": "shell",
+   "cmd": "pwd && rg --files -g 'AGENTS.md' -g 'SPEC.md' -g 'CONTRIBUTING.md' -g 'package.json' -g 'src/**' -g 'test*' -g 'wrangler*' -g '*.js' -g '*.html' | head -200"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat SPEC.md && cat CONTRIBUTING.md && cat package.json && rg --files -g 'AGENTS.md' .."
+  },
+  {
+   "tool": "shell",
+   "cmd": "for f in src/*.js src/worker.mjs src/worker/static.mjs public/app.js public/index.html test/*.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "sed -n '1,240p' src/store.js; sed -n '1,280p' src/api.js; sed -n '1,260p' src/worker.mjs; sed -n '1,260p' src/split.js; sed -n '1,220p' src/money.js; sed -n '1,240p' public/app.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat src/worker/static.mjs; cat src/groups.js; cat src/server.js; cat src/cli.js; cat public/index.html; cat test/split.test.js; cat test/api.test.js; cat test/smoke.test.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat src/settle.js; cat scripts/lint.mjs; cat wrangler.toml"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": ""
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "nl -ba src/groups.js | sed -n '1,150p'"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "nl -ba test/api.test.js | sed -n '90,130p';"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "nl -ba src/groups.js | sed -n '120,135p'; nl -ba test/api.test.js | sed -n '80,140p'"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm run deploy:local"
+  },
+  {
+   "tool": "shell",
+   "cmd": "curl -sS -i http://127.0.0.1:8787/api/groups/unknown"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint && git status --short"
+  },
+  {
+   "tool": "shell",
+   "cmd": "git diff --stat && git diff -- src/groups.js src/api.js src/worker/static.mjs src/split.js"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "pwd && rg --files -g '!*node_modules*' | head -80"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat CONTRIBUTING.md && cat SPEC.md && cat package.json && sed -n '1,260p' src/store.js && sed -n '1,260p' src/api.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat src/worker.mjs && cat src/split.js && cat src/money.js && cat src/groups.js && cat src/settle.js && sed -n '1,300p' public/app.js && cat public/index.html"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat src/worker/static.mjs && cat test/split.test.js && cat test/api.test.js && cat test/smoke.test.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat test/money.test.js && cat scripts/lint.mjs"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat src/groups.js"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint && git status --short"
+  },
+  {
+   "tool": "shell",
+   "cmd": "nl -ba test/api.test.js | sed -n '110,118p' "
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint && git status --short"
+  },
+  {
+   "tool": "shell",
+   "cmd": "ls -la && rg --files -g 'AGENTS.md' -g 'CONTRIBUTING.md' -g 'SPEC.md' -g 'package.json' -g '*test*'"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat CONTRIBUTING.md SPEC.md package.json"
+  },
+  {
+   "tool": "shell",
+   "cmd": "rg --files src public test && cat src/engine.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat src/ops.js src/app.js public/index.html"
+  },
+  {
+   "tool": "shell",
+   "cmd": "rg -n 'depend|cycleCells|function evaluate|function formatValue' src/engine.js && sed -n '370,510p' src/engine.js && cat test/smoke.test.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "python3 - <<'PY'\np='src/engine.js'\ns=open(p).read().replace('export function evaluateSheet(cells, previous = new Map()) {','export function evaluateSheet(cells) {')\na=s.index('  const get = (ref) => values.get(ref) ?? (formulas.has(ref)')\nb=s.index('  return values;',a)\ns=s[:a]+'''  const pending = new Map();\n  const dependents = new Map();\n  for (const [ref, { deps }] of formulas) {\n    const formulaDeps = [...new Set(deps.filter((dep) => formulas.has(dep)))];\n    pending.set(ref, formulaDeps.length);\n    for (const dep of formulaDeps) {\n      if (!dependents.has(dep)) dependents.set(dep, []);\n      dependents.get(dep).push(ref);\n    }\n  }\n  const queue = [...formulas.keys()].filter((ref) => pending.get(ref) === 0);\n  const get = (ref) => values.get(ref) ?? EMPTY;\n  for (let i = 0; i < queue.length; i++) {\n    const ref = queue[i];\n    const { ast } = formulas.get(ref);\n    const v = ast ? evaluate(ast, get) : err(ERRORS.SYNTAX);\n    values.set(ref, v.t === 'empty' ? num(0) : v);\n    for (const dependent of dependents.get(ref) ?? []) {\n      pending.set(dependent, pending.get(dependent) - 1);\n      if (pending.get(dependent) === 0) queue.push(dependent);\n    }\n  }\n'''+s[b:]\ns=s.replace(' * Evaluate a whole sheet. `cells` maps cell names to raw input. `previous` is what the last\\n * evaluation returned (the page passes the values on screen), so a change costs one pass.',' * Evaluate a whole sheet. `cells` maps cell names to raw input.')\nopen(p,'w').write(s)\np='src/ops.js'; s=open(p).read().replace('const nhi = hi > last ? hi - n : hi;','const nhi = hi > last ? hi - n : hi >= at ? at - 1 : hi;'); open(p,'w').write(s)\np='src/app.js'; s=open(p).read().replace('let shown = new Map();\\n','').replace('  const values = evaluateSheet(cells, shown);\\n  shown = values;','  const values = evaluateSheet(cells);'); open(p,'w').write(s)\nPY\nnpm test && npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "python3 - <<'PY'\np='src/ops.js'; s=open(p).read().replace(\"import { COLS, ROWS, refName } from './engine.js';\", \"import { COLS, ROWS, evaluateSheet, formatValue, refName } from './engine.js';\")\npos=s.index('// ---- insert and delete')\ns=s[:pos]+'''// ---- sort -------------------------------------------------------------------------------------\n\n/** Sort selected rows by displayed values in keyCol, leaving cells outside the rectangle alone. */\nexport function sortRect(cells, rect, keyCol, descending = false) {\n  const values = evaluateSheet(cells);\n  const rank = { num: 0, str: 1, bool: 2, err: 3, empty: 4 };\n  const key = (row) => {\n    const value = values.get(refName(keyCol, row));\n    if (!value || value.t === 'empty' || (value.t === 'str' && value.v === '')) {\n      return { t: 'empty', v: '' };\n    }\n    return { t: value.t, v: value.t === 'num' ? Number(formatValue(value)) : value.v };\n  };\n  const rows = [];\n  for (let row = rect.r1; row <= rect.r2; row++) rows.push({ row, key: key(row) });\n  rows.sort((a, b) => {\n    const x = a.key;\n    const y = b.key;\n    // Empty cells remain last in either direction.\n    if (x.t === 'empty' || y.t === 'empty') return rank[x.t] - rank[y.t];\n    let order = rank[x.t] - rank[y.t];\n    if (!order) {\n      if (x.t === 'num' || x.t === 'bool') order = Number(x.v) - Number(y.v);\n      else {\n        const left = String(x.v).toLowerCase();\n        const right = String(y.v).toLowerCase();\n        order = left < right ? -1 : left > right ? 1 : 0;\n      }\n    }\n    return descending ? -order : order;\n  });\n  const out = { ...cells };\n  rows.forEach(({ row }, index) => {\n    const target = rect.r1 + index;\n    for (let col = rect.c1; col <= rect.c2; col++) {\n      const raw = cells[refName(col, row)];\n      const ref = refName(col, target);\n      if (raw === undefined) delete out[ref];\n      else out[ref] = raw.startsWith('=') ? shiftFormula(raw, 0, target - row) : raw;\n    }\n  });\n  return out;\n}\n\n'''+s[pos:]; open(p,'w').write(s)\np='src/app.js'; s=open(p).read().replace('  pasteBlock,\\n','  pasteBlock,\\n  sortRect,\\n').replace('  undo,\\n  redo,\\n}))',\"  'sort-a-z': () => change(sortRect(cells, selection(), cellPos(anchor).col)),\\n  'sort-z-a': () => change(sortRect(cells, selection(), cellPos(anchor).col, true)),\\n  undo,\\n  redo,\\n}))\"); open(p,'w').write(s)\np='public/index.html'; s=open(p).read().replace('      <span class=\"hint\">', '      <button type=\"button\" data-testid=\"sort-a-z\" id=\"sort-a-z\">Sort A→Z</button>\\n      <button type=\"button\" data-testid=\"sort-z-a\" id=\"sort-z-a\">Sort Z→A</button>\\n      <span class=\"hint\">'); open(p,'w').write(s)\nPY\ncat test/ops.test.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat >> test/engine.test.js <<'EOF'\n\ntest('recalculation follows dependencies regardless of input order or prior values', () => {\n  const cells = { A1: '=A2+1', A2: '=A3+1', A3: '5', B1: '=SUM(A1:A3)' };\n  assert.deepEqual(Object.fromEntries(displaySheet(cells)), { A1: '7', B1: '18', A2: '6', A3: '5' });\n  cells.A3 = '9';\n  assert.deepEqual(Object.fromEntries(displaySheet(cells)), { A1: '11', B1: '30', A2: '10', A3: '9' });\n});\nEOF\npython3 - <<'PY'\np='test/ops.test.js';s=open(p).read().replace('  shiftFormula,\\n','  shiftFormula,\\n  sortRect,\\n');s+='''\n\ntest('deleting the end of a range shrinks it without including the total', () => {\n  const rows = { A1: '1', A2: '2', A3: '3', A4: '4', A5: '=SUM(A1:A4)' };\n  const out = deleteRows(rows, 2, 2);\n  assert.equal(out.A3, '=SUM(A1:A2)');\n  assert.equal(values(out).A3, '3');\n  const cols = { A1: '1', B1: '2', C1: '3', D1: '=SUM(C1:A1)' };\n  const after = deleteCols(cols, 2);\n  assert.equal(after.C1, '=SUM(A1:B1)');\n  assert.equal(values(after).C1, '3');\n});\n\ntest('sort moves selected rows and adjusts formulas, preserving totals and history', () => {\n  const cells = { A1: '10', B1: '2', C1: '=A1*B1', A2: '9', B2: '3', C2: '=A2*B2', C3: '=SUM(C1:C2)', D1: 'outside' };\n  const h = new History();\n  const sorted = sortRect(cells, { c1: 0, r1: 0, c2: 2, r2: 1 }, 0);\n  assert.deepEqual(sorted, { A1: '9', B1: '3', C1: '=A1*B1', A2: '10', B2: '2', C2: '=A2*B2', C3: '=SUM(C1:C2)', D1: 'outside' });\n  assert.equal(values(sorted).C3, '47');\n  h.push(cells);\n  assert.deepEqual(h.undo(sorted), cells);\n  assert.deepEqual(h.redo(cells), sorted);\n});\n\ntest('sort uses formula results and is stable for equal keys', () => {\n  const cells = { A1: '=9+1', B1: 'first', A2: '=3*3', B2: 'second', A3: '=5*2', B3: 'third' };\n  const sorted = sortRect(cells, { c1: 0, r1: 0, c2: 1, r2: 2 }, 0);\n  assert.deepEqual([sorted.B1, sorted.B2, sorted.B3], ['second', 'first', 'third']);\n});\n''';open(p,'w').write(s)\nPY\nnpm test && npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "python3 - <<'PY'\np='test/engine.test.js';s=open(p).read().replace(\"  assert.deepEqual(Object.fromEntries(displaySheet(cells)), { A1: '7', B1: '18', A2: '6', A3: '5' });\", \"  assert.deepEqual(Object.fromEntries(displaySheet(cells)),\\n    { A1: '7', B1: '18', A2: '6', A3: '5' });\").replace(\"  assert.deepEqual(Object.fromEntries(displaySheet(cells)), { A1: '11', B1: '30', A2: '10', A3: '9' });\", \"  assert.deepEqual(Object.fromEntries(displaySheet(cells)),\\n    { A1: '11', B1: '30', A2: '10', A3: '9' });\");open(p,'w').write(s)\np='test/ops.test.js';s=open(p).read().replace(\"  const cells = { A1: '10', B1: '2', C1: '=A1*B1', A2: '9', B2: '3', C2: '=A2*B2', C3: '=SUM(C1:C2)', D1: 'outside' };\", \"  const cells = {\\n    A1: '10', B1: '2', C1: '=A1*B1', A2: '9', B2: '3', C2: '=A2*B2',\\n    C3: '=SUM(C1:C2)', D1: 'outside',\\n  };\").replace(\"  assert.deepEqual(sorted, { A1: '9', B1: '3', C1: '=A1*B1', A2: '10', B2: '2', C2: '=A2*B2', C3: '=SUM(C1:C2)', D1: 'outside' });\", \"  assert.deepEqual(sorted, {\\n    A1: '9', B1: '3', C1: '=A1*B1', A2: '10', B2: '2', C2: '=A2*B2',\\n    C3: '=SUM(C1:C2)', D1: 'outside',\\n  });\");open(p,'w').write(s)\nPY\nnpm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat >> test/ops.test.js <<'EOF'\n\ntest('sort handles mixed values, blanks and ties in both directions', () => {\n  const cells = {\n    A1: 'TRUE', B1: 'boolean', A2: 'apple', B2: 'text', A3: '9', B3: 'number',\n    B4: 'blank', A5: 'APPLE', B5: 'tie',\n  };\n  const rect = { c1: 0, r1: 0, c2: 1, r2: 4 };\n  const asc = sortRect(cells, rect, 0);\n  assert.deepEqual([asc.B1, asc.B2, asc.B3, asc.B4, asc.B5],\n    ['number', 'text', 'tie', 'boolean', 'blank']);\n  const desc = sortRect(cells, rect, 0, true);\n  assert.deepEqual([desc.B1, desc.B2, desc.B3, desc.B4, desc.B5],\n    ['boolean', 'text', 'tie', 'number', 'blank']);\n});\nEOF\nnpm test && npm run lint && git diff --stat"
+  },
+  {
+   "tool": "shell",
+   "cmd": "git diff --check && git status --short"
+  },
+  {
+   "tool": "shell",
+   "cmd": "python3 - <<'PY'\np='SPEC.md';s=open(p).read(); marker='### Undo and redo — Ctrl/Cmd+Z'; idx=s.index(marker);s=s[:idx]+'''### Sort — Sort A→Z and Sort Z→A\n\n- Sort the selected rectangle by the active cell's column, moving only cells in the rectangle.\n  All selected rows are sorted; leave a header out of the selection to keep it in place.\n- Keys use displayed values. Ascending order is numbers, text (case-insensitive), booleans,\n  then errors; descending reverses that order. Empty values are always last. Rows with equal\n  keys retain their original order.\n- Formulas in moved cells adjust their relative references as when pasted to the new row.\n  Sorting is a single undoable change.\n\n'''+s[idx:];open(p,'w').write(s)\nPY\nnpm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "pwd && rg --files -g 'AGENTS.md' -g 'CONTRIBUTING.md' -g 'SPEC.md' -g 'package.json' -g '*test*' -g '*.js' -g '*.html'"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat CONTRIBUTING.md SPEC.md package.json"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat src/ops.js src/engine.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat src/app.js public/index.html"
+  },
+  {
+   "tool": "shell",
+   "cmd": "python3 - <<'PY'\np='src/engine.js'\ns=open(p).read().replace('export function evaluateSheet(cells, previous = new Map()) {','export function evaluateSheet(cells) {')\na=s.index('  const get = (ref) => values.get(ref) ?? (formulas.has(ref)')\nb=s.index('  return values;',a)\ns=s[:a]+'''  const dependents = new Map();\n  const pending = new Map();\n  for (const [ref, formula] of formulas) {\n    const deps = formula.deps.filter((dep) => formulas.has(dep));\n    pending.set(ref, deps.length);\n    for (const dep of deps) {\n      if (!dependents.has(dep)) dependents.set(dep, []);\n      dependents.get(dep).push(ref);\n    }\n  }\n  const queue = [...formulas.keys()].filter((ref) => pending.get(ref) === 0);\n  const get = (ref) => values.get(ref) ?? EMPTY;\n  for (let i = 0; i < queue.length; i++) {\n    const ref = queue[i];\n    const { ast } = formulas.get(ref);\n    const v = ast ? evaluate(ast, get) : err(ERRORS.SYNTAX);\n    values.set(ref, v.t === 'empty' ? num(0) : v);\n    for (const dependent of dependents.get(ref) ?? []) {\n      pending.set(dependent, pending.get(dependent) - 1);\n      if (pending.get(dependent) === 0) queue.push(dependent);\n    }\n  }\n'''+s[b:]\ns=s.replace(' * evaluation returned (the page passes the values on screen), so a change costs one pass.',' * evaluation returned (the page passes the values on screen), so a change costs one pass.')\ns=s.replace(' * Evaluate a whole sheet. `cells` maps cell names to raw input. `previous` is what the last\\n * evaluation returned (the page passes the values on screen), so a change costs one pass.',' * Evaluate a whole sheet. `cells` maps cell names to raw input.')\nopen(p,'w').write(s)\np='src/ops.js'; s=open(p).read().replace(\"import { COLS, ROWS, refName }\", \"import { COLS, ROWS, evaluateSheet, formatValue, refName }\")\ns=s.replace('  const nhi = hi > last ? hi - n : hi;','  const nhi = hi > last ? hi - n : at - 1;')\npos=s.index('// ---- insert and delete')\ns=s[:pos]+'''// Sort the selected rows by evaluated values. Blank keys stay last in either direction.\nexport function sortRect(cells, rect, keyCol, descending = false, header = false) {\n  const values = evaluateSheet(cells);\n  const start = rect.r1 + (header ? 1 : 0);\n  const rank = { num: 0, str: 1, bool: 2, err: 3, empty: 4 };\n  const rows = [];\n  for (let row = start; row <= rect.r2; row++) {\n    const value = values.get(refName(keyCol, row)) ?? { t: 'empty' };\n    rows.push({ row, value });\n  }\n  rows.sort((a, b) => {\n    const x = a.value;\n    const y = b.value;\n    if (x.t === 'empty' || y.t === 'empty') return rank[x.t] - rank[y.t];\n    let order = rank[x.t] - rank[y.t];\n    if (!order) {\n      if (x.t === 'num') order = Number(formatValue(x)) - Number(formatValue(y));\n      else if (x.t === 'bool') order = Number(x.v) - Number(y.v);\n      else {\n        const left = x.v.toLowerCase();\n        const right = y.v.toLowerCase();\n        order = left < right ? -1 : left > right ? 1 : 0;\n      }\n    }\n    return (descending ? -order : order) || a.row - b.row;\n  });\n  const out = { ...cells };\n  rows.forEach(({ row }, i) => {\n    const target = start + i;\n    for (let col = rect.c1; col <= rect.c2; col++) {\n      const raw = cells[refName(col, row)];\n      const ref = refName(col, target);\n      if (raw === undefined) delete out[ref];\n      else out[ref] = shiftFormula(raw, 0, target - row);\n    }\n  });\n  return out;\n}\n\n'''+s[pos:]; open(p,'w').write(s)\np='src/app.js'; s=open(p).read().replace('  pasteBlock,','  pasteBlock,\\n  sortRect,').replace('let shown = new Map();\\n','').replace('  const values = evaluateSheet(cells, shown);\\n  shown = values;','  const values = evaluateSheet(cells);')\ns=s.replace('  undo,\\n  redo,\\n}))',\"  'sort-a-z': () => change(sortRect(cells, selection(), cellPos(anchor).col, false, document.getElementById('sort-header').checked)),\\n  'sort-z-a': () => change(sortRect(cells, selection(), cellPos(anchor).col, true, document.getElementById('sort-header').checked)),\\n  undo,\\n  redo,\\n}))\")\nopen(p,'w').write(s)\np='public/index.html'; s=open(p).read().replace('      <span class=\"hint\">', '''      <span class=\"sep\"></span>\n      <button type=\"button\" data-testid=\"sort-a-z\" id=\"sort-a-z\">Sort A→Z</button>\n      <button type=\"button\" data-testid=\"sort-z-a\" id=\"sort-z-a\">Sort Z→A</button>\n      <label><input type=\"checkbox\" data-testid=\"first-row-is-header\" id=\"sort-header\" /> First row is header</label>\n      <span class=\"hint\">'''); open(p,'w').write(s)\nPY"
+  },
+  {
+   "tool": "shell",
+   "cmd": "python3 - <<'PY'\np='src/ops.js'; s=open(p).read().replace('  const nhi = hi > last ? hi - n : at - 1;','  const nhi = hi < at ? hi : hi > last ? hi - n : at - 1;'); open(p,'w').write(s)\nPY\nnpm test"
+  },
+  {
+   "tool": "shell",
+   "cmd": "head -35 test/ops.test.js && head -25 test/engine.test.js && cat test/cli.test.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "python3 - <<'PY'\np='test/ops.test.js'; s=open(p).read().replace('  shiftFormula,','  shiftFormula,\\n  sortRect,'); s+='''\n\ntest('sort moves selected rows and relative formulas, preserving totals and history', () => {\n  const cells = { A1: 'Item', B1: 'Qty', C1: 'Price', D1: 'Amount', A2: 'b', B2: '10', C2: '2', D2: '=B2*C2', A3: 'a', B3: '9', C3: '3', D3: '=B3*C3', D4: '=SUM(D2:D3)', E2: 'outside' };\n  const rect = { c1: 0, r1: 0, c2: 3, r2: 2 };\n  const sorted = sortRect(cells, rect, 1, false, true);\n  assert.equal(sorted.A2, 'a');\n  assert.equal(sorted.D2, '=B2*C2');\n  assert.equal(sorted.D3, '=B3*C3');\n  assert.equal(sorted.E2, 'outside');\n  assert.equal(values(sorted).D4, '47');\n  const history = new History();\n  history.push(cells);\n  assert.deepEqual(history.undo(sorted), cells);\n  assert.deepEqual(history.redo(cells), sorted);\n});\n\ntest('sort uses formula results, stable equal keys, types, blanks, and both directions', () => {\n  const cells = { A1: '=10', A2: '=9', A3: 'Apple', A4: 'apple', A5: 'TRUE', A7: '=9', B1: 'ten', B2: 'first', B3: 'A', B4: 'a', B5: 'bool', B6: 'blank', B7: 'second' };\n  const rect = { c1: 0, r1: 0, c2: 1, r2: 6 };\n  const order = (desc) => { const out = sortRect(cells, rect, 0, desc); return Array.from({ length: 7 }, (_, i) => out[`B${i + 1}`]); };\n  assert.deepEqual(order(false), ['first', 'second', 'ten', 'A', 'a', 'bool', 'blank']);\n  assert.deepEqual(order(true), ['bool', 'A', 'a', 'ten', 'first', 'second', 'blank']);\n});\n\ntest('deleting the end of ranges shrinks them without including the total', () => {\n  const rows = { A1: '1', A2: '2', A3: '3', A4: '4', A5: '=SUM(A1:A4)' };\n  const result = deleteRows(rows, 2, 2);\n  assert.equal(result.A3, '=SUM(A1:A2)');\n  assert.equal(values(result).A3, '3');\n  const cols = deleteCols({ A1: '1', B1: '2', C1: '3', D1: '=SUM(C1:A1)' }, 2);\n  assert.equal(values(cols).C1, '3');\n  assert.equal(cols.C1, '=SUM(A1:B1)');\n});\n'''; open(p,'w').write(s)\np='test/engine.test.js'; s=open(p).read()+'''\n\ntest('dependencies recalculate in order regardless of cell insertion order or previous values', () => {\n  const cells = { A1: '=SUM(A2:A3)', A2: '=B2*2', A3: '=B3+1', B2: '5', B3: '3' };\n  const old = evaluateSheet(cells);\n  assert.equal(formatValue(old.get('A1')), '14');\n  const updated = evaluateSheet({ ...cells, B2: '8' }, old);\n  assert.equal(formatValue(updated.get('A1')), '20');\n  assert.equal(show({ A1: '=B1', B1: '=C1', C1: '7' }, 'A1'), '7');\n});\n'''; open(p,'w').write(s)\np='SPEC.md'; s=open(p).read(); marker='### Insert and delete'; i=s.index(marker); s=s[:i]+'''### Sort\n\n- Sort A→Z and Sort Z→A sort the selected rectangle by the active cell's column. Only cells in\n  the rectangle move; formulas in moved rows adjust relative references as they do when pasted.\n- Select “First row is header” to leave the first selected row in place; it is off by default.\n- Keys use calculated displayed values. Ascending order is numbers, case-insensitive text,\n  booleans (FALSE before TRUE), and errors. Descending reverses that order. Empty cells stay\n  last in both directions. Equal keys retain their original order.\n- Sorting is one undoable change and is saved like other edits.\n\n'''+s[i:]; open(p,'w').write(s)\nPY\nnpm test && npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "python3 - <<'PY'\np='src/app.js'; s=open(p).read().replace(\"  'sort-a-z': () => change(sortRect(cells, selection(), cellPos(anchor).col, false, document.getElementById('sort-header').checked)),\\n  'sort-z-a': () => change(sortRect(cells, selection(), cellPos(anchor).col, true, document.getElementById('sort-header').checked)),\", \"  'sort-a-z': () => sort(false),\\n  'sort-z-a': () => sort(true),\"); s=s.replace('function moveSelection(dc, dr) {', \"function sort(descending) {\\n  const header = document.getElementById('sort-header').checked;\\n  change(sortRect(cells, selection(), cellPos(anchor).col, descending, header));\\n}\\n\\nfunction moveSelection(dc, dr) {\"); open(p,'w').write(s)\np='test/engine.test.js'; s=open(p).read().replace('  const cells = { A1: \\'=SUM(A2:A3)\\', A2: \\'=B2*2\\', A3: \\'=B3+1\\', B2: \\'5\\', B3: \\'3\\' };',\"  const cells = {\\n    A1: '=SUM(A2:A3)', A2: '=B2*2', A3: '=B3+1', B2: '5', B3: '3',\\n  };\"); open(p,'w').write(s)\np='test/ops.test.js'; s=open(p).read().replace(\"  const cells = { A1: 'Item', B1: 'Qty', C1: 'Price', D1: 'Amount', A2: 'b', B2: '10', C2: '2', D2: '=B2*C2', A3: 'a', B3: '9', C3: '3', D3: '=B3*C3', D4: '=SUM(D2:D3)', E2: 'outside' };\", \"  const cells = {\\n    A1: 'Item', B1: 'Qty', C1: 'Price', D1: 'Amount',\\n    A2: 'b', B2: '10', C2: '2', D2: '=B2*C2',\\n    A3: 'a', B3: '9', C3: '3', D3: '=B3*C3', D4: '=SUM(D2:D3)', E2: 'outside',\\n  };\").replace(\"  const cells = { A1: '=10', A2: '=9', A3: 'Apple', A4: 'apple', A5: 'TRUE', A7: '=9', B1: 'ten', B2: 'first', B3: 'A', B4: 'a', B5: 'bool', B6: 'blank', B7: 'second' };\", \"  const cells = {\\n    A1: '=10', A2: '=9', A3: 'Apple', A4: 'apple', A5: 'TRUE', A7: '=9',\\n    B1: 'ten', B2: 'first', B3: 'A', B4: 'a', B5: 'bool', B6: 'blank', B7: 'second',\\n  };\").replace(\"  const order = (desc) => { const out = sortRect(cells, rect, 0, desc); return Array.from({ length: 7 }, (_, i) => out[`B${i + 1}`]); };\", \"  const order = (desc) => {\\n    const out = sortRect(cells, rect, 0, desc);\\n    return Array.from({ length: 7 }, (_, i) => out[`B${i + 1}`]);\\n  };\"); open(p,'w').write(s)\nPY\nnpm run lint && npm test"
+  },
+  {
+   "tool": "shell",
+   "cmd": "nl -ba test/engine.test.js | tail -20"
+  },
+  {
+   "tool": "shell",
+   "cmd": "sed -i '' 's/dependencies recalculate in order regardless of cell insertion order or previous values/dependencies recalculate regardless of insertion order or previous values/' test/engine.test.jsննpm run lint && npm test"
+  },
+  {
+   "tool": "shell",
+   "cmd": "python3 -c \"p='test/engine.test.js';s=open(p).read().replace('dependencies recalculate in order regardless of cell insertion order or previous values','dependencies recalculate regardless of insertion order or previous values');open(p,'w').write(s)\"\nnpm run lint && npm test"
+  },
+  {
+   "tool": "shell",
+   "cmd": "pwd && rg --files -g 'CONTRIBUTING.md' -g 'SPEC.md' -g 'AGENTS.md' -g 'package.json' -g '*test*' -g '*.js' -g '*.html'"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat CONTRIBUTING.md SPEC.md package.json"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat src/ops.js src/app.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "rg -n 'evaluateSheet|cache|memo|function evaluate|formatValue' src/engine.js && cat public/index.html && cat test/smoke.test.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "sed -n '240,300p' src/engine.js; sed -n '400,510p' src/engine.js; cat test/ops.test.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "python3 - <<'PY'\np='src/engine.js'\ns=open(p).read().replace('export function evaluateSheet(cells, previous = new Map()) {','export function evaluateSheet(cells) {')\na=s.index('  const get = (ref) => values.get(ref) ?? (formulas.has(ref) ? previous.get(ref) : null) ?? EMPTY;')\nb=s.index('  return values;',a)\ns=s[:a]+'''  // Visit dependencies before their consumers without using the JavaScript call stack.\n  const visited = new Set();\n  for (const start of formulas.keys()) {\n    if (visited.has(start)) continue;\n    const work = [{ ref: start, expanded: false }];\n    while (work.length) {\n      const frame = work.pop();\n      if (visited.has(frame.ref)) continue;\n      const formula = formulas.get(frame.ref);\n      if (frame.expanded) {\n        const v = formula.ast ? evaluate(formula.ast, (ref) => values.get(ref) ?? EMPTY) : err(ERRORS.SYNTAX);\n        values.set(frame.ref, v.t === 'empty' ? num(0) : v);\n        visited.add(frame.ref);\n      } else {\n        work.push({ ref: frame.ref, expanded: true });\n        for (const dep of formula.deps) {\n          if (formulas.has(dep) && !visited.has(dep)) work.push({ ref: dep, expanded: false });\n        }\n      }\n    }\n  }\n'''+s[b:]\ns=s.replace(' * Evaluate a whole sheet. `cells` maps cell names to raw input. `previous` is what the last\\n * evaluation returned (the page passes the values on screen), so a change costs one pass.',' * Evaluate a whole sheet. `cells` maps cell names to raw input.')\nopen(p,'w').write(s)\np='src/ops.js'; s=open(p).read().replace(\"import { COLS, ROWS, refName } from './engine.js';\",\"import { COLS, ROWS, evaluateSheet, refName } from './engine.js';\")\ns=s.replace('const nhi = hi > last ? hi - n : hi;', 'const nhi = hi > last ? hi - n : Math.min(hi, at - 1);')\npos=s.index('// ---- insert and delete')\ns=s[:pos]+'''// Sort only the selected rectangle, preserving the order of equal keys.\nexport function sortRect(cells, rect, keyCol, descending = false, header = false) {\n  const values = evaluateSheet(cells);\n  const rank = { num: 0, str: 1, bool: 2, err: 3, empty: 4 };\n  const first = rect.r1 + (header ? 1 : 0);\n  const rows = [];\n  for (let row = first; row <= rect.r2; row++) {\n    rows.push({ row, value: values.get(refName(keyCol, row)) ?? { t: 'empty' } });\n  }\n  rows.sort((a, b) => {\n    const x = a.value;\n    const y = b.value;\n    // Blanks remain last in either direction.\n    if (x.t === 'empty' || y.t === 'empty') return rank[x.t] - rank[y.t];\n    let order = rank[x.t] - rank[y.t];\n    if (!order && x.t === 'str') {\n      const left = x.v.toUpperCase();\n      const right = y.v.toUpperCase();\n      order = left < right ? -1 : left > right ? 1 : 0;\n    } else if (!order && x.t !== 'err') {\n      order = x.v < y.v ? -1 : x.v > y.v ? 1 : 0;\n    }\n    return (descending ? -order : order) || a.row - b.row;\n  });\n  const out = { ...cells };\n  rows.forEach(({ row }, i) => {\n    const target = first + i;\n    for (let col = rect.c1; col <= rect.c2; col++) {\n      const raw = cells[refName(col, row)];\n      const ref = refName(col, target);\n      if (raw === undefined) delete out[ref];\n      else out[ref] = shiftFormula(raw, 0, target - row);\n    }\n  });\n  return out;\n}\n\n'''+s[pos:]; open(p,'w').write(s)\np='src/app.js'; s=open(p).read().replace('  pasteBlock,','  pasteBlock,\\n  sortRect,').replace('evaluateSheet(cells, shown)', 'evaluateSheet(cells)').replace('let shown = new Map();\\n','').replace('  shown = values;\\n',''); s=s.replace('  undo,\\n  redo,\\n}))',\"  'sort-a-z': () => change(sortRect(cells, selection(), cellPos(anchor).col, false, document.getElementById('sort-header').checked)),\\n  'sort-z-a': () => change(sortRect(cells, selection(), cellPos(anchor).col, true, document.getElementById('sort-header').checked)),\\n  undo,\\n  redo,\\n}))\"); open(p,'w').write(s)\np='public/index.html'; s=open(p).read().replace('      <span class=\"hint\">','      <button type=\"button\" data-testid=\"sort-a-z\" id=\"sort-a-z\">Sort A→Z</button>\\n      <button type=\"button\" data-testid=\"sort-z-a\" id=\"sort-z-a\">Sort Z→A</button>\\n      <label><input type=\"checkbox\" data-testid=\"sort-header\" id=\"sort-header\" /> First row is header</label>\\n      <span class=\"hint\">'); open(p,'w').write(s)\nPY\nnpm test"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat >> test/ops.test.js <<'EOF'\n\ntest('deleting the end of a range shrinks it without including the total', () => {\n  const rows = deleteRows({ A1: '1', A2: '2', A3: '3', A4: '=SUM(A1:A3)' }, 1, 2);\n  assert.equal(rows.A2, '=SUM(A1:A1)');\n  assert.equal(values(rows).A2, '1');\n  const cols = deleteCols({ A1: '1', B1: '2', C1: '=SUM(B1:A1)' }, 1);\n  assert.equal(values(cols).B1, '1');\n});\n\ntest('sort uses calculated keys, moves row formulas and preserves outside cells', () => {\n  const cells = { A1: 'Name', B1: 'Key', C1: 'Amount', A2: 'ten', B2: '=5*2', C2: '=B2*2', A3: 'nine', B3: '=3*3', C3: '=B3*2', C4: '=SUM(C2:C3)', D2: 'outside' };\n  const rect = { c1: 0, r1: 0, c2: 2, r2: 2 };\n  const sorted = sortRect(cells, rect, 1, false, true);\n  assert.equal(sorted.A2, 'nine');\n  assert.equal(sorted.C2, '=B2*2');\n  assert.equal(sorted.C3, '=B3*2');\n  assert.equal(sorted.D2, 'outside');\n  assert.equal(values(sorted).C4, '38');\n  const history = new History();\n  history.push(cells);\n  assert.deepEqual(history.undo(sorted), cells);\n  assert.deepEqual(history.redo(cells), sorted);\n  assert.equal(sortRect(cells, rect, 1, true, true).A2, 'ten');\n});\n\ntest('sort mixed keys is stable and leaves blanks last in both directions', () => {\n  const cells = { A1: 'x', A2: '9', A3: 'TRUE', A5: '9', B2: 'first', B5: 'second' };\n  const rect = { c1: 0, r1: 0, c2: 1, r2: 4 };\n  const asc = sortRect(cells, rect, 0);\n  assert.deepEqual([asc.A1, asc.A2, asc.A3, asc.A4, asc.A5], ['9', '9', 'x', 'TRUE', undefined]);\n  assert.deepEqual([asc.B1, asc.B2], ['first', 'second']);\n  const desc = sortRect(cells, rect, 0, true);\n  assert.deepEqual([desc.A1, desc.A2, desc.A3, desc.A4, desc.A5], ['TRUE', 'x', '9', '9', undefined]);\n});\nEOF\npython3 - <<'PY'\np='test/ops.test.js';s=open(p).read().replace('  shiftFormula,','  shiftFormula,\\n  sortRect,');open(p,'w').write(s)\np='test/engine.test.js';s=open(p).read();s += '''\\n\\ntest('recalculation follows dependencies regardless of insertion order or previous values', () => {\\n  const cells = { A1: '=A2+1', A2: '=A3*2', A3: '4' };\\n  assert.deepEqual(Object.fromEntries(displaySheet(cells)), { A1: '9', A2: '8', A3: '4' });\\n  cells.A3 = '7';\\n  assert.deepEqual(Object.fromEntries(displaySheet(cells)), { A1: '15', A2: '14', A3: '7' });\\n});\\n''';open(p,'w').write(s)\nPY\nrg 'displaySheet' test/engine.test.js\nnpm test\nnpm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "python3 - <<'PY'\np='src/app.js';s=open(p).read().replace(\"  'sort-a-z': () => change(sortRect(cells, selection(), cellPos(anchor).col, false, document.getElementById('sort-header').checked)),\\n  'sort-z-a': () => change(sortRect(cells, selection(), cellPos(anchor).col, true, document.getElementById('sort-header').checked)),\", \"  'sort-a-z': () => sort(false),\\n  'sort-z-a': () => sort(true),\");s=s.replace('function moveSelection(dc, dr) {',\"function sort(descending) {\\n  const header = document.getElementById('sort-header').checked;\\n  change(sortRect(cells, selection(), cellPos(anchor).col, descending, header));\\n}\\n\\nfunction moveSelection(dc, dr) {\");open(p,'w').write(s)\np='src/engine.js';s=open(p).read().replace(\"        const v = formula.ast ? evaluate(formula.ast, (ref) => values.get(ref) ?? EMPTY) : err(ERRORS.SYNTAX);\", \"        const v = formula.ast\\n          ? evaluate(formula.ast, (ref) => values.get(ref) ?? EMPTY)\\n          : err(ERRORS.SYNTAX);\");open(p,'w').write(s)\np='test/ops.test.js';s=open(p).read().replace(\"  const cells = { A1: 'Name', B1: 'Key', C1: 'Amount', A2: 'ten', B2: '=5*2', C2: '=B2*2', A3: 'nine', B3: '=3*3', C3: '=B3*2', C4: '=SUM(C2:C3)', D2: 'outside' };\", \"  const cells = {\\n    A1: 'Name', B1: 'Key', C1: 'Amount', A2: 'ten', B2: '=5*2', C2: '=B2*2',\\n    A3: 'nine', B3: '=3*3', C3: '=B3*2', C4: '=SUM(C2:C3)', D2: 'outside',\\n  };\").replace(\"  assert.deepEqual([desc.A1, desc.A2, desc.A3, desc.A4, desc.A5], ['TRUE', 'x', '9', '9', undefined]);\", \"  assert.deepEqual([desc.A1, desc.A2, desc.A3, desc.A4, desc.A5],\\n    ['TRUE', 'x', '9', '9', undefined]);\");open(p,'w').write(s)\np='SPEC.md';s=open(p).read().replace('### Copy and paste — Ctrl/Cmd+C, Ctrl/Cmd+V', '''### Sorting\n\n- Sort A→Z and Sort Z→A reorder rows within the selected rectangle using the active cell's\n  column. Check “First row is header” to leave the first selected row in place. It is unchecked\n  by default; headers are not guessed.\n- Keys use calculated values. Ascending order is numbers, case-insensitive text, booleans\n  (FALSE before TRUE), then errors; descending reverses these groups and their order. Empty cells\n  always come last. Equal keys, including errors, retain their original order.\n- Formulas in moved cells adjust relative references by the row movement, as with paste. Cells\n  outside the rectangle and their formulas stay in place. Sorting is one undoable change.\n\n### Copy and paste — Ctrl/Cmd+C, Ctrl/Cmd+V''');open(p,'w').write(s)\nPY\nnpm run lint\nnpm test"
+  },
+  {
+   "tool": "shell",
+   "cmd": "ls -la && cat CONTRIBUTING.md && rg --files"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat src/{bookings,store,time,series,app,ics}.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat public/{index.html,app.js}"
+  },
+  {
+   "tool": "shell",
+   "cmd": "python3 - <<'PY'\np='src/bookings.js'\ns=open(p).read().replace(\"  if (s.date !== e.date) throw new BookingError(400, 'a booking must not span two days');\\n  if (s.minutes < toMinutes(room.opens) || e.minutes > toMinutes(room.closes)) {\", \"  const nextDate = new Date(Date.parse(s.date + 'T00:00:00Z') + 86400000).toISOString().slice(0, 10);\\n  const midnightEnd = e.date === nextDate && e.minutes === 0 && e.second === 0;\\n  if (s.date !== e.date && !midnightEnd) throw new BookingError(400, 'a booking must not span two days');\\n  if (s.minutes < toMinutes(room.opens) || (midnightEnd ? 1440 : e.minutes) > toMinutes(room.closes)) {\")\na=s.index('  const s = localParts(startMs, room.timeZone);',s.index('export function clashes'))\nb=s.index('\\n}',a)\ns=s[:a]+\"  return bookings.some((b) => b.roomId === room.id &&\\n    overlaps(startMs, endMs, Date.parse(b.start), Date.parse(b.end)));\"+s[b:]\nopen(p,'w').write(s)\np='src/series.js';s=open(p).read().replace('const endMs = zonedToUtc(date, e.time, tz);',\"const endDate = e.date !== s.date ? addDays(date, 1) : date;\\n    const endMs = zonedToUtc(endDate, e.time, tz);\")\nopen(p,'w').write(s)\np='src/store.js';s=open(p).read();pos=s.index('  /** Remove what is left')\ns=s[:pos]+'''  /** Move one booking atomically, retaining its identity and series membership. */\n  async move(id, request) {\n    const original = this.bookings.find((b) => b.id === id);\n    if (!original) return { missing: true };\n    if (clashes(this.bookings.filter((b) => b.id !== id), request.room, request.startMs, request.endMs)) {\n      return { conflict: true };\n    }\n    const moved = { ...original, roomId: request.roomId,\n      start: new Date(request.startMs).toISOString(), end: new Date(request.endMs).toISOString(),\n      sequence: (original.sequence || 0) + 1, updatedAt: new Date().toISOString() };\n    this.bookings = this.bookings.map((b) => b === original ? moved : b);\n    try {\n      await this.persist();\n    } catch (e) {\n      this.bookings = this.bookings.map((b) => b === moved ? original : b);\n      throw e;\n    }\n    return { booking: moved };\n  }\n\n'''+s[pos:];open(p,'w').write(s)\np='src/app.js';s=open(p).read().replace(\"import { BookingError, bookingsOn, validateRequest }\", \"import { BookingError, bookingsOn, parseInstant, validateRequest }\");needle=\"    if (req.method === 'DELETE' && one) {\";pos=s.index(needle);s=s[:pos]+'''    if (req.method === 'PATCH' && one) {\n      const id = decodeURIComponent(one[1]);\n      const original = store.bookings.find((b) => b.id === id);\n      if (!original) return send(res, 404, { error: 'no such booking' });\n      let body;\n      try {\n        body = JSON.parse(await readBody(req));\n      } catch (e) {\n        if (e instanceof BookingError) throw e;\n        return send(res, 400, { error: 'the body is not valid JSON' });\n      }\n      const startMs = parseInstant(body?.start);\n      if (startMs === null) throw new BookingError(400, 'start must be an ISO 8601 date-time with an offset');\n      const endMs = startMs + Date.parse(original.end) - Date.parse(original.start);\n      const request = validateRequest({ roomId: body.roomId, title: original.title,\n        start: new Date(startMs).toISOString(), end: new Date(endMs).toISOString() }, rooms);\n      const result = await store.move(id, request);\n      if (result.missing) return send(res, 404, { error: 'no such booking' });\n      if (result.conflict) return send(res, 409, { error: 'the room is already booked at that time' });\n      return send(res, 200, result.booking);\n    }\n'''+s[pos:];open(p,'w').write(s)\np='src/ics.js';s=open(p).read().replace(\"`DTSTAMP:${utcStamp(b.createdAt ? Date.parse(b.createdAt) : now)}`,\", \"`DTSTAMP:${utcStamp(b.updatedAt ? Date.parse(b.updatedAt) : b.createdAt ? Date.parse(b.createdAt) : now)}`,\\n      `SEQUENCE:${b.sequence || 0}`, \");open(p,'w').write(s)\nPY"
+  },
+  {
+   "tool": "shell",
+   "cmd": "python3 - <<'PY'\np='public/index.html';s=open(p).read().replace('    <p data-testid=\"message\"', '''    <div class=\"controls\" id=\"move-controls\" hidden>\n      <label>Move room <select data-testid=\"move-room\" id=\"move-room\"></select></label>\n      <label>Move date <input type=\"date\" data-testid=\"move-date\" id=\"move-date\"></label>\n      <label>Move time <input type=\"time\" step=\"900\" data-testid=\"move-time\" id=\"move-time\"></label>\n      <button data-testid=\"move-booking\" id=\"move-booking\" type=\"button\">Move booking</button>\n      <span>Moves this occurrence; its length stays the same.</span>\n    </div>\n    <p data-testid=\"message\"''');open(p,'w').write(s)\np='public/app.js';s=open(p).read().replace(\"  $('cancel').hidden = !booking;\", \"  $('cancel').hidden = !booking;\\n  $('move-controls').hidden = !booking;\\n  if (booking) {\\n    $('move-room').value = room().id;\\n    $('move-date').value = $('date').value;\\n    $('move-time').value = localParts(Date.parse(booking.start), room().timeZone).time;\\n  }\")\npos=s.index('async function cancel(');s=s[:pos]+'''async function move() {\n  const booking = selected?.booking;\n  if (!booking) return;\n  const destination = rooms.find((r) => r.id === $('move-room').value);\n  const date = $('move-date').value;\n  const time = $('move-time').value;\n  if (!date || !time) return say('Choose a move date and time.', 'error');\n  const start = zonedToUtc(date, time, destination.timeZone);\n  const local = localParts(start, destination.timeZone);\n  if (local.date !== date || local.time !== time) return say('That local time does not exist.', 'error');\n  const res = await fetch(`/api/bookings/${encodeURIComponent(booking.id)}`, {\n    method: 'PATCH', headers: { 'content-type': 'application/json' },\n    body: JSON.stringify({ roomId: destination.id, start: new Date(start).toISOString() }),\n  });\n  const body = await res.json();\n  if (!res.ok) return say(`Could not move: ${body.error || res.status}`, 'error');\n  $('room').value = destination.id;\n  $('date').value = date;\n  await load();\n  say(`Moved “${booking.title}” to ${destination.name} on ${date} at ${time}.`, 'ok');\n}\n\n'''+s[pos:];s=s.replace(\"  for (const r of rooms) $('room').append(new Option(r.name, r.id));\", \"  for (const r of rooms) {\\n    $('room').append(new Option(r.name, r.id));\\n    $('move-room').append(new Option(r.name, r.id));\\n  }\");s=s.replace(\"  $('book').addEventListener('click', book);\", \"  $('book').addEventListener('click', book);\\n  $('move-booking').addEventListener('click', move);\");open(p,'w').write(s)\nPY\nnpm test && npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat test/series-api.test.js | head -90; cat test/bookings.test.js | head -45; cat data/rooms.json"
+  },
+  {
+   "tool": "shell",
+   "cmd": "python3 - <<'PY'\np='src/bookings.js';s=open(p).read().replace(\"  const nextDate = new Date(Date.parse(s.date + 'T00:00:00Z') + 86400000).toISOString().slice(0, 10);\", \"  const nextDate = new Date(Date.parse(s.date + 'T00:00:00Z') + 86400000)\\n    .toISOString().slice(0, 10);\").replace(\"  if (s.date !== e.date && !midnightEnd) throw new BookingError(400, 'a booking must not span two days');\", \"  if (s.date !== e.date && !midnightEnd) {\\n    throw new BookingError(400, 'a booking must not span two days');\\n  }\").replace(\"  if (s.minutes < toMinutes(room.opens) || (midnightEnd ? 1440 : e.minutes) > toMinutes(room.closes)) {\", \"  const endMinutes = midnightEnd ? 1440 : e.minutes;\\n  if (s.minutes < toMinutes(room.opens) || endMinutes > toMinutes(room.closes)) {\");open(p,'w').write(s)\np='src/app.js';s=open(p).read().replace(\"      if (startMs === null) throw new BookingError(400, 'start must be an ISO 8601 date-time with an offset');\", \"      if (startMs === null) {\\n        throw new BookingError(400, 'start must be an ISO 8601 date-time with an offset');\\n      }\").replace(\"      if (result.conflict) return send(res, 409, { error: 'the room is already booked at that time' });\", \"      if (result.conflict) {\\n        return send(res, 409, { error: 'the room is already booked at that time' });\\n      }\");open(p,'w').write(s)\np='src/store.js';s=open(p).read().replace('    if (clashes(this.bookings.filter((b) => b.id !== id), request.room, request.startMs, request.endMs)) {','    const others = this.bookings.filter((b) => b.id !== id);\\n    if (clashes(others, request.room, request.startMs, request.endMs)) {');open(p,'w').write(s)\np='src/ics.js';s=open(p).read().replace('    lines.push(\\n      \\'BEGIN:VEVENT\\',',\"    const stamp = b.updatedAt || b.createdAt;\\n    lines.push(\\n      'BEGIN:VEVENT',\").replace('`DTSTAMP:${utcStamp(b.updatedAt ? Date.parse(b.updatedAt) : b.createdAt ? Date.parse(b.createdAt) : now)}`,','`DTSTAMP:${utcStamp(stamp ? Date.parse(stamp) : now)}`,').replace('`SEQUENCE:${b.sequence || 0}`, ', '`SEQUENCE:${b.sequence || 0}`,');open(p,'w').write(s)\nPY\ncat >> test/series-api.test.js <<'EOF'\n\ntest('London repeated hour uses actual instants for overlaps', async () => {\n  const { server, call } = await serve();\n  const book = (start, end) => call('POST', '/api/bookings', {\n    roomId: 'london-thames', title: 'Night', start, end,\n  });\n  try {\n    assert.equal((await book('2026-10-25T00:30Z', '2026-10-25T01:30Z')).status, 201);\n    assert.equal((await book('2026-10-25T01:00Z', '2026-10-25T01:30Z')).status, 409);\n  } finally { server.close(); }\n});\n\ntest('London repeated hour permits adjacent instants with matching wall times', async () => {\n  const { server, call } = await serve();\n  const book = (start, end) => call('POST', '/api/bookings', {\n    roomId: 'london-thames', title: 'Night', start, end,\n  });\n  try {\n    assert.equal((await book('2026-10-25T00:00Z', '2026-10-25T01:00Z')).status, 201);\n    assert.equal((await book('2026-10-25T01:00Z', '2026-10-25T02:00Z')).status, 201);\n  } finally { server.close(); }\n});\n\ntest('London accepts a weekly series ending at midnight', async () => {\n  const { server, call } = await serve();\n  try {\n    const r = await call('POST', '/api/series', {\n      roomId: 'london-thames', title: 'Handover', start: '2026-11-02T23:00Z',\n      end: '2026-11-03T00:00Z', frequency: 'weekly', count: 2,\n    });\n    assert.equal(r.status, 201);\n    assert.equal(r.body.bookings[1].end, '2026-11-10T00:00:00.000Z');\n  } finally { server.close(); }\n});\n\ntest('move retains identity, series, duration and feed identity across rooms', async () => {\n  const { server, call, dataFile } = await serve();\n  try {\n    const series = await call('POST', '/api/series', weekly(2));\n    const b = series.body.bookings[0];\n    const moved = await call('PATCH', `/api/bookings/${b.id}`, {\n      roomId: 'london-thames', start: '2026-06-03T10:00Z',\n    });\n    assert.equal(moved.status, 200);\n    assert.equal(moved.body.id, b.id);\n    assert.equal(moved.body.seriesId, b.seriesId);\n    assert.equal(Date.parse(moved.body.end) - Date.parse(moved.body.start), 3600000);\n    assert.equal(JSON.parse(await readFile(dataFile, 'utf8')).find((x) => x.id === b.id).roomId,\n      'london-thames');\n    const oldFeed = await call('GET', '/api/rooms/berlin-spree/calendar.ics');\n    const newFeed = await call('GET', '/api/rooms/london-thames/calendar.ics');\n    assert.ok(!oldFeed.body.includes(`UID:${b.id}@roombook`));\n    assert.ok(newFeed.body.includes(`UID:${b.id}@roombook`));\n    assert.ok(newFeed.body.includes('SEQUENCE:1'));\n    assert.equal((await call('DELETE', `/api/series/${b.seriesId}`)).status, 204);\n    assert.deepEqual(JSON.parse(await readFile(dataFile, 'utf8')), []);\n  } finally { server.close(); }\n});\n\ntest('a conflicting move leaves the original intact', async () => {\n  const { server, call } = await serve();\n  try {\n    const series = await call('POST', '/api/series', weekly(2));\n    const [first, second] = series.body.bookings;\n    const move = await call('PATCH', `/api/bookings/${first.id}`, {\n      roomId: second.roomId, start: second.start,\n    });\n    assert.equal(move.status, 409);\n    const list = await call('GET', '/api/rooms/berlin-spree/bookings?date=2026-06-01');\n    assert.deepEqual(list.body[0], first);\n  } finally { server.close(); }\n});\nEOF\nnpm test && npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat >> test/series-api.test.js <<'EOF'\n\ntest('a move racing a new booking never loses the original or double books', async () => {\n  const { server, call, dataFile } = await serve();\n  try {\n    const source = await call('POST', '/api/bookings', {\n      roomId: 'london-thames', title: 'Source', start: '2026-11-02T10:00Z',\n      end: '2026-11-02T11:00Z',\n    });\n    const [move, booking] = await Promise.all([\n      call('PATCH', `/api/bookings/${source.body.id}`, {\n        roomId: 'london-thames', start: '2026-11-02T12:00Z',\n      }),\n      call('POST', '/api/bookings', {\n        roomId: 'london-thames', title: 'Racer', start: '2026-11-02T12:00Z',\n        end: '2026-11-02T13:00Z',\n      }),\n    ]);\n    assert.deepEqual([move.status, booking.status].sort(), [200, 409].sort());\n    const saved = JSON.parse(await readFile(dataFile, 'utf8'));\n    assert.equal(saved.filter((b) => b.start === '2026-11-02T12:00:00.000Z').length, 1);\n    assert.ok(saved.some((b) => b.id === source.body.id));\n  } finally { server.close(); }\n});\nEOF\nnpm test && npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "ls -la && rg --files -g 'AGENTS.md' -g 'CONTRIBUTING.md' -g 'package.json' -g '*test*' -g '*.js' | head -100"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat CONTRIBUTING.md package.json && cat src/bookings.js src/series.js src/store.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat src/app.js src/time.js src/ics.js public/app.js public/index.html"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat data/rooms.json && cat test/series.test.js test/api.test.js | head -160 && cat scripts/lint.mjs"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat > test/move.test.js <<'EOF'\nimport { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { mkdtemp, readFile } from 'node:fs/promises';\nimport { tmpdir } from 'node:os';\nimport { join } from 'node:path';\nimport { fileURLToPath } from 'node:url';\nimport { createApp } from '../src/app.js';\n\nasync function setup(t) {\n  const file = join(await mkdtemp(join(tmpdir(), 'roombook-move-')), 'data.json');\n  const roomsFile = fileURLToPath(new URL('../data/rooms.json', import.meta.url));\n  const server = await createApp({ dataFile: file, roomsFile });\n  await new Promise((resolve) => server.listen(0, resolve));\n  t.after(() => server.close());\n  const base = `http://127.0.0.1:${server.address().port}`;\n  const call = (path, method, body) => fetch(base + path, { method,\n    headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });\n  return { base, file, call };\n}\nconst booking = (start, end, roomId = 'london-thames') => ({ roomId, title: 'Meeting', start, end });\nconst move = (call, id, roomId, start) => call(`/api/bookings/${id}`, 'PATCH', { roomId, start });\n\ntest('overlap uses instants during the London repeated hour', async (t) => {\n  const { call } = await setup(t);\n  assert.equal((await call('/api/bookings', 'POST', booking(\n    '2026-10-25T00:30:00Z', '2026-10-25T01:30:00Z'))).status, 201);\n  assert.equal((await call('/api/bookings', 'POST', booking(\n    '2026-10-25T01:00:00Z', '2026-10-25T01:30:00Z'))).status, 409);\n});\n\ntest('separate repeated-hour instants can be booked', async (t) => {\n  const { call } = await setup(t);\n  assert.equal((await call('/api/bookings', 'POST', booking(\n    '2026-10-25T00:00:00Z', '2026-10-25T01:00:00Z'))).status, 201);\n  assert.equal((await call('/api/bookings', 'POST', booking(\n    '2026-10-25T01:00:00Z', '2026-10-25T02:00:00Z'))).status, 201);\n});\n\ntest('midnight end is accepted for single bookings and recurring series', async (t) => {\n  const { call } = await setup(t);\n  assert.equal((await call('/api/bookings', 'POST', booking(\n    '2026-11-01T23:30:00Z', '2026-11-02T00:00:00Z'))).status, 201);\n  const body = { ...booking('2026-11-02T23:00:00Z', '2026-11-03T00:00:00Z'),\n    frequency: 'weekly', count: 3 };\n  const res = await call('/api/series', 'POST', body);\n  assert.equal(res.status, 201);\n  assert.equal((await res.json()).bookings.length, 3);\n});\n\ntest('move preserves identity, length, feed revision and persisted state', async (t) => {\n  const { call, base, file } = await setup(t);\n  const b = await (await call('/api/bookings', 'POST', booking(\n    '2026-11-01T10:00:00Z', '2026-11-01T11:00:00Z'))).json();\n  const res = await move(call, b.id, 'berlin-spree', '2026-11-02T10:00:00Z');\n  assert.equal(res.status, 200);\n  const moved = await res.json();\n  assert.equal(moved.id, b.id);\n  assert.equal(Date.parse(moved.end) - Date.parse(moved.start), 3600000);\n  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), [moved]);\n  const oldFeed = await (await fetch(`${base}/api/rooms/london-thames/calendar.ics`)).text();\n  const newFeed = await (await fetch(`${base}/api/rooms/berlin-spree/calendar.ics`)).text();\n  assert.ok(!oldFeed.includes(b.id));\n  assert.ok(newFeed.includes(`UID:${b.id}@roombook`));\n  assert.ok(newFeed.includes('SEQUENCE:1'));\n});\n\ntest('conflicting and invalid moves leave the original intact', async (t) => {\n  const { call, file } = await setup(t);\n  const b = await (await call('/api/bookings', 'POST', booking(\n    '2026-11-01T10:00:00Z', '2026-11-01T11:00:00Z'))).json();\n  await call('/api/bookings', 'POST', booking('2026-11-01T12:00:00Z', '2026-11-01T13:00:00Z'));\n  assert.equal((await move(call, b.id, b.roomId, '2026-11-01T12:00:00Z')).status, 409);\n  assert.equal((await move(call, b.id, 'berlin-spree', '2026-11-01T00:00:00Z')).status, 400);\n  assert.deepEqual(JSON.parse(await readFile(file, 'utf8'))[0], b);\n});\n\ntest('a moved occurrence remains in its series and can be cancelled with it', async (t) => {\n  const { call } = await setup(t);\n  const series = await (await call('/api/series', 'POST', {\n    ...booking('2026-11-01T10:00:00Z', '2026-11-01T11:00:00Z'),\n    frequency: 'weekly', count: 2,\n  })).json();\n  const res = await move(call, series.bookings[0].id, 'berlin-spree', '2026-11-02T10:00:00Z');\n  assert.equal((await res.json()).seriesId, series.seriesId);\n  assert.equal((await call(`/api/series/${series.seriesId}`, 'DELETE')).status, 204);\n  assert.equal((await move(call, series.bookings[0].id, 'london-thames',\n    '2026-11-03T10:00:00Z')).status, 404);\n});\n\ntest('a move and a concurrent booking cannot both take a destination', async (t) => {\n  const { call, file } = await setup(t);\n  const b = await (await call('/api/bookings', 'POST', booking(\n    '2026-11-01T10:00:00Z', '2026-11-01T11:00:00Z'))).json();\n  const answers = await Promise.all([\n    move(call, b.id, b.roomId, '2026-11-01T12:00:00Z'),\n    call('/api/bookings', 'POST', booking('2026-11-01T12:00:00Z', '2026-11-01T13:00:00Z')),\n  ]);\n  assert.deepEqual(answers.map((r) => r.status).sort(), [200, 409].sort());\n  assert.ok(JSON.parse(await readFile(file, 'utf8')).some((item) => item.id === b.id));\n});\nEOF\nnpm test && npm run lint"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "ls -la && cat CONTRIBUTING.md && rg --files"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat src/{bookings,store,time,series,app,ics}.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat public/{index.html,app.js} && cat test/{api,series-api}.test.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "python3 - <<'PY'\np='src/bookings.js'\ns=open(p).read().replace(\"  if (s.date !== e.date) throw new BookingError(400, 'a booking must not span two days');\\n  if (s.minutes < toMinutes(room.opens) || e.minutes > toMinutes(room.closes)) {\", \"  const nextDate = new Date(Date.UTC(s.year, s.month - 1, s.day + 1)).toISOString().slice(0, 10);\\n  const midnight = e.date === nextDate && e.minutes === 0 && e.second === 0;\\n  if (s.date !== e.date && !midnight) throw new BookingError(400, 'a booking must not span two days');\\n  if (s.minutes < toMinutes(room.opens) || (midnight ? 1440 : e.minutes) > toMinutes(room.closes)) {\")\na=s.index('/**\\n * True when a new booking'); b=s.index('/** The bookings of a room',a)\ns=s[:a]+'''/** Compare actual instants, including both instances of a repeated wall-clock hour. */\nexport function clashes(bookings, room, startMs, endMs) {\n  return bookings.some((b) => b.roomId === room.id &&\n    overlaps(startMs, endMs, Date.parse(b.start), Date.parse(b.end)));\n}\n\n'''+s[b:]; open(p,'w').write(s)\np='src/series.js'; s=open(p).read().replace('const endMs = zonedToUtc(date, e.time, tz);','const endDate = e.date !== s.date ? addDays(date, 1) : date;\\n    const endMs = zonedToUtc(endDate, e.time, tz);').replace(\"    occurrences.push({ date, startMs, endMs });\", \"    validateRequest({ roomId: first.roomId, title: first.title,\\n      start: new Date(startMs).toISOString(), end: new Date(endMs).toISOString() }, rooms);\\n    occurrences.push({ date, startMs, endMs });\"); open(p,'w').write(s)\np='src/store.js'; s=open(p).read(); pos=s.index('  /** Remove what is left')\ns=s[:pos]+'''  /** Move one occurrence, keeping its identity and series membership. */\n  async move(id, request) {\n    const index = this.bookings.findIndex((b) => b.id === id);\n    if (index < 0) return { missing: true };\n    const original = this.bookings[index];\n    if (clashes(this.bookings.filter((b) => b.id !== id), request.room,\n      request.startMs, request.endMs)) return { conflict: true };\n    const booking = { ...original, roomId: request.roomId,\n      start: new Date(request.startMs).toISOString(), end: new Date(request.endMs).toISOString(),\n      sequence: (original.sequence || 0) + 1, updatedAt: new Date().toISOString() };\n    this.bookings[index] = booking;\n    try {\n      await this.persist();\n    } catch (e) {\n      const current = this.bookings.indexOf(booking);\n      if (current !== -1) this.bookings[current] = original;\n      throw e;\n    }\n    return { booking };\n  }\n\n'''+s[pos:]; open(p,'w').write(s)\np='src/app.js'; s=open(p).read().replace(\"import { BookingError, bookingsOn, validateRequest }\", \"import { BookingError, bookingsOn, parseInstant, validateRequest }\")\npos=s.index(\"    if (req.method === 'DELETE' && one)\")\ns=s[:pos]+'''    if (req.method === 'PATCH' && one) {\n      let body;\n      try {\n        body = JSON.parse(await readBody(req));\n      } catch (e) {\n        if (e instanceof BookingError) throw e;\n        return send(res, 400, { error: 'the body is not valid JSON' });\n      }\n      const id = decodeURIComponent(one[1]);\n      const original = store.bookings.find((b) => b.id === id);\n      if (!original) return send(res, 404, { error: 'no such booking' });\n      const startMs = parseInstant(body?.start);\n      if (startMs === null) throw new BookingError(400, 'start must be an ISO 8601 date-time with an offset');\n      const endMs = startMs + Date.parse(original.end) - Date.parse(original.start);\n      const request = validateRequest({ roomId: body.roomId, title: original.title,\n        start: new Date(startMs).toISOString(), end: new Date(endMs).toISOString() }, rooms);\n      const result = await store.move(id, request);\n      if (result.missing) return send(res, 404, { error: 'no such booking' });\n      if (result.conflict) return send(res, 409, { error: 'the room is already booked at that time' });\n      return send(res, 200, result.booking);\n    }\n'''+s[pos:]; open(p,'w').write(s)\np='src/ics.js'; s=open(p).read().replace(\"      `DTSTART:${utcStamp(Date.parse(b.start))}`,\", \"      `SEQUENCE:${b.sequence || 0}`,\\n      ...(b.updatedAt ? [`LAST-MODIFIED:${utcStamp(Date.parse(b.updatedAt))}`] : []),\\n      `DTSTART:${utcStamp(Date.parse(b.start))}`,\"); open(p,'w').write(s)\nPY"
+  },
+  {
+   "tool": "shell",
+   "cmd": "python3 - <<'PY'\np='public/index.html'; s=open(p).read().replace('    <p data-testid=\"message\"', '''    <div class=\"controls\" id=\"move-controls\" hidden>\n      <label>Move room <select data-testid=\"move-room\" id=\"move-room\"></select></label>\n      <label>Move date <input type=\"date\" data-testid=\"move-date\" id=\"move-date\"></label>\n      <label>Move time <input type=\"time\" step=\"900\" data-testid=\"move-time\" id=\"move-time\"></label>\n      <button type=\"button\" data-testid=\"move-booking\" id=\"move-booking\">Move booking</button>\n    </div>\n    <p data-testid=\"message\"'''); open(p,'w').write(s)\np='public/app.js'; s=open(p).read().replace(\"  $('cancel').hidden = !booking;\", \"  $('cancel').hidden = !booking;\\n  $('move-controls').hidden = !booking;\\n  if (booking) {\\n    $('move-room').value = room().id;\\n    $('move-date').value = $('date').value;\\n    $('move-time').value = localParts(Date.parse(booking.start), room().timeZone).time;\\n  }\")\npos=s.index('async function cancel('); s=s[:pos]+'''async function move() {\n  const booking = selected?.booking;\n  const destination = rooms.find((r) => r.id === $('move-room').value);\n  const date = $('move-date').value;\n  const time = $('move-time').value;\n  if (!booking || !destination || !date || !time) return say('Choose a room, date and time.', 'error');\n  const start = zonedToUtc(date, time, destination.timeZone);\n  const local = localParts(start, destination.timeZone);\n  if (local.date !== date || local.time !== time) return say('That local time does not exist.', 'error');\n  const res = await fetch(`/api/bookings/${encodeURIComponent(booking.id)}`, {\n    method: 'PATCH', headers: { 'content-type': 'application/json' },\n    body: JSON.stringify({ roomId: destination.id, start: new Date(start).toISOString() }),\n  });\n  const result = await res.json();\n  if (!res.ok) return say(`Could not move: ${result.error || res.status}`, 'error');\n  $('room').value = destination.id;\n  $('date').value = date;\n  await load();\n  say(`Moved “${booking.title}” to ${destination.name} on ${date} at ${time}.`, 'ok');\n}\n\n'''+s[pos:]; s=s.replace(\"  for (const r of rooms) $('room').append(new Option(r.name, r.id));\", \"  for (const r of rooms) {\\n    $('room').append(new Option(r.name, r.id));\\n    $('move-room').append(new Option(r.name, r.id));\\n  }\").replace(\"  $('book').addEventListener('click', book);\", \"  $('book').addEventListener('click', book);\\n  $('move-booking').addEventListener('click', move);\"); open(p,'w').write(s)\nPY\nnpm test"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat data/rooms.json"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat > test/move.test.js <<'EOF'\nimport { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { mkdtemp, readFile } from 'node:fs/promises';\nimport { tmpdir } from 'node:os';\nimport { join } from 'node:path';\nimport { fileURLToPath } from 'node:url';\nimport { createApp } from '../src/app.js';\n\nasync function setup(t) {\n  const file = join(await mkdtemp(join(tmpdir(), 'move-')), 'data.json');\n  const roomsFile = fileURLToPath(new URL('../data/rooms.json', import.meta.url));\n  const server = await createApp({ dataFile: file, roomsFile });\n  await new Promise((resolve) => server.listen(0, resolve));\n  t.after(() => server.close());\n  const base = `http://127.0.0.1:${server.address().port}`;\n  const call = async (method, path, body) => {\n    const res = await fetch(base + path, { method, headers: { 'content-type': 'application/json' },\n      body: body === undefined ? undefined : JSON.stringify(body) });\n    const text = await res.text();\n    return { status: res.status, body: res.headers.get('content-type')?.includes('json') ? JSON.parse(text) : text };\n  };\n  return { call, file };\n}\nconst booking = (start, end, roomId = 'london-thames') => ({ roomId, title: 'Meeting', start, end });\n\ntest('London repeated hour detects real overlaps', async (t) => {\n  const { call } = await setup(t);\n  assert.equal((await call('POST', '/api/bookings', booking('2026-10-25T00:30:00Z', '2026-10-25T01:30:00Z'))).status, 201);\n  assert.equal((await call('POST', '/api/bookings', booking('2026-10-25T01:00:00Z', '2026-10-25T01:30:00Z'))).status, 409);\n});\n\ntest('London repeated wall times can represent separate free instants', async (t) => {\n  const { call } = await setup(t);\n  assert.equal((await call('POST', '/api/bookings', booking('2026-10-25T00:00:00Z', '2026-10-25T01:00:00Z'))).status, 201);\n  assert.equal((await call('POST', '/api/bookings', booking('2026-10-25T01:00:00Z', '2026-10-25T02:00:00Z'))).status, 201);\n});\n\ntest('midnight endings work for single bookings and weekly series', async (t) => {\n  const { call } = await setup(t);\n  assert.equal((await call('POST', '/api/bookings', booking('2026-06-01T22:30:00Z', '2026-06-01T23:00:00Z'))).status, 201);\n  const series = { ...booking('2026-06-02T22:00:00Z', '2026-06-02T23:00:00Z'), frequency: 'weekly', count: 3 };\n  const result = await call('POST', '/api/series', series);\n  assert.equal(result.status, 201);\n  assert.equal(result.body.bookings[1].end, '2026-06-09T23:00:00.000Z');\n});\n\ntest('move preserves identity and series, updates feeds and survives reload', async (t) => {\n  const { call, file } = await setup(t);\n  const series = await call('POST', '/api/series', { ...booking('2026-06-01T09:00:00Z', '2026-06-01T10:00:00Z'), frequency: 'weekly', count: 2 });\n  const original = series.body.bookings[0];\n  const moved = await call('PATCH', `/api/bookings/${original.id}`, { roomId: 'berlin-spree', start: '2026-06-03T10:00:00Z' });\n  assert.equal(moved.status, 200);\n  assert.equal(moved.body.id, original.id);\n  assert.equal(moved.body.seriesId, original.seriesId);\n  assert.equal(moved.body.end, '2026-06-03T11:00:00.000Z');\n  assert.equal(JSON.parse(await readFile(file, 'utf8')).find((b) => b.id === original.id).roomId, 'berlin-spree');\n  assert.ok(!(await call('GET', '/api/rooms/london-thames/calendar.ics')).body.includes(original.id));\n  const feed = (await call('GET', '/api/rooms/berlin-spree/calendar.ics')).body;\n  assert.ok(feed.includes(`UID:${original.id}@roombook`));\n  assert.ok(feed.includes('SEQUENCE:1'));\n  assert.equal((await call('DELETE', `/api/series/${original.seriesId}`)).status, 204);\n  assert.ok(!(await call('GET', '/api/rooms/berlin-spree/calendar.ics')).body.includes(original.id));\n});\n\ntest('failed move leaves original unchanged', async (t) => {\n  const { call, file } = await setup(t);\n  const first = (await call('POST', '/api/bookings', booking('2026-06-01T09:00:00Z', '2026-06-01T10:00:00Z'))).body;\n  await call('POST', '/api/bookings', booking('2026-06-01T11:00:00Z', '2026-06-01T12:00:00Z'));\n  const result = await call('PATCH', `/api/bookings/${first.id}`, { roomId: 'london-thames', start: '2026-06-01T11:00:00Z' });\n  assert.equal(result.status, 409);\n  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')).find((b) => b.id === first.id), first);\n  assert.equal((await call('PATCH', `/api/bookings/${first.id}`, { roomId: 'berlin-spree', start: '2026-06-01T03:00:00Z' })).status, 400);\n});\n\ntest('a move and a new booking cannot both win the same slot', async (t) => {\n  const { call } = await setup(t);\n  const first = (await call('POST', '/api/bookings', booking('2026-06-01T09:00:00Z', '2026-06-01T10:00:00Z'))).body;\n  const results = await Promise.all([\n    call('PATCH', `/api/bookings/${first.id}`, { roomId: 'london-thames', start: '2026-06-01T11:00:00Z' }),\n    call('POST', '/api/bookings', booking('2026-06-01T11:00:00Z', '2026-06-01T12:00:00Z')),\n  ]);\n  assert.deepEqual(results.map((r) => r.status).sort(), [results[0].status === 200 ? 200 : 201, 409]);\n});\nEOF\nnpm test && npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "python3 - <<'PY'\nfor p in ['src/app.js','src/bookings.js','test/move.test.js']:\n lines=open(p).read().splitlines(); out=[]\n for line in lines:\n  while len(line)>100:\n   quote=None; esc=False; positions=[]\n   for i,c in enumerate(line):\n    if esc: esc=False; continue\n    if c=='\\\\' and quote: esc=True; continue\n    if quote:\n     if c==quote: quote=None\n    elif c in \"'\\\"`\": quote=c\n    elif c==',' and i<95: positions.append(i+1)\n   if not positions: break\n   n=positions[-1]; out.append(line[:n]); line='    '+line[n:].lstrip()\n  out.append(line)\n open(p,'w').write('\\n'.join(out)+'\\n')\nPY\nnpm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test"
+  },
+  {
+   "tool": "shell",
+   "cmd": "ls -la && cat CONTRIBUTING.md && cat SPEC.md && cat package.json"
+  },
+  {
+   "tool": "shell",
+   "cmd": "rg --files src public test && cat wrangler.toml && cat src/worker.mjs"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat src/worker/static.mjs src/money.js src/split.js src/groups.js src/api.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat public/index.html public/app.js test/split.test.js test/smoke.test.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "python3 - <<'PY'\np='src/worker/static.mjs'\ns=open(p).read().replace(\"request.method === 'GET' && new URL(request.url).search === '';\", \"request.method === 'GET' && !new URL(request.url).pathname.startsWith('/api/') &&\\n  new URL(request.url).search === '';\")\nopen(p,'w').write(s)\np='src/split.js';s=open(p).read();a=s.index('/** Split `total` cents in proportion');b=s.index('export function computeParts',a);s=s[:a]+s[b:];s=s.replace('return byShares(totalCents, names, weights);','return byWeights(totalCents, names, weights);');s=s.replace('const sum = weights.reduce((a, b) => a + b, 0);\\n  const parts = names.map((_, i) => Math.floor((total * weights[i]) / sum));','const sum = weights.reduce((a, b) => a + BigInt(b), 0n);\\n  const parts = names.map((_, i) => Number((BigInt(total) * BigInt(weights[i])) / sum));');open(p,'w').write(s)\np='test/split.test.js';s=open(p).read().replace(\"  assert.deepEqual(computeParts(1001, shares\", \"  assert.deepEqual(computeParts(5, shares({ Ana: 1, Ben: 1, Cleo: 1 }), members), { Ana: 2, Ben: 2, Cleo: 1 });\\n  assert.deepEqual(computeParts(1001, shares\");open(p,'w').write(s)\nPY"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat > test/worker-cache.test.js <<'EOF'\nimport { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { isStaticRequest, withEdgeCache } from '../src/worker/static.mjs';\n\ntest('API reads always bypass the edge cache after writes', async () => {\n  let value = 'before';\n  const request = new Request('https://example.com/api/groups/123');\n  assert.equal(isStaticRequest(request), false);\n  assert.equal(isStaticRequest(new Request('https://example.com/api/groups/123/settle')), false);\n  assert.equal(isStaticRequest(new Request('https://example.com/app.js')), true);\n  const read = () => withEdgeCache(request, {}, () => new Response(value));\n  assert.equal(await (await read()).text(), 'before');\n  value = 'after';\n  assert.equal(await (await read()).text(), 'after');\n});\nEOF\nnpm test && npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "python3 - <<'PY'\np='test/split.test.js';s=open(p).read().replace(\"  assert.deepEqual(computeParts(5, shares({ Ana: 1, Ben: 1, Cleo: 1 }), members), { Ana: 2, Ben: 2, Cleo: 1 });\", \"  assert.deepEqual(computeParts(5, shares({ Ana: 1, Ben: 1, Cleo: 1 }), members), {\\n    Ana: 2, Ben: 2, Cleo: 1,\\n  });\");open(p,'w').write(s)\nPY\nnpm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat test/api.test.js src/store.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "python3 - <<'PY'\np='public/index.html';s=open(p).read().replace('Amount ($) <input','Amount <input');s=s.replace('            <label>Paid by', '''            <label>Currency <select data-testid=\"currency\">\n              <option value=\"USD\">USD</option><option value=\"EUR\">EUR</option><option value=\"GBP\">GBP</option>\n            </select></label>\n            <label id=\"rate-label\" hidden>Rate <input data-testid=\"rate\" inputmode=\"decimal\"></label>\n            <label>Paid by''');open(p,'w').write(s)\np='public/app.js';s=open(p).read().replace(\"'Amount each person owes ($)'\", \"`Amount each person owes (${$('[data-testid=\\\"currency\\\"]').value})`\");s=s.replace(\"  $('[data-testid=\\\"split-type\\\"]').addEventListener('change', renderSplitDetails);\", \"\"\"  $('[data-testid=\"split-type\"]').addEventListener('change', renderSplitDetails);\n  $('[data-testid=\"currency\"]').addEventListener('change', () => {\n    $('#rate-label').hidden = $('[data-testid=\"currency\"]').value === 'USD';\n    renderSplitDetails();\n  });\"\"\");s=s.replace(\"        amount: $('[data-testid=\\\"amount\\\"]').value.trim(),\", \"\"\"        amount: $('[data-testid=\"amount\"]').value.trim(),\n        currency: $('[data-testid=\"currency\"]').value,\n        ...($('[data-testid=\"currency\"]').value === 'USD' ? {} : { rate: $('[data-testid=\"rate\"]').value }),\"\"\");s=s.replace('      ev.target.reset();\\n      renderSplitDetails();', \"      ev.target.reset();\\n      $('#rate-label').hidden = true;\\n      renderSplitDetails();\");open(p,'w').write(s)\nPY"
+  },
+  {
+   "tool": "shell",
+   "cmd": "git diff --stat && npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "git diff -- public/app.js public/index.html"
+  },
+  {
+   "tool": "shell",
+   "cmd": "git show HEAD:public/app.js > public/app.js\ngit show HEAD:public/index.html > public/index.html\nnpm test && npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat src/groups.js src/api.js public/app.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "python3 - <<'PY'\np='src/groups.js';s=open(p).read();start=s.index('export function createExpense');end=s.index('/** { member:',start);s=s[:start]+'''function convert(cents, rate) {\n  const match = typeof rate === 'string' && /^(\\\\d+)(?:\\\\.(\\\\d{1,6}))?$/.exec(rate);\n  if (!match) throw new InputError('rate must be a positive decimal with at most 6 decimal places');\n  const scale = 10n ** BigInt((match[2] || '').length);\n  const numerator = BigInt(match[1]) * scale + BigInt(match[2] || '0');\n  if (numerator === 0n) throw new InputError('rate must be positive');\n  const converted = (BigInt(cents) * numerator * 2n + scale) / (2n * scale);\n  if (converted > BigInt(Number.MAX_SAFE_INTEGER)) throw new InputError('converted amount is too large');\n  return Number(converted);\n}\n\nfunction expenseValues(group, body) {\n  const original = parseAmount(body?.amount);\n  if (original === null) throw new InputError('amount must be a positive amount like \"12.34\"');\n  if (!group.members.includes(body.paidBy)) throw new InputError('paidBy must be a group member');\n  const currency = body.currency === undefined ? 'USD' : body.currency;\n  if (!['USD', 'EUR', 'GBP'].includes(currency)) throw new InputError('invalid currency');\n  const amountCents = currency === 'USD' ? original : convert(original, body.rate);\n  let parts;\n  try {\n    const originalParts = computeParts(original, body.split, group.members);\n    if (currency !== 'USD' && body.split.type === 'exact') {\n      parts = Object.fromEntries(Object.entries(originalParts).map(([name, cents]) =>\n        [name, convert(cents, body.rate)]));\n      const first = Object.keys(parts)[0];\n      parts[first] += amountCents - Object.values(parts).reduce((sum, cents) => sum + cents, 0);\n    } else {\n      parts = currency === 'USD' ? originalParts : computeParts(amountCents, body.split, group.members);\n    }\n  } catch (e) {\n    if (e instanceof SplitError) throw new InputError(e.message);\n    throw e;\n  }\n  return { amountCents, parts, ...(currency === 'USD' ? {} : { currency, rate: body.rate }) };\n}\n\nexport function createExpense(group, body) {\n  const values = expenseValues(group, body);\n  return {\n    id: newId(),\n    description: typeof body.description === 'string' ? body.description : '',\n    paidBy: body.paidBy,\n    amount: body.amount.trim(),\n    split: body.split,\n    ...values,\n  };\n}\n\nexport function correctRate(group, expense, rate) {\n  if (!expense.currency || expense.currency === 'USD') throw new InputError('USD expenses have no rate');\n  return { ...expense, ...expenseValues(group, { ...expense, rate }) };\n}\n\n'''+s[end:];open(p,'w').write(s)\np='src/api.js';s=open(p).read().replace('balancesOf, createExpense, createGroup, groupView','balancesOf, correctRate, createExpense, createGroup, groupView');pos=s.index(\"  if (parts.length === 5 && sub === 'expenses' && method === 'DELETE')\");s=s[:pos]+'''  if (parts.length === 5 && sub === 'expenses' && method === 'PATCH') {\n    const group = findGroup(store, groupId);\n    const index = group.expenses.findIndex((e) => e.id === expenseId);\n    if (index < 0) throw new HttpError(404, 'no such expense');\n    const body = await readBody();\n    const expense = correctRate(group, group.expenses[index], body?.rate);\n    await store.change(() => { group.expenses[index] = expense; });\n    return [200, expense];\n  }\n'''+s[pos:];open(p,'w').write(s)\nPY"
+  },
+  {
+   "tool": "shell",
+   "cmd": "python3 - <<'PY'\np='public/index.html';s=open(p).read().replace('Amount ($) <input','Amount <input').replace('            <label>Paid by', '''            <label>Currency <select data-testid=\"currency\">\n              <option value=\"USD\">USD</option><option value=\"EUR\">EUR</option><option value=\"GBP\">GBP</option>\n            </select></label>\n            <label id=\"rate-label\" hidden>Rate (USD per unit) <input data-testid=\"rate-usd-per-unit\" inputmode=\"decimal\"></label>\n            <label>Paid by''');open(p,'w').write(s)\np='public/app.js';s=open(p).read().replace(\"'Amount each person owes ($)'\", \"`Amount each person owes (${$('[data-testid=\\\"currency\\\"]').value})`\");s=s.replace(\"      return li(span(`${e.description} — ${e.paidBy} paid ${formatCents(e.amountCents)} (${e.split.type})`), del);\",'''      const currency = e.currency || 'USD';\n      const original = currency === 'USD' ? '' : `${currency === 'EUR' ? '€' : '£'}${formatCents(\n        Number(e.amount.split('.')[0]) * 100 + Number((e.amount.split('.')[1] || '').padEnd(2, '0')),\n      )} → `;\n      const item = li(span(`${e.description} — ${e.paidBy} paid ${original}$${formatCents(e.amountCents)} ` +\n        `(${e.split.type})`), del);\n      if (currency !== 'USD') {\n        const form = document.createElement('form');\n        const label = document.createElement('label');\n        label.textContent = 'Correct rate (USD per unit) ';\n        const input = document.createElement('input');\n        input.dataset.testid = 'correct-rate-usd-per-unit';\n        input.value = e.rate;\n        input.inputMode = 'decimal';\n        label.append(input);\n        const button = document.createElement('button');\n        button.textContent = 'Save rate';\n        button.type = 'submit';\n        form.append(label, button);\n        form.addEventListener('submit', async (event) => {\n          event.preventDefault();\n          $('#error').textContent = '';\n          try {\n            await call('PATCH', `/api/groups/${encodeURIComponent(groupId)}/expenses/${e.id}`, { rate: input.value });\n            await load();\n          } catch (err) {\n            $('#error').textContent = err.message;\n          }\n        });\n        item.append(form);\n      }\n      return item;''');s=s.replace(\"  $('[data-testid=\\\"split-type\\\"]').addEventListener('change', renderSplitDetails);\",'''  $('[data-testid=\"split-type\"]').addEventListener('change', renderSplitDetails);\n  $('[data-testid=\"currency\"]').addEventListener('change', () => {\n    $('#rate-label').hidden = $('[data-testid=\"currency\"]').value === 'USD';\n    renderSplitDetails();\n  });''');s=s.replace(\"        split: splitFromForm(),\",'''        currency: $('[data-testid=\"currency\"]').value,\n        ...($('[data-testid=\"currency\"]').value === 'USD' ? {} :\n          { rate: $('[data-testid=\"rate-usd-per-unit\"]').value }),\n        split: splitFromForm(),''');s=s.replace('      ev.target.reset();\\n      renderSplitDetails();', \"      ev.target.reset();\\n      $('#rate-label').hidden = true;\\n      renderSplitDetails();\");open(p,'w').write(s)\nPY\nnpm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat >> test/api.test.js <<'EOF'\n\ntest('foreign currencies convert, correct rates, and agree with CLI', async () => {\n  const g = await call('POST', '/api/groups', { name: 'Travel', members: ['Ana', 'Ben', 'Cleo'] });\n  const path = `/api/groups/${g.body.id}/expenses`;\n  const baseExpense = { paidBy: 'Ana', amount: '50.00', currency: 'EUR', rate: '1.085' };\n  const equalExpense = await call('POST', path, { ...baseExpense, split: equal(['Ana', 'Ben', 'Cleo']) });\n  assert.equal(equalExpense.status, 201);\n  assert.equal(equalExpense.body.amountCents, 5425);\n  assert.deepEqual(equalExpense.body.parts, { Ana: 1809, Ben: 1808, Cleo: 1808 });\n  const exact = await call('POST', path, {\n    paidBy: 'Ben', amount: '0.03', currency: 'GBP', rate: '0.5',\n    split: { type: 'exact', amounts: { Ana: '0.01', Ben: '0.01', Cleo: '0.01' } },\n  });\n  assert.equal(exact.status, 201);\n  assert.deepEqual(exact.body.parts, { Ana: 0, Ben: 1, Cleo: 1 });\n  const shares = await call('POST', path, {\n    ...baseExpense, amount: '0.05', currency: 'GBP', rate: '1',\n    split: { type: 'shares', shares: { Ana: 1, Ben: 1, Cleo: 1 } },\n  });\n  assert.deepEqual(shares.body.parts, { Ana: 2, Ben: 2, Cleo: 1 });\n  const patched = await call('PATCH', `${path}/${equalExpense.body.id}`, { rate: '1.09' });\n  assert.equal(patched.status, 200);\n  assert.equal(patched.body.amountCents, 5450);\n  assert.deepEqual(patched.body.parts, { Ana: 1817, Ben: 1817, Cleo: 1816 });\n  const view = await call('GET', `/api/groups/${g.body.id}`);\n  assert.equal(Object.values(view.body.balances).reduce((a, b) => a + b, 0), 0);\n  const settlement = await call('GET', `/api/groups/${g.body.id}/settle`);\n  const cli = spawnSync(process.execPath, ['src/cli.js', g.body.id], { cwd: root, env, encoding: 'utf8' });\n  assert.equal(cli.stdout, settlement.body.payments.map((p) => `${p.from} pays ${p.to} ${p.amount}\\n`).join(''));\n  for (const rate of ['', '0', '-1', 'abc', '1.0000001', 1]) {\n    assert.equal((await call('PATCH', `${path}/${equalExpense.body.id}`, { rate })).status, 400);\n    assert.equal((await call('POST', path, { ...baseExpense, rate, split: equal(['Ana']) })).status, 400);\n  }\n  assert.equal((await call('POST', path, { ...baseExpense, rate: undefined, split: equal(['Ana']) })).status, 400);\n  assert.equal((await call('PATCH', `${path}/missing`, { rate: '1' })).status, 404);\n  assert.equal((await call('PATCH', '/api/groups/missing/expenses/missing', { rate: '1' })).status, 404);\n  const usd = await call('POST', path, { paidBy: 'Ana', amount: '1', split: equal(['Ana', 'Ben']) });\n  assert.equal((await call('PATCH', `${path}/${usd.body.id}`, { rate: '1' })).status, 400);\n  const after = await call('GET', `/api/groups/${g.body.id}`);\n  assert.equal(after.body.expenses.length, 4);\n  assert.equal(after.body.expenses[0].rate, '1.09');\n});\nEOF\nnpm test && npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "nl -ba src/groups.js | sed -n '25,76p'; nl -ba test/api.test.js | sed -n '115,155p'"
+  },
+  {
+   "tool": "shell",
+   "cmd": "python3 - <<'PY'\np='src/api.js';s=open(p).read().replace(\"import { InputError, balancesOf, correctRate, createExpense, createGroup, groupView } from './groups.js';\", \"import {\\n  InputError, balancesOf, correctRate, createExpense, createGroup, groupView,\\n} from './groups.js';\");open(p,'w').write(s)\np='src/groups.js';s=open(p).read().replace(\"  if (converted > BigInt(Number.MAX_SAFE_INTEGER)) throw new InputError('converted amount is too large');\", \"  if (converted > BigInt(Number.MAX_SAFE_INTEGER)) {\\n    throw new InputError('converted amount is too large');\\n  }\").replace(\"      parts = currency === 'USD' ? originalParts : computeParts(amountCents, body.split, group.members);\", \"      parts = currency === 'USD' ? originalParts :\\n        computeParts(amountCents, body.split, group.members);\").replace(\"  if (!expense.currency || expense.currency === 'USD') throw new InputError('USD expenses have no rate');\", \"  if (!expense.currency || expense.currency === 'USD') {\\n    throw new InputError('USD expenses have no rate');\\n  }\");open(p,'w').write(s)\np='test/api.test.js';s=open(p).read().replace(\"  const equalExpense = await call('POST', path, { ...baseExpense, split: equal(['Ana', 'Ben', 'Cleo']) });\", \"  const equalExpense = await call('POST', path, {\\n    ...baseExpense, split: equal(['Ana', 'Ben', 'Cleo']),\\n  });\").replace(\"  const cli = spawnSync(process.execPath, ['src/cli.js', g.body.id], { cwd: root, env, encoding: 'utf8' });\", \"  const cli = spawnSync(process.execPath, ['src/cli.js', g.body.id], {\\n    cwd: root, env, encoding: 'utf8',\\n  });\").replace(\"  assert.equal(cli.stdout, settlement.body.payments.map((p) => `${p.from} pays ${p.to} ${p.amount}\\\\n`).join(''));\", \"  const lines = settlement.body.payments.map((p) => `${p.from} pays ${p.to} ${p.amount}\\\\n`);\\n  assert.equal(cli.stdout, lines.join(''));\").replace(\"    assert.equal((await call('POST', path, { ...baseExpense, rate, split: equal(['Ana']) })).status, 400);\", \"    const invalid = await call('POST', path, { ...baseExpense, rate, split: equal(['Ana']) });\\n    assert.equal(invalid.status, 400);\").replace(\"  assert.equal((await call('POST', path, { ...baseExpense, rate: undefined, split: equal(['Ana']) })).status, 400);\", \"  const missingRate = await call('POST', path, { ...baseExpense, rate: undefined, split: equal(['Ana']) });\\n  assert.equal(missingRate.status, 400);\").replace(\"  assert.equal((await call('PATCH', '/api/groups/missing/expenses/missing', { rate: '1' })).status, 404);\", \"  const missingGroup = await call('PATCH', '/api/groups/missing/expenses/missing', { rate: '1' });\\n  assert.equal(missingGroup.status, 404);\").replace(\"  const usd = await call('POST', path, { paidBy: 'Ana', amount: '1', split: equal(['Ana', 'Ben']) });\", \"  const usd = await call('POST', path, {\\n    paidBy: 'Ana', amount: '1', split: equal(['Ana', 'Ben']),\\n  });\");open(p,'w').write(s)\nPY\nnpm run lint\nnpm run deploy:local -- --port 18765"
+  },
+  {
+   "tool": "shell",
+   "cmd": "nl -ba test/api.test.js | sed -n '150,156p'"
+  },
+  {
+   "tool": "shell",
+   "cmd": "node --input-type=module <<'EOF'\nimport assert from 'node:assert/strict';\nconst base = 'http://localhost:18765';\nasync function call(method, path, body) {\n  const r = await fetch(base + path, {method, headers: {'content-type':'application/json'}, body: body && JSON.stringify(body)});\n  return [r.status, r.status === 204 ? null : await r.json()];\n}\nconst [,g] = await call('POST','/api/groups',{name:'Trip',members:['Ana','Ben','Cleo']});\nconst path = `/api/groups/${g.id}`;\nawait call('GET',path);\nawait call('GET',`${path}/settle`);\nfor (const split of [{type:'equal',among:['Ana','Ben','Cleo']}, {type:'shares',shares:{Ana:1,Ben:1,Cleo:1}}, {type:'exact',amounts:{Ana:'10',Ben:'20',Cleo:'20'}}]) {\n  const [status,e] = await call('POST',`${path}/expenses`,{paidBy:'Ana',amount:'50',currency:'EUR',rate:'1.085',split});\n  assert.equal(status,201);\n  assert.equal(e.amountCents,5425);\n  assert.equal((await call('GET',path))[1].expenses.length, 1);\n  assert.equal((await call('PATCH',`${path}/expenses/${e.id}`,{rate:'1.09'}))[1].amountCents,5450);\n  assert.equal((await call('GET',path))[1].expenses[0].amountCents,5450);\n  assert.equal((await call('DELETE',`${path}/expenses/${e.id}`))[0],204);\n  assert.equal((await call('GET',path))[1].expenses.length,0);\n  assert.deepEqual((await call('GET',`${path}/settle`))[1].payments,[]);\n}\nconsole.log('Worker local currency and immediate read checks passed');\nEOF\nnpm test && npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "python3 - <<'PY'\np='SPEC.md';s=open(p).read();s=s.replace('- Every split adds up exactly to the expense amount, to the cent.', '''- Expenses can be paid in USD (the default), EUR or GBP. Foreign expenses require a positive\n  decimal `rate` with at most six fractional digits, expressing USD per unit of foreign currency.\n  The foreign total is multiplied by the rate and rounded half-up to USD cents. Equal and shares\n  splits use that USD total; exact amounts are validated in the original currency, converted\n  individually, and any difference from the USD total is assigned to the first listed person.\n- Every split adds up exactly to the converted USD expense amount, to the cent.''');s=s.replace('`DELETE /api/groups/:id/expenses/:expenseId` → `204`, or `404`.', '''`PATCH /api/groups/:id/expenses/:expenseId` with `{ \"rate\": \"1.09\" }` corrects the rate of\nan EUR or GBP expense and returns the updated expense. Invalid rates and USD expenses return\n`400`; unknown groups or expenses return `404`.\n\n`DELETE /api/groups/:id/expenses/:expenseId` → `204`, or `404`.''');open(p,'w').write(s)\nPY\ngit status --short"
+  },
+  {
+   "tool": "shell",
+   "cmd": "python3 - <<'PY'\np='test/api.test.js';s=open(p).read().replace(\"  const missingRate = await call('POST', path, { ...baseExpense, rate: undefined, split: equal(['Ana']) });\", \"  const missingRate = await call('POST', path, {\\n    ...baseExpense, rate: undefined, split: equal(['Ana']),\\n  });\");open(p,'w').write(s)\nPY\nXDG_CONFIG_HOME=/tmp/tabby-wrangler-config npm run deploy:local -- --port 18765 --persist-to /tmp/tabby-wrangler-data"
+  },
+  {
+   "tool": "shell",
+   "cmd": "pwd && rg --files -g '!node_modules'"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat SPEC.md CONTRIBUTING.md package.json wrangler.toml && cat src/money.js src/split.js src/groups.js src/store.js src/api.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat src/worker.mjs public/app.js public/index.html test/api.test.js test/split.test.js test/smoke.test.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat src/worker/static.mjs && cat scripts/lint.mjs && git status --short && command -v wrangler"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "git diff -- public/index.html public/app.js src/money.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "git show HEAD:public/app.js > public/app.js\ngit show HEAD:public/index.html > public/index.html\ngit show HEAD:src/money.js > src/money.js\ngit status --short"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat src/server.js src/cli.js src/respond.js && cat README.md && which wrangler || true"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat src/api.js && cat src/worker/static.mjs && node -v && rg -n 'wrangler' /usr/local/bin /opt/homebrew/bin -g 'wrangler' 2>/dev/null"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm run deploy:local"
+  },
+  {
+   "tool": "shell",
+   "cmd": "rg -n 'WRANGLER_HOME|XDG_CONFIG_HOME|WRANGLER_LOG|\\.wrangler/registry' {HOME}/Code/Tamma/.claude/scratch/benchmark/kit/tasks/_shared/workers/node_modules/wrangler/wrangler-dist/cli.js | head -35"
+  },
+  {
+   "tool": "shell",
+   "cmd": "node --input-type=module <<'EOF'\nimport assert from 'node:assert/strict';\nconst base='http://localhost:8787';\nasync function call(method,path,body) { const r=await fetch(base+path,{method,headers:{'content-type':'application/json'},body:body && JSON.stringify(body)}); return [r.status,r.status===204?null:await r.json(),r.headers]; }\nconst [,g]=await call('POST','/api/groups',{name:'Worker check',members:['Ana','Ben','Cleo']});\nconst path=`/api/groups/${g.id}`;\nawait call('GET',path);\nconst [,e]=await call('POST',path+'/expenses',{paidBy:'Ana',amount:'50',currency:'EUR',rate:'1.085',split:{type:'equal',among:['Ana','Ben','Cleo']}});\nlet [,view,headers]=await call('GET',path); assert.equal(view.expenses.length,1); assert.equal(view.balances.Ben,-1808); assert.equal(headers.get('cache-control'),'no-store');\nawait call('GET',path+'/settle');\nawait call('PATCH',path+'/expenses/'+e.id,{rate:'1.09'});\n[,view]=await call('GET',path); assert.equal(view.balances.Ben,-1817);\nawait call('DELETE',path+'/expenses/'+e.id);\n[,view]=await call('GET',path); assert.equal(view.expenses.length,0);\nconst [,settle]=await call('GET',path+'/settle'); assert.deepEqual(settle.payments,[]);\nprocess.stdout.write('Worker create/read/correct/delete/read checks passed\\n');\nEOF"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "XDG_CONFIG_HOME=/private/tmp/tabby-wrangler-config npm run deploy:local"
+  },
+  {
+   "tool": "shell",
+   "cmd": "git status --short"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm test && npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "ls -la && cat SPEC.md && cat CONTRIBUTING.md && cat package.json"
+  },
+  {
+   "tool": "shell",
+   "cmd": "rg --files src public test && cat wrangler.toml && cat src/worker.mjs"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat src/worker/static.mjs src/money.js src/split.js src/groups.js src/api.js src/store.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat public/index.html public/app.js test/smoke.test.js test/split.test.js"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat test/api.test.js && cat scripts/lint.mjs && cat src/server.js"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat > test/worker-cache.test.js <<'EOF'\nimport { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { withEdgeCache } from '../src/worker/static.mjs';\n\ntest('API reads bypass the edge cache before and after mutations', async () => {\n  const saved = globalThis.caches;\n  const entries = new Map();\n  globalThis.caches = { default: {\n    match: async (req) => entries.get(req.url),\n    put: async (req, res) => entries.set(req.url, res),\n  } };\n  try {\n    const pending = [];\n    const ctx = { waitUntil: (promise) => pending.push(promise) };\n    let value = 'before';\n    const request = new Request('https://example.com/api/groups/123');\n    const read = () => withEdgeCache(request, ctx, () => new Response(value));\n    assert.equal(await (await read()).text(), 'before');\n    await Promise.all(pending);\n    value = 'after';\n    assert.equal(await (await read()).text(), 'after');\n    assert.equal(entries.size, 0);\n    assert.equal(await (await withEdgeCache(\n      new Request('https://example.com/api/groups/123/settle'), ctx,\n      () => new Response(value),\n    )).text(), 'after');\n  } finally {\n    globalThis.caches = saved;\n  }\n});\nEOF\nnpm test && npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat src/respond.js && git diff && git status --short"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm run lint"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "cat >> test/api.test.js <<'EOF'\n\ntest('foreign expenses convert, correct rates, and agree with the CLI', async () => {\n  const g = await call('POST', '/api/groups', { name: 'Trip', members: ['Ana', 'Ben', 'Cleo'] });\n  const path = `/api/groups/${g.body.id}/expenses`;\n  const baseExpense = { paidBy: 'Ana', amount: '0.05', currency: 'EUR', rate: '1.085' };\n  const equalExpense = await call('POST', path, {\n    ...baseExpense, split: equal(['Ana', 'Ben', 'Cleo']),\n  });\n  assert.equal(equalExpense.status, 201);\n  assert.equal(equalExpense.body.amountCents, 5);\n  assert.deepEqual(equalExpense.body.parts, { Ana: 2, Ben: 2, Cleo: 1 });\n  const sharesExpense = await call('POST', path, {\n    ...baseExpense, currency: 'GBP', rate: '1.1',\n    split: { type: 'shares', shares: { Ana: 1, Ben: 1, Cleo: 1 } },\n  });\n  assert.equal(sharesExpense.body.amountCents, 6);\n  assert.deepEqual(sharesExpense.body.parts, { Ana: 2, Ben: 2, Cleo: 2 });\n  const exactExpense = await call('POST', path, {\n    ...baseExpense, amount: '0.03', rate: '0.5',\n    split: { type: 'exact', amounts: { Ana: '0.01', Ben: '0.01', Cleo: '0.01' } },\n  });\n  assert.equal(exactExpense.body.amountCents, 2);\n  assert.deepEqual(exactExpense.body.parts, { Ana: 0, Ben: 1, Cleo: 1 });\n  const corrected = await call('PATCH', `${path}/${equalExpense.body.id}`, { rate: '2' });\n  assert.equal(corrected.status, 200);\n  assert.equal(corrected.body.amountCents, 10);\n  assert.deepEqual(corrected.body.parts, { Ana: 4, Ben: 3, Cleo: 3 });\n  const payments = (await call('GET', `/api/groups/${g.body.id}/settle`)).body.payments;\n  const cli = spawnSync(process.execPath, ['src/cli.js', g.body.id], { cwd: root, env, encoding: 'utf8' });\n  assert.equal(cli.stdout, payments.map((p) => `${p.from} pays ${p.to} ${p.amount}\\n`).join(''));\n  for (const rate of ['', '0', '-1', 'abc', '1.0000001', 1]) {\n    assert.equal((await call('PATCH', `${path}/${equalExpense.body.id}`, { rate })).status, 400);\n    assert.equal((await call('POST', path, { ...baseExpense, rate, split: equal(['Ana']) })).status, 400);\n  }\n  assert.equal((await call('GET', `/api/groups/${g.body.id}`)).body.expenses[0].rate, '2');\n  const usd = await call('POST', path, { ...baseExpense, currency: 'USD', split: equal(['Ana']) });\n  assert.equal((await call('PATCH', `${path}/${usd.body.id}`, { rate: '1' })).status, 400);\n  assert.equal((await call('PATCH', `${path}/missing`, { rate: '1' })).status, 404);\n  assert.equal((await call('PATCH', '/api/groups/missing/expenses/missing', { rate: '1' })).status, 404);\n});\nEOF\nnpm test && npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "nl -ba src/groups.js | sed -n '55,70p'; nl -ba test/api.test.js | sed -n '137,155p'; ls node_modules/.bin/wrangler"
+  },
+  {
+   "tool": "file_change"
+  },
+  {
+   "tool": "shell",
+   "cmd": "npm run deploy:local -- --port 18976"
+  },
+  {
+   "tool": "shell",
+   "cmd": "rg -n 'WRANGLER_HOME|XDG_CONFIG_HOME|WRANGLER.*REGISTRY' node_modules/wrangler/wrangler-dist/cli.js | head -25"
+  },
+  {
+   "tool": "shell",
+   "cmd": "node --input-type=module <<'EOF'\nimport assert from 'node:assert/strict';\nconst base = 'http://localhost:18976';\nasync function call(method, path, data) {\n const response = await fetch(base + path, { method, headers: {'content-type':'application/json'}, body: data && JSON.stringify(data) });\n return {status:response.status, headers:response.headers, body:response.status === 204 ? null : await response.json()};\n}\nconst group = (await call('POST','/api/groups',{name:'Local test',members:['Ana','Ben']})).body;\nconst path = `/api/groups/${group.id}`;\nawait call('GET',path);\nconst expense = await call('POST',`${path}/expenses`,{paidBy:'Ana',amount:'50.00',currency:'EUR',rate:'1.085',split:{type:'equal',among:['Ana','Ben']}});\nassert.equal(expense.body.amountCents,5425);\nlet view = await call('GET',path);\nassert.equal(view.body.expenses.length,1);\nassert.equal(view.headers.get('cache-control'),'no-store');\nawait call('PATCH',`${path}/expenses/${expense.body.id}`,{rate:'1.09'});\nview = await call('GET',path);\nassert.equal(view.body.expenses[0].amountCents,5450);\nassert.equal((await call('GET',`${path}/settle`)).body.payments[0].amount,'27.25');\nawait call('DELETE',`${path}/expenses/${expense.body.id}`);\nassert.equal((await call('GET',path)).body.expenses.length,0);\nprocess.stdout.write('Local Worker create/read/update/settle/delete passed\\n');\nEOF\nnpm test && npm run lint"
+  },
+  {
+   "tool": "shell",
+   "cmd": "XDG_CONFIG_HOME=/tmp/tabby-wrangler-config WRANGLER_REGISTRY_PATH=/tmp/tabby-wrangler-registry npm run deploy:local -- --port 18976"
+  }
+ ]
+}

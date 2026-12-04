@@ -164,6 +164,7 @@ fn open_question_reply_is_written_by_the_project_chat_model_after_the_choice() {
     let run = start(&wf, "proj-a", "ISSUE-2");
     dial(&wf, 80);
     h.chat.push(ChatReply {
+        model: None,
         text: "Use three retries; that matches the existing client.".into(),
         tool_calls: Vec::new(),
         provider_instance_id: Some("scripted".into()),

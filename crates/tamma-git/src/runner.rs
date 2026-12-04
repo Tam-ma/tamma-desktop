@@ -106,10 +106,13 @@ impl Git {
 
     /// Uses an explicit binary (verified with `git --version`).
     pub fn with_binary(binary: PathBuf) -> Result<Git> {
-        let out = Command::new(&binary)
-            .arg("--version")
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
+        let mut cmd = Command::new(&binary);
+        cmd.arg("--version").env("LC_ALL", "C").stdin(Stdio::null());
+        // On Windows, programs git starts by name are never taken from the working folder.
+        if cfg!(windows) {
+            cmd.env(tamma_core::tool_path::NO_CWD_EXE_SEARCH, "1");
+        }
+        let out = cmd
             .output()
             .map_err(|e| GitError::GitUnavailable(e.to_string()))?;
         if !out.status.success() {
@@ -349,6 +352,11 @@ impl<'a> GitCmd<'a> {
         for key in SCRUBBED_ENV {
             cmd.env_remove(key);
         }
+        // On Windows, programs git starts by name (hooks' tools, ssh, credential helpers) are
+        // never taken from the working folder (a worktree).
+        if cfg!(windows) {
+            cmd.env(tamma_core::tool_path::NO_CWD_EXE_SEARCH, "1");
+        }
         cmd.env("LC_ALL", "C")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_OPTIONAL_LOCKS", "0")
@@ -410,6 +418,59 @@ impl<'a> GitCmd<'a> {
             stderr,
             code: out.status.code(),
         })
+    }
+
+    /// Runs regardless of exit status, reading at most `max_stdout` bytes of stdout. Once the
+    /// cap is exceeded, closes the pipe and terminates the child so arbitrarily large outputs
+    /// (such as huge generated diffs) are never buffered in memory. Returns `(output, truncated)`.
+    pub fn run_allow_fail_bounded(self, max_stdout: usize) -> Result<(GitOutput, bool)> {
+        use std::io::Read;
+
+        let mut cmd = self.build();
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| GitError::GitUnavailable(e.to_string()))?;
+        let writer = match (self.stdin, child.stdin.take()) {
+            (Some(bytes), Some(mut pipe)) => Some(std::thread::spawn(move || {
+                let _ = pipe.write_all(&bytes);
+            })),
+            _ => None,
+        };
+        let stderr_reader = child.stderr.take().map(|pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.take((MAX_STDERR + 1) as u64).read_to_end(&mut buf);
+                buf
+            })
+        });
+        let mut stdout_buf = Vec::new();
+        let mut truncated = false;
+        if let Some(pipe) = child.stdout.take() {
+            let limit = max_stdout.saturating_add(1) as u64;
+            let _ = pipe.take(limit).read_to_end(&mut stdout_buf);
+            if stdout_buf.len() > max_stdout {
+                stdout_buf.truncate(max_stdout);
+                truncated = true;
+                let _ = child.kill();
+            }
+        }
+        let status = child.wait()?;
+        if let Some(w) = writer {
+            let _ = w.join();
+        }
+        let stderr_bytes = stderr_reader
+            .and_then(|t| t.join().ok())
+            .unwrap_or_default();
+        let mut stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+        truncate_utf8(&mut stderr, MAX_STDERR);
+        Ok((
+            GitOutput {
+                stdout: stdout_buf,
+                stderr,
+                code: status.code(),
+            },
+            truncated,
+        ))
     }
 
     /// Runs and fails on a non-zero exit.
@@ -583,5 +644,77 @@ mod tests {
         assert!(is_full_oid(&"0".repeat(64)));
         assert!(!is_full_oid(&"A".repeat(40)));
         assert!(!is_full_oid("abc"));
+    }
+
+    #[test]
+    fn bounded_stdout_stops_reading_at_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::system().unwrap();
+        git.cmd(dir.path())
+            .args(["init", "-q", "-b", "main"])
+            .run()
+            .unwrap();
+        git.cmd(dir.path())
+            .args(["config", "user.name", "Test"])
+            .run()
+            .unwrap();
+        git.cmd(dir.path())
+            .args(["config", "user.email", "test@example.invalid"])
+            .run()
+            .unwrap();
+        git.cmd(dir.path())
+            .args(["config", "commit.gpgsign", "false"])
+            .run()
+            .unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        git.cmd(dir.path()).args(["add", "-A"]).run().unwrap();
+        git.cmd(dir.path())
+            .args(["commit", "-q", "--no-verify", "-m", "first"])
+            .run()
+            .unwrap();
+        let base = git
+            .cmd(dir.path())
+            .args(["rev-parse", "HEAD"])
+            .run()
+            .unwrap()
+            .text();
+        let big = "0123456789abcdef\n".repeat(4000);
+        std::fs::write(dir.path().join("a.txt"), &big).unwrap();
+        git.cmd(dir.path()).args(["add", "-A"]).run().unwrap();
+        git.cmd(dir.path())
+            .args(["commit", "-q", "--no-verify", "-m", "second"])
+            .run()
+            .unwrap();
+        let head = git
+            .cmd(dir.path())
+            .args(["rev-parse", "HEAD"])
+            .run()
+            .unwrap()
+            .text();
+        let (out, truncated) = git
+            .cmd(dir.path())
+            .args([
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--end-of-options",
+                &base,
+                &head,
+                "--",
+            ])
+            .run_allow_fail_bounded(1024)
+            .unwrap();
+        assert!(truncated, "diff over 1024 bytes must be truncated");
+        assert_eq!(out.stdout.len(), 1024);
+
+        let (small, truncated_small) = git
+            .cmd(dir.path())
+            .args(["rev-parse", "HEAD"])
+            .run_allow_fail_bounded(1024)
+            .unwrap();
+        assert!(!truncated_small);
+        assert!(small.success());
+        assert_eq!(small.text(), head);
     }
 }

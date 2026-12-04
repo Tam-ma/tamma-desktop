@@ -188,8 +188,9 @@ fn h17_simplified_s1_closes_write_only_symlink_relocation_and_git_mutators() {
             "git restore --source=evil l && echo pwn >> l/.zshrc",
             "git reset --hard evil && echo pwn >> l/.zshrc",
             "git worktree add wt evil && echo pwn >> wt/l/.zshrc",
-            "mkdir -p dir1 && touch dir1/file",
-            "rm -rf target && cargo test",
+            // dial-75: `mkdir -p dir1 && touch dir1/file` and `rm -rf target && cargo test`
+            // move nothing and make no link, so later paths resolve as written; they are
+            // checked part by part in `dial75_corpus` instead of floored here.
             // Trailing run broken by extra command or unverified push -> >= 85
             "git add -A && git commit -m x && git push origin tamma/x && echo done",
             "git add -A && git commit -m x && git push unconfigured tamma/x",

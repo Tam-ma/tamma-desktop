@@ -15,7 +15,7 @@ use crate::requirements::stages::sha256_hex;
 /// stay `None` when none matches. Node's summary is read last, so it never outranks another
 /// runner's.
 pub fn parse_counts(outcome: &CommandOutcome) -> RunCounts {
-    let text = &outcome.output_tail;
+    let text = outcome.full_text();
     let mut counts = RunCounts {
         passed: outcome.passed(),
         total: None,
@@ -56,98 +56,201 @@ fn summary_of(text: &str) -> Summary {
     {
         return Summary::None;
     }
-    if let Some((total, failed)) = other_runner(text) {
-        return Summary::Other { total, failed };
-    }
+    let other = other_runner(text);
     // node --test: the final summary block only, and only when its sums agree.
-    node_summary(text).map_or(Summary::None, Summary::Node)
+    let node = node_summary(text);
+    match (other, node) {
+        (Some((other_line, total, failed)), Some(n)) => {
+            // A genuine final Node summary (`ℹ ` spec block, or `# ` TAP block backed by TAP
+            // result lines) outranks earlier runner-like log chatter, while trailing `# ` comments
+            // without TAP results never outrank another runner's summary.
+            let genuine_node = n.spec || has_tap_results_above(text, n.start);
+            if genuine_node && n.end > other_line {
+                Summary::Node(n)
+            } else {
+                Summary::Other { total, failed }
+            }
+        }
+        (Some((_, total, failed)), None) => Summary::Other { total, failed },
+        (None, Some(n)) => Summary::Node(n),
+        (None, None) => Summary::None,
+    }
 }
 
-/// Every runner's summary but node's: `(total, failed)`.
-fn other_runner(text: &str) -> Option<(Option<u32>, Option<u32>)> {
+fn has_tap_results_above(text: &str, limit: usize) -> bool {
+    text.lines().take(limit).any(|l| {
+        let t = l.trim_start();
+        (t.starts_with("ok ") || t.starts_with("not ok ")) && t.contains(" - ")
+    })
+}
+
+fn has_pytest_duration(line: &str) -> bool {
+    let mut rest = line;
+    while let Some(at) = rest.find(" in ") {
+        let after = &rest[at + 4..];
+        if after.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+/// Every runner's summary but node's: `(last_line_idx, total, failed)`.
+/// Evaluates all runners and picks the candidate appearing latest in the output so earlier
+/// runner-like log lines (e.g. a Cargo-style snippet in a Jest/Vitest test) never override the
+/// actual trailing summary.
+fn other_runner(text: &str) -> Option<(usize, Option<u32>, Option<u32>)> {
     let wide = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    let lines: Vec<&str> = text.lines().collect();
+    let mut best: Option<(usize, Option<u32>, Option<u32>)> = None;
+    let mut consider = |idx: usize, total: Option<u32>, failed: Option<u32>| {
+        if best.is_none_or(|(best_idx, _, _)| idx > best_idx) {
+            best = Some((idx, total, failed));
+        }
+    };
+
     // cargo / libtest: "test result: FAILED. 3 passed; 2 failed; 1 ignored; ..."
-    let mut cargo: Option<(u32, u32)> = None;
-    for line in text.lines().filter(|l| l.contains("test result:")) {
+    let mut cargo: Option<(usize, u32, u32)> = None;
+    for (idx, line) in lines
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, l)| l.contains("test result:"))
+    {
         let p = number_before(line, " passed");
         let f = number_before(line, " failed");
         let i = number_before(line, " ignored");
         if p.is_some() || f.is_some() {
-            let (t0, f0) = cargo.unwrap_or((0, 0));
+            let (_, t0, f0) = cargo.unwrap_or((0, 0, 0));
             let (p, f, i) = (p.unwrap_or(0), f.unwrap_or(0), i.unwrap_or(0));
-            cargo = Some((t0 + p + f + i, f0 + f));
+            cargo = Some((idx, t0 + p + f + i, f0 + f));
         }
     }
-    if let Some((t, f)) = cargo {
-        return Some((Some(t), Some(f)));
+    if let Some((idx, t, f)) = cargo {
+        consider(idx, Some(t), Some(f));
     }
     // jest / vitest: "Tests:       2 failed, 5 passed, 7 total" / "Tests  2 failed | 5 passed (7)"
-    if let Some(line) = text
-        .lines()
-        .rev()
-        .find(|l| l.trim_start().starts_with("Tests:") || l.trim_start().starts_with("Tests "))
+    if let Some((idx, total, failed)) =
+        lines
+            .iter()
+            .copied()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, line)| {
+                let t = line.trim_start();
+                if !(t.starts_with("Tests:") || t.starts_with("Tests ")) {
+                    return None;
+                }
+                let f = number_before(line, " failed").unwrap_or(0);
+                let p = number_before(line, " passed").unwrap_or(0);
+                let s = number_before(line, " skipped").unwrap_or(0)
+                    + number_before(line, " todo").unwrap_or(0);
+                let total = number_before(line, " total").or_else(|| number_in_parens(line));
+                (f + p > 0 || total.is_some())
+                    .then(|| (idx, Some(total.unwrap_or(f + p + s)), Some(f)))
+            })
     {
-        let f = number_before(line, " failed").unwrap_or(0);
-        let p = number_before(line, " passed").unwrap_or(0);
-        let s = number_before(line, " skipped").unwrap_or(0)
-            + number_before(line, " todo").unwrap_or(0);
-        let total = number_before(line, " total").or_else(|| number_in_parens(line));
-        if f + p > 0 || total.is_some() {
-            return Some((Some(total.unwrap_or(f + p + s)), Some(f)));
-        }
+        consider(idx, total, failed);
     }
     // pytest: "==== 2 failed, 5 passed in 0.12s ====" ; "1 error"
-    if let Some(line) = text.lines().rev().find(|l| {
-        l.contains(" in ")
-            && (l.contains(" passed") || l.contains(" failed") || l.contains(" error"))
-    }) {
-        let f = number_before(line, " failed").unwrap_or(0)
-            + number_before(line, " error").unwrap_or(0);
-        let p = number_before(line, " passed").unwrap_or(0);
-        let s = number_before(line, " skipped").unwrap_or(0);
-        if f + p > 0 {
-            return Some((Some(p + f + s), Some(f)));
-        }
+    if let Some((idx, total, failed)) =
+        lines
+            .iter()
+            .copied()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, line)| {
+                if !(has_pytest_duration(line)
+                    && (line.contains(" passed")
+                        || line.contains(" failed")
+                        || line.contains(" error")))
+                {
+                    return None;
+                }
+                let f = number_before(line, " failed").unwrap_or(0)
+                    + number_before(line, " error").unwrap_or(0);
+                let p = number_before(line, " passed").unwrap_or(0);
+                let s = number_before(line, " skipped").unwrap_or(0);
+                (f + p > 0).then_some((idx, Some(p + f + s), Some(f)))
+            })
+    {
+        consider(idx, total, failed);
     }
     // mocha: a line of its own, "  5 passing (12ms)" / "  2 failing"
-    let mocha_p = text.lines().find_map(|l| leading_count(l, "passing"));
-    let mocha_f = text.lines().find_map(|l| leading_count(l, "failing"));
+    let mocha_p = lines
+        .iter()
+        .copied()
+        .enumerate()
+        .rev()
+        .find_map(|(i, l)| leading_count(l, "passing").map(|n| (i, n)));
+    let mocha_f = lines
+        .iter()
+        .copied()
+        .enumerate()
+        .rev()
+        .find_map(|(i, l)| leading_count(l, "failing").map(|n| (i, n)));
     if mocha_p.is_some() || mocha_f.is_some() {
-        let (p, f) = (mocha_p.unwrap_or(0), mocha_f.unwrap_or(0));
-        return Some((Some(p + f), Some(f)));
+        let idx = mocha_p
+            .map_or(0, |(i, _)| i)
+            .max(mocha_f.map_or(0, |(i, _)| i));
+        let (p, f) = (mocha_p.map_or(0, |(_, n)| n), mocha_f.map_or(0, |(_, n)| n));
+        consider(idx, Some(p + f), Some(f));
     }
     // dotnet: "Failed!  - Failed:     2, Passed:     5, Skipped:     0, Total:     7"
-    if let Some(line) = text
-        .lines()
-        .find(|l| l.contains("Total:") && l.contains("Failed:"))
+    if let Some((idx, total, failed)) =
+        lines
+            .iter()
+            .copied()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, line)| {
+                if !(line.contains("Total:") && line.contains("Failed:")) {
+                    return None;
+                }
+                let total = number_after(line, "Total:")?;
+                Some((idx, Some(total), number_after(line, "Failed:")))
+            })
     {
-        let total = number_after(line, "Total:");
-        if total.is_some() {
-            return Some((total, number_after(line, "Failed:")));
-        }
+        consider(idx, total, failed);
     }
     // JUnit / Maven / Gradle: "Tests run: 7, Failures: 1, Errors: 1, Skipped: 0"
-    if let Some(line) = text.lines().rev().find(|l| l.contains("Tests run:")) {
-        let total = number_after(line, "Tests run:");
-        let f = number_after(line, "Failures:").unwrap_or(0)
-            + number_after(line, "Errors:").unwrap_or(0);
-        if total.is_some() {
-            return Some((total, Some(f)));
-        }
+    if let Some((idx, total, failed)) =
+        lines
+            .iter()
+            .copied()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, line)| {
+                if !line.contains("Tests run:") {
+                    return None;
+                }
+                let total = number_after(line, "Tests run:")?;
+                let f = number_after(line, "Failures:").unwrap_or(0)
+                    + number_after(line, "Errors:").unwrap_or(0);
+                Some((idx, Some(total), Some(f)))
+            })
+    {
+        consider(idx, total, failed);
     }
     // go test -v: "--- PASS: TestX" / "--- FAIL: TestY"
-    let go_p = text
-        .lines()
-        .filter(|l| l.trim_start().starts_with("--- PASS:"))
-        .count();
-    let go_f = text
-        .lines()
-        .filter(|l| l.trim_start().starts_with("--- FAIL:"))
-        .count();
-    if go_p + go_f > 0 {
-        return Some((Some(wide(go_p + go_f)), Some(wide(go_f))));
+    let mut go_p = 0usize;
+    let mut go_f = 0usize;
+    let mut go_last = 0usize;
+    for (idx, l) in lines.iter().copied().enumerate() {
+        let t = l.trim_start();
+        if t.starts_with("--- PASS:") {
+            go_p += 1;
+            go_last = idx;
+        } else if t.starts_with("--- FAIL:") {
+            go_f += 1;
+            go_last = idx;
+        }
     }
-    None
+    if go_p + go_f > 0 {
+        consider(go_last, Some(wide(go_p + go_f)), Some(wide(go_f)));
+    }
+    best
 }
 
 /// The number a line of its own starts with, before `word` ("  5 passing (12ms)").
@@ -165,12 +268,16 @@ struct NodeSummary {
     tests: u32,
     fail: u32,
     cancelled: u32,
-    /// The line the block starts at: test lines after it are the failure recap.
+    /// The line the block starts at: test lines above it are the live run output.
     start: usize,
+    /// The last line of the summary block: lines after it may hold a failure recap.
+    end: usize,
+    /// True when the summary block uses Node spec reporter's `ℹ ` prefix (vs TAP `# `).
+    spec: bool,
 }
 
 /// The label and number of a node summary line: "ℹ tests 7" (spec) or "# tests 7" (TAP).
-fn node_summary_line(line: &str) -> Option<(&str, u64)> {
+fn node_summary_line(line: &str) -> Option<(bool, &str, u64)> {
     const LABELS: &[&str] = &[
         "tests",
         "suites",
@@ -182,7 +289,11 @@ fn node_summary_line(line: &str) -> Option<(&str, u64)> {
         "duration_ms",
     ];
     let t = line.trim();
-    let rest = t.strip_prefix("ℹ ").or_else(|| t.strip_prefix("# "))?;
+    let (spec, rest) = if let Some(r) = t.strip_prefix("ℹ ") {
+        (true, r)
+    } else {
+        (false, t.strip_prefix("# ")?)
+    };
     let (label, n) = rest.split_once(' ')?;
     if !LABELS.contains(&label) {
         return None;
@@ -190,7 +301,7 @@ fn node_summary_line(line: &str) -> Option<(&str, u64)> {
     // duration_ms is a decimal: only its presence matters.
     let n = n.trim();
     let whole = n.split('.').next().unwrap_or(n);
-    Some((label, whole.parse().ok()?))
+    Some((spec, label, whole.parse().ok()?))
 }
 
 /// The last contiguous node summary block, when its counts add up.
@@ -202,8 +313,10 @@ fn node_summary(text: &str) -> Option<NodeSummary> {
         start -= 1;
     }
     let mut got: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut all_spec = true;
     for l in &lines[start..=end] {
-        let (label, n) = node_summary_line(l)?;
+        let (spec, label, n) = node_summary_line(l)?;
+        all_spec &= spec;
         if got.insert(label, n).is_some() {
             return None;
         }
@@ -223,19 +336,32 @@ fn node_summary(text: &str) -> Option<NodeSummary> {
         fail: small(fail)?,
         cancelled: small(get("cancelled").unwrap_or(0))?,
         start,
+        end,
+        spec: all_spec,
     })
 }
 
-/// The leaf tests `node --test` reports as failing, read only above its summary block. A
-/// result line is a suite (not a leaf) when the result line before it is nested deeper:
-/// a suite's own line follows its children's.
+/// The leaf tests `node --test` reports as failing, read above its summary block and
+/// supplemented by Node's `ℹ failing tests:` / `✖ failing tests:` recap section (excluding
+/// known suite names) so truncated middle output never drops failing leaf names.
 fn node_failing(text: &str, summary: &NodeSummary) -> BTreeSet<String> {
-    let lines: Vec<&str> = text.lines().take(summary.start).collect();
+    let all_lines: Vec<&str> = text.lines().collect();
+    let lines = &all_lines[..summary.start.min(all_lines.len())];
     // (indent, failed, name) of each result line.
     let mut results: Vec<(usize, bool, String)> = Vec::new();
-    for l in &lines {
+    let mut suite_headers: BTreeSet<(usize, String)> = BTreeSet::new();
+    let mut suite_names: BTreeSet<String> = BTreeSet::new();
+    for l in lines {
         let indent = l.len() - l.trim_start().len();
         let t = l.trim();
+        if let Some(suite_name) = t.strip_prefix("▶ ") {
+            let s = suite_name.trim();
+            if !s.is_empty() {
+                suite_headers.insert((indent, s.to_owned()));
+                suite_names.insert(s.to_owned());
+            }
+            continue;
+        }
         let parsed = if let Some(rest) = t.strip_prefix("✖ ") {
             Some((true, rest.rsplit_once(" (").map_or(rest, |(n, _)| n)))
         } else if let Some(rest) = t.strip_prefix("✔ ").or_else(|| t.strip_prefix("﹣ ")) {
@@ -256,9 +382,38 @@ fn node_failing(text: &str, summary: &NodeSummary) -> BTreeSet<String> {
     }
     let mut names = BTreeSet::new();
     for (i, (indent, failed, name)) in results.iter().enumerate() {
-        let suite = i > 0 && results[i - 1].0 > *indent;
-        if *failed && !suite && !name.is_empty() {
+        let suite = (i > 0 && results[i - 1].0 > *indent)
+            || suite_headers.contains(&(*indent, name.clone()));
+        if suite && !name.is_empty() {
+            suite_names.insert(name.clone());
+        } else if *failed && !suite && !name.is_empty() {
             names.insert(name.clone());
+        }
+    }
+    // Also read Node's trailing `ℹ failing tests:` / `✖ failing tests:` recap so leaf failures
+    // omitted from the middle of a >2 MiB capture are still recovered consistently with
+    // `test_report::parse_failures`. Suite-only names are excluded.
+    let recap_start = (summary.end + 1).min(all_lines.len());
+    let mut in_recap = false;
+    for l in &all_lines[recap_start..] {
+        let t = l.trim();
+        if t == "ℹ failing tests:" || t == "✖ failing tests:" {
+            in_recap = true;
+            continue;
+        }
+        if !in_recap {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("✖ ") {
+            let raw_name = rest.rsplit_once(" (").map_or(rest, |(n, _)| n);
+            let lower = raw_name.to_ascii_lowercase();
+            if lower.contains("# skip") || lower.contains("# todo") {
+                continue;
+            }
+            let name = raw_name.split(" # ").next().unwrap_or(raw_name).trim();
+            if !name.is_empty() && !suite_names.contains(name) {
+                names.insert(name.to_owned());
+            }
         }
     }
     names
@@ -282,33 +437,34 @@ pub fn compile_error(text: &str) -> bool {
     SIGNS.iter().any(|s| text.contains(s))
 }
 
+const MISSING_CODE_MARKERS: &[&str] = &[
+    "error[E0425]",
+    "error[E0412]",
+    "error[E0432]",
+    "error[E0433]",
+    "error[E0599]",
+    "error[E0560]",
+    "error[E0609]",
+    "Cannot find module",
+    "ERR_MODULE_NOT_FOUND",
+    "does not provide an export named",
+    "has no exported member",
+    "error TS2305",
+    "error TS2307",
+    "error TS2339",
+    "error TS2304",
+    "ModuleNotFoundError",
+    "ImportError",
+    "undefined: ",
+    "error CS0246",
+    "error CS0103",
+    "cannot find symbol",
+];
+
 /// Whether a failed build is red's "missing code": the tests name something that does not
 /// exist yet (a module, an export, a function), and the test files themselves parse. A
 /// syntax error in a test is never missing code.
 pub fn missing_code(text: &str) -> bool {
-    const MISSING: &[&str] = &[
-        "error[E0425]",
-        "error[E0412]",
-        "error[E0432]",
-        "error[E0433]",
-        "error[E0599]",
-        "error[E0560]",
-        "error[E0609]",
-        "Cannot find module",
-        "ERR_MODULE_NOT_FOUND",
-        "does not provide an export named",
-        "has no exported member",
-        "error TS2305",
-        "error TS2307",
-        "error TS2339",
-        "error TS2304",
-        "ModuleNotFoundError",
-        "ImportError",
-        "undefined: ",
-        "error CS0246",
-        "error CS0103",
-        "cannot find symbol",
-    ];
     let broken_syntax = text.lines().any(|l| {
         (l.contains("SyntaxError") && !l.contains("does not provide an export named"))
             || l.contains("IndentationError")
@@ -316,7 +472,34 @@ pub fn missing_code(text: &str) -> bool {
             || l.contains("error TS1005")
             || l.contains("syntax error")
     });
-    !broken_syntax && MISSING.iter().any(|s| text.contains(s))
+    !broken_syntax && MISSING_CODE_MARKERS.iter().any(|s| text.contains(s))
+}
+
+/// Whether a missing-code diagnostic in `text` appears alongside one of `files` (within a small
+/// local window around the diagnostic line), so an unrelated mention of a filename elsewhere in a
+/// large capture cannot satisfy red's missing-code check.
+pub fn output_names_missing_code_file(text: &str, files: &[&str]) -> bool {
+    const WINDOW: usize = 8;
+    if files.is_empty() {
+        return false;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        if !MISSING_CODE_MARKERS.iter().any(|m| line.contains(m)) {
+            continue;
+        }
+        let lo = idx.saturating_sub(WINDOW);
+        let hi = (idx + WINDOW).min(lines.len().saturating_sub(1));
+        for ctx in &lines[lo..=hi] {
+            if files.iter().any(|f| {
+                ctx.contains(*f)
+                    || (cfg!(windows) && ctx.replace('\\', "/").contains(&f.replace('\\', "/")))
+            }) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn number_before(line: &str, word: &str) -> Option<u32> {
@@ -353,7 +536,7 @@ fn number_in_parens(line: &str) -> Option<u32> {
 /// Empty when it names none; compare the size with the run's failed count to know the list
 /// is complete.
 pub fn failing_tests(outcome: &CommandOutcome) -> BTreeSet<String> {
-    let text = &outcome.output_tail;
+    let text = outcome.full_text();
     if let Summary::Node(summary) = summary_of(text) {
         return node_failing(text, &summary);
     }
@@ -835,6 +1018,7 @@ mod tests {
             exit_code: Some(code),
             timed_out: false,
             output_tail: text.into(),
+            full_output: None,
         }
     }
 
@@ -1260,5 +1444,95 @@ mod tests {
             test_markers("#[test]\nfn a() {}\n    #[test]\nfn b() {}\nit('x', () => {})"),
             3
         );
+    }
+
+    #[test]
+    fn trailing_node_summary_outranks_earlier_chatter_and_recovers_recap_failures() {
+        // Earlier runner-like log lines inside test stdout must not override a genuine trailing
+        // Node summary block (`ℹ tests ...`).
+        let noisy_node = "▶ currency\n\
+            1 error in parser validation\n\
+            Tests: 1 failed, 1 passed, 2 total\n\
+            2 failing\n  ✔ keeps USD (0.3ms)\n\
+            ...[middle output omitted due to capture size cap]...\n\
+            ✖ currency (1.2ms)\n\
+            ℹ tests 502\n\
+            ℹ suites 1\n\
+            ℹ pass 500\n\
+            ℹ fail 2\n\
+            ℹ cancelled 0\n\
+            ℹ skipped 0\n\
+            ℹ todo 0\n\
+            ℹ duration_ms 142.0\n\n\
+            ℹ failing tests:\n\n\
+            test at test/currency.test.js:40:3\n\
+            ✖ ac1_negative_eur (1.1ms)\n  AssertionError [ERR_ASSERTION]: bad\n\n\
+            test at test/currency.test.js:68:3\n\
+            ✖ ac2_unknown_code (0.8ms)\n  AssertionError [ERR_ASSERTION]: missing throw\n\n\
+            ✖ currency (1.2ms)\n";
+        let outcome = out(1, noisy_node);
+        let counts = parse_counts(&outcome);
+        assert_eq!((counts.total, counts.failed), (Some(502), Some(2)));
+        // Both leaf failures are recovered from `ℹ failing tests:` while the suite `currency` is
+        // excluded.
+        assert_eq!(
+            failing_tests(&outcome),
+            names(&["ac1_negative_eur", "ac2_unknown_code"])
+        );
+    }
+
+    #[test]
+    fn output_names_missing_code_file_requires_proximity_to_diagnostic() {
+        let mut far_apart = String::from("running tests/new_feature.test.js\n");
+        for i in 0..30 {
+            far_apart.push_str(&format!("log line {i}\n"));
+        }
+        far_apart.push_str("Error [ERR_MODULE_NOT_FOUND]: Cannot find module './other' imported from src/other.js\n");
+        assert!(
+            !output_names_missing_code_file(&far_apart, &["tests/new_feature.test.js"]),
+            "filename far from diagnostic must not match"
+        );
+
+        let adjacent = "error[E0425]: cannot find function `convert` in this scope\n  --> tests/new_feature.rs:12:5\n";
+        assert!(output_names_missing_code_file(
+            adjacent,
+            &["tests/new_feature.rs"]
+        ));
+    }
+
+    #[test]
+    fn later_runner_summary_wins_across_all_runners_and_leaf_sharing_suite_name_survives() {
+        // An earlier Cargo-like snippet inside a Jest/Vitest test log must not outrank the real
+        // trailing Jest summary.
+        let jest_after_cargo_log =
+            "fixture output: test result: ok. 1 passed; 0 failed; 0 ignored\n\
+            FAIL src/a.test.ts\n\
+              ● currency › ac1_eur\n\
+            Tests:       1 failed, 9 passed, 10 total\n";
+        let jc = parse_counts(&out(1, jest_after_cargo_log));
+        assert_eq!((jc.total, jc.failed), (Some(10), Some(1)));
+
+        // A failing Node leaf test with the exact same name as its enclosing suite must be kept.
+        let same_name = "▶ parse\n  ✖ parse (1.2ms)\n    AssertionError: boom\n✖ parse (1.5ms)\n\
+            ℹ tests 1\nℹ suites 1\nℹ pass 0\nℹ fail 1\nℹ cancelled 0\n";
+        let sc = parse_counts(&out(1, same_name));
+        assert_eq!((sc.total, sc.failed), (Some(1), Some(1)));
+        assert_eq!(failing_tests(&out(1, same_name)), names(&["parse"]));
+
+        // Trailing loose-pattern chatter with invalid counts must not hide an earlier valid summary.
+        let jest_with_trailing_chatter =
+            "Tests:       2 failed, 8 passed, 10 total\nTests: completed cleanup\n";
+        let jwc = parse_counts(&out(1, jest_with_trailing_chatter));
+        assert_eq!((jwc.total, jwc.failed), (Some(10), Some(2)));
+
+        let pytest_with_trailing_chatter =
+            "==== 1 failed, 4 passed in 0.12s ====\nwarning: error in 5ms cleanup hook\n";
+        let pwc = parse_counts(&out(1, pytest_with_trailing_chatter));
+        assert_eq!((pwc.total, pwc.failed), (Some(5), Some(1)));
+
+        let junit_with_trailing_chatter =
+            "Tests run: 7, Failures: 1, Errors: 0, Skipped: 0\nTests run: done\n";
+        let juwc = parse_counts(&out(1, junit_with_trailing_chatter));
+        assert_eq!((juwc.total, juwc.failed), (Some(7), Some(1)));
     }
 }

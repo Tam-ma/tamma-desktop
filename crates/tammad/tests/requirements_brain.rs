@@ -269,6 +269,7 @@ async fn a_chat_request_gathers_requirements_on_tamma_ai_then_starts_the_issue_c
     sign_in(&mut c, &home).await;
 
     chat.push(ChatReply {
+        model: None,
         text: String::new(),
         provider_instance_id: None,
         output_tokens: 1,

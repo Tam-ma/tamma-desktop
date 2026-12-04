@@ -198,8 +198,33 @@ fn spawn_stderr_reader(mut r: impl Read + Send + 'static) -> std::thread::JoinHa
 
 impl PeerConnector for ProcessConnector {
     fn connect(&self, launch: &PeerLaunch, ctx: &DriverContext) -> Result<PeerIo, ProviderError> {
-        let mut cmd = Command::new(&launch.program);
-        cmd.args(&launch.args)
+        let not_started = |e: std::io::Error| {
+            crate::detect::refused_launch(&e).unwrap_or_else(|| {
+                let msg = if e.kind() == std::io::ErrorKind::NotFound {
+                    format!("`{}` is not installed on the isolated PATH", launch.program)
+                } else {
+                    format!("could not start the harness: {}", e.kind())
+                };
+                ProviderError::new(ErrorKind::Unavailable, msg)
+            })
+        };
+        let mut env: Vec<(String, String)> = ctx
+            .env
+            .vars()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (k, v) in &launch.env {
+            env.retain(|(ek, _)| !ek.eq_ignore_ascii_case(k));
+            env.push((k.clone(), v.clone()));
+        }
+        // Resolved like every program Tamma starts; an npm `.cmd` runs as its Node and script
+        // (Gemini, OpenCode and Cursor take the message as an argument).
+        let (resolved, args) =
+            crate::detect::launch_target(&launch.program, &launch.args, &env, cfg!(windows))
+                .map_err(not_started)?;
+        let mut cmd = Command::new(resolved);
+        cmd.args(args)
             .env_clear()
             .envs(ctx.env.vars())
             .envs(launch.env.iter().map(|(k, v)| (k, v)))
@@ -209,14 +234,7 @@ impl PeerConnector for ProcessConnector {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         ProviderError::seal_before_launch(&ctx.agent_pids)?;
-        let mut child = cmd.spawn().map_err(|e| {
-            let msg = if e.kind() == std::io::ErrorKind::NotFound {
-                format!("`{}` is not installed on the isolated PATH", launch.program)
-            } else {
-                format!("could not start the harness: {}", e.kind())
-            };
-            ProviderError::new(ErrorKind::Unavailable, msg)
-        })?;
+        let mut child = cmd.spawn().map_err(not_started)?;
         let pid_guard = ctx.agent_pids.register(child.id());
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
@@ -281,7 +299,7 @@ trait Codec: Send {
     /// The key an "allow for session" decision is remembered under, or `None` when the request
     /// has no structured identity and a session grant must only cover this one request.
     fn session_grant_key(&self, req: &ApprovalRequest) -> Option<String> {
-        Some(req.tool_name.clone())
+        crate::approvals::session_grant_key(req)
     }
     /// The verdict when stdout ends without an explicit terminal frame.
     fn on_eof(&mut self) -> Option<Result<Final, ProviderError>> {
@@ -747,11 +765,24 @@ impl Codec for PiCodec {
         }))
     }
 
-    /// Free-text dialogs never become session rules; named tools are keyed `pi-tool:<name>`.
+    /// Free-text dialogs never become session rules; a named tool is keyed like every other
+    /// harness's ([`crate::approvals::session_grant_key`]): a shell call by its exact command.
     fn session_grant_key(&self, req: &ApprovalRequest) -> Option<String> {
+        // A shell dialog with no command text would make one grant cover every later command.
+        let shell_without_text = crate::env_access::is_shell(req)
+            && req
+                .input
+                .get("message")
+                .and_then(Value::as_str)
+                .is_none_or(|m| m.trim().is_empty());
+        if shell_without_text {
+            return None;
+        }
         self.structured_confirms
             .contains(&req.request_id)
-            .then(|| format!("pi-tool:{}", req.tool_name))
+            .then(|| crate::approvals::session_grant_key(req))
+            .flatten()
+            .map(|k| format!("pi-tool:{k}"))
     }
 
     fn interrupt_frame(&mut self) -> Option<Value> {
@@ -1017,7 +1048,7 @@ fn drive(
                 return Err(cancelled());
             }
         }
-        if now.duration_since(started) >= limits.turn_timeout {
+        if exec.working_time(now, started) >= limits.turn_timeout {
             peer.control.kill();
             return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
         }
@@ -1066,6 +1097,7 @@ fn drive(
                     } else if grant_key
                         .as_ref()
                         .is_some_and(|k| session_allowed.contains(k))
+                        && exec.session_grant_applies(&req)
                     {
                         ApprovalDecision::AllowOnce
                     } else {

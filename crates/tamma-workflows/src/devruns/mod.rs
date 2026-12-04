@@ -28,6 +28,7 @@ pub(crate) mod driver;
 pub mod receipt;
 pub mod stages;
 pub(crate) mod store;
+pub mod test_report;
 pub mod trusted;
 
 use serde::{Deserialize, Serialize};
@@ -35,6 +36,7 @@ use serde_json::Value;
 
 pub use driver::{
     labels_of, route_for, DebugRoute, DevChild, DevRunsConfig, DevStart, CAUSE_UNKNOWN_LABEL,
+    MAX_INTERRUPTED_TURNS,
 };
 pub use receipt::{DocKind, DocSummary, StepReceipt};
 pub use store::DevRunRow;

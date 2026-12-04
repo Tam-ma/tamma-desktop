@@ -324,6 +324,26 @@ impl CostLedger {
             .sum()
     }
 
+    /// Whether a project's monthly spend has reached a limit the person set for it (the
+    /// matrix's `[spend]`): spent plus held this month, against the project's monthly hard or
+    /// soft limit.
+    pub fn project_month_over_limit(&self, project_id: &str, now_ms: i64) -> bool {
+        let (day, month) = period_keys(now_ms);
+        let scope = format!("project:{project_id}");
+        self.budgets
+            .values()
+            .filter(|b| b.scope == scope && b.period == Period::Monthly)
+            .any(|b| {
+                let Some(limit) = b.hard_limit_micros.or(b.soft_limit_micros) else {
+                    return false;
+                };
+                let key = period_key(b.period, &day, &month);
+                self.spent(&b.scope, b.period, &key)
+                    .saturating_add(self.held(&b.scope, b.period, &key))
+                    >= limit
+            })
+    }
+
     /// Whether any hard cap applies to this attribution.
     pub fn hard_caps_apply(&self, workflow_id: &str, project_id: Option<&str>) -> bool {
         let scopes = Self::scopes_for(workflow_id, project_id);

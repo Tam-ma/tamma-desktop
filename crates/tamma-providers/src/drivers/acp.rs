@@ -930,6 +930,7 @@ impl AcpDriver {
                 } else {
                     exec.decide(&req)
                 };
+                let decision = crate::approvals::narrow_session_grant(&req, decision);
                 conn.respond(id, acp_permission_outcome(&options, &decision));
             }
             "fs/read_text_file" => {
@@ -1074,7 +1075,7 @@ impl AcpDriver {
                     return (Err(cancelled()), false);
                 }
             }
-            if now.duration_since(started) >= self.limits.turn_timeout {
+            if exec.working_time(now, started) >= self.limits.turn_timeout {
                 conn.kill();
                 return (
                     Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain()),

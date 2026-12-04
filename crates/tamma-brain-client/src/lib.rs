@@ -34,9 +34,13 @@ pub mod github_app;
 pub mod mock;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock_auth;
+#[cfg(any(test, feature = "mock"))]
+pub mod mock_issuer;
+pub mod oidc;
 pub mod protocol;
 pub mod requirements;
 pub mod scrub;
+pub mod seat_refresh;
 pub mod service;
 pub mod store;
 pub mod triage;
@@ -53,12 +57,14 @@ pub use driver::{
     RunOutcome, StepContext,
 };
 pub use engine::{token_engine, Engine, Route};
-pub use error::{BrainClientError, BrainResult, ENTITLEMENT_REQUIRED};
+pub use error::{BrainClientError, BrainResult, BORROWED_SEAT, ENTITLEMENT_REQUIRED};
 pub use github_app::{GithubApp, GithubAppConfig, GithubHost, LocalRepo};
+pub use oidc::{IssuerVault, MemoryVault, NoVault};
 pub use service::{
-    BrainConfig, BrainService, ConfigureParams, LoginIdParams, LoginStartParams, RegisterParams,
-    RevokeParams, RunEventsParams, RunIdParams, RunListParams, RunPendingParams, RunRespondParams,
-    RunStartParams, SetSessionParams, BRAIN_URL_ENV, MODE_FREE, MODE_PAID,
+    borrowed_seat_value, BrainConfig, BrainService, ConfigureParams, EnrollTestSeatParams,
+    LoginIdParams, LoginStartParams, RegisterParams, RevokeParams, RunEventsParams, RunIdParams,
+    RunListParams, RunPendingParams, RunRespondParams, RunStartParams, SetSessionParams,
+    BORROWED_SEAT_ENV, BRAIN_URL_ENV, MODE_FREE, MODE_PAID,
 };
 pub use store::{BrainSettings, BrainStore, RunRecord, DEFAULT_BRAIN_URL};
 pub use triage::{

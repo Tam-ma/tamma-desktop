@@ -228,10 +228,9 @@ fn stream_json_approvals_allow_session_and_deny() {
         assert_eq!(a["response"]["request_id"], "r1");
         assert_eq!(a["response"]["response"]["behavior"], "allow");
         assert_eq!(a["response"]["response"]["updatedInput"]["command"], "ls");
-        assert_eq!(
-            a["response"]["response"]["updatedPermissions"][0]["type"],
-            "addRules"
-        );
+        // Item 6: a shell grant is never Claude's own (wider) rule; Tamma remembers the
+        // exact command, so the same `ls` below is answered without asking again.
+        assert!(a["response"]["response"]["updatedPermissions"].is_null());
         m.emit(can_use_tool("r2", "Bash"));
         let b = m.recv();
         assert_eq!(b["response"]["response"]["behavior"], "allow");
@@ -1293,4 +1292,49 @@ fn a_reply_without_a_rejected_limit_stays_a_reply() {
     let e = with_rejection(Err(ProviderError::new(ErrorKind::Unknown, "x")), Some(&r)).unwrap_err();
     assert_eq!(e.kind, ErrorKind::QuotaExhausted);
     assert_eq!(e.window_kind, Some(crate::usage::WindowKind::Session));
+}
+
+/// A peer that asks for one tool and finishes as soon as it is answered.
+fn one_ask_then_done() -> (Peer, Arc<AtomicBool>) {
+    mock(|m| {
+        m.recv();
+        m.emit(can_use_tool("r1", "Bash"));
+        let _ = m.rx.recv_timeout(WAIT);
+        m.emit(ok_result("done"));
+        m.wait_eof();
+    })
+}
+
+#[test]
+fn a_persons_answer_longer_than_the_turn_limit_does_not_end_the_turn() {
+    let short = SessionLimits {
+        turn_timeout: Duration::from_millis(200),
+        ..limits()
+    };
+    // The person takes longer than the whole turn limit to answer: their time is left out.
+    let clock = Arc::new(crate::driver::PersonWaitClock::default());
+    let asked = clock.clone();
+    let (_, exec) = collecting();
+    let exec = exec
+        .with_person_wait(clock)
+        .with_approvals(Arc::new(FnApprovals(move |_: &ApprovalRequest| {
+            let wait = asked.begin();
+            std::thread::sleep(Duration::from_millis(400));
+            wait.answered();
+            ApprovalDecision::AllowOnce
+        })));
+    let (peer, _) = one_ask_then_done();
+    let wire = StreamJsonWire;
+    let out = drive_session(peer, &wire, &[wire.user_frame("go")], &exec, short).unwrap();
+    assert_eq!(out.output, "done");
+
+    // The same time spent by an automated decision is the turn's own: it runs out.
+    let (_, exec) = collecting();
+    let exec = exec.with_approvals(Arc::new(FnApprovals(|_: &ApprovalRequest| {
+        std::thread::sleep(Duration::from_millis(400));
+        ApprovalDecision::AllowOnce
+    })));
+    let (peer, _) = one_ask_then_done();
+    let err = drive_session(peer, &wire, &[wire.user_frame("go")], &exec, short).unwrap_err();
+    assert_eq!(err.message, "turn timed out");
 }
