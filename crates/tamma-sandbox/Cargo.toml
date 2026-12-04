@@ -1,0 +1,26 @@
+[package]
+name = "tamma-sandbox"
+description = "OS sandbox for commands Tamma runs: the policy model, per-OS backends and the per-spawn confinement check."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+# The confinement probe. Production builds run the same code from inside `tammad`
+# (`tammad tamma-sandbox-probe ...`); this binary is what the tests use.
+name = "tamma-sandbox-probe"
+path = "src/bin/tamma-sandbox-probe.rs"
+
+[dependencies]
+getrandom.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
