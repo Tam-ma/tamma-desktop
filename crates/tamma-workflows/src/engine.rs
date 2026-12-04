@@ -4287,6 +4287,34 @@ impl Workflows {
         }
     }
 
+    /// The canonical path of the project's original checkout for a managed worktree, resolved
+    /// strictly from Tamma's worktree registry and Git's worktree records. Fails closed (`None`)
+    /// if it cannot be canonicalized, or if it resolves inside or contains the worktree or any
+    /// known Tamma state root.
+    pub(crate) fn original_checkout_for(
+        &self,
+        ws: &tamma_git::Workspace,
+        record: &tamma_git::WorktreeRecord,
+    ) -> Option<PathBuf> {
+        let orig = ws.original_checkout(&record.worktree_id, self.cfg.state_root.as_deref())?;
+        let mut guards: Vec<PathBuf> = Vec::new();
+        if let Some(sr) = tamma_decide::env_floor::state_root().filter(|p| p.is_absolute()) {
+            guards.push(sr);
+        }
+        if let Some(sr) = &self.cfg.state_root {
+            guards.push(sr.clone());
+        }
+        guards.push(self.cfg.dir.clone());
+        for guard in guards {
+            let sr = tamma_core::paths::canonicalize(&guard)
+                .unwrap_or_else(|_| tamma_core::paths::simplified(&guard).to_path_buf());
+            if orig.starts_with(&sr) || sr.starts_with(&orig) {
+                return None;
+            }
+        }
+        Some(orig)
+    }
+
     /// A stage turn's approval policy: the dial, the person's confirmed commands, and the
     /// project's checks pinned at the run's base commit, so a confirmed check whose script an
     /// agent changed asks. Only the research, implement, and fix turns declare the pinned checks
@@ -4312,6 +4340,18 @@ impl Workflows {
             .and_then(|(ws, record)| ws.scratch_dir(&record.worktree_id).ok())
             .or_else(|| self.run_temp_dir(&wf.workflow_id).ok());
         let project_root = wf.params["repo_path"].as_str().map(PathBuf::from);
+        // The run's own records (rewritten from the store for this turn) and, for a worktree
+        // run, the project's original checkout (read only).
+        let evidence_dir = self.refresh_evidence(wf);
+        let mut read_roots: Vec<PathBuf> = evidence_dir.iter().cloned().collect();
+        if let Some(orig) = checkout
+            .as_ref()
+            .and_then(|(ws, record)| self.original_checkout_for(ws, record))
+        {
+            if !read_roots.contains(&orig) {
+                read_roots.push(orig);
+            }
+        }
         let shared_dep_roots = checkout
             .as_ref()
             .and_then(|(_, record)| record.deps.as_ref())
@@ -4340,8 +4380,8 @@ impl Workflows {
             // Only true when the active OS sandbox mounts a per-run private `/tmp` (Linux mount
             // namespace); macOS Seatbelt leaves this false so literal `/tmp` stays outside.
             private_tmp_mounted: false,
-            // The run's own records, rewritten from the store for this turn, and its commits.
-            read_roots: self.refresh_evidence(wf).into_iter().collect(),
+            evidence_dir,
+            read_roots,
             revisions: crate::evidence::revisions(
                 wf,
                 checkout.as_ref().map(|(_, r)| r.resolved_base_oid.as_str()),

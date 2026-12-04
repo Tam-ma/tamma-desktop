@@ -45,7 +45,7 @@ pub use deps::{
 pub use diff::{DiffCursor, DiffPage, DiffRequest, FileDiff, Hunk, RowKind};
 pub use error::{GitError, RestoreRefusal, Result};
 pub use reconcile::ReconcileReport;
-pub use registry::{CheckoutMode, Ownership, WorktreeRecord};
+pub use registry::{CheckoutMode, DirPin, Ownership, WorktreeRecord};
 pub use repo_lock::{RepoIdentity, RepoLocks};
 pub use restore::{RestoreOutcome, RestoreRequest};
 pub use runner::{Git, ResolvedRef};
