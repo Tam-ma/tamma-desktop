@@ -2573,11 +2573,19 @@ impl Workflows {
                 (answer, by)
             }
         };
+        let mut flag_refs: Vec<String> = Vec::new();
+        for id in &flag_ids {
+            if let Some(r) = settle::event_issue_ref(&open, id) {
+                if !flag_refs.contains(&r) {
+                    flag_refs.push(r);
+                }
+            }
+        }
         let record = json!({
             "votes": votes
                 .iter()
                 .zip(&voter_of)
-                .map(|(v, n)| v.record(*n))
+                .map(|(v, n)| v.record(*n, &open))
                 .collect::<Vec<_>>(),
             "members": votes.len(),
             "valid_votes": votes.iter().filter(|v| !v.invalid).count(),
@@ -2585,7 +2593,7 @@ impl Workflows {
             "valid_identities": voters.iter().flatten().count(),
             "review_red_flag": review_flag,
             "red_flag_slots": flag_slots,
-            "red_flag_issue_ids": flag_ids,
+            "red_flag_issue_ids": flag_refs,
         });
         Ok((answer, by, record))
     }

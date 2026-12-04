@@ -383,7 +383,7 @@ fn a_red_flag_hands_diff_settle_to_the_orchestrator() {
             &json!("review.settle.diff.accept_protected"),
             &json!(95),
             &json!(true),
-            &json!(["PROT_2"]),
+            &json!(["issue-1"]),
         )
     );
 
@@ -422,7 +422,7 @@ fn a_red_flag_hands_diff_settle_to_the_orchestrator() {
             &json!("orchestrator_red_flag"),
             &json!(false),
             &json!(["reviewer-1"]),
-            &json!(["DOCS_2"]),
+            &json!(["issue-1"]),
         )
     );
     assert!(
@@ -1104,5 +1104,404 @@ fn fail_closed_on_missing_model_other_category_and_malformed_vote() {
             &json!(false),
             &json!([]),
         )
+    );
+}
+
+/// Cancelling a workflow while settle turns are in progress must prevent the stale settle
+/// from overwriting outputs, advancing stages, opening gates, or emitting `DOCUMENT.REVIEW.SETTLED`
+/// on both the `accept` and `revise` paths.
+#[test]
+fn cancelling_mid_settle_prevents_stale_writes_and_events() {
+    use std::sync::{Arc, Mutex};
+    use tamma_workflows::ports::{ChatModel, PortError};
+
+    type CancelHook = Box<dyn FnOnce(String) + Send>;
+
+    struct CancelOnFirstSettle {
+        inner: Arc<tamma_workflows::ports::ScriptedChat>,
+        on_first_settle: Mutex<Option<CancelHook>>,
+    }
+
+    impl std::fmt::Debug for CancelOnFirstSettle {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("CancelOnFirstSettle").finish()
+        }
+    }
+
+    impl ChatModel for CancelOnFirstSettle {
+        fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+            if req.message_id.contains(":settle:") {
+                if let Some(cb) = self.on_first_settle.lock().unwrap().take() {
+                    if let Some(run_id) = req.run_id.clone() {
+                        cb(run_id);
+                    }
+                }
+            }
+            self.inner.reply(req)
+        }
+    }
+
+    for decision in ["accept", "revise"] {
+        let (h, repo) = Harness::new().with_git();
+        distinct_accounts(&h);
+        push_diff_reviews(&h, doc_major_rounds());
+        team_votes(&h, [decision, decision, decision]);
+
+        let db_path = h.config().dir.join("workflows.sqlite");
+        let hook = Arc::new(CancelOnFirstSettle {
+            inner: h.chat.clone(),
+            on_first_settle: Mutex::new(Some(Box::new(move |workflow_id: String| {
+                // Cancel the workflow directly in SQLite while the settle turns are running,
+                // simulating a concurrent cancel or retry racing the long-running settle turns.
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                conn.execute(
+                    "UPDATE workflows SET status = 'cancelled', generation = generation + 1
+                     WHERE workflow_id = ?1",
+                    [&workflow_id],
+                )
+                .unwrap();
+            }))),
+        });
+        let mut cfg = h.config();
+        cfg.ports.chat = hook;
+        let events = h.events.clone();
+        let wf = tamma_workflows::Workflows::open(
+            cfg,
+            Arc::new(move |e: &tamma_workflows::WorkflowEvent| {
+                events.lock().unwrap().push(e.clone());
+                Ok(())
+            }),
+        )
+        .unwrap();
+        h.seed_finished_tutorial();
+        set_dial(&wf, 100);
+
+        let run = adl(&wf, &repo);
+        let id = run["workflow_id"].as_str().unwrap();
+        assert_eq!(run["status"], "cancelled", "{decision}: {run}");
+        assert!(
+            settled_events(&h).is_empty(),
+            "{decision}: stale settle must not emit DOCUMENT.REVIEW.SETTLED"
+        );
+        assert!(
+            h.forge.performed().is_empty(),
+            "{decision}: stale settle must not deliver"
+        );
+        let st = status(&wf, id);
+        assert_eq!(st["status"], "cancelled", "{decision}: {st}");
+        assert!(
+            st["outputs"]["implement"].get("diff_settle").is_none(),
+            "{decision}: stale settle must not write diff_settle: {st}"
+        );
+        assert_eq!(
+            st["outputs"]["implement"]["review_round"],
+            json!(2),
+            "{decision}: stale settle must not advance review_round: {st}"
+        );
+        assert!(
+            st["outputs"]["implement"].get("settle_rounds").is_none(),
+            "{decision}: stale settle must not mutate settle_rounds: {st}"
+        );
+        assert_eq!(
+            fixes(&h).len(),
+            2,
+            "{decision}: stale settle must not trigger another fix round"
+        );
+    }
+}
+
+/// An `accept` decision whose stored action is missing or not one of the three
+/// `DIFF_ACCEPT_*` constants must fail closed to the person rather than falling back to
+/// `doc.accept.review` alone.
+#[test]
+fn accept_without_valid_diff_action_fails_closed_to_person() {
+    for bad_action in [
+        Value::Null,
+        json!("review.settle.accept_minor"),
+        json!("bogus"),
+    ] {
+        let (h, repo) = Harness::new().with_git();
+        let id = {
+            let wf = h.open();
+            distinct_accounts(&h);
+            set_dial(&wf, 100);
+            push_diff_reviews(&h, doc_major_rounds());
+            team_votes(&h, ["accept", "accept", "accept"]);
+            h.faults.arm("engine.diff_settle.after_commit", 1);
+            let err = wf
+                .workflow_start(
+                    json!({
+                        "definition_id": "adl.issue-to-pr",
+                        "issue_id": "ISSUE-42",
+                        "project_id": "proj",
+                        "repo_path": repo.to_string_lossy(),
+                        "test_command": ["cargo", "test"],
+                        "brief": "Add a greeting module.",
+                        "title": "Add greeting",
+                    }),
+                    "local:test",
+                )
+                .unwrap_err();
+            assert_eq!(err.stable_code(), Some("FAULT.INJECTED"));
+            let wfs = wf.workflow_list(json!({})).unwrap();
+            wfs["workflows"][0]["workflow_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        // Corrupt `diff_settle.action` before recovery to test fail-closed routing.
+        let db_path = h.config().dir.join("workflows.sqlite");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let raw: String = conn
+            .query_row(
+                "SELECT outputs FROM workflows WHERE workflow_id = ?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut outputs: Value = serde_json::from_str(&raw).unwrap();
+        outputs["implement"]["diff_settle"]["action"] = bad_action.clone();
+        conn.execute(
+            "UPDATE workflows SET outputs = ?2 WHERE workflow_id = ?1",
+            rusqlite::params![&id, serde_json::to_string(&outputs).unwrap()],
+        )
+        .unwrap();
+        drop(conn);
+
+        let wf = h.open();
+        wf.recover().unwrap();
+        let st = status(&wf, &id);
+        assert_eq!(st["status"], "waiting", "{bad_action}: {st}");
+        let task = pending_task(&wf, &id);
+        assert_eq!(task["kind"], "escalation", "{bad_action}: {task}");
+        assert_eq!(task["reason"], "RoundsExhausted", "{bad_action}: {task}");
+        assert!(
+            task["summary"]
+                .as_str()
+                .unwrap()
+                .contains("The settle answer could not be read."),
+            "{bad_action}: {task}"
+        );
+        assert!(
+            h.forge.performed().is_empty(),
+            "{bad_action}: must not self-accept or push"
+        );
+    }
+}
+
+/// Owner rule: no file names, paths or raw reviewer issue ids (such as `src/greeting.rs:12`)
+/// or model free-text reasons may leak into `DOCUMENT.REVIEW.SETTLED`, `LAWH.DECISION.PUBLISHED`,
+/// `TASK.GATE.OPENED`, or `WORKFLOW.LIFECYCLE.ESCALATED`. Ordinal refs (`issue-1`) are used in
+/// events, and the model's reason stays on the local task body / `lifecycle_ops`.
+/// Also covers the diff `person` path: requesting a revision at the escalation resets
+/// `settle_rounds = 0` and `review_budget_from = round + 1`.
+#[test]
+fn diff_person_path_resets_budget_and_never_leaks_paths_or_issue_ids_in_events() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    distinct_accounts(&h);
+    set_dial(&wf, 100);
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[(
+            "src/greeting.rs",
+            "pub fn hi() -> &'static str { \"hi\" }\n",
+        )],
+    );
+    let path_issue = |n: usize| {
+        (
+            "request_changes",
+            vec![issue_of(
+                &format!("greeting.rs:{}", 10 + n),
+                "major",
+                "documentation",
+                "Missing doc comment in src/greeting.rs.",
+            )],
+        )
+    };
+    // Rounds 0, 1, 2 exhaust the first budget -> team votes `person`.
+    // Rounds 3, 4, 5 exhaust the person's fresh budget (review_budget_from = 3, max_rounds = 2)
+    // -> team settles again at round 5 with extra_rounds_used = 0, revise_allowed = true!
+    let rounds = vec![
+        path_issue(0),
+        path_issue(1),
+        path_issue(2),
+        path_issue(3),
+        path_issue(4),
+        path_issue(5),
+    ];
+    push_diff_reviews(&h, rounds);
+
+    // First settle (round 2): majority votes `person` with reasons mentioning `src/greeting.rs`
+    // and objecting to `greeting.rs:12` (valid under STABLE_ID_RE, looks like file:line).
+    vote_reply(
+        &h,
+        "person",
+        "Check src/greeting.rs before shipping.",
+        json!({"objections": ["greeting.rs:12"]}),
+    );
+    vote_reply(
+        &h,
+        "person",
+        "The doc in src/greeting.rs needs owner input.",
+        json!({}),
+    );
+    vote_reply(&h, "accept", "Minor doc issue.", json!({}));
+
+    // Second settle (round 5, after fresh budget): majority accepts.
+    team_votes(&h, ["accept", "accept", "revise"]);
+
+    let run = adl(&wf, &repo);
+    let id = run["workflow_id"].as_str().unwrap();
+    assert_eq!(run["status"], "waiting", "{run}");
+
+    // 1. Check DOCUMENT.REVIEW.SETTLED uses ordinal ref `issue-1` and leaks nothing.
+    let settled = settled_events(&h);
+    assert_eq!(settled.len(), 1);
+    let e = &settled[0];
+    assert_eq!(e["open_issues"][0]["id"], json!("issue-1"));
+    assert_eq!(e["votes"][0]["objections"], json!(["issue-1"]));
+    assert_eq!(e["decided_by"], json!("majority"));
+    assert_eq!(e["decision"], json!("person"));
+
+    // 2. Check ALL emitted events (including LAWH.DECISION.PUBLISHED) contain no paths,
+    // raw issue ids, or model reasons.
+    let all_events: Vec<Value> = h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|ev| json!({"type": ev.event_type, "payload": ev.payload}))
+        .collect();
+    for ev in &all_events {
+        let ty = ev["type"].as_str().unwrap();
+        if matches!(
+            ty,
+            "DOCUMENT.REVIEW.SETTLED"
+                | "LAWH.DECISION.PUBLISHED"
+                | "TASK.GATE.OPENED"
+                | "WORKFLOW.LIFECYCLE.ESCALATED"
+        ) {
+            let wire = ev.to_string();
+            for forbidden in [
+                "src/greeting.rs",
+                "greeting.rs:12",
+                "Check src/greeting.rs",
+                "needs owner input",
+                "Missing doc comment",
+            ] {
+                assert!(
+                    !wire.contains(forbidden),
+                    "{ty} leaked {forbidden:?}: {wire}"
+                );
+            }
+        }
+    }
+
+    // 3. Local task card: fixed closed-code summary, while local `subject.settle.reason`
+    // retains the model's reason on-device.
+    let task = pending_task(&wf, id);
+    assert_eq!(task["kind"], "escalation", "{task}");
+    assert_eq!(task["reason"], "RoundsExhausted", "{task}");
+    let summary = task["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("the team's majority handed it to you"),
+        "{summary}"
+    );
+    assert!(
+        !summary.contains("src/greeting.rs"),
+        "published summary must be fixed closed-code text: {summary}"
+    );
+    assert!(
+        task["subject"]["settle"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("src/greeting.rs"),
+        "local task body keeps model reason on-device: {task}"
+    );
+
+    // 4. Person requests revision -> resets `settle_rounds = 0` and `review_budget_from = 3`,
+    // allowing rounds 3 and 4 without settling, then settling fresh at round 5 with
+    // `extra_rounds_used = 0` and `revise_allowed = true`.
+    respond(
+        &wf,
+        &task,
+        "request_revision",
+        json!({"feedback": "Update the doc comment and re-run."}),
+    );
+    let final_st = status(&wf, id);
+    common::assert_ended(&final_st);
+    assert_eq!(
+        final_st["outputs"]["implement"]["review_budget_from"],
+        json!(3),
+        "review_budget_from must be round + 1 (3): {final_st}"
+    );
+    assert_eq!(
+        final_st["outputs"]["implement"]["settle_rounds"],
+        json!(0),
+        "settle_rounds must be reset to 0 by the person's revision: {final_st}"
+    );
+    let settled = settled_events(&h);
+    assert_eq!(settled.len(), 2, "round 2 settle + round 5 settle");
+    assert_eq!(
+        (
+            &settled[1]["round"],
+            &settled[1]["extra_rounds_used"],
+            &settled[1]["revise_allowed"],
+            &settled[1]["decision"],
+        ),
+        (&json!(5), &json!(0), &json!(true), &json!("accept"))
+    );
+    // Rounds 0, 1, 2 -> 2 fixes; person grants round 3 -> fix 3; round 3 -> fix 4;
+    // round 4 -> fix 5; round 5 settles accept.
+    assert_eq!(fixes(&h).len(), 5);
+}
+
+/// Hardened `git diff`: ignores `.gitattributes` textconv drivers and bounds giant diffs
+/// cleanly without buffering unbounded stdout.
+#[test]
+fn diff_settle_prompt_bounds_large_diffs_and_disables_textconv() {
+    let (h, repo) = Harness::new().with_git();
+    let marker = h.base.join("textconv-ran");
+    common::git(
+        &repo,
+        &[
+            "config",
+            "diff.evil.textconv",
+            &format!("sh -c 'touch {} && exit 1'", marker.display()),
+        ],
+    );
+    let wf = h.open();
+    distinct_accounts(&h);
+    set_dial(&wf, 100);
+    // Write a `.gitattributes` referencing the configured textconv filter plus a >40 KiB file.
+    let big_file = format!("// {}\n", "x".repeat(48 * 1024));
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[
+            (".gitattributes", "*.rs diff=evil\n"),
+            ("src/big.rs", &big_file),
+        ],
+    );
+    push_diff_reviews(&h, doc_major_rounds());
+    team_votes(&h, ["accept", "accept", "accept"]);
+
+    let run = adl(&wf, &repo);
+    common::assert_ended(&run);
+    assert!(
+        !marker.exists(),
+        "textconv driver must never run during diff settle"
+    );
+    let votes = vote_turns(&h);
+    assert_eq!(votes.len(), 3);
+    assert!(
+        votes[0].prompt.contains("…[truncated]"),
+        "large diff must be bounded and marked truncated"
+    );
+    assert!(
+        votes[0].prompt.len() < 48 * 1024,
+        "prompt must stay bounded well under the full 48 KiB diff: {}",
+        votes[0].prompt.len()
     );
 }

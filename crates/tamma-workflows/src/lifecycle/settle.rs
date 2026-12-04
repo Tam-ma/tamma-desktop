@@ -212,6 +212,14 @@ pub(crate) fn action_for(target: Target, choice: Choice, risk: Risk) -> Option<&
     }
 }
 
+/// Whether `action` is one of the three diff-review settle accept actions.
+pub(crate) fn is_diff_accept_action(action: &str) -> bool {
+    matches!(
+        action,
+        DIFF_ACCEPT_MINOR | DIFF_ACCEPT_MAJOR | DIFF_ACCEPT_PROTECTED
+    )
+}
+
 /// The action-matrix action of a document settle decision; the person's own choice has none.
 pub(crate) fn action(choice: Choice, risk: Risk) -> Option<&'static str> {
     action_for(Target::Document, choice, risk)
@@ -239,19 +247,15 @@ pub(crate) fn history_from_bodies(bodies: impl IntoIterator<Item = Value>) -> Ve
     history
 }
 
-/// The escalation card summary for a settle decision that asks the person. When `decided_by`
-/// is `"rule"`, `reason` is always one of the fixed rule messages, never model text.
+/// The escalation card summary for a document settle decision that asks the person. When
+/// `decided_by` is `"rule"`, `reason` is always one of the fixed rule messages, never model text.
 pub(crate) fn escalation_summary(
     stage_id: &str,
     decided_by: &str,
     choice: Choice,
     reason: &str,
 ) -> String {
-    let who = match decided_by {
-        "majority" => "the team's majority",
-        "orchestrator" | "orchestrator_red_flag" | "orchestrator_no_majority" => "the Orchestrator",
-        _ => "Tamma",
-    };
+    let who = settler_label(decided_by);
     match choice {
         Choice::Revise => format!(
             "Stage {stage_id}: the review rounds ran out and {who} chose one more revision round: {reason} Your automation level asks you first. Request a revision to allow it, or reject."
@@ -266,8 +270,100 @@ pub(crate) fn escalation_summary(
     }
 }
 
-/// The structured payload for [`EVENT`]: ids, counts, slots, red flags, voter count and
-/// `decided_by` only. Carries no free text, diff text, paths, file names or account names.
+/// Fixed closed-code escalation summary for diff settle (`LAWH.DECISION.PUBLISHED`): never
+/// includes model free text (which may mention code, paths or file names). The model's reason
+/// stays in `lifecycle_ops` and the local task body only.
+pub(crate) fn diff_escalation_summary(
+    stage_id: &str,
+    decided_by: &str,
+    choice: Choice,
+    rule_reason: &str,
+) -> String {
+    let who = settler_label(decided_by);
+    match choice {
+        Choice::Revise => format!(
+            "Stage {stage_id}: the review rounds ran out and {who} chose one more revision round. Your automation level asks you first. Request a revision to allow it, or reject."
+        ),
+        Choice::Person if decided_by == "rule" => {
+            let fixed = match rule_reason {
+                UNREADABLE => UNREADABLE,
+                NO_MORE_ROUNDS => NO_MORE_ROUNDS,
+                "The settle turn failed." => "The settle turn failed.",
+                "This stage declares no settler." => "This stage declares no settler.",
+                _ => UNREADABLE,
+            };
+            format!("Stage {stage_id}: the review rounds ran out. {fixed} Request a revision or reject.")
+        }
+        Choice::Person => format!(
+            "Stage {stage_id}: the review rounds ran out and {who} handed it to you. Request a revision or reject."
+        ),
+        Choice::Accept => format!("Stage {stage_id}: the review rounds ran out."),
+    }
+}
+
+fn settler_label(decided_by: &str) -> &'static str {
+    match decided_by {
+        "majority" => "the team's majority",
+        "orchestrator" | "orchestrator_red_flag" | "orchestrator_no_majority" => "the Orchestrator",
+        _ => "Tamma",
+    }
+}
+
+fn closed_severity(v: &Value) -> &'static str {
+    match normalized(v).as_deref() {
+        Some("blocking") => "blocking",
+        Some("major") => "major",
+        Some("minor") => "minor",
+        Some("nit") => "nit",
+        _ => "unknown",
+    }
+}
+
+fn closed_category(v: &Value) -> &'static str {
+    match normalized(v).as_deref() {
+        Some("security") => "security",
+        Some("safety") => "safety",
+        Some("correctness") => "correctness",
+        Some("performance") => "performance",
+        Some("maintainability") => "maintainability",
+        Some("style") => "style",
+        Some("test") => "test",
+        Some("documentation") => "documentation",
+        Some("other") => "other",
+        _ => "unknown",
+    }
+}
+
+/// Maps a non-empty reviewer-chosen issue id to a safe 1-based ordinal ref (`issue-1`,
+/// `issue-2`, …) so events never carry raw reviewer-chosen ids (which may contain file names
+/// or paths).
+pub(crate) fn event_issue_ref(open: &[&Value], raw_id: &str) -> Option<String> {
+    if raw_id.trim().is_empty() {
+        return None;
+    }
+    open.iter()
+        .position(|i| i["id"].as_str() == Some(raw_id))
+        .map(|idx| format!("issue-{}", idx + 1))
+}
+
+/// Closed-code event representation of each open issue: ordinal ref (`issue-1`, …) plus
+/// normalized closed-code severity and category. Never carries raw reviewer-chosen ids.
+pub(crate) fn event_issue_refs(open: &[&Value]) -> Vec<Value> {
+    open.iter()
+        .enumerate()
+        .map(|(idx, i)| {
+            json!({
+                "id": format!("issue-{}", idx + 1),
+                "severity": closed_severity(&i["severity"]),
+                "category": closed_category(&i["category"]),
+            })
+        })
+        .collect()
+}
+
+/// The structured payload for [`EVENT`]: ordinal issue refs, counts, slots, red flags, voter
+/// count and `decided_by` only. Carries no free text, diff text, paths, file names, raw
+/// reviewer issue ids or account names.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn event_record(
     stage_id: &str,
@@ -303,7 +399,7 @@ pub(crate) fn event_record(
         "extra_rounds_max": EXTRA_ROUNDS,
         "open_count": open.len(),
         "protected_count": open.iter().filter(|i| protected(i)).count(),
-        "open_issues": issue_refs(open),
+        "open_issues": event_issue_refs(open),
     });
     if let (Some(team), Some(record)) = (team, record.as_object_mut()) {
         for (k, v) in team.as_object().into_iter().flatten() {
@@ -625,15 +721,21 @@ impl Vote {
         }
     }
 
-    /// What the event keeps: no reason and no account. `voter` numbers the distinct
-    /// identities, so seats that share one show the same number.
-    pub(crate) fn record(&self, voter: usize) -> Value {
+    /// What the event keeps: no reason, no account and no raw reviewer issue ids (`objections`
+    /// use ordinal refs `issue-1`, …). `voter` numbers the distinct identities, so seats that
+    /// share one show the same number.
+    pub(crate) fn record(&self, voter: usize, open: &[&Value]) -> Value {
+        let objections: Vec<String> = self
+            .objections
+            .iter()
+            .filter_map(|id| event_issue_ref(open, id))
+            .collect();
         json!({
             "slot": self.slot,
             "vote": self.choice.map(Choice::as_str),
             "valid": !self.invalid,
             "red_flag": self.red_flag,
-            "objections": self.objections,
+            "objections": objections,
             "voter": voter,
         })
     }
@@ -1169,5 +1271,50 @@ mod tests {
         assert_eq!(ids, vec!["s".to_owned(), "a".to_owned()]);
         let (slots, ids) = red_flags(&open[1..], &votes[..1]);
         assert!(slots.is_empty() && ids.is_empty());
+    }
+
+    #[test]
+    fn event_refs_never_leak_raw_issue_ids_or_paths() {
+        let issues = [json!({
+            "id": "src/greeting.rs:12",
+            "severity": "major",
+            "category": "security",
+        })];
+        let open: Vec<&Value> = issues.iter().collect();
+        let v = read_vote(
+            "reviewer-1",
+            r#"{"vote":"person","reason":"Check src/greeting.rs.","red_flag":true,"objections":["src/greeting.rs:12"]}"#,
+            options(0),
+            &open,
+        );
+        assert!(!v.invalid && v.red_flag);
+        let vote_rec = v.record(0, &open);
+        assert_eq!(vote_rec["objections"], json!(["issue-1"]));
+        let (_, flag_ids) = red_flags(&open, &[v]);
+        let flag_refs: Vec<String> = flag_ids
+            .iter()
+            .filter_map(|id| event_issue_ref(&open, id))
+            .collect();
+        assert_eq!(flag_refs, vec!["issue-1".to_owned()]);
+        let ev_rec = event_record(
+            "diff_review",
+            "rev-1",
+            2,
+            "team",
+            "orchestrator_red_flag",
+            &Answer::rule(false, UNREADABLE),
+            None,
+            None,
+            false,
+            Risk::Protected,
+            options(0),
+            0,
+            &open,
+            Some(&json!({"votes": [vote_rec], "red_flag_issue_ids": flag_refs})),
+        );
+        let wire = ev_rec.to_string();
+        assert!(!wire.contains("greeting.rs"), "leaked raw id: {wire}");
+        assert!(!wire.contains("src/"), "leaked path: {wire}");
+        assert_eq!(ev_rec["open_issues"][0]["id"], json!("issue-1"));
     }
 }

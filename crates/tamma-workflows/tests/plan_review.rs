@@ -1100,13 +1100,7 @@ fn settle_grants_one_more_revision_and_the_plan_converges() {
         ),
         (&json!(true), &json!([]), &json!(3), &json!(3))
     );
-    assert_eq!(
-        e["red_flag_issue_ids"],
-        json!([
-            "move-ignore-all-selected-bookings",
-            "move-overnight-conflict-across-clock-change"
-        ])
-    );
+    assert_eq!(e["red_flag_issue_ids"], json!(["issue-1", "issue-2"]));
     assert_eq!(
         e["votes"][2],
         json!({"slot": "reviewer-1", "vote": "revise", "valid": true, "red_flag": false, "objections": [], "voter": 2})
@@ -1325,9 +1319,9 @@ fn a_members_red_flag_hands_the_decision_to_the_orchestrator() {
             &e["red_flag_slots"],
             &e["red_flag_issue_ids"]
         ),
-        (&json!(false), &json!(["reviewer-1"]), &json!(["DOCS_2"]))
+        (&json!(false), &json!(["reviewer-1"]), &json!(["issue-1"]))
     );
-    assert_eq!(e["votes"][0]["objections"], json!(["DOCS_2"]));
+    assert_eq!(e["votes"][0]["objections"], json!(["issue-1"]));
     assert_eq!(e["votes"][0]["red_flag"], false);
     assert!(!e.to_string().contains("deliverable"), "no reasons");
 
@@ -1448,7 +1442,7 @@ fn a_safety_issue_is_protected() {
             &json!(true)
         )
     );
-    assert_eq!(e["red_flag_issue_ids"], json!(["SAFE_2"]));
+    assert_eq!(e["red_flag_issue_ids"], json!(["issue-1"]));
     let task = pending_task(&wf, s["workflow_id"].as_str().unwrap());
     assert_eq!(task["kind"], "acceptance");
 }

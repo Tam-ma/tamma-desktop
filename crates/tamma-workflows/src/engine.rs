@@ -600,6 +600,9 @@ pub(crate) fn load_workflow(conn: &Connection, id: &str) -> Result<WorkflowRow> 
 /// Result of one engine step.
 pub(crate) enum Step {
     RevisitImplementation,
+    /// The workflow was cancelled, retried, or moved on while this step ran: emit nothing
+    /// and stop driving this stale pass.
+    Stale,
     Done {
         capture: Option<Value>,
         document_id: Option<String>,
@@ -675,6 +678,11 @@ fn diff_author_route(
     Ok(None)
 }
 
+/// Whether `s` is a full lowercase hex Git object id (40-char SHA-1 or 64-char SHA-256).
+fn is_full_hex_oid(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn revisit_implementation_tx(
     tx: &rusqlite::Transaction<'_>,
@@ -686,8 +694,15 @@ fn revisit_implementation_tx(
     document_id: &str,
     next_settle_rounds: Option<u32>,
     next_budget_from: Option<u64>,
-) -> Result<()> {
-    let mut outputs = wf.outputs.clone();
+) -> Result<bool> {
+    let cur = load_workflow(tx, &wf.workflow_id)?;
+    if cur.generation != wf.generation
+        || cur.stage_index != wf.stage_index
+        || cur.status != "running"
+    {
+        return Ok(false);
+    }
+    let mut outputs = cur.outputs.clone();
     outputs[src]["review_round"] = json!(round + 1);
     if let Some(sr) = next_settle_rounds {
         outputs[src]["settle_rounds"] = json!(sr);
@@ -720,8 +735,9 @@ fn revisit_implementation_tx(
             "running",
             None,
         )?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 struct DriveClaim<'a> {
@@ -3226,6 +3242,10 @@ impl Workflows {
         let now = self.now();
         match step {
             Step::RevisitImplementation => Ok(None),
+            Step::Stale => {
+                let cur = self.read(|c| load_workflow(c, &wf.workflow_id))?;
+                Ok(Some(cur.status))
+            }
             Step::Done {
                 capture,
                 document_id,
@@ -3566,7 +3586,7 @@ impl Workflows {
             .iter()
             .position(|s| matches!(s, StageDef::Implement {stage_id,..} if stage_id == src))
             .ok_or_else(|| WorkflowError::internal("missing implementation stage"))?;
-        self.tx(|tx| {
+        let revisited = self.tx(|tx| {
             revisit_implementation_tx(
                 tx,
                 wf,
@@ -3579,6 +3599,9 @@ impl Workflows {
                 next_budget_from,
             )
         })?;
+        if !revisited {
+            return Ok(Step::Stale);
+        }
         Ok(Step::RevisitImplementation)
     }
 
@@ -3591,29 +3614,34 @@ impl Workflows {
         let base = output
             .and_then(|o| o["base_oid"].as_str())
             .unwrap_or_default();
+        const MAX_DIFF: usize = 32 * 1024;
         let diff = output
             .and_then(|o| o["worktree_id"].as_str())
             .zip(self.cfg.ports.workspace.as_ref())
-            .filter(|_| !base.is_empty() && !head.is_empty())
+            .filter(|_| is_full_hex_oid(base) && is_full_hex_oid(head))
             .and_then(|(id, ws)| {
                 let root = ws.active_path(id).ok()?;
-                let out = ws
+                let (out, truncated) = ws
                     .git()
                     .cmd(&root)
-                    .args(["diff", "--no-color", "--no-ext-diff", base, head, "--"])
-                    .run_allow_fail()
+                    .args([
+                        "diff",
+                        "--no-color",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--end-of-options",
+                        base,
+                        head,
+                        "--",
+                    ])
+                    .run_allow_fail_bounded(MAX_DIFF)
                     .ok()?;
-                out.success().then(|| {
+                (out.success() || truncated).then(|| {
                     let text = out.text();
-                    const MAX_DIFF: usize = 32 * 1024;
-                    if text.len() <= MAX_DIFF {
-                        text
+                    if truncated {
+                        format!("{text}\n…[truncated]")
                     } else {
-                        let end = (0..=MAX_DIFF)
-                            .rev()
-                            .find(|&i| text.is_char_boundary(i))
-                            .unwrap_or(0);
-                        format!("{}\n…[truncated]", &text[..end])
+                        text
                     }
                 })
             });
@@ -3643,6 +3671,11 @@ impl Workflows {
         review: &mut Value,
         round: u64,
     ) -> Result<DiffSettleStep> {
+        enum CommitResult {
+            Stale,
+            Revisited,
+            Saved(Value),
+        }
         let doc_id = &review_doc.envelope.document_id;
         let committed = wf.outputs[src]
             .get("diff_settle")
@@ -3699,7 +3732,9 @@ impl Workflows {
                 let mode = settle_mode.map_or("none", Settle::as_str);
                 let risk = settle::risk(review);
                 let action = settle::action_for(settle::Target::Diff, outcome.answer.choice, risk);
-                let summary = settle::escalation_summary(
+                // Published summary uses fixed closed-code text only (no model free text or
+                // paths). The model's reason stays in `lifecycle_ops` and the local task body.
+                let summary = settle::diff_escalation_summary(
                     stage_id,
                     outcome.decided_by,
                     outcome.answer.choice,
@@ -3713,11 +3748,63 @@ impl Workflows {
                         |s| matches!(s, StageDef::Implement { stage_id, .. } if stage_id == src),
                     )
                     .ok_or_else(|| WorkflowError::internal("missing implementation stage"))?;
-                let (state_val, revisited) = self.tx(|tx| {
+                let commit = self.tx(|tx| {
                     let gate = action.map(|a| crate::policy::decide(tx, a)).transpose()?;
                     let needs_person = gate
                         .as_ref()
                         .is_some_and(|g| g.decision != Decision::Automated);
+                    let state_val = json!({
+                        "round": round,
+                        "document_id": doc_id,
+                        "mode": mode,
+                        "decided_by": outcome.decided_by,
+                        "decision": outcome.answer.choice.as_str(),
+                        "reason": outcome.answer.reason,
+                        "action": action,
+                        "needs_person": needs_person,
+                        "summary": summary,
+                    });
+                    let updated =
+                        if outcome.answer.choice == settle::Choice::Revise && !needs_person {
+                            revisit_implementation_tx(
+                                tx,
+                                wf,
+                                src,
+                                implement_index,
+                                round,
+                                review.clone(),
+                                doc_id,
+                                Some(settle_rounds + 1),
+                                None,
+                            )?
+                        } else {
+                            let cur = load_workflow(tx, &wf.workflow_id)?;
+                            if cur.generation != wf.generation
+                                || cur.stage_index != wf.stage_index
+                                || cur.status != "running"
+                            {
+                                false
+                            } else {
+                                let mut outputs = cur.outputs.clone();
+                                outputs[src]["diff_settle"] = state_val.clone();
+                                let changed = tx.execute(
+                                    "UPDATE workflows SET outputs = ?2, updated_at = ?3
+                                 WHERE workflow_id = ?1 AND generation = ?4 AND stage_index = ?5
+                                   AND status = 'running'",
+                                    params![
+                                        wf.workflow_id,
+                                        serde_json::to_string(&outputs)?,
+                                        now,
+                                        wf.generation,
+                                        wf.stage_index
+                                    ],
+                                )?;
+                                changed == 1
+                            }
+                        };
+                    if !updated {
+                        return Ok(CommitResult::Stale);
+                    }
                     let record = settle::event_record(
                         stage_id,
                         doc_id,
@@ -3741,44 +3828,23 @@ impl Workflows {
                         review_doc.state,
                         record,
                     )?;
-                    let state_val = json!({
-                        "round": round,
-                        "document_id": doc_id,
-                        "mode": mode,
-                        "decided_by": outcome.decided_by,
-                        "decision": outcome.answer.choice.as_str(),
-                        "reason": outcome.answer.reason,
-                        "action": action,
-                        "needs_person": needs_person,
-                        "summary": summary,
-                    });
                     if outcome.answer.choice == settle::Choice::Revise && !needs_person {
-                        revisit_implementation_tx(
-                            tx,
-                            wf,
-                            src,
-                            implement_index,
-                            round,
-                            review.clone(),
-                            doc_id,
-                            Some(settle_rounds + 1),
-                            None,
-                        )?;
-                        return Ok((state_val, true));
+                        Ok(CommitResult::Revisited)
+                    } else {
+                        Ok(CommitResult::Saved(state_val))
                     }
-                    let mut outputs = wf.outputs.clone();
-                    outputs[src]["diff_settle"] = state_val.clone();
-                    tx.execute(
-                        "UPDATE workflows SET outputs = ?2, updated_at = ?3 WHERE workflow_id = ?1",
-                        params![wf.workflow_id, serde_json::to_string(&outputs)?, now],
-                    )?;
-                    Ok((state_val, false))
                 })?;
-                self.cfg.faults.hit("engine.diff_settle.after_commit")?;
-                if revisited {
-                    return Ok(DiffSettleStep::Stop(Step::RevisitImplementation));
+                match commit {
+                    CommitResult::Stale => return Ok(DiffSettleStep::Stop(Step::Stale)),
+                    CommitResult::Revisited => {
+                        self.cfg.faults.hit("engine.diff_settle.after_commit")?;
+                        return Ok(DiffSettleStep::Stop(Step::RevisitImplementation));
+                    }
+                    CommitResult::Saved(state_val) => {
+                        self.cfg.faults.hit("engine.diff_settle.after_commit")?;
+                        state_val
+                    }
                 }
-                state_val
             }
         };
 
@@ -3786,6 +3852,32 @@ impl Workflows {
         let action = settled_state["action"].as_str();
         match decision {
             "accept" => {
+                // Fail closed: an accept without one of the three DIFF_ACCEPT_* actions must
+                // route to the person rather than falling back to `doc.accept.review` alone.
+                let Some(settle_action) = action.filter(|a| settle::is_diff_accept_action(a))
+                else {
+                    let fallback = json!({
+                        "mode": settled_state["mode"],
+                        "decided_by": "rule",
+                        "decision": "person",
+                        "action": Value::Null,
+                        "summary": settle::diff_escalation_summary(
+                            stage_id,
+                            "rule",
+                            settle::Choice::Person,
+                            settle::UNREADABLE,
+                        ),
+                    });
+                    if let Some(step) =
+                        self.review_escalation(wf, src, round, review, Some(&fallback))?
+                    {
+                        return Ok(DiffSettleStep::Stop(step));
+                    }
+                    return Ok(DiffSettleStep::Revise {
+                        settle_rounds: Some(0),
+                        budget_from: Some(round + 1),
+                    });
+                };
                 let now = self.now();
                 let revision = format!("{}:settle", review_doc.envelope.revision);
                 let gate = Gate {
@@ -3796,7 +3888,8 @@ impl Workflows {
                     subject_revision: &revision,
                     attempt: i64::try_from(round).unwrap_or(i64::MAX),
                 };
-                let mut request = json!({
+                // Checked again fresh at routing alongside `doc.accept.review`; the stricter governs.
+                let request = json!({
                     "document_id": doc_id,
                     "document_type": DocumentTypeKey::Review.wire(),
                     "lineage_id": review_doc.envelope.lineage_id,
@@ -3805,12 +3898,16 @@ impl Workflows {
                     "stage_id": stage_id,
                     "issue_id": wf.issue_id,
                     "project_id": wf.project_id,
+                    "settle_action": settle_action,
                 });
-                if let Some(a) = action {
-                    // Checked again fresh at routing alongside `doc.accept.review`; the stricter governs.
-                    request["settle_action"] = json!(a);
-                }
                 let bookmark_id = self.tx(|tx| {
+                    let cur = load_workflow(tx, &wf.workflow_id)?;
+                    if cur.generation != wf.generation
+                        || cur.stage_index != wf.stage_index
+                        || cur.status != "running"
+                    {
+                        return Ok(None);
+                    }
                     let (bm, fresh) =
                         open_bookmark(tx, &gate, &request, "acceptance-decision/v1", &now)?;
                     if fresh {
@@ -3837,8 +3934,11 @@ impl Workflows {
                             json!({"document_id": doc_id, "bookmark_id": bm.bookmark_id}),
                         )?;
                     }
-                    Ok(bm.bookmark_id)
+                    Ok(Some(bm.bookmark_id))
                 })?;
+                let Some(bookmark_id) = bookmark_id else {
+                    return Ok(DiffSettleStep::Stop(Step::Stale));
+                };
                 self.route_acceptance(&bookmark_id)?;
                 let bm = self
                     .read(|c| get_bookmark(c, &bookmark_id))?
@@ -5832,14 +5932,27 @@ impl Workflows {
         });
         if let Some(s) = settle {
             request["settle"] = s.clone();
-            subject["settle"] = json!({
+            // `reason` stays on the local task body for on-device display; `tasks::event_subject`
+            // strips it (and raw `issues`) before emitting `LAWH.DECISION.PUBLISHED`.
+            let mut settle_subject = json!({
                 "mode": s["mode"],
                 "decided_by": s["decided_by"],
                 "decision": s["decision"],
                 "action": s["action"],
             });
+            if let Some(reason) = s.get("reason").filter(|r| r.is_string()) {
+                settle_subject["reason"] = reason.clone();
+            }
+            subject["settle"] = settle_subject;
         }
         let bm = self.tx(|tx| {
+            let cur = load_workflow(tx, &wf.workflow_id)?;
+            if cur.generation != wf.generation
+                || cur.stage_index != wf.stage_index
+                || cur.status != "running"
+            {
+                return Ok(None);
+            }
             let (bm, fresh) = open_bookmark(tx, &gate, &request, "escalation-decision/v1", &now)?;
             if fresh {
                 let reviewer = if verdict == "reject" { "rejected the changes" } else { "still asks for changes" };
@@ -5857,8 +5970,11 @@ impl Workflows {
                 }, &now)?;
                 wf_event(tx, "WORKFLOW.LIFECYCLE.ESCALATED", wf, "escalated", json!({"stage_id": src, "outcome": LifecycleOutcome::RoundsExhausted.as_str(), "review_rounds": round, "verdict": verdict}))?;
             }
-            Ok(bm)
+            Ok(Some(bm))
         })?;
+        let Some(bm) = bm else {
+            return Ok(Some(Step::Stale));
+        };
         if bm.is_open() {
             return Ok(Some(Step::Waiting {
                 bookmark_id: bm.bookmark_id,
@@ -6487,6 +6603,23 @@ mod settle_declarations {
             ],
         });
         assert!(diff_author_route(&conn, &missing_model).unwrap().is_none());
+    }
+
+    #[test]
+    fn diff_oid_check_accepts_only_full_hex_commit_ids() {
+        assert!(is_full_hex_oid(&"a".repeat(40)));
+        assert!(is_full_hex_oid(&"0123456789abcdef".repeat(4)));
+        for bad in [
+            "",
+            "HEAD",
+            "HEAD~1",
+            "--output=/tmp/pwn",
+            "abc123",
+            &"A".repeat(40),
+            &format!("{}g", "a".repeat(39)),
+        ] {
+            assert!(!is_full_hex_oid(bad), "{bad:?} must be refused");
+        }
     }
 
     #[test]
