@@ -97,27 +97,41 @@ fn excluded_roots(env: &[(String, String)]) -> Vec<PathBuf> {
 }
 
 fn allowed_path(path: PathBuf, excluded: &[PathBuf]) -> Option<PathBuf> {
-    if !path.is_absolute()
-        || tamma_core::tool_path::inside_any(&path, excluded)
-        || path
+    if !tamma_core::tool_path::is_local_absolute(&path)
+        || !tamma_core::tool_path::usable_program(&path)
+        || !path
             .parent()
-            .is_some_and(tamma_core::tool_path::writable_by_others)
+            .is_some_and(|d| tamma_core::tool_path::usable_entry(d, excluded))
     {
         return None;
     }
     Some(path)
 }
 
-fn resolve_windows_program_files(env: &[(String, String)], rel: &[&str]) -> Option<PathBuf> {
+fn resolve_windows_program_files(
+    env: &[(String, String)],
+    rel: &[&str],
+    excluded: &[PathBuf],
+) -> Option<PathBuf> {
     for var in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
-        if let Some((_, base)) = env.iter().find(|(k, _)| k.eq_ignore_ascii_case(var)) {
-            let mut candidate = PathBuf::from(base);
-            for part in rel {
-                candidate.push(part);
-            }
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+        let Some(base) = env
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(var))
+            .and_then(|(_, v)| tamma_core::tool_path::local_folder(v))
+        else {
+            continue;
+        };
+        let mut candidate = base;
+        for part in rel {
+            candidate.push(part);
+        }
+        if candidate.is_file()
+            && candidate
+                .parent()
+                .is_some_and(|d| tamma_core::tool_path::usable_entry(d, excluded))
+            && tamma_core::tool_path::usable_program(&candidate)
+        {
+            return Some(candidate);
         }
     }
     None
@@ -125,6 +139,7 @@ fn resolve_windows_program_files(env: &[(String, String)], rel: &[&str]) -> Opti
 
 fn resolve_chromium_in_env(
     env: &[(String, String)],
+    excluded: &[PathBuf],
     is_windows: bool,
     is_macos: bool,
 ) -> Option<PathBuf> {
@@ -149,7 +164,7 @@ fn resolve_chromium_in_env(
             &["Microsoft", "Edge", "Application", "msedge.exe"][..],
             &["BraveSoftware", "Brave-Browser", "Application", "brave.exe"][..],
         ] {
-            if let Some(p) = resolve_windows_program_files(env, rel) {
+            if let Some(p) = resolve_windows_program_files(env, rel, excluded) {
                 return Some(p);
             }
         }
@@ -183,7 +198,7 @@ pub fn resolve_system_tool_in_env(
             // Mirror `project_create::resolve_git`, parameterized by `is_windows` for tests.
             let mut git = crate::providers::resolve_executable_in_env("git", env, is_windows);
             if git.is_none() && is_windows {
-                git = resolve_windows_program_files(env, &["Git", "cmd", "git.exe"]);
+                git = resolve_windows_program_files(env, &["Git", "cmd", "git.exe"], excluded);
             }
             git.filter(|p| !crate::providers::is_windows_batch_shim(p))
         }
@@ -191,14 +206,14 @@ pub fn resolve_system_tool_in_env(
         "node" => crate::providers::resolve_executable_in_env("node", env, is_windows).or_else(
             || {
                 is_windows
-                    .then(|| resolve_windows_program_files(env, &["nodejs", "node.exe"]))
+                    .then(|| resolve_windows_program_files(env, &["nodejs", "node.exe"], excluded))
                     .flatten()
             },
         ),
         "npm" => {
             crate::providers::resolve_executable_in_env("npm", env, is_windows).or_else(|| {
                 is_windows
-                    .then(|| resolve_windows_program_files(env, &["nodejs", "npm.cmd"]))
+                    .then(|| resolve_windows_program_files(env, &["nodejs", "npm.cmd"], excluded))
                     .flatten()
             })
         }
@@ -212,7 +227,7 @@ pub fn resolve_system_tool_in_env(
                 .iter()
                 .find_map(|n| crate::providers::resolve_executable_in_env(n, env, is_windows))
         }
-        "chromium" => resolve_chromium_in_env(env, is_windows, is_macos),
+        "chromium" => resolve_chromium_in_env(env, excluded, is_windows, is_macos),
         other => crate::providers::resolve_executable_in_env(other, env, is_windows),
     };
     found.and_then(|p| allowed_path(p, excluded))
