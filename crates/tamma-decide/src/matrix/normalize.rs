@@ -1477,16 +1477,13 @@ impl State {
             }
             self.newline_value = false;
             let e = self.expand(w);
-            // Line breaks only at the start of a written argument (`node -e "<LF>code"`) end
-            // nothing: the argument reads as it would without them. Any other line break, and
-            // any in the command name or a variable's value, still fails closed below.
-            if n > 0 && !self.newline_value {
-                if let Some(l) = literal(&e) {
-                    let t = l.trim_start_matches(['\n', '\r']);
-                    if t.len() != l.len() && !t.is_empty() && !t.contains(['\n', '\r']) {
-                        text.push_str(&canonical(&quote(t))?);
-                        continue;
-                    }
+            // Inline code that starts with line breaks (`node -e "<LF>code"`) reads as it would
+            // without them: they are blank lines of the program. Only there (see
+            // `inline_code_word`); any other line break still fails closed below.
+            if !self.newline_value && inline_code_word(&words, n) {
+                if let Some(t) = literal(&e).and_then(|l| strip_leading_newlines(&l)) {
+                    text.push_str(&canonical(&quote(&t))?);
+                    continue;
                 }
             }
             if self.newline_value || has_line_break(&e) {
@@ -1611,6 +1608,71 @@ impl State {
         self.tmp_overridden = true;
         self.cwd = None;
     }
+}
+
+/// Whether `words[n]` is the program text of `node`, `python`, `python3` or `perl` inline
+/// code: the command itself is the interpreter (no wrapper), every word before the program is
+/// one of its plain flags that takes no value, and the word right before it is the inline-code
+/// flag (`-e`/`--eval`/`-pe` for node, `-c` for python, `-e`/`-E` or a flag cluster ending in
+/// one for perl). The word must not be ANSI-C quoted. Anywhere else a leading line break can
+/// turn an option into text the shell check misreads (`rg -e x "<LF>--" --pre=sh f`), so it
+/// stays unread.
+fn inline_code_word(words: &[&str], n: usize) -> bool {
+    if n < 2 || words.get(n).is_none_or(|w| w.contains("$'")) {
+        return false;
+    }
+    let interpreter = words[0];
+    matches!(interpreter, "node" | "python" | "python3" | "perl")
+        && inline_code_flag(interpreter, words[n - 1])
+        && words[1..n - 1]
+            .iter()
+            .all(|w| interpreter_plain_flag(interpreter, w))
+}
+
+/// The interpreter's flag whose value is inline code.
+fn inline_code_flag(interpreter: &str, w: &str) -> bool {
+    match interpreter {
+        "node" => matches!(w, "-e" | "--eval" | "-pe"),
+        "python" | "python3" => w == "-c",
+        "perl" => w.strip_prefix('-').is_some_and(|f| {
+            f.strip_suffix(['e', 'E'])
+                .is_some_and(|rest| rest.bytes().all(|b| b"nplaw".contains(&b)))
+        }),
+        _ => false,
+    }
+}
+
+/// A flag of the interpreter that takes no value, so it cannot take the next word.
+fn interpreter_plain_flag(interpreter: &str, w: &str) -> bool {
+    match interpreter {
+        "node" => matches!(
+            w,
+            "-p" | "--print"
+                | "--enable-source-maps"
+                | "--input-type=module"
+                | "--input-type=commonjs"
+        ),
+        "python" | "python3" => {
+            matches!(w, "-I" | "-u" | "-B" | "-E" | "-s" | "-S" | "-q" | "-O")
+        }
+        "perl" => w
+            .strip_prefix('-')
+            .is_some_and(|f| !f.is_empty() && f.bytes().all(|b| b"nplaw".contains(&b))),
+        _ => false,
+    }
+}
+
+/// The text without its leading `\n` and `\r\n` line breaks, when it had at least one, keeps
+/// something not starting with `-`, and has no other line break or carriage return. A lone
+/// `\r` is never stripped.
+fn strip_leading_newlines(l: &str) -> Option<String> {
+    let mut t = l;
+    while let Some(r) = t.strip_prefix("\r\n").or_else(|| t.strip_prefix('\n')) {
+        t = r;
+    }
+    // Code that then starts with `-` could read as an option: left unread.
+    (t.len() != l.len() && !t.is_empty() && !t.starts_with('-') && !t.contains(['\n', '\r']))
+        .then(|| t.to_owned())
 }
 
 /// Whether `words[n]` is text a command only prints or stores, never runs or reads as a
@@ -1994,6 +2056,15 @@ mod tests {
         assert_eq!(f("node -e '\na\n'"), None);
         assert_eq!(f("node -e '\n'"), None);
         assert_eq!(f("'\nnode' -e x"), None);
+        // Only the program text of inline code: elsewhere a leading line break hides an option.
+        assert_eq!(f("rg -e x \"\n--\" --pre=sh p"), None);
+        assert_eq!(f("find src \"\n-name\" -delete"), None);
+        assert_eq!(f("node -e '\rx'"), None);
+        assert_eq!(f("node -e '\n-x'"), None);
+        assert_eq!(f("node -e $'\\nx'"), None);
+        assert_eq!(f("env node -e '\nx'"), None);
+        assert_eq!(f("perl -ne '\nprint' a").unwrap(), "perl -ne print a");
+        assert_eq!(f("python3 -I -c '\nx'").unwrap(), "python3 -I -c x");
         assert_eq!(f("env sed -n '1p\nw x' a"), None);
         assert_eq!(f("echo 'a\nb'").unwrap(), "echo 'a b'");
     }
