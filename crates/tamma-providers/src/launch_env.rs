@@ -552,13 +552,23 @@ mod tests {
             .clone();
         let id = ProviderInstanceId::parse("claude-work").unwrap();
         let profile = layout.ensure(&id, &inst.driver).unwrap();
+        // Only folders that are there are kept.
+        let tools = tempfile::tempdir().unwrap();
+        let local_bin = tools.path().join(".local/bin");
+        let app_bin = tools.path().join("app/node_modules/.bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::create_dir_all(&app_bin).unwrap();
         let ambient = vec![(
             "PATH".to_owned(),
-            ".:bin:node_modules/.bin:/home/dev/app/node_modules/.bin:/home/dev/.local/bin:/usr/bin"
-                .to_owned(),
+            format!(
+                ".:bin:node_modules/.bin:{}:{}:/usr/bin",
+                app_bin.display(),
+                local_bin.display()
+            ),
         )];
         let env = LaunchEnv::build(&inst, &profile, &ambient, None);
-        assert_eq!(env.get("PATH"), Some("/home/dev/.local/bin:/usr/bin"));
+        let want = format!("{}:/usr/bin", local_bin.display());
+        assert_eq!(env.get("PATH"), Some(want.as_str()));
     }
 
     #[test]

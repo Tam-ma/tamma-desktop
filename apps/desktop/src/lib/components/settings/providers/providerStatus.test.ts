@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  cannotRunReason,
   formatRelativeChecked,
   getProviderStatusKey,
   getProviderSummary,
@@ -218,5 +219,12 @@ describe("a tool Tamma can't find", () => {
     // ACP agents' links come from the registry: never shown as install steps.
     expect(installDocsFor("acpRegistry:goose")).toBeNull();
     expect(installDocsFor("unknown")).toBeNull();
+  });
+});
+
+describe("cannotRunReason", () => {
+  it("says why a multi-line message couldn't go through a .cmd file", () => {
+    expect(cannotRunReason("multiline_through_batch_shim")).toContain(".cmd");
+    expect(cannotRunReason("something_newer")).toBe(cannotRunReason(null));
   });
 });

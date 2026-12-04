@@ -28,6 +28,7 @@ export const ar: Record<MessageKey, string> = {
   "provider.usesApiKeyDetail": "لم يُسجَّل الدخول. تستخدم الأدوار مفتاح API المحفوظ في «متغيرات البيئة».",
   "provider.cannotRun.agy_sign_in_unconfirmed": "تعذّر على Tamma التأكد من أن حساب Antigravity المنفصل هذا يستخدم تسجيل دخوله الخاص، لذا توقّف قبل إرسال أي شيء. سجّل الدخول إلى هذا الحساب مرة أخرى. وإن لم ينفع ذلك، فحدّث agy.",
   "provider.codeSignIn.hint": "لم يُسجَّل الدخول. اضغط «تسجيل الدخول»، وسجّل الدخول في صفحة Google، ثم الصق الرمز الذي تعرضه.",
+  "provider.cannotRun.multiline_through_batch_shim": "هذه الأداة مثبّتة كملف ‎.cmd‎ لا يمكن أن يُمرَّر إليه نص من أكثر من سطر، لذا لم يُرسَل شيء. ثبّت إصدار ‎.exe‎ منها، أو أعد تثبيتها عبر npm، ثم تحقّق مرة أخرى.",
   "provider.cannotRun.other": "لا يمكن تشغيل هذا الحساب بالإصدار المثبّت من أداته.",
   "provider.custom": "استخدام مجلد موجود…",
   "provider.path": "مسار المجلد",

@@ -154,7 +154,10 @@ impl AppRegistry for SystemApps {
         for (root, key) in UNINSTALL_KEYS {
             for sub in subkeys(root, key) {
                 let entry = format!(r"{key}\{sub}");
-                let Some(name) = read_string(root, &entry, "DisplayName") else {
+                let Some(name) = read_string(root, &entry, "DisplayName")
+                    .map(|n| n.value.trim().to_owned())
+                    .filter(|n| !n.is_empty())
+                else {
                     continue;
                 };
                 let expanded = |v: RegValue| {
@@ -166,28 +169,13 @@ impl AppRegistry for SystemApps {
                         v.value
                     }
                 };
-                let location = read_string(root, &entry, "InstallLocation")
-                    .map(expanded)
-                    .map(|v| v.trim().trim_matches('"').to_owned())
-                    .filter(|v| !v.is_empty())
-                    .map(std::path::PathBuf::from);
-                // `"C:\…\App.exe",0`: the program, without its icon number.
-                let icon = || {
-                    let raw = expanded(read_string(root, &entry, "DisplayIcon")?);
-                    let raw = raw.trim();
-                    let program = match raw.strip_prefix('"') {
-                        Some(rest) => rest.split('"').next()?,
-                        None => raw.rsplit_once(',').map_or(raw, |(p, _)| p),
-                    };
-                    std::path::Path::new(program.trim())
-                        .parent()
-                        .map(std::path::Path::to_path_buf)
-                };
-                if let Some(folder) = location.or_else(icon) {
-                    apps.push(InstalledApp {
-                        name: name.value,
-                        folder,
-                    });
+                let location = read_string(root, &entry, "InstallLocation").map(expanded);
+                let icon = read_string(root, &entry, "DisplayIcon").map(expanded);
+                // Only a local folder: never a share, a relative path or a bare program name.
+                if let Some(folder) =
+                    tamma_core::tool_path::app_folder(location.as_deref(), icon.as_deref())
+                {
+                    apps.push(InstalledApp { name, folder });
                 }
             }
         }
@@ -381,15 +369,21 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "reads this computer's registry; the logic is tested with fakes"]
     fn installed_programs_read() {
         // Read-only: whatever is installed, each entry has a name and an absolute folder.
         for app in SystemApps.installed() {
             assert!(!app.name.is_empty());
-            assert!(!app.folder.as_os_str().is_empty(), "{}", app.name);
+            assert!(
+                tamma_core::tool_path::is_local_absolute(&app.folder),
+                "{}",
+                app.name
+            );
         }
     }
 
     #[test]
+    #[ignore = "reads this computer's registry; the logic is tested with fakes"]
     fn the_registry_path_reads() {
         // Read-only: the machine's Path is always set.
         let path = SystemRegistry.get(EnvScope::System, "Path").unwrap();

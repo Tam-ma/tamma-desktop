@@ -27,6 +27,7 @@ export const en = {
   "provider.usesApiKeyDetail": "Not signed in. Turns use the API key saved in Environment.",
   "provider.cannotRun.agy_sign_in_unconfirmed": "Tamma couldn't confirm that this separate Antigravity account is using its own sign-in, so it stopped before sending anything. Sign in to this account again. If that doesn't help, update agy.",
   "provider.codeSignIn.hint": "Not signed in. Press Sign in, sign in on the Google page, then paste the code it shows.",
+  "provider.cannotRun.multiline_through_batch_shim": "This tool is installed as a .cmd file, which can't be given a message with more than one line, so nothing was sent. Install its .exe version, or reinstall it with npm, then check again.",
   "provider.cannotRun.other": "This account can't run with the installed version of its tool.",
   "provider.custom": "Use an existing folder…",
   "provider.path": "Folder path",

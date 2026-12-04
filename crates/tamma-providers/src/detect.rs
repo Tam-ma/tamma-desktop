@@ -145,9 +145,10 @@ pub fn installed_desktop_app(
     let app = desktop_app(driver)?;
     match os {
         HostOs::Windows => {
+            // Only a local folder: never a share or a relative path.
             let programs = env_lookup(env, "LOCALAPPDATA")
-                .map(|local| Path::new(local).join("Programs"))
-                .filter(|p| p.is_absolute());
+                .and_then(tamma_core::tool_path::local_folder)
+                .map(|local| local.join("Programs"));
             programs
                 .into_iter()
                 .flat_map(|root| {
@@ -165,7 +166,7 @@ pub fn installed_desktop_app(
                 })
         }
         HostOs::MacOs => {
-            let home = env_lookup(env, "HOME").map(PathBuf::from);
+            let home = env_lookup(env, "HOME").and_then(tamma_core::tool_path::local_folder);
             [
                 Some(PathBuf::from("/Applications")),
                 home.map(|h| h.join("Applications")),
@@ -367,6 +368,8 @@ fn is_executable_file(path: &Path, is_windows: bool, pathext: &[String]) -> bool
 }
 
 /// Resolves `program` (explicit path or bare binary name) across `PATH` and common CLI dirs.
+/// Only a plain name ([`tamma_core::tool_path::is_bare_program_name`]) is looked up; anything
+/// else is a path, checked as one the person chose ([`resolve_chosen_program`]).
 pub fn resolve_executable_in_env(
     program: &str,
     env: &[(String, String)],
@@ -376,34 +379,20 @@ pub fn resolve_executable_in_env(
     if trimmed.is_empty() {
         return None;
     }
-    let home = home_from_env(env, is_windows);
+    if !tamma_core::tool_path::is_bare_program_name(trimmed) {
+        return resolve_chosen_program(
+            trimmed,
+            env,
+            is_windows,
+            &tamma_core::tool_path::excluded_roots(),
+        )
+        .ok();
+    }
     let pathext = if is_windows {
         windows_pathext(env)
     } else {
         Vec::new()
     };
-
-    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.starts_with('~') {
-        let expanded = expand_home_path(trimmed, home.as_deref());
-        // A relative path would resolve against whatever folder Tamma runs in.
-        if !expanded.is_absolute() {
-            return None;
-        }
-        if is_executable_file(&expanded, is_windows, &pathext) {
-            return Some(expanded);
-        }
-        if is_windows && expanded.extension().is_none() {
-            for ext in &pathext {
-                let mut os = expanded.as_os_str().to_os_string();
-                os.push(ext);
-                let candidate = PathBuf::from(os);
-                if is_executable_file(&candidate, true, &pathext) {
-                    return Some(candidate);
-                }
-            }
-        }
-        return None;
-    }
 
     let candidates = candidate_filenames(trimmed, &pathext, is_windows);
     for dir in search_dirs(env, is_windows) {
@@ -418,6 +407,95 @@ pub fn resolve_executable_in_env(
         }
     }
     None
+}
+
+/// Why a program chosen by path can't be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChosenProgramError {
+    /// Not a full path on this computer: relative, on a network share, or a device.
+    NotLocal,
+    /// In Tamma's own folder or a task's worktree.
+    InTammaFolder,
+    /// Not there, or not a program Tamma can start (on Windows a `.ps1`, for one).
+    NotRunnable,
+}
+
+impl ChosenProgramError {
+    /// What the person is told, in English (the app shows it as is).
+    pub fn message(self, is_windows: bool) -> &'static str {
+        match self {
+            Self::NotLocal => "Choose the program by its full path on this computer (not a relative path or a network share).",
+            Self::InTammaFolder => "Tamma doesn't run programs from its own folder or a task's worktree. Choose the program where it is installed.",
+            Self::NotRunnable if is_windows => "Choose a program Tamma can start: an .exe, .cmd or .bat file.",
+            Self::NotRunnable => "Choose a program Tamma can start: a file that can be run.",
+        }
+    }
+}
+
+/// The one check for a program named by path (chosen with "Choose the file…", typed in
+/// Settings, or set when adding an account): a local absolute path (`~` is the home folder),
+/// without `.` or `..`, outside `excluded` (Tamma's folder and worktrees), to a program Tamma
+/// can start: on Windows `.exe`, `.com`, `.cmd` or `.bat` (a name without an extension is tried
+/// with each). Nothing is read from disk before the path passes the first check. Another
+/// app's private copy is allowed here; the app warns about it.
+pub fn resolve_chosen_program(
+    raw: &str,
+    env: &[(String, String)],
+    is_windows: bool,
+    excluded: &[PathBuf],
+) -> Result<PathBuf, ChosenProgramError> {
+    use std::path::Component;
+    let home =
+        home_from_env(env, is_windows).filter(|h| tamma_core::tool_path::is_local_absolute(h));
+    let expanded = expand_home_path(raw.trim().trim_matches('"'), home.as_deref());
+    if raw.contains('\0')
+        || !tamma_core::tool_path::is_local_absolute(&expanded)
+        || expanded
+            .components()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        return Err(ChosenProgramError::NotLocal);
+    }
+    let pathext = if is_windows {
+        windows_pathext(env)
+    } else {
+        Vec::new()
+    };
+    let mut candidates = vec![expanded.clone()];
+    if is_windows && expanded.extension().is_none() {
+        candidates.extend(pathext.iter().map(|ext| {
+            let mut os = expanded.as_os_str().to_os_string();
+            os.push(ext);
+            PathBuf::from(os)
+        }));
+    }
+    let found = candidates
+        .into_iter()
+        .find(|c| is_executable_file(c, is_windows, &pathext))
+        .ok_or(ChosenProgramError::NotRunnable)?;
+    if tamma_core::tool_path::inside_any(&found, excluded) {
+        return Err(ChosenProgramError::InTammaFolder);
+    }
+    Ok(found)
+}
+
+/// The folders shown as "looked in" when a tool isn't found: those [`search_dirs`] would search,
+/// including ones that aren't there yet. Read from the variables alone, nothing from disk.
+pub fn looked_in(env: &[(String, String)], is_windows: bool) -> Vec<PathBuf> {
+    let delim = if is_windows { ';' } else { ':' };
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let path_entries = env_lookup(env, "PATH")
+        .into_iter()
+        .flat_map(|v| v.split(delim))
+        .map(|raw| raw.trim().trim_matches('"'))
+        .filter(|e| !e.is_empty())
+        .map(PathBuf::from);
+    for dir in path_entries.chain(extra_search_dirs(env, is_windows)) {
+        if tamma_core::tool_path::lexically_usable(&dir) && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
 }
 
 /// The folders a bare program name is looked for in, in order: `PATH`, then the standard
@@ -450,7 +528,7 @@ pub fn found_in_open_folder(
     env: &[(String, String)],
     is_windows: bool,
 ) -> Option<PathBuf> {
-    if name.is_empty() || name.contains(['/', '\\']) || name.starts_with('.') {
+    if !tamma_core::tool_path::is_bare_program_name(name) || name.starts_with('.') {
         return None;
     }
     let pathext = if is_windows {
@@ -467,7 +545,10 @@ pub fn found_in_open_folder(
         .filter(|e| !e.is_empty())
         .map(PathBuf::from)
         .chain(extra_search_dirs(env, is_windows))
-        .filter(|d| d.is_absolute() && tamma_core::tool_path::writable_by_others(d))
+        .filter(|d| {
+            tamma_core::tool_path::is_local_absolute(d)
+                && tamma_core::tool_path::writable_by_others(d)
+        })
         .find_map(|d| {
             candidates
                 .iter()
@@ -480,10 +561,11 @@ pub fn found_in_open_folder(
 /// found for: Windows only opens such a file, so it is named, never run. npm puts a `.cmd`
 /// beside each one, which is what Tamma runs.
 pub fn powershell_script_in(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
-    if name.is_empty() || name.contains(['/', '\\']) || name.starts_with('.') {
+    if !tamma_core::tool_path::is_bare_program_name(name) || name.starts_with('.') {
         return None;
     }
     dirs.iter()
+        .filter(|d| tamma_core::tool_path::is_local_absolute(d))
         .map(|d| d.join(format!("{name}.ps1")))
         .find(|p| p.is_file())
 }
@@ -565,16 +647,141 @@ pub fn is_windows_batch_shim(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
 }
 
-/// Builds a `std::process::Command` that resolves Windows `.cmd`/`.exe` shims and applies
-/// `CREATE_NO_WINDOW` on Windows so background probes never flash a console window.
+/// Why a program is refused before it starts: on Windows, an argument with a line break can't
+/// be passed through a `.cmd` or `.bat` file (`cmd.exe` would end the command there), and the
+/// file isn't an npm shim Tamma can run with its Node directly.
+pub const MULTILINE_THROUGH_BATCH: &str = "This tool is installed as a .cmd file, which can't be given a message with more than one line. Install its .exe version, or reinstall it with npm.";
+
+/// The error for a program [`launch_target`] refused to start (an argument with a line break
+/// through a `.cmd` file), with its reason code; `None` for any other failure.
+pub fn refused_launch(e: &std::io::Error) -> Option<crate::driver::ProviderError> {
+    (e.kind() == std::io::ErrorKind::InvalidInput && e.to_string() == MULTILINE_THROUGH_BATCH).then(
+        || {
+            crate::driver::ProviderError::new(
+                crate::driver::ErrorKind::CannotRun,
+                MULTILINE_THROUGH_BATCH,
+            )
+            .with_code(crate::driver::ReasonCode::MultilineThroughBatchShim)
+        },
+    )
+}
+
+/// What Tamma starts for `program` with `args`: the program resolved like any other
+/// ([`resolve_executable_in_env`]; never a bare name left for the system to look up), and on
+/// Windows an npm `.cmd` shim is run as its own Node with its script ([`npm_shim_target`]), so
+/// `cmd.exe` never sees the arguments. A `.cmd` or `.bat` that isn't such a shim is refused
+/// when an argument has a line break ([`MULTILINE_THROUGH_BATCH`], `InvalidInput`); one that
+/// isn't found is `NotFound`.
+pub fn launch_target(
+    program: &str,
+    args: &[String],
+    env: &[(String, String)],
+    is_windows: bool,
+) -> std::io::Result<(PathBuf, Vec<std::ffi::OsString>)> {
+    let resolved = resolve_executable_in_env(program, env, is_windows).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("`{}` was not found", program.trim()),
+        )
+    })?;
+    let args_os = || args.iter().map(std::ffi::OsString::from);
+    if is_windows && is_windows_batch_shim(&resolved) {
+        if let Some((node, script)) = npm_shim_target(&resolved, env, is_windows) {
+            let all = std::iter::once(script.into_os_string()).chain(args_os());
+            return Ok((node, all.collect()));
+        }
+        if args.iter().any(|a| a.contains(['\n', '\r'])) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                MULTILINE_THROUGH_BATCH,
+            ));
+        }
+    }
+    Ok((resolved, args_os().collect()))
+}
+
+/// The script an npm `.cmd` shim runs, relative to the shim's folder: the quoted
+/// `"%dp0%\node_modules\…"` (or `%~dp0%`) path in it. Only a path inside `node_modules` made
+/// of plain names (no `..`, no variables).
+pub fn parse_npm_cmd_shim(text: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut found = None;
+    for prefix in ["\"%dp0%\\", "\"%~dp0\\"] {
+        let mut rest = text;
+        while let Some(at) = rest.find(prefix) {
+            let after = &rest[at + prefix.len()..];
+            let end = after.find('"')?;
+            let rel = &after[..end];
+            rest = &after[end..];
+            if !rel.to_ascii_lowercase().starts_with("node_modules\\") {
+                continue;
+            }
+            if rel.contains(['%', '/', ':', '*', '?', '<', '>', '|', '\0']) {
+                return None;
+            }
+            let path: PathBuf = rel.split('\\').collect();
+            let plain = path
+                .components()
+                .all(|c| matches!(c, Component::Normal(n) if !n.is_empty()));
+            if !plain
+                || rel
+                    .split('\\')
+                    .any(|n| n.is_empty() || n.trim_end_matches(['.', ' ']).is_empty())
+            {
+                return None;
+            }
+            // Every script the shim names must be the same one.
+            match &found {
+                Some(prev) if prev != &path => return None,
+                _ => found = Some(path),
+            }
+        }
+    }
+    found
+}
+
+/// The Node and script to run in place of the npm shim `shim` ([`parse_npm_cmd_shim`]): the
+/// script must be a file inside the shim's own `node_modules` (links resolved), and Node is the
+/// one beside the shim (as the shim prefers; a version manager's folder has it), else the one
+/// found by name like any tool. `None` for anything else, such as a hand-written `.cmd`.
+pub fn npm_shim_target(
+    shim: &Path,
+    env: &[(String, String)],
+    is_windows: bool,
+) -> Option<(PathBuf, PathBuf)> {
+    const MAX_SHIM: u64 = 64 * 1024;
+    let dir = shim
+        .parent()
+        .filter(|d| tamma_core::tool_path::is_local_absolute(d))?;
+    if std::fs::metadata(shim).ok()?.len() > MAX_SHIM {
+        return None;
+    }
+    let text = std::fs::read_to_string(shim).ok()?;
+    let script = dir.join(parse_npm_cmd_shim(&text)?);
+    let modules = std::fs::canonicalize(dir.join("node_modules")).ok()?;
+    let real_script = std::fs::canonicalize(&script).ok()?;
+    if !real_script.starts_with(&modules) || !real_script.is_file() {
+        return None;
+    }
+    let beside = dir.join(if is_windows { "node.exe" } else { "node" });
+    let node = if beside.is_file() {
+        tamma_core::tool_path::usable_program(&beside).then_some(beside)?
+    } else {
+        resolve_executable_in_env("node", env, is_windows)?
+    };
+    Some((node, script))
+}
+
+/// Builds a `std::process::Command` for `program` ([`launch_target`]: resolved, and an npm
+/// `.cmd` shim run as Node with its script) and applies `CREATE_NO_WINDOW` on Windows so
+/// background probes never flash a console window. Fails when the program isn't found, or
+/// can't take these arguments ([`MULTILINE_THROUGH_BATCH`]).
 pub fn build_command_no_window(
     program: &str,
     args: &[String],
     env: &[(String, String)],
-) -> Command {
-    let resolved = resolve_executable_in_env(program, env, cfg!(windows))
-        .unwrap_or_else(|| expand_home_path(program, home_from_env(env, cfg!(windows)).as_deref()));
-
+) -> std::io::Result<Command> {
+    let (resolved, args) = launch_target(program, args, env, cfg!(windows))?;
     // Rust's Windows launcher wraps .cmd/.bat with cmd /d /c and escapes the
     // entire command tail, including paths containing spaces.
     let mut cmd = Command::new(resolved);
@@ -587,8 +794,7 @@ pub fn build_command_no_window(
         // `LaunchEnv`).
         cmd.env(tamma_core::tool_path::NO_CWD_EXE_SEARCH, "1");
     }
-
-    cmd
+    Ok(cmd)
 }
 
 /// Extracts a clean semver string (`1.2.3` or `1.2.3-alpha.1`) from `--version` output.
@@ -691,7 +897,7 @@ pub fn run_probe_command(
     }
     let env_vec: Vec<(String, String)> = probe_env.into_iter().collect();
 
-    let mut cmd = build_command_no_window(program, args, &env_vec);
+    let mut cmd = build_command_no_window(program, args, &env_vec)?;
     cmd.env_clear()
         .envs(env_vec.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .stdin(Stdio::null())
@@ -915,18 +1121,31 @@ pub fn detect_account(
     let driver_wire = driver.wire();
     let Some(resolved) = resolved_path else {
         // A path set by hand is looked for there only; a name, in every search folder.
+        let path_override =
+            override_clean.is_some_and(|ov| !tamma_core::tool_path::is_bare_program_name(ov));
+        let chosen_error = override_clean.filter(|_| path_override).and_then(|ov| {
+            resolve_chosen_program(
+                ov,
+                env,
+                cfg!(windows),
+                &tamma_core::tool_path::excluded_roots(),
+            )
+            .err()
+        });
         let searched: Vec<PathBuf> = match override_clean {
-            Some(ov) if ov.contains('/') || ov.contains('\\') || ov.starts_with('~') => {
-                vec![expand_home_path(
-                    ov,
-                    home_from_env(env, cfg!(windows)).as_deref(),
-                )]
+            // Only a local path is named (and looked at) at all.
+            Some(ov) if path_override => {
+                let home = home_from_env(env, cfg!(windows))
+                    .filter(|h| tamma_core::tool_path::is_local_absolute(h));
+                let expanded = expand_home_path(ov, home.as_deref());
+                tamma_core::tool_path::is_local_absolute(&expanded)
+                    .then_some(expanded)
+                    .into_iter()
+                    .collect()
             }
-            _ => search_dirs(env, cfg!(windows)),
+            _ => looked_in(env, cfg!(windows)),
         };
         log_lookup(&binary_name, &driver_wire, None, &searched);
-        let path_override = override_clean
-            .is_some_and(|ov| ov.contains('/') || ov.contains('\\') || ov.starts_with('~'));
         // A `.ps1` set by hand, or one found by name: named, never run.
         let script = cfg!(windows)
             .then(|| {
@@ -953,7 +1172,12 @@ pub fn detect_account(
                 script.display()
             )
         } else if path_override {
-            format!("`{binary_name}` was not found.")
+            match chosen_error {
+                Some(ChosenProgramError::NotRunnable) | None => {
+                    format!("`{binary_name}` was not found.")
+                }
+                Some(e) => e.message(cfg!(windows)).to_owned(),
+            }
         } else if let Some(open) = found_in_open_folder(&binary_name, env, cfg!(windows)) {
             format!(
                 "`{binary_name}` is at {}, in a folder other accounts on this computer can change, so Tamma doesn't run it from there. Choose the file to use it anyway, or install it in a folder only you can change.",
@@ -1150,6 +1374,12 @@ pub fn detect_account(
 mod tests {
     use super::*;
 
+    /// A temporary folder Tamma may search (never inside `~/.t3` or another app's folder).
+    fn neutral_tempdir() -> std::io::Result<tempfile::TempDir> {
+        let root = tamma_core::tool_path::neutral_temp_root().expect("a neutral temporary folder");
+        tempfile::tempdir_in(root)
+    }
+
     #[test]
     fn pi_authentication_uses_configured_model_rows() {
         let table = "provider  model        context  max-out  thinking  images
@@ -1202,20 +1432,173 @@ example   small-model  16K      4K       no        no";
 
     #[test]
     fn installer_search_paths() {
+        // An absolute folder on the system the test runs on.
+        let root = PathBuf::from(if cfg!(windows) { r"C:\T" } else { "/t" });
         let env = ["HOME", "USERPROFILE", "LOCALAPPDATA", "NPM_CONFIG_PREFIX"]
-            .map(|k| (k.to_owned(), k.to_owned()));
+            .map(|k| (k.to_owned(), root.join(k).display().to_string()));
         let windows = extra_search_dirs(&env, true);
-        assert!(windows.contains(&Path::new("LOCALAPPDATA").join("Programs/OpenAI/Codex/bin")));
-        assert!(windows.contains(&Path::new("USERPROFILE").join(".opencode/bin")));
-        assert!(windows.contains(&PathBuf::from("NPM_CONFIG_PREFIX")));
-        assert!(extra_search_dirs(&env, false).contains(&Path::new("HOME").join(".opencode/bin")));
+        assert!(windows.contains(&root.join("LOCALAPPDATA").join("Programs/OpenAI/Codex/bin")));
+        assert!(windows.contains(&root.join("USERPROFILE").join(".opencode/bin")));
+        assert!(windows.contains(&root.join("NPM_CONFIG_PREFIX")));
+        assert!(extra_search_dirs(&env, false).contains(&root.join("HOME").join(".opencode/bin")));
+        // A relative folder in a variable is ignored, never searched from the working folder.
+        let relative = ["HOME", "USERPROFILE", "LOCALAPPDATA", "NPM_CONFIG_PREFIX"]
+            .map(|k| (k.to_owned(), k.to_owned()));
+        for windows in [true, false] {
+            let dirs = extra_search_dirs(&relative, windows);
+            assert!(dirs.iter().all(|d| d.is_absolute()), "{dirs:?}");
+        }
         assert_eq!(driver_binary_candidates(&DriverKind::Antigravity)[0], "agy");
+    }
+
+    /// What npm 7+ (cmd-shim) writes for a package's program.
+    const NPM_SHIM: &str = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js\" %*\r\n";
+
+    #[test]
+    fn an_npm_shims_script_is_read_from_it() {
+        let want: PathBuf = ["node_modules", "@anthropic-ai", "claude-code", "cli.js"]
+            .iter()
+            .collect();
+        assert_eq!(parse_npm_cmd_shim(NPM_SHIM), Some(want.clone()));
+        // Older npm: `%~dp0\`, named twice.
+        let old = "@IF EXIST \"%~dp0\\node.exe\" (\r\n  \"%~dp0\\node.exe\"  \"%~dp0\\node_modules\\@anthropic-ai\\claude-code\\cli.js\" %*\r\n) ELSE (\r\n  node  \"%~dp0\\node_modules\\@anthropic-ai\\claude-code\\cli.js\" %*\r\n)";
+        assert_eq!(parse_npm_cmd_shim(old), Some(want));
+        // Anything else is not a shim Tamma runs itself.
+        for text in [
+            "@ECHO off\r\n\"%~dp0echo-args.exe\" %*\r\n",
+            "\"%dp0%\\..\\elsewhere\\cli.js\" %*",
+            "\"%dp0%\\node_modules\\..\\..\\cli.js\" %*",
+            "\"%dp0%\\node_modules\\%OTHER%\\cli.js\" %*",
+            "\"%dp0%\\node_modules\\a\\cli.js\" \"%dp0%\\node_modules\\b\\cli.js\"",
+            "\"%dp0%\\node_modules\\C:\\cli.js\"",
+            "\"%dp0%\\node_modules\\a\\\\cli.js\"",
+            "\"%dp0%\\node_modules\\. \\cli.js\"",
+            "",
+        ] {
+            assert_eq!(parse_npm_cmd_shim(text), None, "{text}");
+        }
+    }
+
+    /// A folder like `%APPDATA%\npm` (or a version manager's) with the npm shim `claude.cmd`,
+    /// its package, and optionally Node beside it.
+    fn npm_folder(root: &Path, node_beside: bool) -> (PathBuf, PathBuf) {
+        let dir = root.join("npm");
+        let script = dir.join("node_modules/@anthropic-ai/claude-code/cli.js");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, "console.log('hi')").unwrap();
+        let shim = dir.join("claude.cmd");
+        std::fs::write(&shim, NPM_SHIM).unwrap();
+        if node_beside {
+            std::fs::write(dir.join("node.exe"), b"MZ").unwrap();
+        }
+        (shim, script)
+    }
+
+    /// On Windows a message with a line break never goes through `cmd.exe`: an npm shim runs
+    /// as its own Node with its script, and any other `.cmd` is refused with a reason code.
+    /// (Built with Windows' rules on every system: nothing is started.)
+    #[test]
+    fn a_multi_line_message_never_goes_through_a_cmd_file() {
+        let tmp = neutral_tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (shim, script) = npm_folder(&root, true);
+        let env = vec![("PATHEXT".to_owned(), ".COM;.EXE;.BAT;.CMD".to_owned())];
+        let args = vec!["--prompt=line one\nline two".to_owned()];
+        let (program, got) = launch_target(&shim.display().to_string(), &args, &env, true).unwrap();
+        assert_eq!(program, shim.parent().unwrap().join("node.exe"));
+        assert_eq!(got, vec![script.into_os_string(), args[0].clone().into()]);
+
+        // A hand-written `.cmd`: one-line arguments go through it, a line break is refused.
+        let other = root.join("tools").join("gemini.cmd");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, "@ECHO off\r\nreal-gemini.exe %*\r\n").unwrap();
+        let one_line = vec!["--prompt=hello".to_owned()];
+        let (program, got) =
+            launch_target(&other.display().to_string(), &one_line, &env, true).unwrap();
+        assert_eq!(program, other);
+        assert_eq!(got, vec![std::ffi::OsString::from("--prompt=hello")]);
+        let err = launch_target(&other.display().to_string(), &args, &env, true).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let refused = refused_launch(&err).unwrap();
+        assert_eq!(
+            refused.code,
+            Some(crate::driver::ReasonCode::MultilineThroughBatchShim)
+        );
+        assert_eq!(refused.kind, crate::driver::ErrorKind::CannotRun);
+        // Not found: `NotFound`, never a bare name left for the system to look up.
+        let err = launch_target("no-such-tool", &one_line, &env, true).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(refused_launch(&err).is_none());
+    }
+
+    /// The shim's script must be in its own `node_modules`; without Node beside it, Node is
+    /// found like any tool, and without one at all the shim isn't run this way.
+    #[test]
+    fn an_npm_shim_runs_only_its_own_script_with_a_node_found_safely() {
+        let tmp = neutral_tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (shim, script) = npm_folder(&root, false);
+        let pathext = ("PATHEXT".to_owned(), ".COM;.EXE;.BAT;.CMD".to_owned());
+        // No Node anywhere.
+        assert_eq!(
+            npm_shim_target(&shim, std::slice::from_ref(&pathext), true),
+            None
+        );
+        // Node installed in its own folder, on `PATH`.
+        let node_dir = root.join("nodejs");
+        std::fs::create_dir_all(&node_dir).unwrap();
+        std::fs::write(node_dir.join("node.exe"), b"MZ").unwrap();
+        let env = vec![
+            pathext.clone(),
+            ("PATH".to_owned(), node_dir.display().to_string()),
+        ];
+        assert_eq!(
+            npm_shim_target(&shim, &env, true),
+            Some((node_dir.join("node.exe"), script.clone()))
+        );
+        // A package folder that is a link out of `node_modules` is not followed.
+        #[cfg(unix)]
+        {
+            let outside = root.join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("cli.js"), "x").unwrap();
+            let package = script.parent().unwrap();
+            std::fs::remove_dir_all(package).unwrap();
+            std::os::unix::fs::symlink(&outside, package).unwrap();
+            assert_eq!(npm_shim_target(&shim, &env, true), None);
+        }
+    }
+
+    /// Makes `link` a link to the folder `target`, as fnm's `aliases\default` is (a junction on
+    /// Windows).
+    fn link_folder(target: &Path, link: &Path) {
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            let made = Command::new("cmd")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        }
+    }
+
+    /// Removes the link [`link_folder`] made, not what it points at.
+    fn unlink_folder(link: &Path) {
+        #[cfg(unix)]
+        std::fs::remove_file(link).unwrap();
+        #[cfg(windows)]
+        std::fs::remove_dir(link).unwrap();
     }
 
     #[cfg(windows)]
     #[test]
     fn batch_command_preserves_arguments_through_a_path_with_spaces() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = neutral_tempdir().unwrap();
         let shim = dir.path().join("provider shim.cmd");
         std::fs::write(&shim, "@echo off\r\necho [%~1][%~2]\r\n").unwrap();
         let out = build_command_no_window(
@@ -1223,6 +1606,7 @@ example   small-model  16K      4K       no        no";
             &["one two".into(), "three".into()],
             &[],
         )
+        .unwrap()
         .output()
         .unwrap();
         assert_eq!(
@@ -1237,7 +1621,7 @@ example   small-model  16K      4K       no        no";
     #[test]
     fn a_program_planted_in_the_project_is_never_found() {
         use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir().unwrap();
         let project = tmp.path().canonicalize().unwrap().join("project");
         for rel in ["claude", "bin/claude", "node_modules/.bin/claude"] {
             let p = project.join(rel);
@@ -1289,7 +1673,7 @@ example   small-model  16K      4K       no        no";
     #[test]
     fn claude_agy_and_codex_in_local_bin_are_found_with_the_bare_gui_path() {
         use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir().unwrap();
         let home = tmp.path().canonicalize().unwrap();
         let local_bin = home.join(".local/bin");
         std::fs::create_dir_all(&local_bin).unwrap();
@@ -1341,7 +1725,7 @@ example   small-model  16K      4K       no        no";
     #[test]
     fn a_program_in_a_folder_others_can_change_is_named_not_run() {
         use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir().unwrap();
         let open = tmp.path().canonicalize().unwrap().join("open-bin");
         std::fs::create_dir_all(&open).unwrap();
         let claude = open.join("claude");
@@ -1438,7 +1822,7 @@ example   small-model  16K      4K       no        no";
 
     #[test]
     fn resolves_windows_cmd_and_exe_shims_in_temp_dir() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir().unwrap();
         let npm_dir = tmp.path().join("npm");
         std::fs::create_dir_all(&npm_dir).unwrap();
         let shim = npm_dir.join("codex.cmd");
@@ -1464,7 +1848,7 @@ example   small-model  16K      4K       no        no";
     fn windows_pathext_order_with_powershell_shims_prefers_cmd_or_exe() {
         let env = vec![("PATHEXT".into(), ".PS1;.CMD;.JS;.EXE;.cmd".into())];
         assert_eq!(windows_pathext(&env), [".cmd", ".exe", ".bat", ".com"]);
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir().unwrap();
         let npm = tmp.path().canonicalize().unwrap().join("npm");
         std::fs::create_dir_all(&npm).unwrap();
         std::fs::write(npm.join("claude.ps1"), "Write-Output 1.0.0\r\n").unwrap();
@@ -1504,7 +1888,7 @@ example   small-model  16K      4K       no        no";
     /// found there with only the system folders on `PATH`.
     #[test]
     fn windows_each_install_folder_is_searched() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let env = vec![
             (
@@ -1563,7 +1947,7 @@ example   small-model  16K      4K       no        no";
     #[cfg(windows)]
     #[test]
     fn windows_a_program_planted_in_the_project_is_never_found() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir().unwrap();
         let project = tmp.path().canonicalize().unwrap().join("project");
         for rel in [
             r"claude.exe",
@@ -1620,7 +2004,7 @@ example   small-model  16K      4K       no        no";
     #[cfg(windows)]
     #[test]
     fn windows_a_shims_bare_program_is_never_taken_from_the_working_folder() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir().unwrap();
         let project = tmp.path().join("worktree");
         let shims = tmp.path().join("npm");
         std::fs::create_dir_all(&project).unwrap();
@@ -1630,7 +2014,7 @@ example   small-model  16K      4K       no        no";
         std::fs::write(&shim, "@ECHO off\r\nplanted-node PLANTED %*\r\n").unwrap();
         let program = shim.display().to_string();
 
-        let mut cmd = build_command_no_window(&program, &[], &[]);
+        let mut cmd = build_command_no_window(&program, &[], &[]).unwrap();
         cmd.current_dir(&project);
         let out = cmd.output().unwrap();
         assert!(!String::from_utf8_lossy(&out.stdout).contains("PLANTED"));
@@ -1650,7 +2034,7 @@ example   small-model  16K      4K       no        no";
         .unwrap();
         assert!(!out.stdout.contains("PLANTED"), "{}", out.stdout);
         // Without it, cmd.exe would have run the planted program: the check above means it.
-        let mut cmd = build_command_no_window(&program, &[], &[]);
+        let mut cmd = build_command_no_window(&program, &[], &[]).unwrap();
         cmd.current_dir(&project)
             .env_remove(tamma_core::tool_path::NO_CWD_EXE_SEARCH);
         let out = cmd.output().unwrap();
@@ -1664,7 +2048,7 @@ example   small-model  16K      4K       no        no";
     #[cfg(windows)]
     #[test]
     fn windows_cmd_shim_passes_metacharacters_through_safely() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir().unwrap();
         let dir = tmp.path().join("npm prefix");
         std::fs::create_dir_all(&dir).unwrap();
         echo_args_exe(&dir.join("echo-args.exe"));
@@ -1689,6 +2073,7 @@ example   small-model  16K      4K       no        no";
             format!("\" & echo INJECTED> \"{}\" & \"", marker.display()),
         ];
         let out = build_command_no_window(&shim.display().to_string(), &args, &[])
+            .unwrap()
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");
@@ -1699,15 +2084,19 @@ example   small-model  16K      4K       no        no";
         let want: Vec<String> = args.iter().map(|a| format!("{a:?}")).collect();
         assert_eq!(got, want);
         assert!(!marker.exists(), "an argument ran a command");
-        // A line break would end the command line early: refused, nothing started.
+        // A line break would end the command line early: refused (this isn't an npm shim Tamma
+        // can run with Node directly), nothing started.
         let err = build_command_no_window(
             &shim.display().to_string(),
             &["one\r\necho INJECTED".to_owned()],
             &[],
         )
-        .output()
         .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            refused_launch(&err).and_then(|e| e.code),
+            Some(crate::driver::ReasonCode::MultilineThroughBatchShim)
+        );
     }
 
     #[cfg(unix)]
@@ -1715,7 +2104,7 @@ example   small-model  16K      4K       no        no";
     fn detects_real_script_binary_version_and_json_auth() {
         use std::os::unix::fs::PermissionsExt;
 
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir().unwrap();
         let bin = tmp.path().join("claude");
         std::fs::write(
             &bin,
@@ -1757,7 +2146,7 @@ example   small-model  16K      4K       no        no";
 
     #[test]
     fn detects_missing_binary_honestly() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir().unwrap();
         let env = vec![
             ("PATH".into(), tmp.path().to_string_lossy().into_owned()),
             ("HOME".into(), tmp.path().to_string_lossy().into_owned()),
@@ -1864,10 +2253,22 @@ example   small-model  16K      4K       no        no";
     fn windows_every_provider_is_found_in_every_install_location() {
         let names = every_provider_program();
         for (what, rel, npm_style) in windows_locations() {
-            let tmp = tempfile::tempdir().unwrap();
+            let tmp = neutral_tempdir().unwrap();
             let root = tmp.path().canonicalize().unwrap();
             let env = windows_env(&root);
             let dir = rel.split('\\').fold(root.clone(), |p, part| p.join(part));
+            if dir.ends_with(Path::new("aliases").join("default")) {
+                // fnm's default alias is a link to a version in `node-versions`.
+                let version = dir
+                    .parent()
+                    .and_then(Path::parent)
+                    .unwrap()
+                    .join("node-versions")
+                    .join("v22.11.0")
+                    .join("installation");
+                std::fs::create_dir_all(&version).unwrap();
+                link_folder(&version, &dir);
+            }
             std::fs::create_dir_all(&dir).unwrap();
             for name in &names {
                 let want = if npm_style {
@@ -1893,7 +2294,7 @@ example   small-model  16K      4K       no        no";
     /// which is skipped even when inherited); fnm's default alias is what is found.
     #[test]
     fn windows_claude_under_fnm_is_found_and_the_shells_folder_is_skipped() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let fnm = root.join("roaming").join("fnm");
         let version = fnm
@@ -1905,7 +2306,10 @@ example   small-model  16K      4K       no        no";
             .join("local")
             .join("fnm_multishells")
             .join("120312_1796352851489");
-        for dir in [&version, &alias, &multishell] {
+        // fnm's default alias: a link to the version (a junction on Windows).
+        std::fs::create_dir_all(&version).unwrap();
+        link_folder(&version, &alias);
+        for dir in [&version, &multishell] {
             std::fs::create_dir_all(dir).unwrap();
             for file in ["claude", "claude.cmd", "claude.ps1", "node.exe"] {
                 std::fs::write(dir.join(file), b"x").unwrap();
@@ -1928,7 +2332,7 @@ example   small-model  16K      4K       no        no";
             Some(alias.join("claude.cmd"))
         );
         // No default alias: the newest installed version.
-        std::fs::remove_dir_all(&alias).unwrap();
+        unlink_folder(&alias);
         std::fs::create_dir_all(
             fnm.join("node-versions")
                 .join("v20.1.0")
@@ -1942,7 +2346,12 @@ example   small-model  16K      4K       no        no";
         // `%FNM_DIR%` moves fnm's folder.
         let moved = root.join("fnm-elsewhere");
         let moved_alias = moved.join("aliases").join("default");
-        std::fs::create_dir_all(&moved_alias).unwrap();
+        let moved_version = moved
+            .join("node-versions")
+            .join("v18.0.0")
+            .join("installation");
+        std::fs::create_dir_all(&moved_version).unwrap();
+        link_folder(&moved_version, &moved_alias);
         std::fs::write(moved_alias.join("claude.cmd"), b"x").unwrap();
         env.push(("FNM_DIR".into(), moved.display().to_string()));
         assert_eq!(
@@ -1955,7 +2364,7 @@ example   small-model  16K      4K       no        no";
     /// is never found by name, even on `PATH`; the person may still choose it by hand.
     #[test]
     fn windows_another_apps_copy_of_agy_is_never_found_automatically() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let copy = root
             .join("home")
@@ -1987,7 +2396,7 @@ example   small-model  16K      4K       no        no";
     #[test]
     fn windows_antigravity_app_without_its_cli_is_told_apart() {
         use tamma_core::tool_path::InstalledApp;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let env = windows_env(&root);
         let app = |apps: &[InstalledApp]| {
@@ -2036,7 +2445,7 @@ example   small-model  16K      4K       no        no";
     /// The bundle in `~/Applications` on macOS.
     #[test]
     fn antigravity_app_bundle_is_found_on_macos() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir().unwrap();
         let home = tmp.path().canonicalize().unwrap();
         let bundle = home.join("Applications").join("Antigravity IDE.app");
         std::fs::create_dir_all(&bundle).unwrap();
@@ -2051,7 +2460,7 @@ example   small-model  16K      4K       no        no";
     #[cfg(windows)]
     #[test]
     fn windows_detection_says_the_antigravity_app_is_installed_without_agy() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = neutral_tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let env = windows_env(&root);
         let pids = tamma_core::agent_pids::AgentPidRegistry::new();

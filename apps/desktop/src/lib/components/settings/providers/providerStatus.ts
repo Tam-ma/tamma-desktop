@@ -77,9 +77,14 @@ const VALID_AUTH_STATES: readonly ProviderAuthState[] = ["authenticated", "requi
 
 /** Why an account can't run, in the person's language: a known code, else a general sentence. */
 export function cannotRunReason(code: string | null | undefined): string {
-  return code === "agy_sign_in_unconfirmed"
-    ? i18n.t("provider.cannotRun.agy_sign_in_unconfirmed")
-    : i18n.t("provider.cannotRun.other");
+  switch (code) {
+    case "agy_sign_in_unconfirmed":
+      return i18n.t("provider.cannotRun.agy_sign_in_unconfirmed");
+    case "multiline_through_batch_shim":
+      return i18n.t("provider.cannotRun.multiline_through_batch_shim");
+    default:
+      return i18n.t("provider.cannotRun.other");
+  }
 }
 
 /** The reason code for an account that must sign in again (it can, here, unlike other stops). */
