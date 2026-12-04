@@ -822,39 +822,51 @@ pub fn login_shell_path(
             reader.store(DONE, Ordering::SeqCst);
         }
     }
-    // However this call ends: a reader still waiting is counted until it finishes.
+    // However this call ends: a reader still waiting is counted until it finishes. Counted
+    // before it is marked left, so a reader finishing at that moment never takes away a count
+    // that was not added yet.
     let leave = |reader: &AtomicU8| {
+        LEFT_READERS.fetch_add(1, Ordering::SeqCst);
         if reader
             .compare_exchange(RUNNING, LEFT, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
+            .is_err()
         {
-            LEFT_READERS.fetch_add(1, Ordering::SeqCst);
+            LEFT_READERS.fetch_sub(1, Ordering::SeqCst);
         }
     };
+    // The shell is watched without being reaped: until `stop_group` reaps it, its pid (its
+    // process group's id) cannot be given to another process, so signalling the group only
+    // ever reaches what this shell started.
     let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) if Instant::now() < deadline => {
+    let exited = loop {
+        match exited_unreaped(&child) {
+            Some(false) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            _ => break None,
+            other => break other,
         }
     };
-    let Some(status) = status else {
-        stop_group(&mut child);
-        // Killing the group closes the pipe unless a program left it.
-        let _ = recv.recv_timeout(Duration::from_millis(200));
-        leave(&reader);
-        return LoginShell::TimedOut;
-    };
+    match exited {
+        Some(true) => {}
+        stopped => {
+            stop_group(&mut child);
+            // Killing the group closes the pipe unless a program left it.
+            let _ = recv.recv_timeout(Duration::from_millis(200));
+            leave(&reader);
+            return match stopped {
+                Some(_) => LoginShell::TimedOut,
+                None => LoginShell::Failed("the login shell could not be watched"),
+            };
+        }
+    }
     // The shell has exited; a program it left running may still hold the pipe.
     let out = recv
         .recv_timeout(Duration::from_millis(200))
         .unwrap_or_default();
-    stop_group(&mut child);
+    // Stops what the shell left running in its group, then reaps the shell.
+    let status = stop_group(&mut child);
     leave(&reader);
-    if !status.success() {
+    if !status.is_some_and(|s| s.success()) {
         return LoginShell::Failed("the login shell exited with an error");
     }
     match parse_marked_path(&String::from_utf8_lossy(&out)) {
@@ -913,15 +925,34 @@ fn read_shell_output(
     buf
 }
 
+/// Whether the shell has exited, leaving it unreaped (`WNOWAIT`) so its pid stays reserved.
+/// `None` when it cannot be told.
 #[cfg(unix)]
-fn stop_group(child: &mut std::process::Child) {
+fn exited_unreaped(child: &std::process::Child) -> Option<bool> {
+    use rustix::process::{waitid, Pid, WaitId, WaitIdOptions};
+    let pid = Pid::from_raw(i32::try_from(child.id()).ok()?)?;
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    loop {
+        match waitid(WaitId::Pid(pid), options) {
+            Ok(status) => return Some(status.is_some()),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Kills the shell's process group, then reaps the shell. Called only while the shell is
+/// unreaped, so the group id is still the shell's.
+#[cfg(unix)]
+fn stop_group(child: &mut std::process::Child) -> Option<std::process::ExitStatus> {
     use nix::sys::signal::{killpg, Signal};
     use nix::unistd::Pid;
     if let Ok(pid) = i32::try_from(child.id()) {
         let _ = killpg(Pid::from_raw(pid), Signal::SIGKILL);
     }
+    // The shell itself, should the group signal have failed (still unreaped, so still ours).
     let _ = child.kill();
-    let _ = child.wait();
+    child.wait().ok()
 }
 
 /// The `PATH` between the markers (the last pair, so a profile that prints first can't fake it).
@@ -1300,8 +1331,7 @@ mod tests {
         let turn = TURN
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Well under the hanging test's `sleep 30`: a reader that waits for that sleep means
-        // the shell's group was not stopped.
+        // A left reader stops by itself within `LEFT_READER_LIMIT` (1 s in tests).
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while LEFT_READERS.load(Ordering::SeqCst) > 0 {
             assert!(
@@ -1459,20 +1489,98 @@ mod tests {
         let _turn = one_login_shell_at_a_time();
         let tmp = tempfile::tempdir().unwrap();
         let shell = tmp.path().join("slow-shell");
-        write_exec(&shell, "#!/bin/sh\n/bin/sleep 30 &\n/bin/sleep 30\n");
+        write_exec(
+            &shell,
+            "#!/bin/sh\n/bin/sleep 30 &\necho $! > \"$HOME/background.pid\"\n/bin/sleep 30\n",
+        );
         let started = std::time::Instant::now();
         let got = login_shell_path(&shell, tmp.path(), &[], Duration::from_millis(300));
         assert_eq!(got, LoginShell::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(5));
-        // Stopping the group closed the pipe: no reader is left waiting for the `sleep 30`.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while LEFT_READERS.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        let returned = std::time::Instant::now();
+        // Stopping the group ended the background `sleep 30` too ...
+        let pid: i32 = std::fs::read_to_string(tmp.path().join("background.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = returned + Duration::from_secs(5);
+        while nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok() {
             assert!(
                 std::time::Instant::now() < deadline,
-                "a reader was left behind"
+                "the shell's background program kept running"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        // ... so the pipe closed and the reader finished at once, not at its own limit.
+        while LEFT_READERS.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            assert!(
+                returned.elapsed() < LEFT_READER_LIMIT / 2,
+                "the reader waited for its limit, not the end of the output"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A program the shell started that leaves its process group survives the group being
+    /// stopped and keeps the output pipe open. Reading the login shell is refused only until
+    /// the reader left on that pipe stops, then works again.
+    #[test]
+    fn a_program_that_left_the_shells_group_blocks_later_reads_only_for_a_while() {
+        let _turn = one_login_shell_at_a_time();
+        let tmp = tempfile::tempdir().unwrap();
+        let holder_pid = tmp.path().join("holder.pid");
+        /// Ends the program that left the group, however the test ends.
+        struct Holder(std::path::PathBuf);
+        impl Drop for Holder {
+            fn drop(&mut self) {
+                if let Some(pid) = std::fs::read_to_string(&self.0)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<i32>().ok())
+                {
+                    let _ = nix::sys::signal::kill(
+                        nix::unistd::Pid::from_raw(pid),
+                        nix::sys::signal::Signal::SIGKILL,
+                    );
+                }
+            }
+        }
+        let _holder = Holder(holder_pid.clone());
+        let leaving = tmp.path().join("leaving-shell");
+        // `perl -e 'setpgrp'` puts the program in a process group of its own; it inherits the
+        // shell's output, so the pipe stays open after the shell is gone.
+        write_exec(
+            &leaving,
+            "#!/bin/sh\n/usr/bin/perl -e 'setpgrp(0, 0); exec @ARGV or die' /bin/sleep 30 &\necho $! > \"$HOME/holder.pid\"\nexec /bin/sh -c \"$3\"\n",
+        );
+        let got = login_shell_path(&leaving, tmp.path(), &[], Duration::from_secs(5));
+        assert_eq!(got, LoginShell::Failed("the login shell printed no PATH"));
+        assert!(holder_pid.is_file(), "the program never started");
+        let left_at = std::time::Instant::now();
+        let good = tmp.path().join("good-shell");
+        write_exec(
+            &good,
+            "#!/bin/sh\nPATH=/home/dev/bin:/usr/bin\nexport PATH\nexec /bin/sh -c \"$3\"\n",
+        );
+        // While the left reader waits, a new read is refused ...
+        assert_eq!(
+            login_shell_path(&good, tmp.path(), &[], Duration::from_secs(5)),
+            LoginShell::Failed("an earlier login shell is still running")
+        );
+        // ... and once it has stopped (`LEFT_READER_LIMIT`), reading works again.
+        let deadline = left_at + LEFT_READER_LIMIT + Duration::from_secs(5);
+        while LEFT_READERS.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the left reader never stopped"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(left_at.elapsed() >= LEFT_READER_LIMIT / 2);
+        assert_eq!(
+            login_shell_path(&good, tmp.path(), &[], Duration::from_secs(5)),
+            LoginShell::Found("/home/dev/bin:/usr/bin".into())
+        );
     }
 
     #[test]
