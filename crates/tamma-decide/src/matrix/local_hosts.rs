@@ -151,7 +151,7 @@ pub struct HttpCommandAnalysis {
 ///
 /// Never matches across families (`127.0.0.1:3000` never credits `[::1]:3000` or `localhost:3000`)
 /// or across distinct loopback addresses (`127.0.0.1:3000` never credits `127.0.0.2:3000`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RunListenerTarget {
     /// Exact IPv4 loopback address + port (e.g. `127.0.0.1:8792`).
     V4(Ipv4Addr, u16),
@@ -162,6 +162,21 @@ pub enum RunListenerTarget {
 }
 
 impl RunListenerTarget {
+    /// Extracts the exact loopback `(address / family, port)` target from a canonical loopback
+    /// URL, or `None` for non-loopback / obfuscated / portless URLs.
+    pub fn from_url(u: &ParsedUrlTarget) -> Option<Self> {
+        let port = u.port?;
+        if !u.canonical_loopback {
+            return None;
+        }
+        match u.literal_ip {
+            Some(IpAddr::V4(v4)) => Some(Self::V4(v4, port)),
+            Some(IpAddr::V6(v6)) => Some(Self::V6(v6, port)),
+            None if u.host.eq_ignore_ascii_case("localhost") => Some(Self::Localhost(port)),
+            None => None,
+        }
+    }
+
     /// Returns `true` only when `u` targets the exact loopback address/family and port verified
     /// by `self`.
     pub fn matches_url(&self, u: &ParsedUrlTarget) -> bool {

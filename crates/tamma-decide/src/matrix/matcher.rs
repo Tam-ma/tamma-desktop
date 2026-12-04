@@ -141,10 +141,13 @@ const MAX_PACKED_REFS_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_PATH_COMPONENTS: usize = 128;
 
+const UNKNOWN_OUTSIDE_CWD: &str = "/__tamma_outside_unknown__";
+
 /// `dunce` canonicalization: the same as `std::fs::canonicalize` on Unix; on Windows a
 /// plain drive or UNC spelling instead of `\\?\`, so it compares with typed paths.
 fn canonicalize_if_exists(path: PathBuf) -> PathBuf {
-    tamma_core::paths::canonicalize(&path).unwrap_or(path)
+    tamma_core::paths::canonicalize(&path)
+        .unwrap_or_else(|_| tamma_core::paths::simplified(&path).to_path_buf())
 }
 
 /// Local matching context (paths, confirmed commands, sandbox state, and facts).
@@ -166,9 +169,15 @@ pub struct MatchContext {
     /// Exact loopback `(address / family, port)` targets verified as exclusively owned by this
     /// run (for `net.request.local` / `net.request.local.write`). Never inferred from port alone.
     pub run_listeners: Vec<super::local_hosts::RunListenerTarget>,
+    /// Per-target `local.service` classifications keyed by exact `(address / family, port)` so
+    /// one segment's tier (e.g. `run` or `project`) can never leak onto another segment's URL.
+    pub local_services:
+        BTreeMap<super::local_hosts::RunListenerTarget, super::risky_services::LocalServiceClass>,
     /// Optional decision-time DNS resolutions (`lowercase_hostname -> resolved_ips`) used to
     /// upgrade public-looking hostnames that resolve to metadata, LAN, or loopback addresses.
     pub resolved_hosts: BTreeMap<String, Vec<std::net::IpAddr>>,
+    /// Closed-code `net_target` metadata populated by the listener probe (never paths/hosts/ports).
+    pub net_target: Option<super::risky_services::NetTargetEvent>,
     pub sandbox_verified: bool,
     /// True only when the active OS sandbox actually mounts a per-run private `/tmp` (e.g.
     /// Linux mount-namespace bind of `scratch_root` onto `/tmp`). Defaults to `false`: even
@@ -184,10 +193,22 @@ pub struct MatchContext {
     created_links: Vec<PathBuf>,
     /// Set when an earlier segment in the same compound command assigned to `PWD`, `OLDPWD`, or `CDPATH`.
     pwd_tainted: bool,
+    /// Set when an earlier `cd`/`pushd`/`popd` segment could not be resolved identically to the
+    /// shell (e.g. `cd -P`, `cd sym/..`, `popd`, `cd -`, or escaped target), so relative Unix
+    /// socket paths fail closed at level 101 instead of relying on a mismatched `cwd`.
+    cwd_untrusted: bool,
     /// Set when an earlier segment in the same compound command assigned to `HOME`.
     home_tainted: bool,
     /// Per-classification path-expansion budget and `canonicalize`/`symlink_metadata` cache.
     eval_state: Arc<Mutex<PathEvalState>>,
+    /// Pre-canonicalization `run_root` spelling passed to [`Self::for_run`], preserved so
+    /// `path_is_inside_state_root` and `classify_unix_socket` reject symlink aliases and `..`
+    /// components that canonicalization would otherwise erase.
+    raw_run_root: Option<PathBuf>,
+    /// Pre-canonicalization `scratch_root` spelling passed to [`Self::with_scratch_root`].
+    raw_scratch_root: Option<PathBuf>,
+    /// Pre-canonicalization `read_roots` spellings passed to [`Self::with_read_roots`].
+    raw_read_roots: Vec<PathBuf>,
     #[cfg(test)]
     bundled_cli: Option<tamma_git::secret_hook::BundledCli>,
     /// Entry cap for the recursive tree walk (defaults to `MAX_TREE_WALK_ENTRIES`).
@@ -212,7 +233,9 @@ impl Default for MatchContext {
             test_commands: Vec::new(),
             preview_commands: Vec::new(),
             run_listeners: Vec::new(),
+            local_services: BTreeMap::new(),
             resolved_hosts: BTreeMap::new(),
+            net_target: None,
             sandbox_verified: false,
             private_tmp_mounted: false,
             facts: FactSet::new(),
@@ -220,8 +243,12 @@ impl Default for MatchContext {
             net: crate::netscan::NetPolicy::default(),
             created_links: Vec::new(),
             pwd_tainted: false,
+            cwd_untrusted: false,
             home_tainted: false,
             eval_state: Arc::new(Mutex::new(PathEvalState::default())),
+            raw_run_root: None,
+            raw_scratch_root: None,
+            raw_read_roots: Vec::new(),
             #[cfg(test)]
             bundled_cli: None,
             tree_walk_entry_cap: MAX_TREE_WALK_ENTRIES,
@@ -233,11 +260,13 @@ impl Default for MatchContext {
 
 impl MatchContext {
     pub fn for_run(run_root: impl Into<PathBuf>) -> Self {
-        let root = canonicalize_if_exists(run_root.into());
+        let raw = run_root.into();
+        let root = canonicalize_if_exists(raw.clone());
         Self {
             cwd: Some(root.clone()),
             project_root: Some(root.clone()),
             run_root: Some(root),
+            raw_run_root: Some(raw),
             ..Self::default()
         }
     }
@@ -248,12 +277,16 @@ impl MatchContext {
     }
 
     pub fn with_scratch_root(mut self, scratch_root: impl Into<PathBuf>) -> Self {
-        self.scratch_root = Some(canonicalize_if_exists(scratch_root.into()));
+        let raw = scratch_root.into();
+        self.raw_scratch_root = Some(raw.clone());
+        self.scratch_root = Some(canonicalize_if_exists(raw));
         self
     }
 
     pub fn with_read_roots(mut self, read_roots: impl IntoIterator<Item = PathBuf>) -> Self {
-        self.read_roots = read_roots.into_iter().map(canonicalize_if_exists).collect();
+        let raw: Vec<PathBuf> = read_roots.into_iter().collect();
+        self.raw_read_roots = raw.clone();
+        self.read_roots = raw.into_iter().map(canonicalize_if_exists).collect();
         self
     }
 
@@ -308,6 +341,15 @@ impl MatchContext {
     /// Returns a fresh working clone with canonicalized existing roots and a clean per-call cache/budget.
     fn prepare_for_classification(&self) -> Self {
         let mut c = self.clone();
+        if c.raw_run_root.is_none() {
+            c.raw_run_root = c.run_root.clone();
+        }
+        if c.raw_scratch_root.is_none() {
+            c.raw_scratch_root = c.scratch_root.clone();
+        }
+        if c.raw_read_roots.is_empty() && !c.read_roots.is_empty() {
+            c.raw_read_roots = c.read_roots.clone();
+        }
         c.run_root = c.run_root.map(canonicalize_if_exists);
         c.project_root = c.project_root.map(canonicalize_if_exists);
         c.scratch_root = c.scratch_root.map(canonicalize_if_exists);
@@ -391,11 +433,29 @@ impl MatchContext {
         self
     }
 
+    pub fn with_net_target(mut self, net_target: super::risky_services::NetTargetEvent) -> Self {
+        self.net_target = Some(net_target);
+        self
+    }
+
     pub fn with_run_listeners(
         mut self,
         listeners: impl IntoIterator<Item = super::local_hosts::RunListenerTarget>,
     ) -> Self {
         self.run_listeners = listeners.into_iter().collect();
+        self
+    }
+
+    pub fn with_local_service_targets(
+        mut self,
+        entries: impl IntoIterator<
+            Item = (
+                super::local_hosts::RunListenerTarget,
+                super::risky_services::LocalServiceClass,
+            ),
+        >,
+    ) -> Self {
+        self.local_services = entries.into_iter().collect();
         self
     }
 
@@ -421,7 +481,6 @@ impl MatchContext {
     pub(crate) fn url_matches_run_listener(&self, u: &super::local_hosts::ParsedUrlTarget) -> bool {
         self.run_listeners.iter().any(|t| t.matches_url(u))
     }
-
     pub fn with_sandbox_verified(mut self, verified: bool) -> Self {
         self.sandbox_verified = verified;
         self
@@ -529,6 +588,8 @@ pub struct Classification {
     pub fallback_hit: Option<FallbackHit>,
     /// One entry per part of a shell command (empty for other tools): what each part is and why.
     pub part_decisions: Vec<PartDecision>,
+    /// Closed-code network target metadata for `curl`/`wget` requests (design §7).
+    pub net_target: Option<super::risky_services::NetTargetEvent>,
     /// What the curl/wget secret scan found, as closed codes and counts (`None` for any other
     /// program).
     pub net: Option<crate::netscan::NetFacts>,
@@ -889,6 +950,7 @@ fn unknown_classification(parts: u16) -> Classification {
         command_shape: None,
         fallback_hit: None,
         part_decisions: Vec::new(),
+        net_target: None,
         net: None,
     }
 }
@@ -941,6 +1003,7 @@ fn build_classification(
         command_shape: None,
         fallback_hit: None,
         part_decisions: Vec::new(),
+        net_target: None,
         net: None,
     }
 }
@@ -1007,7 +1070,14 @@ fn fact_value_matches(action_id: &str, fact_key: &str, actual: &str, expected: &
         // Shared or production database matches `shared_or_production`.
         ("db.env", "shared_or_production") => matches!(actual, "shared" | "production"),
         // `browser.*.local` uses `url.host = "local"`; treat `"loopback"` and `"local"` as equivalent.
-        ("url.host", "local") | ("url.host", "loopback") => matches!(actual, "loopback" | "local"),
+        // Run-owned Unix sockets also satisfy `net.request.local` / `net.request.local.write`
+        // (gated by `local.service = "run"`).
+        ("url.host", "local") => matches!(actual, "loopback" | "local"),
+        ("url.host", "loopback") => {
+            matches!(actual, "loopback" | "local")
+                || (actual == "unix"
+                    && matches!(action_id, "net.request.local" | "net.request.local.write"))
+        }
         _ => false,
     }
 }
@@ -1561,7 +1631,7 @@ fn resolve_logical_path(raw: &str, cwd: Option<&Path>, home: Option<&Path>) -> R
     let joined = if p.is_absolute() || expanded_raw.starts_with('~') || unplaceable {
         p.to_path_buf()
     } else if let Some(base) = cwd {
-        base.join(p)
+        join_raw_preserving_parent_dirs(base, p)
     } else {
         p.to_path_buf()
     };
@@ -1588,6 +1658,28 @@ fn resolve_logical_path(raw: &str, cwd: Option<&Path>, home: Option<&Path>) -> R
         unplaceable,
         expanded_raw,
     }
+}
+
+/// Joins a relative path onto `base` for `ResolvedPath.raw_joined` without letting a Windows
+/// verbatim `\\?\` prefix on `base` collapse or turn `..` components in `rel` into literal
+/// non-`ParentDir` segments before symlink / created-link walks inspect them.
+fn join_raw_preserving_parent_dirs(base: &Path, rel: &Path) -> PathBuf {
+    if let Some(base_s) = base.to_str() {
+        if base_s.starts_with(r"\\?\") {
+            let stripped = plat_path::strip_verbatim_prefix_str(base_s);
+            let sb = stripped.as_bytes();
+            let mut out = if sb.len() == 2 && sb[0].is_ascii_alphabetic() && sb[1] == b':' {
+                PathBuf::from(format!(r"{stripped}\"))
+            } else {
+                PathBuf::from(stripped.as_ref())
+            };
+            for comp in rel.components() {
+                out.push(comp.as_os_str());
+            }
+            return out;
+        }
+    }
+    base.join(rel)
 }
 
 /// Returns true if a path string contains shell glob metacharacters (`*`, `?`, `[`).
@@ -2245,18 +2337,70 @@ fn is_hardlinked_or_special_file(path: &Path) -> bool {
     }
 }
 
+/// Returns `true` when `read_root` (a canonicalized read root matched by `lexically_in_read_root`)
+/// is permitted under `ctx.state_root`:
+/// - Read roots outside `state_root` (such as an original project checkout) are permitted as long
+///   as their raw spelling is also outside `state_root`.
+/// - Read roots inside `state_root` (by either raw or canonical spelling) are permitted ONLY when
+///   BOTH their raw pre-canonicalization spelling (`ctx.raw_read_roots`) and canonical path pass
+///   `is_managed_evidence_read_root_under_state_root` (`<state_root>/workflows/runs/<id>/evidence`).
+fn read_root_permitted_under_state_root(read_root: &Path, ctx: &MatchContext) -> bool {
+    let Some(ref sr) = ctx.state_root else {
+        return true;
+    };
+    let norm_sr = normalize_path(sr);
+    let norm_rr = normalize_path(read_root);
+    let matched_pair = ctx
+        .raw_read_roots
+        .iter()
+        .zip(ctx.read_roots.iter())
+        .find(|(_, canon_r)| plat_path::same(&normalize_path(canon_r), &norm_rr));
+    let raw_entry = matched_pair.map(|(raw_r, _)| raw_r.as_path());
+    let canon_entry = matched_pair
+        .map(|(_, canon_r)| canon_r.as_path())
+        .or_else(|| {
+            ctx.read_roots
+                .iter()
+                .find(|canon_r| plat_path::same(&normalize_path(canon_r), &norm_rr))
+                .map(PathBuf::as_path)
+        })
+        .unwrap_or(read_root);
+    let in_state = plat_path::within(&norm_rr, &norm_sr)
+        || plat_path::strip_raw_prefix(canon_entry, &norm_sr).is_some()
+        || raw_entry.is_some_and(|raw_r| {
+            plat_path::within(&normalize_path(raw_r), &norm_sr)
+                || plat_path::strip_raw_prefix(raw_r, &norm_sr).is_some()
+        });
+    if !in_state {
+        return true;
+    }
+    raw_entry.is_some_and(|raw_r| {
+        super::risky_services::is_managed_evidence_read_root_under_state_root(raw_r, sr)
+    }) && super::risky_services::is_managed_evidence_read_root_under_state_root(canon_entry, sr)
+}
+
 /// Returns the matching read root when `resolved` sits inside one of `ctx.read_roots` without
 /// escaping it via a symlink, traversing a command-created link, or naming a hard-linked /
 /// non-regular file.
 ///
-/// Read roots that are relative, hold or equal `run_root`, or hold or equal `state_root` are
+/// Read roots that are relative, hold or equal `run_root`, hold or equal `state_root`, or sit
+/// inside `state_root` without matching a validated non-symlink managed evidence folder are
 /// ignored (fail closed).
 fn read_root_for_path(resolved: &ResolvedPath, ctx: &MatchContext) -> Option<PathBuf> {
     if path_traverses_created_link(&resolved.raw_joined, &resolved.path, &ctx.created_links) {
         return None;
     }
     let rr = lexically_in_read_root(resolved, ctx)?;
-    if escapes_root_via_symlink(&resolved.raw_joined, &resolved.path, &rr, ctx) {
+    if !read_root_permitted_under_state_root(&rr, ctx) {
+        return None;
+    }
+    let canon_rr = ctx
+        .read_roots
+        .iter()
+        .find(|r| plat_path::same(&normalize_path(r), &rr))
+        .map(PathBuf::as_path)
+        .unwrap_or(&rr);
+    if escapes_root_via_symlink(&resolved.raw_joined, &resolved.path, canon_rr, ctx) {
         return None;
     }
     if is_hardlinked_or_special_file(&resolved.raw_joined) {
@@ -2763,15 +2907,25 @@ fn path_is_inside_state_root(
     if !in_state {
         return false;
     }
-    // The run's own private temp folder may live under Tamma's state root (e.g.,
-    // `<state>/worktrees/scratch/<wt>`). Paths that stay strictly inside it without
-    // escaping via symlink are the run's own scratch, not protected daemon state.
-    if let Some(scratch) = ctx.scratch_root.as_deref().map(normalize_path) {
-        if plat_path::within(&scratch, &norm_sr)
-            && !plat_path::same(&scratch, &norm_sr)
-            && plat_path::within(&resolved.path, &scratch)
-            && canon_resolved.is_none_or(|cr| plat_path::within(&cr.path, &scratch))
-            && !escapes_root_via_symlink(&resolved.raw_joined, &resolved.path, &scratch, ctx)
+    // Only carve out a validated managed per-run worktree (`run_root`) or private temp folder
+    // (`scratch_root`) strictly inside `state_root` (never `state_root` itself,
+    // `<state_root>/worktrees`, another protected state subdir, or a symlink-aliased/`..` root),
+    // validating BOTH the original pre-canonicalization spelling and the canonical root.
+    let managed_run = ctx.run_root.as_deref().filter(|rr| {
+        let raw = ctx.raw_run_root.as_deref().unwrap_or(rr);
+        super::risky_services::is_managed_run_root_under_state_root(raw, sr)
+            && super::risky_services::is_managed_run_root_under_state_root(rr, sr)
+    });
+    let managed_scratch = ctx.scratch_root.as_deref().filter(|sc| {
+        let raw = ctx.raw_scratch_root.as_deref().unwrap_or(sc);
+        super::risky_services::is_managed_scratch_root_under_state_root(raw, sr)
+            && super::risky_services::is_managed_scratch_root_under_state_root(sc, sr)
+    });
+    for allowed in [managed_run, managed_scratch].into_iter().flatten() {
+        let norm_allowed = normalize_path(allowed);
+        if plat_path::within(&resolved.path, &norm_allowed)
+            && canon_resolved.is_none_or(|cr| plat_path::within(&cr.path, &norm_allowed))
+            && !escapes_root_via_symlink(&resolved.raw_joined, &resolved.path, &norm_allowed, ctx)
         {
             return false;
         }
@@ -5316,6 +5470,9 @@ fn classify_bash(
         });
     }
     whole.part_decisions = parts;
+    if whole.net_target.is_none() {
+        whole.net_target = ctx.net_target.clone();
+    }
     whole
 }
 
@@ -5334,6 +5491,34 @@ pub fn shell_part_argvs(command: &str) -> Option<Vec<Vec<String>>> {
             .filter(|argv| !argv.is_empty())
             .collect(),
     )
+}
+
+/// Result of stripping transparent and elevating shell wrappers from one command argv using the
+/// shipped v2 matrix rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrippedShellWrappers {
+    /// Remaining command argv after peeling leading `VAR=val` assignments and wrappers.
+    pub argv: Vec<String>,
+    /// Leading `VAR=val` assignments collected across peeled wrappers.
+    pub env_assignments: Vec<(String, String)>,
+    /// Nested shell scripts extracted from wrappers like `env -S '...'`, `sh -c '...'`, or `eval`.
+    pub nested_scripts: Vec<String>,
+}
+
+/// Peels leading `VAR=val` assignments and shell wrappers (`env`, `exec`, `command`, `builtin`,
+/// `nohup`, `time`, `nice`, `stdbuf`, `timeout`, `sudo`, `doas`, `runas`, `pkexec`, `su -c`) from
+/// `argv` using the exact same [`strip_wrappers_argv`] grammar as [`classify_call`].
+pub fn strip_shell_wrappers(argv: Vec<String>) -> StrippedShellWrappers {
+    let stripped = strip_wrappers_argv(super::shipped_matrix(), argv, None);
+    let mut nested_scripts = stripped.extra_scripts;
+    if let Some(inner) = stripped.opaque_inner_script {
+        nested_scripts.push(inner);
+    }
+    StrippedShellWrappers {
+        argv: stripped.argv,
+        env_assignments: stripped.env_assignments,
+        nested_scripts,
+    }
 }
 
 /// The `curl`/`wget` parts of a shell command as the secret scan reads them (wrappers removed),
@@ -7022,14 +7207,20 @@ fn classify_bash_depth(
                 ));
             }
             let mut new_cwds = Vec::new();
+            if probe_first.cwd_untrusted {
+                current_ctx.cwd_untrusted = true;
+            }
             new_cwds.push(probe_first.cwd.clone());
             for old_cwd in active_cwds.iter().skip(1) {
                 let mut probe = current_ctx.clone();
                 probe.cwd = old_cwd.clone();
-                if try_apply_dir_change(seg_clean, &mut probe).is_some()
-                    && !new_cwds.contains(&probe.cwd)
-                {
-                    new_cwds.push(probe.cwd);
+                if try_apply_dir_change(seg_clean, &mut probe).is_some() {
+                    if probe.cwd_untrusted {
+                        current_ctx.cwd_untrusted = true;
+                    }
+                    if !new_cwds.contains(&probe.cwd) {
+                        new_cwds.push(probe.cwd);
+                    }
                 }
             }
             // Classify any redirections attached directly to the `cd` segment under each old cwd.
@@ -8059,7 +8250,8 @@ fn try_apply_dir_change(
         return None;
     }
     let pin_outside = |ctx: &mut MatchContext| {
-        ctx.cwd = Some(PathBuf::from("/__tamma_outside_unknown__"));
+        ctx.cwd = Some(PathBuf::from(UNKNOWN_OUTSIDE_CWD));
+        ctx.cwd_untrusted = true;
     };
     let finish = |env_assignments| DirChangeResult {
         env_assignments,
@@ -8072,6 +8264,7 @@ fn try_apply_dir_change(
     }
     let mut j = i + 1;
     let mut after_dd = false;
+    let mut physical_mode = false;
     let mut positional: Vec<&str> = Vec::new();
     while j < tokens.len() {
         let tok = tokens[j].as_str();
@@ -8082,7 +8275,12 @@ fn try_apply_dir_change(
         }
         // Bare `-` means `$OLDPWD`, not a flag.
         if !after_dd && tok.starts_with('-') && tok.len() > 1 {
-            if matches!(tok, "-L" | "-P" | "-e" | "-@" | "-n" | "-LP" | "-PL") {
+            if matches!(tok, "-P" | "-LP" | "-PL") {
+                physical_mode = true;
+                j += 1;
+                continue;
+            }
+            if matches!(tok, "-L" | "-e" | "-@" | "-n") {
                 j += 1;
                 continue;
             }
@@ -8092,7 +8290,7 @@ fn try_apply_dir_change(
         positional.push(tok);
         j += 1;
     }
-    if positional.len() > 1 {
+    if physical_mode || positional.len() > 1 {
         pin_outside(current_ctx);
         return Some(finish(stripped_envs));
     }
@@ -8139,13 +8337,45 @@ fn try_apply_dir_change(
         }
         return Some(finish(stripped_envs));
     }
+    let target_has_parent_dir = Path::new(target)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir));
+    let traverses_symlink_with_parent = target_has_parent_dir && {
+        let base = if Path::new(target).is_absolute() || target.starts_with('~') {
+            Path::new("/")
+        } else {
+            cwd.unwrap_or(Path::new("/"))
+        };
+        let rel = plat_path::strip_raw_prefix(&resolved.raw_joined, base).or_else(|| {
+            current_ctx
+                .cached_canonicalize(base)
+                .and_then(|cb| plat_path::strip_raw_prefix(&resolved.raw_joined, &cb))
+        });
+        rel.is_some_and(|r| {
+            let mut probe = base.to_path_buf();
+            let mut saw_symlink = false;
+            for comp in r.components() {
+                match comp {
+                    Component::Normal(_) => {
+                        probe.push(comp.as_os_str());
+                        if current_ctx.cached_is_symlink(&probe) {
+                            saw_symlink = true;
+                        }
+                    }
+                    Component::ParentDir if saw_symlink => return true,
+                    other => probe.push(other.as_os_str()),
+                }
+            }
+            false
+        })
+    };
     let escaped_via_symlink = infer_path_scope(resolved, current_ctx) == Some("outside")
         && current_ctx
             .project_root
             .as_deref()
             .or(current_ctx.run_root.as_deref())
             .is_some_and(|root| plat_path::within(&resolved.path, &normalize_path(root)));
-    if resolved.unplaceable || escaped_via_symlink {
+    if resolved.unplaceable || escaped_via_symlink || traverses_symlink_with_parent {
         pin_outside(current_ctx);
     } else {
         current_ctx.cwd = Some(resolved.path.clone());
@@ -11778,8 +12008,13 @@ impl MatcherFormHost<'_> {
             .as_deref()
             .map(|r| normalize_path(&r.join(".git/config")));
         for rp in &resolved_list {
-            let in_allowed = infer_path_scope(rp, self.eff_ctx) == Some("run")
-                || (allow_read_roots && is_in_read_root(rp, self.eff_ctx));
+            let matched_read_root = if allow_read_roots {
+                read_root_for_path(rp, self.eff_ctx)
+            } else {
+                None
+            };
+            let in_allowed =
+                infer_path_scope(rp, self.eff_ctx) == Some("run") || matched_read_root.is_some();
             if rp.unplaceable || !in_allowed {
                 return false;
             }
@@ -11793,12 +12028,26 @@ impl MatcherFormHost<'_> {
                     expanded_raw: s,
                 }
             });
-            if path_is_inside_state_root(rp, canon_rp.as_ref(), self.eff_ctx) {
+            let in_managed_evidence_read_root = matched_read_root.as_ref().is_some_and(|rr| {
+                self.eff_ctx.state_root.as_deref().is_some_and(|_| {
+                    let norm_rr = normalize_path(rr);
+                    read_root_permitted_under_state_root(rr, self.eff_ctx)
+                        && canon_rp
+                            .as_ref()
+                            .is_none_or(|cr| plat_path::within(&cr.path, &norm_rr))
+                })
+            });
+            if !in_managed_evidence_read_root
+                && path_is_inside_state_root(rp, canon_rp.as_ref(), self.eff_ctx)
+            {
                 return false;
             }
             let is_own_git_config = allow_repo_git_config
                 && repo_git_cfg.as_ref().is_some_and(|cfg| {
-                    &rp.path == cfg && canon_rp.as_ref().is_none_or(|cr| &cr.path == cfg)
+                    plat_path::same(&rp.path, cfg)
+                        && canon_rp
+                            .as_ref()
+                            .is_none_or(|cr| plat_path::same(&cr.path, cfg))
                 });
             if !is_own_git_config
                 && (path_targets_git_metadata(rp)
@@ -12271,6 +12520,7 @@ fn classify_bash_segment(
     if eff_ctx.sandbox_verified && !facts.contains_key("sandbox") {
         facts.set("sandbox", "verified");
     }
+    let mut http_event_kind: Option<&'static str> = None;
     if let Some(ref ha) = http_analysis {
         if !facts.contains_key("request.body") {
             facts.set("request.body", ha.method.request_body_fact());
@@ -12280,14 +12530,110 @@ fn classify_bash_segment(
                 facts.set("url.host", cls.as_fact_str());
             }
         }
-        if !facts.contains_key("local.service")
-            && !ha.unclassifiable
-            && ha.all_canonical_loopback()
-            && ha.urls.iter().all(|u| eff_ctx.url_matches_run_listener(u))
-        {
-            facts.set("local.service", "run");
-            if !facts.contains_key("process.owner") {
-                facts.set("process.owner", "run");
+        if let Some(ref sock) = ha.unix_socket {
+            let tamma = super::risky_services::TammaEndpoints {
+                ports: Vec::new(),
+                state_root: eff_ctx.state_root.clone(),
+            };
+            let (mut svc, mut kind) = super::risky_services::classify_unix_socket(
+                &sock.path,
+                sock.is_abstract,
+                eff_ctx.cwd.as_deref(),
+                eff_ctx
+                    .raw_run_root
+                    .as_deref()
+                    .or(eff_ctx.run_root.as_deref()),
+                eff_ctx
+                    .raw_scratch_root
+                    .as_deref()
+                    .or(eff_ctx.scratch_root.as_deref()),
+                eff_ctx.home_dir.as_deref(),
+                &tamma,
+                false,
+            );
+            // If an earlier `cd -P` / `cd <symlink>/..` / `popd` invalidated `eff_ctx.cwd`,
+            // a relative Unix socket path cannot be resolved reliably against the shell's real
+            // working directory — fail closed at level 101 (`Tamma` when `state_root` is set,
+            // `Control` otherwise).
+            let is_relative_sock = !sock.is_abstract
+                && !sock.path.is_empty()
+                && !Path::new(&sock.path).is_absolute()
+                && !sock.path.starts_with("~/");
+            let cwd_invalid = eff_ctx.cwd_untrusted
+                || eff_ctx.cwd.as_deref() == Some(Path::new(UNKNOWN_OUTSIDE_CWD));
+            if cwd_invalid && is_relative_sock {
+                let floor_svc = if eff_ctx.state_root.is_some() {
+                    super::risky_services::LocalServiceClass::Tamma
+                } else {
+                    super::risky_services::LocalServiceClass::Control
+                };
+                if floor_svc.strictness_rank() > svc.strictness_rank() {
+                    svc = floor_svc;
+                    kind = (floor_svc == super::risky_services::LocalServiceClass::Tamma)
+                        .then_some("tamma");
+                }
+            }
+            let combined = facts
+                .get("local.service")
+                .and_then(super::risky_services::LocalServiceClass::from_fact_str)
+                .map_or(svc, |prev| prev.stricter(svc));
+            facts.set("local.service", combined.as_fact_str());
+            if combined == svc && kind.is_some() {
+                http_event_kind = kind;
+            }
+        } else if !ha.urls.is_empty() {
+            // Per-URL exact `(address / family, port)` resolution: never let a script-wide
+            // `local.service` fact from one segment lower another segment's URL.
+            let has_loopback = ha
+                .urls
+                .iter()
+                .any(|u| u.host_class == super::local_hosts::UrlHostClass::Loopback);
+            if has_loopback && !eff_ctx.local_services.is_empty() {
+                let mut worst_svc = super::risky_services::LocalServiceClass::Run;
+                for u in &ha.urls {
+                    if u.host_class != super::local_hosts::UrlHostClass::Loopback {
+                        continue;
+                    }
+                    let svc = super::local_hosts::RunListenerTarget::from_url(u)
+                        .and_then(|t| eff_ctx.local_services.get(&t).copied())
+                        .unwrap_or(super::risky_services::LocalServiceClass::Unidentified);
+                    worst_svc = worst_svc.stricter(svc);
+                }
+                // Monotonically combine with any stricter caller-supplied raising tier.
+                if let Some(existing) = facts.get("local.service").and_then(|s| match s {
+                    "unidentified" => Some(super::risky_services::LocalServiceClass::Unidentified),
+                    "risky" => Some(super::risky_services::LocalServiceClass::Risky),
+                    "control" => Some(super::risky_services::LocalServiceClass::Control),
+                    "tamma" => Some(super::risky_services::LocalServiceClass::Tamma),
+                    _ => None,
+                }) {
+                    worst_svc = worst_svc.stricter(existing);
+                }
+                facts.set("local.service", worst_svc.as_fact_str());
+                if worst_svc == super::risky_services::LocalServiceClass::Run
+                    && !facts.contains_key("process.owner")
+                {
+                    facts.set("process.owner", "run");
+                }
+            } else if !facts.contains_key("local.service")
+                && !ha.unclassifiable
+                && ha.all_canonical_loopback()
+                && ha.urls.iter().all(|u| eff_ctx.url_matches_run_listener(u))
+            {
+                facts.set("local.service", "run");
+                if !facts.contains_key("process.owner") {
+                    facts.set("process.owner", "run");
+                }
+            }
+
+            // Hard safety invariant: a blanket `local.service = "run"` fact NEVER credits a TCP
+            // loopback URL unless EVERY URL in this segment matches an exact `RunListenerTarget`.
+            if facts.get("local.service") == Some("run")
+                && (ha.unclassifiable
+                    || !ha.all_canonical_loopback()
+                    || !ha.urls.iter().all(|u| eff_ctx.url_matches_run_listener(u)))
+            {
+                facts.set("local.service", "unidentified");
             }
         }
     }
@@ -13980,12 +14326,13 @@ fn classify_bash_segment(
     if let Some(ref ha) = http_analysis {
         let url_host = facts.get("url.host").unwrap_or("unknown");
         let local_service = facts.get("local.service").unwrap_or("unidentified");
-        let is_run_server = url_host == "loopback"
-            && local_service == "run"
-            && ha
-                .urls
-                .iter()
-                .all(|u| u.host_class == super::local_hosts::UrlHostClass::Loopback);
+        let is_run_server = local_service == "run"
+            && ((url_host == "loopback"
+                && ha
+                    .urls
+                    .iter()
+                    .all(|u| u.host_class == super::local_hosts::UrlHostClass::Loopback))
+                || (url_host == "unix" && ha.unix_socket.is_some()));
 
         let mut push_net_action = |action_id: &str| {
             if let Some(act) = matrix.action_by_id(action_id) {
@@ -14097,6 +14444,43 @@ fn classify_bash_segment(
     }
 
     drop(consider);
+
+    // Attach closed-code `net_target` telemetry for `curl`/`wget` segments (design §7).
+    if let Some(ref ha) = http_analysis {
+        if !ha.urls.is_empty() || ha.unix_socket.is_some() {
+            best.net_target = Some(if let Some(ref provided) = eff_ctx.net_target {
+                provided.clone()
+            } else {
+                let class = facts.get("url.host").unwrap_or("unknown").to_owned();
+                let (family, port_class) = if ha.unix_socket.is_some() {
+                    (super::local_hosts::TargetFamily::Unix, None)
+                } else {
+                    let first = ha.urls.first();
+                    let fam = first.map_or(super::local_hosts::TargetFamily::Both, |u| u.family);
+                    let pc = first
+                        .and_then(|u| u.port)
+                        .and_then(super::risky_services::PortClass::from_port);
+                    (fam, pc)
+                };
+                let ident_result = if class == "loopback"
+                    && facts.get("local.service").unwrap_or("unidentified") == "unidentified"
+                {
+                    "no_listener"
+                } else {
+                    "ok"
+                };
+                super::risky_services::NetTargetEvent {
+                    class,
+                    kind: http_event_kind.map(str::to_owned),
+                    method: ha.method.as_str().to_owned(),
+                    ident: "none".to_owned(),
+                    ident_result: ident_result.to_owned(),
+                    family: family.as_str().to_owned(),
+                    port_class,
+                }
+            });
+        }
+    }
 
     if eff_ctx.is_path_budget_exceeded() {
         return unknown_classification(1);
@@ -15485,13 +15869,30 @@ fn path_climbs_above_root(
     }
     let norm_root = normalize_path(repo_root);
     let canon_root = ctx.cached_canonicalize(repo_root);
+
+    #[cfg(windows)]
+    if let (Some(root_s), Some(cwd_s)) = (norm_root.to_str(), eff_cwd.to_str()) {
+        if plat_path::is_windows_path(&norm_root) {
+            return plat_path::win_path_climbs_above_root(
+                cwd_s,
+                || {
+                    ctx.cached_canonicalize(eff_cwd)
+                        .and_then(|p| p.to_str().map(str::to_owned))
+                },
+                raw_operand,
+                root_s,
+                canon_root.as_deref().and_then(Path::to_str),
+            );
+        }
+    }
+
     let op_path = Path::new(raw_operand);
 
     if op_path.is_absolute() {
-        let rel = op_path.strip_prefix(&norm_root).ok().or_else(|| {
+        let rel = plat_path::strip_raw_prefix(op_path, &norm_root).or_else(|| {
             canon_root
                 .as_deref()
-                .and_then(|cr| op_path.strip_prefix(cr).ok())
+                .and_then(|cr| plat_path::strip_raw_prefix(op_path, cr))
         });
         let Some(rel) = rel else {
             return true;
@@ -15514,51 +15915,23 @@ fn path_climbs_above_root(
     }
 
     let norm_cwd = normalize_path(eff_cwd);
-    let cwd_rel = norm_cwd
-        .strip_prefix(&norm_root)
-        .ok()
-        .or_else(|| {
-            canon_root
-                .as_deref()
-                .and_then(|cr| norm_cwd.strip_prefix(cr).ok())
-        })
-        .or_else(|| {
-            ctx.cached_canonicalize(eff_cwd).and_then(|cc| {
-                canon_root
-                    .as_deref()
-                    .and_then(|cr| cc.strip_prefix(cr).ok().map(Path::to_path_buf))
-                    .map(|_| Path::new("")) // handled below via owned depth
-            })
-        });
-
-    let start_depth: usize = if let Some(rel) = cwd_rel {
-        // Recompute depth accurately when canonical fallback matched.
-        if let Ok(r) = norm_cwd.strip_prefix(&norm_root) {
-            r.components()
-                .filter(|c| matches!(c, Component::Normal(_)))
-                .count()
-        } else if let Some(r) = canon_root
-            .as_deref()
-            .and_then(|cr| norm_cwd.strip_prefix(cr).ok())
-        {
-            r.components()
-                .filter(|c| matches!(c, Component::Normal(_)))
-                .count()
-        } else if let (Some(cc), Some(cr)) =
-            (ctx.cached_canonicalize(eff_cwd), canon_root.as_deref())
-        {
-            cc.strip_prefix(cr)
-                .map(|r| {
-                    r.components()
-                        .filter(|c| matches!(c, Component::Normal(_)))
-                        .count()
-                })
-                .unwrap_or(0)
-        } else {
-            rel.components()
-                .filter(|c| matches!(c, Component::Normal(_)))
-                .count()
-        }
+    let normal_depth = |r: &Path| {
+        r.components()
+            .filter(|c| matches!(c, Component::Normal(_)))
+            .count()
+    };
+    let start_depth: usize = if let Some(r) = plat_path::strip_raw_prefix(&norm_cwd, &norm_root) {
+        normal_depth(r)
+    } else if let Some(r) = canon_root
+        .as_deref()
+        .and_then(|cr| plat_path::strip_raw_prefix(&norm_cwd, cr))
+    {
+        normal_depth(r)
+    } else if let (Some(cc), Some(cr)) = (ctx.cached_canonicalize(eff_cwd), canon_root.as_deref()) {
+        let Some(r) = plat_path::strip_raw_prefix(&cc, cr) else {
+            return true;
+        };
+        normal_depth(r)
     } else {
         // `eff_cwd` is already outside `repo_root`.
         return true;
@@ -18451,6 +18824,111 @@ mod tests {
             ..ctx
         };
         assert!(lexically_in_read_root(&file, &overlapping_state).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_long_verbatim_descendant_and_verbatim_operand_match_short_root() {
+        let short_root = PathBuf::from(r"C:\repo");
+        let short_read_root = PathBuf::from(r"C:\ev");
+        let long_seg = "a".repeat(270);
+        let long_ev_verbatim = format!(r"\\?\C:\ev\{long_seg}\checks.txt");
+        assert!(long_ev_verbatim.len() > 260);
+
+        let ctx = MatchContext {
+            run_root: Some(short_root.clone()),
+            raw_run_root: Some(short_root.clone()),
+            read_roots: vec![short_read_root.clone()],
+            raw_read_roots: vec![short_read_root.clone()],
+            ..MatchContext::default()
+        };
+        let resolved_ev = resolve_logical_path(&long_ev_verbatim, None, None);
+        assert_eq!(
+            lexically_in_read_root(&resolved_ev, &ctx),
+            Some(short_read_root.clone())
+        );
+        assert_eq!(
+            read_root_for_path(&resolved_ev, &ctx),
+            Some(short_read_root)
+        );
+
+        // Even when `ResolvedPath.path` retains the verbatim `\\?\` prefix directly (e.g.
+        // >260-char canonicalized path), containment under the short root still matches.
+        let direct_verbatim = ResolvedPath {
+            path: PathBuf::from(&long_ev_verbatim),
+            raw_joined: PathBuf::from(&long_ev_verbatim),
+            unplaceable: false,
+            expanded_raw: long_ev_verbatim,
+        };
+        assert_eq!(
+            lexically_in_read_root(&direct_verbatim, &ctx),
+            Some(PathBuf::from(r"C:\ev"))
+        );
+
+        // Verbatim in-tree `raw_operand` (short and >260 chars) must not falsely climb above root.
+        let long_repo_op = format!(r"\\?\C:\repo\{long_seg}\src\lib.rs");
+        assert!(!path_climbs_above_root(
+            &short_root,
+            r"\\?\C:\repo\src\lib.rs",
+            &short_root,
+            &ctx
+        ));
+        assert!(!path_climbs_above_root(
+            &short_root,
+            &long_repo_op,
+            &short_root,
+            &ctx
+        ));
+        assert!(path_climbs_above_root(
+            &short_root,
+            r"\\?\C:\repo\..\repo\src\lib.rs",
+            &short_root,
+            &ctx
+        ));
+    }
+
+    #[test]
+    fn join_raw_preserving_parent_dirs_keeps_parent_dir_on_verbatim_bases() {
+        let long_seg = "a".repeat(270);
+        let long_base = format!(r"\\?\C:\{long_seg}\run");
+        for base in [
+            r"\\?\C:\run",
+            r"\\?\UNC\server\share\run",
+            r"\\?\C:",
+            &long_base,
+        ] {
+            let rel = PathBuf::from("link").join("..").join("secret.txt");
+            let joined = join_raw_preserving_parent_dirs(Path::new(base), &rel);
+            assert!(
+                joined
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir)),
+                "raw_joined must preserve Component::ParentDir for verbatim base {base}: {}",
+                joined.display()
+            );
+            assert!(
+                !joined.to_string_lossy().starts_with(r"\\?\"),
+                "raw_joined should strip verbatim prefix for comparison/walks: {}",
+                joined.display()
+            );
+        }
+        // Bare verbatim drive root `\\?\C:` must produce rooted `C:\...`, never drive-relative `C:...`.
+        let bare_drive_joined = join_raw_preserving_parent_dirs(
+            Path::new(r"\\?\C:"),
+            &PathBuf::from("sub").join("..").join("x"),
+        );
+        assert!(
+            bare_drive_joined.to_string_lossy().starts_with(r"C:\"),
+            "bare verbatim drive root must stay rooted with C:\\: {}",
+            bare_drive_joined.display()
+        );
+        assert!(
+            bare_drive_joined
+                .components()
+                .any(|c| matches!(c, Component::ParentDir)),
+            "bare verbatim drive root join must preserve Component::ParentDir: {}",
+            bare_drive_joined.display()
+        );
     }
 
     #[cfg(windows)]

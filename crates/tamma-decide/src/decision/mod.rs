@@ -703,6 +703,9 @@ pub struct ActionRef {
     /// arguments, paths, hosts or URLs). Empty for other tools.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<PartDecision>,
+    /// Closed-code network target metadata for `curl`/`wget` requests (design §7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_target: Option<crate::matrix::NetTargetEvent>,
 }
 
 impl ActionRef {
@@ -711,6 +714,7 @@ impl ActionRef {
             primary: ActionEntry::known(action_id, label, level),
             additional: Vec::new(),
             parts: Vec::new(),
+            net_target: None,
         }
     }
 
@@ -719,6 +723,7 @@ impl ActionRef {
             primary: entry,
             additional: Vec::new(),
             parts: Vec::new(),
+            net_target: None,
         }
     }
 
@@ -727,6 +732,7 @@ impl ActionRef {
             primary: ActionEntry::unknown(action_id, label),
             additional: Vec::new(),
             parts: Vec::new(),
+            net_target: None,
         }
     }
 
@@ -735,6 +741,7 @@ impl ActionRef {
             primary: ActionEntry::always_human(action_id, label),
             additional: Vec::new(),
             parts: Vec::new(),
+            net_target: None,
         }
     }
 
@@ -746,6 +753,7 @@ impl ActionRef {
                 primary,
                 additional: iter.collect(),
                 parts: Vec::new(),
+                net_target: None,
             },
             None => Self::unknown("unknown", "Unknown action"),
         }
@@ -1201,6 +1209,9 @@ pub struct AuditEvent {
     /// `None` for an action the matrix does not list (`tool:…`, `unknown`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shape: Option<ActionShape>,
+    /// Closed-code network target metadata for `curl`/`wget` requests (design §7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_target: Option<crate::matrix::NetTargetEvent>,
 }
 
 fn default_count() -> u32 {
@@ -1285,6 +1296,7 @@ impl AuditEvent {
             escalate: outcome == DecisionOutcome::Escalate,
             choice: Some(choice),
             shape: None,
+            net_target: None,
             reason,
             decider: DeciderKind::User,
             count: 1,
@@ -1319,6 +1331,7 @@ impl AuditEvent {
             decider: DeciderKind::Rules,
             count,
             shape: None,
+            net_target: None,
         }
     }
 
@@ -1362,6 +1375,11 @@ impl AuditEvent {
                 obj["shape"] = v;
             }
             obj["display"] = serde_json::Value::String(shape.display(&self.action_id, self.level));
+        }
+        if let Some(net_target) = &self.net_target {
+            if let Ok(v) = serde_json::to_value(net_target) {
+                obj["net_target"] = v;
+            }
         }
         obj
     }

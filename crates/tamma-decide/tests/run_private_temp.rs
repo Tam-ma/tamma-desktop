@@ -381,3 +381,226 @@ fn tmp_traversal_escapes_and_secrets_stay_blocked_even_when_private_tmp_mounted(
     let (id, level) = classify_bash(&sandboxed, "TMPDIR=/etc; cat \"$TMPDIR/hosts\"");
     assert!(level >= 85, "TMPDIR override must ask, got {id} ({level})");
 }
+
+#[test]
+fn state_root_carveout_accepts_managed_worktree_only() {
+    let f = Fixture::new();
+    let worktrees_dir = f.state_root.join("worktrees");
+    let workflows_dir = f.state_root.join("workflows");
+    std::fs::create_dir_all(&workflows_dir).unwrap();
+    std::fs::write(worktrees_dir.join("registry.json"), "{}\n").unwrap();
+    std::fs::write(workflows_dir.join("workflows.sqlite"), "db\n").unwrap();
+
+    // Valid managed worktree `<state_root>/worktrees/wt-1`: edits inside it are ordinary writes.
+    let wt_ctx = f.ctx(false, false);
+    assert_eq!(
+        classify_edit(&wt_ctx, f.wt.join("index.js").to_str().unwrap()),
+        ("fs.write".into(), 25)
+    );
+    // Protected daemon state outside `wt-1` stays locked at 101.
+    assert_eq!(
+        classify_edit(&wt_ctx, f.state_root.join("tamma.db").to_str().unwrap()),
+        ("fs.write.agent_permissions".into(), 101)
+    );
+
+    // Invalid `run_root` values (`state_root`, `state_root/worktrees`, `state_root/workflows`,
+    // `state_root/worktrees/setup-logs`, symlink aliases, and `..` spellings) MUST NOT carve out
+    // daemon state: writes stay locked at `fs.write.agent_permissions` (101).
+    let setup_logs = worktrees_dir.join("setup-logs");
+    std::fs::create_dir_all(&setup_logs).unwrap();
+    std::fs::write(setup_logs.join("wt.log"), "log\n").unwrap();
+    std::fs::create_dir_all(worktrees_dir.join("sub")).unwrap();
+    let dotdot_wt = tamma_core::paths::simplified(&worktrees_dir)
+        .join("sub")
+        .join("..")
+        .join("wt-1");
+    assert!(
+        dotdot_wt
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir)),
+        "dotdot_wt must preserve `..` component on all platforms"
+    );
+
+    for (bad_root, target) in [
+        (f.state_root.clone(), f.state_root.join("tamma.db")),
+        (worktrees_dir.clone(), worktrees_dir.join("registry.json")),
+        (
+            workflows_dir.clone(),
+            workflows_dir.join("workflows.sqlite"),
+        ),
+        (setup_logs.clone(), setup_logs.join("wt.log")),
+        (dotdot_wt, f.wt.join("index.js")),
+    ] {
+        let bad_ctx = MatchContext::for_run(&bad_root)
+            .with_state_root(&f.state_root)
+            .with_log_fallbacks(false);
+        assert_eq!(
+            classify_edit(&bad_ctx, target.to_str().unwrap()),
+            ("fs.write.agent_permissions".into(), 101),
+            "bad run_root {} must never exempt {}",
+            bad_root.display(),
+            target.display()
+        );
+    }
+
+    // `MatchContext::for_run` and `with_scratch_root` MUST validate raw pre-canonicalization
+    // root spellings so a symlink alias or `..` spelling cannot silently obtain a carve-out.
+    #[cfg(unix)]
+    {
+        let wt_alias = worktrees_dir.join("wt-alias");
+        std::os::unix::fs::symlink(&f.wt, &wt_alias).unwrap();
+        let alias_run_ctx = MatchContext::for_run(&wt_alias)
+            .with_state_root(&f.state_root)
+            .with_log_fallbacks(false);
+        assert_eq!(
+            classify_edit(&alias_run_ctx, f.wt.join("index.js").to_str().unwrap()),
+            ("fs.write.agent_permissions".into(), 101),
+            "symlinked run_root alias must never carve out state_root"
+        );
+
+        let scratch_alias = worktrees_dir.join("scratch").join("scratch-alias");
+        std::os::unix::fs::symlink(&f.scratch, &scratch_alias).unwrap();
+        let alias_scratch_ctx = MatchContext::for_run(&f.wt)
+            .with_scratch_root(&scratch_alias)
+            .with_state_root(&f.state_root)
+            .with_log_fallbacks(false);
+        assert_eq!(
+            classify_edit(
+                &alias_scratch_ctx,
+                f.scratch.join("log.txt").to_str().unwrap()
+            ),
+            ("fs.write.agent_permissions".into(), 101),
+            "symlinked scratch_root alias must never carve out state_root"
+        );
+    }
+
+    let dotdot_scratch = tamma_core::paths::simplified(&worktrees_dir)
+        .join("scratch")
+        .join("wt-1")
+        .join("..")
+        .join("wt-1");
+    assert!(
+        dotdot_scratch
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir)),
+        "dotdot_scratch must preserve `..` component on all platforms"
+    );
+    let dotdot_scratch_ctx = MatchContext::for_run(&f.wt)
+        .with_scratch_root(&dotdot_scratch)
+        .with_state_root(&f.state_root)
+        .with_log_fallbacks(false);
+    assert_eq!(
+        classify_edit(
+            &dotdot_scratch_ctx,
+            f.scratch.join("log.txt").to_str().unwrap()
+        ),
+        ("fs.write.agent_permissions".into(), 101),
+        "scratch_root containing .. must never carve out state_root"
+    );
+
+    // Direct `ToolCall::Read` and shell reads on a valid managed evidence folder
+    // `<state_root>/workflows/runs/<id>/evidence` succeed (`fs.read` 1), while writes, deletes,
+    // and Unix sockets targeting evidence stay locked at 101, and aliased / `..` / non-evidence
+    // `read_roots` under `state_root` fail closed (`fs.read.outside` 90).
+    let evidence_dir = workflows_dir.join("runs").join("run-1").join("evidence");
+    std::fs::create_dir_all(&evidence_dir).unwrap();
+    let ev_file = evidence_dir.join("checks.txt");
+    std::fs::write(&ev_file, "ok\n").unwrap();
+    let ev_file_simplified = tamma_core::paths::simplified(&ev_file).to_path_buf();
+    let ev_ctx = MatchContext::for_run(&f.wt)
+        .with_state_root(&f.state_root)
+        .with_read_roots([evidence_dir.clone()])
+        .with_log_fallbacks(false);
+    assert_eq!(
+        classify_read(&ev_ctx, ev_file.to_str().unwrap()),
+        ("fs.read".into(), 1),
+        "direct ToolCall::Read on valid managed evidence folder should be fs.read (1)"
+    );
+    assert_eq!(
+        classify_read(&ev_ctx, ev_file_simplified.to_str().unwrap()),
+        ("fs.read".into(), 1),
+        "direct ToolCall::Read via simplified non-verbatim path should match canonicalized evidence read_root"
+    );
+    assert_eq!(
+        classify_bash(&ev_ctx, &format!("cat '{}'", ev_file.display())),
+        ("fs.read".into(), 1),
+        "shell read on valid managed evidence folder should be fs.read (1)"
+    );
+    assert_eq!(
+        classify_bash(&ev_ctx, &format!("cat '{}'", ev_file_simplified.display())),
+        ("fs.read".into(), 1),
+        "shell read via simplified non-verbatim path should match canonicalized evidence read_root"
+    );
+    assert_eq!(
+        classify_edit(&ev_ctx, ev_file.to_str().unwrap()),
+        ("fs.write.agent_permissions".into(), 101),
+        "writes into evidence folder must stay locked at 101"
+    );
+    assert_eq!(
+        classify_bash(&ev_ctx, &format!("rm '{}'", ev_file.display())),
+        ("fs.write.agent_permissions".into(), 101),
+        "deletes inside evidence folder must stay locked at 101"
+    );
+    assert_eq!(
+        classify_bash(
+            &ev_ctx,
+            &format!(
+                "curl -s --unix-socket '{}' http://localhost/ping",
+                evidence_dir.join("app.sock").display()
+            )
+        ),
+        ("net.request.local.tamma".into(), 101),
+        "unix socket inside evidence folder must stay locked Tamma (101)"
+    );
+
+    // Non-evidence read_root under `state_root` and `..` evidence spelling must NOT get `fs.read` (1).
+    let bad_workflows_rr = MatchContext::for_run(&f.wt)
+        .with_state_root(&f.state_root)
+        .with_read_roots([workflows_dir.clone()])
+        .with_log_fallbacks(false);
+    assert_eq!(
+        classify_read(
+            &bad_workflows_rr,
+            workflows_dir.join("workflows.sqlite").to_str().unwrap()
+        ),
+        ("fs.read.outside".into(), 90),
+        "non-evidence read_root under state_root must not lower ToolCall::Read to fs.read"
+    );
+
+    let dotdot_ev = tamma_core::paths::simplified(&workflows_dir)
+        .join("runs")
+        .join("run-1")
+        .join("evidence")
+        .join("..")
+        .join("evidence");
+    assert!(
+        dotdot_ev
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir)),
+        "dotdot_ev must preserve `..` component on all platforms"
+    );
+    let dotdot_ev_ctx = MatchContext::for_run(&f.wt)
+        .with_state_root(&f.state_root)
+        .with_read_roots([dotdot_ev])
+        .with_log_fallbacks(false);
+    assert_eq!(
+        classify_read(&dotdot_ev_ctx, ev_file.to_str().unwrap()),
+        ("fs.read.outside".into(), 90),
+        "read_root containing .. under state_root must not lower ToolCall::Read to fs.read"
+    );
+
+    #[cfg(unix)]
+    {
+        let ev_alias = workflows_dir.join("runs").join("run-1").join("ev-alias");
+        std::os::unix::fs::symlink(&evidence_dir, &ev_alias).unwrap();
+        let alias_ev_ctx = MatchContext::for_run(&f.wt)
+            .with_state_root(&f.state_root)
+            .with_read_roots([ev_alias])
+            .with_log_fallbacks(false);
+        assert_eq!(
+            classify_read(&alias_ev_ctx, ev_file.to_str().unwrap()),
+            ("fs.read.outside".into(), 90),
+            "symlinked evidence read_root alias must not lower ToolCall::Read to fs.read"
+        );
+    }
+}

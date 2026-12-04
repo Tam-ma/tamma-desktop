@@ -9,9 +9,270 @@
 //! The Windows rules are string functions (`win_*`), so their tests run on every OS. Only
 //! the dispatchers below pick them, and only on Windows.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use tamma_core::win_path::{self, WinPath};
+
+/// Unconditionally strips a Windows verbatim prefix (`\\?\UNC\...` -> `\\...`,
+/// `\\?\<drive>:\...` -> `<drive>:\...`) for path comparison only, regardless of path length
+/// (>260 chars included), while preserving all `..` and `.` components untouched.
+///
+/// Never strip `\\?\` before filesystem I/O (long paths on Windows still need `\\?\`), and never
+/// strip device/volume prefixes such as `\\?\Volume{...}` or `\\?\GLOBALROOT\...`.
+pub(super) fn strip_verbatim_prefix_str(raw: &str) -> Cow<'_, str> {
+    let Some(rest) = raw.strip_prefix(r"\\?\") else {
+        return Cow::Borrowed(raw);
+    };
+    if let Some(head) = rest.get(..4) {
+        if head.eq_ignore_ascii_case(r"UNC\") {
+            return Cow::Owned(format!(r"\\{}", &rest[4..]));
+        }
+    }
+    let b = rest.as_bytes();
+    if b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && matches!(b.get(2), None | Some(b'\\'))
+    {
+        return Cow::Borrowed(rest);
+    }
+    Cow::Borrowed(raw)
+}
+
+/// Pure string helper for [`strip_raw_prefix`] on Windows paths: strips `root` from an
+/// unnormalized `path` without collapsing any trailing `..` components, matching mixed
+/// verbatim (`\\?\C:\...`, `\\?\UNC\...`) vs ordinary spellings regardless of path length
+/// (>260 chars included) and ignoring ASCII case.
+///
+/// Works on every OS so its unit tests run everywhere.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn win_strip_raw_prefix<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+    let root_wp = WinPath::parse(root)?;
+    let (path_root, mut rest, verbatim) = split_raw_win_root(path)?;
+    if !path_root.eq_ignore_ascii_case(root_wp.root()) {
+        return None;
+    }
+    for expected in root_wp.parts() {
+        if !verbatim {
+            loop {
+                rest = rest.trim_start_matches(['\\', '/']);
+                if rest == "." {
+                    rest = "";
+                    break;
+                }
+                if let Some(after) = rest.strip_prefix(r".\").or_else(|| rest.strip_prefix("./")) {
+                    rest = after;
+                } else {
+                    break;
+                }
+            }
+        }
+        if rest.is_empty() {
+            return None;
+        }
+        let split_at = if verbatim {
+            rest.find('\\')
+        } else {
+            rest.find(['\\', '/'])
+        };
+        let (seg, tail) = match split_at {
+            Some(idx) => (&rest[..idx], &rest[idx + 1..]),
+            None => (rest, ""),
+        };
+        if seg.is_empty() || !seg.eq_ignore_ascii_case(expected) {
+            return None;
+        }
+        rest = tail;
+    }
+    if verbatim {
+        if rest.starts_with('\\') {
+            return None;
+        }
+        Some(rest)
+    } else {
+        Some(rest.trim_start_matches(['\\', '/']))
+    }
+}
+
+/// Splits a raw Windows path into `(normalized_root, remainder_after_root_sep, is_verbatim)`
+/// without collapsing any `.` or `..` components in the remainder.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn split_raw_win_root(raw: &str) -> Option<(String, &str, bool)> {
+    let b = raw.as_bytes();
+    let sep = |i: usize| matches!(b.get(i), Some(b'\\' | b'/'));
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        // Verbatim paths on Windows do not treat `/` as a path separator.
+        if rest.contains('/') {
+            return None;
+        }
+        let rb = rest.as_bytes();
+        if rb.len() >= 2 && rb[0].is_ascii_alphabetic() && rb[1] == b':' {
+            let root = format!("{}:", (rb[0] as char).to_ascii_uppercase());
+            return match rb.get(2) {
+                None => Some((root, "", true)),
+                Some(b'\\') => Some((root, &rest[3..], true)),
+                Some(_) => None,
+            };
+        }
+        if rest
+            .get(..4)
+            .is_some_and(|h| h.eq_ignore_ascii_case(r"UNC\"))
+        {
+            let (root, tail) = split_raw_unc_root(&rest[4..], true)?;
+            return Some((root, tail, true));
+        }
+        return None;
+    }
+    if sep(0) && sep(1) {
+        if matches!(b.get(2), Some(b'.' | b'?')) && (sep(3) || b.len() == 3) {
+            return None;
+        }
+        let (root, tail) = split_raw_unc_root(&raw[2..], false)?;
+        return Some((root, tail, false));
+    }
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && sep(2) {
+        let root = format!("{}:", (b[0] as char).to_ascii_uppercase());
+        return Some((root, &raw[3..], false));
+    }
+    None
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn split_raw_unc_root(rest: &str, verbatim: bool) -> Option<(String, &str)> {
+    let is_sep = |c: char| c == '\\' || (!verbatim && c == '/');
+    let mut it = rest.splitn(3, is_sep);
+    let host = it.next()?;
+    let share = it.next()?;
+    let tail = it.next().unwrap_or("");
+    for name in [host, share] {
+        if name.is_empty()
+            || matches!(name, "." | ".." | "?")
+            || name.contains([':', '*', '?'])
+            || name.ends_with(['.', ' '])
+        {
+            return None;
+        }
+    }
+    Some((format!(r"\\{host}\{share}"), tail))
+}
+
+/// Pure string helper for `path_climbs_above_root` on Windows paths:
+/// - `Some(false)`: `raw_operand` matched `repo_root` and stayed inside it at every lexical step.
+/// - `Some(true)`: `raw_operand` matched `repo_root` and climbed above it (or is a malformed /
+///   drive-relative / rooted spelling that cannot be placed under any root). Callers MUST NOT
+///   clear `Some(true)` by retrying with a deeper canonical `cwd` or `root`.
+/// - `None`: `repo_root` is not a Windows path, or the prefix of `raw_operand` / `eff_cwd` did
+///   not match `repo_root` (so the caller may try `canon_root` / `canon_cwd` before failing
+///   closed to `true`).
+///
+/// Handles mixed verbatim (`\\?\C:\...`, `\\?\UNC\...`) vs ordinary spellings regardless of
+/// path length (>260 chars included). Works on every OS so its unit tests run everywhere.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn win_operand_climbs_above_root(
+    eff_cwd: &str,
+    raw_operand: &str,
+    repo_root: &str,
+) -> Option<bool> {
+    let root_wp = WinPath::parse(repo_root)?;
+    let rel_climbs = |rel: &str, start_depth: usize, verbatim: bool| -> bool {
+        if verbatim && rel.contains('/') {
+            return true;
+        }
+        let mut depth = start_depth;
+        let parts: Vec<&str> = if verbatim {
+            rel.split('\\').collect()
+        } else {
+            rel.split(['\\', '/']).collect()
+        };
+        let last = parts.len().saturating_sub(1);
+        for (idx, seg) in parts.into_iter().enumerate() {
+            if seg.is_empty() {
+                if verbatim && !(idx == last && idx > 0) && !rel.is_empty() {
+                    return true;
+                }
+                continue;
+            }
+            if seg == "." {
+                if verbatim {
+                    return true;
+                }
+                continue;
+            }
+            if seg == ".." {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+                continue;
+            }
+            depth += 1;
+        }
+        false
+    };
+
+    let b = raw_operand.as_bytes();
+    let sep = |i: usize| matches!(b.get(i), Some(b'\\' | b'/'));
+    if raw_operand.starts_with(r"\\?\") {
+        // Malformed verbatim spelling (e.g. contains `/` or unknown device prefix) fails closed.
+        if split_raw_win_root(raw_operand).is_none() {
+            return Some(true);
+        }
+        let rel = win_strip_raw_prefix(raw_operand, repo_root)?;
+        return Some(rel_climbs(rel, 0, true));
+    }
+    if sep(0) && sep(1) {
+        if split_raw_win_root(raw_operand).is_none() {
+            return Some(true);
+        }
+        let rel = win_strip_raw_prefix(raw_operand, repo_root)?;
+        return Some(rel_climbs(rel, 0, false));
+    }
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        if !sep(2) {
+            return Some(true);
+        }
+        let rel = win_strip_raw_prefix(raw_operand, repo_root)?;
+        return Some(rel_climbs(rel, 0, false));
+    }
+    if sep(0) {
+        return Some(true);
+    }
+
+    let cwd_wp = WinPath::parse(eff_cwd)?;
+    if !cwd_wp.starts_with(&root_wp) {
+        return None;
+    }
+    let start_depth = cwd_wp.parts().len() - root_wp.parts().len();
+    Some(rel_climbs(raw_operand, start_depth, false))
+}
+
+/// Evaluates `path_climbs_above_root` for Windows paths across lexical and canonical roots/cwds
+/// without ever letting a deeper canonical `cwd` clear a lexical climb detected from `eff_cwd`.
+/// Pure string function so its unit tests run on every OS.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn win_path_climbs_above_root(
+    eff_cwd: &str,
+    canon_cwd: impl FnOnce() -> Option<String>,
+    raw_operand: &str,
+    norm_root: &str,
+    canon_root: Option<&str>,
+) -> bool {
+    if let Some(climbs) = win_operand_climbs_above_root(eff_cwd, raw_operand, norm_root) {
+        return climbs;
+    }
+    if let Some(cr) = canon_root {
+        if let Some(climbs) = win_operand_climbs_above_root(eff_cwd, raw_operand, cr) {
+            return climbs;
+        }
+        if let Some(cc) = canon_cwd() {
+            if let Some(climbs) = win_operand_climbs_above_root(&cc, raw_operand, cr) {
+                return climbs;
+            }
+        }
+    }
+    true
+}
 
 /// True when `path` is `root` or inside it.
 pub(super) fn within(path: &Path, root: &Path) -> bool {
@@ -54,6 +315,12 @@ pub(super) fn below(path: &Path, root: &Path) -> Option<String> {
 
 /// Strip a root from an unnormalized path without consuming any trailing parent components.
 pub(super) fn strip_raw_prefix<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+    #[cfg(windows)]
+    if let (Some(p), Some(r)) = (path.to_str(), root.to_str()) {
+        if is_windows_path(root) {
+            return win_strip_raw_prefix(p, r).map(Path::new);
+        }
+    }
     #[cfg(windows)]
     if is_windows_path(root) {
         use std::path::{Component, Prefix};
@@ -328,6 +595,167 @@ mod tests {
         assert_eq!(
             expand_short_names(w(r"C:\run\x"), &|_| Canon::Failed),
             Some(w(r"C:\run\x"))
+        );
+    }
+
+    #[test]
+    fn long_verbatim_and_unc_descendants_compare_under_short_root() {
+        let long_seg = "a".repeat(270);
+        let short_root = r"C:\run";
+        let long_verbatim = format!(r"\\?\C:\run\{long_seg}\evidence\checks.txt");
+        assert!(long_verbatim.len() > 260);
+        assert_eq!(
+            win_within(Some(&long_verbatim), Some(short_root)),
+            Some(true)
+        );
+        assert_eq!(
+            win_strip_raw_prefix(&long_verbatim, short_root),
+            Some(format!(r"{long_seg}\evidence\checks.txt").as_str())
+        );
+        assert_eq!(
+            strip_verbatim_prefix_str(&long_verbatim).as_ref(),
+            format!(r"C:\run\{long_seg}\evidence\checks.txt")
+        );
+
+        let unc_root = r"\\server\share\run";
+        let long_unc_verbatim = format!(r"\\?\UNC\SERVER\Share\run\{long_seg}\checks.txt");
+        assert_eq!(
+            win_within(Some(&long_unc_verbatim), Some(unc_root)),
+            Some(true)
+        );
+        assert_eq!(
+            win_strip_raw_prefix(&long_unc_verbatim, unc_root),
+            Some(format!(r"{long_seg}\checks.txt").as_str())
+        );
+        assert_eq!(
+            strip_verbatim_prefix_str(&long_unc_verbatim).as_ref(),
+            format!(r"\\SERVER\Share\run\{long_seg}\checks.txt")
+        );
+        // Bare verbatim UNC share root containment and prefix stripping.
+        assert_eq!(
+            win_within(
+                Some(r"\\?\UNC\SERVER\Share\sub\file.txt"),
+                Some(r"\\?\UNC\server\share")
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            win_within(Some(r"\\?\UNC\server\share"), Some(r"\\server\share")),
+            Some(true)
+        );
+        assert_eq!(
+            win_strip_raw_prefix(
+                r"\\?\UNC\SERVER\Share\sub\..\file.txt",
+                r"\\?\UNC\server\share"
+            ),
+            Some(r"sub\..\file.txt")
+        );
+        assert_eq!(
+            win_strip_raw_prefix(r"\\?\UNC\server\share", r"\\server\share"),
+            Some("")
+        );
+        assert_eq!(
+            win_strip_raw_prefix(r"\\?\UNC\server\share\\sub", r"\\?\UNC\server\share"),
+            None
+        );
+
+        // Preserves `..` components without collapsing and leaves device prefixes untouched.
+        assert_eq!(
+            strip_verbatim_prefix_str(r"\\?\C:\run\a\..\b").as_ref(),
+            r"C:\run\a\..\b"
+        );
+        assert_eq!(
+            strip_verbatim_prefix_str(r"\\?\Volume{0b1c}\run").as_ref(),
+            r"\\?\Volume{0b1c}\run"
+        );
+    }
+
+    #[test]
+    fn win_operand_climbs_above_root_handles_verbatim_and_long_paths() {
+        let root = r"C:\repo";
+        let long_seg = "d".repeat(270);
+        let long_verbatim_op = format!(r"\\?\C:\repo\{long_seg}\file.rs");
+        assert!(long_verbatim_op.len() > 260);
+
+        // Verbatim in-tree operands (short and >260 chars) stay inside root.
+        assert_eq!(
+            win_operand_climbs_above_root(root, r"\\?\C:\repo\src\a.rs", root),
+            Some(false)
+        );
+        assert_eq!(
+            win_operand_climbs_above_root(root, &long_verbatim_op, root),
+            Some(false)
+        );
+        // Verbatim UNC in-tree operand stays inside UNC root.
+        let unc_root = r"\\server\share\repo";
+        let unc_op = format!(r"\\?\UNC\SERVER\Share\repo\{long_seg}\file.rs");
+        assert_eq!(
+            win_operand_climbs_above_root(unc_root, &unc_op, unc_root),
+            Some(false)
+        );
+        // Long verbatim cwd under short root allows relative traversal that stays inside.
+        let long_cwd = format!(r"\\?\C:\repo\{long_seg}\sub");
+        assert_eq!(
+            win_operand_climbs_above_root(&long_cwd, r"..\sibling\a.rs", root),
+            Some(false)
+        );
+        // Verbatim climbing / outside / malformed operands fail closed.
+        assert_eq!(
+            win_operand_climbs_above_root(root, r"\\?\C:\repo\..\repo\src\a.rs", root),
+            Some(true)
+        );
+        assert_eq!(
+            win_operand_climbs_above_root(root, r"\\?\C:\repo\src\..\..\repo\a.rs", root),
+            Some(true)
+        );
+        // Prefix mismatch outside root returns `None` from `win_operand_climbs_above_root`, and
+        // `win_path_climbs_above_root` fails closed to `true`.
+        assert_eq!(
+            win_operand_climbs_above_root(root, r"\\?\C:\other\a.rs", root),
+            None
+        );
+        assert!(win_path_climbs_above_root(
+            root,
+            || None,
+            r"\\?\C:\other\a.rs",
+            root,
+            Some(root)
+        ));
+        assert_eq!(
+            win_operand_climbs_above_root(root, r"\\?\C:\repo/src/a.rs", root),
+            Some(true)
+        );
+        assert_eq!(
+            win_operand_climbs_above_root(&long_cwd, r"..\..\..\repo\a.rs", root),
+            Some(true)
+        );
+        // A lexical climb detected from a shallower symlinked `eff_cwd` (`C:\repo\link`, depth 1)
+        // MUST NOT be cleared by retrying with a deeper `canon_cwd` (`C:\repo\a\b\c`, depth 3).
+        assert_eq!(
+            win_operand_climbs_above_root(r"C:\repo\link", r"..\..\repo\file.rs", root),
+            Some(true)
+        );
+        assert!(
+            win_path_climbs_above_root(
+                r"C:\repo\link",
+                || Some(r"C:\repo\a\b\c".to_owned()),
+                r"..\..\repo\file.rs",
+                root,
+                Some(root),
+            ),
+            "deeper canonical cwd must never clear a lexical climb detected from eff_cwd"
+        );
+        // Conversely, when `eff_cwd` is a symlinked alias outside `norm_root` (prefix mismatch ->
+        // `None`), fallback to `(canon_cwd, canon_root)` still resolves an in-tree operand.
+        assert!(
+            !win_path_climbs_above_root(
+                r"C:\alias_repo\sub",
+                || Some(r"C:\repo\sub".to_owned()),
+                r"..\file.rs",
+                root,
+                Some(root),
+            ),
+            "alias cwd outside norm_root should still allow canonical in-tree operand"
         );
     }
 }

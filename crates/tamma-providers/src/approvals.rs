@@ -104,6 +104,19 @@ pub struct ReadPolicy {
     /// that a loopback listener belongs to this run rather than another run or a reused PID.
     #[serde(skip)]
     pub agent_anchor: Option<crate::run_ports::ProcessAnchor>,
+    /// Project root (distinct from the run worktree) used to recognize pre-existing project
+    /// servers started by the person before the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<PathBuf>,
+    /// Known worktrees of the project for pre-existing project-server recognition.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_worktrees: Vec<PathBuf>,
+    /// In-memory Tamma runtime endpoints (daemon state_root, gateway/relay/CDP ports).
+    #[serde(skip)]
+    pub tamma_endpoints: tamma_decide::matrix::TammaEndpoints,
+    /// When the run started (in the same monotonic unit as the listener probe).
+    #[serde(skip)]
+    pub run_started_at: Option<crate::run_ports::ProcStartTime>,
     /// Canonical dependency directories in the original checkout that this worktree links to
     /// read-only (e.g., `<project_root>/node_modules` or `<project_root>/.venv`). Allows
     /// confirmed test commands to invoke dependency binaries through the link (`test.run` 30)
@@ -261,8 +274,8 @@ impl ReadPolicy {
         let tool_kind = ToolKind::classify(&req.tool_name);
         let operation = classify_tool_operation(tool_kind, eff_req);
         let mut match_ctx = match (&canonical_root, &validated_cwd) {
-            (Some(r), Some(cwd)) => MatchContext::for_run(r).with_cwd(cwd),
-            (Some(r), None) => MatchContext::for_run(r),
+            (Some(r), Some(cwd)) => MatchContext::for_run(root.unwrap_or(r)).with_cwd(cwd),
+            (Some(r), None) => MatchContext::for_run(root.unwrap_or(r)),
             _ => MatchContext::default(),
         }
         .with_read_roots(readable_roots.clone())
@@ -277,10 +290,19 @@ impl ReadPolicy {
             self.net.digests_only()
         });
         if let Some(s) = &scratch {
-            match_ctx = match_ctx.with_scratch_root(s);
+            let raw_scratch = self.scratch_dir.as_deref().unwrap_or(s);
+            match_ctx = match_ctx.with_scratch_root(raw_scratch);
+        }
+        let tamma_endpoints = tamma_decide::matrix::risky_services::runtime_tamma_endpoints(
+            tamma_decide::env_floor::state_root(),
+            &self.tamma_endpoints,
+        );
+        if let Some(sr) = &tamma_endpoints.state_root {
+            match_ctx = match_ctx.with_state_root(sr);
         }
 
         let mut shape_parts: Vec<PartDecision> = Vec::new();
+        let mut net_target: Option<tamma_decide::matrix::NetTargetEvent> = None;
         let (entry, mut abstract_view) = match req.tool_name.as_str() {
             "Read" => {
                 let raw_path = eff_req.input["file_path"].as_str().unwrap_or("");
@@ -656,6 +678,7 @@ impl ReadPolicy {
                 let (mut cls, foreign_revision) = match (&canonical_root, &validated_cwd) {
                     (Some(r), Some(cwd)) => self.shell_decision(
                         r,
+                        root.unwrap_or(r),
                         cwd,
                         command,
                         posix_shell(req),
@@ -686,6 +709,7 @@ impl ReadPolicy {
                     }
                 }
                 shape_parts = cls.part_decisions.clone();
+                net_target = cls.net_target.clone();
                 let mut abs = AbstractContext::from_classification(&cls);
                 // A read-only turn runs a shell part that changes or runs something in the
                 // folder only as Edit would: it asks. The confirmed test command still runs.
@@ -853,6 +877,7 @@ impl ReadPolicy {
                     .chain(net_refusal)
                     .collect(),
                 parts: shape_parts,
+                net_target,
             },
             concrete: LocalContext {
                 subject_id: Some(req.request_id.clone()),
@@ -942,8 +967,10 @@ impl ReadPolicy {
                     None => Some(r.clone()),
                     Some(v) => v.as_str().and_then(|s| scoped_path(r, r, s)),
                 };
+                let raw_root = root.unwrap_or(r);
                 self.shell_context(
                     r,
+                    raw_root,
                     cwd.as_deref().unwrap_or(r),
                     command,
                     &self.readable_roots(r),
@@ -1049,7 +1076,10 @@ impl ReadPolicy {
     }
 
     fn scope_kind(&self, root: Option<&Path>, req: &ApprovalRequest) -> ScopeKind {
-        let Some(root) = root.and_then(|p| tamma_core::paths::canonicalize(p).ok()) else {
+        let Some(raw_root) = root else {
+            return ScopeKind::OutOfScope;
+        };
+        let Some(root) = tamma_core::paths::canonicalize(raw_root).ok() else {
             return ScopeKind::OutOfScope;
         };
         let cwd = match req.input.get("cwd") {
@@ -1145,6 +1175,7 @@ impl ReadPolicy {
                 }
                 let (cls, foreign_revision) = self.shell_decision(
                     &root,
+                    raw_root,
                     &cwd,
                     command,
                     true,
@@ -1428,13 +1459,17 @@ impl ReadPolicy {
     fn shell_context(
         &self,
         root: &Path,
+        raw_root: &Path,
         cwd: &Path,
         command: &str,
         roots: &[PathBuf],
         sandbox_verified: bool,
     ) -> MatchContext {
         let scratch = self.validated_scratch(root);
-        let mut ctx = MatchContext::for_run(root)
+        let raw_scratch = scratch
+            .as_deref()
+            .map(|s| self.scratch_dir.as_deref().unwrap_or(s));
+        let mut ctx = MatchContext::for_run(raw_root)
             .with_cwd(cwd)
             .with_read_roots(roots.iter().cloned())
             .with_test_commands(self.confirmed_commands(root))
@@ -1443,18 +1478,54 @@ impl ReadPolicy {
                 self.private_tmp_mounted && sandbox_verified && scratch.is_some(),
             )
             .with_net(self.net.policy());
-        if let Some(s) = &scratch {
+        if let Some(s) = raw_scratch {
             ctx = ctx.with_scratch_root(s);
         }
         if let Some(xdg) = &self.xdg_config_home {
             ctx = ctx.with_xdg_config_home(xdg);
         }
-        if crate::run_ports::mentions_loopback(command) {
-            ctx = ctx.with_run_listeners(crate::run_ports::listening_targets_for_anchor(
-                root,
-                scratch.as_deref(),
-                self.agent_anchor,
-            ));
+        if let Some(pr) = &self.project_root {
+            ctx = ctx.with_project_root(pr);
+        }
+        let tamma_endpoints = tamma_decide::matrix::risky_services::runtime_tamma_endpoints(
+            tamma_decide::env_floor::state_root(),
+            &self.tamma_endpoints,
+        );
+        if let Some(sr) = &tamma_endpoints.state_root {
+            ctx = ctx.with_state_root(sr);
+        }
+        if crate::run_ports::mentions_loopback(command)
+            || command.contains("curl")
+            || command.contains("wget")
+        {
+            let snap = crate::run_ports::cached_os_snapshot();
+            let svc_ctx = crate::local_service::ServiceCheckContext {
+                run_root: raw_root,
+                cwd: Some(cwd),
+                project_root: self.project_root.as_deref().or(Some(root)),
+                project_worktrees: &self.project_worktrees,
+                scratch_root: raw_scratch,
+                home_dir: ctx.home_dir.as_deref(),
+                agent_anchor: self.agent_anchor,
+                daemon_anchor: crate::run_ports::ProcessAnchor::current_process(),
+                run_started_at: self.run_started_at,
+                current_uid: crate::local_service::current_effective_uid(),
+                tamma_endpoints: &tamma_endpoints,
+            };
+            if let Some(insp) = crate::local_service::inspect_shell_command(
+                &crate::run_ports::OsListenerProbe,
+                &snap,
+                command,
+                &svc_ctx,
+            ) {
+                ctx = insp.apply_to_context(ctx);
+            } else if crate::run_ports::mentions_loopback(command) {
+                ctx = ctx.with_run_listeners(crate::run_ports::listening_targets_for_anchor(
+                    root,
+                    scratch.as_deref(),
+                    self.agent_anchor,
+                ));
+            }
         }
         if command.contains("curl") || command.contains("wget") {
             for (host, ips) in resolve_http_hostnames_bounded(command) {
@@ -1596,13 +1667,14 @@ impl ReadPolicy {
     fn shell_decision(
         &self,
         root: &Path,
+        raw_root: &Path,
         cwd: &Path,
         command: &str,
         posix: bool,
         sandbox_verified: bool,
     ) -> (Classification, bool) {
         let roots = self.readable_roots(root);
-        let ctx = self.shell_context(root, cwd, command, &roots, sandbox_verified);
+        let ctx = self.shell_context(root, raw_root, cwd, command, &roots, sandbox_verified);
         let cls = self.classify_shell(&ctx, command);
         let out = ambiguous_backslash(&without_data_heredocs(command))
             || self.git_out_of_scope(root, cwd, command, &roots);

@@ -12,6 +12,7 @@ pub mod local_hosts;
 mod matcher;
 mod normalize;
 mod plat_path;
+pub mod risky_services;
 
 pub use normalize::{DataHeredocs, PlainStage};
 
@@ -45,10 +46,17 @@ pub use matcher::{
     classify_step_with, classify_step_with_map, git_index_may_hold_secrets, is_harmless_env_var,
     is_sensitive_path, join_shell_parts, scan_search_dir_for_protection, shell_git_writes,
     shell_net_parts, shell_part_argvs, shell_parts, shell_plain_list, shell_without_data_heredocs,
-    Classification, FactSet, MatchContext, PartDecision, ShellCheckResult, ShellPart, ToolCall,
-    ACTION_MISSING, SHELL_OPAQUE,
+    strip_shell_wrappers, Classification, FactSet, MatchContext, PartDecision, ShellCheckResult,
+    ShellPart, StrippedShellWrappers, ToolCall, ACTION_MISSING, SHELL_OPAQUE,
 };
 pub use normalize::assignment_is_local as is_safe_local_var_name;
+pub use risky_services::{
+    classify_tcp_listener, classify_unidentified_port, classify_unix_socket, is_container_exe,
+    is_relay_or_tunnel_exe, is_tamma_executable, match_control_socket, match_risky_by_exe,
+    match_risky_by_port, ListenerFacts, LocalServiceClass, NetTargetEvent, PortClass, PortRange,
+    RiskyKind, RiskyServiceEntry, TammaEndpoints, CONTAINER_EXECUTABLES, RELAY_TUNNEL_EXECUTABLES,
+    RISKY_SERVICES,
+};
 
 /// Embedded shipped v2 action matrix TOML.
 pub const ACTION_MATRIX_V2_TOML: &str = include_str!("action-matrix-v2.toml");

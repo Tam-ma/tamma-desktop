@@ -4341,6 +4341,7 @@ impl Workflows {
             .as_ref()
             .and_then(|(ws, record)| ws.scratch_dir(&record.worktree_id).ok())
             .or_else(|| self.run_temp_dir(&wf.workflow_id).ok());
+        let project_root = wf.params["repo_path"].as_str().map(PathBuf::from);
         // The run's own records (rewritten from the store for this turn) and, for a worktree
         // run, the project's original checkout (read only).
         let evidence_dir = self.refresh_evidence(wf);
@@ -4372,6 +4373,7 @@ impl Workflows {
             project_checks,
             declared_checks: false,
             scratch_dir,
+            project_root,
             // Set from the project's monthly spend when the turn starts (B11).
             spend_over_limit: false,
             // Starts false (fail-closed) before provider routing. `ActiveTurnRegistry`,
