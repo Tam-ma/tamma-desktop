@@ -2099,6 +2099,7 @@ impl Workflows {
             run_id,
             model: t.model.clone(),
             options: t.options.clone(),
+            strict_pin: false,
         };
         let mut tool_results = Vec::new();
         let mut provider = None;
