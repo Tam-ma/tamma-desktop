@@ -640,6 +640,19 @@ impl Terminal {
         frame: u64,
         size: TermSize,
     ) -> Result<()> {
+        self.resize_with(holder, fence, frame, size, |master, size| {
+            master.resize(size)
+        })
+    }
+
+    fn resize_with<E: std::fmt::Display>(
+        &self,
+        holder: ConnectionId,
+        fence: u64,
+        frame: u64,
+        size: TermSize,
+        resize: impl FnOnce(&dyn MasterPty, PtySize) -> std::result::Result<(), E>,
+    ) -> Result<()> {
         let size = size.validate()?;
         let _writer = self
             .writer
@@ -651,17 +664,21 @@ impl Terminal {
                 return Err(PtyError::Exited(self.id.clone()));
             }
             inner.lease.admit(holder, fence, frame, Instant::now())?;
-            inner.size = size;
         }
-        let master = self
-            .master
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let m = master
-            .as_ref()
-            .ok_or_else(|| PtyError::Exited(self.id.clone()))?;
-        m.resize(size.pty())
-            .map_err(|e| PtyError::Io(std::io::Error::other(e.to_string())))
+        {
+            let master = self
+                .master
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let m = master
+                .as_ref()
+                .ok_or_else(|| PtyError::Exited(self.id.clone()))?;
+            resize(m.as_ref(), size.pty())
+                .map_err(|e| PtyError::Io(std::io::Error::other(e.to_string())))?;
+        }
+        // Only publish the new size once the OS PTY accepted it.
+        self.lock().size = size;
+        Ok(())
     }
 
     /// Stops the terminal and its whole process tree, waiting (bounded) for the exit record.
@@ -706,4 +723,71 @@ impl Terminal {
 
 fn short(id: &str) -> &str {
     &id[..id.len().min(8)]
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used)]
+mod resize_tests {
+    use super::*;
+    use crate::{PtySupervisor, SpawnRequest, SupervisorConfig};
+
+    #[test]
+    fn failed_driver_resize_preserves_reported_size_and_successful_resize_updates_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let sup = PtySupervisor::new(
+            SupervisorConfig::default(),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let terminal = sup
+            .spawn(
+                dir.path().into(),
+                SpawnRequest {
+                    argv: Some(vec!["/bin/cat".into()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let grant = terminal
+            .acquire_lease(1, "fixture", Duration::from_secs(30), false)
+            .unwrap();
+        let initial = TermSize::default();
+        assert_eq!(sup.list()[0].size, initial);
+
+        let rejected = TermSize { rows: 31, cols: 89 };
+        let err = terminal
+            .resize_with(1, grant.fence, 1, rejected, |_, _| {
+                Err("fixture driver resize failure")
+            })
+            .unwrap_err();
+        assert!(matches!(err, PtyError::Io(e) if e.to_string() == "fixture driver resize failure"));
+        assert_eq!(terminal.info().size, initial);
+        assert_eq!(sup.list()[0].size, initial);
+
+        // A subsequent successful resize updates both the kernel PTY and the reported size.
+        let accepted = TermSize {
+            rows: 40,
+            cols: 120,
+        };
+        terminal.resize(1, grant.fence, 2, accepted).unwrap();
+        assert_eq!(terminal.info().size, accepted);
+        assert_eq!(sup.list()[0].size, accepted);
+
+        // Losing the master handle before resize fails without overwriting the published size.
+        let _master = terminal.master.lock().unwrap().take().unwrap();
+        let err = terminal
+            .resize(
+                1,
+                grant.fence,
+                3,
+                TermSize {
+                    rows: 50,
+                    cols: 130,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, PtyError::Exited(id) if id == terminal.id()));
+        assert_eq!(terminal.info().size, accepted);
+
+        sup.shutdown();
+    }
 }

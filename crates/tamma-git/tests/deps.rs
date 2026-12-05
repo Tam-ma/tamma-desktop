@@ -521,7 +521,11 @@ fn match_and_no_match_conditions_cover_markers_hashes_runtime_and_worktree_diff(
                 ("yarn.lock", "__metadata:\n  version: 8\n"),
             ],
             ".yarn/install-state.gz",
-            b"\x1f\x8b\x08\x00fake-gzip-header".as_slice(),
+            // A complete gzip stream containing a fixture payload.
+            &[
+                31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 75, 203, 172, 40, 41, 45, 74, 5, 0, 238, 64,
+                229, 5, 7, 0, 0, 0,
+            ][..],
             Ecosystem::YarnBerry,
         ),
         (

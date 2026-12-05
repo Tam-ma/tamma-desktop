@@ -329,36 +329,149 @@ pub fn path_digest(path: &str) -> String {
     hex::encode(Sha256::digest(path.as_bytes()))
 }
 
+/// Returns `true` if any directory prefix of `rel_path` in `repo` is a symlink (or escapes via
+/// `..`). `git check-ignore` exits 128 (`pathspec '...' is beyond a symbolic link`) if asked
+/// about a path traversing a symlinked directory, so those paths are skipped before invoking it.
+fn has_symlinked_dir_prefix(repo: &Path, rel_path: &str) -> bool {
+    let mut parts = rel_path.split('/').peekable();
+    let mut current = repo.to_path_buf();
+    while let Some(part) = parts.next() {
+        // Only components followed by `/` are traversed as directories by `git check-ignore`.
+        // This covers both parent directories (`logs/old.log` -> `logs`) and collapsed directory
+        // findings with a trailing slash (`logs/` -> `logs`).
+        if parts.peek().is_none() {
+            break;
+        }
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return true;
+        }
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => return true,
+            Ok(meta) if meta.is_dir() => {}
+            // Not a symlink (missing, or a regular file): no deeper symlink directory exists.
+            Ok(_) | Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// Returns `true` only when `git check-ignore -v` attributed a match to a shared repository
+/// `.gitignore` inside the worktree (never `.git/info/exclude` or an external excludes file).
+fn is_repo_gitignore_source(source: &str) -> bool {
+    if source.is_empty()
+        || source.starts_with('/')
+        || source.starts_with('\\')
+        || Path::new(source).is_absolute()
+    {
+        return false;
+    }
+    if source.as_bytes().get(1) == Some(&b':') && source.as_bytes()[0].is_ascii_alphabetic() {
+        return false;
+    }
+    let mut components = source.split(['/', '\\']);
+    let Some(first) = components.next() else {
+        return false;
+    };
+    if first.is_empty() || first == ".git" || first == ".." {
+        return false;
+    }
+    let mut last = first;
+    for comp in components {
+        if comp.is_empty() || comp == ".git" || comp == ".." {
+            return false;
+        }
+        last = comp;
+    }
+    last == ".gitignore"
+}
+
+/// Parses `git check-ignore --no-index -v -z --stdin` output (`<source>\0<linenum>\0<pattern>\0<pathname>\0`)
+/// and returns only paths ignored by a non-negated rule in a shared repo `.gitignore`.
+fn parse_check_ignore_verbose(stdout: &[u8]) -> HashSet<String> {
+    let mut ignored = HashSet::new();
+    let trimmed = stdout.strip_suffix(&[0]).unwrap_or(stdout);
+    if trimmed.is_empty() {
+        return ignored;
+    }
+    let mut fields = trimmed.split(|b| *b == 0);
+    while let (Some(source), Some(_linenum), Some(pattern), Some(pathname)) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    {
+        let source = String::from_utf8_lossy(source);
+        let pattern = String::from_utf8_lossy(pattern);
+        if pattern.starts_with('!') || !is_repo_gitignore_source(&source) {
+            continue;
+        }
+        let path = String::from_utf8_lossy(pathname);
+        let normalized = path
+            .strip_prefix("./")
+            .filter(|rest| rest.starts_with(':'))
+            .unwrap_or(&path)
+            .to_owned();
+        ignored.insert(normalized);
+    }
+    ignored
+}
+
 /// Builds the proposal for `findings`: every tracked finding is untracked, and every finding
 /// git does not already ignore gets the shared rule that covers it, unless `.gitignore`
 /// already has that exact line.
 pub fn propose(git: &Git, repo: &Path, findings: &[Finding]) -> Result<Proposal> {
     let tracked: Vec<&Finding> = findings.iter().filter(|f| f.tracked).collect();
     // Tracked files can already be ignored (ignore rules don't apply to tracked files).
-    let ignored: HashSet<String> = if tracked.is_empty() {
+    // Skip any path whose parent directory is a symlink in the checkout so `git check-ignore`
+    // never aborts the whole batch with exit 128 ("is beyond a symbolic link").
+    let check_ignore_candidates: Vec<&Finding> = tracked
+        .iter()
+        .copied()
+        .filter(|f| !has_symlinked_dir_prefix(repo, &f.path))
+        .collect();
+    let ignored: HashSet<String> = if check_ignore_candidates.is_empty() {
         HashSet::new()
     } else {
+        // `git check-ignore` rejects `GIT_LITERAL_PATHSPECS=1` with exit 128 ("pathspec magic
+        // not supported by this command: 'literal'"). Clear it for this call and neutralize any
+        // leading `:` (pathspec magic) with `./`.
         let mut input = Vec::new();
-        for f in &tracked {
+        for f in &check_ignore_candidates {
+            if f.path.starts_with(':') {
+                input.extend_from_slice(b"./");
+            }
             input.extend_from_slice(f.path.as_bytes());
             input.push(0);
         }
-        let out = cmd(git, repo)
-            // Only the repository's own rules count: a rule in the person's global excludes
-            // file does not keep the file out of anyone else's clone.
+        let out = git
+            .cmd(repo)
+            .env("GIT_LITERAL_PATHSPECS", "0")
+            // Only the repository's own shared `.gitignore` rules count: global excludes and
+            // local `.git/info/exclude` do not keep the file out of anyone else's clone.
             .args([
                 "-c",
                 "core.excludesFile=",
                 "check-ignore",
                 "--no-index",
+                "-v",
                 "-z",
                 "--stdin",
             ])
             .stdin(input)
             .run_allow_fail()?;
-        split_nul(&out.stdout)
-            .map(|p| String::from_utf8_lossy(p).into_owned())
-            .collect()
+        match out.code {
+            Some(0) => parse_check_ignore_verbose(&out.stdout),
+            // Exit code 1: none of the provided paths are ignored.
+            Some(1) => HashSet::new(),
+            _ => {
+                return Err(GitError::Command {
+                    command: "check-ignore".into(),
+                    code: out.code,
+                    stderr: out.stderr,
+                });
+            }
+        }
     };
     let existing: HashSet<String> = read_gitignore(repo)?
         .map(|b| {
@@ -1493,6 +1606,253 @@ mod transport_tests {
             assert!(cmd.contains(arg), "{arg}");
         }
         assert!(cmd.ends_with(" upload-pack"));
+    }
+
+    #[test]
+    fn propose_respects_directory_and_nested_ignore_rules_without_proposing_broader_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let git = Git::system().unwrap_or_else(|err| panic!("system Git unavailable: {err}"));
+        git.cmd(repo).args(["init", "-q"]).run().unwrap();
+
+        std::fs::create_dir_all(repo.join("logs")).unwrap();
+        std::fs::write(repo.join("logs/old.log"), "tracked").unwrap();
+        git.cmd(repo)
+            .args(["add", "-f", "logs/old.log"])
+            .run()
+            .unwrap();
+        std::fs::write(repo.join(".gitignore"), "logs/\n").unwrap();
+
+        let proposal = propose(
+            &git,
+            repo,
+            &[Finding {
+                path: "logs/old.log".into(),
+                category: Category::Local,
+                tracked: true,
+            }],
+        )
+        .unwrap();
+        assert_eq!(proposal.untrack, ["logs/old.log"]);
+        assert_eq!(proposal.rules, Vec::<String>::new());
+
+        // An unignored sibling still proposes the rule while the ignored path does not.
+        std::fs::write(repo.join("other.log"), "tracked").unwrap();
+        git.cmd(repo)
+            .args(["add", "-f", "other.log"])
+            .run()
+            .unwrap();
+        let mixed = propose(
+            &git,
+            repo,
+            &[
+                Finding {
+                    path: "logs/old.log".into(),
+                    category: Category::Local,
+                    tracked: true,
+                },
+                Finding {
+                    path: "other.log".into(),
+                    category: Category::Local,
+                    tracked: true,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(mixed.untrack, ["logs/old.log", "other.log"]);
+        assert_eq!(mixed.rules, ["*.log"]);
+
+        // Paths starting with `:` must not trigger git pathspec magic errors.
+        std::fs::write(repo.join(".gitignore"), "logs/\n*.log\n").unwrap();
+        let colon_path = ":!weird.log";
+        let colon_proposal = propose(
+            &git,
+            repo,
+            &[Finding {
+                path: colon_path.into(),
+                category: Category::Local,
+                tracked: true,
+            }],
+        )
+        .unwrap();
+        assert_eq!(colon_proposal.untrack, [colon_path]);
+        assert_eq!(colon_proposal.rules, Vec::<String>::new());
+    }
+
+    #[test]
+    fn propose_ignores_local_info_exclude_and_negated_rules_while_respecting_repo_gitignores() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let git = Git::system().unwrap_or_else(|err| panic!("system Git unavailable: {err}"));
+        git.cmd(repo).args(["init", "-q"]).run().unwrap();
+
+        // File listed ONLY in `.git/info/exclude` must still propose its shared `.gitignore` rule.
+        std::fs::write(repo.join(".git/info/exclude"), "local-only.log\n").unwrap();
+        std::fs::write(repo.join("local-only.log"), "tracked").unwrap();
+        git.cmd(repo)
+            .args(["add", "-f", "local-only.log"])
+            .run()
+            .unwrap();
+
+        let local_exclude = propose(
+            &git,
+            repo,
+            &[Finding {
+                path: "local-only.log".into(),
+                category: Category::Local,
+                tracked: true,
+            }],
+        )
+        .unwrap();
+        assert_eq!(local_exclude.untrack, ["local-only.log"]);
+        assert_eq!(local_exclude.rules, ["*.log"]);
+
+        // Root `.gitignore` (`logs/`) and nested `.gitignore` (`nested/.gitignore` with `*.log`)
+        // suppress proposing `*.log`, whereas a negated `!app/keep.log` rule is NOT treated as
+        // ignored and still proposes `*.log`.
+        std::fs::create_dir_all(repo.join("logs")).unwrap();
+        std::fs::create_dir_all(repo.join("nested")).unwrap();
+        std::fs::create_dir_all(repo.join("app")).unwrap();
+        std::fs::write(repo.join("logs/old.log"), "tracked").unwrap();
+        std::fs::write(repo.join("nested/sub.log"), "tracked").unwrap();
+        std::fs::write(repo.join("app/keep.log"), "tracked").unwrap();
+        std::fs::write(repo.join("nested/.gitignore"), "*.log\n").unwrap();
+        std::fs::write(repo.join(".gitignore"), "logs/\napp/*.log\n!app/keep.log\n").unwrap();
+        git.cmd(repo)
+            .args([
+                "add",
+                "-f",
+                "logs/old.log",
+                "nested/sub.log",
+                "app/keep.log",
+            ])
+            .run()
+            .unwrap();
+
+        let ignored_only = propose(
+            &git,
+            repo,
+            &[
+                Finding {
+                    path: "logs/old.log".into(),
+                    category: Category::Local,
+                    tracked: true,
+                },
+                Finding {
+                    path: "nested/sub.log".into(),
+                    category: Category::Local,
+                    tracked: true,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(ignored_only.untrack, ["logs/old.log", "nested/sub.log"]);
+        assert_eq!(ignored_only.rules, Vec::<String>::new());
+
+        let negated = propose(
+            &git,
+            repo,
+            &[Finding {
+                path: "app/keep.log".into(),
+                category: Category::Local,
+                tracked: true,
+            }],
+        )
+        .unwrap();
+        assert_eq!(negated.untrack, ["app/keep.log"]);
+        assert_eq!(negated.rules, ["*.log"]);
+
+        // Direct parser checks for worktree absolute excludes, external paths, and escaped `!`.
+        let verbose = concat!(
+            ".gitignore\01\0logs/\0logs/old.log\0",
+            "nested/.gitignore\01\0*.log\0nested/sub.log\0",
+            ".git/info/exclude\01\0local.log\0local.log\0",
+            "/tmp/repo/.git/info/exclude\02\0wt.log\0wt.log\0",
+            "/home/dev/.gitignore\01\0global.log\0global.log\0",
+            ".gitignore\03\0!app/keep.log\0app/keep.log\0",
+            ".gitignore\04\0\\!bang.log\0!bang.log\0",
+            ".gitignore\05\0*.log\0./:!weird.log\0",
+        );
+        let parsed = parse_check_ignore_verbose(verbose.as_bytes());
+        assert!(parsed.contains("logs/old.log"));
+        assert!(parsed.contains("nested/sub.log"));
+        assert!(parsed.contains("!bang.log"));
+        assert!(parsed.contains(":!weird.log"));
+        assert!(!parsed.contains("local.log"));
+        assert!(!parsed.contains("wt.log"));
+        assert!(!parsed.contains("global.log"));
+        assert!(!parsed.contains("app/keep.log"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn propose_skips_symlinked_parent_dirs_without_aborting_check_ignore() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let external = dir.path().join("external");
+        std::fs::create_dir_all(repo.join("logs")).unwrap();
+        std::fs::create_dir_all(repo.join("ignored_dir")).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
+
+        let git = Git::system().unwrap_or_else(|err| panic!("system Git unavailable: {err}"));
+        git.cmd(&repo).args(["init", "-q"]).run().unwrap();
+
+        std::fs::write(repo.join("logs/old.log"), "tracked").unwrap();
+        std::fs::write(repo.join("other.log"), "tracked").unwrap();
+        std::fs::write(repo.join("ignored_dir/.env"), "SECRET=1").unwrap();
+        std::fs::write(repo.join(".gitignore"), "ignored_dir/\n").unwrap();
+        git.cmd(&repo)
+            .args(["add", "-f", "logs/old.log", "other.log", "ignored_dir/.env"])
+            .run()
+            .unwrap();
+
+        // Replace `logs` directory in the checkout with a symlink while `logs/old.log` stays in
+        // the index.
+        std::fs::remove_dir_all(repo.join("logs")).unwrap();
+        std::os::unix::fs::symlink(&external, repo.join("logs")).unwrap();
+
+        let proposal = propose(
+            &git,
+            &repo,
+            &[
+                Finding {
+                    path: "logs/old.log".into(),
+                    category: Category::Local,
+                    tracked: true,
+                },
+                Finding {
+                    path: "other.log".into(),
+                    category: Category::Local,
+                    tracked: true,
+                },
+                Finding {
+                    path: "ignored_dir/.env".into(),
+                    category: Category::Secret,
+                    tracked: true,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            proposal.untrack,
+            ["ignored_dir/.env", "logs/old.log", "other.log"]
+        );
+        // `other.log` (and skipped `logs/old.log`) proposes `*.log`, while unrelated
+        // `ignored_dir/.env` in the same batch is still recognized as ignored by `ignored_dir/`.
+        assert_eq!(proposal.rules, ["*.log"]);
+
+        // Collapsed directory finding with trailing slash over a symlink also does not abort.
+        let dir_proposal = propose(
+            &git,
+            &repo,
+            &[Finding {
+                path: "logs/".into(),
+                category: Category::Local,
+                tracked: true,
+            }],
+        )
+        .unwrap();
+        assert_eq!(dir_proposal.untrack, ["logs/"]);
     }
 }
 
