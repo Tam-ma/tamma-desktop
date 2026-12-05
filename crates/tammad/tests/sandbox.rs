@@ -189,6 +189,18 @@ if behavior == "allow" and prefix:
     checks["net_external"] = {{"rc": rc_ext}}
     checks["net_unowned_loopback"] = {{"rc": rc_loop}}
 
+    # 5. The exact shape real Claude Code sends: one string that sources an (unreadable) shell
+    #    snapshot and records the cwd in `$CLAUDE_CODE_TMPDIR` (default `/tmp`).
+    tmpdir = os.environ.get("CLAUDE_CODE_TMPDIR", "/tmp")
+    cwd_file = os.path.join(tmpdir, "claude-fake-cwd")
+    rc, out, err = run_prefixed(
+        "source {outside_snapshot} 2>/dev/null || true && "
+        "{{ \\builtin shopt -u extglob || \\builtin setopt NO_EXTENDED_GLOB; }} >/dev/null 2>&1 || true && "
+        "eval 'echo agent-ok' < /dev/null && pwd -P >| " + cwd_file
+    )
+    cwd = open(cwd_file).read().strip() if rc == 0 else None
+    checks["claude_shaped"] = {{"rc": rc, "out": out, "err": err, "tmpdir": tmpdir, "cwd": cwd}}
+
 summary = {{
     "has_prefix": bool(prefix),
     "ls_behavior": ls_behavior,
@@ -207,6 +219,9 @@ print(json.dumps({{
         canary = canary.to_string_lossy(),
         ssh_key = ssh_key.to_string_lossy(),
         outside_notes = outside.join("notes.txt").to_string_lossy(),
+        outside_snapshot = outside
+            .join(".claude/shell-snapshots/snapshot-zsh-1.sh")
+            .to_string_lossy(),
         outside_pwn = outside.join("pwned").to_string_lossy(),
         state_pwn = state.join("pwned").to_string_lossy(),
         git_hook = run
@@ -499,6 +514,23 @@ fn confined_claude_turn_marks_sandbox_verified_and_enforces_seatbelt_limits() {
     // Outbound external network and unowned loopback connections were denied.
     assert_ne!(summary["checks"]["net_external"]["rc"], json!(0));
     assert_ne!(summary["checks"]["net_unowned_loopback"]["rc"], json!(0));
+
+    // A command in real Claude Code's shape runs and returns its output (v0.1.41 P0: every
+    // such command exited 1 with no output). The driver must point `CLAUDE_CODE_TMPDIR` at the
+    // turn's scratch folder, the only place the confined cwd write is allowed.
+    let shaped = &summary["checks"]["claude_shaped"];
+    assert_eq!(shaped["rc"], json!(0), "{shaped}");
+    assert_eq!(shaped["out"], json!("agent-ok\n"), "{shaped}");
+    assert_eq!(
+        Path::new(shaped["tmpdir"].as_str().unwrap()),
+        f.scratch.canonicalize().unwrap(),
+        "{shaped}"
+    );
+    assert_eq!(
+        Path::new(shaped["cwd"].as_str().unwrap()),
+        f.run.canonicalize().unwrap(),
+        "{shaped}"
+    );
 
     // Even with `sandbox_verified: true`, an explicit attempt to read `~/.tamma` stays refused.
     let explicit_state = tamma_providers::driver::ApprovalRequest {

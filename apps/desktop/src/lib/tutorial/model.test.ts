@@ -73,15 +73,16 @@ describe("automation tutorial model", () => {
     expect(partition(matrix(), 0).runs).toEqual([]);
   });
 
-  it("lists the always-ask actions with the five locked ones first, in plain words", () => {
+  it("lists the always-ask actions with the six locked ones first, in plain words", () => {
     const all = alwaysAsk(matrix());
-    expect(all.length).toBe(53);
-    expect(all.slice(0, 5).map((a) => a.id)).toEqual([
+    expect(all.length).toBe(54);
+    expect(all.slice(0, 6).map((a) => a.id)).toEqual([
       "account.credentials.change",
       "fs.write.agent_permissions",
       "governance.change",
       "net.request.local.tamma",
       "net.request.tamma_token",
+      "shell.run.unsandboxed",
     ]);
     expect(all.every((a) => a.level === 101)).toBe(true);
     const banned = /tammad|daemon|orchestrat|\bbrain\b|\borc\b/i;
