@@ -68,13 +68,14 @@
         r.queued = false;
         try {
           for (let i = 0; i < 4; i++) {
+            if (disposed || id !== activeId) break;
             const raw = await daemon.request("daemon_call", { op: r.cursor ? { op: "pty_read", terminal_id: id, cursor: r.cursor, max_bytes: 65_536 } : { op: "pty_read", terminal_id: id, max_bytes: 65_536 } });
             if (disposed) return;
             const page = normalizeOutput(raw, decodeB64);
             if (page.reset || (r.cursor && r.cursor.epoch !== page.epoch)) r.ring.clear();
             if (page.data) r.ring.append(page.data);
             r.cursor = { epoch: page.epoch, offset: page.next };
-            if (!page.more) break;
+            if (!page.more || id !== activeId) break;
           }
           if (!disposed && id === activeId) {
             const atBottom = !viewport || viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 24;
@@ -83,9 +84,9 @@
             if (atBottom) queueMicrotask(() => viewport && (viewport.scrollTop = viewport.scrollHeight));
           }
           const g = grants[id];
-          if (!disposed && g && shouldRenew(g, now)) await acquire(false, true);
+          if (!disposed && id === activeId && g && shouldRenew(g, now)) await acquire(false, true, id);
         } catch (e) {
-          if (!disposed) error = e instanceof Error ? e.message : String(e);
+          if (!disposed && id === activeId) error = e instanceof Error ? e.message : String(e);
         }
       } while (r.queued && !disposed && id === activeId);
     })();
@@ -125,8 +126,8 @@
     });
   });
 
-  async function acquire(takeover: boolean, quiet = false): Promise<void> {
-    const id = activeId;
+  async function acquire(takeover: boolean, quiet = false, targetId: string | null = activeId): Promise<void> {
+    const id = targetId;
     if (!id) return;
     if (!quiet) error = null;
     try {

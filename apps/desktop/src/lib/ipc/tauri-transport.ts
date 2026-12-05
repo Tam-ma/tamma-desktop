@@ -57,25 +57,22 @@ export class TauriShell {
     // this window while its event listener was still starting.
     const deliverUpdateRequest = async () => {
       if (!isActive()) return;
-      const deferred = deferredUpdateRequests;
+      const fresh = (await invoke<boolean>("take_update_request")) ? 1 : 0;
+      const total = deferredUpdateRequests + fresh;
+      if (total === 0) return;
       deferredUpdateRequests = 0;
+      let remaining = total;
       try {
-        const fresh = (await invoke<boolean>("take_update_request")) ? 1 : 0;
-        const count = deferred + fresh;
-        if (count === 0) return;
-        for (let i = 0; i < count; i += 1) {
-          if (isActive()) {
-            sink(UPDATE_REQUEST_EVENT);
-          } else if (activeAppSink) {
-            activeAppSink(UPDATE_REQUEST_EVENT);
-          } else {
-            deferredUpdateRequests += count - i;
-            break;
-          }
+        while (remaining > 0) {
+          const target = isActive() ? sink : activeAppSink;
+          if (!target) break;
+          remaining -= 1;
+          target(UPDATE_REQUEST_EVENT);
         }
-      } catch (err) {
-        deferredUpdateRequests += deferred;
-        throw err;
+      } finally {
+        if (remaining > 0) {
+          deferredUpdateRequests += remaining;
+        }
       }
     };
 

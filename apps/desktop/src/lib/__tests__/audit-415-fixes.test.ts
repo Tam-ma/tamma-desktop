@@ -208,6 +208,98 @@ describe("TauriShell subscription lifecycle (items 1-3)", () => {
     shell2.close();
   });
 
+  it("does not strand a deferred click when a superseded subscribe invoke rejects", async () => {
+    // Seed 1 deferred click from a closed first shell.
+    let releaseFirstInvoke!: () => void;
+    let callNum = 0;
+    host.pending = true;
+    host.deferInvoke = (command) => {
+      if (command !== "take_update_request") return Promise.resolve();
+      callNum += 1;
+      if (callNum === 1) {
+        return new Promise<void>((resolve) => { releaseFirstInvoke = resolve; });
+      }
+      return Promise.resolve();
+    };
+    const shell1 = new TauriShell();
+    const p1 = shell1.subscribe(() => {});
+    await Promise.resolve();
+    await Promise.resolve();
+    shell1.close();
+    releaseFirstInvoke();
+    await p1;
+
+    // Second shell's take_update_request rejects after it closes and shell3 has already subscribed.
+    let rejectSecondInvoke!: (err: Error) => void;
+    let callNum2 = 0;
+    host.deferInvoke = (command) => {
+      if (command !== "take_update_request") return Promise.resolve();
+      callNum2 += 1;
+      if (callNum2 === 1) {
+        return new Promise<void>((_resolve, reject) => { rejectSecondInvoke = reject; });
+      }
+      return Promise.resolve();
+    };
+    const shell2 = new TauriShell();
+    const p2 = shell2.subscribe(() => {});
+    await Promise.resolve();
+    await Promise.resolve();
+    shell2.close();
+
+    // Third shell subscribes and must immediately receive the deferred click rather than seeing it stranded.
+    const events3: DaemonEvent[] = [];
+    const shell3 = new TauriShell();
+    await shell3.subscribe((event) => events3.push(event));
+    expect(events3).toEqual([{ kind: "shell.menu", action: "check_updates" }]);
+
+    // Old invoke rejecting later must not corrupt state or replay.
+    rejectSecondInvoke(new Error("stale invoke failed"));
+    await expect(p2).rejects.toThrow("stale invoke failed");
+    shell3.close();
+
+    const events4: DaemonEvent[] = [];
+    const shell4 = new TauriShell();
+    await shell4.subscribe((event) => events4.push(event));
+    expect(events4).toEqual([]);
+    shell4.close();
+  });
+
+  it("preserves undelivered fresh events without replaying already-delivered events when a sink throws", async () => {
+    // Seed 1 deferred click.
+    let releaseFirstInvoke!: () => void;
+    let firstCall = true;
+    host.pending = true;
+    host.deferInvoke = (command) => {
+      if (command !== "take_update_request" || !firstCall) return Promise.resolve();
+      firstCall = false;
+      return new Promise<void>((resolve) => { releaseFirstInvoke = resolve; });
+    };
+    const shell1 = new TauriShell();
+    const p1 = shell1.subscribe(() => {});
+    await Promise.resolve();
+    await Promise.resolve();
+    shell1.close();
+    releaseFirstInvoke();
+    await p1;
+
+    // A fresh click arrives too (total 2). First sink callback throws, so 1 undelivered click must remain.
+    host.pending = true;
+    let calls = 0;
+    const shell2 = new TauriShell();
+    await expect(shell2.subscribe(() => {
+      calls += 1;
+      throw new Error("sink boom");
+    })).rejects.toThrow("sink boom");
+    expect(calls).toBe(1);
+
+    // Next subscription receives ONLY the 1 remaining undelivered event (not 0 and not 2).
+    const events3: DaemonEvent[] = [];
+    const shell3 = new TauriShell();
+    await shell3.subscribe((event) => events3.push(event));
+    expect(events3).toEqual([{ kind: "shell.menu", action: "check_updates" }]);
+    shell3.close();
+  });
+
   it("does not consume take_update_request when closed before listen resolves", async () => {
     let releaseListen!: () => void;
     host.pending = true;
@@ -532,6 +624,116 @@ describe("ScrollbackRing byte caps and split ANSI escapes (items 8-10)", () => {
       expect(seenCursors.slice(0, 2)).toEqual([null, { epoch: "ep-1", offset: firstChunk.length }]);
       expect(out.textContent).toContain("visible");
       expect(out.textContent).not.toContain("secret-osc-payload");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops reading an old tab and never acquires the newly selected tab's lease on delayed poll completion", async () => {
+    vi.useFakeTimers();
+    try {
+      let releaseARead!: (raw: unknown) => void;
+      const readTerminalIds: string[] = [];
+      const acquiredTerminalIds: string[] = [];
+      const baseTime = 10_000;
+      vi.setSystemTime(baseTime);
+
+      vi.spyOn(daemon, "request").mockImplementation((_cmd, args) => {
+        const op = (args as { op: DaemonOp }).op;
+        if (op.op === "pty_list") {
+          return Promise.resolve({
+            terminals: [
+              {
+                terminal_id: "term-a",
+                epoch: "ep-a",
+                program: "zsh",
+                cwd: "/workspace/a",
+                size: { rows: 24, cols: 80 },
+                head: 10,
+                retained_from: 0,
+                lease_holder: acquiredTerminalIds.includes("term-a") ? "me" : null,
+                lease_fence: acquiredTerminalIds.includes("term-a") ? 1 : null,
+                exit: null,
+              },
+              {
+                terminal_id: "term-b",
+                epoch: "ep-b",
+                program: "bash",
+                cwd: "/workspace/b",
+                size: { rows: 24, cols: 80 },
+                head: 0,
+                retained_from: 0,
+                lease_holder: null,
+                lease_fence: null,
+                exit: null,
+              },
+            ],
+          });
+        }
+        if (op.op === "pty_lease_acquire") {
+          acquiredTerminalIds.push(op.terminal_id);
+          return Promise.resolve({
+            terminal_id: op.terminal_id,
+            lease_id: `lease-${op.terminal_id}`,
+            fence: 1,
+            ttl_ms: 1_000,
+          });
+        }
+        if (op.op === "pty_read") {
+          readTerminalIds.push(op.terminal_id);
+          if (op.terminal_id === "term-a" && readTerminalIds.filter((t) => t === "term-a").length === 2) {
+            return new Promise((resolve) => { releaseARead = resolve; });
+          }
+          return Promise.resolve({
+            epoch: op.terminal_id === "term-a" ? "ep-a" : "ep-b",
+            from: 0,
+            next: 0,
+            head: 0,
+            retained_from: 0,
+            data: "",
+            more: false,
+            reset: null,
+          });
+        }
+        throw new Error(`unexpected op: ${op.op}`);
+      });
+
+      render(TerminalPane);
+      await vi.advanceTimersByTimeAsync(0);
+      await tick();
+
+      // Acquire lease on term-a (TTL = 1000ms), then advance past renewal threshold (600ms) so next poll tries to renew.
+      await fireEvent.click(screen.getByTestId("terminal-acquire"));
+      await vi.advanceTimersByTimeAsync(0);
+      await tick();
+      expect(acquiredTerminalIds).toEqual(["term-a"]);
+
+      // Trigger poll #2 on term-a, which stays delayed while we switch to term-b.
+      await vi.advanceTimersByTimeAsync(600);
+      await tick();
+      expect(readTerminalIds.filter((t) => t === "term-a").length).toBe(2);
+
+      // Switch to term-b while term-a's read is still in flight.
+      await fireEvent.click(screen.getByText("bash"));
+      await vi.advanceTimersByTimeAsync(0);
+      await tick();
+
+      // Resolve term-a's delayed read with more: true — must not issue a 3rd read for term-a or acquire term-b's lease.
+      releaseARead({
+        epoch: "ep-a",
+        from: 0,
+        next: 5,
+        head: 10,
+        retained_from: 0,
+        data: encodeB64("hello"),
+        more: true,
+        reset: null,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      await tick();
+
+      expect(readTerminalIds.filter((t) => t === "term-a").length).toBe(2);
+      expect(acquiredTerminalIds).toEqual(["term-a"]);
     } finally {
       vi.useRealTimers();
     }
