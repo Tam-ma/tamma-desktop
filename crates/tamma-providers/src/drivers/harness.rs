@@ -643,12 +643,16 @@ impl ProviderDriver for HarnessDriver {
     ) -> Result<TurnOutcome, ProviderError> {
         // The legacy single-shot path passes no tool or turn restrictions to the harness.
         req.reject_restricted("the legacy single-shot harness driver")?;
-        if self.spec.parser == TurnParser::None {
-            return Err(ProviderError::unsupported(format!(
-                "structured turns for `{}` are not available in this build",
-                ctx.instance.driver
-            )));
-        }
+        let parse: fn(&str) -> Result<TurnOutcome, ProviderError> = match self.spec.parser {
+            TurnParser::ClaudeJson => parse_claude_result,
+            TurnParser::CodexJsonl => parse_codex_events,
+            TurnParser::None => {
+                return Err(ProviderError::unsupported(format!(
+                    "structured turns for `{}` are not available in this build",
+                    ctx.instance.driver
+                )));
+            }
+        };
         let program = self
             .program(&ctx.instance)
             .ok_or_else(|| ProviderError::unsupported("no harness entrypoint configured"))?;
@@ -671,11 +675,7 @@ impl ProviderDriver for HarnessDriver {
         if captured.timed_out {
             return Err(ProviderError::new(ErrorKind::Unavailable, "turn timed out").uncertain());
         }
-        let parsed = match self.spec.parser {
-            TurnParser::ClaudeJson => parse_claude_result(&captured.stdout),
-            TurnParser::CodexJsonl => parse_codex_events(&captured.stdout),
-            TurnParser::None => unreachable_unsupported(),
-        };
+        let parsed = parse(&captured.stdout);
         match parsed {
             Err(e)
                 if !captured.success
@@ -689,10 +689,6 @@ impl ProviderDriver for HarnessDriver {
             other => other,
         }
     }
-}
-
-fn unreachable_unsupported() -> Result<TurnOutcome, ProviderError> {
-    Err(ProviderError::unsupported("no turn parser"))
 }
 
 /// Default factory: official harness adapters for every known driver.
