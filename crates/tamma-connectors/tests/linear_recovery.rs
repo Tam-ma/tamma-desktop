@@ -92,3 +92,115 @@ fn failed_incremental_sync_keeps_the_cached_issue_and_identifies_the_failed_stre
         .iter()
         .any(|row| row["stream"] == "issues"));
 }
+
+#[test]
+fn reconciliation_keeps_open_proposals_when_the_remote_document_disappears() {
+    let fx = Fx::new();
+    fx.bind_linear();
+    let demo = fx.fake.linear_seed_demo();
+    let repo = stacked_repo(fx.dir.path());
+    let unknown = fx.err(
+        "tracker.linear.doc.reconcile",
+        json!({"publication_id":"missing"}),
+    );
+    assert_eq!(unknown.code, tamma_core::ErrorCode::NotFound);
+    let doc = fx.call(
+        "tracker.linear.doc.publish",
+        json!({"linear_project_id":demo.project,"repo":{"repo_path":repo,"path":"docs/design.md"}}),
+    );
+    let id = &doc["publication"]["publication_id"];
+    let rid = fx.fake.linear_documents()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let method = "tracker.linear.doc.reconcile";
+    let missing = fx.err(
+        method,
+        json!({"publication_id":id,"resolution":"keep_local"}),
+    );
+    assert!(missing.message.contains("proposal_id"));
+    fx.fake.linear_edit_document(&rid, "remote revision");
+    let pending = fx.call(method, json!({"publication_id":id}));
+    let proposal = &pending["proposals"][0]["proposal_id"];
+    fx.fake.linear_delete_document(&rid);
+    let failed = fx.err(
+        method,
+        json!({"publication_id":id,"resolution":"keep_local","proposal_id":proposal}),
+    );
+    assert!(failed.stable_code() == Some("PUBLISH.TOMBSTONED"));
+    for _ in 0..2 {
+        let state = fx.call(method, json!({"publication_id":id}));
+        assert!(
+            state["publication"]["status"] == "tombstoned"
+                && state["proposals"][0]["status"] == "open"
+        );
+    }
+}
+
+#[test]
+fn a_typed_publication_checks_the_source_and_uses_the_revision_when_no_digest_exists() {
+    let fx = Fx::new();
+    fx.bind_linear();
+    let demo = fx.fake.linear_seed_demo();
+    let method = "tracker.linear.doc.publish";
+    let params = json!({"linear_project_id":demo.project,"document_id":"plan"});
+    let unavailable = fx.err(method, params.clone());
+    assert!(unavailable.stable_code() == Some("CONNECTOR.UNSUPPORTED"));
+    fx.svc.set_document_source(std::sync::Arc::new(|_|Ok(json!({"state":"accepted","envelope":{"revision":7,"body":{"markdown":"Fixture plan","title":"Plan"}}}))));
+    let result = fx.call(method, params);
+    assert!(
+        result["publication"]["last_revision"] == "7"
+            && fx.fake.linear_documents()[0]["title"] == "Plan"
+    );
+}
+
+#[test]
+fn restoring_remote_content_keeps_the_edit_available_for_review_and_missing_links_fail_closed() {
+    let fx = Fx::new();
+    fx.bind_linear();
+    let demo = fx.fake.linear_seed_demo();
+    let repo = stacked_repo(fx.dir.path());
+    let publish = "tracker.linear.doc.publish";
+    let reconcile = "tracker.linear.doc.reconcile";
+    let source =
+        json!({"linear_project_id":demo.project,"repo":{"repo_path":repo,"path":"docs/design.md"}});
+    let published = fx.call(publish, source.clone());
+    let pub_id = &published["publication"]["publication_id"];
+    let remote = &fx.fake.linear_documents()[0];
+    let rid = remote["id"].as_str().unwrap();
+    fx.fake.linear_edit_document(rid, "external edit");
+    let state = fx.call(reconcile, json!({"publication_id":pub_id}));
+    let proposal = &state["proposals"][0]["proposal_id"];
+    fx.fake
+        .linear_edit_document(rid, remote["content"].as_str().unwrap());
+    let conflict = fx.err(publish, source.clone());
+    assert!(
+        conflict.stable_code() == Some("PUBLISH.REMOTE_CONFLICT")
+            && conflict
+                .data
+                .as_ref()
+                .is_some_and(|d| d["proposal_id"] == *proposal)
+    );
+    let db =
+        rusqlite::Connection::open(fx.dir.path().join("connectors/connectors.sqlite")).unwrap();
+    db.execute(
+        "UPDATE publications SET remote_document_id=NULL WHERE publication_id=?1",
+        [pub_id.as_str().unwrap()],
+    )
+    .unwrap();
+    for err in [
+        fx.err(publish, source),
+        fx.err(
+            reconcile,
+            json!({"publication_id":pub_id,"proposal_id":proposal,"resolution":"keep_local"}),
+        ),
+    ] {
+        assert!(
+            err.code == tamma_core::ErrorCode::Internal
+                && err.message.contains("no remote document")
+        );
+    }
+    assert!(
+        fx.call(reconcile, json!({"publication_id":pub_id}))["proposals"][0]["status"] == "open"
+    );
+}

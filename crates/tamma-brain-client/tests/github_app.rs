@@ -1117,3 +1117,6 @@ async fn a_disconnect_racing_a_seat_switch_keeps_the_new_seats_state() {
     assert_eq!(st.installation_id, Some(88), "seat B's connection survives");
     assert_eq!(st.cursor, "4");
 }
+
+#[path = "unit/github_recovery.rs"]
+mod recovery;

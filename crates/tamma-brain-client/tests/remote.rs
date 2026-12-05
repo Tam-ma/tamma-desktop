@@ -2102,3 +2102,69 @@ async fn direct_driver_start_persists_the_directive_cursor_and_device_identity()
     );
     assert_eq!(row.step_seq, started.directive.step_seq);
 }
+
+#[tokio::test]
+async fn events_require_both_a_local_run_and_an_events_token_before_contacting_brain() {
+    let dir = tempfile::tempdir().unwrap();
+    let seat = "h.e30.s";
+    let mock = MockBrain::start(seat, MARKER).await.unwrap();
+    let svc = paid(dir.path(), &mock, seat, Arc::new(Recorder::default())).await;
+    let before = mock.request_count();
+    let read = |id: &str| RunEventsParams {
+        run_id: id.to_owned(),
+        after_seq: None,
+    };
+    let missing = svc.run_events(read("absent")).await;
+    assert!(matches!(missing,Err(BrainClientError::NotFound(m)) if m.contains("absent")));
+    let db = rusqlite::Connection::open(dir.path().join("brain/brain.sqlite")).unwrap();
+    db.execute("INSERT INTO brain_runs(run_id,workflow_id,status,created_at,updated_at) VALUES('old-run','workflow','completed','now','now')",[]).unwrap();
+    let no_events = svc.run_events(read("old-run")).await;
+    assert!(matches!(no_events,Err(BrainClientError::NotFound(m)) if m.contains("has no events")));
+    assert_eq!(mock.request_count(), before);
+}
+
+#[tokio::test]
+async fn an_interrupted_executor_persists_a_failure_for_the_person_monitoring_the_run() {
+    struct Interrupted {
+        child: bool,
+    }
+    impl ExactCallExecutor for Interrupted {
+        fn execute(&self, _: &StepContext<'_>, _: &ExactCall) -> CallOutcome {
+            assert!(self.child, "fixture step interrupted");
+            CallOutcome::default()
+        }
+        fn takes_child(&self, _: &str) -> bool {
+            self.child
+        }
+        fn run_child(
+            &self,
+            _: &str,
+            _: tamma_brain_client::protocol::SubWorkflowSpawn,
+            _: &tokio_util::sync::CancellationToken,
+        ) -> tamma_brain_client::BrainResult<tamma_brain_client::driver::ChildRun> {
+            panic!("fixture child interrupted")
+        }
+    }
+    let claims = tamma_brain_client::device::b64e(br#"{"seat_tier":"pro"}"#);
+    let fixture = ["h.", &claims, ".s"].concat();
+    let mock = MockBrain::start(&fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, &fixture, Arc::new(Recorder::default())).await;
+    for (child, code) in [(false, "BRAIN.LOCAL_STATE"), (true, "BRAIN.PROTOCOL")] {
+        svc.set_executor(Arc::new(Interrupted { child }));
+        let run = svc
+            .run_start(start_params("feature.v1", true))
+            .await
+            .unwrap();
+        let saved = svc
+            .run_status(RunIdParams {
+                run_id: run["run_id"].as_str().unwrap().to_owned(),
+            })
+            .unwrap();
+        assert!(
+            saved["status"] == "failed"
+                && saved["last_error_code"] == code
+                && run["outcome"] == "failed"
+        );
+    }
+}
