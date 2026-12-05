@@ -1039,3 +1039,9 @@ fn start_proposal_event_carries_no_path_or_commands() {
         .unwrap_err();
     assert_eq!(wrong_project.code, tamma_core::ErrorCode::NotFound);
 }
+
+#[test]
+fn the_static_store_principal_is_a_valid_principal_id() {
+    // `store_request` relies on this to build every outbox command identity.
+    assert!(tamma_core::PrincipalId::new(tamma_workflows::events::STORE_PRINCIPAL).is_ok());
+}

@@ -5,7 +5,7 @@ import type { ModelChoice } from "./settings-routing";
  * a structural diff, and the "Simulate Routing" dry run. Pure — no IO — so the
  * Simple and Power editors, and tests all share one truth.
  */
-import type { FailoverReason, ModelTier, ProviderAccount } from "../ipc/types";
+import type { FailoverReason } from "../ipc/types";
 
 export const TASK_KINDS = ["research", "clarity", "planning", "testing", "coding", "review", "debug", "chat", "docs"] as const;
 export type TaskKind = (typeof TASK_KINDS)[number];
@@ -562,127 +562,6 @@ export function diffConfig(a: StudioConfig, b: StudioConfig): ConfigChange[] {
   return Object.keys(fb)
     .filter((k) => fa[k] !== fb[k])
     .map((k) => ({ path: k, before: fa[k] || "∅", after: fb[k] || "∅" }));
-}
-
-// ---------------------------------------------------------------------------
-// Simulate Routing (dry run)
-// ---------------------------------------------------------------------------
-
-export interface RouteStep {
-  model: string;
-  account: string | null;
-  outcome: "selected" | "skipped";
-  reason: string;
-  viaTier: boolean;
-}
-
-export interface RouteResult {
-  steps: RouteStep[];
-  selected: { model: string; account: string } | null;
-  /** Account the router would use with nothing exhausted. */
-  primary: { model: string; account: string } | null;
-  switchBack: string | null;
-}
-
-export interface SimulateInput {
-  task: TaskKind;
-  role?: Role;
-  /** Accounts forced to 100% for the dry run (the "what if X hits its cap?"). */
-  exhausted: readonly string[];
-}
-
-function candidates(config: StudioConfig, tiers: readonly ModelTier[], task: TaskKind): { model: string; viaTier: boolean }[] {
-  const out: { model: string; viaTier: boolean }[] = [];
-  const seen = new Set<string>();
-  const push = (model: string, viaTier: boolean) => {
-    if (seen.has(model)) return;
-    seen.add(model);
-    out.push({ model, viaTier });
-  };
-  const priority = config.tasks[task];
-  for (const m of priority) {
-    push(m, false);
-    if (!config.switching.autoWithinTier) continue;
-    const tier = tiers.find((t) => t.models.includes(m));
-    for (const sib of tier?.models ?? []) if (!priority.includes(sib)) push(sib, true);
-  }
-  return out;
-}
-
-function walk(
-  config: StudioConfig,
-  accounts: readonly ProviderAccount[],
-  tiers: readonly ModelTier[],
-  task: TaskKind,
-  role: Role,
-  exhausted: ReadonlySet<string>,
-  exhaustedCompany?: string,
-): { steps: RouteStep[]; selected: RouteResult["selected"] } {
-  const steps: RouteStep[] = [];
-  const thresholdCompanies = new Set<string>();
-  let firstAtThreshold: RouteStep | undefined;
-  for (const { model, viaTier } of candidates(config, tiers, task)) {
-    const denied = eligibleForRole(config, role, model);
-    if (denied) {
-      steps.push({ model, account: null, outcome: "skipped", reason: denied, viaTier });
-      continue;
-    }
-    const serving = accounts.filter((a) => a.models.includes(model));
-    if (serving.length === 0) {
-      steps.push({ model, account: null, outcome: "skipped", reason: "no configured account serves this model", viaTier });
-      continue;
-    }
-    for (const a of serving) {
-      const pct = a.live.pct;
-      if (exhausted.has(a.id)) {
-        steps.push({ model, account: a.id, outcome: "skipped", reason: "simulated at 100% quota", viaTier });
-      } else if (a.status === "exhausted" || a.status === "cooldown") {
-        steps.push({ model, account: a.id, outcome: "skipped", reason: `account ${a.status}`, viaTier });
-      } else if (a.subscriptionCompany && thresholdCompanies.has(a.subscriptionCompany)) {
-        steps.push({ model, account: a.id, outcome: "skipped", reason: "earlier subscription still has quota", viaTier });
-      } else if (pct !== null && pct >= config.switching.failoverAtPct && !(exhaustedCompany && a.subscriptionCompany === exhaustedCompany)) {
-        if (a.subscriptionCompany) thresholdCompanies.add(a.subscriptionCompany);
-        steps.push({ model, account: a.id, outcome: "skipped", reason: `live ${pct}% ≥ threshold ${config.switching.failoverAtPct}%`, viaTier });
-        firstAtThreshold ??= steps.at(-1);
-      } else {
-        steps.push({ model, account: a.id, outcome: "selected", reason: viaTier ? "compatible model in the same tier" : "highest eligible priority", viaTier });
-        return { steps, selected: { model, account: a.id } };
-      }
-    }
-  }
-  if (firstAtThreshold?.account) {
-    firstAtThreshold.outcome = "selected";
-    firstAtThreshold.reason = "first available account in order";
-    return { steps, selected: { model: firstAtThreshold.model, account: firstAtThreshold.account } };
-  }
-  return { steps, selected: null };
-}
-
-export function simulateRouting(
-  config: StudioConfig,
-  accounts: readonly ProviderAccount[],
-  tiers: readonly ModelTier[],
-  input: SimulateInput,
-): RouteResult {
-  const role = input.role ?? TASK_ROLE[input.task];
-  const primary = walk(config, accounts, tiers, input.task, role, new Set()).selected;
-  const acct = accounts.find((a) => a.id === primary?.account);
-  const exhausted = new Set(input.exhausted);
-  const exhaustedCompany = acct && exhausted.has(acct.id) ? acct.subscriptionCompany : undefined;
-  const { steps, selected } = walk(config, accounts, tiers, input.task, role, exhausted, exhaustedCompany);
-  let switchBack: string | null = null;
-  if (primary && selected && primary.account !== selected.account) {
-    const next = accounts.find((a) => a.id === selected.account);
-    if (acct?.subscriptionCompany && acct.subscriptionCompany === next?.subscriptionCompany) {
-      switchBack = `Stays on ${selected.account} until it reaches its limit or you switch accounts.`;
-      return { steps, selected, primary, switchBack };
-    }
-    const reset = acct?.live.resetsAt ? ` (window resets ${new Date(acct.live.resetsAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })})` : "";
-    switchBack = config.switching.autoReturnOnRecovery
-      ? `Auto switch-back to ${primary.account} on PROVIDER.QUOTA.RECOVERED${reset}.`
-      : `Stays on ${selected.account} until you switch back manually (auto_return_on_recovery = false).`;
-  }
-  return { steps, selected, primary, switchBack };
 }
 
 export const FAILOVER_REASON_LABEL: Record<FailoverReason, string> = {

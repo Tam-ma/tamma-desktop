@@ -121,7 +121,8 @@ pub(crate) fn salt(conn: &Connection) -> Result<String> {
         "INSERT OR IGNORE INTO meta (key, value) VALUES (?1, ?2)",
         params![KEY, fresh],
     )?;
-    read(conn)?.ok_or_else(|| WorkflowError::internal("requirements salt missing"))
+    // The insert stored `fresh` or kept another writer's row; nothing deletes this key.
+    Ok(conn.query_row("SELECT value FROM meta WHERE key = ?1", [KEY], |r| r.get(0))?)
 }
 
 fn clip(text: &str, max: usize) -> String {

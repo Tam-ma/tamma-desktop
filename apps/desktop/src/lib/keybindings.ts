@@ -32,11 +32,6 @@ export function isMacPlatform(platform: string): boolean {
   return /mac|darwin|iphone|ipad/i.test(platform);
 }
 
-export function resolveShortcut(e: KeyLike, isMac: boolean): ShortcutAction | null {
-  const chord = chordFromEvent(e, isMac);
-  return SHORTCUT_ACTIONS.find(action => (action !== "openFileMenu" || !isMac) && DEFAULT_BINDINGS[action] === chord) ?? null;
-}
-
 export const SHORTCUT_LABELS: Record<ShortcutAction, string> = {
   addProject: "⌘O",
   openSettings: "⌘,",

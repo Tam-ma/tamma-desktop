@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { fromToml, parseToml, presetConfig, resetSection, toToml, type ConfigSection, type StudioConfig } from "./studio";
-import { diagnosticsByLine, normalizeResolved, normalizeSimulation } from "./layers";
+import { normalizeResolved, normalizeSimulation } from "./layers";
 
 describe("Power mode validation", () => {
   it.each([
@@ -45,7 +45,7 @@ describe("Power mode validation", () => {
     expect(fromToml(name + " = false")).toMatchObject({ config: null, issues: [expect.objectContaining({ path: name, line: 1 })] });
   });
 
-  it("groups all diagnostics on a source line and keeps unlocated messages out of the gutter", () => {
+  it("keeps known layers and normalizes unlocated diagnostics", () => {
     const resolved = normalizeResolved({
       layers: ["unknown", "builtin", "runtime"], diagnostics: [
         { severity: "warning", message: "Review", line: 3, layer: "local" },
@@ -54,10 +54,8 @@ describe("Power mode validation", () => {
       ],
     });
     expect(resolved.layers).toEqual(["builtin", "runtime"]);
-    const byLine = diagnosticsByLine(resolved.diagnostics);
-    expect([...byLine.keys()]).toEqual([3]);
-    expect(byLine.get(3)?.map(d => [d.severity, d.layer, d.message])).toEqual([
-      ["warning", "local", "Review"], ["info", "runtime", "Imported"],
+    expect(resolved.diagnostics.slice(0, 2).map(d => [d.severity, d.layer, d.message, d.line])).toEqual([
+      ["warning", "local", "Review", 3], ["info", "runtime", "Imported", 3],
     ]);
     expect(resolved.diagnostics[2]).toMatchObject({ severity: "error", layer: null, line: null });
   });

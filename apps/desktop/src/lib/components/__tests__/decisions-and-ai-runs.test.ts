@@ -8,7 +8,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/sv
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { tammaAi } from "../../brain/brain.svelte";
-import { guidanceFor, parseLabels, runStatusKey } from "../../brain/tamma-ai";
+import { guidanceFor, runStatusKey } from "../../brain/tamma-ai";
 import { i18n } from "../../i18n/i18n.svelte";
 import { TransportError } from "../../ipc/transport";
 import type { LawhDecision } from "../../ipc/types";
@@ -213,10 +213,7 @@ describe("Tamma AI workflow start UI", () => {
     vi.restoreAllMocks();
   });
 
-  it("parses labels within protocol bounds and maps extra guidance codes", () => {
-    expect(parseLabels(" bug , backend, bug , ")).toEqual({ ok: true, labels: ["bug", "backend"] });
-    expect(parseLabels(Array.from({ length: 17 }, (_, i) => `l${i}`).join(","))).toEqual({ ok: false, reason: "tooMany" });
-    expect(parseLabels("x".repeat(65))).toEqual({ ok: false, reason: "tooLong" });
+  it("maps extra guidance codes", () => {
     expect(guidanceFor("BRAIN.RATE_LIMITED")).toBe("rateLimited");
     expect(guidanceFor("BRAIN.FORBIDDEN")).toBe("forbidden");
     expect(guidanceFor("BRAIN.RESTRICTIONS_UNENFORCED")).toBe("providerRestrictions");

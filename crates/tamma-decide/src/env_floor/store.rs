@@ -84,7 +84,8 @@ pub fn save_labels(path: &Path, labels: &EnvLabels) -> Result<EnvLabels, String>
             .retain(|o| !(o.kind == l.kind && o.name.eq_ignore_ascii_case(&l.name)));
         clean.targets.push(l);
     }
-    let bytes = serde_json::to_vec_pretty(&clean).map_err(|e| e.to_string())?;
+    // Strings, booleans and fieldless enums serialized into memory: this cannot fail.
+    let bytes = serde_json::to_vec_pretty(&clean).expect("environment labels serialize to JSON");
     let dir = path
         .parent()
         .ok_or_else(|| "the labels file has no folder".to_owned())?;

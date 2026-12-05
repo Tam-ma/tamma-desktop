@@ -23,7 +23,9 @@ use crate::governance::Decision;
 use crate::lifecycle::{settle, Settle, StageCtx, StageOutcome, StageSpec};
 use crate::ports::{contained, EffectRequest, ImplementPhase, ImplementRequest, Subject};
 use crate::service::{lock, new_id, receipt_lookup, receipt_store, stable_id, Workflows};
-use crate::tasks::{cancel_tasks, create_task, get_bookmark, open_bookmark, Gate, NewTask};
+use crate::tasks::{
+    cancel_tasks, create_task, get_bookmark, open_bookmark, require_bookmark, Gate, NewTask,
+};
 
 /// The review could not find a signed-in account other than the author's.
 /// Bookmark gate of the "No independent reviewer" question.
@@ -144,15 +146,13 @@ fn workflow_checkout(
 ) -> tamma_git::Result<tamma_git::WorktreeRecord> {
     let remediation = wf.outputs.get("completion_remediation");
     if let Some(record) = existing_checkout(ws, wf)? {
-        let previous = remediation.and_then(|r| r["previous_worktree_id"].as_str());
-        if previous != Some(record.worktree_id.as_str()) {
+        let Some(remediation) = remediation
+            .filter(|r| r["previous_worktree_id"].as_str() == Some(record.worktree_id.as_str()))
+        else {
             return Ok(record);
-        }
+        };
         // A local merge performed by the person can still have its checkout. Remove only the
         // verified, unchanged merged branch. The normal merge path has already removed it.
-        let remediation = remediation.ok_or_else(|| {
-            tamma_git::GitError::Conflict("Missing completion remediation state".into())
-        })?;
         let head = |key: &str| {
             remediation[key].as_str().ok_or_else(|| {
                 tamma_git::GitError::Conflict(
@@ -4002,9 +4002,8 @@ impl Workflows {
             if bm.is_open() && !self.close_reviewer_question(&bm.bookmark_id)? {
                 return Ok(Some("waiting".into()));
             }
-            let bm = self
-                .read(|c| get_bookmark(c, id))?
-                .ok_or_else(|| WorkflowError::internal("missing reviewer question"))?;
+            // Closing the question updates this same row in place; it is never deleted.
+            let bm = self.read(|c| require_bookmark(c, id))?;
             let decision = bm.response.as_ref().and_then(|v| v["decision"].as_str());
             if decision == Some("reject") {
                 let by = bm.consumed_by.clone().unwrap_or_else(|| "local".into());
@@ -6010,15 +6009,12 @@ impl Workflows {
             .checkpoint_for_turn(&rec.worktree_id, turn)
             .or_else(|_| ws.checkpoint_begin(&rec.worktree_id, &wf.workflow_id, turn))
             .map_err(git_err)?;
-        let cp = if cp.after.is_none() {
-            ws.checkpoint_end(&cp.checkpoint_id).map_err(git_err)?
-        } else {
-            cp
+        let (cp, snap) = match cp.after.clone() {
+            Some(after) => (cp, after),
+            None => ws
+                .checkpoint_end_with_after(&cp.checkpoint_id)
+                .map_err(git_err)?,
         };
-        let snap = cp
-            .after
-            .as_ref()
-            .ok_or_else(|| WorkflowError::conflict("Missing checkpoint"))?;
         if snap.conflicted || !snap.skipped.is_empty() {
             return Err(WorkflowError::conflict("Incomplete snapshot"));
         }
@@ -7120,20 +7116,17 @@ impl Workflows {
             .and_then(|rec| ws.guarded_git(&rec))
             .map_err(WorkflowError::from_git)?;
         // 5. Seal the checkpoint: the exact diff becomes the review subject.
-        let sealed = match ws.checkpoint(&checkpoint.checkpoint_id).map_err(git_err)? {
-            cp if cp.after.is_some() => cp,
-            _ => ws
-                .checkpoint_end(&checkpoint.checkpoint_id)
+        let current = ws.checkpoint(&checkpoint.checkpoint_id).map_err(git_err)?;
+        let (sealed, sealed_after) = match current.after.clone() {
+            Some(after) => (current, after),
+            None => ws
+                .checkpoint_end_with_after(&checkpoint.checkpoint_id)
                 .map_err(git_err)?,
         };
         // Who wrote the change, and with which model: the reviewer is chosen against both.
         let (authors, author_models): (Vec<_>, Vec<_>) =
             implementation_authors(&state).into_iter().unzip();
-        let tree = &sealed
-            .after
-            .as_ref()
-            .ok_or_else(|| WorkflowError::conflict("Missing reviewed tree"))?
-            .tree;
+        let tree = &sealed_after.tree;
         let title = [&wf.params["title"], &plan["summary"], &wf.params["brief"]]
             .into_iter()
             .filter_map(Value::as_str)

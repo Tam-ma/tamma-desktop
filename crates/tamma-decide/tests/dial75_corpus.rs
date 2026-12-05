@@ -213,6 +213,14 @@ fn in_folder(cls: &Classification) -> bool {
 }
 
 #[test]
+fn the_builtin_command_map_loads_against_the_shipped_matrix() {
+    let map = CommandMap::builtin(tamma_decide::matrix::shipped_matrix()).unwrap();
+    assert!(map.dropped_forms().is_empty());
+    assert!(map.form_count() > 0);
+    assert_eq!(CommandMap::builtin_ref().form_count(), map.form_count());
+}
+
+#[test]
 fn corpus_replays_with_no_action_missing_and_in_folder_work_runs_at_75() {
     assert!(CommandMap::builtin_ref().dropped_forms().is_empty());
     let mut rows = 0;

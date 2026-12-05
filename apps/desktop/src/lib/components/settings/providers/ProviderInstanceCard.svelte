@@ -35,7 +35,6 @@
     detection: ProviderDetection | undefined;
     selected?: boolean;
     daemonOffline?: boolean;
-    modelPrefs: InstanceModelPrefs;
     refreshingModels?: boolean;
     onSelect?: (() => void) | undefined;
     onToggleEnabled: (enabled: boolean) => Promise<void>;
@@ -53,8 +52,8 @@
     onRemove: () => Promise<void>;
   };
   type Props =
-    | (BaseProps & { mode: "list" } & Partial<EditorCallbacks>)
-    | (BaseProps & { mode: "editor" } & EditorCallbacks);
+    | (BaseProps & { mode: "list"; modelPrefs?: undefined } & Partial<EditorCallbacks>)
+    | (BaseProps & { mode: "editor"; modelPrefs: InstanceModelPrefs } & EditorCallbacks);
 
   let {
     mode,
@@ -100,7 +99,9 @@
   let busy = $state<string | null>(null);
   let sectionError = $state<string | null>(null);
 
-  const customModels = $derived(instance.customModels ?? modelPrefs.customModels);
+  // Only editor cards receive model preferences, and only the editor branch reads them.
+  const prefs = $derived(modelPrefs as InstanceModelPrefs);
+  const customModels = $derived(instance.customModels ?? prefs.customModels);
   const meta = $derived(getDriverMeta(instance.driver));
   const folderVariable = $derived(instance.profileEnvVar ?? meta?.profileEnvVar);
   const normalOwner = $derived(normalFolderOwner(providerSettingsStore.instances, instance.driver, instance.instanceId));
@@ -226,11 +227,11 @@
   }
 
   function toggleFavorite(slug: string): void {
-    const has = modelPrefs.favoriteModels.includes(slug);
+    const has = prefs.favoriteModels.includes(slug);
     onModelPrefsChange!({
       favoriteModels: has
-        ? modelPrefs.favoriteModels.filter((s) => s !== slug)
-        : [...modelPrefs.favoriteModels, slug],
+        ? prefs.favoriteModels.filter((s) => s !== slug)
+        : [...prefs.favoriteModels, slug],
     });
   }
 
@@ -570,9 +571,9 @@
         driver={instance.driver}
         discoveredModels={instance.models.filter(model => !customModels.includes(model))}
         {customModels}
-        hiddenModels={modelPrefs.hiddenModels}
-        favoriteModels={modelPrefs.favoriteModels}
-        modelOrder={modelPrefs.modelOrder}
+        hiddenModels={prefs.hiddenModels}
+        favoriteModels={prefs.favoriteModels}
+        modelOrder={prefs.modelOrder}
         refreshing={refreshingModels}
         canRefresh={!daemonOffline}
         onRefreshModels={onRefreshModels!}

@@ -437,13 +437,9 @@ pub fn line_of(content: &str, offset: usize) -> usize {
 #[allow(clippy::result_large_err)]
 pub fn parse_toml(content: &str, file: &str) -> Result<Value, Diagnostic> {
     match toml::from_str::<toml::Table>(content) {
-        Ok(t) => serde_json::to_value(t).map_err(|e| {
-            Diagnostic::error(
-                "CONFIG.PARSE_ERROR",
-                file,
-                format!("unsupported TOML value: {e}"),
-            )
-        }),
+        // A parsed table has string keys and serde-compatible values; non-finite floats
+        // become null, so the conversion cannot fail.
+        Ok(t) => Ok(serde_json::to_value(t).expect("a parsed TOML table converts to JSON")),
         Err(e) => {
             let mut d = Diagnostic::error("CONFIG.PARSE_ERROR", file, e.message().to_owned());
             d.file = Some(file.to_owned());

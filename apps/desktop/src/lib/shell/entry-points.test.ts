@@ -1,9 +1,9 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { tick } from "svelte";
-import { ui, UiStore, visibleRightTabs, prefersReducedMotion } from "../stores/ui.svelte";
+import { isRightTabEnabled, ui, UiStore, prefersReducedMotion } from "../stores/ui.svelte";
+import type { RightTab } from "../stores/reducer";
 import { openInTerminal } from "./actions";
-import { addProject, addProjectFromPath } from "./add-project";
-import { addProjectTargets, thisComputer } from "./add-project-target.svelte";
+import { addPathResult, addProject } from "./add-project";
 import { newWorkflow } from "./quit";
 
 afterEach(() => {
@@ -43,7 +43,7 @@ it("moves focus back to the workflow composer from settings", async () => {
 it("gives the same offline refusal from the folder picker and the pasted-path entry point", async () => {
   const notice = await addProject();
   expect(notice).toMatchObject({ level: "error", message: expect.any(String) });
-  expect(await addProjectFromPath("/workspace/repo")).toEqual(notice);
+  expect((await addPathResult("/workspace/repo")).notice).toEqual(notice);
 });
 
 it("preserves a dock split across reload and brings repeated checkpoint requests into view", () => {
@@ -68,7 +68,8 @@ it.each([
   [["simulator"], ["lawh", "simulator", "diff"]],
   [["browser", "simulator"], ["lawh", "browser", "simulator", "diff"]],
 ])("lists only reachable right tabs with flags %j", (flags, tabs) => {
-  expect(visibleRightTabs(flags)).toEqual(tabs);
+  const all: RightTab[] = ["lawh", "browser", "simulator", "diff"];
+  expect(all.filter((tab) => isRightTabEnabled(tab, flags))).toEqual(tabs);
 });
 
 it.each([true, false])("reads the system reduced-motion setting (%s)", (matches) => {
@@ -77,16 +78,4 @@ it.each([true, false])("reads the system reduced-motion setting (%s)", (matches)
     ...media, matches: matches && query === "(prefers-reduced-motion: reduce)",
   }));
   expect(prefersReducedMotion()).toBe(matches);
-});
-
-it("keeps the original target available until its own registration is removed", () => {
-  const target = { ...thisComputer, id: "other-computer" };
-  const remove = addProjectTargets.register(target);
-  try {
-    const removeDuplicate = addProjectTargets.register({ ...target });
-    removeDuplicate();
-    expect(addProjectTargets.get(target.id)).toBe(target);
-  } finally {
-    remove();
-  }
 });

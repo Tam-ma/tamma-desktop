@@ -925,8 +925,8 @@ export function syncQuotaPill(state: DaemonState): void {
   };
 }
 
-function setStatus(state: DaemonState, id: string | null, status: AccountStatus): void {
-  const a = id ? state.accounts.find((x) => x.id === id) : undefined;
+function setStatus(state: DaemonState, id: string, status: AccountStatus): void {
+  const a = state.accounts.find((x) => x.id === id);
   if (a) a.status = status;
 }
 

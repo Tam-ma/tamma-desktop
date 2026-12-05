@@ -22,7 +22,7 @@
   // An out account that only Try again can check (no quiet read): "Check now" would only say
   // "unsupported", so Try again takes its place.
   const tryInstead = $derived(account?.limit?.state === "out" && (account.probeSupported === false || account.limit.canAutoCheck === false));
-  const renewalDate = $derived(renewal ? new Date(renewal.at).toLocaleDateString() : "");
+
 </script>
 
 <div class="space-y-1 text-xs text-muted">
@@ -33,6 +33,7 @@
       · {w.resetsAt ? i18n.t("limits.reset", {time: new Date(w.resetsAt).toLocaleString()}) : i18n.t("limits.noReset")}</p>
   {/each}
   {#if renewal}
+    {@const renewalDate = new Date(renewal.at).toLocaleDateString()}
     <p data-testid="plan-renewal">{renewal.kind === "active_until"
       ? i18n.t("limits.activeUntil", {date: renewalDate})
       : renewal.estimated ? i18n.t("limits.renewsEstimated", {date: renewalDate}) : i18n.t("limits.renews", {date: renewalDate})}</p>

@@ -30,11 +30,9 @@
 
   let {
     completion,
-    compact = false,
     onNextStep = undefined,
   }: {
     completion: RunCompletionItem;
-    compact?: boolean;
     onNextStep?: (step: CompletionNextStep) => void | Promise<void>;
   } = $props();
 
@@ -118,14 +116,14 @@
 </script>
 
 <article
-  class="rounded-card border border-line bg-surface {compact ? 'p-2.5' : 'px-4 py-3.5'} text-xs"
+  class="rounded-card border border-line bg-surface px-4 py-3.5 text-xs"
   data-testid="run-completion-card"
   data-verdict={allDone ? "all_done" : ready ? "ready_to_merge" : "not_finished"}
   data-workflow-id={completion.workflowId}
 >
   <div class="flex items-start gap-3">
     {#if allDone}
-      <TamStamp size={compact ? 34 : 44} />
+      <TamStamp size={44} />
     {:else if ready}
       <Icon name="merge" size={16} class="mt-0.5 shrink-0 text-accent" />
     {:else}
@@ -135,17 +133,17 @@
     <div class="flex min-w-0 flex-1 flex-col gap-1.5">
       {#if allDone}
         {#if completion.summary}
-          <p class="{compact ? 'text-xs' : 'text-[13px]'} font-semibold text-fg" data-testid="completion-summary">
+          <p class="text-[13px] font-semibold text-fg" data-testid="completion-summary">
             {completion.summary}
           </p>
         {/if}
       {:else if ready}
-        <p class="{compact ? 'text-xs' : 'text-[13px]'} font-semibold text-fg" data-testid="completion-ready-to-merge">
+        <p class="text-[13px] font-semibold text-fg" data-testid="completion-ready-to-merge">
           {i18n.t("completion.readyToMerge")}
         </p>
         <MergeCommand message={ready.message || completion.summary} command={ready.command} />
       {:else}
-        <p class="{compact ? 'text-xs' : 'text-[13px]'} font-semibold text-fg" data-testid="completion-not-finished">
+        <p class="text-[13px] font-semibold text-fg" data-testid="completion-not-finished">
           {i18n.t("completion.notFinished", { reason })}
         </p>
         {#if missingTool}
@@ -162,7 +160,7 @@
         </p>
       {/if}
 
-      <RunCostLine runId={completion.workflowId} {compact} />
+      <RunCostLine runId={completion.workflowId} />
 
       {#if !allDone && completion.nextStep}
         <div class="mt-1 flex flex-wrap items-center gap-2">

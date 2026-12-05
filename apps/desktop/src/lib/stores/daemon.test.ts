@@ -304,7 +304,7 @@ describe("DaemonStore (singleton multiplexed IPC store)", () => {
     expect(store.state.threads["fresh-bg"]?.map((m) => (m.kind === "message" ? m.text : m.kind))).toEqual([
       "First background note",
     ]);
-    expect(store.unreadAgentMessageCount("fresh-bg")).toBe(1);
+    expect(store.state.unreadAgentMessages["fresh-bg"]?.length).toBe(1);
 
     t.sink?.({
       kind: "tammad.events",
@@ -336,7 +336,7 @@ describe("DaemonStore (singleton multiplexed IPC store)", () => {
       "First background note",
       "Second background note",
     ]);
-    expect(store.unreadAgentMessageCount("fresh-bg")).toBe(2);
+    expect(store.state.unreadAgentMessages["fresh-bg"]?.length).toBe(2);
     store.stop();
   });
 
