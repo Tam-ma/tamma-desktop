@@ -408,33 +408,31 @@ fn root_parts_ok(path: &Path) -> bool {
 /// folder, and a folder if it exists. Each check holds for the path as written and with its
 /// links resolved, so a link to `~/.ssh` or `/` is refused too.
 pub fn validate_root(path: &Path, tamma_home: Option<&Path>) -> Result<PathBuf, CommandError> {
-    let bad = || {
-        err(
-            "PROJECT.ROOT_INVALID",
-            "Choose a folder you own, not a hidden folder or the top of a drive",
-        )
-    };
     let Some(real) = resolved(path) else {
-        return Err(bad());
+        return Err(root_invalid());
     };
     if !root_parts_ok(path) || !root_parts_ok(&real) {
-        return Err(bad());
+        return Err(root_invalid());
     }
     if let Some(data) = tamma_home {
         let mut data_forms = vec![data.to_path_buf()];
         data_forms.extend(resolved(data));
         if inside_folded(path, &data_forms) || inside_folded(&real, &data_forms) {
-            return Err(bad());
+            return Err(root_invalid());
         }
     }
     if path.exists() && !path.is_dir() {
-        return Err(bad());
+        return Err(root_invalid());
     }
     Ok(path.to_path_buf())
 }
 
 fn user_home<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, CommandError> {
-    app.path().home_dir().map_err(|_| {
+    resolve_home(app.path().home_dir())
+}
+
+fn resolve_home(path: tauri::Result<PathBuf>) -> Result<PathBuf, CommandError> {
+    path.map_err(|_| {
         err(
             "PROJECT.ROOT_INVALID",
             "Tamma couldn't find your home folder",
@@ -447,10 +445,7 @@ fn data_folder(home: &Path) -> Option<PathBuf> {
 }
 
 fn root_file<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, CommandError> {
-    app.path()
-        .app_config_dir()
-        .map(|d| d.join(ROOT_FILE))
-        .map_err(|_| err("SETTINGS.PATH", "Cannot find settings"))
+    Ok(ipc::settings_directory(app.path().app_config_dir())?.join(ROOT_FILE))
 }
 
 /// The saved root, or the default when none is saved (or the saved one is no longer valid).
@@ -526,23 +521,36 @@ pub fn projects_root_set<R: Runtime>(
 
 /// Chooses the projects root in the folder dialog. `None` when the person cancels.
 #[tauri::command]
-pub async fn projects_root_pick(
-    app: tauri::AppHandle,
+pub async fn projects_root_pick<R: Runtime>(
+    app: AppHandle<R>,
 ) -> Result<Option<ProjectsRoot>, CommandError> {
     use tauri_plugin_dialog::DialogExt;
-    let start = current_root(&app)?.path;
+    pick_root_with(&app, |start, send| {
+        let mut dialog = app.dialog().file();
+        if let Some(start) = start {
+            dialog = dialog.set_directory(start);
+        }
+        dialog.pick_folder(move |folder| {
+            let _ = send.send(folder);
+        });
+    })
+    .await
+}
+
+pub(crate) async fn pick_root_with<R: Runtime>(
+    app: &AppHandle<R>,
+    show: impl FnOnce(
+        Option<PathBuf>,
+        tokio::sync::oneshot::Sender<Option<tauri_plugin_dialog::FilePath>>,
+    ),
+) -> Result<Option<ProjectsRoot>, CommandError> {
+    let start = current_root(app)?.path;
     let (send, recv) = tokio::sync::oneshot::channel();
-    let mut dialog = app.dialog().file();
-    if start.is_dir() {
-        dialog = dialog.set_directory(start);
-    }
-    dialog.pick_folder(move |folder| {
-        let _ = send.send(folder);
-    });
+    show(start.is_dir().then_some(start), send);
     let folder = recv
         .await
         .map_err(|_| err("DIALOG.CLOSED", "The folder dialog closed"))?;
-    save_picked_root(&app, folder)
+    save_picked_root(app, folder)
 }
 
 pub(crate) fn save_picked_root<R: Runtime>(
@@ -939,7 +947,7 @@ pub async fn project_create<R: Runtime>(
 ) -> Result<ProjectTarget, CommandError> {
     let root = current_root(&app)?.path;
     let data = data_folder(&user_home(&app)?);
-    tokio::task::spawn_blocking(move || {
+    crate::ipc::spawn_blocking(move || {
         create_project(&root, data.as_deref(), &name).map(|path| ProjectTarget { path })
     })
     .await
@@ -1497,7 +1505,7 @@ pub async fn project_clone<R: Runtime>(
     }
     let emit_app = app.clone();
     let id = request_id.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = crate::ipc::spawn_blocking(move || {
         let env = git_env();
         let git = find_git(&root, &env)?;
         clone_project(
@@ -2510,6 +2518,6 @@ mod tests {
     }
 }
 
-#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[cfg(test)]
 #[path = "clone_cancel_test.rs"]
 mod clone_cancel_test;

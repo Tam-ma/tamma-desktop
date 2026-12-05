@@ -55,7 +55,7 @@ pub(crate) fn run_in_fixture(name: &str) -> bool {
         .unwrap();
     let mut child = std::process::Command::new(std::env::current_exe().unwrap());
     #[cfg(unix)]
-    child.env("PATH", bin.path());
+    child.env("PATH", bin.path()).env("HOME", home.path());
     for (key, _) in std::env::vars_os() {
         if key
             .to_str()
@@ -267,8 +267,8 @@ cases! {
     TaskInbox "task_inbox" => "task.inbox", r#"{"state":"pending","limit":5}"#;
     TaskRespond "task_respond" => "task.respond", r#"{"task_id":"task-123","expected_revision":1,"response":"accept","command_id":"task-response"}"#;
     ConnectorAccountList "connector_account_list" => "connector.account.list", "{}";
-    ConnectorAccountBind "connector_account_bind" => "connector.account.bind", r#"{"account_id":"gh-test","kind":"github","secret":"fixture","host":"github.example","scopes":["repo"]}"#
-        => r#"{"account_id":"gh-test","kind":"github","host":"github.example","scopes":["repo"],"credential":{"kind":"pat","secret":"fixture"}}"#;
+    ConnectorAccountBind "connector_account_bind" => "connector.account.bind", r#"{"account_id":"gh-test","kind":"github","secret":"fixture","label":"Work","host":"github.example","scopes":["repo"]}"#
+        => r#"{"account_id":"gh-test","kind":"github","label":"Work","host":"github.example","scopes":["repo"],"credential":{"kind":"pat","secret":"fixture"}}"#;
     ConnectorAccountRemove "connector_account_remove" => "connector.account.remove", r#"{"account_id":"gh-test","expected_generation":8}"#;
     ConnectorAccountResources "connector_account_resources" => "connector.account.resources", r#"{"account_id":"gh-test"}"#;
     ConnectorAccountStatus "connector_account_status" => "connector.account.status", r#"{"account_id":"gh-work","probe":true}"#;
@@ -276,16 +276,16 @@ cases! {
     StackList "stack_list" => "stack.list", "{}";
     StackMerge "stack_merge" => "stack.merge", r#"{"stack_id":"s1","confirmed":true}"#
         => r#"{"stack_id":"s1","confirmed":true,"command_id":"<uuid>"}"#;
-    LinearDocPublish "linear_doc_publish" => "tracker.linear.doc.publish", r#"{"linear_project_id":"p1","document_id":"doc-1","confirmed":true}"#
-        => r#"{"linear_project_id":"p1","document_id":"doc-1","confirmed":true,"command_id":"<uuid>"}"#;
+    LinearDocPublish "linear_doc_publish" => "tracker.linear.doc.publish", r#"{"linear_project_id":"p1","document_id":"doc-1","title":"Workflow report","confirmed":true}"#
+        => r#"{"linear_project_id":"p1","document_id":"doc-1","title":"Workflow report","confirmed":true,"command_id":"<uuid>"}"#;
     LinearDocReconcile "linear_doc_reconcile" => "tracker.linear.doc.reconcile", r#"{"publication_id":"pub-1"}"#;
-    LawhPublishDocument "lawh_publish_document" => "lawh.publish_document", r#"{"document":{"document_id":"doc-1","document_type":"plan","digest":"1111111111111111111111111111111111111111111111111111111111111111","body":{"summary":"Plan"}}}"#
-        => r#"{"document":{"document_id":"doc-1","document_type":"plan","digest":"1111111111111111111111111111111111111111111111111111111111111111","body":{"summary":"Plan"},"revision":1,"schema_version":1},"destination":"local","idempotency_key":"desktop:doc-1:1"}"#;
+    LawhPublishDocument "lawh_publish_document" => "lawh.publish_document", r#"{"document":{"document_id":"doc-1","document_type":"plan","title":"Design notes","digest":"1111111111111111111111111111111111111111111111111111111111111111","body":{"summary":"Plan"}}}"#
+        => r#"{"document":{"document_id":"doc-1","document_type":"plan","title":"Design notes","digest":"1111111111111111111111111111111111111111111111111111111111111111","body":{"summary":"Plan"},"revision":1,"schema_version":1},"destination":"local","idempotency_key":"desktop:doc-1:1"}"#;
     LawhDecisions "lawh_decisions" => "lawh.decisions", r#"{"workspace":"acme","project":"default","page":"design","status":"open"}"#;
     LawhInbox "lawh_inbox" => "lawh.inbox", r#"{"workspace":"acme"}"#;
     LawhDecisionAnswer "lawh_decision_answer" => "lawh.decision_answer", r#"{"decision_id":"dc_01","revision":2,"option_id":"accept","expected_seq":3,"idempotency_key":"answer-id"}"#;
-    ComputerUseLeaseAcquire "computer_use_lease_acquire" => "computer_use.lease.acquire", r#"{"thread_id":"t","window_id":1,"allowed_actions":["inspect","press"],"human_confirmed":true}"#
-        => r#"{"thread_id":"t","window_id":1,"allowed_actions":["inspect","press"],"approved_by_human":true,"entry_point":"desktop","consent_attestation":"testattestation"}"#;
+    ComputerUseLeaseAcquire "computer_use_lease_acquire" => "computer_use.lease.acquire", r#"{"thread_id":"t","window_id":1,"ttl_ms":42000,"allowed_actions":["inspect","press"],"human_confirmed":true}"#
+        => r#"{"thread_id":"t","window_id":1,"ttl_ms":42000,"allowed_actions":["inspect","press"],"approved_by_human":true,"entry_point":"desktop","consent_attestation":"testattestation"}"#;
     ComputerUseModeSet "computer_use_mode_set" => "computer_use.mode.set", r#"{"mode":"confirm_each_mutation","human_confirmed":true}"#
         => r#"{"mode":"confirm_each_mutation","consent_attestation":"testattestation"}"#;
     ComputerUseHumanInput "computer_use_human_input" => "computer_use.human_input", r#"{"signal":{"signal":"mouse_moved","x":3,"y":4},"human_confirmed":true}"#
@@ -357,4 +357,97 @@ cases! {
     ConnectorJuiceSignInCancel "connector_juice_sign_in_cancel" => "connector.juice.sign_in.cancel", "{}";
     ConnectorJuiceKeySet "connector_juice_key_set" => "connector.juice.key.set", r#"{"key":"test-only"}"#;
     ConnectorJuiceSignOut "connector_juice_sign_out" => "connector.juice.sign_out", "{}";
+}
+
+/// Put this test executable alongside a private bundle and give it a private HOME and PATH.
+#[cfg(unix)]
+pub(crate) fn run_beside_sidecar(test: &str) -> bool {
+    const CHILD: &str = "TAMMA_TEST_SIDECAR_BUNDLE";
+    if std::env::var(CHILD).as_deref() == Ok(test) {
+        return false;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let temp = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+    let bundle = temp.path().canonicalize().unwrap();
+    let runner = bundle.join("bundle-test");
+    std::fs::hard_link(exe, &runner).unwrap();
+    let home = bundle.join("home");
+    std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+    let out = std::process::Command::new(&runner)
+        .args(["--exact", test, "--include-ignored", "--nocapture"])
+        .env(CHILD, test)
+        .env("TAMMA_HOME", home.join("state"))
+        .env("HOME", &home)
+        .env("PATH", home.join(".local/bin"))
+        .env_remove("APPIMAGE")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+        "{} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    true
+}
+
+#[test]
+fn invalid_fixture_and_operation_have_actionable_diagnostics() {
+    let unknown = check_case("no_such_operation", "unused", "{}", None).unwrap_err();
+    assert!(unknown.contains("no_such_operation"));
+    let bad = check_case("provider_detect", "provider.detect", "{}", None).unwrap_err();
+    assert!(bad.contains("instance_id or driver"));
+}
+
+#[tokio::test]
+async fn dialog_results_distinguish_a_selection_cancel_invalid_url_and_lost_callback() {
+    use tauri_plugin_dialog::FilePath;
+    let directory = tempfile::tempdir().unwrap();
+    for path in [None, Some(directory.path().to_owned())] {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        send.send(path.clone().map(FilePath::Path)).unwrap();
+        assert_eq!(picked_path(receive).await.unwrap(), path);
+    }
+    let (send, receive) = tokio::sync::oneshot::channel();
+    send.send(Some(FilePath::Url(
+        "https://example.invalid/".parse().unwrap(),
+    )))
+    .unwrap();
+    assert_eq!(picked_path(receive).await.unwrap_err().code, "DIALOG.PATH");
+    let (send, receive) = tokio::sync::oneshot::channel();
+    drop(send);
+    assert_eq!(
+        picked_path(receive).await.unwrap_err().code,
+        "DIALOG.CLOSED"
+    );
+}
+
+#[tokio::test]
+async fn main_thread_picker_delivers_paths_and_identifies_the_failed_stage() {
+    let selected = tempfile::tempdir().unwrap();
+    for path in [None, Some(selected.path().to_owned())] {
+        let returned = path.clone();
+        assert_eq!(
+            pick_on_main_thread(
+                |task| {
+                    task();
+                    Ok(())
+                },
+                move || returned
+            )
+            .await
+            .unwrap(),
+            path
+        );
+    }
+    let never_open = || panic!("the native panel must not open");
+    let closed = pick_on_main_thread(|_| Ok(()), never_open)
+        .await
+        .unwrap_err();
+    assert_eq!(closed.code, "DIALOG.CLOSED");
+    let refused = pick_on_main_thread(|_| Err(tauri::Error::UnknownPath), never_open)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "DIALOG.OPEN");
+    assert_eq!(refused.message, tauri::Error::UnknownPath.to_string());
 }

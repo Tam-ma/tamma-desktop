@@ -4310,15 +4310,11 @@ pub async fn pick_account_folder<R: tauri::Runtime>(
     // The native panel can list hidden folders such as `~/.claude-work`; the dialog plugin cannot.
     #[cfg(target_os = "macos")]
     {
-        let (send, recv) = tokio::sync::oneshot::channel();
-        app.run_on_main_thread(move || {
-            let _ = send.send(crate::account_env::pick_folder_macos(&options));
-        })
-        .map_err(|e| CommandError {
-            code: "DIALOG.OPEN".into(),
-            message: e.to_string(),
-        })?;
-        recv.await.map_err(|_| picker_closed())
+        pick_on_main_thread(
+            |task| app.run_on_main_thread(task),
+            move || crate::account_env::pick_folder_macos(&options),
+        )
+        .await
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -4336,15 +4332,11 @@ pub async fn pick_tool_binary<R: tauri::Runtime>(
     // The native panel can show hidden folders such as `~/.local/bin`; the dialog plugin cannot.
     #[cfg(target_os = "macos")]
     {
-        let (send, recv) = tokio::sync::oneshot::channel();
-        app.run_on_main_thread(move || {
-            let _ = send.send(crate::account_env::pick_file_macos(&options));
-        })
-        .map_err(|e| CommandError {
-            code: "DIALOG.OPEN".into(),
-            message: e.to_string(),
-        })?;
-        recv.await.map_err(|_| picker_closed())
+        pick_on_main_thread(
+            |task| app.run_on_main_thread(task),
+            move || crate::account_env::pick_file_macos(&options),
+        )
+        .await
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -4357,15 +4349,24 @@ pub async fn pick_tool_binary<R: tauri::Runtime>(
         dialog.pick_file(move |file| {
             let _ = send.send(file);
         });
-        let file = recv.await.map_err(|_| picker_closed())?;
-        file.map(|f| {
-            f.into_path().map_err(|e| CommandError {
-                code: "DIALOG.PATH".into(),
-                message: e.to_string(),
-            })
-        })
-        .transpose()
+        picked_path(recv).await
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+async fn pick_on_main_thread(
+    queue: impl FnOnce(Box<dyn FnOnce() + Send>) -> tauri::Result<()>,
+    pick: impl FnOnce() -> Option<std::path::PathBuf> + Send + 'static,
+) -> Result<Option<std::path::PathBuf>, CommandError> {
+    let (send, recv) = tokio::sync::oneshot::channel();
+    queue(Box::new(move || {
+        let _ = send.send(pick());
+    }))
+    .map_err(|e| CommandError {
+        code: "DIALOG.OPEN".into(),
+        message: e.to_string(),
+    })?;
+    recv.await.map_err(|_| picker_closed())
 }
 
 fn picker_closed() -> CommandError {
@@ -4389,6 +4390,12 @@ async fn pick_folder_with_plugin<R: tauri::Runtime>(
     dialog.pick_folder(move |folder| {
         let _ = send.send(folder);
     });
+    picked_path(recv).await
+}
+
+async fn picked_path(
+    recv: tokio::sync::oneshot::Receiver<Option<tauri_plugin_dialog::FilePath>>,
+) -> Result<Option<std::path::PathBuf>, CommandError> {
     let folder = recv.await.map_err(|_| picker_closed())?;
     folder
         .map(|f| {

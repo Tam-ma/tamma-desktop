@@ -29,6 +29,18 @@ pub mod window_buttons;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let (instance, context) = startup_context();
+    build_desktop(
+        tauri::Builder::default().setup(shell::setup),
+        context,
+        instance,
+        Default::default(),
+    )
+    .expect("failed to build the TammaDesktop shell")
+    .run(shell::on_run_event);
+}
+
+fn startup_context() -> (Option<single_instance::Primary>, tauri::Context<tauri::Wry>) {
     // One app per Tamma home: a later launch on the same home hands its arguments
     // (and deep link) to the running app and exits here, before anything starts
     // (D5-1 AC2/AC8). Another home, such as a benchmark copy's, runs on its own.
@@ -38,7 +50,16 @@ pub fn run() {
     let context = tauri::generate_context!();
     // Before any window exists: Windows reads the app ID when a window is first shown.
     taskbar_identity::set_app_user_model_id(&context.config().identifier);
-    tauri::Builder::default()
+    (instance, context)
+}
+
+fn build_desktop<R: tauri::Runtime>(
+    builder: tauri::Builder<R>,
+    context: tauri::Context<R>,
+    instance: Option<single_instance::Primary>,
+    link: std::sync::Arc<daemon_link::DaemonLink>,
+) -> tauri::Result<tauri::App<R>> {
+    builder
         .plugin(tauri_plugin_deep_link::init())
         .plugin(single_instance::plugin(instance, shell::on_second_instance))
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -47,7 +68,7 @@ pub fn run() {
         .manage(updates::PendingUpdate::default())
         .plugin(shell::navigation_guard())
         .manage(ipc::BridgeState::from_env_and_args())
-        .manage(std::sync::Arc::new(daemon_link::DaemonLink::default()))
+        .manage(link)
         .manage(project_create::CloneJobs::default())
         .invoke_handler(tauri::generate_handler![
             updates::take_update_request,
@@ -88,9 +109,6 @@ pub fn run() {
             system_tools::detect_system_tools,
             window_buttons::label_window_buttons,
         ])
-        .setup(|app| shell::setup(app))
         .on_window_event(shell::on_window_event)
         .build(context)
-        .expect("failed to build the TammaDesktop shell")
-        .run(shell::on_run_event);
 }
