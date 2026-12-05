@@ -6302,14 +6302,15 @@ impl ProviderHub {
                 }
                 // Refuse cross-project writes to either the primary or `#review` lineage BEFORE
                 // consuming pending switches, reserving budget, or dispatching to the provider.
-                let lineage_key = if !is_review(&spec) {
-                    spec.workflow_id.clone()
-                } else {
-                    format!("{}#review", spec.workflow_id)
-                };
                 inner
                     .state
-                    .check_lineage_project(&lineage_key, spec.project_id.as_deref())?;
+                    .check_lineage_project(&spec.workflow_id, spec.project_id.as_deref())?;
+                if is_review(&spec) {
+                    let review_key = format!("{}#review", spec.workflow_id);
+                    inner
+                        .state
+                        .check_lineage_project(&review_key, spec.project_id.as_deref())?;
+                }
                 // A pending pick authorizes one matching boundary. Persist its removal
                 // even if admission fails or ordinary routing runs on a different account.
                 let taken = if attempts.is_empty()

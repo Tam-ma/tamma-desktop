@@ -2137,6 +2137,32 @@ fn provider_lineage_in_thread_history_enforces_project_ownership_and_withholds_l
         .lineage_for_project("proj-b", "th-rev-own#review")
         .is_none());
 
+    // Cross-project review turn MUST also fail before dispatch when another project owns
+    // the primary lineage and `#review` does not exist yet.
+    let turns_before_primary_rev = factory.account("acct-1").counters().turns;
+    let cross_primary_rev = hub.run_turn(
+        serde_json::from_value(json!({
+            "workflow_id": "th-own-a",
+            "project_id": "proj-b",
+            "role": "reviewer",
+            "review_authors": ["acct-1"],
+            "input": "cross-project review against primary-owned workflow",
+        }))
+        .unwrap(),
+    );
+    assert!(
+        cross_primary_rev.is_err(),
+        "reviewing another project's workflow must fail before dispatch even when #review is absent"
+    );
+    assert_eq!(
+        factory.account("acct-1").counters().turns,
+        turns_before_primary_rev,
+        "cross-project review on primary-owned workflow must not dispatch"
+    );
+    assert!(hub
+        .lineage_for_project("proj-b", "th-own-a#review")
+        .is_none());
+
     // Writing with a project_id to a non-empty legacy unowned lineage isolates/resets it
     // instead of adopting unowned legacy history into the project.
     hub.run_turn(

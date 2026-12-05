@@ -674,12 +674,14 @@ pub const LOCAL_PATH_REDACTED: &str = "[LOCAL_PATH]";
 
 fn http_url_pattern() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| compile(r#"(?i)https?://[^\s"'`<>)\]}]+"#))
+    RE.get_or_init(|| compile(r#"(?i)https?://(?:\[[0-9a-f:.]+\])?[^\s"'`<>)\]}]+"#))
 }
 
 fn unix_local_path_pattern() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| compile(r#"(?:file://)?/[A-Za-z0-9._~+\-]+(?:/[A-Za-z0-9._~+%:\-@]+)+"#))
+    RE.get_or_init(|| {
+        compile(r#"(?:file://)?/[^\s"'`<>()\[\]{},;:/]+(?:/[^\s"'`<>()\[\]{},;/]+)+"#)
+    })
 }
 
 fn windows_local_path_pattern() -> &'static Regex {
@@ -1199,17 +1201,20 @@ mod tests {
     #[test]
     fn history_sanitization_scrubs_local_paths_and_json_keys() {
         let input = "cfg=/etc/secret.conf sock=/var/run/daemon.sock tmp=/tmp/work/out \
+             unicode=/tmp/資料 \
              opt=/opt/tools/bin/run priv=/private/var/db/x custom=/data/team/repo \
              win=D:\\Secrets\\creds.txt unc=\\\\fileserver\\share\\doc \
              keep_rel=src/lib.rs keep_pair=vendor/model \
              keep_url=https://example.com/opt/docs/guide \
              keep_query=https://example.com/view?path=/etc/config&dir=/data/team/repo \
+             keep_ipv6=http://[::1]/view?path=/data/team/repo \
              keep_tilde=~/repo/main.rs";
         let out = sanitize_history_text(input, 4096);
         for leaked in [
             "/etc/secret.conf",
             "/var/run/daemon.sock",
             "/tmp/work/out",
+            "/tmp/資料",
             "/opt/tools/bin/run",
             "/private/var/db/x",
             "custom=/data/team/repo",
@@ -1224,6 +1229,7 @@ mod tests {
             "vendor/model",
             "https://example.com/opt/docs/guide",
             "https://example.com/view?path=/etc/config&dir=/data/team/repo",
+            "http://[::1]/view?path=/data/team/repo",
             "~/repo/main.rs",
         ] {
             assert!(out.contains(kept), "non-local path/url broken: {kept}");
