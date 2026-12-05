@@ -386,36 +386,36 @@ fn coding_runs_test_first_and_trusts_the_runner_not_the_model() {
     );
 }
 
+#[derive(Debug)]
+struct AcceptAndComplete;
+
+impl ChatModel for AcceptAndComplete {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        let answer = if let Some((_, raw)) = req.prompt.split_once("Evidence:\n") {
+            let evidence: Value = serde_json::from_str(raw).unwrap();
+            json!({
+                "landing_goal": "local_merge",
+                "sources": vec![[json!({"text": "Sort implemented and verified", "done": true})]; evidence["sources"].as_array().unwrap().len()],
+                "tasks": vec![true; evidence["plan_tasks"].as_array().unwrap().len()],
+            })
+        } else if req.message_id.contains(":vote:") {
+            json!({"vote": "accept", "reason": "The naming improvement can follow."})
+        } else {
+            json!({"decision": "accept", "reason": "The naming improvement can follow."})
+        };
+        Ok(ChatReply {
+            text: answer.to_string(),
+            tool_calls: vec![],
+            provider_instance_id: Some("settler".into()),
+            model: Some("settler-model".into()),
+            output_tokens: 16,
+        })
+    }
+}
+
 #[test]
 fn a_verified_coding_revision_and_settled_diff_can_merge_and_complete() {
     use tamma_workflows::documents::DocumentTypeKey::Review;
-
-    #[derive(Debug)]
-    struct AcceptAndComplete;
-
-    impl ChatModel for AcceptAndComplete {
-        fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
-            let answer = if let Some((_, raw)) = req.prompt.split_once("Evidence:\n") {
-                let evidence: Value = serde_json::from_str(raw).unwrap();
-                json!({
-                    "landing_goal": "local_merge",
-                    "sources": vec![[json!({"text": "Sort implemented and verified", "done": true})]; evidence["sources"].as_array().unwrap().len()],
-                    "tasks": vec![true; evidence["plan_tasks"].as_array().unwrap().len()],
-                })
-            } else if req.message_id.contains(":vote:") {
-                json!({"vote": "accept", "reason": "The naming improvement can follow."})
-            } else {
-                json!({"decision": "accept", "reason": "The naming improvement can follow."})
-            };
-            Ok(ChatReply {
-                text: answer.to_string(),
-                tool_calls: vec![],
-                provider_instance_id: Some("settler".into()),
-                model: Some("settler-model".into()),
-                output_tokens: 16,
-            })
-        }
-    }
 
     let f = fx();
     let mut cfg = f.h.config();
@@ -2834,4 +2834,92 @@ fn an_uncertain_tool_turn_stays_parked_across_drives_and_restart() {
         get(&wf, &id)["last_error_code"],
         "DEVRUN.AGENT.RECONCILE_REQUIRED"
     );
+}
+
+#[test]
+fn absent_prefixed_dev_runs_return_no_status() {
+    let h = Harness::new();
+    let wf = h.open();
+    for id in [
+        "unrecognized".to_owned(),
+        format!("{}absent", Kind::Debug.prefix()),
+        format!("{}absent", Kind::Coding.prefix()),
+    ] {
+        assert_eq!(wf.devrun_status(&id).unwrap(), None, "{id}");
+    }
+}
+
+#[test]
+fn a_landed_coding_repair_fallback_answers_the_original_review() {
+    use tamma_workflows::documents::DocumentTypeKey::Review;
+    let f = fx();
+    let mut cfg = f.h.config();
+    cfg.ports.forge = Arc::new(LocalMergeForge);
+    cfg.ports.chat = Arc::new(AcceptAndComplete);
+    let wf = open_after_tutorial(cfg, tamma_workflows::null_sink()).unwrap();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    wf.set_project_config(Arc::new(|_| {
+        Ok(json!({"test_command": ["cargo", "test"], "confirmed_commands": [["cargo", "test"]]}))
+    }));
+    f.h.agent.push(
+        Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![],
+        },
+    );
+    f.h.agent.push(Review, Scripted::Review {
+        verdict: "approve".into(),
+        issues: vec![json!({"id":"R9","severity":"major","category":"documentation",
+            "description":"Document the greeting contract.","proposedAction":"Describe it in the README."})],
+    });
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let stalled = status(&wf, &work);
+    assert_eq!(
+        stalled["escalation"]["failed_checks"],
+        json!(["review"]),
+        "{stalled}"
+    );
+    let original_review = &stalled["review_history"][1]["document_id"];
+
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({
+            "status":"succeeded", "document":"Document greeting behavior.",
+            "checks":ok_checks_coding(coding::DESIGN),
+        }),
+    );
+    f.agent.on(
+        Kind::Coding,
+        coding::RED,
+        json!({
+            "status":"succeeded", "checks":ok_checks_coding(coding::RED),
+        }),
+    );
+    script_coding_rest(&f.agent, 1);
+    let task = pending_task(&wf, &work);
+    common::respond(&wf, &task, "request_revision", json!({}));
+    let fixed = status(&wf, &work);
+    assert_eq!(fixed["completion_check"]["verdict"], "all_done", "{fixed}");
+    let history = &fixed["review_history"][1];
+    assert_eq!(history["document_id"], *original_review);
+    assert_eq!(history["responses"][0]["issueId"], "R9");
+    assert!(history["responses"][0]["response"]
+        .as_str()
+        .unwrap()
+        .contains("passed verification"));
+    let fixes = fixed["outputs"]["implement"]["fixes"].as_array().unwrap();
+    let reply = fixes.last().unwrap()["addressedComments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["original_issue_id"] == "R9")
+        .unwrap();
+    assert_eq!(reply["review_id"], *original_review);
 }

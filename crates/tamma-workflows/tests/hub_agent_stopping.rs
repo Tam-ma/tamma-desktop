@@ -215,3 +215,27 @@ fn the_legacy_implementation_port_uses_its_graph_stage_switch() {
         Some("implementer")
     );
 }
+
+#[test]
+fn a_requirements_turn_after_shutdown_uses_the_parked_step_code() {
+    use tamma_workflows::ports::HubRequirements;
+    use tamma_workflows::requirements::stages::{RequirementsModel, RequirementsTurn};
+
+    let r = rig();
+    let requirements = HubRequirements::new(r.hub.clone(), r.turns.clone());
+    r.turns.cancel_all();
+    let error = requirements
+        .turn(&RequirementsTurn {
+            op_id: "assess-1".into(),
+            workflow_id: "wf-1".into(),
+            project_id: "proj".into(),
+            cwd: None,
+            stage: "assess".into(),
+            action: "assess".into(),
+            prompt: "Assess the requirements.".into(),
+        })
+        .unwrap_err();
+    assert_stopping(&error);
+    assert_eq!(r.factory.account("a").counters().turns, 0);
+    assert_eq!(r.factory.account("b").counters().turns, 0);
+}

@@ -939,37 +939,53 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
         &assumptions,
         inp,
     );
-    // The points the person has not settled stay open (unless they chose to skip the
-    // questions): the writer's own list, and every open point it was given.
+    // A writer can rephrase open points. If it returns a partial list, request a
+    // complete rewrite before dropping any unsettled seeds.
     let mut open = strings(&body["openPoints"]);
-    open.extend(deferred);
-    // Unanswered points (the rounds ran out, or no answer came) stay open; low points and the
-    // points of a person who skipped the questions take concrete decisions, and stay open
-    // only when none was written.
     let skipped = inp.assumption_reason.as_deref() == Some("user_skipped");
-    if (inp.assumed && !skipped) || assumptions.is_empty() {
-        for seed in &inp.seeds {
-            if !open.iter().any(|o| o.trim() == seed.trim()) {
-                open.push(seed.clone());
-            }
-        }
-    }
-    if let Some(e) = &inp.earlier {
-        let has_answers = inp
-            .answers
+    let point_keys = |points: &[String]| {
+        points
             .iter()
-            .any(|r| r.note.is_some() || !r.answers.is_empty());
-        let same_request = inp.request.trim() == e.request.trim();
-        // Only carry forward earlier open points when this is an identical retry forced to
-        // write on assumptions with no new request text or answers that could have settled them.
-        if inp.assumed && !skipped && !has_answers && same_request {
-            for p in &e.open_points {
-                if !open.iter().any(|o| o.trim() == p.trim()) {
-                    open.push(p.clone());
-                }
-            }
-        }
+            .map(|p| policy::question_key(p))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let mut fallback = if (inp.assumed && !skipped) || assumptions.is_empty() {
+        inp.seeds.clone()
+    } else {
+        Vec::new()
+    };
+    let has_answers = inp
+        .answers
+        .iter()
+        .any(|r| r.note.is_some() || !r.answers.is_empty());
+    if let Some(earlier) = inp.earlier.as_ref().filter(|earlier| {
+        inp.assumed && !skipped && !has_answers && inp.request.trim() == earlier.request.trim()
+    }) {
+        let mut keys = point_keys(&fallback);
+        fallback.extend(
+            earlier
+                .open_points
+                .iter()
+                .filter(|p| keys.insert(policy::question_key(p)))
+                .cloned(),
+        );
     }
+    if open.is_empty() {
+        open = fallback;
+    } else if inp.assumed && !skipped && point_keys(&open).len() < point_keys(&fallback).len() {
+        let mut out = StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
+        out.retry_note = Some(format!(
+            "openPoints omitted unsettled questions. Include one entry per supplied point ({} total), even if you rephrase them.",
+            point_keys(&fallback).len()
+        ));
+        return out;
+    }
+    let mut keys = point_keys(&open);
+    open.extend(
+        deferred
+            .into_iter()
+            .filter(|p| keys.insert(policy::question_key(p))),
+    );
     let document = with_open_points(document, &open);
     if document.len() > MAX_DOCUMENT_BYTES {
         let mut out = StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
@@ -1286,5 +1302,82 @@ mod tests {
         ] {
             assert!(!defers(concrete), "{concrete}");
         }
+    }
+}
+
+#[cfg(test)]
+mod open_point_regression {
+    use super::*;
+
+    #[test]
+    fn partial_open_point_rewrites_require_the_missing_seeds() {
+        let inputs = StageInputs {
+            seeds: vec![
+                "Which format?".into(),
+                "Which time zone?".into(),
+                "Which audience?".into(),
+            ],
+            assumed: true,
+            ..Default::default()
+        };
+        let output = read_write(
+            &inputs,
+            &serde_json::json!({
+                "criteria": [{"id": "AC-1", "statement": "Items sort by name."}],
+                "openPoints": ["What format should the file use?"],
+            }),
+        );
+        assert_eq!(output.receipt.status, ReceiptStatus::NeedsRevision);
+        assert!(output.retry_note.unwrap().contains("3 total"));
+        assert!(output.document.is_none());
+    }
+
+    #[test]
+    fn deferred_assumptions_do_not_hide_earlier_open_points() {
+        let request = "Sort items";
+        let inputs = StageInputs {
+            request: request.into(),
+            assumed: true,
+            earlier: Some(Earlier {
+                request: request.into(),
+                open_points: vec!["Which time zone?".into()],
+                ..Default::default()
+            }),
+            retry_note: Some(DEFERRED_NOTE.into()),
+            ..Default::default()
+        };
+        let output = read_write(
+            &inputs,
+            &serde_json::json!({
+                "criteria": [{"id": "AC-1", "statement": "Items sort by name."}],
+                "openPoints": [],
+                "assumptions": ["The implementer decides the order."],
+            }),
+        );
+        assert_eq!(
+            open_points(&output.document.unwrap()),
+            ["Which time zone?", "The implementer decides the order.",]
+        );
+    }
+
+    #[test]
+    fn rewritten_open_points_replace_seed_wording() {
+        let inputs = StageInputs {
+            seeds: (1..=7).map(|n| format!("Seed question {n}?")).collect(),
+            assumed: true,
+            ..Default::default()
+        };
+        let questions: Vec<String> = (1..=7)
+            .map(|n| format!("Please clarify point {n}."))
+            .collect();
+        let output = read_write(
+            &inputs,
+            &serde_json::json!({
+                "summary": "Sort items",
+                "criteria": [{"id": "AC-1", "statement": "Items sort by name."}],
+                "openPoints": questions,
+            }),
+        );
+        assert_eq!(open_points(&output.document.unwrap()), questions);
     }
 }

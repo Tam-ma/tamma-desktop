@@ -44,7 +44,7 @@ impl RedactingMakeWriter {
     pub fn new(sink: impl Write + Send + 'static, budget: usize) -> Self {
         RedactingMakeWriter {
             sink: Arc::new(Mutex::new(Box::new(sink))),
-            budget: budget.max(256),
+            budget,
         }
     }
 }
@@ -68,7 +68,7 @@ impl Write for RedactingLine {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         // Never buffer unboundedly: anything past 4x the budget is dropped (it would be
         // truncated anyway).
-        let room = (self.budget * 4).saturating_sub(self.buf.len());
+        let room = self.budget.saturating_mul(4).saturating_sub(self.buf.len());
         self.buf.extend_from_slice(&data[..data.len().min(room)]);
         Ok(data.len())
     }
@@ -107,8 +107,12 @@ pub fn install_panic_hook() {
     }));
 }
 
-/// Redacts secrets and personal details in one rendered log line and fits it into `budget` bytes (including the newline).
+/// Redacts secrets and personal details in one rendered log line and fits it into `budget`
+/// bytes, reserving space for the newline. Returns an empty string if even `{}\n` cannot fit.
 pub fn sanitize_line(raw: &str, budget: usize) -> String {
+    if budget < 3 {
+        return String::new();
+    }
     let redacted = redact::redact(raw.trim_end_matches('\n'));
     let line = redact::redact_personal(&redacted).into_owned();
     if line.len() < budget {
@@ -118,7 +122,11 @@ pub fn sanitize_line(raw: &str, budget: usize) -> String {
     let original_bytes = line.len();
     let mut prefix_budget = budget / 2;
     loop {
-        let prefix = redact::truncate_to_budget(&line, prefix_budget);
+        let prefix = if prefix_budget == 0 {
+            "".into()
+        } else {
+            redact::truncate_to_budget(&line, prefix_budget)
+        };
         let stub = serde_json::json!({
             "level": "WARN",
             "truncated": true,
@@ -126,8 +134,12 @@ pub fn sanitize_line(raw: &str, budget: usize) -> String {
             "prefix": prefix,
         })
         .to_string();
-        if stub.len() < budget || prefix_budget == 0 {
+        if stub.len() < budget {
             return stub;
+        }
+        if prefix_budget == 0 {
+            let marker = r#"{"truncated":true}"#;
+            return if marker.len() < budget { marker } else { "{}" }.into();
         }
         prefix_budget /= 2;
     }
@@ -140,6 +152,9 @@ impl Drop for RedactingLine {
         }
         let raw = String::from_utf8_lossy(&self.buf);
         let mut line = sanitize_line(&raw, self.budget);
+        if line.is_empty() {
+            return;
+        }
         line.push('\n');
         if let Ok(mut sink) = self.sink.lock() {
             let _ = sink.write_all(line.as_bytes());
@@ -295,5 +310,32 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
         assert_eq!(v["truncated"], true);
         assert!(v["original_bytes"].as_u64().unwrap() > 200 * 1024);
+    }
+
+    #[test]
+    fn tight_budgets_leave_room_for_the_newline() {
+        let raw = serde_json::json!({"message": "🦀\"".repeat(100)}).to_string();
+        for budget in 0..=80 {
+            let line = sanitize_line(&raw, budget);
+            if budget < 3 {
+                assert!(line.is_empty());
+            } else {
+                assert!(line.len() < budget, "{budget}-byte budget: {line}");
+                let record: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert!(record.is_object());
+                if budget > r#"{"truncated":true}"#.len() {
+                    assert_eq!(record["truncated"], true);
+                }
+            }
+        }
+
+        let capture = Capture::default();
+        let writer = RedactingMakeWriter::new(capture.clone(), 48);
+        writer.make_writer().write_all(raw.as_bytes()).unwrap();
+        let bytes = capture.0.lock().unwrap();
+        assert!(bytes.len() <= 48);
+        assert_eq!(bytes.last(), Some(&b'\n'));
+        let record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(record["truncated"], true);
     }
 }

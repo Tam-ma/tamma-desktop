@@ -953,6 +953,76 @@ async fn ac6_schedule_at_most_once_recovery() {
 mod fake_provider;
 
 #[tokio::test]
+async fn workflow_completion_keeps_the_tag_from_an_approval_reply() {
+    let home = Home::new();
+    let repo = test_repo(&home);
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+    fake_provider::register(
+        &mut c,
+        home.dir.path(),
+        json!([{"match":"Produce a","approval":"Bash","command":"echo fixture | sh"}]),
+    )
+    .await;
+    call(&mut c, "governance.dial.set", json!({"value":75})).await;
+    let workflow = call(
+        &mut c,
+        "workflow.start",
+        json!({"definition_id":"adl.issue-to-pr","project_id":"example","repo_path":repo,"wait":false}),
+    )
+    .await;
+    let (turn_id, request_id) = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let turns = call(&mut c, "provider.turn.list", json!({})).await;
+            if let Some(turn) = turns["turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|turn| turn["pending_approvals"] == 1)
+            {
+                let turn_id = turn["turn_id"].as_str().unwrap();
+                let page = call(&mut c, "provider.turn.events", json!({"turn_id":turn_id})).await;
+                if let Some(request_id) =
+                    page["pending_approvals"][0]["request"]["request_id"].as_str()
+                {
+                    break (turn_id.to_owned(), request_id.to_owned());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the workflow turn asks for tool approval");
+    call(
+        &mut c,
+        "provider.turn.approval.respond",
+        json!({"turn_id":turn_id,"request_id":request_id,"decision":"allow_once"}),
+    )
+    .await;
+    call(
+        &mut c,
+        "workflow.cancel",
+        json!({"workflow_id":workflow["workflow_id"]}),
+    )
+    .await;
+    daemon.shutdown().await;
+
+    let db =
+        rusqlite::Connection::open(home.root.path().join("workflows/workflows.sqlite")).unwrap();
+    let input: String = db
+        .query_row(
+            "SELECT text FROM completion_inputs WHERE workflow_id = ?1 AND input_id = ?2",
+            rusqlite::params![
+                workflow["workflow_id"].as_str().unwrap(),
+                format!("{turn_id}:{request_id}")
+            ],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(input, "Tool approval: allow_once");
+}
+
+#[tokio::test]
 async fn project_workflow_repairs_report_and_merges() {
     implementation_report("repair").await;
 }

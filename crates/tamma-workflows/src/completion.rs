@@ -10,6 +10,8 @@
 //! `tasks` and `ask_completed` are evaluated by Tamma over the landed evidence. Provider and
 //! Git effects always run outside SQLite transactions.
 
+use crate::done_gates::DoneGate;
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -72,9 +74,9 @@ pub(crate) struct Check {
 }
 
 impl Check {
-    fn new(id: &str, result: std::result::Result<(), String>) -> Self {
+    pub(crate) fn new(id: DoneGate, result: std::result::Result<(), String>) -> Self {
         Self {
-            id: id.to_owned(),
+            id: id.id().to_owned(),
             ok: result.is_ok(),
             reason: result.err().map(|r| tamma_core::redact::sanitize(&r, 512)),
         }
@@ -265,17 +267,54 @@ fn ready_to_merge(wf: &WorkflowRow, checks: &[Check], waiting: bool) -> Option<V
     })
 }
 
-/// Minor and nit findings on an approving round are follow-ups when the round has no
-/// blocking or major findings and triage did not send the work back for revision.
-fn accepted_non_blocking(review: &Value, issue: &Value) -> bool {
-    review["verdict"] == "approve"
-        && review["revision_requested"] != true
-        && !review["issues"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|i| matches!(i["severity"].as_str(), Some("blocking" | "major")))
-        && matches!(issue["severity"].as_str(), Some("minor" | "nit"))
+/// Findings without a substantive reply, excluding follow-ups and rounds the person
+/// or settler superseded by accepting a later review of the same stage.
+pub(crate) fn unanswered_review_issues(reviews: &[Value]) -> Vec<(&Value, &Value)> {
+    let mut settled_stages = std::collections::HashSet::new();
+    let mut accepted_plan_generations = std::collections::HashMap::new();
+    let mut open = Vec::new();
+    for review in reviews.iter().rev() {
+        let stage = review["stage"].as_str().or(review["kind"].as_str());
+        let generation = review["generation"].as_i64();
+        if generation
+            .zip(accepted_plan_generations.get(&stage).copied())
+            .is_some_and(|(prior, accepted)| prior < accepted)
+        {
+            continue;
+        }
+        if review["accepted_plan"] == true && review["verdict"] == "approve" {
+            if let Some(generation) = generation {
+                accepted_plan_generations.entry(stage).or_insert(generation);
+            }
+        }
+        if review["settled"] == "accept" {
+            settled_stages.insert(stage);
+            continue;
+        }
+        if settled_stages.contains(&stage) {
+            continue;
+        }
+        for issue in review["issues"].as_array().into_iter().flatten().rev() {
+            let requires_response = !matches!(issue["severity"].as_str(), Some("minor" | "nit"))
+                || issue["escalated"] == true;
+            if requires_response
+                && !review["responses"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|reply| {
+                        reply["issueId"] == issue["id"]
+                            && reply["response"]
+                                .as_str()
+                                .is_some_and(|s| !s.trim().is_empty())
+                    })
+            {
+                open.push((review, issue));
+            }
+        }
+    }
+    open.reverse();
+    open
 }
 
 fn next_step_for(failure: &Check, open_review_comments: usize) -> Value {
@@ -494,11 +533,24 @@ pub(crate) fn commit_decision(
     let fresh_rules = DecisionModule::with_rules(dial).decide_with_audit(&req);
     let fresh_rules_done =
         fresh_rules.0.is_proceed() && fresh_rules.0.choice.as_ref() == Some(&ChoiceId::done());
-    let (decision, audit) = match assessment.precomputed {
+    let (mut decision, mut audit) = match assessment.precomputed {
         Some((snap_fp, jev_result)) if fresh_rules_done && snap_fp == fresh_fp => jev_result,
         _ => fresh_rules,
     };
 
+    if all_local_ok && decision.escalate && crate::done_gates::confirmed_completion(tx, wf)? {
+        use tamma_decide::decision::{DeciderKind, DecisionOutcome};
+        decision.outcome = DecisionOutcome::Proceed;
+        decision.escalate = false;
+        decision.choice = Some(ChoiceId::done());
+        decision.reason = DecisionReason::human_resolved(&ChoiceId::done());
+        decision.decider = DeciderKind::User;
+        audit.outcome = decision.outcome;
+        audit.escalate = decision.escalate;
+        audit.choice = decision.choice.clone();
+        audit.reason = decision.reason.clone();
+        audit.decider = decision.decider;
+    }
     let governed_done =
         decision.is_proceed() && decision.choice.as_ref() == Some(&ChoiceId::done());
     if all_local_ok && !governed_done {
@@ -507,7 +559,7 @@ pub(crate) fn commit_decision(
         } else {
             "Completion was held for your confirmation.".to_owned()
         };
-        checks.push(Check::new("decision_gate", Err(reason)));
+        checks.push(Check::new(DoneGate::DecisionGate, Err(reason)));
     }
 
     let ready = ready_to_merge(wf, &checks, waiting_for_local_merge);
@@ -570,19 +622,19 @@ pub(crate) fn commit_decision(
 /// decision module so interrupted runs never show `all_done`.
 pub(crate) fn interrupted(c: &Connection, wf: &WorkflowRow, state: &str, now: &str) -> Result<()> {
     let checks: Vec<Check> = [
-        "end_state",
-        "tasks",
-        "review",
-        "tests_on_base",
-        "landed",
-        "nothing_waiting",
-        "ask_completed",
+        DoneGate::EndState,
+        DoneGate::Tasks,
+        DoneGate::Review,
+        DoneGate::TestsOnBase,
+        DoneGate::Landed,
+        DoneGate::NothingWaiting,
+        DoneGate::AskCompleted,
     ]
     .into_iter()
     .map(|id| {
         Check::new(
             id,
-            Err(if id == "end_state" {
+            Err(if id == DoneGate::EndState {
                 format!("Workflow {state} before reaching its end.")
             } else {
                 "Completion was not verified.".into()
@@ -1123,7 +1175,7 @@ impl Workflows {
             answers,
             run_commands: evidence.run_commands.clone(),
         });
-        let mut checks = vec![Check::new("tests_on_head", tests)];
+        let mut checks = vec![Check::new(DoneGate::TestsOnHead, tests)];
         checks.extend(
             outcome
                 .checks
@@ -1202,17 +1254,17 @@ impl Workflows {
         let server_completed = status == "completed";
         let mut checks = if server_completed {
             vec![
-                Check::new("end_state", Ok(())),
-                Check::new("tests_on_head", self.standalone_tests(folder)),
+                Check::new(DoneGate::EndState, Ok(())),
+                Check::new(DoneGate::TestsOnHead, self.standalone_tests(folder)),
             ]
         } else {
             vec![
                 Check::new(
-                    "end_state",
+                    DoneGate::EndState,
                     Err(format!("Remote execution ended with status {status}.")),
                 ),
                 Check::new(
-                    "tests_on_head",
+                    DoneGate::TestsOnHead,
                     Err("The run did not complete, so its work was not checked.".into()),
                 ),
             ]
@@ -1240,7 +1292,7 @@ impl Workflows {
                 decision.is_proceed() && decision.choice.as_ref() == Some(&ChoiceId::done());
             if all_local_ok && !governed_done {
                 checks.push(Check::new(
-                    "decision_gate",
+                    DoneGate::DecisionGate,
                     Err(
                         "Completion requires your confirmation at the current automation level."
                             .into(),
@@ -2079,29 +2131,7 @@ impl Workflows {
             ))
         })?;
         let reviews = history.as_array().map(Vec::as_slice).unwrap_or_default();
-        let mut open_comments = reviews
-            .iter()
-            .filter(|r| r["settled"] != "accept")
-            .flat_map(|r| {
-                r["issues"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(move |issue| !accepted_non_blocking(r, issue))
-                    .filter(move |issue| {
-                        !r["responses"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .any(|reply| {
-                                reply["issueId"] == issue["id"]
-                                    && reply["response"]
-                                        .as_str()
-                                        .is_some_and(|s| !s.trim().is_empty())
-                            })
-                    })
-            })
-            .count();
+        let mut open_comments = unanswered_review_issues(reviews).len();
         let cloud_open_comments = if wf.definition_id.starts_with("tamma-ai.") && reviews.is_empty()
         {
             wf.outputs
@@ -2570,21 +2600,21 @@ impl Workflows {
         let include_visual_verify = visual_verify.is_err() || visual_verify_ran;
         let mut checks = vec![
             Check::new(
-                "end_state",
+                DoneGate::EndState,
                 check(end, "A stage was skipped or still has active work."),
             ),
-            Check::new("tasks", tasks),
-            Check::new("review", review),
-            Check::new("tests_on_base", tests),
-            Check::new("landed", check(landed, &landed_reason)),
+            Check::new(DoneGate::Tasks, tasks),
+            Check::new(DoneGate::Review, review),
+            Check::new(DoneGate::TestsOnBase, tests),
+            Check::new(DoneGate::Landed, check(landed, &landed_reason)),
             Check::new(
-                "nothing_waiting",
+                DoneGate::NothingWaiting,
                 check(nothing_waiting_ok, "A user decision is still pending."),
             ),
-            Check::new("ask_completed", ask),
+            Check::new(DoneGate::AskCompleted, ask),
         ];
         if include_visual_verify {
-            checks.push(Check::new("visual_verify", visual_verify));
+            checks.push(Check::new(DoneGate::VisualVerify, visual_verify));
         }
         checks.extend(gate_checks);
 
@@ -2630,29 +2660,33 @@ mod tests {
     #[test]
     fn each_required_check_independently_blocks_the_stamp() {
         let ids = [
-            "end_state",
-            "tasks",
-            "review",
-            "tests_on_base",
-            "landed",
-            "nothing_waiting",
-            "ask_completed",
+            DoneGate::EndState,
+            DoneGate::Tasks,
+            DoneGate::Review,
+            DoneGate::TestsOnBase,
+            DoneGate::Landed,
+            DoneGate::NothingWaiting,
+            DoneGate::AskCompleted,
         ];
         for failed in ids.iter().copied().map(Some).chain(std::iter::once(None)) {
             let checks = ids
                 .iter()
                 .map(|id| {
                     Check::new(
-                        id,
+                        *id,
                         if Some(*id) == failed {
-                            Err(format!("Missing {id}"))
+                            Err(format!("Missing {}", id.id()))
                         } else {
                             Ok(())
                         },
                     )
                 })
                 .collect();
-            let open_comments = if failed == Some("review") { 1 } else { 0 };
+            let open_comments = if failed == Some(DoneGate::Review) {
+                1
+            } else {
+                0
+            };
             let result = report(
                 "workflow",
                 checks,
@@ -2667,11 +2701,11 @@ mod tests {
             );
             if let Some(id) = failed {
                 assert_eq!(result["verdict"], "not_finished");
-                assert_eq!(result["summary"], format!("Missing {id}"));
+                assert_eq!(result["summary"], format!("Missing {}", id.id()));
                 assert!(result["next_step"]["action"].is_string());
-                if id == "review" {
+                if id == DoneGate::Review {
                     assert_eq!(result["next_step"]["label"], "Address 1 review comment");
-                } else if id == "tests_on_base" {
+                } else if id == DoneGate::TestsOnBase {
                     assert_eq!(result["next_step"]["label"], "Re-run tests");
                 }
             } else {
@@ -2685,17 +2719,17 @@ mod tests {
     #[test]
     fn partially_delivered_ask_blocks_stamp_and_lists_missing_items() {
         let checks = [
-            "end_state",
-            "tasks",
-            "review",
-            "tests_on_base",
-            "landed",
-            "nothing_waiting",
+            DoneGate::EndState,
+            DoneGate::Tasks,
+            DoneGate::Review,
+            DoneGate::TestsOnBase,
+            DoneGate::Landed,
+            DoneGate::NothingWaiting,
         ]
         .into_iter()
         .map(|id| Check::new(id, Ok(())))
         .chain(std::iter::once(Check::new(
-            "ask_completed",
+            DoneGate::AskCompleted,
             Err("Still requested: validate perPage".into()),
         )))
         .collect();
@@ -2849,9 +2883,9 @@ mod tests {
             .iter()
             .map(|id| {
                 if ids.contains(id) {
-                    Check::new(id, Err("no".into()))
+                    Check::new(DoneGate::parse(id).unwrap(), Err("no".into()))
                 } else {
-                    Check::new(id, Ok(()))
+                    Check::new(DoneGate::parse(id).unwrap(), Ok(()))
                 }
             })
             .collect()
@@ -2869,56 +2903,51 @@ mod tests {
     #[test]
     fn an_open_review_is_reported_before_the_merge() {
         let mut checks = vec![
-            Check::new("landed", Err("Merge it into main when ready".into())),
             Check::new(
-                "review",
+                DoneGate::Landed,
+                Err("Merge it into main when ready".into()),
+            ),
+            Check::new(
+                DoneGate::Review,
                 Err("1 review comment still needs a response.".into()),
             ),
         ];
-        checks.push(Check::new("visual_verify", Ok(())));
+        checks.push(Check::new(DoneGate::VisualVerify, Ok(())));
         let out = report("wf-1", checks, vec![], 1, "", None, None);
         assert_eq!(out["summary"], "1 review comment still needs a response.");
         assert_eq!(out["next_step"]["action"], "address_review");
     }
 
     #[test]
-    fn minor_and_nit_follow_ups_require_an_unconditional_approval() {
-        let issue = |severity: &str| json!({"id": "c-1", "severity": severity});
-        let review = |verdict: &str| json!({"verdict": verdict});
-        for severity in ["minor", "nit"] {
-            assert!(accepted_non_blocking(&review("approve"), &issue(severity)));
-        }
-        // A review that did not approve: even its nits need a response.
-        for verdict in ["request_changes", "reject", "comment", ""] {
-            assert!(
-                !accepted_non_blocking(&review(verdict), &issue("nit")),
-                "{verdict}"
-            );
-        }
-        assert!(!accepted_non_blocking(&json!({}), &issue("nit")));
-        // An approved review's real findings still need a response.
-        for severity in ["blocking", "major", "should-fix", ""] {
-            assert!(
-                !accepted_non_blocking(&review("approve"), &issue(severity)),
-                "{severity}"
-            );
-        }
-        assert!(!accepted_non_blocking(
-            &review("approve"),
-            &json!({"id": "c-1"})
-        ));
-        // An approving review that sent the work back for a round, or that has a blocking
-        // issue, has no accepted nits.
-        let escalated = json!({"verdict": "approve", "revision_requested": true});
-        assert!(!accepted_non_blocking(&escalated, &issue("nit")));
-        for severity in ["blocking", "major"] {
-            let with_blocker = json!({"verdict": "approve",
-                "issues": [{"id": "c-1", "severity": "nit"}, {"id": "c-2", "severity": severity}]});
-            assert!(!accepted_non_blocking(&with_blocker, &issue("nit")));
-            assert!(!accepted_non_blocking(&with_blocker, &issue("minor")));
-        }
-        let plain = json!({"verdict": "approve", "revision_requested": false,
-            "issues": [{"id": "c-1", "severity": "nit"}]});
-        assert!(accepted_non_blocking(&plain, &issue("nit")));
+    fn a_newly_accepted_plan_supersedes_an_earlier_generation_of_the_same_stage() {
+        let reviews = [
+            json!({"stage":"plan","generation":0,"verdict":"request_changes",
+                "issues":[{"id":"old","severity":"major"}]}),
+            json!({"stage":"other_plan","generation":0,"verdict":"request_changes",
+                "issues":[{"id":"unknown","severity":"unexpected"},{"id":"missing"}]}),
+            json!({"stage":"plan","generation":1,"accepted_plan":true,"verdict":"approve"}),
+        ];
+        let ids: Vec<_> = unanswered_review_issues(&reviews)
+            .into_iter()
+            .map(|(_, issue)| issue["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["unknown", "missing"]);
+    }
+
+    #[test]
+    fn unresolved_review_comments_exclude_followups_and_superseded_rounds() {
+        let reviews = vec![
+            json!({"kind": "plan", "stage": "plan", "verdict": "request_changes",
+                "issues": [{"id":"R1","severity":"major"}]}),
+            json!({"kind": "plan", "stage": "plan", "settled": "accept"}),
+            json!({"kind": "diff", "stage": "diff_review", "verdict": "request_changes",
+                "issues": [{"id":"R2","severity":"major"}, {"id":"R3","severity":"minor"},
+                    {"id":"R4","severity":"nit","escalated":true}]}),
+        ];
+        let ids: Vec<_> = unanswered_review_issues(&reviews)
+            .into_iter()
+            .map(|(_, i)| i["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["R2", "R4"]);
     }
 }

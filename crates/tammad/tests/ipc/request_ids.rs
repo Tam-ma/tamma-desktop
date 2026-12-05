@@ -31,7 +31,6 @@ async fn request_ids_are_echoed_and_invalid_ids_leave_the_session_usable() {
 }
 
 #[tokio::test]
-#[ignore = "BUG: an explicit JSON-RPC null request id is deserialized as an absent id and its reply is dropped"]
 async fn a_request_with_an_explicit_null_id_receives_its_response() {
     let home = Home::new();
     let daemon = home.start().await;
