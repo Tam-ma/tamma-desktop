@@ -302,4 +302,152 @@ describe("v0.1.41 UI fixes — toasts, provider notice dedup, composer clearance
     expect(stream.scrollTop).toBe(stream.scrollHeight - stream.clientHeight);
     expect(screen.getByText("Conversation message 39")).toBeInTheDocument();
   });
+
+  it("4 (Symptom A): manual scroll to the end stays at the end without snapping back, and no programmatic scroll runs after a user scroll until a new message arrives at tail", async () => {
+    vi.useFakeTimers();
+
+    const mockClientHeight = 400;
+    const scrollWrites: number[] = [];
+    const scrollOffsets = new WeakMap<Element, number>();
+
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return this.getAttribute("data-testid") === "orc-stream" ? mockClientHeight : 0;
+    });
+    vi.spyOn(Element.prototype, "scrollHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return parseFloat((this.firstElementChild as HTMLElement | null)?.style.height ?? "") || 0;
+    });
+    vi.spyOn(Element.prototype, "scrollTop", "get").mockImplementation(function (this: HTMLElement) {
+      return Math.min(scrollOffsets.get(this) ?? 0, Math.max(0, this.scrollHeight - this.clientHeight));
+    });
+    vi.spyOn(Element.prototype, "scrollTop", "set").mockImplementation(function (this: HTMLElement, value: number) {
+      if (this.getAttribute("data-testid") === "orc-stream") scrollWrites.push(value);
+      scrollOffsets.set(this, value);
+    });
+    const scrollToSpy = vi.spyOn(Element.prototype, "scrollTo").mockImplementation(function (this: HTMLElement, opts: ScrollToOptions | number) {
+      const top = typeof opts === "object" && opts?.top !== undefined ? opts.top : undefined;
+      if (top !== undefined) this.scrollTop = top;
+    });
+
+    Object.assign(daemon.state, initialDaemonState());
+    daemon.state.activeProjectId = "p1";
+    daemon.state.threads["p1"] = Array.from({ length: 30 }, (_, i) => makeMessage(i));
+
+    render(OrcThread);
+    flushSync();
+
+    const stream = screen.getByTestId("orc-stream");
+    const settle = async () => {
+      await tick();
+      await vi.advanceTimersByTimeAsync(80);
+      await tick();
+    };
+    await settle();
+
+    // User scrolls up to read history.
+    scrollOffsets.set(stream, 200);
+    await fireEvent.scroll(stream);
+    await settle();
+    expect(stream.scrollTop).toBe(200);
+
+    // User manually scrolls all the way to the end to see the bottom of the last item above the composer.
+    const maxScrollTop = Math.max(0, stream.scrollHeight - stream.clientHeight);
+    expect(maxScrollTop).toBeGreaterThan(0);
+    scrollOffsets.set(stream, maxScrollTop);
+    await fireEvent.scroll(stream);
+
+    // Clear counters right after the manual scroll.
+    scrollWrites.length = 0;
+    scrollToSpy.mockClear();
+
+    // Advance several animation frames and trigger an unrelated state rerender (same item count).
+    await settle();
+    daemon.state.threads["p1"] = [...daemon.state.threads["p1"]!];
+    flushSync();
+    await settle();
+
+    // Scroll MUST stay at the exact end (never snap back upward) and NO programmatic scroll may run.
+    expect(stream.scrollTop).toBe(maxScrollTop);
+    expect(scrollWrites).toEqual([]);
+    expect(scrollToSpy).not.toHaveBeenCalled();
+
+    // Last item sits fully above the composer clearance (paddingEnd = composerHeight >= 96px).
+    const pad = Number(stream.getAttribute("data-bottom-padding"));
+    expect(pad).toBeGreaterThanOrEqual(96);
+    expect(screen.getByText("Conversation message 29")).toBeInTheDocument();
+
+    // When a NEW message arrives while the reader is at the tail, the stream follows it to the new end.
+    daemon.state.threads["p1"] = [...daemon.state.threads["p1"]!, makeMessage(30)];
+    flushSync();
+    await settle();
+    const nextMaxScrollTop = Math.max(0, stream.scrollHeight - stream.clientHeight);
+    expect(nextMaxScrollTop).toBeGreaterThan(maxScrollTop);
+    expect(stream.scrollTop).toBe(nextMaxScrollTop);
+    expect(screen.getByText("Conversation message 30")).toBeInTheDocument();
+  });
+
+  it("5 (Symptom B): suppresses replayed policy/limit toasts on reset and deduplicates live PROVIDER.LIMIT.NOTICE per account per limit window", () => {
+    const state = initialDaemonState();
+    const resets = new Date(2026, 11, 1, 14, 59).getTime();
+
+    // Historical replay (reset = true) must update state but NEVER emit toast effects.
+    const replayFx: Effect[] = [];
+    applyStoredEvents(
+      state,
+      [
+        storedEv("POLICY.AUTONOMY.CHANGED", { value: 75, previous: 75, surface: "cli", policyGeneration: 2 }),
+        storedEv("POLICY.AUTONOMY.CHANGED", { value: 90, previous: 75, surface: "cli", policyGeneration: 3 }),
+        storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", windowId: "5h", resetsAt: resets }),
+      ],
+      true,
+      replayFx,
+    );
+    expect(state.autonomy).toBe(90);
+    expect(state.accounts.find((a) => a.id === "claude-hamza")?.status).toBe("exhausted");
+    expect(replayFx.filter((e) => e.type === "notice" || e.type === "policy")).toEqual([]);
+
+    // Live re-delivery of the SAME account + limit window right after replay is deduplicated.
+    const dupFx: Effect[] = [];
+    applyStoredEvents(
+      state,
+      [storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", windowId: "5h", resetsAt: resets })],
+      false,
+      dupFx,
+    );
+    expect(dupFx.filter((e) => e.type === "notice")).toEqual([]);
+
+    // A genuinely NEW limit window (different resetsAt) notifies once, and a second duplicate is suppressed.
+    const nextResets = resets + 5 * 3600 * 1000;
+    const liveFx: Effect[] = [];
+    applyStoredEvents(
+      state,
+      [
+        storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", windowId: "5h", resetsAt: nextResets }),
+        storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", windowId: "5h", resetsAt: nextResets }),
+      ],
+      false,
+      liveFx,
+    );
+    const liveNotices = liveFx.filter((e) => e.type === "notice");
+    expect(liveNotices).toHaveLength(1);
+    expect(liveNotices[0]!.type === "notice" && liveNotices[0]!.message).toMatch(/^claude-Hamza is out until /);
+
+    // Recovery ("back") clears the seen window so a future outage on that account notifies again.
+    const backFx: Effect[] = [];
+    applyStoredEvents(
+      state,
+      [storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "back" })],
+      false,
+      backFx,
+    );
+    expect(backFx.filter((e) => e.type === "notice")).toHaveLength(1);
+
+    const againFx: Effect[] = [];
+    applyStoredEvents(
+      state,
+      [storedEv("PROVIDER.LIMIT.NOTICE", { accountId: "claude-hamza", provider: "claude", account: "claude-Hamza", notice: "out", windowId: "5h", resetsAt: nextResets })],
+      false,
+      againFx,
+    );
+    expect(againFx.filter((e) => e.type === "notice")).toHaveLength(1);
+  });
 });

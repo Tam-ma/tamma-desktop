@@ -1421,25 +1421,32 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       return;
     }
     case "PROVIDER.LIMIT.NOTICE": {
-      // The hub posts each "out" / "back" once per account and window.
+      // The hub posts each "out" / "back" once per account and window; deduplicate
+      // in the UI projection too so re-delivered or replayed events never re-pop.
       const acct = upsertAccount(state, p);
       if (!acct) return;
+      const acctKey = acct.id.toLowerCase();
       const name = formatAccountDisplayName(acct.provider, acct.account);
       const resetsAt = num(p, "resetsAt");
+      const windowKey = `${str(p, "windowId") ?? str(p, "window") ?? "any"}:${resetsAt ?? ""}`;
       if (p["notice"] === "out") {
         acct.status = "exhausted";
-        effects.push({
-          type: "notice",
-          level: "error",
-          message: resetsAt !== null
-            ? i18n.t("limits.noticeOut", { account: name, time: formatResetTime(resetsAt) }) +
-              (p["resetSource"] === "estimated" ? ` · ${i18n.t("limits.estimated")}` : "")
-            : obj(p["limits"])["can_auto_check"] === false
-              ? i18n.t("limits.noticeCantTell", { account: name })
-              : i18n.t("limits.noticeOutUnknown", { account: name }),
-        });
+        if (state.seenLimitNotices[acctKey] !== windowKey) {
+          state.seenLimitNotices[acctKey] = windowKey;
+          effects.push({
+            type: "notice",
+            level: "error",
+            message: resetsAt !== null
+              ? i18n.t("limits.noticeOut", { account: name, time: formatResetTime(resetsAt) }) +
+                (p["resetSource"] === "estimated" ? ` · ${i18n.t("limits.estimated")}` : "")
+              : obj(p["limits"])["can_auto_check"] === false
+                ? i18n.t("limits.noticeCantTell", { account: name })
+                : i18n.t("limits.noticeOutUnknown", { account: name }),
+          });
+        }
       } else if (p["notice"] === "back") {
         if (acct.status === "exhausted") acct.status = "standby";
+        delete state.seenLimitNotices[acctKey];
         effects.push({ type: "notice", level: "info", message: i18n.t("limits.noticeBack", { account: name }) });
       }
       syncQuotaPill(state);
@@ -2291,12 +2298,13 @@ export function applyStoredEvents(state: DaemonState, events: readonly StoredEve
   const clarificationCards = new Set<string>();
   const hookCards = new Set<string>();
   const escalationCards = new Set<string>();
+  const eventEffects: Effect[] = reset ? [] : effects;
   for (const ev of events) {
     if (typeof ev?.seq !== "string" || typeof ev.type !== "string") continue;
     if (!seqGreater(ev.seq, state.lastSeq)) continue;
     state.lastSeq = ev.seq;
     state.dcb.push(ev);
-    projectStoredEvent(state, ev, effects);
+    projectStoredEvent(state, ev, eventEffects);
     if (ev.type === "LAWH.DECISION.PUBLISHED" && ev.payload && typeof ev.payload === "object" && (ev.payload as Payload)["taskKind"] === "test_command") {
       const id = str(ev.payload as Payload, "decisionId");
       if (id) testCommandCards.add(id);
@@ -2322,6 +2330,14 @@ export function applyStoredEvents(state: DaemonState, events: readonly StoredEve
     // Limits changed: the bars, badges and "Out until" read the fresh snapshot (once per batch).
     const limitsChanged = ev.type === "PROVIDER_RUN.FINISH.SUCCEEDED" || ev.type.startsWith("PROVIDER.LIMIT.") || ev.type.startsWith("PROVIDER.QUOTA.");
     if (!reset && limitsChanged && !effects.some((e) => e.type === "limits.read")) effects.push({type: "limits.read"});
+  }
+  if (reset) {
+    // Replayed history hydrates state and background fetches, never transient toast notifications.
+    for (const effect of eventEffects) {
+      if (effect.type !== "notice" && effect.type !== "policy" && effect.type !== "announce") {
+        effects.push(effect);
+      }
+    }
   }
   // A test command card's commands never ride in events (they stay on this computer): a card
   // still waiting after this batch reads them from the task inbox, once per batch. A replayed
@@ -2369,6 +2385,7 @@ export function resetLiveProjection(state: DaemonState): void {
   state.checkpoints = [];
   state.context = null;
   state.policyHistory = [];
+  state.seenLimitNotices = {};
   state.completions = {};
   state.actionCatalog = [];
   state.unreadAgentMessages = {};

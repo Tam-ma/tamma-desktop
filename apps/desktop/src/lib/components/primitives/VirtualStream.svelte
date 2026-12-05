@@ -55,6 +55,11 @@
   let lastClientHeight = 0;
   let pinRaf: number | null = null;
   let pinSeq = 0;
+  let initialPinned = false;
+  let prevItemCount = 0;
+  let prevBottomPadding = untrack(() => effectiveBottomPadding);
+  let prevTotalSize = 0;
+  let userScrollHold = false;
 
   // Stable callbacks so setOptions never invalidates @tanstack/virtual-core's measurement cache.
   const getScrollElement = () => scrollEl;
@@ -76,14 +81,27 @@
     lastClientHeight = el.clientHeight;
   }
 
+  function cancelPendingPin(): void {
+    pinSeq += 1;
+    if (pinRaf !== null) {
+      cancelAnimationFrame(pinRaf);
+      pinRaf = null;
+    }
+    untrack(() => $virtualizer).cancelScroll?.();
+  }
+
   function pinToBottomNow(): void {
     const el = scrollEl;
     if (!el || !followTail || !atBottom || items.length === 0) return;
     programmaticScroll = true;
     const v = untrack(() => $virtualizer);
-    v.scrollToIndex(items.length - 1, { align: "end" });
+    // Never call scrollToIndex(last, { align: "end" }): virtual-core's async
+    // reconcileScroll targets maxOffset - paddingEnd and can snap scrollTop
+    // backward over the tail item/composer clearance. Cancel any in-flight
+    // virtualizer scroll and advance directly to the true scroll end.
+    v.cancelScroll?.();
     const targetTop = Math.max(0, el.scrollHeight - el.clientHeight);
-    if (el.scrollTop !== targetTop) {
+    if (el.scrollTop < targetTop) {
       el.scrollTop = targetTop;
     }
     syncScrollMetrics(el);
@@ -125,9 +143,23 @@
       estimateSize: getEstimateSize,
       getItemKey,
     });
+    const isInitial = !initialPinned && count > 0;
+    const itemsGrew = count > prevItemCount;
+    const paddingGrew = padEnd > prevBottomPadding;
+    prevItemCount = count;
+    prevBottomPadding = padEnd;
     if (_el && count > 0) {
       untrack(() => {
-        if (followTail && atBottom) schedulePinToBottom();
+        if (isInitial) {
+          initialPinned = true;
+          if (followTail && atBottom) schedulePinToBottom();
+        } else if (itemsGrew && followTail && atBottom) {
+          userScrollHold = false;
+          schedulePinToBottom();
+        } else if (paddingGrew && followTail && atBottom && lastScrollHeight - lastScrollTop - lastClientHeight <= 1) {
+          userScrollHold = false;
+          schedulePinToBottom();
+        }
       });
     }
   });
@@ -138,6 +170,8 @@
     const index = items.findIndex((i) => i.id === target);
     if (index >= 0) {
       atBottom = false;
+      userScrollHold = true;
+      cancelPendingPin();
       untrack(() => $virtualizer).scrollToIndex(index, { align: "start" });
     }
     onScrolled?.();
@@ -151,6 +185,7 @@
     untrack(() => {
       if (followTail && !scrollToId) {
         atBottom = true;
+        userScrollHold = false;
         schedulePinToBottom();
       }
     });
@@ -166,12 +201,17 @@
     }),
   );
 
-  // Re-pin when streaming or async row measurements increase totalSize while following tail.
+  // Re-pin when streaming or async row measurements increase totalSize while following tail
+  // (never after a manual user scroll until a new message arrives or the user jumps to latest).
   $effect(() => {
     const size = totalSize;
-    if (size > 0) {
+    const grew = size > prevTotalSize;
+    prevTotalSize = size;
+    if (grew && size > 0) {
       untrack(() => {
-        if (scrollEl && followTail && atBottom && items.length > 0) schedulePinToBottom();
+        if (scrollEl && followTail && atBottom && !userScrollHold && items.length > 0) {
+          schedulePinToBottom();
+        }
       });
     }
   });
@@ -183,10 +223,7 @@
     syncScrollMetrics(el);
     if (typeof ResizeObserver === "undefined") {
       return () => {
-        if (pinRaf !== null) {
-          cancelAnimationFrame(pinRaf);
-          pinRaf = null;
-        }
+        cancelPendingPin();
       };
     }
     let prevHeight = el.clientHeight;
@@ -194,7 +231,8 @@
       const nextHeight = el.clientHeight;
       const shrank = nextHeight < prevHeight;
       prevHeight = nextHeight;
-      if (followTail && atBottom && items.length > 0 && (shrank || el.scrollHeight - el.scrollTop - nextHeight > 1)) {
+      if (followTail && atBottom && items.length > 0 && (shrank || (!userScrollHold && el.scrollHeight - el.scrollTop - nextHeight > 1))) {
+        if (shrank) userScrollHold = false;
         schedulePinToBottom();
       } else {
         syncScrollMetrics(el);
@@ -203,10 +241,7 @@
     ro.observe(el);
     return () => {
       ro.disconnect();
-      if (pinRaf !== null) {
-        cancelAnimationFrame(pinRaf);
-        pinRaf = null;
-      }
+      cancelPendingPin();
     };
   });
 
@@ -218,24 +253,28 @@
       return;
     }
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (distanceFromBottom < BOTTOM_SLOP_PX) {
-      atBottom = true;
-    } else if (
+    if (
       followTail &&
       atBottom &&
       el.scrollTop >= lastScrollTop - 1 &&
       (el.scrollHeight > lastScrollHeight || el.clientHeight < lastClientHeight)
     ) {
       // Content grew or viewport shrank without the user scrolling up — stay pinned to bottom.
+      userScrollHold = false;
       schedulePinToBottom();
-    } else {
-      atBottom = false;
+      syncScrollMetrics(el);
+      return;
     }
+    // Genuine manual user scroll: cancel any pending programmatic pin so the view never snaps back.
+    cancelPendingPin();
+    userScrollHold = true;
+    atBottom = distanceFromBottom < BOTTOM_SLOP_PX;
     syncScrollMetrics(el);
   }
 
   function jumpToLatest(): void {
     atBottom = true;
+    userScrollHold = false;
     pinToBottomNow();
     schedulePinToBottom();
   }

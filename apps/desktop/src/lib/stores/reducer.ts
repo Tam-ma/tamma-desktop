@@ -143,6 +143,8 @@ export interface DaemonState {
   actionCatalog: ActionClassThreshold[];
   /** Audited dial changes (`POLICY.AUTONOMY.CHANGED`), newest last. */
   policyHistory: PolicyChange[];
+  /** Last seen `PROVIDER.LIMIT.NOTICE` `"out"` window key per account (lowercased id), for once-per-window deduplication. */
+  seenLimitNotices: Record<string, string>;
   /** Latest completion-check verdict per workflow id (`WORKFLOW.COMPLETION.CHECKED`). */
   completions: Record<string, RunCompletionItem>;
   /** Unread agent-sent message IDs keyed by target thread/project ID. */
@@ -210,6 +212,7 @@ export function initialDaemonState(): DaemonState {
     context: null,
     actionCatalog: [],
     policyHistory: [],
+    seenLimitNotices: {},
     completions: {},
     unreadAgentMessages: {},
     threadTitles: {},
