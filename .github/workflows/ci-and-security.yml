@@ -239,6 +239,41 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           TAMMA_SANDBOX_REQUIRE=full,reduced cargo test -p tamma-sandbox --test linux
 
+  rust-workspace-macos:
+    name: Rust Build, Clippy & Tests (macOS)
+    needs: changes
+    # Tamma Desktop is macOS-first: the whole workspace, as on Linux, with the macOS-only code
+    # (keychain, launchd, Security framework) built, linted and tested. On PRs when Rust
+    # (platform) code changed; always on main.
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # As on Linux: a check never runs a program from a folder anyone can write to.
+      - name: Keep tool folders private
+        run: |
+          IFS=: read -ra dirs <<< "$PATH"
+          for d in "${dirs[@]}"; do
+            if [ -d "$d" ] && [ -n "$(find "$d" -maxdepth 0 -perm -0002)" ]; then
+              echo "world-writable tool folder: $d"
+              sudo chmod o-w "$d"
+            fi
+          done
+      - name: Clippy & Test
+        env:
+          TAMMA_REQUIRE_HEADLESS_CHROME: "1"
+          # The keychain access-list tests fail, never quietly pass, without a temporary
+          # keychain (they never use the login keychain).
+          TAMMA_REQUIRE_TEMP_KEYCHAIN: "1"
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+
   connectors-windows:
     name: Connector HTTPS (Windows)
     needs: changes
