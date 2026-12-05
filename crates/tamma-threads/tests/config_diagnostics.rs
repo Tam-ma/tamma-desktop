@@ -142,7 +142,6 @@ fn validate_candidate(candidate: Value) -> Value {
 }
 
 #[test]
-#[ignore = "BUG: config.validate accepts fractional Studio failover and approval thresholds"]
 fn fractional_studio_thresholds_are_reported_to_the_editor() {
     let response = validate_candidate(
         json!({"config":{"studio":{"switching":{"failoverAtPct":80.5},"review":{"minApprovals":1.5}}}}),
@@ -163,7 +162,6 @@ fn fractional_studio_thresholds_are_reported_to_the_editor() {
 }
 
 #[test]
-#[ignore = "BUG: config.validate accepts duplicate Studio task models rejected by the editor"]
 fn duplicate_models_are_reported_to_the_editor() {
     let response = validate_candidate(
         json!({"config":{"studio":{"tasks":{"review":["provider/model","provider/model"]}}}}),

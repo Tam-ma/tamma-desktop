@@ -192,9 +192,6 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
   },
 ];
 
-/** Experimental pages appended only when the host enabled their launch flag. */
-const EXPERIMENTAL_SECTION_PAGES: Readonly<Partial<Record<SettingsSectionId, readonly SettingsPageDef[]>>> = {};
-
 /** Section ids used before the two-level map; still accepted everywhere. */
 const LEGACY_TARGETS: Readonly<Record<string, { section: SettingsSectionId; page: string }>> = {
   general: { section: "appearance", page: "theme" },
@@ -214,20 +211,9 @@ export interface SettingsTarget {
   page: string;
 }
 
-function hasFlag(experimental: readonly string[], flag: string): boolean {
-  const wanted = flag.trim().toLowerCase();
-  return experimental.some((f) => f.trim().toLowerCase() === wanted);
-}
-
 /** Visible settings catalog for the active host experimental flags. */
-export function settingsSections(experimental: readonly string[] = []): readonly SettingsSectionDef[] {
-  if (experimental.length === 0) return SETTINGS_SECTIONS;
-  return SETTINGS_SECTIONS.map((section) => {
-    const extras = (EXPERIMENTAL_SECTION_PAGES[section.id] ?? []).filter(
-      (p) => !p.experimentalFlag || hasFlag(experimental, p.experimentalFlag),
-    );
-    return extras.length > 0 ? { ...section, pages: [...section.pages, ...extras] } : section;
-  });
+export function settingsSections(_experimental: readonly string[] = []): readonly SettingsSectionDef[] {
+  return SETTINGS_SECTIONS;
 }
 
 export function settingsSection(id: SettingsSectionId, experimental: readonly string[] = []): SettingsSectionDef {

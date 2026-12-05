@@ -30,6 +30,32 @@
   import { providerSettingsStore, type InstanceModelPrefs } from "./providerStore.svelte";
   import { accountFolderErrorMessage, normalFolderFor, normalFolderOwner } from "./AddProviderInstanceDialog.logic";
 
+  type BaseProps = {
+    instance: ProviderInstance;
+    detection: ProviderDetection | undefined;
+    selected?: boolean;
+    daemonOffline?: boolean;
+    modelPrefs: InstanceModelPrefs;
+    refreshingModels?: boolean;
+    onSelect?: (() => void) | undefined;
+    onToggleEnabled: (enabled: boolean) => Promise<void>;
+    onUpdateModel?: ((model: string) => Promise<void>) | undefined;
+    onUpdateFolder?: ((home: AccountHome) => Promise<void>) | undefined;
+    onSignedOut?: (() => Promise<void>) | undefined;
+  };
+  type EditorCallbacks = {
+    onUpdateDisplayName: (displayName: string) => Promise<void>;
+    onUpdateAccentColor: (accentColor: string) => Promise<void>;
+    onUpdateBinaryPath: (binaryPath: string) => Promise<void>;
+    onRefreshDetection: () => Promise<void>;
+    onRefreshModels: () => Promise<void>;
+    onModelPrefsChange: (patch: Partial<InstanceModelPrefs>) => void;
+    onRemove: () => Promise<void>;
+  };
+  type Props =
+    | (BaseProps & { mode: "list" } & Partial<EditorCallbacks>)
+    | (BaseProps & { mode: "editor" } & EditorCallbacks);
+
   let {
     mode,
     instance,
@@ -50,27 +76,7 @@
     onModelPrefsChange,
     onRemove,
     onSignedOut,
-  }: {
-    mode: "list" | "editor";
-    instance: ProviderInstance;
-    detection: ProviderDetection | undefined;
-    selected?: boolean;
-    daemonOffline?: boolean;
-    modelPrefs: InstanceModelPrefs;
-    refreshingModels?: boolean;
-    onSelect?: (() => void) | undefined;
-    onToggleEnabled: (enabled: boolean) => Promise<void>;
-    onUpdateDisplayName: (displayName: string) => Promise<void>;
-    onUpdateAccentColor: (accentColor: string) => Promise<void>;
-    onUpdateModel?: (model: string) => Promise<void>;
-    onUpdateBinaryPath: (binaryPath: string) => Promise<void>;
-    onUpdateFolder?: (home: AccountHome) => Promise<void>;
-    onRefreshDetection: () => Promise<void>;
-    onRefreshModels: () => Promise<void>;
-    onModelPrefsChange: (patch: Partial<InstanceModelPrefs>) => void;
-    onRemove: () => Promise<void>;
-    onSignedOut?: (() => Promise<void>) | undefined;
-  } = $props();
+  }: Props = $props();
 
   let addingDefault = $state(false);
   let newModel = $state("");
@@ -141,7 +147,7 @@
     busy = "name";
     sectionError = null;
     try {
-      await onUpdateDisplayName(trimmed);
+      await onUpdateDisplayName!(trimmed);
     } catch (e) {
       sectionError = e instanceof Error ? e.message : String(e);
       displayNameDraft = instance.displayName;
@@ -158,7 +164,7 @@
     busy = "binary";
     sectionError = null;
     try {
-      await onUpdateBinaryPath(trimmed);
+      await onUpdateBinaryPath!(trimmed);
       binaryPathDraft = trimmed;
       return true;
     } catch (e) {
@@ -198,7 +204,7 @@
     busy = "accent";
     sectionError = null;
     try {
-      await onUpdateAccentColor(color);
+      await onUpdateAccentColor!(color);
     } catch (e) {
       sectionError = e instanceof Error ? e.message : String(e);
     } finally {
@@ -210,7 +216,7 @@
     busy = "remove";
     sectionError = null;
     try {
-      await onRemove();
+      await onRemove!();
       confirmRemove = false;
     } catch (e) {
       sectionError = e instanceof Error ? e.message : String(e);
@@ -221,7 +227,7 @@
 
   function toggleFavorite(slug: string): void {
     const has = modelPrefs.favoriteModels.includes(slug);
-    onModelPrefsChange({
+    onModelPrefsChange!({
       favoriteModels: has
         ? modelPrefs.favoriteModels.filter((s) => s !== slug)
         : [...modelPrefs.favoriteModels, slug],
@@ -469,7 +475,7 @@
         {instance}
         {detection}
         {daemonOffline}
-        {onRefreshDetection}
+        onRefreshDetection={onRefreshDetection!}
         {onSignedOut}
       />
       {/key}
@@ -495,7 +501,7 @@
           class="btn btn-sm btn-ghost !h-7 text-xs"
           disabled={busy !== null}
           data-testid="provider-detect-btn"
-          onclick={() => void onRefreshDetection()}
+          onclick={() => void onRefreshDetection!()}
         >
           <Icon name="refresh" size={12} />Detect
         </button>
@@ -569,11 +575,11 @@
         modelOrder={modelPrefs.modelOrder}
         refreshing={refreshingModels}
         canRefresh={!daemonOffline}
-        {onRefreshModels}
-        onCustomModelsChange={(next) => onModelPrefsChange({ customModels: next })}
-        onHiddenModelsChange={(next) => onModelPrefsChange({ hiddenModels: next })}
+        onRefreshModels={onRefreshModels!}
+        onCustomModelsChange={(next) => onModelPrefsChange!({ customModels: next })}
+        onHiddenModelsChange={(next) => onModelPrefsChange!({ hiddenModels: next })}
         onToggleFavorite={toggleFavorite}
-        onModelOrderChange={(next) => onModelPrefsChange({ modelOrder: next })}
+        onModelOrderChange={(next) => onModelPrefsChange!({ modelOrder: next })}
       />
     </div>
     {/if}

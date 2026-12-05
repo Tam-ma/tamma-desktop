@@ -1616,6 +1616,19 @@ impl Workflows {
             }
             if !report.ok {
                 op_annotate(tx, &op_id, &report.violations, None)?;
+                if run.repair_attempt >= self.cfg.limits.max_repairs {
+                    report.violations.truncate(25);
+                    self.escalate(
+                        tx,
+                        ctx,
+                        spec,
+                        &mut run,
+                        LifecycleOutcome::ValidationExhausted,
+                        json!({"violations": report.violations}),
+                        &now,
+                    )?;
+                    return Ok(true);
+                }
                 let codes: Vec<&str> = report.violations.iter().map(|v| v.code.as_str()).collect();
                 lifecycle_event(
                     tx,
@@ -2290,13 +2303,19 @@ impl Workflows {
                         .saturating_sub(run.context.review_budget_from)
                         .saturating_sub(run.context.needs_person_rounds);
                     if review_rounds >= self.cfg.limits.max_rounds {
-                        // The stage's settler decides whether it is good enough or asks for
-                        // another revision wave. Without a settler, start a fresh revision wave.
                         if spec.settle.is_some() {
                             run.phase = Phase::Settle;
                             return save_run(tx, &run, None, &now);
                         }
-                        run.context.review_budget_from = run.round;
+                        return self.escalate(
+                            tx,
+                            ctx,
+                            spec,
+                            &mut run,
+                            LifecycleOutcome::RoundsExhausted,
+                            json!({"review_id": env.document_id}),
+                            &now,
+                        );
                     }
                     run.round += 1;
                     run.context.previous = Some(doc.envelope.body.clone());
@@ -3254,6 +3273,9 @@ impl Workflows {
                         run.round += 1;
                         run.repair_attempt = 0;
                         run.context.violations.clear();
+                        if bm.request["outcome"] == LifecycleOutcome::ValidationExhausted.as_str() {
+                            run.context.needs_person_rounds += 1;
+                        }
                         run.phase = Phase::Produce;
                     }
                 }
@@ -3348,10 +3370,12 @@ impl Workflows {
                             }
                         }
                     }
-                    if bm.request["outcome"] == LifecycleOutcome::NeedsPerson.as_str() {
-                        // The answer to a stop reply goes back with the question it answers,
-                        // after the notes the step already had (earlier answers, or the
-                        // reviewer's requested changes in a revision round).
+                    if bm.request["outcome"] == LifecycleOutcome::NeedsPerson.as_str()
+                        || bm.request["outcome"] == LifecycleOutcome::ValidationExhausted.as_str()
+                    {
+                        // The answer to a stop reply (or a retry after validation exhaustion) goes
+                        // back after the notes the step already had, without spending one of the
+                        // stage's regular review revision rounds.
                         run.context.needs_person_rounds += 1;
                     } else if gate == "escalation"
                         && bm.request["outcome"] == LifecycleOutcome::RoundsExhausted.as_str()

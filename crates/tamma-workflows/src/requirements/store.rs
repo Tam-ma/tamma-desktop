@@ -245,17 +245,21 @@ pub(crate) fn cancel_pending(conn: &Connection) -> Result<Vec<RequirementsRunRow
 pub(crate) fn list(
     conn: &Connection,
     project_id: Option<&str>,
+    thread_id: Option<&str>,
     open_only: bool,
     limit: usize,
 ) -> Result<Vec<RequirementsRunRow>> {
     let mut stmt = conn.prepare(&format!(
-        "{SELECT} WHERE (?1 IS NULL OR project_id = ?1) AND (?2 = 0 OR status = 'active')
-         ORDER BY updated_at_ms DESC, run_id LIMIT ?3"
+        "{SELECT} WHERE (?1 IS NULL OR project_id = ?1)
+           AND (?2 IS NULL OR thread_id = ?2)
+           AND (?3 = 0 OR status = 'active')
+         ORDER BY updated_at_ms DESC, run_id LIMIT ?4"
     ))?;
     let rows = stmt
         .query_map(
             params![
                 project_id,
+                thread_id,
                 i64::from(open_only),
                 i64::try_from(limit).unwrap_or(200)
             ],
@@ -269,17 +273,20 @@ pub(crate) fn list(
 pub(crate) fn ended_with_held(
     conn: &Connection,
     project_id: Option<&str>,
+    thread_id: Option<&str>,
     limit: usize,
 ) -> Result<Vec<RequirementsRunRow>> {
     let mut stmt = conn.prepare(&format!(
-        "{SELECT} WHERE (?1 IS NULL OR project_id = ?1) AND status <> 'active'
+        "{SELECT} WHERE (?1 IS NULL OR project_id = ?1)
+           AND (?2 IS NULL OR thread_id = ?2)
+           AND status <> 'active'
            AND run_id IN (SELECT run_id FROM requirements_data
                           WHERE held_message IS NOT NULL AND held_message <> '[]')
-         ORDER BY updated_at_ms DESC, run_id LIMIT ?2"
+         ORDER BY updated_at_ms DESC, run_id LIMIT ?3"
     ))?;
     let rows = stmt
         .query_map(
-            params![project_id, i64::try_from(limit).unwrap_or(200)],
+            params![project_id, thread_id, i64::try_from(limit).unwrap_or(200)],
             row,
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -456,7 +463,7 @@ pub(crate) fn save(conn: &Connection, r: &RequirementsRunRow) -> Result<()> {
             pending_receipt = ?11, pending_choice = ?12, answered_by = ?13, outcome_code = ?14,
             next_workflow_id = ?15, assumed = ?16, cause_unknown = ?17, document_sha256 = ?18,
             last_error = ?19, updated_at_ms = ?20, choice_at_ms = ?21, choice_command_id = ?22,
-            answered_on_device_id = ?23
+            answered_on_device_id = ?23, engine = ?24
          WHERE run_id = ?1",
         params![
             r.run_id,
@@ -482,6 +489,7 @@ pub(crate) fn save(conn: &Connection, r: &RequirementsRunRow) -> Result<()> {
             r.choice_at_ms,
             r.choice_command_id,
             r.answered_on_device_id,
+            r.engine,
         ],
     )?;
     Ok(())
