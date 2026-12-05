@@ -327,6 +327,9 @@ struct TurnState {
     /// Shell calls that print response headers, by call id → the public hosts they name, so
     /// their output can be read for a caller-info ask (H6).
     net_watch: HashMap<String, Vec<tamma_decide::netscan::HostKey>>,
+    /// The turn's shell commands and the failures at its end, returned with the result (never
+    /// in an event) so the caller can tell a broken shell from a failing step.
+    shell: crate::shell_tally::ShellTally,
 }
 
 struct LiveTurn {
@@ -915,10 +918,18 @@ impl TurnEventSink for RegistrySink {
                 call_id,
                 name,
                 input,
-            } => self.turn.net_watch_start(call_id, name, input),
+            } => {
+                self.turn.lock().shell.started(call_id, name, input);
+                self.turn.net_watch_start(call_id, name, input);
+            }
             TurnEvent::ToolCallCompleted {
-                call_id, output, ..
-            } => self.turn.net_watch_end(call_id, output),
+                call_id,
+                output,
+                is_error,
+            } => {
+                self.turn.lock().shell.completed(call_id, output, *is_error);
+                self.turn.net_watch_end(call_id, output);
+            }
             _ => {}
         }
         if let Ok(v) = serde_json::to_value(&event) {
@@ -1332,6 +1343,16 @@ impl ActiveTurnRegistry {
             }
         }
         Self::finish(&turn, &result);
+        // The shell tally rides on the returned value only (finish has already recorded the
+        // result): a turn that ran no shell command keeps its result as it was.
+        let shell = turn.lock().shell.clone();
+        if shell.calls > 0 {
+            if let Some(o) = result.as_mut().ok().and_then(Value::as_object_mut) {
+                if let Ok(v) = serde_json::to_value(&shell) {
+                    o.insert("shell".into(), v);
+                }
+            }
+        }
         result
     }
 
@@ -1463,6 +1484,7 @@ impl ActiveTurnRegistry {
                 result: None,
                 finished_at_ms: None,
                 net_watch: HashMap::new(),
+                shell: crate::shell_tally::ShellTally::default(),
             }),
             answering: Mutex::new(()),
             changed: Condvar::new(),

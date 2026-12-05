@@ -41,8 +41,8 @@ export const DEBUG_STAGES = [
 export const CODING_STAGES = ["design", "red", "green", "red_review", "refactor", "verify", "self_review"] as const;
 const STAGES: Record<DevKind, ReadonlySet<string>> = { debug: new Set(DEBUG_STAGES), coding: new Set(CODING_STAGES) };
 
-/** The answers a person may give at a run's wait (a `retry` comes only from a finished debug run). */
-export const PERSON_CHOICES = ["answer", "proceed", "more_info", "no_repro", "escalate", "abort"] as const;
+/** The answers a person may give at a run's wait (`retry`: try the step again after the agent's shell was fixed). */
+export const PERSON_CHOICES = ["answer", "proceed", "more_info", "no_repro", "escalate", "retry", "abort"] as const;
 export type DevChoice = (typeof PERSON_CHOICES)[number];
 const CHOICES = new Set<string>(PERSON_CHOICES);
 
@@ -103,7 +103,10 @@ export interface CodingSummary {
   testsFailed: number | null;
   redTestsSha256: string | null;
   testsPassed: boolean | null;
+  /** Whether Tamma ran the tests and saw them end (`false`: they did not run; `null`: not said). */
+  testsRan: boolean | null;
   lintPassed: boolean | null;
+  lintRan: boolean | null;
   checks: DevCheck[];
   debugRuns: { runId: string; status: string; stage: string }[];
   debugRounds: number;
@@ -255,7 +258,9 @@ function normalizeCodingSummary(v: unknown): CodingSummary {
     testsFailed: nOrNull(o["tests_failed"]),
     redTestsSha256: sha(o["red_tests_sha256"]),
     testsPassed: boolOrNull(o["tests_passed"]),
+    testsRan: boolOrNull(o["tests_ran"]),
     lintPassed: boolOrNull(o["lint_passed"]),
+    lintRan: boolOrNull(o["lint_ran"]),
     checks: normalizeChecks(o["checks"]),
     debugRuns: arr(o["debug_runs"])
       .map((x) => {
@@ -520,6 +525,8 @@ class DevRunsStore {
   ): Promise<boolean> {
     const wait = run.wait;
     if (!wait || !CHOICES.has(choice)) return false;
+    // `retry` only where the wait offers it (a broken agent shell); a hand-off retries itself.
+    if (choice === "retry" && !wait.options.includes("retry")) return false;
     const answers = (input.answers ?? [])
       .map((a) => ({ question_id: a.questionId, answer: a.answer.trim().slice(0, MAX_DEVRUN_ANSWER) }))
       .filter((a) => a.answer.length > 0);

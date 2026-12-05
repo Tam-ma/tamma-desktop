@@ -3999,12 +3999,15 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("run_id".into(), json!(id("run_id", run_id)?));
             m.insert("wait_id".into(), json!(id("wait_id", wait_id)?));
             let choice = id("choice", choice)?;
+            // `retry` tries a step again after the agent's broken shell was fixed; the daemon
+            // takes it only at a wait that offers it, never at a coding run's hand-off (whose
+            // retry comes from its debug run).
             if !matches!(
                 choice.as_str(),
-                "answer" | "proceed" | "more_info" | "no_repro" | "escalate" | "abort"
+                "answer" | "proceed" | "more_info" | "no_repro" | "escalate" | "retry" | "abort"
             ) {
                 return Err(bad(
-                    "choice must be answer, proceed, more_info, no_repro, escalate or abort",
+                    "choice must be answer, proceed, more_info, no_repro, escalate, retry or abort",
                 ));
             }
             m.insert("choice".into(), json!(choice));
@@ -4532,15 +4535,22 @@ mod tests {
         );
         assert_eq!(params["note"], "NOTE-CANARY");
         assert_eq!(params["command_id"], "c-1");
-        for choice in ["proceed", "more_info", "no_repro", "escalate", "abort"] {
+        for choice in [
+            "proceed",
+            "more_info",
+            "no_repro",
+            "escalate",
+            "retry",
+            "abort",
+        ] {
             let ok = op(
                 json!({"op": "devruns_respond", "run_id": "r", "wait_id": "w", "choice": choice}),
             )
             .unwrap();
             assert!(plan(&ok).is_ok(), "{choice}");
         }
-        // A coding run's `retry` comes only from its debug run, never from the WebView.
-        for choice in ["retry", "expired", "approve", "delete"] {
+        // Closed choices only (the daemon refuses a person's `retry` at a coding hand-off).
+        for choice in ["expired", "approve", "delete"] {
             let bad = op(
                 json!({"op": "devruns_respond", "run_id": "r", "wait_id": "w", "choice": choice}),
             )

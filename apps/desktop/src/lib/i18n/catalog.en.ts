@@ -1914,7 +1914,9 @@ export const en = {
   "devruns.status.questions": "{name} — waiting for your answers",
   "devruns.status.not_reproduced": "Debugging — more information needed to reproduce the bug",
   "devruns.status.no_root_cause": "Debugging — root cause still unconfirmed",
-  "devruns.status.handedOff": "Debugging the failing tests before continuing the change",
+  "devruns.status.handedOff": "Debugging the change before continuing it",
+  "devruns.status.repeating": "{name} — the same result keeps coming back: tell Tamma what to change, or stop",
+  "devruns.status.cannot_run_commands": "{name} — the agent cannot run commands",
   "devruns.status.error": "Tamma will try again: {message}",
   "devruns.status.debug.completed": "Debugging done: root cause found, fixed and verified",
   "devruns.status.debug.cancelled": "Debugging was cancelled",
@@ -1971,6 +1973,7 @@ export const en = {
   "devruns.choice.more_info": "Send more information",
   "devruns.choice.no_repro": "Go on without a reproduction",
   "devruns.choice.escalate": "Hand it to a person",
+  "devruns.choice.retry": "Try again",
   "devruns.choice.abort": "Cancel",
   "requirements.openLabelTitled": "Open {name} ({title}) in {project}: {stage}",
   "devruns.evidence": "Evidence",
@@ -1992,6 +1995,7 @@ export const en = {
   "reading.approvalsHeading": "Tool approvals waiting for you",
   "stream.jumpToLatest": "Jump to latest",
   "devruns.notConfigured": "Not configured",
+  "devruns.didNotRun": "Did not run",
 } as const;
 
 export type MessageKey = keyof typeof en;
