@@ -3276,39 +3276,4 @@ mod tests {
             json!({"kind": "lan", "generation": 3, "from": null})
         );
     }
-
-    #[test]
-    fn a_failed_identity_restore_preserves_the_identity_read_on_restart() {
-        let dir = tempfile::tempdir().unwrap();
-        let host = Saqr::open(SaqrConfig::new(dir.path()), null_sink()).unwrap();
-        let original = host.host_id().unwrap();
-        let pass = crate::util::random_id::<16>();
-        let container = backup::export(
-            &HostIdentity::generate(),
-            None,
-            &pass,
-            backup::KdfParams::MIN,
-            0,
-        )
-        .unwrap();
-
-        let poisoned_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = host.identity.write().unwrap();
-            panic!("poison identity lock");
-        }));
-        assert!(poisoned_res.is_err());
-
-        let err = host
-            .backup_restore(&json!({
-                "passphrase": pass,
-                "container": b64url(&container),
-                "confirm": true,
-            }))
-            .unwrap_err();
-        assert_eq!(err, poisoned());
-
-        drop(host);
-        let reopened = Saqr::open(SaqrConfig::new(dir.path()), null_sink()).unwrap();
-        assert_eq!(reopened.host_id().unwrap(), original);
-    }
 }

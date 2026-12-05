@@ -371,7 +371,6 @@ fn an_unavailable_identity_lock_reports_an_error_to_the_restore_caller() {
 }
 
 #[test]
-#[ignore = "BUG: a failed identity restore changes the persisted host identity"]
 fn a_failed_identity_restore_preserves_the_identity_read_on_restart() {
     let dir = tempfile::tempdir().unwrap();
     let h = Saqr::open(SaqrConfig::new(dir.path()), null_sink()).unwrap();
