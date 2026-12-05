@@ -111,7 +111,8 @@ impl FrameHeader {
 
     /// Canonical header bytes (what the envelope carries and the sealed AAD binds).
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
-        let bytes = serde_json::to_vec(self).map_err(|_| malformed())?;
+        let bytes = serde_json::to_vec(self)
+            .expect("invariant: FrameHeader JSON serialization is infallible");
         if bytes.is_empty() || bytes.len() > MAX_HEADER_BYTES {
             return Err(malformed());
         }
@@ -126,11 +127,9 @@ pub fn encode_envelope(header: &FrameHeader, body: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(PREFIX_LEN + h.len() + body.len());
     out.extend_from_slice(&MAGIC);
     out.push(VERSION);
-    out.extend_from_slice(
-        &u16::try_from(h.len())
-            .map_err(|_| malformed())?
-            .to_be_bytes(),
-    );
+    let header_len = u16::try_from(h.len())
+        .expect("invariant: FrameHeader::to_bytes caps length at MAX_HEADER_BYTES");
+    out.extend_from_slice(&header_len.to_be_bytes());
     out.extend_from_slice(&h);
     out.extend_from_slice(body);
     if out.len() > MAX_FRAME_BYTES {

@@ -1122,8 +1122,7 @@ impl BrowserBackend for HeadlessChromiumBackend {
     }
 
     fn click(&self, tab: &str, node: &str) -> Result<()> {
-        let node_json =
-            serde_json::to_string(node).map_err(|_| CuError::invalid("invalid node identifier"))?;
+        let node_json = Value::from(node).to_string();
         let script = format!(
             r#"(() => {{
                 const el = document.querySelector('[data-tamma-node=' + JSON.stringify({node_json}) + ']');
@@ -1156,10 +1155,8 @@ impl BrowserBackend for HeadlessChromiumBackend {
     }
 
     fn type_text(&self, tab: &str, node: &str, text: &str) -> Result<()> {
-        let node_json =
-            serde_json::to_string(node).map_err(|_| CuError::invalid("invalid node identifier"))?;
-        let text_json =
-            serde_json::to_string(text).map_err(|_| CuError::invalid("invalid input text"))?;
+        let node_json = Value::from(node).to_string();
+        let text_json = Value::from(text).to_string();
         // Step 1: focus & select existing text so CDP Input.insertText replaces it natively
         // (working transparently with React/Vue/Svelte controlled inputs and native inputs).
         let prep_script = format!(
@@ -1278,10 +1275,8 @@ impl BrowserBackend for HeadlessChromiumBackend {
     }
 
     fn select(&self, tab: &str, node: &str, value: &str) -> Result<()> {
-        let node_json =
-            serde_json::to_string(node).map_err(|_| CuError::invalid("invalid node identifier"))?;
-        let value_json =
-            serde_json::to_string(value).map_err(|_| CuError::invalid("invalid select value"))?;
+        let node_json = Value::from(node).to_string();
+        let value_json = Value::from(value).to_string();
         let script = format!(
             r#"(() => {{
                 const el = document.querySelector('[data-tamma-node=' + JSON.stringify({node_json}) + ']');

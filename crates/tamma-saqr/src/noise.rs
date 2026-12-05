@@ -57,7 +57,8 @@ type HmacSha256 = Hmac<Sha256>;
 
 fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; HASH_LEN] {
     // HMAC accepts keys of any length; this cannot fail.
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(key).unwrap_or_else(|_| unreachable!());
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(key)
+        .expect("invariant: HMAC-SHA256 accepts keys of any length");
     for p in parts {
         mac.update(p);
     }
@@ -449,12 +450,10 @@ mod tests {
         assert_eq!(rs, PublicKey::from(&device).to_bytes());
         let (m2, mut rt) = r
             .write_message2(b"hello device")
-            .map_err(|e| e.code)
-            .unwrap_or_else(|c| panic!("{c}"));
+            .expect("responder write_message2 should succeed");
         let (payload2, mut it) = i
             .read_message2(&m2)
-            .map_err(|e| e.code)
-            .unwrap_or_else(|c| panic!("{c}"));
+            .expect("initiator read_message2 should succeed");
         assert_eq!(payload2, b"hello device");
         assert_eq!(it.handshake_hash(), rt.handshake_hash());
 
