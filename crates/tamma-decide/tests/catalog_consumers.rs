@@ -294,6 +294,19 @@ fn digest_only_policy_keeps_registered_identities_separate_from_project_lists() 
         host: "example.org".into(),
         port: None,
     };
+    assert_eq!(hosts, hosts.clone());
+    assert_ne!(hosts, NetHosts::default());
+    assert!(format!("{hosts:?}").contains("digests: true"));
+    let file = digests.to_file();
+    for diagnostic in [
+        format!("{file:?}"),
+        format!("{:?}", file.entries[0]),
+        format!("{digests:?}"),
+    ] {
+        assert!(!diagnostic.contains(&file.key));
+        assert!(!diagnostic.contains(&file.entries[0].mac));
+    }
+    assert!(format!("{:?}", file.entries[0]).contains("hostname"));
     let before = hosts.policy();
     history.record_caller_ask(
         &host,

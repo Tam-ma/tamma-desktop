@@ -108,6 +108,7 @@ fn daemon_state_root_loads_only_usable_import_keys() {
     let contents = format!("[[keys]]\nkey_id='ok'\npublic_key='{}'\n[[keys]]\nkey_id='short'\npublic_key='YQ=='\n[[keys]]\nkey_id='bad'\npublic_key='!'\n",STANDARD.encode(public));
     std::fs::write(path, contents).unwrap();
     let config = config();
+    assert!(format!("{config:?}").contains("trusted_import_keys: 1"));
     assert_eq!(config.root, root.path().join("threads"));
     assert_eq!(config.global_dir.as_deref(), Some(root.path()));
     assert_eq!(
@@ -130,6 +131,7 @@ fn offline_sink_acknowledges_committed_rows_and_sql_errors_keep_their_public_mes
         json!({"project_id":"project","title":"Offline"}),
     )
     .unwrap();
+    assert!(format!("{t:?}").contains("threads"));
     t.flush();
     assert_eq!(t.outbox_pending().unwrap(), 0);
     let err = tamma_threads::ThreadsError::from(rusqlite::Error::InvalidColumnName(
@@ -152,4 +154,49 @@ fn builtin_config_sources_name_the_section_and_template() {
     ] {
         assert_eq!(source_path(section, "example"), path);
     }
+}
+
+#[test]
+fn unconfigured_provider_reports_an_empty_inventory_and_a_coded_turn_failure() {
+    use tamma_threads::{NoProviders, ProviderPort, TurnRequest};
+    assert!(NoProviders.inventory().unwrap().is_empty());
+    let turn = TurnRequest {
+        route: "sample".into(),
+        start_at: None,
+        cwd: None,
+        role: "reviewer".into(),
+        run_id: None,
+        project_id: "project".into(),
+        task: "review".into(),
+        input: "read".into(),
+        execution: Default::default(),
+        agent_token: Some(serde_json::from_value(json!("sample-turn-identity")).unwrap()),
+    };
+    assert!(!format!("{turn:?}").contains("sample-turn-identity"));
+    let err = NoProviders.turn(&turn).unwrap_err();
+    assert_eq!(err.code, tamma_core::ErrorCode::Internal);
+    assert_eq!(
+        err.stable_code(),
+        Some(tamma_threads::error::codes::PROVIDERS)
+    );
+}
+
+#[test]
+fn service_error_conversions_preserve_the_fields_visible_to_thread_clients() {
+    use tamma_core::ErrorCode;
+    use tamma_threads::ThreadsError;
+    let hub = tamma_providers::HubError::conflict("busy").with_data(json!({"code":"busy"}));
+    let converted = ThreadsError::from(hub);
+    assert_eq!(converted.code, ErrorCode::Conflict);
+    assert_eq!(converted.message, "busy");
+    assert_eq!(converted.stable_code(), Some("busy"));
+    let git = ThreadsError::from(tamma_git::GitError::NotFound("sample".into()));
+    assert_eq!(git.code, ErrorCode::NotFound);
+    assert!(git.message.contains("sample"));
+    let io = ThreadsError::from(std::io::Error::other("fixture I/O detail"));
+    assert_eq!(io.code, ErrorCode::Internal);
+    assert!(!io.message.contains("fixture I/O detail"));
+    let json = ThreadsError::from(serde_json::from_str::<bool>("?").unwrap_err());
+    assert_eq!(json.code, ErrorCode::Internal);
+    assert!(json.message.contains("encoding failure"));
 }

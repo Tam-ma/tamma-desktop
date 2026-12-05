@@ -52,6 +52,7 @@ fn sql_and_wire_cursors_round_trip_at_the_signed_limit() {
     for n in [0, 1, 9_007_199_254_740_993, i64::MAX] {
         let cursor = Seq::from_sql(n).unwrap();
         let encoded = serde_json::to_value(cursor).unwrap();
+        assert_eq!(cursor.to_string(), n.to_string());
         assert_eq!(encoded, json!(n.to_string()));
         assert_eq!(serde_json::from_value::<Seq>(encoded).unwrap().as_sql(), n);
     }
@@ -67,6 +68,11 @@ fn advertised_server_capabilities_accept_a_deserialized_desktop_hello() {
     assert_eq!(decoded, hello);
     assert!(!format!("{:?}", decoded.user_session).contains("fixture"));
     let negotiated = tamma_core::protocol::negotiate(&decoded).unwrap();
+    let version = tamma_core::protocol::PROTOCOL_VERSION;
+    assert_eq!(
+        version.to_string(),
+        format!("{}.{}", version.major, version.minor)
+    );
     let caps = Capabilities::server();
     assert!(caps.encodings.contains(&negotiated.encoding));
     assert_eq!(caps.max_frame_bytes, tamma_core::MAX_FRAME_BYTES);
@@ -112,6 +118,7 @@ fn registered_pid_is_visible_to_other_registry_handles_for_the_guard_lifetime() 
     let pid = 41234;
     let first = registry.register(pid);
     let second = registry.register(pid);
+    assert!(format!("{reader:?}").contains(&pid.to_string()));
     assert_eq!(first.pid(), pid);
     drop(first);
     assert!(reader.contains(pid) && reader.snapshot().contains(&pid));
@@ -150,7 +157,9 @@ fn unattended_folder_keeps_its_origin_after_setup_is_sealed() {
     check(&root).unwrap();
     assert!(origin(&root));
     seal(&root).unwrap();
-    assert_eq!(check(&root), Err(Refusal::Sealed));
+    let refusal = check(&root).unwrap_err();
+    assert_eq!(refusal, Refusal::Sealed);
+    assert!(refusal.to_string().contains("setup is closed"));
     assert!(origin(&root));
 }
 

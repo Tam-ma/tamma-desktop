@@ -125,10 +125,11 @@ fn audit_payload_exposes_the_human_choice_and_the_summarized_read_count() {
         )
         .with_shape(ActionShape::for_action("fs.read", &[]));
         let payload = event.to_payload();
-        assert_eq!(payload["choice"], choice.as_str());
-        assert_eq!(payload["outcome"], outcome.as_str());
-        assert_eq!(payload["decider"], DeciderKind::User.as_str());
-        assert_eq!(payload["decisionKind"], kind.as_str());
+        assert_eq!(payload["choice"], choice.to_string());
+        assert_eq!(payload["outcome"], outcome.to_string());
+        assert_eq!(payload["decider"], DeciderKind::User.to_string());
+        assert_eq!(payload["decisionKind"], kind.to_string());
+        assert_eq!(payload["reason"], event.reason.to_string());
         assert_eq!(payload["escalate"], outcome == DecisionOutcome::Escalate);
         assert_eq!(payload["dial"], 100);
         assert!(payload["display"]
@@ -238,9 +239,12 @@ fn decision_sink_receives_the_selected_baseline_and_engine_mode() {
     assert!(Arc::ptr_eq(decider.engine(), &engine));
     assert!(!decider.is_acting_enabled());
     let sink = Arc::new(CollectingAuditSink::new());
+    let collector = sink.clone();
+    let bridge = FnAuditSink(move |event: &AuditEvent| collector.emit(event));
+    assert!(format!("{bridge:?}").contains("FnAuditSink"));
     let module = DecisionModule::new(75, Arc::new(decider), Arc::new(NoopAuditSink))
         .with_baseline(Arc::new(RulesDecider))
-        .with_audit_sink(sink.clone());
+        .with_audit_sink(Arc::new(bridge));
     let planned = PlannedAction::from_entry(
         "Read",
         DecisionKind::ToolApproval,

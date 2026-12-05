@@ -112,6 +112,7 @@ fn every_registered_reducer_publishes_its_row_and_replays_the_same_patch() {
             .projection_at(&store, last, spec.aggregate, "sample")
             .unwrap();
         assert_eq!(through, last);
+        assert!(format!("{session:?}").contains("checkpoints"));
         assert_eq!(replayed.as_ref(), Some(row));
         let (_, earlier) = session
             .projection_at(&store, first, spec.aggregate, "sample")
@@ -137,6 +138,7 @@ fn state_root_configuration_controls_the_database_and_blob_storage() {
         };
         let store = Store::open(&root, config).unwrap();
         assert_eq!(store.db_path(), root.db_path());
+        assert!(format!("{store:?}").contains(store.store_id()));
         assert_eq!(store.config().synchronous, sync);
         assert_eq!(store.pragmas().unwrap().synchronous, expected);
         let blob = store.put_blob(b"abc", Retention::Required).unwrap();
