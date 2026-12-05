@@ -188,3 +188,61 @@ it("shows a plain transport failure and clears it after a successful snapshot", 
   await store.refresh({force: true});
   expect(store.failures).toEqual({});
 });
+
+it("discards in-flight tryAgain results and errors started before reset()", async () => {
+  const firstReply = pending<object>();
+  const secondReply = pending<object>();
+  let snapshotCalls = 0;
+  let tryCall = 0;
+  const store = usageStore((op) => {
+    if (op.op === "quota_snapshot") {
+      snapshotCalls++;
+      return {accounts: []};
+    }
+    if (op.op === "limits_try_again") {
+      tryCall++;
+      return tryCall === 1 ? firstReply.promise : secondReply.promise;
+    }
+    return {};
+  });
+
+  // Start a retry on the previous connection, then reconnect (reset).
+  const stale = store.tryAgain("old-acct");
+  expect(store.trying["old-acct"]).toBe(true);
+  store.reset();
+  expect(store.trying).toEqual({});
+  expect(store.tried).toEqual({});
+
+  // Start a fresh retry on the new connection for the same account id.
+  const current = store.tryAgain("old-acct");
+  expect(store.trying["old-acct"]).toBe(true);
+
+  // Stale response lands late: must not write tried, trigger refresh, or clear current trying flag.
+  firstReply.resolve({status: "back"});
+  await stale;
+  expect(store.tried).toEqual({});
+  expect(store.trying["old-acct"]).toBe(true);
+  expect(snapshotCalls).toBe(0);
+
+  // Current response lands: writes tried, refreshes snapshot, clears trying.
+  secondReply.resolve({status: "still_out"});
+  await current;
+  expect(store.tried["old-acct"]).toBe("still_out");
+  expect(store.trying["old-acct"]).toBeUndefined();
+  expect(snapshotCalls).toBe(1);
+
+  // Also verify a stale rejection after reset() does not overwrite state.
+  let rejectStale!: (reason?: unknown) => void;
+  const staleRejectStore = usageStore((op) => {
+    if (op.op === "limits_try_again") {
+      return new Promise((_, reject) => { rejectStale = reject; });
+    }
+    return {};
+  });
+  const staleErr = staleRejectStore.tryAgain("old-acct");
+  staleRejectStore.reset();
+  rejectStale(new Error("previous connection closed"));
+  await staleErr;
+  expect(staleRejectStore.tried).toEqual({});
+  expect(staleRejectStore.trying).toEqual({});
+});

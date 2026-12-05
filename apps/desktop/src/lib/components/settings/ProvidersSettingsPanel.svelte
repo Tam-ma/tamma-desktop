@@ -477,13 +477,6 @@
             modelPrefs={providerSettingsStore.prefsFor(inst.instanceId)}
             onSelect={() => (selectedId = inst.instanceId)}
             onToggleEnabled={(enabled) => updateInstance(inst, { enabled })}
-            onUpdateDisplayName={(display_name) => updateInstance(inst, { display_name })}
-            onUpdateAccentColor={(accent_color) => updateInstance(inst, { accent_color })}
-            onUpdateBinaryPath={(binary) => updateInstance(inst, { binary })}
-            onRefreshDetection={() => detectForInstance(inst)}
-            onRefreshModels={() => refreshModels(inst)}
-            onModelPrefsChange={(patch) => handleModelPrefsChange(inst.instanceId, patch)}
-            onRemove={() => removeInstance(inst)}
           />
         {/each}
 
