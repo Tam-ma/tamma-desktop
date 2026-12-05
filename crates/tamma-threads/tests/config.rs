@@ -960,3 +960,60 @@ fn standalone_validation_reports_candidate_errors_without_changing_effective_set
     assert_eq!(before["value"], after["value"]);
     assert_eq!(before["generation"], after["generation"]);
 }
+
+#[test]
+fn manifest_commands_offer_the_first_preview_script_and_reconfirm_changed_script_definitions() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+    let manifest = fx.repo.join("package.json");
+    let publish = |version: &str, preview: &str, test: &str| {
+        write(
+            &manifest,
+            &json!({"version": version, "scripts": {
+                "preview": preview, "dev": "vite", "test": test
+            }})
+            .to_string(),
+        );
+    };
+    let suggested = || {
+        ok(
+            &t,
+            "config.resolve",
+            json!({"repo_path": fx.repo_str(), "section": "project"}),
+        )["suggested"]
+            .clone()
+    };
+    publish("1.0.0", " ", "vitest");
+    assert_eq!(suggested()["preview_command"], json!([npm, "run", "dev"]));
+    let argv = [npm, "run", "test"].map(str::to_owned);
+    t.set_project_test_command(&fx.repo, Some(&argv)).unwrap();
+    let project = || t.workflow_project_config(&fx.repo).unwrap();
+    let confirmed = project()["test_command_fingerprint"].clone();
+    assert_eq!(confirmed.as_str().unwrap().len(), 64);
+    publish("1.1.0", " ", "vitest");
+    assert_eq!(project()["test_command_current_fingerprint"], confirmed);
+    publish("1.1.0", " ", "vitest run");
+    let changed = project();
+    assert_ne!(changed["test_command_current_fingerprint"], confirmed);
+    assert_eq!(changed["test_command_fingerprint"], confirmed);
+    publish("1.1.0", "vite preview", "vitest run");
+    assert_eq!(
+        suggested()["preview_command"],
+        json!([npm, "run", "preview"])
+    );
+}
+
+#[test]
+fn scalar_sections_can_be_read_as_json_but_cannot_be_exported_as_toml_documents() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let request = |format| json!({"section": "decisions.consent", "format": format});
+    let value = ok(&t, "config.resolve", request("json"));
+    assert_eq!(value["value"], false);
+    let error = t
+        .call("config.resolve", "test", request("toml"))
+        .unwrap_err();
+    assert_eq!(error.code, tamma_core::ErrorCode::InvalidParams);
+    assert!(error.message.starts_with("not representable as TOML:"));
+}

@@ -275,3 +275,27 @@ fn scripted_engine_consumes_one_batch_and_records_the_supplied_state() {
     assert_eq!(captured.as_slice(), [("P1".to_owned(), state)]);
     engine.assert_exhausted();
 }
+
+#[test]
+fn persisted_consent_must_be_explicit() {
+    let err = serde_json::from_str::<DecisionSettings>(r#"{"consent_version":1}"#).unwrap_err();
+    assert!(err.to_string().contains("missing field `consent`"));
+}
+
+#[test]
+fn a_missing_engine_reason_is_reported_as_unavailable() {
+    use tamma_decide::{
+        ContextMode, DecisionEngine, ReasoningError, ReasoningRequest, RulesEngine,
+    };
+    let req = ReasoningRequest::parse(
+        serde_json::json!({"question":"Is the work complete?"}),
+        ContextMode::Abstract,
+    )
+    .unwrap();
+    let mut result = RulesEngine.evaluate(&req.point(), &req.state());
+    result.fallback_reason = None;
+    assert_eq!(
+        req.answer(&result).unwrap_err(),
+        ReasoningError::Unavailable("unavailable".into())
+    );
+}

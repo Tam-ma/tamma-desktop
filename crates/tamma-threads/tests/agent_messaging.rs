@@ -527,3 +527,34 @@ fn live_session_identity_tracks_the_active_attempt_then_expires() {
         Some("AGENT_TOKEN_INVALID")
     );
 }
+
+#[test]
+fn a_peer_wait_records_both_ends_of_the_same_wait_in_the_event_store() {
+    let h = Harness::new("human");
+    let target = h.root("p");
+    let (source, token, active) = h.agent();
+    let result = ok(
+        &h.t,
+        "thread.wait",
+        json!({"thread_id":target, "agent_token":token, "timeout_ms":1000}),
+    );
+    h.end(active);
+    assert_eq!(result["timed_out"], false);
+    assert_eq!(result["last_attempt"], Value::Null);
+    let seen = h.fx.seen.lock().unwrap();
+    let waits: Vec<_> = seen
+        .events
+        .iter()
+        .filter(|e| e.event_type.starts_with("THREAD.AGENT_WAIT."))
+        .collect();
+    assert_eq!(waits.len(), 2);
+    assert_eq!(waits[0].event_type, "THREAD.AGENT_WAIT.STARTED");
+    assert_eq!(waits[1].event_type, "THREAD.AGENT_WAIT.FINISHED");
+    let wait = waits[0].payload["waitId"].as_str().unwrap();
+    assert!(!wait.is_empty());
+    for event in waits {
+        assert_eq!(event.payload["fromThreadId"], source);
+        assert_eq!(event.payload["toThreadId"], target);
+        assert_eq!(event.payload["waitId"], wait);
+    }
+}

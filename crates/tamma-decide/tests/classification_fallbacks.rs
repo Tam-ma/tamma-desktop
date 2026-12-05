@@ -256,21 +256,3 @@ fn scan_results_distinguish_independent_vendor_formats_in_one_input() {
         ["anthropic.api_key", "openai.api_key"]
     );
 }
-
-#[test]
-fn each_host_class_has_the_same_code_in_events_and_wire_json() {
-    use tamma_decide::netscan::HostClass::{self, Approved, Internal, Known, Tamma, Unknown};
-    for class in [Known, Approved, Unknown, Internal, Tamma] {
-        let code = match class {
-            Known => "known",
-            Approved => "approved",
-            Unknown => "unknown",
-            Internal => "internal",
-            Tamma => "tamma",
-        };
-        assert_eq!(class.code(), code);
-        let wire = serde_json::to_value(class).unwrap();
-        assert_eq!(wire, code);
-        assert_eq!(serde_json::from_value::<HostClass>(wire).unwrap(), class);
-    }
-}

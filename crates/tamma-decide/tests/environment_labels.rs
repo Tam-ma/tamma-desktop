@@ -157,3 +157,21 @@ fn label_save_failures_preserve_existing_files_and_directories() {
         "unchanged"
     );
 }
+
+#[test]
+#[ignore = "BUG: an unsuccessful environment-label rename leaves a temporary copy of the labels"]
+fn a_failed_label_replacement_removes_its_temporary_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let destination = dir.path().join(LABELS_FILE);
+    std::fs::create_dir(&destination).unwrap();
+    assert!(save_labels(&destination, &EnvLabels::default()).is_err());
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path != &destination)
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temporary files left after failed replacement: {leftovers:?}"
+    );
+}

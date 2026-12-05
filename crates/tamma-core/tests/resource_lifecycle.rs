@@ -130,3 +130,19 @@ fn tool_install_folders_prefer_the_platform_home_and_fall_back_when_blank() {
         assert!(!dirs.iter().any(|p| p.starts_with(other)));
     }
 }
+
+#[test]
+fn a_seal_write_failure_preserves_the_marker_for_retry() {
+    use tamma_core::unattended::{init, seal, MARKER_FILE, SEALED_FILE};
+    let dir = tempfile::tempdir().unwrap();
+    let home = init(Some(&dir.path().join("state"))).unwrap();
+    let marker = std::fs::read(home.join(MARKER_FILE)).unwrap();
+    let destination = home.join(SEALED_FILE);
+    std::fs::create_dir(&destination).unwrap();
+    assert!(seal(&home).is_err());
+    assert_eq!(std::fs::read(home.join(MARKER_FILE)).unwrap(), marker);
+    std::fs::remove_dir(&destination).unwrap();
+    seal(&home).unwrap();
+    assert!(destination.is_file());
+    assert!(!home.join(MARKER_FILE).exists());
+}

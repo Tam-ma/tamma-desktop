@@ -166,3 +166,24 @@ fn user_prompt_edits_without_a_config_root_report_the_missing_folder() {
         .unwrap()
         .contains("Review samples"));
 }
+
+#[test]
+#[ignore = "BUG: rereading a pending outbox row with a malformed stored UUID generates a different store command ID"]
+fn retrying_one_outbox_row_preserves_its_delivery_identity_even_if_the_stored_key_is_malformed() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = crate::db::open(&dir.path().join("threads.db")).unwrap();
+    conn.execute(
+        "INSERT INTO event_outbox(event_key,event_type,payload,tags,created_at)
+         VALUES ('damaged','THREAD.CREATED','{}','[]',?1)",
+        [tamma_core::now_rfc3339()],
+    )
+    .unwrap();
+    let read = || crate::events::pending(&conn, 1).unwrap().pop().unwrap();
+    let (first_row, first_event) = read();
+    let (next_row, next_event) = read();
+    assert_eq!(first_row, next_row);
+    assert_eq!(
+        first_event.key, next_event.key,
+        "redelivery must reuse the store receipt"
+    );
+}

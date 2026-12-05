@@ -770,3 +770,73 @@ fn sed_review_reports_named_inputs_and_outputs_separately() {
         assert_eq!(writes, outputs, "{script}");
     }
 }
+
+#[test]
+fn attached_and_separate_cosmetic_git_options_keep_the_same_status_request() {
+    for args in [
+        vec!["git", "-ccore.quotePath=false", "status", "--short"],
+        vec!["git", "-c", "core.quotePath=false", "status", "--short"],
+    ] {
+        let argv: Vec<_> = args.into_iter().map(str::to_owned).collect();
+        let peeled = super::peel_git_global_options(&argv, &super::MatchContext::default());
+        assert_eq!(peeled.argv, ["git", "status", "--short"]);
+        assert!(!peeled.dangerous_config);
+        assert!(peeled.inline_scripts.is_empty());
+    }
+}
+
+#[test]
+fn symbolic_link_source_operands_exclude_the_destination_folder_and_backup_suffix() {
+    for (command, expected) in [
+        ("ln file hardlink", vec![]),
+        ("ln -s -S .bak first copy", vec!["first"]),
+        (
+            "ln -s --target-directory copies first second",
+            vec!["first", "second"],
+        ),
+        ("ln -s --target-directory=copies -- -draft", vec!["-draft"]),
+        ("ln -stcopies first second", vec!["first", "second"]),
+        ("ln -s single", vec!["single"]),
+    ] {
+        let argv: Vec<_> = command.split_whitespace().map(str::to_owned).collect();
+        assert_eq!(
+            super::extract_ln_symlink_targets(&argv),
+            expected,
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn archive_and_editor_output_paths_keep_only_the_files_or_folders_the_tool_changes() {
+    for (command, expected) in [
+        ("tar xf docs.tar --directory=notes", vec!["notes"]),
+        ("tar xf docs.tar -C notes", vec!["notes"]),
+        ("tar xf docs.tar -Cnotes", vec!["notes"]),
+        ("zstd --output-dir-flat out input", vec!["out"]),
+        ("unzstd --output-dir-mirror out input", vec!["out"]),
+        ("wget --output-document=notes.txt", vec!["notes.txt"]),
+        (
+            "perl -pi -e s/x/y/ -- first second",
+            vec!["first", "second"],
+        ),
+        (
+            "sed -i --file=clean.sed -- first second",
+            vec!["first", "second"],
+        ),
+        (
+            "awk -i inplace -f clean.awk -- first second",
+            vec!["first", "second"],
+        ),
+        ("sort -o report -- input", vec!["report"]),
+        ("sort -- input -o report", vec![]),
+        ("uniq -w 3 -- input -", vec![]),
+    ] {
+        let argv: Vec<_> = command.split_whitespace().map(str::to_owned).collect();
+        assert_eq!(
+            super::extract_write_destinations(&argv[0], &argv),
+            expected,
+            "{command}"
+        );
+    }
+}

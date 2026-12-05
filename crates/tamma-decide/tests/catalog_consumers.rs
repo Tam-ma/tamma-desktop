@@ -366,6 +366,11 @@ fn network_host_class_codes_match_serialized_facts() {
             Tamma => "tamma",
         };
         assert_eq!(class.code(), code);
-        assert_eq!(serde_json::to_value(class).unwrap(), code);
+        let wire = serde_json::to_value(class).unwrap();
+        assert_eq!(wire, code);
+        assert_eq!(
+            serde_json::from_value::<tamma_decide::netscan::HostClass>(wire).unwrap(),
+            class
+        );
     }
 }
