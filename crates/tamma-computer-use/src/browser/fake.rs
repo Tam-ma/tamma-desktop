@@ -196,7 +196,7 @@ impl FakeBrowserBackend {
                     .or_default()
                     .insert(name.to_owned());
                 let bytes = serde_json::to_vec(&jar)
-                    .map_err(|_| CuError::internal("cookie jar encode failed"))?;
+                    .expect("invariant: cookie jar JSON serialization is infallible");
                 std::fs::write(Self::cookies_path(store), bytes)?;
             }
             None => {
