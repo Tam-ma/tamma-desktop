@@ -25,3 +25,14 @@ fn keychain_scope_follows_tamma_home() {
         key::keychain_account(&other)
     );
 }
+
+#[test]
+fn invalid_state_root_has_a_sanitized_scope_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("not-a-folder");
+    std::fs::write(&path, b"fixture").unwrap();
+    assert_eq!(
+        tamma_jev_eval::key::keychain_scope(Some(path)).unwrap_err(),
+        "cannot open the Tamma state folder"
+    );
+}

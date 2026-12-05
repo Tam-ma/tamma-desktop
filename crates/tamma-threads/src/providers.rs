@@ -346,6 +346,27 @@ mod tests {
     use super::model_family;
 
     #[test]
+    fn usage_windows_show_remaining_quota_for_the_first_observation_of_each_kind() {
+        use serde_json::json;
+        let view = super::usage_view(&json!({
+            "checked_at_ms": 300, "stale": false, "windows": [
+                {"kind":"session","used_percent":12.5,"badge":"current","resets_at_ms":400},
+                {"kind":"session","used_percent":75},
+                {"kind":"weekly","used_percent":105,"model_scope":"large"},
+            ]
+        }));
+        assert_eq!(view["session"]["remaining_pct"], 87.5);
+        assert_eq!(view["session"]["badge"], "current");
+        assert_eq!(view["session"]["resets_at_ms"], 400);
+        assert_eq!(view["weekly"]["remaining_pct"], 0.0);
+        assert_eq!(view["weekly"]["model_scope"], "large");
+        assert_eq!(view["checked_at_ms"], 300);
+        let unknown = super::usage_view(&json!({"windows":[{"kind":"weekly"}]}));
+        assert!(unknown["weekly"]["remaining_pct"].is_null());
+        assert!(unknown["session"].is_null());
+    }
+
+    #[test]
     fn families_collapse_aliases_and_accounts() {
         assert_eq!(
             model_family("claude-opus-5-5", Some("anthropic")),

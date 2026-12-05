@@ -3,8 +3,16 @@
 use serde_json::json;
 use tamma_core::{EventFilter, Seq};
 use tamma_store::{EventQuery, Store, StoreConfig};
-use tamma_threads::events::{derived_uuid, ev, mark_delivered, pending, store_request};
+use tamma_threads::events::{
+    derived_uuid, ev, mark_delivered, pending, store_request, STORE_PRINCIPAL,
+};
 use tamma_threads::{db, store_sink};
+
+#[test]
+fn the_static_store_principal_is_a_valid_principal_id() {
+    // `store_request` relies on this to `expect` the parse.
+    assert!(tamma_core::PrincipalId::new(STORE_PRINCIPAL).is_ok());
+}
 
 #[test]
 fn redelivery_after_restart_leaves_one_matching_store_event() {
@@ -55,6 +63,54 @@ fn redelivery_after_restart_leaves_one_matching_store_event() {
     assert_eq!(event.tag("threadId"), Some("t"));
     assert_eq!(event.tags.len(), 2);
     assert_eq!(event.payload, json!({"entries":[{"title":"run"}]}));
+}
+
+#[test]
+fn retrying_malformed_outbox_key_preserves_delivery_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("threads.db");
+    let conn = db::open(&db_path).unwrap();
+    for title in ["first", "second"] {
+        conn.execute(
+            "INSERT INTO event_outbox (event_key, event_type, payload, tags, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                "not-a-uuid",
+                "THREAD.START.COMPLETED",
+                json!({"title": title}).to_string(),
+                json!([["projectId", "p"]]).to_string(),
+                tamma_core::now_rfc3339(),
+            ],
+        )
+        .unwrap();
+    }
+
+    let first_read = pending(&conn, 10).unwrap();
+    let second_read = pending(&conn, 10).unwrap();
+    assert_eq!(first_read.len(), 2);
+    assert_eq!(first_read, second_read);
+    assert_ne!(first_read[0].1.key, first_read[1].1.key);
+    assert_eq!(first_read[0].1.key.get_version_num(), 7);
+    assert_eq!(first_read[1].1.key.get_version_num(), 7);
+
+    let store = Store::open_at(
+        &dir.path().join("events.db"),
+        &dir.path().join("blobs"),
+        StoreConfig::default(),
+    )
+    .unwrap();
+    let sink = store_sink(store.clone());
+    sink(&first_read[0].1).unwrap();
+    sink(&second_read[0].1).unwrap();
+
+    let page = store
+        .read_page(&EventQuery {
+            filter: EventFilter::tagged("projectId", "p").unwrap(),
+            ..EventQuery::after(Seq::ZERO)
+        })
+        .unwrap();
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].command_id, Some(first_read[0].1.key));
 }
 
 #[test]

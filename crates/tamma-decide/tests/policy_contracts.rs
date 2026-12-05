@@ -275,3 +275,105 @@ fn scripted_engine_consumes_one_batch_and_records_the_supplied_state() {
     assert_eq!(captured.as_slice(), [("P1".to_owned(), state)]);
     engine.assert_exhausted();
 }
+
+#[test]
+fn persisted_consent_must_be_explicit() {
+    let err = serde_json::from_str::<DecisionSettings>(r#"{"consent_version":1}"#).unwrap_err();
+    assert!(err.to_string().contains("missing field `consent`"));
+}
+
+#[test]
+fn a_missing_engine_reason_is_reported_as_unavailable() {
+    use tamma_decide::{
+        ContextMode, DecisionEngine, ReasoningError, ReasoningRequest, RulesEngine,
+    };
+    let req = ReasoningRequest::parse(
+        serde_json::json!({"question":"Is the work complete?"}),
+        ContextMode::Abstract,
+    )
+    .unwrap();
+    let mut result = RulesEngine.evaluate(&req.point(), &req.state());
+    result.fallback_reason = None;
+    assert_eq!(
+        req.answer(&result).unwrap_err(),
+        ReasoningError::Unavailable("unavailable".into())
+    );
+}
+
+#[test]
+fn a_batch_without_a_choice_answer_uses_its_action_or_defers_to_rules() {
+    use std::sync::Arc;
+    use tamma_decide::{
+        decision::*, test_support::ScriptedEngine, ChatIntentState, DecisionEngine, DecisionState,
+        RulesEngine,
+    };
+    let planned = PlannedAction::from_entry(
+        "Read",
+        DecisionKind::ToolApproval,
+        ActionEntry::known("fs.read", "Read", 1),
+    );
+    for action in ["allow_once", "deny", "baseline", ""] {
+        let mut batch = RulesEngine.evaluate(
+            &DecisionPoint::new(tamma_decide::DECISION_MODULE_POINT_ID),
+            &DecisionState::ChatIntent(ChatIntentState::of("hello")),
+        );
+        batch.engine = "jev".into();
+        batch.fallback_reason = None;
+        batch.chosen_action = action.to_owned();
+        batch.answers.clear();
+        let engine = Arc::new(ScriptedEngine::new([batch]));
+        let actual = JevDecider::acting(engine.clone()).choose(
+            &planned.request,
+            75,
+            &ChoiceId::allow_once(),
+        );
+        match (action, actual) {
+            ("allow_once" | "deny", DeciderOutcome::Choose { choice, .. }) => {
+                assert_eq!(choice.as_str(), action)
+            }
+            ("baseline" | "", DeciderOutcome::Defer { reason }) => assert_eq!(
+                reason,
+                DecisionReason::fast_decisions_fallback("invalid_response")
+            ),
+            (_, other) => panic!("unexpected decision for {action}: {other:?}"),
+        }
+        engine.assert_exhausted();
+    }
+}
+
+#[test]
+fn a_choice_removed_from_the_catalog_uses_the_current_baseline_in_the_audit() {
+    use std::sync::Arc;
+    use tamma_decide::{
+        decision::*, test_support::ScriptedEngine, ChatIntentState, DecisionEngine, DecisionState,
+        RulesEngine,
+    };
+    let planned = PlannedAction::from_entry(
+        "Read",
+        DecisionKind::ToolApproval,
+        ActionEntry::known("fs.read", "Read", 1),
+    );
+    let mut batch = RulesEngine.evaluate(
+        &DecisionPoint::new(tamma_decide::DECISION_MODULE_POINT_ID),
+        &DecisionState::ChatIntent(ChatIntentState::of("hello")),
+    );
+    batch.engine = "jev".into();
+    batch.fallback_reason = None;
+    batch.chosen_action = "retired_choice".into();
+    batch.answers.clear();
+    let sink = Arc::new(CollectingAuditSink::new());
+    let engine = Arc::new(ScriptedEngine::new([batch]));
+    let module = DecisionModule::new(
+        75,
+        Arc::new(JevDecider::acting(engine.clone())),
+        sink.clone(),
+    );
+    let decision = module.decide(&planned.request);
+    assert_eq!(decision.choice, Some(ChoiceId::allow_once()));
+    assert_eq!(decision.decider, DeciderKind::Rules);
+    assert_eq!(decision.reason.code(), ReasonCode::DeciderOverrodeInvalid);
+    let saved = sink.events();
+    assert_eq!(saved.len(), 1);
+    assert!(!saved[0].to_payload().to_string().contains("retired_choice"));
+    engine.assert_exhausted();
+}

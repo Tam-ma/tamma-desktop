@@ -64,6 +64,12 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_with_audit(|_, _| {})
+}
+
+fn fixture_with_audit(
+    observer: impl Fn(&AuditEvent, &FakeDesktop) + Send + Sync + 'static,
+) -> Fixture {
     let desktop = FakeDesktop::new();
     desktop.add_window(
         window(1, "com.apple.dt.Xcode", "Xcode", WindowRole::Standard),
@@ -94,7 +100,9 @@ fn fixture() -> Fixture {
     let log = Arc::new(Mutex::new(Vec::new()));
     let sink_up = Arc::new(AtomicBool::new(true));
     let (l, up) = (log.clone(), sink_up.clone());
+    let observed = desktop.clone();
     let sink: AuditSink = Arc::new(move |e: &AuditEvent| {
+        observer(e, &observed);
         if up.load(Ordering::SeqCst) {
             l.lock().unwrap().push(e.clone());
             Ok(())

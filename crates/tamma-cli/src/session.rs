@@ -311,8 +311,7 @@ fn daemon_command(root: &StateRoot) -> Result<Command, CliError> {
             c
         }
         None => {
-            let exe = std::env::current_exe()
-                .map_err(|e| CliError::unavailable(format!("cannot locate tamma binary: {e}")))?;
+            let exe = std::env::current_exe().map_err(executable_error)?;
             let mut c = Command::new(exe);
             c.args(["daemon", "run"]);
             c
@@ -439,6 +438,10 @@ pub async fn wait_for_stop(root: &StateRoot, timeout: Duration) -> bool {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     true
+}
+
+pub(super) fn executable_error(error: std::io::Error) -> CliError {
+    CliError::unavailable(format!("cannot locate tamma binary: {error}"))
 }
 
 #[cfg(test)]

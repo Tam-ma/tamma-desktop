@@ -103,7 +103,7 @@ pub fn derive_key(secret: &[u8; 32], scope: &Scope<'_>) -> Zeroizing<[u8; 32]> {
     let mut okm = Zeroizing::new([0u8; 32]);
     // 32 bytes is far below HKDF-SHA256's output limit.
     hk.expand(&info, okm.as_mut_slice())
-        .unwrap_or_else(|_| unreachable!());
+        .expect("invariant: 32 bytes is below HKDF-SHA256 output limit");
     okm
 }
 
@@ -286,6 +286,11 @@ mod tests {
 
     #[test]
     fn seal_open_and_tamper_detection() {
+        let unsealed = encode_envelope(&header(), b"plain").unwrap();
+        assert_eq!(
+            parse(&unsealed).unwrap_err().code,
+            codes::ENVELOPE_MALFORMED
+        );
         let secret = random_bytes::<32>();
         let now = 1_800_000_000_000;
         let frame = seal(

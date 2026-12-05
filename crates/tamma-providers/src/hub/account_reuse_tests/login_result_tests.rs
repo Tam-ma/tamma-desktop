@@ -115,3 +115,78 @@ fn repeated_login_starts_reuse_the_pending_driver_and_publish_the_verified_accou
     assert_eq!(hub.status("work").unwrap()["account"]["state"], "active");
     assert_eq!(account.counters().logins, 1);
 }
+
+#[test]
+fn hub_reads_prior_account_state_and_clears_confinement_after_a_worker_unwinds() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let debug = format!("{hub:?}");
+    assert!(debug.contains("providers_dir"));
+    assert!(!debug.contains("secret_cache"));
+    let damaged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _state = hub.inner.lock().unwrap();
+        let _sandbox = hub.sandbox.write().unwrap();
+        panic!("fixture worker stopped");
+    }));
+    assert!(damaged.is_err());
+    assert!(hub.status("absent").is_err());
+    hub.set_sandbox(None);
+    assert!(hub.sandbox().is_none());
+}
+
+#[test]
+fn scoped_budget_reports_restore_the_period_and_remaining_balance_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let hub = hub(dir.path());
+        for (scope, period, hard) in [
+            ("project:sample", "daily", Some(900)),
+            ("project:sample", "monthly", None),
+            ("project:other", "lifetime", Some(600)),
+        ] {
+            hub.budget_set(serde_json::from_value(json!({"scope":scope,"period":period,"hard_limit_micros":hard,"soft_limit_micros":300})).unwrap()).unwrap();
+        }
+    }
+    let hub = hub(dir.path());
+    let all = hub.budget_status(None).unwrap();
+    assert_eq!(all["budgets"].as_array().unwrap().len(), 3);
+    for (scope, count) in [
+        ("project:sample", 2),
+        ("project:other", 1),
+        ("project:missing", 0),
+    ] {
+        let scoped = hub.budget_status(Some(scope)).unwrap();
+        let rows = scoped["budgets"].as_array().unwrap();
+        assert_eq!(rows.len(), count);
+        for row in rows {
+            assert_eq!(row["budget"]["scope"], scope);
+            assert_eq!(row["spent_micros"], 0);
+            assert_eq!(row["held_micros"], 0);
+            assert_eq!(row["remaining_micros"], row["budget"]["hard_limit_micros"]);
+            assert!(!row["period_key"].as_str().unwrap().is_empty());
+            assert!(all["budgets"].as_array().unwrap().contains(row));
+        }
+    }
+}
+
+#[test]
+fn invalid_redemption_and_selection_commands_leave_no_credit_or_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(dir.path());
+    let err = hub
+        .redeem(RedeemSpec {
+            command_id: "bad".into(),
+            instance_id: "account".into(),
+            credit_id: "credit".into(),
+            window_id: None,
+        })
+        .unwrap_err();
+    assert!(err.message.contains("command_id must be a UUID"));
+    let err = hub
+        .select(serde_json::from_value(json!({})).unwrap())
+        .unwrap_err();
+    assert!(err.message.contains("workflow_id is required"));
+    let state = hub.lock();
+    assert!(state.state.credits.by_command.is_empty());
+    assert!(state.state.routes.is_empty());
+}

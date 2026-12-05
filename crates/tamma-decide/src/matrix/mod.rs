@@ -957,7 +957,7 @@ mod tests {
         assert_eq!(m.dial.max, 100);
         assert_eq!(m.dial.default, 75);
         assert_eq!(m.dial.never, 101);
-        assert_eq!(m.actions.len(), 316);
+        assert_eq!(m.actions.len(), 317);
         assert_eq!(m.plumbing.len(), 6);
         assert_eq!(m.facts.len(), 36);
 
@@ -977,9 +977,40 @@ mod tests {
                 "net.request.tamma_token",
                 "account.credentials.change",
                 "fs.write.agent_permissions",
+                "shell.run.unsandboxed",
                 "governance.change",
             ]
         );
+    }
+
+    /// A shell request that asks to turn the sandbox off is its own action: always asks, can
+    /// never be overridden, and is at least as strict as every other sandbox escape or
+    /// administrator command in the table.
+    #[test]
+    fn running_a_command_without_the_sandbox_is_its_own_locked_always_ask_action() {
+        let m = shipped_matrix();
+        let a = m
+            .action_by_id("shell.run.unsandboxed")
+            .expect("shell.run.unsandboxed is in the shipped matrix");
+        assert_eq!(a.level, ALWAYS_HUMAN);
+        assert!(a.locked, "no account override may lower it");
+        assert!(m
+            .overrides
+            .locked
+            .iter()
+            .any(|id| id == "shell.run.unsandboxed"));
+        for stricter_than in ["shell.run", "shell.run.elevated", "shell.run.sandboxed"] {
+            let other = m.action_by_id(stricter_than).expect(stricter_than);
+            assert!(
+                a.level >= other.level,
+                "shell.run.unsandboxed ({}) must be at least as strict as {stricter_than} ({})",
+                a.level,
+                other.level
+            );
+        }
+        assert_eq!(a.app, "shell");
+        assert!(a.verb.contains(&ActionVerb::Execute));
+        assert!(a.where_.contains(&ActionWhere::Any));
     }
 
     #[test]
@@ -1019,6 +1050,7 @@ mod tests {
             "fs.write.agent_permissions",
             "account.credentials.change",
             "net.request.local.tamma",
+            "shell.run.unsandboxed",
         ] {
             assert_eq!(
                 m.effective_level_with(locked, &LooseResolver),

@@ -9,6 +9,14 @@ async fn issuer(
     status: u16,
     document: impl FnOnce(&str) -> Value,
 ) -> (IssuerClient, IssuerEndpoints, tokio::task::JoinHandle<()>) {
+    issuer_response(status, document, 0).await
+}
+
+async fn issuer_response(
+    status: u16,
+    document: impl FnOnce(&str) -> Value,
+    missing_bytes: usize,
+) -> (IssuerClient, IssuerEndpoints, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
@@ -32,7 +40,7 @@ async fn issuer(
         }
         assert!(body_length < 4096);
         stream.read_exact(&mut vec![0; body_length]).await.unwrap();
-        let reply = format!("HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+        let reply = format!("HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()+missing_bytes);
         stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
     });
     let client = IssuerClient::new(
@@ -176,5 +184,111 @@ fn invalid_service_locations_are_rejected_before_any_request() {
         ] {
             assert!(matches!(result, Err(BrainClientError::InvalidUrl(_))));
         }
+    }
+}
+
+#[tokio::test]
+async fn portal_brain_and_issuer_classify_unusable_local_responses() {
+    use std::sync::Arc;
+    use tamma_brain_client::{
+        BrainStore, DeviceAuthClient, DeviceIdentity, RemoteWorkflowBrain, Route,
+    };
+    use zeroize::Zeroizing;
+    let dir = tempfile::tempdir().unwrap();
+    let device = Arc::new(DeviceIdentity::load_or_create(dir.path()).unwrap());
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let store = Arc::new(BrainStore::open_in_memory().unwrap());
+    store.accept_workflow_consent().unwrap();
+    for operation in [
+        "portal",
+        "health",
+        "offline-installations",
+        "registration",
+        "installations",
+        "issuer",
+        "poll",
+        "refresh",
+    ] {
+        let (issuer, ep, server) = issuer(200, |_| Value::Null).await;
+        let origin = issuer.issuer().to_owned();
+        let portal = DeviceAuthClient::new(http.clone(), origin.clone());
+        let brain = RemoteWorkflowBrain::new(
+            http.clone(),
+            origin.clone(),
+            device.clone(),
+            Some(Zeroizing::new("fixture".into())),
+            store.clone(),
+        );
+        assert!(
+            format!("{portal:?}").contains(&origin)
+                && format!("{issuer:?}") == "IssuerClient { .. }"
+        );
+        match operation {
+            "portal" => assert!(matches!(
+                portal.start(&device, None).await,
+                Err(BrainClientError::Protocol(_))
+            )),
+            "registration" => assert!(matches!(
+                brain.register_device_on(Route::Full, None, None).await,
+                Err(BrainClientError::Protocol(_))
+            )),
+            "installations" => assert!(matches!(
+                brain.github_installations().await,
+                Err(BrainClientError::Protocol(_))
+            )),
+            _ => {
+                // Dropping the bound listener just before connecting exercises the refused-connection path.
+                server.abort();
+                let _ = server.await;
+                match operation {
+                    "offline-installations" => assert!(matches!(
+                        brain.github_installations().await,
+                        Err(BrainClientError::Transport(_))
+                    )),
+                    "health" => assert!(matches!(
+                        brain.healthz().await,
+                        Err(BrainClientError::Transport(_))
+                    )),
+                    "issuer" => assert!(matches!(
+                        issuer.discover().await,
+                        Err(BrainClientError::Transport(_))
+                    )),
+                    "poll" => assert!(matches!(
+                        issuer.poll_device(&ep, "fixture").await,
+                        Err(BrainClientError::Transport(_))
+                    )),
+                    "refresh" => assert!(matches!(
+                        issuer.refresh(&ep, "fixture").await,
+                        Err(RefreshFailure::Retry(BrainClientError::Transport(_)))
+                    )),
+                    _ => unreachable!(),
+                }
+                assert!(matches!(
+                    portal.sign_in_config().await,
+                    Err(BrainClientError::Transport(_))
+                ));
+                continue;
+            }
+        }
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn interrupted_issuer_replies_distinguish_single_use_refresh_from_device_authorization() {
+    for refresh in [false, true] {
+        let (client, ep, server) = issuer_response(200, |_| json!({}), 8).await;
+        if refresh {
+            assert!(matches!(
+                client.refresh(&ep, "fixture").await,
+                Err(RefreshFailure::Retry(BrainClientError::OutcomeUnknown(_)))
+            ));
+        } else {
+            assert!(matches!(
+                client.device_authorize(&ep).await,
+                Err(BrainClientError::Transport(_))
+            ));
+        }
+        server.await.unwrap();
     }
 }

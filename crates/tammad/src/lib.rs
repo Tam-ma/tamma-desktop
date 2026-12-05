@@ -73,3 +73,6 @@ mod net_digests;
 mod os_store;
 mod provider_keychain;
 mod sign_in_keychain;
+
+#[cfg(test)]
+mod test_support;

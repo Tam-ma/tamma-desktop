@@ -572,3 +572,27 @@ fn a_verified_child_reads_explicit_input_and_can_be_stopped() {
     child.kill();
     assert!(!child.wait_with_output().unwrap().status.success());
 }
+
+#[test]
+fn working_directory_and_explicit_environment_reach_the_command() {
+    let f = fixture();
+    let s = sandbox(&f);
+    let p = policy(&f).build().unwrap();
+    let mut cmd = s
+        .command(
+            &p,
+            Path::new("/bin/sh"),
+            ["-c", "printf '%s' \"$AUDIT_VALUE\" > result"],
+        )
+        .unwrap();
+    cmd.env("AUDIT_VALUE", "from caller")
+        .current_dir(&f.scratch);
+    let diagnostic = format!("{cmd:?}");
+    assert!(diagnostic.contains("Seatbelt") && diagnostic.contains("inherit_process_group"));
+    let out = cmd.spawn().unwrap().wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        std::fs::read(f.scratch.join("result")).unwrap(),
+        b"from caller"
+    );
+}

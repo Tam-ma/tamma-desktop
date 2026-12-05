@@ -814,7 +814,12 @@ fn linux_ppid(pid: u32) -> Option<u32> {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn try_ps_parents() -> Result<HashMap<u32, u32>, SnapshotError> {
-    let out = std::process::Command::new("ps")
+    ps_parents("ps".as_ref())
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn ps_parents(program: &std::ffi::OsStr) -> Result<HashMap<u32, u32>, SnapshotError> {
+    let out = std::process::Command::new(program)
         .args(["-A", "-o", "pid=", "-o", "ppid="])
         .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
@@ -2305,6 +2310,41 @@ mod tests {
         ];
         for (n, (method, params)) in refused.iter().enumerate() {
             assert!(!unattended_setup(method, Some(params)), "refused row #{n}");
+        }
+    }
+    #[test]
+    fn unattended_consent_only_writes_the_runtime_setting() {
+        for (scope, allowed) in [("runtime", true), ("project", false), ("global", false)] {
+            assert_eq!(
+                unattended_setup(
+                    "config.set_local",
+                    Some(&json!({"path":"decisions.consent","value":true,"scope":scope}))
+                ),
+                allowed
+            );
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn a_missing_process_table_program_reports_a_permanent_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let absent = temp.path().join("missing-ps");
+        assert!(matches!(
+            ps_parents(absent.as_os_str()),
+            Err(SnapshotError::Permanent(Some(_)))
+        ));
+        let parents = try_ps_parents().unwrap();
+        assert!(parents.contains_key(&std::process::id()));
+    }
+
+    #[test]
+    fn process_snapshot_retry_delay_is_bounded_after_the_fourth_attempt() {
+        for (attempt, ms) in [(1, 5), (2, 10), (3, 20), (4, 40), (usize::MAX, 40)] {
+            assert_eq!(
+                default_snapshot_retry_delay(attempt),
+                Duration::from_millis(ms)
+            );
         }
     }
 }

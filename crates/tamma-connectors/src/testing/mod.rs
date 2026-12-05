@@ -501,3 +501,7 @@ pub(crate) fn assert_redacted_failure(
     assert!(message.contains("[redacted]"));
     assert!(!message.contains("fixture-opaque"));
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/testing_recovery.rs"]
+mod testing_recovery;

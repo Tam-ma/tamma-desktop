@@ -335,6 +335,8 @@ async fn pty_rpc_reattach_fencing_and_cleanup() {
     assert_eq!(term["cwd"], wt_path);
     assert_eq!(term["workflow_id"], "wf-term");
     let pid = term["pid"].clone();
+    let telemetry = a.call("daemon.telemetry", json!({})).await.unwrap();
+    assert_eq!(telemetry["pty"], json!({"total":1,"running":1}));
 
     // Client A writes; observer B reads without a lease.
     let lease_a = a
@@ -745,7 +747,58 @@ async fn worktree_list_reports_status_and_project_links() {
     assert_eq!(still_ok["dirty"], true);
     assert_eq!(still_ok["ahead"], 1);
 
+    let foreign = clean_path.parent().unwrap().join("unclaimed-folder");
+    std::fs::create_dir(&foreign).unwrap();
+    let marker = foreign.join("local-notes");
+    std::fs::write(&marker, "keep").unwrap();
+    let before = c
+        .call("events.replay", json!({"after_seq":"0","limit":128}))
+        .await
+        .unwrap();
     daemon.shutdown().await;
+    let restarted = home.start().await;
+    let mut c = client(&restarted).await;
+    let events = c
+        .call(
+            "events.replay",
+            json!({"after_seq":before["next_after_seq"],"limit":128}),
+        )
+        .await
+        .unwrap();
+    let repair = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["type"] == "WORKTREE.RECONCILE.SUCCEEDED")
+        .unwrap_or_else(|| panic!("no reconciliation in {events}"));
+    assert!(repair["payload"]["foreign_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|path| path.as_str().is_some_and(
+            |p| std::fs::canonicalize(p).unwrap() == std::fs::canonicalize(&foreign).unwrap()
+        )));
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "keep");
+    #[cfg(target_os = "linux")]
+    {
+        // A native path in the repair report may be impossible to express on the JSON wire.
+        use std::os::unix::ffi::OsStringExt;
+        let native = foreign.with_file_name(std::ffi::OsString::from_vec(vec![b'x', 0xff]));
+        std::fs::rename(&foreign, &native).unwrap();
+        let error = c.call("worktree.reconcile", json!({})).await.unwrap_err();
+        assert_eq!(code(&error), Some(ErrorCode::Internal));
+        assert!(native.join("local-notes").exists());
+        std::fs::rename(native, &foreign).unwrap();
+        let repaired = c.call("worktree.reconcile", json!({})).await.unwrap();
+        assert_eq!(
+            repaired["report"]["foreign_paths"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    restarted.shutdown().await;
 }
 
 #[tokio::test]

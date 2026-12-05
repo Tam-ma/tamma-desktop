@@ -100,6 +100,21 @@ fn local_listener_registration_ends_after_the_last_guard_drops() {
     use risky_services::{
         register_tamma_port, register_tamma_ports_provider, runtime_tamma_endpoints,
     };
+    thread_local! {
+        static SEEN_SNAPSHOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    fn observed_port() -> Vec<u16> {
+        vec![if SEEN_SNAPSHOT.replace(true) {
+            50101
+        } else {
+            50100
+        }]
+    }
+    register_tamma_ports_provider(observed_port);
+    register_tamma_ports_provider(observed_port);
+    let once = runtime_tamma_endpoints(None, &TammaEndpoints::default());
+    assert!(once.ports.contains(&50100));
+    assert!(!once.ports.contains(&50101));
     register_tamma_ports_provider(|| vec![50002]);
     let first = register_tamma_port(50001);
     let second = register_tamma_port(50001);
@@ -366,6 +381,77 @@ fn network_host_class_codes_match_serialized_facts() {
             Tamma => "tamma",
         };
         assert_eq!(class.code(), code);
-        assert_eq!(serde_json::to_value(class).unwrap(), code);
+        let wire = serde_json::to_value(class).unwrap();
+        assert_eq!(wire, code);
+        assert_eq!(
+            serde_json::from_value::<tamma_decide::netscan::HostClass>(wire).unwrap(),
+            class
+        );
+    }
+}
+
+#[test]
+fn an_explicit_local_service_class_can_raise_the_review_level_of_a_project_status_request() {
+    use local_hosts::parse_url_target;
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = MatchContext::for_run(tmp.path()).with_home_dir(tmp.path());
+    let url = "http://127.0.0.1:52341/status";
+    let target = RunListenerTarget::from_url(&parse_url_target(url)).unwrap();
+    let ctx = ctx.with_local_service_targets([(target, LocalServiceClass::Project)]);
+    let matrix = shipped_matrix();
+    let call = ToolCall::Bash {
+        command: format!("curl -q {url}"),
+    };
+    for (fact, action) in [
+        (None, "net.request.local.project"),
+        (Some("risky"), "net.request.local.service"),
+        (Some("control"), "net.request.local.control"),
+        (Some("tamma"), "net.request.local.tamma"),
+    ] {
+        let mut input = ctx.clone();
+        if let Some(fact) = fact {
+            input.facts.set("local.service", fact);
+        }
+        let result = classify_call_with_map(
+            matrix,
+            &input,
+            &call,
+            CommandMap::builtin_ref(),
+            &ShippedLevels,
+        );
+        assert_eq!(result.action_id, action, "{fact:?}");
+        assert_eq!(result.level, matrix.action_by_id(action).unwrap().level);
+    }
+}
+
+#[test]
+fn a_relay_listener_on_a_registered_service_port_inherits_only_a_control_plane_classification() {
+    use risky_services::{classify_tcp_listener, ListenerFacts};
+    let endpoints = TammaEndpoints::default();
+    for entry in RISKY_SERVICES {
+        for port in entry.ports.iter().map(|r| r.start) {
+            let listed = match_risky_by_port(port).unwrap();
+            let facts = ListenerFacts {
+                port,
+                exe_name: Some("ssh"),
+                descends_from_agent: false,
+                descends_from_daemon: false,
+                started_after_run: None,
+                started_before_run: None,
+                same_uid: None,
+                cwd_in_run_or_scratch: false,
+                cwd_in_project_or_worktree: false,
+            };
+            let expected = if listed.run_owned_ok {
+                (LocalServiceClass::Unidentified, Some("relay"))
+            } else {
+                (LocalServiceClass::Control, Some(listed.id))
+            };
+            assert_eq!(
+                classify_tcp_listener(&facts, &endpoints),
+                expected,
+                "{port}"
+            );
+        }
     }
 }

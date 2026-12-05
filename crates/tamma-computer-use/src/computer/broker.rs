@@ -728,7 +728,7 @@ impl ComputerUseBroker {
         let l = st
             .leases
             .get_mut(lease_id)
-            .ok_or_else(|| CuError::not_found("unknown lease"))?;
+            .expect("invariant: lease validated under same state mutex");
         l.snapshot_generation += 1;
         let generation = l.snapshot_generation;
         let short = lease_id
@@ -1214,7 +1214,7 @@ impl ComputerUseBroker {
         let l = st
             .leases
             .get_mut(lease_id)
-            .ok_or_else(|| CuError::not_found("unknown lease"))?;
+            .expect("invariant: lease validated under same state mutex");
         l.state = LeaseState::Active;
         l.generation += 1;
         l.snapshot_generation += 1;
@@ -1330,3 +1330,6 @@ fn kind_for(code: &str) -> ErrorKind {
         _ => ErrorKind::Forbidden,
     }
 }
+
+#[cfg(test)]
+mod scope_tests;

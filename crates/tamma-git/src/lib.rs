@@ -121,6 +121,10 @@ pub struct Workspace {
     /// remote-tracking ref lock. Separate from `locks`: network I/O never holds the repo lock.
     fetch_locks: RepoLocks,
     manifest: Mutex<Manifest>,
+    #[cfg(test)]
+    before_transaction: Option<fn(&mut Manifest)>,
+    #[cfg(test)]
+    watcher_unavailable: bool,
     setup: OnceLock<setup::SetupHooks>,
     running_setups: Mutex<std::collections::HashMap<String, std::process::Child>>,
     deps_hooks: Mutex<deps::DepsHooks>,
@@ -160,6 +164,10 @@ impl Workspace {
             locks: RepoLocks::new(),
             fetch_locks: RepoLocks::new(),
             manifest: Mutex::new(manifest),
+            #[cfg(test)]
+            before_transaction: None,
+            #[cfg(test)]
+            watcher_unavailable: false,
             setup: OnceLock::new(),
             running_setups: Mutex::default(),
             deps_hooks: Mutex::new(deps::DepsHooks::default()),
@@ -223,6 +231,10 @@ impl Workspace {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut next = guard.clone();
+        #[cfg(test)]
+        if let Some(inject) = self.before_transaction {
+            inject(&mut next);
+        }
         let value = f(&mut next)?;
         next.save(&self.layout.manifest())?;
         *guard = next;
@@ -276,3 +288,10 @@ fn secure_dir(path: &Path) -> std::io::Result<()> {
 fn secure_dir(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "registry_recovery_tests.rs"]
+mod registry_recovery_tests;
+
+#[cfg(test)]
+mod transaction_failure_tests;

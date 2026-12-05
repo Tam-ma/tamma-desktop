@@ -463,10 +463,13 @@ impl Wire for StreamJsonWire {
     }
 
     fn approval_frame(&self, req: &ApprovalRequest, decision: &ApprovalDecision) -> Value {
+        // Tamma never turns the sandbox off for one command: an allowed request runs without
+        // the flag that asked for it (`shell.run.unsandboxed`).
+        let input = crate::approvals::without_sandbox_escape(&req.input);
         let response = match decision {
-            ApprovalDecision::AllowOnce => json!({"behavior": "allow", "updatedInput": req.input}),
+            ApprovalDecision::AllowOnce => json!({"behavior": "allow", "updatedInput": input}),
             ApprovalDecision::AllowSession => {
-                let mut r = json!({"behavior": "allow", "updatedInput": req.input});
+                let mut r = json!({"behavior": "allow", "updatedInput": input});
                 if let Some(s) = &req.suggestions {
                     r["updatedPermissions"] = s.clone();
                 }
@@ -671,6 +674,14 @@ impl Wire for BridgeWire {
             ApprovalDecision::Deny { reason } => {
                 f["behavior"] = json!("deny");
                 f["message"] = json!(reason);
+            }
+        }
+        // The bridge runs an allowed tool with the input it asked with, unless told otherwise:
+        // a request to turn the sandbox off runs without that flag (`shell.run.unsandboxed`).
+        if decision.is_allow() {
+            let input = crate::approvals::without_sandbox_escape(&req.input);
+            if input != req.input {
+                f["updatedInput"] = input;
             }
         }
         f
@@ -1605,11 +1616,19 @@ impl ProviderDriver for ClaudeDriver {
             Ok(l) => l,
             Err(e) => return fail(e),
         };
-        let extra_env_owned: Vec<(&str, String)> = launcher_guard
-            .as_ref()
-            .and_then(|g| g.script_path().to_str().map(str::to_owned))
-            .map(|p| vec![(crate::sandbox::CLAUDE_SHELL_PREFIX_ENV, p)])
-            .unwrap_or_default();
+        let mut extra_env_owned: Vec<(&str, String)> = Vec::new();
+        if let Some(g) = launcher_guard.as_ref() {
+            if let Some(script) = g.script_path().to_str() {
+                extra_env_owned.push((crate::sandbox::CLAUDE_SHELL_PREFIX_ENV, script.to_owned()));
+            }
+            // Claude Code writes `<tmpdir>/claude-*-cwd` after every Bash call; inside the
+            // sandbox only the turn's scratch folder is writable. Claude Code also keeps its
+            // per-session temp files there, so confined commands can write next to them: Claude
+            // Code (not Tamma's sandbox) is then responsible for not trusting planted files.
+            if let Some(tmpdir) = g.scratch().to_str() {
+                extra_env_owned.push((crate::sandbox::CLAUDE_TMPDIR_ENV, tmpdir.to_owned()));
+            }
+        }
         let extra_env: Vec<(&str, &str)> = extra_env_owned
             .iter()
             .map(|(k, v)| (*k, v.as_str()))

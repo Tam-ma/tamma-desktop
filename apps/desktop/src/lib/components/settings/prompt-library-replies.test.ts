@@ -51,8 +51,7 @@ describe("prompt library replies", () => {
     expect(screen.getByRole("textbox")).toHaveValue("Original");
   });
 
-  // BUG: a slower unscoped listing overwrites the selected project's prompts.
-  it.fails("keeps the selected project's library when the previous listing arrives late", async () => {
+  it("keeps the selected project's library when the previous listing arrives late", async () => {
     let finish!: (value: unknown) => void;
     const previous = new Promise(resolve => { finish = resolve; });
     vi.spyOn(daemon, "call").mockImplementation(async op =>
@@ -67,8 +66,7 @@ describe("prompt library replies", () => {
     expect(screen.getByTestId("prompt-row")).toHaveAttribute("data-prompt", "release_engineer/project-action");
   });
 
-  // BUG: an invalid save reply closes the draft and reports successful persistence.
-  it.fails("retains the draft if a save returns no usable prompt", async () => {
+  it("retains the draft if a save returns no usable prompt", async () => {
     vi.spyOn(daemon, "call").mockResolvedValueOnce({ prompts: [prompt] }).mockResolvedValue(null);
     render(PromptsPanel);
     await fireEvent.click(await screen.findByTestId("prompt-edit"));

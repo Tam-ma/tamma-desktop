@@ -675,20 +675,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         wf.set_thread_history_source(Arc::new(crate::handoff_host::ThreadsHost {
             threads: threads.clone(),
         }));
-        let prompts = threads.clone();
-        wf.set_role_prompts(Arc::new(move |repo, role, action| {
-            prompts.role_prompt(repo, role, action).map_err(|e| {
-                let code = e
-                    .stable_code()
-                    .unwrap_or(tamma_threads::error::codes::PROMPT_NOT_FOUND)
-                    .to_owned();
-                tamma_workflows::WorkflowError::coded(
-                    tamma_core::ErrorCode::Internal,
-                    &code,
-                    e.message,
-                )
-            })
-        }));
+        wf.set_role_prompts(role_prompts(threads.clone()));
         let config_threads = threads.clone();
         wf.set_project_config(Arc::new(move |repo| {
             config_threads
@@ -961,6 +948,49 @@ async fn open_sandbox(
     }
 }
 
+fn role_prompts(
+    prompts: Arc<tamma_threads::Threads>,
+) -> tamma_workflows::role_prompts::RolePromptSource {
+    Arc::new(move |repo, role, action| {
+        prompts.role_prompt(repo, role, action).map_err(|e| {
+            let code = e
+                .stable_code()
+                .unwrap_or(tamma_threads::error::codes::PROMPT_NOT_FOUND)
+                .to_owned();
+            tamma_workflows::WorkflowError::coded(tamma_core::ErrorCode::Internal, &code, e.message)
+        })
+    })
+}
+
+fn setup_payload(
+    worktree_id: &str,
+    status: tamma_git::SetupStatus,
+    deps: Option<&tamma_git::DepsRecord>,
+) -> serde_json::Value {
+    let deps = deps
+        .map(tamma_git::DepsRecord::event_summary)
+        .unwrap_or_else(|| {
+            tamma_git::DepsRecord::not_needed(tamma_git::Ecosystem::None).event_summary()
+        });
+    let mut payload = serde_json::json!({
+        "worktree_id": worktree_id,
+        "status": status,
+        "deps": deps.deps,
+        "ecosystem": deps.ecosystem,
+        "outcome": deps.outcome,
+    });
+    if let Some(action_id) = deps.action_id {
+        payload["action_id"] = serde_json::json!(action_id);
+    }
+    if let Some(action_level) = deps.action_level {
+        payload["action_level"] = serde_json::json!(action_level);
+    }
+    if deps.script_packages > 0 {
+        payload["script_packages"] = serde_json::json!(deps.script_packages);
+    }
+    payload
+}
+
 /// Runs dependency provisioning and each project's `project.setup` once in every new managed
 /// worktree. The event carries closed codes and counts only: no command text, paths, package
 /// names or output (those stay in the local setup log).
@@ -992,29 +1022,7 @@ fn install_worktree_setup(
             None => tamma_git::SetupPlan::Skip,
         }),
         Arc::new(move |rec, status| {
-            let deps = rec
-                .deps
-                .as_ref()
-                .map(tamma_git::DepsRecord::event_summary)
-                .unwrap_or_else(|| {
-                    tamma_git::DepsRecord::not_needed(tamma_git::Ecosystem::None).event_summary()
-                });
-            let mut payload = serde_json::json!({
-                "worktree_id": rec.worktree_id,
-                "status": status,
-                "deps": deps.deps,
-                "ecosystem": deps.ecosystem,
-                "outcome": deps.outcome,
-            });
-            if let Some(action_id) = deps.action_id {
-                payload["action_id"] = serde_json::json!(action_id);
-            }
-            if let Some(action_level) = deps.action_level {
-                payload["action_level"] = serde_json::json!(action_level);
-            }
-            if deps.script_packages > 0 {
-                payload["script_packages"] = serde_json::json!(deps.script_packages);
-            }
+            let payload = setup_payload(&rec.worktree_id, status, rec.deps.as_ref());
             crate::ipc::record_event(
                 &store,
                 "WORKTREE.SETUP.RESULT",
@@ -1247,26 +1255,7 @@ async fn open_workflows(
                     }
                 });
             }));
-            let delay_handle = tokio::runtime::Handle::current();
-            let delay_weak = Arc::downgrade(&wf);
-            wf.set_delayed_kicker(Arc::new(move |id: String, delay_ms: u64| {
-                let weak = delay_weak.clone();
-                let blocking_handle = delay_handle.clone();
-                delay_handle.spawn(async move {
-                    if delay_ms > 0 {
-                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                    }
-                    let _ = blocking_handle
-                        .spawn_blocking(move || {
-                            if let Some(wf) = weak.upgrade() {
-                                if let Err(e) = wf.resume_backoff(&id) {
-                                    tracing::warn!(id, error = %e, "delayed backoff wake failed");
-                                }
-                            }
-                        })
-                        .await;
-                });
-            }));
+            wf.set_delayed_kicker(delayed_kicker(&wf));
             // Built-in issue tools reach GitHub and Linear through the connector runtime. The
             // local tracker has no store yet, so it serves no project.
             wf.set_issue_sources(crate::workflow_issues::issue_sources(
@@ -1311,6 +1300,29 @@ async fn open_workflows(
             None
         }
     }
+}
+
+fn delayed_kicker(wf: &Arc<tamma_workflows::Workflows>) -> tamma_workflows::service::DelayedKicker {
+    let delay_handle = tokio::runtime::Handle::current();
+    let delay_weak = Arc::downgrade(wf);
+    Arc::new(move |id: String, delay_ms: u64| {
+        let weak = delay_weak.clone();
+        let blocking_handle = delay_handle.clone();
+        delay_handle.spawn(async move {
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            let _ = blocking_handle
+                .spawn_blocking(move || {
+                    if let Some(wf) = weak.upgrade() {
+                        if let Err(e) = wf.resume_backoff(&id) {
+                            tracing::warn!(id, error = %e, "delayed backoff wake failed");
+                        }
+                    }
+                })
+                .await;
+        });
+    })
 }
 
 /// Opens the connector runtime (accounts, sync cache, stacks, forges, trackers) and runs its
@@ -1833,6 +1845,7 @@ async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod watchdog;
 
     /// Until the automation tutorial is finished, the background limits tick only reads
     /// accounts: it neither starts a model to re-check a limit nor resumes waiting work.

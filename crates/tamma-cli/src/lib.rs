@@ -38,11 +38,19 @@ use crate::cli::{Cli, Command, DaemonAction, HandoffTarget, StartMode, ThreadsAc
 use crate::commands::{Ctx, Outcome};
 use crate::exit::CliError;
 
+fn runtime_error(error: std::io::Error) -> CliError {
+    CliError::internal(format!("cannot start runtime: {error}"))
+}
+
+fn worker_error(error: tokio::task::JoinError) -> CliError {
+    CliError::internal(error.to_string())
+}
+
 fn runtime() -> Result<tokio::runtime::Runtime, CliError> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|e| CliError::internal(format!("cannot start runtime: {e}")))
+        .map_err(runtime_error)
 }
 
 /// Executes a parsed invocation. `Ok(None)` means the command already handled its own output
@@ -241,7 +249,7 @@ fn daemon_run(root: StateRoot, log_stderr: bool, user_session_stdin: bool) -> Re
         .worker_threads(2)
         .enable_all()
         .build()
-        .map_err(|e| CliError::internal(format!("cannot start runtime: {e}")))?;
+        .map_err(runtime_error)?;
     // Desktop's consent surface may be named through the environment (same as `tammad`).
     let consent =
         tammad::resolve_consent_executable(None, std::env::var_os(tammad::CONSENT_EXECUTABLE_ENV));
@@ -280,3 +288,7 @@ fn daemon_run(root: StateRoot, log_stderr: bool, user_session_stdin: bool) -> Re
         Ok(())
     })
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/process_errors.rs"]
+mod process_error_tests;

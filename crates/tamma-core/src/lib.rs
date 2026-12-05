@@ -51,7 +51,10 @@ pub const MAX_EVENT_PAYLOAD_BYTES: usize = 256 * 1024;
 
 /// Current UTC time as an RFC 3339 string with millisecond precision.
 pub fn now_rfc3339() -> String {
-    let now = time::OffsetDateTime::now_utc();
+    format_timestamp(time::OffsetDateTime::now_utc())
+}
+
+fn format_timestamp(now: time::OffsetDateTime) -> String {
     let now = now
         .replace_nanosecond(now.millisecond() as u32 * 1_000_000)
         .unwrap_or(now);
@@ -60,3 +63,7 @@ pub fn now_rfc3339() -> String {
 }
 
 pub mod experimental;
+
+#[cfg(test)]
+#[path = "../tests/unit/event_time.rs"]
+mod event_time;

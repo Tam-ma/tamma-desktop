@@ -220,9 +220,9 @@ impl Workspace {
         if status == SetupStatus::Started {
             let ws = hooks.ws.clone();
             let watcher_id = id.clone();
-            let spawned = std::thread::Builder::new()
-                .name("tamma-worktree-setup".into())
-                .spawn(move || watch(ws, watcher_id));
+            let spawned = self.spawn_watcher("tamma-worktree-setup", move || {
+                watch(ws, watcher_id, SETUP_TIMEOUT)
+            });
             if let Err(e) = spawned {
                 // Nobody would enforce the timeout: stop the setup now.
                 if let Some(mut child) = self.running_setups().remove(&id) {
@@ -248,8 +248,7 @@ impl Workspace {
             hooks.policy_allows,
             hooks.sandbox_write_confined,
         );
-        let canonical_project = tamma_core::paths::canonicalize(project_root)
-            .unwrap_or_else(|_| project_root.to_path_buf());
+        let canonical_project = deps::canonical_project_path(project_root);
         let eval = deps::evaluate_match(
             &self.git,
             &canonical_project,
@@ -357,6 +356,20 @@ impl Workspace {
         }
     }
 
+    fn spawn_watcher(
+        &self,
+        name: &str,
+        watch: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<std::thread::JoinHandle<()>> {
+        #[cfg(test)]
+        if self.watcher_unavailable {
+            return Err(std::io::Error::other("test watcher unavailable"));
+        }
+        std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(watch)
+    }
+
     fn apply_install_plan(
         &self,
         rec: &WorktreeRecord,
@@ -392,11 +405,9 @@ impl Workspace {
                 let id = rec.worktree_id.clone();
                 let expected_digest = plan.plan_digest.clone();
                 let mode_after = plan.mode_after_install;
-                let spawned = std::thread::Builder::new()
-                    .name("tamma-worktree-deps".into())
-                    .spawn(move || {
-                        watch_deps_install(ws, id, gen_id, expected_digest, mode_after);
-                    });
+                let spawned = self.spawn_watcher("tamma-worktree-deps", move || {
+                    watch_deps_install(ws, id, gen_id, expected_digest, mode_after, SETUP_TIMEOUT);
+                });
                 if spawned.is_err() {
                     let removed = {
                         let mut running = self.running_deps_installs();
@@ -989,8 +1000,8 @@ impl std::fmt::Display for Outcome {
 
 /// Polls the running setup until it exits or times out. A setup removed from the running set
 /// (its worktree was removed) ends the watch silently.
-fn watch(ws: Weak<Workspace>, id: String) {
-    let deadline = Instant::now() + SETUP_TIMEOUT;
+fn watch(ws: Weak<Workspace>, id: String, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
     let (ws, outcome) = loop {
         let Some(ws) = ws.upgrade() else { return };
         let step = {
@@ -1038,8 +1049,9 @@ fn watch_deps_install(
     gen_id: u64,
     expected_plan_digest: String,
     mode_after_install: DepsMode,
+    timeout: Duration,
 ) {
-    let deadline = Instant::now() + SETUP_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let (ws, outcome) = loop {
         let Some(ws) = ws.upgrade() else { return };
         let step = {
@@ -1437,3 +1449,7 @@ mod tests {
         assert!(!dir.exists());
     }
 }
+
+#[cfg(test)]
+#[path = "setup_timeout_tests.rs"]
+mod timeout_tests;

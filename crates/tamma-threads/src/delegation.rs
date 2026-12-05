@@ -450,12 +450,13 @@ impl Threads {
         }
         let resolved = self.resolve_for(parent.repo_path.as_deref())?;
         let (role, autonomy) = self.admit_child(&resolved, &parent, &p.role, p.autonomy)?;
-        let role_def = resolved.role(&role).cloned().unwrap_or_else(|| json!({}));
         parent_checkout_ready(&parent)?;
         // Thread turns carry no tool restriction, so a role marked read-only can still write:
         // with no explicit choice every child gets its own checkout (only `scratch`, no folder
         // at all, is kept from the role). Nothing shares the project's orch worktree.
-        let role_mode = role_def["default_workspace_mode"].as_str();
+        let role_mode = resolved
+            .role(&role)
+            .and_then(|r| r["default_workspace_mode"].as_str());
         let isolation = match (p.isolation.as_deref(), role_mode) {
             (Some("shared"), _) if parent.workspace_mode == "orch" => "worktree".to_owned(),
             (Some(explicit), _) => explicit.to_owned(),

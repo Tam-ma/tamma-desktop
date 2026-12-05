@@ -1835,3 +1835,55 @@ mod local_catalog_tests;
 
 #[path = "http_and_extra_harnesses/completed_responses.rs"]
 mod completed_responses;
+
+#[path = "http_and_extra_harnesses/driver_matrix.rs"]
+mod driver_matrix;
+
+#[test]
+fn invalid_credentials_and_openrouter_labels_are_refused_before_dispatch() {
+    for name in ["anthropicApi", "openaiApi", "openrouter"] {
+        let (_dir, ctx) = mk_ctx(
+            name,
+            json!({"base_url":"http://127.0.0.1:1"}),
+            Some("fixture\nline"),
+        );
+        let driver = OfficialDriverFactory.driver(&ctx.instance);
+        let e = driver.run_turn(&ctx, &req("fixture", "test")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::AuthExpired);
+        assert!(e.message.contains("valid header value"));
+        assert!(!e.message.contains("fixture"));
+        assert_eq!(
+            driver.auth_status(&ctx).state,
+            tamma_providers::setup::AuthState::Required
+        );
+    }
+    for name in ["referer", "title"] {
+        let (_dir, ctx) = mk_ctx(
+            "openrouter",
+            json!({"base_url":"http://127.0.0.1:1",name:"two\nlines"}),
+            Some(CANARY),
+        );
+        let err = OfficialDriverFactory
+            .driver(&ctx.instance)
+            .run_turn(&ctx, &req("fixture", "test"))
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+        assert!(err.message.contains(&format!("config.{name}")));
+    }
+}
+
+#[test]
+fn probe_timeouts_have_a_retryable_error_for_the_consumer() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (_dir, ctx) = mk_ctx("lmstudio", json!({"base_url":base}), None);
+    let driver = HttpApiDriver::new(HttpApi::LmStudio).with_limits(HttpLimits {
+        probe_timeout: Duration::from_millis(100),
+        ..quick_limits()
+    });
+    // The socket is listening but the fixture never sends a response.
+    let err = driver.discover_models(&ctx).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Unavailable);
+    assert!(err.kind.is_transient());
+    assert!(err.message.contains("did not answer in time"));
+}

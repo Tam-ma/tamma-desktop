@@ -45,3 +45,7 @@ pub(crate) use workspace::record as record_event;
 #[cfg(test)]
 #[path = "tests/store_delivery.rs"]
 mod store_delivery;
+
+#[cfg(test)]
+#[path = "tests/service_shutdown.rs"]
+mod service_shutdown;
