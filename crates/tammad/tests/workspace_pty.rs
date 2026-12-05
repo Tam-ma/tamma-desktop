@@ -826,3 +826,6 @@ async fn worktree_setup_result_event_reports_deps_without_paths_or_package_names
 
 #[path = "workspace_pty/integrate.rs"]
 mod integrate;
+
+#[path = "workspace_pty/lease_and_checkpoint.rs"]
+mod lease_and_checkpoint;

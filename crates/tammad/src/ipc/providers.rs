@@ -636,3 +636,7 @@ mod quota_probe_tests {
         assert!(probe_permit("provider.quota.probe").unwrap().is_some());
     }
 }
+
+#[cfg(test)]
+#[path = "providers/tests/diagnostics.rs"]
+mod diagnostics_tests;
