@@ -803,7 +803,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     let listener = match Listener::bind(&root) {
         Ok(l) => l,
         Err(e) => {
-            cleanup_failed_start(state, &shutdown).await;
+            cleanup_failed_start(state, &shutdown, config.drain_timeout).await;
             return Err(StartError::Bind(e));
         }
     };
@@ -817,7 +817,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     };
     if let Err(e) = lock.publish(&info) {
         listener.cleanup();
-        cleanup_failed_start(state, &shutdown).await;
+        cleanup_failed_start(state, &shutdown, config.drain_timeout).await;
         return Err(StartError::Publish(e));
     }
     // Opening the projects: each gets (or loses) the pre-commit secret check, in the background.
@@ -875,9 +875,21 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     })
 }
 
-/// Flushes and closes subsystems opened before a late `Listener::bind` or `lock.publish` error.
-async fn cleanup_failed_start(state: Arc<ServerState>, shutdown: &CancellationToken) {
+/// Flushes and closes subsystems opened before a late `Listener::bind` or `lock.publish` error,
+/// mirroring `serve()`'s shutdown sequence so turns started during recovery are cancelled too.
+async fn cleanup_failed_start(
+    state: Arc<ServerState>,
+    shutdown: &CancellationToken,
+    drain_timeout: Duration,
+) {
     shutdown.cancel();
+    state.turns.cancel_all();
+    if let Some(g) = state.github.clone() {
+        g.shutdown(drain_timeout).await;
+    }
+    if let Some(b) = state.brain.clone() {
+        b.shutdown(drain_timeout).await;
+    }
     let pty = state.pty.clone();
     let _ = tokio::task::spawn_blocking(move || pty.shutdown()).await;
     if let Some(wf) = state.workflows.clone() {
