@@ -19,8 +19,7 @@ it("acknowledges a present row and resumes following the tail after a project re
   expect(screen.getByRole("log")).toHaveTextContent("two");
 });
 
-// BUG: OrcThread clears its pending jump on acknowledgement even if the target row has not loaded yet.
-it.fails("keeps an unloaded jump available until the history includes its row", async () => {
+it("keeps an unloaded jump available until the history includes its row", async () => {
   let pending: string | null = "later";
   const view = render(VirtualStream<Row>, { items, row, label: "Thread", scrollToId: pending,
     onScrolled: () => { pending = null; } });

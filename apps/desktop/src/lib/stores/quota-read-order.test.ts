@@ -49,8 +49,7 @@ it.each(["removed", "wrong account", "old error"])("ignores a late probe after a
   expect(usage.failures).toEqual({});
 });
 
-// BUG: a retry from the previous connection writes its result into the new connection's state.
-it.fails("discards an old retry result after resetting account readings", async () => {
+it("discards an old retry result after resetting account readings", async () => {
   const daemon = new DaemonStore();
   const usage = new UsageStore(daemon, null);
   const result = pending<unknown>();
