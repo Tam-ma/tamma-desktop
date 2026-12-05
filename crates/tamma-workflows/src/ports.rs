@@ -574,6 +574,10 @@ impl crate::devruns::stages::DevAgent for HubAgent {
             .cancel_sub_thread(workflow_id, &format!("{workflow_id}:{}", kind.as_str()));
     }
 
+    fn watch_approvals(&self, listener: crate::devruns::stages::ApprovalsListener) {
+        self.turns.set_approvals_listener(listener);
+    }
+
     fn pending_approvals(&self, workflow_id: &str) -> usize {
         self.turns.list()["turns"]
             .as_array()
