@@ -1131,7 +1131,7 @@ fn request_text_answers_paths_and_emails_never_reach_the_server_or_events() {
         .as_str()
         .unwrap()
         .contains("export_service.rs"));
-    // The answer comes through the thread's chat: its text stays out of every event.
+    // The submitted chat message keeps visible text while scrubbing contact information.
     let chat = wf
         .orc_project_chat_from(
             json!({"text": "MANGO-ANSWER from sam@example.com", "project_id": "proj"}),
@@ -1144,6 +1144,9 @@ fn request_text_answers_paths_and_emails_never_reach_the_server_or_events() {
     let submitted = events(&h, "ORC.MESSAGE.SUBMITTED");
     assert_eq!(submitted.len(), 1);
     assert_eq!(submitted[0].payload["requirementsRunId"], run.as_str());
+    let visible = submitted[0].payload["text"].as_str().unwrap();
+    assert!(visible.contains("MANGO-ANSWER"));
+    assert!(!visible.contains("sam@example.com"));
     respond(&wf, &run, "approve");
     assert_eq!(get(&wf, &run)["status"], "completed");
 
@@ -1172,7 +1175,9 @@ fn request_text_answers_paths_and_emails_never_reach_the_server_or_events() {
     .enumerate()
     {
         assert!(!sent.contains(canary), "canary #{i} reached the server");
-        assert!(!events.contains(canary), "canary #{i} reached an event");
+        if canary != "MANGO-ANSWER" {
+            assert!(!events.contains(canary), "canary #{i} reached an event");
+        }
     }
     // Only opaque ids for the thread, project and request.
     assert!(
@@ -1505,7 +1510,7 @@ fn open_requirement_points_are_asked_before_planning_and_never_guessed() {
         let prompt = plan.render_prompt();
         assert!(prompt.contains("The person's answer: UTC."), "{prompt}");
         assert!(
-            prompt.contains("Only the person settles an open point"),
+            prompt.contains("The person already answered the points listed as open"),
             "{prompt}"
         );
         let planned = h
@@ -1525,7 +1530,7 @@ fn open_requirement_points_are_asked_before_planning_and_never_guessed() {
                         .starts_with("answers:open-points-")),
             "{planned}"
         );
-        // The plan reviewer is told a plan that settles an open point otherwise is blocking.
+        // Reviewers receive the same answers and know those points are settled.
         let review = h
             .agent
             .calls()
@@ -1535,7 +1540,7 @@ fn open_requirement_points_are_asked_before_planning_and_never_guessed() {
         assert!(
             review
                 .render_prompt()
-                .contains("settles an open point any other way as a blocking issue"),
+                .contains("The person already answered the points listed as open"),
             "{}",
             review.render_prompt()
         );
@@ -2117,4 +2122,36 @@ fn an_automated_answer_clears_the_earlier_answering_device() {
         .unwrap();
     assert_eq!(by.as_deref(), Some("automation"));
     assert_eq!(device, None);
+}
+
+#[test]
+fn free_form_open_point_reply_reaches_planner_and_reviewer_without_another_card() {
+    use tamma_workflows::documents::DocumentTypeKey as K;
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 100);
+    model.push("write", write_with_open_points());
+    let (work, run) = start(&wf, "Let people export invoices");
+    respond(&wf, &run, "approve");
+    wf.drive(&work).unwrap();
+    let task = open_points_task(&wf, &work);
+    let reply = "Export active invoices only. Express dates in UTC.";
+    common::respond(&wf, &task, "request_revision", json!({"feedback": reply}));
+    wf.drive(&work).unwrap();
+    assert_eq!(open_points_task(&wf, &work), Value::Null);
+    for kind in [K::Plan, K::Review] {
+        let turn = h
+            .agent
+            .calls()
+            .into_iter()
+            .find(|c| c.document_type == kind)
+            .unwrap();
+        let prompt = turn.render_prompt();
+        assert!(prompt.contains(reply), "{prompt}");
+        assert!(
+            prompt.contains("The person already answered the points listed as open"),
+            "{prompt}"
+        );
+    }
 }

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use regex::Regex;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 use crate::documents::{DocumentEnvelope, DocumentTypeKey};
@@ -83,6 +83,29 @@ pub(crate) fn workflow_step_titles(
         docs.push(serde_json::from_str::<DocumentEnvelope>(&row?)?);
     }
     Ok(collect_step_titles(&docs))
+}
+
+pub(crate) fn plan_references(
+    mut titles: BTreeMap<String, String>,
+    requirements: Option<&str>,
+    review: &Value,
+) -> BTreeMap<String, String> {
+    for criterion in crate::done_gates::acceptance_criteria(requirements.unwrap_or_default()) {
+        titles.insert(criterion.id, criterion.text);
+    }
+    let issues: Vec<_> = review["issues"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|issue| {
+            Some((
+                issue["id"].as_str()?.to_owned(),
+                humanize_plan_text(issue["description"].as_str()?, &titles),
+            ))
+        })
+        .collect();
+    titles.extend(issues);
+    titles
 }
 
 fn is_ident_char(ch: char) -> bool {
@@ -346,9 +369,22 @@ pub(crate) fn addressed_comments(review: &Value, summary: &Value) -> Vec<Value> 
                 let (key, text) = line.split_once(" - ")?;
                 (key.trim() == id && !text.trim().is_empty()).then_some(text.trim())
             })?;
-            Some(json!({"issueId": id, "response": reply}))
+            Some(comment_reply(issue, id, reply))
         })
         .collect()
+}
+
+/// Associate a reply to a repair issue with the original review and issue.
+pub(crate) fn comment_reply(issue: &Value, id: &str, reply: &str) -> Value {
+    let mut response = json!({"issueId": id, "response": reply});
+    if let (Some(review), Some(original)) = (
+        issue["review_id"].as_str(),
+        issue["original_issue_id"].as_str(),
+    ) {
+        response["review_id"] = json!(review);
+        response["original_issue_id"] = json!(original);
+    }
+    response
 }
 
 /// Older diff reviews have only the settle event and the stage advancement. Plan reviews
@@ -390,6 +426,19 @@ fn accepted_settlements(conn: &Connection, wf: &WorkflowRow) -> Result<BTreeMap<
             accepted.insert(id.to_owned(), settlement);
         }
     }
+    let mut person = conn.prepare(
+        "SELECT json_extract(context, '$.settled') FROM lifecycle_runs
+         WHERE workflow_id = ?1 AND phase = 'done'
+           AND json_extract(context, '$.settled.decision') = 'accept'
+           AND json_extract(context, '$.settled.accepted_by') IS NOT NULL",
+    )?;
+    let rows = person.query_map([&wf.workflow_id], |r| r.get::<_, String>(0))?;
+    for row in rows {
+        let settlement: Value = serde_json::from_str(&row?)?;
+        if let Some(id) = settlement["review_id"].as_str() {
+            accepted.insert(id.to_owned(), settlement);
+        }
+    }
     for stage in wf.outputs.values() {
         if let Some(settled) = stage["settled_reviews"].as_object() {
             accepted.extend(
@@ -409,13 +458,25 @@ pub(crate) fn read(conn: &Connection, wf: &WorkflowRow) -> Result<Value> {
     for row in rows {
         docs.push(serde_json::from_str::<DocumentEnvelope>(&row?)?);
     }
-    let step_titles = collect_step_titles(&docs);
+    let titles = collect_step_titles(&docs);
+    let requirements = crate::requirements::driver::approved_document(conn, wf)?;
     let settlements = accepted_settlements(conn, wf)?;
 
     let mut operations = conn.prepare("SELECT o.output FROM lifecycle_ops o JOIN lifecycle_runs r USING(run_id)
         WHERE r.workflow_id=?1 AND o.status='done' AND
         ((o.kind='produce' AND o.document_id=?2) OR (o.kind='review' AND json_extract(o.output,'$.body.subject.id')=?3))
         ORDER BY o.rowid")?;
+    let mut producing_stage = conn.prepare(
+        "SELECT r.stage_id, r.generation FROM lifecycle_ops o JOIN lifecycle_runs r USING(run_id)
+         WHERE r.workflow_id = ?1 AND o.document_id = ?2 AND o.kind = 'produce' LIMIT 1",
+    )?;
+    let fixes: Vec<_> = wf
+        .graph
+        .iter()
+        .filter(|s| matches!(s, crate::engine::StageDef::Implement { .. }))
+        .filter_map(|s| wf.outputs.get(s.id()))
+        .flat_map(|s| s["fixes"].as_array().into_iter().flatten())
+        .collect();
     let mut history = Vec::new();
     let mut legacy_fixes = wf
         .outputs
@@ -436,6 +497,7 @@ pub(crate) fn read(conn: &Connection, wf: &WorkflowRow) -> Result<Value> {
         if plan.is_none() && subject["kind"] != "diff" {
             continue;
         }
+        let step_titles = plan_references(titles.clone(), requirements.as_deref(), &review.body);
         let mut reviewers = Vec::new();
         let rows = operations.query_map(
             rusqlite::params![wf.workflow_id, review.document_id, subject["id"].as_str()],
@@ -498,13 +560,67 @@ pub(crate) fn read(conn: &Connection, wf: &WorkflowRow) -> Result<Value> {
                 }
             }
         }
+        let subject_document_id =
+            plan.map_or(review.document_id.as_str(), |p| p.document_id.as_str());
+        let stage_run: Option<(String, i64)> = producing_stage
+            .query_row(
+                rusqlite::params![wf.workflow_id, subject_document_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (stage, generation) = match stage_run {
+            Some((id, generation)) => {
+                let stage = if plan.is_some() {
+                    id
+                } else {
+                    id.rsplit_once("-r")
+                        .filter(|(_, n)| n.parse::<u64>().is_ok())
+                        .map_or(id.as_str(), |(stage, _)| stage)
+                        .to_owned()
+                };
+                (stage, Some(generation))
+            }
+            None => (
+                plan.map_or_else(|| "diff_review".into(), |p| p.lineage_id.clone()),
+                None,
+            ),
+        };
+        let accepted_plan = plan.is_some_and(|p| wf.accepted.get(&stage) == Some(&p.document_id));
+        for reply in fixes
+            .iter()
+            .flat_map(|fix| fix["addressedComments"].as_array().into_iter().flatten())
+            .filter(|reply| reply["review_id"] == review.document_id)
+        {
+            if !responses.is_array() {
+                responses = json!([]);
+            }
+            if let Some(items) = responses.as_array_mut() {
+                items.push(
+                    json!({"issueId": reply["original_issue_id"], "response": reply["response"]}),
+                );
+            }
+        }
         let summary = review.body["summary"]
             .as_str()
             .map(|s| json!(humanize_plan_text(s, &step_titles)))
             .unwrap_or_else(|| review.body["summary"].clone());
-        let issues = humanize_issues(&review.body["issues"], &step_titles);
+        let mut issues = humanize_issues(&review.body["issues"], &step_titles);
+        let required = fixes
+            .iter()
+            .find(|f| f["review_id"] == review.document_id)
+            .map(|f| &f["requiredReviewIssues"]);
+        if let Some(items) = issues.as_array_mut() {
+            for issue in items {
+                if required
+                    .and_then(Value::as_array)
+                    .is_some_and(|ids| ids.contains(&issue["id"]))
+                {
+                    issue["escalated"] = json!(true);
+                }
+            }
+        }
         let mut round = json!({"kind":if plan.is_some() {"plan"} else {"diff"}, "document_id":review.document_id,
-            "subject_id":subject["id"],"verdict":review.body["verdict"],"summary":summary,"issues":issues,
+            "stage":stage,"generation":generation,"accepted_plan":accepted_plan,"subject_id":subject["id"],"verdict":review.body["verdict"],"summary":summary,"issues":issues,
             "reviewers":reviewers,"responses":responses,"changes":changes,
             "revision_requested":revision_requested});
         if let Some(settlement) = settlements.get(&review.document_id) {
@@ -527,6 +643,23 @@ pub(crate) fn read(conn: &Connection, wf: &WorkflowRow) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_card_text_expands_reviewer_issue_and_acceptance_references() {
+        let review = json!({"issues": (1..=9).map(|i| json!({
+            "id": format!("R{i}"), "description": format!("Review finding number {i}")
+        })).collect::<Vec<_>>()});
+        let refs = plan_references(
+            BTreeMap::new(),
+            Some("\n## Acceptance criteria\n- AC-8: Equal names keep their original order.\n"),
+            &review,
+        );
+        let text = humanize_plan_text("Address R1 and R9; verify AC-8.", &refs);
+        assert!(text.contains("Review finding number 1"));
+        assert!(text.contains("Review finding number 9"));
+        assert!(text.contains("Equal names keep their original order"));
+        assert!(!text.contains("R9") && !text.contains("AC-8"));
+    }
 
     #[test]
     fn humanizes_step_ids_and_field_names_without_touching_file_paths() {

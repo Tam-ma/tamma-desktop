@@ -704,7 +704,6 @@ fn acceptance_card_titles_use_plain_review_numbering() {
     respond(&wf, &plan2, "accept", json!({}));
 
     let mut review_titles = Vec::new();
-    let mut requested_rev_on_second = false;
     for _ in 0..10 {
         let st = status(&wf, id);
         if st["status"] != "waiting" {
@@ -715,8 +714,8 @@ fn acceptance_card_titles_use_plain_review_numbering() {
         if action_key == "document-type:review" {
             let title = task["title"].as_str().unwrap_or_default().to_owned();
             review_titles.push(title);
-            if review_titles.len() == 2 && !requested_rev_on_second {
-                requested_rev_on_second = true;
+            if review_titles.len() == 1 {
+                // Review 1 requested changes and went straight to implementation.
                 respond(
                     &wf,
                     &task,
@@ -731,11 +730,7 @@ fn acceptance_card_titles_use_plain_review_numbering() {
 
     assert_eq!(
         review_titles,
-        vec![
-            "Review 1 of the change",
-            "Review 2 of the change",
-            "Review 3 of the change",
-        ]
+        vec!["Review 2 of the change", "Review 3 of the change",]
     );
 }
 

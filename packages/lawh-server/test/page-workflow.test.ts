@@ -110,3 +110,33 @@ it("serves the signed entry point of an accepted mixed-case index upload", async
   const served = await handleContent(new Request(url, { headers: { "sec-fetch-dest": "iframe" } }), h.env, { now: 1001 });
   expect(await served.text()).toBe("next edition");
 });
+
+// BUG: updating the options on a settled decision leaves its removed option in the page read model.
+it("keeps the effective answer and the reader's vote consistent with the published options", async () => {
+  const { request, h } = await setup();
+  const readDecision = async () => (await (await request("editor", page)).json()).decisions[0];
+  const { decisionId } = await readDecision();
+  await request("editor", page + "/answers", { decisionId, optionId: "yes", expectedSeq: 0 });
+  await request("editor", page + "/versions", {
+    ...publication, decisions: [{ key: "release", question: "When?", options: ["today", "later"] }],
+  });
+  h.tenants.hibernate();
+  const current = await readDecision();
+  for (const value of [current.settledOption, current.myVote]) {
+    if (value !== null) expect(current.options).toContain(value);
+  }
+});
+
+// BUG: rollback of the SQLite publication transaction leaves the staged R2 file behind.
+it("preserves only committed blobs after SQLite rolls back a new version", async () => {
+  const { request, h } = await setup();
+  const original = [...h.r2.objects.keys()];
+  h.tenants.states.get("work")!.sql.db.exec(
+    "CREATE TRIGGER fail_version BEFORE INSERT ON versions BEGIN SELECT RAISE(ABORT, 'write unavailable'); END",
+  );
+  await request("editor", page + "/versions", publication).catch((error: unknown) => {
+    if (!(error instanceof Error) || !error.message.includes("write unavailable")) throw error;
+  });
+  expect((await (await request("editor", page)).json()).version).toBe(1);
+  expect([...h.r2.objects.keys()]).toEqual(original);
+});

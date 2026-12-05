@@ -6,10 +6,17 @@
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
-use tamma_providers::clock::SystemClock;
-use tamma_providers::driver::{TokenUsage, TurnOutcome, UsageReported};
+use tamma_providers::cost::{format_usd, Micros};
+use tamma_providers::driver::{
+    ErrorKind, FnSink, ProviderError, TokenUsage, TurnControl, TurnEvent, TurnExecutionContext,
+    TurnOutcome, UsageReported,
+};
+use tamma_providers::drivers::harness::claude_result_from_value;
 use tamma_providers::drivers::ScriptedFactory;
+use tamma_providers::env_secrets::MemoryEnvSecrets;
 use tamma_providers::events::TURN_USAGE_RECORDED;
+use tamma_providers::hub::{CredentialSpec, TurnSpec};
+use tamma_providers::ids::Billing;
 use tamma_providers::turn_usage::{summarize, GroupBy, TotalsFilter, TurnUsageRecord};
 use tamma_providers::{AmbientEnv, EventSink, HubConfig, ProviderEvent, ProviderHub};
 
@@ -34,7 +41,7 @@ fn outcome(model: Option<&str>, usage: TokenUsage, reported: Option<UsageReporte
 }
 
 struct Fixture {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     hub: Arc<ProviderHub>,
     factory: Arc<ScriptedFactory>,
     events: Arc<Mutex<Vec<ProviderEvent>>>,
@@ -42,50 +49,59 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_billing(Billing::Subscription)
+    }
+
+    fn with_billing(billing: Billing) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let events = Arc::new(Mutex::new(Vec::new()));
-        let sink: EventSink = {
-            let events = events.clone();
-            Arc::new(move |e: ProviderEvent| events.lock().unwrap().push(e))
-        };
         let factory = ScriptedFactory::new();
-        let hub = Arc::new(
-            ProviderHub::open(
-                HubConfig {
-                    providers_dir: dir.path().join("providers"),
-                    factory: factory.clone(),
-                    clock: Arc::new(SystemClock),
-                    ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
-                    default_mcp_servers: Vec::new(),
-                    env_secrets: std::sync::Arc::new(tamma_providers::env_secrets::NoKeychain),
-                    sign_in_keychain: std::sync::Arc::new(
-                        tamma_providers::sign_ins::NoKeychainItems,
-                    ),
-                },
-                sink,
-                tamma_core::agent_pids::AgentPidRegistry::new(),
-            )
-            .unwrap(),
-        );
+        let hub = Self::open(dir.path(), &factory, &events);
         hub.register(spec(json!({
             "instance_id": "claude-work", "driver": "claude", "account": "work",
-            "models": ["claude-haiku-4-5", "claude-sonnet-4-5"]
+            "models": ["claude-haiku-4-5", "claude-sonnet-4-5"], "billing": billing
         })))
         .unwrap();
-        // The person ranked this account, with its default model, for every kind of work.
+        // API accounts require an explicit model in their ranking.
+        let model = if billing == Billing::Api {
+            "claude-haiku-4-5"
+        } else {
+            ""
+        };
         let roles: Vec<Value> = tamma_providers::roles::WORK_ROLES
             .iter()
             .map(
-                |w| json!({"role": w.id, "entries": [{"instance_id": "claude-work", "model": ""}]}),
+                |w| json!({"role": w.id, "entries": [{"instance_id": "claude-work", "model": model}]}),
             )
             .collect();
         hub.set_roles(spec(json!({"roles": roles}))).unwrap();
         Fixture {
-            _dir: dir,
+            dir,
             hub,
             factory,
             events,
         }
+    }
+
+    fn open(
+        dir: &std::path::Path,
+        factory: &Arc<ScriptedFactory>,
+        events: &Arc<Mutex<Vec<ProviderEvent>>>,
+    ) -> Arc<ProviderHub> {
+        let events = events.clone();
+        let sink: EventSink = Arc::new(move |e| events.lock().unwrap().push(e));
+        let mut config = HubConfig::new(dir.join("providers"));
+        config.factory = factory.clone();
+        config.ambient = AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]);
+        config.env_secrets = Arc::new(MemoryEnvSecrets::default());
+        Arc::new(
+            ProviderHub::open(
+                config,
+                sink,
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            )
+            .unwrap(),
+        )
     }
 
     fn records(&self) -> Vec<TurnUsageRecord> {
@@ -106,6 +122,306 @@ impl Fixture {
             })))
             .unwrap()
     }
+
+    fn claude_cost_turn(
+        &self,
+        workflow: &str,
+        session: &str,
+        resumed: Option<&str>,
+        total: Option<Micros>,
+    ) -> Option<String> {
+        let mut result = outcome(
+            Some("claude-haiku-4-5"),
+            TokenUsage {
+                input_tokens: 10_000,
+                ..TokenUsage::default()
+            },
+            Some(UsageReported::all()),
+        );
+        result.native_thread_id = Some(session.into());
+        result.reported_cost_micros = total;
+        let account = self.factory.account("claude-work");
+        account.next_turn(result);
+        let turn = self.hub.run_turn(Self::claude_turn_spec(workflow)).unwrap();
+        assert_eq!(turn["status"], "completed", "{turn}");
+        assert_eq!(
+            account
+                .requests()
+                .last()
+                .unwrap()
+                .native_thread_id
+                .as_deref(),
+            resumed
+        );
+        self.records().pop().unwrap().provider_reported_cost_usd
+    }
+
+    fn claude_turn_spec(workflow: &str) -> TurnSpec {
+        spec(json!({
+            "workflow_id": workflow, "role": "orc", "input": "go",
+            "model": {"instance_id": "claude-work", "model": "claude-haiku-4-5"},
+            "estimated_input_tokens": 10_000, "max_output_tokens": 100
+        }))
+    }
+
+    fn watermarks(&self) -> Value {
+        let saved: Value = serde_json::from_slice(
+            &std::fs::read(self.dir.path().join("providers/state.json")).unwrap(),
+        )
+        .unwrap();
+        saved["claude_cost_totals"].clone()
+    }
+
+    fn set_claude_price(&self) {
+        self.hub
+            .budget_set(spec(json!({"prices": {"version": "test", "models": {
+                "claude-haiku-4-5": {"input_per_mtok": 1_000_000, "output_per_mtok": 0}
+            }}})))
+            .unwrap();
+    }
+}
+
+#[test]
+fn claude_resumes_record_deltas_and_preserve_the_watermark_across_restart() {
+    let mut fx = Fixture::with_billing(Billing::Api);
+    let first = fx.claude_cost_turn("wf", "s1", None, Some(500_000));
+    // Reopen the saved state in isolation from the original hub's catalog refresh.
+    let restored = tempfile::tempdir().unwrap();
+    std::fs::create_dir(restored.path().join("providers")).unwrap();
+    std::fs::copy(
+        fx.dir.path().join("providers/state.json"),
+        restored.path().join("providers/state.json"),
+    )
+    .unwrap();
+    fx.hub = Fixture::open(restored.path(), &fx.factory, &fx.events);
+    let second = fx.claude_cost_turn("wf", "s1", Some("s1"), Some(800_000));
+    let third = fx.claude_cost_turn("wf", "s1", Some("s1"), Some(1_250_000));
+    assert_eq!(
+        [first, second, third],
+        [500_000, 300_000, 450_000].map(|v| Some(format_usd(v)))
+    );
+    let budget = fx.hub.budget_status(None).unwrap();
+    assert_eq!(budget["totals"]["actual_usd"]["micros"], 1_250_000);
+}
+
+#[test]
+fn claude_resumes_use_estimates_when_a_delta_is_unavailable() {
+    let fx = Fixture::with_billing(Billing::Api);
+    // An older session can be resumed even when it has no cost watermark.
+    assert_eq!(fx.claude_cost_turn("wf", "s1", None, None), None);
+    fx.set_claude_price();
+    for total in [800_000, 200_000] {
+        assert_eq!(
+            fx.claude_cost_turn("wf", "s1", Some("s1"), Some(total)),
+            None
+        );
+        assert_eq!(
+            fx.claude_cost_turn("wf", "s1", Some("s1"), Some(total + 50_000)),
+            Some(format_usd(50_000))
+        );
+    }
+    // After an unreported turn, the next cumulative total spans multiple turns.
+    assert_eq!(fx.claude_cost_turn("wf", "s1", Some("s1"), None), None);
+    assert_eq!(
+        fx.claude_cost_turn("wf", "s1", Some("s1"), Some(400_000)),
+        None
+    );
+    let budget = fx.hub.budget_status(None).unwrap();
+    assert_eq!(budget["totals"]["estimated_usd"]["micros"], 40_000);
+    assert_eq!(budget["totals"]["actual_usd"]["micros"], 100_000);
+}
+
+#[test]
+fn a_new_claude_session_on_the_same_account_records_its_full_cost() {
+    let fx = Fixture::with_billing(Billing::Api);
+    assert_eq!(
+        fx.claude_cost_turn("first", "s1", None, Some(500_000)),
+        Some(format_usd(500_000))
+    );
+    assert_eq!(
+        fx.claude_cost_turn("second", "s2", None, Some(200_000)),
+        Some(format_usd(200_000))
+    );
+    assert_eq!(
+        fx.claude_cost_turn("first", "s1", Some("s1"), Some(700_000)),
+        Some(format_usd(200_000))
+    );
+    let budget = fx.hub.budget_status(None).unwrap();
+    assert_eq!(budget["totals"]["actual_usd"]["micros"], 900_000);
+}
+
+#[test]
+fn interrupted_claude_resumes_use_an_estimate_and_keep_only_the_uncertain_hold() {
+    for (kind, message, uncertain) in [
+        (ErrorKind::Unknown, "Claude reported an error", false),
+        (ErrorKind::Cancelled, "turn cancelled by the operator", true),
+        (ErrorKind::Unavailable, "turn timed out", true),
+    ] {
+        let fx = Fixture::with_billing(Billing::Api);
+        fx.set_claude_price();
+        fx.claude_cost_turn("wf", "s1", None, Some(500_000));
+
+        let mut error = ProviderError::new(kind, message);
+        error.outcome_uncertain = uncertain;
+        let account = fx.factory.account("claude-work");
+        account.fail_next_turn(error);
+        let control = TurnControl::new();
+        let cancel = control.clone();
+        let state_path = fx.dir.path().join("providers/state.json");
+        let exec = TurnExecutionContext::new(Arc::new(FnSink(move |event| {
+            if matches!(event, TurnEvent::TurnFailed(_)) {
+                // The state on disk already lacks the baseline while the hold is still live.
+                let saved: Value =
+                    serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+                assert!(saved["claude_cost_totals"]["claude-work"].is_null());
+                assert_eq!(saved["cost"]["reservations"].as_object().unwrap().len(), 1);
+                if kind == ErrorKind::Cancelled {
+                    cancel.cancel();
+                }
+            }
+        })))
+        .with_control(control);
+        let mut turn = Fixture::claude_turn_spec("wf");
+        turn.strict_pin = true;
+        let result = fx.hub.run_turn_streaming(turn, &exec).unwrap();
+        assert_eq!(result["status"], "failed", "{result}");
+        assert_eq!(result["error"]["kind"], json!(kind));
+        assert_eq!(
+            account
+                .requests()
+                .last()
+                .unwrap()
+                .native_thread_id
+                .as_deref(),
+            Some("s1")
+        );
+        assert!(fx.watermarks()["claude-work"].is_null());
+
+        let failed = fx.hub.budget_status(None).unwrap();
+        let holds = failed["reservations"].as_array().unwrap();
+        assert_eq!(holds.len(), usize::from(uncertain));
+        if uncertain {
+            assert_eq!(holds[0]["state"], "uncertain");
+            assert_eq!(holds[0]["amount_micros"], 10_000);
+        }
+        assert_eq!(
+            fx.claude_cost_turn("wf", "s1", Some("s1"), Some(900_000)),
+            None
+        );
+        assert_eq!(
+            fx.claude_cost_turn("wf", "s1", Some("s1"), Some(950_000)),
+            Some(format_usd(50_000))
+        );
+        let settled = fx.hub.budget_status(None).unwrap();
+        assert_eq!(settled["reservations"], failed["reservations"]);
+        assert_eq!(settled["totals"]["estimated_usd"]["micros"], 10_000);
+        assert_eq!(settled["totals"]["actual_usd"]["micros"], 550_000);
+    }
+}
+
+#[test]
+fn claude_resume_with_empty_result_session_keeps_the_requested_watermark() {
+    let fx = Fixture::with_billing(Billing::Api);
+    fx.claude_cost_turn("wf", "s1", None, Some(500_000));
+    let mut result = claude_result_from_value(
+        &json!({"session_id": "", "result": "done", "total_cost_usd": 0.8}),
+    )
+    .unwrap();
+    assert_eq!(result.native_thread_id, None);
+    // A driver that bypasses the JSON parser still cannot record an empty thread ID.
+    result.native_thread_id = Some(String::new());
+    fx.factory.account("claude-work").next_turn(result);
+    let turn = fx.hub.run_turn(Fixture::claude_turn_spec("wf")).unwrap();
+    assert_eq!(turn["status"], "completed", "{turn}");
+    assert_eq!(
+        fx.records().pop().unwrap().provider_reported_cost_usd,
+        Some(format_usd(300_000))
+    );
+    assert_eq!(fx.watermarks()["claude-work"], json!({"s1": 800_000}));
+    assert_eq!(
+        fx.claude_cost_turn("wf", "s1", Some("s1"), Some(900_000)),
+        Some(format_usd(100_000))
+    );
+}
+
+#[test]
+fn claude_watermarks_skip_review_and_ephemeral_turns_and_clear_on_auth_changes() {
+    let fx = Fixture::with_billing(Billing::Api);
+    fx.claude_cost_turn("wf", "s1", None, Some(500_000));
+    for (workflow, role, ephemeral) in [("review", "reviewer", false), ("check", "orc", true)] {
+        let result = claude_result_from_value(&json!({
+            "session_id": workflow, "result": "done", "total_cost_usd": 0.1
+        }))
+        .unwrap();
+        fx.factory.account("claude-work").next_turn(result);
+        let mut turn = Fixture::claude_turn_spec(workflow);
+        turn.role = Some(role.into());
+        turn.ephemeral = ephemeral;
+        assert_eq!(fx.hub.run_turn(turn).unwrap()["status"], "completed");
+        assert_eq!(fx.watermarks()["claude-work"], json!({"s1": 500_000}));
+    }
+    fx.hub
+        .set_credential(
+            "claude-work",
+            None,
+            CredentialSpec::Inline {
+                value: "test-credential".into(),
+            },
+        )
+        .unwrap();
+    assert!(fx.watermarks().is_null());
+    fx.claude_cost_turn("wf", "s2", None, Some(300_000));
+    fx.hub
+        .set_env(spec(json!({
+            "instance_id": "claude-work", "name": "ANTHROPIC_API_KEY",
+            "value": "test-environment-key", "secret": true
+        })))
+        .unwrap();
+    assert!(fx.watermarks().is_null());
+    fx.claude_cost_turn("wf", "s3", None, Some(300_000));
+    fx.hub
+        .remove_env(spec(
+            json!({"instance_id": "claude-work", "name": "ANTHROPIC_API_KEY"}),
+        ))
+        .unwrap();
+    assert!(fx.watermarks().is_null());
+    fx.claude_cost_turn("wf", "s4", None, Some(300_000));
+    let home = tempfile::tempdir().unwrap();
+    let home_path = home.path().canonicalize().unwrap();
+    fx.hub
+        .update(spec(
+            json!({"instance_id": "claude-work", "account_home": {"custom": home_path}}),
+        ))
+        .unwrap();
+    assert!(fx.watermarks().is_null());
+    fx.claude_cost_turn("wf", "s5", None, Some(300_000));
+    fx.hub.sign_out("claude-work").unwrap();
+    assert!(fx.watermarks().is_null());
+}
+
+#[test]
+fn claude_watermarks_drop_replaced_sessions_and_are_capped_per_account() {
+    let fx = Fixture::with_billing(Billing::Api);
+    fx.claude_cost_turn("wf", "s1", None, Some(500_000));
+    assert_eq!(
+        fx.claude_cost_turn("wf", "s2", Some("s1"), Some(100_000)),
+        None
+    );
+    assert_eq!(fx.watermarks()["claude-work"], json!({"s2": 100_000}));
+
+    for n in 0..256 {
+        let session = format!("thread-{n:03}");
+        fx.claude_cost_turn(&session, &session, None, Some(100_000));
+    }
+    let watermarks = fx.watermarks();
+    let account = watermarks["claude-work"].as_object().unwrap();
+    assert_eq!(account.len(), 256);
+    assert!(!account.contains_key("s2"));
+    assert_eq!(
+        fx.claude_cost_turn("wf", "s2", Some("s2"), Some(200_000)),
+        None
+    );
+    assert_eq!(fx.watermarks()["claude-work"]["s2"], 200_000);
 }
 
 #[test]

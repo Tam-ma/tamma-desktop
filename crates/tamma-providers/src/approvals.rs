@@ -8145,3 +8145,6 @@ mod heredoc_data_353 {
         assert!(command_list("cat a", false).is_none());
     }
 }
+
+#[cfg(all(test, unix))]
+mod mounted_path_tests;

@@ -96,3 +96,48 @@ fn zero_calls_produce_an_empty_records_stream() {
         .unwrap()
         .is_empty());
 }
+
+#[test]
+fn wrong_paths_and_malformed_inputs_reach_cli_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("invalid.json"), "{").unwrap();
+    let commands: &[(&[&str], &str)] = &[
+        (&["cases", "--cases", "absent"], "cannot read absent"),
+        (&["cases", "--cases", "invalid.json"], "invalid"),
+        (&["convert-v1", "absent"], "cannot read absent"),
+        (&["convert-v1", "invalid.json"], "invalid JSON"),
+        (
+            &[
+                "run",
+                "--points",
+                "no-such-point",
+                "--report",
+                "absent/report.json",
+            ],
+            "cannot write absent/report.json",
+        ),
+    ];
+    for (args, message) in commands {
+        let output = Command::new(env!("CARGO_BIN_EXE_tamma-jev-eval"))
+            .current_dir(dir.path())
+            .args(*args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
+fn converted_choice_labels_restrict_the_options_in_point_order() {
+    let corpus = serde_json::json!([{"point":"P4","operation_id":"review","options":["refuse","ask"],"baseline":"ask","outcome":"refuse"}]);
+    let cases = case::convert_v1(&corpus).unwrap();
+    let decoded = case::parse(&serde_json::to_string(&cases).unwrap()).unwrap();
+    assert_eq!(decoded[0].allowed(), ["ask", "refuse"]);
+    assert_eq!(decoded[0].expected.as_deref(), Some("refuse"));
+}
