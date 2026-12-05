@@ -142,8 +142,48 @@ fn workflow_checkout(
     repo: &std::path::Path,
     start_from_origin: impl FnOnce() -> bool,
 ) -> tamma_git::Result<tamma_git::WorktreeRecord> {
+    let remediation = wf.outputs.get("completion_remediation");
     if let Some(record) = existing_checkout(ws, wf)? {
-        return Ok(record);
+        let previous = remediation.and_then(|r| r["previous_worktree_id"].as_str());
+        if previous != Some(record.worktree_id.as_str()) {
+            return Ok(record);
+        }
+        // A local merge performed by the person can still have its checkout. Remove only the
+        // verified, unchanged merged branch. The normal merge path has already removed it.
+        let remediation = remediation.ok_or_else(|| {
+            tamma_git::GitError::Conflict("Missing completion remediation state".into())
+        })?;
+        let head = |key: &str| {
+            remediation[key].as_str().ok_or_else(|| {
+                tamma_git::GitError::Conflict(
+                    "Missing landed change for completion remediation".into(),
+                )
+            })
+        };
+        if remediation["mode"] == "github" {
+            ws.remove_remotely_merged(&record.worktree_id, head("previous_head")?)?;
+        } else {
+            ws.remove_merged(
+                &record.worktree_id,
+                head("integration_branch")?,
+                head("previous_head")?,
+            )?;
+        }
+    }
+    if let Some((revision, base_branch)) =
+        remediation.and_then(|r| r["revision"].as_str().zip(r["integration_branch"].as_str()))
+    {
+        return ws.create_revision(
+            &tamma_git::CreateRequest {
+                repo_path: repo.to_owned(),
+                workflow_id: wf.workflow_id.clone(),
+                base_ref: base_branch.to_owned(),
+                mode: tamma_git::CheckoutMode::Branch,
+                start_from_origin: false,
+            },
+            wf.generation,
+            revision,
+        );
     }
     ws.create(&tamma_git::CreateRequest {
         repo_path: repo.to_owned(),
@@ -812,6 +852,13 @@ fn is_full_hex_oid(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+fn source_generation(wf: &WorkflowRow) -> i64 {
+    wf.outputs
+        .get("completion_remediation")
+        .and_then(|r| r["source_generation"].as_i64())
+        .unwrap_or(wf.generation)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn revisit_implementation_tx(
     tx: &rusqlite::Transaction<'_>,
@@ -867,6 +914,164 @@ fn revisit_implementation_tx(
         return Ok(true);
     }
     Ok(false)
+}
+
+/// Start one repair in response to a closed completion card. The new generation gives the
+/// implementation, review and landing their own receipts without replaying the landed effect.
+pub(crate) fn start_completion_remediation(
+    tx: &Connection,
+    wf: &WorkflowRow,
+    request: &Value,
+    feedback: Option<&str>,
+) -> Result<bool> {
+    let gap = |id: &str| {
+        request["failed_checks"]
+            .as_array()
+            .is_some_and(|checks| checks.iter().any(|check| check == id))
+    };
+    if wf.stage_index < wf.graph.len() || !(gap("ask_completed") || gap("tasks")) {
+        return Ok(false);
+    }
+    let Some((index, stage)) = wf
+        .graph
+        .iter()
+        .enumerate()
+        .find(|(_, stage)| matches!(stage, StageDef::Implement { .. }))
+    else {
+        return Ok(false);
+    };
+    let Some(merge) = wf.outputs.get("merge").filter(|merge| {
+        (merge["mode"] == "local" && (merge["merged"] == true || merge["ready_to_merge"] == true))
+            || (merge["mode"] == "github" && merge["merged"] == true)
+    }) else {
+        return Ok(false);
+    };
+    let Some(implement) = wf.outputs.get(stage.id()) else {
+        return Ok(false);
+    };
+    let (Some(revision), Some(base_branch), Some(base)) = (
+        request["revision"].as_str().filter(|s| is_full_hex_oid(s)),
+        implement["base_branch"].as_str(),
+        crate::completion::comparison_base(wf, implement),
+    ) else {
+        return Ok(false);
+    };
+    let Some(check) = wf.outputs.get("completion_check") else {
+        return Ok(false);
+    };
+    let mut issues: Vec<Value> = check["missing_items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(|(i, item)| {
+            json!({
+                "id": format!("completion-item-{}", i + 1),
+                "severity": "blocking",
+                "description": item,
+            })
+        })
+        .collect();
+    for id in ["ask_completed", "tasks"] {
+        if gap(id) && (id == "tasks" || issues.is_empty()) {
+            if let Some(reason) = check["checks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find_map(|c| (c["id"] == id).then(|| c["reason"].as_str()).flatten())
+            {
+                issues.push(json!({"id": id, "severity": "blocking", "description": reason}));
+            }
+        }
+    }
+    let mut review = json!({
+        "verdict": "request_changes",
+        "summary": "The landed result did not pass completion. Fix the flagged gaps and preserve the rest of the delivery.",
+        "issues": issues,
+    });
+    if let Some(feedback) = feedback.map(str::trim).filter(|s| !s.is_empty()) {
+        review[crate::ports::PERSON_FEEDBACK] = json!(crate::ports::person_feedback(feedback));
+    }
+    let previous = wf.outputs.get("completion_remediation");
+    let generation = wf.generation + 1;
+    let review_round = implement["review_round"].as_u64().unwrap_or(0) + 1;
+    let mut outputs = wf.outputs.clone();
+    let mut accepted = wf.accepted.clone();
+    let mut settlements = previous
+        .and_then(|r| r["settled_reviews"].as_object())
+        .cloned()
+        .unwrap_or_default();
+    for stage in &wf.graph[index..] {
+        if let Some(output) = outputs.remove(stage.id()) {
+            if let Some(settled) = output["settled_reviews"].as_object() {
+                settlements.extend(settled.clone());
+            }
+        }
+        accepted.remove(stage.id());
+    }
+    for key in [
+        "completion_check",
+        "completion_test_cache",
+        "premerge_check",
+        "done_evidence",
+        "fix_rounds",
+    ] {
+        outputs.remove(key);
+    }
+    outputs.insert(
+        stage.id().into(),
+        json!({
+            "review_round": review_round,
+            "review_budget_from": review_round,
+            "pending_review_id": format!("completion-repair-{generation}"),
+            "pending_review": review,
+            "fixes": implement["fixes"],
+            "fix_authors": implement["fix_authors"],
+        }),
+    );
+    outputs.insert("completion_remediation".into(), json!({
+        "source_generation": previous.and_then(|r| r["source_generation"].as_i64()).unwrap_or(wf.generation),
+        "revision": revision,
+        "integration_branch": base_branch,
+        "comparison_base": base,
+        "previous_worktree_id": implement["worktree_id"],
+        "previous_head": implement["head"],
+        "mode": merge["mode"],
+        "settled_reviews": settlements,
+    }));
+    tx.execute(
+        "UPDATE workflows SET outputs=?2, accepted=?3, stage_index=?4, generation=?5
+         WHERE workflow_id=?1 AND status='running' AND generation=?6",
+        params![
+            wf.workflow_id,
+            json!(outputs).to_string(),
+            json!(accepted).to_string(),
+            index,
+            generation,
+            wf.generation
+        ],
+    )?;
+    let updated = load_workflow(tx, &wf.workflow_id)?;
+    sub_thread(
+        tx,
+        &updated,
+        stage,
+        "SUBTHREAD.STATUS.CHANGED",
+        "running",
+        None,
+    )?;
+    wf_event(
+        tx,
+        "WORKFLOW.RUN.FIXING",
+        &updated,
+        "running",
+        json!({
+            "stage_id": stage.id(),
+            "failed_checks": request["failed_checks"],
+            "round": review_round,
+        }),
+    )?;
+    Ok(true)
 }
 
 struct DriveClaim<'a> {
@@ -3660,8 +3865,7 @@ impl Workflows {
                         let head = output["head"]
                             .as_str()
                             .ok_or_else(|| WorkflowError::internal("Missing reviewed commit"))?;
-                        let base = output["base_oid"]
-                            .as_str()
+                        let base = crate::completion::comparison_base(wf, output)
                             .ok_or_else(|| WorkflowError::internal("Missing review base"))?;
                         use crate::inputs::InputKind;
                         ctx.add_input(InputKind::Diff, &format!("diff:{head}"), format!("Review the exact commit {head} against base {base}. Inspect git diff {base} {head}."));
@@ -4992,7 +5196,9 @@ impl Workflows {
             manifest.push((InputKind::Request, "request".to_owned()));
         }
         let mut answers = Vec::new();
-        if let Some(c) = self.stage_clarifications(&wf.workflow_id, "ambiguity", wf.generation)? {
+        if let Some(c) =
+            self.stage_clarifications(&wf.workflow_id, "ambiguity", source_generation(wf))?
+        {
             if let Some(text) = crate::lifecycle::clarifications_text(&c) {
                 answers.push(text);
                 manifest.push((InputKind::Answers, "answers:ambiguity".to_owned()));
@@ -5202,7 +5408,7 @@ impl Workflows {
             out.insert(InputKind::Request);
         }
         let clarified = self
-            .stage_clarifications(&wf.workflow_id, "ambiguity", wf.generation)?
+            .stage_clarifications(&wf.workflow_id, "ambiguity", source_generation(wf))?
             .as_ref()
             .and_then(crate::lifecycle::clarifications_text)
             .is_some();
@@ -6165,6 +6371,7 @@ impl Workflows {
             .get(stage_id)
             .cloned()
             .unwrap_or_else(|| json!({}));
+        let remediation = wf.outputs.get("completion_remediation");
         // 1. Isolated worktree (reused after a restart).
         let worktree_id = match state["worktree_id"].as_str() {
             Some(id) => id.to_owned(),
@@ -6503,13 +6710,13 @@ impl Workflows {
             }
         } else {
             // 2. Red: failing tests first.
-            if state.get("red").is_none() {
+            if remediation.is_none() && state.get("red").is_none() {
                 let red = implement(ImplementPhase::Red, None, 0, None, None)?;
                 state["red"] = red;
                 self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
             }
             // 3. Green.
-            if state.get("green").is_none() {
+            if remediation.is_none() && state.get("green").is_none() {
                 let green = implement(ImplementPhase::Green, None, 0, None, None)?;
                 state["passed"] = green["passed"].clone();
                 state["last_failure"] = green["output_tail"].clone();

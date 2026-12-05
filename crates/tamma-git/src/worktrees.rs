@@ -222,7 +222,20 @@ impl Workspace {
     /// to (resolved under the repository lock), then starts the project's setup command in
     /// the background (see [`crate::setup`]).
     pub fn create(&self, req: &CreateRequest) -> Result<WorktreeRecord> {
-        let (rec, project_root) = self.create_checkout(req)?;
+        let (rec, project_root) = self.create_checkout(req, &req.workflow_id, None)?;
+        self.start_setup(rec, &project_root)
+    }
+
+    /// Gives a new generation its own branch and path at a verified commit. The workflow
+    /// owner and integration branch stay the same. Remove the previous checkout first.
+    pub fn create_revision(
+        &self,
+        req: &CreateRequest,
+        generation: i64,
+        revision: &str,
+    ) -> Result<WorktreeRecord> {
+        let name = format!("{}-g{generation}", req.workflow_id);
+        let (rec, project_root) = self.create_checkout(req, &name, Some(revision))?;
         self.start_setup(rec, &project_root)
     }
 
@@ -233,7 +246,7 @@ impl Workspace {
         req: &CreateRequest,
         setup_root: &Path,
     ) -> Result<WorktreeRecord> {
-        let (rec, _) = self.create_checkout(req)?;
+        let (rec, _) = self.create_checkout(req, &req.workflow_id, None)?;
         self.start_setup(rec, setup_root)
     }
 
@@ -535,7 +548,12 @@ impl Workspace {
             || [short, full].contains(&bisect.trim())
     }
 
-    fn create_checkout(&self, req: &CreateRequest) -> Result<(WorktreeRecord, PathBuf)> {
+    fn create_checkout(
+        &self,
+        req: &CreateRequest,
+        name: &str,
+        revision: Option<&str>,
+    ) -> Result<(WorktreeRecord, PathBuf)> {
         validate_workflow_id(&req.workflow_id)?;
         let repo = RepoIdentity::discover(&self.git, &req.repo_path)?;
         let stacked = self.read(|m| {
@@ -544,7 +562,7 @@ impl Workspace {
                 .any(|w| same_path(&w.worktree_path, &repo.toplevel))
         });
         // Network I/O happens before the repository lock is taken.
-        let origin = if req.start_from_origin && !stacked {
+        let origin = if req.start_from_origin && !stacked && revision.is_none() {
             self.fetch_origin_default(&repo.toplevel)
         } else {
             None
@@ -577,21 +595,35 @@ impl Workspace {
         let started_from_origin = fetched.is_some();
         // From origin, the base ref names the local default branch (the integration target)
         // while the OID is the fetched remote commit.
-        let (resolved_ref, resolved_oid) = match fetched {
-            Some((branch, oid)) => (Some(branch), oid),
-            None => {
+        let (resolved_ref, resolved_oid) = match (revision, fetched) {
+            (Some(revision), _) => {
+                if !crate::runner::is_full_oid(revision) || !req.base_ref.starts_with("refs/heads/")
+                {
+                    return Err(GitError::Conflict(
+                        "A revision needs a commit and a named base branch".into(),
+                    ));
+                }
+                self.git
+                    .cmd(&repo.toplevel)
+                    .args(["check-ref-format", &req.base_ref])
+                    .run()?;
+                let r = self.git.resolve_commit(&repo.toplevel, revision)?;
+                (Some(req.base_ref.clone()), r.oid)
+            }
+            (None, Some((branch, oid))) => (Some(branch), oid),
+            (None, None) => {
                 let r = self.git.resolve_commit(&repo.toplevel, &req.base_ref)?;
                 (r.full_ref, r.oid)
             }
         };
-        let path = self.layout.worktree_path(&repo.repo_id, &req.workflow_id);
+        let path = self.layout.worktree_path(&repo.repo_id, name);
         if std::fs::symlink_metadata(&path).is_ok() {
             return Err(GitError::Conflict(format!(
                 "reserved path {} already exists; it is preserved until reconciled",
                 path.display()
             )));
         }
-        let branch_short = format!("{MANAGED_BRANCH_PREFIX}{}", req.workflow_id);
+        let branch_short = format!("{MANAGED_BRANCH_PREFIX}{name}");
         let branch_full = format!("refs/heads/{branch_short}");
         if req.mode == CheckoutMode::Branch {
             let exists = self

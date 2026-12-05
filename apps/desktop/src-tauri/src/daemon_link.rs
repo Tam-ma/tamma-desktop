@@ -480,6 +480,8 @@ pub struct DaemonLink {
     /// Quit was asked for and the person has not cancelled it (the quit prompt may be open).
     /// No automatic restart happens meanwhile.
     quit_requested: std::sync::atomic::AtomicBool,
+    /// A quit prompt is pending, so another quit request counts as confirmation.
+    quit_prompt_open: std::sync::atomic::AtomicBool,
     /// The app decided to exit: nothing starts the service again.
     exit_decided: std::sync::atomic::AtomicBool,
     /// Planned automatic restarts. Never held across an `.await`, so Quit never waits on it.
@@ -880,10 +882,18 @@ impl DaemonLink {
     /// (Retry, Reconnect, Restart): automatic restarts may happen again. Never once the app
     /// decided to exit.
     pub fn quit_dismissed(&self) {
+        self.quit_prompt_open
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         if !self.exit_decided() {
             self.quit_requested
                 .store(false, std::sync::atomic::Ordering::SeqCst);
         }
+    }
+
+    pub(crate) fn quit_prompt_open(&self) -> bool {
+        self.quit_prompt_open
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && !self.exit_decided()
     }
 
     fn exit_decided(&self) -> bool {
@@ -1271,10 +1281,18 @@ impl DaemonLink {
             if g.exiting {
                 return None;
             }
+            let confirmed = self.quit_prompt_open.swap(false, Ordering::SeqCst)
+                || confirmed
+                || self.exit_decided();
+            if confirmed {
+                self.exit_decided.store(true, Ordering::SeqCst);
+            }
             let count = Self::stop_for_exit(&mut g, confirmed, false, deadline)
                 .await
                 .unwrap_or(None);
             g.exiting = count.is_none();
+            self.quit_prompt_open
+                .store(count.is_some(), Ordering::SeqCst);
             count
         };
         tokio::pin!(stop);
@@ -2909,6 +2927,37 @@ exit 0
         assert!(link.quit_blocked());
         let g = link.inner.lock().await;
         assert!(g.child.is_none(), "child {pid} was ended and reaped");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_second_quit_request_confirms_the_pending_prompt() {
+        use std::sync::atomic::Ordering;
+        let service = daemon_client::tests::mock::spawn("quit-twice").await;
+        service.activity.store(2, Ordering::SeqCst);
+        std::fs::write(service.root.join("desktop-service"), "current").unwrap();
+        let (_, client, _) = DaemonLink::try_dial_once(&service.root, CONNECT_TIMEOUT, None)
+            .await
+            .unwrap();
+        let status = client.status().await.unwrap();
+        let link = DaemonLink::default();
+        {
+            let mut g = link.inner.lock().await;
+            g.owned_instance = owned_instance(&service.root, &status, None);
+            g.client = Some(client);
+        }
+        assert_eq!(link.quit(false).await, Some(2));
+        assert!(link.quit_prompt_open());
+        assert!(!service.shutdown_seen.load(Ordering::SeqCst));
+        // A repeat OS request arrives with no UI choice, while the WebView may be stuck.
+        let exited = tokio::time::timeout(Duration::from_secs(2), link.quit(false))
+            .await
+            .expect("repeat quit waited for the WebView");
+        assert_eq!(exited, None);
+        assert!(service.shutdown_seen.load(Ordering::SeqCst));
+        assert!(!link.quit_prompt_open());
+        assert!(link.inner.lock().await.exiting);
+        let _ = std::fs::remove_dir_all(service.root);
     }
 
     /// Not connected and the service this app launched has exited: nothing to protect, so Quit

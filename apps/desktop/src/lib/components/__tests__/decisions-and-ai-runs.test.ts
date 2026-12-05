@@ -4,7 +4,7 @@
  *    `lawh_decision_answer`) with zero optimistic state updates and honest CAS conflicts.
  * 2. Tamma AI connection settings and one-time consent in the main composer.
  */
-import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { tammaAi } from "../../brain/brain.svelte";
@@ -77,6 +77,38 @@ describe("DecisionCard + DaemonStore wired to lawh_decision_answer", () => {
     cleanup();
     daemon.stop();
     vi.restoreAllMocks();
+  });
+
+  it("closes More actions with Escape even when focus is outside the menu", async () => {
+    const decision: LawhDecision = {
+      id: "task-not-done",
+      projectId: "tamma-desktop",
+      title: "Not done: ask_completed",
+      summary: "",
+      url: "",
+      status: "pending",
+      at: 0,
+      severity: "normal",
+      options: [{ id: "request_revision", label: "Check again", votes: 0 }],
+      myVote: null,
+      lockedOption: null,
+      notDone: true,
+    };
+    const user = userEvent.setup();
+    render(DecisionCard, { props: { decision } });
+    const more = screen.getByRole("button", { name: /More actions for Not done: ask_completed/ });
+    const checkAgain = screen.getByRole("button", { name: "Check again" });
+    await user.click(more);
+    expect(await screen.findByRole("menu", { hidden: true })).toHaveAttribute("data-state", "open");
+    expect(more).toHaveAttribute("aria-expanded", "true");
+
+    checkAgain.focus();
+    expect(checkAgain).toHaveFocus();
+    await fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu", { hidden: true })).not.toBeInTheDocument());
+    expect(more).toHaveAttribute("aria-expanded", "false");
+    await user.click(checkAgain);
+    expect(screen.getByRole("textbox", { name: "What should change?" })).toBeEnabled();
   });
 
   it("sends lawh_decision_answer with confirmed revision/expected_seq and never mutates optimistically on error", async () => {

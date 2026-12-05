@@ -421,8 +421,17 @@ pub async fn request_quit<R: Runtime>(app: AppHandle<R>, choice: Option<QuitChoi
         Some(QuitChoice::Quit) | None => {}
     }
     if let Some(count) = link.quit(choice.is_some()).await {
-        show_main_window(&app);
-        emit(&app, &ShellEvent::QuitPrompt { count });
+        // Raising or recreating the window uses native UI calls. A stuck WebView must
+        // leave the quit task free for a second request to stop the service and exit.
+        let handle = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            if link.quit_prompt_open() {
+                show_main_window(&handle);
+                if link.quit_prompt_open() {
+                    emit(&handle, &ShellEvent::QuitPrompt { count });
+                }
+            }
+        });
     } else {
         exit_app(&app);
     }

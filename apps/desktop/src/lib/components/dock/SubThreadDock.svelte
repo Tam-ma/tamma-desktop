@@ -95,7 +95,7 @@
           {#if hasLeadAllDone}<TamStamp size={14} animate={false} interactive={false} />{:else}<Icon name="checkCircle" size={13} />{/if}Done {done.length}<Icon name="chevronDown" size={12} />
         </DropdownMenu.Trigger>
         <DropdownMenu.Portal>
-          <DropdownMenu.Content class="pop-surface z-50 min-w-56 p-1 text-xs" sideOffset={4}>
+          <DropdownMenu.Content preventScroll={false} class="pop-surface z-50 min-w-56 p-1 text-xs" sideOffset={4}>
             {#each done as sub (sub.id)}
               <DropdownMenu.Item class="flex cursor-default items-center gap-1.5 rounded-control px-2 py-1.5 data-highlighted:bg-active" onSelect={() => (ui.dockTab = sub.id)} data-testid="dock-done-{sub.id}">
                 {#if isLeadAllDone(sub, all, daemon.state.completions)}
