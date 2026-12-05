@@ -42,8 +42,8 @@ it("keeps reversible history scoped to the target across flag changes", () => {
     store.perform("pin", "a", "Alpha");
     store.perform("pin", "b", "Beta");
     store.perform("unpin", "a", "Alpha");
-    expect(store.historyFor("a").map((record) => record.kind).sort()).toEqual(["pin", "unpin"]);
-    expect(store.historyFor("b").map((record) => record.kind)).toEqual(["pin"]);
+    expect(store.history.filter((r) => r.targetId === "a").map((record) => record.kind).sort()).toEqual(["pin", "unpin"]);
+    expect(store.history.filter((r) => r.targetId === "b").map((record) => record.kind)).toEqual(["pin"]);
   } finally {
     store.dismissUndo();
   }

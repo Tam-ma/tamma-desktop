@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { canonicalSystemToolId, missingToolFromError, resolveToolOs, systemToolDocsUrl } from "./install-links";
+import { canonicalSystemToolId, missingToolFromError, resolveToolOs } from "./install-links";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -15,10 +15,7 @@ it.each([
   [false, null],
   ["", null],
 ] as const)("identifies install guidance from %j", (error, tool) => {
-  const id = missingToolFromError(error);
-  expect(id).toBe(tool);
-  if (tool === null) expect(systemToolDocsUrl(id, "linux")).toBeNull();
-  else expect(systemToolDocsUrl(id, "linux")).toBe(systemToolDocsUrl(tool, "linux"));
+  expect(missingToolFromError(error)).toBe(tool);
 });
 
 it("chooses the platform default when the browser identification is unavailable", () => {

@@ -182,10 +182,6 @@ export function getDriverMeta(driver: string): ProviderDriverMeta | undefined {
   return canonical ? BY_KIND.get(canonical) : undefined;
 }
 
-export function isSupportedCliDriver(driver: string): boolean {
-  return canonicalDriverKind(driver) !== null;
-}
-
 export const ACCENT_COLOR_PRESETS: readonly string[] = [
   "#d97757",
   "#10a37f",

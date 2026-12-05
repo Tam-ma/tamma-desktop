@@ -14,5 +14,5 @@ it("can undo a persisted unsnooze with no recorded wake time", () => {
   expect(store.revert("old")).toMatchObject({ ok: true, record: { kind: "snooze", targetId: "card" } });
   const restored = new ReversibleStore();
   expect(restored.flagsOf("card").snoozedUntil).toBe(123456 + 3600000);
-  expect(restored.historyFor("card")[0]?.undoneBy).toBe(restored.historyFor("card")[1]?.id);
+  expect(restored.history.filter((r) => r.targetId === "card")[0]?.undoneBy).toBe(restored.history.filter((r) => r.targetId === "card")[1]?.id);
 });
