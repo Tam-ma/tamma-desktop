@@ -2155,3 +2155,159 @@ fn free_form_open_point_reply_reaches_planner_and_reviewer_without_another_card(
         );
     }
 }
+
+fn seed_requirements_wait(h: &Harness, id: &str, thread: &str) {
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let wait = json!({
+        "wait_id": "wait-1",
+        "stage_id": "ask",
+        "kind": "question",
+        "question": "Who uses this?",
+        "questions": [{"id": "q1", "text": "Who uses this?"}],
+        "options": [{"id": "answer", "label": "Answer"}, {"id": "proceed", "label": "Proceed"}]
+    });
+    db.execute(
+        "INSERT INTO requirements_runs
+            (run_id, workflow_id, engine, remote_run_id, project_id, thread_id, wire_thread_id, origin,
+             status, phase, stage, waiting_for, wait, bookmark_token, max_rounds, started_at_ms, updated_at_ms)
+         VALUES (?1, 'desktop-requirements', 'brain', ?1, 'shop', ?2, ?2, 'chat',
+             'active', 'human', 'ask', 'human', ?3, 'saved-token', 2, 0, 0)",
+        rusqlite::params![id, thread, wait.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO requirements_data(run_id, request) VALUES (?1, 'Export invoices')",
+        [id],
+    )
+    .unwrap();
+}
+
+#[test]
+fn expired_remote_requirements_persists_local_engine_on_reopen() {
+    use tamma_workflows::requirements::LocalBackend;
+
+    #[derive(Debug)]
+    struct EmptyDirectory(LocalBackend);
+    impl RequirementsBackend for EmptyDirectory {
+        fn workflow_id(&self) -> &'static str {
+            "desktop-requirements"
+        }
+        fn engine(&self) -> &'static str {
+            "brain"
+        }
+        fn start(
+            &self,
+            id: &str,
+            ctx: &tamma_workflows::requirements::RunContext,
+            max: u32,
+            now: i64,
+        ) -> tamma_workflows::Result<tamma_workflows::requirements::Advance> {
+            self.0.start(id, ctx, max, now)
+        }
+        fn next_step(
+            &self,
+            t: &str,
+            seq: u32,
+            s: &str,
+            r: &tamma_workflows::requirements::ReqReceipt,
+            n: i64,
+        ) -> tamma_workflows::Result<tamma_workflows::requirements::Advance> {
+            self.0.next_step(t, seq, s, r, n)
+        }
+        fn cancel(
+            &self,
+            t: &str,
+        ) -> tamma_workflows::Result<tamma_workflows::requirements::Advance> {
+            self.0.cancel(t)
+        }
+        fn respond(
+            &self,
+            t: &str,
+            w: &str,
+            c: &str,
+            n: i64,
+        ) -> tamma_workflows::Result<tamma_workflows::requirements::Advance> {
+            self.0.respond(t, w, c, n)
+        }
+        fn active(
+            &self,
+            _thread: Option<&str>,
+        ) -> tamma_workflows::Result<Option<Vec<tamma_workflows::requirements::ActiveRun>>>
+        {
+            Ok(Some(vec![]))
+        }
+    }
+
+    let h = Harness::new();
+    let wf = h.open();
+    seed_requirements_wait(&h, "req-expired", "expired");
+    wf.set_requirements_brain(Arc::new(EmptyDirectory(LocalBackend::default())));
+    wf.set_kicker(Arc::new(|_| {}));
+    wf.requirements_resume(json!({"project_id": "shop"}))
+        .unwrap();
+    drop(wf);
+
+    let saved = h
+        .open()
+        .requirements_get(json!({"run_id": "req-expired"}))
+        .unwrap();
+    assert_eq!(saved["engine"], "local");
+    assert!(saved["wait"].is_null());
+    assert_eq!(saved["status"], "active");
+}
+
+#[test]
+fn requirements_list_filters_thread_before_applying_limit() {
+    let h = Harness::new();
+    let wf = h.open();
+    seed_requirements_wait(&h, "req-a", "invoices");
+    seed_requirements_wait(&h, "req-b", "billing");
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "UPDATE requirements_runs SET updated_at_ms = 10 WHERE run_id = 'req-b'",
+        [],
+    )
+    .unwrap();
+    let page = wf
+        .requirements_list(json!({"project_id": "shop", "thread_id": "invoices", "limit": 1}))
+        .unwrap();
+    assert_eq!(page["runs"].as_array().unwrap().len(), 1, "{page}");
+    assert_eq!(page["runs"][0]["run_id"], "req-a", "{page}");
+}
+
+#[test]
+fn requirements_respond_replay_preserves_status_phase_and_sets_replayed() {
+    let h = Harness::new();
+    let wf = h.open();
+    seed_requirements_wait(&h, "req-one", "invoices");
+    wf.set_kicker(Arc::new(|_| {}));
+    let answer = json!({
+        "run_id": "req-one",
+        "wait_id": "wait-1",
+        "choice": "answer",
+        "note": "Admins only",
+        "command_id": "reply-1"
+    });
+    let first = wf
+        .requirements_respond(answer.clone(), "local:test")
+        .unwrap();
+    assert_eq!(first["phase"], "respond");
+    assert_eq!(first["status"], "active");
+    assert_eq!(first["waiting_for_you"], false);
+
+    let replay = h
+        .open()
+        .requirements_respond(answer.clone(), "local:test")
+        .unwrap();
+    for field in ["run_id", "status", "phase", "waiting_for_you"] {
+        assert_eq!(replay[field], first[field], "{field}: {replay}");
+    }
+    assert_eq!(replay["replayed"], true, "{replay}");
+
+    let mut conflicting = answer;
+    conflicting["note"] = json!("Different note");
+    assert!(h
+        .open()
+        .requirements_respond(conflicting, "local:test")
+        .is_err());
+}
