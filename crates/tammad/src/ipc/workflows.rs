@@ -203,12 +203,11 @@ fn agent_call(
                             "only a running agent can ask its project's Tamma, and only for its own turn",
                         )
                     })?;
-                let id_by_agent = turns
+                // Both checks look up the same turn, so passing both binds the two tokens
+                // to it.
+                turns
                     .authenticate_running_agent(tid, tok)
                     .ok_or_else(|| refused("agent token does not match the running turn"))?;
-                if id_by_turn.turn_id != id_by_agent.turn_id {
-                    return Err(refused("agent token does not match the running turn"));
-                }
                 check_session_binding(&id_by_turn, &thread_session(threads, tok)?)?;
                 id_by_turn
             }
@@ -285,11 +284,9 @@ fn tool_caller(
     let refused = |m: &str| WorkflowError::new(ErrorCode::InvalidRequest, m.to_owned());
     if let Some(token) = raw["agent_token"].as_str().filter(|t| !t.is_empty()) {
         let threads = threads.ok_or_else(|| refused("agent threads are unavailable"))?;
-        let (thread_id, project) = threads
+        let (thread_id, project_id) = threads
             .agent_identity(token)
             .map_err(|_| refused("invalid or expired agent token"))?;
-        let project_id =
-            project.ok_or_else(|| refused("this agent is not working in a project"))?;
         if let Some(claimed) = raw["project_id"].as_str() {
             if claimed != project_id {
                 return Err(refused("agents can only use tools for their own project"));
@@ -335,10 +332,9 @@ fn git_tool_call(
         .filter(|t| !t.is_empty())
         .ok_or_else(|| refused("Only an agent commits through this tool, with its token."))?;
     let threads = threads.ok_or_else(|| refused("agent threads are unavailable"))?;
-    let (thread_id, project) = threads
+    let (thread_id, project_id) = threads
         .agent_identity(token)
         .map_err(|_| refused("invalid or expired agent token"))?;
-    let project_id = project.ok_or_else(|| refused("this agent is not working in a project"))?;
     if raw["project_id"]
         .as_str()
         .is_some_and(|claimed| claimed != project_id)

@@ -246,10 +246,6 @@ struct EventsParams {
     wait_ms: Option<u64>,
 }
 
-fn to_value<T: serde::Serialize>(v: &T) -> Result<Value, HubError> {
-    serde_json::to_value(v).map_err(|e| HubError::internal(e.to_string()))
-}
-
 fn call(
     state: &ServerState,
     hub: &Arc<ProviderHub>,
@@ -446,7 +442,7 @@ fn call(
         "provider.handoff.plan" => {
             let p: HandoffParams = params(raw)?;
             hub.plan_handoff(&p.workflow_id, &p.target_instance_id)
-                .and_then(|h| to_value(&h))
+                .map(|h| serde_json::to_value(h).expect("a context hand-off serializes"))
         }
         "provider.budget.status" => {
             hub.budget_status(params::<BudgetStatusParams>(raw)?.scope.as_deref())

@@ -103,32 +103,31 @@ impl DaemonExecutor {
     }
 
     fn ensure_worktree(&self, ctx: &StepContext<'_>) -> bool {
-        self.ensure_worktree_until(ctx.cancel)
+        self.ensure_worktree_until(ctx.cancel).is_some()
     }
 
-    fn ensure_worktree_until(&self, cancel: &tokio_util::sync::CancellationToken) -> bool {
-        if self.worktree.get().is_some() {
-            return true;
+    /// The work's managed checkout, created (after its approval) when it does not exist yet.
+    fn ensure_worktree_until(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Option<PathBuf> {
+        if let Some(path) = self.worktree.get() {
+            return Some(path.clone());
         }
-        let Some(wf) = self.workflow.as_ref() else {
-            return false;
-        };
+        let wf = self.workflow.as_ref()?;
         if !self.allowed_until(
             cancel,
             "effect:worktree.create",
             "Create a project worktree?",
         ) {
-            return false;
+            return None;
         }
-        let Some(path) = self
+        let path = self
             .workflows
             .upgrade()
-            .and_then(|w| w.cloud_worktree(wf).ok())
-        else {
-            return false;
-        };
-        let _ = self.worktree.set(path);
-        true
+            .and_then(|w| w.cloud_worktree(wf).ok())?;
+        // A concurrent caller may have set it first; both name the work's one checkout.
+        Some(self.worktree.get_or_init(|| path).clone())
     }
 
     fn root(&self) -> Option<PathBuf> {
@@ -846,12 +845,10 @@ impl DaemonExecutor {
         let (Some(w), Some(work)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
             return Err(BrainClientError::NoWorkspace);
         };
-        if !self.allowed_until(cancel, "tool:test_run", "Run the project checks?")
-            || !self.ensure_worktree_until(cancel)
-        {
+        if !self.allowed_until(cancel, "tool:test_run", "Run the project checks?") {
             return Err(BrainClientError::NoWorkspace);
         }
-        let Some(root) = self.worktree.get().cloned() else {
+        let Some(root) = self.ensure_worktree_until(cancel) else {
             return Err(BrainClientError::NoWorkspace);
         };
         // What was asked; the requirements, the answers, the plan, the test specification and
@@ -1402,7 +1399,7 @@ impl ChatPlanner {
         // The same `effect:worktree.create` check as every other Tamma AI step: the person
         // approves the checkout (or policy allows it) before the hunt touches the project. The
         // check gives up when the work run stops or the daemon does.
-        if !exec.ensure_worktree_until(&self.shutdown) {
+        let Some(root) = exec.ensure_worktree_until(&self.shutdown) else {
             // The daemon stopped while the approval was open: the work run is not failed; it
             // asks again after the restart.
             if self.shutdown.is_cancelled() {
@@ -1417,27 +1414,27 @@ impl ChatPlanner {
                 "DEVRUN.WORKTREE_DECLINED",
                 "The debug run needs a project worktree, and it was not created.",
             ));
-        }
-        let root = exec.worktree.get().cloned().ok_or_else(|| {
-            tamma_workflows::WorkflowError::conflict("Project worktree unavailable.")
-        })?;
+        };
         let request = tamma_workflows::engine::work_request_text(&workflow.params);
-        // The same run context as the requirements run that named `desktop-debug`.
-        let source = w.requirements_source(workflow)?;
+        // The same run context as the requirements run that named `desktop-debug`. Only a
+        // requirements hand-off starts a debug run, and a hand-off names its requirements run.
+        let Some(source) = w.requirements_source(workflow)? else {
+            return Err(tamma_workflows::WorkflowError::internal(
+                "A debug run starts only from a requirements hand-off.",
+            ));
+        };
         let id = w.devrun_start(&DevStart {
             kind: Kind::Debug,
             project_id: workflow.project_id.clone(),
-            thread_id: source.as_ref().map(|s| s.thread_id.clone()),
+            thread_id: Some(source.thread_id),
             work_workflow_id: workflow.workflow_id.clone(),
             work_stage: "cloud/debug".into(),
             parent_run_id: None,
             request,
             labels: labels_of(&workflow.params),
             worktree: root.clone(),
-            origin: source
-                .as_ref()
-                .map_or_else(|| "issue".to_owned(), |s| s.origin.clone()),
-            request_id: Some(source.map_or_else(|| workflow.workflow_id.clone(), |s| s.request_id)),
+            origin: source.origin,
+            request_id: Some(source.request_id),
             test_command: exec.confirmed_command(&root, "tests", "test_command"),
             lint_command: exec.confirmed_command(&root, "lint", "lint_command"),
             base_oid: head_oid(&root),

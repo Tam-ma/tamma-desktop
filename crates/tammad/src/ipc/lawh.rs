@@ -59,7 +59,8 @@ pub(crate) fn store_request(e: &LawhEvent) -> Result<tamma_store::AppendRequest,
     );
     let mut req = tamma_store::AppendRequest::events(vec![event]);
     req.command = Some(tamma_store::CommandIdentity {
-        principal: PrincipalId::new(STORE_PRINCIPAL).map_err(|err| err.to_string())?,
+        principal: PrincipalId::new(STORE_PRINCIPAL)
+            .expect("STORE_PRINCIPAL is a valid principal ID"),
         command_id: CommandId::parse(&e.key).map_err(|err| err.to_string())?,
         digest,
     });

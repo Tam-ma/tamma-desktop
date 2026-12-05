@@ -183,10 +183,14 @@ pub struct AgentSessionInfo {
 impl Threads {
     /// The thread and project an agent token speaks for, so daemon-side gates (Tamma's
     /// built-in tools) bind a call to the agent's own project. Never returns the token.
-    pub fn agent_identity(&self, token: &str) -> Result<(String, Option<String>)> {
+    pub fn agent_identity(&self, token: &str) -> Result<(String, String)> {
         let token = AgentToken(token.to_owned());
         let sender = self.read(|c| token.resolve(c))?;
-        Ok((sender.thread_id.unwrap_or_default(), sender.project))
+        // `agent_tokens.thread_id` and `project_id` are NOT NULL, so a resolved token has both.
+        Ok((
+            sender.thread_id.unwrap_or_default(),
+            sender.project.unwrap_or_default(),
+        ))
     }
 
     /// Full running-attempt session identity for an `agent_token` (thread, attempt, project,
