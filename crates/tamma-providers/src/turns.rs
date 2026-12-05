@@ -232,6 +232,13 @@ pub struct BufferedEvent {
 /// Pushes one event of a turn live (e.g. a JSON-RPC notification). Must not block.
 pub type TurnNotifier = Arc<dyn Fn(&str, &BufferedEvent) + Send + Sync>;
 
+/// Told the workflow id of a turn that raised or resolved a tool approval (ids only; what was
+/// asked stays with the turn). See [`ActiveTurnRegistry::set_approvals_listener`].
+pub type ApprovalsListener = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// The registry's approvals listener, shared with each live turn.
+type ApprovalsListenerSlot = Arc<Mutex<Option<ApprovalsListener>>>;
+
 #[derive(Debug, Clone, Serialize)]
 struct PendingApproval {
     request: ApprovalRequest,
@@ -339,6 +346,10 @@ struct LiveTurn {
     control: TurnControl,
     agent_anchor: crate::run_ports::TurnAnchorSlot,
     state: Mutex<TurnState>,
+    /// Serializes operator answers to this turn's approvals, so the durable record a caller
+    /// writes in [`ActiveTurnRegistry::respond_recorded`] always matches the answer delivered.
+    /// Never held together with `state` by anything but `respond_recorded`, and taken first.
+    answering: Mutex<()>,
     changed: Condvar,
     /// Dropped once the turn finishes, releasing whatever the notifier holds (e.g. the
     /// starting connection's outbound queue).
@@ -346,6 +357,7 @@ struct LiveTurn {
     /// Effective `XDG_CONFIG_HOME` passed to the child process via `LaunchEnv`.
     xdg_config_home: Arc<Mutex<Option<std::path::PathBuf>>>,
     store: EventSink,
+    approvals_listener: ApprovalsListenerSlot,
 }
 
 fn now_ms() -> i64 {
@@ -843,6 +855,16 @@ impl LiveTurn {
         if let Some(n) = notify {
             n(&self.turn_id, &buffered);
         }
+        if matches!(kind, "approval_requested" | "approval_resolved") {
+            let listener = self
+                .approvals_listener
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if let Some(l) = listener {
+                l(&self.workflow_id);
+            }
+        }
     }
 }
 
@@ -1093,6 +1115,7 @@ pub struct ActiveTurnRegistry {
     agent: OnceLock<Arc<dyn AgentChannel>>,
     /// Set by [`Self::cancel_all`] (the daemon is stopping): no new turn starts after it.
     stopping: AtomicBool,
+    approvals_listener: ApprovalsListenerSlot,
 }
 
 impl std::fmt::Debug for ActiveTurnRegistry {
@@ -1112,7 +1135,18 @@ impl ActiveTurnRegistry {
             store,
             agent: OnceLock::new(),
             stopping: AtomicBool::new(false),
+            approvals_listener: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Installs who is told each time a turn raises a tool approval or one is resolved
+    /// (answered, timed out, or ended with the turn), with the turn's workflow id. The last
+    /// call wins; it applies to turns already running too. Called with no lock held.
+    pub fn set_approvals_listener(&self, listener: ApprovalsListener) {
+        *self
+            .approvals_listener
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(listener);
     }
 
     /// Whether the daemon is stopping ([`Self::cancel_all`] ran): turns that end now were
@@ -1426,10 +1460,12 @@ impl ActiveTurnRegistry {
                 finished_at_ms: None,
                 net_watch: HashMap::new(),
             }),
+            answering: Mutex::new(()),
             changed: Condvar::new(),
             notify: Mutex::new(notify),
             xdg_config_home: xdg_slot.clone(),
             store: self.store.clone(),
+            approvals_listener: self.approvals_listener.clone(),
         });
         let sink = RegistrySink {
             turn: turn.clone(),
@@ -1622,8 +1658,50 @@ impl ActiveTurnRegistry {
         choice: ApprovalChoice,
         reason: Option<&str>,
     ) -> Result<Value, HubError> {
+        self.respond_recorded(turn_id, request_id, choice, reason, &|_| Ok(()), &|| {})
+    }
+
+    /// [`Self::respond`], making the answer durable before the approval is consumed.
+    ///
+    /// `record` runs while the approval is still pending. When it fails, the approval stays
+    /// pending and the same answer can be retried. When it succeeds but the approval can no
+    /// longer be delivered (it timed out or the turn ended meanwhile), `retract` undoes it.
+    /// Answers to one turn are serialized, so concurrent answers cannot record one decision
+    /// and deliver another.
+    pub fn respond_recorded(
+        &self,
+        turn_id: &str,
+        request_id: &str,
+        choice: ApprovalChoice,
+        reason: Option<&str>,
+        record: &dyn Fn(&ApprovalDecision) -> Result<(), HubError>,
+        retract: &dyn Fn(),
+    ) -> Result<Value, HubError> {
         let turn = self.get(turn_id)?;
         let decision = choice.decision(reason);
+        let _answering = turn.answering.lock().unwrap_or_else(|p| p.into_inner());
+        let no_pending = || {
+            HubError::not_found("no pending approval with that request_id (it may have timed out)")
+        };
+        if !turn.lock().pending.contains_key(request_id) {
+            return Err(no_pending());
+        }
+        record(&decision)?;
+        let result = Self::deliver(&turn, turn_id, request_id, choice, decision);
+        if result.is_err() {
+            retract();
+        }
+        result
+    }
+
+    /// Consumes the pending approval and hands `decision` to the waiting tool call.
+    fn deliver(
+        turn: &LiveTurn,
+        turn_id: &str,
+        request_id: &str,
+        choice: ApprovalChoice,
+        decision: ApprovalDecision,
+    ) -> Result<Value, HubError> {
         let (tx, meta) = {
             let mut st = turn.lock();
             let meta = st
@@ -1829,6 +1907,82 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[test]
+    fn a_recorded_answer_keeps_the_approval_until_recorded_and_retracts_if_undelivered() {
+        use std::cell::{Cell, RefCell};
+        let registry = ActiveTurnRegistry::new(Arc::new(|_| {}));
+        let spec: TurnStartSpec =
+            serde_json::from_value(json!({"workflow_id":"w", "input":"test"})).unwrap();
+        let (turn, exec) = registry
+            .register(
+                Arc::new(tamma_decide::RulesEngine),
+                &spec.turn_spec(),
+                None,
+                true,
+                Duration::from_secs(5),
+                None,
+                None,
+            )
+            .unwrap();
+        let ask = |id: &str| {
+            let req: ApprovalRequest =
+                serde_json::from_value(json!({"tool_name":"Write","request_id":id})).unwrap();
+            exec.sink
+                .on_event(TurnEvent::ApprovalRequested(req.clone()));
+            req
+        };
+        let recorded = RefCell::new(Vec::new());
+        let retracted = Cell::new(0);
+        let offline = |_: &ApprovalDecision| Err(HubError::internal("input store offline"));
+        let online = |d: &ApprovalDecision| {
+            recorded.borrow_mut().push(d.clone());
+            Ok(())
+        };
+        let retract = || retracted.set(retracted.get() + 1);
+
+        // A failed record leaves the approval pending and unresolved, so it can be retried.
+        let req = ask("1");
+        let answer = |record: &dyn Fn(&ApprovalDecision) -> Result<(), HubError>| {
+            registry.respond_recorded(
+                &turn.turn_id,
+                "1",
+                ApprovalChoice::AllowOnce,
+                None,
+                record,
+                &retract,
+            )
+        };
+        assert!(answer(&offline).is_err());
+        assert!(turn.lock().pending.contains_key("1"));
+        assert!(!turn
+            .lock()
+            .events
+            .iter()
+            .any(|e| kind_of(&e.event) == "approval_resolved"));
+        answer(&online).unwrap();
+        assert_eq!(exec.decide(&req), ApprovalDecision::AllowOnce);
+        assert_eq!(*recorded.borrow(), [ApprovalDecision::AllowOnce]);
+        // A consumed approval records nothing more.
+        assert!(answer(&online).is_err());
+        assert_eq!(recorded.borrow().len(), 1);
+        assert_eq!(retracted.get(), 0);
+
+        // Recorded, but nobody waits for the answer any more: the record is retracted.
+        ask("2");
+        drop(turn.lock().parked.remove("2"));
+        let undelivered = registry.respond_recorded(
+            &turn.turn_id,
+            "2",
+            ApprovalChoice::Deny,
+            None,
+            &online,
+            &retract,
+        );
+        assert!(undelivered.is_err());
+        assert_eq!(recorded.borrow().len(), 2);
+        assert_eq!(retracted.get(), 1);
     }
 
     #[test]

@@ -398,6 +398,16 @@ fn load_intake(
         .optional()?)
 }
 
+/// An intake the caller has claimed or just written. The product never deletes or rekeys an
+/// intake, so a missing row is a database error like any other.
+fn require_intake(conn: &rusqlite::Connection, project_id: &str, issue: &str) -> Result<IntakeRow> {
+    Ok(conn.query_row(
+        &format!("SELECT {INTAKE_COLUMNS} FROM intakes WHERE project_id = ?1 AND issue = ?2"),
+        params![project_id, issue],
+        intake_row,
+    )?)
+}
+
 /// Intake states in which the issue is already being worked on (a new request is a no-op).
 const ACTIVE: &[&str] = &["running", "awaiting_check", "closing"];
 /// A start or a close that has not settled after this long was cut off by a restart.
@@ -646,8 +656,8 @@ impl Workflows {
     /// The forecast of every planned step of the intake flow at the project's current
     /// automation level (rules only: no audit events, no remote decider, nothing runs).
     pub fn intake_forecast(&self) -> Result<crate::decision::PlanForecast> {
-        let def = definition(INTAKE_DEFINITION)
-            .ok_or_else(|| WorkflowError::invalid("the issue flow is unavailable"))?;
+        // The shipped catalog always holds the intake flow (`engine::catalog`).
+        let def = definition(INTAKE_DEFINITION).expect("the shipped catalog has the intake flow");
         let policy = self.read(crate::policy::load_policy)?;
         let dial = policy.global_dial;
         let catalog = shipped_catalog();
@@ -867,8 +877,7 @@ impl Workflows {
                                    AND workflow_id IS NULL",
                                 params![p.intake_id, w, now, p.attempt],
                             )?;
-                            let followed = load_intake(tx, &project_id, &key)?
-                                .ok_or_else(|| WorkflowError::internal("intake row missing"))?;
+                            let followed = require_intake(tx, &project_id, &key)?;
                             return Ok(Err((followed, true)));
                         }
                     }
@@ -899,9 +908,7 @@ impl Workflows {
                     )?;
                 }
             }
-            load_intake(tx, &project_id, &key)?
-                .ok_or_else(|| WorkflowError::internal("intake row missing"))
-                .map(Ok)
+            require_intake(tx, &project_id, &key).map(Ok)
         })?;
         let row = match claim {
             Ok(row) => row,
@@ -1071,9 +1078,7 @@ impl Workflows {
                             return self.intake_superseded(&project_id, &key);
                         }
                     }
-                    let row = self
-                        .read(|c| load_intake(c, &project_id, &key))?
-                        .ok_or_else(|| WorkflowError::internal("intake row missing"))?;
+                    let row = self.read(|c| require_intake(c, &project_id, &key))?;
                     self.intake_event("ORC.INTAKE.UPDATED", &row, json!({"status": "running"}))?;
                     Ok(json!({
                         "intake_id": row.intake_id, "state": "running", "verdict": v.kind,
@@ -1095,9 +1100,7 @@ impl Workflows {
                         &project_id,
                         &format!("Tamma could not start work on {key}: {reason}"),
                     )?;
-                    let row = self
-                        .read(|c| load_intake(c, &project_id, &key))?
-                        .ok_or_else(|| WorkflowError::internal("intake row missing"))?;
+                    let row = self.read(|c| require_intake(c, &project_id, &key))?;
                     self.intake_event("ORC.INTAKE.UPDATED", &row, json!({"status": "failed"}))?;
                     Ok(
                         json!({"intake_id": row.intake_id, "state": "failed", "verdict": v.kind, "headline": v.headline}),
@@ -1125,9 +1128,7 @@ impl Workflows {
     /// What a start that lost its claim to another one returns: the current state, as if
     /// asked while that other start runs.
     fn intake_superseded(&self, project_id: &str, key: &str) -> Result<Value> {
-        let current = self
-            .read(|c| load_intake(c, project_id, key))?
-            .ok_or_else(|| WorkflowError::internal("intake row missing"))?;
+        let current = self.read(|c| require_intake(c, project_id, key))?;
         Ok(json!({
             "intake_id": current.intake_id, "state": current.state,
             "workflow_id": current.workflow_id,

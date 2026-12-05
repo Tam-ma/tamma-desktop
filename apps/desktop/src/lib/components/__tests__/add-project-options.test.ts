@@ -16,7 +16,7 @@ import type { CommandName } from "../../ipc/types";
 import {
   addProjectError, checkGitUrl, cloneProgress, filterRepos, projectNameError, repoCloneUrl,
 } from "../../shell/new-project.svelte";
-import { addProjectTargets, THIS_COMPUTER, type AddProjectTarget } from "../../shell/add-project-target.svelte";
+import { addProjectTargets, THIS_COMPUTER, thisComputer, type AddProjectTarget } from "../../shell/add-project-target.svelte";
 import { daemon } from "../../stores/daemon.svelte";
 import { applyBatch, initialDaemonState } from "../../stores/reducer";
 import { ui } from "../../stores/ui.svelte";
@@ -475,7 +475,7 @@ describe("Add project targets (the computer each option runs on)", () => {
       clone: () => new Promise((_, reject) => { release = () => reject(new TransportError("GIT.CLONE_CANCELLED", "cancelled")); }),
       cancelClone,
     };
-    const unregister = addProjectTargets.register(remote);
+    addProjectTargets.list = [thisComputer, remote];
     try {
       render(AddProjectPrompt, { props: { initial: "host", initialTarget: "studio-mac" } });
       expect(await screen.findByTestId("add-project-host-none")).toBeInTheDocument();
@@ -489,15 +489,14 @@ describe("Add project targets (the computer each option runs on)", () => {
       await waitFor(() => expect(screen.queryByTestId("add-project-clone-progress")).toBeNull());
       expect(screen.getByTestId("add-project-url")).toHaveValue("https://github.com/other/shop.git");
     } finally {
-      unregister();
+      addProjectTargets.list = [thisComputer];
     }
   });
 
-  it("shows no computer selector while this computer is the only target", () => {
+  it("runs on this computer when no other target is chosen", () => {
     const { request } = fakeHost();
     expect(addProjectTargets.list.map((t) => t.id)).toEqual([THIS_COMPUTER]);
     render(AddProjectPrompt, { props: { initial: "new" } });
-    expect(screen.queryByTestId("add-project-target")).toBeNull();
     expect(screen.getByTestId("add-project-options")).toHaveAttribute("data-target", THIS_COMPUTER);
     expect(request).toHaveBeenCalledWith("projects_root_get", {});
   });
@@ -505,14 +504,9 @@ describe("Add project targets (the computer each option runs on)", () => {
   it("runs every option's steps on the chosen computer, and nothing on this one", async () => {
     const { request, call } = fakeHost();
     const { target, steps } = otherComputer();
-    const unregister = addProjectTargets.register(target);
+    addProjectTargets.list = [thisComputer, target];
     try {
-      render(AddProjectPrompt, { props: { initial: "new" } });
-      const select = screen.getByTestId("add-project-target");
-      expect(select).toHaveAccessibleName(en["project.target.label"]);
-      expect(select).toHaveValue(THIS_COMPUTER);
-      expect(within(select).getAllByRole("option").map((o) => o.textContent)).toEqual([en["project.target.thisComputer"], "Studio Mac"]);
-      await userEvent.selectOptions(select, "studio-mac");
+      render(AddProjectPrompt, { props: { initial: "new", initialTarget: "studio-mac" } });
       request.mockClear();
       call.mockClear();
 
@@ -555,9 +549,8 @@ describe("Add project targets (the computer each option runs on)", () => {
       expect(call).not.toHaveBeenCalled();
       expect(auditControls(document.body).problems).toEqual([]);
     } finally {
-      unregister();
+      addProjectTargets.list = [thisComputer];
     }
-    expect(addProjectTargets.list.map((t) => t.id)).toEqual([THIS_COMPUTER]);
   });
 });
 

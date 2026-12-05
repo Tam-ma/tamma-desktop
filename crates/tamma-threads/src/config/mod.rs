@@ -437,13 +437,9 @@ pub fn line_of(content: &str, offset: usize) -> usize {
 #[allow(clippy::result_large_err)]
 pub fn parse_toml(content: &str, file: &str) -> Result<Value, Diagnostic> {
     match toml::from_str::<toml::Table>(content) {
-        Ok(t) => serde_json::to_value(t).map_err(|e| {
-            Diagnostic::error(
-                "CONFIG.PARSE_ERROR",
-                file,
-                format!("unsupported TOML value: {e}"),
-            )
-        }),
+        // A parsed table has string keys and serde-compatible values; non-finite floats
+        // become null, so the conversion cannot fail.
+        Ok(t) => Ok(serde_json::to_value(t).expect("a parsed TOML table converts to JSON")),
         Err(e) => {
             let mut d = Diagnostic::error("CONFIG.PARSE_ERROR", file, e.message().to_owned());
             d.file = Some(file.to_owned());
@@ -454,8 +450,27 @@ pub fn parse_toml(content: &str, file: &str) -> Result<Value, Diagnostic> {
 }
 
 /// Serializes a JSON object as TOML (Config Studio power mode).
+///
+/// TOML integers are signed 64-bit, so an unsigned value above `i64::MAX` is
+/// refused here rather than written into a file [`parse_toml`] would reject.
 pub fn to_toml(v: &Value) -> Result<String, String> {
+    if let Some(n) = unrepresentable_integer(v) {
+        return Err(format!(
+            "integer {n} is out of range for TOML (maximum {})",
+            i64::MAX
+        ));
+    }
     toml::to_string_pretty(v).map_err(|e| e.to_string())
+}
+
+/// The first number in `v` that is neither an `i64` nor a float.
+fn unrepresentable_integer(v: &Value) -> Option<&serde_json::Number> {
+    match v {
+        Value::Number(n) if !n.is_i64() && !n.is_f64() => Some(n),
+        Value::Array(items) => items.iter().find_map(unrepresentable_integer),
+        Value::Object(map) => map.values().find_map(unrepresentable_integer),
+        _ => None,
+    }
 }
 
 fn collect_files(dir: &Path, exts: &[&str], recursive: bool, out: &mut Vec<PathBuf>) {

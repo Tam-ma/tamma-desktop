@@ -8,7 +8,7 @@ import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { tammaAi } from "../../brain/brain.svelte";
-import { guidanceFor, normalizeBrainRun, normalizeBrainStatus, normalizeRunList, shortThumb } from "../../brain/tamma-ai";
+import { guidanceFor, normalizeBrainStatus, shortThumb } from "../../brain/tamma-ai";
 import { i18n } from "../../i18n/i18n.svelte";
 import { DemoTransport } from "../../../test/fixtures/demo-transport";
 import { daemon } from "../../stores/daemon.svelte";
@@ -40,16 +40,7 @@ describe("Wave 14C Tamma AI normalizers", () => {
     expect(lite.engineChoosable).toBe(true);
   });
 
-  it("normalizes runs one level deep and maps guidance codes", () => {
-    const run = normalizeBrainRun({
-      run_id: "r1",
-      status: "retired",
-      last_error_code: "WORKFLOW.VERSION_RETIRED",
-      children: [{ run_id: "c1", depth: 1, parent_run_id: "r1", children: [{ run_id: "deep" }] }],
-    });
-    expect(run.errorCode).toBe("WORKFLOW.VERSION_RETIRED");
-    expect(run.children[0]?.children).toEqual([]);
-    expect(normalizeRunList({ runs: [{ run_id: "a" }, 5] })).toHaveLength(2);
+  it("maps guidance codes", () => {
     expect(guidanceFor("ENTITLEMENT.TAMMA_AI_REQUIRED")).toBe("entitlement");
     expect(guidanceFor("WORKFLOW.VERSION_RETIRED")).toBe("retired");
     expect(guidanceFor("CELL.UNAVAILABLE")).toBe("cell");
@@ -133,24 +124,6 @@ describe("Wave 14C Tamma AI panel", () => {
     expect(screen.getByTestId("tamma-ai-engine-lite")).toHaveAttribute("aria-checked", "true");
     expect(screen.getByTestId("tamma-ai-engine-note")).toHaveTextContent("Sign in with a paid plan to choose the engine.");
     expect(screen.queryByTestId("tamma-ai-engine-in-use")).toBeNull();
-  });
-
-  it("shows entitlement guidance in Free mode and retirement guidance for a retired playbook", async () => {
-    render(TammaAiPanel);
-    await waitFor(() => expect(screen.getByTestId("tamma-ai-mode")).toBeInTheDocument());
-    await tammaAi.startRun("feature.v1", "Fix retry loop");
-    await waitFor(() => expect(screen.getByRole("alert")).toHaveAttribute("data-code", "ENTITLEMENT.TAMMA_AI_REQUIRED"));
-    expect(screen.getByRole("alert")).toHaveTextContent("This needs Tamma AI");
-
-    await tammaAi.link(true);
-    await tammaAi.startRun("legacy.v0", "Old flow");
-    await waitFor(() => expect(screen.getByRole("alert")).toHaveAttribute("data-code", "WORKFLOW.VERSION_RETIRED"));
-    expect(screen.getByRole("alert")).toHaveTextContent("workflow version was retired");
-
-    await tammaAi.startRun("feature.v1", "Fix retry loop");
-    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
-    expect(tammaAi.lastRun?.status).toBe("completed");
-    expect(tammaAi.lastRun?.children).toHaveLength(2);
   });
 
   it("renders in Arabic (RTL) with translated mode labels", async () => {

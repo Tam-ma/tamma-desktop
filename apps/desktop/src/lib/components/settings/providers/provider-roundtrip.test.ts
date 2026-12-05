@@ -2,7 +2,7 @@ import { afterEach, expect, it } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import AccountFolder from "./AccountFolder.svelte";
 import { normalizeSignIns, signInsFor, sameHome, chosenHome, firstUnused, usedByOther } from "./existingSignIns.svelte";
-import { ALL_CLI_DRIVERS, canonicalDriverKind, getDriverMeta, registryDrivers, registryLabel, isSupportedCliDriver } from "./providerDriverMeta";
+import { ALL_CLI_DRIVERS, canonicalDriverKind, getDriverMeta, registryDrivers, registryLabel } from "./providerDriverMeta";
 import { normalizeDetection, normalizeProviderInstance } from "./providerStatus";
 import { ProviderSettingsStore, PROVIDERS_STORAGE_KEY, parseNormalFolders } from "./providerStore.svelte";
 
@@ -62,7 +62,6 @@ it("makes valid registry entries available to offline account and tool labels", 
   expect(normalizeProviderInstance({ instance_id: "build", driver: entries[0]!.driverKind })?.displayName).toBe("Example tool");
   expect(registryLabel("acpRegistry:missing-driver")).toBe("missing driver");
   expect(canonicalDriverKind(" claude ")).toBe("claudeAgent");
-  expect(isSupportedCliDriver("acpRegistry:Invalid")).toBe(false);
   expect(registryDrivers(null)).toEqual([]);
 });
 

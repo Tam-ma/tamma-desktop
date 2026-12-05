@@ -97,18 +97,6 @@ export const thisComputer: AddProjectTarget = {
 class AddProjectTargets {
   list = $state.raw<readonly AddProjectTarget[]>([thisComputer]);
 
-  /** Adds a target (a paired computer, later); returns its removal. This computer stays first. */
-  register(target: AddProjectTarget): () => void {
-    if (this.list.some((t) => t.id === target.id)) return () => {};
-    this.list = [...this.list, target];
-    let active = true;
-    return () => {
-      if (!active) return;
-      active = false;
-      if (target.id !== THIS_COMPUTER) this.list = this.list.filter((t) => t !== target);
-    };
-  }
-
   /** The target with `id`, or this computer. */
   get(id?: string | null): AddProjectTarget {
     return this.list.find((t) => t.id === id) ?? thisComputer;

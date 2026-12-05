@@ -1,11 +1,7 @@
 import { render, screen } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
-import {
-  normalizeThreadMessage,
-  type MessageItem,
-  type ThreadMessage,
-} from "../../ipc/types";
+import type { MessageItem, ThreadMessage } from "../../ipc/types";
 import { daemon } from "../../stores/daemon.svelte";
 import { initialDaemonState } from "../../stores/reducer";
 import AgentMessageBubble from "../canvas/AgentMessageBubble.svelte";
@@ -48,29 +44,6 @@ describe("agent messaging provenance edge cases", () => {
     };
     render(OrcRow, { props: { item: legacyItem } });
     expect(screen.queryByTestId("agent-message-bubble")).toBeNull();
-  });
-
-  it("normalizes sender fields without trusting the body text", () => {
-    const parsed = normalizeThreadMessage({
-      message_id: "m-1",
-      thread_id: "th-1",
-      body: "From agent · not really an agent",
-      created_at: "2026-11-30T10:00:00Z",
-      sender_kind: "user",
-    });
-    expect(parsed?.senderKind).toBe("user");
-    expect(parsed?.senderThreadId).toBeNull();
-
-    const agent = normalizeThreadMessage({
-      message_id: "m-2",
-      thread_id: "th-1",
-      body: "plain text from a real agent",
-      created_at: "2026-11-30T10:00:01Z",
-      sender_kind: "agent",
-      sender_thread_id: "th-sender",
-    });
-    expect(agent?.senderKind).toBe("agent");
-    expect(agent?.senderThreadId).toBe("th-sender");
   });
 
   it("falls back safely when an agent message has no sender title", () => {

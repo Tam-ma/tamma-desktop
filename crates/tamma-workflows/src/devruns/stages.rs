@@ -70,7 +70,15 @@ pub trait DevAgent: Send + Sync + std::fmt::Debug {
     fn pending_approvals(&self, _workflow_id: &str) -> usize {
         0
     }
+    /// Installs who is told (with the work run's id) each time one of those turns raises a
+    /// tool approval or one is resolved, so the work run's stage sub-thread can say whether
+    /// the person is needed. An agent whose approvals never change ignores it.
+    fn watch_approvals(&self, _listener: ApprovalsListener) {}
 }
+
+/// Told the work run's id when its turns' pending tool approvals change (see
+/// [`DevAgent::watch_approvals`]).
+pub type ApprovalsListener = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// No agent is bound: debug and coding runs do not start (the implement stage keeps its
 /// built-in loop).
@@ -94,6 +102,16 @@ pub struct ScriptedTurn {
     pub error: Option<PortError>,
 }
 
+/// The scripted agent's approvals listener (a closure has no `Debug`).
+#[derive(Default)]
+struct ListenerSlot(Mutex<Option<ApprovalsListener>>);
+
+impl std::fmt::Debug for ListenerSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ListenerSlot")
+    }
+}
+
 /// A test agent: replies queued per (kind, stage), in order. Files are written in the turn's
 /// folder before the reply (a stage's edits).
 #[derive(Debug, Default)]
@@ -107,6 +125,9 @@ pub struct ScriptedDevAgent {
     released: std::sync::Condvar,
     /// The tool approvals a person is asked for now (see [`DevAgent::pending_approvals`]).
     approvals: std::sync::atomic::AtomicUsize,
+    /// Told the work run's id by `raise_pending_approvals`, as a real turn raising or
+    /// resolving an approval tells it.
+    approvals_listener: ListenerSlot,
 }
 
 impl ScriptedDevAgent {
@@ -134,6 +155,16 @@ impl ScriptedDevAgent {
     /// The turns now wait on `n` tool approvals for a person.
     pub fn set_pending_approvals(&self, n: usize) {
         self.approvals.store(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The turns of work run `work` now wait on `n` tool approvals for a person, and the
+    /// approvals listener is told, as a real turn raising or resolving one tells it.
+    pub fn raise_pending_approvals(&self, work: &str, n: usize) {
+        self.set_pending_approvals(n);
+        let listener = lock(&self.approvals_listener.0).clone();
+        if let Some(l) = listener {
+            l(work);
+        }
     }
 
     /// Lets held turns go on.
@@ -189,6 +220,10 @@ impl DevAgent for ScriptedDevAgent {
 
     fn pending_approvals(&self, _workflow_id: &str) -> usize {
         self.approvals.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn watch_approvals(&self, listener: ApprovalsListener) {
+        *lock(&self.approvals_listener.0) = Some(listener);
     }
 
     fn cancel_turns(&self, workflow_id: &str, kind: Kind) {
@@ -623,10 +658,10 @@ pub fn prompt(
 }
 
 /// A reply read into what the driver records and sends.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Parsed {
     /// The receipt's closed values (documents and the measured values are added later).
-    pub receipt: Option<StepReceipt>,
+    pub receipt: StepReceipt,
     /// Documents to keep locally and report by hash.
     pub documents: Vec<(DocKind, String)>,
     pub facts: Facts,
@@ -668,11 +703,12 @@ fn status_of(v: &Value) -> Status {
 /// Reads a stage's reply. A reply that is not a JSON object is a failed step.
 pub fn read_reply(kind: Kind, stage: &str, round: u32, raw: &str, facts: &Facts) -> Parsed {
     let mut out = Parsed {
+        receipt: StepReceipt::with_status(Status::Failed),
+        documents: Vec::new(),
         facts: facts.clone(),
-        ..Parsed::default()
+        questions: Vec::new(),
     };
     let Some(v) = extract_json_object(raw) else {
-        out.receipt = Some(StepReceipt::with_status(Status::Failed));
         out.facts.notes =
             Some("The last reply was not one JSON object. Reply with only the JSON object.".into());
         return out;
@@ -689,7 +725,7 @@ pub fn read_reply(kind: Kind, stage: &str, round: u32, raw: &str, facts: &Facts)
         Kind::Debug => read_debug(stage, round, &v, &mut r, &mut out),
         Kind::Coding => read_coding(stage, &v, &mut r, &mut out),
     }
-    out.receipt = Some(r);
+    out.receipt = r;
     out
 }
 
@@ -979,9 +1015,7 @@ mod tests {
         })
         .to_string();
         let p = read_reply(Kind::Debug, debug::GATHER, 0, &raw, &Facts::default());
-        let r = p
-            .receipt
-            .unwrap_or_else(|| StepReceipt::with_status(Status::Failed));
+        let r = p.receipt;
         let wire = serde_json::to_string(&r).unwrap_or_default();
         assert!(!wire.contains("/home/dev"), "{wire}");
         assert!(!wire.contains("rm -rf"), "{wire}");
@@ -999,7 +1033,7 @@ mod tests {
         })
         .to_string();
         let p = read_reply(Kind::Coding, coding::RED, 0, &raw, &Facts::default());
-        let c = p.receipt.and_then(|r| r.coding).unwrap_or_default();
+        let c = p.receipt.coding.unwrap_or_default();
         assert_eq!(c.tests_written, None);
         let ev = &c.checks.unwrap_or_default()[0].evidence;
         assert!(ev.starts_with("sha256:") && !ev.contains("src/"));
@@ -1014,7 +1048,7 @@ mod tests {
             "sure, done",
             &Facts::default(),
         );
-        assert_eq!(p.receipt.map(|r| r.status), Some(Status::Failed));
+        assert_eq!(p.receipt.status, Status::Failed);
     }
     /// Every input a debug or coding stage needs has a source the driver reads for it: the
     /// work run (requirements, answers, plan, test spec, design, the review), the run's own

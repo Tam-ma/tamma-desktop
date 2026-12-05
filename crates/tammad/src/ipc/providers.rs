@@ -301,23 +301,40 @@ fn call(
         "provider.turn.cancel" => turns.cancel(&params::<TurnIdParams>(raw)?.turn_id),
         "provider.turn.approval.respond" => {
             let p: ApprovalRespondParams = params(raw)?;
-            turns
-                .respond(&p.turn_id, &p.request_id, p.decision, p.reason.as_deref())
-                .and_then(|v| {
-                    let decision = v["decision"]["decision"]
-                        .as_str()
-                        .ok_or_else(|| HubError::internal("missing tool approval decision"))?;
-                    let note = match p.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                        Some(reason) => format!("Tool approval: {decision} — {reason}"),
-                        None => format!("Tool approval: {decision}"),
-                    };
-                    record(
-                        &p.turn_id,
-                        &format!("{}:{}", p.turn_id, p.request_id),
-                        &note,
-                    )?;
-                    Ok(v)
-                })
+            let input_id = format!("{}:{}", p.turn_id, p.request_id);
+            // The completion input is written while the approval is still pending, so a
+            // failed write leaves the approval to be answered again instead of consuming it.
+            let record_answer = |decision: &tamma_providers::driver::ApprovalDecision| {
+                let decision = to_value(decision)?;
+                let decision = decision["decision"]
+                    .as_str()
+                    .ok_or_else(|| HubError::internal("missing tool approval decision"))?;
+                let note = match p.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(reason) => format!("Tool approval: {decision} — {reason}"),
+                    None => format!("Tool approval: {decision}"),
+                };
+                record(&p.turn_id, &input_id, &note)
+            };
+            let retract_answer = || {
+                if let (Some(w), Some(id)) = (&state.workflows, turns.workflow_owner(&p.turn_id)) {
+                    if let Err(e) = w.retract_turn_input(&id, &input_id) {
+                        tracing::warn!(
+                            workflow_id = %id,
+                            input_id = %input_id,
+                            error = %e.message,
+                            "an undelivered tool approval stays in the completion inputs"
+                        );
+                    }
+                }
+            };
+            turns.respond_recorded(
+                &p.turn_id,
+                &p.request_id,
+                p.decision,
+                p.reason.as_deref(),
+                &record_answer,
+                &retract_answer,
+            )
         }
         "provider.turn.events" => {
             let p: EventsParams = params(raw)?;

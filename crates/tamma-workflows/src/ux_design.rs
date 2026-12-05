@@ -757,7 +757,8 @@ pub(crate) fn escape_delimited(raw: &str) -> String {
 }
 
 fn escaped_json(value: &Value, max: usize) -> String {
-    let raw = serde_json::to_string(value).unwrap_or_else(|_| "null".into());
+    // A JSON value (string keys, no custom serializer) serialized into memory cannot fail.
+    let raw = serde_json::to_string(value).expect("a JSON value serializes");
     clip_utf8(&escape_delimited(&clip_utf8(&raw, max)), max)
 }
 
@@ -789,11 +790,11 @@ pub(crate) fn project_context(cwd: Option<&Path>) -> String {
         let remaining = MAX_EVIDENCE_BYTES - used;
         let content = clip_utf8(&file.content, remaining.min(MAX_EVIDENCE_FILE_BYTES));
         used = used.saturating_add(content.len());
-        let path = serde_json::to_string(&file.relative).unwrap_or_else(|_| "\"\"".into());
+        let path = serde_json::to_string(&file.relative).expect("a string serializes");
         let block = format!(
             "<tamma-project-file untrusted=\"true\">\nPath: {}\nContent: {}\n</tamma-project-file>\n",
             escape_delimited(&path),
-            escape_delimited(&serde_json::to_string(&content).unwrap_or_else(|_| "\"\"".into()))
+            escape_delimited(&serde_json::to_string(&content).expect("a string serializes"))
         );
         if body.len() + block.len() > MAX_EVIDENCE_BYTES * 6 {
             break;

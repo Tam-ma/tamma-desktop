@@ -66,17 +66,6 @@ export interface BrainStatus {
   borrowedSeat: boolean;
 }
 
-export interface BrainRun {
-  runId: string;
-  parentRunId: string | null;
-  depth: number;
-  workflowId: string;
-  status: string;
-  stageId: string | null;
-  errorCode: string | null;
-  children: BrainRun[];
-}
-
 /** Guidance shown for structured Brain failures (i18n key suffixes). */
 /** One question or approval a paused Tamma AI run waits on (`brain.run.pending`). */
 export interface BrainWait {
@@ -139,10 +128,7 @@ export type BrainGuidance =
 export const WORKFLOW_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 export const MAX_RUN_TITLE_CHARS = 256;
 export const MAX_RUN_SUMMARY_CHARS = 4000;
-export const MAX_RUN_LABELS = 16;
-export const MAX_RUN_LABEL_CHARS = 64;
 
-const TERMINAL_RUN_STATUSES = new Set(["completed", "done", "not_done", "escalated", "halted", "retired", "failed", "cancelled"]);
 const KNOWN_RUN_STATUSES = new Set([
   "running",
   "waiting",
@@ -162,31 +148,8 @@ const KNOWN_RUN_STATUSES = new Set([
   "cancelled",
 ]);
 
-export function isTerminalRunStatus(status: string): boolean {
-  return TERMINAL_RUN_STATUSES.has(status);
-}
-
 export function runStatusKey(status: string): MessageKey {
   return KNOWN_RUN_STATUSES.has(status) ? `tammaAi.run.status.${status}` as MessageKey : "tammaAi.run.status.unknown";
-}
-
-export type ParsedLabels =
-  | { ok: true; labels: string[] }
-  | { ok: false; reason: "tooMany" | "tooLong" };
-
-/** Parses comma-separated labels matching `tamma-brain-protocol` bounds (<=16, each <=64 chars). */
-export function parseLabels(raw: string): ParsedLabels {
-  const seen = new Set<string>();
-  const labels: string[] = [];
-  for (const part of raw.split(",")) {
-    const t = part.trim();
-    if (!t || seen.has(t)) continue;
-    if ([...t].length > MAX_RUN_LABEL_CHARS) return { ok: false, reason: "tooLong" };
-    seen.add(t);
-    labels.push(t);
-    if (labels.length > MAX_RUN_LABELS) return { ok: false, reason: "tooMany" };
-  }
-  return { ok: true, labels };
 }
 
 const SEAT_TIERS = new Set<string>(["free", "pro", "team", "enterprise"]);
@@ -328,25 +291,6 @@ export function normalizeBrainStatus(v: unknown): BrainStatus {
     activeRuns: Math.max(0, n(o["active_runs"])),
     borrowedSeat: b(o["borrowed_seat"]),
   };
-}
-
-export function normalizeBrainRun(v: unknown, depth = 0): BrainRun {
-  const o = obj(v);
-  return {
-    runId: s(o["run_id"]),
-    parentRunId: sOrNull(o["parent_run_id"]),
-    depth: n(o["depth"]),
-    workflowId: s(o["workflow_id"]),
-    status: s(o["status"], "unknown"),
-    stageId: sOrNull(o["stage_id"]),
-    errorCode: sOrNull(o["last_error_code"]) ?? sOrNull(o["escalation_code"]),
-    // Children are one level deep in `brain.run.status`; never recurse unboundedly.
-    children: depth > 0 ? [] : arr(o["children"]).map((c) => normalizeBrainRun(c, depth + 1)),
-  };
-}
-
-export function normalizeRunList(v: unknown): BrainRun[] {
-  return arr(obj(v)["runs"]).map((r) => normalizeBrainRun(r, 1));
 }
 
 /** Maps a structured error code onto inline guidance. */

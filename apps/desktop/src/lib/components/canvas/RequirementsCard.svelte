@@ -10,6 +10,7 @@
   import {
     MAX_REQUIREMENTS_ANSWER,
     requirements,
+    type HeldRoute,
     type RequirementsDetail,
     type RequirementsRun,
   } from "../../requirements/requirements.svelte";
@@ -67,7 +68,7 @@
     }
   });
 
-  async function route(messageId: string, to: "answer" | "new_request"): Promise<void> {
+  async function route(messageId: string, to: HeldRoute): Promise<void> {
     if (routing) return;
     routing = messageId;
     try {
@@ -186,6 +187,7 @@
           <button type="button" class="btn btn-sm btn-primary" aria-label={i18n.t("requirements.route.answerLabel", { message: m.text.slice(0, 80) })} disabled={routing !== null} onclick={() => void route(m.messageId, "answer")} data-testid="requirements-route-answer">{i18n.t("requirements.route.answer")}</button>
         {/if}
         <button type="button" class="btn btn-sm" aria-label={i18n.t("requirements.route.newRequestLabel", { message: m.text.slice(0, 80) })} disabled={routing !== null} onclick={() => void route(m.messageId, "new_request")} data-testid="requirements-route-new">{routing === m.messageId ? i18n.t("requirements.sending") : i18n.t("requirements.route.newRequest")}</button>
+        <button type="button" class="btn btn-sm btn-ghost" aria-label={i18n.t("requirements.route.dismissLabel", { message: m.text.slice(0, 80) })} disabled={routing !== null} onclick={() => void route(m.messageId, "dismiss")} data-testid="requirements-route-dismiss">{i18n.t("requirements.route.dismiss")}</button>
       </div>
     </div>
   {/each}

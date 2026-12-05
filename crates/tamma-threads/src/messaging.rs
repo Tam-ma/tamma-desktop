@@ -359,11 +359,9 @@ impl Threads {
         let attempt = attempt.to_owned();
         let exec = tamma_providers::driver::TurnExecutionContext::default().with_durable_steers(
             move || {
-                let (id, ack) = recv
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .try_recv()
-                    .ok()?;
+                // The guard is held only for this non-blocking `try_recv`, so it is never
+                // poisoned; if it were, there is simply no steer to deliver.
+                let (id, ack) = recv.lock().ok()?.try_recv().ok()?;
                 let mut db = conn.lock().unwrap_or_else(|p| p.into_inner());
                 match consume_steer(&mut db, &id, &attempt) {
                     Ok(text) => {

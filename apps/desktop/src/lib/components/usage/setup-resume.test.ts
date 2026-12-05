@@ -36,8 +36,7 @@ it.each(["completed", "cancelled", "failed"] as const)("resumes the existing sig
   expect(checks).toBe(2);
 });
 
-// BUG: a pending status reply starts another polling timer after leaving account setup.
-it.fails("stops reading sign-in status when setup closes during an outstanding poll", async () => {
+it("stops reading sign-in status when setup closes during an outstanding poll", async () => {
   vi.useFakeTimers();
   let polls = 0;
   let finish!: (value: unknown) => void;
