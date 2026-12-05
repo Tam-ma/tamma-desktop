@@ -267,3 +267,49 @@ async fn invalid_hook_settings_preserve_the_previous_setting_and_report_unreadab
     assert_eq!(std::fs::read_to_string(file).unwrap(), "broken settings");
     daemon.shutdown().await;
 }
+
+/// Regression: `daemon.pid` is only published once subsystems are initialized and the accept loop
+/// is starting, so the first client that observes `daemon.pid` can complete `daemon.hello` and
+/// `daemon.ping` right away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn published_pid_is_immediately_ready_for_hello_and_ping() {
+    let home = Home::new();
+    let root = home.root.clone();
+    let probe = tokio::spawn(async move {
+        let info = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                if let Some(info) = tammad::lock::read_pid_info(&root) {
+                    return info;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("daemon.pid should be published during startup");
+        let started = std::time::Instant::now();
+        let mut client = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tammad::Client::connect_and_hello(&info.endpoint, "startup-probe"),
+        )
+        .await
+        .expect("daemon.hello should not stall once daemon.pid is published")
+        .unwrap();
+        let pong = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.call("daemon.ping", json!({})),
+        )
+        .await
+        .expect("daemon.ping should not stall once daemon.pid is published")
+        .unwrap();
+        assert_eq!(pong["pong"], true);
+        started.elapsed()
+    });
+
+    let daemon = home.start().await;
+    let attach_latency = probe.await.unwrap();
+    assert!(
+        attach_latency < std::time::Duration::from_secs(2),
+        "attach after daemon.pid appeared took unexpectedly long: {attach_latency:?}"
+    );
+    daemon.shutdown().await;
+}

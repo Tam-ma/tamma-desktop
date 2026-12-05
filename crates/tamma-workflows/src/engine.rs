@@ -1095,6 +1095,7 @@ pub(crate) fn start_completion_remediation(
         }
         state["review_round"] = json!(review_round);
         state["review_budget_from"] = json!(review_round);
+        state["settle_rounds"] = json!(0);
         state["pending_review_id"] = json!(format!("completion-repair-{generation}"));
         state["pending_review"] = review;
         state["fixes"] = implementation["fixes"].clone();
@@ -1105,6 +1106,7 @@ pub(crate) fn start_completion_remediation(
         state["devrun_authors"] = implementation["devrun_authors"].clone();
         if let Some(state) = state.as_object_mut() {
             state.remove("diff_settle");
+            state.remove("reviewed_checkout");
         }
         outputs.insert(stage.id().into(), state);
     } else {
@@ -3994,13 +3996,33 @@ impl Workflows {
                             self.cfg.ports.workspace.as_ref().ok_or_else(|| {
                                 WorkflowError::internal("Missing review workspace")
                             })?;
-                        ctx.cwd = Some(
-                            ws.active_path(id)
-                                .map_err(|e| WorkflowError::conflict(e.to_string()))?,
-                        );
+                        let cwd = ws
+                            .active_path(id)
+                            .map_err(|e| WorkflowError::conflict(e.to_string()))?;
+                        ctx.cwd = Some(cwd.clone());
                         let head = output["head"]
                             .as_str()
                             .ok_or_else(|| WorkflowError::internal("Missing reviewed commit"))?;
+                        // Keep the stage's read-only policy and its base-pinned check manifests.
+                        // Declared checks auto-run on diff review only when the worktree still
+                        // matches the sealed reviewed checkpoint captured at seal time.
+                        let reviewed = output
+                            .get("reviewed_checkout")
+                            .and_then(|v| {
+                                serde_json::from_value::<
+                                    tamma_providers::project_checks::ReviewedCheckout,
+                                >(v.clone())
+                                .ok()
+                            })
+                            .filter(|r| r.commit() == head);
+                        if let (Some(pin), Some(reviewed)) =
+                            (ctx.approval_policy.project_checks.as_mut(), reviewed)
+                        {
+                            if pin.base_oid.is_some() && reviewed.matches(&cwd) {
+                                pin.reviewed_checkout = Some(Box::new(reviewed));
+                                ctx.approval_policy.declared_checks = true;
+                            }
+                        }
                         let base = crate::completion::comparison_base(wf, output)
                             .ok_or_else(|| WorkflowError::internal("Missing review base"))?;
                         use crate::inputs::InputKind;
@@ -7095,10 +7117,23 @@ impl Workflows {
             .map_err(git_err)?
             .text();
         ws.pin_reviewed(&sealed, &head).map_err(git_err)?;
+        let reviewed_checkout = sealed.after.as_ref().and_then(|after| {
+            if after.conflicted || !after.skipped.is_empty() {
+                return None;
+            }
+            let wt_head = after.head.as_deref()?;
+            let index_tree = after.index_tree.as_deref()?;
+            crate::check_pin::reviewed_checkout(&root, &head, wt_head, index_tree)
+        });
         state["authors"] = json!(authors);
         state["author_models"] = json!(author_models);
         state["checkpoint_id"] = json!(sealed.checkpoint_id);
         state["head"] = json!(head);
+        if let Some(reviewed) = reviewed_checkout {
+            state["reviewed_checkout"] = json!(reviewed);
+        } else if let Some(obj) = state.as_object_mut() {
+            obj.remove("reviewed_checkout");
+        }
         state["subject"] = json!({"kind": "diff", "id": format!("wt-{worktree_id}").chars().take(128).collect::<String>(), "revision": head});
         let mut capture = sealed.event_payload();
         capture["reviewed_commit"] = json!(head);
@@ -7749,9 +7784,15 @@ impl Workflows {
             let mut outputs = wf.outputs.clone();
             let round = outputs[&implement_id]["review_round"].as_u64().unwrap_or(0);
             outputs[&implement_id]["review_round"] = json!(round + 1);
+            outputs[&implement_id]["review_budget_from"] = json!(round + 1);
+            outputs[&implement_id]["settle_rounds"] = json!(0);
             outputs[&implement_id]["pending_review"] = review;
             outputs[&implement_id]["pending_review_id"] =
                 json!(format!("done-check-{}", rounds + 1));
+            if let Some(state) = outputs[&implement_id].as_object_mut() {
+                state.remove("diff_settle");
+                state.remove("reviewed_checkout");
+            }
             outputs.insert("fix_rounds".into(), json!(rounds + 1));
             outputs.insert("done_evidence".into(), result.local.clone());
             outputs.insert(

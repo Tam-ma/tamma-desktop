@@ -226,7 +226,7 @@ jobs:
           if [ -z "${APPLE_CERTIFICATE:-}" ]; then
             unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
           fi
-          pnpm tauri build --target "$BUILD_TARGET" --bundles "$BUNDLES" --config src-tauri/tauri.release.conf.json
+          pnpm tauri build --target "$BUILD_TARGET" --bundles "$BUNDLES" --config src-tauri/tauri.release.conf.json -- --locked
 
       # Unpacks the NSIS installer and the MSI, and fails if the app, tammad.exe or tamma.exe
       # they install does not embed icons/icon.ico.

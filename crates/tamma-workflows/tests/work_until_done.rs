@@ -464,8 +464,8 @@ fn reviewer_reject_and_ux_design_multiple_repairs_continue_to_completion() {
             issues: vec![],
         },
     );
-    // UX design emits 3 invalid briefs in a row (past old cap of 1) before a valid brief.
-    for _ in 0..3 {
+    // UX design uses both repair turns and returns a valid brief on the last one.
+    for _ in 0..2 {
         h.agent.push_body(K::UxSpec, json!({"invalid": true}));
     }
     h.agent.push_body(K::UxSpec, design_brief());
@@ -501,7 +501,7 @@ fn reviewer_reject_and_ux_design_multiple_repairs_continue_to_completion() {
         .into_iter()
         .filter(|c| c.document_type == K::UxSpec)
         .count();
-    assert_eq!(ux_calls, 4, "3 invalid repairs + 1 valid brief");
+    assert_eq!(ux_calls, 3, "initial attempt plus two repair turns");
 }
 
 // ---------------------------------------------------------------------------------------

@@ -111,6 +111,39 @@ pub(crate) fn load_pr(
         .optional()?)
 }
 
+fn load_prs_for_head(
+    conn: &Connection,
+    account_id: &str,
+    repo: &str,
+    head_ref: &str,
+) -> Result<Vec<PullRequest>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT number, title, state, draft, head_ref, head_sha, base_ref, merged, merge_sha,
+                mergeable, url, source_version
+         FROM cached_prs
+         WHERE account_id = ?1 AND repo = ?2 AND head_ref = ?3 AND tombstone = 0
+         ORDER BY number",
+    )?;
+    let rows = stmt.query_map(params![account_id, repo, head_ref], |r| {
+        Ok(PullRequest {
+            number: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
+            title: r.get(1)?,
+            body: String::new(),
+            state: r.get(2)?,
+            draft: r.get(3)?,
+            head_ref: r.get(4)?,
+            head_sha: r.get(5)?,
+            base_ref: r.get(6)?,
+            merged: r.get(7)?,
+            merge_sha: r.get(8)?,
+            mergeable: r.get(9)?,
+            url: r.get(10)?,
+            updated_at: r.get(11)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 fn pr_json(pr: &PullRequest) -> Value {
     serde_json::to_value(pr).unwrap_or(Value::Null)
 }
@@ -361,7 +394,16 @@ impl Connectors {
         account.require_writable("pull_requests")?;
         let params =
             json!({"repo": repo, "pr": new, "stack": stack, "account_id": account.account_id});
-        let target = format!("pr:{}:{repo}:{}", account.account_id, new.head);
+        let stack_json = stack
+            .as_ref()
+            .map(|(s, b)| json!({"stack_id": s, "branch": b}));
+        let target = format!("pr:{}:{repo}:{}:{}", account.account_id, new.head, new.base);
+        let metadata = Some(json!({
+            "repo": repo,
+            "head": new.head,
+            "base": new.base,
+            "stack": stack_json,
+        }));
         let account_id = account.account_id.clone();
         let repo_s = repo.to_owned();
         self.mutate(
@@ -374,6 +416,7 @@ impl Connectors {
                 confirmed,
                 account,
                 target,
+                metadata,
             },
             move || {
                 // Lookup-before-create: an earlier lost response already produced this PR.
@@ -654,6 +697,7 @@ impl Connectors {
                 confirmed: p.confirmed,
                 account: &account,
                 target,
+                metadata: None,
             },
             || {
                 let result = self.with_api(&account, None, |api| forge.review(api, &repo, number, &review))?;
@@ -704,6 +748,7 @@ impl Connectors {
                 confirmed: p.confirmed,
                 account: &account,
                 target,
+                metadata: None,
             },
             || {
                 let r = self.with_api(&account, None, |api| {
@@ -890,6 +935,7 @@ impl Connectors {
                 confirmed: p.confirmed,
                 account: &account,
                 target,
+                metadata: None,
             },
             || {
                 self.with_api(&account, None, |api| forge.rerun_job(api, &repo, &job))?;
@@ -925,6 +971,15 @@ impl Connectors {
     ) -> Result<Value> {
         let forge = forge_of(account)?;
         account.require_writable("merge")?;
+        let account_id = account.account_id.clone();
+        let params = json!({"repo": repo, "number": number, "expected_head_sha": expected_head_sha, "strategy": strategy, "account_id": account_id});
+        if let Some(cid) = command_id.as_deref() {
+            if let Some(replayed) =
+                self.replay_or_validate_forge_command("forge.pr.merge", cid, &params)?
+            {
+                return Ok(replayed);
+            }
+        }
         let (pr, stale) = self.fetch_pr(account, repo, number)?;
         if stale {
             return Err(ConnectorError::coded(
@@ -936,13 +991,12 @@ impl Connectors {
         if pr.merged {
             // Positive reconciliation: an earlier (possibly lost) merge already landed.
             return Ok(
-                json!({"merged": true, "already_merged": true, "merge_sha": pr.merge_sha, "pr": pr_json(&pr)}),
+                json!({"merged": true, "already_merged": true, "merge_sha": pr.merge_sha, "expected_head_sha": expected_head_sha, "pr": pr_json(&pr)}),
             );
         }
         let (rows, _) = self.refresh_checks(account, repo, &pr.head_sha)?;
         let runs: Vec<CheckRun> = rows.iter().map(|(c, _, _)| c.clone()).collect();
         let blockers = readiness(&pr, &runs, expected_head_sha);
-        let account_id = account.account_id.clone();
         self.tx(|tx| {
             ev(
                 "PR.READINESS.CHANGED",
@@ -965,8 +1019,13 @@ impl Connectors {
             )
             .with_detail(json!({"blockers": blockers, "head_sha": pr.head_sha})));
         }
-        let params = json!({"repo": repo, "number": number, "expected_head_sha": expected_head_sha, "strategy": strategy, "account_id": account_id});
         let target = format!("pr:{account_id}:{repo}:{number}");
+        let metadata = Some(json!({
+            "repo": repo,
+            "number": number,
+            "expected_head_sha": expected_head_sha,
+            "strategy": strategy,
+        }));
         let repo_s = repo.to_owned();
         let expected = expected_head_sha.to_owned();
         self.mutate(
@@ -979,6 +1038,7 @@ impl Connectors {
                 confirmed,
                 account,
                 target,
+                metadata,
             },
             move || {
                 let outcome = self.with_api(account, None, |api| forge.merge(api, &repo_s, number, &expected, strategy))?;
@@ -1032,8 +1092,9 @@ impl Connectors {
 
     /// Reconciles a workflow forge effect (`forge.pr.create` or `forge.pr.merge`) by its
     /// stable `command_id` (`effect_key`). First checks settled receipts; if an earlier
-    /// dispatch crashed or had an uncertain response, queries the forge API and reconciles
-    /// the local PR cache before returning the authoritative result.
+    /// dispatch crashed, had an uncertain response, or was settled by an older version
+    /// without a stored receipt, repairs/reconciles it durably into `receipts` before
+    /// returning the authoritative result.
     pub fn reconcile_workflow_effect(&self, command_id: &str) -> Option<Value> {
         let receipt: Option<(String, String)> = self
             .read(|c| {
@@ -1049,145 +1110,445 @@ impl Connectors {
             .ok()
             .flatten();
         if let Some((scope, raw)) = receipt {
-            let mut val: Value = serde_json::from_str(&raw).ok()?;
-            let meta: Option<(String, String)> = self
-                .read(|c| {
-                    Ok(c.query_row(
-                        "SELECT account_id, target FROM outbox_mutations
-                         WHERE scope = ?1 AND command_id = ?2",
-                        params![scope, command_id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?)
-                })
-                .ok()
-                .flatten();
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert("mode".into(), json!("github"));
-                obj.insert("reconciled".into(), json!(true));
-                if let Some(sha) = obj
-                    .get("expected_head_sha")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                {
-                    obj.entry("head".to_owned()).or_insert_with(|| json!(sha));
-                }
-                if let Some((account_id, target)) = meta {
-                    obj.entry("account_id".to_owned())
-                        .or_insert_with(|| json!(account_id));
-                    if let Some((repo, tail)) = parse_pr_target(&account_id, &target) {
-                        obj.entry("repo".to_owned()).or_insert_with(|| json!(repo));
-                        if scope == "forge.pr.merge" {
-                            if let Ok(number) = tail.parse::<u64>() {
-                                obj.entry("pr_number".to_owned())
-                                    .or_insert_with(|| json!(number));
-                                let cached: Option<(String, String)> = self
-                                    .read(|c| {
-                                        Ok(c.query_row(
-                                            "SELECT base_ref, head_sha FROM cached_prs
-                                             WHERE account_id = ?1 AND repo = ?2 AND number = ?3",
-                                            params![account_id, repo, number as i64],
-                                            |r| Ok((r.get(0)?, r.get(1)?)),
-                                        )
-                                        .optional()?)
-                                    })
-                                    .ok()
-                                    .flatten();
-                                if let Some((base_ref, head_sha)) = cached {
-                                    obj.entry("base".to_owned())
-                                        .or_insert_with(|| json!(base_ref));
-                                    obj.entry("head".to_owned())
-                                        .or_insert_with(|| json!(head_sha));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            return Some(val);
+            let val: Value = serde_json::from_str(&raw).ok()?;
+            return Some(self.enrich_workflow_receipt(&scope, command_id, val));
         }
 
-        let pending: Option<(String, String, String)> = self
+        let row = self.load_outbox_forge_row(None, command_id, true)?;
+        let scope = row.scope.clone();
+        let receipt = self.reconcile_outbox_row(command_id, row)?;
+        Some(self.enrich_workflow_receipt(&scope, command_id, receipt))
+    }
+
+    /// Upgrade repair path for receiptless `settled` forge outbox rows written by older
+    /// versions. Inserts a durable receipt when the settled effect can be unambiguously
+    /// identified from `cached_prs` or the forge API.
+    pub(super) fn repair_settled_forge_receipt(&self, scope: &str, command_id: &str) -> bool {
+        let Some(row) = self.load_outbox_forge_row(Some(scope), command_id, false) else {
+            return false;
+        };
+        if row.state != "settled" {
+            return false;
+        }
+        self.reconcile_outbox_row(command_id, row).is_some()
+    }
+
+    fn load_outbox_forge_row(
+        &self,
+        scope: Option<&str>,
+        command_id: &str,
+        include_in_flight: bool,
+    ) -> Option<OutboxForgeRow> {
+        self.read(|c| {
+            let row: Option<(String, String, String, String, String, Option<String>)> =
+                match (scope, include_in_flight) {
+                    (Some(s), false) => c
+                        .query_row(
+                            "SELECT scope, account_id, target, payload_digest, state, metadata
+                             FROM outbox_mutations
+                             WHERE scope = ?1 AND command_id = ?2 AND state = 'settled'
+                             LIMIT 1",
+                            params![s, command_id],
+                            |r| {
+                                Ok((
+                                    r.get(0)?,
+                                    r.get(1)?,
+                                    r.get(2)?,
+                                    r.get(3)?,
+                                    r.get(4)?,
+                                    r.get(5)?,
+                                ))
+                            },
+                        )
+                        .optional()?,
+                    (Some(s), true) => c
+                        .query_row(
+                            "SELECT scope, account_id, target, payload_digest, state, metadata
+                             FROM outbox_mutations
+                             WHERE scope = ?1 AND command_id = ?2
+                               AND state IN ('dispatched', 'uncertain', 'settled')
+                             LIMIT 1",
+                            params![s, command_id],
+                            |r| {
+                                Ok((
+                                    r.get(0)?,
+                                    r.get(1)?,
+                                    r.get(2)?,
+                                    r.get(3)?,
+                                    r.get(4)?,
+                                    r.get(5)?,
+                                ))
+                            },
+                        )
+                        .optional()?,
+                    (None, _) => c
+                        .query_row(
+                            "SELECT scope, account_id, target, payload_digest, state, metadata
+                             FROM outbox_mutations
+                             WHERE command_id = ?1
+                               AND scope IN ('forge.pr.create', 'forge.pr.merge')
+                               AND state IN ('dispatched', 'uncertain', 'settled')
+                             LIMIT 1",
+                            [command_id],
+                            |r| {
+                                Ok((
+                                    r.get(0)?,
+                                    r.get(1)?,
+                                    r.get(2)?,
+                                    r.get(3)?,
+                                    r.get(4)?,
+                                    r.get(5)?,
+                                ))
+                            },
+                        )
+                        .optional()?,
+                };
+            Ok(row.map(
+                |(scope, account_id, target, payload_digest, state, metadata_raw)| OutboxForgeRow {
+                    scope,
+                    account_id,
+                    target,
+                    payload_digest,
+                    state,
+                    metadata: metadata_raw.and_then(|raw| serde_json::from_str(&raw).ok()),
+                },
+            ))
+        })
+        .ok()
+        .flatten()
+    }
+
+    fn enrich_workflow_receipt(&self, scope: &str, command_id: &str, mut val: Value) -> Value {
+        let meta: Option<(String, String)> = self
             .read(|c| {
                 Ok(c.query_row(
-                    "SELECT scope, account_id, target FROM outbox_mutations
-                     WHERE command_id = ?1
-                       AND scope IN ('forge.pr.create', 'forge.pr.merge')
-                       AND state IN ('dispatched', 'uncertain')
-                     LIMIT 1",
-                    [command_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    "SELECT account_id, target FROM outbox_mutations
+                     WHERE scope = ?1 AND command_id = ?2",
+                    params![scope, command_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?)
             })
             .ok()
             .flatten();
-        let (scope, account_id, target) = pending?;
-        let account = self.require_account(&account_id).ok()?;
-        let (repo, tail) = parse_pr_target(&account_id, &target)?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("mode".into(), json!("github"));
+            obj.insert("reconciled".into(), json!(true));
+            if let Some(sha) = obj
+                .get("expected_head_sha")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            {
+                obj.entry("head".to_owned()).or_insert_with(|| json!(sha));
+            }
+            if let Some((account_id, target)) = meta {
+                obj.entry("account_id".to_owned())
+                    .or_insert_with(|| json!(account_id));
+                if let Some((repo, tail)) = parse_pr_target(&account_id, &target) {
+                    obj.entry("repo".to_owned()).or_insert_with(|| json!(repo));
+                    if scope == "forge.pr.merge" {
+                        if let Ok(number) = tail.parse::<u64>() {
+                            obj.entry("pr_number".to_owned())
+                                .or_insert_with(|| json!(number));
+                            let cached: Option<(String, String)> = self
+                                .read(|c| {
+                                    Ok(c.query_row(
+                                        "SELECT base_ref, head_sha FROM cached_prs
+                                         WHERE account_id = ?1 AND repo = ?2 AND number = ?3",
+                                        params![account_id, repo, number as i64],
+                                        |r| Ok((r.get(0)?, r.get(1)?)),
+                                    )
+                                    .optional()?)
+                                })
+                                .ok()
+                                .flatten();
+                            if let Some((base_ref, head_sha)) = cached {
+                                obj.entry("base".to_owned())
+                                    .or_insert_with(|| json!(base_ref));
+                                obj.entry("head".to_owned())
+                                    .or_insert_with(|| json!(head_sha));
+                            }
+                        }
+                    }
+                }
+            }
+            if scope == "forge.pr.merge" {
+                let pr_base = obj
+                    .get("pr")
+                    .and_then(|p| p.get("base_ref"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let pr_head = obj
+                    .get("pr")
+                    .and_then(|p| p.get("head_sha"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if let Some(base_ref) = pr_base {
+                    obj.entry("base".to_owned())
+                        .or_insert_with(|| json!(base_ref));
+                }
+                if let Some(head_sha) = pr_head {
+                    obj.entry("head".to_owned())
+                        .or_insert_with(|| json!(head_sha));
+                }
+            }
+        }
+        val
+    }
 
-        match scope.as_str() {
+    fn reconcile_outbox_row(&self, command_id: &str, row: OutboxForgeRow) -> Option<Value> {
+        let is_settled_repair = row.state == "settled";
+        let (repo, tail) = parse_pr_target(&row.account_id, &row.target)?;
+        let repo = repo.to_owned();
+        let tail = tail.to_owned();
+
+        match row.scope.as_str() {
             "forge.pr.merge" => {
                 let number: u64 = tail.parse().ok()?;
-                let (pr, stale) = self.fetch_pr(&account, repo, number).ok()?;
-                if stale || !pr.merged {
-                    return None;
-                }
-                let response = json!({
-                    "mode": "github",
-                    "repo": repo,
-                    "account_id": account_id,
-                    "base": pr.base_ref,
-                    "head": pr.head_sha,
-                    "pr_number": number,
+                let pr = if is_settled_repair {
+                    let cached = self
+                        .read(|c| load_pr(c, &row.account_id, &repo, number))
+                        .ok()
+                        .flatten()
+                        .map(|(pr, _)| pr)
+                        .filter(|pr| pr.merged);
+                    match cached {
+                        Some(pr) => pr,
+                        None => {
+                            let account = self.require_account(&row.account_id).ok()?;
+                            let (pr, stale) = self.fetch_pr(&account, &repo, number).ok()?;
+                            if stale || !pr.merged {
+                                return None;
+                            }
+                            pr
+                        }
+                    }
+                } else {
+                    let account = self.require_account(&row.account_id).ok()?;
+                    let (pr, stale) = self.fetch_pr(&account, &repo, number).ok()?;
+                    if stale || !pr.merged {
+                        return None;
+                    }
+                    pr
+                };
+                let expected_head = row
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.get("expected_head_sha"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| pr.head_sha.clone());
+                let receipt_response = json!({
                     "merged": true,
                     "already_merged": true,
                     "merge_sha": pr.merge_sha,
+                    "expected_head_sha": expected_head,
                     "pr": pr_json(&pr),
-                    "reconciled": true,
                 });
+                let response_text = serde_json::to_string(&receipt_response).ok()?;
                 let now = tamma_core::now_rfc3339();
-                let _ = self.tx(|tx| {
-                    tx.execute(
-                        "UPDATE outbox_mutations SET state = 'settled', updated_at = ?3
-                         WHERE scope = ?1 AND command_id = ?2",
-                        params![scope, command_id, now],
-                    )?;
-                    Ok(())
-                });
-                Some(response)
+                let canonical = self
+                    .tx(|tx| {
+                        let inserted = tx.execute(
+                            "INSERT INTO receipts (scope, command_id, digest, response, created_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5)
+                             ON CONFLICT (scope, command_id) DO NOTHING",
+                            params![
+                                row.scope,
+                                command_id,
+                                row.payload_digest,
+                                response_text,
+                                now
+                            ],
+                        )?;
+                        tx.execute(
+                            "UPDATE outbox_mutations SET state = 'settled', updated_at = ?3
+                             WHERE scope = ?1 AND command_id = ?2",
+                            params![row.scope, command_id, now],
+                        )?;
+                        if inserted == 0 {
+                            let existing_raw: String = tx.query_row(
+                                "SELECT response FROM receipts
+                                 WHERE scope = ?1 AND command_id = ?2",
+                                params![row.scope, command_id],
+                                |r| r.get(0),
+                            )?;
+                            Ok(serde_json::from_str(&existing_raw)?)
+                        } else {
+                            Ok(receipt_response)
+                        }
+                    })
+                    .ok()?;
+                Some(canonical)
             }
             "forge.pr.create" => {
-                let forge = forge_of(&account).ok()?;
-                let prs = self
-                    .with_api(&account, None, |api| forge.list_prs(api, repo))
-                    .ok()?;
-                let pr = prs.into_iter().find(|p| p.head_ref == tail)?;
-                let now = tamma_core::now_rfc3339();
-                let _ = self.tx(|tx| {
-                    upsert_pr(tx, &account_id, repo, &pr, &now)?;
-                    tx.execute(
-                        "UPDATE outbox_mutations SET state = 'settled', updated_at = ?3
-                         WHERE scope = ?1 AND command_id = ?2",
-                        params![scope, command_id, now],
-                    )?;
-                    Ok(())
-                });
-                Some(json!({
-                    "mode": "github",
-                    "repo": repo,
-                    "account_id": account_id,
+                let (target_head, target_base) = parse_pr_create_tail(&tail);
+                let head = row
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.get("head"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(target_head)
+                    .to_owned();
+                let base = row
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.get("base"))
+                    .and_then(Value::as_str)
+                    .or(target_base)
+                    .map(str::to_owned);
+                let stack_val = row
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.get("stack"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+
+                let pr = if is_settled_repair {
+                    let cached_all = self
+                        .read(|c| load_prs_for_head(c, &row.account_id, &repo, &head))
+                        .ok()?;
+                    let cached_matching: Vec<PullRequest> = cached_all
+                        .into_iter()
+                        .filter(|p| base.as_deref().is_none_or(|b| p.base_ref == b))
+                        .collect();
+                    if cached_matching.len() == 1 {
+                        cached_matching.into_iter().next()?
+                    } else if cached_matching.len() > 1 {
+                        return None;
+                    } else {
+                        let account = self.require_account(&row.account_id).ok()?;
+                        let forge = forge_of(&account).ok()?;
+                        let prs = self
+                            .with_api(&account, None, |api| forge.list_prs(api, &repo))
+                            .ok()?;
+                        select_pr_for_settled_create(prs, &head, base.as_deref())?
+                    }
+                } else {
+                    let required_base = base.as_deref()?;
+                    let account = self.require_account(&row.account_id).ok()?;
+                    let forge = forge_of(&account).ok()?;
+                    let prs = self
+                        .with_api(&account, None, |api| forge.list_prs(api, &repo))
+                        .ok()?;
+                    select_open_pr_for_uncertain_create(prs, &head, required_base)?
+                };
+
+                let receipt_response = json!({
                     "pr": pr_json(&pr),
                     "reconciled": true,
-                }))
+                    "stack": stack_val,
+                });
+                let response_text = serde_json::to_string(&receipt_response).ok()?;
+                let stack_link = stack_val.as_object().and_then(|o| {
+                    Some((
+                        o.get("stack_id")?.as_str()?.to_owned(),
+                        o.get("branch")?.as_str()?.to_owned(),
+                    ))
+                });
+                let now = tamma_core::now_rfc3339();
+                let canonical = self
+                    .tx(|tx| {
+                        upsert_pr(tx, &row.account_id, &repo, &pr, &now)?;
+                        if let Some((stack_id, branch)) = &stack_link {
+                            tx.execute(
+                                "UPDATE stack_legs SET pr_number = ?3
+                                 WHERE stack_id = ?1 AND branch = ?2",
+                                params![stack_id, branch, pr.number as i64],
+                            )?;
+                            tx.execute(
+                                "UPDATE stacks SET account_id = ?2, forge_repo = ?3, updated_at = ?4
+                                 WHERE stack_id = ?1",
+                                params![stack_id, row.account_id, repo, now],
+                            )?;
+                        }
+                        let inserted = tx.execute(
+                            "INSERT INTO receipts (scope, command_id, digest, response, created_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5)
+                             ON CONFLICT (scope, command_id) DO NOTHING",
+                            params![
+                                row.scope,
+                                command_id,
+                                row.payload_digest,
+                                response_text,
+                                now
+                            ],
+                        )?;
+                        tx.execute(
+                            "UPDATE outbox_mutations SET state = 'settled', updated_at = ?3
+                             WHERE scope = ?1 AND command_id = ?2",
+                            params![row.scope, command_id, now],
+                        )?;
+                        if inserted == 0 {
+                            let existing_raw: String = tx.query_row(
+                                "SELECT response FROM receipts
+                                 WHERE scope = ?1 AND command_id = ?2",
+                                params![row.scope, command_id],
+                                |r| r.get(0),
+                            )?;
+                            Ok(serde_json::from_str(&existing_raw)?)
+                        } else {
+                            Ok(receipt_response)
+                        }
+                    })
+                    .ok()?;
+                Some(canonical)
             }
             _ => None,
         }
     }
 }
 
+struct OutboxForgeRow {
+    scope: String,
+    account_id: String,
+    target: String,
+    payload_digest: String,
+    state: String,
+    metadata: Option<Value>,
+}
+
 fn parse_pr_target<'a>(account_id: &str, target: &'a str) -> Option<(&'a str, &'a str)> {
     let prefix = format!("pr:{account_id}:");
     let rest = target.strip_prefix(&prefix)?;
     rest.split_once(':')
+}
+
+fn parse_pr_create_tail(tail: &str) -> (&str, Option<&str>) {
+    match tail.split_once(':') {
+        Some((head, base)) => (head, Some(base)),
+        None => (tail, None),
+    }
+}
+
+fn select_pr_for_settled_create(
+    prs: Vec<PullRequest>,
+    head: &str,
+    base: Option<&str>,
+) -> Option<PullRequest> {
+    let mut matching: Vec<PullRequest> = prs
+        .into_iter()
+        .filter(|p| p.head_ref == head && base.is_none_or(|b| p.base_ref == b))
+        .collect();
+    if matching.len() == 1 {
+        matching.pop()
+    } else {
+        None
+    }
+}
+
+fn select_open_pr_for_uncertain_create(
+    prs: Vec<PullRequest>,
+    head: &str,
+    base: &str,
+) -> Option<PullRequest> {
+    let mut open: Vec<PullRequest> = prs
+        .into_iter()
+        .filter(|p| p.state == "open" && p.head_ref == head && p.base_ref == base)
+        .collect();
+    if open.len() == 1 {
+        open.pop()
+    } else {
+        None
+    }
 }
