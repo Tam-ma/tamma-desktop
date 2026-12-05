@@ -137,6 +137,52 @@ describe("DevRunCard", () => {
     expect(screen.getByTestId("devrun-status")).toHaveTextContent(en["devruns.status.coding.escalated"]);
   });
 
+  it("stops at a broken agent shell with what it saw, and says tests that did not run did not run", async () => {
+    const question = 'The agent cannot run commands: its last 5 shell commands all failed the same way ("Exit code 1"; the last one was `ls`).';
+    const run = {
+      run_id: "cod-s",
+      kind: "coding",
+      project_id: "shop",
+      thread_id: "orc:shop",
+      status: "active",
+      stage: "red",
+      waiting_for: "human",
+      waiting_for_you: true,
+      wait: { wait_id: "wait-shell-3", stage_id: "red", kind: "escalation", reason_code: "cannot_run_commands", question, options: [{ id: "retry" }, { id: "abort" }], questions: [] },
+      summary: { tests_passed: null, tests_ran: false, lint_passed: null, lint_ran: false },
+    };
+    const sent = serve(() => ({ ...run, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    render(DevRunCard, { props: { run: normalizeRun(run)! } });
+    expect(screen.getByTestId("devrun-status")).toHaveTextContent(en["devruns.status.cannot_run_commands"].replace("{name}", en["devruns.name.coding"]));
+    expect(screen.getByTestId("devrun-wait-question")).toHaveTextContent("Exit code 1");
+    expect(screen.getByTestId("devrun-tests-passed")).toHaveTextContent(en["devruns.didNotRun"]);
+    expect(screen.getByTestId("devrun-lint-passed")).toHaveTextContent(en["devruns.didNotRun"]);
+    expect(screen.getAllByTestId("devrun-choice").map((b) => b.dataset["choice"])).toEqual(["retry", "abort"]);
+    await userEvent.click(screen.getAllByTestId("devrun-choice")[0]!);
+    expect(sent.filter((o) => o.op === "devruns_respond")[0]).toMatchObject({ choice: "retry" });
+  });
+
+  it("asks with what keeps happening when a stage gets the same result again and again", () => {
+    const run = {
+      ...debugRun("dbg-r", "wait-reproduce-2"),
+      stage: "reproduce",
+      wait: {
+        wait_id: "wait-reproduce-2",
+        stage_id: "reproduce",
+        kind: "escalation",
+        reason_code: "repeating",
+        question: "Reproduce: the same result 3 times in a row (it did not show the repro check).",
+        options: [{ id: "more_info" }, { id: "abort" }],
+        questions: [],
+      },
+    };
+    serve(() => ({ ...run, hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    render(DevRunCard, { props: { run: normalizeRun(run)! } });
+    expect(screen.getByTestId("devrun-status")).toHaveTextContent(en["devruns.status.repeating"].replace("{name}", en["devruns.name.debug"]));
+    expect(screen.getByTestId("devrun-wait-question")).toHaveTextContent("3 times in a row");
+    expect(screen.getAllByTestId("devrun-choice").map((b) => b.dataset["choice"])).toEqual(["more_info", "abort"]);
+  });
+
   it("refreshes when a finite wait deadline passes while keeping the wait answerable", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     const at = Date.now() + 60_000;

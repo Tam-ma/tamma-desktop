@@ -19,7 +19,7 @@ use crate::driver::ApprovalRequest;
 use crate::shell_reach::{self, Device, Fence, Reach};
 
 /// Tool names that run a shell command, across harnesses (compared lower case).
-const SHELL_TOOLS: &[&str] = &[
+pub(crate) const SHELL_TOOLS: &[&str] = &[
     "bash",
     "shell",
     "sh",

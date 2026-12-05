@@ -468,6 +468,17 @@ pub struct Facts {
     /// The tail of Desktop's last lint run (local; the next prompt reads it).
     #[serde(default)]
     pub last_lint_output: Option<String>,
+    /// Whether Desktop ran the project's tests (and saw their result) at the stage that last
+    /// needed them: `Some(false)` when that stage had no test command to run, so the run never
+    /// claims the tests passed or failed (see `driver::measure_coding`).
+    #[serde(default)]
+    pub tests_ran: Option<bool>,
+    /// The same for the lint command.
+    #[serde(default)]
+    pub lint_ran: Option<bool>,
+    /// The agent's shell failures in a row, across turns (see [`super::shell`]).
+    #[serde(default)]
+    pub shell_failures: Vec<super::shell::ShellFailure>,
     // --- both ---
     /// Who wrote the run's turns: (provider instance, model).
     #[serde(default)]

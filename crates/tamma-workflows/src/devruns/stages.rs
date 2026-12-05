@@ -54,6 +54,8 @@ pub struct DevReply {
     pub raw: String,
     pub provider_instance_id: Option<String>,
     pub model: Option<String>,
+    /// The shell commands the turn ran (see [`super::shell`]).
+    pub shell: super::shell::ShellTally,
 }
 
 /// Runs a stage turn.
@@ -100,6 +102,8 @@ pub struct ScriptedTurn {
     pub files: Vec<(String, String)>,
     /// The turn ends with this error instead of the reply (after writing its files).
     pub error: Option<PortError>,
+    /// The shell commands the turn reports it ran.
+    pub shell: super::shell::ShellTally,
 }
 
 /// The scripted agent's approvals listener (a closure has no `Debug`).
@@ -193,6 +197,36 @@ impl ScriptedDevAgent {
                     .map(|(p, c)| ((*p).to_owned(), (*c).to_owned()))
                     .collect(),
                 error: None,
+                shell: super::shell::ShellTally::default(),
+            });
+    }
+
+    /// The next turn of `stage` replies with `reply` after running only shell commands that
+    /// all failed: `(command, error output)` each, in order.
+    pub fn on_with_shell_failures(
+        &self,
+        kind: Kind,
+        stage: &str,
+        reply: Value,
+        failures: &[(&str, &str)],
+    ) {
+        lock(&self.queues)
+            .entry((kind.as_str().to_owned(), stage.to_owned()))
+            .or_default()
+            .push_back(ScriptedTurn {
+                reply,
+                files: Vec::new(),
+                error: None,
+                shell: super::shell::ShellTally {
+                    calls: u32::try_from(failures.len()).unwrap_or(u32::MAX),
+                    trailing_failures: failures
+                        .iter()
+                        .map(|(command, error)| super::shell::ShellFailure {
+                            command: (*command).to_owned(),
+                            error: (*error).to_owned(),
+                        })
+                        .collect(),
+                },
             });
     }
 
@@ -205,6 +239,7 @@ impl ScriptedDevAgent {
                 reply: Value::Null,
                 files: Vec::new(),
                 error: Some(error),
+                shell: super::shell::ShellTally::default(),
             });
     }
 
@@ -272,6 +307,7 @@ impl DevAgent for ScriptedDevAgent {
             raw: next.reply.to_string(),
             provider_instance_id: Some("scripted-dev-agent".into()),
             model: None,
+            shell: next.shell,
         })
     }
 }
