@@ -178,9 +178,14 @@ fn row(r: &Row<'_>) -> rusqlite::Result<DevRunRow> {
     })
 }
 
+pub(crate) fn find(conn: &Connection, run_id: &str) -> Result<Option<DevRunRow>> {
+    Ok(conn
+        .query_row(&format!("{SELECT} WHERE run_id = ?1"), [run_id], row)
+        .optional()?)
+}
+
 pub(crate) fn load(conn: &Connection, run_id: &str) -> Result<DevRunRow> {
-    conn.query_row(&format!("{SELECT} WHERE run_id = ?1"), [run_id], row)
-        .optional()?
+    find(conn, run_id)?
         .ok_or_else(|| WorkflowError::not_found("No debugging or coding run with that id."))
 }
 

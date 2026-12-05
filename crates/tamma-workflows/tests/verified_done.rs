@@ -563,14 +563,17 @@ fn a_test_count_requirement_is_counted_from_the_diff_not_the_model() {
 }
 
 #[test]
-fn checking_a_failed_test_count_again_attempts_a_repair_and_reruns_the_suite() {
+fn landed_test_count_feedback_adds_tests_and_verifies_the_new_commit() {
     let (h, repo) = Harness::new().with_git();
     let wf = open(&h);
     wf.governance_dial_set(json!({"value": 75}), "local:test")
         .unwrap();
     h.implementer
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
-    h.runner.outcomes(&[false, true, true, true, true]);
+    h.implementer.on(ImplementPhase::Fix, &[("tests/paging.rs",
+        "#[test]\nfn paging_first_page() { assert_eq!(2, 1 + 1); }\n#[test]\nfn paging_last_page() { assert_eq!(3, 1 + 2); }\n")]);
+    h.runner
+        .outcomes(&[false, true, true, true, true, true, true]);
     let started = start(&h, &wf, &repo, Start::default());
     let id = id_of(&started);
     let merge = common::pending_task(&wf, &id);
@@ -585,8 +588,16 @@ fn checking_a_failed_test_count_again_attempts_a_repair_and_reruns_the_suite() {
     assert_eq!(task["subject"]["failed_checks"], json!(["test_count"]));
     assert_eq!(held["outputs"]["completion_test_cache"]["passed"], true);
     let calls_before = h.runner.calls().len();
-    let again = answer(&wf, &id, "request_revision", "");
-    not_done(&h, &wf, &again, &["test_count"]);
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let again = answer(
+        &wf,
+        &id,
+        "request_revision",
+        "Write the missing paging tests.",
+    );
+    all_done(&again);
+    assert!(repo.join("tests/paging.rs").is_file());
     assert!(h.runner.calls().len() > calls_before);
     assert!(h.implementer.calls().iter().any(|call| {
         call.phase == ImplementPhase::Fix
@@ -1151,11 +1162,15 @@ fn a_check_still_failing_after_the_fix_round_blocks_the_merge_and_goes_to_the_pe
     assert_eq!(runs(), before, "no run started from a wake-up");
     nothing_leaks(&h, &["test result: FAILED"]);
 
-    // The person has it checked again once the tests pass: it merges and is done.
+    // The person's response starts a repair and re-verifies the result before merge.
     let after = answer(&wf, &id_of(&s), "request_revision", "Check again.");
     all_done(&after);
     assert_ne!(git(&repo, &["rev-parse", "HEAD"]), main_before);
-    assert_eq!(fix_turns(&h).len(), 1, "no second automatic round");
+    assert_eq!(
+        fix_turns(&h).len(),
+        2,
+        "one automatic fix and one requested by the person"
+    );
 }
 
 // --- Acceptance tests are named with their criterion's id. ---------------------------------

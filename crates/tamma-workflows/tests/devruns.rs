@@ -2835,3 +2835,16 @@ fn an_uncertain_tool_turn_stays_parked_across_drives_and_restart() {
         "DEVRUN.AGENT.RECONCILE_REQUIRED"
     );
 }
+
+#[test]
+fn absent_prefixed_dev_runs_return_no_status() {
+    let h = Harness::new();
+    let wf = h.open();
+    for id in [
+        "unrecognized".to_owned(),
+        format!("{}absent", Kind::Debug.prefix()),
+        format!("{}absent", Kind::Coding.prefix()),
+    ] {
+        assert_eq!(wf.devrun_status(&id).unwrap(), None, "{id}");
+    }
+}

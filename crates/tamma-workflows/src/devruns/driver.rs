@@ -521,10 +521,7 @@ impl Workflows {
         if !super::is_run_id(run_id) {
             return Ok(None);
         }
-        self.read(|c| {
-            let row = store::load(c, run_id)?;
-            Ok(Some((row.status, row.outcome_code)))
-        })
+        self.read(|c| Ok(store::find(c, run_id)?.map(|row| (row.status, row.outcome_code))))
     }
 
     /// Stops a debug or coding run that Tamma (not a person) started for a work run.
