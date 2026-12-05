@@ -1704,18 +1704,26 @@ impl HubState {
             .or_insert_with(|| Lineage::new(wf))
     }
 
+    fn check_lineage_project(&self, wf: &str, project_id: Option<&str>) -> Result<(), HubError> {
+        let target_project = project_id.filter(|p| !p.is_empty());
+        if let Some(existing) = self.lineages.get(wf) {
+            if existing.project_id.is_some() && existing.project_id.as_deref() != target_project {
+                return Err(HubError::conflict(
+                    "workflow lineage belongs to another project",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn lineage_mut_for_project(
         &mut self,
         wf: &str,
         project_id: Option<&str>,
     ) -> Result<&mut Lineage, HubError> {
+        self.check_lineage_project(wf, project_id)?;
         let target_project = project_id.filter(|p| !p.is_empty()).map(str::to_owned);
         if let Some(existing) = self.lineages.get(wf) {
-            if existing.project_id.is_some() && existing.project_id != target_project {
-                return Err(HubError::conflict(
-                    "workflow lineage belongs to another project",
-                ));
-            }
             if existing.project_id.is_none() && target_project.is_some() {
                 // Never adopt unowned legacy lineage into a project; start an isolated lineage
                 // for this project if legacy history already exists.
@@ -6292,6 +6300,16 @@ impl ProviderHub {
                         spec.workflow_id
                     )));
                 }
+                // Refuse cross-project writes to either the primary or `#review` lineage BEFORE
+                // consuming pending switches, reserving budget, or dispatching to the provider.
+                let lineage_key = if !is_review(&spec) {
+                    spec.workflow_id.clone()
+                } else {
+                    format!("{}#review", spec.workflow_id)
+                };
+                inner
+                    .state
+                    .check_lineage_project(&lineage_key, spec.project_id.as_deref())?;
                 // A pending pick authorizes one matching boundary. Persist its removal
                 // even if admission fails or ordinary routing runs on a different account.
                 let taken = if attempts.is_empty()

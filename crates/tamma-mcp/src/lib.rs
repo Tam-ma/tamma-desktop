@@ -804,7 +804,7 @@ impl<C: ControlPlane> McpServer<C> {
         let config = std::env::var_os("TAMMA_AGENT_CONFIG")
             .and_then(|path| std::fs::read(path).ok())
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-        Self::from_config_and_env(plane, policy, config.as_ref(), true)
+        Self::from_config_and_env(plane, policy, config.as_ref(), |k| std::env::var(k).ok())
     }
 
     /// Constructs an MCP server directly from a `TAMMA_AGENT_CONFIG` JSON file written by
@@ -822,7 +822,7 @@ impl<C: ControlPlane> McpServer<C> {
             plane,
             policy,
             Some(&config),
-            false,
+            |_| None,
         ))
     }
 
@@ -830,24 +830,23 @@ impl<C: ControlPlane> McpServer<C> {
         plane: C,
         policy: ToolPolicy,
         config: Option<&Value>,
-        fallback_env: bool,
+        env_var: impl Fn(&str) -> Option<String>,
     ) -> Self {
-        let read = |key: &str| {
-            let from_cfg = config
+        let read_cfg = |key: &str| {
+            config
                 .and_then(|v| v.pointer(&format!("/mcpServers/tamma/env/{key}")))
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned);
-            if from_cfg.is_some() || !fallback_env {
-                from_cfg
-            } else {
-                std::env::var(key).ok().filter(|s| !s.trim().is_empty())
-            }
+                .map(str::to_owned)
         };
-        let token = read("TAMMA_AGENT_TOKEN");
-        let turn_id = read("TAMMA_TURN_ID");
-        let turn_token = read("TAMMA_TURN_TOKEN");
-        let agent_session = read(tamma_core::AGENT_SESSION_ENV).is_some();
+        let read_cfg_or_env =
+            |key: &str| read_cfg(key).or_else(|| env_var(key).filter(|s| !s.trim().is_empty()));
+        let token = read_cfg_or_env("TAMMA_AGENT_TOKEN");
+        // Turn credentials live strictly in the 0600 TAMMA_AGENT_CONFIG file; never fall back
+        // to process environment variables when TAMMA_AGENT_CONFIG is absent or incomplete.
+        let turn_id = read_cfg("TAMMA_TURN_ID");
+        let turn_token = read_cfg("TAMMA_TURN_TOKEN");
+        let agent_session = read_cfg_or_env(tamma_core::AGENT_SESSION_ENV).is_some();
         let mut server = Self::with_token(plane, policy, token);
         server.turn_id = turn_id;
         server.turn_token = turn_token;
@@ -1363,5 +1362,88 @@ mod tests {
                 "tamma_thread_list"
             ]
         );
+    }
+
+    #[test]
+    fn turn_credentials_never_fall_back_to_process_env() {
+        struct NoopPlane;
+        impl ControlPlane for NoopPlane {
+            fn call(&mut self, _method: &str, _params: Value) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+        }
+
+        let env_lookup = |key: &str| match key {
+            "TAMMA_TURN_ID" => Some("turn-env-only".into()),
+            "TAMMA_TURN_TOKEN" => Some("env-only-turn-cred".into()),
+            k if k == tamma_core::AGENT_SESSION_ENV => Some("1".into()),
+            _ => None,
+        };
+
+        // 1. Absent TAMMA_AGENT_CONFIG: env-only turn credentials are ignored.
+        let mut no_cfg =
+            McpServer::from_config_and_env(NoopPlane, ToolPolicy::agent(), None, env_lookup);
+        assert!(no_cfg.turn_id.is_none());
+        assert!(no_cfg.turn_token.is_none());
+        assert!(no_cfg.agent_session);
+        let listed = no_cfg
+            .handle(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .unwrap();
+        let names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(!names.contains(&"tamma_ask_orchestrator"));
+        assert!(!names.contains(&"tamma_ask_orchestrator_reply"));
+
+        // 2. Incomplete TAMMA_AGENT_CONFIG (has TAMMA_TURN_ID only): does not read TAMMA_TURN_TOKEN from env.
+        let partial = json!({
+            "mcpServers": {
+                "tamma": {
+                    "env": {
+                        "TAMMA_TURN_ID": "turn-cfg-partial",
+                        "TAMMA_AGENT_SESSION": "1",
+                    }
+                }
+            }
+        });
+        let partial_srv = McpServer::from_config_and_env(
+            NoopPlane,
+            ToolPolicy::agent(),
+            Some(&partial),
+            env_lookup,
+        );
+        assert_eq!(partial_srv.turn_id.as_deref(), Some("turn-cfg-partial"));
+        assert!(partial_srv.turn_token.is_none());
+
+        // 3. Complete TAMMA_AGENT_CONFIG loads both turn credentials and unlocks ask tools.
+        let full = json!({
+            "mcpServers": {
+                "tamma": {
+                    "env": {
+                        "TAMMA_TURN_ID": "turn-cfg-1",
+                        "TAMMA_TURN_TOKEN": "cfg-turn-cred",
+                        "TAMMA_AGENT_SESSION": "1",
+                    }
+                }
+            }
+        });
+        let mut full_srv =
+            McpServer::from_config_and_env(NoopPlane, ToolPolicy::agent(), Some(&full), |_| None);
+        assert_eq!(full_srv.turn_id.as_deref(), Some("turn-cfg-1"));
+        assert!(full_srv.turn_token.is_some());
+        let listed_full = full_srv
+            .handle(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .unwrap();
+        let full_names: Vec<&str> = listed_full["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(full_names.contains(&"tamma_ask_orchestrator"));
+        assert!(full_names.contains(&"tamma_ask_orchestrator_reply"));
     }
 }

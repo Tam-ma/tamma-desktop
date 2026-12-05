@@ -1712,8 +1712,9 @@ fn providers_models_uses_the_configured_hub_without_an_override() {
 
     let h = Harness::new();
     let mut cfg = h.config();
+    let factory = ScriptedFactory::new();
     let mut hub_cfg = HubConfig::new(h.base.join("providers"));
-    hub_cfg.factory = ScriptedFactory::new();
+    hub_cfg.factory = factory.clone();
     hub_cfg.ambient = AmbientEnv::Fixed(Vec::new());
     let hub = Arc::new(
         ProviderHub::open(hub_cfg, Arc::new(|_| {}), cfg.ports.agent_pids.clone()).unwrap(),
@@ -1992,8 +1993,9 @@ fn provider_lineage_in_thread_history_enforces_project_ownership_and_withholds_l
 
     let h = Harness::new();
     let mut cfg = h.config();
+    let factory = ScriptedFactory::new();
     let mut hub_cfg = HubConfig::new(h.base.join("providers"));
-    hub_cfg.factory = ScriptedFactory::new();
+    hub_cfg.factory = factory.clone();
     hub_cfg.ambient = AmbientEnv::Fixed(Vec::new());
     let hub = Arc::new(
         ProviderHub::open(hub_cfg, Arc::new(|_| {}), cfg.ports.agent_pids.clone()).unwrap(),
@@ -2013,6 +2015,17 @@ fn provider_lineage_in_thread_history_enforces_project_ownership_and_withholds_l
             "chain": {
                 "id": "developer",
                 "scope": {"role": "developer"},
+                "entries": [{"instance_id": "acct-1", "model": "m1"}],
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    hub.set_chain(
+        serde_json::from_value(json!({
+            "chain": {
+                "id": "reviewer",
+                "scope": {"role": "reviewer"},
                 "entries": [{"instance_id": "acct-1", "model": "m1"}],
             }
         }))
@@ -2058,7 +2071,9 @@ fn provider_lineage_in_thread_history_enforces_project_ownership_and_withholds_l
         "legacy lineage without project_id must be withheld"
     );
 
-    // Cross-project write to an existing lineage MUST be refused and never overwrite ownership.
+    // Cross-project write to an existing lineage MUST be refused BEFORE provider dispatch
+    // and never overwrite ownership.
+    let turns_before_cross = factory.account("acct-1").counters().turns;
     let cross_write = hub.run_turn(
         serde_json::from_value(json!({
             "workflow_id": "th-own-a",
@@ -2072,8 +2087,55 @@ fn provider_lineage_in_thread_history_enforces_project_ownership_and_withholds_l
         cross_write.is_err(),
         "writing to another project's lineage must fail"
     );
+    assert_eq!(
+        factory.account("acct-1").counters().turns,
+        turns_before_cross,
+        "cross-project turn must fail before dispatching to the provider"
+    );
     assert!(hub.lineage_for_project("proj-a", "th-own-a").is_some());
     assert!(hub.lineage_for_project("proj-b", "th-own-a").is_none());
+
+    // Cross-project `#review` lineage write MUST also fail BEFORE provider dispatch.
+    hub.run_turn(
+        serde_json::from_value(json!({
+            "workflow_id": "th-rev-own",
+            "project_id": "proj-a",
+            "role": "reviewer",
+            "review_authors": ["acct-1"],
+            "input": "review for proj-a",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(hub
+        .lineage_for_project("proj-a", "th-rev-own#review")
+        .is_some());
+    let turns_before_cross_review = factory.account("acct-1").counters().turns;
+    let cross_review = hub.run_turn(
+        serde_json::from_value(json!({
+            "workflow_id": "th-rev-own",
+            "project_id": "proj-b",
+            "role": "reviewer",
+            "review_authors": ["acct-1"],
+            "input": "cross-project review attempt",
+        }))
+        .unwrap(),
+    );
+    assert!(
+        cross_review.is_err(),
+        "writing to another project's #review lineage must fail"
+    );
+    assert_eq!(
+        factory.account("acct-1").counters().turns,
+        turns_before_cross_review,
+        "cross-project #review turn must fail before dispatching to the provider"
+    );
+    assert!(hub
+        .lineage_for_project("proj-a", "th-rev-own#review")
+        .is_some());
+    assert!(hub
+        .lineage_for_project("proj-b", "th-rev-own#review")
+        .is_none());
 
     // Writing with a project_id to a non-empty legacy unowned lineage isolates/resets it
     // instead of adopting unowned legacy history into the project.

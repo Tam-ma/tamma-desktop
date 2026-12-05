@@ -672,13 +672,14 @@ pub fn strip_control_and_bidi(input: &str) -> String {
 /// Replacement for non-home local filesystem absolute paths in [`redact_local_paths`].
 pub const LOCAL_PATH_REDACTED: &str = "[LOCAL_PATH]";
 
+fn http_url_pattern() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| compile(r#"(?i)https?://[^\s"'`<>)\]}]+"#))
+}
+
 fn unix_local_path_pattern() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        compile(
-            r#"(?:file://)?/(?:etc|var|tmp|opt|private|srv|mnt|Volumes|Library|Applications|root|proc|sys|run|usr|bin|sbin|dev|home|Users)/[^\s"'`<>()\[\]{},;\\]+"#,
-        )
-    })
+    RE.get_or_init(|| compile(r#"(?:file://)?/[A-Za-z0-9._~+\-]+(?:/[A-Za-z0-9._~+%:\-@]+)+"#))
 }
 
 fn windows_local_path_pattern() -> &'static Regex {
@@ -698,27 +699,43 @@ fn path_joined_before(text: &str, at: usize) -> bool {
         return false;
     }
     let prev_at = at - prev.len_utf8();
-    if escape_tail(text, prev_at) != 0 {
-        return false;
-    }
-    true
+    escape_tail(text, prev_at) == 0
 }
 
-/// Scrubs non-home local absolute paths (`/etc/...`, `/var/...`, `/tmp/...`, `/opt/...`,
-/// `/private/...`, `C:\...`, UNC shares) while leaving relative repo paths (`src/app.rs`,
-/// `vendor/model`) and HTTP(S) URLs intact.
+fn http_url_spans(text: &str) -> Vec<(usize, usize)> {
+    if !text.contains("://") {
+        return Vec::new();
+    }
+    http_url_pattern()
+        .find_iter(text)
+        .map(|m| (m.start(), m.end()))
+        .collect()
+}
+
+fn inside_any_span(pos: usize, spans: &[(usize, usize)]) -> bool {
+    spans.iter().any(|&(start, end)| pos >= start && pos < end)
+}
+
+/// Scrubs non-home local absolute paths (general multi-segment Unix paths such as `/etc/...`,
+/// `/data/team/repo`, Windows `C:\...`, and UNC shares) while leaving relative repo paths
+/// (`src/app.rs`, `vendor/model`), `~/...`, and full `http://` / `https://` URLs (including
+/// path-like query parameters) intact.
 pub fn redact_local_paths(input: &str) -> Cow<'_, str> {
     let out = apply(Cow::Borrowed(input), |t| {
         if !t.contains('/') {
             return None;
         }
+        let urls = http_url_spans(t);
         replace_matches(
             t,
             unix_local_path_pattern(),
             |text, caps| {
                 let m = caps.get(0)?;
                 let start = m.start() + escape_tail(text, m.start());
-                (!path_joined_before(text, start)).then_some((start, m.end()))
+                if inside_any_span(start, &urls) || path_joined_before(text, start) {
+                    return None;
+                }
+                Some((start, m.end()))
             },
             LOCAL_PATH_REDACTED,
         )
@@ -727,17 +744,37 @@ pub fn redact_local_paths(input: &str) -> Cow<'_, str> {
         if !t.contains(':') && !t.contains("\\\\") {
             return None;
         }
+        let urls = http_url_spans(t);
         replace_matches(
             t,
             windows_local_path_pattern(),
             |text, caps| {
                 let m = caps.get(0)?;
                 let start = m.start() + escape_tail(text, m.start());
-                (!path_joined_before(text, start)).then_some((start, m.end()))
+                if inside_any_span(start, &urls) || path_joined_before(text, start) {
+                    return None;
+                }
+                Some((start, m.end()))
             },
             LOCAL_PATH_REDACTED,
         )
     })
+}
+
+fn strip_key_control_and_bidi(input: &str) -> String {
+    input
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061C}'
+                        | '\u{200E}'..='\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect()
 }
 
 /// Defense-in-depth sanitizer for history/transcript text returned to agents or models:
@@ -760,8 +797,13 @@ pub fn scrub_history_json(value: serde_json::Value, string_budget: usize) -> ser
         serde_json::Value::Object(map) => serde_json::Value::Object(
             map.into_iter()
                 .map(|(k, v)| {
-                    let clean_key = strip_control_and_bidi(&k);
-                    if is_sensitive_key(&clean_key) || is_sensitive_key(&k) {
+                    let clean_key = strip_key_control_and_bidi(&k);
+                    let normalized_key: String =
+                        clean_key.chars().filter(|c| !c.is_whitespace()).collect();
+                    if is_sensitive_key(&clean_key)
+                        || is_sensitive_key(&normalized_key)
+                        || is_sensitive_key(&k)
+                    {
                         (clean_key, serde_json::Value::String(REDACTED.to_owned()))
                     } else {
                         (clean_key, scrub_history_json(v, string_budget))
@@ -1157,9 +1199,12 @@ mod tests {
     #[test]
     fn history_sanitization_scrubs_local_paths_and_json_keys() {
         let input = "cfg=/etc/secret.conf sock=/var/run/daemon.sock tmp=/tmp/work/out \
-             opt=/opt/tools/bin/run priv=/private/var/db/x win=D:\\Secrets\\creds.txt \
-             unc=\\\\fileserver\\share\\doc keep_rel=src/lib.rs keep_pair=vendor/model \
-             keep_url=https://example.com/opt/docs/guide keep_tilde=~/repo/main.rs";
+             opt=/opt/tools/bin/run priv=/private/var/db/x custom=/data/team/repo \
+             win=D:\\Secrets\\creds.txt unc=\\\\fileserver\\share\\doc \
+             keep_rel=src/lib.rs keep_pair=vendor/model \
+             keep_url=https://example.com/opt/docs/guide \
+             keep_query=https://example.com/view?path=/etc/config&dir=/data/team/repo \
+             keep_tilde=~/repo/main.rs";
         let out = sanitize_history_text(input, 4096);
         for leaked in [
             "/etc/secret.conf",
@@ -1167,6 +1212,7 @@ mod tests {
             "/tmp/work/out",
             "/opt/tools/bin/run",
             "/private/var/db/x",
+            "custom=/data/team/repo",
             "D:\\Secrets\\creds.txt",
             "\\\\fileserver\\share\\doc",
         ] {
@@ -1177,6 +1223,7 @@ mod tests {
             "src/lib.rs",
             "vendor/model",
             "https://example.com/opt/docs/guide",
+            "https://example.com/view?path=/etc/config&dir=/data/team/repo",
             "~/repo/main.rs",
         ] {
             assert!(out.contains(kept), "non-local path/url broken: {kept}");
@@ -1184,16 +1231,23 @@ mod tests {
 
         let mut obj = serde_json::Map::new();
         obj.insert("tok\u{202E}en".into(), serde_json::json!("raw-secret-val"));
-        obj.insert("safe\x07_key".into(), serde_json::json!("/etc/passwd"));
+        obj.insert("tok\ten".into(), serde_json::json!("tabbed-secret-val"));
+        obj.insert(
+            "api \n key".into(),
+            serde_json::json!("spaced-newline-secret"),
+        );
+        obj.insert("safe\x07_key".into(), serde_json::json!("/data/team/repo"));
         let scrubbed = scrub_history_json(serde_json::Value::Object(obj), 4096);
         let map = scrubbed.as_object().expect("json object");
         assert_eq!(map.get("token"), Some(&serde_json::json!("[REDACTED]")));
         assert!(map.get("tok\u{202E}en").is_none());
+        assert!(map.get("tok\ten").is_none());
+        assert_eq!(map.get("api  key"), Some(&serde_json::json!("[REDACTED]")));
         let safe_val = map
             .get("safe_key")
             .and_then(|v| v.as_str())
             .expect("cleaned key present");
-        assert!(!safe_val.contains("/etc/passwd"));
+        assert!(!safe_val.contains("/data/team/repo"));
         assert!(safe_val.contains(LOCAL_PATH_REDACTED));
     }
 }
