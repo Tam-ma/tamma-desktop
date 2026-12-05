@@ -55,7 +55,6 @@ fn thread_row_agrees_with_projected_workflow_state() {
 }
 
 #[test]
-#[ignore = "BUG: a failed workflow event without explicit status renders a success checkmark"]
 fn failed_step_is_rendered_as_failed_even_without_explicit_status() {
     let line = rendered_thread("WORKFLOW.STEP.FAILED", json!({"workflow_id":"wf"}));
     assert!(line.contains("wf ✗ step_failed"), "{line:?}");
