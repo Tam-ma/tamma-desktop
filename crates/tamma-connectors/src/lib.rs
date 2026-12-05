@@ -27,6 +27,7 @@ pub mod github_projects;
 pub mod http;
 pub mod ids;
 pub mod jira;
+pub mod juice;
 pub mod linear;
 pub mod publish;
 mod service;
