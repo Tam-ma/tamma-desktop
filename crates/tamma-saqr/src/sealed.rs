@@ -286,6 +286,11 @@ mod tests {
 
     #[test]
     fn seal_open_and_tamper_detection() {
+        let unsealed = encode_envelope(&header(), b"plain").unwrap();
+        assert_eq!(
+            parse(&unsealed).unwrap_err().code,
+            codes::ENVELOPE_MALFORMED
+        );
         let secret = random_bytes::<32>();
         let now = 1_800_000_000_000;
         let frame = seal(

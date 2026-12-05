@@ -766,6 +766,15 @@ fn recovery_restore_preserves_identity_and_defaults_to_repairing() {
         a.session(&phone).err().map(|e| e.code),
         Some(codes::DEVICE_REPAIR_REQUIRED)
     );
+    let recovered = a
+        .call(
+            "backup.restore",
+            json!({"container":container,"passphrase":pass,"confirm":true,"restoreRegistry":true}),
+        )
+        .unwrap();
+    assert_eq!(recovered["devicesRestored"], 1);
+    assert_eq!(recovered["devicesRequiringRepair"], 0);
+    assert!(a.session(&phone).is_ok());
     let dir_c = tempfile::tempdir().unwrap();
     let c = host(dir_c.path());
     c.call("backup.restore", json!({"container": container, "passphrase": pass, "confirm": true, "restoreRegistry": true})).unwrap();

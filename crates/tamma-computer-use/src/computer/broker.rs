@@ -1330,3 +1330,6 @@ fn kind_for(code: &str) -> ErrorKind {
         _ => ErrorKind::Forbidden,
     }
 }
+
+#[cfg(test)]
+mod scope_tests;
