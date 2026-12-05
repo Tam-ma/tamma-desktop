@@ -24,17 +24,23 @@
   let now = $state(Date.now());
   let listError = $state<string | null>(null);
 
-  const rings = new Map<string, { ring: ScrollbackRing; cursor: { epoch: string; offset: number } | null }>();
+  const rings = new Map<string, {
+    ring: ScrollbackRing;
+    cursor: { epoch: string; offset: number } | null;
+    polling: Promise<void> | null;
+    queued: boolean;
+  }>();
   const active = $derived(terminals.find((t) => t.id === activeId) ?? null);
   const grant = $derived(activeId ? (grants[activeId] ?? null) : null);
   const lease = $derived(active ? leaseState(active, grant, now) : "free");
   let frame = 0;
+  let disposed = false;
   let viewport = $state<HTMLElement | null>(null);
 
   function ringFor(id: string) {
     let r = rings.get(id);
     if (!r) {
-      r = { ring: new ScrollbackRing(), cursor: null };
+      r = { ring: new ScrollbackRing(), cursor: null, polling: null, queued: false };
       rings.set(id, r);
     }
     return r;
@@ -50,37 +56,62 @@
     }
   }
 
-  async function poll(): Promise<void> {
-    now = Date.now();
-    const id = activeId;
-    if (!id) return;
+  async function pollTerminal(id: string): Promise<void> {
     const r = ringFor(id);
+    if (r.polling) {
+      r.queued = true;
+      await r.polling;
+      return;
+    }
+    const run = (async () => {
+      do {
+        r.queued = false;
+        try {
+          for (let i = 0; i < 4; i++) {
+            const raw = await daemon.request("daemon_call", { op: r.cursor ? { op: "pty_read", terminal_id: id, cursor: r.cursor, max_bytes: 65_536 } : { op: "pty_read", terminal_id: id, max_bytes: 65_536 } });
+            if (disposed) return;
+            const page = normalizeOutput(raw, decodeB64);
+            if (page.reset || (r.cursor && r.cursor.epoch !== page.epoch)) r.ring.clear();
+            if (page.data) r.ring.append(page.data);
+            r.cursor = { epoch: page.epoch, offset: page.next };
+            if (!page.more) break;
+          }
+          if (!disposed && id === activeId) {
+            const atBottom = !viewport || viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 24;
+            lines = r.ring.view();
+            dropped = r.ring.dropped;
+            if (atBottom) queueMicrotask(() => viewport && (viewport.scrollTop = viewport.scrollHeight));
+          }
+          const g = grants[id];
+          if (!disposed && g && shouldRenew(g, now)) await acquire(false, true);
+        } catch (e) {
+          if (!disposed) error = e instanceof Error ? e.message : String(e);
+        }
+      } while (r.queued && !disposed && id === activeId);
+    })();
+    r.polling = run;
     try {
-      for (let i = 0; i < 4; i++) {
-        const raw = await daemon.request("daemon_call", { op: r.cursor ? { op: "pty_read", terminal_id: id, cursor: r.cursor, max_bytes: 65_536 } : { op: "pty_read", terminal_id: id, max_bytes: 65_536 } });
-        const page = normalizeOutput(raw, decodeB64);
-        if (page.reset || (r.cursor && r.cursor.epoch !== page.epoch)) r.ring.clear();
-        if (page.data) r.ring.append(page.data);
-        r.cursor = { epoch: page.epoch, offset: page.next };
-        if (!page.more) break;
-      }
-      if (id === activeId) {
-        const atBottom = !viewport || viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 24;
-        lines = r.ring.view();
-        dropped = r.ring.dropped;
-        if (atBottom) queueMicrotask(() => viewport && (viewport.scrollTop = viewport.scrollHeight));
-      }
-      const g = grants[id];
-      if (g && shouldRenew(g, now)) await acquire(false, true);
-    } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      await run;
+    } finally {
+      if (r.polling === run) r.polling = null;
     }
   }
 
+  async function poll(): Promise<void> {
+    now = Date.now();
+    const id = activeId;
+    if (!id || disposed) return;
+    await pollTerminal(id);
+  }
+
   $effect(() => {
+    disposed = false;
     untrack(() => void refreshList());
     const t = setInterval(() => void poll(), POLL_MS);
-    return () => clearInterval(t);
+    return () => {
+      disposed = true;
+      clearInterval(t);
+    };
   });
   $effect(() => {
     // Switching terminals shows that terminal's ring immediately.

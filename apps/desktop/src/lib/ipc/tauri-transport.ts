@@ -17,7 +17,7 @@ const UPDATE_REQUEST_EVENT: DaemonEvent = { kind: "shell.menu", action: "check_u
 // Process-wide handoff for a single-shot native `take_update_request` that resolves `true`
 // after its subscribing shell closed (e.g. during `daemon.reconnect(selectTransport())`),
 // so the user's Check for Updates click is never lost across reconnect.
-let deferredUpdateRequest = false;
+let deferredUpdateRequests = 0;
 let activeAppSink: EventSink | null = null;
 
 export class TauriShell {
@@ -57,20 +57,24 @@ export class TauriShell {
     // this window while its event listener was still starting.
     const deliverUpdateRequest = async () => {
       if (!isActive()) return;
-      const hadDeferred = deferredUpdateRequest;
-      deferredUpdateRequest = false;
+      const deferred = deferredUpdateRequests;
+      deferredUpdateRequests = 0;
       try {
-        const pending = (await invoke<boolean>("take_update_request")) || hadDeferred;
-        if (!pending) return;
-        if (isActive()) {
-          sink(UPDATE_REQUEST_EVENT);
-        } else if (activeAppSink) {
-          activeAppSink(UPDATE_REQUEST_EVENT);
-        } else {
-          deferredUpdateRequest = true;
+        const fresh = (await invoke<boolean>("take_update_request")) ? 1 : 0;
+        const count = deferred + fresh;
+        if (count === 0) return;
+        for (let i = 0; i < count; i += 1) {
+          if (isActive()) {
+            sink(UPDATE_REQUEST_EVENT);
+          } else if (activeAppSink) {
+            activeAppSink(UPDATE_REQUEST_EVENT);
+          } else {
+            deferredUpdateRequests += count - i;
+            break;
+          }
         }
       } catch (err) {
-        if (hadDeferred) deferredUpdateRequest = true;
+        deferredUpdateRequests += deferred;
         throw err;
       }
     };

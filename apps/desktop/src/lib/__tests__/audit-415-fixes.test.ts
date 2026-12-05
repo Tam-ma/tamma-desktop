@@ -177,6 +177,37 @@ describe("TauriShell subscription lifecycle (items 1-3)", () => {
     shell2.close();
   });
 
+  it("delivers two update events when a deferred click and a fresh click both occur across reconnect", async () => {
+    let releaseFirstInvoke!: () => void;
+    let firstCall = true;
+    host.pending = true;
+    host.deferInvoke = (command) => {
+      if (command !== "take_update_request" || !firstCall) return Promise.resolve();
+      firstCall = false;
+      return new Promise<void>((resolve) => { releaseFirstInvoke = resolve; });
+    };
+    const oldEvents: DaemonEvent[] = [];
+    const shell1 = new TauriShell();
+    const pending = shell1.subscribe((event) => oldEvents.push(event));
+    await Promise.resolve();
+    await Promise.resolve();
+    shell1.close();
+    releaseFirstInvoke();
+    await pending;
+    expect(oldEvents).toEqual([]);
+
+    // A second Check for Updates click arrives natively before the replacement subscribes.
+    host.pending = true;
+    const newEvents: DaemonEvent[] = [];
+    const shell2 = new TauriShell();
+    await shell2.subscribe((event) => newEvents.push(event));
+    expect(newEvents).toEqual([
+      { kind: "shell.menu", action: "check_updates" },
+      { kind: "shell.menu", action: "check_updates" },
+    ]);
+    shell2.close();
+  });
+
   it("does not consume take_update_request when closed before listen resolves", async () => {
     let releaseListen!: () => void;
     host.pending = true;
@@ -402,6 +433,108 @@ describe("ScrollbackRing byte caps and split ANSI escapes (items 8-10)", () => {
     });
     expect(out.textContent).not.toContain("[3");
     expect(out.textContent).not.toContain("[31m");
+  });
+
+  it("serializes TerminalPane pty_read polls so a delayed earlier read cannot expose an OSC payload after a newer poll", async () => {
+    vi.useFakeTimers();
+    try {
+      let releaseFirstRead!: (raw: unknown) => void;
+      let readCalls = 0;
+      let inFlight = 0;
+      let maxInFlight = 0;
+      const seenCursors: unknown[] = [];
+      const firstChunk = "\x1b]0;secret-osc-payload";
+      const secondChunk = "\x07visible\n";
+
+      vi.spyOn(daemon, "request").mockImplementation((_cmd, args) => {
+        const op = (args as { op: DaemonOp }).op;
+        if (op.op === "pty_list") {
+          return Promise.resolve({
+            terminals: [{
+              terminal_id: "term-1",
+              epoch: "ep-1",
+              program: "zsh",
+              cwd: "/workspace/repo",
+              size: { rows: 24, cols: 80 },
+              head: firstChunk.length + secondChunk.length,
+              retained_from: 0,
+              lease_holder: null,
+              lease_fence: null,
+              exit: null,
+            }],
+          });
+        }
+        if (op.op === "pty_read") {
+          readCalls += 1;
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          seenCursors.push(op.cursor ?? null);
+          if (readCalls === 1) {
+            return new Promise((resolve) => {
+              releaseFirstRead = (raw) => {
+                inFlight -= 1;
+                resolve(raw);
+              };
+            });
+          }
+          inFlight -= 1;
+          if (readCalls === 2) {
+            return Promise.resolve({
+              epoch: "ep-1",
+              from: firstChunk.length,
+              next: firstChunk.length + secondChunk.length,
+              head: firstChunk.length + secondChunk.length,
+              retained_from: 0,
+              data: encodeB64(secondChunk),
+              more: false,
+              reset: null,
+            });
+          }
+          return Promise.resolve({
+            epoch: "ep-1",
+            from: firstChunk.length + secondChunk.length,
+            next: firstChunk.length + secondChunk.length,
+            head: firstChunk.length + secondChunk.length,
+            retained_from: 0,
+            data: "",
+            more: false,
+            reset: null,
+          });
+        }
+        throw new Error(`unexpected op: ${op.op}`);
+      });
+
+      render(TerminalPane);
+      await vi.advanceTimersByTimeAsync(0);
+      await tick();
+      expect(readCalls).toBe(1);
+
+      // Interval fires while read #1 is still delayed: must queue rather than issue an overlapping read.
+      await vi.advanceTimersByTimeAsync(600);
+      expect(readCalls).toBe(1);
+      expect(maxInFlight).toBe(1);
+
+      releaseFirstRead({
+        epoch: "ep-1",
+        from: 0,
+        next: firstChunk.length,
+        head: firstChunk.length + secondChunk.length,
+        retained_from: 0,
+        data: encodeB64(firstChunk),
+        more: false,
+        reset: null,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      await tick();
+
+      const out = screen.getByTestId("terminal-output");
+      expect(maxInFlight).toBe(1);
+      expect(seenCursors.slice(0, 2)).toEqual([null, { epoch: "ep-1", offset: firstChunk.length }]);
+      expect(out.textContent).toContain("visible");
+      expect(out.textContent).not.toContain("secret-osc-payload");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
