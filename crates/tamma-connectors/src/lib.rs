@@ -41,3 +41,9 @@ pub use service::{
     CachedPrLink, ConfirmAll, Connectors, ConnectorsConfig, Decision, DocumentSource, Faults,
     Governance, FAULT_POINTS, METHODS,
 };
+
+#[cfg(test)]
+#[path = "../tests/unit/test_locks.rs"]
+mod test_locks;
+#[cfg(test)]
+use test_locks::poison_test_lock;

@@ -344,3 +344,7 @@ mod tests {
         assert!(order_legs("main", &[leg("a..b", None)]).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/restack_errors.rs"]
+mod restack_error_tests;

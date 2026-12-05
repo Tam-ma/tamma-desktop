@@ -672,7 +672,7 @@ async fn requirements_question_is_answered_on_the_wait_that_produced_it() {
             step_seq: ask.step_seq,
             stage_id: ask.stage_id,
             receipt: serde_json::from_value(json!({"status":"succeeded","requirements":{
-                "questions":[{"id":"q1","text":"Choose a format","options":["text","csv"]}]
+                "questions":[{"id":"q1","text":"Choose a format","options":["text","csv"]},{"text":"How long?","options":[]}]
             }}))
             .unwrap(),
         })
@@ -682,6 +682,26 @@ async fn requirements_question_is_answered_on_the_wait_that_produced_it() {
         panic!("expected human wait")
     };
     assert_eq!(wait.questions[0].id.as_deref(), Some("q1"));
+    assert_eq!(wait.questions[1].id.as_deref(), Some("q1-2"));
+    let active = s
+        .svc
+        .requirements_active(&tamma_brain_client::protocol::ActiveRunsRequest {
+            device_id: Some("dev-1".into()),
+            thread_id: None,
+            project_id: None,
+        })
+        .await
+        .unwrap();
+    let open = active
+        .runs
+        .iter()
+        .find(|r| r.run_id == started.run_id)
+        .unwrap()
+        .wait
+        .as_ref()
+        .unwrap();
+    assert!(open.wait_id == wait.wait_id && open.questions == wait.questions);
+
     let err = s
         .svc
         .requirements_respond(&asked.run_token, "wrong-wait", "answer")
@@ -697,4 +717,50 @@ async fn requirements_question_is_answered_on_the_wait_that_produced_it() {
         panic!("expected incorporate directive")
     };
     assert_eq!(next.stage_id, "incorporate");
+}
+
+#[tokio::test]
+async fn approving_requirements_hands_the_same_document_to_the_next_workflow() {
+    use tamma_brain_client::protocol::{Decision, NextStepRequest};
+    let s = seat("pro", Engine::Full).await;
+    s.svc
+        .register_device(RegisterParams::default())
+        .await
+        .unwrap();
+    let started = s
+        .svc
+        .requirements_start(context(), "publish-approval")
+        .await
+        .unwrap();
+    let assessed=s.svc.requirements_next_step(&NextStepRequest{run_token:started.run_token,step_seq:started.directive.step_seq,stage_id:started.directive.stage_id,receipt:serde_json::from_value(json!({"status":"succeeded","requirements":{"verdict":"proceed","cause_unknown":true}})).unwrap()}).await.unwrap();
+    let Decision::Execute(write) = assessed.decision else {
+        panic!("write step missing")
+    };
+    let doc = json!({"kind":"plan","sha256":"a".repeat(64),"byte_len":42});
+    let written = s
+        .svc
+        .requirements_next_step(&NextStepRequest {
+            run_token: assessed.run_token,
+            step_seq: write.step_seq,
+            stage_id: write.stage_id,
+            receipt: serde_json::from_value(json!({"status":"succeeded","documents":[doc]}))
+                .unwrap(),
+        })
+        .await
+        .unwrap();
+    let Decision::AwaitHuman(wait) = written.decision else {
+        panic!("approval missing")
+    };
+    let approved = s
+        .svc
+        .requirements_respond(&written.run_token, &wait.wait_id, "approve")
+        .await
+        .unwrap();
+    let Decision::Complete(done) = approved.decision else {
+        panic!("completion missing")
+    };
+    assert!(done.next_workflow_id.as_deref() == Some("desktop-debug"));
+    assert!(done
+        .document
+        .is_some_and(|d| d.sha256 == "a".repeat(64) && d.byte_len == 42));
 }

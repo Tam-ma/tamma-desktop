@@ -70,8 +70,14 @@ pub fn access_hash(bearer: &str) -> String {
 }
 
 fn random_bytes<const N: usize>() -> BrainResult<[u8; N]> {
+    random_bytes_from(getrandom::getrandom)
+}
+
+fn random_bytes_from<const N: usize>(
+    fill: impl FnOnce(&mut [u8]) -> Result<(), getrandom::Error>,
+) -> BrainResult<[u8; N]> {
     let mut out = [0u8; N];
-    getrandom::getrandom(&mut out)
+    fill(&mut out)
         .map_err(|e| BrainClientError::Local(format!("os randomness unavailable: {e}")))?;
     Ok(out)
 }
@@ -892,6 +898,10 @@ fn restrict(path: &Path) {
 
 #[cfg(not(unix))]
 fn restrict(_path: &Path) {}
+
+#[cfg(test)]
+#[path = "../tests/unit/device_recovery.rs"]
+mod device_recovery;
 
 #[cfg(test)]
 mod tests {

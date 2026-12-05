@@ -609,3 +609,55 @@ async fn a_gateway_that_cannot_cancel_a_child_yet_answers_not_a_root() {
     // The child is left to expire there.
     assert_eq!(mock.dev_runs()[0].3, None);
 }
+
+#[tokio::test]
+async fn active_runs_preserve_request_identity_and_filter_each_workflow_by_thread() {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    mock.set_dev_policy(Arc::new(Policy));
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, Arc::new(Exec::default())).await;
+    svc.set_session(serde_json::from_value(json!({"seat_jwt":SEAT,"seat_tier":"pro"})).unwrap())
+        .await
+        .unwrap();
+    svc.configure(ConfigureParams {
+        engine: Some(tamma_brain_client::Engine::Full),
+        ..Default::default()
+    })
+    .unwrap();
+    svc.register_device(RegisterParams::default())
+        .await
+        .unwrap();
+    let mut expected = Vec::new();
+    for id in ["first", "second"] {
+        let mut ctx = context();
+        ctx.thread_id = id.to_owned();
+        let req = svc.requirements_start(ctx.clone(), id).await.unwrap();
+        let retry = svc.requirements_start(ctx.clone(), id).await.unwrap();
+        assert!(retry.run_id == req.run_id);
+        let dev = svc
+            .devrun_start(DESKTOP_DEBUG_WORKFLOW_ID, ctx, &[], id)
+            .await
+            .unwrap();
+        expected.push((req.run_id, dev.run_id));
+    }
+    for (thread, indices) in [
+        (None, vec![0usize, 1]),
+        (Some("first"), vec![0]),
+        (Some("other"), vec![]),
+    ] {
+        let filter = ActiveRunsRequest {
+            thread_id: thread.map(str::to_owned),
+            device_id: None,
+            project_id: Some("p-abc".into()),
+        };
+        let runs = svc.devrun_active(&filter).await.unwrap().runs;
+        let mut ids = runs.into_iter().map(|r| r.run_id).collect::<Vec<_>>();
+        let mut wanted = indices
+            .into_iter()
+            .flat_map(|i| [expected[i].0.clone(), expected[i].1.clone()])
+            .collect::<Vec<_>>();
+        ids.sort();
+        wanted.sort();
+        assert_eq!(ids, wanted);
+    }
+}

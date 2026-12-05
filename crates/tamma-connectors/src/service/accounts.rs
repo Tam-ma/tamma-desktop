@@ -1043,3 +1043,7 @@ impl Connectors {
         Ok(account)
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/service_accounts_recovery.rs"]
+mod service_accounts_recovery;

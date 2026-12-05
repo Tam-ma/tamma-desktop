@@ -992,3 +992,7 @@ impl Connectors {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/service_recovery.rs"]
+mod service_recovery;

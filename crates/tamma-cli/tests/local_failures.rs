@@ -292,3 +292,68 @@ async fn rejecting_a_pending_approval_persists_feedback_on_its_workflow() {
     );
     daemon.shutdown().await;
 }
+
+#[cfg(unix)]
+#[test]
+fn following_daemon_log_completes_partial_lines_and_handles_rotation() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::time::Duration;
+    let home = common::Home::new();
+    let path = home.root.log_path();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"initial record\n").unwrap();
+    let mut child = common::tamma_cmd(home.path(), &["daemon", "logs", "--follow"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (send, recv) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if send.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let observed = (|| -> Option<()> {
+        let next = || recv.recv_timeout(Duration::from_secs(10)).ok();
+        if next()?.as_str() != "initial record" {
+            return None;
+        }
+        let mut append = std::fs::OpenOptions::new().append(true).open(&path).ok()?;
+        append.write_all(b"ready\npartial").ok()?;
+        if next()?.as_str() != "ready" {
+            return None;
+        }
+        append.write_all(b" line\n").ok()?;
+        if next()?.as_str() != "partial line" {
+            return None;
+        }
+        std::fs::write(&path, b"new\n").ok()?;
+        (next()?.as_str() == "new").then_some(())
+    })();
+    let signal = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    let status = child.wait().unwrap();
+    reader.join().unwrap();
+    assert!(observed.is_some() && signal.success() && status.success());
+}
+
+#[tokio::test]
+async fn stale_daemon_metadata_returns_a_retryable_connection_error() {
+    let home = common::Home::new();
+    let daemon = home.start().await;
+    let metadata = std::fs::read(home.root.pid_path()).unwrap();
+    daemon.shutdown().await;
+    std::fs::write(home.root.pid_path(), metadata).unwrap();
+    let err = tamma_cli::session::try_attach(&home.root)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        err.exit == tamma_cli::exit::Exit::Unavailable
+            && err.message.contains("cannot reach tammad")
+    );
+}
