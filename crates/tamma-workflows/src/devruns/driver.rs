@@ -2228,6 +2228,7 @@ impl Workflows {
             };
             let mut after = After::Nothing;
             let mut retry_delay_ms: Option<u64> = None;
+            let mut resync = false;
             match advance.decision {
                 DevDecision::Execute { stage_id, step_seq, brief, round } => {
                     // Only clear the consecutive `unknown_instance` streak after a post-start
@@ -2283,6 +2284,8 @@ impl Workflows {
                     row.waiting_for = if handoff { "debug".into() } else { "human".into() };
                     let (wait_id, reason, questions) = (w.wait_id.clone(), w.reason_code.clone(), w.questions.len());
                     row.wait = Some(w);
+                    // Its work run's stage now waits on the person (or, for a hand-off, not).
+                    resync = fresh || recovered;
                     if fresh {
                         event(tx, "DEVRUN.RUN.WAITING", &row, json!({"waitId": wait_id, "reasonCode": reason, "questions": questions}))?;
                         let note = match reason.as_deref() {
@@ -2409,6 +2412,9 @@ impl Workflows {
                 }
             }
             store::save(tx, &row)?;
+            if resync {
+                self.sync_work_sub_thread(tx, &row)?;
+            }
             store::save_facts(tx, run_id, &data.facts)?;
             Ok((after, row.phase == phase::DONE, retry_delay_ms))
         })?;
@@ -2651,6 +2657,7 @@ impl Workflows {
             }
             store::save(tx, &row)?;
             event(tx, "DEVRUN.RUN.ANSWERED", &row, json!({"waitId": p.wait_id, "choice": choice, "answeredBy": "person", "answeredOnDeviceId": on_device, "answers": count}))?;
+            self.sync_work_sub_thread(tx, &row)?;
             let response = view(tx, &row)?;
             if let Some((cid, digest)) = receipt_entry {
                 receipt_store(tx, "devruns.respond", cid, &digest, &response)?;
@@ -2685,6 +2692,16 @@ impl Workflows {
             })?;
         }
         Ok(latest)
+    }
+
+    /// Says on the work run's stage sub-thread whether the person is now needed, after this
+    /// run's wait opened, was answered or the run was cancelled. The row must already be
+    /// saved.
+    fn sync_work_sub_thread(&self, tx: &Connection, row: &DevRunRow) -> Result<()> {
+        match row.work_workflow_id.as_deref() {
+            Some(work) if !work.is_empty() => self.sync_coding_sub_thread(tx, work),
+            _ => Ok(()),
+        }
     }
 
     /// `devruns.cancel`: ends the run (and its debug hand-off). Idempotent. The work run that
@@ -2742,6 +2759,9 @@ impl Workflows {
                 &row,
                 json!({"code": "cancelled", "cancelledBy": by, "withReason": with_reason}),
             )?;
+            // A cancelled debug hand-off that was asking the person leaves its coding run
+            // working on its own: the stage sub-thread no longer waits on the person.
+            self.sync_work_sub_thread(tx, &row)?;
             let children: Vec<String> = store::children(tx, run_id)?
                 .into_iter()
                 .filter(|c| c.status == status::ACTIVE)

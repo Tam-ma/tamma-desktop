@@ -35,8 +35,7 @@ it("preserves the last valid cap and removes subscription attribution on a billi
   expect(state.accounts[0]?.planCap).toEqual({ used: 7, cap: 20, unit: "requests" });
 });
 
-// BUG: exhausting the only active account leaves its earlier healthy quota in the status bar.
-it.fails("stops reporting a healthy quota when the active account is exhausted without a replacement", () => {
+it("stops reporting a healthy quota when the active account is exhausted without a replacement", () => {
   const { state, append } = replay();
   append("PROVIDER.QUOTA.UPDATED", { accountId: "work", status: "active", live: { pct: 42 } });
   expect(state.quota).toMatchObject({ sessionPct: 42, level: "ok" });
