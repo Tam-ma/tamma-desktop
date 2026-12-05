@@ -180,8 +180,9 @@ pub fn sk_key_tail(after_prefix: &str) -> usize {
     sk_parts(after_prefix).1
 }
 
-/// Replaces `sk-` keys with [`REDACTED`]. With `word_start`, a key must start a word, so
-/// `disk-usage-...` is never touched.
+/// Replaces `sk-` keys with [`REDACTED`]. Never matches mid-identifier after an alphanumeric
+/// character (so `task-<uuid>` and `disk-<id>` are preserved). With `word_start`, also skips
+/// matches preceded by `_` or `-`.
 fn redact_sk_keys(input: &str, word_start: bool) -> String {
     let mut out = String::with_capacity(input.len());
     let mut last = 0;
@@ -189,11 +190,8 @@ fn redact_sk_keys(input: &str, word_start: bool) -> String {
         if at < last {
             continue;
         }
-        let joined = input[..at]
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-'));
-        if word_start && joined {
+        let prev = input[..at].chars().next_back();
+        if prev.is_some_and(|c| c.is_alphanumeric() || (word_start && matches!(c, '_' | '-'))) {
             continue;
         }
         let after = &input[at + prefix.len()..];
@@ -671,27 +669,102 @@ pub fn strip_control_and_bidi(input: &str) -> String {
         .collect()
 }
 
+/// Replacement for non-home local filesystem absolute paths in [`redact_local_paths`].
+pub const LOCAL_PATH_REDACTED: &str = "[LOCAL_PATH]";
+
+fn unix_local_path_pattern() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        compile(
+            r#"(?:file://)?/(?:etc|var|tmp|opt|private|srv|mnt|Volumes|Library|Applications|root|proc|sys|run|usr|bin|sbin|dev|home|Users)/[^\s"'`<>()\[\]{},;\\]+"#,
+        )
+    })
+}
+
+fn windows_local_path_pattern() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        compile(
+            r#"(?i)(?:file:///)?[A-Z]:(?:\\{1,2}|/)[^\s"'`<>()\[\]{},;]+|\\\\[A-Za-z0-9._\-]+\\[^\s"'`<>()\[\]{},;]+"#,
+        )
+    })
+}
+
+fn path_joined_before(text: &str, at: usize) -> bool {
+    let Some(prev) = text[..at].chars().next_back() else {
+        return false;
+    };
+    if !(prev.is_alphanumeric() || matches!(prev, '.' | '_' | '-' | '/' | ':' | '~')) {
+        return false;
+    }
+    let prev_at = at - prev.len_utf8();
+    if escape_tail(text, prev_at) != 0 {
+        return false;
+    }
+    true
+}
+
+/// Scrubs non-home local absolute paths (`/etc/...`, `/var/...`, `/tmp/...`, `/opt/...`,
+/// `/private/...`, `C:\...`, UNC shares) while leaving relative repo paths (`src/app.rs`,
+/// `vendor/model`) and HTTP(S) URLs intact.
+pub fn redact_local_paths(input: &str) -> Cow<'_, str> {
+    let out = apply(Cow::Borrowed(input), |t| {
+        if !t.contains('/') {
+            return None;
+        }
+        replace_matches(
+            t,
+            unix_local_path_pattern(),
+            |text, caps| {
+                let m = caps.get(0)?;
+                let start = m.start() + escape_tail(text, m.start());
+                (!path_joined_before(text, start)).then_some((start, m.end()))
+            },
+            LOCAL_PATH_REDACTED,
+        )
+    });
+    apply(out, |t| {
+        if !t.contains(':') && !t.contains("\\\\") {
+            return None;
+        }
+        replace_matches(
+            t,
+            windows_local_path_pattern(),
+            |text, caps| {
+                let m = caps.get(0)?;
+                let start = m.start() + escape_tail(text, m.start());
+                (!path_joined_before(text, start)).then_some((start, m.end()))
+            },
+            LOCAL_PATH_REDACTED,
+        )
+    })
+}
+
 /// Defense-in-depth sanitizer for history/transcript text returned to agents or models:
-/// scrubs secrets/tokens, scrubs personal/local home paths and contacts, strips control and
-/// BiDi spoofing characters (preserving `\n` and `\t`), and enforces the UTF-8 byte budget.
+/// scrubs secrets/tokens, scrubs personal/local home paths and contacts, scrubs non-home
+/// local absolute paths, strips control and BiDi spoofing characters (preserving `\n` and `\t`),
+/// and enforces the UTF-8 byte budget.
 pub fn sanitize_history_text(input: &str, budget: usize) -> String {
     let redacted = redact(input);
     let personal = redact_personal(&redacted);
-    let cleaned = strip_control_and_bidi(&personal);
+    let paths = redact_local_paths(&personal);
+    let cleaned = strip_control_and_bidi(&paths);
     truncate_to_budget(&cleaned, budget).into_owned()
 }
 
-/// Recursively scrubs a JSON value for history outputs: redacts values under credential-shaped
-/// keys (replacing them with [`REDACTED`]) and applies [`sanitize_history_text`] to every string.
+/// Recursively scrubs a JSON value for history outputs: strips control/BiDi characters from
+/// object keys, redacts values under credential-shaped keys (replacing them with [`REDACTED`]),
+/// and applies [`sanitize_history_text`] to every string value.
 pub fn scrub_history_json(value: serde_json::Value, string_budget: usize) -> serde_json::Value {
     match value {
         serde_json::Value::Object(map) => serde_json::Value::Object(
             map.into_iter()
                 .map(|(k, v)| {
-                    if is_sensitive_key(&k) {
-                        (k, serde_json::Value::String(REDACTED.to_owned()))
+                    let clean_key = strip_control_and_bidi(&k);
+                    if is_sensitive_key(&clean_key) || is_sensitive_key(&k) {
+                        (clean_key, serde_json::Value::String(REDACTED.to_owned()))
                     } else {
-                        (k, scrub_history_json(v, string_budget))
+                        (clean_key, scrub_history_json(v, string_budget))
                     }
                 })
                 .collect(),
@@ -828,6 +901,9 @@ mod tests {
         }
         let word = ["task", "live", "reporting"].join("_");
         assert_eq!(redact_known_tokens(&word), word);
+        let task_id = "task-019d4f2a-1234-7abc-89de-0123456789ab";
+        assert_eq!(redact(task_id), task_id);
+        assert_eq!(redact_known_tokens(task_id), task_id);
         assert!(
             out.contains(&format!("my key is {REDACTED} and ({REDACTED})")),
             "{out}"
@@ -1076,5 +1152,48 @@ mod tests {
         assert_eq!(truncate_to_budget("short", 64), "short");
         let big = "x".repeat(DEFAULT_LOG_BUDGET * 2);
         assert!(sanitize(&big, DEFAULT_LOG_BUDGET).len() <= DEFAULT_LOG_BUDGET);
+    }
+
+    #[test]
+    fn history_sanitization_scrubs_local_paths_and_json_keys() {
+        let input = "cfg=/etc/secret.conf sock=/var/run/daemon.sock tmp=/tmp/work/out \
+             opt=/opt/tools/bin/run priv=/private/var/db/x win=D:\\Secrets\\creds.txt \
+             unc=\\\\fileserver\\share\\doc keep_rel=src/lib.rs keep_pair=vendor/model \
+             keep_url=https://example.com/opt/docs/guide keep_tilde=~/repo/main.rs";
+        let out = sanitize_history_text(input, 4096);
+        for leaked in [
+            "/etc/secret.conf",
+            "/var/run/daemon.sock",
+            "/tmp/work/out",
+            "/opt/tools/bin/run",
+            "/private/var/db/x",
+            "D:\\Secrets\\creds.txt",
+            "\\\\fileserver\\share\\doc",
+        ] {
+            assert!(!out.contains(leaked), "local path leaked: {leaked}");
+        }
+        assert!(out.contains(LOCAL_PATH_REDACTED));
+        for kept in [
+            "src/lib.rs",
+            "vendor/model",
+            "https://example.com/opt/docs/guide",
+            "~/repo/main.rs",
+        ] {
+            assert!(out.contains(kept), "non-local path/url broken: {kept}");
+        }
+
+        let mut obj = serde_json::Map::new();
+        obj.insert("tok\u{202E}en".into(), serde_json::json!("raw-secret-val"));
+        obj.insert("safe\x07_key".into(), serde_json::json!("/etc/passwd"));
+        let scrubbed = scrub_history_json(serde_json::Value::Object(obj), 4096);
+        let map = scrubbed.as_object().expect("json object");
+        assert_eq!(map.get("token"), Some(&serde_json::json!("[REDACTED]")));
+        assert!(map.get("tok\u{202E}en").is_none());
+        let safe_val = map
+            .get("safe_key")
+            .and_then(|v| v.as_str())
+            .expect("cleaned key present");
+        assert!(!safe_val.contains("/etc/passwd"));
+        assert!(safe_val.contains(LOCAL_PATH_REDACTED));
     }
 }

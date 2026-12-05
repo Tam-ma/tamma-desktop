@@ -1747,12 +1747,13 @@ fn chat_history_is_project_scoped_paginated_and_redacted() {
     let wf = h.open();
     dial(&wf, 75);
     let secret = ["gh", "p_", "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4"].concat();
+    let fake_home = format!("/{}/bob", "Users");
 
     // Seed chat messages in two projects via real orc.chat turns.
     for msg in [
         "First message in proj-a",
         &format!(
-            "Second message in proj-a with secret {secret} at /Users/bob/private \u{202E}\x07"
+            "Second message in proj-a with secret {secret} at {fake_home}/private and /var/run/secret.sock in src/app.rs \u{202E}\x07"
         ),
         "Third message in proj-a",
     ] {
@@ -1772,13 +1773,17 @@ fn chat_history_is_project_scoped_paginated_and_redacted() {
         let conn =
             rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
         let now = "2026-12-04T12:00:00Z";
+        let proposal_body = serde_json::json!({
+            "repo_path": format!("{fake_home}/desktop-only-repo"),
+            "commands": ["rm -rf /tmp/internal"],
+        })
+        .to_string();
         conn.execute(
             "INSERT INTO orc_messages (message_id, channel, direction, project_id, kind, body, state, created_at)
-             VALUES ('prop-1', 'chat', 'outbound', 'proj-a', 'start.proposal',
-                     '{\"repo_path\":\"/Users/bob/desktop-only-repo\",\"commands\":[\"rm -rf /tmp/internal\"]}', 'recorded', ?1),
+             VALUES ('prop-1', 'chat', 'outbound', 'proj-a', 'start.proposal', ?1, 'recorded', ?2),
                     ('tool-1', 'chat', 'outbound', 'proj-a', 'tool.result',
-                     '{\"tool\":\"issue.read\",\"status\":\"completed\"}', 'recorded', ?1)",
-            [now],
+                     '{\"tool\":\"issue.read\",\"status\":\"completed\"}', 'recorded', ?2)",
+            rusqlite::params![proposal_body, now],
         )
         .unwrap();
     }
@@ -1832,8 +1837,16 @@ fn chat_history_is_project_scoped_paginated_and_redacted() {
     assert!(!combined.contains(&secret), "secret leaked in chat.history");
     assert!(combined.contains("[REDACTED]"), "redacted marker missing");
     assert!(
-        !combined.contains("/Users/bob"),
+        !combined.contains(&fake_home),
         "personal home path leaked in chat.history"
+    );
+    assert!(
+        !combined.contains("/var/run/secret.sock"),
+        "local absolute path leaked in chat.history"
+    );
+    assert!(
+        combined.contains("src/app.rs"),
+        "relative repo path must remain intact in chat.history"
     );
     assert!(
         !combined.contains('\u{202E}') && !combined.contains('\x07'),
@@ -2043,6 +2056,58 @@ fn provider_lineage_in_thread_history_enforces_project_ownership_and_withholds_l
         hub.lineage_for_project("proj-a", "th-legacy-none")
             .is_none(),
         "legacy lineage without project_id must be withheld"
+    );
+
+    // Cross-project write to an existing lineage MUST be refused and never overwrite ownership.
+    let cross_write = hub.run_turn(
+        serde_json::from_value(json!({
+            "workflow_id": "th-own-a",
+            "project_id": "proj-b",
+            "role": "developer",
+            "input": "cross-project write attempt",
+        }))
+        .unwrap(),
+    );
+    assert!(
+        cross_write.is_err(),
+        "writing to another project's lineage must fail"
+    );
+    assert!(hub.lineage_for_project("proj-a", "th-own-a").is_some());
+    assert!(hub.lineage_for_project("proj-b", "th-own-a").is_none());
+
+    // Writing with a project_id to a non-empty legacy unowned lineage isolates/resets it
+    // instead of adopting unowned legacy history into the project.
+    hub.run_turn(
+        serde_json::from_value(json!({
+            "workflow_id": "th-legacy-reset",
+            "role": "developer",
+            "input": "LEGACY_BEFORE_RESET",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let legacy_before = hub.lineage("th-legacy-reset").unwrap();
+    assert_eq!(legacy_before.project_id, None);
+    assert_eq!(legacy_before.runs.len(), 1);
+    hub.run_turn(
+        serde_json::from_value(json!({
+            "workflow_id": "th-legacy-reset",
+            "project_id": "proj-a",
+            "role": "developer",
+            "input": "NEW_PROJECT_TURN",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let reset_lineage = hub
+        .lineage_for_project("proj-a", "th-legacy-reset")
+        .expect("reset lineage now belongs strictly to proj-a");
+    assert_eq!(reset_lineage.runs.len(), 1);
+    assert!(
+        !serde_json::to_string(&reset_lineage)
+            .unwrap()
+            .contains("LEGACY_BEFORE_RESET"),
+        "legacy unowned runs must not be adopted into proj-a"
     );
 
     cfg.ports.hub = Some(hub);

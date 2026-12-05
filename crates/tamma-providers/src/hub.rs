@@ -1704,14 +1704,37 @@ impl HubState {
             .or_insert_with(|| Lineage::new(wf))
     }
 
-    fn lineage_mut_for_project(&mut self, wf: &str, project_id: Option<&str>) -> &mut Lineage {
-        let lineage = self.lineage_mut(wf);
-        if lineage.project_id.is_none() {
-            if let Some(pid) = project_id.filter(|p| !p.is_empty()) {
-                lineage.project_id = Some(pid.to_owned());
+    fn lineage_mut_for_project(
+        &mut self,
+        wf: &str,
+        project_id: Option<&str>,
+    ) -> Result<&mut Lineage, HubError> {
+        let target_project = project_id.filter(|p| !p.is_empty()).map(str::to_owned);
+        if let Some(existing) = self.lineages.get(wf) {
+            if existing.project_id.is_some() && existing.project_id != target_project {
+                return Err(HubError::conflict(
+                    "workflow lineage belongs to another project",
+                ));
+            }
+            if existing.project_id.is_none() && target_project.is_some() {
+                // Never adopt unowned legacy lineage into a project; start an isolated lineage
+                // for this project if legacy history already exists.
+                let has_legacy_history = !existing.runs.is_empty()
+                    || !existing.threads.is_empty()
+                    || !existing.handoffs.is_empty();
+                if has_legacy_history {
+                    let mut fresh = Lineage::new(wf);
+                    fresh.project_id = target_project;
+                    self.lineages.insert(wf.to_owned(), fresh);
+                    return Ok(self.lineage_mut(wf));
+                }
             }
         }
-        lineage
+        let lineage = self.lineage_mut(wf);
+        if lineage.project_id.is_none() {
+            lineage.project_id = target_project;
+        }
+        Ok(lineage)
     }
 
     fn account_status(&self, inst: &ProviderInstance, now: i64) -> &'static str {
@@ -6100,26 +6123,14 @@ impl ProviderHub {
     /// Canonical lineage for a workflow strictly scoped to `project_id`.
     ///
     /// Returns `None` if the lineage does not exist, belongs to another project, or is a legacy
-    /// lineage whose project ownership was never recorded (fail-closed).
+    /// lineage whose `project_id` was never recorded (fail-closed; never falls back to routes).
     pub fn lineage_for_project(&self, project_id: &str, workflow_id: &str) -> Option<Lineage> {
         if project_id.is_empty() {
             return None;
         }
         let inner = self.lock();
         let lineage = inner.state.lineages.get(workflow_id)?;
-        let owner = lineage
-            .project_id
-            .as_deref()
-            .filter(|p| !p.is_empty())
-            .or_else(|| {
-                inner
-                    .state
-                    .routes
-                    .get(workflow_id)
-                    .and_then(|r| r.request.project.as_deref())
-                    .filter(|p| !p.is_empty())
-            });
-        if owner != Some(project_id) {
+        if lineage.project_id.as_deref() != Some(project_id) {
             return None;
         }
         Some(lineage.clone())
@@ -6554,10 +6565,19 @@ impl ProviderHub {
                 // conversation, whichever account it lands on — even when the caller named no
                 // authors (any reviewer-role turn).
                 let lineage = if !is_review(&spec) {
-                    inner
+                    match inner
                         .state
                         .lineage_mut_for_project(&spec.workflow_id, spec.project_id.as_deref())
-                        .clone()
+                    {
+                        Ok(l) => l.clone(),
+                        Err(err) => {
+                            let _ = inner.attempts.finish(&fence);
+                            inner.state.cost.release(&fence.attempt_id);
+                            self.save(inner)?;
+                            self.emit(events);
+                            return Err(err);
+                        }
+                    }
                 } else {
                     Lineage::new(&spec.workflow_id)
                 };
@@ -7079,7 +7099,7 @@ impl ProviderHub {
         };
         let ordinal = inner
             .state
-            .lineage_mut_for_project(&lineage_key, spec.project_id.as_deref())
+            .lineage_mut_for_project(&lineage_key, spec.project_id.as_deref())?
             .record_run(run, d.credential_generation, d.request.handoff.as_ref());
         // Cost ledger.
         let usage_id = outcome
@@ -7342,10 +7362,12 @@ impl ProviderHub {
             } else {
                 HandoffStatus::Failed
             };
-            inner
+            if let Ok(lineage) = inner
                 .state
                 .lineage_mut_for_project(&spec.workflow_id, spec.project_id.as_deref())
-                .record_unconsumed(h, status);
+            {
+                lineage.record_unconsumed(h, status);
+            }
         }
         let policy = inner
             .state

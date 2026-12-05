@@ -325,8 +325,9 @@ struct LiveTurn {
     agent: Option<Arc<dyn AgentChannel>>,
     sub_thread_id: Option<String>,
     turn_id: String,
-    /// Per-turn 256-bit secret bound strictly to this running turn (never logged or returned in APIs).
-    turn_token: String,
+    /// Per-turn 256-bit secret bound strictly to daemon-owned stage/thread turns (never minted
+    /// for generic `provider.turn.start` calls, never logged or returned in APIs).
+    turn_token: Option<String>,
     /// SHA-256 hex digest of the `TAMMA_AGENT_TOKEN` injected on this turn's `tamma` MCP server.
     agent_token_hash: Option<String>,
     workflow_id: String,
@@ -382,13 +383,14 @@ fn turn_identity(turn: &LiveTurn) -> TurnIdentity {
 }
 
 /// Injects `TAMMA_TURN_ID` and `TAMMA_TURN_TOKEN` into the turn's `"tamma"` MCP server so
-/// workflow stage turns and delegated thread turns can cryptographically authenticate to
-/// `tamma_ask_orchestrator` / `tamma_ask_orchestrator_reply`. Skipped for Orchestrator chat
-/// turns and turns with tools explicitly disabled (`allowed_tools == Some([])`).
+/// daemon-owned workflow stage turns and delegated thread turns can cryptographically
+/// authenticate to `tamma_ask_orchestrator` / `tamma_ask_orchestrator_reply`. Only runs when
+/// `turn.turn_token` was minted (skipped for generic `provider.turn.start` turns, Orchestrator
+/// chat turns, and turns with tools explicitly disabled).
 fn inject_turn_mcp(hub: &ProviderHub, spec: &mut TurnSpec, turn: &LiveTurn) {
-    if spec.allowed_tools.as_deref() == Some(&[]) || spec.role.as_deref() == Some("orchestrator") {
+    let Some(turn_token) = turn.turn_token.as_deref() else {
         return;
-    }
+    };
     if !spec.mcp_servers.iter().any(|s| s.name == "tamma") {
         if let Some(base) = hub.default_mcp_servers().iter().find(|s| s.name == "tamma") {
             spec.mcp_servers.push(base.clone());
@@ -402,7 +404,7 @@ fn inject_turn_mcp(hub: &ProviderHub, spec: &mut TurnSpec, turn: &LiveTurn) {
         .insert("TAMMA_TURN_ID".into(), turn.turn_id.clone());
     server
         .env
-        .insert("TAMMA_TURN_TOKEN".into(), turn.turn_token.clone());
+        .insert("TAMMA_TURN_TOKEN".into(), turn_token.to_owned());
     if !server
         .args
         .iter()
@@ -1147,7 +1149,8 @@ impl ActiveTurnRegistry {
         if turn.lock().status != LiveTurnStatus::Running {
             return None;
         }
-        if !constant_time_eq(turn.turn_token.as_bytes(), turn_token.as_bytes()) {
+        let expected = turn.turn_token.as_deref()?;
+        if !constant_time_eq(expected.as_bytes(), turn_token.as_bytes()) {
             return None;
         }
         Some(turn_identity(&turn))
@@ -1212,8 +1215,8 @@ impl ActiveTurnRegistry {
         let spec = spec.turn_spec();
         // Work nobody ranked never starts: the caller hears it now, not from the worker.
         hub.require_turn_ranked(&spec)?;
-        let mut spec = with_spend_state(&hub, spec);
-        let (turn, exec) = self.register(
+        let spec = with_spend_state(&hub, spec);
+        let (turn, exec) = self.register_with_ask(
             hub.decisions.clone(),
             &spec,
             None,
@@ -1221,8 +1224,8 @@ impl ActiveTurnRegistry {
             timeout,
             None,
             notify,
+            false,
         )?;
-        inject_turn_mcp(&hub, &mut spec, &turn);
         let worker = turn.clone();
         let spawned = std::thread::Builder::new()
             .name("tamma-provider-turn".into())
@@ -1254,7 +1257,10 @@ impl ActiveTurnRegistry {
         thread_execution: Option<Arc<TurnExecutionContext>>,
     ) -> Result<Value, HubError> {
         let mut spec = with_spend_state(hub, spec);
-        let (turn, exec) = self.register(
+        let ask_eligible = (sub_thread_id.is_some() || spec.stage_id.is_some())
+            && spec.allowed_tools.as_deref() != Some(&[])
+            && spec.role.as_deref() != Some("orchestrator");
+        let (turn, exec) = self.register_with_ask(
             hub.decisions.clone(),
             &spec,
             sub_thread_id,
@@ -1262,6 +1268,7 @@ impl ActiveTurnRegistry {
             DEFAULT_INTERACTIVE_APPROVAL_TIMEOUT,
             thread_execution,
             None,
+            ask_eligible,
         )?;
         inject_turn_mcp(hub, &mut spec, &turn);
         let mut result = hub.run_turn_streaming(spec, &exec);
@@ -1281,6 +1288,7 @@ impl ActiveTurnRegistry {
         result
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn register(
         &self,
@@ -1291,6 +1299,30 @@ impl ActiveTurnRegistry {
         timeout: Duration,
         thread_execution: Option<Arc<TurnExecutionContext>>,
         notify: Option<TurnNotifier>,
+    ) -> Result<(Arc<LiveTurn>, TurnExecutionContext), HubError> {
+        self.register_with_ask(
+            decisions,
+            spec,
+            sub_thread_id,
+            interactive,
+            timeout,
+            thread_execution,
+            notify,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_with_ask(
+        &self,
+        decisions: Arc<dyn DecisionEngine>,
+        spec: &TurnSpec,
+        sub_thread_id: Option<&str>,
+        interactive: bool,
+        timeout: Duration,
+        thread_execution: Option<Arc<TurnExecutionContext>>,
+        notify: Option<TurnNotifier>,
+        ask_eligible: bool,
     ) -> Result<(Arc<LiveTurn>, TurnExecutionContext), HubError> {
         if spec.workflow_id.is_empty() || spec.workflow_id.len() > 128 {
             return Err(HubError::invalid("workflow_id must be 1-128 bytes"));
@@ -1340,7 +1372,7 @@ impl ActiveTurnRegistry {
             })
             .unwrap_or_default();
         let turn_id = uuid::Uuid::now_v7().to_string();
-        let turn_token = mint_turn_token();
+        let turn_token = ask_eligible.then(mint_turn_token);
         let agent_token_hash = spec
             .mcp_servers
             .iter()

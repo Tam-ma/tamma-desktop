@@ -131,6 +131,7 @@ pub(crate) fn private_agent_config(
     let file = McpConfigFile::write(root, std::slice::from_ref(server))?;
     server.env.remove("TAMMA_AGENT_TOKEN");
     server.env.remove("TAMMA_TURN_TOKEN");
+    server.env.remove("TAMMA_TURN_ID");
     server.env.insert(
         "TAMMA_AGENT_CONFIG".into(),
         file.path().to_string_lossy().into_owned(),

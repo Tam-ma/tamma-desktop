@@ -799,25 +799,55 @@ const THREAD_READ_TOOLS: &[&str] = &[
 ];
 const TURN_ASK_TOOLS: &[&str] = &["tamma_ask_orchestrator", "tamma_ask_orchestrator_reply"];
 
-fn read_agent_config_env(config: Option<&Value>, key: &str) -> Option<String> {
-    config
-        .and_then(|v| v.pointer(&format!("/mcpServers/tamma/env/{key}")))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned)
-        .or_else(|| std::env::var(key).ok().filter(|s| !s.trim().is_empty()))
-}
-
 impl<C: ControlPlane> McpServer<C> {
     pub fn new(plane: C, policy: ToolPolicy) -> Self {
         let config = std::env::var_os("TAMMA_AGENT_CONFIG")
             .and_then(|path| std::fs::read(path).ok())
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-        let token = read_agent_config_env(config.as_ref(), "TAMMA_AGENT_TOKEN");
-        let turn_id = read_agent_config_env(config.as_ref(), "TAMMA_TURN_ID");
-        let turn_token = read_agent_config_env(config.as_ref(), "TAMMA_TURN_TOKEN");
-        let agent_session =
-            read_agent_config_env(config.as_ref(), tamma_core::AGENT_SESSION_ENV).is_some();
+        Self::from_config_and_env(plane, policy, config.as_ref(), true)
+    }
+
+    /// Constructs an MCP server directly from a `TAMMA_AGENT_CONFIG` JSON file written by
+    /// `private_agent_config` (reading `TAMMA_AGENT_TOKEN`, `TAMMA_TURN_ID`, `TAMMA_TURN_TOKEN`,
+    /// and `TAMMA_AGENT_SESSION` strictly from that file without touching process env vars).
+    pub fn from_agent_config_file(
+        plane: C,
+        policy: ToolPolicy,
+        config_path: &std::path::Path,
+    ) -> std::io::Result<Self> {
+        let bytes = std::fs::read(config_path)?;
+        let config: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        Ok(Self::from_config_and_env(
+            plane,
+            policy,
+            Some(&config),
+            false,
+        ))
+    }
+
+    fn from_config_and_env(
+        plane: C,
+        policy: ToolPolicy,
+        config: Option<&Value>,
+        fallback_env: bool,
+    ) -> Self {
+        let read = |key: &str| {
+            let from_cfg = config
+                .and_then(|v| v.pointer(&format!("/mcpServers/tamma/env/{key}")))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned);
+            if from_cfg.is_some() || !fallback_env {
+                from_cfg
+            } else {
+                std::env::var(key).ok().filter(|s| !s.trim().is_empty())
+            }
+        };
+        let token = read("TAMMA_AGENT_TOKEN");
+        let turn_id = read("TAMMA_TURN_ID");
+        let turn_token = read("TAMMA_TURN_TOKEN");
+        let agent_session = read(tamma_core::AGENT_SESSION_ENV).is_some();
         let mut server = Self::with_token(plane, policy, token);
         server.turn_id = turn_id;
         server.turn_token = turn_token;

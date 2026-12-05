@@ -741,3 +741,454 @@ fn agent_session_without_token_blocks_thread_reads_and_turn_auth_unlocks_ask_onl
         "stage turn reply must forward turn_token"
     );
 }
+
+/// True end-to-end stage test: runs a live in-process `tammad` daemon and a real workflow stage
+/// turn, loads the stage's generated `0600` `TAMMA_AGENT_CONFIG` file into the real `McpServer`
+/// and `DaemonControlPlane`, and invokes `tamma_ask_orchestrator` / `tamma_ask_orchestrator_reply`
+/// over MCP JSON-RPC with benign options proving the level-15 `orc.ask` floor (dial 10 escalates
+/// even when the stage itself is overridden below 15; dial 15 auto-answers).
+#[cfg(unix)]
+#[test]
+fn live_stage_turn_drives_mcp_server_from_agent_config_with_level_15_floor() {
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tamma_core::{StateRoot, UserSessionAuth};
+    use tamma_mcp::DaemonControlPlane;
+    use tamma_providers::driver::{
+        Capabilities, DriverContext, DriverFactory, HealthReport, HealthStatus, Protocol,
+        ProviderDriver, ProviderError, TokenUsage, TurnOutcome, TurnRequest,
+    };
+    use tamma_providers::registry::ProviderInstance;
+
+    let findings_fixture: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../packages/document-contracts/fixtures/findings/valid/ranked-with-evidence.json"
+    )))
+    .unwrap();
+    let findings_output = findings_fixture["input"].to_string();
+    let mut review_fixture: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../packages/document-contracts/fixtures/review/valid/request-changes.json"
+    )))
+    .unwrap();
+    review_fixture["input"]["verdict"] = json!("approve");
+    review_fixture["input"]["issues"] = json!([]);
+    let review_output = review_fixture["input"].to_string();
+    let ambiguity_fixture: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../packages/document-contracts/fixtures/ambiguity-assessment/valid/below-threshold.json"
+    )))
+    .unwrap();
+    let ambiguity_output = ambiguity_fixture["input"].to_string();
+
+    #[derive(Debug)]
+    struct McpStageDriver {
+        state_root: StateRoot,
+        findings_output: String,
+        review_output: String,
+        ambiguity_output: String,
+        task_tx: std::sync::mpsc::Sender<String>,
+        answer_rx: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+        dial15_tx: std::sync::mpsc::Sender<()>,
+        dial15_rx: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+        observed_human: Arc<Mutex<Option<Value>>>,
+        observed_auto: Arc<Mutex<Option<Value>>>,
+        ran: std::sync::atomic::AtomicBool,
+    }
+
+    impl ProviderDriver for McpStageDriver {
+        fn capabilities(&self, _ctx: &DriverContext) -> Capabilities {
+            let mut caps = Capabilities::none(Protocol::Scripted);
+            caps.structured_turns = true;
+            caps.streaming = true;
+            caps.handoff_injection = true;
+            caps.enforces_tool_allowlist = true;
+            caps.enforces_max_turns = true;
+            caps
+        }
+        fn health(&self, _ctx: &DriverContext) -> HealthReport {
+            HealthReport {
+                status: HealthStatus::Healthy,
+                version: Some("mcp-stage-1".into()),
+                detail: "mcp-stage-driver".into(),
+            }
+        }
+        fn run_turn(
+            &self,
+            _ctx: &DriverContext,
+            req: &TurnRequest,
+        ) -> Result<TurnOutcome, ProviderError> {
+            if self.ran.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let output = if req.input.contains("verdict") {
+                    self.review_output.clone()
+                } else {
+                    self.ambiguity_output.clone()
+                };
+                return Ok(TurnOutcome {
+                    output,
+                    native_thread_id: Some("native-mcp-next".into()),
+                    usage: TokenUsage::default(),
+                    reported_cost_micros: None,
+                    headers: Vec::new(),
+                    usage_id: Some(format!("usage-{}", req.attempt_id)),
+                    model: None,
+                    usage_reported: None,
+                    usage_from_session_log: false,
+                    single_request: false,
+                    tool_activity: false,
+                });
+            }
+
+            let tamma_srv = req
+                .mcp_servers
+                .iter()
+                .find(|s| s.name == "tamma")
+                .expect("tamma MCP server injected into stage turn");
+            assert!(
+                !tamma_srv.env.contains_key("TAMMA_TURN_TOKEN"),
+                "TAMMA_TURN_TOKEN must not remain in server env"
+            );
+            assert!(
+                !tamma_srv.env.contains_key("TAMMA_TURN_ID"),
+                "TAMMA_TURN_ID must not remain in server env"
+            );
+            let cfg_path = tamma_srv
+                .env
+                .get("TAMMA_AGENT_CONFIG")
+                .expect("TAMMA_AGENT_CONFIG must be set on stage MCP spec");
+
+            // Boot the real McpServer directly from the generated TAMMA_AGENT_CONFIG file.
+            let plane = DaemonControlPlane::new(self.state_root.clone()).unwrap();
+            let mut server =
+                McpServer::from_agent_config_file(plane, ToolPolicy::agent(), Path::new(cfg_path))
+                    .unwrap();
+
+            let init = server
+                .handle(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2025-03-26"}
+                }))
+                .unwrap();
+            assert!(init["result"]["capabilities"]["tools"].is_object());
+
+            let listed = server
+                .handle(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+                .unwrap();
+            let names: Vec<&str> = listed["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap())
+                .collect();
+            assert!(names.contains(&"tamma_ask_orchestrator"));
+            assert!(names.contains(&"tamma_ask_orchestrator_reply"));
+            assert!(
+                !names.contains(&"tamma_thread_messages"),
+                "stage turn without agent_token must not expose thread history tools"
+            );
+
+            // 1. At dial 10 (< 15), benign read-only options still escalate to needs_you.
+            let ask_resp = server
+                .handle(call_request(
+                    3,
+                    "tamma_ask_orchestrator",
+                    json!({
+                        "request_id": "mcp-stage-ask-1",
+                        "question": "Should we include the optional summary notes?",
+                        "options": ["Use the default notes", "Skip optional summary"],
+                    }),
+                ))
+                .unwrap();
+            assert_eq!(ask_resp["result"]["isError"], false, "{ask_resp}");
+            let ask_body: Value =
+                serde_json::from_str(ask_resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(ask_body["state"], "needs_you", "{ask_body}");
+            assert_eq!(ask_body["reason_code"], "exceeds_dial", "{ask_body}");
+            let task_id = ask_body["task_id"].as_str().unwrap().to_owned();
+            let _ = self.task_tx.send(task_id);
+
+            // Wait for Desktop to resolve the escalated task, then call tamma_ask_orchestrator_reply.
+            self.answer_rx
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .expect("desktop resolved escalated task");
+            let reply_resp = server
+                .handle(call_request(
+                    4,
+                    "tamma_ask_orchestrator_reply",
+                    json!({
+                        "request_id": "mcp-stage-ask-1",
+                        "timeout_ms": 5000,
+                    }),
+                ))
+                .unwrap();
+            assert_eq!(reply_resp["result"]["isError"], false, "{reply_resp}");
+            let reply_body: Value =
+                serde_json::from_str(reply_resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            *self.observed_human.lock().unwrap() = Some(reply_body);
+
+            // 2. Signal Desktop to raise dial to 15, then confirm benign options auto-answer.
+            let _ = self.dial15_tx.send(());
+            self.dial15_rx
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .expect("desktop raised dial to 15");
+            let auto_resp = server
+                .handle(call_request(
+                    5,
+                    "tamma_ask_orchestrator",
+                    json!({
+                        "request_id": "mcp-stage-ask-2",
+                        "question": "Keep default section ordering?",
+                        "options": ["Use the default notes", "Skip optional summary"],
+                    }),
+                ))
+                .unwrap();
+            assert_eq!(auto_resp["result"]["isError"], false, "{auto_resp}");
+            let auto_body: Value =
+                serde_json::from_str(auto_resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            *self.observed_auto.lock().unwrap() = Some(auto_body);
+
+            Ok(TurnOutcome {
+                output: self.findings_output.clone(),
+                native_thread_id: Some("native-mcp-stage-1".into()),
+                usage: TokenUsage::default(),
+                reported_cost_micros: None,
+                headers: Vec::new(),
+                usage_id: Some(format!("usage-{}", req.attempt_id)),
+                model: None,
+                usage_reported: None,
+                usage_from_session_log: false,
+                single_request: false,
+                tool_activity: false,
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct McpStageFactory(Arc<McpStageDriver>);
+    impl DriverFactory for McpStageFactory {
+        fn driver(&self, _instance: &ProviderInstance) -> Arc<dyn ProviderDriver> {
+            self.0.clone()
+        }
+    }
+
+    let dir = tempfile::Builder::new().prefix("tmmcp").tempdir().unwrap();
+    let root = StateRoot::open(dir.path()).unwrap();
+    let (task_tx, task_rx) = std::sync::mpsc::channel();
+    let (answer_tx, answer_rx) = std::sync::mpsc::channel();
+    let (dial15_tx, dial15_ready_rx) = std::sync::mpsc::channel();
+    let (dial15_done_tx, dial15_rx) = std::sync::mpsc::channel();
+    let observed_human: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let observed_auto: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+
+    let driver = Arc::new(McpStageDriver {
+        state_root: root.clone(),
+        findings_output,
+        review_output,
+        ambiguity_output,
+        task_tx,
+        answer_rx: Arc::new(Mutex::new(Some(answer_rx))),
+        dial15_tx,
+        dial15_rx: Arc::new(Mutex::new(Some(dial15_rx))),
+        observed_human: observed_human.clone(),
+        observed_auto: observed_auto.clone(),
+        ran: std::sync::atomic::AtomicBool::new(false),
+    });
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async move {
+        let mut cfg = tammad::DaemonConfig::new(root.clone());
+        cfg.providers.factory = Arc::new(McpStageFactory(driver));
+        cfg.providers.default_mcp_servers = vec![tammad::tamma_mcp_spec(
+            Path::new("/usr/bin/true"),
+            &cfg.state_root,
+        )];
+        cfg.inject_tamma_mcp = false;
+        cfg.schedule_tick = None;
+
+        let daemon = tammad::start(cfg).await.unwrap();
+        let ep = daemon.endpoint().to_path_buf();
+        let secret = daemon.user_session_secret().to_owned();
+
+        let mut desktop = tammad::client::Client::connect_with_user_session(
+            &ep,
+            "desktop-mcp-e2e",
+            UserSessionAuth::Capability {
+                secret: secret.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Finish the automation tutorial so stored dial & document overrides apply.
+        desktop
+            .call(
+                "governance.tutorial.complete",
+                json!({
+                    "version": 1,
+                    "level": 10,
+                    "ticks": [
+                        {"screen": 2, "statement": "ai-mistakes/1", "at": "2026-12-01T10:00:00.000Z"},
+                        {"screen": 5, "statement": "default-75/1", "at": "2026-12-01T10:02:00.000Z"},
+                        {"screen": 12, "statement": "turn-on/1", "at": "2026-12-01T10:05:00.000Z"},
+                    ],
+                }),
+            )
+            .await
+            .unwrap();
+
+        // Register account and role rankings.
+        desktop
+            .call(
+                "provider.account.register",
+                json!({
+                    "instance_id": "mcp-stage-acct",
+                    "driver": "codex",
+                    "models": ["stage-model"],
+                    "account_home": "isolated",
+                }),
+            )
+            .await
+            .unwrap();
+        desktop
+            .call(
+                "provider.roles.set",
+                json!({
+                    "roles": [
+                        {"role": "chat", "entries": [{"instance_id": "mcp-stage-acct", "model": "stage-model"}]},
+                        {"role": "architect", "entries": [{"instance_id": "mcp-stage-acct", "model": "stage-model"}]},
+                        {"role": "reviewer", "entries": [{"instance_id": "mcp-stage-acct", "model": "stage-model"}]},
+                        {"role": "developer", "entries": [{"instance_id": "mcp-stage-acct", "model": "stage-model"}]},
+                        {"role": "lead", "entries": [{"instance_id": "mcp-stage-acct", "model": "stage-model"}]},
+                    ],
+                    "expected_revision": 0,
+                }),
+            )
+            .await
+            .unwrap();
+
+        // Override `document-type:findings` to minAutonomy = 5 in policy so at dial 10 the stage
+        // itself is below 15 while `orc.ask` (level 15) forces escalation, and at dial 15 benign
+        // asks auto-answer immediately.
+        {
+            let db =
+                rusqlite::Connection::open(root.path().join("workflows/workflows.sqlite")).unwrap();
+            let raw: String = db
+                .query_row("SELECT body FROM policy WHERE id = 1", [], |r| r.get(0))
+                .unwrap();
+            let mut policy_doc: Value = serde_json::from_str(&raw).unwrap();
+            policy_doc["actionAssignments"] = json!([{
+                "actionKey": "document-type:findings",
+                "minAutonomy": 5,
+                "enabled": true,
+            }]);
+            db.execute(
+                "UPDATE policy SET body = ?1 WHERE id = 1",
+                [policy_doc.to_string()],
+            )
+            .unwrap();
+        }
+        desktop
+            .call("governance.dial.set", json!({"value": 10}))
+            .await
+            .unwrap();
+
+        let wf_task = tokio::spawn(async move {
+            let mut starter = tammad::client::Client::connect_with_user_session(
+                &ep,
+                "desktop-mcp-starter",
+                UserSessionAuth::Capability { secret },
+            )
+            .await
+            .unwrap();
+            starter
+                .call(
+                    "workflow.start",
+                    json!({
+                        "definition_id": "adl.plan",
+                        "project_id": "proj-mcp-e2e",
+                        "issue_id": "ISS-MCP-E2E",
+                    }),
+                )
+                .await
+                .unwrap()
+        });
+
+        let task_id =
+            tokio::task::spawn_blocking(move || task_rx.recv_timeout(Duration::from_secs(10)))
+                .await
+                .unwrap()
+                .expect("MCP stage turn escalated task at dial 10");
+
+        let resolved = desktop
+            .call(
+                "task.respond",
+                json!({
+                    "task_id": task_id,
+                    "expected_revision": 1,
+                    "command_id": "cmd-mcp-stage-1",
+                    "response": "accept",
+                    "choice": "option_2",
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolved["task"]["state"], "resolved");
+        let _ = answer_tx.send(());
+
+        tokio::task::spawn_blocking(move || dial15_ready_rx.recv_timeout(Duration::from_secs(10)))
+            .await
+            .unwrap()
+            .expect("MCP stage turn ready for dial 15");
+        desktop
+            .call("governance.dial.set", json!({"value": 15}))
+            .await
+            .unwrap();
+        let _ = dial15_done_tx.send(());
+
+        let started = wf_task.await.unwrap();
+        assert!(matches!(
+            started["status"].as_str(),
+            Some("waiting" | "completed")
+        ));
+
+        let human = observed_human
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("MCP server received human answer");
+        assert_eq!(human["state"], "answered");
+        assert_eq!(human["answer"]["writer"], "user");
+        assert_eq!(human["answer"]["choice"], "option_2");
+        assert_eq!(human["answer"]["reply"], "Go with: Skip optional summary.");
+
+        let auto = observed_auto
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("MCP server received auto answer at dial 15");
+        assert_eq!(auto["state"], "answered");
+        assert_eq!(auto["answer"]["writer"], "template");
+        assert_eq!(auto["answer"]["reply"], "Go with: Use the default notes.");
+
+        daemon.shutdown().await;
+    });
+}

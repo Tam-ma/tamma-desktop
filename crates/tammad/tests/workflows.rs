@@ -2088,7 +2088,11 @@ async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human
         other_agent_token: String,
         task_tx: std::sync::mpsc::Sender<String>,
         answer_rx: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+        dial15_tx: std::sync::mpsc::Sender<()>,
+        dial15_rx: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
         observed_answer: Arc<Mutex<Option<Value>>>,
+        observed_auto_answer: Arc<Mutex<Option<Value>>>,
+        generic_start_seen: Arc<Mutex<Option<bool>>>,
         ran: std::sync::atomic::AtomicBool,
     }
 
@@ -2114,10 +2118,39 @@ async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human
             _ctx: &DriverContext,
             req: &TurnRequest,
         ) -> Result<TurnOutcome, ProviderError> {
-            if self.ran.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if req.workflow_id == "wf-generic-start" {
+                let has_turn_cred = req.mcp_servers.iter().any(|s| {
+                    s.env.contains_key("TAMMA_TURN_TOKEN")
+                        || s.env.contains_key("TAMMA_TURN_ID")
+                        || s.env.contains_key("TAMMA_AGENT_CONFIG")
+                });
+                *self.generic_start_seen.lock().unwrap() = Some(has_turn_cred);
                 return Ok(TurnOutcome {
-                    output: valid_example(DocumentTypeKey::Review).to_string(),
-                    native_thread_id: Some("native-stage-review".into()),
+                    output: "generic ok".into(),
+                    native_thread_id: Some("native-generic".into()),
+                    usage: TokenUsage::default(),
+                    reported_cost_micros: None,
+                    headers: Vec::new(),
+                    usage_id: Some(format!("usage-{}", req.attempt_id)),
+                    model: None,
+                    usage_reported: None,
+                    usage_from_session_log: false,
+                    single_request: false,
+                    tool_activity: false,
+                });
+            }
+            if self.ran.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let output = if req.input.contains("verdict") {
+                    let mut rev = valid_example(DocumentTypeKey::Review);
+                    rev["verdict"] = json!("approve");
+                    rev["issues"] = json!([]);
+                    rev.to_string()
+                } else {
+                    valid_example(DocumentTypeKey::AmbiguityAssessment).to_string()
+                };
+                return Ok(TurnOutcome {
+                    output,
+                    native_thread_id: Some("native-stage-next".into()),
                     usage: TokenUsage::default(),
                     reported_cost_micros: None,
                     headers: Vec::new(),
@@ -2137,6 +2170,10 @@ async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human
             assert!(
                 !tamma_srv.env.contains_key("TAMMA_TURN_TOKEN"),
                 "TAMMA_TURN_TOKEN must be moved into private TAMMA_AGENT_CONFIG file"
+            );
+            assert!(
+                !tamma_srv.env.contains_key("TAMMA_TURN_ID"),
+                "TAMMA_TURN_ID must be moved into private TAMMA_AGENT_CONFIG file"
             );
             let cfg_path = tamma_srv
                 .env
@@ -2162,8 +2199,10 @@ async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human
             let other_tok = self.other_agent_token.clone();
             let task_tx = self.task_tx.clone();
             let answer_rx = self.answer_rx.lock().unwrap().take().unwrap();
+            let dial15_tx = self.dial15_tx.clone();
+            let dial15_rx = self.dial15_rx.lock().unwrap().take().unwrap();
 
-            let answer = rt.block_on(async move {
+            let (answer, auto_answer) = rt.block_on(async move {
                 let mut c = Client::connect_and_hello(&endpoint, "stage-turn-mcp")
                     .await
                     .unwrap();
@@ -2195,7 +2234,9 @@ async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human
                     "mismatched agent_token + turn_id must be refused"
                 );
 
-                // 3. Authenticated stage turn asks at dial 10 (< 15) -> escalates to needs_you.
+                // 3. Authenticated stage turn asks a benign read-only question at dial 10 (< 15)
+                //    even though `findings` itself is overridden to autonomy 5 -> escalates to
+                //    `needs_you` strictly due to the level-15 `orc.ask` floor.
                 let asked = c
                     .call(
                         "orc.tool.orc.ask",
@@ -2203,13 +2244,14 @@ async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human
                             "turn_id": turn_id,
                             "turn_token": turn_token,
                             "request_id": "stage-ask-1",
-                            "question": "Should we include migration X in the plan?",
-                            "options": ["Proceed with migration X", "Skip migration X"],
+                            "question": "Should we include the optional notes section?",
+                            "options": ["Use the default notes", "Skip optional summary"],
                         }),
                     )
                     .await
                     .unwrap();
                 assert_eq!(asked["state"], "needs_you");
+                assert_eq!(asked["reason_code"], "exceeds_dial");
                 let task_id = asked["task_id"].as_str().unwrap().to_owned();
                 let _ = task_tx.send(task_id);
 
@@ -2217,20 +2259,42 @@ async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human
                 answer_rx
                     .recv_timeout(Duration::from_secs(10))
                     .expect("desktop responded");
-                c.call(
-                    "orc.tool.orc.ask.reply",
-                    json!({
-                        "turn_id": turn_id,
-                        "turn_token": turn_token,
-                        "request_id": "stage-ask-1",
-                        "timeout_ms": 5000,
-                    }),
-                )
-                .await
-                .unwrap()
+                let human_reply = c
+                    .call(
+                        "orc.tool.orc.ask.reply",
+                        json!({
+                            "turn_id": turn_id,
+                            "turn_token": turn_token,
+                            "request_id": "stage-ask-1",
+                            "timeout_ms": 5000,
+                        }),
+                    )
+                    .await
+                    .unwrap();
+
+                // 4. Signal Desktop to raise dial to 15 and confirm a benign ask now auto-answers.
+                let _ = dial15_tx.send(());
+                dial15_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("desktop raised dial to 15");
+                let auto_ans = c
+                    .call(
+                        "orc.tool.orc.ask",
+                        json!({
+                            "turn_id": turn_id,
+                            "turn_token": turn_token,
+                            "request_id": "stage-ask-2",
+                            "question": "Should we keep the default notes order?",
+                            "options": ["Use the default notes", "Skip optional summary"],
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                (human_reply, auto_ans)
             });
 
             *self.observed_answer.lock().unwrap() = Some(answer);
+            *self.observed_auto_answer.lock().unwrap() = Some(auto_answer);
             Ok(TurnOutcome {
                 output: valid_example(DocumentTypeKey::Findings).to_string(),
                 native_thread_id: Some("native-stage-1".into()),
@@ -2260,15 +2324,23 @@ async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human
         "tamma_agent_111122223333444455556666777788889999aaaabbbbccccddddeeeeffff00001111";
     let (task_tx, task_rx) = std::sync::mpsc::channel();
     let (answer_tx, answer_rx) = std::sync::mpsc::channel();
+    let (dial15_tx, dial15_ready_rx) = std::sync::mpsc::channel();
+    let (dial15_done_tx, dial15_rx) = std::sync::mpsc::channel();
     let endpoint_slot: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::new(Mutex::new(None));
     let observed_answer: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let observed_auto_answer: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let generic_start_seen: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
 
     let driver = Arc::new(StageAskDriver {
         endpoint: endpoint_slot.clone(),
         other_agent_token: other_tok.to_owned(),
         task_tx,
         answer_rx: Arc::new(Mutex::new(Some(answer_rx))),
+        dial15_tx,
+        dial15_rx: Arc::new(Mutex::new(Some(dial15_rx))),
         observed_answer: observed_answer.clone(),
+        observed_auto_answer: observed_auto_answer.clone(),
+        generic_start_seen: generic_start_seen.clone(),
         ran: std::sync::atomic::AtomicBool::new(false),
     });
 
@@ -2333,7 +2405,29 @@ async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human
         .unwrap();
     }
 
-    // Dial 10 (< orc.ask level 15) so the stage turn's ask escalates to Needs you.
+    // Override `document-type:findings` to min_autonomy = 5 so at dial 10 the stage itself is
+    // below 15 while `orc.ask` (level 15) forces escalation, and at dial 15 benign asks auto-answer.
+    {
+        let db =
+            rusqlite::Connection::open(home.dir.path().join("workflows/workflows.sqlite")).unwrap();
+        let mut policy = tamma_workflows::governance::AutonomyPolicy {
+            global_dial: 10,
+            ..Default::default()
+        };
+        policy
+            .action_assignments
+            .push(tamma_workflows::governance::ActionAssignment {
+                action_key: "document-type:findings".into(),
+                min_autonomy: Some(5),
+                enabled: Some(true),
+            });
+        db.execute(
+            "INSERT INTO policy (id, body, updated_at) VALUES (1, ?1, 'now')
+             ON CONFLICT (id) DO UPDATE SET body = excluded.body",
+            [serde_json::to_string(&policy).unwrap()],
+        )
+        .unwrap();
+    }
     call(&mut desktop, "governance.dial.set", json!({"value": 10})).await;
 
     // Start adl.plan in background because workflow.start drives synchronously until the first wait.
@@ -2388,6 +2482,14 @@ async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human
     assert_eq!(responded["task"]["state"], "resolved");
     let _ = answer_tx.send(());
 
+    // Wait for the stage turn to finish reading the human answer, then raise dial to 15.
+    tokio::task::spawn_blocking(move || dial15_ready_rx.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .expect("stage turn requested dial 15 check");
+    call(&mut desktop, "governance.dial.set", json!({"value": 15})).await;
+    let _ = dial15_done_tx.send(());
+
     // Wait for workflow.start to settle after the stage turn completes.
     let started = wf_task.await.unwrap();
     assert!(
@@ -2404,7 +2506,43 @@ async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human
     assert_eq!(answer["timed_out"], false);
     assert_eq!(answer["answer"]["writer"], "user");
     assert_eq!(answer["answer"]["choice"], "option_2");
-    assert_eq!(answer["answer"]["reply"], "Go with: Skip migration X.");
+    assert_eq!(answer["answer"]["reply"], "Go with: Skip optional summary.");
+
+    let auto_answer = observed_auto_answer
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("stage turn received auto answer at dial 15");
+    assert_eq!(auto_answer["state"], "answered");
+    assert_eq!(auto_answer["answer"]["writer"], "template");
+    assert_eq!(
+        auto_answer["answer"]["reply"],
+        "Go with: Use the default notes."
+    );
+
+    // 5. Generic `provider.turn.start` (not a daemon-owned stage or sub-agent turn) MUST NOT
+    //    receive ask turn credentials.
+    let generic = call(
+        &mut desktop,
+        "provider.turn.start",
+        json!({
+            "workflow_id": "wf-generic-start",
+            "project_id": "proj-stage",
+            "role": "developer",
+            "input": "hello",
+        }),
+    )
+    .await;
+    assert!(generic["turn_id"].as_str().is_some());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while generic_start_seen.lock().unwrap().is_none() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        *generic_start_seen.lock().unwrap(),
+        Some(false),
+        "generic provider.turn.start must not receive turn ask credentials"
+    );
 
     daemon.shutdown().await;
 }
