@@ -150,3 +150,57 @@ it("keeps favorites in account preferences as the user adds and removes models i
   providerSettingsStore.load();
   expect(providerSettingsStore.prefsFor("docs").favoriteModels).toEqual(["large"]);
 });
+
+it("saves model visibility and ordering across a settings reload", async () => {
+  open();
+  await fireEvent.click(await screen.findByTestId("provider-tab-models"));
+  const order = () => [...screen.getAllByRole("switch")].filter(el => el.dataset["testid"]?.startsWith("provider-model-visible-")).map(el => el.dataset["testid"]!.replace("provider-model-visible-", ""));
+  const [first, second] = order();
+  expect(order()).toHaveLength(2);
+  await fireEvent.click(screen.getByTestId("provider-model-down-" + first));
+  expect(order()).toEqual([second, first]);
+  await fireEvent.click(screen.getByTestId("provider-model-visible-" + second));
+  expect(screen.getByTestId("provider-model-visible-" + second)).toHaveAttribute("aria-checked", "false");
+  providerSettingsStore.load();
+  expect(providerSettingsStore.prefsFor("docs")).toMatchObject({ hiddenModels: [second], modelOrder: [second, first] });
+  await fireEvent.click(screen.getByTestId("provider-model-visible-" + second));
+  expect(providerSettingsStore.prefsFor("docs").hiddenModels).toEqual([]);
+});
+
+it("updates the relative age of the latest tool check while the settings page stays open", async () => {
+  vi.useFakeTimers({ now: new Date(2026, 3, 1, 12) });
+  try {
+    open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(screen.getByTestId("providers-checked-at")).toHaveTextContent("Checked just now");
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(screen.getByTestId("providers-checked-at")).toHaveTextContent("Checked 30s ago");
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(screen.getByTestId("providers-checked-at")).toHaveTextContent("Checked 1m ago");
+  } finally { vi.useRealTimers(); }
+});
+
+it("refreshes the selected account's detection and shows custom models returned with its catalog", async () => {
+  let installed = false;
+  let custom: string[] = [];
+  vi.spyOn(daemon, "request").mockImplementation(async (_, args) => {
+    if (!("op" in args)) return {};
+    if (args.op.op === "provider_account_list") return { instances: [{ instance_id: "work", driver: "codex", display_name: "Work",
+      models: ["one", "local"], custom_models: custom, enabled: true, generation: 2 }] };
+    if (args.op.op === "provider_detect") return { driver: "codex", installed, binary_name: "codex", version: installed ? "2.1" : null };
+    return {};
+  });
+  render(ProvidersSettingsPanel);
+  expect(await screen.findByTestId("provider-binary-not-found")).toBeVisible();
+  installed = true;
+  await fireEvent.click(screen.getByTestId("provider-detect-btn"));
+  await waitFor(() => expect(screen.queryByTestId("provider-binary-not-found")).toBeNull());
+  expect(providerSettingsStore.detectionsByInstance["work"]).toMatchObject({ installed: true, version: "2.1" });
+  custom = ["local", "retired"];
+  daemon.state.dcb = [{ type: "PROVIDER.ACCOUNT.MODELS_REFRESHED", seq: "1", event_id: "new", payload: {},
+    tags: [], correlation_id: "", recorded_at: "2026-01-01T00:00:00Z", schema_version: 1 }];
+  await waitFor(() => expect(providerSettingsStore.instances[0]?.customModels).toEqual(["local"]));
+  await fireEvent.click(screen.getByTestId("provider-tab-models"));
+  expect(screen.getByTestId("provider-model-remove-local")).toBeVisible();
+  expect(screen.queryByTestId("provider-model-remove-retired")).toBeNull();
+});
