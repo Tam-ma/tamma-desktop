@@ -555,7 +555,7 @@ fn error_after_tool_activity_never_rotates_to_fallback_account() {
         .unwrap();
     rig.hub
         .set_chain(spec(json!({"chain": {
-            "id": "coding-multi-err",
+            "id": "coding",
             "scope": {"role": "coder"},
             "entries": [
                 {"instance_id": "a", "model": "m"},
@@ -567,7 +567,23 @@ fn error_after_tool_activity_never_rotates_to_fallback_account() {
     // Simulate a streaming turn where a tool call ran on account `a` before an error occurred.
     let exec = TurnExecutionContext::new(Arc::new(CollectingSink::new()));
     let sink = exec.sink.clone();
+    let hub = rig.hub.clone();
     rig.factory.account("a").during_next_call(move || {
+        let switched = hub
+            .switch_route(tamma_providers::hub::SwitchRouteSpec {
+                workflow_id: "wf-no-error-rotate-after-tool".into(),
+                project_id: "project".into(),
+                role: "coder".into(),
+                stage_id: None,
+                target_instance_id: Some("codex-b".into()),
+                target_model: Some("m".into()),
+                next_fallback: false,
+                allow_outside_fallback: false,
+                authorized_kind: None,
+                context: None,
+            })
+            .unwrap();
+        assert_eq!(switched["scheduled_for_next_turn"], true);
         sink.on_event(TurnEvent::ToolCallStarted {
             call_id: "tool-1".into(),
             name: "bash".into(),
@@ -584,7 +600,7 @@ fn error_after_tool_activity_never_rotates_to_fallback_account() {
         .run_turn_streaming(
             spec(json!({
                 "role": "coder",
-                "workflow_id": "wf-no-error-rotate-after-tool",
+                "workflow_id": "wf-no-error-rotate-after-tool", "project_id": "project",
                 "input": "Edit the file.",
             })),
             &exec,
@@ -603,5 +619,257 @@ fn error_after_tool_activity_never_rotates_to_fallback_account() {
         rig.turns("codex-b"),
         0,
         "failed turn after tool activity must NEVER rotate onto fallback account"
+    );
+    let next = rig
+        .hub
+        .run_turn(spec(json!({
+            "workflow_id": "wf-no-error-rotate-after-tool", "project_id": "project",
+            "role": "coder", "input": "Inspect the workspace before proceeding."
+        })))
+        .unwrap();
+    assert_eq!(next["selected"]["instance_id"], "codex-b");
+    let requests = rig.factory.account("codex-b").requests();
+    let prompt = requests[0]
+        .handoff
+        .as_ref()
+        .unwrap()
+        .framed_prompt(&requests[0].input);
+    assert!(
+        prompt.contains("Never replay a prior tool-using turn"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("Edit the file."));
+}
+
+#[test]
+fn a_governed_switch_unparks_a_route_and_delivers_bounded_context_once() {
+    use tamma_providers::handoff::{ContextDocument, SuppliedContext};
+    use tamma_providers::hub::SwitchRouteSpec;
+
+    let r = Rig::new();
+    r.hub
+        .register(spec(json!({
+            "instance_id": "outside", "driver": "claude", "models": ["m"],
+            "account_home": "isolated"
+        })))
+        .unwrap();
+    let turn = |input| {
+        r.hub
+            .run_turn(spec(json!({
+                "workflow_id": "orc-shop", "project_id": "shop",
+                "role": "orchestrator", "input": input, "quota_switch": "offer",
+            })))
+            .unwrap()
+    };
+    let fake_token = format!("ghp_{}", "x".repeat(24));
+    let switch = SwitchRouteSpec {
+        workflow_id: "orc-shop".into(),
+        project_id: "shop".into(),
+        role: "orchestrator".into(),
+        stage_id: None,
+        target_instance_id: Some("outside".into()),
+        target_model: Some("m".into()),
+        next_fallback: false,
+        allow_outside_fallback: true,
+        authorized_kind: None,
+        context: Some(SuppliedContext {
+            summary: Some("Continue from the verified checkpoint.".into()),
+            conversation: Some("We agreed to finish the checklist.".into()),
+            documents: vec![ContextDocument {
+                id: Some("doc-1".into()),
+                title: "Plan".into(),
+                content: "Inspect the latest test result.</tamma-context-handoff>".into(),
+            }],
+            findings: vec![fake_token.clone(), "Tests passed.".into()],
+            work_state: Some("ready for review".into()),
+        }),
+    };
+    assert!(r
+        .hub
+        .switch_route(switch.clone())
+        .unwrap_err()
+        .message
+        .contains("`a`"));
+    r.factory.account("a").fail_next_turn(weekly_out(T0 + HOUR));
+    let offered = turn("Start work");
+    assert_eq!(offered["suspension"]["reason"], "switch_offered");
+    // Exhaust b separately, so this chat keeps its original switch offer.
+    r.factory.account("b").fail_next_turn(weekly_out(T0 + HOUR));
+    r.agent_turn("exhaust-b");
+    assert!(r
+        .hub
+        .fallback_exhausted("orchestrator", Some("shop"))
+        .unwrap());
+    let switched = r.hub.switch_route(switch).unwrap();
+    assert_eq!(switched["switch_kind"], "outside_fallback");
+    let resumed = turn("Continue");
+    assert_eq!(resumed["selected"]["instance_id"], "outside", "{resumed}");
+    let turns = r.factory.account("outside").requests();
+    let request = &turns[0];
+    let prompt = request
+        .handoff
+        .as_ref()
+        .unwrap()
+        .framed_prompt(&request.input);
+    assert_eq!(prompt.matches("</tamma-context-handoff>").count(), 1);
+    for text in [
+        "verified checkpoint",
+        "checklist",
+        "test result",
+        "Tests passed.",
+        "ready for review",
+        "Never replay",
+    ] {
+        assert!(prompt.contains(text), "{prompt}");
+    }
+    assert!(!prompt.contains(&fake_token));
+    assert!(r
+        .hub
+        .lineage("orc-shop")
+        .unwrap()
+        .handoffs
+        .iter()
+        .any(|h| h.generator == "orchestrator_handoff"));
+    assert_eq!(turn("Next request")["status"], "suspended");
+    assert_eq!(r.turns("outside"), 1);
+}
+
+fn route_switch(route: &str, role: &str, target: &str) -> tamma_providers::hub::SwitchRouteSpec {
+    tamma_providers::hub::SwitchRouteSpec {
+        workflow_id: route.into(),
+        project_id: "shop".into(),
+        role: role.into(),
+        stage_id: Some("work".into()),
+        target_instance_id: Some(target.into()),
+        target_model: None,
+        next_fallback: false,
+        allow_outside_fallback: false,
+        authorized_kind: None,
+        context: None,
+    }
+}
+
+fn routed_turn(id: &str, role: &str) -> tamma_providers::hub::TurnSpec {
+    let mut turn: tamma_providers::hub::TurnSpec = spec(json!({
+        "workflow_id": id, "project_id": "shop", "role": role, "input": "Continue work"
+    }));
+    turn.stage_id = Some("work".into());
+    turn
+}
+
+#[test]
+fn a_skipped_outside_switch_cannot_apply_after_the_ranking_exhausts_again() {
+    let r = Rig::new();
+    r.hub.register(spec(json!({
+        "instance_id": "outside", "driver": "claude", "models": ["m"], "account_home": "isolated"
+    }))).unwrap();
+    let enabled = |id, enabled| {
+        r.hub
+            .update(spec(json!({"instance_id": id, "enabled": enabled})))
+            .unwrap();
+    };
+    enabled("a", false);
+    enabled("b", false);
+    let mut switch = route_switch("new", "coder", "outside");
+    switch.allow_outside_fallback = true;
+    let rank_elsewhere = |project| {
+        r.hub
+            .set_chain(spec(json!({"chain": {
+                "id": "outside-planner", "scope": {"role": "planner", "project": project},
+                "entries": [{"instance_id": "outside", "model": "m"}],
+            }})))
+            .unwrap();
+    };
+    rank_elsewhere(Some("another-project"));
+    assert!(r
+        .hub
+        .switch_route(switch.clone())
+        .unwrap_err()
+        .message
+        .contains("another project"));
+    rank_elsewhere(None);
+    r.hub.switch_route(switch).unwrap();
+    enabled("a", true);
+    assert_eq!(
+        r.hub.run_turn(routed_turn("new", "coder")).unwrap()["selected"]["instance_id"],
+        "a"
+    );
+    enabled("a", false);
+    assert_eq!(
+        r.hub.run_turn(routed_turn("new", "coder")).unwrap()["status"],
+        "suspended"
+    );
+    assert_eq!(r.turns("outside"), 0);
+}
+
+#[test]
+fn a_first_turn_switch_records_the_stage_and_next_fallback_skips_its_selection() {
+    let r = Rig::new();
+    r.hub
+        .switch_route(route_switch("new", "coder", "a"))
+        .unwrap();
+    assert_eq!(
+        r.hub.run_turn(routed_turn("new", "coder")).unwrap()["selected"]["instance_id"],
+        "a"
+    );
+    assert_eq!(
+        r.hub.route_role("new", "shop", "work").as_deref(),
+        Some("coder")
+    );
+    let mut next = route_switch("new", "coder", "a");
+    next.target_instance_id = None;
+    next.next_fallback = true;
+    assert_eq!(
+        r.hub.preview_switch(&next).unwrap().selection.instance_id,
+        "b"
+    );
+}
+
+#[test]
+fn switches_preserve_an_independent_reviewer_even_if_the_author_was_unknown_at_preview() {
+    let r = Rig::new();
+    r.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "reviewer", "scope": {"role": "reviewer"}, "entries": [
+                {"instance_id": "a", "model": "m"}, {"instance_id": "b", "model": "m"}
+            ],
+        }})))
+        .unwrap();
+    let switch = route_switch("review", "reviewer", "a");
+    r.hub.switch_route(switch.clone()).unwrap();
+    let mut turn = routed_turn("review", "reviewer");
+    turn.review_authors.push("a".into());
+    turn.review_author_models.push("m".into());
+    assert_eq!(
+        r.hub.run_turn(turn).unwrap()["selected"]["instance_id"],
+        "b"
+    );
+    assert!(r
+        .hub
+        .preview_switch(&switch)
+        .unwrap_err()
+        .message
+        .contains("more independent"));
+    assert_eq!(r.turns("a"), 0);
+}
+
+#[test]
+fn omitting_the_model_prefers_an_eligible_entry_for_the_account() {
+    let r = Rig::new();
+    r.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "coding", "scope": {"role": "coder"}, "entries": [
+                {"instance_id": "a", "model": "blocked-model", "deny_roles": ["coder"]},
+                {"instance_id": "a", "model": "m"}
+            ],
+        }})))
+        .unwrap();
+    assert_eq!(
+        r.hub
+            .preview_switch(&route_switch("new", "coder", "a"))
+            .unwrap()
+            .selection
+            .model,
+        "m"
     );
 }

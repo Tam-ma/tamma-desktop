@@ -131,6 +131,9 @@ impl Subject {
 /// One produce/review turn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentRequest {
+    /// The active graph stage, shared by its producer, review rounds and diagnosis turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_id: Option<String>,
     #[serde(default)]
     pub approval_policy: tamma_providers::approvals::ReadPolicy,
     #[serde(default)]
@@ -480,6 +483,11 @@ impl Agent for HubAgent {
             "long_task": true,
         }))
         .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
+        spec.stage_id = req.stage_id.clone().or_else(|| {
+            req.sub_thread_id
+                .strip_prefix(&format!("{}:", req.workflow_id))
+                .map(|tag| tag.split(":review:").next().unwrap_or(tag).to_owned())
+        });
         spec.cwd = req.cwd.clone();
         spec.approval_policy = req.approval_policy.clone();
         let v = self.run_owned(spec, &req.sub_thread_id)?;
@@ -598,6 +606,7 @@ impl crate::devruns::stages::DevAgent for HubAgent {
             "long_task": true,
         }))
         .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
+        spec.stage_id.clone_from(&turn.work_stage);
         spec.cwd = turn.cwd.clone();
         spec.approval_policy = turn.approval_policy.clone();
         let sub = format!("{}:{}", turn.workflow_id, turn.kind.as_str());
@@ -837,6 +846,9 @@ pub enum ImplementPhase {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImplementRequest {
+    /// The implementation stage from the workflow graph.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_id: Option<String>,
     #[serde(default)]
     pub approval_policy: tamma_providers::approvals::ReadPolicy,
     pub project_id: String,
@@ -1012,7 +1024,9 @@ impl Implementer for HubAgent {
         .map_err(|e| PortError::fatal(e.to_string()))?;
         spec.cwd = Some(req.worktree_path.clone());
         spec.approval_policy = req.approval_policy.clone();
-        let sub = format!("{}:implement", req.workflow_id);
+        let stage = req.stage_id.as_deref().unwrap_or("implement");
+        spec.stage_id = Some(stage.to_owned());
+        let sub = format!("{}:{stage}", req.workflow_id);
         spec.approval_policy.worktree_edits = true;
         let result = self.run_owned(spec.clone(), &sub)?;
         let parse = |r: &Value| -> Option<ImplementReport> {
@@ -1836,10 +1850,14 @@ impl HubChat {
     }
 }
 
+pub(crate) fn chat_route(project_id: &str) -> String {
+    format!("orc-{project_id}")
+}
+
 impl ChatModel for HubChat {
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
         let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
-            "workflow_id": req.workflow_id.clone().unwrap_or_else(|| format!("orc-{}", req.project_id)),
+            "workflow_id": req.workflow_id.clone().unwrap_or_else(|| chat_route(&req.project_id)),
             "input": req.prompt,
             "project_id": req.project_id,
             "role": "orchestrator",
@@ -2037,6 +2055,7 @@ mod tests {
             body: json!({"summary": format!("{}{tail}", "x".repeat(20 * 1024))}),
         };
         let request = AgentRequest {
+            stage_id: None,
             approval_policy: Default::default(),
             cwd: None,
             review_authors: Vec::new(),
@@ -2081,6 +2100,7 @@ mod tests {
         let tail = "AC-99: the last criterion.";
         let text = format!("{}\n{tail}", "x".repeat(70 * 1024));
         let request = AgentRequest {
+            stage_id: None,
             approval_policy: Default::default(),
             cwd: None,
             review_authors: Vec::new(),
@@ -2133,6 +2153,7 @@ mod tests {
             "x".repeat(8 * 1024)
         );
         let request = ImplementRequest {
+            stage_id: None,
             approval_policy: Default::default(),
             project_id: "proj".into(),
             workflow_id: "wf".into(),

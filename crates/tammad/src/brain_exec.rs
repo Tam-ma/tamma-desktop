@@ -311,6 +311,7 @@ Return a JSON object with:
         let mut workflow_id = format!("brain-{}", ctx.run_id);
         workflow_id.truncate(128);
         let spec = TurnSpec {
+            stage_id: None,
             required_session: None,
             approval_policy: tamma_providers::approvals::ReadPolicy {
                 scratch_dir: access.scratch_dir.clone(),

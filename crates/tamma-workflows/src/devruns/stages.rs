@@ -32,6 +32,8 @@ pub struct DevTurn {
     pub op_id: String,
     /// The work run the turn belongs to (provider turns are grouped and cancelled by it).
     pub workflow_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_stage: Option<String>,
     pub project_id: String,
     pub cwd: Option<PathBuf>,
     pub kind: Kind,

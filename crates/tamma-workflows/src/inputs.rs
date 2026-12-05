@@ -57,6 +57,8 @@ pub enum InputKind {
     Evidence,
     /// Results of other stages and child runs (summaries, verification, hand-offs).
     StageResult,
+    /// Caller-provided reference material, separate from workflow evidence.
+    SuppliedContext,
 }
 
 impl InputKind {
@@ -76,6 +78,7 @@ impl InputKind {
             InputKind::Checks => "checks",
             InputKind::Evidence => "evidence",
             InputKind::StageResult => "stage_result",
+            InputKind::SuppliedContext => "supplied_context",
         }
     }
 }

@@ -597,6 +597,7 @@ fn hub_agent_runs_design_role_on_a_non_claude_account() {
     let turns = Arc::new(ActiveTurnRegistry::new(Arc::new(|_| {})));
     let agent = HubAgent::new(hub, turns);
     let request = AgentRequest {
+        stage_id: None,
         approval_policy: Default::default(),
         cwd: None,
         review_authors: Vec::new(),

@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 use tamma_core::ErrorCode;
+use tamma_providers::hub::SwitchRouteSpec;
 
 use crate::error::{codes, Result, ThreadsError};
 
@@ -55,6 +56,10 @@ pub trait ProviderPort: Send + Sync + std::fmt::Debug {
     fn inventory(&self) -> Result<Vec<Value>>;
     /// Runs one fenced turn on the route's current (or chain-selected) account.
     fn turn(&self, req: &TurnRequest) -> Result<TurnResult>;
+    /// Schedule a safe provider change through the same route used to run the thread.
+    fn switch_route(&self, _spec: SwitchRouteSpec) -> Result<Value> {
+        Err(unavailable())
+    }
     /// A role's saved ranking as `(account, model)` entries, best first. Empty when no
     /// ranking is saved for the role (nothing is ever chosen automatically).
     fn ranking(&self, _role: &str, _project_id: &str) -> Result<Vec<(String, String)>> {
@@ -128,6 +133,19 @@ const SAFE_ACCOUNT_FIELDS: &[&str] = &[
 ];
 
 impl ProviderPort for HubProviders {
+    fn switch_route(&self, spec: SwitchRouteSpec) -> Result<Value> {
+        self.hub.switch_route(spec).map_err(|err| {
+            if err
+                .data
+                .as_ref()
+                .is_some_and(|v| v["reason"] == "outside_fallback")
+            {
+                ThreadsError::conflict(codes::ADMISSION_DENIED, err.message)
+            } else {
+                err.into()
+            }
+        })
+    }
     fn ready(&self, role: &str, project_id: &str) -> Result<()> {
         Ok(self.hub.require_role_ranked(project_id, role)?)
     }
@@ -234,6 +252,7 @@ impl ProviderPort for HubProviders {
         let reason = (status != "completed").then(|| {
             json!({
                 "status": status,
+                "reconcile_required": v["reconcile_required"] == true,
                 "reason": v["suspension"]["reason"].clone(),
                 "detail": v["suspension"]["detail"].clone(),
                 "next_eligible_at_ms": v["suspension"]["next_eligible_at_ms"].clone(),

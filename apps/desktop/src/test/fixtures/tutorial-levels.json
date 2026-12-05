@@ -433,6 +433,12 @@
       "locked": false
     },
     {
+      "about": "Switch an agent, sub-agent, or Orchestrator chat to an account outside the role's fallback list after all fallback candidates are exhausted.",
+      "id": "account.switch.outside_fallback",
+      "level": 65,
+      "locked": false
+    },
+    {
       "about": "Write infrastructure-as-code changes.",
       "id": "agent.implement.infra",
       "level": 40,

@@ -75,6 +75,7 @@ fn adl() -> &'static Adl {
                     "test_command": ["cargo", "test"],
                     "brief": "Add a greeting.",
                     "title": "Add greeting",
+                    "context": {"summary": "Keep the greeting interface."},
                 }),
                 "local:test",
             )
@@ -278,4 +279,28 @@ fn a_missing_needed_input_stops_the_turn() {
     assert_eq!(err.stable_code(), Some("WORKFLOW.INPUT.MISSING"));
     set.add(InputKind::TestSpec, "doc-spec");
     set.enforce(&available).unwrap();
+}
+
+#[test]
+fn legacy_implementations_receive_supplied_context_and_reviews_keep_the_graph_stage() {
+    let run = adl();
+    assert!(!run.implements.is_empty());
+    for request in &run.implements {
+        assert_eq!(request.stage_id.as_deref(), Some("implement"));
+        assert!(request
+            .render_prompt()
+            .contains("<tamma-supplied-context untrusted=\"true\">"));
+        assert!(request
+            .render_prompt()
+            .contains("Keep the greeting interface."));
+    }
+    let mut reviews = run
+        .agent
+        .iter()
+        .filter(|r| r.sub_thread_id.contains(":diff_review-r"));
+    assert!(reviews
+        .by_ref()
+        .next()
+        .is_some_and(|r| r.stage_id.as_deref() == Some("diff_review")));
+    assert!(reviews.all(|r| r.stage_id.as_deref() == Some("diff_review")));
 }

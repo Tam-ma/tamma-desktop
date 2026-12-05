@@ -40,7 +40,7 @@ use crate::driver::{
 use crate::drivers::OfficialDriverFactory;
 use crate::error::HubError;
 use crate::events::{self as ev, EventSink, ProviderEvent};
-use crate::handoff::{CanonicalRun, ContextHandoff, HandoffStatus, HandoffStrategy, Lineage};
+use crate::handoff::{CanonicalRun, ContextHandoff, HandoffStatus, Lineage, SuppliedContext};
 use crate::ids::{Billing, ProviderInstanceId};
 use crate::launch_env::LaunchEnv;
 use crate::lease::AttemptCoordinator;
@@ -178,6 +178,8 @@ pub struct WorkflowRoute {
     pub manual_model: bool,
     #[serde(default)]
     pub suspended: Option<Suspension>,
+    #[serde(default)]
+    pub stage_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,6 +250,8 @@ struct HubState {
     chains: ChainConfig,
     routes: BTreeMap<String, WorkflowRoute>,
     lineages: BTreeMap<String, Lineage>,
+    #[serde(default)]
+    pending_switches: BTreeMap<String, PendingSwitch>,
     credits: CreditLedger,
     cost: CostLedger,
     /// Removed accounts and key changes (history only; never shown, never blocks an id).
@@ -471,6 +475,9 @@ impl RouteSpec {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TurnSpec {
+    /// Workflow stage identity, bound by the owning runtime.
+    #[serde(skip)]
+    pub stage_id: Option<String>,
     /// A report-only follow-up belongs to the exact account and native session
     /// that made the edits. Never replay it against a fallback account.
     #[serde(skip)]
@@ -551,6 +558,57 @@ pub struct TurnSpec {
     /// What happens when the account runs out of usage (see [`QuotaSwitch`]).
     #[serde(default)]
     pub quota_switch: QuotaSwitch,
+}
+
+/// The account change admitted by governance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchKind {
+    InFallback,
+    OutsideFallback,
+}
+
+/// A switch request bound to an authorized project and role by its owner.
+#[derive(Debug, Clone)]
+pub struct SwitchRouteSpec {
+    pub workflow_id: String,
+    pub project_id: String,
+    pub role: String,
+    pub stage_id: Option<String>,
+    pub target_instance_id: Option<String>,
+    pub target_model: Option<String>,
+    pub next_fallback: bool,
+    pub allow_outside_fallback: bool,
+    /// Recheck the governance classification when committing the previewed switch.
+    pub authorized_kind: Option<SwitchKind>,
+    pub context: Option<SuppliedContext>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SwitchPreview {
+    pub selection: Selection,
+    pub kind: SwitchKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingSwitch {
+    id: String,
+    role: String,
+    project_id: String,
+    stage_id: Option<String>,
+    selection: Selection,
+    kind: SwitchKind,
+    context: Option<SuppliedContext>,
+}
+
+impl PendingSwitch {
+    fn matches_turn(&self, spec: &TurnSpec, request: &RoutingRequest) -> bool {
+        spec.required_session.is_none()
+            && spec.model.is_none()
+            && spec.project_id.as_ref() == Some(&self.project_id)
+            && request.role.as_ref() == Some(&self.role)
+            && self.stage_id == spec.stage_id
+    }
 }
 
 /// What a turn does when its account runs out of usage.
@@ -1029,6 +1087,233 @@ impl Oracle for StateOracle<'_> {
     fn now_ms(&self) -> i64 {
         self.now
     }
+}
+
+fn switch_chain(state: &HubState, request: &RoutingRequest) -> Result<ProviderChain, HubError> {
+    if !state.chains.is_ranked(request) {
+        return Err(crate::roles::needs_ranking(
+            request.project.as_deref(),
+            &[crate::roles::work_role_id(request.role.as_deref())],
+        ));
+    }
+    state.resolve_turn_chain(request, None, &[], &[], false)
+}
+
+fn switch_candidates(
+    state: &HubState,
+    chain: &ProviderChain,
+    request: &RoutingRequest,
+    workflow_id: &str,
+    now: i64,
+) -> Vec<CandidateDecision> {
+    evaluate(
+        &state.chains,
+        chain,
+        request,
+        &StateOracle {
+            st: state,
+            now,
+            workflow_id,
+            project_id: request.project.as_deref(),
+            input_tokens: 0,
+            max_output_tokens: Some(if request.role.as_deref() == Some("orchestrator") {
+                4096
+            } else {
+                8192
+            }),
+            excluded: &BTreeSet::new(),
+            unenforcing: None,
+        },
+        None,
+    )
+}
+
+fn preview_route_switch(
+    state: &HubState,
+    spec: &SwitchRouteSpec,
+    now: i64,
+    turn: Option<(&TurnSpec, &RoutingRequest)>,
+) -> Result<SwitchPreview, HubError> {
+    if spec.workflow_id.is_empty()
+        || spec.workflow_id.len() > 128
+        || spec.next_fallback == spec.target_instance_id.is_some()
+        || (spec.next_fallback && spec.target_model.is_some())
+    {
+        return Err(HubError::invalid(
+            "Choose either an account (and optional model) or next_fallback.",
+        ));
+    }
+    let route = state.routes.get(&spec.workflow_id);
+    if route.is_some_and(|r| r.project_id.as_ref() != Some(&spec.project_id)) {
+        return Err(HubError::conflict(
+            "The route belongs to a different project.",
+        ));
+    }
+    let request = RoutingRequest {
+        project: Some(spec.project_id.clone()),
+        role: Some(spec.role.clone()),
+        ..Default::default()
+    };
+    let mut chain = switch_chain(state, &request)?;
+    let candidates = switch_candidates(state, &chain, &request, &spec.workflow_id, now);
+    // The configured ranking determines the action class. Reviewer ordering can add other
+    // models to that ranking for dispatch, so include those when comparing independence.
+    let review = turn
+        .map(|(spec, _)| {
+            (
+                spec.review_authors.as_slice(),
+                spec.review_author_models.as_slice(),
+            )
+        })
+        .or_else(|| {
+            route
+                .filter(|r| r.request.role == request.role && r.stage_id == spec.stage_id)
+                .map(|r| {
+                    (
+                        r.review_authors.as_slice(),
+                        r.review_author_models.as_slice(),
+                    )
+                })
+        })
+        .filter(|(accounts, _)| !accounts.is_empty());
+    let authors =
+        review.map(|(ids, models)| crate::roles::Authors::resolve(&state.registry, ids, models));
+    let independence = |id: &str, model: &str| {
+        let authors = authors.as_ref()?;
+        let account = state.registry.get(id)?;
+        let author_account = authors
+            .known
+            .iter()
+            .any(|a| a.account.instance_id.as_str().eq_ignore_ascii_case(id));
+        Some((
+            crate::roles::class_of(account, model, &authors.known),
+            author_account,
+        ))
+    };
+    let best_reviewer = if let Some((ids, models)) = review {
+        let review_request = turn.map_or(&request, |(_, request)| request);
+        let review_chain = state.resolve_turn_chain(review_request, None, ids, models, false)?;
+        switch_candidates(state, &review_chain, review_request, &spec.workflow_id, now)
+            .iter()
+            .filter(|d| d.hard_eligible())
+            .filter_map(|d| independence(&d.instance_id, &d.model))
+            .min()
+    } else {
+        None
+    };
+    let independent = |d: &CandidateDecision| {
+        best_reviewer.is_none_or(|best| {
+            independence(&d.instance_id, &d.model).is_some_and(|rank| rank <= best)
+        })
+    };
+    let enforce_independence = |d: &CandidateDecision| {
+        if independent(d) {
+            Ok(())
+        } else {
+            Err(HubError::conflict(
+                "A more independent reviewer is available. Choose that account or model.",
+            ))
+        }
+    };
+    let eligible = |d: &&CandidateDecision| d.hard_eligible();
+    let in_fallback = |d: &CandidateDecision| SwitchPreview {
+        selection: sel_of(d),
+        kind: SwitchKind::InFallback,
+    };
+    let Some(target) = &spec.target_instance_id else {
+        let current = route
+            .filter(|r| r.request.role == request.role && r.stage_id == spec.stage_id)
+            .and_then(|r| r.current.as_ref());
+        return candidates
+            .iter()
+            .filter(eligible)
+            .filter(|d| independent(d))
+            .find(|d| {
+                current.is_none_or(|c| {
+                    !c.instance_id.eq_ignore_ascii_case(&d.instance_id) || c.model != d.model
+                })
+            })
+            .map(in_fallback)
+            .ok_or_else(|| {
+                HubError::conflict("No other eligible fallback candidate is available.")
+            });
+    };
+    let instance = state.registry.live(target)?;
+    let requested_model = spec.target_model.as_ref().map(|model| {
+        if model.is_empty() {
+            instance.default_model.as_deref().unwrap_or("")
+        } else {
+            model
+        }
+    });
+    let mut matching = candidates.iter().filter(|d| {
+        d.instance_id.eq_ignore_ascii_case(target) && requested_model.is_none_or(|m| m == d.model)
+    });
+    if let Some(first) = matching.next() {
+        let mut entries = std::iter::once(first).chain(matching);
+        if let Some(entry) = entries.clone().filter(eligible).find(|d| independent(d)) {
+            return Ok(in_fallback(entry));
+        }
+        if let Some(entry) = entries.find(eligible) {
+            enforce_independence(entry)?;
+        }
+        return Err(
+            HubError::conflict(format!("Switch target `{target}` cannot run now."))
+                .with_data(json!({"exclusions": first.exclusions})),
+        );
+    }
+    if !spec.allow_outside_fallback {
+        return Err(HubError::conflict(format!(
+            "`{target}` is outside the role's fallback ranking."
+        ))
+        .with_data(json!({"reason": "outside_fallback"})));
+    }
+    if let Some(available) = candidates.iter().find(eligible) {
+        return Err(HubError::conflict(format!(
+            "Fallback candidate `{}` is still available.",
+            available.instance_id
+        )));
+    }
+    let ranked = state.account_rankings(request.project.as_deref());
+    if ranked.get(&instance.instance_id.fold_key()) == Some(&false) {
+        return Err(HubError::conflict(
+            "The target account is ranked only in another project.",
+        ));
+    }
+    let model = requested_model
+        .or(instance.default_model.as_deref())
+        .unwrap_or("");
+    if !model.is_empty()
+        && !instance
+            .models
+            .iter()
+            .chain(&instance.custom_models)
+            .any(|id| id == model)
+    {
+        return Err(HubError::invalid(
+            "The target account does not offer that model.",
+        ));
+    }
+    chain.entries = vec![ChainEntry {
+        instance_id: instance.instance_id.to_string(),
+        model: model.to_owned(),
+        tier: None,
+        allow_roles: Vec::new(),
+        deny_roles: Vec::new(),
+    }];
+    let target = &switch_candidates(state, &chain, &request, &spec.workflow_id, now)[0];
+    if !target.hard_eligible() {
+        return Err(HubError::conflict(format!(
+            "Switch target `{}` cannot run now.",
+            target.instance_id
+        ))
+        .with_data(json!({"exclusions": target.exclusions})));
+    }
+    enforce_independence(target)?;
+    Ok(SwitchPreview {
+        selection: sel_of(target),
+        kind: SwitchKind::OutsideFallback,
+    })
 }
 
 fn reason_from(exclusions: &[Exclusion]) -> SwitchReason {
@@ -2058,6 +2343,7 @@ impl HubState {
                 via_failover: false,
                 manual_model: false,
                 suspended: None,
+                stage_id: None,
             });
         // An explicit model (a manual switch or a pin) is kept: model sizing leaves it alone.
         if let Some((_, model)) = manual {
@@ -5577,6 +5863,124 @@ impl ProviderHub {
         Ok(v)
     }
 
+    /// Whether a configured role ranking has any account that can run now.
+    pub fn fallback_exhausted(
+        &self,
+        role: &str,
+        project_id: Option<&str>,
+    ) -> Result<bool, HubError> {
+        self.recheck_stale();
+        let request = RoutingRequest {
+            project: project_id.map(str::to_owned),
+            role: Some(role.to_owned()),
+            ..Default::default()
+        };
+        let inner = self.lock();
+        let chain = switch_chain(&inner.state, &request)?;
+        Ok(
+            !switch_candidates(&inner.state, &chain, &request, "", self.now())
+                .iter()
+                .any(CandidateDecision::hard_eligible),
+        )
+    }
+
+    /// The last stage and role on a project's route, used to identify the agent that stalled.
+    pub fn route_role(&self, id: &str, project: &str, stage: &str) -> Option<String> {
+        self.lock()
+            .state
+            .routes
+            .get(id)
+            .filter(|r| {
+                r.project_id.as_deref() == Some(project) && r.stage_id.as_deref() == Some(stage)
+            })
+            .and_then(|r| r.request.role.clone())
+    }
+
+    /// Read-only admission preview for the governing caller.
+    pub fn preview_switch(&self, spec: &SwitchRouteSpec) -> Result<SwitchPreview, HubError> {
+        self.recheck_stale();
+        preview_route_switch(&self.lock().state, spec, self.now(), None)
+    }
+
+    /// Set the route's next safe turn. Persist the switch and its context atomically; a live
+    /// attempt keeps its original fence and can never be interrupted by this operation.
+    pub fn switch_route(&self, spec: SwitchRouteSpec) -> Result<Value, HubError> {
+        let now = self.now();
+        let mut inner = self.lock();
+        let preview = preview_route_switch(&inner.state, &spec, now, None)?;
+        if spec
+            .authorized_kind
+            .is_some_and(|kind| kind != preview.kind)
+        {
+            return Err(HubError::conflict(
+                "The fallback ranking changed. Request the switch again.",
+            ));
+        }
+        let in_flight = inner.attempts.in_flight(&spec.workflow_id);
+        let switch = PendingSwitch {
+            id: uuid::Uuid::now_v7().to_string(),
+            role: spec.role,
+            project_id: spec.project_id,
+            stage_id: spec.stage_id,
+            selection: preview.selection,
+            kind: preview.kind,
+            context: spec.context.map(SuppliedContext::sanitize_and_bound),
+        };
+        let previous = inner
+            .state
+            .pending_switches
+            .insert(spec.workflow_id.clone(), switch.clone());
+        let route_before = inner.state.routes.get(&spec.workflow_id).cloned();
+        if !in_flight {
+            if let Some(route) = inner
+                .state
+                .routes
+                .get_mut(&spec.workflow_id)
+                .filter(|route| {
+                    route.request.role.as_ref() == Some(&switch.role)
+                        && route.stage_id == switch.stage_id
+                })
+            {
+                route.suspended = None;
+                route.current = Some(switch.selection.clone());
+                route.one_turn = true;
+                route.picked = false;
+                route.via_failover = false;
+            }
+        }
+        if let Err(error) = self.save(&inner) {
+            inner.state.pending_switches.remove(&spec.workflow_id);
+            if let Some(previous) = previous {
+                inner
+                    .state
+                    .pending_switches
+                    .insert(spec.workflow_id.clone(), previous);
+            }
+            if let Some(route) = route_before {
+                inner.state.routes.insert(spec.workflow_id, route);
+            }
+            return Err(error);
+        }
+        let result = json!({
+            "workflow_id": spec.workflow_id, "stage_id": switch.stage_id,
+            "selected": switch.selection, "switch_kind": switch.kind,
+            "scheduled_for_next_turn": in_flight,
+        });
+        drop(inner);
+        self.emit(vec![ProviderEvent::new(
+            ev::ROUTE_SWITCHED,
+            json!({
+                "workflowId": spec.workflow_id, "projectId": switch.project_id,
+                "stageId": switch.stage_id, "role": switch.role,
+                "instanceId": switch.selection.instance_id, "switchKind": switch.kind,
+                "scheduledForNextTurn": in_flight,
+            }),
+        )
+        .tag(ev::TAG_WORKFLOW, &spec.workflow_id)
+        .tag(ev::TAG_INSTANCE, &switch.selection.instance_id)]);
+        Ok(result)
+    }
+
     /// `provider.routing.select`: an admission episode at a safe boundary (or an explicit
     /// manual switch when `target_instance_id` is given).
     pub fn select(&self, spec: RouteSpec) -> Result<Value, HubError> {
@@ -5732,11 +6136,9 @@ impl ProviderHub {
             .unwrap_or((spec.input.len() as u64 / 4).max(1));
         // No ranking is saved for this kind of work: never pick an account on the person's
         // behalf. The caller asks (Settings → Agents → Roles).
-        if !spec.strict_pin {
-            if let Some(e) = self.ranking_error(&req) {
-                return Err(e);
-            }
-        }
+        let ranking_error = (!spec.strict_pin)
+            .then(|| self.ranking_error(&req))
+            .flatten();
         // Try again's check runs on the pinned account alone, whatever the rankings say.
         let fallback = match (&spec.model, spec.strict_pin) {
             (Some(pin), true) => Some(ProviderChain {
@@ -5748,7 +6150,8 @@ impl ProviderHub {
                 .map_err(|e| HubError::internal(format!("try again chain: {e}")))?],
                 policy: Default::default(),
             }),
-            _ => self.default_chain(&req),
+            _ if ranking_error.is_none() => self.default_chain(&req),
+            _ => None,
         };
         // A pinned turn names a live account and a model that account discovered; an empty
         // model is the account's own default. The pin holds for the first admission only: once
@@ -5777,12 +6180,35 @@ impl ProviderHub {
             }
             None => None,
         };
-        let unenforcing = self.restriction_gate(&spec, &req, fallback.as_ref())?;
+        let pending = self
+            .lock()
+            .state
+            .pending_switches
+            .get(&spec.workflow_id)
+            .filter(|p| {
+                p.matches_turn(&spec, &req)
+                    || (spec.project_id.as_ref() == Some(&p.project_id)
+                        && p.stage_id.is_some()
+                        && spec.stage_id.is_some()
+                        && p.stage_id != spec.stage_id)
+            })
+            .cloned();
+        let restriction = self.restriction_gate(
+            &spec,
+            &req,
+            fallback.as_ref(),
+            pending.as_ref().filter(|p| p.matches_turn(&spec, &req)),
+        );
         let offer = self.offers_switch(&spec);
         let strict = spec.strict_pin && spec.model.is_some();
         // A fast decision's model sizing never swaps a reviewer back onto the author's model,
         // nor a pinned turn off the model it was pinned to.
-        let hint = if is_review(&spec) || spec.strict_pin || spec.model.is_some() {
+        let hint = if ranking_error.is_some()
+            || is_review(&spec)
+            || spec.strict_pin
+            || spec.model.is_some()
+            || pending.is_some()
+        {
             None
         } else {
             self.model_hint(&spec.workflow_id, &req, &task, false)
@@ -5817,6 +6243,33 @@ impl ProviderHub {
                         spec.workflow_id
                     )));
                 }
+                // A pending pick authorizes one matching boundary. Persist its removal
+                // even if admission fails or ordinary routing runs on a different account.
+                let taken = if attempts.is_empty()
+                    && pending.as_ref().is_some_and(|p| {
+                        inner
+                            .state
+                            .pending_switches
+                            .get(&spec.workflow_id)
+                            .is_some_and(|stored| stored.id == p.id)
+                    }) {
+                    inner.state.pending_switches.remove(&spec.workflow_id)
+                } else {
+                    None
+                };
+                if let Some(taken) = &taken {
+                    if let Err(error) = self.save(inner) {
+                        inner
+                            .state
+                            .pending_switches
+                            .insert(spec.workflow_id.clone(), taken.clone());
+                        return Err(error);
+                    }
+                }
+                if let Some(error) = ranking_error {
+                    return Err(error);
+                }
+                let unenforcing = restriction.as_ref().map_err(Clone::clone)?;
                 macro_rules! episode_input {
                     ($pin:expr) => {
                         EpisodeInput {
@@ -5839,13 +6292,40 @@ impl ProviderHub {
                         }
                     };
                 }
-                let mut e = match inner.state.episode(
+                let pending_here = taken.as_ref().filter(|pending| {
+                    pending.matches_turn(&spec, &req)
+                        && preview_route_switch(
+                            &inner.state,
+                            &SwitchRouteSpec {
+                                workflow_id: spec.workflow_id.clone(),
+                                project_id: pending.project_id.clone(),
+                                role: pending.role.clone(),
+                                stage_id: pending.stage_id.clone(),
+                                target_instance_id: Some(pending.selection.instance_id.clone()),
+                                target_model: Some(pending.selection.model.clone()),
+                                next_fallback: false,
+                                allow_outside_fallback: pending.kind == SwitchKind::OutsideFallback,
+                                authorized_kind: None,
+                                context: None,
+                            },
+                            now,
+                            Some((&spec, &req)),
+                        )
+                        .is_ok_and(|p| p.kind == pending.kind)
+                });
+                let switched_pin = pending_here
+                    .map(|p| (p.selection.instance_id.as_str(), p.selection.model.as_str()));
+                let (mut e, dispatched_switch) = match inner.state.episode(
                     now,
-                    &episode_input!(pin.as_ref().map(|(i, m)| (i.as_str(), m.as_str()))),
+                    &episode_input!(switched_pin
+                        .or_else(|| pin.as_ref().map(|(i, m)| (i.as_str(), m.as_str())))),
                 ) {
-                    Ok(e) => e,
+                    Ok(e) => (e, switched_pin.is_some()),
                     // The pinned account cannot run now (out of quota, signed out, over
                     // budget): this turn follows the configured order instead of failing.
+                    Err(_) if switched_pin.is_some() => {
+                        (inner.state.episode(now, &episode_input!(None))?, false)
+                    }
                     Err(err) if pin.is_some() && !spec.strict_pin => {
                         pin_fallback = Some(json!({
                             "instance_id": pin.as_ref().map(|(i, _)| i),
@@ -5853,7 +6333,7 @@ impl ProviderHub {
                             "reason": pin_exclusion(&err),
                         }));
                         pin = None;
-                        inner.state.episode(now, &episode_input!(None))?
+                        (inner.state.episode(now, &episode_input!(None))?, false)
                     }
                     Err(err) => return Err(err),
                 };
@@ -5861,6 +6341,11 @@ impl ProviderHub {
                 if let (Some(h), Some(payload)) = (&hint, &explanation) {
                     if h.changed_outcome(payload) {
                         h.report_change(self.decisions.as_ref());
+                    }
+                }
+                if !dispatched_switch && pin.is_none() {
+                    if let Some(route) = inner.state.routes.get_mut(&spec.workflow_id) {
+                        route.stage_id.clone_from(&spec.stage_id);
                     }
                 }
                 let mut events = inner.state.episode_events(&e, now, false);
@@ -6035,13 +6520,24 @@ impl ProviderHub {
                 } else {
                     Lineage::new(&spec.workflow_id)
                 };
-                let handoff = lineage.plan(
+                let mut handoff = lineage.plan(
                     uuid::Uuid::now_v7().to_string(),
                     inst.instance_id.as_str(),
                     inst.credential_generation,
                     caps.native_resume && caps.handoff_injection,
                     now,
                 );
+                let applied_switch = pending_here.filter(|pending| {
+                    dispatched_switch
+                        && selection
+                            .instance_id
+                            .eq_ignore_ascii_case(&pending.selection.instance_id)
+                        && selection.model == pending.selection.model
+                });
+                if let Some(pending) = applied_switch {
+                    handoff.generator = "orchestrator_handoff".into();
+                    handoff.supplied_context.clone_from(&pending.context);
+                }
                 if spec
                     .required_session
                     .as_ref()
@@ -6056,7 +6552,7 @@ impl ProviderHub {
                     return Err(HubError::conflict("The coding session is unavailable")
                         .with_data(json!({"reason":"report_session_unavailable"})));
                 }
-                if handoff.strategy != HandoffStrategy::None {
+                if handoff.has_prompt() {
                     events.push(
                         ProviderEvent::new(
                             ev::HANDOFF_PREPARED,
@@ -6084,7 +6580,7 @@ impl ProviderHub {
                         |p| format!("Project working directory: {}\n{}", p.display(), spec.input),
                     ),
                     native_thread_id: handoff.target_native_thread_id.clone(),
-                    handoff: (handoff.strategy != HandoffStrategy::None).then_some(handoff),
+                    handoff: handoff.has_prompt().then_some(handoff),
                     max_output_tokens: spec.max_output_tokens,
                     mcp_servers: spec.mcp_servers.clone(),
                     fork_session: false,
@@ -6104,7 +6600,39 @@ impl ProviderHub {
                         "attempts": attempts,
                     }));
                 }
-                self.save(inner)?;
+                let route_before = applied_switch.map(|_| {
+                    inner.state.routes.insert(
+                        spec.workflow_id.clone(),
+                        WorkflowRoute {
+                            review_authors: spec.review_authors.clone(),
+                            review_author_models: spec.review_author_models.clone(),
+                            one_turn: true,
+                            picked: false,
+                            workflow_id: spec.workflow_id.clone(),
+                            request: req.clone(),
+                            task: task.clone(),
+                            project_id: spec.project_id.clone(),
+                            chain_id: e.chain_id.clone(),
+                            chain_revision: e.chain_revision,
+                            current: Some(selection.clone()),
+                            via_failover: false,
+                            manual_model: true,
+                            suspended: None,
+                            stage_id: spec.stage_id.clone(),
+                        },
+                    )
+                });
+                if let Err(error) = self.save(inner) {
+                    if let Some(previous) = route_before {
+                        inner.state.routes.remove(&spec.workflow_id);
+                        if let Some(route) = previous {
+                            inner.state.routes.insert(spec.workflow_id.clone(), route);
+                        }
+                    }
+                    let _ = inner.attempts.finish(&fence);
+                    inner.state.cost.release(&fence.attempt_id);
+                    return Err(error);
+                }
                 self.emit(events);
                 Dispatch {
                     ctx,
@@ -6255,6 +6783,7 @@ impl ProviderHub {
                     return Ok(v);
                 }
                 Err(mut err) => {
+                    err.outcome_uncertain |= tool_activity;
                     let rotate = self.settle_failure(
                         inner,
                         &spec,
@@ -6265,9 +6794,6 @@ impl ProviderHub {
                         empty_no_work,
                         tool_activity,
                     )?;
-                    if tool_activity {
-                        err.outcome_uncertain = true;
-                    }
                     attempts.push(json!({"instance_id": dispatch.selection.instance_id, "outcome": "failed", "error": err}));
                     if !rotate {
                         let quota = (err.kind == ErrorKind::QuotaExhausted).then(|| {
@@ -6324,6 +6850,7 @@ impl ProviderHub {
         spec: &TurnSpec,
         req: &RoutingRequest,
         fallback: Option<&ProviderChain>,
+        pending: Option<&PendingSwitch>,
     ) -> Result<Option<BTreeSet<String>>, HubError> {
         if spec.allowed_tools.is_none() && spec.max_turns.is_none() {
             return Ok(None);
@@ -6340,7 +6867,7 @@ impl ProviderHub {
         let strict = spec.strict_pin && spec.model.is_some();
         let (instances, candidate_ids) = {
             let inner = self.lock();
-            let candidate_ids: Vec<String> = inner
+            let mut candidate_ids: Vec<String> = inner
                 .state
                 .resolve_turn_chain(
                     req,
@@ -6391,6 +6918,9 @@ impl ProviderHub {
                         .collect()
                 })
                 .unwrap_or_default();
+            if let Some(pending) = pending {
+                candidate_ids.push(pending.selection.instance_id.clone());
+            }
             let instances: Vec<ProviderInstance> = inner
                 .state
                 .registry
