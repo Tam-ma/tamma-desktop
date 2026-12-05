@@ -217,7 +217,10 @@ struct OAuthError {
 #[derive(Clone)]
 pub struct IssuerClient {
     http: reqwest::Client,
+    /// The validated issuer, compared exactly with the discovery document and the vault entry.
     issuer: String,
+    /// `issuer`, parsed once by [`IssuerClient::new`]. Endpoints must share its origin.
+    issuer_url: reqwest::Url,
     client_id: String,
     allow_insecure_http: bool,
 }
@@ -231,6 +234,11 @@ impl std::fmt::Debug for IssuerClient {
 /// An `https://` issuer (plain `http://` only for loopback, or when insecure HTTP is allowed
 /// for development), with no credentials, query or fragment. Trailing slashes are dropped.
 pub fn validate_issuer(raw: &str, allow_insecure_http: bool) -> BrainResult<String> {
+    parse_issuer(raw, allow_insecure_http).map(|(s, _)| s)
+}
+
+/// [`validate_issuer`], also returning the parsed URL of the returned string.
+fn parse_issuer(raw: &str, allow_insecure_http: bool) -> BrainResult<(String, reqwest::Url)> {
     let bad = |why: &str| BrainClientError::InvalidUrl(format!("sign-in service {why}"));
     let mut s = raw.trim();
     while let Some(rest) = s.strip_suffix('/') {
@@ -252,7 +260,7 @@ pub fn validate_issuer(raw: &str, allow_insecure_http: bool) -> BrainResult<Stri
         "http" if is_loopback(host) || allow_insecure_http => {}
         _ => return Err(bad("must use https://")),
     }
-    Ok(s.to_owned())
+    Ok((s.to_owned(), url))
 }
 
 fn valid_client_id(v: &str) -> bool {
@@ -272,7 +280,7 @@ impl IssuerClient {
         cfg: &OidcClientConfig,
         allow_insecure_http: bool,
     ) -> BrainResult<Self> {
-        let issuer = validate_issuer(&cfg.issuer, allow_insecure_http)?;
+        let (issuer, issuer_url) = parse_issuer(&cfg.issuer, allow_insecure_http)?;
         let client_id = cfg
             .client_id
             .as_deref()
@@ -283,6 +291,7 @@ impl IssuerClient {
         Ok(IssuerClient {
             http,
             issuer,
+            issuer_url,
             client_id,
             allow_insecure_http,
         })
@@ -295,9 +304,8 @@ impl IssuerClient {
     /// An endpoint from the discovery document: on the issuer's origin, never elsewhere.
     fn same_origin(&self, raw: &str) -> BrainResult<String> {
         let bad = || BrainClientError::Protocol("discovery: endpoint off the issuer".into());
-        let issuer = reqwest::Url::parse(&self.issuer).map_err(|_| bad())?;
         let url = reqwest::Url::parse(raw).map_err(|_| bad())?;
-        if url.origin() != issuer.origin()
+        if url.origin() != self.issuer_url.origin()
             || !url.username().is_empty()
             || url.password().is_some()
             || url.fragment().is_some()
@@ -585,6 +593,44 @@ mod tests {
         assert!(c.stored_refresh(&vault).is_none());
         vault.delete(VAULT_KEY).unwrap();
         assert!(a.stored_refresh(&vault).is_none());
+    }
+
+    #[test]
+    fn discovery_endpoints_must_share_the_constructed_issuers_origin() {
+        let client = |iss: &str, insecure: bool| {
+            let cfg = OidcClientConfig {
+                issuer: iss.into(),
+                client_id: Some("desk".into()),
+                display_name: None,
+                loopback: false,
+            };
+            IssuerClient::new(reqwest::Client::new(), &cfg, insecure).unwrap()
+        };
+        // A tenant path and trailing slashes on the configured issuer do not change its origin.
+        let c = client(" https://auth.example/t/acme// ", false);
+        assert_eq!(c.issuer(), "https://auth.example/t/acme");
+        assert_eq!(
+            c.same_origin("https://auth.example/token").unwrap(),
+            "https://auth.example/token"
+        );
+        assert!(c.same_origin("https://auth.example:443/device").is_ok());
+        for off in [
+            "https://evil.example/token",
+            "https://auth.example.evil/token",
+            "https://auth.example:8443/token",
+            "http://auth.example/token",
+            "https://u:p@auth.example/token",
+            "https://auth.example/token#frag",
+            "not a url",
+        ] {
+            assert!(c.same_origin(off).is_err(), "{off} must be refused");
+        }
+        // Plain http is only for loopback, unless insecure HTTP is allowed.
+        let local = client("http://127.0.0.1:9", false);
+        assert!(local.same_origin("http://127.0.0.1:9/token").is_ok());
+        assert!(local.same_origin("http://127.0.0.1:10/token").is_err());
+        let dev = client("http://auth.test", true);
+        assert!(dev.same_origin("http://auth.test/token").is_ok());
     }
 
     #[test]

@@ -146,7 +146,7 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
                 DaemonAction::Logs { lines, follow } => {
                     return stream::daemon_logs(&ctx, lines, follow).await;
                 }
-                DaemonAction::Run { .. } => unreachable_run(),
+                DaemonAction::Run { .. } => unreachable!("`daemon run` returned above"),
             },
             Some(Command::Inbox(args)) => commands::inbox(&ctx, &args).await,
             Some(Command::Dial(args)) => commands::dial(&ctx, &args).await,
@@ -195,17 +195,11 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
             Some(Command::Desktop(args)) => commands::desktop(&args),
             Some(Command::Unattended { action }) => unattended::run(&ctx, &action).await,
             Some(Command::Mcp(_) | Command::Hook { .. } | Command::Hooks { .. }) => {
-                unreachable_run()
+                unreachable!("`mcp`, `hook` and `hooks` returned above")
             }
         }?;
         Ok(Some(outcome))
     })
-}
-
-fn unreachable_run() -> Result<Outcome, CliError> {
-    Err(CliError::internal(
-        "`daemon run`, `mcp`, `hook` and `hooks` are dispatched before the runtime starts",
-    ))
 }
 
 /// `tamma mcp`: the control-plane MCP stdio server. Stdout carries only JSON-RPC; it owns its

@@ -69,19 +69,30 @@ impl ConnectorKind {
             (ConnectorKind::Github, h) => format!("https://{h}/api/v3"),
             (ConnectorKind::Gitlab, h) => format!("https://{h}/api/v4"),
             (ConnectorKind::Gitea, h) => format!("https://{h}/api/v1"),
-            (ConnectorKind::Linear, _) => "https://api.linear.app/graphql".into(),
+            (ConnectorKind::Linear, _) => LINEAR_GRAPHQL_URL.into(),
             (ConnectorKind::Jira, h) => format!("https://{h}"),
         }
     }
 
     /// The GraphQL endpoint used by tracker features (GitHub Projects v2, Linear).
     pub fn graphql_url(self, host: &str) -> Option<String> {
-        match (self, host) {
-            (ConnectorKind::Github, "github.com") => Some("https://api.github.com/graphql".into()),
-            (ConnectorKind::Github, h) => Some(format!("https://{h}/api/graphql")),
-            (ConnectorKind::Linear, _) => Some("https://api.linear.app/graphql".into()),
+        match self {
+            ConnectorKind::Github => Some(github_graphql_url(host)),
+            ConnectorKind::Linear => Some(LINEAR_GRAPHQL_URL.into()),
             _ => None,
         }
+    }
+}
+
+/// Linear's GraphQL endpoint. Linear is SaaS-only, so it is the same for every host.
+pub const LINEAR_GRAPHQL_URL: &str = "https://api.linear.app/graphql";
+
+/// GitHub's GraphQL endpoint for a host: `api.github.com` for github.com, `/api/graphql` on
+/// GitHub Enterprise Server.
+pub fn github_graphql_url(host: &str) -> String {
+    match host {
+        "github.com" => "https://api.github.com/graphql".into(),
+        h => format!("https://{h}/api/graphql"),
     }
 }
 
