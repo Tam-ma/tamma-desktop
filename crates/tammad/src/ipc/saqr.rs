@@ -111,7 +111,14 @@ pub(crate) fn store_sink(store: tamma_store::Store) -> tamma_saqr::EventSink {
         };
         match store.append(req) {
             Ok(_) => Ok(()),
-            Err(err) if err.is_client_facing() => {
+            Err(err)
+                if matches!(
+                    err.code(),
+                    ErrorCode::InvalidParams
+                        | ErrorCode::CommandIdReuse
+                        | ErrorCode::UnsupportedSchema
+                ) =>
+            {
                 tracing::warn!(error = %err, event_type = %e.event_type, "store rejected a saqr event");
                 Ok(())
             }
@@ -1457,6 +1464,23 @@ mod peer_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn closed_store_does_not_acknowledge_a_saqr_event() {
+        let dir = tempfile::tempdir().expect("create Saqr fixture");
+        let root = tamma_core::StateRoot::open(dir.path()).expect("open state root");
+        let store = tamma_store::Store::open(&root, Default::default()).expect("open event store");
+        let sink = super::store_sink(store.clone());
+        store.shutdown();
+
+        let event = tamma_saqr::SaqrEvent {
+            key: tamma_core::CommandId::generate().to_string(),
+            event_type: "THREAD.STATE.CHANGED".into(),
+            payload: serde_json::json!({"state": "waiting"}),
+            tags: vec![],
+        };
+        assert!(sink(&event).is_err());
+    }
+
     #[test]
     fn a_paired_computers_inbox_carries_no_command_suggestions() {
         let mut inbox = serde_json::json!({"tasks": [

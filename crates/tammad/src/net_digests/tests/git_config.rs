@@ -1,7 +1,6 @@
 use super::{git_emails, parse_git_emails};
 
 #[test]
-#[ignore = "BUG: a custom Git section beginning with user contributes an unrelated email to the identity digests"]
 fn only_the_exact_git_user_section_supplies_identity_emails() {
     let config =
         "[user]\nemail = author@example.invalid\n[userinterface]\nemail = service@example.invalid";

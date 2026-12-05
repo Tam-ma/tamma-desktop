@@ -2108,3 +2108,80 @@ fn auto_detects_ui_asks_at_default_dial_and_respects_disabled_config() {
         .unwrap_or("")
         .starts_with("Screen checks skipped:"));
 }
+
+#[test]
+fn accept_visual_findings_rejects_scalar_finding_id_and_preserves_blockers() {
+    use tamma_workflows::visual_verify::{VisualFinding, VisualVerifyResult};
+
+    let h = Harness::new();
+    let wf = h.open();
+    let start = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "wait": false}),
+            "local:test",
+        )
+        .unwrap();
+    let id = start["workflow_id"].as_str().unwrap().to_owned();
+    let mut result = VisualVerifyResult::skipped_result(&id, "pending", "awaiting preview");
+    result.skipped = false;
+    result.skip_reason = None;
+    result.blocks_completion = true;
+    result.summary = "Two blocking findings".into();
+    for (name, severity) in [
+        ("layout", "blocking"),
+        ("contrast", "blocking"),
+        ("label", "warning"),
+    ] {
+        result.findings.push(VisualFinding {
+            id: name.into(),
+            check: name.into(),
+            severity: severity.into(),
+            message: format!("Review the {name}"),
+            accepted: false,
+            accepted_by: None,
+            accepted_reason: None,
+        });
+    }
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "UPDATE workflows SET outputs = json_set(outputs, '$.visual_verify', json(?2)) WHERE workflow_id = ?1",
+        rusqlite::params![id, serde_json::to_string(&result).unwrap()],
+    )
+    .unwrap();
+
+    for invalid in [
+        json!({"workflow_id": id, "finding_ids": "layout"}),
+        json!({"workflow_id": id, "finding_ids": 123}),
+        json!({"workflow_id": id, "finding_ids": [123]}),
+        json!({"workflow_id": id}),
+        json!({"workflow_id": id, "accept_all": false}),
+    ] {
+        assert!(
+            h.open()
+                .accept_visual_findings(invalid.clone(), "local:test")
+                .is_err(),
+            "expected validation error for {invalid}"
+        );
+        let state = status(&h.open(), &id);
+        assert_eq!(state["completion_blockers"][0]["finding_count"], 2);
+        assert_eq!(state["visual_verify"]["acceptances"], json!([]));
+    }
+
+    h.open()
+        .accept_visual_findings(
+            json!({"workflow_id": id, "finding_ids": ["layout"]}),
+            "local:test",
+        )
+        .unwrap();
+    let partial = status(&h.open(), &id);
+    assert_eq!(partial["completion_blockers"][0]["finding_count"], 1);
+
+    h.open()
+        .accept_visual_findings(
+            json!({"workflow_id": id, "finding_ids": "ALL"}),
+            "local:test",
+        )
+        .unwrap();
+    let cleared = status(&h.open(), &id);
+    assert_eq!(cleared["completion_blockers"], json!([]));
+}

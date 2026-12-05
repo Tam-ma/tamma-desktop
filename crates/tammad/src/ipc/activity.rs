@@ -1429,10 +1429,15 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
         | "TASK.GATE.RESOLVED"
         | "THREAD.APPROVAL.RESOLVED"
         | "READING_ROOM.ANSWER.RECORDED" => {
-            let choice = choice_label(string(
+            let answer = string(
                 p,
                 &["choice", "decision", "response", "optionId", "option_id"],
-            ));
+            )
+            .or_else(|| match ty {
+                "APPROVAL.RESPOND.COMPLETED" => string(p, &["status"]),
+                _ => None,
+            });
+            let choice = choice_label(answer);
             // A recorded id that is not a safe identifier becomes this event's own id.
             let decision_id = string(p, &["approvalId", "approval_id", "task_id", "decisionId"])
                 .map(|raw| {
@@ -2720,6 +2725,25 @@ mod tests {
             .collect::<Vec<_>>();
         for chunk in events.chunks(256) {
             store.append(AppendRequest::events(chunk.to_vec())).unwrap();
+        }
+    }
+
+    #[test]
+    fn cli_approval_status_supplies_the_displayed_answer() {
+        let (_dir, store) = fixture();
+        for (status, label) in [("approved", "Accept"), ("rejected", "Deny")] {
+            append(
+                &store,
+                vec![case(
+                    "APPROVAL.RESPOND.COMPLETED",
+                    json!({"approval_id": status, "status": status, "decided_by": "cli"}),
+                )],
+            );
+            let page = call(&store, "activity.list", Some(json!({"project_id": "p1"}))).unwrap();
+            let approval = &page["items"][0];
+            assert_eq!(approval["decision"]["id"], status);
+            assert_eq!(approval["decision"]["choice"], label);
+            assert_eq!(approval["detail"], format!("Your answer: {label}"));
         }
     }
 

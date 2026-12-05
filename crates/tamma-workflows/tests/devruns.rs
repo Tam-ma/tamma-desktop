@@ -2923,3 +2923,85 @@ fn a_landed_coding_repair_fallback_answers_the_original_review() {
         .unwrap();
     assert_eq!(reply["review_id"], *original_review);
 }
+
+fn seed_debug_wait_row(db: &rusqlite::Connection, id: &str, work: &str, thread: &str) {
+    let wait = json!({
+        "wait_id": "ask-debug",
+        "stage_id": "intake",
+        "kind": "question",
+        "question": "Where does it fail?",
+        "options": [{"id": "answer", "label": "Answer"}],
+        "questions": [{"id": "q", "text": "Which screen?"}]
+    });
+    db.execute(
+        "INSERT INTO dev_runs(run_id, kind, workflow_id, engine, work_workflow_id, project_id, thread_id,
+            wire_thread_id, origin, status, phase, stage, waiting_for, wait, started_at_ms, updated_at_ms)
+         VALUES (?1, 'debug', 'adl.debug', 'local', ?2, 'shop', ?3, 'wire', 'chat', 'active', 'human', 'intake', 'human', ?4, 0, 0)",
+        rusqlite::params![id, work, thread, wait.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO dev_run_data(run_id, request) VALUES (?1, 'Reproduce display issue')",
+        [id],
+    )
+    .unwrap();
+}
+
+#[test]
+fn devruns_list_filters_thread_and_workflow_before_applying_limit() {
+    let h = Harness::new();
+    let wf = h.open();
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    seed_debug_wait_row(&db, "debug-a", "work-a", "invoices");
+    seed_debug_wait_row(&db, "debug-b", "work-b", "billing");
+    db.execute(
+        "UPDATE dev_runs SET updated_at_ms = 10 WHERE run_id = 'debug-b'",
+        [],
+    )
+    .unwrap();
+    for filter in [
+        json!({"thread_id": "invoices", "limit": 1}),
+        json!({"work_workflow_id": "work-a", "limit": 1}),
+    ] {
+        let page = wf.devruns_list(filter.clone()).unwrap();
+        assert_eq!(
+            page["runs"].as_array().unwrap().len(),
+            1,
+            "{filter}: {page}"
+        );
+        assert_eq!(page["runs"][0]["run_id"], "debug-a", "{filter}: {page}");
+    }
+}
+
+#[test]
+fn devruns_respond_replay_preserves_status_phase_and_sets_replayed() {
+    let h = Harness::new();
+    let wf = h.open();
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    seed_debug_wait_row(&db, "debug-a", "work-a", "invoices");
+    wf.set_kicker(Arc::new(|_| {}));
+    let answer = json!({
+        "run_id": "debug-a",
+        "wait_id": "ask-debug",
+        "choice": "answer",
+        "note": "Invoices",
+        "command_id": "reply-1"
+    });
+    let first = wf.devruns_respond(answer.clone(), "local:test").unwrap();
+    assert_eq!(first["phase"], "respond");
+    assert_eq!(first["status"], "active");
+    assert_eq!(first["waiting_for_you"], false);
+
+    let replay = h
+        .open()
+        .devruns_respond(answer.clone(), "local:test")
+        .unwrap();
+    for field in ["run_id", "status", "phase", "waiting_for_you"] {
+        assert_eq!(replay[field], first[field], "{field}: {replay}");
+    }
+    assert_eq!(replay["replayed"], true, "{replay}");
+
+    let mut conflicting = answer;
+    conflicting["note"] = json!("Different note");
+    assert!(h.open().devruns_respond(conflicting, "local:test").is_err());
+}
