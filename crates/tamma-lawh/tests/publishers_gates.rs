@@ -252,3 +252,25 @@ fn republish_after_vote_supersedes_and_stale_resumes_are_rejected() {
     assert_eq!(h.lawh.drain_gates(&rec).unwrap(), 0);
     assert!(rec.0.lock().unwrap().is_empty());
 }
+
+#[test]
+fn renderer_rejects_unknown_templates_and_nonobject_bodies() {
+    let mut document = doc(DocumentTypeKey::Design, json!(null));
+    assert_eq!(render(&document).unwrap_err().code, "LAWH.DOCUMENT.INVALID");
+    document.document_type = "no-such-type".into();
+    assert_eq!(
+        render(&document).unwrap_err().code,
+        "LAWH.DOCUMENT.TYPE_UNKNOWN"
+    );
+}
+
+#[test]
+fn missing_item_identifiers_receive_stable_numbered_anchors() {
+    let mut body = valid_example(DocumentTypeKey::Design);
+    body["alternatives"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("id");
+    let rendered = render(&doc(DocumentTypeKey::Design, body)).unwrap();
+    assert!(rendered.html.contains("id=\"design-alternatives-1\""));
+}

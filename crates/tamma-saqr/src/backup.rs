@@ -469,6 +469,34 @@ mod tests {
     }
 
     #[test]
+    fn authenticated_unreadable_bundle_is_reported_as_an_unlock_failure() {
+        let pass = phrase();
+        let p = KdfParams::MIN;
+        assert_eq!(
+            derive(&pass, &random_bytes::<7>(), p).unwrap_err().message,
+            "key derivation failed"
+        );
+        let mut container = export(&HostIdentity::generate(), None, &pass, p, 0).unwrap();
+        container.truncate(HEADER_LEN);
+        container[33..57].copy_from_slice(&random_bytes::<NONCE_LEN>());
+        let key = derive(&pass, &container[17..33], p).unwrap();
+        let ciphertext = XChaCha20Poly1305::new(key.as_slice().into())
+            .encrypt(
+                XNonce::from_slice(&container[33..57]),
+                Payload {
+                    aad: &container,
+                    msg: b"invalid bundle",
+                },
+            )
+            .unwrap();
+        container.extend(ciphertext);
+        assert_eq!(
+            open(&container, &pass).err().unwrap().code,
+            codes::BACKUP_UNLOCK
+        );
+    }
+
+    #[test]
     fn calibration_respects_the_floor() {
         assert_eq!(calibrate(0), KdfParams::MIN);
     }

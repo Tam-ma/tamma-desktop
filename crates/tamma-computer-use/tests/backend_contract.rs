@@ -155,6 +155,11 @@ fn static_diagnostics_reach_the_ipc_caller_without_running_xcode() {
 fn invocation_cwd_is_seen_by_the_child_process() {
     use tamma_computer_use::exec::{CommandRunner, Invocation, SystemRunner};
     let dir = tempfile::tempdir().unwrap();
+    let missing = Invocation::new("pwd", ["-P"]).in_dir(&dir.path().join("absent"));
+    assert_eq!(
+        SystemRunner.run(&missing).unwrap_err().code,
+        tamma_computer_use::codes::COMMAND_FAILED
+    );
     let inv = Invocation::new("pwd", ["-P"]).in_dir(dir.path());
     let output = SystemRunner.run(&inv).unwrap();
     assert!(output.success());
@@ -190,3 +195,75 @@ fn auditor_uses_the_supplied_timeline_and_wall_time_uses_unix_milliseconds() {
 mod platform_responses;
 #[path = "backend_contract/unattached.rs"]
 mod unattached;
+
+#[test]
+fn broker_diagnostics_describe_available_adapters_without_session_details() {
+    use tamma_computer_use::{
+        clock::{Clock, MonotonicClock},
+        memory_sink, CuError, NativeRuntime, RuntimeConfig,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let rt =
+        NativeRuntime::open(RuntimeConfig::new(root.path().to_owned()), memory_sink().0).unwrap();
+    assert!(format!("{:?}", rt.browser).contains("backends:"));
+    assert!(format!("{:?}", rt.devices).contains("backends:"));
+    assert!(format!("{:?}", rt.computer).contains("adapter:"));
+    assert_eq!(format!("{:?}", rt.xcode), "XcodeService { .. }");
+    let err = CuError::from(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "private detail",
+    ));
+    assert_eq!(err.kind, ErrorKind::Internal);
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "{}: i/o failure: {}",
+            err.code,
+            std::io::ErrorKind::NotFound
+        )
+    );
+    let clock = MonotonicClock::default();
+    let start = clock.now_ms();
+    assert!(clock.now_ms() >= start);
+}
+
+#[test]
+fn closed_fake_tabs_cannot_accept_input_or_export_logs() {
+    use tamma_computer_use::browser::FakeBrowserBackend;
+    let backend = FakeBrowserBackend::new(BackendKind::ExtensionTab);
+    assert!(!backend.capabilities().supports(PreviewOp::Recording));
+    assert!(!backend.capabilities().supports(PreviewOp::Viewport));
+    for error in [
+        backend.document("old").unwrap_err(),
+        backend.navigate("old", "about:blank").unwrap_err(),
+        backend.click("old", "node").unwrap_err(),
+        backend.console("old").unwrap_err(),
+    ] {
+        assert_eq!(error.kind, ErrorKind::NotFound);
+    }
+}
+
+#[test]
+fn rpc_defaults_are_returned_and_bad_input_is_rejected() {
+    use tamma_computer_use::{memory_sink, CallContext, NativeRuntime, RuntimeConfig};
+    let dir = tempfile::tempdir().unwrap();
+    let rt =
+        NativeRuntime::open(RuntimeConfig::new(dir.path().to_owned()), memory_sink().0).unwrap();
+    let call = |method: &str, params| rt.dispatch(method, &params, &CallContext::human(""));
+    let open = call(
+        "browser.external.open",
+        json!({"url":"https://fixture.test"}),
+    )
+    .unwrap();
+    assert_eq!(open["browser"], "system_default");
+    assert_eq!(
+        call("computer_use.kill_switch", json!({})).unwrap()["source"],
+        "hotkey"
+    );
+    assert_eq!(
+        call("browser.external.open", json!({"url":5}))
+            .unwrap_err()
+            .kind,
+        ErrorKind::Invalid
+    );
+}

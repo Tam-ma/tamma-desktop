@@ -51,3 +51,54 @@ fn device_commands_use_pinned_geometry_capture_and_link_latency() {
         true
     );
 }
+
+#[test]
+fn invalid_device_targets_are_refused_before_any_input_is_delivered() {
+    let fake = FakeDeviceBackend::new("fixture", "local", Platform::Android);
+    fake.add_device("two", "Two", 100, 100);
+    fake.add_device("one", "One", 100, 100);
+    use tamma_computer_use::device::DeviceBackend;
+    assert_eq!(
+        fake.list()
+            .unwrap()
+            .iter()
+            .map(|d| d.device_id.as_str())
+            .collect::<Vec<_>>(),
+        ["one", "two"]
+    );
+    assert!(fake.open("absent").is_err());
+    let (rt, _) = rt_with(vec![Arc::new(fake.clone())], &ManualClock::new(0));
+    let r = call(
+        &rt,
+        "device.session.open",
+        json!({"thread_id":"t","backend":"missing","device_id":"one"}),
+    )
+    .unwrap_err();
+    assert_eq!(r.kind, tamma_computer_use::ErrorKind::NotFound);
+    let session = call(
+        &rt,
+        "device.session.open",
+        json!({"thread_id":"t","backend":"fixture","device_id":"one"}),
+    )
+    .unwrap();
+    let sid = &session["session_id"];
+    let snap = call(
+        &rt,
+        "device.session.snapshot",
+        json!({"thread_id":"t","session_id":sid}),
+    )
+    .unwrap();
+    for target in [
+        json!({"ref":"dev-ref=bad"}),
+        json!({"x":999,"y":0,"pane_width":100,"pane_height":100,"geometry_generation":snap["geometry"]["generation"]}),
+    ] {
+        let denied = call(
+            &rt,
+            "device.session.tap",
+            json!({"thread_id":"t","session_id":sid,"target":target}),
+        )
+        .unwrap_err();
+        assert_eq!(denied.kind, tamma_computer_use::ErrorKind::Invalid);
+    }
+    assert!(fake.inputs().is_empty());
+}

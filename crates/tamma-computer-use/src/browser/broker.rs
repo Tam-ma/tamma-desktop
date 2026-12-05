@@ -354,10 +354,14 @@ impl BrowserBroker {
                 return Err(e);
             }
         }
+        self.opened_session(&sid, caps)
+    }
+
+    fn opened_session(&self, sid: &str, caps: BackendCapabilities) -> Result<SessionView> {
         let st = lock(&self.state);
         let s = st
             .sessions
-            .get(&sid)
+            .get(sid)
             .ok_or_else(|| CuError::not_found("session closed"))?;
         Ok(view(s, caps))
     }
@@ -1216,3 +1220,6 @@ fn resolve_ref(session: &Session, reference: &str) -> Result<(String, bool)> {
     }
     session.refs.get(reference).cloned().ok_or_else(stale)
 }
+
+#[cfg(test)]
+mod availability_tests;

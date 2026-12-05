@@ -44,7 +44,7 @@ fn send(peer: &mut UnixStream, msg: Value) {
     peer.write_all(&frame).unwrap();
 }
 
-fn serve(mut peer: UnixStream) -> Vec<Value> {
+fn serve(mut peer: UnixStream, image: Value) -> Vec<Value> {
     let mut calls = Vec::new();
     let mut text = String::new();
     while let Some(request) = command(&mut peer) {
@@ -56,7 +56,11 @@ fn serve(mut peer: UnixStream) -> Vec<Value> {
                     &mut peer,
                     json!({"method":"Page.frameNavigated","sessionId":"session","params":{"frame":{"url":params["url"]}}}),
                 );
-                json!({})
+                send(
+                    &mut peer,
+                    json!({"method":"Page.loadEventFired","sessionId":"session","params":{}}),
+                );
+                json!({"loaderId":"fixture"})
             }
             "Input.insertText" => {
                 text = params["text"].as_str().unwrap().into();
@@ -73,7 +77,7 @@ fn serve(mut peer: UnixStream) -> Vec<Value> {
                 let value = if expr == SNAPSHOT_JS {
                     json!([{"node_id":"field","role":"textbox","value":text}])
                 } else if expr == "window.location.href" {
-                    json!("https://fixture.invalid/page")
+                    Value::Null
                 } else if expr.contains("supports_insert_text") {
                     json!({"ok":true,"supports_insert_text":true,"had_value":!text.is_empty()})
                 } else if expr == "throw" {
@@ -88,7 +92,7 @@ fn serve(mut peer: UnixStream) -> Vec<Value> {
                 };
                 json!({"result":{"value":value}})
             }
-            "Page.captureScreenshot" => json!({"data":"AQID"}),
+            "Page.captureScreenshot" => image.clone(),
             _ => json!({}),
         };
         send(&mut peer, json!({"id":request["id"],"result":result}));
@@ -102,8 +106,14 @@ fn serve(mut peer: UnixStream) -> Vec<Value> {
 }
 
 fn tab_fixture() -> (HeadlessChromiumBackend, std::thread::JoinHandle<Vec<Value>>) {
+    fixture_with_image(json!({"data":"AQID"}))
+}
+
+fn fixture_with_image(
+    image: Value,
+) -> (HeadlessChromiumBackend, std::thread::JoinHandle<Vec<Value>>) {
     let (client, peer) = UnixStream::pair().unwrap();
-    let worker = std::thread::spawn(move || serve(peer));
+    let worker = std::thread::spawn(move || serve(peer, image));
     let backend = HeadlessChromiumBackend::with_binary(None);
     let process = ChromeProcessGuard::spawn(Path::new("/usr/bin/true"), &[]).unwrap();
     let tab = HeadlessTab {
@@ -199,6 +209,10 @@ fn console_network_and_document_events_are_scoped_to_the_attached_session() {
             json!({"exceptionDetails":{"exception":{"description":"wrong type"}}}),
         ),
         event(
+            "Runtime.exceptionThrown",
+            json!({"exceptionDetails":{"text":"script failed"}}),
+        ),
+        event(
             "Log.entryAdded",
             json!({"entry":{"level":"warning","text":"missing icon 404","url":"https://fixture.invalid/favicon.ico"}}),
         ),
@@ -249,6 +263,7 @@ fn console_network_and_document_events_are_scoped_to_the_attached_session() {
         [
             ("error", "count 2 done"),
             ("error", "wrong type"),
+            ("error", "script failed"),
             ("warning", "slow request")
         ]
     );
@@ -285,4 +300,37 @@ fn response_log_preserves_the_method_of_its_request() {
     drop(backend);
     worker.join().unwrap();
     assert_eq!(log[0].method, "POST");
+}
+
+#[test]
+fn screenshot_decode_errors_do_not_publish_a_capture() {
+    for (image, hint) in [(json!({}), "data"), (json!({"data":"!"}), "invalid")] {
+        let (backend, worker) = fixture_with_image(image);
+        let err = backend.capture_screenshot_png("tab").unwrap_err();
+        assert!(err.message.contains(hint), "{err}");
+        assert_eq!(backend.document("tab").unwrap().url, "about:blank");
+        drop(backend);
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn attaching_a_new_target_requires_both_cdp_identifiers() {
+    for (results, reason) in [
+        (vec![json!({})], "missing targetId"),
+        (
+            vec![json!({"targetId":"tab"}), json!({})],
+            "missing sessionId",
+        ),
+    ] {
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        let mut client = CdpClient::from_test_socket(socket).unwrap();
+        for (i, result) in results.into_iter().enumerate() {
+            send(&mut peer, json!({"id":i+1,"result":result}));
+        }
+        assert!(attach_new_target(&mut client)
+            .unwrap_err()
+            .message
+            .contains(reason));
+    }
 }

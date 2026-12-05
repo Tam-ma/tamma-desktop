@@ -65,3 +65,32 @@ fn expired_pending_pairings_are_removed_and_emit_one_expiry_event() {
         1
     );
 }
+
+#[test]
+fn closing_the_session_during_event_delivery_stops_the_update() {
+    struct CloseOnDelivery {
+        host: Weak<Saqr>,
+        session: String,
+    }
+    impl CommandExecutor for CloseOnDelivery {
+        fn execute(&self, _: &RemoteCommand) -> tamma_saqr::Result<Value> {
+            self.host.upgrade().unwrap().close_session(&self.session);
+            Ok(json!({"storeId":"store","seq":1}))
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let h = host(root.path());
+    let device = DeviceKeys::generate();
+    h.pair(&device);
+    let session = h.session(&device).unwrap();
+    h.saqr.set_executor(Arc::new(CloseOnDelivery {
+        host: Arc::downgrade(&h.saqr),
+        session: session.session_id.clone(),
+    }));
+    let error = h
+        .saqr
+        .event_update(&session.session_id, "store", 0)
+        .unwrap_err();
+    assert_eq!(error.code, codes::SESSION_UNKNOWN);
+    assert_eq!(error.message, "session closed");
+}

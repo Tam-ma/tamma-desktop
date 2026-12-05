@@ -85,6 +85,9 @@ fn peer_configure_applies_route_and_envelope_together() {
         original
     );
 
+    let err =
+        configure(json!({"deviceId":peer.device_id,"envelopeSecret":b64url(&[7;32])})).unwrap_err();
+    assert!(err.message.contains("envelopeEpoch"));
     let updated = configure(json!({
         "deviceId": peer.device_id, "peerRoute": route,
         "envelopeSecret": b64url(&[7; 32]), "envelopeEpoch": 2,
@@ -512,6 +515,14 @@ fn paired_computer_cannot_pose_as_a_phone_live_or_held() {
         .finish(&b64url_decode(resp["message"].as_str().unwrap()).unwrap())
         .unwrap();
 
+    assert!(
+        host.verify_same_user_peer(
+            &studio.device_id,
+            Some(&account_subject("alice@example.com"))
+        )
+        .unwrap()
+        .online
+    );
     // Live: a non-peer method over the computer's own session is refused.
     let wire = session
         .command(

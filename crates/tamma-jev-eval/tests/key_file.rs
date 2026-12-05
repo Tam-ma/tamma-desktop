@@ -255,3 +255,14 @@ fn transport_failure_reaches_the_offline_fallback_count() {
     assert_eq!(result.records[0].error.as_deref(), Some("offline"));
     assert!(result.records[0].action.is_none());
 }
+
+#[test]
+fn an_existing_non_openable_key_file_has_a_content_free_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("fixture");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    assert_eq!(
+        key::read_key_file(&socket).unwrap_err(),
+        "--key-file refused: it cannot be read"
+    );
+}

@@ -2988,6 +2988,9 @@ fn restrict_dir(path: &std::path::Path) {
 fn restrict_dir(_path: &std::path::Path) {}
 
 #[cfg(test)]
+mod storage_failure_tests;
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
