@@ -3318,3 +3318,191 @@ fn debugging_that_keeps_getting_the_same_result_asks_the_person() {
     respond(&wf, &id, "abort");
     assert_eq!(get(&wf, &id)["status"], "cancelled");
 }
+
+fn design_turns(agent: &ScriptedDevAgent) -> usize {
+    agent
+        .calls()
+        .iter()
+        .filter(|c| c.stage == coding::DESIGN)
+        .count()
+}
+
+/// A stage whose agent replies "failed" every time is a result like any other: after a wave
+/// of the same result the run asks the person instead of starting another wave forever.
+#[test]
+fn a_stage_that_keeps_replying_failed_stops_on_the_repeating_card() {
+    let f = fx();
+    let wf = f.open();
+    for _ in 0..3 {
+        f.agent.on(
+            Kind::Coding,
+            coding::DESIGN,
+            json!({"status": "failed", "document": "I could not design this."}),
+        );
+    }
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
+    assert_eq!(wait_options(&r), ["more_info", "abort"]);
+    let question = r["wait"]["question"].as_str().unwrap();
+    assert!(
+        question.contains("3 times in a row") && question.contains("reported it failed"),
+        "{question}"
+    );
+    assert_eq!(design_turns(&f.agent), 3);
+    respond(&wf, &id, "abort");
+    assert_eq!(get(&wf, &id)["status"], "cancelled");
+}
+
+/// A provider that keeps rejecting the turn (a non-retryable error) is capped the same way.
+#[test]
+fn a_stage_whose_turns_keep_erroring_stops_on_the_repeating_card() {
+    let f = fx();
+    let wf = f.open();
+    for _ in 0..3 {
+        f.agent.fail(
+            Kind::Coding,
+            coding::DESIGN,
+            tamma_workflows::ports::PortError::fatal("the provider rejected the request"),
+        );
+    }
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
+    assert!(r["wait"]["question"]
+        .as_str()
+        .unwrap()
+        .contains("3 times in a row"));
+    assert_eq!(design_turns(&f.agent), 3);
+}
+
+/// Turns stopped before they finish are not results, so the same-result card never shows for
+/// them; the run still stops, at the step backstop, instead of running forever.
+#[test]
+fn turns_that_are_always_stopped_end_at_the_step_backstop() {
+    let f = fx();
+    let wf = f.open();
+    let per_step = tamma_workflows::devruns::MAX_INTERRUPTED_TURNS as usize + 1;
+    let steps = coding::MAX_STEPS as usize;
+    for _ in 0..per_step * steps {
+        f.agent.fail(Kind::Coding, coding::DESIGN, stopped_turn());
+    }
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "active", "{r}");
+    assert_eq!(r["wait"]["reason_code"], debug::REPEATING, "{r}");
+    let question = r["wait"]["question"].as_str().unwrap();
+    assert!(
+        question.contains(&format!("{steps} steps without finishing")),
+        "{question}"
+    );
+    assert_eq!(design_turns(&f.agent), per_step * steps);
+}
+
+/// One compile error seen through several cargo command lines is the step's own failure: the
+/// turn feeds the flow as usual and the run never says the agent cannot run commands.
+#[test]
+fn a_compile_error_seen_through_many_cargo_commands_does_not_stop_the_run() {
+    let f = fx();
+    let wf = f.open();
+    let compile_error = "error[E0425]: cannot find value `x` in this scope\n --> src/lib.rs:12:5\n\nerror: could not compile `greet` (lib) due to 1 previous error\nExit code 101";
+    f.agent.on_with_shell_failures(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design notes.", "checks": ok_checks_coding(coding::DESIGN)}),
+        &[
+            ("cargo test", compile_error),
+            ("cargo test -p greet", compile_error),
+            ("cargo build", compile_error),
+            ("cargo test greet -- --nocapture", compile_error),
+            ("cargo check --all-targets", compile_error),
+        ],
+    );
+    f.runner.push(0, PASS4); // before red
+    f.runner.push(101, RED2); // after the red turn
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        red_reply(),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    script_coding_rest(&f.agent, 1);
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_ne!(r["wait"]["reason_code"], "cannot_run_commands", "{r}");
+    assert_eq!(r["status"], "completed", "{r}");
+}
+
+/// The production symptom through the whole driver: every command, whatever program it runs,
+/// exits 1 with no output.
+#[test]
+fn empty_exits_across_programs_stop_the_run_as_a_broken_shell() {
+    let f = fx();
+    let wf = f.open();
+    f.agent.on_with_shell_failures(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "blocked", "document": "Every command exits 1."}),
+        &[
+            ("git status", "Exit code 1"),
+            ("ls src", "Exit code 1"),
+            ("cd /repo && npm test", "Exit code 1"),
+            ("echo hi", "Exit code 1"),
+            ("node --version", "Exit code 1"),
+        ],
+    );
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], "cannot_run_commands", "{r}");
+}
+
+/// "Stop" at a stop wait saves the answer, then cancels the run. When the cancel never landed
+/// (it failed, or the daemon stopped in between), re-sending the same command cancels it.
+#[test]
+fn a_replayed_stop_cancels_a_run_whose_first_cancel_did_not_land() {
+    let f = fx();
+    let wf = f.open();
+    for _ in 0..3 {
+        f.agent.on(
+            Kind::Coding,
+            coding::DESIGN,
+            json!({"status": "failed", "document": "I could not design this."}),
+        );
+    }
+    let id = wf.devrun_start(&coding_spec(&f)).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let before = get(&wf, &id);
+    assert_eq!(before["wait"]["reason_code"], debug::REPEATING, "{before}");
+    let db = rusqlite::Connection::open(f.h.config().dir.join("workflows.sqlite")).unwrap();
+    let saved: (String, String, String, String) = db
+        .query_row(
+            "SELECT status, phase, waiting_for, wait FROM dev_runs WHERE run_id = ?1",
+            [&id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    let stop = json!({"run_id": id, "wait_id": before["wait"]["wait_id"], "choice": "abort",
+        "command_id": "stop-1"});
+    wf.devruns_respond(stop.clone(), "local:test").unwrap();
+    assert_eq!(get(&wf, &id)["status"], "cancelled");
+    // The answer was saved but the cancel was lost: the run is back at the wait it answered.
+    db.execute(
+        "UPDATE dev_runs SET status = ?2, phase = ?3, waiting_for = ?4, wait = ?5,
+            outcome_code = NULL WHERE run_id = ?1",
+        rusqlite::params![id, saved.0, saved.1, saved.2, saved.3],
+    )
+    .unwrap();
+    assert_eq!(get(&wf, &id)["status"], "active");
+    let replayed = wf.devruns_respond(stop, "local:test").unwrap();
+    assert_eq!(replayed["replayed"], true, "{replayed}");
+    assert_eq!(replayed["status"], "cancelled", "{replayed}");
+    assert_eq!(get(&wf, &id)["status"], "cancelled");
+}

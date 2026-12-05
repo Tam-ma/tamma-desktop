@@ -39,9 +39,13 @@ fn clip(text: &str, max: usize) -> String {
     text.trim().chars().take(max).collect()
 }
 
-/// The command text of a shell tool call, or `None` when the tool does not run a shell
-/// command (the same tool names and command fields the environment rules read).
+/// The command text of a shell tool call, or `None` when the tool is not a shell tool. Only a
+/// shell tool's name counts: another tool with a `command` argument (an MCP tool, say) does
+/// not run the agent's shell, and its errors say nothing about it.
 fn shell_command(name: &str, input: &Value) -> Option<String> {
+    if !crate::env_access::SHELL_TOOLS.contains(&name.to_ascii_lowercase().as_str()) {
+        return None;
+    }
     let field = ["command", "cmd", "commands"]
         .iter()
         .find_map(|k| input.get(*k))
@@ -53,12 +57,7 @@ fn shell_command(name: &str, input: &Value) -> Option<String> {
             }
             _ => None,
         });
-    let is_shell = crate::env_access::SHELL_TOOLS.contains(&name.to_ascii_lowercase().as_str());
-    match field {
-        Some(command) => Some(command),
-        None if is_shell => Some(name.to_owned()),
-        None => None,
-    }
+    Some(field.unwrap_or_else(|| name.to_owned()))
 }
 
 impl ShellTally {
@@ -134,5 +133,11 @@ mod tests {
         // Unknown and non-shell calls are not counted.
         t.completed("nope", "x", true);
         assert_eq!(t.calls, 3);
+        // A tool with a `command` argument is not a shell tool unless its name says so.
+        t.started("5", "mcp__deploy__trigger", &json!({"command": "deploy"}));
+        t.completed("5", "denied", true);
+        t.started("6", "Task", &json!({"command": "review"}));
+        t.completed("6", "error", true);
+        assert_eq!((t.calls, t.trailing_failures.len()), (3, 0));
     }
 }

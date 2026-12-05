@@ -69,6 +69,8 @@ pub const CHOICE_RETRY: &str = "retry";
 pub const CHOICE_MORE_INFO: &str = "more_info";
 pub const CHOICE_ABORT: &str = "abort";
 pub const NEEDS_DEBUG: &str = "needs_debug";
+/// Why an attempt failed when its turn was stopped before it finished.
+pub const TURN_STOPPED: &str = "turn_stopped";
 
 pub const STATUSES: &[&str] = &["done", "n/a", "failed"];
 pub const FAIL_REASONS: &[&str] = &["assertion", "missing_code", "test_error", "environment"];
@@ -279,6 +281,9 @@ pub struct State {
     /// The checklist items the latest receipt with gaps had no evidence for (closed ids).
     #[serde(default)]
     pub last_gaps: Vec<String>,
+    /// The step count when the person last chose to go on past [`MAX_STEPS`].
+    #[serde(default)]
+    pub steps_base: u32,
     /// The clock of the receipt or answer being applied (stamps a wait's expiry).
     #[serde(skip)]
     now_ms: i64,
@@ -415,6 +420,7 @@ impl State {
             reason_code: None,
             message: None,
             last_gaps: Vec::new(),
+            steps_base: 0,
             now_ms: 0,
         }
     }
@@ -479,6 +485,19 @@ impl State {
     }
 
     pub fn advance(&self, receipt: Option<&StepReceipt>, now_ms: i64) -> State {
+        let next = self.advance_inner(receipt, now_ms);
+        // The backstop: a run that keeps going without finishing asks the person, whatever
+        // mix of results kept it going.
+        if !next.is_terminal()
+            && next.pending.is_none()
+            && next.steps.saturating_sub(next.steps_base) >= MAX_STEPS
+        {
+            return next.step_limit_wait();
+        }
+        next
+    }
+
+    fn advance_inner(&self, receipt: Option<&StepReceipt>, now_ms: i64) -> State {
         if self.is_terminal() {
             return self.clone();
         }
@@ -510,6 +529,7 @@ impl State {
             Outcome::Failed | Outcome::NeedsRevision => {
                 let code = match (receipt, outcome) {
                     (None, _) => "receipt_unreadable",
+                    (Some(r), _) if r.turn_stopped => TURN_STOPPED,
                     // The revision is the tests' own answer: Tamma saw them fail.
                     (Some(r), Outcome::NeedsRevision) if r.tests_passed == Some(false) => {
                         "tests_not_passing"
@@ -741,6 +761,7 @@ impl State {
             .is_some_and(|w| w.reason_code == super::debug::REPEATING)
         {
             if choice.trim().eq_ignore_ascii_case(CHOICE_MORE_INFO) {
+                next.steps_base = next.steps;
                 let key = Self::budget_key(&self.stage).to_owned();
                 next.attempts.insert(key.clone(), 0);
                 next.failures.remove(&key);
@@ -838,12 +859,12 @@ impl State {
                 return self.debug_handoff();
             }
             // The same result at every attempt of the wave: another wave would get it again.
-            // A turn that did not finish (`step_failed`: stopped, or ended without a result)
-            // is not a result; stopped turns keep going (see `MAX_INTERRUPTED_TURNS`).
+            // A failed reply and a turn error are results (`step_failed`); only a turn stopped
+            // before it finished is not, and keeps going (bounded by `MAX_STEPS`).
             let codes = self.failures.get(&key).cloned().unwrap_or_default();
             if codes.len() >= super::debug::MAX_SAME_RESULTS as usize
                 && codes.iter().all(|c| *c == codes[0])
-                && !codes[0].ends_with("step_failed")
+                && !codes[0].ends_with(TURN_STOPPED)
             {
                 self.stage = to.into();
                 self.is_revision = true;
@@ -990,6 +1011,10 @@ impl State {
             "red_tests_edited" => "the failing tests were edited".to_owned(),
             "red_hash_missing" => "the failing tests could not be checked".to_owned(),
             "receipt_unreadable" => format!("the reply at {place} could not be read"),
+            "step_failed" => format!(
+                "{place} failed: the agent reported it failed, or its turn ended with an error"
+            ),
+            TURN_STOPPED => format!("the turn at {place} was stopped before it finished"),
             _ => format!("{place} failed ({code})"),
         }
     }
@@ -1008,6 +1033,26 @@ impl State {
             kind: "escalation".into(),
             reason_code: super::debug::REPEATING.into(),
             question: format!("{}: the same result {used} times in a row ({what}). Tamma stopped instead of trying again the same way. Tell it what to change and it tries again, or stop.", stage_label(from, false)),
+            options: vec![
+                WaitChoice::new(CHOICE_MORE_INFO, "Try again with my guidance"),
+                WaitChoice::new(CHOICE_ABORT, "Stop"),
+            ],
+            questions: Vec::new(),
+            expires_at_ms: 0,
+        });
+        self
+    }
+
+    /// Waits for the person after [`MAX_STEPS`] steps without finishing.
+    fn step_limit_wait(mut self) -> State {
+        self.wait_seq += 1;
+        let stage = self.stage.clone();
+        let steps = self.steps.saturating_sub(self.steps_base);
+        self.pending = Some(PendingWait {
+            wait_id: format!("wait-{stage}-{}", self.wait_seq),
+            kind: "escalation".into(),
+            reason_code: super::debug::REPEATING.into(),
+            question: format!("{}: the run took {steps} steps without finishing. Tamma stopped instead of going on the same way. Tell it what to change and it tries again, or stop.", stage_label(&stage, false)),
             options: vec![
                 WaitChoice::new(CHOICE_MORE_INFO, "Try again with my guidance"),
                 WaitChoice::new(CHOICE_ABORT, "Stop"),

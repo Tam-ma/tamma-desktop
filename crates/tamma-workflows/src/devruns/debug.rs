@@ -339,6 +339,9 @@ pub struct State {
     pub last_result: Option<String>,
     #[serde(default)]
     pub same_results: u32,
+    /// The step count when the person last chose to go on past [`MAX_STEPS`].
+    #[serde(default)]
+    pub steps_base: u32,
 }
 
 impl State {
@@ -385,6 +388,7 @@ impl State {
             message: None,
             last_result: None,
             same_results: 0,
+            steps_base: 0,
         }
     }
 
@@ -439,6 +443,25 @@ impl State {
 
     /// The receipt of the current stage.
     pub fn advance(&self, receipt: Option<&StepReceipt>, now_ms: i64) -> State {
+        let mut next = self.advance_inner(receipt, now_ms);
+        // The backstop: a run that keeps going without finishing asks the person, whatever
+        // mix of results kept it going.
+        if !next.is_terminal()
+            && next.pending.is_none()
+            && next.steps.saturating_sub(next.steps_base) >= MAX_STEPS
+        {
+            let question = format!(
+                "{}: the run took {} steps without finishing. Tamma stopped instead of going on the same way. Tell it what to change and it tries again, or stop.",
+                stage_label(&next.stage, false),
+                next.steps.saturating_sub(next.steps_base)
+            );
+            let stage = next.stage.clone();
+            next.pause_repeating(&stage, question);
+        }
+        next
+    }
+
+    fn advance_inner(&self, receipt: Option<&StepReceipt>, now_ms: i64) -> State {
         if self.is_terminal() {
             return self.clone();
         }
@@ -628,6 +651,7 @@ impl State {
             next.attempts.remove(&self.stage);
             next.last_result = None;
             next.same_results = 0;
+            next.steps_base = next.steps;
             next.is_revision = true;
             if self.stage == FIX && next.fix_rounds >= next.max_fix_rounds {
                 next.max_fix_rounds = next.fix_rounds + 1;
@@ -1331,6 +1355,35 @@ mod tests {
             predicted: true,
             variables: 1,
         }
+    }
+
+    /// Results that change every time never trip the same-result cap; the step backstop
+    /// still stops the run, and the person's "try again" gives it a fresh allowance.
+    #[test]
+    fn a_run_that_never_settles_asks_the_person_at_the_step_backstop() {
+        let mut s = State::initial(0);
+        let failed = StepReceipt::with_status(Status::Failed);
+        let blocked = StepReceipt::with_status(Status::Blocked);
+        for i in 0..MAX_STEPS {
+            assert!(s.pending.is_none(), "asked early, at step {i}");
+            s = s.advance(Some(if i % 2 == 0 { &failed } else { &blocked }), 0);
+        }
+        assert_eq!(s.steps, MAX_STEPS);
+        let wait = s.pending.clone().expect("the backstop asks the person");
+        assert_eq!(wait.reason_code, REPEATING);
+        assert!(
+            wait.question
+                .contains(&format!("{MAX_STEPS} steps without finishing")),
+            "{}",
+            wait.question
+        );
+        let s = s.apply_human(Some(CHOICE_MORE_INFO));
+        assert!(s.pending.is_none());
+        let s = s.advance(Some(&failed), 0);
+        assert!(
+            s.pending.is_none(),
+            "a fresh allowance after the person's answer"
+        );
     }
 
     #[test]

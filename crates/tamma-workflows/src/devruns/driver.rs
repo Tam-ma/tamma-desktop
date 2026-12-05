@@ -290,6 +290,43 @@ fn head(text: &str, max: usize) -> String {
 
 /// Whether the work run a dev run works for was cancelled (a failed work run can be resumed,
 /// and its runs with it). A run with no local work run never counts as ended here.
+/// The run at the top of `row`'s hand-off chain (the coding run a debug run works for).
+fn root_run_id(tx: &Connection, row: &DevRunRow) -> Result<String> {
+    let mut root = row.clone();
+    while let Some(parent) = root.parent_run_id.clone() {
+        root = store::load(tx, &parent)?;
+    }
+    Ok(root.run_id)
+}
+
+/// The run to cancel when command `cid` answered "Stop" at a stop wait of `run_id` and the
+/// run is still active there (the cancel after the saved answer did not land).
+fn stop_not_cancelled(
+    tx: &Connection,
+    run_id: &str,
+    cid: &str,
+    choice: &str,
+) -> Result<Option<String>> {
+    let Ok(row) = store::load(tx, run_id) else {
+        return Ok(None);
+    };
+    let at_stop_wait = row.wait.as_ref().is_some_and(|w| {
+        matches!(
+            w.reason_code.as_deref(),
+            Some(debug::REPEATING | shell::CANNOT_RUN_COMMANDS)
+        )
+    });
+    if choice != coding::CHOICE_ABORT
+        || row.status != status::ACTIVE
+        || row.phase != phase::HUMAN
+        || !at_stop_wait
+        || row.choice_command_id.as_deref() != Some(cid)
+    {
+        return Ok(None);
+    }
+    root_run_id(tx, &row).map(Some)
+}
+
 fn work_ended(conn: &Connection, row: &DevRunRow) -> Result<bool> {
     let Some(work) = row.work_workflow_id.as_deref() else {
         return Ok(false);
@@ -1659,7 +1696,7 @@ impl Workflows {
             }
             Err(_) => stages::DevReply::default(),
         };
-        // An agent whose every shell command fails the same way cannot run commands: the turn
+        // An agent whose shell refuses every command cannot run commands: the turn
         // says nothing about the change, so it feeds neither the flow nor a repair. The run
         // stops and shows the person what the shell said.
         let shell_streak = shell::extend_streak(&facts.shell_failures, &reply.shell);
@@ -1670,7 +1707,7 @@ impl Workflows {
             let mut facts = facts.clone();
             facts.notes = Some(STOPPED_TURN_NOTE.into());
             stages::Parsed {
-                receipt: Some(StepReceipt::with_status(Status::Failed)),
+                receipt: Some(StepReceipt::stopped()),
                 documents: Vec::new(),
                 facts,
                 questions: Vec::new(),
@@ -1820,7 +1857,7 @@ impl Workflows {
             thread_note(
                 tx,
                 &r,
-                "The agent cannot run commands: its shell commands keep failing the same way. Tamma stopped instead of retrying; the card shows the error it saw.",
+                "The agent cannot run commands: its shell keeps refusing every command, whatever it runs. Tamma stopped instead of retrying; the card shows the error it saw.",
                 &now,
             )?;
             Ok(None)
@@ -2528,7 +2565,10 @@ impl Workflows {
                             prev = view(tx, &store::load(tx, stored_run_id)?)?;
                         }
                         prev["replayed"] = json!(true);
-                        return Ok((prev, true, None));
+                        // "Stop" at a stop wait saves the answer, then cancels: a cancel that
+                        // did not land (it failed, or the daemon stopped in between) runs again.
+                        let cancel_root = stop_not_cancelled(tx, &p.run_id, cid, &choice)?;
+                        return Ok((prev, true, cancel_root));
                     }
                     Some((cid.as_str(), digest))
                 }
@@ -2592,11 +2632,7 @@ impl Workflows {
             row.answered_on_device_id.clone_from(&on_device);
             row.updated_at_ms = now_ms;
             if stop_wait && choice == coding::CHOICE_ABORT {
-                let mut root = row.clone();
-                while let Some(parent) = root.parent_run_id.clone() {
-                    root = store::load(tx, &parent)?;
-                }
-                cancel_root = Some(root.run_id);
+                cancel_root = Some(root_run_id(tx, &row)?);
             } else if reason == Some(shell::CANNOT_RUN_COMMANDS) {
                 let mut d = store::data(tx, &p.run_id)?;
                 d.facts.shell_failures.clear();
@@ -2623,7 +2659,13 @@ impl Workflows {
         })?;
         if let Some(root) = cancel_root {
             self.devrun_cancel_run(&root, "person", false, true)?;
-            return self.read(|c| view(c, &store::load(c, &p.run_id)?));
+            // A root that had already ended leaves the answered run to end on its own.
+            self.devrun_cancel_run(&p.run_id, "person", false, true)?;
+            let mut v = self.read(|c| view(c, &store::load(c, &p.run_id)?))?;
+            if replayed {
+                v["replayed"] = json!(true);
+            }
+            return Ok(v);
         }
         if replayed {
             return Ok(response);
