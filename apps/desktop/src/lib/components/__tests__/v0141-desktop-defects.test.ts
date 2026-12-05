@@ -3,21 +3,23 @@
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
-import { createRawSnippet, flushSync } from "svelte";
+import { createRawSnippet, flushSync, tick } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { devruns, normalizeRun } from "../../devruns/devruns.svelte";
 import { i18n } from "../../i18n/i18n.svelte";
 import type { LawhDecision, Project, RunCompletionItem, StoredEvent } from "../../ipc/types";
 import { isOpaqueId } from "../../lawh/document-view";
 import { daemon } from "../../stores/daemon.svelte";
-import { applyStoredEvents, plainDecisionSummary, plainDecisionTitle } from "../../stores/projection";
-import { initialDaemonState, type Effect } from "../../stores/reducer";
+import { applyStoredEvents, plainDecisionSummary, plainDecisionTitle, pushThread } from "../../stores/projection";
+import { applyBatch, initialDaemonState, type Effect } from "../../stores/reducer";
 import { ui } from "../../stores/ui.svelte";
+import ApprovalCard from "../canvas/ApprovalCard.svelte";
 import DevRunCard from "../canvas/DevRunCard.svelte";
 import RunCompletionCard from "../canvas/RunCompletionCard.svelte";
 import DecisionCard from "../lawh/DecisionCard.svelte";
 import LeftNav from "../nav/LeftNav.svelte";
 import VirtualStream from "../primitives/VirtualStream.svelte";
+import PrPanel from "../right/PrPanel.svelte";
 import RightPane from "../right/RightPane.svelte";
 import StatusBar from "../status/StatusBar.svelte";
 import ReadingRoom from "../views/ReadingRoom.svelte";
@@ -559,5 +561,499 @@ describe("Defect 7: Cancelled not_done cards, first message text, raw local-<uui
     const codingSummary = screen.getByTestId("devrun-coding-summary");
     expect(codingSummary.textContent).not.toContain("Not yet");
     expect(codingSummary.textContent).toContain("Not configured");
+  });
+});
+
+describe("Codex review regressions (PR #414 blockers & minors)", () => {
+  it("RunCompletionCard requires both workflowId and projectId to match and opens always_escalate not_done cards", async () => {
+    daemon.state.projects = [makeProject("gridcalc", "gridcalc-sort")];
+    daemon.state.activeProjectId = "gridcalc";
+    daemon.state.decisions = [
+      {
+        id: "task-other-wf",
+        projectId: "gridcalc",
+        workflowId: "wf-other",
+        title: "Not done: review",
+        summary: "Other workflow",
+        url: "",
+        status: "pending",
+        at: 1000,
+        severity: "normal",
+        source: "task",
+        taskKind: "acceptance",
+        taskRevision: 1,
+        notDone: true,
+        options: [{ id: "request_revision", label: "Check again", votes: 0, recommended: true }],
+        myVote: null,
+        lockedOption: null,
+      },
+    ];
+
+    const completion: RunCompletionItem = {
+      kind: "completion",
+      id: "comp-wf-current",
+      workflowId: "wf-current",
+      projectId: "gridcalc",
+      at: 2000,
+      verdict: "not_finished",
+      checks: [{ id: "review", ok: false, reason: "2 review comments still need a response." }],
+      askedItems: [],
+      summary: "2 review comments still need a response.",
+      nextStep: { label: "Address 2 review comments", action: "address_review" },
+    };
+
+    const answerSpy = vi.spyOn(daemon, "answerDecision").mockResolvedValue({ state: "committed", settled: true });
+    const sendOrcSpy = vi.spyOn(daemon, "sendOrc").mockResolvedValue(null);
+
+    const view1 = render(RunCompletionCard, { props: { completion } });
+    await userEvent.click(screen.getByRole("button", { name: "Address 2 review comments" }));
+    expect(answerSpy).not.toHaveBeenCalled();
+    expect(sendOrcSpy).toHaveBeenCalledWith("Address 2 review comments", expect.any(String));
+    view1.unmount();
+
+    // Matching always_escalate not_done task opens/focuses the card instead of bypassing explicit acknowledgement.
+    sendOrcSpy.mockClear();
+    daemon.state.decisions.push({
+      id: "task-current-esc",
+      projectId: "gridcalc",
+      workflowId: "wf-current",
+      title: "Not done: review",
+      summary: "Needs explicit ack",
+      url: "",
+      status: "pending",
+      at: 2000,
+      severity: "always_escalate",
+      source: "task",
+      taskKind: "escalation",
+      taskRevision: 1,
+      notDone: true,
+      options: [{ id: "request_revision", label: "Check again", votes: 0, recommended: true }],
+      myVote: null,
+      lockedOption: null,
+    });
+    render(RunCompletionCard, { props: { completion } });
+    await userEvent.click(screen.getByRole("button", { name: "Address 2 review comments" }));
+    expect(answerSpy).not.toHaveBeenCalled();
+    expect(sendOrcSpy).not.toHaveBeenCalled();
+    expect(ui.focusDecision).toBe("task-current-esc");
+    expect(ui.rightTab).toBe("lawh");
+  });
+
+  it("VirtualStream with resetScrollKey set stays unpinned and shows Jump to latest when user scrolls up", async () => {
+    type Row = { id: string; text: string };
+    const row = createRawSnippet<[Row]>((item) => ({
+      render: () => `<p class="row">${item().text}</p>`,
+    }));
+    const makeRows = (n: number): Row[] => Array.from({ length: n }, (_, i) => ({ id: `r${i}`, text: `row ${i}` }));
+
+    const { container, rerender } = render(VirtualStream<Row>, {
+      props: { items: makeRows(20), row, label: "chat", followTail: true, resetScrollKey: 1, testId: "stream-reset-key" },
+    });
+    flushSync();
+
+    const scroller = container.querySelector('[data-testid="stream-reset-key"]') as HTMLDivElement;
+    let mockScrollTop = 1000;
+    Object.defineProperty(scroller, "scrollHeight", { configurable: true, get: () => 1400 });
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, get: () => 400 });
+    Object.defineProperty(scroller, "scrollTop", {
+      configurable: true,
+      get: () => mockScrollTop,
+      set: (v: number) => {
+        mockScrollTop = v;
+      },
+    });
+    scroller.scrollTo = vi.fn((opts?: ScrollToOptions | number, y?: number) => {
+      if (typeof opts === "number") mockScrollTop = y ?? 0;
+      else if (opts && typeof opts.top === "number") mockScrollTop = opts.top;
+    }) as never;
+
+    fireEvent.scroll(scroller);
+    mockScrollTop = 250;
+    fireEvent.scroll(scroller);
+
+    // Must remain scrolled up and show Jump to latest without resetScrollKey re-pinning it!
+    const jumpBtn = await screen.findByTestId("virtual-stream-jump-latest");
+    expect(jumpBtn).toBeVisible();
+    expect(mockScrollTop).toBe(250);
+
+    // Incrementing resetScrollKey explicitly re-pins to the bottom.
+    await rerender({ resetScrollKey: 2 });
+    await waitFor(() => expect(mockScrollTop).toBe(1000));
+    await waitFor(() => expect(screen.queryByTestId("virtual-stream-jump-latest")).toBeNull());
+  });
+
+  it("DecisionCard exposes fallback controls when clarification refreshTasks returns empty or fails", async () => {
+    const decision: LawhDecision = {
+      id: "task-clarify-fail",
+      projectId: "gridcalc",
+      workflowId: "wf-clarify-fail",
+      title: "Clarify requirements",
+      summary: "Open questions.",
+      url: "",
+      status: "pending",
+      at: 1000,
+      severity: "normal",
+      source: "task",
+      taskKind: "clarification",
+      taskRevision: 1,
+      options: [
+        { id: "accept", label: "Accept", votes: 0, recommended: true },
+        { id: "request_revision", label: "Request revision", votes: 0, recommended: false },
+        { id: "reject", label: "Reject", votes: 0, recommended: false },
+      ],
+      myVote: null,
+      lockedOption: null,
+    };
+
+    // Empty fetch resolves with 0 questions -> exits loading and reveals fallback actions (no Accept without answers).
+    vi.spyOn(daemon, "refreshTasks").mockResolvedValueOnce([]);
+    const view1 = render(DecisionCard, { props: { decision } });
+    await waitFor(() => expect(screen.queryByTestId("clarification-loading")).toBeNull());
+    expect(screen.getByTestId("decision-option-reject")).toBeEnabled();
+    expect(screen.getByTestId("decision-option-request_revision")).toBeEnabled();
+    expect(screen.queryByTestId("decision-option-accept")).toBeNull();
+    view1.unmount();
+
+    // Failed fetch rejects -> exits loading and reveals fallback actions.
+    vi.spyOn(daemon, "refreshTasks").mockRejectedValueOnce(new Error("daemon offline"));
+    render(DecisionCard, { props: { decision: { ...decision, id: "task-clarify-err" } } });
+    await waitFor(() => expect(screen.queryByTestId("clarification-loading")).toBeNull());
+    expect(screen.getByTestId("decision-option-reject")).toBeEnabled();
+    expect(screen.getByTestId("decision-option-request_revision")).toBeEnabled();
+  });
+
+  it("preserves local echo text when real ORC.MESSAGE.SUBMITTED arrives with requirementsRunId and omitted text", () => {
+    const state = initialDaemonState();
+    pushThread(state, "gridcalc", {
+      kind: "message",
+      id: "cmd-local-echo",
+      at: 1000,
+      role: "user",
+      author: "you",
+      streaming: false,
+      text: "Sort numbers ascending with stable ties",
+    });
+
+    applyStoredEvents(
+      state,
+      [
+        storedEv("ORC.MESSAGE.SUBMITTED", {
+          projectId: "gridcalc",
+          author: "user",
+          messageId: "msg-99",
+          commandId: "cmd-local-echo",
+          requirementsRunId: "req-42",
+        }),
+      ],
+      false,
+      [],
+    );
+
+    const rows = state.threads["gridcalc"] ?? [];
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      kind: "message",
+      id: "cmd-local-echo",
+      text: "Sort numbers ascending with stable ties",
+    });
+  });
+
+  it("RightPane Decisions tab badge counts only the active project's pending decisions and approvals", () => {
+    daemon.state.projects = [makeProject("gridcalc", "gridcalc-sort"), makeProject("other", "other-proj")];
+    daemon.state.activeProjectId = "gridcalc";
+    daemon.state.decisions = [
+      {
+        id: "task-other-proj",
+        projectId: "other",
+        title: "Accept other plan",
+        summary: "",
+        url: "",
+        status: "pending",
+        at: 1000,
+        severity: "normal",
+        source: "task",
+        taskKind: "acceptance",
+        taskRevision: 1,
+        options: [{ id: "accept", label: "Accept", votes: 0, recommended: true }],
+        myVote: null,
+        lockedOption: null,
+      },
+    ];
+    vi.spyOn(daemon, "refreshDecisions").mockResolvedValue([]);
+    vi.spyOn(daemon, "refreshTasks").mockResolvedValue([]);
+
+    ui.setRightTab("lawh");
+    render(RightPane);
+    expect(screen.queryByTestId("right-tab-lawh-count")).toBeNull();
+  });
+
+  it("demotes Approve and continue on plan escalations via structural metadata even without English summary", () => {
+    const escalationDecision: LawhDecision = {
+      id: "task-plan-esc-structural",
+      projectId: "gridcalc",
+      workflowId: "wf-esc-ar",
+      title: "Plan needs your decision",
+      summary: "توقفت مراجعة الخطة بانتظار قرارك.",
+      url: "",
+      status: "pending",
+      at: 1000,
+      severity: "normal",
+      source: "task",
+      taskKind: "escalation",
+      escalated: true,
+      taskRevision: 1,
+      escalation: {
+        reasonCode: "RoundsExhausted",
+        reason: null,
+        question: null,
+        issues: ["Missing edge-case tests"],
+        reviews: null,
+        reviewKind: "plan",
+        reviewId: null,
+      },
+      options: [
+        { id: "accept", label: "Approve and continue", votes: 0, recommended: true },
+        { id: "request_revision", label: "Request revision", votes: 0, recommended: false },
+        { id: "reject", label: "Reject", votes: 0, recommended: false },
+      ],
+      myVote: null,
+      lockedOption: null,
+    };
+
+    render(DecisionCard, { props: { decision: escalationDecision } });
+    expect(screen.getByTestId("decision-option-accept").className).not.toContain("btn-primary");
+  });
+});
+
+describe("PR #413 & PR #415 UI audit bug fixes", () => {
+  it("PR #413 #1: delivers free-text reply to sole remaining clarification question as accept + answers", async () => {
+    const responses: Record<string, unknown>[] = [];
+    vi.spyOn(daemon, "request").mockImplementation(async (_cmd, args) => {
+      const { op } = args as { op: Record<string, unknown> };
+      if (op["op"] === "task_respond") {
+        responses.push(op);
+        return { task: { task_id: "task-clar-sole", state: "resolved", revision: 8, response: { decision: op["response"] } } };
+      }
+      return {};
+    });
+
+    const decision: LawhDecision = {
+      id: "task-clar-sole",
+      projectId: "gridcalc",
+      workflowId: "wf-1",
+      title: "Clarify requirements",
+      summary: "1 open point.",
+      url: "",
+      status: "pending",
+      at: 1000,
+      severity: "always_escalate",
+      source: "task",
+      taskKind: "clarification",
+      taskRevision: 7,
+      questions: [{ id: "op-2", text: "Which units?", impact: "high" }],
+      options: [
+        { id: "accept", label: "Accept", votes: 0, recommended: true },
+        { id: "request_revision", label: "Request revision", votes: 0, recommended: false },
+        { id: "reject", label: "Reject", votes: 0, recommended: false },
+      ],
+      myVote: null,
+      lockedOption: null,
+    };
+    daemon.state.decisions = [decision];
+
+    render(DecisionCard, { props: { decision } });
+    await fireEvent.click(screen.getByRole("checkbox"));
+    await fireEvent.click(screen.getByRole("button", { name: "Reply in your own words" }));
+    await fireEvent.input(screen.getByTestId("decision-feedback"), { target: { value: "Metres, including altitude." } });
+    await fireEvent.click(screen.getByTestId("decision-confirm-submit"));
+
+    expect(responses).toEqual([
+      {
+        op: "task_respond",
+        task_id: "task-clar-sole",
+        expected_revision: 7,
+        response: "accept",
+        answers: [{ questionId: "op-2", answer: "Metres, including altitude." }],
+      },
+    ]);
+  });
+
+  it("PR #413 #2: gives recommended Check again btn-primary on a not_done card", () => {
+    const decision: LawhDecision = {
+      id: "task-not-done-primary",
+      projectId: "gridcalc",
+      workflowId: "wf-1",
+      title: "Not done: review",
+      summary: "Choose Check again after addressing failed checks.",
+      url: "",
+      status: "pending",
+      at: 1000,
+      severity: "always_escalate",
+      source: "task",
+      taskKind: "escalation",
+      taskRevision: 1,
+      notDone: true,
+      options: [
+        { id: "request_revision", label: "Check again", votes: 0, recommended: true },
+        { id: "reject", label: "Stop run", votes: 0, recommended: false },
+      ],
+      myVote: null,
+      lockedOption: null,
+    };
+
+    render(DecisionCard, { props: { decision } });
+    expect(screen.getByRole("button", { name: "Check again" })).toHaveClass("btn-primary");
+  });
+
+  it("PR #413 #3 & #4: cold inbox normalization preserves Allow/Deny for peer_message and Approve and continue for ordinary escalations", async () => {
+    vi.spyOn(daemon, "request").mockResolvedValue({
+      tasks: [
+        {
+          task_id: "task-peer-cold",
+          kind: "peer_message",
+          state: "pending",
+          project_id: "gridcalc",
+          workflow_id: "wf-peer",
+          title: "Allow message from other project?",
+          summary: "",
+          revision: 3,
+          subject: { kind: "peer_message" },
+        },
+        {
+          task_id: "task-esc-cold",
+          kind: "escalation",
+          state: "pending",
+          project_id: "gridcalc",
+          workflow_id: "wf-esc",
+          title: "Plan needs decision",
+          summary: "",
+          revision: 4,
+          subject: { stage_id: "plan" },
+        },
+      ],
+    } as never);
+
+    const decisions = await daemon.refreshTasks();
+    const peer = decisions.find((d) => d.id === "task-peer-cold")!;
+    const esc = decisions.find((d) => d.id === "task-esc-cold")!;
+
+    const peerView = render(DecisionCard, { props: { decision: peer } });
+    expect(within(screen.getByTestId("decision-actions")).getAllByRole("button").map((b) => b.textContent?.trim())).toEqual([
+      "Allow",
+      "Deny",
+    ]);
+    peerView.unmount();
+
+    render(DecisionCard, { props: { decision: esc } });
+    expect(screen.getByRole("button", { name: "Approve and continue" })).toBeInTheDocument();
+  });
+
+  it("PR #413 #6: accepts cleanly without leaking an abandoned revision draft into feedback", async () => {
+    const responses: Record<string, unknown>[] = [];
+    vi.spyOn(daemon, "request").mockImplementation(async (_cmd, args) => {
+      const { op } = args as { op: Record<string, unknown> };
+      if (op["op"] === "task_respond") {
+        responses.push(op);
+        return { task: { task_id: "task-clean-accept", state: "resolved", revision: 8, response: { decision: op["response"] } } };
+      }
+      return {};
+    });
+
+    const decision: LawhDecision = {
+      id: "task-clean-accept",
+      projectId: "gridcalc",
+      workflowId: "wf-1",
+      title: "Accept the plan",
+      summary: "",
+      url: "",
+      status: "pending",
+      at: 1000,
+      severity: "normal",
+      source: "task",
+      taskKind: "acceptance",
+      taskRevision: 7,
+      options: [
+        { id: "accept", label: "Accept", votes: 0, recommended: true },
+        { id: "request_revision", label: "Request revision", votes: 0, recommended: false },
+      ],
+      myVote: null,
+      lockedOption: null,
+    };
+    daemon.state.decisions = [decision];
+
+    render(DecisionCard, { props: { decision } });
+    await fireEvent.click(screen.getByTestId("decision-option-request_revision"));
+    await fireEvent.input(screen.getByTestId("decision-feedback"), { target: { value: "Abandoned edit" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Accept" }));
+
+    expect(responses).toEqual([
+      { op: "task_respond", task_id: "task-clean-accept", expected_revision: 7, response: "accept" },
+    ]);
+  });
+
+  it("PR #413 #7: ApprovalCard does not show Copied when clipboard API is absent", async () => {
+    vi.stubGlobal("navigator", Object.create(navigator, { clipboard: { value: undefined } }));
+    try {
+      render(ApprovalCard, {
+        props: {
+          approval: { turnId: "t1", requestId: "r1", toolName: "Bash", summary: "pnpm test", detail: "pnpm test", expiresAt: null },
+          now: 0,
+        },
+      });
+      const button = screen.getByTestId("approval-copy");
+      const labelBefore = button.textContent;
+      await fireEvent.click(button);
+      expect(button.textContent).toBe(labelBefore);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("PR #413 #8: PrPanel keeps a new review comment drafted while a previous submission is in flight", async () => {
+    let finishPost!: () => void;
+    const pendingPost = new Promise<void>((resolve) => {
+      finishPost = resolve;
+    });
+    vi.spyOn(daemon, "request").mockImplementation(async (_cmd, args) => {
+      const { op } = args as { op: { op: string } };
+      if (op.op === "pr_read") return { pr: { number: 8, title: "Sort", head_sha: "1234567" } };
+      if (op.op === "pr_review") return pendingPost;
+      return {};
+    });
+
+    render(PrPanel, { props: { repo: "sample/gridcalc", number: 8, stackId: "gridcalc" } });
+    await screen.findByRole("button", { name: "Add comment on 1234567" });
+
+    async function addComment(text: string): Promise<void> {
+      await fireEvent.input(screen.getByLabelText("Comment file path"), { target: { value: "src/sort.ts" } });
+      await fireEvent.input(screen.getByLabelText("Comment line"), { target: { value: "12" } });
+      await fireEvent.input(screen.getByLabelText("Comment body"), { target: { value: text } });
+      await fireEvent.click(screen.getByRole("button", { name: /Add comment on/ }));
+    }
+
+    await addComment("Already submitted");
+    await fireEvent.click(screen.getByRole("checkbox"));
+    await fireEvent.click(screen.getByRole("button", { name: "Post review" }));
+    await addComment("Save for the next review");
+
+    finishPost();
+    await tick();
+    await waitFor(() => expect(screen.getByRole("status")).toBeVisible());
+    expect(screen.getByTestId("review-comments")).toHaveTextContent("Save for the next review");
+    expect(screen.getByTestId("review-comments")).not.toHaveTextContent("Already submitted");
+  });
+
+  it("PR #415 #4: recordAgentWaitFinished updates only the named wait when two waits share a target", () => {
+    const state = initialDaemonState();
+    const pair = { fromThreadId: "owner", targetThreadId: "reviewer" };
+    applyBatch(state, [
+      { kind: "thread.agent_wait.started", ...pair, id: "first", at: 1 },
+      { kind: "thread.agent_wait.started", ...pair, id: "next", at: 2 },
+      { kind: "thread.agent_wait.finished", ...pair, id: "first", timedOut: false, at: 3 },
+    ]);
+    expect(state.threads["owner"]).toMatchObject([
+      { id: "first", status: "finished" },
+      { id: "next", status: "waiting" },
+    ]);
   });
 });

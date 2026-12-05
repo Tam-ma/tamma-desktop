@@ -122,8 +122,10 @@
       estimateSize: getEstimateSize,
       getItemKey,
     });
-    if (_el && followTail && atBottom && count > 0) {
-      schedulePinToBottom();
+    if (_el && count > 0) {
+      untrack(() => {
+        if (followTail && atBottom) schedulePinToBottom();
+      });
     }
   });
 
@@ -138,13 +140,17 @@
     onScrolled?.();
   });
 
+  let lastResetKey: number | undefined = untrack(() => resetScrollKey);
   $effect(() => {
     const key = resetScrollKey;
-    if (key === undefined) return;
-    if (followTail && !untrack(() => scrollToId)) {
-      atBottom = true;
-      schedulePinToBottom();
-    }
+    if (key === undefined || key === lastResetKey) return;
+    lastResetKey = key;
+    untrack(() => {
+      if (followTail && !scrollToId) {
+        atBottom = true;
+        schedulePinToBottom();
+      }
+    });
   });
 
   const virtualRows = $derived($virtualizer.getVirtualItems());
@@ -160,8 +166,10 @@
   // Re-pin when streaming or async row measurements increase totalSize while following tail.
   $effect(() => {
     const size = totalSize;
-    if (size > 0 && scrollEl && followTail && atBottom && items.length > 0) {
-      schedulePinToBottom();
+    if (size > 0) {
+      untrack(() => {
+        if (scrollEl && followTail && atBottom && items.length > 0) schedulePinToBottom();
+      });
     }
   });
 

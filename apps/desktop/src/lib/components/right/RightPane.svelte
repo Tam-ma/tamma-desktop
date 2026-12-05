@@ -54,7 +54,11 @@
     ),
   );
   const pendingLawhCount = $derived(
-    projectDecisions.filter((d) => d.status === "pending").length + projectApprovals.length,
+    daemon.state.decisions.filter(
+      (d) =>
+        d.status === "pending" &&
+        (!daemon.state.activeProjectId || !d.projectId || d.projectId === daemon.state.activeProjectId),
+    ).length + projectApprovals.length,
   );
 
   // -- Browser (persisted URL + device across sessions) -----------------------

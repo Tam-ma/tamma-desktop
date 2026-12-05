@@ -1071,17 +1071,25 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
     case "ORC.MESSAGE.SUBMITTED":
     case "ORC.MESSAGE.APPENDED": {
       const projectId = str(p, "projectId");
+      const orc = ev.type === "ORC.MESSAGE.APPENDED";
+      const id = (!orc && str(p, "commandId")) || ev.event_id;
       // A message to a thread gathering requirements may omit its text in events; when present
-      // render the typed text and fall back to the placeholder only if absent/empty.
+      // render the typed text, otherwise preserve any local echo for the same commandId before
+      // falling back to the placeholder.
       const answered = ev.type === "ORC.MESSAGE.SUBMITTED" && str(p, "requirementsRunId") !== null;
       const submittedText = str(p, "text");
-      const text = submittedText?.trim() ? submittedText : answered ? i18n.t("requirements.thread.sentAnswer") : null;
+      const existing = projectId ? state.threads[projectId]?.find((row) => row.id === id) : undefined;
+      const existingText = existing?.kind === "message" && existing.text.trim() ? existing.text : null;
+      const text = submittedText?.trim()
+        ? submittedText
+        : answered
+          ? (existingText ?? i18n.t("requirements.thread.sentAnswer"))
+          : null;
       if (projectId && answered) effects.push({ type: "requirements.refresh", projectId });
       if (!projectId || !text) return;
-      const orc = ev.type === "ORC.MESSAGE.APPENDED";
       pushThread(state, projectId, {
         kind: "message",
-        id: (!orc && str(p, "commandId")) || ev.event_id,
+        id,
         failure: str(p, "failure"),
         ...(orc && p["quota"] ? { quota: parseQuotaOffer(p["quota"]) } : {}),
         role: orc ? "orc" : "user",
@@ -1416,7 +1424,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!id || !projectId || !title) return;
       const existing = decision(state, id);
       const isTask = p["source"] === "task" || id.startsWith("task-");
-      const taskKind = oneOf(p["taskKind"], ["acceptance", "clarification", "action", "escalation", "governance_change", "reviewer", "help", "test_command"] as const);
+      const taskKind = oneOf(p["taskKind"], ["acceptance", "clarification", "action", "escalation", "governance_change", "peer_message", "reviewer", "help", "test_command"] as const);
       const rev = num(p, "revision");
       const subject = p["subject"] && typeof p["subject"] === "object" && !Array.isArray(p["subject"]) ? (p["subject"] as Payload) : null;
       const notDone = subject?.["kind"] === "not_done";

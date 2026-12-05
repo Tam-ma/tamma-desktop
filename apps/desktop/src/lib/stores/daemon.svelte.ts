@@ -1269,7 +1269,7 @@ export class DaemonStore {
     if (!id) return null;
     const kind = sOrNull(o["kind"]);
     const taskKind =
-      kind === "acceptance" || kind === "clarification" || kind === "action" || kind === "escalation" || kind === "governance_change" || kind === "reviewer" || kind === "help" || kind === "test_command"
+      kind === "acceptance" || kind === "clarification" || kind === "action" || kind === "escalation" || kind === "governance_change" || kind === "peer_message" || kind === "reviewer" || kind === "help" || kind === "test_command"
         ? kind
         : existing?.taskKind;
     const state = s(o["state"], "pending");
@@ -1293,6 +1293,7 @@ export class DaemonStore {
             { id: "reject", label: "Tell it to stop", votes: 0, recommended: false },
           ]
         : null;
+    const isPeerMessage = taskKind === "peer_message" || subject["kind"] === "peer_message";
     const options =
       notDone && Array.isArray(o["options"])
         ? decisionOptions(o["options"])
@@ -1308,13 +1309,18 @@ export class DaemonStore {
               { id: "request_revision", label: "Edit", votes: 0, recommended: false },
               { id: "reject", label: "Decline", votes: 0, recommended: false },
             ]
-        : taskKind === "governance_change"
+        : taskKind === "governance_change" || isPeerMessage
           ? [
               { id: "accept", label: "Allow", votes: 0, recommended: false },
               { id: "reject", label: "Deny", votes: 0, recommended: false },
             ]
           : [
-              ...(taskKind === "escalation" ? [] : [{ id: "accept", label: "Accept", votes: 0, recommended: true }]),
+              {
+                id: "accept",
+                label: taskKind === "escalation" ? "Approve and continue" : "Accept",
+                votes: 0,
+                recommended: taskKind !== "escalation",
+              },
               { id: "request_revision", label: "Request revision", votes: 0, recommended: taskKind === "escalation" },
               { id: "reject", label: "Reject", votes: 0, recommended: false },
               ...(isEscalated ? [] : [{ id: "escalate", label: "Escalate", votes: 0, recommended: false }]),

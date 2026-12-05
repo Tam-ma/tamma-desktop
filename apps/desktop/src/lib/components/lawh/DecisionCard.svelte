@@ -56,7 +56,13 @@
   // A clarity check's questions are answered one by one; "Accept" alone has no answers to send.
   const isClarification = $derived(isTask && decision.taskKind === "clarification");
   const questions = $derived(isClarification ? (decision.questions ?? []) : []);
-  const clarificationLoading = $derived(isClarification && !locked && questions.length === 0);
+  let clarificationFetch = $state<{ id: string; status: "loading" | "loaded" | "failed" } | null>(null);
+  const clarificationLoading = $derived(
+    isClarification &&
+      !locked &&
+      questions.length === 0 &&
+      (clarificationFetch === null || clarificationFetch.id !== decision.id || clarificationFetch.status === "loading"),
+  );
   const answered = $derived(
     questions.flatMap((q) => {
       const answer = (answers[answerKey(q.id)] ?? "").trim();
@@ -80,7 +86,7 @@
       ? decision.options.filter((o) => o.id === "reject")
       : clarificationLoading
         ? []
-        : questions.length
+        : isClarification
           ? decision.options.filter((o) => o.id !== "accept")
           : decision.options,
   );
@@ -105,9 +111,23 @@
   const verdict = $derived(rawVerdict.replaceAll("_", " "));
   const isRequestChangesReview = $derived(rawVerdict === "request_changes");
   const reviewIssueCount = $derived(Array.isArray(decision.documentBody?.["issues"]) ? decision.documentBody["issues"].length : 0);
+  const hasRecommendedNonAccept = $derived(decision.options.some((o) => o.id !== "accept" && o.recommended === true));
+  const acceptOption = $derived(decision.options.find((o) => o.id === "accept") ?? null);
+  const UNRESOLVED_ESCALATION_CODES = new Set([
+    "ReviewUndecidable",
+    "RoundsExhausted",
+    "ValidationExhausted",
+    "BudgetExhausted",
+    "AmbiguityAboveThreshold",
+  ]);
   const escalationDisallowsAcceptPrimary = $derived(
     Boolean(decision.escalated || decision.taskKind === "escalation" || escalation) &&
-      /\brequest a revision or reject\b/i.test(`${decision.summary} ${displaySummary}`),
+      !decision.notDone &&
+      (hasRecommendedNonAccept ||
+        acceptOption?.recommended === false ||
+        (escalation?.reasonCode !== null && escalation?.reasonCode !== undefined && UNRESOLVED_ESCALATION_CODES.has(escalation.reasonCode)) ||
+        (escalation?.issues.length ?? 0) > 0 ||
+        /\brequest a revision or reject\b/i.test(`${decision.summary} ${displaySummary}`)),
   );
   const detailRows = $derived(decisionDetailRows(decision));
   const leading = $derived(decision.options.reduce((m, o) => Math.max(m, o.votes), 0));
@@ -147,14 +167,35 @@
     return o.id === "request_revision" || isDestructiveOption(o);
   }
 
-  let requestedClarificationId = $state<string | null>(null);
+  let lastClarificationFetchId: string | null = null;
   $effect(() => {
-    if (clarificationLoading && daemon.connection.phase === "connected" && requestedClarificationId !== decision.id) {
-      requestedClarificationId = decision.id;
-      void daemon
-        .refreshTasks(decision.workflowId ? { state: "pending", workflowId: decision.workflowId } : { state: "pending" })
-        .catch(() => {});
+    if (!isClarification || locked || questions.length > 0) return;
+    const id = decision.id;
+    if (lastClarificationFetchId === id) return;
+    const phase = daemon.connection.phase;
+    if (phase === "connecting") return;
+    if (phase !== "connected") {
+      clarificationFetch = { id, status: "failed" };
+      return;
     }
+    lastClarificationFetchId = id;
+    clarificationFetch = { id, status: "loading" };
+    let cancelled = false;
+    void daemon
+      .refreshTasks(decision.workflowId ? { state: "pending", workflowId: decision.workflowId } : { state: "pending" })
+      .then(() => {
+        if (!cancelled) {
+          clarificationFetch = { id, status: "loaded" };
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          clarificationFetch = { id, status: "failed" };
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
   });
 
   $effect(() => {
@@ -213,6 +254,7 @@
       return;
     }
     pendingOption = null;
+    feedback = "";
     void submit(option.id);
   }
 
@@ -222,11 +264,25 @@
     error = null;
     conflict = null;
     try {
-      const notes = isTestCommand && optionId === "accept" ? commandValue.trim() : feedback.trim();
-      const withAnswers = optionId === "accept" && answered.length ? { answers: answered } : {};
+      const trimmedFeedback = feedback.trim();
+      const soleClarificationReply =
+        isClarification && optionId === "request_revision" && questions.length === 1 && trimmedFeedback.length > 0;
+      const effectiveOptionId = soleClarificationReply ? "accept" : optionId;
+      const notes = soleClarificationReply
+        ? ""
+        : isTestCommand && optionId === "accept"
+          ? commandValue.trim()
+          : optionId === "request_revision" || optionId === "escalate"
+            ? trimmedFeedback
+            : "";
+      const withAnswers = soleClarificationReply
+        ? { answers: [{ questionId: questions[0]!.id, answer: trimmedFeedback }] }
+        : optionId === "accept" && answered.length
+          ? { answers: answered }
+          : {};
       const r = decision.escalated
-        ? await resumeEscalatedRun({ kind: "local", decisionId: decision.id, optionId, ...(notes ? { notes } : {}), ...withAnswers })
-        : await daemon.answerDecision(decision.id, optionId, { ...(notes ? { notes } : {}), ...withAnswers });
+        ? await resumeEscalatedRun({ kind: "local", decisionId: decision.id, optionId: effectiveOptionId, ...(notes ? { notes } : {}), ...withAnswers })
+        : await daemon.answerDecision(decision.id, effectiveOptionId, { ...(notes ? { notes } : {}), ...withAnswers });
       if (r.state === "committed") {
         draft = null;
         pendingOption = null;
@@ -611,7 +667,10 @@
             {#each visibleOptions as o (o.id)}
               {@const primary = isRequestChangesReview
                 ? o.id === "request_revision"
-                : !needsTwoStep(o) && (o.recommended || o.id === "accept") && !(o.id === "accept" && escalationDisallowsAcceptPrimary)}
+                : (Boolean(decision.notDone) && o.recommended === true && !isDestructiveOption(o)) ||
+                  (!needsTwoStep(o) &&
+                    (o.recommended || (o.id === "accept" && !hasRecommendedNonAccept)) &&
+                    !(o.id === "accept" && escalationDisallowsAcceptPrimary))}
               {@const activePending = pendingOption === o.id}
               <button
                 type="button"
