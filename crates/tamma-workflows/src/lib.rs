@@ -24,6 +24,7 @@ pub mod db;
 pub mod decision;
 pub mod deps;
 pub(crate) mod design_snapshot;
+pub mod design_tools;
 pub mod devruns;
 pub mod docs;
 pub mod documents;

@@ -114,6 +114,11 @@ const ROLES: &[(&str, &str, &str, &str, &[&str])] = &[
     ),
 ];
 
+/// The role-scoped tool that lets a role use the design service (the Juice connector).
+pub const DESIGN_TOOL: &str = tamma_workflows::design_tools::ROLE_TOOL;
+/// The one built-in role that has [`DESIGN_TOOL`].
+pub const DESIGNER_ROLE: &str = "ux-designer";
+
 /// Legacy persona keys (Tamma SaaS) and desktop role names → canonical role ids.
 pub const ALIASES: &[(&str, &str)] = &[
     ("developer", "implementer"),
@@ -151,6 +156,12 @@ fn role(id: &str, name: &str, desc: &str, ws: &str, produces: &[&str]) -> Value 
             4,
         ),
     };
+    // The design service (Juice) is the designer's alone. Another role gets it only when the
+    // person adds it to that role's `allowed_tools` in their own configuration.
+    let mut allowed: Vec<&str> = allowed.to_vec();
+    if id == DESIGNER_ROLE {
+        allowed.push(DESIGN_TOOL);
+    }
     let chain = if id == "reviewer" || id == "security" {
         "review-panel"
     } else {

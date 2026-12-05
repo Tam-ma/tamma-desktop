@@ -45,6 +45,19 @@ fn route(name: &str) -> &'static str {
         "tamma_thread_history" => "orc.tool.thread.history",
         "tamma_ask_orchestrator" => "orc.tool.orc.ask",
         "tamma_ask_orchestrator_reply" => "orc.tool.orc.ask.reply",
+        "tamma_juice_get_account" => "orc.tool.juice.get_account",
+        "tamma_juice_list_models" => "orc.tool.juice.list_models",
+        "tamma_juice_list_generations" => "orc.tool.juice.list_generations",
+        "tamma_juice_get_generation" => "orc.tool.juice.get_generation",
+        "tamma_juice_wait_for_generation" => "orc.tool.juice.wait_for_generation",
+        "tamma_juice_get_generation_html" => "orc.tool.juice.get_generation_html",
+        "tamma_juice_get_generation_download_url" => "orc.tool.juice.get_generation_download_url",
+        "tamma_juice_get_generation_share" => "orc.tool.juice.get_generation_share",
+        "tamma_juice_create_generation" => "orc.tool.juice.create_generation",
+        "tamma_juice_cancel_generation" => "orc.tool.juice.cancel_generation",
+        "tamma_juice_share_generation" => "orc.tool.juice.share_generation",
+        "tamma_juice_unshare_generation" => "orc.tool.juice.unshare_generation",
+        "tamma_juice_delete_generation" => "orc.tool.juice.delete_generation",
         _ => panic!("new tool {name} needs a routing expectation"),
     }
 }
@@ -56,9 +69,21 @@ fn every_advertised_tool_routes_its_arguments_and_rejects_invalid_inputs() {
         .handle(json!({"id":1,"method":"tools/list"}))
         .unwrap();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 24);
+    assert_eq!(tools.len(), 37);
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
+        // Only the Juice tools leave this computer, and only one of them deletes for good.
+        let hints = &tool["annotations"];
+        assert_eq!(
+            hints["openWorldHint"],
+            name.starts_with("tamma_juice_"),
+            "{name}"
+        );
+        assert_eq!(
+            hints["destructiveHint"],
+            name == "tamma_juice_delete_generation",
+            "{name}"
+        );
         let schema = &tool["inputSchema"];
         let props = schema["properties"].as_object().unwrap();
         let mut args = json!({});

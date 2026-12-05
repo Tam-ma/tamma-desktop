@@ -64,6 +64,7 @@ These items are separate from the merged features described above:
 - [Reviews](docs/user-guide/reviews.md)
 - [Tamma AI](docs/user-guide/tamma-ai.md)
 - [Fast decisions](docs/user-guide/fast-decisions.md)
+- [Juice connector](docs/user-guide/juice-connector.md)
 
 The [mobile companion guide](docs/guides/MOBILE-COMPANION.md) covers pairing a phone, following runs, and answering decisions away from your computer.
 
