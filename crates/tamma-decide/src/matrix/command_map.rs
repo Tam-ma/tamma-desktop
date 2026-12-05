@@ -422,6 +422,30 @@ pub enum MapRejectionReason {
     Raised,
 }
 
+impl MapRejectionReason {
+    /// The snake_case name this reason serializes to.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Matched => "matched",
+            Self::MapEmpty => "map_empty",
+            Self::GrammarRejected => "grammar_rejected",
+            Self::UnmappedCommand => "unmapped_command",
+            Self::UnmappedSubcommand => "unmapped_subcommand",
+            Self::UnlistedOption => "unlisted_option",
+            Self::ArityMismatch => "arity_mismatch",
+            Self::MissingRequiredOption => "missing_required_option",
+            Self::DoubleDashDisallowed => "double_dash_disallowed",
+            Self::PositionalCountMismatch => "positional_count_mismatch",
+            Self::PositionalKindFailed => "positional_kind_failed",
+            Self::GuardFailed => "guard_failed",
+            Self::WhenFactFailed => "when_fact_failed",
+            Self::S1WriteThenRead => "s1_write_then_read",
+            Self::StructuralDisqualifier => "structural_disqualifier",
+            Self::Raised => "raised",
+        }
+    }
+}
+
 /// Secret-safe abstract command shape recorded locally in shadow mode (and reusable by the
 /// server-side test-loop suggestion pipeline if explicit opt-in upload is ever approved).
 ///
@@ -1971,29 +1995,27 @@ impl CommandMap {
     /// [`Self::from_signed_envelope`], which accepts nothing until [`PROD_COMMAND_MAP_KEYS`]
     /// holds a production key.
     pub fn builtin(matrix: &ActionMatrix) -> Result<Self, CommandMapError> {
-        let mut root: serde_json::Value = toml::from_str(BUILTIN_COMMAND_MAP_TOML)
-            .map_err(|e| CommandMapError::MalformedPayload(e.to_string()))?;
-        let obj = root
-            .as_object_mut()
-            .ok_or_else(|| CommandMapError::MalformedPayload("not a table".into()))?;
-        let forms = obj
+        // The embedded file is a fixed TOML table (the build-time test
+        // `the_builtin_command_map_loads_against_the_shipped_matrix` parses it), and a JSON
+        // value serialized into memory cannot fail.
+        let mut root: serde_json::Map<String, serde_json::Value> =
+            toml::from_str(BUILTIN_COMMAND_MAP_TOML)
+                .expect("the embedded command map is a valid TOML table");
+        let forms = root
             .remove("form")
             .unwrap_or(serde_json::Value::Array(Vec::new()));
-        obj.insert("forms".into(), forms);
-        let json = serde_json::to_vec(&root)
-            .map_err(|e| CommandMapError::MalformedPayload(e.to_string()))?;
+        root.insert("forms".into(), forms);
+        let json = serde_json::to_vec(&root).expect("a JSON object serializes");
         Self::from_canonical_json_bytes(&json, matrix)
     }
 
-    /// The built-in map for the shipped matrix, parsed once. Fails closed to the empty map (every
-    /// shell command then falls back and asks) if the embedded file cannot be read, which a test
-    /// rules out for every build.
+    /// The built-in map for the shipped matrix, parsed once. Both inputs are fixed at build time
+    /// and `the_builtin_command_map_loads_against_the_shipped_matrix` loads exactly this pair, so
+    /// this cannot fail in a built binary.
     pub fn builtin_ref() -> &'static Self {
         static BUILTIN: LazyLock<CommandMap> = LazyLock::new(|| {
-            CommandMap::builtin(crate::matrix::shipped_matrix()).unwrap_or_else(|e| {
-                tracing::error!(error = %e, "built-in command map failed to load; every command asks");
-                CommandMap::empty()
-            })
+            CommandMap::builtin(crate::matrix::shipped_matrix())
+                .expect("the built-in command map loads against the shipped matrix")
         });
         &BUILTIN
     }
@@ -2002,8 +2024,7 @@ impl CommandMap {
     /// Strictly gated to tests and the `test-fixtures` feature; never reachable in release builds.
     #[cfg(any(test, feature = "test-fixtures"))]
     pub fn from_spec(spec: CommandMapSpec, matrix: &ActionMatrix) -> Result<Self, CommandMapError> {
-        let json = serde_json::to_vec(&spec)
-            .map_err(|e| CommandMapError::MalformedPayload(e.to_string()))?;
+        let json = serde_json::to_vec(&spec).expect("a command map spec serializes");
         Self::from_canonical_json_bytes(&json, matrix)
     }
 

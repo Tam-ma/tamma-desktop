@@ -658,10 +658,10 @@ pub fn prompt(
 }
 
 /// A reply read into what the driver records and sends.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Parsed {
     /// The receipt's closed values (documents and the measured values are added later).
-    pub receipt: Option<StepReceipt>,
+    pub receipt: StepReceipt,
     /// Documents to keep locally and report by hash.
     pub documents: Vec<(DocKind, String)>,
     pub facts: Facts,
@@ -703,11 +703,12 @@ fn status_of(v: &Value) -> Status {
 /// Reads a stage's reply. A reply that is not a JSON object is a failed step.
 pub fn read_reply(kind: Kind, stage: &str, round: u32, raw: &str, facts: &Facts) -> Parsed {
     let mut out = Parsed {
+        receipt: StepReceipt::with_status(Status::Failed),
+        documents: Vec::new(),
         facts: facts.clone(),
-        ..Parsed::default()
+        questions: Vec::new(),
     };
     let Some(v) = extract_json_object(raw) else {
-        out.receipt = Some(StepReceipt::with_status(Status::Failed));
         out.facts.notes =
             Some("The last reply was not one JSON object. Reply with only the JSON object.".into());
         return out;
@@ -724,7 +725,7 @@ pub fn read_reply(kind: Kind, stage: &str, round: u32, raw: &str, facts: &Facts)
         Kind::Debug => read_debug(stage, round, &v, &mut r, &mut out),
         Kind::Coding => read_coding(stage, &v, &mut r, &mut out),
     }
-    out.receipt = Some(r);
+    out.receipt = r;
     out
 }
 
@@ -1014,9 +1015,7 @@ mod tests {
         })
         .to_string();
         let p = read_reply(Kind::Debug, debug::GATHER, 0, &raw, &Facts::default());
-        let r = p
-            .receipt
-            .unwrap_or_else(|| StepReceipt::with_status(Status::Failed));
+        let r = p.receipt;
         let wire = serde_json::to_string(&r).unwrap_or_default();
         assert!(!wire.contains("/home/dev"), "{wire}");
         assert!(!wire.contains("rm -rf"), "{wire}");
@@ -1034,7 +1033,7 @@ mod tests {
         })
         .to_string();
         let p = read_reply(Kind::Coding, coding::RED, 0, &raw, &Facts::default());
-        let c = p.receipt.and_then(|r| r.coding).unwrap_or_default();
+        let c = p.receipt.coding.unwrap_or_default();
         assert_eq!(c.tests_written, None);
         let ev = &c.checks.unwrap_or_default()[0].evidence;
         assert!(ev.starts_with("sha256:") && !ev.contains("src/"));
@@ -1049,7 +1048,7 @@ mod tests {
             "sure, done",
             &Facts::default(),
         );
-        assert_eq!(p.receipt.map(|r| r.status), Some(Status::Failed));
+        assert_eq!(p.receipt.status, Status::Failed);
     }
     /// Every input a debug or coding stage needs has a source the driver reads for it: the
     /// work run (requirements, answers, plan, test spec, design, the review), the run's own
