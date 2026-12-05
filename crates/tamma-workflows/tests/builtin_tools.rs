@@ -111,7 +111,7 @@ fn args_for(tool: &str) -> Value {
         "watch.list" => json!({}),
         "watch.cancel" => json!({"watch_id": "watch-missing"}),
         "issue.work" => json!({"issue": "acme/app#12"}),
-        "providers.limits" | "providers.models" => json!({}),
+        "providers.limits" | "providers.models" | "chat.history" | "thread.history" => json!({}),
         other => panic!("{other}"),
     }
 }
@@ -1563,4 +1563,202 @@ fn providers_models_uses_the_configured_hub_without_an_override() {
     assert_eq!(out["status"], "completed", "{out}");
     assert_eq!(out["result"]["accounts"][0]["models"], json!(["my-model"]));
     assert_eq!(out["result"]["accounts"][0]["inFallbackList"], false);
+}
+
+#[test]
+fn chat_history_is_project_scoped_paginated_and_redacted() {
+    let h = Harness::new();
+    let wf = h.open();
+    dial(&wf, 75);
+    let secret = ["gh", "p_", "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4"].concat();
+
+    // Seed chat messages in two projects via real orc.chat turns.
+    for msg in [
+        "First message in proj-a",
+        &format!("Second message in proj-a with secret {secret}"),
+        "Third message in proj-a",
+    ] {
+        h.chat.push(ChatReply {
+            model: None,
+            text: format!("Reply to: {msg}"),
+            tool_calls: Vec::new(),
+            provider_instance_id: Some("scripted".into()),
+            output_tokens: 5,
+        });
+        wf.orc_chat(json!({"text": msg, "project_id": "proj-a"}), "local:test")
+            .unwrap();
+    }
+    h.chat.push(ChatReply {
+        model: None,
+        text: "Reply in proj-b".into(),
+        tool_calls: Vec::new(),
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+    });
+    wf.orc_chat(
+        json!({"text": "CONFIDENTIAL_PROJ_B_CHAT", "project_id": "proj-b"}),
+        "local:test",
+    )
+    .unwrap();
+
+    // Agent in proj-a reads newest-first page of 2 messages.
+    let page1 = wf
+        .builtin_tool_call(&agent("proj-a"), "chat.history", json!({"limit": 2}))
+        .unwrap();
+    assert_eq!(page1["status"], "completed", "{page1}");
+    assert_eq!(page1["result"]["project_id"], "proj-a");
+    let msgs1 = page1["result"]["messages"].as_array().unwrap();
+    assert_eq!(msgs1.len(), 2);
+    let seq0 = msgs1[0]["seq"].as_i64().unwrap();
+    let seq1 = msgs1[1]["seq"].as_i64().unwrap();
+    assert!(seq0 > seq1, "ordered newest-first");
+    let next_cursor = page1["result"]["next_before_seq"]
+        .as_i64()
+        .expect("more pages exist");
+    assert_eq!(next_cursor, seq1);
+
+    // Page 2 using before_seq returns strictly older proj-a messages and redacts secrets.
+    let page2 = wf
+        .builtin_tool_call(
+            &agent("proj-a"),
+            "chat.history",
+            json!({"before_seq": next_cursor, "limit": 10}),
+        )
+        .unwrap();
+    assert_eq!(page2["status"], "completed");
+    let msgs2 = page2["result"]["messages"].as_array().unwrap();
+    assert!(msgs2.len() >= 4);
+    assert!(msgs2
+        .iter()
+        .all(|m| m["seq"].as_i64().unwrap() < next_cursor));
+    assert!(page2["result"]["next_before_seq"].is_null());
+
+    let combined = format!("{page1}{page2}");
+    assert!(!combined.contains("CONFIDENTIAL_PROJ_B_CHAT"), "{combined}");
+    assert!(!combined.contains(&secret), "secret leaked: {combined}");
+    assert!(combined.contains("[REDACTED]"), "redacted marker missing");
+
+    // Passing project_id or out-of-range limit is rejected.
+    assert!(wf
+        .builtin_tool_call(
+            &agent("proj-a"),
+            "chat.history",
+            json!({"project_id": "proj-b"})
+        )
+        .is_err());
+    assert!(wf
+        .builtin_tool_call(&agent("proj-a"), "chat.history", json!({"limit": 0}))
+        .is_err());
+    assert!(wf
+        .builtin_tool_call(&agent("proj-a"), "chat.history", json!({"limit": 101}))
+        .is_err());
+
+    // Orchestrator sees chat.history and thread.history in orc.tools.
+    let tools = wf.orc_tools().unwrap();
+    let tool_list = tools["tools"].as_array().unwrap();
+    assert!(tool_list
+        .iter()
+        .any(|t| t["name"] == "chat.history" && t["action_key"] == "tool:chat.history"));
+    assert!(tool_list
+        .iter()
+        .any(|t| t["name"] == "thread.history" && t["action_key"] == "tool:thread.history"));
+}
+
+#[test]
+fn thread_history_uses_source_port_enforces_project_scope_and_supports_predecessor() {
+    #[derive(Debug)]
+    struct StubHistory;
+    impl tamma_workflows::tools::ThreadHistorySource for StubHistory {
+        fn thread_history(
+            &self,
+            query: &tamma_workflows::tools::ThreadHistoryQuery,
+        ) -> tamma_workflows::Result<Value> {
+            if query.thread_id.as_deref() == Some("th-other-proj") {
+                return Err(tamma_workflows::WorkflowError::new(
+                    tamma_core::ErrorCode::InvalidRequest,
+                    "cannot read threads from another project",
+                ));
+            }
+            let resolved = if query.predecessor || query.thread_id.is_none() {
+                "th-parent"
+            } else {
+                query.thread_id.as_deref().unwrap_or("th-sub")
+            };
+            Ok(json!({
+                "project_id": query.project_id,
+                "found": true,
+                "thread": {
+                    "thread_id": resolved,
+                    "parent_thread_id": if resolved == "th-sub" { json!("th-parent") } else { Value::Null },
+                    "role_id": "implementer",
+                    "title": "Sub-agent task",
+                    "work_state": "completed",
+                    "provider_instance_id": "claude-1",
+                    "model_id": "claude-sonnet-4",
+                },
+                "messages": [
+                    {"ordinal": 2, "kind": "attempt", "output": "Implemented feature cleanly."},
+                    {"ordinal": 1, "kind": "message", "body": "Please implement X."},
+                ],
+                "next_before_ordinal": Value::Null,
+            }))
+        }
+    }
+
+    let h = Harness::new();
+    let wf = h.open();
+    dial(&wf, 75);
+    wf.set_thread_history_source(Arc::new(StubHistory));
+
+    // Orchestrator reads a sub-agent's full transcript in its own project.
+    let sub = wf
+        .builtin_tool_call(
+            &tamma("proj-a"),
+            "thread.history",
+            json!({"thread_id": "th-sub"}),
+        )
+        .unwrap();
+    assert_eq!(sub["status"], "completed", "{sub}");
+    assert_eq!(sub["result"]["thread"]["thread_id"], "th-sub");
+    assert_eq!(sub["result"]["messages"].as_array().unwrap().len(), 2);
+
+    // Agent omits thread_id to read its predecessor/parent thread.
+    let pred = wf
+        .builtin_tool_call(&agent("proj-a"), "thread.history", json!({}))
+        .unwrap();
+    assert_eq!(pred["status"], "completed", "{pred}");
+    assert_eq!(pred["result"]["thread"]["thread_id"], "th-parent");
+
+    // Cross-project thread_id is rejected.
+    let err = wf
+        .builtin_tool_call(
+            &agent("proj-a"),
+            "thread.history",
+            json!({"thread_id": "th-other-proj"}),
+        )
+        .unwrap_err();
+    assert!(err.message.contains("another project"), "{}", err.message);
+
+    // Cross-project workflow_id is rejected before querying lineage.
+    let other_wf = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "proj-b", "issue_id": "ISS-B"}),
+            "local:test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let wf_err = wf
+        .builtin_tool_call(
+            &agent("proj-a"),
+            "thread.history",
+            json!({"workflow_id": other_wf}),
+        )
+        .unwrap_err();
+    assert!(
+        wf_err.message.contains("does not belong to this project"),
+        "{}",
+        wf_err.message
+    );
 }

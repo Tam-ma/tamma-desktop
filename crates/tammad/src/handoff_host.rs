@@ -163,6 +163,28 @@ impl ProjectHost for ThreadsHost {
     }
 }
 
+impl tamma_workflows::tools::ThreadHistorySource for ThreadsHost {
+    fn thread_history(
+        &self,
+        query: &tamma_workflows::tools::ThreadHistoryQuery,
+    ) -> tamma_workflows::Result<Value> {
+        self.threads
+            .thread_history(
+                &query.project_id,
+                query.caller_thread_id.as_deref(),
+                query.thread_id.as_deref(),
+                query.predecessor,
+                query.before_ordinal,
+                query.limit,
+            )
+            .map_err(|e| {
+                let mut wf_err = WorkflowError::new(e.code, e.message);
+                wf_err.data = e.data;
+                wf_err
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

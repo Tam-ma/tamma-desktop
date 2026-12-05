@@ -523,3 +523,148 @@ fn git_tools_wait_long_enough_for_hooks() {
     const { assert!(tamma_mcp::GIT_TOOL_TIMEOUT_MS >= 2 * 600_000) };
     assert_eq!(timeouts[2], 30_000);
 }
+
+#[test]
+fn read_tools_inject_agent_token_when_present_and_new_history_and_ask_tools_validate() {
+    // Without a token, read_only keeps tamma_thread_messages/read/list without injecting a token,
+    // while agent-only history and ask tools are absent.
+    let mut ro = McpServer::with_token(Plane::default(), ToolPolicy::agent(), None);
+    let ro_names = tool_names(&mut ro);
+    for t in [
+        "tamma_thread_messages",
+        "tamma_thread_read",
+        "tamma_thread_list",
+    ] {
+        assert!(ro_names.contains(&t.to_owned()), "read-only keeps {t}");
+    }
+    for t in [
+        "tamma_chat_history",
+        "tamma_thread_history",
+        "tamma_ask_orchestrator",
+        "tamma_ask_orchestrator_reply",
+    ] {
+        assert!(!ro_names.contains(&t.to_owned()), "{t} needs a credential");
+    }
+    let _ = run(
+        &mut ro,
+        &[
+            call_request(2, "tamma_thread_messages", json!({"thread_id": "t1"})),
+            call_request(3, "tamma_thread_read", json!({"thread_id": "t1"})),
+            call_request(4, "tamma_thread_list", json!({})),
+        ],
+    );
+    let ro_plane = ro.into_plane();
+    assert_eq!(ro_plane.calls.len(), 3);
+    for (_, params) in &ro_plane.calls {
+        assert!(
+            params.get("agent_token").is_none(),
+            "no token present -> none injected: {params}"
+        );
+    }
+
+    // With a token, thread read tools automatically inject agent_token, and new history + ask
+    // tools route with validation and expected timeouts.
+    let mut server = McpServer::with_token(
+        Plane::default(),
+        ToolPolicy::agent(),
+        Some(TOKEN.to_owned()),
+    )
+    .with_turn_id(Some("turn-live-1".into()));
+    let mut requests = init_requests();
+    requests.push(call_request(
+        2,
+        "tamma_thread_messages",
+        json!({"thread_id": "t1", "limit": 10}),
+    ));
+    requests.push(call_request(
+        3,
+        "tamma_thread_read",
+        json!({"thread_id": "t1"}),
+    ));
+    requests.push(call_request(4, "tamma_thread_list", json!({})));
+    requests.push(call_request(
+        5,
+        "tamma_chat_history",
+        json!({"before_seq": 42, "limit": 25}),
+    ));
+    requests.push(call_request(
+        6,
+        "tamma_thread_history",
+        json!({"predecessor": true, "limit": 20}),
+    ));
+    requests.push(call_request(
+        7,
+        "tamma_ask_orchestrator",
+        json!({
+            "question": "Should we use Postgres or SQLite?",
+            "context": "Found both drivers in Cargo.toml",
+            "options": ["Use SQLite", {"label": "Postgres", "text": "Use Postgres", "recommended": true}],
+            "needs_user_intent": false
+        }),
+    ));
+    requests.push(call_request(
+        8,
+        "tamma_ask_orchestrator_reply",
+        json!({"request_id": "ask-1", "timeout_ms": 15_000}),
+    ));
+    // Invalid calls rejected before reaching daemon:
+    requests.push(call_request(
+        9,
+        "tamma_chat_history",
+        json!({"project_id": "other"}),
+    ));
+    requests.push(call_request(
+        10,
+        "tamma_chat_history",
+        json!({"limit": 101}),
+    ));
+    requests.push(call_request(
+        11,
+        "tamma_ask_orchestrator",
+        json!({"question": "hi", "options": [{"unknown_key": true}]}),
+    ));
+
+    let responses = run(&mut server, &requests);
+    for (offset, response) in responses[1..=7].iter().enumerate() {
+        let idx = offset + 1;
+        assert_eq!(
+            response["result"]["isError"], false,
+            "idx {idx}: {response}"
+        );
+    }
+    for (offset, response) in responses[8..=10].iter().enumerate() {
+        let idx = offset + 8;
+        assert_eq!(
+            response["result"]["isError"], true,
+            "idx {idx}: {response}"
+        );
+    }
+
+    let plane = server.into_plane();
+    let methods: Vec<&str> = plane.calls.iter().map(|(m, _)| m.as_str()).collect();
+    assert_eq!(
+        methods,
+        vec![
+            "thread.messages",
+            "thread.get",
+            "thread.list",
+            "orc.tool.chat.history",
+            "orc.tool.thread.history",
+            "orc.tool.orc.ask",
+            "orc.tool.orc.ask.reply",
+        ]
+    );
+    for (m, params) in &plane.calls {
+        assert_eq!(params["agent_token"], TOKEN, "{m} must carry agent_token");
+    }
+    assert_eq!(plane.calls[5].1["turn_id"], "turn-live-1");
+    assert_eq!(plane.calls[6].1["turn_id"], "turn-live-1");
+    assert_eq!(
+        plane.timeouts[5], 120_000,
+        "ask orchestrator gets 120s timeout"
+    );
+    assert_eq!(
+        plane.timeouts[6], 25_000,
+        "ask reply extends timeout_ms by 10s"
+    );
+}

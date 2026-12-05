@@ -136,28 +136,87 @@ pub(super) fn call(
     }
 }
 
-/// `orc.agent.*`: only a **running** provider turn may ask, and only for itself. The workflow,
-/// project and role come from the daemon's own record of that turn; caller-supplied ids are
+/// `orc.agent.*` and `orc.tool.orc.ask*`: only a **running** provider turn or a live
+/// agent-token attempt may ask, and only for itself. The workflow/thread, project and role
+/// come from the daemon's own record of that turn or attempt; caller-supplied ids are
 /// cross-checked, never trusted. Answers to a Needs-you question still go only through
 /// `task.respond` (Desktop session gate).
 fn agent_call(
     wf: &Workflows,
     turns: &tamma_providers::turns::ActiveTurnRegistry,
+    threads: Option<&tamma_threads::Threads>,
     principal: &str,
     method: &str,
-    raw: Value,
+    mut raw: Value,
 ) -> Result<Value, WorkflowError> {
-    let turn_id = raw["turn_id"].as_str().unwrap_or_default();
-    let Some(identity) = turns.running_identity(turn_id) else {
-        return Err(WorkflowError::new(
-            ErrorCode::InvalidRequest,
+    let refused = |msg: &str| WorkflowError::new(ErrorCode::InvalidRequest, msg.to_owned());
+    let turn_id = raw["turn_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let token = raw["agent_token"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned);
+    let session = if let Some(tid) = turn_id.as_deref() {
+        if let Some(identity) = turns.running_identity(tid) {
+            if let Some(tok) = token.as_deref() {
+                let threads = threads.ok_or_else(|| refused("agent threads are unavailable"))?;
+                let info = threads
+                    .agent_session_info(tok)
+                    .map_err(|_| refused("invalid or expired agent token"))?;
+                if identity
+                    .project_id
+                    .as_deref()
+                    .filter(|p| !p.is_empty())
+                    .is_some_and(|p| p != info.project_id)
+                {
+                    return Err(refused("agent token does not match the running turn's project"));
+                }
+            }
+            tamma_workflows::orc::agent::AgentSession::from(identity)
+        } else {
+            return Err(refused(
+                "only a running agent can ask its project's Tamma, and only for its own turn",
+            ));
+        }
+    } else if let Some(tok) = token.as_deref() {
+        let threads = threads.ok_or_else(|| refused("agent threads are unavailable"))?;
+        let info = threads
+            .agent_session_info(tok)
+            .map_err(|_| refused("invalid or expired agent token"))?;
+        let bound_turn_id = format!("attempt:{}", info.attempt_id);
+        let workflow_id = info
+            .root_workflow_id
+            .unwrap_or_else(|| info.thread_id.clone());
+        if let Some(obj) = raw.as_object_mut() {
+            obj.insert("turn_id".into(), Value::String(bound_turn_id.clone()));
+        }
+        tamma_workflows::orc::agent::AgentSession {
+            turn_id: bound_turn_id,
+            workflow_id,
+            project_id: Some(info.project_id),
+            role: Some(info.role_id),
+            thread_id: Some(info.thread_id),
+        }
+    } else {
+        return Err(refused(
             "only a running agent can ask its project's Tamma, and only for its own turn",
         ));
     };
-    let session = tamma_workflows::orc::agent::AgentSession::from(identity);
+    if let Some(obj) = raw.as_object_mut() {
+        obj.remove("agent_token");
+        if method == "orc.tool.orc.ask" {
+            obj.entry("kind".to_owned())
+                .or_insert_with(|| Value::String("help".into()));
+            obj.entry("wants_reply".to_owned())
+                .or_insert(Value::Bool(true));
+        }
+    }
     match method {
-        "orc.agent.request" => wf.orc_agent_request(raw, principal, &session),
-        "orc.agent.reply" => wf.orc_agent_reply(raw, &session),
+        "orc.agent.request" | "orc.tool.orc.ask" => wf.orc_agent_request(raw, principal, &session),
+        "orc.agent.reply" | "orc.tool.orc.ask.reply" => wf.orc_agent_reply(raw, &session),
         other => Err(WorkflowError::new(
             ErrorCode::MethodNotFound,
             format!("unknown method `{other}`"),
@@ -365,8 +424,11 @@ pub(crate) async fn dispatch(
     let threads = state.threads.clone();
     let turns = state.turns.clone();
     match tokio::task::spawn_blocking(move || {
-        if method.starts_with("orc.agent.") {
-            return agent_call(&wf, &turns, &principal, &method, raw).map_err(rpc_error);
+        if method.starts_with("orc.agent.")
+            || matches!(method.as_str(), "orc.tool.orc.ask" | "orc.tool.orc.ask.reply")
+        {
+            return agent_call(&wf, &turns, threads.as_deref(), &principal, &method, raw)
+                .map_err(rpc_error);
         }
         if method.starts_with("orc.tool.") {
             return tool_call(&wf, threads.as_deref(), desktop, &principal, &method, raw)

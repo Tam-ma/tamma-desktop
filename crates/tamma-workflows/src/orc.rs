@@ -734,6 +734,18 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         "mutation",
         "Take on an issue: read it, check it is clear, tell the person up front how automatic the work will be, and start it unless they are needed first. Args: issue.",
     ),
+    (
+        "chat.history",
+        Some("tool:chat.history"),
+        "read",
+        "Read this project's chat history between the person and Tamma, newest first. Args: before_seq (optional cursor), limit (1-100, default 50).",
+    ),
+    (
+        "thread.history",
+        Some("tool:thread.history"),
+        "read",
+        "Read a thread's full paged transcript (messages, attempt outputs, metadata, and provider-switch lineage) within this project. Args: thread_id (optional for agents to read predecessor), predecessor (bool), workflow_id (optional), before_ordinal, limit (1-100, default 50).",
+    ),
 ];
 
 /// Jev as a reasoning step (benchmark setups): listed and callable only when the project sets

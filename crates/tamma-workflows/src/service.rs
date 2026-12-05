@@ -318,6 +318,7 @@ pub struct Workflows {
     pub(crate) issues: Mutex<Option<Arc<crate::issue_sources::IssueSources>>>,
     pub(crate) limits: Mutex<Option<Arc<dyn crate::tools::LimitsSource>>>,
     models: Mutex<Option<Arc<dyn crate::tools::ModelsSource>>>,
+    pub(crate) thread_history: Mutex<Option<Arc<dyn crate::tools::ThreadHistorySource>>>,
     pub(crate) peer_transport: Mutex<Arc<dyn crate::orc::peer::PeerTransport>>,
     /// The Brain's `desktop-requirements` backend (installed by the host when signed in).
     pub(crate) requirements_brain: Mutex<Option<Arc<dyn crate::requirements::RequirementsBackend>>>,
@@ -386,6 +387,7 @@ impl Workflows {
             issues: Mutex::new(None),
             limits: Mutex::new(None),
             models: Mutex::new(None),
+            thread_history: Mutex::new(None),
             peer_transport: Mutex::new(Arc::new(
                 crate::orc::peer::LocalOnlyPeerTransport::default(),
             )),
@@ -523,6 +525,17 @@ impl Workflows {
                 .clone()
                 .map(|hub| hub as Arc<dyn crate::tools::ModelsSource>)
         })
+    }
+
+    /// Installs the thread-history port used by `thread.history` (the daemon wires `Threads`).
+    pub fn set_thread_history_source(&self, source: Arc<dyn crate::tools::ThreadHistorySource>) {
+        *lock(&self.thread_history) = Some(source);
+    }
+
+    pub(crate) fn thread_history_source(
+        &self,
+    ) -> Option<Arc<dyn crate::tools::ThreadHistorySource>> {
+        lock(&self.thread_history).clone()
     }
 
     /// Installs the issue sources behind the `issue.*` tools and alert watchers.

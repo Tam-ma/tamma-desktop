@@ -75,6 +75,7 @@ enum ArgType {
     Str,
     Int,
     Bool,
+    HelpOptions,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -381,7 +382,126 @@ pub static TOOLS: &[ToolDef] = &[
         args: &[req("watch_id", "The watcher to cancel.")],
         route: |_| "orc.tool.watch.cancel",
     },
+    ToolDef {
+        name: "tamma_chat_history",
+        description: "Read this project's chat history between the person and Tamma (the Orchestrator), newest first. Strictly scoped to your own project.",
+        read_only: true,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[
+            Arg {
+                name: "before_seq",
+                description: "Exclusive sequence cursor for older chat messages.",
+                ..LIMIT
+            },
+            LIMIT,
+        ],
+        route: |_| "orc.tool.chat.history",
+    },
+    ToolDef {
+        name: "tamma_thread_history",
+        description: "Read a thread's full paged transcript (messages, attempt outputs, metadata, and provider-switch lineage) in your project. Omit `thread_id` or set `predecessor: true` to read your predecessor/parent thread's history.",
+        read_only: true,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[
+            s("thread_id", "Target thread id in your project (omit to read your predecessor/parent thread)."),
+            Arg {
+                name: "predecessor",
+                ty: ArgType::Bool,
+                required: false,
+                description: "Read your predecessor/parent thread in this project.",
+            },
+            s("workflow_id", "Optional workflow id in your project to include provider-switch lineage."),
+            Arg {
+                name: "before_ordinal",
+                description: "Exclusive transcript ordinal cursor.",
+                ..LIMIT
+            },
+            LIMIT,
+        ],
+        route: |_| "orc.tool.thread.history",
+    },
+    ToolDef {
+        name: "tamma_ask_orchestrator",
+        description: "Ask your project's Orchestrator (Tamma) a question mid-work and receive its context-grounded answer, or escalate to Needs you when human intent is required. Continue your work using the reply.",
+        read_only: true,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[
+            req("question", "Your question for the project's Orchestrator."),
+            s("request_id", "Optional idempotency key (auto-generated if omitted)."),
+            Arg {
+                name: "options",
+                ty: ArgType::HelpOptions,
+                required: false,
+                description: "Optional list of up to 8 choices (strings or {label, text, recommended} objects).",
+            },
+            s("context", "Optional brief context for the Orchestrator (redacted and treated as untrusted data)."),
+            Arg {
+                name: "needs_user_intent",
+                ty: ArgType::Bool,
+                required: false,
+                description: "Set true when only the person can decide (escalates to Needs you).",
+            },
+        ],
+        route: |_| "orc.tool.orc.ask",
+    },
+    ToolDef {
+        name: "tamma_ask_orchestrator_reply",
+        description: "Check or wait for the reply to a question previously asked via `tamma_ask_orchestrator` (for example after it escalated to Needs you).",
+        read_only: true,
+        needs_agent_token: true,
+        wait_timeout: true,
+        args: &[
+            req("request_id", "The request_id returned by tamma_ask_orchestrator."),
+            Arg {
+                name: "timeout_ms",
+                description: "Optional wait deadline in milliseconds (0-600000).",
+                ..LIMIT
+            },
+        ],
+        route: |_| "orc.tool.orc.ask.reply",
+    },
 ];
+
+fn valid_help_options(v: &Value) -> bool {
+    let Some(items) = v.as_array() else {
+        return false;
+    };
+    if items.len() > 8 {
+        return false;
+    }
+    items.iter().all(|item| match item {
+        Value::String(s) => !s.trim().is_empty() && s.len() <= 500,
+        Value::Object(m) => {
+            if !m.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "label" | "text" | "action_key" | "recommended"
+                )
+            }) {
+                return false;
+            }
+            let text_ok = m.get("text").is_none_or(|v| {
+                v.as_str()
+                    .is_some_and(|s| !s.trim().is_empty() && s.len() <= 500)
+            });
+            let label_ok = m.get("label").is_none_or(|v| {
+                v.as_str()
+                    .is_some_and(|s| !s.trim().is_empty() && s.len() <= 500)
+            });
+            let has_wording = m.contains_key("text") || m.contains_key("label");
+            let action_ok = m.get("action_key").is_none_or(|v| {
+                v.as_str()
+                    .is_some_and(|s| !s.trim().is_empty() && s.len() <= 160)
+            });
+            let rec_ok = m.get("recommended").is_none_or(Value::is_boolean);
+            text_ok && label_ok && has_wording && action_ok && rec_ok
+        }
+        _ => false,
+    })
+}
 
 fn tool(name: &str) -> Option<&'static ToolDef> {
     TOOLS.iter().find(|t| t.name == name)
@@ -390,9 +510,17 @@ fn tool(name: &str) -> Option<&'static ToolDef> {
 impl ToolDef {
     fn bounds(&self, name: &str) -> (u64, u64) {
         match name {
+            "timeout_ms" if self.name == "tamma_ask_orchestrator_reply" => (0, 600_000),
             "timeout_ms" => (1000, 600000),
-            "before_ordinal" => (1, i64::MAX as u64),
-            "limit" if self.name == "tamma_thread_messages" => (1, 100),
+            "before_ordinal" | "before_seq" => (1, i64::MAX as u64),
+            "limit"
+                if matches!(
+                    self.name,
+                    "tamma_thread_messages" | "tamma_chat_history" | "tamma_thread_history"
+                ) =>
+            {
+                (1, 100)
+            }
             "interval_minutes" => (5, 1440),
             "in_minutes" => (1, 527_040),
             _ => (1, 1000),
@@ -411,6 +539,26 @@ impl ToolDef {
                     json!({"type": "integer", "minimum": self.bounds(a.name).0, "maximum": self.bounds(a.name).1, "description": a.description})
                 }
                 ArgType::Bool => json!({"type": "boolean", "description": a.description}),
+                ArgType::HelpOptions => json!({
+                    "type": "array",
+                    "maxItems": 8,
+                    "description": a.description,
+                    "items": {
+                        "oneOf": [
+                            {"type": "string"},
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "label": {"type": "string"},
+                                    "text": {"type": "string"},
+                                    "action_key": {"type": "string"},
+                                    "recommended": {"type": "boolean"}
+                                },
+                                "additionalProperties": false
+                            }
+                        ]
+                    }
+                }),
             };
             props.insert(a.name.into(), ty);
             if a.required {
@@ -457,6 +605,8 @@ impl ToolDef {
                             <= match k.as_str() {
                                 "text" | "comment" => 32768,
                                 "message" => 16384,
+                                "context" => 8000,
+                                "question" => 4000,
                                 _ => 256,
                             }
                 }),
@@ -464,6 +614,7 @@ impl ToolDef {
                 ArgType::Int => v
                     .as_u64()
                     .is_some_and(|n| (self.bounds(k).0..=self.bounds(k).1).contains(&n)),
+                ArgType::HelpOptions => valid_help_options(v),
             };
             if !ok {
                 return Err(format!("argument `{k}` has an invalid value"));
@@ -599,6 +750,7 @@ pub struct McpServer<C> {
     plane: C,
     policy: ToolPolicy,
     agent_token: Option<String>,
+    turn_id: Option<String>,
     initialized: bool,
 }
 
@@ -637,7 +789,12 @@ impl<C: ControlPlane> McpServer<C> {
         } else {
             std::env::var("TAMMA_AGENT_TOKEN").ok()
         };
-        Self::with_token(plane, policy, token)
+        let turn_id = std::env::var("TAMMA_TURN_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let mut server = Self::with_token(plane, policy, token);
+        server.turn_id = turn_id;
+        server
     }
     pub fn with_token(plane: C, mut policy: ToolPolicy, token: Option<String>) -> Self {
         let agent_token = token.filter(|s| !s.is_empty());
@@ -646,10 +803,17 @@ impl<C: ControlPlane> McpServer<C> {
         }
         McpServer {
             agent_token,
+            turn_id: None,
             plane,
             policy,
             initialized: false,
         }
+    }
+
+    /// Associates a running turn id (e.g. `TAMMA_TURN_ID`) for ask-orchestrator session binding.
+    pub fn with_turn_id(mut self, turn_id: Option<String>) -> Self {
+        self.turn_id = turn_id.filter(|s| !s.trim().is_empty());
+        self
     }
 
     pub fn initialized(&self) -> bool {
@@ -735,9 +899,34 @@ impl<C: ControlPlane> McpServer<C> {
         };
         if def.needs_agent_token {
             args["agent_token"] = json!(self.agent_token);
+        } else if matches!(
+            def.name,
+            "tamma_thread_messages" | "tamma_thread_read" | "tamma_thread_list"
+        ) {
+            if let Some(token) = &self.agent_token {
+                args["agent_token"] = json!(token);
+            }
+        }
+        if matches!(
+            def.name,
+            "tamma_ask_orchestrator" | "tamma_ask_orchestrator_reply"
+        ) {
+            if let Some(turn_id) = &self.turn_id {
+                args["turn_id"] = json!(turn_id);
+            }
         }
         let timeout = if def.wait_timeout {
-            args["timeout_ms"].as_u64().unwrap_or(120000).min(600000) + 10000
+            if def.name == "tamma_ask_orchestrator_reply" {
+                match args["timeout_ms"].as_u64() {
+                    Some(ms) if ms > 0 => ms.min(600_000) + 10_000,
+                    _ => 30_000,
+                }
+            } else {
+                args["timeout_ms"].as_u64().unwrap_or(120000).min(600000) + 10000
+            }
+        } else if def.name == "tamma_ask_orchestrator" {
+            // Orchestrator reply may invoke a chat model turn.
+            120_000
         } else if matches!(def.name, "tamma_git_commit" | "tamma_git_push") {
             // A commit's hooks and then a push's each get up to 10 minutes.
             GIT_TOOL_TIMEOUT_MS
@@ -859,7 +1048,18 @@ impl ControlPlane for DaemonControlPlane {
                     let rpc = e.rpc().expect("checked above");
                     return Err(rpc_error_text(&rpc.message, rpc.data.as_ref()));
                 }
-                Err(e) if attempt == 1 || matches!(method, "thread.send" | "thread.wait") => {
+                Err(e)
+                    if attempt == 1
+                        || matches!(
+                            method,
+                            "thread.send"
+                                | "thread.wait"
+                                | "orc.agent.request"
+                                | "orc.agent.reply"
+                                | "orc.tool.orc.ask"
+                                | "orc.tool.orc.ask.reply"
+                        ) =>
+                {
                     return Err(format!("tammad connection failed: {e}"))
                 }
                 // Dropped connection: reconnect once.

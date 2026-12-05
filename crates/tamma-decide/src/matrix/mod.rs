@@ -957,7 +957,7 @@ mod tests {
         assert_eq!(m.dial.max, 100);
         assert_eq!(m.dial.default, 75);
         assert_eq!(m.dial.never, 101);
-        assert_eq!(m.actions.len(), 308);
+        assert_eq!(m.actions.len(), 309);
         assert_eq!(m.plumbing.len(), 6);
         assert_eq!(m.facts.len(), 36);
 
@@ -1169,5 +1169,44 @@ aliases = ["platform-task:governance.policy.update"]
             ActionMatrix::from_toml(&bad),
             Err(MatrixError::LockedActionNotAlwaysAsk { id, level: 90 }) if id == "governance.change"
         ));
+    }
+
+    #[test]
+    fn orc_ask_and_history_tools_are_catalogued_in_v2_matrix() {
+        let m = shipped_matrix();
+        let ask = m.action_by_id("orc.ask").expect("orc.ask exists");
+        assert_eq!(ask.level, 15);
+        assert_eq!(ask.traits.group, "planning-and-analysis");
+        assert_eq!(ask.traits.scope, ActionScope::Project);
+        assert!(ask.traits.flags.contains(&MatrixFlag::ReadOnly));
+        assert_eq!(m.canonical_action_id("tool:orc.ask"), Some("orc.ask"));
+        for rule in [
+            "mcp__tamma__tamma_ask_orchestrator",
+            "mcp__tamma__tamma_ask_orchestrator_reply",
+            "rpc(orc.agent.request)",
+            "rpc(orc.agent.reply)",
+        ] {
+            assert!(
+                ask.match_rules.iter().any(|r| r == rule),
+                "orc.ask missing match rule {rule}"
+            );
+        }
+
+        let data_read = m.action_by_id("data.read").expect("data.read exists");
+        assert_eq!(data_read.level, 1);
+        assert_eq!(m.canonical_action_id("tool:chat.history"), Some("data.read"));
+        assert_eq!(
+            m.canonical_action_id("tool:thread.history"),
+            Some("data.read")
+        );
+        for rule in [
+            "mcp__tamma__tamma_chat_history",
+            "mcp__tamma__tamma_thread_history",
+        ] {
+            assert!(
+                data_read.match_rules.iter().any(|r| r == rule),
+                "data.read missing match rule {rule}"
+            );
+        }
     }
 }

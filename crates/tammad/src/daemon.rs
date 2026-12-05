@@ -679,6 +679,9 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         wf.set_project_host(Arc::new(crate::handoff_host::ThreadsHost {
             threads: threads.clone(),
         }));
+        wf.set_thread_history_source(Arc::new(crate::handoff_host::ThreadsHost {
+            threads: threads.clone(),
+        }));
         let prompts = threads.clone();
         wf.set_role_prompts(Arc::new(move |repo, role, action| {
             prompts.role_prompt(repo, role, action).map_err(|e| {

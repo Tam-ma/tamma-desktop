@@ -1832,3 +1832,210 @@ async fn before_the_tutorial_nothing_runs_by_itself() {
     assert_eq!(fx.forge.performed().len(), 3);
     daemon.shutdown().await;
 }
+
+/// End-to-end daemon test covering Items 6A, 6B, 6C, and 7:
+/// - `orc.tool.chat.history` with an `agent_token` returns only the agent's own project chat;
+/// - `orc.tool.thread.history` wired to `Threads` reads same-project/predecessor transcripts and
+///   refuses cross-project threads;
+/// - `orc.tool.orc.ask` + `orc.tool.orc.ask.reply` bind via `agent_token` (without requiring a
+///   separate `ActiveTurnRegistry` turn_id), answer with project chat context, and escalate to
+///   `Needs you` when `needs_user_intent: true`.
+#[tokio::test]
+async fn daemon_agent_history_and_ask_orchestrator_round_trip() {
+    use sha2::{Digest, Sha256};
+    use tamma_workflows::ports::ChatReply;
+
+    let fx = Fx::new();
+    let daemon = fx.start().await;
+    let mut desktop = client(&daemon).await;
+    let mut peer = Client::connect_and_hello(daemon.endpoint(), "agent-mcp")
+        .await
+        .unwrap();
+
+    // Seed project chat in proj-a and proj-b.
+    fx.chat.push(ChatReply {
+        model: None,
+        text: "We will keep API v1 backwards compatible.".into(),
+        tool_calls: Vec::new(),
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 10,
+    });
+    call(
+        &mut desktop,
+        "orc.chat",
+        json!({"text": "Keep API v1 backwards compatible.", "project_id": "proj-a"}),
+    )
+    .await;
+    fx.chat.push(ChatReply {
+        model: None,
+        text: "Noted for proj-b.".into(),
+        tool_calls: Vec::new(),
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+    });
+    call(
+        &mut desktop,
+        "orc.chat",
+        json!({"text": "CONFIDENTIAL_PROJ_B_NOTE", "project_id": "proj-b"}),
+    )
+    .await;
+
+    // Create parent + child thread in proj-a, plus an isolated thread in proj-b.
+    let parent = call(
+        &mut desktop,
+        "thread.create",
+        json!({"title": "Parent plan", "project_id": "proj-a", "role": "orchestrator"}),
+    )
+    .await;
+    let parent_id = parent["thread_id"].as_str().unwrap().to_owned();
+    let other = call(
+        &mut desktop,
+        "thread.create",
+        json!({"title": "Secret B thread", "project_id": "proj-b", "role": "orchestrator"}),
+    )
+    .await;
+    let other_id = other["thread_id"].as_str().unwrap().to_owned();
+
+    // Insert a delegated child thread under parent_id and mint a live agent_token for it.
+    let child_id = "th-child-ask-1";
+    let token = "tamma_agent_abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
+    let db = rusqlite::Connection::open(fx.home.dir.path().join("threads/threads.sqlite")).unwrap();
+    let now = tamma_core::now_rfc3339();
+    db.execute(
+        "INSERT INTO threads (
+            thread_id, parent_thread_id, root_thread_id, root_workflow_id, project_id, kind,
+            role_id, title, task, options, workspace_mode, workspace_state, work_state,
+            autonomy_level, depth, generation, cancel_fenced, requires_approval, one_shot,
+            turns, tokens, created_at, updated_at
+        ) VALUES (?1, ?2, ?2, NULL, 'proj-a', 'interactive', 'implementer', 'Child task', 'Do work',
+                  '{}', 'scratch', 'ready', 'working', 75, 1, 1, 0, 0, 0, 0, 0, ?3, ?3)",
+        rusqlite::params![child_id, parent_id, now],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO thread_messages (message_id, thread_id, ordinal, mode, body, state, generation, created_at)
+         VALUES ('msg-parent-1', ?1, 1, 'queue', 'Parent context: keep API v1 stable', 'completed', 1, ?2)",
+        rusqlite::params![parent_id, now],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO thread_messages (message_id, thread_id, ordinal, mode, body, state, generation, created_at)
+         VALUES ('msg-other-1', ?1, 1, 'queue', 'OTHER_PROJECT_TRANSCRIPT', 'completed', 1, ?2)",
+        rusqlite::params![other_id, now],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO agent_tokens (token_hash, thread_id, attempt_id, project_id, hop, expires_at)
+         VALUES (?1, ?2, 'att-child-1', 'proj-a', 0, unixepoch() + 3600)",
+        rusqlite::params![token_hash, child_id],
+    )
+    .unwrap();
+    drop(db);
+
+    // 1. chat.history via orc.tool.chat.history returns only proj-a chat.
+    let chat_hist = call(
+        &mut peer,
+        "orc.tool.chat.history",
+        json!({"agent_token": token, "limit": 20}),
+    )
+    .await;
+    assert_eq!(chat_hist["status"], "completed", "{chat_hist}");
+    assert_eq!(chat_hist["result"]["project_id"], "proj-a");
+    let chat_text = chat_hist.to_string();
+    assert!(chat_text.contains("Keep API v1 backwards compatible"));
+    assert!(!chat_text.contains("CONFIDENTIAL_PROJ_B_NOTE"));
+
+    // 2. thread.history via orc.tool.thread.history reads parent predecessor and blocks proj-b.
+    let pred_hist = call(
+        &mut peer,
+        "orc.tool.thread.history",
+        json!({"agent_token": token, "predecessor": true}),
+    )
+    .await;
+    assert_eq!(pred_hist["status"], "completed", "{pred_hist}");
+    assert_eq!(pred_hist["result"]["found"], true);
+    assert_eq!(pred_hist["result"]["thread"]["thread_id"], parent_id);
+    assert!(pred_hist.to_string().contains("Parent context: keep API v1 stable"));
+
+    let cross_err = call_err(
+        &mut peer,
+        "orc.tool.thread.history",
+        json!({"agent_token": token, "thread_id": other_id}),
+    )
+    .await;
+    assert_eq!(cross_err.kind(), Some(tamma_core::ErrorCode::InvalidRequest));
+    assert!(!cross_err.message.contains("OTHER_PROJECT_TRANSCRIPT"));
+
+    // 3. orc.tool.orc.ask binds via agent_token and answers using proj-a chat context.
+    fx.chat.push(ChatReply {
+        model: None,
+        text: "Keep API v1 endpoints intact as requested in project chat.".into(),
+        tool_calls: Vec::new(),
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 12,
+    });
+    let asked = call(
+        &mut peer,
+        "orc.tool.orc.ask",
+        json!({
+            "agent_token": token,
+            "question": "Can I break API v1?",
+            "context": "Refactoring HTTP handlers",
+        }),
+    )
+    .await;
+    assert_eq!(asked["state"], "answered", "{asked}");
+    assert_eq!(asked["project_id"], "proj-a");
+    assert_eq!(asked["answer"]["writer"], "model");
+    assert!(asked["answer"]["reply"]
+        .as_str()
+        .unwrap()
+        .contains("Keep API v1 endpoints intact"));
+
+    // 4. needs_user_intent: true escalates to Needs you; Desktop answers; agent reads reply.
+    let esc = call(
+        &mut peer,
+        "orc.tool.orc.ask",
+        json!({
+            "agent_token": token,
+            "request_id": "ask-esc-daemon",
+            "question": "Should we drop legacy XML support?",
+            "options": ["Proceed with dropping XML", "Skip dropping XML"],
+            "needs_user_intent": true,
+        }),
+    )
+    .await;
+    assert_eq!(esc["state"], "needs_you", "{esc}");
+    let task_id = esc["task_id"].as_str().unwrap().to_owned();
+
+    let resolved = call(
+        &mut desktop,
+        "task.respond",
+        json!({
+            "task_id": task_id,
+            "expected_revision": 1,
+            "command_id": "cmd-answer-esc",
+            "response": "accept",
+            "choice": "option_2",
+        }),
+    )
+    .await;
+    assert_eq!(resolved["task"]["state"], "resolved");
+
+    let reply = call(
+        &mut peer,
+        "orc.tool.orc.ask.reply",
+        json!({
+            "agent_token": token,
+            "request_id": "ask-esc-daemon",
+            "timeout_ms": 500,
+        }),
+    )
+    .await;
+    assert_eq!(reply["state"], "answered", "{reply}");
+    assert_eq!(reply["answer"]["writer"], "user");
+    assert_eq!(reply["answer"]["choice"], "option_2");
+
+    daemon.shutdown().await;
+}
