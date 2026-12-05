@@ -2973,3 +2973,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod registry_contract_tests;

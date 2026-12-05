@@ -132,11 +132,25 @@ async fn connect_bind_route_and_unbind_through_the_background_service() {
     let project = call(&mut c, "project.add", json!({"path": folder})).await;
     let project_id = project["project_id"].as_str().unwrap().to_owned();
 
+    let waiting = call(&mut c, "brain.github.connect.start", json!({})).await;
+    assert_eq!(waiting["connect"]["status"], "waiting");
+    let stopped = call(&mut c, "brain.github.connect.cancel", json!({})).await;
+    assert_eq!(stopped["cancelled"], true);
+    let read = call(&mut c, "brain.github.connect.status", json!({})).await;
+    assert_eq!(
+        read["connect"]["connect_id"],
+        waiting["connect"]["connect_id"]
+    );
+    assert_eq!(read["connect"]["status"], "cancelled");
+    assert!(read["connect"]["install_url"].is_null());
+
     // Connect with the code GitHub's page shows.
     let ticket = mock.github_ticket(77, &[repo_id]);
     let s = call(&mut c, "brain.github.connect.code", json!({"code": ticket})).await;
     assert_eq!(s["connected"], true, "{s}");
     assert_eq!(s["installation_id"], 77);
+    let sync = call(&mut c, "brain.github.sync", json!({})).await;
+    assert_eq!(sync["installation_id"], 77);
     eventually("bound", || async {
         mock.github_bindings() == vec![(77, repo_id)]
     })

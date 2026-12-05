@@ -256,15 +256,16 @@ if tasks:
         "command_id": "orphan-approve-1",
         "response": "accept",
     }, {"kind": "cli_tty"})
-with open(out_path, "w") as f:
+with open(out_path + ".tmp", "w") as f:
     json.dump({"ppid": os.getppid(), "cli_rc": rc, "dial_set": dial_set, "approve": approve}, f)
+os.replace(out_path + ".tmp", out_path)
 "#,
     )
     .unwrap();
 
     let script = format!(
         r#"#!/usr/bin/env python3
-import fcntl, json, os, pty, select, subprocess, sys, termios, time
+import errno, fcntl, json, os, pty, select, subprocess, sys, termios, time
 # Debug `tamma` builds a test spawns never use the real keychain.
 os.environ["TAMMA_TEST_NO_OS_KEYCHAIN"] = "1"
 
@@ -294,19 +295,23 @@ proc = subprocess.Popen(
 )
 os.close(slave)
 pty_out = b""
-deadline = time.time() + 10.0
-while time.time() < deadline:
-    r, _, _ = select.select([master], [], [], 0.05)
-    if r:
-        try:
-            chunk = os.read(master, 4096)
-            if not chunk:
-                break
-            pty_out += chunk
-        except OSError:
-            break
-    if proc.poll() is not None:
+deadline = time.monotonic() + 10.0
+# Process exit can precede the last readable PTY bytes. Drain through EOF (EIO on Linux).
+while True:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
+        proc.kill()
+        proc.wait()
+        raise TimeoutError("timed out draining CLI PTY output")
+    try:
+        chunk = os.read(master, 4096)
+    except OSError as error:
+        if error.errno != errno.EIO:
+            raise
         break
+    if not chunk:
+        break
+    pty_out += chunk
 pty_rc = proc.wait(timeout=5)
 os.close(master)
 

@@ -282,6 +282,19 @@ async fn peer_send_asks_for_desktop_approval_and_completes_round_trip_with_metad
     assert_eq!(status["state"], "replied", "{status}");
     assert_eq!(status["reply"], "Schema v2 is ready.");
 
+    let wake = desktop
+        .call(
+            "orc.peer.wake",
+            json!({
+                "project_id": proj_beta, "message_id": "daemon-pm-1"
+            }),
+        )
+        .await
+        .unwrap();
+    let cached = &wake["replies"][0];
+    assert_eq!(cached["replayed"], true);
+    assert_eq!(cached["reply"], status["reply"]);
+
     // Verify metadata-only events in the DCB event store contain no message body text.
     let replayed = desktop
         .call(
