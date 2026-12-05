@@ -466,3 +466,27 @@ fn conflicting_stored_entity_rolls_back_the_incoming_import_and_keeps_its_origin
     assert_eq!((owner.as_str(), content.as_str()), ("original", "{}"));
     assert_eq!(&table_counts(&fx)[..3], [0, 0, 1]);
 }
+
+#[test]
+fn an_interrupted_export_reports_the_truncated_entry_and_leaves_import_tables_unchanged() {
+    let content = b"sample data ".repeat(1024);
+    let mut header = tar::Header::new_gnu();
+    header.set_size(content.len() as u64);
+    header.set_mode(0o600);
+    let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+    let mut archive = tar::Builder::new(gzip);
+    archive
+        .append_data(&mut header, "manifest.json", content.as_slice())
+        .unwrap();
+    let bytes = archive.into_inner().unwrap().finish().unwrap();
+    let fx = Fx::new();
+    let service = fx.threads();
+    let before = table_counts(&fx);
+    let path = write_archive(&fx, "partial.tar.gz", &bytes[..bytes.len() / 2]);
+    let error = service
+        .call("import.legacy_v1", "test", json!({"archive_path":path}))
+        .unwrap_err();
+    assert_eq!(error.message, "archive entry is truncated");
+    assert_eq!(error.stable_code(), Some("IMPORT.ARCHIVE_UNSAFE"));
+    assert_eq!(table_counts(&fx)[..5], before[..5]);
+}

@@ -1102,3 +1102,41 @@ fn a_project_folder_alias_and_its_physical_path_place_an_ordinary_document_in_th
         &docs, "intro.md", &alias, &ctx
     ));
 }
+
+#[test]
+fn ordinary_project_roots_can_be_read_before_and_after_their_paths_are_prepared() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
+    let project = base.join("project");
+    let docs = project.join("docs");
+    let state = base.join("state");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::create_dir(&state).unwrap();
+    let ctx = super::MatchContext {
+        state_root: Some(state),
+        read_roots: vec![project.clone()],
+        ..Default::default()
+    };
+    for ctx in [ctx.clone(), ctx.prepare_for_classification()] {
+        assert_eq!(super::read_root_for_dir(&docs, &ctx), Some(project.clone()));
+        assert!(super::read_root_for_dir(&base, &ctx).is_none());
+    }
+}
+
+#[test]
+fn a_git_commit_with_file_redirection_is_distinguished_from_one_using_standard_streams() {
+    let matrix = crate::matrix::shipped_matrix();
+    let ctx = super::MatchContext::default();
+    for (line, commit_only) in [
+        ("git commit -m draft", true),
+        ("git commit -m draft < input.txt", false),
+        ("git commit -m draft > output.txt", false),
+        ("git commit -m draft < /dev/null > /dev/stdout", true),
+    ] {
+        assert_eq!(
+            super::is_s1_commit_or_verified_push_segment(matrix, line, &ctx, &[]),
+            commit_only,
+            "{line}"
+        );
+    }
+}

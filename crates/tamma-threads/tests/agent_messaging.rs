@@ -10,7 +10,7 @@ use tamma_threads::{Governance, ProviderPort, Result, Threads, TurnRequest, Turn
 #[derive(Debug)]
 struct Provider {
     started: mpsc::Sender<TurnRequest>,
-    finish: Mutex<mpsc::Receiver<()>>,
+    finish: Mutex<mpsc::Receiver<&'static str>>,
 }
 
 impl ProviderPort for Provider {
@@ -19,13 +19,14 @@ impl ProviderPort for Provider {
     }
     fn turn(&self, req: &TurnRequest) -> Result<TurnResult> {
         self.started.send(req.clone()).unwrap();
-        self.finish
+        let status = self
+            .finish
             .lock()
             .unwrap()
             .recv_timeout(Duration::from_secs(20))
             .unwrap();
         Ok(TurnResult {
-            status: "completed".into(),
+            status: status.into(),
             output: "turn output".into(),
             instance_id: None,
             model: None,
@@ -62,7 +63,7 @@ struct Harness {
     fx: Fx,
     t: Arc<Threads>,
     started: mpsc::Receiver<TurnRequest>,
-    finish: mpsc::Sender<()>,
+    finish: mpsc::Sender<&'static str>,
 }
 impl Harness {
     fn new(decision: &'static str) -> Self {
@@ -106,7 +107,7 @@ impl Harness {
         )
     }
     fn end(&self, join: std::thread::JoinHandle<()>) {
-        self.finish.send(()).unwrap();
+        self.finish.send("completed").unwrap();
         join.join().unwrap();
     }
     fn agent(&self) -> (String, String, std::thread::JoinHandle<()>) {
@@ -360,8 +361,8 @@ fn live_steer_advances_depth_before_the_provider_reads_it() {
         ok(&h.t, "thread.messages", json!({"thread_id":third}))["messages"][0]["hop"],
         2
     );
-    h.finish.send(()).unwrap();
-    h.finish.send(()).unwrap();
+    h.finish.send("completed").unwrap();
+    h.finish.send("completed").unwrap();
     source_join.join().unwrap();
     target_join.join().unwrap();
 }
@@ -443,7 +444,7 @@ fn a_turn_started_by_an_agent_waits_until_the_tutorial_is_finished() {
 
     // After the upgrade, nothing starts the target's turn by itself.
     let (tx, started) = mpsc::channel();
-    let (finish, rx) = mpsc::channel::<()>();
+    let (finish, rx) = mpsc::channel();
     let mut cfg = h.fx.config();
     cfg.providers = Arc::new(Provider {
         started: tx,
@@ -483,7 +484,7 @@ fn a_turn_started_by_an_agent_waits_until_the_tutorial_is_finished() {
     let mut turns = Vec::new();
     while let Ok(req) = started.recv_timeout(Duration::from_secs(2)) {
         turns.push(req);
-        finish.send(()).unwrap();
+        finish.send("completed").unwrap();
     }
     driver.join().unwrap();
     assert!(!turns.is_empty(), "the person's message ran the thread");
@@ -575,4 +576,68 @@ fn a_peer_wait_records_both_ends_of_the_same_wait_in_the_event_store() {
         assert_eq!(event.payload["toThreadId"], target);
         assert_eq!(event.payload["waitId"], wait);
     }
+}
+
+#[test]
+fn an_active_session_recovers_its_workflow_reference_from_the_saved_thread() {
+    let h = Harness::new("human");
+    let (id, token, join) = h.agent();
+    let db = rusqlite::Connection::open(h.fx.home.join("threads/threads.sqlite")).unwrap();
+    for (stored, expected) in [("flow-plan", Some("flow-plan")), ("", None)] {
+        db.execute(
+            "UPDATE threads SET root_workflow_id=?1 WHERE thread_id=?2",
+            [stored, &id],
+        )
+        .unwrap();
+        let session = h.t.agent_session_info(&token).unwrap();
+        assert_eq!(session.root_workflow_id.as_deref(), expected);
+        assert_eq!(session.thread_id, id);
+    }
+    h.end(join);
+}
+
+#[test]
+fn a_suspension_without_a_reason_preserves_the_message_for_a_provider_switch() {
+    let h = Harness::new("human");
+    let id = h.root("p");
+    let db = rusqlite::Connection::open(h.fx.home.join("threads/threads.sqlite")).unwrap();
+    db.execute(
+        "UPDATE threads SET options=json_set(options,'$.next_turn_start', json(?1)) WHERE thread_id=?2",
+        [r#"{"instance_id":"codex-work","model":"gpt-6.2-astra"}"#, &id],
+    ).unwrap();
+    let queued = ok(
+        &h.t,
+        "thread.queue",
+        json!({"thread_id":id, "text":"Review the schedule"}),
+    );
+    let (join, request) = h.start(&id);
+    assert_eq!(
+        request.start_at,
+        Some(("codex-work".into(), "gpt-6.2-astra".into()))
+    );
+    h.finish.send("suspended").unwrap();
+    join.join().unwrap();
+
+    let params = json!({"thread_id":id});
+    let detail = ok(&h.t, "thread.get", params.clone());
+    assert_eq!(detail["thread"]["last_error"], "suspended: unavailable");
+    assert_eq!(detail["messages"][0]["state"], "queued");
+    assert_eq!(detail["attempts"][0]["state"], "suspended");
+    let events = h.fx.events_of("THREAD.ATTEMPT.SUSPENDED");
+    assert_eq!(events.len(), 1);
+    assert!(events[0]["reason"].is_null());
+
+    let reopened = h.fx.threads();
+    let switch = ok(
+        &reopened,
+        "thread.switch_provider",
+        json!({"thread_id":id,"instance_id":"claude-work"}),
+    );
+    assert_eq!(switch["provider_instance_id"], "claude-work");
+    ok(&reopened, "thread.drive", params.clone());
+    let resumed = ok(&reopened, "thread.get", params);
+    assert!(resumed["thread"]["last_error"].is_null());
+    assert_eq!(resumed["attempts"][1]["state"], "completed");
+    assert_eq!(resumed["messages"][0]["message_id"], queued["message_id"]);
+    assert_eq!(resumed["messages"][0]["state"], "done");
 }

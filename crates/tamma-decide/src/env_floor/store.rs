@@ -98,12 +98,19 @@ pub fn save_labels(path: &Path, labels: &EnvLabels) -> Result<EnvLabels, String>
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(&bytes).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
+        write_temporary_labels(opts.open(&tmp), &bytes)?;
     }
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
     Ok(clean)
+}
+
+fn write_temporary_labels(
+    opened: std::io::Result<std::fs::File>,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let mut file = opened.map_err(|e| e.to_string())?;
+    file.write_all(bytes).map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())
 }
 
 fn read_small(path: &Path) -> Option<String> {
@@ -234,3 +241,7 @@ pub fn kube_current_context() -> Option<String> {
         .filter_map(|p| read_small(p))
         .find_map(|t| kube_from(&t).1)
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/temporary_labels.rs"]
+mod temporary_labels;

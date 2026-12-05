@@ -340,3 +340,40 @@ fn a_batch_without_a_choice_answer_uses_its_action_or_defers_to_rules() {
         engine.assert_exhausted();
     }
 }
+
+#[test]
+fn a_choice_removed_from_the_catalog_uses_the_current_baseline_in_the_audit() {
+    use std::sync::Arc;
+    use tamma_decide::{
+        decision::*, test_support::ScriptedEngine, ChatIntentState, DecisionEngine, DecisionState,
+        RulesEngine,
+    };
+    let planned = PlannedAction::from_entry(
+        "Read",
+        DecisionKind::ToolApproval,
+        ActionEntry::known("fs.read", "Read", 1),
+    );
+    let mut batch = RulesEngine.evaluate(
+        &DecisionPoint::new(tamma_decide::DECISION_MODULE_POINT_ID),
+        &DecisionState::ChatIntent(ChatIntentState::of("hello")),
+    );
+    batch.engine = "jev".into();
+    batch.fallback_reason = None;
+    batch.chosen_action = "retired_choice".into();
+    batch.answers.clear();
+    let sink = Arc::new(CollectingAuditSink::new());
+    let engine = Arc::new(ScriptedEngine::new([batch]));
+    let module = DecisionModule::new(
+        75,
+        Arc::new(JevDecider::acting(engine.clone())),
+        sink.clone(),
+    );
+    let decision = module.decide(&planned.request);
+    assert_eq!(decision.choice, Some(ChoiceId::allow_once()));
+    assert_eq!(decision.decider, DeciderKind::Rules);
+    assert_eq!(decision.reason.code(), ReasonCode::DeciderOverrodeInvalid);
+    let saved = sink.events();
+    assert_eq!(saved.len(), 1);
+    assert!(!saved[0].to_payload().to_string().contains("retired_choice"));
+    engine.assert_exhausted();
+}

@@ -211,6 +211,19 @@ fn a_wait_after_an_interrupted_database_operation_still_reports_the_settled_thre
     assert_eq!(reply["timed_out"], false);
     assert_eq!(reply["work_state"], "idle");
     assert!(reply["last_attempt"].is_null());
+    let pending = threads
+        .call(
+            "thread.queue",
+            "test",
+            json!({"thread_id":thread["thread_id"],"text":"Draft a revision"}),
+        )
+        .unwrap();
+    let timed = threads.call("thread.wait","test",json!({
+        "thread_id":thread["thread_id"], "after_message_id":pending["message_id"], "timeout_ms":1000
+    })).unwrap();
+    assert_eq!(timed["timed_out"], true);
+    assert_eq!(timed["work_state"], "working");
+    assert!(timed["last_attempt"].is_null());
 }
 
 #[test]

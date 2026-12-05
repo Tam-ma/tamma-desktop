@@ -265,6 +265,18 @@ fn rejecting_an_approval_by_id_queues_the_revision_once_across_a_restart() {
     ok(&t, "thread.drive", json!({"thread_id":child}));
     let approval = get(&t, &child)["approvals"][0]["approval_id"].clone();
     assert!(approval.is_string());
+    // Restored work may be queued for settlement with its approval already present.
+    let db = rusqlite::Connection::open(fx.home.join("threads/threads.sqlite")).unwrap();
+    db.execute(
+        "UPDATE threads SET work_state='working' WHERE thread_id=?1",
+        [&child],
+    )
+    .unwrap();
+    fx.threads().drive(&child).unwrap();
+    let restored = get(&t, &child);
+    assert_eq!(restored["thread"]["work_state"], "waiting_for_approval");
+    assert_eq!(restored["approvals"].as_array().unwrap().len(), 1);
+    assert_eq!(restored["approvals"][0]["approval_id"], approval);
     let params = json!({"approval_id":approval, "decision":"reject", "response":"Add estimates", "command_id":"edit-plan"});
     let result = ok(&t, "thread.respond", params.clone());
     assert_eq!(result["thread_id"], child);
@@ -449,4 +461,81 @@ fn a_saved_thread_with_a_missing_checkout_retries_the_same_message_once_repaired
     assert_eq!(after["attempts"].as_array().unwrap().len(), 1);
     assert_eq!(after["attempts"][0]["state"], "completed");
     assert_eq!(after["messages"][0]["message_id"], queued["message_id"]);
+}
+
+#[test]
+fn review_members_receive_the_subject_when_both_prompt_templates_need_an_unavailable_variable() {
+    let fx = Fx::new();
+    let prompts = fx.home.join("templates/prompts");
+    for (folder, file) in [("review", "rubric.md"), ("tasks", "brief.md")] {
+        std::fs::create_dir_all(prompts.join(folder)).unwrap();
+        std::fs::write(prompts.join(folder).join(file), "Review {{edition}}").unwrap();
+    }
+    let service = fx.threads();
+    let parent = root(&fx, &service, false);
+    let panel = ok(
+        &service,
+        "thread.panel",
+        json!({
+            "parent_thread_id":parent,"subject":"Draft schedule","members":2
+        }),
+    );
+    let members = panel["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    for member in members {
+        let id = member["thread_id"].as_str().unwrap();
+        let queued = ok(&service, "thread.messages", json!({"thread_id":id}));
+        assert_eq!(queued["messages"][0]["body"], "Review Draft schedule");
+        service.drive(id).unwrap();
+        let account = fx
+            .factory
+            .account(member["provider_instance_id"].as_str().unwrap());
+        let requests = account.requests();
+        assert!(requests
+            .last()
+            .unwrap()
+            .input
+            .contains("Review Draft schedule"));
+        assert!(!requests.last().unwrap().input.contains("{{edition}}"));
+    }
+}
+
+#[test]
+fn a_custom_role_without_a_routing_override_asks_for_its_own_ranking() {
+    let fx = Fx::new();
+    let agents = fx.home.join("agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(
+        agents.join("editor.toml"),
+        r#"
+display_name = "Editor"
+description = "Edits plans."
+prompt_template = "roles/reviewer"
+default_workspace_mode = "scratch"
+max_turns = 4
+max_concurrent_instances = 3
+"#,
+    )
+    .unwrap();
+    let service = fx.threads();
+    let parent = root(&fx, &service, false);
+    for (method, input) in [
+        (
+            "thread.delegate",
+            json!({"parent_thread_id":parent,"role":"editor","task":"Edit the draft"}),
+        ),
+        (
+            "thread.panel",
+            json!({"parent_thread_id":parent,"role":"editor","subject":"Draft","members":2}),
+        ),
+    ] {
+        let error = service.call(method, "test", input).unwrap_err();
+        assert_eq!(
+            error.stable_code(),
+            Some("ROLES.NEEDS_RANKING"),
+            "{method}: {error}"
+        );
+        assert_eq!(error.data.unwrap()["roles"], json!(["editor"]));
+    }
+    assert_eq!(get(&service, &parent)["children"], json!([]));
 }

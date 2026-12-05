@@ -1206,6 +1206,29 @@ fn a_project_folder_stays_registered_when_git_is_unavailable() {
             .iter()
             .any(|(project, _, _)| project == id));
         assert!(!folder.join(".git").exists());
+        #[cfg(target_os = "linux")]
+        {
+            use std::{
+                ffi::OsStr,
+                os::unix::{ffi::OsStrExt, fs::symlink},
+            };
+            let before = t.project_folders().unwrap();
+            let parent = dir.join(OsStr::from_bytes(b"notes-\xff"));
+            let child = parent.join("public");
+            std::fs::create_dir_all(&child).unwrap();
+            for (alias, target, error) in [
+                ("project", &parent, "Invalid folder name"),
+                ("nested", &child, "Folder path must be UTF-8"),
+            ] {
+                let path = dir.join(alias);
+                symlink(target, &path).unwrap();
+                let result = t
+                    .call("project.add", "test", json!({"path":path}))
+                    .unwrap_err();
+                assert_eq!(result.message, error);
+            }
+            assert_eq!(t.project_folders().unwrap(), before);
+        }
         return;
     }
     let dir = tempfile::Builder::new()
