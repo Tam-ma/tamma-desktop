@@ -88,10 +88,13 @@ impl Fx {
     }
 
     fn hook(&self, name: &str, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
         let path = self.repo.join(".git/hooks").join(name);
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 
     fn with_remote(self) -> Fx {
@@ -392,17 +395,11 @@ fn a_take_back_moves_the_named_branch_never_head() {
 
 #[test]
 fn the_fingerprint_follows_the_file_mode() {
-    use std::os::unix::fs::PermissionsExt;
     let fx = Fx::new();
     write(&fx.repo, "run.sh", "echo hi\n");
     git(&fx.repo, &["add", "run.sh"]);
     let plain = staged(&fx.git, &fx.repo).unwrap().fingerprint();
-    std::fs::set_permissions(
-        fx.repo.join("run.sh"),
-        std::fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
-    git(&fx.repo, &["add", "run.sh"]);
+    git(&fx.repo, &["update-index", "--chmod=+x", "run.sh"]);
     let exec = staged(&fx.git, &fx.repo).unwrap();
     assert_eq!(exec.entries[0].mode, "100755");
     assert_ne!(plain, exec.fingerprint(), "same blob, new mode");
