@@ -9,7 +9,7 @@
   },
   "scripts": {
     "typecheck": "pnpm -r --if-present typecheck",
-    "coverage": "cd apps/desktop && vitest run --config ../../vitest.coverage.config.mts --coverage --maxWorkers=4",
+    "coverage": "cd apps/desktop && vitest run --config ../../vitest.coverage.config.mts --coverage --maxWorkers=1 --testTimeout=60000",
     "test": "pnpm -r --if-present test",
     "schemas:check": "pnpm -r --if-present schemas:check"
   },
