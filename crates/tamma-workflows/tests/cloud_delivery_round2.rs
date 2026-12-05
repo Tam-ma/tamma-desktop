@@ -347,3 +347,92 @@ fn chat_selects_a_cloud_playbook_and_preserves_the_persons_request_for_the_plann
         assert_eq!(row.params["brief"], request);
     }
 }
+
+#[test]
+fn a_development_turn_reads_the_latest_plan_spec_and_unresolved_review_after_restart() {
+    use tamma_workflows::devruns::{coding, stages::ScriptedDevAgent, DevStart, Kind};
+    let run = Run::new(false);
+    let id = &run.row.workflow_id;
+    for (seq, role, stage, text) in [
+        (1, "planner", "clarify", "Superseded clarification."),
+        (2, "planner", "plan", "Support invoices in EUR."),
+        (3, "tester", "spec", "Assert the invoice rounds down."),
+        (4, "reviewer", "review", "Handle receipts with no VAT."),
+    ] {
+        run.wf
+            .keep_cloud_output(&run.row, role, stage, seq, text)
+            .unwrap();
+    }
+    let db = rusqlite::Connection::open(run.h.config().dir.join("workflows.sqlite")).unwrap();
+    let agent = ScriptedDevAgent::new();
+    let mut cfg = run.h.config();
+    cfg.ports.dev_agent = Some(agent.clone());
+    let wf = common::open_after_tutorial(cfg, tamma_workflows::null_sink()).unwrap();
+    wf.set_kicker(Arc::new(|_| {}));
+    for (attempt, expected) in [
+        (0, "Handle receipts with no VAT."),
+        (1, "Show the tax currency."),
+    ] {
+        let state = if attempt == 0 {
+            json!({})
+        } else {
+            json!({"previous_review":{"issues":[{"id":"TAX","description":expected}]}})
+        };
+        db.execute("UPDATE workflows SET status='running',outputs=json_set(outputs,'$.implement',json(?2)) WHERE workflow_id=?1",rusqlite::params![id,state.to_string()]).unwrap();
+        let child = wf
+            .devrun_start(&DevStart {
+                kind: Kind::Coding,
+                project_id: "shop".into(),
+                thread_id: None,
+                work_workflow_id: id.clone(),
+                work_stage: format!("implement/{attempt}"),
+                parent_run_id: None,
+                request: "Update invoice totals.".into(),
+                labels: vec![],
+                worktree: run.tree.clone(),
+                origin: "chat".into(),
+                request_id: Some(format!("req-{attempt}")),
+                test_command: None,
+                lint_command: None,
+                base_oid: None,
+            })
+            .unwrap();
+        agent.fail(
+            Kind::Coding,
+            coding::DESIGN,
+            tamma_workflows::ports::PortError::waiting_for_limits(
+                &json!({"accounts":[{"id":"fixture"}]}),
+            ),
+        );
+        wf.devrun_drive(&child).unwrap();
+        let call = agent.calls().pop().unwrap();
+        for content in [
+            "Support invoices in EUR.",
+            "Assert the invoice rounds down.",
+            expected,
+        ] {
+            assert!(call.prompt.contains(content), "{content}");
+        }
+        assert!(!call.prompt.contains("Superseded clarification."));
+        if attempt == 1 {
+            assert!(!call.prompt.contains("Handle receipts with no VAT."));
+        }
+    }
+}
+
+#[test]
+fn a_missing_approved_requirements_record_never_yields_an_empty_planner_brief() {
+    let run = Run::new(false);
+    for gate in [
+        json!({"state":"accepted"}),
+        json!({"state":"accepted","run_id":"req-removed"}),
+    ] {
+        let mut row = run.row.clone();
+        row.params["requirements"] = gate;
+        let err = run.wf.requirements_brief(&row).unwrap_err();
+        assert_eq!(err.code, tamma_core::ErrorCode::InvalidParams);
+        assert!(err
+            .message
+            .contains("approved requirements document is missing"));
+    }
+}

@@ -112,3 +112,48 @@ fn the_lint_staged_card_reads_only_the_manifest_configuration_selected_by_the_ho
         .iter()
         .any(|r| r["command"] == "echo format staged-file"));
 }
+
+#[test]
+fn a_husky_hook_with_a_shebang_discloses_its_command_to_the_commit_card() {
+    let (h, repo) = Harness::new().with_git();
+    let hooks = repo.join(".husky/_");
+    std::fs::create_dir_all(&hooks).unwrap();
+    common::git(&repo, &["config", "core.hooksPath", ".husky/_"]);
+    std::fs::write(hooks.join("h"), include_bytes!("fixtures/husky/h-9.1.7")).unwrap();
+    std::fs::write(
+        repo.join(".husky/pre-commit"),
+        "#!/usr/bin/env sh\necho checking-invoices\n",
+    )
+    .unwrap();
+    let shim = hooks.join("pre-commit");
+    std::fs::write(&shim, "#!/usr/bin/env sh\n. \"${0%/*}/h\"\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let git = tamma_git::Git::system().unwrap();
+    let dirs = tamma_git::hook_setup::git_dirs(&git, &repo).unwrap();
+    let card = resolve_with_cli(
+        &HookInput {
+            top: &repo,
+            hooks_dir: &hooks,
+            git_dirs: &dirs,
+            op: HookOp::Commit,
+            staged: &[],
+            home: Some(h.base.clone()),
+            xdg_config: None,
+            sandbox_verified: false,
+        },
+        None,
+    )
+    .card();
+    assert!(
+        card["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["command"] == "echo checking-invoices"),
+        "{card}"
+    );
+}
