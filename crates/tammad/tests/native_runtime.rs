@@ -139,7 +139,10 @@ async fn scenario_1_profiles_ephemeral_cleanup_and_reading_room() {
     let home = Home::new();
     let mut cfg = config(&home);
     let mut b = Backends::platform_default();
-    b.browser = vec![Arc::new(FakeBrowserBackend::new(BackendKind::WryChild))];
+    b.browser = vec![
+        Arc::new(FakeBrowserBackend::new(BackendKind::WryChild)),
+        Arc::new(FakeBrowserBackend::new(BackendKind::CdpChromium)),
+    ];
     cfg.native.backends = b.clone();
     let profiles_root = cfg.native.state_root.join("browser-profiles");
     let daemon = start(cfg.clone()).await;
@@ -156,6 +159,56 @@ async fn scenario_1_profiles_ephemeral_cleanup_and_reading_room() {
         json!({"thread_id": "t1", "session_id": d}),
     )
     .await;
+    let profiles = call(&mut c, "browser.profile.list", json!({})).await;
+    for profile in ["work", "default"] {
+        let row = profiles["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["profile_id"] == profile)
+            .unwrap();
+        assert_eq!(row["open_count"], 1);
+    }
+    let details = call(
+        &mut c,
+        "browser.session.get",
+        json!({"thread_id":"t1", "session_id": w}),
+    )
+    .await;
+    assert_eq!(details["profile_id"], "work");
+    let plan = snap["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["role"] == "combobox")
+        .unwrap();
+    let selected = call(
+        &mut c,
+        "browser.select",
+        json!({"thread_id":"t1", "session_id":d,
+        "ref":plan["ref"], "value":"standard"}),
+    )
+    .await;
+    assert_eq!(selected["selected"], true);
+    let grant = call(
+        &mut c,
+        "browser.external.grant",
+        json!({
+            "thread_id":"t1", "backend":"cdp_chromium", "endpoint":"http://127.0.0.1:9222",
+            "tab_id":"T1", "origin":"https://app.test", "approved_by_human":true,
+            "consent_attestation":attestation(&cfg)
+        }),
+    )
+    .await;
+    for expected in [true, false] {
+        let revoke = call(
+            &mut c,
+            "browser.external.revoke",
+            json!({"grant_id":grant["grant_id"]}),
+        )
+        .await;
+        assert_eq!(revoke["revoked"], expected);
+    }
     let sign_in = snap["nodes"][0]["ref"].clone();
     assert!(sign_in.as_str().unwrap().starts_with("aria-ref="));
     call(
@@ -237,6 +290,87 @@ async fn scenario_1_profiles_ephemeral_cleanup_and_reading_room() {
         codes::READING_ROOM_ISOLATED
     );
 
+    let closed = call(
+        &mut c,
+        "browser.reading_room.close",
+        json!({"reader_id": rid}),
+    )
+    .await;
+    assert_eq!(closed["closed"], true);
+    let again = call(
+        &mut c,
+        "browser.reading_room.close",
+        json!({"reader_id": rid}),
+    )
+    .await;
+    assert_eq!(again["closed"], false);
+    let session = json!({"thread_id":"t1", "session_id":d});
+    let field = snap["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["role"] == "textbox")
+        .unwrap();
+    call(
+        &mut c,
+        "browser.type",
+        json!({"thread_id":"t1", "session_id":d,"ref":field["ref"],"text":"invoice"}),
+    )
+    .await;
+    let next = "https://app.test/export";
+    call(
+        &mut c,
+        "browser.navigate",
+        json!({"thread_id":"t1","session_id":d,"url":next}),
+    )
+    .await;
+    assert_eq!(
+        call(&mut c, "browser.session.get", session.clone()).await["url"],
+        next
+    );
+    let popup = call(
+        &mut c,
+        "browser.external.open",
+        json!({"url":next,"browser":"chrome"}),
+    )
+    .await;
+    assert_eq!(popup["transfers"], "url_only");
+    let caps = call(&mut c, "browser.capabilities", json!({})).await;
+    assert!(!caps["backends"].as_array().unwrap().is_empty());
+    for method in ["browser.network", "browser.console"] {
+        assert!(
+            call(&mut c, method, session.clone()).await["entries"].is_array(),
+            "{method}"
+        );
+    }
+    call(
+        &mut c,
+        "browser.viewport",
+        json!({"thread_id":"t1","session_id":d,
+        "viewport":{"width":640,"height":480,"scale_factor":1,"mobile":false}}),
+    )
+    .await;
+    let shot = call(&mut c, "browser.screenshot", session.clone()).await;
+    assert_eq!(shot["screenshot"]["width"], 640);
+    call(
+        &mut c,
+        "browser.appearance",
+        json!({"thread_id":"t1","session_id":d,"appearance":"dark"}),
+    )
+    .await;
+    let dark = call(&mut c, "browser.screenshot", session.clone()).await;
+    assert_ne!(dark["screenshot"]["digest"], shot["screenshot"]["digest"]);
+    call(
+        &mut c,
+        "browser.recording",
+        json!({"thread_id":"t1","session_id":d,"on":true,
+        "consent":true,"visible_indicator":true,"consent_attestation":attestation(&cfg)}),
+    )
+    .await;
+    assert_eq!(
+        call(&mut c, "browser.session.get", session).await["recording"],
+        true
+    );
     // Mutations are audited in the DCB store, admission first.
     let types = store_types(&mut c).await;
     assert!(pos(&types, "BROWSER.ACTION.ADMITTED") < pos(&types, "BROWSER.ACTION.COMPLETED"));
@@ -324,6 +458,33 @@ async fn scenario_2_pinned_device_stale_frames_rotation_and_handoff() {
     let snap = call(&mut c, "device.session.snapshot", sess.clone()).await;
     let login = snap["elements"][0]["ref"].clone();
     assert!(login.as_str().unwrap().starts_with("dev-ref="));
+    let link = call(
+        &mut c,
+        "device.session.deep_link",
+        json!({
+            "thread_id":"t","session_id":sid,"url":"https://app.test/invoice"
+        }),
+    )
+    .await;
+    assert_eq!(link["opened"], true);
+    let screenshot = call(&mut c, "device.session.screenshot", sess.clone()).await;
+    assert_eq!(screenshot["delivery"], "media_stream");
+    assert_eq!(screenshot["geometry"]["width"], 1080);
+    let record = json!({"thread_id":"t", "session_id":sid, "on":true});
+    assert_eq!(
+        code(&mut c, "device.session.recording", record).await,
+        codes::RECORDING_CONSENT
+    );
+    let inputs_before = android.inputs().len();
+    call(
+        &mut c,
+        "device.session.swipe",
+        json!({
+            "thread_id":"t", "session_id":sid, "from":{"ref":login}, "to":{"ref":login}
+        }),
+    )
+    .await;
+    assert_eq!(android.inputs().len(), inputs_before + 1);
     let tap = json!({"thread_id": "t", "session_id": sid, "target": {"ref": login}});
     call(&mut c, "device.session.tap", tap.clone()).await;
     android.rotate(dev, Orientation::LandscapeLeft);
@@ -436,6 +597,14 @@ async fn scenario_3_lease_action_exclusion_auto_pause_kill_switch_replay_and_rec
     let attest_path = cfg.native.state_root.join(tammad::ipc::ATTESTATION_FILE);
     let att = std::fs::read_to_string(&attest_path).unwrap();
     let acquire = |w: u64, att: &str| json!({"thread_id": "t", "window_id": w, "allowed_actions": ["inspect", "press", "set_value"], "approved_by_human": true, "consent_attestation": att});
+
+    let caps = call(&mut c, "computer_use.capabilities", json!({})).await;
+    assert_eq!(caps["control_withheld"], false);
+    let signal = json!({"signal":"mouse_moved", "x":3, "y":3});
+    assert_eq!(
+        code(&mut c, "computer_use.human_input", signal).await,
+        "CONSENT_REQUIRED"
+    );
 
     // An ordinary local peer is an agent: asserting approval without the attestation fails.
     let mut unattested = acquire(1, "");
@@ -574,7 +743,12 @@ async fn scenario_3_lease_action_exclusion_auto_pause_kill_switch_replay_and_rec
         json!({"action_id": "ca_lost", "by_human": true, "consent_attestation": att}),
     )
     .await;
-    call(&mut c, "computer_use.lease.acquire", acquire(1, &att)).await;
+    let acquired = call(&mut c, "computer_use.lease.acquire", acquire(1, &att)).await;
+    let lease = json!({"thread_id":"t", "lease_id":acquired["lease_id"]});
+    let released = call(&mut c, "computer_use.lease.release", lease.clone()).await;
+    assert_eq!(released["released"], true);
+    let after = call(&mut c, "computer_use.lease.get", lease).await;
+    assert_eq!(after["state"]["reason"], "released");
     assert_eq!(
         desktop.effects().len(),
         effects,
@@ -621,6 +795,15 @@ async fn scenario_4_xcode_build_diagnostics_and_signing_escalation() {
     assert!(std::fs::read_to_string(&log_path)
         .unwrap()
         .contains("BUILD FAILED"));
+    let diagnostics = call(
+        &mut c,
+        "xcode.diagnostics",
+        json!({
+            "output": std::fs::read_to_string(&log_path).unwrap()
+        }),
+    )
+    .await;
+    assert_eq!(diagnostics["diagnostics"], res["report"]["diagnostics"]);
     let calls = runner.calls().len();
 
     let e = code(&mut c, "xcode.run", json!({"thread_id": "t", "target": target, "command": "build", "settings": {"CODE_SIGN_IDENTITY": "Apple Development"}})).await;
@@ -783,3 +966,6 @@ async fn consent_needs_the_configured_surface_executable_not_just_the_file() {
         .exists());
     daemon.shutdown().await;
 }
+
+#[path = "native_runtime/consent.rs"]
+mod consent;

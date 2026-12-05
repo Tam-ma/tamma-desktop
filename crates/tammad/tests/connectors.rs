@@ -195,6 +195,28 @@ async fn release_demo_forges_and_stacks() {
     assert_eq!(linked["created"].as_array().unwrap().len(), 2);
     assert_eq!(fx.fake.gh_pr("acme/app", 2).unwrap().base_ref, "feat-a");
 
+    let read = call(
+        &mut c,
+        "forge.pr.read",
+        json!({"account_id":"gh-work","repo":"acme/app","number":2}),
+    )
+    .await;
+    assert_eq!(read["pr"]["base_ref"], "feat-a");
+    let answer = "Reviewed the second invoice change";
+    let params = json!({"account_id":"gh-work","repo":"acme/app","number":2,"thread_id":"27","body":answer,
+        "confirmed":true,"command_id":"invoice-review-reply"});
+    let posted = call(&mut c, "forge.pr.respond", params.clone()).await;
+    let replay = call(&mut c, "forge.pr.respond", params).await;
+    assert_eq!(posted["reply"]["id"], replay["reply"]["id"]);
+    let deliveries: Vec<_> = fx
+        .fake
+        .requests()
+        .into_iter()
+        .filter(|r| r.url.ends_with("/pulls/2/comments/27/replies"))
+        .collect();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].json_body()["body"], answer);
+
     // Check update + selective rerun (ci.run.trigger is automated at dial 75).
     let head_a = git(&repo, &["rev-parse", "feat-a"]);
     let job = fx.fake.gh_add_check(
@@ -322,7 +344,24 @@ async fn release_demo_trackers_and_publication() {
 
     // Linear: sync, then navigate the cached graph offline.
     let demo = fx.fake.linear_seed_demo();
-    let run = call(&mut c, "connector.sync.run", json!({"resource": "linear"})).await;
+    let discovery = call(
+        &mut c,
+        "connector.account.resources",
+        json!({"account_id": "linear"}),
+    )
+    .await;
+    let resource = discovery["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["kind"] == "linear")
+        .unwrap();
+    let run = call(
+        &mut c,
+        "connector.sync.run",
+        json!({"resource": resource["id"]}),
+    )
+    .await;
     assert_eq!(run["partial"], false);
     fx.fake.set_offline(true);
     let init = call(
@@ -497,3 +536,6 @@ async fn release_demo_trackers_and_publication() {
         .any(|w| w == TOKEN_LINEAR.as_bytes()));
     daemon.shutdown().await;
 }
+
+#[path = "connectors/issue_tools.rs"]
+mod issue_tools;

@@ -1820,3 +1820,6 @@ async fn with_nobody_to_answer_a_run_without_a_test_command_ends_not_done() {
     assert_eq!(starts(&mock), 0);
     d.shutdown().await;
 }
+
+#[path = "brain/human_answer.rs"]
+mod human_answer;

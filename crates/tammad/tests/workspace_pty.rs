@@ -823,3 +823,6 @@ async fn worktree_setup_result_event_reports_deps_without_paths_or_package_names
 
     daemon.shutdown().await;
 }
+
+#[path = "workspace_pty/integrate.rs"]
+mod integrate;

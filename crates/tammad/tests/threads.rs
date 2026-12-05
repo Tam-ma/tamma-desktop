@@ -838,3 +838,6 @@ async fn the_project_thread_works_in_the_orch_worktree() {
     assert_eq!(head(&wt), head(&orch));
     daemon.shutdown().await;
 }
+
+#[path = "threads/review_feedback.rs"]
+mod review_feedback;

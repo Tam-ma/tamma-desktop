@@ -177,6 +177,7 @@ async fn design_gate_resumes_once_across_restart() {
     let mut c = client(&daemon).await;
     let resolved = task(&mut c, &wf, "resolved").await;
     assert_eq!(resolved["task_id"], t["task_id"], "resumed at startup");
+    assert_eq!(resolved["response"]["decision"], "accept");
     assert!(task(&mut c, &wf, "pending").await.is_null());
     let gates = call(&mut c, "lawh.gates", json!({})).await;
     assert_eq!(gates["gates"][0]["state"], "consumed", "{gates}");
@@ -485,5 +486,30 @@ async fn decision_vote_and_lock_through_host_op_path_resumes_gated_workflow() {
     assert_eq!(outbox_opt, "accept");
     assert_eq!(outbox_resp, "accept");
 
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn both_spellings_of_every_lawh_route_preserve_workspace_errors() {
+    let home = Home::new();
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+    for canonical in tamma_lawh::METHODS {
+        let alias = canonical.replacen("lawh.", "reading_room.", 1);
+        for method in [*canonical, alias.as_str()] {
+            let err = c.call(method, json!({"workspace": []})).await.unwrap_err();
+            let rpc = err.rpc().unwrap();
+            assert_eq!(
+                rpc.kind(),
+                Some(tamma_core::ErrorCode::InvalidParams),
+                "{method}"
+            );
+            assert_eq!(
+                rpc.data.as_ref().unwrap()["code"],
+                "LAWH.REQUEST.INVALID",
+                "{method}"
+            );
+        }
+    }
     daemon.shutdown().await;
 }

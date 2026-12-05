@@ -732,3 +732,9 @@ async fn plan_review_prefers_another_account_and_never_blocks_with_one() {
         daemon.shutdown().await;
     }
 }
+
+#[path = "provider_turns/approval_choices.rs"]
+mod approval_choices;
+
+#[path = "provider_turns/account_settings.rs"]
+mod account_settings;
