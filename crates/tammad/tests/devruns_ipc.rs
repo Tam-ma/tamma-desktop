@@ -140,6 +140,40 @@ async fn desktop_answers_debug_questions_and_other_clients_cannot() {
     );
     raw.call("devruns.list", json!({})).await.unwrap();
 
+    // Read the next intake prompt: a successful RPC alone does not show the agent got the answer.
+    agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status":"succeeded", "document":"CSV export crashes.",
+        "environment":"local","verdict":"clarify","questions":[{"text":"Which version?"}]}),
+    );
+    c.call(
+        "devruns.respond",
+        json!({"run_id":run_id,"wait_id":run["wait"]["wait_id"],
+        "choice":"answer","answers":[{"question_id":detail["wait"]["questions"][0]["id"],
+        "answer":"CSV files with empty invoice rows"}]}),
+    )
+    .await
+    .unwrap();
+    let next = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(turn) = agent
+                .calls()
+                .into_iter()
+                .filter(|t| t.stage == debug::INTAKE)
+                .nth(1)
+            {
+                break turn;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(next
+        .prompt
+        .contains("Q: Which format crashes?\nA: CSV files with empty invoice rows"));
+
     // Desktop cancels: the run ends.
     c.call("devruns.cancel", json!({"run_id": run_id}))
         .await

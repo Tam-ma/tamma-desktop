@@ -2546,3 +2546,15 @@ async fn real_workflow_stage_turn_asks_orchestrator_escalates_and_receives_human
 
     daemon.shutdown().await;
 }
+
+#[path = "workflows/document_history.rs"]
+mod document_history;
+
+#[path = "workflows/schedule_trigger.rs"]
+mod schedule_trigger;
+
+#[path = "workflows/watch_tools.rs"]
+mod watch_tools;
+
+#[path = "workflows/acceptance_answers.rs"]
+mod acceptance_answers;

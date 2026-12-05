@@ -792,3 +792,6 @@ async fn legacy_proposal_events_are_stripped_in_replay_and_subscription_sync() {
 
     daemon.shutdown().await;
 }
+
+#[path = "ipc/request_ids.rs"]
+mod request_ids;

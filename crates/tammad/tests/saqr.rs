@@ -515,7 +515,14 @@ async fn lan_phone_pairs_executes_and_resumes_events() {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::{connect_async, tungstenite::Message};
     let home = Home::new();
-    let daemon = start(&home).await;
+    let mut cfg = home.config();
+    cfg.providers.factory = tamma_providers::drivers::ScriptedFactory::new();
+    cfg.threads.auto_drive = false;
+    cfg.workflow_ports_injected = true;
+    cfg.workflows.ports.agent = tamma_workflows::ports::ScriptedAgent::new();
+    cfg.schedule_tick = None;
+    cfg.saqr.backup_params = KdfParams::MIN;
+    let daemon = tammad::start(cfg).await.unwrap();
     let mut ipc = client(&daemon).await;
     call(
         &mut ipc,
@@ -574,6 +581,91 @@ async fn lan_phone_pairs_executes_and_resumes_events() {
         }};
     }
     assert_eq!(command!("remote.ping", json!({}))["ok"], true);
+    call(&mut ipc, "governance.dial.set", json!({"value": 40})).await;
+    let run = call(
+        &mut ipc,
+        "workflow.start",
+        json!({"definition_id": "adl.plan", "project_id": "phone-project"}),
+    )
+    .await;
+    let workflow = json!({"workflow_id": run["workflow_id"]});
+    let state = command!("workflow.read", workflow.clone());
+    assert_eq!(state["status"], "waiting", "{state}");
+    let inbox = command!("inbox.list", workflow.clone());
+    let task = inbox["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["kind"] == "acceptance")
+        .unwrap();
+    let reason = "Have the project owner review the planned change";
+    let decided = command!(
+        "task.respond",
+        json!({
+            "task_id": task["task_id"], "expected_revision": task["revision"],
+            "response": "escalate", "reason": reason
+        })
+    );
+    assert_eq!(decided["task"]["state"], "resolved", "{decided}");
+    let queued = call(&mut ipc, "task.inbox", workflow).await;
+    let next = queued["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["subject"]["escalated_from"] == task["task_id"])
+        .unwrap();
+    assert_eq!(next["subject"]["escalation_reason"], reason);
+    call(
+        &mut ipc,
+        "provider.account.register",
+        json!({
+            "instance_id": "phone-test", "driver": "claude", "account": "phone-test",
+            "models": ["claude-opus-5-5"]
+        }),
+    )
+    .await;
+    common::rank_every_role(&mut ipc, &[("phone-test", "claude-opus-5-5")]).await;
+    let invalid_diff = session
+        .command(
+            "diff.read",
+            json!({"checkpoint_id":"missing"}),
+            &cid(),
+            now_ms(),
+        )
+        .unwrap();
+    assert_eq!(
+        ws_op(&mut ws, 4, &invalid_diff).await.unwrap_err(),
+        codes::COMMAND_FAILED
+    );
+    let quota = command!("quota.read", json!({}));
+    let local = call(&mut ipc, "provider.quota.snapshot", json!({})).await;
+    assert_eq!(quota["accounts"], local["accounts"]);
+    let budget = call(&mut ipc, "provider.budget.status", json!({})).await;
+    assert_eq!(quota["cost"]["totals"], budget["totals"]);
+    assert!(quota["cost"].is_object());
+
+    let thread = call(&mut ipc, "thread.create", json!({"title": "Export review"})).await;
+    let thread_id = &thread["thread_id"];
+    let before = call(&mut ipc, "thread.get", json!({"thread_id": thread_id})).await;
+    let steer = "Retain the export contract";
+    let queued = command!(
+        "orc.prompt",
+        json!({"thread_id":thread_id, "text":"Review the exported file"})
+    );
+    assert_eq!(queued["work_state"], "working");
+    let steered = command!("orc.steer", json!({"thread_id": thread_id, "text": steer}));
+    assert_eq!(steered["mode"], "steer");
+    let stop = "Wait for the signed invoice";
+    let stopped = command!("orc.stop", json!({"thread_id": thread_id, "text": stop}));
+    assert_eq!(stopped["mode"], "interrupt");
+    let transcript = command!("thread.read", json!({"thread_id": thread_id}));
+    let messages = transcript["messages"].as_array().unwrap();
+    for expected in [steer, stop] {
+        assert!(messages.iter().any(|m| m["text"] == expected), "{expected}");
+    }
+    let generation = before["thread"]["generation"].as_u64().unwrap();
+    assert_eq!(transcript["thread"]["generation"], generation + 1);
+
     let cursor = command!("events.resume", json!({}));
     let initial = command!(
         "events.resume",
