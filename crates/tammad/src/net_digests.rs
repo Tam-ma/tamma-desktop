@@ -210,13 +210,10 @@ fn parse_git_emails(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in text.lines() {
         let l = line.trim();
-        if l.starts_with('[') {
-            in_user = l
-                .trim_start_matches('[')
-                .trim_start()
-                .to_ascii_lowercase()
-                .starts_with("user")
-                && !l.contains('"');
+        if let Some(header) = l.strip_prefix('[') {
+            in_user = header
+                .split_once(']')
+                .is_some_and(|(section, _)| section.trim().eq_ignore_ascii_case("user"));
             continue;
         }
         if !in_user {
@@ -430,7 +427,21 @@ mod tests {
 
     #[test]
     fn git_emails_come_from_the_user_section_only() {
-        let text = "[user]\n\tname = Dev\n\temail = dev@example.test\n[sendemail]\n\tfrom = x@y.test\n[user \"x\"]\n\temail = no@example.test\n";
-        assert_eq!(parse_git_emails(text), vec!["dev@example.test".to_owned()]);
+        let text = r#"
+            [user]
+                email = dev@example.test
+            [userinterface]
+                email = service@example.test
+            [user "work"]
+                email = work@example.test
+            [user.work]
+                email = old-work@example.test
+            [USER] # Case-insensitive section name
+                EMAIL = another@example.test
+        "#;
+        assert_eq!(
+            parse_git_emails(text),
+            ["dev@example.test", "another@example.test"]
+        );
     }
 }
