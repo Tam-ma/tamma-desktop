@@ -53,8 +53,7 @@ it("removes one model pair from the confirmed point policy and keeps the other p
   expect(screen.getByTestId("fast-decision-p3-pair-tests")).toHaveTextContent("quick / complete");
 });
 
-// BUG: after a refused model pair write the panel clears both model fields, losing the unsaved pair.
-it.fails("preserves both model choices so the person can retry a refused pair", async () => {
+it("preserves both model choices so the person can retry a refused pair", async () => {
   vi.spyOn(daemon, "request").mockRejectedValue(new Error("Refused pair"));
   render(FastDecisionsPanel);
   await fireEvent.click(screen.getByTestId("fast-decisions-tab-points"));

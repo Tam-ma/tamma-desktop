@@ -859,7 +859,12 @@ function upsertAccount(state: DaemonState, p: Payload): ProviderAccount | null {
 /** The quota pill mirrors the active account (honest "unknown" when none). */
 export function syncQuotaPill(state: DaemonState): void {
   const a = state.accounts.find((x) => x.status === "active");
-  if (!a) return;
+  if (!a) {
+    // No active account (e.g. the only one is exhausted): the earlier healthy
+    // reading no longer describes anything the agent can use.
+    state.quota = { provider: "—", account: "—", sessionPct: null, weeklyPct: null, level: "unknown" };
+    return;
+  }
   const pct = a.live.pct ?? a.passive.pct;
   state.quota = {
     provider: a.provider,

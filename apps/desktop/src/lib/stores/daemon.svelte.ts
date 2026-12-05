@@ -204,6 +204,8 @@ export class DaemonStore {
   /** Set while `retryConnection` tears down and restarts, so its own `stop()` keeps the running state. */
   private retryingNow = false;
   private retrySeq = 0;
+  /** Latest loadChatProvider request; an older reply (e.g. for the previous project) is dropped. */
+  private chatProviderSeq = 0;
   private fastDecisionWriteQueue: Promise<unknown> = Promise.resolve();
   private batcher: EventBatcher<DaemonEvent>;
   private listeners = new Set<EffectListener>();
@@ -1222,11 +1224,14 @@ export class DaemonStore {
    */
   async loadChatProvider(): Promise<string | null> {
     const project_id = this.chatProjectId;
+    const seq = ++this.chatProviderSeq;
     const [accountsRaw, orderRaw, simulated] = await Promise.all([
       this.call({ op: "provider_account_list" }).catch(() => null),
       this.call({ op: "routing_order_get", role: "orchestrator", ...(project_id ? { project_id } : {}) }).catch(() => null),
       this.call({ op: "routing_simulate", role: "orchestrator", ...(project_id ? { project_id } : {}) }).catch(() => null),
     ]);
+    // A newer request (another project, or a fresher read) has started: its reply owns the composer.
+    if (seq !== this.chatProviderSeq) return this.chatProvider;
     const accounts = arr(obj(accountsRaw)["accounts"]).map(obj);
     const enabled = accounts.filter((a) => a["enabled"] !== false && typeof a["instance_id"] === "string");
     // The message box picks from the same discovered accounts: one group per account and model.
