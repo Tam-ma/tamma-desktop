@@ -332,7 +332,7 @@ export function normalizeTurnPage(raw: unknown): TurnPage {
       const grant = netGrant(p["net_grant"]);
       // The daemon marks it; the request's own flag counts too, so the card never shows
       // turning the sandbox off as an ordinary command.
-      const sandboxOff = p["sandbox_off"] === true || obj(req["input"])["dangerouslyDisableSandbox"] === true;
+      const sandboxOff = p["sandbox_off"] === true || ![undefined, null, false].includes(obj(req["input"])["dangerouslyDisableSandbox"] as never);
       return [{ ...(hint ? { hint } : {}), ...(changes.length ? { checkChanges: changes } : {}), ...(grant.length ? { netGrant: grant } : {}), ...(sandboxOff ? { sandboxOff: true as const } : {}), turnId, requestId, toolName, summary, detail, expiresAt: nOrNull(p["expires_at_ms"]) }];
     }),
   };

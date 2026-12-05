@@ -2278,10 +2278,14 @@ pub const SANDBOX_OFF_FLAG: &str = "dangerouslyDisableSandbox";
 /// The action a request to run a command without the sandbox is, whatever command it carries.
 pub const SANDBOX_OFF_ACTION: &str = "shell.run.unsandboxed";
 
-/// True when the request asks to run its command with the sandbox turned off. Only a literal
-/// `true` counts, as only that turns Claude Code's sandbox off.
+/// True when the request asks to run its command with the sandbox turned off. Any value other
+/// than an absent flag, `null` or `false` counts (for example the string `"true"`), so a request
+/// whose meaning is unclear is asked about as the stricter action, never run at the dial.
 pub fn disables_sandbox(req: &ApprovalRequest) -> bool {
-    req.input.get(SANDBOX_OFF_FLAG) == Some(&serde_json::Value::Bool(true))
+    !matches!(
+        req.input.get(SANDBOX_OFF_FLAG),
+        None | Some(serde_json::Value::Null | serde_json::Value::Bool(false))
+    )
 }
 
 /// The input an allowed request runs with: the same, minus any request to turn the sandbox

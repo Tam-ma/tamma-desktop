@@ -37,15 +37,16 @@ fn policy(dial: u8, sandbox_verified: bool) -> ReadPolicy {
 }
 
 #[test]
-fn only_a_true_flag_turns_the_sandbox_off() {
-    assert!(disables_sandbox(&bash(
-        json!({"command": "npm run lint", "dangerouslyDisableSandbox": true})
-    )));
+fn any_flag_but_false_or_null_counts_as_a_sandbox_off_request() {
+    // An unclear value is asked about as the stricter action, never run at the dial.
+    for flag in [json!(true), json!("true"), json!(1), json!("yes")] {
+        let input = json!({"command": "npm run lint", "dangerouslyDisableSandbox": flag});
+        assert!(disables_sandbox(&bash(input.clone())), "{input}");
+    }
     for input in [
         json!({"command": "npm run lint"}),
         json!({"command": "npm run lint", "dangerouslyDisableSandbox": false}),
         json!({"command": "npm run lint", "dangerouslyDisableSandbox": null}),
-        json!({"command": "npm run lint", "dangerouslyDisableSandbox": "true"}),
     ] {
         assert!(!disables_sandbox(&bash(input.clone())), "{input}");
     }
