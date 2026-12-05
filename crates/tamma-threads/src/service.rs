@@ -533,3 +533,7 @@ pub(crate) fn receipt_store(
     )?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/interrupted_operations.rs"]
+mod interrupted_operations;

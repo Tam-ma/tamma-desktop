@@ -308,14 +308,15 @@ async fn remote(root: &StateRoot, method: &str) -> ExitCode {
 /// that answers is published yet.
 async fn attach_published(root: &StateRoot) -> Option<ExitCode> {
     let info = lock::read_pid_info(root)?;
-    let mut client = tokio::time::timeout(
-        Duration::from_secs(2),
-        Client::connect_and_hello(&info.endpoint, "tammad"),
-    )
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut client = Client::connect_and_hello(&info.endpoint, "tammad")
+            .await
+            .ok()?;
+        client.call("daemon.ping", json!({})).await.ok()?;
+        Some(())
+    })
     .await
-    .ok()?
-    .ok()?;
-    client.call("daemon.ping", json!({})).await.ok()?;
+    .ok()??;
     print_json(json!({
         "status": "already_running",
         "pid": info.pid,

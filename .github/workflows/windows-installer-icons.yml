@@ -87,7 +87,7 @@ jobs:
         run: |
           set -euo pipefail
           echo '{"bundle":{"externalBin":["binaries/tammad","binaries/tamma"]}}' > src-tauri/ci-installer-icons.conf.json
-          pnpm tauri build --debug --bundles nsis,msi --config src-tauri/ci-installer-icons.conf.json
+          pnpm tauri build --debug --bundles nsis,msi --config src-tauri/ci-installer-icons.conf.json -- --locked
 
       - name: Check every installed exe embeds the icon
         shell: pwsh

@@ -235,17 +235,24 @@ pub(crate) fn children(conn: &Connection, parent: &str) -> Result<Vec<DevRunRow>
 pub(crate) fn list(
     conn: &Connection,
     project_id: Option<&str>,
+    thread_id: Option<&str>,
+    work_workflow_id: Option<&str>,
     open_only: bool,
     limit: usize,
 ) -> Result<Vec<DevRunRow>> {
     let mut stmt = conn.prepare(&format!(
-        "{SELECT} WHERE (?1 IS NULL OR project_id = ?1) AND (?2 = 0 OR status = 'active')
-         ORDER BY updated_at_ms DESC, run_id LIMIT ?3"
+        "{SELECT} WHERE (?1 IS NULL OR project_id = ?1)
+           AND (?2 IS NULL OR thread_id = ?2)
+           AND (?3 IS NULL OR work_workflow_id = ?3)
+           AND (?4 = 0 OR status = 'active')
+         ORDER BY updated_at_ms DESC, run_id LIMIT ?5"
     ))?;
     let rows = stmt
         .query_map(
             params![
                 project_id,
+                thread_id,
+                work_workflow_id,
                 i64::from(open_only),
                 i64::try_from(limit).unwrap_or(200)
             ],

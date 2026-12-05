@@ -491,7 +491,9 @@ function appliedOutcomeClause(record: DecisionEvaluationRecord): string {
         ? "so it picked your smaller model"
         : "so it picked your larger model";
     case "P4":
-      return "so it asked for your approval";
+      return record.chosenAction === "refuse" || record.outcome?.actualAction === "refuse"
+        ? "so it refused the tool call"
+        : "so it asked for your approval";
     case "P5":
       return record.chosenAction === "accept_nits"
         ? "so it skipped an extra review round"

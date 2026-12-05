@@ -189,6 +189,7 @@ impl Policy {
             write_files: Vec::new(),
             network: Network::default(),
             toolchains: true,
+            self_test_probe: None,
         }
     }
 
@@ -261,6 +262,7 @@ pub struct PolicyBuilder {
     write_files: Vec<PathBuf>,
     network: Network,
     toolchains: bool,
+    self_test_probe: Option<PathBuf>,
 }
 
 impl PolicyBuilder {
@@ -293,6 +295,14 @@ impl PolicyBuilder {
     /// own with [`Self::read_only`]).
     pub fn without_home_toolchains(mut self) -> Self {
         self.toolchains = false;
+        self
+    }
+
+    /// Minimal read roots for `Sandbox::start_with`'s `Mode::Noop` self-test: omits home
+    /// toolchains and heavy non-library system trees on Linux while keeping every deny rule.
+    pub(crate) fn for_self_test(mut self, probe: PathBuf) -> Self {
+        self.toolchains = false;
+        self.self_test_probe = Some(probe);
         self
     }
 
@@ -332,7 +342,10 @@ impl PolicyBuilder {
 
         let too_broad =
             |r: &Path| r.parent().is_none() || home.starts_with(r) || state_root.starts_with(r);
-        let mut read_roots = crate::defaults::system_read_roots();
+        let mut read_roots = match &self.self_test_probe {
+            Some(probe) => crate::defaults::self_test_system_read_roots(probe),
+            None => crate::defaults::system_read_roots(),
+        };
         let mut read_links = Vec::new();
         if self.toolchains {
             read_links = crate::defaults::home_toolchain_links(&home);
@@ -543,4 +556,58 @@ fn default_env(scratch: &Path, network: &Network) -> Vec<(String, String)> {
         env.push(("no_proxy".to_owned(), String::new()));
     }
     env
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn self_test_policy_omits_home_toolchains_while_keeping_deny_rules() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canon");
+        let home = root.join("home");
+        let state = home.join(".tamma");
+        let run = state.join("sandbox/self-test/run");
+        let scratch = state.join("sandbox/self-test/tmp");
+        let cargo_bin = home.join(".cargo/bin");
+        let probe = root.join("tammad");
+        for d in [&run, &scratch, &cargo_bin] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        std::fs::write(&probe, "probe").expect("write");
+
+        let policy = Policy::builder(
+            Purpose::AgentCommand,
+            RunPaths {
+                run_root: run.clone(),
+                scratch: scratch.clone(),
+                home: home.clone(),
+                state_root: state.clone(),
+            },
+        )
+        .for_self_test(probe)
+        .build()
+        .expect("self-test policy");
+
+        assert!(
+            !policy.read_roots().iter().any(|r| r.starts_with(&home)),
+            "self-test policy must not scan home toolchains: {:?}",
+            policy.read_roots()
+        );
+        assert!(policy.read_links().is_empty());
+        assert!(policy.deny_write().contains(&run.join(".git")));
+        assert!(policy.deny_read().contains(&Deny::Path(state)));
+        assert!(policy.deny_read().contains(&Deny::Name(".env".to_owned())));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            for skipped in ["/opt", "/snap", "/usr", "/usr/share", "/usr/local"] {
+                assert!(
+                    !policy.read_roots().iter().any(|r| r == Path::new(skipped)),
+                    "Linux self-test policy must omit heavy non-library root {skipped}: {:?}",
+                    policy.read_roots()
+                );
+            }
+        }
+    }
 }

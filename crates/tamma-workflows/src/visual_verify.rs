@@ -1298,16 +1298,40 @@ impl Workflows {
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| WorkflowError::invalid("`workflow_id` is required"))?;
-        let accept_all = params["accept_all"] == true
-            || params["finding_ids"]
-                .as_str()
-                .is_some_and(|s| s.eq_ignore_ascii_case("all"));
-        let finding_ids: Option<Vec<String>> = params["finding_ids"].as_array().map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        });
+        let explicit_accept_all = match params.get("accept_all") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(WorkflowError::invalid("`accept_all` must be a boolean")),
+        };
+        let (accept_all, finding_ids) = match params.get("finding_ids") {
+            None | Some(Value::Null) => {
+                if explicit_accept_all {
+                    (true, None)
+                } else {
+                    return Err(WorkflowError::invalid(
+                        "`finding_ids` or `accept_all: true` is required",
+                    ));
+                }
+            }
+            Some(Value::String(s)) if s.trim().eq_ignore_ascii_case("all") => (true, None),
+            Some(Value::Array(arr)) => {
+                let mut ids = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Some(s) = item.as_str() else {
+                        return Err(WorkflowError::invalid(
+                            "`finding_ids` must be an array of strings or \"all\"",
+                        ));
+                    };
+                    ids.push(s.to_owned());
+                }
+                (explicit_accept_all, Some(ids))
+            }
+            Some(_) => {
+                return Err(WorkflowError::invalid(
+                    "`finding_ids` must be an array of strings or \"all\"",
+                ));
+            }
+        };
         let reason = params["reason"].as_str();
         let by = if principal.trim().is_empty() {
             "user"
@@ -1323,13 +1347,7 @@ impl Workflows {
                 ));
             };
             let mut result: VisualVerifyResult = serde_json::from_value(raw.clone())?;
-            apply_finding_acceptance(
-                &mut result,
-                finding_ids.as_deref(),
-                accept_all || finding_ids.is_none(),
-                by,
-                reason,
-            );
+            apply_finding_acceptance(&mut result, finding_ids.as_deref(), accept_all, by, reason);
             let mut outputs = wf.outputs.clone();
             let val = serde_json::to_value(&result)?;
             outputs.insert("visual_verify".to_owned(), val.clone());

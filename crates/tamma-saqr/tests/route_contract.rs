@@ -150,7 +150,6 @@ fn default_service_clock_issues_current_invites_and_unknown_methods_return_not_f
 }
 
 #[test]
-#[ignore = "BUG: a rejected route configuration batch changes the active configuration"]
 fn invalid_configuration_batch_preserves_previous_routes() {
     use serde_json::json;
     use tamma_saqr::{null_sink, ErrorKind, Saqr, SaqrConfig};
