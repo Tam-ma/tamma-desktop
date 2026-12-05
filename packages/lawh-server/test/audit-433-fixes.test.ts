@@ -1,8 +1,11 @@
 import { expect, it } from "vitest";
 import { drainPendingBlobDeletes, handleApp, provisionTenant } from "../src/app-worker.js";
 import { handleContent } from "../src/content-worker.js";
+import { ulid } from "../src/ids.js";
+import { blobKey } from "../src/r2-paths.js";
 import { issueSession } from "../src/session.js";
-import { APP, harness, SEED } from "./harness/runtime.js";
+import { INTERNAL_TENANT, TenantDO } from "../src/tenant-do.js";
+import { APP, FakeNamespace, harness, SEED } from "./harness/runtime.js";
 
 const page = "/api/t/work/p/project/pages/home";
 const publication = {
@@ -211,7 +214,7 @@ it("does not delete staged blobs when publish reply is lost and DO reconciliatio
           await stub.fetch(req);
           throw new Error("DO reply lost");
         }
-        if (body.op === "uncommitted_keys") {
+        if (body.op === "abort_publish") {
           throw new Error("DO temporarily unreachable");
         }
         return stub.fetch(req);
@@ -370,4 +373,272 @@ it("resolves duplicate decision keys to the last spec before clearing settledOpt
   expect(cleared.options).toEqual(["later", "never"]);
   expect(cleared.settledOption).toBeNull();
   expect(cleared.myVote).toBeNull();
+});
+
+it("fences publishId durably so a late in-flight publish cannot commit after reconciliation deletes staged blobs", async () => {
+  const { request, h } = await setup();
+  const original = [...h.r2.objects.keys()];
+  const signed = await (await request("editor", page + "/content-url", {})).json();
+  let delayedPublishRequest: Request | null = null;
+  const originalGet = h.tenants.get.bind(h.tenants);
+
+  h.tenants.get = (id) => {
+    const stub = originalGet(id);
+    return {
+      async fetch(req: Request) {
+        const body = (await req.clone().json()) as { op?: string };
+        if (body.op === "publish") {
+          // Simulate publish still in-flight when the Worker times out and runs reconciliation.
+          delayedPublishRequest = req.clone();
+          throw new Error("DO RPC timed out while publish in-flight");
+        }
+        return stub.fetch(req);
+      },
+    };
+  };
+
+  await expect(
+    request("editor", page + "/versions", {
+      files: [{ path: "index.html", content: "second edition raced" }],
+    }),
+  ).rejects.toThrow("DO RPC timed out while publish in-flight");
+
+  expect(delayedPublishRequest).not.toBeNull();
+  // Reconciliation fenced publishId and deleted the staged blob.
+  expect([...h.r2.objects.keys()]).toEqual(original);
+
+  // Fence survives DO hibernation before the delayed publish finally arrives.
+  h.tenants.get = originalGet;
+  h.tenants.hibernate();
+  const lateResponse = await h.tenants.instance("work").fetch(delayedPublishRequest!);
+  expect(lateResponse.status).toBe(409);
+  expect(await lateResponse.json()).toEqual({ error: "CONFLICT", reason: "PUBLISH_ABORTED" });
+
+  // Version 1 remains active and readable; no broken version 2 was committed.
+  expect((await (await request("editor", page)).json()).version).toBe(1);
+  const content = await handleContent(
+    new Request(signed.url, { headers: { "sec-fetch-dest": "iframe" } }),
+    h.env,
+    { now: 1001 },
+  );
+  expect(content.status).toBe(200);
+  expect(await content.text()).toBe("first edition");
+});
+
+it("fences expired pre-registered staged keys before draining so a stalled publish cannot commit afterwards", async () => {
+  let doNow = 10_000;
+  const h = harness();
+  const clockedTenants = new FakeNamespace((s) => new TenantDO(s, h.env, { now: () => doNow }));
+  const env = { ...h.env, TENANT_DO: clockedTenants };
+  await provisionTenant(env, "work", "editor");
+  const token = await issueSession(SEED, { account: "editor", tenantId: "work", expiresAt: 100_000 });
+  const callApp = (path: string, body?: unknown) =>
+    handleApp(
+      new Request(APP + path, {
+        method: body === undefined ? "GET" : "POST",
+        headers: { authorization: "Bearer " + token, origin: APP, "sec-fetch-site": "same-origin" },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      }),
+      env,
+      { now: 1000 },
+    );
+  expect((await callApp(page + "/versions", publication)).status).toBe(200);
+
+  let stalledPublishReq: Request | null = null;
+  const originalGet = clockedTenants.get.bind(clockedTenants);
+  clockedTenants.get = (id) => {
+    const stub = originalGet(id);
+    return {
+      async fetch(req: Request) {
+        const body = (await req.clone().json()) as { op?: string };
+        if (body.op === "publish") {
+          stalledPublishReq = req.clone();
+          throw new Error("worker crashed before publish reached DO");
+        }
+        if (body.op === "abort_publish") {
+          throw new Error("DO unreachable during abort");
+        }
+        return stub.fetch(req);
+      },
+    };
+  };
+
+  await expect(callApp(page + "/versions", { files: [{ path: "index.html", content: "stalled" }] })).rejects.toThrow(
+    "worker crashed before publish reached DO",
+  );
+  clockedTenants.get = originalGet;
+
+  // Before the grace period elapses, drain must NOT delete the in-flight staged blob.
+  expect(h.r2.objects.size).toBe(2);
+  expect(await drainPendingBlobDeletes(env, "work")).toEqual({ deleted: [], failed: [] });
+  expect(h.r2.objects.size).toBe(2);
+
+  // After the grace period expires, drain fences publishId and deletes the orphan blob.
+  doNow += 16 * 60 * 1000;
+  const swept = await drainPendingBlobDeletes(env, "work");
+  expect(swept.deleted).toHaveLength(1);
+  expect(swept.failed).toEqual([]);
+  expect(h.r2.objects.size).toBe(1);
+
+  // When the stalled publish eventually arrives, it is rejected cleanly.
+  clockedTenants.hibernate();
+  const late = await clockedTenants.instance("work").fetch(stalledPublishReq!);
+  expect(late.status).toBe(409);
+  expect(await late.json()).toEqual({ error: "CONFLICT", reason: "PUBLISH_ABORTED" });
+  expect((await (await callApp(page)).json()).version).toBe(1);
+});
+
+it("never deletes an active committed files.r2_key through drainPendingBlobDeletes or enqueue_blob_deletes", async () => {
+  const { request, h } = await setup();
+  const [committedKey] = [...h.r2.objects.keys()];
+  expect(committedKey).toBeDefined();
+  const signed = await (await request("editor", page + "/content-url", {})).json();
+
+  // Passing an extra runtime argument to drainPendingBlobDeletes cannot bypass SQLite.
+  const extraArgResult = await (
+    drainPendingBlobDeletes as (
+      env: typeof h.env,
+      tenantId: string,
+      unsafeKeys?: readonly string[],
+    ) => Promise<{ deleted: string[]; failed: string[] }>
+  )(h.env, "work", [committedKey!]);
+  expect(extraArgResult).toEqual({ deleted: [], failed: [] });
+  expect(h.r2.objects.has(committedKey!)).toBe(true);
+
+  // Direct enqueue_blob_deletes rejects committed keys.
+  const enq = await h.tenants.instance("work").fetch(
+    new Request("https://tenant.internal/op", {
+      method: "POST",
+      headers: { [INTERNAL_TENANT]: "work", "content-type": "application/json" },
+      body: JSON.stringify({ op: "enqueue_blob_deletes", keys: [committedKey!] }),
+    }),
+  );
+  expect(await enq.json()).toEqual({ enqueued: 0 });
+
+  // Even if a stale row for a committed key exists in pending_blob_deletes, drain will never delete it from R2.
+  h.tenants.states
+    .get("work")!
+    .sql.exec("INSERT INTO pending_blob_deletes (r2_key, created_at, eligible_at) VALUES (?, 0, 0)", committedKey!);
+  expect(await drainPendingBlobDeletes(h.env, "work")).toEqual({ deleted: [], failed: [] });
+  expect(h.r2.objects.has(committedKey!)).toBe(true);
+
+  const content = await handleContent(
+    new Request(signed.url, { headers: { "sec-fetch-dest": "iframe" } }),
+    h.env,
+    { now: 1001 },
+  );
+  expect(content.status).toBe(200);
+  expect(await content.text()).toBe("first edition");
+});
+
+it("drains orphan blobs after a 409 rollback even when R2 delete fails and DO returns 503 for post-409 calls", async () => {
+  const { request, h } = await setup();
+  const original = [...h.r2.objects.keys()];
+  const realDelete = h.r2.delete.bind(h.r2);
+  h.r2.delete = async () => {
+    throw new Error("R2 delete outage");
+  };
+
+  let failPostConflictCalls = false;
+  const originalGet = h.tenants.get.bind(h.tenants);
+  h.tenants.get = (id) => {
+    const stub = originalGet(id);
+    return {
+      async fetch(req: Request) {
+        const body = (await req.clone().json()) as { op?: string };
+        if (failPostConflictCalls && body.op !== "publish") {
+          return new Response("service unavailable", { status: 503 });
+        }
+        const res = await stub.fetch(req);
+        if (body.op === "publish" && res.status === 409) {
+          // Immediately after returning 409, DO returns 503 for any post-409 enqueue/ack calls.
+          failPostConflictCalls = true;
+        }
+        return res;
+      },
+    };
+  };
+
+  const conflict = await request("editor", page + "/versions", {
+    files: [{ path: "index.html", content: "conflicting 503 edition" }],
+    expectedBaseVersion: 0,
+  });
+  expect(conflict.status).toBe(409);
+  expect(await conflict.json()).toEqual({ error: "CONFLICT", currentVersion: 1 });
+
+  const orphanKeys = [...h.r2.objects.keys()].filter((k) => !original.includes(k));
+  expect(orphanKeys).toHaveLength(1);
+
+  // Restore both R2 and DO across hibernation: pre-registered key is already eligible and drained.
+  h.r2.delete = realDelete;
+  h.tenants.get = originalGet;
+  h.tenants.hibernate();
+
+  const swept = await drainPendingBlobDeletes(h.env, "work");
+  expect(swept).toEqual({ deleted: orphanKeys, failed: [] });
+  expect([...h.r2.objects.keys()]).toEqual(original);
+  expect(
+    h.tenants.states
+      .get("work")!
+      .sql.exec("SELECT r2_key FROM pending_blob_deletes")
+      .toArray(),
+  ).toEqual([]);
+});
+
+it("paginates past 100 failing pending blob deletes so the 101st deletable key is not starved", async () => {
+  const { h } = await setup();
+  const original = [...h.r2.objects.keys()];
+  const failingKeys: string[] = [];
+  for (let i = 0; i < 100; i += 1) {
+    const key = blobKey("work", "a".repeat(64), ulid(1000 + i));
+    failingKeys.push(key);
+    await h.r2.put(key, new TextEncoder().encode(`stuck-${i}`).buffer);
+  }
+  const deletableKey = blobKey("work", "f".repeat(64), ulid(2000));
+  await h.r2.put(deletableKey, new TextEncoder().encode("deletable-101").buffer);
+
+  const enqueueRes = await h.tenants.instance("work").fetch(
+    new Request("https://tenant.internal/op", {
+      method: "POST",
+      headers: { [INTERNAL_TENANT]: "work", "content-type": "application/json" },
+      body: JSON.stringify({ op: "enqueue_blob_deletes", keys: [...failingKeys, deletableKey] }),
+    }),
+  );
+  expect(enqueueRes.status).toBe(200);
+  expect(await enqueueRes.json()).toEqual({ enqueued: 101 });
+
+  const failingSet = new Set(failingKeys);
+  const realDelete = h.r2.delete.bind(h.r2);
+  h.r2.delete = async (key: string) => {
+    if (failingSet.has(key)) throw new Error("persistent R2 delete error");
+    return realDelete(key);
+  };
+
+  const swept = await drainPendingBlobDeletes(h.env, "work");
+  expect(swept.deleted).toEqual([deletableKey]);
+  expect(swept.failed).toHaveLength(100);
+  expect(h.r2.objects.has(deletableKey)).toBe(false);
+  expect(h.r2.objects.has(original[0]!)).toBe(true);
+
+  // Failing keys had their attempts rotated so new keys with 0 attempts are prioritized first.
+  const attemptCounts = h.tenants.states
+    .get("work")!
+    .sql.exec("SELECT DISTINCT attempts FROM pending_blob_deletes")
+    .toArray()
+    .map((r) => r["attempts"]);
+  expect(attemptCounts).toEqual([1]);
+
+  // A subsequent deletable key (attempts = 0) is picked up in the very first batch ahead of attempts = 1 keys.
+  const nextDeletable = blobKey("work", "f".repeat(64), ulid(3000));
+  await h.r2.put(nextDeletable, new TextEncoder().encode("deletable-next").buffer);
+  await h.tenants.instance("work").fetch(
+    new Request("https://tenant.internal/op", {
+      method: "POST",
+      headers: { [INTERNAL_TENANT]: "work", "content-type": "application/json" },
+      body: JSON.stringify({ op: "enqueue_blob_deletes", keys: [nextDeletable] }),
+    }),
+  );
+  const swept2 = await drainPendingBlobDeletes(h.env, "work");
+  expect(swept2.deleted).toEqual([nextDeletable]);
+  expect(h.r2.objects.has(nextDeletable)).toBe(false);
 });
