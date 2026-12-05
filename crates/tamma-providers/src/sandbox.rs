@@ -1120,20 +1120,35 @@ fn exec_mcp_bypass(bypass: &McpBypass) -> i32 {
 /// bash in POSIX mode) treats a failing `source` as fatal and exits 1 before `|| true` runs, and
 /// the snapshot under the real home is unreadable inside the sandbox, so every command died
 /// silently. Use the person's zsh/bash from a system folder the sandbox can read, else
-/// `/bin/bash`; POSIX `sh` only as a last resort.
+/// `/bin/bash`; POSIX `sh` only as a last resort. A zsh elsewhere (e.g. Homebrew) maps to the
+/// system zsh, since the command string is zsh-flavoured.
 #[cfg_attr(not(unix), allow(dead_code))]
 fn single_command_shell(shell_env: Option<&std::ffi::OsStr>) -> PathBuf {
+    use std::path::Component;
     let usable = |p: &Path| {
+        // `starts_with` compares components without resolving `..`: `/bin/../tmp/zsh` would pass.
+        let plain = p.is_absolute()
+            && p.components()
+                .all(|c| matches!(c, Component::RootDir | Component::Normal(_)));
         let system = p.starts_with("/bin") || p.starts_with("/usr/bin");
         let name_ok = matches!(p.file_name().and_then(|n| n.to_str()), Some("zsh" | "bash"));
-        system && name_ok && p.is_file()
+        plain && system && name_ok && p.is_file()
     };
-    if let Some(p) = shell_env.map(Path::new) {
-        if p.is_absolute() && usable(p) {
+    let wanted = shell_env.map(Path::new);
+    if let Some(p) = wanted {
+        if usable(p) {
             return p.to_path_buf();
         }
     }
-    for candidate in ["/bin/bash", "/bin/zsh", "/usr/bin/bash", "/usr/bin/zsh"] {
+    let prefers_zsh = wanted
+        .and_then(|p| p.file_name())
+        .is_some_and(|n| n == "zsh");
+    let order: [&str; 4] = if prefers_zsh {
+        ["/bin/zsh", "/usr/bin/zsh", "/bin/bash", "/usr/bin/bash"]
+    } else {
+        ["/bin/bash", "/usr/bin/bash", "/bin/zsh", "/usr/bin/zsh"]
+    };
+    for candidate in order {
         let p = Path::new(candidate);
         if usable(p) {
             return p.to_path_buf();
@@ -1870,12 +1885,22 @@ mod tests {
         }
         // Shells outside system folders may be unreadable in the sandbox; unknown shells may
         // not understand the provider's zsh/bash command string.
-        for other in ["/opt/homebrew/bin/zsh", "/bin/fish", "zsh", "/bin/sh", ""] {
+        for other in ["/bin/fish", "/bin/sh", "", "/bin/../tmp/bash"] {
             assert_eq!(
                 single_command_shell(Some(OsStr::new(other))),
                 fallback,
                 "{other}"
             );
+        }
+        // A zsh outside system folders still gets a zsh: the command string is zsh-flavoured.
+        if Path::new("/bin/zsh").is_file() {
+            for zsh in ["/opt/homebrew/bin/zsh", "zsh", "/bin/../tmp/zsh"] {
+                assert_eq!(
+                    single_command_shell(Some(OsStr::new(zsh))),
+                    Path::new("/bin/zsh"),
+                    "{zsh}"
+                );
+            }
         }
     }
 
