@@ -539,3 +539,48 @@ async fn release_demo_trackers_and_publication() {
 
 #[path = "connectors/issue_tools.rs"]
 mod issue_tools;
+
+#[tokio::test]
+async fn connector_labels_join_discovered_accounts_without_duplicate_rows_or_logins() {
+    use tamma_decide::env_floor::{load_labels, Environment, TargetKind, LABELS_FILE};
+    let fx = Fx::new();
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+    for (id, token, label) in [
+        ("zzz", TOKEN_WORK, "Work"),
+        ("aaa", TOKEN_OSS, "fixture@example.invalid"),
+    ] {
+        call(
+            &mut c,
+            "connector.account.bind",
+            json!({"account_id":id,"kind":"github","label":label,
+            "credential":{"secret":token},"scopes":["repo"]}),
+        )
+        .await;
+    }
+    let target = json!({"kind":"connector","name":"ZZZ","environment":"dev","read_only_role":true,"redacting":true});
+    call(
+        &mut c,
+        "governance.environments.set",
+        json!({"targets":[target]}),
+    )
+    .await;
+    let view = call(&mut c, "governance.environments.list", json!({})).await;
+    let rows: Vec<_> = view["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["kind"] == "connector")
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["name"], "aaa");
+    assert_eq!(rows[0]["environment"], "prod");
+    assert_eq!(rows[0]["detail"], "github · github.com");
+    assert_eq!(rows[1]["name"], "zzz");
+    assert_eq!(rows[1]["detail"], "github · github.com · Work");
+    let labels = load_labels(&fx.home.root.path().join(LABELS_FILE));
+    let (env, flags) = labels.resolve(TargetKind::Connector, Some("zzz"));
+    assert_eq!(env, Environment::Dev);
+    assert!(flags.read_only_role && flags.redacting);
+    daemon.shutdown().await;
+}

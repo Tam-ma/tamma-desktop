@@ -2669,6 +2669,63 @@ async fn relay_cmd(
 }
 
 #[tokio::test]
+async fn a_subscribed_phone_reads_the_hosts_next_task_event_through_the_relay() {
+    let mut h = Harness::start(None).await;
+    let phone = DeviceKeys::generate();
+    h.pair(&phone).await;
+    let relay = FakeRelay::new().await;
+    let bundle = h.bundle().await;
+    let host = jwk_thumbprint(&bytes(&json!(bundle.signing_key)).try_into().unwrap());
+    relay.enable(&mut h).await;
+    let mut socket = relay
+        .accept(
+            &host,
+            json!({"v":1,"role":"host","t":"hello","generation":1}),
+        )
+        .await
+        .unwrap();
+    let now = h.now();
+    let mut session = relay_session(&mut socket, &host, &bundle, &phone, now)
+        .await
+        .unwrap();
+    let head = relay_cmd(
+        &mut socket,
+        &host,
+        &mut session,
+        "events.resume",
+        json!({}),
+        now,
+    )
+    .await
+    .unwrap()["result"]
+        .clone();
+    let cursor = head["seq"].as_u64().unwrap();
+    let reply = relay_cmd(
+        &mut socket,
+        &host,
+        &mut session,
+        "events.resume",
+        json!({"storeId":head["storeId"], "after_seq":cursor, "subscribe":true}),
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["result"]["seq"], cursor);
+    submit_one(&mut h, task_event("relay-task", "relay-workflow")).await;
+    let (header, bytes, _) = relay_recv(&mut socket).await.unwrap();
+    assert_eq!(header.frame_type, FrameType::Event);
+    assert_eq!(header.device_id, phone.device_id);
+    assert_eq!(bytes[0], 5);
+    let page = session.read_reply(&bytes[1..], now).unwrap()["result"].clone();
+    assert_eq!(seqs(&page), vec![cursor + 1]);
+    assert_eq!(
+        page["events"][0]["subject"],
+        json!({"kind":"workflow","id":"relay-workflow"})
+    );
+    h.daemon.shutdown().await;
+}
+
+#[tokio::test]
 async fn relay_connects_with_proof_and_ignores_garbage() {
     let mut h = Harness::start(None).await;
     let relay = FakeRelay::new().await;

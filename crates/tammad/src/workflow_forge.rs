@@ -904,6 +904,10 @@ mod tests {
         };
         let pr_out = forge.perform(&pr_req).unwrap();
         let pr_number = pr_out["pr"]["number"].as_u64().unwrap();
+        let recovered = forge.reconcile(&pr_req.effect_key).unwrap();
+        assert_eq!(recovered["base"], "main");
+        assert_eq!(recovered["worktree_id"], wt_id);
+        assert_eq!(recovered["head"], head_oid);
 
         // Step 2: Merge in PR mode — must call forge API, NOT local `git merge --ff-only`.
         let merge_req = EffectRequest {

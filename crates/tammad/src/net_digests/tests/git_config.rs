@@ -36,3 +36,22 @@ fn identity_emails_are_sorted_and_deduplicated_across_git_configs() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn an_interrupted_digest_writer_preserves_pending_and_persisted_matches() {
+    use super::{DigestKind, MemoryVault, NetDigests};
+    use crate::test_support::poison;
+    use std::sync::Arc;
+    let vault = Arc::new(MemoryVault::default());
+    let digests = NetDigests::new(vault.clone());
+    poison(&vault.0);
+    poison(&digests.pending);
+    digests.register(DigestKind::Username, "before-load");
+    digests.load();
+    digests.register(DigestKind::Username, "after-load");
+    let reopened = NetDigests::new(vault);
+    reopened.load();
+    for value in ["before-load", "after-load"] {
+        assert_eq!(reopened.digests().lookup(value), Some(DigestKind::Username));
+    }
+}

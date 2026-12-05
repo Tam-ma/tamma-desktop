@@ -857,3 +857,40 @@ async fn relay_connects_with_host_proof_and_resyncs_after_disconnect() {
     }
     daemon.shutdown().await;
 }
+
+/// A start that fails at the socket, after an existing remote-access identity was reopened,
+/// releases that runtime so the next start keeps the same identity and mints no second one.
+#[tokio::test]
+async fn a_failed_bind_releases_the_reopened_remote_identity_for_the_retry() {
+    let home = Home::new();
+    let daemon = start(&home).await;
+    let mut c = client(&daemon).await;
+    let host_id = call(&mut c, "remote.status", json!({})).await["hostId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    drop(c);
+    daemon.shutdown().await;
+
+    let socket = home.root.socket_path();
+    std::fs::create_dir(&socket).unwrap();
+    let mut config = home.config();
+    config.schedule_tick = None;
+    config.saqr.backup_params = KdfParams::MIN;
+    let error = tammad::start(config).await.unwrap_err();
+    assert!(matches!(error, tammad::StartError::Bind(_)), "{error}");
+    assert!(tammad::lock::read_pid_info(&home.root).is_none());
+    std::fs::remove_dir(&socket).unwrap();
+
+    let daemon = start(&home).await;
+    let mut c = client(&daemon).await;
+    let status = call(&mut c, "remote.status", json!({})).await;
+    assert_eq!(status["hostId"], json!(host_id));
+    let identities = store_events(&mut c)
+        .await
+        .into_iter()
+        .filter(|e| e["type"] == "REMOTE.IDENTITY.CREATED")
+        .count();
+    assert_eq!(identities, 1);
+    daemon.shutdown().await;
+}
