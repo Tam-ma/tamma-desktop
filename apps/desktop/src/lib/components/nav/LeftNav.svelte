@@ -52,7 +52,7 @@
       label: "Reading",
       title: "Decisions waiting for you",
       icon: "book",
-      badge: daemon.pendingDecisions.length,
+      badge: daemon.pendingDecisions.length + daemon.approvals.length,
       active: ui.view === "inbox",
       onClick: () => ui.openView("inbox"),
     },

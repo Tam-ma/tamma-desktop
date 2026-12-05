@@ -952,6 +952,11 @@ impl Workspace {
     pub fn resume_archived(&self, rec: &WorktreeRecord, checkpoint: &str) -> Result<()> {
         let _guard = self.lock_record(rec);
         let cp = self.checkpoint(checkpoint)?;
+        if cp.worktree_id != rec.worktree_id || cp.generation != rec.generation {
+            return Err(GitError::Conflict(
+                "The archive does not belong to this checkout".into(),
+            ));
+        }
         if self.get(&rec.worktree_id).is_ok() {
             return self.mutate(|m| {
                 if let Some(stored) = m.checkpoint_mut(checkpoint) {
@@ -972,26 +977,78 @@ impl Workspace {
             .index_tree
             .as_deref()
             .ok_or_else(|| GitError::Conflict("Missing failure index".into()))?;
-        let branch = rec
+        let (branch_ref, branch) = rec
             .branch
             .as_deref()
-            .and_then(|b| b.strip_prefix("refs/heads/"))
+            .and_then(|reference| {
+                reference
+                    .strip_prefix("refs/heads/")
+                    .map(|branch| (reference, branch))
+            })
             .ok_or_else(|| GitError::Conflict("Missing run branch".into()))?;
-        self.git
+        let tip = self
+            .git
             .cmd(&rec.repo_common_dir)
             .args([
-                "worktree",
-                "add",
-                "--lock",
-                "--reason",
-                &format!("tamma-op:{}", rec.operation_id),
-                "-b",
-                branch,
+                "rev-parse",
+                "--verify",
+                "--quiet",
                 "--end-of-options",
+                branch_ref,
             ])
-            .arg(&rec.worktree_path)
-            .arg(head)
-            .run()?;
+            .run_allow_fail()?;
+        if tip.success() && tip.text() != head {
+            return Err(GitError::Conflict(
+                "The retained run branch moved since the failure was archived".into(),
+            ));
+        }
+        let add = self.git.cmd(&rec.repo_common_dir).args([
+            "worktree",
+            "add",
+            "--no-checkout",
+            "--lock",
+            "--reason",
+            &format!("tamma-op:{}", rec.operation_id),
+        ]);
+        if tip.success() {
+            // Git refuses an existing branch checked out elsewhere. Never force or reset it.
+            add.arg("--end-of-options")
+                .arg(&rec.worktree_path)
+                .arg(branch)
+                .run()?;
+        } else {
+            add.args(["-b", branch, "--end-of-options"])
+                .arg(&rec.worktree_path)
+                .arg(head)
+                .run()?;
+        }
+        let actual_branch = self
+            .git
+            .cmd(&rec.worktree_path)
+            .args(["symbolic-ref", "HEAD"])
+            .run_allow_fail()?;
+        let actual_head = self.git.head(&rec.worktree_path)?;
+        if !actual_branch.success()
+            || actual_branch.text() != branch_ref
+            || actual_head.as_deref() != Some(head)
+        {
+            // An external ref edit can race the check above. Preserve the changed branch.
+            let _ = self
+                .git
+                .cmd(&rec.repo_common_dir)
+                .args(["worktree", "unlock", "--end-of-options"])
+                .arg(&rec.worktree_path)
+                .run();
+            let _ = self
+                .git
+                .cmd(&rec.repo_common_dir)
+                .args(["worktree", "remove", "--end-of-options"])
+                .arg(&rec.worktree_path)
+                .run();
+            return Err(GitError::Conflict(
+                "Run branch changed while restoring its checkout".into(),
+            ));
+        }
         self.git
             .cmd(&rec.worktree_path)
             .args(["read-tree", "--reset", "-u", &snap.tree])
@@ -1890,6 +1947,71 @@ pub(crate) fn nul_paths(bytes: &[u8]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resuming_failed_checkout_reuses_the_kept_run_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let workspace =
+            Workspace::open(crate::WorkspaceConfig::new(dir.path().join("state"))).unwrap();
+        let run = |args: &[&str]| {
+            workspace
+                .git()
+                .cmd(&repo)
+                .args(args.iter().copied())
+                .run()
+                .unwrap()
+        };
+        run(&["init", "-b", "main"]);
+        run(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ]);
+        let rec = workspace
+            .create(&CreateRequest {
+                repo_path: repo.clone(),
+                workflow_id: "failed-work".into(),
+                base_ref: "main".into(),
+                mode: CheckoutMode::Branch,
+                start_from_origin: false,
+            })
+            .unwrap();
+        std::fs::write(rec.worktree_path.join("saved.txt"), "saved work").unwrap();
+        let checkpoint = workspace.capture_failed(&rec.worktree_id).unwrap();
+        workspace.remove_failed(&checkpoint, true).unwrap();
+        assert!(!rec.worktree_path.exists());
+        let branch = rec.branch.as_deref().unwrap();
+        let head = run(&["rev-parse", branch]).text();
+
+        workspace
+            .resume_archived(&rec, &checkpoint.checkpoint_id)
+            .unwrap();
+
+        assert_eq!(run(&["rev-parse", branch]).text(), head);
+        assert_eq!(
+            workspace
+                .git()
+                .cmd(&rec.worktree_path)
+                .args(["symbolic-ref", "HEAD"])
+                .run()
+                .unwrap()
+                .text(),
+            branch
+        );
+        assert_eq!(
+            std::fs::read_to_string(rec.worktree_path.join("saved.txt")).unwrap(),
+            "saved work"
+        );
+    }
 
     #[test]
     fn parses_porcelain() {

@@ -83,6 +83,14 @@ export class DemoOps {
   private decisionKeyPresent = false;
   private decisionKeyLast4: string | null = null;
   private rankings: { role: string; entries: import("../../lib/ipc/daemon-ops").SettingsEntry[] }[] = [];
+  private providerTurns = new Map<string, {
+    turn_id: string;
+    workflow_id: string;
+    project_id: string | null;
+    sub_thread_id: string | null;
+    started_at_ms: number;
+    finished_at_ms: number | null;
+  }>();
   private readonly connectors: DemoConnectors;
   private readonly providers: DemoProviders;
   private readonly brain: DemoBrain;
@@ -270,7 +278,47 @@ export class DemoOps {
       case "provider_login_status":
       case "provider_login_cancel":
       case "provider_models_refresh":
-      case "provider_turn_start":
+        return this.providers.handle(op);
+      case "provider_turn_start": {
+        const result = this.providers.handle(op);
+        const started = result as { turn_id?: unknown; workflow_id?: unknown; started_at_ms?: unknown };
+        if (typeof started.turn_id === "string") {
+          this.providerTurns.set(started.turn_id, {
+            turn_id: started.turn_id,
+            workflow_id: typeof started.workflow_id === "string" ? started.workflow_id : op.workflow_id,
+            project_id: op.project_id ?? null,
+            sub_thread_id: null,
+            started_at_ms: typeof started.started_at_ms === "number" ? started.started_at_ms : this.now(),
+            finished_at_ms: null,
+          });
+        }
+        return result;
+      }
+      case "provider_turn_list": {
+        const turns = [...this.providerTurns.values()]
+          .sort((a, b) => a.started_at_ms - b.started_at_ms)
+          .map((meta) => {
+            const page = this.providers.handle({ op: "provider_turn_events", turn_id: meta.turn_id, limit: 0 }) as {
+              status?: string;
+              pending_approvals?: unknown[];
+            };
+            const status = page.status ?? "running";
+            if (status !== "running" && meta.finished_at_ms === null) {
+              meta.finished_at_ms = this.now();
+            }
+            return {
+              turn_id: meta.turn_id,
+              workflow_id: meta.workflow_id,
+              status,
+              project_id: meta.project_id,
+              sub_thread_id: meta.sub_thread_id,
+              started_at_ms: meta.started_at_ms,
+              finished_at_ms: meta.finished_at_ms,
+              pending_approvals: Array.isArray(page.pending_approvals) ? page.pending_approvals.length : 0,
+            };
+          });
+        return { turns };
+      }
       case "provider_turn_steer":
       case "provider_turn_cancel":
       case "provider_approval_respond":
@@ -305,8 +353,10 @@ export class DemoOps {
       case "roles_set":
         for (const r of op.roles) this.rankings = [...this.rankings.filter((x) => x.role !== r.role), r];
         return { revision: 1 };
-      case "routing_order_get":
-        return {revision: this.rankings.length ? 1 : 0, automatic: !this.rankings.length, chain: this.rankings[0]};
+      case "routing_order_get": {
+        const chain = this.rankings.find((x) => x.role === op.role);
+        return { revision: this.rankings.length ? 1 : 0, automatic: !chain, chain };
+      }
       case "governance_dial_get": return { value: this.state().autonomy, dial_summary: this.state().actionCatalog };
       // Demo mode has finished the automation tutorial, so the screens open for review.
       case "governance_tutorial_status":
@@ -352,6 +402,8 @@ export class DemoOps {
           remote: {
             lan: {
               enabled: this.localConfig.get("remote.lan.enabled") ?? false,
+              ...(this.localConfig.has("remote.lan.bind") ? { bind: this.localConfig.get("remote.lan.bind") } : {}),
+              ...(this.localConfig.has("remote.lan.port") ? { port: this.localConfig.get("remote.lan.port") } : {}),
             },
             relay: {
               enabled: this.localConfig.get("remote.relay.enabled") ?? false,
@@ -515,8 +567,8 @@ export class DemoOps {
         return {
           lan: {
             enabled: this.localConfig.get("remote.lan.enabled") ?? false,
-            bind: "0.0.0.0",
-            port: 47321,
+            bind: this.localConfig.get("remote.lan.bind") ?? "0.0.0.0",
+            port: this.localConfig.get("remote.lan.port") ?? 47321,
           },
           relay: {
             enabled: this.localConfig.get("remote.relay.enabled") ?? false,
@@ -525,11 +577,20 @@ export class DemoOps {
         };
       case "remote_config_set":
         this.localConfig.set("remote.lan.enabled", op.lan_enabled);
+        if (op.lan_bind !== undefined) this.localConfig.set("remote.lan.bind", op.lan_bind);
+        if (op.lan_port !== undefined) this.localConfig.set("remote.lan.port", op.lan_port);
         this.localConfig.set("remote.relay.enabled", op.relay_enabled);
         if (op.relay_url !== undefined) this.localConfig.set("remote.relay.url", op.relay_url);
         return {
-          lan: { enabled: op.lan_enabled, bind: op.lan_bind ?? "0.0.0.0", port: op.lan_port ?? 47321 },
-          relay: { enabled: op.relay_enabled, url: op.relay_url ?? "https://tamma-relay.tamma.workers.dev" },
+          lan: {
+            enabled: op.lan_enabled,
+            bind: this.localConfig.get("remote.lan.bind") ?? "0.0.0.0",
+            port: this.localConfig.get("remote.lan.port") ?? 47321,
+          },
+          relay: {
+            enabled: op.relay_enabled,
+            url: this.localConfig.get("remote.relay.url") ?? "https://tamma-relay.tamma.workers.dev",
+          },
         };
       case "saqr_host_bundle":
         throw new TransportError("SAQR.UNAVAILABLE", "mobile pairing requires a live tammad");

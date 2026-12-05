@@ -12,6 +12,7 @@ import { en, type MessageKey } from "../i18n/catalog.en";
 import { i18n } from "../i18n/i18n.svelte";
 import { formatStatusLabel } from "../workflows/completion";
 import { clarificationQuestions } from "../lawh/clarification";
+import { isOpaqueId } from "../lawh/document-view";
 import { escalationTitle, readEscalation } from "../lawh/escalation";
 import {
   DEFAULT_AGENT_MESSAGING_SETTINGS,
@@ -601,8 +602,22 @@ function ensureWorkflowRun(
   return created;
 }
 
-export function plainDecisionSummary(summary: string): string {
-  return summary.replace(/^Review the review and decide/i, "Check the reviewer's verdict and decide");
+export function plainDecisionSummary(
+  summary: string,
+  context?: { documentBody?: Record<string, unknown> | null } | null,
+): string {
+  const rewritten = summary.replace(/^Review the review and decide/i, "Check the reviewer's verdict and decide");
+  const verdict =
+    typeof context?.documentBody?.["verdict"] === "string"
+      ? context.documentBody["verdict"].trim().toLowerCase()
+      : "";
+  if (
+    verdict === "request_changes" &&
+    /^Check the reviewer's verdict and decide whether work should continue\.?$/i.test(rewritten.trim())
+  ) {
+    return i18n.t("decision.reviewRequestChangesSummary");
+  }
+  return rewritten;
 }
 
 const ORDINAL_ROUND: Record<string, number> = {
@@ -667,6 +682,11 @@ export function plainDecisionTitle(
   if (!trimmed) return title;
   const escalation = escalationTitle(trimmed);
   if (escalation !== trimmed) return escalation;
+
+  const clarifyIssue = /^Clarify\s+issue\s+(.+)$/i.exec(trimmed);
+  if (clarifyIssue && isOpaqueId(clarifyIssue[1]!)) {
+    return i18n.t("decision.title.clarifyRequirements");
+  }
 
   const alreadyReview = /^Review\s+(\d+)\s+of\s+the\s+(change|plan)$/i.exec(trimmed);
   if (alreadyReview) {
@@ -1051,16 +1071,25 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
     case "ORC.MESSAGE.SUBMITTED":
     case "ORC.MESSAGE.APPENDED": {
       const projectId = str(p, "projectId");
-      // A message to a thread gathering requirements keeps its text out of events: the
-      // thread shows it from the requirements run (its answers and held messages).
+      const orc = ev.type === "ORC.MESSAGE.APPENDED";
+      const id = (!orc && str(p, "commandId")) || ev.event_id;
+      // A message to a thread gathering requirements may omit its text in events; when present
+      // render the typed text, otherwise preserve any local echo for the same commandId before
+      // falling back to the placeholder.
       const answered = ev.type === "ORC.MESSAGE.SUBMITTED" && str(p, "requirementsRunId") !== null;
-      const text = answered ? i18n.t("requirements.thread.sentAnswer") : str(p, "text");
+      const submittedText = str(p, "text");
+      const existing = projectId ? state.threads[projectId]?.find((row) => row.id === id) : undefined;
+      const existingText = existing?.kind === "message" && existing.text.trim() ? existing.text : null;
+      const text = submittedText?.trim()
+        ? submittedText
+        : answered
+          ? (existingText ?? i18n.t("requirements.thread.sentAnswer"))
+          : null;
       if (projectId && answered) effects.push({ type: "requirements.refresh", projectId });
       if (!projectId || !text) return;
-      const orc = ev.type === "ORC.MESSAGE.APPENDED";
       pushThread(state, projectId, {
         kind: "message",
-        id: (!orc && str(p, "commandId")) || ev.event_id,
+        id,
         failure: str(p, "failure"),
         ...(orc && p["quota"] ? { quota: parseQuotaOffer(p["quota"]) } : {}),
         role: orc ? "orc" : "user",
@@ -1395,10 +1424,11 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!id || !projectId || !title) return;
       const existing = decision(state, id);
       const isTask = p["source"] === "task" || id.startsWith("task-");
-      const taskKind = oneOf(p["taskKind"], ["acceptance", "clarification", "action", "escalation", "governance_change", "reviewer", "help", "test_command"] as const);
+      const taskKind = oneOf(p["taskKind"], ["acceptance", "clarification", "action", "escalation", "governance_change", "peer_message", "reviewer", "help", "test_command"] as const);
       const rev = num(p, "revision");
       const subject = p["subject"] && typeof p["subject"] === "object" && !Array.isArray(p["subject"]) ? (p["subject"] as Payload) : null;
-      const notDone = subject?.["kind"] === "not_done";
+      const subjectKind = subject ? str(subject, "kind") : null;
+      const notDone = subjectKind === "not_done";
       const doc = p["document"] && typeof p["document"] === "object" && !Array.isArray(p["document"]) ? (p["document"] as Payload) : null;
       const docId =
         (doc ? str(doc, "id") : null) ??
@@ -1418,7 +1448,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         id,
         projectId,
         title: normalizedTitle,
-        summary: plainDecisionSummary(str(p, "summary") ?? ""),
+        summary: plainDecisionSummary(str(p, "summary") ?? "", { documentBody: docBody }),
         url: str(p, "url") ?? "",
         status: existing?.status ?? "pending",
         at: at(ev),
@@ -1432,6 +1462,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         lockedOption: existing?.lockedOption ?? null,
         source: isTask ? "task" : (existing?.source ?? "lawh"),
         ...(taskKind ? { taskKind } : existing?.taskKind ? { taskKind: existing.taskKind } : {}),
+        ...(subjectKind ? { subjectKind } : existing?.subjectKind ? { subjectKind: existing.subjectKind } : {}),
         ...(notDone ? { notDone } : {}),
         ...(isTask ? { taskRevision: rev !== null && rev >= 1 ? Math.trunc(rev) : (existing?.taskRevision ?? 1) } : {}),
         ...(workflowId ? { workflowId } : {}),
@@ -2229,6 +2260,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
 export function applyStoredEvents(state: DaemonState, events: readonly StoredEvent[], reset: boolean, effects: Effect[]): void {
   if (reset) resetLiveProjection(state);
   const testCommandCards = new Set<string>();
+  const clarificationCards = new Set<string>();
   const hookCards = new Set<string>();
   const escalationCards = new Set<string>();
   for (const ev of events) {
@@ -2241,10 +2273,11 @@ export function applyStoredEvents(state: DaemonState, events: readonly StoredEve
       const id = str(ev.payload as Payload, "decisionId");
       if (id) testCommandCards.add(id);
     }
-    // Hook file names and detailed escalation evidence can come from the local task inbox.
+    // Hook file names, clarification questions, and detailed escalation evidence can come from the local task inbox.
     if (ev.type === "LAWH.DECISION.PUBLISHED" && ev.payload && typeof ev.payload === "object") {
       const p = ev.payload as Payload;
       const id = str(p, "decisionId");
+      if (id && p["taskKind"] === "clarification") clarificationCards.add(id);
       if (id && p["taskKind"] === "escalation") escalationCards.add(id);
       const sub = (ev.payload as Payload)["subject"];
       if (sub && typeof sub === "object" && (sub as Payload)["kind"] === "git-commit-push" && (sub as Payload)["id"] === "hooks") {
@@ -2269,6 +2302,10 @@ export function applyStoredEvents(state: DaemonState, events: readonly StoredEve
   for (const id of testCommandCards) {
     const d = decision(state, id);
     if (d && d.status === "pending" && d.lawhStatus !== "withdrawn" && d.testCommandCandidates === undefined && d.workflowId) waiting.add(d.workflowId);
+  }
+  for (const id of clarificationCards) {
+    const d = decision(state, id);
+    if (d && d.status === "pending" && d.lawhStatus !== "withdrawn" && (!d.questions || d.questions.length === 0) && d.workflowId) waiting.add(d.workflowId);
   }
   for (const id of hookCards) {
     const d = decision(state, id);

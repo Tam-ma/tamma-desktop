@@ -453,10 +453,11 @@ export function recordAgentWaitFinished(state: DaemonState, input: AgentWaitFini
   const thread = threadFor(state, senderKey);
   for (let i = thread.length - 1; i >= 0; i--) {
     const row = thread[i];
-    if (
-      row?.kind === "agent_wait" &&
-      ((input.id && row.id === input.id) || (row.targetThreadId === input.targetThreadId && row.status === "waiting"))
-    ) {
+    if (row?.kind !== "agent_wait") continue;
+    const matches = input.id
+      ? row.id === input.id
+      : row.targetThreadId === input.targetThreadId && row.status === "waiting";
+    if (matches) {
       row.status = input.timedOut ? "timed_out" : "finished";
       row.timedOut = input.timedOut;
       row.finishedAt = input.at;

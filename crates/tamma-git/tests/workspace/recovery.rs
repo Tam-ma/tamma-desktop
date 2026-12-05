@@ -32,7 +32,6 @@ fn archived_worktree_restores_staged_unstaged_and_untracked_files() {
 }
 
 #[test]
-#[ignore = "BUG: resume attempts to create the run branch even when archival retained it"]
 fn archived_worktree_resumes_with_its_retained_branch() {
     archive_and_resume(true);
 }

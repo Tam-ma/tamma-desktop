@@ -477,10 +477,13 @@ export class DaemonStore {
     return this.transport.request(command, args);
   }
 
+  projectSelectSeq = $state(0);
+
   selectProject(projectId: string): void {
     if (this.state.projects.some((p) => p.id === projectId)) {
       const changed = this.state.activeProjectId !== projectId;
       this.state.activeProjectId = projectId;
+      this.projectSelectSeq += 1;
       this.markAgentMessagesRead(projectId);
       // Each project can chat with its own model, so the composer's label follows it.
       if (changed && this.isLive) void this.loadChatProvider().catch(() => {});
@@ -1266,14 +1269,15 @@ export class DaemonStore {
     if (!id) return null;
     const kind = sOrNull(o["kind"]);
     const taskKind =
-      kind === "acceptance" || kind === "clarification" || kind === "action" || kind === "escalation" || kind === "governance_change" || kind === "reviewer" || kind === "help" || kind === "test_command"
+      kind === "acceptance" || kind === "clarification" || kind === "action" || kind === "escalation" || kind === "governance_change" || kind === "peer_message" || kind === "reviewer" || kind === "help" || kind === "test_command"
         ? kind
         : existing?.taskKind;
     const state = s(o["state"], "pending");
     const response = obj(o["response"]);
     const decidedOption = sOrNull(response["decision"]);
     const subject = obj(o["subject"]);
-    const notDone = subject["kind"] === "not_done" || existing?.notDone === true;
+    const subjectKind = sOrNull(subject["kind"]) ?? existing?.subjectKind;
+    const notDone = subjectKind === "not_done" || existing?.notDone === true;
     const docId = subject["kind"] === "document" ? sOrNull(subject["id"]) : sOrNull(subject["document_id"]);
     const isEscalated = taskKind === "escalation" || sOrNull(subject["escalated_from"]) !== null || existing?.escalated === true;
     const revision = Math.max(1, Math.trunc(n(o["revision"], existing?.taskRevision ?? 1)));
@@ -1290,6 +1294,7 @@ export class DaemonStore {
             { id: "reject", label: "Tell it to stop", votes: 0, recommended: false },
           ]
         : null;
+    const isPeerMessage = taskKind === "peer_message" || subject["kind"] === "peer_message";
     const options =
       notDone && Array.isArray(o["options"])
         ? decisionOptions(o["options"])
@@ -1305,13 +1310,18 @@ export class DaemonStore {
               { id: "request_revision", label: "Edit", votes: 0, recommended: false },
               { id: "reject", label: "Decline", votes: 0, recommended: false },
             ]
-        : taskKind === "governance_change"
+        : taskKind === "governance_change" || isPeerMessage
           ? [
               { id: "accept", label: "Allow", votes: 0, recommended: false },
               { id: "reject", label: "Deny", votes: 0, recommended: false },
             ]
           : [
-              ...(taskKind === "escalation" ? [] : [{ id: "accept", label: "Accept", votes: 0, recommended: true }]),
+              {
+                id: "accept",
+                label: taskKind === "escalation" ? "Approve and continue" : "Accept",
+                votes: 0,
+                recommended: taskKind !== "escalation",
+              },
               { id: "request_revision", label: "Request revision", votes: 0, recommended: taskKind === "escalation" },
               { id: "reject", label: "Reject", votes: 0, recommended: false },
               ...(isEscalated ? [] : [{ id: "escalate", label: "Escalate", votes: 0, recommended: false }]),
@@ -1342,11 +1352,12 @@ export class DaemonStore {
       : undefined;
     const hookOpaque = hookFound && Array.isArray(hookFound["opaque"]) ? hookFound["opaque"].length : undefined;
     const hookLevel = commitPush && typeof subject["hook_level"] === "number" ? subject["hook_level"] : undefined;
+    const lawhStatus = state === "cancelled" ? ("withdrawn" as const) : existing?.lawhStatus;
     return {
       id,
       projectId: sOrNull(o["project_id"]) ?? existing?.projectId ?? "default",
       title: plainDecisionTitle(rawTitle, existing),
-      summary: plainDecisionSummary(sOrNull(o["summary"]) ?? existing?.summary ?? ""),
+      summary: plainDecisionSummary(sOrNull(o["summary"]) ?? existing?.summary ?? "", existing),
       url: existing?.url ?? "",
       status: state === "pending" ? "pending" : "decided",
       at: Number.isNaN(createdAt) ? (existing?.at ?? Date.now()) : createdAt,
@@ -1354,8 +1365,10 @@ export class DaemonStore {
       options,
       myVote: existing?.myVote ?? null,
       lockedOption: state !== "pending" ? (decidedOption ?? existing?.lockedOption ?? null) : null,
+      ...(lawhStatus ? { lawhStatus } : {}),
       source: "task",
       ...(taskKind ? { taskKind } : {}),
+      ...(subjectKind ? { subjectKind } : {}),
       ...(notDone ? { notDone } : {}),
       taskRevision: revision,
       ...(isEscalated ? { escalated: true } : {}),
@@ -1390,21 +1403,27 @@ export class DaemonStore {
    */
   refreshTasks(opts: TaskRefresh = {}): Promise<LawhDecision[]> {
     const key = `${opts.state ?? "all"}|${opts.workflowId ?? ""}`;
+    const live = this.state.live;
     const running = this.taskRefreshes.get(key);
-    if (running) {
+    if (running && running.live === live) {
       running.again = true;
       return running.done;
     }
     const epoch = this.epoch;
-    const entry = { again: false, done: Promise.resolve<LawhDecision[]>([]) };
+    const entry = { again: false, live, done: Promise.resolve<LawhDecision[]>([]) };
     entry.done = (async () => {
       try {
         let out: LawhDecision[];
-        do {
+        for (;;) {
           entry.again = false;
-          out = await this.readTasks(opts);
-        } while (entry.again && epoch === this.epoch);
-        return out;
+          try {
+            out = await this.readTasks(opts, live);
+          } catch (err) {
+            if (entry.again && epoch === this.epoch && live === this.state.live) continue;
+            throw err;
+          }
+          if (!entry.again || epoch !== this.epoch || live !== this.state.live) return out;
+        }
       } finally {
         if (this.taskRefreshes.get(key) === entry) this.taskRefreshes.delete(key);
       }
@@ -1413,7 +1432,7 @@ export class DaemonStore {
     return entry.done;
   }
 
-  private readonly taskRefreshes = new Map<string, { again: boolean; done: Promise<LawhDecision[]> }>();
+  private readonly taskRefreshes = new Map<string, { again: boolean; live: DaemonState["live"]; done: Promise<LawhDecision[]> }>();
   /** Test command loads running, by workflow; `stop()` cancels them (and their waits). */
   private readonly testCommandLoads = new Map<string, { token: symbol; cancel: () => void }>();
 
@@ -1476,7 +1495,7 @@ export class DaemonStore {
     }
   }
 
-  private async readTasks(opts: TaskRefresh): Promise<LawhDecision[]> {
+  private async readTasks(opts: TaskRefresh, live: DaemonState["live"]): Promise<LawhDecision[]> {
     const epoch = this.epoch;
     const raw = await this.request("daemon_call", {
       op: {
@@ -1486,8 +1505,8 @@ export class DaemonStore {
         limit: 200,
       },
     });
-    // A read from before a stop or restart describes another session.
-    if (epoch !== this.epoch) return [];
+    // A read from before a stop, restart, or live reconnect describes another session.
+    if (epoch !== this.epoch || live !== this.state.live) return [];
     const out: LawhDecision[] = [];
     for (const row of arr(obj(raw)["tasks"])) {
       const id = sOrNull(obj(row)["task_id"]);

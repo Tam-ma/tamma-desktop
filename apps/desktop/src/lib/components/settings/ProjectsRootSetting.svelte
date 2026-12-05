@@ -14,10 +14,23 @@
   let typed = $state("");
   let error = $state("");
   let busy = $state(false);
+  let rootVersion = 0;
 
   $effect(() => {
+    let active = true;
+    const version = rootVersion;
     // A failed read leaves the path blank; choosing or saving one shows its own error.
-    thisComputer.projectsRoot().then((r) => (root = r), () => (root = null));
+    thisComputer.projectsRoot().then(
+      (r) => {
+        if (active && version === rootVersion) root = r;
+      },
+      () => {
+        if (active && version === rootVersion) root = null;
+      },
+    );
+    return () => {
+      active = false;
+    };
   });
 
   async function run(change: () => Promise<ProjectsRoot | null>) {
@@ -26,7 +39,11 @@
     error = "";
     try {
       const next = await change();
-      if (next) { root = next; typed = ""; }
+      if (next) {
+        rootVersion += 1;
+        root = next;
+        typed = "";
+      }
     } catch (e) {
       error = addProjectError(e);
     } finally {

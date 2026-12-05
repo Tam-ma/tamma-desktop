@@ -43,15 +43,18 @@
       {/if}
     </div>
   {:else}
-    <VirtualStream {items} label={i18n.t("chat.message")} class="flex-1 pt-2 pb-4" testId="orc-stream"
-      estimateSize={52}
-      scrollToId={ui.jumpTarget}
-      onScrolled={() => (ui.jumpTarget = null)}
-    >
-      {#snippet row(item)}
-        <OrcRow {item} />
-      {/snippet}
-    </VirtualStream>
+    {#key projectId}
+      <VirtualStream {items} label={i18n.t("chat.message")} class="pt-2 pb-6" testId="orc-stream"
+        estimateSize={52}
+        resetScrollKey={daemon.projectSelectSeq}
+        scrollToId={ui.jumpTarget}
+        onScrolled={() => (ui.jumpTarget = null)}
+      >
+        {#snippet row(item)}
+          <OrcRow {item} />
+        {/snippet}
+      </VirtualStream>
+    {/key}
   {/if}
   <div class="thread-col max-h-[45%] shrink-0 overflow-auto">
     {#each gathering as run (run.runId)}

@@ -34,22 +34,19 @@ it("joins output pages before showing a line and trims complete old lines", () =
   expect(ring.byteSize).toBe(0);
 });
 
-// BUG: only completed lines participate in eviction.
-it.fails("bounds retained partial output before the first newline", () => {
+it("bounds retained partial output before the first newline", () => {
   const ring = new ScrollbackRing(10, 16);
   ring.append("x".repeat(32));
   expect(ring.view().map((line) => line.text).join("").length).toBeLessThanOrEqual(16);
 });
 
-// BUG: completed lines are charged by UTF-16 length instead of UTF-8 bytes.
-it.fails("counts the encoded size of non-ASCII lines against the byte limit", () => {
+it("counts the encoded size of non-ASCII lines against the byte limit", () => {
   const ring = new ScrollbackRing(10, 8);
   ring.append("界界\n界\n");
   expect(ring.view().map((line) => line.text)).toEqual(["界"]);
 });
 
-// BUG: stripping control codes before joining chunks leaves visible fragments.
-it.fails("renders the same text when a terminal colour sequence spans two output pages", () => {
+it("renders the same text when a terminal colour sequence spans two output pages", () => {
   const ring = new ScrollbackRing();
   ring.append("\x1b[3");
   ring.append("1mfailed\x1b[0m\n");
