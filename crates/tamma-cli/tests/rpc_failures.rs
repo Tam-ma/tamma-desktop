@@ -368,3 +368,113 @@ async fn decision_export_rejects_malformed_indices_batches_and_missing_measureme
         serde_json::from_str::<Value>(&text).unwrap()["error"]["message"] == "Invalid replay head"
     );
 }
+
+#[tokio::test]
+async fn workflow_commands_keep_the_existing_lint_configuration_and_identify_failed_cancellations()
+{
+    let repo = tempfile::tempdir().unwrap();
+    let path = repo.path().to_str().unwrap();
+    let (exit, text) = scripted::run(
+        &[
+            "--json",
+            "run",
+            "--definition",
+            "adl.issue-to-pr",
+            "--repo",
+            path,
+        ],
+        vec![
+            ok(
+                "config.resolve",
+                json!({"value":{"lint_command":["cargo","fmt"]}}),
+            ),
+            (
+                "workflow.start",
+                json!({"lint_command":null,"repo_path":path}),
+                Ok(json!({"workflow_id":"wf","status":"running"})),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(exit, 0);
+    assert!(serde_json::from_str::<Value>(&text).unwrap()["workflowId"] == "wf");
+    let (exit, text) = scripted::run(
+        &["--json", "stop", "wf", "--yes"],
+        vec![denied("workflow.cancel")],
+    )
+    .await;
+    assert_ne!(exit, 0);
+    let error = &serde_json::from_str::<Value>(&text).unwrap()["error"];
+    assert!(
+        error["workflowId"] == "wf"
+            && error["message"]
+                .as_str()
+                .unwrap()
+                .contains("fixture refusal")
+    );
+}
+
+#[tokio::test]
+async fn followed_log_emits_the_new_subscription_events_once_before_disconnect() {
+    let newest = event("WORKFLOW.STEP.COMPLETED", json!({"message":"fixture step"}));
+    let mut old = newest.clone();
+    old["seq"] = json!("0");
+    let (exit, text) = scripted::run(
+        &["--json", "logs", "--follow"],
+        vec![
+            ok("events.replay", page(&[])),
+            ok(
+                "events.subscribe",
+                json!({"sync":{"mode":"delta","events":[old,newest],"high_water":"1"}}),
+            ),
+        ],
+    )
+    .await;
+    assert_ne!(exit, 0);
+    let lines = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|row| row["event"] == "daemon.event")
+        .collect::<Vec<_>>();
+    assert_eq!(lines.len(), 1);
+    assert!(
+        lines[0]["data"]["seq"] == "1" && lines[0]["data"]["type"] == "WORKFLOW.STEP.COMPLETED"
+    );
+}
+
+#[tokio::test]
+async fn tui_replays_snapshot_history_and_surfaces_invalid_subscription_data() {
+    use tamma_cli::tui::net::{self, NetConfig, NetEvent};
+    use tokio::sync::mpsc;
+    for valid in [false, true] {
+        let mut calls = vec![ok(
+            "events.subscribe",
+            if valid { snapshot(&[]) } else { Value::Null },
+        )];
+        if valid {
+            calls.push(ok(
+                "events.replay",
+                page(&[event(
+                    "WORKFLOW.STEP.COMPLETED",
+                    json!({"message":"backfilled"}),
+                )]),
+            ));
+            calls.push(denied("daemon.status"));
+        }
+        scripted::with_server(false, calls, |root| async move {
+            let (_commands, receiver) = mpsc::channel(1);
+            let (sender, mut updates) = mpsc::channel(8);
+            let task = tokio::spawn(net::run(root, None, NetConfig::default(), receiver, sender));
+            assert!(matches!(updates.recv().await, Some(NetEvent::Connected{..})));
+            if valid {
+                assert!(matches!(updates.recv().await, Some(NetEvent::Sync(_))));
+                let Some(NetEvent::Tail(events)) = updates.recv().await else { panic!("missing replay history") };
+                assert!(events.len()==1 && events[0].payload["message"]=="backfilled");
+            } else {
+                assert!(matches!(updates.recv().await, Some(NetEvent::Reconnecting{reason,..}) if reason.contains("unexpected sync response")));
+            }
+            task.abort();
+            let _ = task.await;
+        }).await;
+    }
+}

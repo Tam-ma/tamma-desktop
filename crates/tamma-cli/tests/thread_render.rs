@@ -94,3 +94,67 @@ fn stage_progress_follows_the_attached_workflow_through_completion() {
     );
     assert!(!rendered_lines(&app)[1].contains("stage "));
 }
+
+#[test]
+fn the_selected_approval_and_attached_workflow_drive_desktop_and_stream_display() {
+    use ratatui::style::Color;
+    use tamma_cli::tui::net::NetCommand;
+    let mut app = App::new(None);
+    for (n, kind, wf, payload) in [
+        (
+            1,
+            "PROJECT.REGISTER.COMPLETED",
+            "",
+            json!({"project_id":"unnamed"}),
+        ),
+        (
+            2,
+            "WORKFLOW.START.COMPLETED",
+            "selected",
+            json!({"workflow_id":"selected","status":"running","message":"selected-stream"}),
+        ),
+        (
+            3,
+            "WORKFLOW.START.COMPLETED",
+            "other",
+            json!({"workflow_id":"other","status":"waiting","message":"other-stream"}),
+        ),
+        (
+            4,
+            "APPROVAL.REQUEST.PENDING",
+            "selected",
+            json!({"workflow_id":"selected","approval_id":"a"}),
+        ),
+    ] {
+        let event = serde_json::from_value::<StoredEvent>(json!({
+            "seq":n.to_string(),"event_id":"0190f5e2-0000-7000-8000-000000000001","type":kind,"schema_version":1,
+            "recorded_at":"2026-01-01T00:00:00Z","correlation_id":"0190f5e2-0000-7000-8000-000000000002",
+            "tags":if wf.is_empty(){json!([])}else{json!([{"key":"workflowId","value":wf}])},"payload":payload
+        })).unwrap();
+        app.on_net(NetEvent::Events {
+            high_water: event.seq,
+            events: vec![event],
+        });
+    }
+    assert!(app.model.project_name().as_deref() == Some("unnamed"));
+    assert!(
+        matches!(app.submit("/desktop"),Some(NetCommand::OpenDesktop{workflow:Some(wf),cursor}) if wf=="selected" && cursor.get()==4)
+    );
+    app.submit("/workflows");
+    let flash = &app.flash.as_ref().unwrap().text;
+    assert!(flash.contains("selected [running]") && flash.contains("other [waiting]"));
+    app.submit("/attach selected");
+    let mut term = Terminal::new(TestBackend::new(160, 32)).unwrap();
+    term.draw(|frame| ui::render(frame, &app)).unwrap();
+    let buf = term.backend().buffer();
+    for (fragment, dimmed) in [("selected-stream", false), ("other-stream", true)] {
+        let cell = (0..buf.area.height)
+            .find_map(|y| {
+                let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+                row.find(fragment)
+                    .map(|byte| &buf[(row[..byte].chars().count() as u16, y)])
+            })
+            .unwrap();
+        assert_eq!(cell.fg == Color::DarkGray, dimmed);
+    }
+}

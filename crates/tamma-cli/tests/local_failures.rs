@@ -196,3 +196,99 @@ fn logs_return_plain_text_as_raw_records_and_preserve_valid_json() {
         records["lines"][0]["raw"] == "plain fixture line" && records["lines"][1]["line"] == 12
     );
 }
+
+#[test]
+fn unreadable_enrollment_sources_fail_before_contacting_the_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    tamma_core::unattended::init(Some(dir.path())).unwrap();
+    let input = dir.path().join("invalid-text");
+    std::fs::write(&input, [0xff]).unwrap();
+    let args = ["--json", "unattended", "enroll"];
+    let out = common::tamma_cmd(dir.path(), &args)
+        .arg("--code-file")
+        .arg(&input)
+        .output()
+        .unwrap();
+    error(out, 2, "cannot read the enrollment code file");
+    let out = common::tamma_cmd(dir.path(), &args)
+        .arg("--code-stdin")
+        .stdin(std::fs::File::open(input).unwrap())
+        .output()
+        .unwrap();
+    error(out, 2, "cannot read the enrollment code from stdin");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn desktop_launch_failure_returns_the_resumable_workflow_route() {
+    let home = common::Home::new();
+    let daemon = home.start().await;
+    let mut client = common::client(&daemon).await;
+    common::submit(
+        &mut client,
+        "WORKFLOW.START.COMPLETED",
+        serde_json::json!({"workflow_id":"wf","status":"running"}),
+        serde_json::json!([{"key":"workflowId","value":"wf"}]),
+    )
+    .await;
+    let mut cmd = common::tamma_cmd(home.path(), &["--json", "handoff", "desktop", "wf"]);
+    cmd.env("PATH", home.path());
+    let out = tokio::task::spawn_blocking(move || cmd.output().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(common::code(&out), 1);
+    let data: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(data["error"]["workflowId"] == "wf");
+    assert!(data["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("tamma://"));
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn rejecting_a_pending_approval_persists_feedback_on_its_workflow() {
+    use tamma_cli::model::{self, Decision};
+    let home = common::Home::new();
+    let daemon = home.start().await;
+    let mut client = common::client(&daemon).await;
+    common::submit(
+        &mut client,
+        "APPROVAL.REQUEST.PENDING",
+        serde_json::json!({"approval_id":"review","workflow_id":"wf"}),
+        serde_json::json!([{"key":"workflowId","value":"wf"}]),
+    )
+    .await;
+    let item = model::load(&mut client)
+        .await
+        .unwrap()
+        .pending_decisions()
+        .pop()
+        .unwrap();
+    model::decide(
+        &mut client,
+        &item,
+        Decision::Reject,
+        Some("revise the plan"),
+    )
+    .await
+    .unwrap();
+    let refreshed = model::load(&mut client).await.unwrap();
+    assert!(refreshed.pending_decisions().is_empty());
+    let history = client
+        .call("events.replay", serde_json::json!({"after_seq":"0"}))
+        .await
+        .unwrap();
+    let decided = history["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["type"] == "APPROVAL.RESPOND.COMPLETED")
+        .unwrap();
+    assert!(
+        decided["payload"]["feedback"] == "revise the plan"
+            && decided["payload"]["workflow_id"] == "wf"
+            && decided["payload"]["status"] == "rejected"
+    );
+    daemon.shutdown().await;
+}
