@@ -101,6 +101,16 @@ pub(crate) fn get_bookmark(conn: &Connection, id: &str) -> Result<Option<Bookmar
         .optional()?)
 }
 
+/// A bookmark the caller's transaction has just written or found. Bookmarks are never deleted
+/// or rekeyed, so a missing row is a database error like any other.
+pub(crate) fn require_bookmark(conn: &Connection, id: &str) -> Result<Bookmark> {
+    Ok(conn.query_row(
+        &format!("{SELECT_BOOKMARK} WHERE bookmark_id = ?1"),
+        [id],
+        row_to_bookmark,
+    )?)
+}
+
 /// Gate coordinates.
 #[derive(Debug, Clone)]
 pub(crate) struct Gate<'a> {
@@ -170,8 +180,7 @@ pub(crate) fn open_bookmark(
     )
     .tag("workflowId", g.workflow_id)
     .emit(conn)?;
-    let b = get_bookmark(conn, &id)?.ok_or_else(|| WorkflowError::internal("bookmark vanished"))?;
-    Ok((b, true))
+    Ok((require_bookmark(conn, &id)?, true))
 }
 
 /// Conditional consumption: `true` iff this call won the gate.
@@ -295,6 +304,15 @@ pub(crate) fn get_task(conn: &Connection, id: &str) -> Result<Option<TaskItem>> 
             row_to_task,
         )
         .optional()?)
+}
+
+/// A task the caller's transaction has just written: a missing row is a database error.
+fn require_task(conn: &Connection, id: &str) -> Result<TaskItem> {
+    Ok(conn.query_row(
+        &format!("{SELECT_TASK} WHERE task_id = ?1"),
+        [id],
+        row_to_task,
+    )?)
 }
 
 pub(crate) fn task_for_bookmark(conn: &Connection, bookmark_id: &str) -> Result<Option<TaskItem>> {
@@ -523,7 +541,7 @@ pub(crate) fn create_task(
         .tag("workflowId", &t.workflow_id)
         .tag("projectId", &t.project_id)
         .emit(conn)?;
-    get_task(conn, &task_id)?.ok_or_else(|| WorkflowError::internal("task vanished"))
+    require_task(conn, &task_id)
 }
 
 /// A task's subject as an event carries it. Requirements content and diff-settle free text
@@ -908,8 +926,7 @@ impl Workflows {
                 if changed != 1 || !crate::tasks::consume_bookmark(tx, &task.bookmark_id, principal, &decision, &now)? {
                     return Err(conflict("was already decided"));
                 }
-                let orig_bm = get_bookmark(tx, &task.bookmark_id)?
-                    .ok_or_else(|| WorkflowError::internal("escalated bookmark vanished"))?;
+                let orig_bm = require_bookmark(tx, &task.bookmark_id)?;
                 let wf = crate::engine::load_workflow(tx, &task.workflow_id)?;
                 let rev_str = task.revision.to_string();
                 let esc_gate = Gate {

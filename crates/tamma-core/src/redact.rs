@@ -53,22 +53,16 @@ fn token_patterns() -> &'static [Regex] {
 
 fn bearer_pattern() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/\-]{8,}=*").unwrap_or_else(|_| {
-            // The literal pattern is valid; this branch is unreachable.
-            Regex::new("$^").unwrap_or_else(|_| unreachable!())
-        })
-    })
+    RE.get_or_init(|| compile(r"(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/\-]{8,}=*"))
 }
 
 /// Returns whether a field/key name matches the sensitive credential key pattern.
 pub fn is_sensitive_key(key: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
-        Regex::new(
+        compile(
             r"(?i)(?:password|passwd|secret|token|api[_\-]?key|authorization|cookie|credential|private[_\-]?key)",
         )
-        .unwrap_or_else(|_| Regex::new("$^").unwrap_or_else(|_| unreachable!()))
     });
     re.is_match(key)
 }
@@ -81,10 +75,9 @@ fn sensitive_key_pattern() -> &'static Regex {
         // log lines escape inner quotes, so match both `"` and `\"` delimiters.
         // Exclude `{`, `[`, `]` from the unquoted value branch so structured JSON containers
         // are left intact for inner-field scrubbing.
-        Regex::new(
+        compile(
             r#"(?i)((?:\\?")?(?:[a-z0-9_\-]*(?:password|passwd|secret|token|api[_\-]?key|authorization|cookie|credential|private[_\-]?key)[a-z0-9_\-]*|\binv)(?:\\?")?\s*[:=]\s*)(\\?"(?:[^"\\]|\\[^"])*\\?"|[^\s,}&{\[\]]+)"#,
         )
-        .unwrap_or_else(|_| Regex::new("$^").unwrap_or_else(|_| unreachable!()))
     })
 }
 
@@ -247,8 +240,11 @@ pub const HOME_REDACTED: &str = crate::homes::HOME;
 /// Replacement for this computer's account name outside a path.
 pub const USER_REDACTED: &str = "[USER]";
 
+/// Compiles one of this module's fixed patterns. Every caller passes a literal, so this cannot
+/// fail at run time; if a pattern were ever broken it panics (and every redaction test with it)
+/// rather than falling back to a pattern that matches nothing and silently stops redacting.
 fn compile(pattern: &str) -> Regex {
-    Regex::new(pattern).unwrap_or_else(|_| Regex::new("$^").unwrap_or_else(|_| unreachable!()))
+    Regex::new(pattern).expect("redaction patterns are valid literals")
 }
 
 /// An email address: a plain (Unicode) or quoted local part, `@` or its URL encoding `%40`, and
@@ -494,8 +490,10 @@ pub struct Personal {
     homes: crate::homes::Homes,
     /// The account name, when it is distinctive enough to replace on its own.
     user: Option<String>,
-    /// Cheap check that a line might hold anything to scrub.
-    hint: Regex,
+    /// Cheap check that a line might hold anything to scrub. `None` when the pattern built from
+    /// this computer's names could not be compiled (for example, past the regex size limit):
+    /// then every line is checked, so a bad hint can only cost time, never skip scrubbing.
+    hint: Option<Regex>,
 }
 
 impl Personal {
@@ -532,7 +530,7 @@ impl Personal {
         Personal {
             homes: crate::homes::Homes::new(homes),
             user,
-            hint: compile(&format!("(?i){}", words.join("|"))),
+            hint: Regex::new(&format!("(?i){}", words.join("|"))).ok(),
         }
     }
 
@@ -553,7 +551,7 @@ impl Personal {
 
     /// See [`redact_personal`].
     pub fn scrub<'a>(&self, input: &'a str) -> Cow<'a, str> {
-        if !self.hint.is_match(input) {
+        if self.hint.as_ref().is_some_and(|hint| !hint.is_match(input)) {
             return Cow::Borrowed(input);
         }
         let out = match self.homes.scrub(input, crate::homes::Rules::Logs) {
@@ -1262,12 +1260,18 @@ mod tests {
 
 #[cfg(test)]
 #[test]
-fn an_uncompilable_optional_hint_matches_no_nonempty_log_line() {
-    let hint = compile("[");
-    assert!(hint.find("ordinary status update").is_none());
-    let valid = compile("status");
-    assert_eq!(
-        valid.find("ordinary status update").map(|m| m.range()),
-        Some(9..15)
+fn a_hint_too_large_to_compile_still_scrubs_every_line() {
+    // A home folder name long enough that the case-insensitive hint exceeds the regex size limit.
+    let long_name = "k".repeat(400_000);
+    let home = format!("/home/{long_name}");
+    let personal = Personal::new(&[home.as_str()], Some("alice-example"));
+    assert!(
+        personal.hint.is_none(),
+        "the oversized hint must not compile"
     );
+    let line = "sent to someone@example.org by alice-example";
+    let out = personal.scrub(line);
+    assert!(!out.contains("someone@example.org"), "{out}");
+    assert!(!out.contains("alice-example"), "{out}");
+    assert!(out.contains(EMAIL_REDACTED), "{out}");
 }

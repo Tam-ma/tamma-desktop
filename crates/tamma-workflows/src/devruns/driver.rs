@@ -1637,7 +1637,7 @@ impl Workflows {
             let mut facts = facts.clone();
             facts.notes = Some(STOPPED_TURN_NOTE.into());
             stages::Parsed {
-                receipt: Some(StepReceipt::with_status(Status::Failed)),
+                receipt: StepReceipt::with_status(Status::Failed),
                 documents: Vec::new(),
                 facts,
                 questions: Vec::new(),
@@ -1645,10 +1645,10 @@ impl Workflows {
         } else {
             stages::read_reply(kind, &stage, row.round, &reply.raw, &facts)
         };
-        let mut receipt = parsed
-            .receipt
-            .take()
-            .unwrap_or_else(|| StepReceipt::with_status(Status::Failed));
+        let mut receipt = std::mem::replace(
+            &mut parsed.receipt,
+            StepReceipt::with_status(Status::Failed),
+        );
         let mut facts = parsed.facts.clone();
         if let Some(id) = reply.provider_instance_id.clone() {
             let author = (id, reply.model.clone().unwrap_or_default());
@@ -2199,13 +2199,10 @@ impl Workflows {
                     if !cancelled && code == "unknown_instance" && row.engine != "local" {
                         // Remote cell pruned the run past retention: restart cleanly from local
                         // persisted state using a fresh continuation idempotency key while
-                        // preserving the person's answer and facts. Repeated consecutive 404s
-                        // apply bounded exponential backoff so a failing server cannot hot-spin.
-                        if let Some(ans) = row.pending_answer.take().filter(|a| !a.trim().is_empty()) {
-                            if !data.facts.answers.contains(&ans) {
-                                data.facts.answers.push(ans);
-                            }
-                        }
+                        // preserving the person's facts (their answers were written to the facts
+                        // when submitted; `pending_answer` was cleared above). Repeated
+                        // consecutive 404s apply bounded exponential backoff so a failing server
+                        // cannot hot-spin.
                         data.facts.restart_seq = data.facts.restart_seq.saturating_add(1);
                         data.facts.consecutive_unknown_instance =
                             data.facts.consecutive_unknown_instance.saturating_add(1);

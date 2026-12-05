@@ -489,7 +489,8 @@ impl Agent for HubAgent {
             // A workflow step is long work: avoid an account that is nearly used up.
             "long_task": true,
         }))
-        .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
+        // Fixed keys holding values of the fields' own types; the rest have serde defaults.
+        .expect("a turn spec built from typed fields deserializes");
         spec.stage_id = req.stage_id.clone().or_else(|| {
             req.sub_thread_id
                 .strip_prefix(&format!("{}:", req.workflow_id))
@@ -554,7 +555,8 @@ impl crate::requirements::stages::RequirementsModel for HubRequirements {
             "task": format!("requirements: {}", turn.action),
             "max_output_tokens": 4096,
         }))
-        .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
+        // Fixed keys holding values of the fields' own types; the rest have serde defaults.
+        .expect("a turn spec built from typed fields deserializes");
         spec.cwd = turn.cwd.clone();
         let v = run_provider_turn(&self.hub, &self.turns, spec, None)?;
         Ok(v["output"].as_str().unwrap_or_default().to_owned())
@@ -599,7 +601,8 @@ impl crate::devruns::stages::DevAgent for HubAgent {
             "max_output_tokens": 8192,
             "long_task": true,
         }))
-        .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
+        // Fixed keys holding values of the fields' own types; the rest have serde defaults.
+        .expect("a turn spec built from typed fields deserializes");
         spec.stage_id.clone_from(&turn.work_stage);
         spec.cwd = turn.cwd.clone();
         spec.approval_policy = turn.approval_policy.clone();
@@ -1015,7 +1018,8 @@ impl Implementer for HubAgent {
             "role": "implementer", "phase": req.phase, "task": instruction,
             "input": req.render_prompt(), "long_task": true,
         }))
-        .map_err(|e| PortError::fatal(e.to_string()))?;
+        // Fixed keys holding values of the fields' own types; the rest have serde defaults.
+        .expect("a turn spec built from typed fields deserializes");
         spec.cwd = Some(req.worktree_path.clone());
         spec.approval_policy = req.approval_policy.clone();
         let stage = req.stage_id.as_deref().unwrap_or("implement");
@@ -1860,7 +1864,8 @@ impl ChatModel for HubChat {
             "task": "orchestrator chat",
             "max_output_tokens": 4096,
         }))
-        .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
+        // Fixed keys holding values of the fields' own types; the rest have serde defaults.
+        .expect("a turn spec built from typed fields deserializes");
         spec.cwd = req.cwd.clone();
         spec.approval_policy = req.approval_policy.clone();
         if req.run_id.is_some() {

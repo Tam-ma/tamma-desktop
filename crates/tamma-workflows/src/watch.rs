@@ -949,8 +949,11 @@ pub(crate) fn one_off_at(at: Option<&str>, in_minutes: Option<u64>, now_ms: i64)
                         "`at` must be an RFC 3339 time such as 2026-12-02T09:00:00Z",
                     )
                 })?;
-            let ms = i64::try_from(t.unix_timestamp_nanos() / 1_000_000)
-                .map_err(|_| WorkflowError::invalid("`at` is out of range"))?;
+            // RFC 3339 years have four digits, so this never saturates.
+            let ms = t
+                .unix_timestamp()
+                .saturating_mul(1000)
+                .saturating_add(i64::from(t.millisecond()));
             if ms <= now_ms {
                 return Err(WorkflowError::invalid("`at` must be in the future"));
             }

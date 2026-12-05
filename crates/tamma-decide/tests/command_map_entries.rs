@@ -588,3 +588,51 @@ fn malformed_documentation_examples_report_the_specific_form_and_example() {
         assert_eq!(dropped.reason, "example `ls 'notes` does not parse");
     }
 }
+
+#[test]
+fn every_map_rejection_reason_names_itself_as_it_serializes() {
+    use MapRejectionReason as R;
+    let all = [
+        R::Matched,
+        R::MapEmpty,
+        R::GrammarRejected,
+        R::UnmappedCommand,
+        R::UnmappedSubcommand,
+        R::UnlistedOption,
+        R::ArityMismatch,
+        R::MissingRequiredOption,
+        R::DoubleDashDisallowed,
+        R::PositionalCountMismatch,
+        R::PositionalKindFailed,
+        R::GuardFailed,
+        R::WhenFactFailed,
+        R::S1WriteThenRead,
+        R::StructuralDisqualifier,
+        R::Raised,
+    ];
+    for reason in all {
+        // A new variant fails to compile here until it is listed above.
+        match reason {
+            R::Matched
+            | R::MapEmpty
+            | R::GrammarRejected
+            | R::UnmappedCommand
+            | R::UnmappedSubcommand
+            | R::UnlistedOption
+            | R::ArityMismatch
+            | R::MissingRequiredOption
+            | R::DoubleDashDisallowed
+            | R::PositionalCountMismatch
+            | R::PositionalKindFailed
+            | R::GuardFailed
+            | R::WhenFactFailed
+            | R::S1WriteThenRead
+            | R::StructuralDisqualifier
+            | R::Raised => {}
+        }
+        assert_eq!(
+            serde_json::to_value(reason).unwrap(),
+            serde_json::json!(reason.as_str())
+        );
+    }
+}
