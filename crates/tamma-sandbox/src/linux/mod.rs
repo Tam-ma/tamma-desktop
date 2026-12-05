@@ -160,8 +160,6 @@ impl Backend for LinuxBwrap {
         if !policy.network().allowed_ports().is_empty() {
             return Err(Unavailable::PolicyNotExpressible);
         }
-        let plan = Plan::new(policy)?;
-        let probe_path = probe.program().to_path_buf();
         // A link where a write-denied path should be would make bwrap mount whatever it
         // points to (a credential over its mask, or `~/.ssh`): refuse it.
         for d in policy.deny_write() {
@@ -169,9 +167,14 @@ impl Backend for LinuxBwrap {
                 return Err(Unavailable::PolicyNotExpressible);
             }
         }
-        if self.level == Level::Reduced
-            && (!plan.masks.is_empty() || !policy.deny_write().is_empty())
-        {
+        // Landlock alone cannot take write rights back below an allowed folder (e.g. `.git`);
+        // refuse before `Plan::new` scans every read root (`/usr`, `/opt`, toolchains) for masks.
+        if self.level == Level::Reduced && !policy.deny_write().is_empty() {
+            return Err(Unavailable::PolicyNotExpressible);
+        }
+        let plan = Plan::new(policy)?;
+        let probe_path = probe.program().to_path_buf();
+        if self.level == Level::Reduced && !plan.masks.is_empty() {
             return Err(Unavailable::PolicyNotExpressible);
         }
         let config = plan.confine_config(self.level, policy, &probe_path);
