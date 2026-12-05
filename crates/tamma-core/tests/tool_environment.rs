@@ -23,9 +23,12 @@ fn installed_registry_drives_versioned_app_folder_lookup() {
 
 #[test]
 fn installed_cache_supplies_the_child_environment() {
-    let tmp = tempfile::tempdir_in(neutral_temp_root().unwrap()).unwrap();
-    let bin = tmp.path().join("bin");
-    std::fs::create_dir(&bin).unwrap();
+    // Use a system tool directory. A runner's temporary folder can have a short
+    // Windows name or inherited write permissions that the resolver filters out.
+    #[cfg(windows)]
+    let bin = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    #[cfg(not(windows))]
+    let bin = std::path::PathBuf::from("/usr/bin");
     let resolver = Resolver {
         inherited: Some(bin.to_string_lossy().into()),
         home: None,
@@ -51,6 +54,7 @@ fn installed_cache_supplies_the_child_environment() {
         ("KEEP".into(), "value".into()),
     ];
     apply_to_vars(&mut vars);
+    assert!(split(&vars.last().unwrap().1).contains(&bin));
     assert_eq!(
         vars,
         [
