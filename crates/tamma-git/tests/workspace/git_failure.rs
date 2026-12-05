@@ -18,7 +18,6 @@ case "$mode: $* " in
     empty_commit:*' commit -q --cleanup=strip '*) exit 0 ;;
     sync:*' merge '*) "$dir/git" "$@" || exit 2; touch "$dir/merged"; exit 0 ;;
     sync:*' rev-parse --verify --quiet HEAD^{commit} '*) test ! -f "$dir/merged" || exit 1 ;;
-    ignored:*' check-ignore '*) unset GIT_LITERAL_PATHSPECS ;;
 esac
 exec "$dir/git" "$@"
 "#,
@@ -100,7 +99,9 @@ fn commit_reporting_success_requires_an_object_and_proposals_consume_ignored_pat
     write(&fx.repo, "logs/old.log", "log");
     commit_all(&fx.repo, "track log");
     write(&fx.repo, ".gitignore", "logs/\n");
-    write(&fx.base, "mode", "ignored\n");
+    // No fixture mode: `check-ignore` runs real Git with the environment hygiene gives it,
+    // including the literal-pathspec setting every other hygiene call uses.
+    std::fs::remove_file(fx.base.join("mode")).unwrap();
     let finding = hygiene::Finding {
         path: "logs/old.log".into(),
         category: hygiene::Category::Local,

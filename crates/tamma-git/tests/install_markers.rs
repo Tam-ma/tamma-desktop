@@ -281,7 +281,6 @@ fn native_copy_backend_preserves_source_bytes_for_independent_installs() {
 }
 
 #[test]
-#[ignore = "BUG: a two-byte gzip signature without a payload qualifies as a Yarn install state"]
 fn incomplete_yarn_install_state_is_not_reusable() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "yarn.lock", "fixture");

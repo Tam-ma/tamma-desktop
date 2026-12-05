@@ -206,8 +206,72 @@ fn a_driver_resize_failure_reaches_the_caller_and_keeps_the_kernel_size() {
 }
 
 #[test]
-#[ignore = "BUG: a failed driver resize publishes the requested terminal size"]
 fn a_failed_resize_preserves_the_size_reported_to_other_clients() {
     let (actual, published) = observe_failed_resize();
     assert_eq!(published, actual);
+}
+
+#[test]
+fn a_successful_resize_publishes_the_size_and_a_lost_master_keeps_the_last_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let sup = PtySupervisor::new(
+        SupervisorConfig::default(),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
+    let terminal = sup
+        .spawn(
+            dir.path().into(),
+            SpawnRequest {
+                argv: Some(vec!["/bin/cat".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let grant = terminal
+        .acquire_lease(1, "fixture", Duration::from_secs(30), false)
+        .unwrap();
+    let rejected = terminal.resize_with(
+        1,
+        grant.fence,
+        1,
+        TermSize { rows: 31, cols: 89 },
+        |_, _| Err("fixture driver resize failure"),
+    );
+    assert!(matches!(rejected, Err(PtyError::Io(_))));
+    assert_eq!(terminal.info().size, TermSize::default());
+
+    // A later accepted resize updates both the kernel PTY and the reported size.
+    let accepted = TermSize {
+        rows: 40,
+        cols: 120,
+    };
+    terminal.resize(1, grant.fence, 2, accepted).unwrap();
+    let kernel = terminal
+        .master
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .get_size()
+        .unwrap();
+    assert_eq!((kernel.rows, kernel.cols), (accepted.rows, accepted.cols));
+    assert_eq!(terminal.info().size, accepted);
+    assert_eq!(sup.list()[0].size, accepted);
+
+    // Losing the master handle fails the resize without overwriting the published size.
+    let _master = terminal.master.lock().unwrap().take().unwrap();
+    let err = terminal
+        .resize(
+            1,
+            grant.fence,
+            3,
+            TermSize {
+                rows: 50,
+                cols: 130,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, PtyError::Exited(id) if id == terminal.id()));
+    assert_eq!(terminal.info().size, accepted);
+    sup.shutdown();
 }

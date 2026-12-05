@@ -23,7 +23,7 @@ fn expired_watchers_clear_live_children_and_persist_the_failure_for_waiters() {
     let ws =
         Arc::new(Workspace::open(crate::WorkspaceConfig::new(tmp.path().join("state"))).unwrap());
     for args in [
-        &["init", "-b", "main"][..],
+        &["init", "--template=", "-b", "main"][..],
         &[
             "-c",
             "user.name=Fixture",

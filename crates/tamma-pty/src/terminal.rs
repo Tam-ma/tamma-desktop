@@ -672,17 +672,21 @@ impl Terminal {
                 return Err(PtyError::Exited(self.id.clone()));
             }
             inner.lease.admit(holder, fence, frame, Instant::now())?;
-            inner.size = size;
         }
-        let master = self
-            .master
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let m = master
-            .as_ref()
-            .ok_or_else(|| PtyError::Exited(self.id.clone()))?;
-        resize(m.as_ref(), size.pty())
-            .map_err(|e| PtyError::Io(std::io::Error::other(e.to_string())))
+        {
+            let master = self
+                .master
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let m = master
+                .as_ref()
+                .ok_or_else(|| PtyError::Exited(self.id.clone()))?;
+            resize(m.as_ref(), size.pty())
+                .map_err(|e| PtyError::Io(std::io::Error::other(e.to_string())))?;
+        }
+        // Only publish the new size once the OS PTY accepted it.
+        self.lock().size = size;
+        Ok(())
     }
 
     /// Stops the terminal and its whole process tree, waiting (bounded) for the exit record.

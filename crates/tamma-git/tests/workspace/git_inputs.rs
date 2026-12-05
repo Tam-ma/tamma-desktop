@@ -175,7 +175,6 @@ fn a_local_filter_setting_changes_checkout_preflight_before_a_command_runs() {
 }
 
 #[test]
-#[ignore = "BUG: a tracked file already ignored by a parent directory rule proposes a broader rule"]
 fn ignoring_a_directory_does_not_propose_ignoring_logs_throughout_the_repository() {
     use tamma_git::hygiene::{propose, Category, Finding};
     let fx = Fx::new();
