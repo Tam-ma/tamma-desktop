@@ -2930,9 +2930,11 @@ mod submitted_message_regression {
 
     #[test]
     fn submitted_message_scrubs_home_and_absolute_paths() {
-        let message = submitted_message_text(
-            r"Read /Users/alex_example/private.txt /home/rita_example/cache C:\Users\toni_example\draft /srv/private/team C:\data\private\notes and src/lib.rs or https://example.com/docs/repo.",
+        let (mac_profile, windows_profile) = ("alex_example", "toni_example");
+        let input = format!(
+            r"Read /Users/{mac_profile}/private.txt /home/rita_example/cache C:\Users\{windows_profile}\draft /srv/private/team C:\data\private\notes and src/lib.rs or https://example.com/docs/repo."
         );
+        let message = submitted_message_text(&input);
         for private in [
             "alex_example",
             "rita_example",
