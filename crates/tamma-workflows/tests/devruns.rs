@@ -2842,6 +2842,97 @@ fn an_uncertain_tool_turn_stays_parked_across_drives_and_restart() {
     );
 }
 
+/// Benchmark v0.1.40 roombook n=209: a turn whose outcome is unknown parks the step (it is
+/// never replayed blindly), and the card said "Tamma will try again" for 50 minutes with only
+/// Cancel. Nothing would retry it. The person, having checked the workspace, runs the step
+/// again with `devruns.retry`; an agent cannot, and a run that is not held is refused.
+#[test]
+fn the_person_runs_a_held_step_again_after_checking_the_workspace() {
+    let f = fx();
+    let wf = f.open();
+    let mut uncertain = tamma_workflows::ports::PortError::retryable("The process disconnected.");
+    uncertain.outcome_unknown = true;
+    f.agent.fail(Kind::Coding, coding::DESIGN, uncertain);
+    design_ok(&f.agent);
+    // Once the design step runs again, the run pauses at the next step.
+    f.agent.fail(
+        Kind::Coding,
+        coding::RED,
+        tamma_workflows::ports::PortError::retryable("pause at red"),
+    );
+    let id = start_coding(&f, &wf);
+    wf.devrun_drive(&id).unwrap();
+    let held = get(&wf, &id);
+    assert_eq!(held["last_error_code"], "DEVRUN.AGENT.RECONCILE_REQUIRED");
+    assert_eq!(design_prompts(&f.agent).len(), 1);
+
+    let refused = wf
+        .devruns_retry(json!({"run_id": id}), "agent:orc-1")
+        .unwrap_err();
+    assert!(
+        refused.message.contains("Only the person"),
+        "{}",
+        refused.message
+    );
+
+    let retried = wf
+        .devruns_retry(json!({"run_id": id, "command_id": "retry-1"}), "local:test")
+        .unwrap();
+    assert!(retried.get("last_error_code").is_none(), "{retried}");
+    // The retry drives the run: the design step ran again, and the run went on to the next.
+    assert_eq!(design_prompts(&f.agent).len(), 2, "the step ran again");
+    assert_eq!(get(&wf, &id)["stage"], coding::RED);
+    // A replayed command answers the same and runs nothing twice.
+    let replay = wf
+        .devruns_retry(json!({"run_id": id, "command_id": "retry-1"}), "local:test")
+        .unwrap();
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(design_prompts(&f.agent).len(), 2);
+
+    // The run now waits on a different error (no account for the next step): that step is
+    // not held, so there is nothing for the person to run again.
+    let waiting = get(&wf, &id);
+    assert_eq!(waiting["status"], "active");
+    assert_eq!(waiting["last_error_code"], "DEVRUN.AGENT.UNAVAILABLE");
+    let again = wf
+        .devruns_retry(json!({"run_id": id}), "local:test")
+        .unwrap_err();
+    assert!(again.message.contains("not holding"), "{}", again.message);
+    assert_eq!(design_prompts(&f.agent).len(), 2);
+}
+
+/// A held run the person cancelled is over: running its step again is refused and starts no
+/// turn.
+#[test]
+fn a_cancelled_held_run_is_not_run_again() {
+    let f = fx();
+    let wf = f.open();
+    let mut uncertain = tamma_workflows::ports::PortError::retryable("The process disconnected.");
+    uncertain.outcome_unknown = true;
+    f.agent.fail(Kind::Coding, coding::DESIGN, uncertain);
+    design_ok(&f.agent);
+    let id = start_coding(&f, &wf);
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(
+        get(&wf, &id)["last_error_code"],
+        "DEVRUN.AGENT.RECONCILE_REQUIRED"
+    );
+    wf.devruns_cancel(json!({"run_id": id}), "local:test")
+        .unwrap();
+    assert_eq!(get(&wf, &id)["status"], "cancelled");
+
+    let refused = wf
+        .devruns_retry(json!({"run_id": id, "command_id": "retry-1"}), "local:test")
+        .unwrap_err();
+    assert!(
+        refused.message.contains("not holding"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(design_prompts(&f.agent).len(), 1, "no turn ran");
+    assert_eq!(get(&wf, &id)["status"], "cancelled");
+}
+
 #[test]
 fn absent_prefixed_dev_runs_return_no_status() {
     let h = Harness::new();
