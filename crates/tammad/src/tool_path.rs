@@ -110,7 +110,7 @@ pub fn refresh(force: bool) -> Value {
         log_state(None);
         return json!({ "refreshed": false, "changed": false });
     };
-    log_state(r.changed.then_some(&r));
+    log_refresh(&r);
     json!({
         "refreshed": r.fresh,
         "changed": r.changed,
@@ -198,13 +198,17 @@ fn watch_with<W: notify::Watcher + Send + 'static>(
     Ok(Watching { thread, nudge })
 }
 
+fn log_refresh(result: &Refreshed) {
+    log_state(result.changed.then_some(result));
+}
+
 /// Starts the watcher for the installed cache, logging each change; on Windows, also hears
 /// `WM_SETTINGCHANGE` for the environment (an installer changed `Path`). Nothing on Linux.
 pub fn start_watching() {
     let Some(cache) = tool_path::global() else {
         return;
     };
-    let watching = match watch(cache, WATCH_DEBOUNCE, |r| log_state(r.changed.then_some(r))) {
+    let watching = match watch(cache, WATCH_DEBOUNCE, log_refresh) {
         Ok(w) => w,
         Err(e) => {
             tracing::warn!(error = %e, "could not watch the tool install folders");
@@ -351,12 +355,22 @@ mod windows_tests {
         assert!(cache.watched_dirs().contains(&local_bin));
         assert_eq!(lookup(cache, "claude"), None);
         let (seen, changes) = mpsc::channel();
-        let _watching = watch(cache, Duration::from_millis(200), move |_| {
-            let _ = seen.send(());
-        })
+        let executable = local_bin.join("claude.exe");
+        let expected = executable.clone();
+        let _watching = watch_with::<notify::PollWatcher>(
+            cache,
+            Duration::ZERO,
+            notify::Config::default().with_poll_interval(Duration::from_millis(100)),
+            move |change| {
+                if change.fresh && lookup(cache, "claude").as_ref() == Some(&expected) {
+                    let _ = seen.send(());
+                }
+            },
+        )
         .unwrap();
-        std::thread::sleep(Duration::from_millis(500));
-        std::fs::write(local_bin.join("claude.exe"), b"MZ").unwrap();
+        let staged = root.join("claude.exe");
+        std::fs::write(&staged, b"MZ").unwrap();
+        std::fs::rename(staged, &executable).unwrap();
         changes
             .recv_timeout(Duration::from_secs(15))
             .expect("the install folder change was seen");

@@ -418,6 +418,13 @@ async fn remote_peer_delivers_real_sealed_frame_over_ws_and_verifies_receipt() {
     let sas_a = challenge["sas"].as_str().unwrap().to_owned();
     assert_eq!(sas_a.len(), 4);
 
+    let second = client_b.call("device.pair.start", json!({})).await.unwrap();
+    let other_challenge = client_a
+        .call("device.peer.connect", json!({"uri":second["uri"]}))
+        .await
+        .unwrap();
+    assert_ne!(other_challenge["pairingId"], pairing_id);
+    // A second handshake leaves the first one available for its person's confirmation.
     // Initiating side MUST explicitly confirm the matching SAS before completing.
     for bad_params in [
         json!({"pairingId": pairing_id, "label": "Alice Mac Studio"}),

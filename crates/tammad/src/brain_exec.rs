@@ -1360,6 +1360,22 @@ pub(crate) struct ChatPlanner {
     pub shutdown: tokio_util::sync::CancellationToken,
 }
 
+fn cloud_request_id(
+    workflow_id: &str,
+    outputs: &serde_json::Map<String, Value>,
+    playbook: &str,
+) -> String {
+    let continuations = outputs
+        .get(playbook)
+        .and_then(|v| v["continuations"].as_u64())
+        .unwrap_or(0);
+    if continuations == 0 {
+        workflow_id.to_owned()
+    } else {
+        format!("{workflow_id}:c{continuations}")
+    }
+}
+
 impl ChatPlanner {
     /// Starts the debug run for work whose requirements named `desktop-debug`. The run uses
     /// the work's managed checkout and the project's confirmed test and lint commands.
@@ -1523,16 +1539,6 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
             // again on the wire).
             tamma_brain_client::scrub::split_request(request)
         };
-        let continuations = workflow
-            .outputs
-            .get(playbook)
-            .and_then(|v| v["continuations"].as_u64())
-            .unwrap_or(0);
-        let client_request_id = if continuations == 0 {
-            workflow.workflow_id.clone()
-        } else {
-            format!("{}:c{continuations}", workflow.workflow_id)
-        };
         let params = tamma_brain_client::RunStartParams {
             workflow_id: handoff
                 .as_ref()
@@ -1543,7 +1549,11 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
                 labels: None,
                 language: None,
             },
-            client_request_id: Some(client_request_id),
+            client_request_id: Some(cloud_request_id(
+                &workflow.workflow_id,
+                &workflow.outputs,
+                playbook,
+            )),
             wait: false,
         };
         let root = workflow.params["repo_path"].as_str().map(PathBuf::from);

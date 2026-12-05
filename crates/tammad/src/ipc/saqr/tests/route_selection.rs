@@ -231,10 +231,45 @@ async fn offline_or_rejected_remote_requests_never_publish_an_acceptance_receipt
         )
         .unwrap(),
     ));
+    let mut config = crate::DaemonConfig::new(root.clone()).providers;
+    config.ambient = tamma_providers::AmbientEnv::Fixed(Vec::new());
+    config.env_secrets = Arc::new(tamma_providers::env_secrets::MemoryEnvSecrets::default());
+    let providers = Arc::new(
+        tamma_providers::ProviderHub::open(
+            config,
+            tamma_providers::events::null_sink(),
+            state.agent_pids.clone(),
+        )
+        .unwrap(),
+    );
+    providers
+        .register(
+            serde_json::from_value(json!({"instance_id":"fixture","driver":"claude","account_home":"isolated","models":["opus"]}))
+                .unwrap(),
+        )
+        .unwrap();
+    state.providers = Some(providers);
+    state.workflows_use_accounts = true;
     let state = Arc::new(state);
     let cell = Arc::new(OnceLock::new());
     cell.set(Arc::downgrade(&state)).unwrap();
     let executor = StoreExecutor(store.clone(), cell);
+    let unknown_quota = executor
+        .execute(&command("quota.read", json!({"account_id":"absent"})))
+        .unwrap_err();
+    assert_eq!(unknown_quota.code, tamma_saqr::codes::COMMAND_FAILED);
+    assert!(
+        unknown_quota.message.contains("absent"),
+        "{unknown_quota:?}"
+    );
+    let unranked = executor
+        .execute(&command("orc.prompt", json!({"message":"Plan this work"})))
+        .unwrap_err();
+    assert_eq!(unranked.code, tamma_saqr::codes::COMMAND_FAILED);
+    assert_eq!(
+        unranked.message,
+        tamma_providers::roles::NEEDS_RANKING_MESSAGE
+    );
     for (field, message) in [
         ("command", "commandId must be a UUIDv7"),
         ("principal", "invalid remote principal"),
@@ -270,6 +305,75 @@ async fn offline_or_rejected_remote_requests_never_publish_an_acceptance_receipt
         .unwrap();
     assert_eq!(list["workflows"], json!([]));
     assert_eq!(store.head().unwrap(), head);
+
+    let threads = state.threads.as_ref().unwrap();
+    let thread_id = threads
+        .call(
+            "thread.create",
+            "desktop",
+            json!({"title":"Remote delivery"}),
+        )
+        .unwrap()["thread_id"]
+        .clone();
+    let params = json!({"thread_id":thread_id});
+    let database = rusqlite::Connection::open(root.path().join("threads/threads.sqlite")).unwrap();
+    database
+        .execute_batch("ALTER TABLE thread_transcript RENAME TO offline_transcript")
+        .unwrap();
+    let unreadable = executor
+        .execute(&command("thread.read", params.clone()))
+        .unwrap_err();
+    assert_eq!(unreadable.code, tamma_saqr::codes::COMMAND_FAILED);
+    assert!(threads
+        .call("thread.get", "desktop", params.clone())
+        .is_ok());
+    database
+        .execute_batch("ALTER TABLE offline_transcript RENAME TO thread_transcript")
+        .unwrap();
+
+    let mut unlabeled = command("orc.stop", json!({"thread_id":thread_id}));
+    unlabeled.device_id.clear();
+    assert_eq!(
+        executor.execute(&unlabeled).unwrap_err().message,
+        "invalid device tag"
+    );
+    assert_eq!(store.head().unwrap(), head);
+
+    // The thread committed the message before the independent acceptance store failed.
+    let outage_dir = tempfile::tempdir().unwrap();
+    let outage_root = tamma_core::StateRoot::open(outage_dir.path()).unwrap();
+    let outage = Store::open(&outage_root, Default::default()).unwrap();
+    let offline = StoreExecutor(outage.clone(), executor.1.clone());
+    outage.shutdown();
+    let send = command(
+        "orc.prompt",
+        json!({"thread_id":thread_id, "text":"Review the plan"}),
+    );
+    let rejected = offline.execute(&send).unwrap_err();
+    assert_eq!(rejected.kind, ErrorKind::Conflict);
+    assert_eq!(rejected.message, "store is shut down");
+    let journal = rusqlite::Connection::open(store.db_path()).unwrap();
+    journal
+        .execute_batch(
+            "CREATE TRIGGER journal_offline BEFORE INSERT ON dcb_events
+        BEGIN SELECT RAISE(ABORT, 'temporary journal failure'); END;",
+        )
+        .unwrap();
+    let failure = executor.execute(&send).unwrap_err();
+    assert_eq!(failure.kind, ErrorKind::Internal);
+    assert_eq!(failure.message, "store append failed");
+    journal
+        .execute_batch("DROP TRIGGER journal_offline")
+        .unwrap();
+    assert_eq!(store.head().unwrap(), head);
+    executor.execute(&send).unwrap();
+    let committed_head = store.head().unwrap();
+    assert_eq!(committed_head.get(), head.get() + 1);
+    executor.execute(&send).unwrap();
+    assert_eq!(store.head().unwrap(), committed_head);
+    let thread = executor.execute(&command("thread.read", params)).unwrap();
+    assert_eq!(thread["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(thread["messages"][0]["text"], "Review the plan");
 }
 
 #[tokio::test]
@@ -483,4 +587,32 @@ fn an_ack_uses_the_receivers_timestamp_or_the_authenticated_commit_time() {
         Some("1970-01-01T00:00:01.234Z")
     );
     assert!(receipt_time(&json!({"result":{}, "committedAt":"unknown"})).is_none());
+}
+
+#[test]
+fn a_pairing_link_labels_an_unnamed_computer() {
+    assert_eq!(super::super::computer_label(None), "This computer");
+    assert_eq!(
+        super::super::computer_label(Some("Studio".into())),
+        "Studio"
+    );
+}
+
+#[test]
+fn a_missing_relay_pairing_key_reaches_the_sender_as_a_repair_request() {
+    use super::super::{relay_auth, saqr_failure, PeerWire};
+    let dir = tempfile::tempdir().unwrap();
+    let saqr = tamma_saqr::Saqr::open(
+        tamma_saqr::SaqrConfig::new(dir.path()),
+        tamma_saqr::null_sink(),
+    )
+    .unwrap();
+    let failure = std::cell::RefCell::new(None);
+    let transport =
+        relay_auth(&saqr, "never-paired", "https://relay.invalid", &failure).unwrap_err();
+    let diagnostic = failure.into_inner().unwrap();
+    assert_eq!(transport.to_string(), diagnostic.message);
+    assert!(
+        matches!(saqr_failure(&diagnostic),PeerWire::NeedsUser(code) if code==tamma_saqr::codes::DEVICE_REPAIR_REQUIRED)
+    );
 }

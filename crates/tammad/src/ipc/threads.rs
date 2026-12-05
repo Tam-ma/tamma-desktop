@@ -239,7 +239,7 @@ mod settings_tests {
                     &root,
                     tamma_core::agent_pids::AgentPidRegistry::new(),
                 ),
-                Arc::new(|_| Ok(())),
+                tamma_workflows::null_sink(),
             )
             .unwrap(),
         );

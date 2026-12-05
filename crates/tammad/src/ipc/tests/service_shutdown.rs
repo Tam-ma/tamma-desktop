@@ -34,6 +34,13 @@ fn requests_report_the_service_that_could_not_start_after_runtime_shutdown() {
         tamma_workflows::Workflows::open(cfg.workflows, tamma_workflows::null_sink()).unwrap(),
     ));
     state.saqr = Some(Arc::new(SaqrHost::new(cfg.saqr, store.clone())));
+    state.brain = Some(Arc::new(
+        tamma_brain_client::service::BrainService::open(
+            cfg.brain,
+            Arc::new(tamma_brain_client::service::RefusingExecutor),
+        )
+        .unwrap(),
+    ));
     let state = Arc::new(state);
     let peer = transport::Peer {
         principal: PrincipalId::local_user("fixture"),
@@ -60,6 +67,17 @@ fn requests_report_the_service_that_could_not_start_after_runtime_shutdown() {
     worker.block_on(worker.spawn_blocking(|| ())).unwrap();
     let retired = worker.handle().clone();
     worker.shutdown_background();
+    let invite = tamma_saqr::qr::PairingQr {
+        host_id: "fixture-host-123456".into(),
+        host_signing_fingerprint: "A".repeat(43),
+        host_noise_fingerprint: "B".repeat(43),
+        invitation: "C".repeat(32),
+        expires_at_ms: tamma_saqr::util::now_ms() + 60_000,
+        routes: vec![tamma_saqr::qr::RouteHint {
+            kind: tamma_saqr::routes::RouteKind::Lan,
+            address: "ws://127.0.0.1:1/saqr".into(),
+        }],
+    };
     let mut replies: Vec<(&str, Reply<'_>)> = vec![("workflow task failed", proposal)];
     replies.extend([
         (
@@ -113,6 +131,14 @@ fn requests_report_the_service_that_could_not_start_after_runtime_shutdown() {
             Box::pin(saqr::dispatch(&state, "remote.status", None)),
         ),
         (
+            "saqr task failed",
+            Box::pin(saqr::dispatch(
+                &state,
+                "device.peer.connect",
+                Some(json!({"uri":invite.encode()})),
+            )),
+        ),
+        (
             "environment task failed",
             Box::pin(environments::dispatch(
                 &state,
@@ -123,6 +149,11 @@ fn requests_report_the_service_that_could_not_start_after_runtime_shutdown() {
     ]);
     let original_head = store.head().unwrap();
     let receiver = Builder::new_current_thread().enable_all().build().unwrap();
+    let missing = receiver
+        .block_on(brain::dispatch(&state, &peer, "brain.run.start", None))
+        .unwrap_err();
+    assert_eq!(missing.kind(), Some(ErrorCode::InvalidParams));
+    assert!(missing.message.contains("workflow_id"), "{missing:?}");
     for (expected, mut reply) in replies {
         let error = receiver
             .block_on(std::future::poll_fn(|cx| {
@@ -211,4 +242,60 @@ fn publication_distinguishes_a_missing_document_from_a_stopped_workflow_service(
     let down = source("missing").unwrap_err();
     assert_eq!(down.code, ErrorCode::Internal);
     assert!(down.message.contains("shutting down"));
+}
+
+#[test]
+fn a_stale_lawh_answer_reports_the_task_conflict_and_leaves_the_same_card_pending() {
+    use tamma_lawh::{GateResume, GateResumer};
+    use tamma_workflows::test_command::TestCommandState;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = crate::DaemonConfig::new(StateRoot::open(dir.path()).unwrap());
+    let workflow = Arc::new(
+        tamma_workflows::Workflows::open(cfg.workflows, tamma_workflows::null_sink()).unwrap(),
+    );
+    let TestCommandState::Asked {
+        task_id,
+        bookmark_id,
+    } = workflow.test_command_stage("project", dir.path()).unwrap()
+    else {
+        panic!("expected a test-command question");
+    };
+    let resumer = lawh::WorkflowGateResumer(Arc::downgrade(&workflow));
+    let inbox = workflow.task_inbox(json!({})).unwrap();
+    let card = &inbox["tasks"][0];
+    assert_eq!(card["task_id"], task_id);
+    let resume = GateResume {
+        tenant_id: "tenant".into(),
+        resume_id: "resume".into(),
+        binding_id: "binding".into(),
+        project_id: "project".into(),
+        page_id: "page".into(),
+        decision_id: "decision".into(),
+        revision: 1,
+        document_digest: "digest".into(),
+        workflow_id: "run".into(),
+        workflow_generation: 1,
+        bookmark_id,
+        task_id: task_id.clone(),
+        task_revision: card["revision"].as_i64().unwrap() + 1,
+        option_id: "reject".into(),
+        response: "reject".into(),
+        receipt: json!({"deciders":["person"]}),
+    };
+    let delivery = resumer.resume(&resume).unwrap();
+    assert_eq!(
+        delivery,
+        json!({"outcome":"superseded","taskId":task_id,"code":"TASK.REVISION.CONFLICT"})
+    );
+    let current = workflow.task_inbox(json!({})).unwrap();
+    assert_eq!(current["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(current["tasks"][0]["task_id"], task_id);
+    assert_eq!(current["tasks"][0]["revision"], card["revision"]);
+    assert_eq!(current["tasks"][0]["state"], "pending");
+    assert!(workflow.test_command_answer(dir.path()).unwrap().is_none());
+    drop(workflow);
+    assert_eq!(
+        resumer.resume(&resume).unwrap_err(),
+        "LAWH.GATE.RUNTIME_UNAVAILABLE"
+    );
 }

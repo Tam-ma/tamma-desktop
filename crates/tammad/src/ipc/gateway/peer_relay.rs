@@ -492,7 +492,7 @@ mod tests {
         let (header, texts) = relay.await.unwrap().expect("relay saw the frame");
         assert_eq!(header, peer_frame_header(HANDLE, DEVICE, COMMAND));
         assert!(
-            !texts.iter().any(|t| t.contains("receipt.ack")),
+            texts.is_empty(),
             "a delivered receipt needs no acknowledgement: {texts:?}"
         );
     }

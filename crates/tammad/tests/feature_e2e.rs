@@ -610,9 +610,8 @@ async fn cloud_delivery_runs_the_done_checks_first_and_delivers_nothing_when_the
     daemon.shutdown().await;
 }
 
-/// One `tamma-ai.issue-to-pr` run whose cloud reviewer approves with `issue`, every card
-/// accepted. Returns the finished run and the provider calls it made.
-async fn cloud_run_approved_with(issue: Value) -> (Value, Vec<Value>) {
+/// Accept each available card and return the outcome and evidence delivered to both providers.
+async fn cloud_run_with_review(review: Value) -> (Value, Vec<Value>, Vec<Value>) {
     use tamma_brain_client::mock::MockBrain;
     const MARKER: &str = "CLOUD-REVIEW-ISSUES-MARKER";
     let mock = MockBrain::start("h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s", MARKER)
@@ -639,10 +638,7 @@ async fn cloud_run_approved_with(issue: Value) -> (Value, Vec<Value>) {
             {"match":"## plan","reply":{"summary":MARKER}},
             {"match":"## implement","files":{"change.txt":MARKER}},
             {"match":"## verify","reply":{"summary":MARKER}},
-            {"match":"## review","reply":{
-                "verdict":"approve",
-                "issues":[issue]
-            }}
+            {"match":"## review","reply":review}
         ]}),
         "claude",
     )
@@ -690,13 +686,13 @@ async fn cloud_run_approved_with(issue: Value) -> (Value, Vec<Value>) {
     .unwrap();
     let calls = fake_provider::calls(home.dir.path());
     daemon.shutdown().await;
-    (run, calls)
+    (run, calls, mock.receipts())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cloud_reviewer_prompt_requests_issues_and_minor_comments_block_stamp() {
-    let (run, calls) = cloud_run_approved_with(
-        json!({"id":"minor-1","severity":"minor","description":"Clarify error message."}),
+    let (run, calls, _) = cloud_run_with_review(
+        json!({"verdict":"approve","issues":[{"id":"minor-1","severity":"minor","description":"Clarify error message."}]}),
     )
     .await;
     common::assert_ended(&run);
@@ -726,14 +722,26 @@ async fn cloud_reviewer_prompt_requests_issues_and_minor_comments_block_stamp() 
 /// `all_done`, as a local run does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cloud_review_approved_with_a_nit_reaches_all_done() {
-    let (run, _) = cloud_run_approved_with(
-        json!({"id":"ISSUE-1","severity":"nit","description":"Optional polish."}),
+    let (run, _, _) = cloud_run_with_review(
+        json!({"verdict":"approve","issues":[{"id":"ISSUE-1","severity":"nit","description":"Optional polish."}]}),
     )
     .await;
     common::assert_ended(&run);
     assert_eq!(run["outputs"]["cloud_review"]["open_comments"], 0, "{run}");
     let check = &run["completion_check"];
     assert_eq!(check["verdict"], "all_done", "{check}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cloud_review_without_a_verdict_sends_a_blocked_receipt() {
+    let (run, _, receipts) = cloud_run_with_review(json!({"summary":"Read the change."})).await;
+    let review = receipts
+        .iter()
+        .find(|r| r["notes"] == "review.missing_verdict")
+        .expect("the cloud driver receives the missing-verdict reason");
+    assert_eq!(review["status"], "blocked");
+    assert_eq!(review["review_approved"], false);
+    assert_ne!(run["completion_check"]["verdict"], "all_done");
 }
 
 fn sync_playbook(

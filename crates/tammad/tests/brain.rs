@@ -649,6 +649,9 @@ async fn hello_advertises_brain_feature() {
         .map(|a| a.capabilities.features.clone())
         .unwrap_or_default();
     assert!(features.iter().any(|f| f == "brain"), "{features:?}");
+    let diagnostic = format!("{c:?}");
+    assert!(diagnostic.contains("HelloAck") && diagnostic.contains("brain"));
+    assert!(!diagnostic.contains(d.user_session_secret()));
     drop(c);
     d.shutdown().await;
 }

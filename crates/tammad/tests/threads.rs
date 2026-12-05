@@ -344,6 +344,19 @@ async fn d9_and_legacy_import_release_demo() {
     let child = d["thread"]["thread_id"].as_str().unwrap().to_owned();
     let wt = PathBuf::from(d["thread"]["worktree_path"].as_str().unwrap());
     assert!(wt.join("README.md").exists());
+    // A stored root association survives removal of the original workflow row.
+    let thread_catalog =
+        rusqlite::Connection::open(fx.home.root.path().join("threads/threads.sqlite")).unwrap();
+    let archived = "archived-payment-run";
+    assert_eq!(
+        thread_catalog
+            .execute(
+                "UPDATE threads SET root_workflow_id=?1 WHERE thread_id=?2",
+                rusqlite::params![archived, child],
+            )
+            .unwrap(),
+        1
+    );
     let linked = call(&mut c, "worktree.list", json!({"repo_path":repo})).await;
     let row = linked["worktrees"]
         .as_array()
@@ -353,6 +366,7 @@ async fn d9_and_legacy_import_release_demo() {
         .unwrap();
     assert_eq!(row["project_id"], "payments");
     assert_eq!(row["worktree_id"], d["thread"]["worktree_id"]);
+    assert_eq!(row["run_id"], archived);
     assert_eq!(
         stable_err(
             &mut c,

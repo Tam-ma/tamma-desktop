@@ -138,30 +138,7 @@ fn an_unattached_executor_cannot_supply_a_coding_child_completion_proof() {
     );
     assert!(!exec.takes_child(DESKTOP_CODING_WORKFLOW_ID));
     assert!(!exec.takes_child("desktop-debug"));
-    let directive = StepDirective {
-        step_id: "collect".into(),
-        step_seq: 1,
-        stage_id: "intake".into(),
-        pack_version: "p".into(),
-        workflow_version: "1".into(),
-        role: Role::Implementer,
-        recommended_tier: ModelTier::Balanced,
-        compiled_brief: String::new(),
-        acceptance_checks: vec![],
-        exact_calls: vec![],
-        max_retries: 0,
-        directive_hash: String::new(),
-        expires_at_ms: 0,
-        watermark_id: String::new(),
-    };
-    let child = tamma_brain_client::protocol::SubWorkflowSpawn {
-        child_run_id: "coding".into(),
-        child_run_token: String::new(),
-        workflow_id: DESKTOP_CODING_WORKFLOW_ID.into(),
-        role: Role::Implementer,
-        depth: 1,
-        directive,
-    };
+    let child = coding_child("intake");
     let err = exec
         .run_child("parent", child, &CancellationToken::new())
         .unwrap_err();
@@ -241,5 +218,156 @@ fn a_fresh_seat_keeps_unknown_runs_local_and_validates_planning_input() {
         assert_eq!(driver.workflow_id(), expected);
         assert!(!driver.available());
         assert!(driver.active(Some("fixture-thread")).unwrap().is_none());
+    }
+}
+
+fn coding_child(stage: &str) -> tamma_brain_client::protocol::SubWorkflowSpawn {
+    let directive = StepDirective {
+        step_id: "collect".into(),
+        step_seq: 1,
+        stage_id: stage.into(),
+        pack_version: "p".into(),
+        workflow_version: "1".into(),
+        role: Role::Implementer,
+        recommended_tier: ModelTier::Balanced,
+        compiled_brief: String::new(),
+        acceptance_checks: vec![],
+        exact_calls: vec![],
+        max_retries: 0,
+        directive_hash: String::new(),
+        expires_at_ms: 0,
+        watermark_id: String::new(),
+    };
+    tamma_brain_client::protocol::SubWorkflowSpawn {
+        child_run_id: "coding".into(),
+        child_run_token: String::new(),
+        workflow_id: tamma_brain_client::devruns::DESKTOP_CODING_WORKFLOW_ID.into(),
+        role: Role::Implementer,
+        depth: 1,
+        directive,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_the_parent_cancels_its_active_coding_child() {
+    use serde_json::json;
+    use tamma_workflows::devruns::{coding, stages::ScriptedDevAgent, Kind, LocalBackend};
+    let dir = tempfile::tempdir().unwrap();
+    let root = tamma_core::StateRoot::open(&dir.path().join("state")).unwrap();
+    let mut cfg = crate::DaemonConfig::new(root);
+    let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+    let agent = ScriptedDevAgent::new();
+    cfg.workflows.devruns.enabled = true;
+    cfg.workflows.requirements.gate_work = false;
+    cfg.workflows.ports.dev_agent = Some(agent.clone());
+    let wf_dir = cfg.workflows.dir.clone();
+    tamma_workflows::tutorial::testing::seed_finished(&wf_dir).unwrap();
+    let wf = Arc::new(Workflows::open(cfg.workflows, tamma_workflows::null_sink()).unwrap());
+    wf.set_kicker(Arc::new(|_| {}));
+    wf.governance_dial_set(json!({"value":100}), "desktop")
+        .unwrap();
+    let parent = wf.workflow_start(json!({"definition_id":"adl.issue-to-pr","project_id":"billing","brief":"Check invoice totals","dry_run":true,"wait":false}), "desktop").unwrap();
+    let id = parent["workflow_id"].as_str().unwrap().to_owned();
+    let work = WorkflowRow {
+        workflow_id: id.clone(),
+        definition_id: "adl.issue-to-pr".into(),
+        definition_version: 1,
+        project_id: "billing".into(),
+        issue_id: String::new(),
+        correlation_id: id.clone(),
+        status: parent["status"].as_str().unwrap().into(),
+        generation: parent["generation"].as_i64().unwrap(),
+        dry_run: true,
+        graph: Vec::new(),
+        stage_index: 0,
+        params: json!({"brief":"Check invoice totals"}),
+        accepted: Default::default(),
+        outputs: Default::default(),
+        escalation: None,
+        occurrence_id: None,
+        created_at: tamma_core::now_rfc3339(),
+        updated_at: tamma_core::now_rfc3339(),
+    };
+    let exec = Arc::new(DaemonExecutor::new(
+        None,
+        None,
+        Arc::downgrade(&wf),
+        Some(work),
+        pids,
+    ));
+    let checkout = dir.path().join("checkout");
+    std::fs::create_dir(&checkout).unwrap();
+    exec.worktree.set(checkout).unwrap();
+    assert!(exec.takes_child(tamma_brain_client::devruns::DESKTOP_CODING_WORKFLOW_ID));
+    let cancel = CancellationToken::new();
+    let prior = exec.clone();
+    let cancellation = cancel.clone();
+    let invalid = tokio::task::spawn_blocking(move || {
+        prior.run_child("parent", coding_child("unknown-stage"), &cancellation)
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        invalid.to_string().contains("DEVRUN.CHILD.PROTOCOL"),
+        "{invalid}"
+    );
+    assert!(wf.devruns_list(json!({})).unwrap()["runs"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // The first child step is held in the agent until the cancellation reaches its stored row.
+    wf.set_dev_brain(Arc::new(LocalBackend {
+        kind: Kind::Coding,
+        wait_secs: 60,
+    }));
+    agent.hold(coding::DESIGN);
+    let stop = cancel.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        exec.run_child("parent", coding_child(coding::DESIGN), &stop)
+    });
+    let observed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !agent.holding() && !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        if !agent.holding() {
+            return false;
+        }
+        cancel.cancel();
+        while agent.cancelled().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        true
+    })
+    .await
+    .unwrap_or(false);
+    cancel.cancel();
+    agent.release();
+    let answer = task.await.unwrap();
+    assert!(observed, "child never reached cancellation: {answer:?}");
+    assert_eq!(
+        answer.unwrap().outcome,
+        tamma_brain_client::protocol::ChildOutcome::Halted
+    );
+    let runs = wf.devruns_list(json!({"open_only":false})).unwrap();
+    let row = &runs["runs"][0];
+    assert_eq!(row["work_workflow_id"], id);
+    assert_eq!(row["status"], "cancelled");
+    assert_eq!(agent.calls().len(), 1);
+}
+
+#[test]
+fn cloud_start_reuses_the_request_key_for_the_same_persisted_continuation() {
+    let outputs =
+        serde_json::json!({"review":{"continuations":2}, "design":{"continuations":1}, "draft":{}});
+    let stages = outputs.as_object().unwrap();
+    for (stage, key) in [
+        ("review", "run:c2"),
+        ("design", "run:c1"),
+        ("draft", "run"),
+        ("absent", "run"),
+    ] {
+        assert_eq!(cloud_request_id("run", stages, stage), key);
     }
 }

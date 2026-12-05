@@ -47,8 +47,31 @@ async fn subscription_limits_and_invalid_attachments_return_errors_on_the_reques
     }
     crate::test_support::poison(&c.subscriptions);
     c.subscribe(json!(3), None);
+    // A full registry refuses a new attachment even after the previous holder failed.
+    let terminal = c
+        .state
+        .pty
+        .spawn(
+            dir.path().to_owned(),
+            tamma_pty::SpawnRequest {
+                #[cfg(unix)]
+                argv: Some(vec!["/bin/cat".into()]),
+                #[cfg(windows)]
+                argv: Some(vec!["cmd.exe".into(), "/d".into(), "/q".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    {
+        let mut attachments = c.attachments.lock().unwrap();
+        for id in 0..MAX_ATTACHMENTS {
+            attachments.insert(id as u64, c.cancel.child_token());
+        }
+    }
+    crate::test_support::poison(&c.attachments);
+    c.attach(json!(4), Some(json!({"terminal_id":terminal.id()})));
     let mut replies = std::collections::BTreeMap::new();
-    for _ in 0..3 {
+    for _ in 0..4 {
         let bytes = tokio::time::timeout(Duration::from_secs(5), frames.recv())
             .await
             .unwrap()
@@ -56,6 +79,9 @@ async fn subscription_limits_and_invalid_attachments_return_errors_on_the_reques
         let frame: Value = serde_json::from_slice(&bytes).unwrap();
         replies.insert(frame["id"].as_u64().unwrap(), frame["error"].clone());
     }
+    assert_eq!(replies[&4]["code"], ErrorCode::Overloaded.code());
+    assert_eq!(replies[&4]["message"], "too many attachments");
+    c.state.pty.kill(terminal.id()).unwrap();
     assert_eq!(replies[&1]["code"], ErrorCode::InvalidParams.code());
     assert!(replies[&2]["message"].as_str().unwrap().contains("filter"));
     assert_eq!(replies[&3]["code"], ErrorCode::Overloaded.code());
@@ -212,4 +238,47 @@ async fn binding_a_too_long_local_endpoint_returns_the_actionable_path_error() {
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     assert!(error.to_string().contains("shorter directory"));
     assert!(!root.socket_path().exists());
+}
+
+#[test]
+fn a_retired_activity_worker_reports_failure_instead_of_an_idle_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = StateRoot::open(dir.path()).unwrap();
+    let state = Arc::new(ServerState::new(
+        Store::open(&root, Default::default()).unwrap(),
+        root,
+        Default::default(),
+        Duration::from_secs(1),
+    ));
+    let peer = Peer {
+        principal: PrincipalId::local_user("fixture"),
+        pid: None,
+        consent_surface: false,
+        user_session: UserSessionKind::DesktopCapability,
+    };
+    let worker = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let retired = worker.handle().clone();
+    worker.shutdown_background();
+    let receiver = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut task = std::pin::pin!(dispatch(&state, &peer, 1, "daemon.activity", None));
+    let err = receiver
+        .block_on(std::future::poll_fn(|cx| {
+            let _entered = retired.enter();
+            std::future::Future::poll(task.as_mut(), cx)
+        }))
+        .unwrap_err();
+    assert_eq!(err.kind(), Some(ErrorCode::Internal));
+    assert!(err.message.contains("cancel"), "{err:?}");
+    assert_eq!(
+        receiver
+            .block_on(dispatch(&state, &peer, 1, "daemon.activity", None))
+            .unwrap(),
+        0
+    );
 }

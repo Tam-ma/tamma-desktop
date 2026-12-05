@@ -136,6 +136,36 @@ pub(super) fn call(
     }
 }
 
+fn thread_session(
+    threads: Option<&tamma_threads::Threads>,
+    token: &str,
+) -> Result<tamma_threads::AgentSessionInfo, WorkflowError> {
+    let refused = |msg: &str| WorkflowError::new(ErrorCode::InvalidRequest, msg.to_owned());
+    threads
+        .ok_or_else(|| refused("agent threads are unavailable"))?
+        .agent_session_info(token)
+        .map_err(|_| refused("invalid or expired agent token"))
+}
+
+fn check_session_binding(
+    turn: &tamma_providers::turns::TurnIdentity,
+    session: &tamma_threads::AgentSessionInfo,
+) -> Result<(), WorkflowError> {
+    if turn.sub_thread_id.as_deref() != Some(session.thread_id.as_str())
+        || turn
+            .project_id
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .is_some_and(|p| p != session.project_id)
+    {
+        return Err(WorkflowError::new(
+            ErrorCode::InvalidRequest,
+            "agent token does not match the running turn",
+        ));
+    }
+    Ok(())
+}
+
 /// `orc.agent.*` and `orc.tool.orc.ask*`: only a **running** provider turn or a live
 /// agent-token attempt may ask, and only for itself. The workflow/thread, project and role
 /// come from the daemon's own record of that turn or attempt; caller-supplied ids are
@@ -179,19 +209,7 @@ fn agent_call(
                 if id_by_turn.turn_id != id_by_agent.turn_id {
                     return Err(refused("agent token does not match the running turn"));
                 }
-                let threads = threads.ok_or_else(|| refused("agent threads are unavailable"))?;
-                let info = threads
-                    .agent_session_info(tok)
-                    .map_err(|_| refused("invalid or expired agent token"))?;
-                if id_by_turn.sub_thread_id.as_deref() != Some(info.thread_id.as_str())
-                    || id_by_turn
-                        .project_id
-                        .as_deref()
-                        .filter(|p| !p.is_empty())
-                        .is_some_and(|p| p != info.project_id)
-                {
-                    return Err(refused("agent token does not match the running turn"));
-                }
+                check_session_binding(&id_by_turn, &thread_session(threads, tok)?)?;
                 id_by_turn
             }
             (Some(ttok), None) => turns.authenticate_running_turn(tid, ttok).ok_or_else(|| {
@@ -203,19 +221,7 @@ fn agent_call(
                 let id_by_agent = turns
                     .authenticate_running_agent(tid, tok)
                     .ok_or_else(|| refused("agent token does not match the running turn"))?;
-                let threads = threads.ok_or_else(|| refused("agent threads are unavailable"))?;
-                let info = threads
-                    .agent_session_info(tok)
-                    .map_err(|_| refused("invalid or expired agent token"))?;
-                if id_by_agent.sub_thread_id.as_deref() != Some(info.thread_id.as_str())
-                    || id_by_agent
-                        .project_id
-                        .as_deref()
-                        .filter(|p| !p.is_empty())
-                        .is_some_and(|p| p != info.project_id)
-                {
-                    return Err(refused("agent token does not match the running turn"));
-                }
+                check_session_binding(&id_by_agent, &thread_session(threads, tok)?)?;
                 id_by_agent
             }
             (None, None) => {
@@ -226,10 +232,7 @@ fn agent_call(
         };
         tamma_workflows::orc::agent::AgentSession::from(identity)
     } else if let Some(tok) = token.as_deref() {
-        let threads = threads.ok_or_else(|| refused("agent threads are unavailable"))?;
-        let info = threads
-            .agent_session_info(tok)
-            .map_err(|_| refused("invalid or expired agent token"))?;
+        let info = thread_session(threads, tok)?;
         let bound_turn_id = format!("attempt:{}", info.attempt_id);
         let workflow_id = info
             .root_workflow_id
@@ -628,5 +631,41 @@ mod tool_gate_tests {
         }
         assert_eq!(wf.running_workflow_count().unwrap(), 0);
         assert_eq!(threads.running_attempts().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_running_turn_inherits_only_its_own_threads_session() {
+        let mut turn = tamma_providers::turns::TurnIdentity {
+            turn_id: "turn".into(),
+            workflow_id: "run".into(),
+            project_id: None,
+            role: None,
+            sub_thread_id: Some("child".into()),
+            agent_token_hash: None,
+        };
+        let session = tamma_threads::AgentSessionInfo {
+            thread_id: "child".into(),
+            attempt_id: "attempt".into(),
+            project_id: "billing".into(),
+            role_id: "developer".into(),
+            root_workflow_id: Some("run".into()),
+            provider_instance_id: None,
+            model_id: None,
+        };
+        for project in [None, Some(""), Some("billing")] {
+            turn.project_id = project.map(str::to_owned);
+            check_session_binding(&turn, &session).unwrap();
+        }
+        turn.project_id = Some("shipping".into());
+        assert_eq!(
+            check_session_binding(&turn, &session).unwrap_err().code,
+            ErrorCode::InvalidRequest
+        );
+        turn.project_id = Some("billing".into());
+        turn.sub_thread_id = Some("another-child".into());
+        assert_eq!(
+            check_session_binding(&turn, &session).unwrap_err().code,
+            ErrorCode::InvalidRequest
+        );
     }
 }
