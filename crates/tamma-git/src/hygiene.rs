@@ -1768,7 +1768,7 @@ mod transport_tests {
             "nested/.gitignore\01\0*.log\0nested/sub.log\0",
             ".git/info/exclude\01\0local.log\0local.log\0",
             "/tmp/repo/.git/info/exclude\02\0wt.log\0wt.log\0",
-            "/Users/dev/.gitignore\01\0global.log\0global.log\0",
+            "/home/dev/.gitignore\01\0global.log\0global.log\0",
             ".gitignore\03\0!app/keep.log\0app/keep.log\0",
             ".gitignore\04\0\\!bang.log\0!bang.log\0",
             ".gitignore\05\0*.log\0./:!weird.log\0",
