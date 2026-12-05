@@ -256,7 +256,10 @@ fn not_done(h: &Harness, wf: &Workflows, s: &Value, checks: &[&str]) -> Value {
         assert!(failed.iter().any(|f| f == c), "{c} should fail: {failed:?}");
     }
     let message = s["escalation"]["message"].as_str().unwrap().to_owned();
-    assert_eq!(message, format!("Not done: {}", failed.join(", ")));
+    let checks_named = message
+        .strip_suffix(" (the last repair round changed nothing)")
+        .unwrap_or(&message);
+    assert_eq!(checks_named, format!("Not done: {}", failed.join(", ")));
     let id = id_of(s);
     let events = h.events_of("WORKFLOW.RUN.NOT_DONE");
     let last = events
@@ -679,6 +682,11 @@ fn every_acceptance_criterion_needs_a_passing_test_or_a_recorded_manual_check() 
         // A note that names no criterion records nothing, nor one that says it was not checked.
         let again = answer(&wf, &id_of(&s), "request_revision", "Please look again.");
         not_done(&h, &wf, &again, &["acceptance"]);
+        // That round ended on the same failure: the person hears it changed nothing.
+        assert_eq!(
+            again["escalation"]["message"],
+            "Not done: acceptance (the last repair round changed nothing)"
+        );
         let again = answer(
             &wf,
             &id_of(&s),

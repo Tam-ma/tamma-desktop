@@ -89,6 +89,117 @@ pub(crate) struct Item {
     pub done: bool,
 }
 
+/// Each plan task as a person reads it: `P2 Backoff` (a local plan) or its text (a cloud plan).
+fn plan_task_names(plan: &Value) -> Vec<String> {
+    plan.as_array()
+        .into_iter()
+        .flatten()
+        .map(|task| match task.as_str() {
+            Some(text) => tamma_core::redact::sanitize(text, 120),
+            None => tamma_core::redact::sanitize(
+                format!(
+                    "{} {}",
+                    task["id"].as_str().unwrap_or_default(),
+                    task["title"].as_str().unwrap_or_default()
+                )
+                .trim(),
+                120,
+            ),
+        })
+        .collect()
+}
+
+/// A request as a person reads it: its first line, quoted, or the name of the approved
+/// requirements.
+fn source_label(source: &str) -> String {
+    let line = source
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default();
+    match line.strip_suffix(':') {
+        Some(heading) if source.starts_with("Approved requirements:") => heading.to_owned(),
+        _ => format!("\"{}\"", tamma_core::redact::sanitize(line, 80)),
+    }
+}
+
+/// Why Tamma's item check has no verdict, and what it left unverified.
+fn not_verified(cause: &str, what: &[String]) -> String {
+    if what.is_empty() {
+        cause.to_owned()
+    } else {
+        format!("{cause} Not verified: {}.", what.join("; "))
+    }
+}
+
+/// Tamma's completion reply as JSON (a model may fence it or put a sentence before it), or why
+/// it could not be read.
+fn read_reply<T: serde::de::DeserializeOwned>(
+    reply: std::result::Result<crate::ports::ChatReply, crate::ports::PortError>,
+) -> std::result::Result<T, String> {
+    let reply = reply.map_err(|e| {
+        format!(
+            "Tamma's completion check did not reply ({}).",
+            tamma_core::redact::sanitize(&e.message, 160)
+        )
+    })?;
+    Some(reply)
+        .filter(|r| r.tool_calls.is_empty())
+        .and_then(|r| crate::ports::extract_json_object(&r.text))
+        .and_then(|v| serde_json::from_value(v).ok())
+        .ok_or_else(|| "Tamma's completion check reply could not be read.".to_owned())
+}
+
+/// Tamma's items for each request, and the ask's verdict: every item done, or the items still
+/// requested, or the requests it gave no items for.
+fn ask_verdict(
+    groups: Vec<Vec<Item>>,
+    asked: &[String],
+) -> (Vec<Item>, std::result::Result<(), String>) {
+    let unanswered: Vec<String> = asked
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| {
+            groups
+                .get(*i)
+                .is_none_or(|g| g.is_empty() || g.iter().any(|item| item.text.trim().is_empty()))
+        })
+        .map(|(_, label)| label.clone())
+        .collect();
+    if !unanswered.is_empty() || groups.len() != asked.len() {
+        let cause = format!(
+            "Tamma's completion check answered {} item lists for {} requests.",
+            groups.len(),
+            asked.len()
+        );
+        let what = if unanswered.is_empty() {
+            asked
+        } else {
+            &unanswered
+        };
+        return (Vec::new(), Err(not_verified(&cause, what)));
+    }
+    let items: Vec<Item> = groups
+        .into_iter()
+        .flatten()
+        .map(|i| Item {
+            text: tamma_core::redact::sanitize(&i.text, 2048),
+            done: i.done,
+        })
+        .collect();
+    let missing: Vec<&str> = items
+        .iter()
+        .filter(|i| !i.done)
+        .map(|i| i.text.as_str())
+        .collect();
+    let verdict = if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("Still requested: {}", missing.join(", ")))
+    };
+    (items, verdict)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CompletionFingerprint {
     dial: u8,
@@ -2215,14 +2326,21 @@ impl Workflows {
         let mut items = Vec::new();
         // Tamma's item check verifies the plan tasks and the ask. It runs only once the cheap
         // checks pass, so until then both say they were skipped, not that they failed.
+        // A failure names each task and request left unverified; a plan with no tasks has
+        // nothing to verify.
         let skipped = || Err("Skipped until earlier checks pass.".to_owned());
-        let mut tasks = if cheap_checks_ok {
-            Err("Plan task completion has not been verified.".into())
-        } else {
+        let plan_tasks = plan_task_names(&plan);
+        let asked: Vec<String> = sources.iter().map(|s| source_label(s)).collect();
+        let not_checked = "Tamma has not checked them yet.";
+        let mut tasks = if !cheap_checks_ok {
             skipped()
+        } else if plan_tasks.is_empty() {
+            Ok(())
+        } else {
+            Err(not_verified(not_checked, &plan_tasks))
         };
         let mut ask = if cheap_checks_ok {
-            Err("Tamma could not verify every requested item.".into())
+            Err(not_verified(not_checked, &asked))
         } else {
             skipped()
         };
@@ -2295,38 +2413,9 @@ impl Workflows {
                     struct ReadOnlyAssessment {
                         sources: Vec<Vec<Item>>,
                     }
-                    if let Some(a) = reply
-                        .ok()
-                        .filter(|r| r.tool_calls.is_empty())
-                        .and_then(|r| {
-                            serde_json::from_str::<ReadOnlyAssessment>(r.text.trim()).ok()
-                        })
-                    {
-                        if a.sources.len() == sources.len()
-                            && a.sources.iter().all(|g| {
-                                !g.is_empty() && g.iter().all(|i| !i.text.trim().is_empty())
-                            })
-                        {
-                            items = a
-                                .sources
-                                .into_iter()
-                                .flatten()
-                                .map(|i| Item {
-                                    text: tamma_core::redact::sanitize(&i.text, 2048),
-                                    done: i.done,
-                                })
-                                .collect();
-                            let missing: Vec<&str> = items
-                                .iter()
-                                .filter(|i| !i.done)
-                                .map(|i| i.text.as_str())
-                                .collect();
-                            ask = if missing.is_empty() {
-                                Ok(())
-                            } else {
-                                Err(format!("Still requested: {}", missing.join(", ")))
-                            };
-                        }
+                    match read_reply::<ReadOnlyAssessment>(reply) {
+                        Ok(a) => (items, ask) = ask_verdict(a.sources, &asked),
+                        Err(cause) => ask = Err(not_verified(&cause, &asked)),
                     }
                 } else if original_request(wf).is_none() {
                     ask = Err("No user request was recorded to verify.".into());
@@ -2487,66 +2576,63 @@ impl Workflows {
                     sources: Vec<Vec<Item>>,
                     tasks: Vec<bool>,
                 }
-                if let Some(a) = reply
-                    .ok()
-                    .filter(|r| r.tool_calls.is_empty())
-                    .and_then(|r| serde_json::from_str::<Assessment>(r.text.trim()).ok())
-                {
-                    landed = match a.landing_goal.as_str() {
-                        "pr_open" => {
-                            summary = match base.pr_number {
-                                Some(n) => format!("Pull request #{n} opened"),
-                                None => "Pull request opened".into(),
-                            };
-                            base.pr_open || base.pr_merged
+                match read_reply::<Assessment>(reply) {
+                    Err(cause) => {
+                        if !plan_tasks.is_empty() {
+                            tasks = Err(not_verified(&cause, &plan_tasks));
                         }
-                        "pr_merge" => {
-                            summary = match (base.pr_number, base.pr_base.as_deref()) {
-                                (Some(n), Some(b)) => format!("Pull request #{n} merged into {b}"),
-                                _ => "Pull request merged".into(),
-                            };
-                            if !base.pr_merged {
-                                landed_reason = "The pull request has not been merged yet.".into();
-                            }
-                            base.pr_merged
-                        }
-                        "local_merge" => base.landed_local,
-                        _ => false,
-                    };
-                    if plan
-                        .as_array()
-                        .is_some_and(|p| !p.is_empty() && p.len() == a.tasks.len())
-                    {
-                        tasks = if a.tasks.iter().all(|t| *t) {
-                            Ok(())
-                        } else {
-                            Err("One or more plan tasks are unfinished.".into())
-                        };
+                        ask = Err(not_verified(&cause, &asked));
                     }
-                    if a.sources.len() == sources.len()
-                        && a.sources
-                            .iter()
-                            .all(|g| !g.is_empty() && g.iter().all(|i| !i.text.trim().is_empty()))
-                    {
-                        items = a
-                            .sources
-                            .into_iter()
-                            .flatten()
-                            .map(|i| Item {
-                                text: tamma_core::redact::sanitize(&i.text, 2048),
-                                done: i.done,
-                            })
-                            .collect();
-                        let missing: Vec<&str> = items
-                            .iter()
-                            .filter(|i| !i.done)
-                            .map(|i| i.text.as_str())
-                            .collect();
-                        ask = if missing.is_empty() {
-                            Ok(())
-                        } else {
-                            Err(format!("Still requested: {}", missing.join(", ")))
+                    Ok(a) => {
+                        landed = match a.landing_goal.as_str() {
+                            "pr_open" => {
+                                summary = match base.pr_number {
+                                    Some(n) => format!("Pull request #{n} opened"),
+                                    None => "Pull request opened".into(),
+                                };
+                                base.pr_open || base.pr_merged
+                            }
+                            "pr_merge" => {
+                                summary = match (base.pr_number, base.pr_base.as_deref()) {
+                                    (Some(n), Some(b)) => {
+                                        format!("Pull request #{n} merged into {b}")
+                                    }
+                                    _ => "Pull request merged".into(),
+                                };
+                                if !base.pr_merged {
+                                    landed_reason =
+                                        "The pull request has not been merged yet.".into();
+                                }
+                                base.pr_merged
+                            }
+                            "local_merge" => base.landed_local,
+                            _ => false,
                         };
+                        if !plan_tasks.is_empty() {
+                            tasks = if a.tasks.len() != plan_tasks.len() {
+                                Err(not_verified(
+                                    &format!(
+                                    "Tamma's completion check answered for {} of {} plan tasks.",
+                                    a.tasks.len(),
+                                    plan_tasks.len()
+                                ),
+                                    &plan_tasks,
+                                ))
+                            } else {
+                                let open: Vec<&str> = plan_tasks
+                                    .iter()
+                                    .zip(&a.tasks)
+                                    .filter(|(_, done)| !**done)
+                                    .map(|(name, _)| name.as_str())
+                                    .collect();
+                                if open.is_empty() {
+                                    Ok(())
+                                } else {
+                                    Err(format!("Plan tasks not finished: {}.", open.join("; ")))
+                                }
+                            };
+                        }
+                        (items, ask) = ask_verdict(a.sources, &asked);
                     }
                 }
             }
@@ -2668,6 +2754,31 @@ impl Workflows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_tasks_and_requests_are_named_as_a_person_reads_them() {
+        let local = json!([{"id": "P1", "title": "Mutex"}, {"id": "P2", "title": "Backoff"}]);
+        assert_eq!(plan_task_names(&local), ["P1 Mutex", "P2 Backoff"]);
+        assert_eq!(
+            plan_task_names(&json!(["Add the sort menu"])),
+            ["Add the sort menu"]
+        );
+        assert!(plan_task_names(&Value::Null).is_empty());
+        assert_eq!(
+            source_label("\n  Fix pageCount.\nKeep it."),
+            "\"Fix pageCount.\""
+        );
+        assert_eq!(
+            source_label("Approved requirements:\n## Acceptance criteria"),
+            "Approved requirements"
+        );
+        assert_eq!(source_label("Note:"), "\"Note:\"");
+        assert_eq!(not_verified("No request.", &[]), "No request.");
+        assert_eq!(
+            not_verified("Why.", &["A".into(), "B".into()]),
+            "Why. Not verified: A; B."
+        );
+    }
 
     #[test]
     fn each_required_check_independently_blocks_the_stamp() {

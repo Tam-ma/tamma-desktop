@@ -1294,6 +1294,19 @@ pub(crate) fn not_done_message(failed: &[String]) -> String {
     }
 }
 
+/// What a completion check failed on: each failing check with its reason, and the items still
+/// requested. A repair round that ends on the same failure changed nothing.
+pub(crate) fn failure_signature(check: &Value) -> Value {
+    let failing: Vec<Value> = check["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["ok"] != true)
+        .map(|c| json!([c["id"], c["reason"]]))
+        .collect();
+    json!({"checks": failing, "missing_items": check["missing_items"]})
+}
+
 /// Holds a run whose completion check did not pass: it waits for the person with a not-done
 /// question instead of completing. The thread, the events and the run's status say
 /// "Not done: <checks>". Returns the Orchestrator's wake-up to dispatch once the transaction
@@ -1321,7 +1334,15 @@ pub(crate) fn hold(
     if failed.is_empty() {
         failed.push("ask_completed".into());
     }
-    let message = not_done_message(&failed);
+    // The last repair round ended on the very failure that started it.
+    let repair_stalled = wf
+        .outputs
+        .get("completion_remediation")
+        .is_some_and(|r| r["trigger"] == failure_signature(check));
+    let mut message = not_done_message(&failed);
+    if repair_stalled {
+        message.push_str(" (the last repair round changed nothing)");
+    }
     let evidence = check.get("verification").cloned().unwrap_or(Value::Null);
     let local = wf_local_evidence(tx, &wf.workflow_id)?;
     // The question keeps the commands' digests only; the commands stay in the local evidence.
@@ -1357,10 +1378,16 @@ pub(crate) fn hold(
         "needs_confirmation": needs_confirmation,
         "criteria_missing": criteria_missing,
         "counts": evidence["counts"],
+        "repair_stalled": repair_stalled,
     });
     let (bm, _) = open_bookmark(tx, &gate, &request, "not-done/v1", now)?;
-    let mut summary =
-        format!("{message}. Fix the failing checks and check again, or stop the run.");
+    let mut summary = if repair_stalled {
+        format!(
+            "{message}. The last repair round changed nothing: the same checks failed for the same reasons. Check again re-runs the check without another round; reply with what to change to start one, or stop the run."
+        )
+    } else {
+        format!("{message}. Fix the failing checks and check again, or stop the run.")
+    };
     for check in failures.into_iter().filter(|c| !skipped(c)) {
         if let (Some(id), Some(reason)) = (check["id"].as_str(), check["reason"].as_str()) {
             let reason = tamma_core::redact::sanitize(reason, 240);
@@ -1397,7 +1424,7 @@ pub(crate) fn hold(
             project_id: wf.project_id.clone(),
             title: message.clone(),
             summary,
-            subject: json!({"kind": NOT_DONE, "failed_checks": failed, "needs_confirmation": !needs_confirmation.is_empty(), "confirm_completion": confirm_completion}),
+            subject: json!({"kind": NOT_DONE, "failed_checks": failed, "needs_confirmation": !needs_confirmation.is_empty(), "confirm_completion": confirm_completion, "repair_stalled": repair_stalled}),
             action_key: crate::completion::COMPLETION_ACTION_KEY.into(),
             reason: message.clone(),
             always_escalate: true,
@@ -1493,8 +1520,12 @@ pub(crate) fn resume(
         && wf.outputs.contains_key("visual_verify")
         && crate::visual_verify::completion_blocker(wf).is_none();
     let verification = confirms || manual || confirms_done || waiting_to_land || visual_resolved;
+    // After a round that changed nothing, only the person's own direction starts another.
+    let stalled = request["repair_stalled"] == true
+        && feedback.is_none_or(|note| remediation_feedback(request, note).is_empty());
     if by_person(principal)
         && !verification
+        && !stalled
         && crate::engine::start_completion_remediation(tx, wf, bookmark, feedback, now)?
     {
         return Ok(());

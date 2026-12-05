@@ -1067,6 +1067,7 @@ pub(crate) fn start_completion_remediation(
         "source_generation": source_generation(wf),
         "settled_reviews": settlements,
         "target": stage.id(),
+        "trigger": crate::done_gates::failure_signature(check),
     });
     if matches!(stage, StageDef::Implement { .. }) {
         let merge = wf.outputs.get("merge").cloned().unwrap_or_default();
