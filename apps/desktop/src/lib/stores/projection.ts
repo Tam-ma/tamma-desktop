@@ -952,7 +952,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       return;
     }
     case "PROJECT.COMPLETION.FLAGGED": {
-      const id = str(p, "projectId");
+      // Desktop sends both; the daemon's projects table is keyed by `project_id`.
+      const id = str(p, "projectId") ?? str(p, "project_id");
       const completed = bool(p, "completed");
       if (!id || completed === null) return;
       ensureProject(state, id).completed = completed;
