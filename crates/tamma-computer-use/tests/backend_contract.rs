@@ -185,3 +185,8 @@ fn auditor_uses_the_supplied_timeline_and_wall_time_uses_unix_milliseconds() {
     let observed = u128::from(wall_ms());
     assert!((before..=epoch_ms()).contains(&observed));
 }
+
+#[path = "backend_contract/platform_responses.rs"]
+mod platform_responses;
+#[path = "backend_contract/unattached.rs"]
+mod unattached;
