@@ -890,3 +890,96 @@ fn a_folder_without_git_is_added_and_left_alone() {
         "PROJECT.NOT_REPO_ROOT"
     );
 }
+
+#[test]
+fn studio_validate_rejects_non_integer_thresholds_and_duplicate_task_models() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let repo = fx.repo_str();
+    let validate_json = |candidate: serde_json::Value| {
+        ok(
+            &t,
+            "config.validate",
+            json!({
+                "repo_path": repo,
+                "format": "json",
+                "content": candidate.to_string(),
+            }),
+        )
+    };
+
+    // Fractional thresholds (both JSON and TOML) and non-numeric values fail with CONFIG.INVALID_VALUE.
+    for candidate in [
+        json!({"config":{"studio":{"switching":{"failoverAtPct":80.5},"review":{"minApprovals":1.5}}}}),
+        json!({"config":{"studio":{"switching":{"failoverAtPct":80.0},"review":{"minApprovals":1.0}}}}),
+        json!({"config":{"studio":{"switching":{"failoverAtPct":"80"},"review":{"minApprovals":"1"}}}}),
+    ] {
+        let response = validate_json(candidate);
+        let paths: Vec<_> = response["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "CONFIG.INVALID_VALUE")
+            .filter_map(|d| d["path"].as_str())
+            .collect();
+        assert!(
+            paths.contains(&"config.studio.switching.failoverAtPct")
+                && paths.contains(&"config.studio.review.minApprovals"),
+            "{paths:?}"
+        );
+        assert_eq!(response["valid"], false);
+    }
+
+    let toml_fractional = ok(
+        &t,
+        "config.validate",
+        json!({
+            "repo_path": repo,
+            "format": "toml",
+            "content": "[config.studio.switching]\nfailoverAtPct = 80.5\n[config.studio.review]\nminApprovals = 1.5\n",
+        }),
+    );
+    assert_eq!(toml_fractional["valid"], false);
+    let toml_paths: Vec<_> = toml_fractional["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "CONFIG.INVALID_VALUE")
+        .filter_map(|d| d["path"].as_str())
+        .collect();
+    assert!(
+        toml_paths.contains(&"config.studio.switching.failoverAtPct")
+            && toml_paths.contains(&"config.studio.review.minApprovals"),
+        "{toml_paths:?}"
+    );
+
+    // Boundary integers remain accepted.
+    let valid_bounds = validate_json(
+        json!({"config":{"studio":{"switching":{"failoverAtPct":50},"review":{"minApprovals":0}}}}),
+    );
+    assert_eq!(valid_bounds["valid"], true, "{valid_bounds}");
+    let valid_upper = validate_json(
+        json!({"config":{"studio":{"switching":{"failoverAtPct":100},"review":{"minApprovals":3}}}}),
+    );
+    assert_eq!(valid_upper["valid"], true, "{valid_upper}");
+
+    // Duplicate task models are rejected; distinct accounts for the same model remain valid.
+    let dup = validate_json(
+        json!({"config":{"studio":{"tasks":{"review":["provider/model","provider/model"]}}}}),
+    );
+    let dup_diags: Vec<_> = dup["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| {
+            d["code"] == "CONFIG.INVALID_VALUE" && d["path"] == "config.studio.tasks.review"
+        })
+        .collect();
+    assert_eq!(dup_diags.len(), 1, "{dup}");
+    assert_eq!(dup["valid"], false);
+
+    let distinct = validate_json(
+        json!({"config":{"studio":{"tasks":{"review":["provider/model#a","provider/model#b"]}}}}),
+    );
+    assert_eq!(distinct["valid"], true, "{distinct}");
+}
