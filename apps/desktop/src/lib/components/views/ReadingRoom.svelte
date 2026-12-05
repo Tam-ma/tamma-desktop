@@ -56,7 +56,7 @@
     decided: daemon.state.decisions.filter((d) => d.status === "decided").length,
     all: daemon.state.decisions.length + pendingApprovals.length,
   });
-  const running = $derived(daemon.state.projects.filter((p) => p.status === "running").length);
+  const hiddenCount = $derived(snoozed.length + archived.length);
   const FILTERS = [
     { id: "pending", key: "reading.filter.pending" },
     { id: "decided", key: "reading.filter.decided" },
@@ -123,8 +123,10 @@
     <section class="card flex flex-col items-center gap-2 p-10 text-center text-sm text-muted" aria-labelledby="reading-empty-title" data-testid="reading-empty">
       <Icon name="inbox" size={28} class="text-faint" />
       <h2 id="reading-empty-title" class="text-sm font-semibold text-fg">{filter === "pending" ? i18n.t("reading.emptyPendingTitle") : i18n.t("reading.emptyTitle")}</h2>
-      <p>{filter === "pending" ? i18n.t("reading.emptyPending", { count: running }) : i18n.t("reading.emptyBody")}</p>
-      <button type="button" class="btn btn-sm" onclick={() => ui.closeView()}>{i18n.t("reading.emptyCta")}</button>
+      <p>{filter === "pending" ? i18n.t("reading.emptyPending", { count: hiddenCount }) : i18n.t("reading.emptyBody")}</p>
+      {#if filter !== "all"}
+        <button type="button" class="btn btn-sm" onclick={() => (filter = "all")}>{i18n.t("reading.emptyCta")}</button>
+      {/if}
     </section>
   {/if}
 
