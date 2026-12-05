@@ -2,9 +2,9 @@
 //!
 //! Startup order (readiness is only advertised once every step succeeded):
 //! 1. take the single-instance lock on the canonical state root;
-//! 2. open the store (WAL recovery, migrations, blob reconciliation);
+//! 2. open the store (WAL recovery, migrations, blob reconciliation) and runtime subsystems;
 //! 3. remove any stale endpoint (safe: we hold the lock) and bind the local listener;
-//! 4. publish `daemon.pid` attach metadata.
+//! 4. publish `daemon.pid` attach metadata and immediately enter the accept loop.
 //!
 //! Shutdown (signal or `daemon.shutdown`): stop accepting, let connections finish admitted
 //! requests within the drain timeout, drain and join the store writer, unlink the endpoint,
@@ -472,27 +472,6 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         tracing::warn!(?reconcile, "blob store reconciled at startup");
     }
 
-    let listener = match Listener::bind(&root) {
-        Ok(l) => l,
-        Err(e) => {
-            store.shutdown();
-            return Err(StartError::Bind(e));
-        }
-    };
-    let info = PidInfo {
-        pid: std::process::id(),
-        version: env!("CARGO_PKG_VERSION").to_owned(),
-        protocol: PROTOCOL_VERSION,
-        endpoint: PathBuf::from(listener.endpoint()),
-        store_id: store.store_id().to_owned(),
-        started_at: tamma_core::now_rfc3339(),
-    };
-    if let Err(e) = lock.publish(&info) {
-        listener.cleanup();
-        store.shutdown();
-        return Err(StartError::Publish(e));
-    }
-
     let workspace = open_workspace(&store, config.workspace.clone()).await;
     let shutdown = CancellationToken::new();
     #[cfg(target_os = "macos")]
@@ -504,8 +483,12 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
             crate::keychain_acl::release_waiters();
         });
     }
-    let mut server_state =
-        ServerState::new(store.clone(), root, shutdown.clone(), config.hello_timeout);
+    let mut server_state = ServerState::new(
+        store.clone(),
+        root.clone(),
+        shutdown.clone(),
+        config.hello_timeout,
+    );
     let user_session_secret = config
         .user_session_secret
         .clone()
@@ -815,6 +798,28 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         config.secret_hook_cli.clone(),
     )));
     let state = Arc::new(server_state);
+    // Bind and publish only once every subsystem is initialized, right before the accept loop
+    // starts, so probing clients never connect into a listen backlog before `serve()` runs.
+    let listener = match Listener::bind(&root) {
+        Ok(l) => l,
+        Err(e) => {
+            cleanup_failed_start(state, &shutdown, config.drain_timeout).await;
+            return Err(StartError::Bind(e));
+        }
+    };
+    let info = PidInfo {
+        pid: std::process::id(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        protocol: PROTOCOL_VERSION,
+        endpoint: PathBuf::from(listener.endpoint()),
+        store_id: store.store_id().to_owned(),
+        started_at: tamma_core::now_rfc3339(),
+    };
+    if let Err(e) = lock.publish(&info) {
+        listener.cleanup();
+        cleanup_failed_start(state, &shutdown, config.drain_timeout).await;
+        return Err(StartError::Publish(e));
+    }
     // Opening the projects: each gets (or loses) the pre-commit secret check, in the background.
     crate::ipc::secret_hooks_open_projects(&state);
     if let Some(host) = &state.saqr {
@@ -868,6 +873,42 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         agent_pids,
         sandbox_verified,
     })
+}
+
+/// Flushes and closes subsystems opened before a late `Listener::bind` or `lock.publish` error,
+/// mirroring `serve()`'s shutdown sequence so turns started during recovery are cancelled too.
+async fn cleanup_failed_start(
+    state: Arc<ServerState>,
+    shutdown: &CancellationToken,
+    drain_timeout: Duration,
+) {
+    shutdown.cancel();
+    state.turns.cancel_all();
+    if let Some(g) = state.github.clone() {
+        g.shutdown(drain_timeout).await;
+    }
+    if let Some(b) = state.brain.clone() {
+        b.shutdown(drain_timeout).await;
+    }
+    let pty = state.pty.clone();
+    let _ = tokio::task::spawn_blocking(move || pty.shutdown()).await;
+    if let Some(wf) = state.workflows.clone() {
+        let _ = tokio::task::spawn_blocking(move || wf.flush()).await;
+    }
+    if let Some(c) = state.connectors.clone() {
+        let _ = tokio::task::spawn_blocking(move || c.flush()).await;
+    }
+    if let Some(t) = state.threads.clone() {
+        let _ = tokio::task::spawn_blocking(move || t.flush()).await;
+    }
+    if let Some(l) = state.lawh.clone() {
+        let _ = tokio::task::spawn_blocking(move || l.flush()).await;
+    }
+    if let Some(s) = state.saqr.as_ref().and_then(|h| h.opened()) {
+        let _ = tokio::task::spawn_blocking(move || s.flush()).await;
+    }
+    let store = state.store.clone();
+    let _ = tokio::task::spawn_blocking(move || store.shutdown()).await;
 }
 
 /// Runs `tamma-sandbox`'s startup self-test on this host (`Sandbox::start`). Fails closed
