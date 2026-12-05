@@ -24,7 +24,7 @@ fn launcher_markers_are_readable_until_drop_and_only_its_own_files_are_removed()
             failure_marker_id,
             seen_marker,
             seen_marker_id,
-            seen_nonce: "fixture-nonce".into(),
+            seen_nonce: random_hex(32).unwrap(),
             pgids_dir,
         };
         assert_eq!(std::fs::read(guard.script_path()).unwrap(), b"fixture");
