@@ -91,7 +91,9 @@ async fn an_unattended_launch_can_retry_after_a_seal_write_failure() {
     daemon.shutdown().await;
 }
 
-#[cfg(any(windows, all(unix, not(target_os = "linux"))))]
+// Unix-only: an empty PATH hides `ps`, but Windows' CreateProcess searches
+// System32 before PATH, so `tasklist` still runs there.
+#[cfg(all(unix, not(target_os = "linux")))]
 #[test]
 fn memory_sampling_reports_an_unavailable_os_collector() {
     if !crate::test_support::isolated(|child| {
