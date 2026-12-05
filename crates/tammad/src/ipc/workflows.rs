@@ -405,6 +405,124 @@ fn git_tool_call(
     Ok(answer)
 }
 
+/// How the daemon looks up who a Juice tool call comes from: its own records, never the
+/// caller's word.
+struct DesignAuth<'a> {
+    /// The live agent attempt a token belongs to.
+    session: &'a dyn Fn(&str) -> Option<tamma_threads::AgentSessionInfo>,
+    /// The running turn a turn id and its credential belong to.
+    turn: &'a dyn Fn(&str, &str) -> Option<tamma_providers::turns::TurnIdentity>,
+    /// Whether a role's configuration gives it the design tool.
+    has_tool: &'a dyn Fn(&str) -> bool,
+}
+
+/// Who is calling a Juice tool, and what the daemon knows about them. An agent is bound to
+/// its own project and role by its token; a workflow's design step by its running turn. Only
+/// a verified Tamma Desktop session may act as the person.
+fn design_caller(
+    auth: &DesignAuth<'_>,
+    desktop: bool,
+    principal: &str,
+    raw: &Value,
+) -> Result<
+    (
+        tamma_workflows::tools::ToolCaller,
+        tamma_workflows::design_tools::DesignAccess,
+    ),
+    WorkflowError,
+> {
+    use tamma_workflows::design_tools::DesignAccess;
+    use tamma_workflows::tools::ToolCaller;
+    let refused = |m: &str| WorkflowError::new(ErrorCode::InvalidRequest, m.to_owned());
+    let text = |key: &str| {
+        raw[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    if let Some(token) = text("agent_token") {
+        let info =
+            (auth.session)(&token).ok_or_else(|| refused("invalid or expired agent token"))?;
+        if info.project_id.is_empty() {
+            return Err(refused("this agent is not working in a project"));
+        }
+        let access = DesignAccess {
+            role_allowed: (auth.has_tool)(&info.role_id),
+            workflow_id: info.root_workflow_id,
+        };
+        let caller = ToolCaller::Agent {
+            project_id: info.project_id,
+            thread_id: info.thread_id,
+        };
+        return Ok((caller, access));
+    }
+    if let (Some(turn_id), Some(turn_token)) = (text("turn_id"), text("turn_token")) {
+        let turn = (auth.turn)(&turn_id, &turn_token)
+            .ok_or_else(|| refused("only a running turn can use Juice, and only as itself"))?;
+        let project_id = turn
+            .project_id
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| refused("this turn is not working in a project"))?;
+        let access = DesignAccess {
+            role_allowed: turn.role.as_deref().is_some_and(auth.has_tool),
+            workflow_id: Some(turn.workflow_id),
+        };
+        let caller = ToolCaller::Agent {
+            project_id,
+            thread_id: turn.sub_thread_id.unwrap_or(turn.turn_id),
+        };
+        return Ok((caller, access));
+    }
+    if !desktop {
+        return Err(refused(
+            "Juice is available to the designer (with its own credential) and to Tamma Desktop",
+        ));
+    }
+    let caller = ToolCaller::Person {
+        project_id: text("project_id").unwrap_or_else(|| "default".to_owned()),
+        principal: principal.to_owned(),
+        confirmed: raw["confirmed"].as_bool() == Some(true),
+    };
+    Ok((caller, DesignAccess::default()))
+}
+
+/// `orc.tool.juice.<operation>`: one of the designer's Juice tools, through the role check
+/// and the project's governance gate.
+fn design_call(
+    wf: &Workflows,
+    turns: &tamma_providers::turns::ActiveTurnRegistry,
+    threads: Option<&tamma_threads::Threads>,
+    desktop: bool,
+    principal: &str,
+    method: &str,
+    raw: Value,
+) -> Result<Value, WorkflowError> {
+    let auth = DesignAuth {
+        session: &|token| threads.and_then(|t| t.agent_session_info(token).ok()),
+        turn: &|turn_id, turn_token| turns.authenticate_running_turn(turn_id, turn_token),
+        has_tool: &|role| {
+            threads
+                .is_some_and(|t| t.role_allows_tool(role, tamma_workflows::design_tools::ROLE_TOOL))
+        },
+    };
+    let (caller, access) = design_caller(&auth, desktop, principal, &raw)?;
+    let name = method.strip_prefix("orc.tool.").unwrap_or(method);
+    let mut args = raw;
+    if let Some(o) = args.as_object_mut() {
+        for k in [
+            "agent_token",
+            "turn_id",
+            "turn_token",
+            "project_id",
+            "confirmed",
+        ] {
+            o.remove(k);
+        }
+    }
+    wf.design_tool_call(&caller, &access, name, args)
+}
+
 /// `orc.tool.<name>`: one built-in tool call through the project's governance gate.
 fn tool_call(
     wf: &Workflows,
@@ -480,6 +598,18 @@ pub(crate) async fn dispatch(
         {
             return agent_call(&wf, &turns, threads.as_deref(), &principal, &method, raw)
                 .map_err(rpc_error);
+        }
+        if method.starts_with("orc.tool.juice.") {
+            return design_call(
+                &wf,
+                &turns,
+                threads.as_deref(),
+                desktop,
+                &principal,
+                &method,
+                raw,
+            )
+            .map_err(rpc_error);
         }
         if method.starts_with("orc.tool.") {
             return tool_call(&wf, threads.as_deref(), desktop, &principal, &method, raw)
@@ -667,5 +797,222 @@ mod tool_gate_tests {
             check_session_binding(&turn, &session).unwrap_err().code,
             ErrorCode::InvalidRequest
         );
+    }
+}
+
+#[cfg(test)]
+mod design_caller_tests {
+    use super::*;
+    use serde_json::json;
+    use tamma_providers::turns::TurnIdentity;
+    use tamma_threads::AgentSessionInfo;
+    use tamma_workflows::tools::ToolCaller;
+
+    fn session(token: &str) -> Option<AgentSessionInfo> {
+        let (role, project, workflow) = match token {
+            "designer" => ("ux-designer", "proj-a", Some("wf-1")),
+            "reviewer" => ("reviewer", "proj-a", None),
+            "homeless" => ("ux-designer", "", None),
+            _ => return None,
+        };
+        Some(AgentSessionInfo {
+            thread_id: format!("th-{token}"),
+            attempt_id: "att-1".into(),
+            project_id: project.into(),
+            role_id: role.into(),
+            root_workflow_id: workflow.map(str::to_owned),
+            provider_instance_id: None,
+            model_id: None,
+        })
+    }
+
+    fn turn(turn_id: &str, turn_token: &str) -> Option<TurnIdentity> {
+        if turn_token != "live" {
+            return None;
+        }
+        let (role, project, thread) = match turn_id {
+            "turn-design" => (Some("ux_designer"), Some("proj-a"), None),
+            "turn-plan" => (Some("planner"), Some("proj-a"), Some("sub-1")),
+            "turn-roleless" => (None, Some("proj-a"), None),
+            "turn-homeless" => (Some("ux_designer"), Some(""), None),
+            "turn-no-project" => (Some("ux_designer"), None, None),
+            _ => return None,
+        };
+        Some(TurnIdentity {
+            turn_id: turn_id.into(),
+            workflow_id: "wf-9".into(),
+            project_id: project.map(str::to_owned),
+            role: role.map(str::to_owned),
+            sub_thread_id: thread.map(str::to_owned),
+            agent_token_hash: None,
+        })
+    }
+
+    fn has_tool(role: &str) -> bool {
+        matches!(role, "ux-designer" | "ux_designer")
+    }
+
+    fn resolve(
+        desktop: bool,
+        raw: Value,
+    ) -> Result<(ToolCaller, tamma_workflows::design_tools::DesignAccess), WorkflowError> {
+        let auth = DesignAuth {
+            session: &session,
+            turn: &turn,
+            has_tool: &has_tool,
+        };
+        design_caller(&auth, desktop, "local:test", &raw)
+    }
+
+    #[test]
+    fn an_agent_is_its_tokens_project_thread_and_role() {
+        let (caller, access) = resolve(false, json!({"agent_token": "designer"})).unwrap();
+        assert_eq!(
+            caller,
+            ToolCaller::Agent {
+                project_id: "proj-a".into(),
+                thread_id: "th-designer".into()
+            }
+        );
+        assert!(access.role_allowed);
+        assert_eq!(access.workflow_id.as_deref(), Some("wf-1"));
+
+        // Another role's agent is recognised and has no design tool.
+        let (_, access) = resolve(false, json!({"agent_token": "reviewer"})).unwrap();
+        assert!(!access.role_allowed);
+        assert_eq!(access.workflow_id, None);
+
+        // What the caller says about itself changes nothing, even from Desktop.
+        let claims = json!({
+            "agent_token": "reviewer", "project_id": "proj-b", "confirmed": true,
+            "role": "ux-designer", "turn_id": "turn-design", "turn_token": "live",
+        });
+        let (caller, access) = resolve(true, claims).unwrap();
+        assert_eq!(caller.project_id(), "proj-a");
+        assert!(matches!(caller, ToolCaller::Agent { .. }));
+        assert!(!access.role_allowed);
+
+        for (token, message) in [
+            ("forged", "invalid or expired"),
+            ("homeless", "not working in a project"),
+        ] {
+            let error = resolve(true, json!({"agent_token": token})).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidRequest);
+            assert!(error.message.contains(message), "{}", error.message);
+        }
+    }
+
+    #[test]
+    fn a_workflow_step_is_its_running_turns_project_and_role() {
+        let (caller, access) = resolve(
+            false,
+            json!({"turn_id": "turn-design", "turn_token": "live"}),
+        )
+        .unwrap();
+        assert_eq!(
+            caller,
+            ToolCaller::Agent {
+                project_id: "proj-a".into(),
+                thread_id: "turn-design".into()
+            }
+        );
+        assert!(access.role_allowed);
+        assert_eq!(access.workflow_id.as_deref(), Some("wf-9"));
+
+        let (caller, access) =
+            resolve(false, json!({"turn_id": "turn-plan", "turn_token": "live"})).unwrap();
+        assert!(matches!(caller, ToolCaller::Agent { thread_id, .. } if thread_id == "sub-1"));
+        assert!(!access.role_allowed, "the planner has no design tool");
+        let (_, access) = resolve(
+            false,
+            json!({"turn_id": "turn-roleless", "turn_token": "live"}),
+        )
+        .unwrap();
+        assert!(
+            !access.role_allowed,
+            "a turn without a role has no design tool"
+        );
+
+        for (raw, message) in [
+            (
+                json!({"turn_id": "turn-design", "turn_token": "stale"}),
+                "only a running turn",
+            ),
+            (
+                json!({"turn_id": "turn-gone", "turn_token": "live"}),
+                "only a running turn",
+            ),
+            (
+                json!({"turn_id": "turn-homeless", "turn_token": "live"}),
+                "not working in a project",
+            ),
+            (
+                json!({"turn_id": "turn-no-project", "turn_token": "live"}),
+                "not working in a project",
+            ),
+        ] {
+            let error = resolve(true, raw).unwrap_err();
+            assert!(error.message.contains(message), "{}", error.message);
+        }
+        // Half a turn credential is no credential.
+        for raw in [
+            json!({"turn_id": "turn-design"}),
+            json!({"turn_token": "live"}),
+            json!({"turn_id": " ", "turn_token": "live"}),
+        ] {
+            let error = resolve(false, raw).unwrap_err();
+            assert!(error.message.contains("Tamma Desktop"), "{}", error.message);
+        }
+    }
+
+    #[test]
+    fn only_tamma_desktop_may_act_as_the_person() {
+        let error = resolve(false, json!({"project_id": "proj-a", "confirmed": true})).unwrap_err();
+        assert!(error.message.contains("Tamma Desktop"), "{}", error.message);
+        let (caller, access) =
+            resolve(true, json!({"project_id": "proj-a", "confirmed": true})).unwrap();
+        assert_eq!(
+            caller,
+            ToolCaller::Person {
+                project_id: "proj-a".into(),
+                principal: "local:test".into(),
+                confirmed: true
+            }
+        );
+        assert_eq!(
+            access,
+            tamma_workflows::design_tools::DesignAccess::default()
+        );
+        let (caller, _) = resolve(true, json!({"confirmed": "yes"})).unwrap();
+        assert_eq!(
+            caller,
+            ToolCaller::Person {
+                project_id: "default".into(),
+                principal: "local:test".into(),
+                confirmed: false
+            }
+        );
+        // Confirming, and every sign-in method, needs the Desktop session.
+        use super::super::governance::required_action;
+        assert!(required_action(
+            "orc.tool.juice.delete_generation",
+            Some(&json!({"confirmed": true}))
+        )
+        .is_some());
+        assert!(required_action(
+            "orc.tool.juice.delete_generation",
+            Some(&json!({"id": "gen_1"}))
+        )
+        .is_none());
+        for method in tamma_connectors::METHODS
+            .iter()
+            .filter(|m| m.starts_with("connector.juice."))
+        {
+            assert_eq!(
+                required_action(method, None),
+                Some("manage the Juice sign-in"),
+                "{method}"
+            );
+        }
     }
 }

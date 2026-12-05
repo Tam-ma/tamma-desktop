@@ -61,6 +61,12 @@
       "locked": false
     },
     {
+      "about": "Read the design service: the account, its models, and designs already made.",
+      "id": "design.read",
+      "level": 3,
+      "locked": false
+    },
+    {
       "about": "A security analysis draft: threat model, vulnerability assessment, dependency audit.",
       "id": "agent.analyze.security",
       "level": 5,
@@ -499,6 +505,12 @@
       "locked": false
     },
     {
+      "about": "Stop a design that is still being made.",
+      "id": "design.generation.cancel",
+      "level": 40,
+      "locked": false
+    },
+    {
       "about": "Fetch and merge the remote branch into the run's branch.",
       "id": "git.pull",
       "level": 40,
@@ -825,6 +837,12 @@
     {
       "about": "Push an agent's branch to its remote (not the default branch), after the check that no pushed commit adds a secret file.",
       "id": "repo.push",
+      "level": 60,
+      "locked": false
+    },
+    {
+      "about": "Turn off the public link of a design.",
+      "id": "design.generation.unshare",
       "level": 60,
       "locked": false
     },
@@ -1591,6 +1609,12 @@
       "locked": false
     },
     {
+      "about": "Make a design readable by anyone who has the link.",
+      "id": "design.generation.share",
+      "level": 95,
+      "locked": false
+    },
+    {
       "about": "Merge a pull request Tamma did not write.",
       "id": "forge.pr.merge.others",
       "level": 97,
@@ -1851,6 +1875,18 @@
     {
       "about": "Delete for good a tracker item this run did not create.",
       "id": "tracker.item.delete",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Ask the design service to make a design. Each one spends credits from the account.",
+      "id": "design.generation.create",
+      "level": 101,
+      "locked": false
+    },
+    {
+      "about": "Delete a design from the design service for good.",
+      "id": "design.generation.delete",
       "level": 101,
       "locked": false
     },
