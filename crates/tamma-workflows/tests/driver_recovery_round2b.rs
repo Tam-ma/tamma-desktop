@@ -3,6 +3,12 @@
 mod common;
 use common::Harness;
 use serde_json::json;
+use std::sync::{Arc, Mutex};
+use tamma_workflows::devruns::{
+    debug, receipt::StepReceipt, stages::ScriptedDevAgent, DevAdvance, DevBackend, DevDecision,
+    Kind, StartSpec,
+};
+use tamma_workflows::requirements::RunContext;
 
 fn seed_wait(h: &Harness, id: &str, thread: &str) {
     let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
@@ -435,66 +441,85 @@ fn missing_run_data_leaves_a_debug_wait_answerable_after_the_data_is_restored() 
     );
 }
 
+#[derive(Debug)]
+struct Waiting {
+    kind: Kind,
+    receipts: Mutex<Vec<(String, u32, String, StepReceipt)>>,
+}
+impl Waiting {
+    fn new(kind: Kind) -> Arc<Self> {
+        Arc::new(Self {
+            kind,
+            receipts: Mutex::default(),
+        })
+    }
+}
+impl DevBackend for Waiting {
+    fn kind(&self) -> Kind {
+        self.kind
+    }
+    fn workflow_id(&self) -> &'static str {
+        self.kind.brain_workflow_id()
+    }
+    fn engine(&self) -> &'static str {
+        "brain"
+    }
+    fn start(
+        &self,
+        _: &str,
+        _: &RunContext,
+        _: &StartSpec,
+        _: i64,
+    ) -> tamma_workflows::Result<DevAdvance> {
+        panic!("the remote run already exists")
+    }
+    fn next_step(
+        &self,
+        token: &str,
+        seq: u32,
+        stage: &str,
+        receipt: &StepReceipt,
+        _: i64,
+    ) -> tamma_workflows::Result<DevAdvance> {
+        self.receipts
+            .lock()
+            .unwrap()
+            .push((token.into(), seq, stage.into(), receipt.clone()));
+        Ok(DevAdvance{token:"new-token".into(),remote_run_id:None,stale:false,
+            decision:DevDecision::Await(serde_json::from_value(json!({"wait_id":"ask-debug","stage_id":stage,"kind":"question","question":"Which project?",
+                "questions":[{"id":"q1","text":"Server wording"}],"options":[{"id":"answer","label":"Answer"}]})).unwrap())})
+    }
+    fn respond(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: i64,
+    ) -> tamma_workflows::Result<DevAdvance> {
+        panic!("no person has answered")
+    }
+    fn cancel(&self, _: &str) -> tamma_workflows::Result<DevAdvance> {
+        panic!("the step is active")
+    }
+}
+
 #[test]
 fn a_restarted_remote_debug_step_uses_the_local_brief_and_reuses_the_existing_question() {
-    use std::sync::{Arc, Mutex};
-    use tamma_workflows::devruns::{
-        debug, receipt::StepReceipt, stages::ScriptedDevAgent, DevAdvance, DevBackend, DevDecision,
-        Kind, StartSpec,
-    };
-    use tamma_workflows::requirements::RunContext;
-    use tamma_workflows::Result;
-    #[derive(Debug, Default)]
-    struct Waiting(Mutex<Vec<(String, u32, String, StepReceipt)>>);
-    impl DevBackend for Waiting {
-        fn kind(&self) -> Kind {
-            Kind::Debug
-        }
-        fn workflow_id(&self) -> &'static str {
-            Kind::Debug.brain_workflow_id()
-        }
-        fn engine(&self) -> &'static str {
-            "brain"
-        }
-        fn start(&self, _: &str, _: &RunContext, _: &StartSpec, _: i64) -> Result<DevAdvance> {
-            panic!("the remote run already exists")
-        }
-        fn next_step(
-            &self,
-            token: &str,
-            seq: u32,
-            stage: &str,
-            receipt: &StepReceipt,
-            _: i64,
-        ) -> Result<DevAdvance> {
-            self.0
-                .lock()
-                .unwrap()
-                .push((token.into(), seq, stage.into(), receipt.clone()));
-            Ok(DevAdvance{token:"new-token".into(),remote_run_id:None,stale:false,
-                decision:DevDecision::Await(serde_json::from_value(json!({"wait_id":"ask-debug","stage_id":"intake","kind":"question","question":"Which project?",
-                    "questions":[{"id":"q1","text":"Server wording"}],"options":[{"id":"answer","label":"Answer"}]})).unwrap())})
-        }
-        fn respond(
-            &self,
-            _: &str,
-            _: &str,
-            _: &str,
-            _: Option<&str>,
-            _: i64,
-        ) -> Result<DevAdvance> {
-            panic!("no person has answered")
-        }
-        fn cancel(&self, _: &str) -> Result<DevAdvance> {
-            panic!("the debug step is active")
-        }
-    }
     let (mut h, repo) = Harness::new().with_git();
     let agent = ScriptedDevAgent::new();
     h.dev_agent = Some(agent.clone());
     let wf = h.open();
     let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
-    seed_debug_wait(&db, "saved-debug", "invoice-work", "billing");
+    wf.set_kicker(Arc::new(|_| {}));
+    let work = wf.workflow_start(json!({"definition_id":"adl.plan","project_id":"shop","brief":"Correct invoice totals.","wait":false}), "local:test").unwrap();
+    let id = work["workflow_id"].as_str().unwrap();
+    let generation = common::status(&wf, id)["generation"].as_i64().unwrap();
+    db.execute("INSERT INTO lifecycle_runs(run_id,workflow_id,stage_id,generation,document_type,lineage_id,phase,
+        repair_attempt,round,spec,context,created_at,updated_at)
+        VALUES(?1,?2,'ambiguity',?3,'ambiguity-assessment','saved-clarification','done',0,0,'{}',?4,'yesterday','yesterday')",
+        rusqlite::params![format!("{id}:ambiguity:g{generation}"),id,generation,json!({"clarifications":{"clarified_requirement":"Include credit notes in the total."}}).to_string()]).unwrap();
+    seed_debug_wait(&db, "saved-debug", id, "billing");
     db.execute("UPDATE dev_runs SET engine='brain',phase='step',step_seq=7,bookmark_token='old-token' WHERE run_id='saved-debug'",[]).unwrap();
     db.execute(
         "UPDATE dev_run_data SET worktree=?1 WHERE run_id='saved-debug'",
@@ -503,7 +528,7 @@ fn a_restarted_remote_debug_step_uses_the_local_brief_and_reuses_the_existing_qu
     .unwrap();
     drop(wf);
     let wf = h.open();
-    let backend = Arc::new(Waiting::default());
+    let backend = Waiting::new(Kind::Debug);
     wf.set_dev_brain(backend.clone());
     agent.on(Kind::Debug,debug::INTAKE,json!({"status":"succeeded","document":"Totals fail on the invoice screen.","environment":"local","verdict":"clarify","questions":[{"text":"Which invoice?","options":["Paid","Pending"]}]}));
     wf.devrun_drive("saved-debug").unwrap();
@@ -514,7 +539,20 @@ fn a_restarted_remote_debug_step_uses_the_local_brief_and_reuses_the_existing_qu
         .prompt
         .contains("Write the bug report from the user's request"));
     assert!(turns[0].prompt.contains("Reproduce display issue"));
-    let receipts = backend.0.lock().unwrap();
+    assert!(turns[0]
+        .prompt
+        .contains("Include credit notes in the total."));
+    assert_eq!(turns[0].workflow_id, id);
+    let manifests = h.events_of(tamma_workflows::inputs::EVENT);
+    let manifest = manifests
+        .iter()
+        .find(|m| m["turn_id"] == turns[0].op_id)
+        .unwrap();
+    assert!(
+        manifest.to_string().contains("answers:ambiguity"),
+        "{manifest}"
+    );
+    let receipts = backend.receipts.lock().unwrap();
     assert_eq!(receipts.len(), 1);
     let (token, seq, stage, receipt) = &receipts[0];
     assert_eq!(
@@ -526,4 +564,167 @@ fn a_restarted_remote_debug_step_uses_the_local_brief_and_reuses_the_existing_qu
     assert_eq!(state["wait"]["wait_id"], "ask-debug");
     assert_eq!(state["waiting_for_you"], true);
     assert!(h.events_of("DEVRUN.RUN.WAITING").is_empty());
+}
+
+#[test]
+fn a_restarted_coding_handoff_preserves_lint_and_frozen_tests_for_a_single_debug_child() {
+    use tamma_workflows::devruns::{DevStart, Kind};
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.set_kicker(std::sync::Arc::new(|_| {}));
+    let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let wait = json!({"wait_id":"invoice-attempt","stage_id":"green","kind":"question",
+        "question":"Debug invoice totals","reason_code":"needs_debug","options":[],"questions":[]});
+    db.execute("INSERT INTO dev_runs(run_id,kind,workflow_id,engine,work_workflow_id,work_stage,project_id,
+        thread_id,wire_thread_id,origin,status,phase,stage,waiting_for,wait,started_at_ms,updated_at_ms)
+        VALUES ('billing-parent','coding','desktop-coding','local','invoice-export','implement','shop',
+        'billing','wire-billing','issue','active','human','green','debug',?1,0,0)",[wait.to_string()]).unwrap();
+    db.execute("INSERT INTO dev_run_data(run_id,request,worktree,facts) VALUES
+        ('billing-parent','Export euros',?1,?2)",rusqlite::params![repo.to_str().unwrap(),
+        json!({"last_lint_output":"currency.rs: remove float arithmetic","last_test_output":"invoice total differs",
+            "red_files":["tests/invoice.rs"],"test_command":["cargo","test"]}).to_string()]).unwrap();
+    assert_eq!(wf.devrun_drive("billing-parent").unwrap(), "active");
+    let events = h.events_of("DEVRUN.HANDOFF.STARTED");
+    assert_eq!(events.len(), 1);
+    let child = events[0]["debugRunId"].as_str().unwrap();
+    let start = DevStart {
+        kind: Kind::Debug,
+        project_id: "shop".into(),
+        thread_id: Some("billing".into()),
+        work_workflow_id: "invoice-export".into(),
+        work_stage: "implement".into(),
+        parent_run_id: Some("billing-parent".into()),
+        request: "Duplicate request".into(),
+        labels: vec![],
+        worktree: repo,
+        origin: "issue".into(),
+        request_id: Some("invoice-attempt".into()),
+        test_command: None,
+        lint_command: None,
+        base_oid: None,
+    };
+    let next = h.open();
+    assert_eq!(next.devrun_start(&start).unwrap(), child);
+    let (brief, facts): (String, String) = db
+        .query_row(
+            "SELECT request,facts FROM dev_run_data WHERE run_id=?1",
+            [child],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    for expected in [
+        "Export euros",
+        "invoice total differs",
+        "tests/invoice.rs",
+        "The last lint output:\ncurrency.rs: remove float arithmetic",
+    ] {
+        assert!(brief.contains(expected), "{brief}");
+    }
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&facts).unwrap()["test_command"],
+        json!(["cargo", "test"])
+    );
+    assert_eq!(
+        next.devruns_get(json!({"run_id":child})).unwrap()["parent_run_id"],
+        "billing-parent"
+    );
+}
+
+#[test]
+fn a_coding_step_keeps_the_measured_test_report_and_counts_only_new_tests_in_an_existing_file() {
+    use std::{path::Path, time::Duration};
+    use tamma_workflows::{
+        devruns::coding,
+        ports::{CommandOutcome, CommandRunner},
+    };
+    #[derive(Debug)]
+    struct InvoiceRunner {
+        output: &'static str,
+        code: i32,
+    }
+    impl CommandRunner for InvoiceRunner {
+        fn run(&self, _: &Path, argv: &[String], _: Duration) -> CommandOutcome {
+            assert_eq!(argv, ["cargo", "test"]);
+            CommandOutcome {
+                exit_code: Some(self.code),
+                timed_out: false,
+                output_tail: self.output.into(),
+                full_output: None,
+            }
+        }
+    }
+    let existing = "#[test]\nfn invoices() { assert!(true); }\n";
+    let updated = format!("{existing}#[test]\nfn euro_cents() {{ cents(); }}\n");
+    for stage in [coding::RED, coding::VERIFY] {
+        let (mut h, repo) = Harness::new().with_git();
+        let agent = ScriptedDevAgent::new();
+        h.dev_agent = Some(agent.clone());
+        let (output, code) = if stage == coding::RED {
+            ("error[E0425]: cannot find function `cents` in this scope\n --> tests/invoices.rs:4:18",101)
+        } else {
+            ("test result: ok. 2 passed; 0 failed", 0)
+        };
+        h.test_runner = Some(Arc::new(InvoiceRunner { output, code }));
+        std::fs::create_dir(repo.join("tests")).unwrap();
+        std::fs::write(repo.join("tests/invoices.rs"), existing).unwrap();
+        common::git(&repo, &["add", "tests/invoices.rs"]);
+        common::git(&repo, &["commit", "-qm", "Existing invoice test"]);
+        let wf = h.open();
+        let backend = Waiting::new(Kind::Coding);
+        wf.set_dev_brain(backend.clone());
+        let db = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        let id = "saved-invoice-coding";
+        let base = common::git(&repo, &["rev-parse", "HEAD"]);
+        db.execute("INSERT INTO dev_runs(run_id,kind,workflow_id,engine,work_workflow_id,work_stage,project_id,
+            thread_id,wire_thread_id,origin,status,phase,stage,waiting_for,step_seq,bookmark_token,started_at_ms,updated_at_ms)
+            VALUES(?1,'coding','desktop-coding','brain','invoice-work','implement','shop','billing','wire','issue','active','step',?2,'step',5,'old-token',0,0)",
+            rusqlite::params![id,stage]).unwrap();
+        db.execute("INSERT INTO dev_run_data(run_id,request,worktree,facts) VALUES(?1,'Export in cents',?2,?3)",
+            rusqlite::params![id,repo.to_str(),json!({"test_command":["cargo","test"],"baseline":{"passed":true,"total":1,"failed":0},
+                "baseline_failing":[],"base_oid":base}).to_string()]).unwrap();
+        let design = "Invoice totals use integer cents.";
+        db.execute("INSERT INTO dev_run_docs(run_id,stage,step_seq,kind,sha256,byte_len,body,created_at_ms)
+            VALUES (?1,?2,1,'plan',?3,?4,?5,0)",rusqlite::params![id,coding::DESIGN,
+            tamma_workflows::requirements::stages::sha256_hex(design.as_bytes()),design.len(),design]).unwrap();
+        let claim = json!({"status":"succeeded","document":"unverified model result","tests_written":99,"tests_failed":99});
+        if stage == coding::RED {
+            agent.on_with_files(
+                Kind::Coding,
+                stage,
+                claim,
+                &[("tests/invoices.rs", &updated)],
+            );
+        } else {
+            agent.on(Kind::Coding, stage, claim);
+        }
+        wf.devrun_drive(id).unwrap();
+        let receipts = backend.receipts.lock().unwrap();
+        assert_eq!(
+            receipts.len(),
+            1,
+            "{stage} {}",
+            wf.devruns_get(json!({"run_id":id})).unwrap()
+        );
+        let receipt = &receipts[0].3;
+        let measured: String = db
+            .query_row(
+                "SELECT body FROM dev_run_docs WHERE run_id=?1 AND kind='test_report' AND stage=?2",
+                rusqlite::params![id, stage],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!measured.contains("unverified model result"));
+        if stage == coding::RED {
+            let coding = receipt.coding.as_ref().unwrap();
+            assert_eq!(
+                (coding.tests_written, coding.tests_failed),
+                (Some(1), Some(1))
+            );
+            assert_eq!(coding.fail_reason.as_deref(), Some("missing_code"));
+            assert!(measured.contains("cents"), "{measured}");
+        } else {
+            assert_eq!(receipt.tests_passed, Some(true));
+            assert!(measured.contains("2 passed"), "{measured}");
+        }
+    }
 }

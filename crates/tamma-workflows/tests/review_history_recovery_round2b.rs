@@ -308,3 +308,41 @@ fn a_partial_review_panel_preserves_its_valid_verdict_and_identifies_the_missing
         "document-type:plan"
     );
 }
+
+#[test]
+fn a_plan_question_expands_the_criterion_reference_from_the_approved_requirements() {
+    let h = common::Harness::new();
+    let wf = h.open();
+    wf.set_kicker(std::sync::Arc::new(|_| {}));
+    let run = wf
+        .workflow_start(
+            json!({"definition_id":"adl.plan","wait":false,"brief":"Export invoices"}),
+            "local:test",
+        )
+        .unwrap();
+    let id = run["workflow_id"].as_str().unwrap();
+    let db = Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let document = "## Acceptance criteria\n- AC-1: Totals retain their original currency.";
+    db.execute("INSERT INTO requirements_runs(run_id,workflow_id,engine,project_id,thread_id,wire_thread_id,
+        origin,status,phase,stage,waiting_for,max_rounds,started_at_ms,updated_at_ms)
+        VALUES('invoice-requirements','desktop-requirements','local','shop','billing','wire-billing','issue',
+        'completed','done','approve','none',2,0,0)",[]).unwrap();
+    db.execute("INSERT INTO requirements_data(run_id,request,document) VALUES('invoice-requirements','Export invoices',?1)",[document]).unwrap();
+    db.execute("UPDATE workflows SET params=json_set(params,'$.requirements',json(?2)) WHERE workflow_id=?1",
+        params![id,json!({"state":"accepted","run_id":"invoice-requirements"}).to_string()]).unwrap();
+    h.agent.push_body(
+        K::Plan,
+        json!({"needsPerson":"Which totals does AC-1 cover?"}),
+    );
+    let restored = h.open();
+    restored.drive(id).unwrap();
+    let card = common::pending_task(&restored, id);
+    assert_eq!(card["reason"], "NeedsPerson");
+    let text = card["summary"].as_str().unwrap();
+    assert!(
+        text.contains("Totals retain their original currency")
+            || text.contains("totals retain their original currency"),
+        "{text}"
+    );
+    assert!(!text.contains("AC-1"), "{text}");
+}

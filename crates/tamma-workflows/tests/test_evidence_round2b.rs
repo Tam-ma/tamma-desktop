@@ -91,3 +91,52 @@ fn the_local_backend_accepts_a_red_test_change_reason_only_within_the_review_lim
         }
     }
 }
+
+#[test]
+fn a_large_check_log_retains_its_first_failure_locally_and_only_its_tail_in_the_receipt() {
+    use std::time::Duration;
+    use tamma_workflows::ports::{CommandRunner, ProcessRunner};
+    let repo = tempfile::tempdir().unwrap();
+    let log = format!(
+        "first invoice failure\n{}last invoice summary\n",
+        "ordinary log line\n".repeat(4500)
+    );
+    std::fs::write(repo.path().join("results.txt"), &log).unwrap();
+    let runner = ProcessRunner::new(tamma_core::agent_pids::AgentPidRegistry::new());
+    let argv = [
+        "git",
+        "--no-pager",
+        "diff",
+        "--no-index",
+        "--",
+        "empty.txt",
+        "results.txt",
+    ]
+    .map(str::to_owned);
+    std::fs::write(repo.path().join("empty.txt"), "").unwrap();
+    let outcome = runner.run(repo.path(), &argv, Duration::from_secs(15));
+    assert_eq!(outcome.exit_code, Some(1), "{outcome:?}");
+    assert!(outcome.full_text().contains("+first invoice failure"));
+    assert!(outcome.full_text().contains("+last invoice summary"));
+    let receipt = serde_json::to_value(outcome).unwrap();
+    assert!(receipt["output_tail"]
+        .as_str()
+        .unwrap()
+        .contains("+last invoice summary"));
+    assert!(!receipt.to_string().contains("first invoice failure"));
+    assert!(receipt.get("full_output").is_none());
+}
+
+#[test]
+fn an_unavailable_check_reports_the_requested_program_in_the_receipt() {
+    use std::time::Duration;
+    use tamma_workflows::ports::{CommandRunner, ProcessRunner};
+    let repo = tempfile::tempdir().unwrap();
+    let runner = ProcessRunner::new(tamma_core::agent_pids::AgentPidRegistry::new());
+    let program = "tamma-test-invoice-check-not-installed";
+    let result = runner.run(repo.path(), &[program.into()], Duration::from_secs(10));
+    assert!(!result.passed());
+    assert!(!result.timed_out);
+    assert!(result.exit_code.is_none());
+    assert!(result.full_text().contains(program), "{result:?}");
+}

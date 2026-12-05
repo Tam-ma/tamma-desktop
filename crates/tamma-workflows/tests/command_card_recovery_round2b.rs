@@ -222,3 +222,109 @@ fn a_restarted_intake_follows_its_resumed_workflow_only_once() {
         }
     }
 }
+
+#[test]
+fn legacy_reviewer_responses_keep_the_retrying_person_and_handle_anonymous_rejection() {
+    for rejected in [false, true] {
+        let h = common::Harness::new();
+        let wf = h.open();
+        wf.set_kicker(Arc::new(|_| {}));
+        let run = wf
+            .workflow_start(
+                json!({"definition_id":"adl.plan","wait":false,"brief":"Plan invoice export."}),
+                "local:test",
+            )
+            .unwrap();
+        let id = run["workflow_id"].as_str().unwrap();
+        let db = Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+        let rejection = rejected.then(|| json!({"decision":"reject"}).to_string());
+        db.execute("INSERT INTO bookmarks(bookmark_id,workflow_id,generation,gate,subject_id,subject_revision,attempt,
+            request,response_schema,opened_at,closed_at,response) VALUES ('bm-old-reviewer',?1,1,'reviewer','plan','1',
+            0,'{}','escalation-decision/v1','yesterday',?2,?3)",params![id,rejected.then_some("yesterday"),rejection]).unwrap();
+        db.execute("INSERT INTO tasks(task_id,bookmark_id,kind,workflow_id,issue_id,project_id,title,summary,subject,action_key,
+            reason,severity,revision,state,response,created_at,updated_at) VALUES ('task-old-reviewer','bm-old-reviewer','reviewer',?1,
+            '', 'shop','Who should review?','Choose an independent reviewer','{}','document-type:review','no reviewer','normal',1,
+            ?2,?3,'yesterday','yesterday')",params![id,if rejected{"resolved"}else{"pending"},rejection]).unwrap();
+        db.execute("UPDATE workflows SET status='waiting',escalation=json_object('reviewer_bookmark','bm-old-reviewer') WHERE workflow_id=?1",[id]).unwrap();
+        if !rejected {
+            wf.task_respond(json!({"task_id":"task-old-reviewer","response":"retry","expected_revision":1,"command_id":"retry-reviewer"}),
+                "local:billing").unwrap();
+        }
+        let next = h.open();
+        let outcome = next.drive(id).unwrap();
+        if rejected {
+            assert_eq!(outcome, "cancelled");
+            let events = h.events_of("WORKFLOW.RUN.CANCELLED");
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["cancelled_by"], "local");
+            assert!(common::status(&next, id)["accepted"].get("plan").is_none());
+        } else {
+            let cards = next
+                .task_inbox(json!({"workflow_id":id,"state":"resolved"}))
+                .unwrap();
+            let card = cards["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["task_id"] == "task-old-reviewer")
+                .unwrap();
+            assert_eq!(card["resolved_by"], "local:billing");
+            assert_eq!(card["response"]["decision"], "retry");
+            assert_eq!(card["revision"], 3);
+            assert!(h
+                .agent
+                .calls()
+                .iter()
+                .any(|t| t.document_type == tamma_workflows::documents::DocumentTypeKey::Review));
+        }
+    }
+}
+
+#[test]
+fn a_restarted_workflow_honors_the_persons_closed_escalation_without_reopening_the_card() {
+    let h = common::Harness::new();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value":40}), "local:test")
+        .unwrap();
+    let run = wf
+        .workflow_start(
+            json!({"definition_id":"adl.plan","brief":"Plan invoice export."}),
+            "local:test",
+        )
+        .unwrap();
+    let id = run["workflow_id"].as_str().unwrap();
+    let task = common::pending_task(&wf, id);
+    wf.set_kicker(Arc::new(|_| {}));
+    let escalated = common::respond(
+        &wf,
+        &task,
+        "escalate",
+        json!({"reason":"Billing owner to review"}),
+    );
+    let held = common::status(&wf, id)["escalation"].clone();
+    assert_eq!(held["task_id"], escalated["escalation_task"]["task_id"]);
+    common::respond(&wf, &escalated["escalation_task"], "accept", json!({}));
+    // A restored status still points at the already answered escalation.
+    let db = Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    db.execute(
+        "UPDATE workflows SET status='escalated',escalation=?2 WHERE workflow_id=?1",
+        params![id, held.to_string()],
+    )
+    .unwrap();
+    let next = h.open();
+    next.drive(id).unwrap();
+    let state = common::status(&next, id);
+    assert!(state["accepted"]["plan"].is_string(), "{state}");
+    assert_ne!(state["escalation"]["task_id"], held["task_id"]);
+    let resolved = next
+        .task_inbox(json!({"workflow_id":id,"state":"resolved"}))
+        .unwrap();
+    let own = resolved["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["task_id"] == held["task_id"])
+        .collect::<Vec<_>>();
+    assert_eq!(own.len(), 1);
+    assert_eq!(own[0]["response"]["decision"], "accept");
+}

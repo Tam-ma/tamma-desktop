@@ -107,3 +107,42 @@ fn a_generated_pre_commit_hook_discloses_its_command_and_classifies_the_configur
             .any(|c| c["command"] == "echo invoice-check"));
     }
 }
+
+#[test]
+fn a_shared_husky_runner_labels_an_external_script_without_disclosing_its_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("checkout");
+    let shared = temp.path().join("shared-runner");
+    let hooks = shared.join("hooks");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::create_dir_all(&hooks).unwrap();
+    std::fs::write(hooks.join("h"), include_bytes!("fixtures/husky/h-9.1.7")).unwrap();
+    std::fs::write(
+        hooks.join("pre-commit"),
+        r#"#!/usr/bin/env sh
+. "$(dirname "$0")/h"
+"#,
+    )
+    .unwrap();
+    std::fs::write(shared.join("pre-commit"), "echo external invoice notes").unwrap();
+    let report = resolve_with_cli(
+        &HookInput {
+            top: &project,
+            hooks_dir: &hooks,
+            git_dirs: std::slice::from_ref(&hooks),
+            op: HookOp::Commit,
+            staged: &[],
+            home: Some(temp.path().join("home")),
+            xdg_config: None,
+            sandbox_verified: false,
+        },
+        None,
+    );
+    let card = report.card();
+    assert_eq!(card["opaque"][0]["code"], "outside", "{card}");
+    assert_eq!(
+        card["opaque"][0]["via"],
+        serde_json::json!([".git/pre-commit", "pre-commit"])
+    );
+    assert!(report.commands.is_empty());
+}

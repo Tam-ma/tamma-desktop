@@ -134,17 +134,20 @@ fn an_unregistered_settlement_action_preserves_its_subject_and_requires_human_re
     }
 }
 
-#[test]
-fn a_saved_solo_settler_passes_the_open_review_and_its_decision_to_the_person() {
+fn solo_plan_review(
+    h: &common::Harness,
+    dial: u8,
+    choice: &str,
+    reason: &str,
+) -> (tamma_workflows::Workflows, String) {
     use tamma_workflows::engine::{definition, StageDef};
     use tamma_workflows::lifecycle::Settle;
     use tamma_workflows::ports::{ChatReply, Scripted};
-    let h = common::Harness::new();
     let mut cfg = h.config();
     cfg.limits.max_rounds = 1;
     let wf = common::open_after_tutorial(cfg, tamma_workflows::null_sink()).unwrap();
     wf.set_kicker(std::sync::Arc::new(|_| {}));
-    wf.governance_dial_set(json!({"value":100}), "local:test")
+    wf.governance_dial_set(json!({"value":dial}), "local:test")
         .unwrap();
     let run=wf.workflow_start(json!({"definition_id":"adl.plan","project_id":"shop","brief":"Plan invoice exports.","wait":false}),"local:test").unwrap();
     let id = run["workflow_id"].as_str().unwrap();
@@ -168,13 +171,29 @@ fn a_saved_solo_settler_passes_the_open_review_and_its_decision_to_the_person() 
     }
     h.chat.push(ChatReply {
         model: None,
-        text: json!({"decision":"person","reason":"The customer must choose a currency."})
-            .to_string(),
+        text: json!({"decision":choice,"reason":reason}).to_string(),
         tool_calls: vec![],
         provider_instance_id: None,
         output_tokens: 8,
     });
     wf.drive(id).unwrap();
+    // When the automation level also asks for an early document, its acceptance opens
+    // the next stage. Stop at the review decision under test.
+    for _ in 0..graph.len() {
+        let card = common::pending_task(&wf, id);
+        if card["kind"] != "acceptance" {
+            break;
+        }
+        common::respond(&wf, &card, "accept", json!({}));
+        wf.drive(id).unwrap();
+    }
+    (wf, id.to_owned())
+}
+
+#[test]
+fn a_saved_solo_settler_passes_the_open_review_and_its_decision_to_the_person() {
+    let h = common::Harness::new();
+    let (_wf, id) = solo_plan_review(&h, 100, "person", "The customer must choose a currency.");
     let calls = h.chat.calls();
     let settle = calls
         .iter()
@@ -182,7 +201,7 @@ fn a_saved_solo_settler_passes_the_open_review_and_its_decision_to_the_person() 
         .unwrap();
     assert!(settle.prompt.contains("The invoice currency is unclear."));
     assert!(settle.prompt.contains("Plan invoice exports."));
-    let task = common::pending_task(&h.open(), id);
+    let task = common::pending_task(&h.open(), &id);
     assert_eq!(task["reason"], "RoundsExhausted");
     assert!(task["summary"]
         .as_str()
@@ -360,4 +379,46 @@ fn a_design_without_a_readable_base_or_snapshot_directory_stops_before_the_desig
         assert!(h.agent.calls().iter().all(|r| r.role != "ux_designer"));
         assert_eq!(common::git(&repo, &["status", "--porcelain"]), "");
     }
+}
+
+#[test]
+fn approving_an_extra_plan_revision_after_restart_passes_the_open_issue_to_the_planner() {
+    let h = common::Harness::new();
+    let (wf, id) = solo_plan_review(&h, 20, "revise", "Correct the invoice currency.");
+    let card = common::pending_task(&wf, &id);
+    assert_eq!(card["reason"], "RoundsExhausted", "{card}");
+    assert!(card["summary"]
+        .as_str()
+        .unwrap()
+        .contains("Your automation level asks you first"));
+    let prior = h
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.document_type == K::Plan)
+        .count();
+    common::respond(&wf, &card, "accept", json!({}));
+    let reopened = h.open();
+    reopened.drive(&id).unwrap();
+    let plans: Vec<_> = h
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.document_type == K::Plan)
+        .collect();
+    assert_eq!(plans.len(), prior + 1);
+    let revision = plans.last().unwrap();
+    assert!(revision.previous.is_some());
+    assert!(
+        revision
+            .review_notes
+            .iter()
+            .any(|s| s.contains("The invoice currency is unclear.")),
+        "{:?}",
+        revision.review_notes
+    );
+    assert_eq!(
+        common::pending_task(&reopened, &id)["action_key"],
+        "document-type:plan"
+    );
 }
