@@ -724,7 +724,9 @@ mod tests {
         );
         assert_eq!(wrapped.matches("</tamma-juice-design").count(), 1);
         let plain = untrusted_design("gen_0002", path, "<h1>x</h1>", false);
-        assert!(plain.starts_with("<tamma-juice-design id=\"gen_0002\" path=\"/d/gen_0001.html\">\n"));
+        assert!(
+            plain.starts_with("<tamma-juice-design id=\"gen_0002\" path=\"/d/gen_0001.html\">\n")
+        );
     }
 
     #[test]

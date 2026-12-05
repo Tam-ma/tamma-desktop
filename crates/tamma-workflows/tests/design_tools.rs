@@ -294,7 +294,10 @@ fn a_designers_request_to_spend_credits_asks_a_person_at_the_default_dial() {
     let default = tamma_decide::matrix::shipped_matrix().dial.default;
     for value in [default, 100] {
         dial(&f.wf, value);
-        let held = f.call("juice.create_generation", json!({"prompt": "A pricing page"}));
+        let held = f.call(
+            "juice.create_generation",
+            json!({"prompt": "A pricing page"}),
+        );
         assert_eq!(
             (&held["status"], &held["outcome"]),
             (&json!("needs_you"), &json!("approval_needed")),

@@ -827,11 +827,17 @@ mod tests {
             "https://xn--tryjuice-ai.com/token",
         ] {
             for key in ["authorization_endpoint", "token_endpoint"] {
-                assert_eq!(with(key, url), Err(SignInError::NotSupported), "{key} {url}");
+                assert_eq!(
+                    with(key, url),
+                    Err(SignInError::NotSupported),
+                    "{key} {url}"
+                );
             }
             // A registration endpoint elsewhere is never used.
             assert_eq!(
-                with("registration_endpoint", url).unwrap().registration_endpoint,
+                with("registration_endpoint", url)
+                    .unwrap()
+                    .registration_endpoint,
                 None,
                 "{url}"
             );

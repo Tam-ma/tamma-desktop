@@ -343,7 +343,10 @@ async fn the_designer_makes_a_design_and_another_role_cannot() {
     )
     .await;
     let html = inline["result"]["html"].as_str().unwrap();
-    assert!(html.starts_with(&format!("<tamma-juice-design id=\"{id}\"")), "{html}");
+    assert!(
+        html.starts_with(&format!("<tamma-juice-design id=\"{id}\"")),
+        "{html}"
+    );
     assert!(html.contains(&page("A settings screen")));
     assert_eq!(inline["result"]["untrusted"], true);
     // The agent is bound to its own project whatever it claims.
