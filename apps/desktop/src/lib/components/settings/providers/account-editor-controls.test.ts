@@ -204,3 +204,28 @@ it("refreshes the selected account's detection and shows custom models returned 
   expect(screen.getByTestId("provider-model-remove-local")).toBeVisible();
   expect(screen.queryByTestId("provider-model-remove-retired")).toBeNull();
 });
+
+it("rereads an isolated account after sign-out and shows a different app copy in its binary settings", async () => {
+  let authenticated = true;
+  vi.spyOn(daemon, "request").mockImplementation(async (_cmd, args) => {
+    if (!("op" in args)) return [];
+    const op = args.op;
+    if (op.op === "provider_account_list") return { instances: [{
+      instance_id: "office", driver: "antigravity", account_home: "isolated", display_name: authenticated ? "Linked account" : "Available account",
+      enabled: true, generation: authenticated ? 2 : 3, models: ["build"], discovered_at_ms: 100, discovery_error: "Catalog refresh pending",
+    }] };
+    if (op.op === "provider_detect") return { driver: op.driver, binary_name: "agy", installed: true, other_app_copy: true,
+      auth_state: authenticated ? "authenticated" : "required" };
+    if (op.op === "provider_account_signout") {
+      if (op.instance_id !== "office" || op.expected_generation !== 2) throw new Error("Account changed");
+      authenticated = false;
+    }
+    return {};
+  });
+  render(ProvidersSettingsPanel);
+  await fireEvent.click(await screen.findByTestId("provider-signout-btn"));
+  await waitFor(() => expect(screen.getByTestId("provider-select-office")).toHaveTextContent("Available account"));
+  expect(screen.queryByTestId("provider-signout-btn")).toBeNull();
+  expect(screen.getByTestId("provider-other-app-copy")).toBeVisible();
+  expect(screen.getByText(/Catalog refresh pending/)).toBeVisible();
+});

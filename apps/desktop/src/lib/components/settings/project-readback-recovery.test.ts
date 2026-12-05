@@ -74,3 +74,16 @@ it.fails("shows the confirmed project model after its replacement is refused", a
   expect(state.savedModel).toBe("one");
   expect(select).toHaveValue("work\0one");
 });
+
+it("shows the numbers of ignore rules added and files untracked after a completed repository check", async () => {
+  vi.spyOn(daemon, "request").mockImplementation(async (_, args) => {
+    if ("op" in args && args.op.op === "repo_hygiene_status" && args.op.project_id === "docs") {
+      return { project_id: "docs", state: "done", outcome: "fixed", rules_added: 3, files_untracked: 8 };
+    }
+    return {};
+  });
+  render(ProjectsSection, { show: "projects" });
+  const row = await screen.findByTestId("repo-hygiene-docs");
+  await waitFor(() => expect(row).toHaveAttribute("data-outcome", "fixed"));
+  expect(row).toHaveTextContent("3 rules added to .gitignore, 8 files no longer tracked. Nothing was committed.");
+});

@@ -61,3 +61,15 @@ it("keeps the selected route and its generation when an older or partial route e
   append("REMOTE.ROUTE.SELECTED", {});
   expect(store.state.remoteStatus).toMatchObject({ activeRoute: "relay", routeGeneration: 7 });
 });
+
+it("revokes an active device and drops its open pairing without dismissing another device", () => {
+  const { store, append } = desktop();
+  append("DEVICE.PAIRING.APPROVED", { deviceId: "desk", label: "Desk", generation: 1 });
+  append("DEVICE.PAIRING.REQUESTED", { deviceId: "desk", requestId: "desk-new" });
+  append("DEVICE.PAIRING.REQUESTED", { deviceId: "phone", requestId: "phone-new" });
+  expect(store.pendingPairingCount).toBe(2);
+  append("DEVICE.ACCESS.REVOKED", { deviceId: "desk", revokedAt: 50 });
+  expect(store.pendingPairingCount).toBe(1);
+  expect(store.state.pendingPairings[0]?.requestId).toBe("phone-new");
+  expect(store.revokedDevices).toMatchObject([{ deviceId: "desk", revokedAt: 50, generation: 1 }]);
+});

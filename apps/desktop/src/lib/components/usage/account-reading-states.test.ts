@@ -77,3 +77,13 @@ it.each([new Error("Credit expired"), "Credit expired"])("leaves reset credits a
   await fireEvent.click(screen.getByRole("button", { name: "Close account details" }));
   expect(close).toHaveBeenCalledOnce();
 });
+
+it.each([["unsupported", "limits.unsupported"], ["auth_required", "limits.auth"]] as const)(
+  "explains a %s quota response without presenting a stale percentage", (reason, label) => {
+    usage.snapshot = [account({ unavailable: { reason } })];
+    render(AccountLimits, { id: "work" });
+    expect(screen.getByText(i18n.t(label))).toBeVisible();
+    expect(screen.queryByRole("meter")).toBeNull();
+    expect(screen.getByTestId("account-check-work")).toBeVisible();
+  },
+);

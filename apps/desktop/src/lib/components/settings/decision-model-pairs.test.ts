@@ -68,3 +68,22 @@ it.fails("preserves both model choices so the person can retry a refused pair", 
   expect(screen.getByTestId("fast-decision-p3-small-input")).toHaveValue("quick");
   expect(screen.getByTestId("fast-decision-p3-large-input")).toHaveValue("complete");
 });
+
+it("lets a person retry opening the key settings after the host refuses to launch the browser", async () => {
+  const opened: string[] = [];
+  let available = false;
+  vi.spyOn(daemon, "request").mockImplementation(async (cmd, args) => {
+    if (cmd !== "open_external" || !("url" in args)) throw new Error("Unexpected host action");
+    if (!available) throw new Error("Browser unavailable");
+    opened.push(args.url);
+    return null;
+  });
+  render(FastDecisionsPanel);
+  const link = screen.getByTestId("fast-decisions-get-key");
+  await fireEvent.click(link);
+  expect(opened).toHaveLength(0);
+  expect(screen.getByTestId("fast-decisions-key-pill")).toHaveTextContent("Key saved");
+  available = true;
+  await fireEvent.click(link);
+  expect(opened).toEqual(["https://console.typesafe.ai/settings/keys"]);
+});

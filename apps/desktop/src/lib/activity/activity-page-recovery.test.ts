@@ -72,3 +72,29 @@ it("retries from the last confirmed cursor when an update read fails", async () 
   expect(await screen.findByRole("button", { name: "Recovered notes" })).toBeVisible();
   expect(cursors).toEqual(["1","1"]);
 });
+
+it.each(["late page", "late error"] as const)("retains the selected agent's timeline after a previous request returns a %s", async outcome => {
+  const facets = { runs: [{ id: "release", label: "Release" }], agents: [{ id: "qa", label: "Reviewer" }] };
+  let finish!: () => void;
+  vi.spyOn(daemon, "call").mockImplementation(async op => {
+    if (op.op !== "activity_list") throw new Error("Unexpected read");
+    if (!op.run_id) return { facets, items: [item(1, "Initial timeline")] };
+    if (op.run_id !== "release") throw new Error("Wrong request");
+    if (!op.agent) return new Promise((resolve, reject) => {
+      finish = () => outcome === "late error" ? reject(new Error("Old read failed")) : resolve({ facets, items: [item(2, "Stale result")] });
+    });
+    if (op.agent !== "qa") throw new Error("Wrong agent");
+    return { facets, items: [{ ...item(3, "Checked release"), agent_label: "Reviewer", detail: "Compared release notes" }] };
+  });
+  render(ActivityView);
+  await screen.findByRole("button", { name: "Initial timeline" });
+  await fireEvent.change(screen.getByTestId("activity-run-filter"), { target: { value: "release" } });
+  await fireEvent.change(screen.getByTestId("activity-agent-filter"), { target: { value: "qa" } });
+  expect(await screen.findByText("Compared release notes")).toBeVisible();
+  finish();
+  await Promise.resolve();
+  expect(screen.getByTestId("activity-list")).toHaveTextContent("Reviewer");
+  expect(screen.getByRole("button", { name: "Checked release" })).toBeVisible();
+  expect(screen.queryByText("Stale result")).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
