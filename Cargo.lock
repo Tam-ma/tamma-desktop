@@ -3514,6 +3514,7 @@ dependencies = [
 name = "tamma-git"
 version = "0.1.40"
 dependencies = [
+ "flate2",
  "hex",
  "nix 0.28.0",
  "serde",

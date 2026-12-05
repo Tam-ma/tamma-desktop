@@ -338,12 +338,20 @@ pub fn propose(git: &Git, repo: &Path, findings: &[Finding]) -> Result<Proposal>
     let ignored: HashSet<String> = if tracked.is_empty() {
         HashSet::new()
     } else {
+        // `git check-ignore` rejects `GIT_LITERAL_PATHSPECS=1` with exit 128 ("pathspec magic
+        // not supported by this command: 'literal'"). Clear it for this call and neutralize any
+        // leading `:` (pathspec magic) with `./`.
         let mut input = Vec::new();
         for f in &tracked {
+            if f.path.starts_with(':') {
+                input.extend_from_slice(b"./");
+            }
             input.extend_from_slice(f.path.as_bytes());
             input.push(0);
         }
-        let out = cmd(git, repo)
+        let out = git
+            .cmd(repo)
+            .env("GIT_LITERAL_PATHSPECS", "0")
             // Only the repository's own rules count: a rule in the person's global excludes
             // file does not keep the file out of anyone else's clone.
             .args([
@@ -356,9 +364,26 @@ pub fn propose(git: &Git, repo: &Path, findings: &[Finding]) -> Result<Proposal>
             ])
             .stdin(input)
             .run_allow_fail()?;
-        split_nul(&out.stdout)
-            .map(|p| String::from_utf8_lossy(p).into_owned())
-            .collect()
+        match out.code {
+            Some(0) => split_nul(&out.stdout)
+                .map(|p| {
+                    let s = String::from_utf8_lossy(p);
+                    s.strip_prefix("./")
+                        .filter(|rest| rest.starts_with(':'))
+                        .unwrap_or(&s)
+                        .to_owned()
+                })
+                .collect(),
+            // Exit code 1: none of the provided paths are ignored.
+            Some(1) => HashSet::new(),
+            _ => {
+                return Err(GitError::Command {
+                    command: "check-ignore".into(),
+                    code: out.code,
+                    stderr: out.stderr,
+                });
+            }
+        }
     };
     let existing: HashSet<String> = read_gitignore(repo)?
         .map(|b| {
@@ -1493,6 +1518,77 @@ mod transport_tests {
             assert!(cmd.contains(arg), "{arg}");
         }
         assert!(cmd.ends_with(" upload-pack"));
+    }
+
+    #[test]
+    fn propose_respects_directory_and_nested_ignore_rules_without_proposing_broader_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let git = Git::system().unwrap_or_else(|err| panic!("system Git unavailable: {err}"));
+        git.cmd(repo).args(["init", "-q"]).run().unwrap();
+
+        std::fs::create_dir_all(repo.join("logs")).unwrap();
+        std::fs::write(repo.join("logs/old.log"), "tracked").unwrap();
+        git.cmd(repo)
+            .args(["add", "-f", "logs/old.log"])
+            .run()
+            .unwrap();
+        std::fs::write(repo.join(".gitignore"), "logs/\n").unwrap();
+
+        let proposal = propose(
+            &git,
+            repo,
+            &[Finding {
+                path: "logs/old.log".into(),
+                category: Category::Local,
+                tracked: true,
+            }],
+        )
+        .unwrap();
+        assert_eq!(proposal.untrack, ["logs/old.log"]);
+        assert_eq!(proposal.rules, Vec::<String>::new());
+
+        // An unignored sibling still proposes the rule while the ignored path does not.
+        std::fs::write(repo.join("other.log"), "tracked").unwrap();
+        git.cmd(repo)
+            .args(["add", "-f", "other.log"])
+            .run()
+            .unwrap();
+        let mixed = propose(
+            &git,
+            repo,
+            &[
+                Finding {
+                    path: "logs/old.log".into(),
+                    category: Category::Local,
+                    tracked: true,
+                },
+                Finding {
+                    path: "other.log".into(),
+                    category: Category::Local,
+                    tracked: true,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(mixed.untrack, ["logs/old.log", "other.log"]);
+        assert_eq!(mixed.rules, ["*.log"]);
+
+        // Paths starting with `:` must not trigger git pathspec magic errors.
+        std::fs::write(repo.join(".gitignore"), "logs/\n*.log\n").unwrap();
+        let colon_path = ":!weird.log";
+        let colon_proposal = propose(
+            &git,
+            repo,
+            &[Finding {
+                path: colon_path.into(),
+                category: Category::Local,
+                tracked: true,
+            }],
+        )
+        .unwrap();
+        assert_eq!(colon_proposal.untrack, [colon_path]);
+        assert_eq!(colon_proposal.rules, Vec::<String>::new());
     }
 }
 
