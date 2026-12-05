@@ -526,8 +526,8 @@ pub fn projects_root_set<R: Runtime>(
 
 /// Chooses the projects root in the folder dialog. `None` when the person cancels.
 #[tauri::command]
-pub async fn projects_root_pick(
-    app: tauri::AppHandle,
+pub async fn projects_root_pick<R: Runtime>(
+    app: AppHandle<R>,
 ) -> Result<Option<ProjectsRoot>, CommandError> {
     use tauri_plugin_dialog::DialogExt;
     let start = current_root(&app)?.path;

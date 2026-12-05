@@ -163,23 +163,7 @@ fn opens_window_on_tray_event(mac: bool, event: &TrayIconEvent) -> bool {
     )
 }
 
-pub fn setup<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn std::error::Error>> {
-    let handle = app.handle().clone();
-    app.state::<BridgeState>().load_preferences(&handle);
-    app.on_menu_event(|app, event| on_menu(app, event.id().as_ref()));
-
-    // Attach to a running tammad in the background so the first paint never
-    // waits on the socket; the UI's `daemon_status` joins this same attempt.
-    {
-        let h = handle.clone();
-        tauri::async_runtime::spawn(async move {
-            if let Some(link) = h.try_state::<std::sync::Arc<crate::daemon_link::DaemonLink>>() {
-                let link = link.inner().clone();
-                let _ = link.ensure_connected(&h).await;
-            }
-        });
-    }
-
+fn install_native_menus<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
     // Tray status is generic: never prompt/code content (D5-1 AC4).
     let tray_items = tamma_items(app)?;
     let menu = Menu::with_items(app, &as_refs(&tray_items))?;
@@ -203,7 +187,34 @@ pub fn setup<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn std::error::Err
         Ok(_) => app.state::<BridgeState>().set_tray_available(true),
         Err(e) => eprintln!("tray unavailable on this desktop: {e}"),
     }
-    configure_window_menu(app)?;
+    configure_window_menu(app)
+}
+
+pub fn setup<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn std::error::Error>> {
+    setup_with_menus(app, install_native_menus)
+}
+
+pub(crate) fn setup_with_menus<R: Runtime>(
+    app: &mut App<R>,
+    install_menus: impl FnOnce(&App<R>) -> tauri::Result<()>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let handle = app.handle().clone();
+    app.state::<BridgeState>().load_preferences(&handle);
+    app.on_menu_event(|app, event| on_menu(app, event.id().as_ref()));
+
+    // Attach to a running tammad in the background so the first paint never
+    // waits on the socket; the UI's `daemon_status` joins this same attempt.
+    {
+        let h = handle.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Some(link) = h.try_state::<std::sync::Arc<crate::daemon_link::DaemonLink>>() {
+                let link = link.inner().clone();
+                let _ = link.ensure_connected(&h).await;
+            }
+        });
+    }
+
+    install_menus(app)?;
     // Windows: the taskbar and Alt+Tab icon come from the app icon, not the shell's cache.
     if let Some(window) = app.get_webview_window("main") {
         crate::taskbar_identity::set_window_icons(&window);

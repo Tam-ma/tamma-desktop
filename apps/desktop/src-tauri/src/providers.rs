@@ -915,3 +915,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+#[path = "provider_probe_tests.rs"]
+mod probe_tests;

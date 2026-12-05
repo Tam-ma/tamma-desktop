@@ -1,6 +1,6 @@
 //! Exercise the same camelCase invoke bodies as the webview, without a native app.
 use super::*;
-use crate::{cli_install, connectors, ipc, project_create, providers, system_tools, updates};
+use crate::{connectors, ipc, project_create, providers};
 use serde_json::{json, Value};
 use tauri::ipc::{CallbackFn, InvokeBody};
 use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime};
@@ -29,52 +29,7 @@ impl Host {
             .plugins
             .0
             .insert("updater".into(), json!({"pubkey":"fixture","endpoints":[]}));
-        let app = mock_builder()
-            .plugin(tauri_plugin_updater::Builder::new().build())
-            .manage(link)
-            .manage(ipc::BridgeState::from_env_and_args())
-            .manage(project_create::CloneJobs::default())
-            .manage(updates::PendingUpdate::default())
-            .invoke_handler(tauri::generate_handler![
-                crate::daemon_ops::daemon_call,
-                crate::daemon_ops::pick_account_folder,
-                crate::daemon_ops::pick_tool_binary,
-                task_focus,
-                set_project_completed,
-                daemon_service_info,
-                daemon_attach,
-                daemon_restart,
-                ipc::focus_main_window,
-                ipc::daemon_status,
-                ipc::shell_info,
-                ipc::validate_deep_link,
-                ipc::quit_ui,
-                ipc::set_close_behavior,
-                ipc::open_external,
-                ipc::open_externally,
-                project_create::projects_root_get,
-                project_create::projects_root_set,
-                project_create::project_create,
-                project_create::project_clone,
-                project_create::project_new_preview,
-                project_create::project_clone_preview,
-                project_create::project_clone_cancel,
-                providers::detect_provider,
-                providers::detect_providers,
-                system_tools::detect_system_tools,
-                connectors::gh_cli_status,
-                connectors::connector_connect_gh_cli,
-                cli_install::cli_install,
-                cli_install::cli_install_status,
-                crate::account_env::inherited_account_folders,
-                updates::download_update,
-                updates::check_update,
-                updates::take_update_request,
-                updates::install_update,
-                crate::window_buttons::label_window_buttons
-            ])
-            .build(context)
-            .unwrap();
+        let app = crate::build_desktop(mock_builder(), context, None, link).unwrap();
         assert_eq!(app.path().app_config_dir().unwrap(), directory.path());
         let window = WebviewWindowBuilder::new(&app, "main", Default::default())
             .build()
@@ -909,3 +864,6 @@ fn background_quit_choice_reports_the_same_lifecycle_as_closing_to_tray() {
         "background"
     );
 }
+
+#[path = "bridge_contract_tests.rs"]
+mod bridge_contracts;

@@ -61,27 +61,28 @@ pub async fn download_update(
     }
     let mut pending = state.0.lock().await;
     let (update, bytes) = pending.as_mut().ok_or(())?;
-    let mut received = 0u64;
-    let mut previous = None;
     *bytes = Some(
         update
-            .download(
-                |chunk, total| {
-                    received += chunk as u64;
-                    let percent = total
-                        .filter(|n| *n > 0)
-                        .map(|n| (100 * received / n).min(100));
-                    if percent != previous {
-                        let _ = progress.send(percent);
-                        previous = percent;
-                    }
-                },
-                || {},
-            )
+            .download(download_progress(progress), || {})
             .await
             .map_err(|_| ())?,
     );
     Ok(())
+}
+
+fn download_progress(progress: Channel<Option<u64>>) -> impl FnMut(usize, Option<u64>) {
+    let mut received = 0u64;
+    let mut previous = None;
+    move |chunk, total| {
+        received += chunk as u64;
+        let percent = total
+            .filter(|n| *n > 0)
+            .map(|n| (100 * received / n).min(100));
+        if percent != previous {
+            let _ = progress.send(percent);
+            previous = percent;
+        }
+    }
 }
 
 #[tauri::command]
@@ -105,4 +106,25 @@ mod tests {
         assert!(manual_download(Some(BundleType::Deb)));
         assert!(!manual_download(Some(BundleType::AppImage)));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn download_progress_sends_only_changes_to_the_webview() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let channel = Channel::new(move |response| {
+        tx.send(response.deserialize::<Option<u64>>()?).unwrap();
+        Ok(())
+    });
+    let mut report = download_progress(channel);
+    report(0, None);
+    report(1, Some(0));
+    report(49, Some(200));
+    report(1, Some(200));
+    report(0, None);
+    report(500, Some(200));
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        vec![Some(25), None, Some(100)]
+    );
 }

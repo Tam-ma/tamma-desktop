@@ -47,6 +47,16 @@ fn hidden<R: Runtime>(app: &AppHandle<R>) -> bool {
 }
 
 pub fn background_events<R: Runtime>(app: &AppHandle<R>, events: &[Value], after: u64) {
+    background_events_with(app, events, after, hidden, present);
+}
+
+pub(crate) fn background_events_with<R: Runtime>(
+    app: &AppHandle<R>,
+    events: &[Value],
+    after: u64,
+    hidden: fn(&AppHandle<R>) -> bool,
+    present: fn(AppHandle<R>, String, String),
+) {
     let background = hidden(app);
     for event in events {
         let Some((id, body)) = live_notice(event, after, background) else {
@@ -73,27 +83,28 @@ pub fn background_events<R: Runtime>(app: &AppHandle<R>, events: &[Value], after
             if !hidden(&app) {
                 return;
             }
-            tauri::async_runtime::spawn_blocking(move || {
-                let mut note = notify_rust::Notification::new();
-                note.summary("Tamma")
-                    .body(&body)
-                    .action("default", "Open Tamma");
-                #[cfg(windows)]
-                note.app_id(&app.config().identifier);
-                if let Ok(handle) = note.show() {
-                    let _ =
-                        handle.wait_for_response(|response: &notify_rust::NotificationResponse| {
-                            if matches!(
-                                response,
-                                notify_rust::NotificationResponse::Default
-                                    | notify_rust::NotificationResponse::Action(_)
-                            ) {
-                                ipc::show_main_window(&app);
-                                ipc::emit(&app, &ShellEvent::Thread { id });
-                            }
-                        });
-                }
-            });
+            tauri::async_runtime::spawn_blocking(move || present(app, id, body));
+        });
+    }
+}
+
+fn present<R: Runtime>(app: AppHandle<R>, id: String, body: String) {
+    let mut note = notify_rust::Notification::new();
+    note.summary("Tamma")
+        .body(&body)
+        .action("default", "Open Tamma");
+    #[cfg(windows)]
+    note.app_id(&app.config().identifier);
+    if let Ok(handle) = note.show() {
+        let _ = handle.wait_for_response(|response: &notify_rust::NotificationResponse| {
+            if matches!(
+                response,
+                notify_rust::NotificationResponse::Default
+                    | notify_rust::NotificationResponse::Action(_)
+            ) {
+                ipc::show_main_window(&app);
+                ipc::emit(&app, &ShellEvent::Thread { id });
+            }
         });
     }
 }

@@ -55,7 +55,7 @@ pub(crate) fn run_in_fixture(name: &str) -> bool {
         .unwrap();
     let mut child = std::process::Command::new(std::env::current_exe().unwrap());
     #[cfg(unix)]
-    child.env("PATH", bin.path());
+    child.env("PATH", bin.path()).env("HOME", home.path());
     for (key, _) in std::env::vars_os() {
         if key
             .to_str()
@@ -267,8 +267,8 @@ cases! {
     TaskInbox "task_inbox" => "task.inbox", r#"{"state":"pending","limit":5}"#;
     TaskRespond "task_respond" => "task.respond", r#"{"task_id":"task-123","expected_revision":1,"response":"accept","command_id":"task-response"}"#;
     ConnectorAccountList "connector_account_list" => "connector.account.list", "{}";
-    ConnectorAccountBind "connector_account_bind" => "connector.account.bind", r#"{"account_id":"gh-test","kind":"github","secret":"fixture","host":"github.example","scopes":["repo"]}"#
-        => r#"{"account_id":"gh-test","kind":"github","host":"github.example","scopes":["repo"],"credential":{"kind":"pat","secret":"fixture"}}"#;
+    ConnectorAccountBind "connector_account_bind" => "connector.account.bind", r#"{"account_id":"gh-test","kind":"github","secret":"fixture","label":"Work","host":"github.example","scopes":["repo"]}"#
+        => r#"{"account_id":"gh-test","kind":"github","label":"Work","host":"github.example","scopes":["repo"],"credential":{"kind":"pat","secret":"fixture"}}"#;
     ConnectorAccountRemove "connector_account_remove" => "connector.account.remove", r#"{"account_id":"gh-test","expected_generation":8}"#;
     ConnectorAccountResources "connector_account_resources" => "connector.account.resources", r#"{"account_id":"gh-test"}"#;
     ConnectorAccountStatus "connector_account_status" => "connector.account.status", r#"{"account_id":"gh-work","probe":true}"#;
@@ -276,16 +276,16 @@ cases! {
     StackList "stack_list" => "stack.list", "{}";
     StackMerge "stack_merge" => "stack.merge", r#"{"stack_id":"s1","confirmed":true}"#
         => r#"{"stack_id":"s1","confirmed":true,"command_id":"<uuid>"}"#;
-    LinearDocPublish "linear_doc_publish" => "tracker.linear.doc.publish", r#"{"linear_project_id":"p1","document_id":"doc-1","confirmed":true}"#
-        => r#"{"linear_project_id":"p1","document_id":"doc-1","confirmed":true,"command_id":"<uuid>"}"#;
+    LinearDocPublish "linear_doc_publish" => "tracker.linear.doc.publish", r#"{"linear_project_id":"p1","document_id":"doc-1","title":"Workflow report","confirmed":true}"#
+        => r#"{"linear_project_id":"p1","document_id":"doc-1","title":"Workflow report","confirmed":true,"command_id":"<uuid>"}"#;
     LinearDocReconcile "linear_doc_reconcile" => "tracker.linear.doc.reconcile", r#"{"publication_id":"pub-1"}"#;
-    LawhPublishDocument "lawh_publish_document" => "lawh.publish_document", r#"{"document":{"document_id":"doc-1","document_type":"plan","digest":"1111111111111111111111111111111111111111111111111111111111111111","body":{"summary":"Plan"}}}"#
-        => r#"{"document":{"document_id":"doc-1","document_type":"plan","digest":"1111111111111111111111111111111111111111111111111111111111111111","body":{"summary":"Plan"},"revision":1,"schema_version":1},"destination":"local","idempotency_key":"desktop:doc-1:1"}"#;
+    LawhPublishDocument "lawh_publish_document" => "lawh.publish_document", r#"{"document":{"document_id":"doc-1","document_type":"plan","title":"Design notes","digest":"1111111111111111111111111111111111111111111111111111111111111111","body":{"summary":"Plan"}}}"#
+        => r#"{"document":{"document_id":"doc-1","document_type":"plan","title":"Design notes","digest":"1111111111111111111111111111111111111111111111111111111111111111","body":{"summary":"Plan"},"revision":1,"schema_version":1},"destination":"local","idempotency_key":"desktop:doc-1:1"}"#;
     LawhDecisions "lawh_decisions" => "lawh.decisions", r#"{"workspace":"acme","project":"default","page":"design","status":"open"}"#;
     LawhInbox "lawh_inbox" => "lawh.inbox", r#"{"workspace":"acme"}"#;
     LawhDecisionAnswer "lawh_decision_answer" => "lawh.decision_answer", r#"{"decision_id":"dc_01","revision":2,"option_id":"accept","expected_seq":3,"idempotency_key":"answer-id"}"#;
-    ComputerUseLeaseAcquire "computer_use_lease_acquire" => "computer_use.lease.acquire", r#"{"thread_id":"t","window_id":1,"allowed_actions":["inspect","press"],"human_confirmed":true}"#
-        => r#"{"thread_id":"t","window_id":1,"allowed_actions":["inspect","press"],"approved_by_human":true,"entry_point":"desktop","consent_attestation":"testattestation"}"#;
+    ComputerUseLeaseAcquire "computer_use_lease_acquire" => "computer_use.lease.acquire", r#"{"thread_id":"t","window_id":1,"ttl_ms":42000,"allowed_actions":["inspect","press"],"human_confirmed":true}"#
+        => r#"{"thread_id":"t","window_id":1,"ttl_ms":42000,"allowed_actions":["inspect","press"],"approved_by_human":true,"entry_point":"desktop","consent_attestation":"testattestation"}"#;
     ComputerUseModeSet "computer_use_mode_set" => "computer_use.mode.set", r#"{"mode":"confirm_each_mutation","human_confirmed":true}"#
         => r#"{"mode":"confirm_each_mutation","consent_attestation":"testattestation"}"#;
     ComputerUseHumanInput "computer_use_human_input" => "computer_use.human_input", r#"{"signal":{"signal":"mouse_moved","x":3,"y":4},"human_confirmed":true}"#
@@ -352,4 +352,36 @@ cases! {
     DecisionKeyClear "decision_key_clear" => "decision.key.clear", "{}";
     DecisionKeyCheck "decision_key_check" => "decision.key.check", "{}";
     DecisionKeyVerify "decision_key_verify" => "decision.key.verify", "{}";
+}
+
+/// Put this test executable alongside a private bundle and give it a private HOME and PATH.
+#[cfg(unix)]
+pub(crate) fn run_beside_sidecar(test: &str) -> bool {
+    const CHILD: &str = "TAMMA_TEST_SIDECAR_BUNDLE";
+    if std::env::var(CHILD).as_deref() == Ok(test) {
+        return false;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let temp = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+    let bundle = temp.path().canonicalize().unwrap();
+    let runner = bundle.join("bundle-test");
+    std::fs::hard_link(exe, &runner).unwrap();
+    let home = bundle.join("home");
+    std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+    let out = std::process::Command::new(&runner)
+        .args(["--exact", test, "--include-ignored", "--nocapture"])
+        .env(CHILD, test)
+        .env("TAMMA_HOME", home.join("state"))
+        .env("HOME", &home)
+        .env("PATH", home.join(".local/bin"))
+        .env_remove("APPIMAGE")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+        "{} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    true
 }

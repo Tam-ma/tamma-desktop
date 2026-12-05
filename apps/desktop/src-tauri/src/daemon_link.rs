@@ -514,6 +514,7 @@ struct TestSeam {
     terminate_grace: Option<Duration>,
     /// Stands in for [`daemon_service::ATTACH_BUDGET`] when Restart waits for the state lock.
     lock_wait: Option<Duration>,
+    startup_wait: Option<Duration>,
 }
 
 /// Raises a flag for as long as it lives.
@@ -950,6 +951,14 @@ impl DaemonLink {
         (home, root)
     }
 
+    fn startup_wait(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(wait) = self.seam.startup_wait {
+            return wait;
+        }
+        AUTOSPAWN_WAIT
+    }
+
     fn terminate_grace(&self) -> Duration {
         #[cfg(test)]
         if let Some(grace) = self.seam.terminate_grace {
@@ -1155,7 +1164,7 @@ impl DaemonLink {
                     g.child = Some(child);
                     g.parent_link = link;
                     g.user_session_secret = Some(secret.clone());
-                    let deadline = tokio::time::Instant::now() + AUTOSPAWN_WAIT;
+                    let deadline = tokio::time::Instant::now() + self.startup_wait();
                     while tokio::time::Instant::now() < deadline {
                         // Quit takes over the service from here.
                         if self.quit_blocked() {
@@ -1608,7 +1617,7 @@ impl DaemonLink {
 
         let mut attempt = Err((None, ClientError::Closed));
         let mut exited: Option<EarlyExit> = None;
-        let deadline = tokio::time::Instant::now() + AUTOSPAWN_WAIT;
+        let deadline = tokio::time::Instant::now() + self.startup_wait();
         while tokio::time::Instant::now() < deadline {
             // Quit takes over the service from here.
             if self.quit_blocked() {
@@ -1689,7 +1698,11 @@ impl DaemonLink {
 
     /// Detect daemon loss (crash, drain-complete, or shutdown) and drive the
     /// lifecycle honestly.
-    fn spawn_watchdog<R: Runtime>(self: &Arc<Self>, app: AppHandle<R>, client: Arc<DaemonClient>) {
+    fn spawn_watchdog<R: Runtime>(
+        self: &Arc<Self>,
+        app: AppHandle<R>,
+        client: Arc<DaemonClient>,
+    ) -> tauri::async_runtime::JoinHandle<()> {
         let link = self.clone();
         tauri::async_runtime::spawn(async move {
             client.closed().await;
@@ -1728,7 +1741,7 @@ impl DaemonLink {
             if owned_lost && link.autospawn_allowed() {
                 link.recover(app, generation).await;
             }
-        });
+        })
     }
 
     /// Decide what follows the loss of this app's service at `now`, for the recovery started in
@@ -3126,6 +3139,7 @@ exit 0
                 tammad: Some(bin.to_path_buf()),
                 terminate_grace: Some(Duration::from_millis(300)),
                 lock_wait: Some(Duration::from_millis(300)),
+                ..Default::default()
             },
             ..DaemonLink::default()
         })
@@ -3639,3 +3653,7 @@ exit 0
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 #[path = "host_command_tests.rs"]
 mod host_command_tests;
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[path = "daemon_stream_tests.rs"]
+mod stream_tests;
