@@ -563,23 +563,16 @@ async fn verify_completion(
     };
     progress("waiting for independent reviews");
 
-    let review_decisions = if dial.is_some() {
-        0
-    } else if revise {
-        2
-    } else {
-        1
-    };
-    for round in 0..review_decisions {
-        progress(&format!("waiting for review round {}", round + 1));
+    if dial.is_none() {
+        let approved_round = usize::from(revise);
         let task = pending_task(&mut c, id).await;
         assert_eq!(task["action_key"], "document-type:review");
         assert_eq!(
             task["title"],
-            if round == 0 {
-                "Review 1 of the change"
-            } else {
+            if revise {
                 "Review 2 of the change"
+            } else {
+                "Review 1 of the change"
             }
         );
         let status = host(&desktop, json!({"op":"workflow_status","workflow_id":id})).await;
@@ -589,26 +582,30 @@ async fn verify_completion(
             .iter()
             .filter(|r| r["kind"] == "diff")
             .collect();
-        assert_eq!(reviews.len(), round + 1);
+        assert_eq!(reviews.len(), approved_round + 1);
         assert_eq!(
-            reviews[round]["reviewers"][0]["account"],
+            reviews[approved_round]["reviewers"][0]["account"],
             "fixture-reviewer"
         );
-        assert_eq!(
-            reviews[round]["verdict"],
-            if revise && round == 0 {
-                "request_changes"
-            } else {
-                "approve"
-            }
-        );
-        if round > 0 {
+        assert_eq!(reviews[approved_round]["verdict"], "approve");
+        if revise {
+            // The first pending review card belongs to the second round. The engine
+            // sent the first round's findings to implementation without asking us.
+            assert_eq!(reviews[0]["verdict"], "request_changes");
+            assert_eq!(reviews[0]["revision_requested"], true);
             assert_eq!(reviews[0]["issues"][0]["description"], comment);
             assert_eq!(reviews[0]["responses"][0]["issueId"], "rounding");
             assert_eq!(
                 reviews[0]["responses"][0]["response"],
                 "Documented how partial pages round up."
             );
+            assert!(status["outputs"]["implement"]["fixes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|fix| {
+                    fix["review_id"] == reviews[0]["document_id"] && fix["passed"] == true
+                }));
         }
         let state = &status["outputs"]["implement"];
         let mut cursor = 0;
@@ -631,16 +628,13 @@ async fn verify_completion(
         )
         .await;
         assert!(diff.to_string().contains("regression.test.js"), "{diff}");
-        assert_eq!(
-            diff.to_string().contains("Round up partial pages"),
-            round == 1
-        );
+        assert_eq!(diff.to_string().contains("Round up partial pages"), revise);
         assert_eq!(git(&repo, &["rev-parse", "main"]), state["base_oid"]);
-        progress(&format!("accepting review round {}", round + 1));
+        progress(&format!("accepting review round {}", approved_round + 1));
         let accept = call(
             &mut c,
             "task.respond",
-            json!({"task_id":task["task_id"],"expected_revision":task["revision"],"command_id":format!("accept-review-{round}"),"response":"accept"}),
+            json!({"task_id":task["task_id"],"expected_revision":task["revision"],"command_id":format!("accept-review-{approved_round}"),"response":"accept"}),
         );
         accept.await;
     }

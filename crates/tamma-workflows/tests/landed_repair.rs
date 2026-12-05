@@ -50,7 +50,6 @@ fn readiness_project() -> (Harness, std::path::PathBuf) {
 }
 
 #[test]
-#[ignore = "BUG: checking again on a landed test_count gap only reruns the same suite"]
 fn landed_test_count_revision_reaches_the_implementer_and_verifies_its_change() {
     let (h, repo) = readiness_project();
     let mut cfg = h.config();
