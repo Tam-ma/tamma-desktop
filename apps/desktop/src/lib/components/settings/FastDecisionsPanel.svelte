@@ -263,7 +263,8 @@
     }
   }
 
-  async function commitPoint(pointId: DecisionPointId, next: DecisionPointPolicy): Promise<void> {
+  /** Resolves true once the daemon confirmed the write, false when it was refused. */
+  async function commitPoint(pointId: DecisionPointId, next: DecisionPointPolicy): Promise<boolean> {
     pointBusy = pointId;
     pointError = null;
     pointStatus = null;
@@ -271,8 +272,10 @@
       await daemon.setFastDecisionPoint(pointId, next);
       const meta = DECISION_POINT_META.find((p) => p.id === pointId);
       pointStatus = `${meta?.label ?? pointId}: ${DECISION_MODE_LABELS[next.mode]}.`;
+      return true;
     } catch (e) {
       pointError = e instanceof Error ? e.message : "Could not save this decision setting.";
+      return false;
     } finally {
       pointBusy = null;
     }
@@ -305,13 +308,15 @@
       return;
     }
     const current = settings.points.P3;
-    await commitPoint("P3", {
+    const saved = await commitPoint("P3", {
       ...current,
       role_models: {
         ...current.role_models,
         [role]: { small, large },
       },
     });
+    // Keep a refused pair in the form so the person can retry it as typed.
+    if (!saved) return;
     pairSmall = "";
     pairLarge = "";
   }

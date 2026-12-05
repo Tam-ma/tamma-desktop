@@ -2888,7 +2888,11 @@ fn classify_read(
             }
         }
     }
-    best.unwrap_or_else(|| unknown_classification(1))
+    // `expand_path_braces` returns at least one alternative, and each one sets `best`: an
+    // on-disk glob that matches nothing yields the pattern itself, and its only empty result
+    // (an exhausted budget) returned above. The public entry points catch any panic and fail
+    // closed to `unknown`, the same result the old fallback gave.
+    best.expect("every path alternative yields a classification")
 }
 
 fn path_is_inside_state_root(
@@ -3114,7 +3118,8 @@ fn classify_edit(
             }
         }
     }
-    best.unwrap_or_else(|| unknown_classification(1))
+    // See `classify_read`: every alternative sets `best` or returns on an exhausted budget.
+    best.expect("every path alternative yields a classification")
 }
 
 /// Wrapper-stripping result for a single shell command segment.
@@ -6008,11 +6013,7 @@ fn literal_cd_target(text: &str) -> Option<Option<String>> {
 }
 
 fn rejection_code(r: MapRejectionReason) -> String {
-    let raw = serde_json::to_value(r)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .unwrap_or_else(|| "unknown".to_owned());
-    format!("map.{raw}")
+    format!("map.{}", r.as_str())
 }
 
 fn raised_by(cls: &Classification) -> Option<String> {
@@ -15423,14 +15424,13 @@ fn evaluate_configured_remote_url_risk(
 ) -> RemoteUrlRisk {
     let cfg = load_repo_git_config_remotes(repo, ctx);
     let global_rules = load_global_git_url_rules(cmd_env, ctx);
+    // Both loaders above set the shared walk deadline (or hit a cache filled after setting it in
+    // this same per-call state), so it is only read here.
     let walk_deadline = ctx
         .eval_state
         .lock()
         .ok()
-        .map(|mut s| {
-            *s.walk_deadline
-                .get_or_insert_with(|| ctx.walk_deadline_from_now())
-        })
+        .and_then(|s| s.walk_deadline)
         .unwrap_or_else(|| ctx.walk_deadline_from_now());
 
     let mut worst = if cfg.failed_closed || global_rules.failed_closed {

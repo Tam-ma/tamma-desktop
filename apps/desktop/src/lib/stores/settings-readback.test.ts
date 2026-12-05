@@ -68,8 +68,7 @@ it("clears the composer and picker when the account list and routing order canno
   expect(store.modelCatalog).toEqual([]);
 });
 
-// BUG: a slow handoff to a different project can let the first project's routing overwrite the composer.
-it.fails("retains the selected project's chat model when the prior project's routing reply arrives", async () => {
+it("retains the selected project's chat model when the prior project's routing reply arrives", async () => {
   const store = new DaemonStore();
   let finish!: (value: unknown) => void;
   vi.spyOn(store, "call").mockImplementation(async op => {
