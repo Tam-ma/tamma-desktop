@@ -1724,9 +1724,8 @@ impl DaemonLink {
                 g.last_error_code = None;
                 g.last_error_folder = None;
                 g.restarting = false;
-                let info = info_for(&client, g.endpoint.as_ref()).ok_or_else(|| {
-                    err("DAEMON.RESTART_FAILED", "Tamma did not finish connecting")
-                })?;
+                let info = info_for(&client, g.endpoint.as_ref())
+                    .expect("try_dial_once negotiated daemon.hello");
                 if let Some(state) = app.try_state::<BridgeState>() {
                     let _ = state.apply(app, LifecycleEvent::DaemonAttached);
                 }
