@@ -9,7 +9,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
-use tamma_providers::clock::SystemClock;
+use tamma_providers::clock::{Clock, SystemClock};
 use tamma_providers::drivers::ScriptedFactory;
 use tamma_providers::{AmbientEnv, HubConfig, ProviderHub};
 use tamma_store::{Store, StoreConfig};
@@ -76,6 +76,10 @@ fn spec<T: serde::de::DeserializeOwned>(v: Value) -> T {
 
 impl Fx {
     pub fn new() -> Fx {
+        Self::with_clock(Arc::new(SystemClock))
+    }
+
+    pub fn with_clock(clock: Arc<dyn Clock>) -> Fx {
         let tmp = tempfile::tempdir().unwrap();
         let base = tamma_core::paths::canonicalize(tmp.path()).unwrap();
         let home = base.join("home");
@@ -105,7 +109,7 @@ impl Fx {
                 HubConfig {
                     providers_dir: home.join("providers"),
                     factory: factory.clone(),
-                    clock: Arc::new(SystemClock),
+                    clock,
                     ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
                     default_mcp_servers: Vec::new(),
                     env_secrets: std::sync::Arc::new(tamma_providers::env_secrets::NoKeychain),

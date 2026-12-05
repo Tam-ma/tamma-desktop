@@ -27,3 +27,9 @@ it("reports a missing optional SDK", async () => {
   vi.doMock(SDK_PACKAGE, () => { throw new Error("unavailable"); });
   await expect(loadInstalledSdk()).rejects.toThrow("not installed");
 });
+
+it("leaves the version unknown when package metadata omits a version", async () => {
+  vi.doMock(SDK_PACKAGE, () => ({ query: () => [] }));
+  vi.doMock(SDK_PACKAGE + "/package.json", () => ({ default: {} }));
+  expect((await loadInstalledSdk()).version).toBeNull();
+});

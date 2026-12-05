@@ -83,6 +83,10 @@
   }
 
   function reset(section: ConfigSection): void {
+    if (section === "general") {
+      draft = resetSection(page === undefined ? resetSection(draft, "general") : draft, "review");
+      return;
+    }
     draft = resetSection(draft, section);
     if (section === "tasks") draft = adaptPreset(draft, daemon.choices);
   }

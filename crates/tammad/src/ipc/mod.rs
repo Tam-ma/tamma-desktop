@@ -41,3 +41,7 @@ pub use secret_hooks::SecretHooks;
 pub(crate) use terminal::event_sink as terminal_event_sink;
 pub(crate) use threads::{kicker as thread_kicker, ThreadGovernance};
 pub(crate) use workspace::record as record_event;
+
+#[cfg(test)]
+#[path = "tests/store_delivery.rs"]
+mod store_delivery;

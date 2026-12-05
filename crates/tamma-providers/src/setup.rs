@@ -1407,3 +1407,6 @@ mod tests {
         assert!(!plain_arg(""));
     }
 }
+
+#[cfg(test)]
+mod session_history_tests;

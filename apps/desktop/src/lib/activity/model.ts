@@ -246,7 +246,7 @@ export function compareActivitySeq(a: string, b: string): number {
 export function mergeActivityItems(current: readonly ActivityItem[], incoming: readonly ActivityItem[]): ActivityItem[] {
   const byId = new Map<string, ActivityItem>();
   for (const item of [...current, ...incoming]) byId.set(item.id, item);
-  return [...byId.values()].sort((a, b) => compareActivitySeq(b.seq, a.seq) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return [...byId.values()].sort((a, b) => compareActivitySeq(b.seq, a.seq) || (a.id < b.id ? -1 : 1));
 }
 
 export function normalizeReplaySteps(raw: unknown): { steps: ActivityItem[]; truncated: boolean } {

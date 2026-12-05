@@ -27,7 +27,6 @@ fn nested_help_resolves_after_global_flags_and_documents_local_options() {
 }
 
 #[test]
-#[ignore = "BUG: clip emits an ellipsis when the requested width is zero"]
 fn clipping_to_zero_columns_yields_empty_text() {
     assert_eq!(tamma_cli::format::clip("abc", 0), "");
 }
@@ -99,7 +98,6 @@ fn every_leaf_option_and_positional_reaches_the_typed_parser() {
 }
 
 #[test]
-#[ignore = "BUG: rendering a row wider than its headers indexes past the column widths"]
 fn surplus_cells_do_not_crash_the_human_table_renderer() {
     let table = tamma_cli::format::table(&["Name"], &[vec!["First".into(), "extra".into()]]);
     assert!(table.lines().nth(1).unwrap().contains("First"));

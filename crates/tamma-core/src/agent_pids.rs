@@ -315,3 +315,7 @@ fn global_helpers_share_the_guard_registration() {
     drop(guard);
     assert!(!contains(4_100_003));
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/interrupted_registration.rs"]
+mod interrupted_registration;

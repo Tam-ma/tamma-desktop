@@ -52,7 +52,6 @@ fn committed_outbox_survives_restart_until_acknowledged() {
 }
 
 #[test]
-#[ignore = "BUG: retrying an outbox row with an invalid key generates a new command id"]
 fn malformed_outbox_key_cannot_change_the_store_identity_on_retry() {
     let home = tempfile::tempdir().unwrap();
     let db = db::open(&home.path().join("db.sqlite")).unwrap();
@@ -65,7 +64,6 @@ fn malformed_outbox_key_cannot_change_the_store_identity_on_retry() {
 }
 
 #[test]
-#[ignore = "BUG: merging error detail overwrites the stable code used to decide whether to retry"]
 fn adding_error_detail_preserves_the_original_uncertain_outcome() {
     use tamma_connectors::{error::codes, ConnectorError};
     let uncertain = ConnectorError::conflict(codes::UNCERTAIN, "reply lost")
