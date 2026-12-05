@@ -7582,14 +7582,15 @@ impl ProviderHub {
     /// `provider.budget.set`.
     pub fn budget_set(&self, spec: BudgetSetSpec) -> Result<Value, HubError> {
         let mut inner = self.lock();
+        let mut cost = inner.state.cost.clone();
         let mut out = json!({});
         if let Some(book) = spec.prices {
             let version = book.version.clone();
-            inner.state.cost.set_price_book(book)?;
+            cost.set_price_book(book)?;
             out["price_book_version"] = json!(version);
         }
         if let Some(scope) = &spec.scope {
-            let b = inner.state.cost.set_budget(
+            let b = cost.set_budget(
                 scope,
                 spec.period.unwrap_or(Period::Monthly),
                 spec.hard_limit_micros,
@@ -7603,7 +7604,11 @@ impl ProviderHub {
                 "provide a budget `scope` and/or a `prices` price book",
             ));
         }
-        self.save(&inner)?;
+        let previous = std::mem::replace(&mut inner.state.cost, cost);
+        if let Err(err) = self.save(&inner) {
+            inner.state.cost = previous;
+            return Err(err);
+        }
         self.emit(vec![ProviderEvent::new(ev::BUDGET_UPDATED, out.clone())]);
         Ok(out)
     }
@@ -8947,6 +8952,21 @@ mod account_reuse_tests {
 
     fn hub(dir: &std::path::Path) -> Arc<ProviderHub> {
         hub_with(dir, crate::drivers::ScriptedFactory::new())
+    }
+
+    #[test]
+    fn invalid_combined_budget_edits_preserve_the_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let before = hub.budget_status(None).unwrap();
+        for edit in [
+            json!({"prices": {"version": "new", "models": {}}, "scope": "project:test", "currency": "EUR"}),
+            json!({"prices": {"version": "", "models": {}}, "scope": "project:test", "hard_limit_micros": 5}),
+        ] {
+            let spec = serde_json::from_value(edit).unwrap();
+            assert!(hub.budget_set(spec).is_err());
+            assert_eq!(hub.budget_status(None).unwrap(), before);
+        }
     }
 
     /// Every turn takes the pre-launch seal step first, even one that would start no

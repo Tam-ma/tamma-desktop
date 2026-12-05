@@ -125,10 +125,10 @@ impl<'a> Msg<'a> {
         Msg::decode(self.bytes(n)?)
     }
 
-    fn text(&self, n: u64) -> String {
+    fn text(&self, n: u64) -> &str {
         self.bytes(n)
             .and_then(|b| std::str::from_utf8(b).ok())
-            .map(|s| s.trim().chars().take(128).collect())
+            .map(str::trim)
             .unwrap_or_default()
     }
 }
@@ -302,7 +302,7 @@ fn row_calls(blob: &[u8], step: bool, session: &str, rowid: i64, out: &mut Db) {
     };
     let names: Vec<String> = name_fields
         .iter()
-        .map(|f| model_name(&model.text(*f)))
+        .map(|f| model_name(&model.text(*f).chars().take(128).collect::<String>()))
         .collect();
     let name = names
         .iter()
@@ -349,6 +349,7 @@ fn row_calls(blob: &[u8], step: bool, session: &str, rowid: i64, out: &mut Db) {
                 .iter()
                 .map(|k| usage.text(*k))
                 .filter(|k| !k.is_empty())
+                .map(str::to_owned)
                 .collect(),
             fallback_id: format!("{session}:{source}:{rowid}:{slot}"),
             model_id,
@@ -508,12 +509,35 @@ struct Merged {
 
 /// The same call recorded in several rows (a generation and its step) is one call: the largest
 /// counts and a concrete model name win.
-fn merge(candidates: &[Candidate]) -> Vec<Merged> {
-    let mut merged: Vec<Merged> = Vec::new();
+fn merge(candidates: Vec<Candidate>) -> Vec<Merged> {
+    fn root(parents: &mut [usize], mut i: usize) -> usize {
+        while parents[i] != i {
+            parents[i] = parents[parents[i]];
+            i = parents[i];
+        }
+        i
+    }
+
+    // Resolve every alias before accumulating usage, including links between earlier groups.
+    // The smallest row index names each group, so aggregation keeps the original row order.
+    let mut parents: Vec<usize> = (0..candidates.len()).collect();
     let mut by_key: HashMap<&str, usize> = HashMap::new();
-    for c in candidates {
-        let found = c.keys.iter().find_map(|k| by_key.get(k.as_str()).copied());
-        let i = match found {
+    for (i, c) in candidates.iter().enumerate() {
+        for key in &c.keys {
+            if let Some(other) = by_key.insert(key, i) {
+                let left = root(&mut parents, i);
+                let right = root(&mut parents, other);
+                parents[left.max(right)] = left.min(right);
+            }
+        }
+    }
+    drop(by_key);
+
+    let mut merged: Vec<Merged> = Vec::new();
+    let mut group_indices = vec![None::<usize>; candidates.len()];
+    for (i, c) in candidates.into_iter().enumerate() {
+        let group = root(&mut parents, i);
+        match group_indices[group] {
             Some(i) => {
                 let m = &mut merged[i];
                 m.input = m.input.max(c.input);
@@ -522,7 +546,7 @@ fn merge(candidates: &[Candidate]) -> Vec<Merged> {
                 m.cache_read = m.cache_read.max(c.cache_read);
                 m.cache_write = m.cache_write.max(c.cache_write);
                 if !concrete(&m.name) && (concrete(&c.name) || m.name.is_empty()) {
-                    m.name = c.name.clone();
+                    m.name = c.name;
                     if c.model_id != 0 {
                         m.model_id = c.model_id;
                     }
@@ -530,31 +554,24 @@ fn merge(candidates: &[Candidate]) -> Vec<Merged> {
                 if m.model_id == 0 {
                     m.model_id = c.model_id;
                 }
-                m.ids.push(c.fallback_id.clone());
-                m.ids.extend(c.keys.iter().cloned());
-                i
+                m.ids.push(c.fallback_id);
+                m.ids.extend(c.keys);
             }
             None => {
+                group_indices[group] = Some(merged.len());
+                let mut ids = c.keys;
+                ids.push(c.fallback_id);
                 merged.push(Merged {
-                    ids: c
-                        .keys
-                        .iter()
-                        .cloned()
-                        .chain([c.fallback_id.clone()])
-                        .collect(),
+                    ids,
                     model_id: c.model_id,
-                    name: c.name.clone(),
+                    name: c.name,
                     input: c.input,
                     output: c.output,
                     reasoning: c.reasoning,
                     cache_read: c.cache_read,
                     cache_write: c.cache_write,
                 });
-                merged.len() - 1
             }
-        };
-        for k in &c.keys {
-            by_key.insert(k.as_str(), i);
         }
     }
     merged
@@ -617,7 +634,7 @@ pub fn conversation_calls(path: &Path) -> Result<Vec<Call>, Unread> {
         Read::NotConversation => return Err(Unread::NotConversation),
         Read::Busy => return Err(Unread::Busy),
     };
-    Ok(merge(&db.candidates)
+    Ok(merge(db.candidates)
         .into_iter()
         .map(|m| Call {
             model: model_for(&m, &db.names),
@@ -764,6 +781,69 @@ mod tests {
         assert_eq!(model_name("  "), "");
         assert!(concrete("gemini-3-flash-preview"));
         assert!(!concrete("model_placeholder_m26"));
+    }
+
+    #[test]
+    fn an_alias_chain_keeps_usage_and_ids_from_each_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("calls.db");
+        let conn = db(&path);
+        for (i, row) in [
+            usage(1016, 7, 0, 0, 0, "first"),
+            usage(1016, 0, 3, 0, 0, "second").text(7, "second-alias"),
+            usage(1016, 0, 0, 5, 0, "third"),
+            usage(1016, 7, 0, 0, 0, "first").text(12, "second"),
+            usage(1016, 0, 0, 5, 0, "third").text(12, "second-alias"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            put(
+                &conn,
+                "gen_metadata",
+                "data",
+                i as i64,
+                &generation(1016, "Gemini 3.1 Pro", T, row),
+            );
+        }
+        let calls = conversation_calls(&path).unwrap();
+        assert_eq!(calls.len(), 1);
+        let call = &calls[0];
+        assert_eq!((call.input, call.output, call.cache_read), (7, 3, 5));
+        for id in ["first", "second", "second-alias", "third"] {
+            assert!(call.ids.iter().any(|existing| existing == id));
+        }
+        assert_eq!(
+            call.ids
+                .iter()
+                .filter(|id| id.starts_with("calls:gen:"))
+                .count(),
+            5
+        );
+    }
+
+    #[test]
+    fn response_ids_keep_their_suffix_after_a_shared_long_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("calls.db");
+        let conn = db(&path);
+        let prefix = "r".repeat(128);
+        let first = format!("{prefix}a");
+        let second = format!("{prefix}b");
+        for (row, id, input) in [(1, &first, 2), (2, &second, 3), (3, &first, 2)] {
+            put(
+                &conn,
+                "gen_metadata",
+                "data",
+                row,
+                &generation(1016, "", T, usage(1016, input, 0, 0, 0, id)),
+            );
+        }
+        let calls = conversation_calls(&path).unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.iter().map(|call| call.input).sum::<u64>(), 5);
+        assert!(calls[0].ids.contains(&first));
+        assert!(calls[1].ids.contains(&second));
     }
 
     #[test]
