@@ -89,13 +89,8 @@ impl KdfParams {
 
 fn derive(passphrase: &str, salt: &[u8], params: KdfParams) -> Result<Zeroizing<[u8; 32]>> {
     params.validate()?;
-    let p =
-        Params::new(params.memory_kib, params.passes, params.lanes, Some(32)).map_err(|_| {
-            SaqrError::invalid(
-                codes::BACKUP_PARAMS,
-                "key-derivation parameters are invalid",
-            )
-        })?;
+    let p = Params::new(params.memory_kib, params.passes, params.lanes, Some(32))
+        .expect("invariant: KdfParams::validate enforces valid Argon2 parameters");
     let mut out = Zeroizing::new([0u8; 32]);
     Argon2::new(Algorithm::Argon2id, Version::V0x13, p)
         .hash_password_into(passphrase.as_bytes(), salt, out.as_mut_slice())
@@ -281,7 +276,7 @@ pub fn export(
         registry,
     };
     let plaintext = Zeroizing::new(
-        serde_json::to_vec(&wire).map_err(|_| SaqrError::internal("bundle encoding failed"))?,
+        serde_json::to_vec(&wire).expect("invariant: BundleWire JSON serialization is infallible"),
     );
     let salt = random_bytes::<SALT_LEN>();
     let nonce = random_bytes::<NONCE_LEN>();

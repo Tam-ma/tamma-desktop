@@ -139,8 +139,7 @@ impl CdpClient {
         if let Some(sid) = session_id {
             body["sessionId"] = Value::String(sid.to_owned());
         }
-        let text = serde_json::to_string(&body)
-            .map_err(|e| CuError::internal(format!("CDP encode error: {e}")))?;
+        let text = body.to_string();
         self.write_text_frame(&text)?;
 
         let deadline = Instant::now() + timeout;
@@ -307,9 +306,8 @@ impl CdpClient {
             None
         };
 
-        let total = offset
-            .checked_add(len)
-            .ok_or_else(|| CuError::internal("CDP frame size overflow"))?;
+        // `offset <= 14` and `len <= MAX_FRAME_BYTES` (32 MiB), so this sum cannot overflow `usize`.
+        let total = offset + len;
         if self.read_buf.len() < total {
             return Ok(None);
         }

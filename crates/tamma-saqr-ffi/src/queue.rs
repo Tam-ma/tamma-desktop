@@ -235,7 +235,8 @@ impl SaqrOfflineQueue {
     }
 
     pub fn snapshot_json(&self) -> String {
-        serde_json::to_string(&*self.lock()).unwrap_or_else(|_| "{}".to_owned())
+        serde_json::to_string(&*self.lock())
+            .expect("invariant: queue Core JSON serialization is infallible")
     }
 
     /// Enqueues (idempotent by `command_id`). PTY-shaped kinds are refused outright.
