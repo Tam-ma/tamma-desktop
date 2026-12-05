@@ -225,6 +225,14 @@ struct RunRef {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RetryParams {
+    run_id: String,
+    #[serde(default)]
+    command_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ListParams {
     #[serde(default)]
     project_id: Option<String>,
@@ -271,6 +279,21 @@ const MAX_DIFF: usize = 48 * 1024;
 pub const MAX_INTERRUPTED_TURNS: u32 = 2;
 /// The note the next attempt reads after a stopped turn counted as a failed attempt.
 const RECONCILE_TURN: &str = "DEVRUN.AGENT.RECONCILE_REQUIRED";
+
+/// Whether the run holds its step: the last turn's outcome is unknown, so it may have changed
+/// the workspace, and the step is not replayed until the person runs it again
+/// (`devruns.retry`). The drive loop stops on it and `devruns.retry` lifts only this hold.
+fn held(conn: &Connection, row: &DevRunRow) -> Result<bool> {
+    Ok(row.status == status::ACTIVE
+        && row.phase == phase::STEP
+        && row.pending_receipt.is_none()
+        && row.last_error.is_some()
+        && store::data(conn, &row.run_id)?
+            .facts
+            .last_error_code
+            .as_deref()
+            == Some(RECONCILE_TURN))
+}
 const STOPPED_TURN_NOTE: &str = "The previous turn was stopped before it finished.";
 
 /// The start of `text`, at most `max` bytes (a diff is read from its start).
@@ -873,14 +896,7 @@ impl Workflows {
             if row.status != status::ACTIVE {
                 return Ok(row.status);
             }
-            if row.phase == phase::STEP
-                && row.pending_receipt.is_none()
-                && row.last_error.is_some()
-                && self.read(|c| {
-                    Ok(store::data(c, run_id)?.facts.last_error_code.as_deref()
-                        == Some(RECONCILE_TURN))
-                })?
-            {
+            if self.read(|c| held(c, &row))? {
                 return Ok(row.status);
             }
             // The daemon is stopping: no call, turn or test run starts; the step stays for
@@ -2699,6 +2715,63 @@ impl Workflows {
             Some(work) if !work.is_empty() => self.sync_coding_sub_thread(tx, work),
             _ => Ok(()),
         }
+    }
+
+    /// `devruns.retry`: runs a held step again. A turn whose outcome is unknown may have
+    /// changed the workspace, so the run holds the step (`DEVRUN.AGENT.RECONCILE_REQUIRED`)
+    /// instead of replaying it. Only the person, once they have checked the workspace, lifts
+    /// the hold; the step then runs as a fresh turn. Idempotent per `command_id`.
+    pub fn devruns_retry(&self, raw: Value, principal: &str) -> Result<Value> {
+        let normalized = raw.clone();
+        let p: RetryParams = parse(raw)?;
+        if is_agent_principal(principal) {
+            return Err(WorkflowError::invalid(
+                "Only the person can run a held step again.",
+            ));
+        }
+        let now_ms = self.now_ms();
+        let (response, replayed) = self.tx(|tx| {
+            let receipt_entry = match &p.command_id {
+                Some(cid) => {
+                    let (digest, previous) = receipt_lookup(tx, "devruns.retry", cid, &normalized)?;
+                    if let Some(mut prev) = previous {
+                        prev["replayed"] = json!(true);
+                        return Ok((prev, true));
+                    }
+                    Some((cid.as_str(), digest))
+                }
+                None => None,
+            };
+            let row = store::load(tx, &p.run_id)?;
+            if !held(tx, &row)? {
+                return Err(WorkflowError::conflict("Tamma is not holding this step."));
+            }
+            let mut local = store::data(tx, &p.run_id)?;
+            local.facts.last_error_code = None;
+            local.facts.last_error_data = None;
+            store::save_facts(tx, &p.run_id, &local.facts)?;
+            tx.execute(
+                "UPDATE dev_runs SET last_error = NULL, updated_at_ms = ?2 WHERE run_id = ?1",
+                params![p.run_id, now_ms],
+            )?;
+            let now = store::load(tx, &p.run_id)?;
+            self.sync_work_sub_thread(tx, &now)?;
+            event(
+                tx,
+                "DEVRUN.RUN.RETRIED",
+                &now,
+                json!({"retriedBy": "person"}),
+            )?;
+            let response = view(tx, &now)?;
+            if let Some((cid, digest)) = receipt_entry {
+                receipt_store(tx, "devruns.retry", cid, &digest, &response)?;
+            }
+            Ok((response, false))
+        })?;
+        if !replayed {
+            self.kick_devrun(&p.run_id);
+        }
+        Ok(response)
     }
 
     /// `devruns.cancel`: ends the run (and its debug hand-off). Idempotent. The work run that
