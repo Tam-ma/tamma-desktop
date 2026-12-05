@@ -15,7 +15,7 @@ use std::time::Duration;
 use common::*;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tamma_workflows::devruns::stages::ScriptedDevAgent;
+use tamma_workflows::devruns::stages::{DevAgent, ScriptedDevAgent};
 use tamma_workflows::devruns::{coding, debug, DevStart, Kind};
 use tamma_workflows::ports::{
     ChatModel, ChatReply, ChatRequest, CommandOutcome, CommandRunner, PortError, Scripted,
@@ -3080,5 +3080,98 @@ fn a_question_from_the_coding_run_marks_the_sub_thread_waiting_and_the_answer_cl
         "waiting",
         "still on the implement stage"
     );
+    assert_eq!(implement_sub_thread_status(&f.h, &work), "running");
+}
+
+/// Tells `wf` each time the scripted agent's turns raise or resolve a tool approval, as the
+/// daemon wires the provider turns' approvals listener.
+fn watch_approvals(f: &Fx, wf: &Arc<Workflows>) {
+    let weak = Arc::downgrade(wf);
+    f.agent.watch_approvals(Arc::new(move |work: &str| {
+        if let Some(wf) = weak.upgrade() {
+            wf.coding_approvals_changed(work).unwrap();
+        }
+    }));
+}
+
+/// Scripts a coding run whose debug hand-off asks the person a question.
+fn script_debug_question(f: &Fx) {
+    script_coding_design_red(&f.agent);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    for _ in 0..3 {
+        f.agent.on(
+            Kind::Coding,
+            coding::GREEN,
+            json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        );
+        f.runner.push(101, GREEN_FAIL);
+    }
+    f.agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "The greeting test fails.", "environment": "local",
+            "verdict": "clarify", "questions": [{"text": "Should greet trim spaces?", "options": ["Yes", "No"]}]}),
+    );
+}
+
+#[test]
+fn a_tool_approval_from_a_busy_coding_run_marks_the_sub_thread_waiting_until_it_is_resolved() {
+    let f = fx();
+    let wf = Arc::new(f.open());
+    wf.set_kicker(Arc::new(|_: String| {}));
+    watch_approvals(&f, &wf);
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "coding");
+    assert_eq!(implement_sub_thread_status(&f.h, &work), "running");
+
+    // A coding turn asks the person to approve a tool: the person is needed.
+    f.agent.raise_pending_approvals(&work, 1);
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "person");
+    assert_eq!(implement_sub_thread_status(&f.h, &work), "waiting");
+    // It says why, so a reader that thinks the coding run busy takes "waiting" as given.
+    let changed = f.h.events_of("SUBTHREAD.STATUS.CHANGED");
+    assert_eq!(changed.last().unwrap()["waitingOn"], "person");
+
+    // Approved: the coding run works on its own again.
+    f.agent.raise_pending_approvals(&work, 0);
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "coding");
+    assert_eq!(implement_sub_thread_status(&f.h, &work), "running");
+}
+
+#[test]
+fn answering_the_coding_runs_question_keeps_the_sub_thread_waiting_while_an_approval_is_open() {
+    let f = fx();
+    let wf = Arc::new(f.open());
+    watch_approvals(&f, &wf);
+    script_debug_question(&f);
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["feature"]}));
+    let child = run_of(&wf, "debug");
+    assert_eq!(child["waiting_for_you"], true);
+    assert_eq!(implement_sub_thread_status(&f.h, &work), "waiting");
+
+    // A tool approval is still open when the question is answered: still waiting on you.
+    f.agent.set_pending_approvals(1);
+    wf.set_kicker(Arc::new(|_: String| {}));
+    respond(&wf, child["run_id"].as_str().unwrap(), "proceed");
+    assert_eq!(wait_view(&wf, &work)["waiting_on"], "person");
+    assert_eq!(implement_sub_thread_status(&f.h, &work), "waiting");
+}
+
+#[test]
+fn cancelling_a_debug_run_that_asks_the_person_marks_the_sub_thread_working_again() {
+    let f = fx();
+    let wf = f.open();
+    script_debug_question(&f);
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["feature"]}));
+    let child = run_of(&wf, "debug");
+    assert_eq!(child["waiting_for_you"], true);
+    assert_eq!(implement_sub_thread_status(&f.h, &work), "waiting");
+
+    // The debug hand-off is cancelled: its coding run carries on alone, asking nothing.
+    wf.set_kicker(Arc::new(|_: String| {}));
+    wf.devruns_cancel(json!({"run_id": child["run_id"]}), "local:test")
+        .unwrap();
+    assert_ne!(wait_view(&wf, &work)["waiting_on"], "person");
     assert_eq!(implement_sub_thread_status(&f.h, &work), "running");
 }

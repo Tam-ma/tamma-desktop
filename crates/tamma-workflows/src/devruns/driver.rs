@@ -318,15 +318,6 @@ fn event(tx: &Connection, event_type: &'static str, row: &DevRunRow, extra: Valu
         .emit(tx)
 }
 
-/// Says on the work run's stage sub-thread whether this run (or another of the same work)
-/// now asks the person something. The row must already be saved.
-fn sync_work_sub_thread(tx: &Connection, row: &DevRunRow) -> Result<()> {
-    match row.work_workflow_id.as_deref() {
-        Some(work) if !work.is_empty() => crate::engine::sync_coding_sub_thread(tx, work),
-        _ => Ok(()),
-    }
-}
-
 /// A fixed-text Tamma message in the project's thread (never the bug report, the task or a
 /// document).
 fn thread_note(tx: &Connection, row: &DevRunRow, text: &str, now: &str) -> Result<()> {
@@ -2258,7 +2249,7 @@ impl Workflows {
             }
             store::save(tx, &row)?;
             if resync {
-                sync_work_sub_thread(tx, &row)?;
+                self.sync_work_sub_thread(tx, &row)?;
             }
             store::save_facts(tx, run_id, &data.facts)?;
             Ok((after, row.phase == phase::DONE, retry_delay_ms))
@@ -2480,7 +2471,7 @@ impl Workflows {
             row.updated_at_ms = now_ms;
             store::save(tx, &row)?;
             event(tx, "DEVRUN.RUN.ANSWERED", &row, json!({"waitId": p.wait_id, "choice": choice, "answeredBy": "person", "answeredOnDeviceId": on_device, "answers": count}))?;
-            sync_work_sub_thread(tx, &row)?;
+            self.sync_work_sub_thread(tx, &row)?;
             let response = view(tx, &row)?;
             if let Some((cid, digest)) = receipt_entry {
                 receipt_store(tx, "devruns.respond", cid, &digest, &response)?;
@@ -2505,6 +2496,16 @@ impl Workflows {
             })?;
         }
         Ok(latest)
+    }
+
+    /// Says on the work run's stage sub-thread whether the person is now needed, after this
+    /// run's wait opened, was answered or the run was cancelled. The row must already be
+    /// saved.
+    fn sync_work_sub_thread(&self, tx: &Connection, row: &DevRunRow) -> Result<()> {
+        match row.work_workflow_id.as_deref() {
+            Some(work) if !work.is_empty() => self.sync_coding_sub_thread(tx, work),
+            _ => Ok(()),
+        }
     }
 
     /// `devruns.cancel`: ends the run (and its debug hand-off). Idempotent. The work run that
@@ -2562,6 +2563,9 @@ impl Workflows {
                 &row,
                 json!({"code": "cancelled", "cancelledBy": by, "withReason": with_reason}),
             )?;
+            // A cancelled debug hand-off that was asking the person leaves its coding run
+            // working on its own: the stage sub-thread no longer waits on the person.
+            self.sync_work_sub_thread(tx, &row)?;
             let children: Vec<String> = store::children(tx, run_id)?
                 .into_iter()
                 .filter(|c| c.status == status::ACTIVE)

@@ -35,6 +35,7 @@ import {
   type RunCompletionItem,
   type SenderKind,
   type StoredEvent,
+  type SubThreadMeta,
   type SubThreadStatus,
   type TaskItem,
   type TaskPriority,
@@ -481,10 +482,30 @@ function clearCodingRun(run: WorkflowRunState): void {
 
 /**
  * A waiting run's stage sub-thread waits on you only while something is asked of you: a run
- * that waits only on its own coding run (busy on its own) works.
+ * that waits only on its own coding run (busy on its own) works. Tool approvals are not in the
+ * stored events: the store adds them from the live turns (`subThreadWaitsOnApproval`).
  */
 function waitingStageStatus(run: WorkflowRunState): SubThreadStatus {
   return run.status === "waiting" && run.codingWait !== undefined ? "running" : "waiting";
+}
+
+/**
+ * Whether a live tool approval makes sub-thread `sub` wait on you: one of its own turn, or, for
+ * its run's current stage, one of any turn of that run. A coding or debug run's turns run under
+ * `{workflow}:coding` / `{workflow}:debug`, which no sub-thread has, so they count for the stage
+ * that waits on them (as `runApprovalCount` counts them for the run).
+ */
+export function subThreadWaitsOnApproval(
+  sub: Pick<SubThreadMeta, "id" | "projectId" | "status" | "workflowId">,
+  runs: Readonly<Record<string, WorkflowRunState>>,
+  approvals: readonly { projectId: string; subThreadId: string | null }[],
+): boolean {
+  if (approvals.some((a) => a.subThreadId === sub.id && a.projectId === sub.projectId)) return true;
+  if (sub.status === "done" || sub.status === "error" || !sub.workflowId) return false;
+  const run = runs[sub.workflowId];
+  if (!run || run.projectId !== sub.projectId || !run.currentStageId) return false;
+  if (sub.id !== `${run.workflowId}:${run.currentStageId}`) return false;
+  return (run.status === "running" || run.status === "waiting") && runApprovalCount(run, approvals) > 0;
 }
 
 /** Whether sub-thread `id` is the current stage of a run busy on its own coding run. */
@@ -561,8 +582,13 @@ function followCodingRun(state: DaemonState, type: string, p: Payload): void {
     case "DEVRUN.RUN.ESCALATED":
     case "DEVRUN.RUN.HALTED":
     case "DEVRUN.RUN.CANCELLED":
-      // A debug hand-off's end hands back to its coding run (whose answer follows).
+      // A debug hand-off's end hands back to its coding run (whose answer follows). Its own
+      // question goes with it (a cancelled hand-off gets no answer): the coding run works on.
       if (root) clearCodingRun(run);
+      else if (run.codingAsks?.kind === current.kind) {
+        delete run.codingAsks;
+        run.codingWait = { kind: "coding", step: null };
+      }
       break;
     default:
       // Started, stepped or answered: working on its own again.
@@ -1248,8 +1274,10 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const isLead = bool(p, "isLead") ?? bool(p, "is_lead");
       if (existing) {
         // Older daemons say "waiting" for a stage whose run is busy on its own coding run:
-        // nothing is asked of you, so it stays working.
-        if (status) existing.status = status === "waiting" && busyCodingStage(state, id, str(p, "workflowId") ?? existing.workflowId ?? null) ? "running" : status;
+        // nothing is asked of you, so it stays working. A status that says what it waits on
+        // (`waitingOn`, e.g. a tool approval of that coding run) is taken as given.
+        const said = str(p, "waitingOn") !== null;
+        if (status) existing.status = status === "waiting" && !said && busyCodingStage(state, id, str(p, "workflowId") ?? existing.workflowId ?? null) ? "running" : status;
         const workflowId = str(p, "workflowId");
         if (workflowId) existing.workflowId = workflowId;
         if (parentThreadId) existing.parentThreadId = parentThreadId;
@@ -1257,6 +1285,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         if (failure) existing.failure = failure;
         else if (status && status !== "error") delete existing.failure;
         existing.title = stageTitle ?? existing.title;
+        // A stage that starts or stops waiting on you (a tool approval) moves its project too.
+        if (said) syncProjectWorkflowStatus(state, existing.projectId);
         return;
       }
       const projectId = str(p, "projectId");
@@ -1272,7 +1302,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         ...(isLead !== null ? { isLead } : {}),
         workflowStage: !!str(p, "workflowId") && !parentThreadId,
         title: stageTitle ?? "",
-        status: status === "waiting" && busyCodingStage(state, id, str(p, "workflowId")) ? "running" : status ?? "running",
+        status: status === "waiting" && str(p, "waitingOn") === null && busyCodingStage(state, id, str(p, "workflowId")) ? "running" : status ?? "running",
         lines: [],
       });
       return;

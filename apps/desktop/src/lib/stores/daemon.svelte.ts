@@ -38,7 +38,7 @@ import {
   type FastDecisionSettings,
 } from "../decisions/fast-decisions";
 import { appendChatTurnEvents, settleCommittedTurn, type ChatStream } from "./chat-stream";
-import { asStudioConfig, decisionOptions, plainDecisionSummary, plainDecisionTitle, pushThread } from "./projection";
+import { asStudioConfig, decisionOptions, plainDecisionSummary, plainDecisionTitle, pushThread, subThreadWaitsOnApproval } from "./projection";
 import { readEscalation } from "../lawh/escalation";
 import { i18n } from "../i18n/i18n.svelte";
 import { normalizeValidation } from "../config/layers";
@@ -156,7 +156,9 @@ export class DaemonStore {
   liveChildren = $state<string[]>([]);
   lastSteerIds = $state<Record<string, string>>({});
   projectSubThreads = $derived(this.state.subThreads.filter(s => s.projectId === this.state.activeProjectId).map(sub => {
-    if (this.approvals.some(a => a.subThreadId === sub.id && a.projectId === sub.projectId)) return { ...sub, status: "waiting" as const };
+    // A tool approval of the sub-thread's own turn, or of a turn its run's current stage waits
+    // on (its coding or debug run's, under `{workflow}:coding` / `{workflow}:debug`), waits on you.
+    if (subThreadWaitsOnApproval(sub, this.state.workflowRuns, this.approvals)) return { ...sub, status: "waiting" as const };
     if (this.liveChildren.includes(sub.id)) return { ...sub, status: "running" as const };
     return sub;
   }));

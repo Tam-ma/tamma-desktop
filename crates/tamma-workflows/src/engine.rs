@@ -1535,22 +1535,38 @@ fn sub_thread(
     status: &str,
     failure: Option<&Value>,
 ) -> Result<()> {
+    sub_thread_waiting_on(conn, wf, stage, ty, status, failure, None)
+}
+
+/// [`sub_thread`], saying too what a waiting stage waits on (see [`waiting_on`]): readers
+/// take its `status` as given then, even while they think its coding run busy on its own (a
+/// tool approval of that run waits on the person).
+fn sub_thread_waiting_on(
+    conn: &Connection,
+    wf: &WorkflowRow,
+    stage: &StageDef,
+    ty: &'static str,
+    status: &str,
+    failure: Option<&Value>,
+    waiting_on: Option<&str>,
+) -> Result<()> {
     let id = format!("{}:{}", wf.workflow_id, stage.id());
-    ev(
-        ty,
-        json!({
-            "subThreadId": id,
-            "projectId": wf.project_id,
-            "agent": stage.agent(),
-            "title": stage_title(stage.id()),
-            "failure": failure,
-            "status": status,
-            "workflowId": wf.workflow_id,
-        }),
-    )
-    .tag("workflowId", &wf.workflow_id)
-    .tag("projectId", &wf.project_id)
-    .emit(conn)
+    let mut payload = json!({
+        "subThreadId": id,
+        "projectId": wf.project_id,
+        "agent": stage.agent(),
+        "title": stage_title(stage.id()),
+        "failure": failure,
+        "status": status,
+        "workflowId": wf.workflow_id,
+    });
+    if let Some(on) = waiting_on {
+        payload["waitingOn"] = json!(on);
+    }
+    ev(ty, payload)
+        .tag("workflowId", &wf.workflow_id)
+        .tag("projectId", &wf.project_id)
+        .emit(conn)
 }
 
 /// What a waiting stage's sub-thread says: `waiting` (Desktop: "Waiting on you") only when
@@ -1563,11 +1579,18 @@ fn sub_thread_wait_status(gate: &str, waiting_on: Option<&str>) -> &'static str 
     }
 }
 
-/// Says again on the work run's stage sub-thread whether its coding run asks the person
-/// something, as the coding (or debug) run's own wait opens or is answered: `waiting` while
-/// one of them waits on the person, `running` once nothing does. Nothing for a work run that
-/// is not waiting on a coding run.
-pub(crate) fn sync_coding_sub_thread(conn: &Connection, workflow_id: &str) -> Result<()> {
+/// Says again on the work run's stage sub-thread whether the person is needed, as its coding
+/// (or debug) run's own wait opens, is answered or is cancelled, and as a turn of those runs
+/// raises or resolves a tool approval: `waiting` while the run waits on the person (a
+/// question, a tool approval, a task card) or stalled, `running` while it waits only on its
+/// coding run working on its own. Reads the same [`coding_view`] and [`waiting_on`] as
+/// `workflow.status`, so the two cannot drift apart. Nothing for a work run that is not
+/// waiting on an open coding run.
+pub(crate) fn sync_coding_sub_thread(
+    conn: &Connection,
+    workflow_id: &str,
+    live: &CodingLive,
+) -> Result<()> {
     let Some(wf) = conn
         .query_row(
             &format!("{SELECT_WORKFLOW} WHERE workflow_id = ?1"),
@@ -1584,15 +1607,21 @@ pub(crate) fn sync_coding_sub_thread(conn: &Connection, workflow_id: &str) -> Re
     let Some(stage) = wf.graph.get(wf.stage_index) else {
         return Ok(());
     };
-    let runs = crate::devruns::store::open_for_work(conn, &wf.workflow_id)?;
-    if runs.is_empty() {
+    let Some(coding) = coding_view(conn, &wf, live)? else {
         return Ok(());
-    }
-    let asks = runs
-        .iter()
-        .any(|r| r.phase == crate::devruns::store::phase::HUMAN && r.waiting_for == "human");
-    let status = if asks { "waiting" } else { "running" };
-    sub_thread(conn, &wf, stage, "SUBTHREAD.STATUS.CHANGED", status, None)
+    };
+    let tasks = !pending_tasks(conn, &wf)?.is_empty();
+    let on = waiting_on(&wf, tasks, Some(&coding));
+    let status = sub_thread_wait_status("devrun", on);
+    sub_thread_waiting_on(
+        conn,
+        &wf,
+        stage,
+        "SUBTHREAD.STATUS.CHANGED",
+        status,
+        None,
+        on,
+    )
 }
 
 fn wf_event(
@@ -2143,6 +2172,25 @@ impl Workflows {
             approvals: self.coding_approvals(workflow_id),
             driving: self.devruns_driving(),
         }
+    }
+
+    /// Says again on work run `workflow_id`'s stage sub-thread whether the person is needed
+    /// (see [`sync_coding_sub_thread`]). Reads the live approvals inside the caller's
+    /// transaction, so of two syncs racing the later commit reads the later count.
+    pub(crate) fn sync_coding_sub_thread(
+        &self,
+        conn: &Connection,
+        workflow_id: &str,
+    ) -> Result<()> {
+        sync_coding_sub_thread(conn, workflow_id, &self.coding_live(workflow_id))
+    }
+
+    /// A turn of work run `workflow_id` raised or resolved a tool approval: its stage
+    /// sub-thread says again whether the person is needed (a pending approval is a wait on
+    /// the person, as a coding run's question is). The host calls this from the turns'
+    /// approval listener (see [`crate::devruns::stages::DevAgent::watch_approvals`]).
+    pub fn coding_approvals_changed(&self, workflow_id: &str) -> Result<()> {
+        self.tx(|tx| self.sync_coding_sub_thread(tx, workflow_id))
     }
 
     /// `workflow.status`. `waiting_on` says what a waiting run waits on (`person`, `coding`, or
@@ -4364,9 +4412,10 @@ impl Workflows {
                                 payload["coding"] = json!({"kind": coding["kind"], "step": coding["step"]});
                             }
                         }
-                        let sub_status = sub_thread_wait_status(&kind, payload["waiting_on"].as_str());
+                        let on = payload["waiting_on"].as_str().map(str::to_owned);
+                        let sub_status = sub_thread_wait_status(&kind, on.as_deref());
                         wf_event(tx, "WORKFLOW.RUN.WAITING", wf, "waiting", payload)?;
-                        sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", sub_status, None)?;
+                        sub_thread_waiting_on(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", sub_status, None, on.as_deref())?;
                     }
                     Ok(retry_after_ms)
                 })?;
