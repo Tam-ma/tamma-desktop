@@ -929,3 +929,7 @@ fn restrict_permissions(path: &Path) {
 
 #[cfg(not(unix))]
 fn restrict_permissions(_path: &Path) {}
+
+#[cfg(test)]
+#[path = "../tests/unit/writer_queue.rs"]
+mod writer_queue;

@@ -244,6 +244,14 @@ fn the_approval_check_finds_each_write_and_its_folder() {
     use GitWriteKind::*;
     for (cmd, want) in [
         ("git status && git diff", vec![]),
+        (
+            "pwd && cd app && git status && git commit -m draft",
+            vec![(Commit, app.clone(), false)],
+        ),
+        (
+            "xargs -I {} printf %s {} && git commit -m draft",
+            vec![(Commit, here.clone(), true)],
+        ),
         ("git commit -m x", vec![(Commit, here.clone(), false)]),
         ("git -C app commit -m x", vec![(Commit, app.clone(), false)]),
         (

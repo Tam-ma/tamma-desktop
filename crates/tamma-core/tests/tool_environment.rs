@@ -92,6 +92,13 @@ fn process_resolver_uses_the_platform_path_source() {
 #[test]
 fn short_windows_paths_use_the_installed_expander() {
     use std::path::{Path, PathBuf};
+    let dir = tempfile::tempdir().unwrap();
+    let on_disk = dir.path().join("example~1");
+    std::fs::create_dir(&on_disk).unwrap();
+    assert_eq!(
+        long_form(&on_disk),
+        Some(std::fs::canonicalize(&on_disk).unwrap())
+    );
     install_long_path_expander(|p| {
         (p == Path::new(r"C:\EXAMPL~1")).then(|| PathBuf::from(r"C:\Example Folder"))
     });

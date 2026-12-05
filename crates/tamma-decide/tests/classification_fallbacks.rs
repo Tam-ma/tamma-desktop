@@ -131,3 +131,141 @@ fn a_failed_level_lookup_returns_an_unknown_action_that_requires_a_person() {
     assert_eq!(result.level, 101);
     assert!(result.traits.contains(&ActionTrait::AlwaysHuman));
 }
+
+#[test]
+fn shipped_actions_publish_their_canonical_classification_for_every_name() {
+    use tamma_decide::decision::ActionShape;
+    let matrix = shipped_matrix();
+    let ctx = MatchContext::default();
+    for action in &matrix.actions {
+        for name in std::iter::once(&action.id).chain(&action.aliases) {
+            let result = classify_call(matrix, &ctx, &ToolCall::ActionId { id: name.clone() });
+            assert_eq!(result.action_id, action.id, "{name}");
+            assert_eq!(result.level, action.level, "{name}");
+            assert_eq!(result.shipped_level, action.level, "{name}");
+            assert_eq!(result.level_source.as_str(), "shipped", "{name}");
+            let shape = ActionShape::for_action(&result.action_id, &result.part_decisions).unwrap();
+            let wire = serde_json::to_value(shape).unwrap();
+            assert_eq!(wire["app"], action.app);
+            assert_eq!(wire["scope"], result.scope.as_str());
+            assert_eq!(wire["cost"], result.cost.as_str());
+            assert_eq!(
+                serde_json::to_value(action.traits.affects).unwrap(),
+                result.affects.as_str()
+            );
+            assert_eq!(wire["verb"], serde_json::to_value(&action.verb).unwrap());
+            assert_eq!(wire["where"], serde_json::to_value(&action.where_).unwrap());
+            for flag in &action.traits.flags {
+                assert!(
+                    result.traits.contains(&flag.to_action_trait()),
+                    "{name}: {flag:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn typed_rules_match_their_declared_tool_calls_with_their_declared_facts() {
+    // Isolate each action so a more specific overlapping rule cannot hide a broken rule.
+    let mut matrix = shipped_matrix().clone();
+    for action in &mut matrix.actions {
+        action.match_rules.clear();
+    }
+    for (index, action) in shipped_matrix().actions.iter().enumerate() {
+        let mut context = MatchContext::default();
+        for (name, value) in &action.when {
+            context = context.with_fact(name, value.as_normalized());
+        }
+        for rule in &action.match_rules {
+            let Some((kind, arg)) = rule.split_once('(') else {
+                continue;
+            };
+            let Some(arg) = arg.strip_suffix(')') else {
+                continue;
+            };
+            let example = arg.replace('*', "sample");
+            let call = match kind {
+                "agent" => ToolCall::Agent { token: example },
+                "stage" => ToolCall::Stage { name: example },
+                "rpc" => ToolCall::Rpc { method: example },
+                "doc" => ToolCall::Doc { doc_type: example },
+                "tool" => ToolCall::Tool { name: example },
+                _ => continue,
+            };
+            matrix.actions[index].match_rules.push(rule.clone());
+            let result = classify_call(&matrix, &context, &call);
+            assert_eq!(result.action_id, action.id, "{rule}");
+            assert_eq!(result.matched_by, MatchedBy::Rule, "{rule}");
+            assert_eq!(result.facts_unknown, 0, "{rule}");
+            matrix.actions[index].match_rules.clear();
+        }
+    }
+}
+
+#[test]
+fn matrix_labels_and_compound_levels_follow_the_selected_action() {
+    use tamma_decide::matrix::{ActionMatrix, MatrixError, ShippedLevels};
+    assert!(matches!(
+        ActionMatrix::from_toml("["),
+        Err(MatrixError::Parse(_))
+    ));
+    let m = shipped_matrix();
+    let mut by_level: Vec<_> = m.actions.iter().collect();
+    by_level.sort_by_key(|action| action.level);
+    for pair in by_level.windows(2) {
+        for ordered in [[pair[0], pair[1]], [pair[1], pair[0]]] {
+            let result = m
+                .highest_effective_level(&[&ordered[0].id, &ordered[1].id], &ShippedLevels)
+                .unwrap();
+            let expected = if ordered[1].level > ordered[0].level {
+                ordered[1]
+            } else {
+                ordered[0]
+            };
+            assert_eq!(result.0.id, expected.id);
+            assert_eq!(result.1, expected.level);
+            assert_eq!(result.2.as_str(), "shipped");
+        }
+    }
+    for a in &m.actions {
+        let default = ActionMatrix::describe_action(a, None);
+        assert_eq!(ActionMatrix::describe_action(a, Some("")), default);
+        assert_eq!(
+            ActionMatrix::describe_action(a, Some("Sample")),
+            format!("Sample{}", default.strip_prefix(&a.app).unwrap())
+        );
+    }
+}
+
+#[test]
+fn scan_results_distinguish_independent_vendor_formats_in_one_input() {
+    use tamma_decide::netscan::formats::find_formats;
+    let first = format!("{}{}", ["sk", "-ant-"].concat(), "A".repeat(36));
+    let second = format!("{}{}", ["sk", "-proj-"].concat(), "B".repeat(36));
+    let ids = |s: &str| {
+        find_formats(s)
+            .into_iter()
+            .map(|f| f.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&first), ["anthropic.api_key"]);
+    assert_eq!(ids(&second), ["openai.api_key"]);
+    assert_eq!(
+        ids(&format!("{first} {second}")),
+        ["anthropic.api_key", "openai.api_key"]
+    );
+}
+
+#[test]
+fn a_native_web_search_uses_the_catalog_search_rule() {
+    let result = classify_call(
+        shipped_matrix(),
+        &MatchContext::default(),
+        &ToolCall::WebSearch,
+    );
+    assert_eq!(result.matched_by, MatchedBy::Rule);
+    assert_eq!(result.action_id, "web.search");
+    assert_eq!(result.level, 15);
+    assert!(result.traits.contains(&ActionTrait::ReadOnly));
+}
