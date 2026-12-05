@@ -70,8 +70,7 @@ it("persists LAN and relay choices for the settings reader", async () => {
   });
 });
 
-// BUG: the demo acknowledges a LAN bind and port but the next settings read restores defaults.
-it.fails("reads the same custom LAN endpoint that the fixture acknowledged", async () => {
+it("reads the same custom LAN endpoint that the fixture acknowledged", async () => {
   const call = session();
   await call({ op: "remote_config_set", lan_enabled: true, lan_bind: "127.0.0.1", lan_port: 5000, relay_enabled: false });
   expect(extractRemoteTransportSettings(await call({ op: "remote_config_get" }))).toMatchObject({ lanBind: "127.0.0.1", lanPort: 5000 });
@@ -156,8 +155,7 @@ it("reflects a decision key's presence and removal in verification", async () =>
   expect(await call({ op: "decision_key_verify" })).toMatchObject({ valid: false, status: "missing" });
 });
 
-// BUG: routing_order_get always takes the first role's ranking.
-it.fails("reads back each role's own saved account order", async () => {
+it("reads back each role's own saved account order", async () => {
   const call = session();
   const roles = ["implementer", "reviewer"].map((role) => ({ role, entries: [{ instance_id: role + "-account", model: "fast" }] }));
   await call({ op: "roles_set", roles });
@@ -274,8 +272,7 @@ it("issues separate message receipts for two queued thread sends", async () => {
   expect(second["message_id"]).not.toBe(first["message_id"]);
 });
 
-// BUG: the demo's turn list is always empty, even while a turn is waiting for approval.
-it.fails("lists a started provider turn while its approval is pending", async () => {
+it("lists a started provider turn while its approval is pending", async () => {
   const call = session();
   const started = obj(await call({ op: "provider_turn_start", workflow_id: "run", input: "Review" }));
   const raw = obj(await call({ op: "provider_turn_list" }));

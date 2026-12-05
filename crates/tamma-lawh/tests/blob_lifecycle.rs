@@ -118,7 +118,6 @@ fn null_sink_drains_events_and_reopened_catalog_keeps_the_workspace() {
 }
 
 #[test]
-#[ignore = "BUG: blob coordinates accept ULIDs whose first digit overflows 128 bits"]
 fn blob_coordinates_reject_ids_above_the_maximum_ulid() {
     use tamma_lawh::ids::is_ulid;
     let max = format!("7{}", "Z".repeat(25));

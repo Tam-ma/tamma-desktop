@@ -790,11 +790,7 @@ impl Saqr {
         let device = load_device(&conn, device_id)?
             .ok_or_else(|| SaqrError::not_found(codes::DEVICE_UNKNOWN, "no such device"))?;
         check_desktop_peer(&device)?;
-        conn.execute(
-            "UPDATE devices SET peer_route = ?2 WHERE device_id = ?1",
-            params![device_id, cleaned],
-        )?;
-        Ok(())
+        write_peer_route(&conn, device_id, cleaned.as_deref())
     }
 
     /// Stores a shared per-device envelope secret (wrapped under `saqr.key`) for a paired desktop
@@ -806,29 +802,42 @@ impl Saqr {
         epoch: u64,
         secret: &[u8; 32],
     ) -> Result<()> {
-        let now = self.now();
         let mut conn = self.db()?;
         let tx = conn.transaction()?;
         let device = load_device(&tx, device_id)?
             .ok_or_else(|| SaqrError::not_found(codes::DEVICE_UNKNOWN, "no such device"))?;
         check_admission(&device)?;
         check_desktop_peer(&device)?;
+        self.write_peer_envelope_secret(&tx, device_id, epoch, secret)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn write_peer_envelope_secret(
+        &self,
+        tx: &Transaction<'_>,
+        device_id: &str,
+        epoch: u64,
+        secret: &[u8; 32],
+    ) -> Result<()> {
+        let now = self.now();
+        let stored_epoch =
+            i64::try_from(epoch).map_err(|_| bad_params("`envelopeEpoch` is too large"))?;
         tx.execute(
             "UPDATE envelope_keys SET retire_after = ?2 WHERE device_id = ?1 AND epoch != ?3 AND retire_after IS NULL",
-            params![device_id, i64_of(now + sealed::MAX_ENVELOPE_TTL_MS), i64_of(epoch)],
+            params![device_id, i64_of(now + sealed::MAX_ENVELOPE_TTL_MS), stored_epoch],
         )?;
         let wrapped = self
             .root
             .wrap(&ctx_envelope(device_id, epoch), secret.as_slice())?;
         tx.execute(
             "INSERT OR REPLACE INTO envelope_keys (device_id, epoch, wrapped_secret, created_at, retire_after) VALUES (?1, ?2, ?3, ?4, NULL)",
-            params![device_id, i64_of(epoch), wrapped, i64_of(now)],
+            params![device_id, stored_epoch, wrapped, i64_of(now)],
         )?;
         tx.execute(
             "UPDATE devices SET envelope_epoch = ?2 WHERE device_id = ?1",
-            params![device_id, i64_of(epoch)],
+            params![device_id, stored_epoch],
         )?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -839,29 +848,10 @@ impl Saqr {
         device_id: &str,
         expected_owner_subject: Option<&str>,
     ) -> Result<VerifiedPeerDevice> {
-        let Some(owner) = expected_owner_subject.filter(|s| !s.trim().is_empty()) else {
-            return Err(SaqrError::unauthenticated(
-                codes::SIGN_IN_REQUIRED,
-                "sign in to message projects on your other computers",
-            ));
-        };
         let device = {
             let conn = self.db()?;
-            load_device(&conn, device_id)?.ok_or_else(|| {
-                SaqrError::forbidden(
-                    codes::DEVICE_UNKNOWN,
-                    "this computer is not paired with your account",
-                )
-            })?
+            load_same_user_peer(&conn, device_id, expected_owner_subject)?
         };
-        check_admission(&device)?;
-        check_desktop_peer(&device)?;
-        if device.account_subject.as_deref() != Some(owner) {
-            return Err(SaqrError::forbidden(
-                codes::PEER_OWNER_MISMATCH,
-                "this computer does not belong to your signed-in account",
-            ));
-        }
         let online = self
             .mem()?
             .sessions
@@ -1906,32 +1896,36 @@ impl Saqr {
     fn peer_configure(&self, p: &Value) -> Result<Value> {
         let device_id = str_param(p, "deviceId")?;
         let owner = self.owner_subject();
-        let _ = self.verify_same_user_peer(device_id, owner.as_deref())?;
+        let mut conn = self.db()?;
+        let tx = conn.transaction()?;
+        let mut device = load_same_user_peer(&tx, device_id, owner.as_deref())?;
         if let Some(route_val) = p.get("peerRoute") {
-            if route_val.is_null() {
-                self.set_peer_route(device_id, None)?;
-            } else {
-                let route = route_val
-                    .as_str()
-                    .ok_or_else(|| bad_params("`peerRoute` must be a string or null"))?;
-                self.set_peer_route(device_id, Some(route))?;
-            }
+            let route = match route_val {
+                Value::Null => None,
+                Value::String(s) => Some(validate_peer_route(s)?),
+                _ => return Err(bad_params("`peerRoute` must be a string or null")),
+            };
+            write_peer_route(&tx, device_id, route.as_deref())?;
+            device.peer_route = route;
         }
-        if let Some(secret_b64) = opt_str_param(p, "envelopeSecret") {
-            let secret: [u8; 32] = b64url_array(secret_b64)
+        if let Some(value) = p.get("envelopeSecret").filter(|v| !v.is_null()) {
+            let secret: [u8; 32] = value
+                .as_str()
+                .and_then(b64url_array)
                 .ok_or_else(|| bad_params("`envelopeSecret` must be a 32-byte base64url key"))?;
             let epoch = p
                 .get("envelopeEpoch")
                 .and_then(Value::as_u64)
                 .filter(|&e| e >= 1)
                 .ok_or_else(|| bad_params("`envelopeEpoch` must be >= 1"))?;
-            self.store_peer_envelope_secret(device_id, epoch, &secret)?;
+            self.write_peer_envelope_secret(&tx, device_id, epoch, &secret)?;
+            device.envelope_epoch = epoch;
         }
-        let updated = self.verify_same_user_peer(device_id, owner.as_deref())?;
+        tx.commit()?;
         Ok(json!({
-            "deviceId": updated.device_id,
-            "peerRoute": updated.peer_route,
-            "envelopeEpoch": updated.envelope_epoch,
+            "deviceId": device.device_id,
+            "peerRoute": device.peer_route,
+            "envelopeEpoch": device.envelope_epoch,
         }))
     }
     fn device_list_locked(&self, conn: &Connection) -> Result<Value> {
@@ -2868,6 +2862,42 @@ fn check_desktop_peer(d: &DeviceRow) -> Result<()> {
             "only paired desktop computers may exchange project peer messages",
         ));
     }
+    Ok(())
+}
+
+fn load_same_user_peer(
+    conn: &Connection,
+    device_id: &str,
+    expected_owner_subject: Option<&str>,
+) -> Result<DeviceRow> {
+    let Some(owner) = expected_owner_subject.filter(|s| !s.trim().is_empty()) else {
+        return Err(SaqrError::unauthenticated(
+            codes::SIGN_IN_REQUIRED,
+            "sign in to message projects on your other computers",
+        ));
+    };
+    let device = load_device(conn, device_id)?.ok_or_else(|| {
+        SaqrError::forbidden(
+            codes::DEVICE_UNKNOWN,
+            "this computer is not paired with your account",
+        )
+    })?;
+    check_admission(&device)?;
+    check_desktop_peer(&device)?;
+    if device.account_subject.as_deref() != Some(owner) {
+        return Err(SaqrError::forbidden(
+            codes::PEER_OWNER_MISMATCH,
+            "this computer does not belong to your signed-in account",
+        ));
+    }
+    Ok(device)
+}
+
+fn write_peer_route(conn: &Connection, device_id: &str, route: Option<&str>) -> Result<()> {
+    conn.execute(
+        "UPDATE devices SET peer_route = ?2 WHERE device_id = ?1",
+        params![device_id, route],
+    )?;
     Ok(())
 }
 

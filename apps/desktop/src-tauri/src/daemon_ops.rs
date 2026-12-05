@@ -3330,7 +3330,12 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                     if f.chars().count() > 4000 {
                         return Err(bad("feedback must be at most 4000 characters"));
                     }
-                    Some(text("feedback", f, MAX_BODY)?)
+                    let validated = text("feedback", f, MAX_BODY)?;
+                    if validated.trim().is_empty() {
+                        None
+                    } else {
+                        Some(validated)
+                    }
                 }
                 None => None,
             };
@@ -3343,9 +3348,9 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                 }
                 None => None,
             };
-            if resp == "request_revision" && !fb.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-                return Err(bad("request_revision requires non-empty feedback"));
-            }
+            // `not_done` tasks allow `request_revision` ("Check again" / "Address N review
+            // comments") without feedback; `tammad` enforces non-empty feedback for all other
+            // task kinds where it can inspect the task's subject.
             m.insert("task_id".into(), json!(id("task_id", task_id)?));
             m.insert("expected_revision".into(), json!(expected_revision));
             m.insert(
@@ -5863,13 +5868,29 @@ mod tests {
             .unwrap()
         )
         .is_ok());
-        // request_revision requires non-empty feedback; revision < 1 rejected.
-        assert!(plan(
+        // request_revision without feedback is allowed through host planning for `not_done`
+        // tasks (the daemon enforces non-empty feedback for other task kinds); revision < 1
+        // and oversized feedback are still rejected by the host.
+        let (m, p) = plan(
             &op(json!({
                 "op": "task_respond",
                 "task_id": "task-123",
                 "expected_revision": 1,
                 "response": "request_revision"
+            }))
+            .unwrap(),
+        )
+        .expect("task_respond request_revision without feedback valid for not_done");
+        assert_eq!(m, "task.respond");
+        assert_eq!(p["response"], "request_revision");
+        assert!(p.get("feedback").is_none());
+        assert!(plan(
+            &op(json!({
+                "op": "task_respond",
+                "task_id": "task-123",
+                "expected_revision": 1,
+                "response": "request_revision",
+                "feedback": "x".repeat(4001)
             }))
             .unwrap()
         )

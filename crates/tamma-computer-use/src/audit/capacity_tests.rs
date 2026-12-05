@@ -23,7 +23,6 @@ fn overflow_retries_only_the_newest_events_and_reports_the_loss() {
 }
 
 #[test]
-#[ignore = "BUG: a deferred older event is overtaken by a newer event on retry"]
 fn retry_preserves_order_across_different_backoff_deadlines() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let clock = ManualClock::new(0);

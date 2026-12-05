@@ -76,7 +76,6 @@ fn converted_cases_feed_the_counter_and_offline_report() {
 }
 
 #[test]
-#[ignore = "BUG: a zero-call run writes a blank, invalid JSONL record"]
 fn zero_calls_produce_an_empty_records_stream() {
     let dir = tempfile::tempdir().unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_tamma-jev-eval"))

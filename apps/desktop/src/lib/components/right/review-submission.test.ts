@@ -48,8 +48,7 @@ it("excludes stale comments, retains drafts on error and posts the confirmed rev
   expect(screen.getByTestId("review-comment")).toHaveTextContent("Old revision only");
 });
 
-// BUG: the reply handler removes every currently postable draft, including comments added after submission.
-it.fails("keeps a comment drafted while a previous review is posting", async () => {
+it("keeps a comment drafted while a previous review is posting", async () => {
   let sent!: () => void;
   const pending = new Promise<void>(resolve => { sent = resolve; });
   await setup(() => pending);

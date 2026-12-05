@@ -278,11 +278,14 @@ export class TenantDO {
 
   /** Content Worker lookup by exact ids; never reveals whether an id exists elsewhere. */
   private contentAccess(body: Record<string, unknown>): Response {
+    // Signed entry URLs use index.html. Resolve that path with the same case folding as
+    // manifest validation while keeping other file lookups case-sensitive.
     const r = this.sql(
       `SELECT f.r2_key, f.mime FROM files f JOIN versions v ON v.page_id = f.page_id AND v.version = f.version
        JOIN pages p ON p.page_id = f.page_id
-       WHERE p.project_id = ? AND f.page_id = ? AND f.version = ? AND f.path = ? AND v.state = 'active'`,
-      body["projectId"], body["pageId"], body["version"], body["file"],
+       WHERE p.project_id = ? AND f.page_id = ? AND f.version = ? AND v.state = 'active'
+       AND (f.path = ? OR (? = 'index.html' AND f.path COLLATE NOCASE = 'index.html'))`,
+      body["projectId"], body["pageId"], body["version"], body["file"], body["file"],
     )[0];
     if (!r) return fail("NOT_FOUND");
     return json({ r2Key: str(r["r2_key"]), mime: str(r["mime"]), grantGeneration: this.grantGeneration, keyEpoch: Number(this.meta("key_epoch") ?? "1") });

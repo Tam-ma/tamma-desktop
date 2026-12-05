@@ -155,6 +155,8 @@ fn expiry_conflict_retry_and_restore() {
     let f = expired[0].failure.clone().unwrap();
     assert_eq!(f.code, SaqrQueueFailureCode::ExpiredNotDelivered);
     assert_eq!(f.reason, "expired — not delivered");
+    assert!(q.requeue("c1".into(), T0 + 60_001).is_err());
+    assert_eq!(q.get("c1".into()).unwrap().state, Failed);
     assert_eq!(
         q.retry("c1".into(), T0).unwrap_err().code(),
         "QUEUE.NOT_RETRYABLE"
@@ -195,6 +197,20 @@ fn expiry_conflict_retry_and_restore() {
             .code(),
         "QUEUE.MALFORMED"
     );
+}
+
+#[test]
+fn local_ttl_only_expires_commands_without_send_attempts() {
+    let q = SaqrOfflineQueue::new(50);
+    prompt(&q, "attempted", "thread:t1", "first", T0);
+    prompt(&q, "unsent", "thread:t2", "second", T0);
+    q.mark_sending("attempted".into(), T0 + 1).unwrap();
+    let restored = SaqrOfflineQueue::restore(q.snapshot_json(), 50, T0 + 49).unwrap();
+
+    let expired = restored.expire(T0 + 50);
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].command_id, "unsent");
+    assert_eq!(restored.next_ready().unwrap().attempts, 1);
 }
 
 #[test]

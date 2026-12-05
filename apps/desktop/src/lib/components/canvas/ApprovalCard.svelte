@@ -62,9 +62,9 @@
   const isLong = $derived(!editPreview && (fullText.length > 100 || fullText.includes("\n")));
 
   async function copyCommand(): Promise<void> {
-    if (!fullText) return;
+    if (!fullText || !navigator.clipboard?.writeText) return;
     try {
-      await navigator.clipboard?.writeText(fullText);
+      await navigator.clipboard.writeText(fullText);
       copied = true;
       setTimeout(() => {
         copied = false;

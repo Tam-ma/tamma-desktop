@@ -421,7 +421,8 @@ async fn projects_added_later_are_bound_by_the_background_loop() {
     })
     .await;
     fx.host.add("p-b", PROJECT_B, REPO_B, 2002);
-    app.projects_changed();
+    let status = app.sync_now().unwrap();
+    assert!(!status["last_sync_at_ms"].is_null());
     eventually("bound after add", || {
         fx.mock.github_bindings() == vec![(77, 2002)]
     })

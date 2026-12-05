@@ -41,7 +41,6 @@ fn editing_the_catalog_keeps_or_clears_its_default_on_the_next_read() {
 }
 
 #[test]
-#[ignore = "BUG: a combined update can store 257 custom models including its new default"]
 fn combined_edits_cannot_exceed_the_custom_model_limit() {
     let mut reg = account(vec![]);
     let before = serde_json::to_value(&reg).unwrap();
@@ -51,7 +50,6 @@ fn combined_edits_cannot_exceed_the_custom_model_limit() {
 }
 
 #[test]
-#[ignore = "BUG: replacing a full catalog rejects a default that fits the replacement"]
 fn the_previous_catalog_size_does_not_block_a_smaller_replacement() {
     let mut reg = account(catalog(256));
     let update = json!({"instance_id":"work", "models":["new"], "default_model":"new"});

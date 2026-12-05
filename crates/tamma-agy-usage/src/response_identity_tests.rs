@@ -47,7 +47,6 @@ fn every_response_id_field_recognizes_the_same_call() {
 }
 
 #[test]
-#[ignore = "BUG: a later row joining two known response ids leaves the call counted twice"]
 fn later_alias_evidence_unifies_existing_calls() {
     let rows = read_rows([
         usage(1016, 7, 0, 0, 0, "first"),
@@ -59,7 +58,6 @@ fn later_alias_evidence_unifies_existing_calls() {
 }
 
 #[test]
-#[ignore = "BUG: truncating distinct response ids to a common prefix loses usage"]
 fn distinct_long_response_ids_retain_both_calls() {
     let prefix = "r".repeat(128);
     let rows = read_rows([

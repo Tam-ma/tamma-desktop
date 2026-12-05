@@ -135,6 +135,44 @@ impl Drop for PrivateDirGuard {
     }
 }
 
+/// Opens `path` read-only without following a final symlink and (on Unix) without blocking on
+/// FIFOs, returning an error unless the opened descriptor is a regular file matching `lstat`.
+pub fn open_regular_nofollow(path: &Path) -> io::Result<std::fs::File> {
+    let link_meta = std::fs::symlink_metadata(path)?;
+    if !link_meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let fd_meta = file.metadata()?;
+    if !fd_meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "opened path is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fd_meta.dev() != link_meta.dev() || fd_meta.ino() != link_meta.ino() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path changed while opening",
+            ));
+        }
+    }
+    Ok(file)
+}
+
 #[cfg(unix)]
 mod unix {
     use super::PrivateDirGuard;

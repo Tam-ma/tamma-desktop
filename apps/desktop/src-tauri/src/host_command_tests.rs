@@ -239,7 +239,6 @@ fn explicit_close_behaviors_survive_relaunch() {
 }
 
 #[test]
-#[ignore = "BUG: selecting Platform persists off and reloads as Quit"]
 fn platform_close_behavior_survives_relaunch() {
     check_saved_close_behavior(crate::lifecycle::CloseBehavior::Platform);
 }
@@ -678,7 +677,6 @@ esac
 }
 
 #[test]
-#[ignore = "BUG: a non-executable tamma file on PATH is reported as an installed CLI"]
 fn cli_status_requires_an_executable_on_path() {
     if crate::daemon_ops::daemon_op_cases::run_in_fixture(
         "daemon_link::host_command_tests::cli_status_requires_an_executable_on_path",
@@ -786,7 +784,6 @@ fn second_launch_reaches_the_existing_instance_with_its_arguments_and_working_di
 }
 
 #[test]
-#[ignore = "BUG: a second launch on the synchronous startup thread panics before forwarding"]
 fn second_launch_from_synchronous_startup_forwards_without_an_entered_reactor() {
     if crate::daemon_ops::daemon_op_cases::run_in_fixture("daemon_link::host_command_tests::second_launch_from_synchronous_startup_forwards_without_an_entered_reactor") {
         return;
@@ -898,7 +895,6 @@ echo 'Receiving objects: 42%' >&2
 }
 
 #[test]
-#[ignore = "BUG: choosing Background on the quit prompt hides the window but shell_info still says ready"]
 fn background_quit_choice_reports_the_same_lifecycle_as_closing_to_tray() {
     use crate::lifecycle::LifecycleEvent::*;
     let host = Host::new(Default::default());

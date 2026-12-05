@@ -43,7 +43,6 @@ fn qr_query_codec_preserves_unicode_and_reserved_delimiters() {
 }
 
 #[test]
-#[ignore = "BUG: an unavailable pin causes a healthy active fallback route to flap"]
 fn unavailable_pin_keeps_the_healthy_fallback_stable() {
     let mut manager = RouteManager::new();
     for route in [RouteKind::Tunnel, RouteKind::Relay, RouteKind::Lan] {

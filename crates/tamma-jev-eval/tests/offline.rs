@@ -22,6 +22,23 @@ fn approval(baseline: &str) -> Value {
            "baseline": baseline, "autonomy_level": 50})
 }
 
+#[test]
+fn records_file_has_no_line_when_the_point_filter_matches_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("records.jsonl");
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_tamma-jev-eval"))
+        .args(["run", "--points", "unmatched", "--records"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(std::fs::read(path).unwrap().is_empty());
+}
+
 fn p4(id: &str, expected: &str) -> Case {
     Case {
         id: id.into(),

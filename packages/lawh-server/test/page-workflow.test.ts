@@ -82,8 +82,7 @@ it("routes deployed app and content worker entry points", async () => {
   expect((await contentWorker.fetch(new Request(CONTENT), env)).status).toBe(404);
 });
 
-// BUG: a failed second R2 write leaves the first new object orphaned.
-it.fails("restores the bucket when a multi-file upload is interrupted", async () => {
+it("restores the bucket when a multi-file upload is interrupted", async () => {
   const { request, h } = await setup();
   const bucket = new ScopedBucket(h.r2, "work");
   const original = await bucket.list();
@@ -102,8 +101,7 @@ it.fails("restores the bucket when a multi-file upload is interrupted", async ()
   expect(await bucket.list()).toEqual(original);
 });
 
-// BUG: case-folded index validation and case-sensitive storage disagree on the entry path.
-it.fails("serves the signed entry point of an accepted mixed-case index upload", async () => {
+it("serves the signed entry point of an accepted mixed-case index upload", async () => {
   const { request, h } = await setup();
   const result = await request("editor", page + "/versions", { files: [{ path: "Index.html", content: "next edition" }] });
   if (result.status === 400) return; // Requiring the canonical spelling also prevents a broken link.

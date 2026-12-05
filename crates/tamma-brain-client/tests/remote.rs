@@ -155,7 +155,9 @@ async fn paid_mode_runs_exact_calls_and_recursive_sub_workflows() {
     let mock = MockBrain::start(&fixture, MARKER).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let exec = Arc::new(Recorder::default());
-    let svc = paid(dir.path(), &mock, &fixture, exec.clone()).await;
+    let original = Arc::new(Recorder::default());
+    let svc = paid(dir.path(), &mock, &fixture, original.clone()).await;
+    svc.set_executor(exec.clone());
     let st = svc.status().unwrap();
     assert_eq!(st["mode"], "paid_tamma_ai");
     assert_eq!(st["device_registered"], true);
@@ -168,6 +170,7 @@ async fn paid_mode_runs_exact_calls_and_recursive_sub_workflows() {
         .run_start(start_params("feature.v1", true))
         .await
         .unwrap();
+    assert!(original.calls.lock().unwrap().is_empty());
     assert_eq!(v["status"], "completed", "{v}");
     assert_eq!(v["outcome"], "completed");
     assert_eq!(v["depth"], 0);
@@ -2043,4 +2046,59 @@ async fn answering_a_child_question_completes_the_parent() {
     let done = finished(&svc, &root_id).await;
     assert_eq!(done["status"], "completed", "{done}");
     assert!(mock.fan_in_verified());
+}
+
+#[tokio::test]
+async fn direct_driver_start_persists_the_directive_cursor_and_device_identity() {
+    use tamma_brain_client::{BrainStore, DeviceIdentity, RemoteRunDriver, RemoteWorkflowBrain};
+    let dir = tempfile::tempdir().unwrap();
+    let device = Arc::new(DeviceIdentity::load_or_create(dir.path()).unwrap());
+    let restored = DeviceIdentity::load_or_create(dir.path()).unwrap();
+    assert_eq!(device.created_at(), restored.created_at());
+    assert_eq!(device.device_id(), restored.device_id());
+    let store = Arc::new(BrainStore::open_in_memory().unwrap());
+    store.accept_workflow_consent().unwrap();
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let client = RemoteWorkflowBrain::new(
+        reqwest::Client::new(),
+        mock.url(),
+        device.clone(),
+        Some(Zeroizing::new(fixture.into())),
+        store.clone(),
+    );
+    assert_eq!(client.base_url(), mock.url());
+    assert_eq!(client.device().thumbprint(), device.thumbprint());
+    let second = DeviceIdentity::ephemeral().unwrap();
+    let proof = client
+        .authorize_device(second.device_id(), &second.thumbprint())
+        .await
+        .unwrap();
+    let claims: tamma_brain_client::device::DpopClaims = serde_json::from_slice(
+        &tamma_brain_client::device::b64d(proof.split_once('.').unwrap().0).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(claims.device_id, device.device_id());
+    let approved = claims.authorize.unwrap();
+    assert_eq!(approved.device_id, second.device_id());
+    assert_eq!(approved.jkt, second.thumbprint());
+    client.register_device(None, None).await.unwrap();
+    let driver = RemoteRunDriver::new(
+        client,
+        store.clone(),
+        Arc::new(Recorder::default()),
+        Default::default(),
+    );
+    let request =
+        serde_json::from_value(json!({"workflow_id":"feature.v1","issue":{"title":"fixture"}}))
+            .unwrap();
+    let (started, inserted) = driver.start(&request).await.unwrap();
+    assert!(inserted);
+    let row = store.run(&started.run_id).unwrap().unwrap();
+    assert_eq!(row.run_token.as_deref(), Some(started.run_token.as_str()));
+    assert_eq!(
+        row.stage_id.as_deref(),
+        Some(started.directive.stage_id.as_str())
+    );
+    assert_eq!(row.step_seq, started.directive.step_seq);
 }

@@ -10,7 +10,7 @@
 //!   events are neither lost nor shown twice. Pending decisions stay daemon-owned and
 //!   first-completion-wins, so a handoff can never race them.
 //! * **Desktop → CLI** (`tamma attach`, Desktop "Open in terminal"): verify the workflow,
-//!   optionally take the D2 terminal single-writer lease (`pty.lease.acquire`, renewed while
+//!   optionally take the D2 terminal single-writer lease (`pty.lease.handoff`, renewed while
 //!   attached, released on detach), and open the TUI on the same stream after `--cursor`.
 
 use std::time::Duration;
@@ -165,7 +165,7 @@ pub struct PtyLease {
 pub const LEASE_TTL: Duration = Duration::from_secs(30);
 
 impl PtyLease {
-    /// Takes over the lease (Desktop is handing the terminal to this surface).
+    /// Claims a workflow terminal lease once the previous holder has released it.
     pub async fn acquire(ctx: &Ctx, terminal_id: &str) -> Result<PtyLease, CliError> {
         if !desktop::is_handoff_id(terminal_id) {
             return Err(CliError::usage("invalid terminal id"));
@@ -174,10 +174,9 @@ impl PtyLease {
         crate::ops::require(&s, "pty", "`tamma attach --pty`")?;
         let params = json!({
             "terminal_id": terminal_id,
-            "ttl_ms": LEASE_TTL.as_millis() as u64,
-            "takeover": true,
+            "action": "acquire",
         });
-        let grant = s.client.call("pty.lease.acquire", params.clone()).await?;
+        let grant = s.client.call("pty.lease.handoff", params.clone()).await?;
         // Renewals must come from the same connection (the lease holder), so the session
         // moves into the renew task and comes back on release.
         let renew = RenewHandle::spawn(s, params, LEASE_TTL / 2);
@@ -199,8 +198,8 @@ impl PtyLease {
         let v = s
             .client
             .call(
-                "pty.lease.release",
-                json!({"terminal_id": self.terminal_id}),
+                "pty.lease.handoff",
+                json!({"terminal_id": self.terminal_id, "action": "release"}),
             )
             .await?;
         Ok(v)
@@ -290,7 +289,7 @@ mod tokio_util_free {
                     tokio::select! {
                         _ = &mut stopped => return Some(s),
                         _ = tokio::time::sleep(every) => {
-                            if s.client.call("pty.lease.acquire", params.clone()).await.is_err() {
+                            if s.client.call("pty.lease.handoff", params.clone()).await.is_err() {
                                 return None;
                             }
                         }

@@ -79,8 +79,7 @@ it.each([true, false])("reads the system reduced-motion setting (%s)", (matches)
   expect(prefersReducedMotion()).toBe(matches);
 });
 
-// BUG: unregistering a duplicate registration removes the first target.
-it.fails("keeps the original target available until its own registration is removed", () => {
+it("keeps the original target available until its own registration is removed", () => {
   const target = { ...thisComputer, id: "other-computer" };
   const remove = addProjectTargets.register(target);
   try {

@@ -3,6 +3,7 @@
  * real SDK, live Anthropic credentials or network.
  */
 import { describe, expect, it, vi } from "vitest";
+import { MAX_LINE_BYTES } from "../src/protocol.js";
 import {
   AsyncQueue,
   type OutboundFrame,
@@ -16,6 +17,25 @@ import {
   parseInbound,
   runBridge,
 } from "../src/index.js";
+
+it("accepts UTF-8 frames at the byte limit and rejects larger ones", () => {
+  const empty = JSON.stringify({ type: "user", text: "" });
+  const available = MAX_LINE_BYTES - Buffer.byteLength(empty);
+  const text = "é".repeat(Math.floor(available / 2)) + "a".repeat(available % 2);
+  expect(parseInbound(JSON.stringify({ type: "user", text })).type).toBe("user");
+  expect(() => parseInbound(JSON.stringify({ type: "user", text: text + "a" }))).toThrow("frame too large");
+});
+
+it("drains undefined and the remaining items after close", async () => {
+  const queue = new AsyncQueue<string | undefined>();
+  queue.push(undefined);
+  queue.push("last");
+  queue.close();
+  const iter = queue[Symbol.asyncIterator]();
+  expect(await iter.next()).toEqual({ done: false, value: undefined });
+  expect(await iter.next()).toEqual({ done: false, value: "last" });
+  expect(await iter.next()).toEqual({ done: true, value: undefined });
+});
 
 interface QueryArgs {
   prompt: AsyncIterable<SdkUserMessage>;

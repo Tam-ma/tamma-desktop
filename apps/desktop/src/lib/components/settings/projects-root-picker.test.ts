@@ -27,8 +27,7 @@ it("retains the current root on cancel and shows the accepted folder after picki
   expect(screen.getByTestId("projects-root-reset")).toBeVisible();
 });
 
-// BUG: the opening read can replace a folder selected while that read was pending.
-it.fails("preserves the chosen folder when the initial read finishes late", async () => {
+it("preserves the chosen folder when the initial read finishes late", async () => {
   let release!: (value: typeof initial) => void;
   const opening = new Promise<typeof initial>((resolve) => { release = resolve; });
   vi.spyOn(daemon, "request").mockImplementation((cmd) => cmd === "projects_root_get" ? opening : Promise.resolve(chosen));

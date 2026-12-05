@@ -18,6 +18,92 @@ use tamma_saqr::keys::{DeviceKeys, HostKeyBundle};
 use tamma_saqr::qr::PairingQr;
 use tamma_saqr::util::now_ms;
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_attach_claims_a_free_workflow_terminal_and_releases_it() {
+    use tamma_cli::{commands::Ctx, governance::CODE_USER_SESSION_REQUIRED, handoff::PtyLease};
+
+    let home = Home::new();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut config = tammad::DaemonConfig::new(home.root.clone());
+    config.workspace_roots.push(workspace.path().into());
+    let daemon = tammad::start(config).await.unwrap();
+    let mut desktop = client(&daemon).await;
+    seed(&mut desktop).await;
+    let terminal = desktop
+        .call(
+            "pty.spawn",
+            json!({"cwd": workspace.path(), "argv": ["/bin/sh"], "workflow_id": "wf-1"}),
+        )
+        .await
+        .unwrap();
+    let id = terminal["terminal"]["terminal_id"].as_str().unwrap();
+
+    let attached = ok(&tamma_async(
+        home.path(),
+        &["attach", "wf-1", "--pty", id, "--no-tui", "--json"],
+    )
+    .await);
+    assert_eq!(attached["lease"]["release"]["released"], true);
+    let first_fence = attached["lease"]["grant"]["fence"].as_u64().unwrap();
+    let claim = json!({"terminal_id": id});
+    let desktop_grant = desktop
+        .call("pty.lease.acquire", claim.clone())
+        .await
+        .unwrap();
+    assert!(desktop_grant["fence"].as_u64().unwrap() > first_fence);
+
+    let ctx = Ctx {
+        root: home.root.clone(),
+        bootstrap: false,
+    };
+    assert!(PtyLease::acquire(&ctx, id).await.is_err());
+    assert_eq!(
+        desktop
+            .call("pty.lease.release", claim.clone())
+            .await
+            .unwrap()["released"],
+        true
+    );
+
+    let lease = PtyLease::acquire(&ctx, id).await.unwrap();
+    let held = desktop
+        .call("pty.lease.acquire", claim.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(held.rpc().unwrap().data.as_ref().unwrap()["reason"], "held");
+    let mut other = ctx.session().await.unwrap().client;
+    for (method, params) in [
+        (
+            "pty.lease.acquire",
+            json!({"terminal_id": id, "takeover": true}),
+        ),
+        (
+            "pty.write",
+            json!({"terminal_id": id, "fence": lease.grant["fence"], "frame": 1, "data": "\n"}),
+        ),
+    ] {
+        let denied = other.call(method, params).await.unwrap_err();
+        assert_eq!(
+            denied.rpc().unwrap().data.as_ref().unwrap()["code"],
+            CODE_USER_SESSION_REQUIRED
+        );
+    }
+    let released = other
+        .call(
+            "pty.lease.handoff",
+            json!({"terminal_id": id, "action": "release"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(released["released"], false);
+    let fence = lease.grant["fence"].as_u64().unwrap();
+    assert_eq!(lease.release().await.unwrap()["released"], true);
+    let next = desktop.call("pty.lease.acquire", claim).await.unwrap();
+    assert!(next["fence"].as_u64().unwrap() > fence);
+    daemon.shutdown().await;
+}
+
 fn ok(out: &std::process::Output) -> Value {
     assert_eq!(
         code(out),
@@ -270,6 +356,10 @@ async fn scripting_json_contracts_and_exit_codes() {
     let v = ok(&tamma_async(p, &["devices", "list", "--json"]).await);
     assert_eq!(v["devices"][0]["status"], "revoked");
     drop(c);
+
+    let comments = tamma_async(p, &["lawh", "comments", "missing-page", "--json"]).await;
+    assert_eq!(code(&comments), 6);
+    assert_eq!(stdout_json(&comments)["error"]["category"], "not_found");
 
     // lawh: thin wrappers over the merged lawh.* RPCs.
     let v = ok(&tamma_async(p, &["lawh", "pages", "--json"]).await);

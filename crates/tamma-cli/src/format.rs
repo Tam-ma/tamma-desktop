@@ -101,11 +101,14 @@ pub fn redacted_event(e: &StoredEvent) -> serde_json::Value {
 
 /// Truncates to `max` characters with an ellipsis; control characters are replaced.
 pub fn clip(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
     let s = &clean(s);
     if s.chars().count() <= max {
         s.to_owned()
     } else {
-        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        let mut out: String = s.chars().take(max - 1).collect();
         out.push('…');
         out
     }
@@ -167,6 +170,7 @@ pub fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
     let render = |cells: Vec<String>| -> String {
         cells
             .iter()
+            .take(cols)
             .enumerate()
             .map(|(i, c)| {
                 let c = clip(c, 60);
@@ -210,6 +214,21 @@ mod tests {
             ],
         );
         assert_eq!(t, "ID       STATE\na        pending\nlong-id  x");
+    }
+
+    #[test]
+    fn clip_respects_very_small_widths() {
+        assert_eq!(clip("éx", 0), "");
+        assert_eq!(clip("éx", 1), "…");
+        assert_eq!(clip("éx", 2), "éx");
+    }
+
+    #[test]
+    fn table_only_displays_columns_with_headers() {
+        assert_eq!(
+            table(&["Name"], &[vec!["First".into(), "ignored cell".into()]]),
+            "Name\nFirst"
+        );
     }
 
     #[test]

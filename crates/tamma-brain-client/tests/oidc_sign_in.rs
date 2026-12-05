@@ -360,7 +360,7 @@ async fn the_mock_issuer_rotates_refresh_tokens_and_revokes_a_family_on_reuse() 
     let issuer = MockIssuer::start(DESKTOP_CLIENT).await.unwrap();
     let cfg = OidcClientConfig {
         issuer: issuer.url(),
-        client_id: Some(DESKTOP_CLIENT.into()),
+        client_id: Some(issuer.client_id().into()),
         display_name: None,
         loopback: false,
     };

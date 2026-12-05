@@ -347,6 +347,12 @@ impl SaqrOfflineQueue {
     /// No receipt arrived — back to `queued-local` with the same id.
     pub fn requeue(&self, command_id: String, now_ms: u64) -> FfiResult<SaqrQueueItem> {
         self.apply(&command_id, |core, idx| {
+            if core.items[idx].state != SaqrQueueState::Sending {
+                return Err(SaqrFfiError::new(
+                    codes::QUEUE_TRANSITION,
+                    "only a sending command can be requeued",
+                ));
+            }
             core.transition(idx, SaqrQueueState::QueuedLocal, now_ms)
         })
     }
@@ -425,7 +431,7 @@ impl SaqrOfflineQueue {
         let mut out = Vec::new();
         for idx in 0..core.items.len() {
             let item = &core.items[idx];
-            if item.state == SaqrQueueState::QueuedLocal
+            if item.editable()
                 && now_ms.saturating_sub(item.created_at_ms) >= ttl
                 && core.transition(idx, SaqrQueueState::Failed, now_ms).is_ok()
             {

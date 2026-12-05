@@ -75,7 +75,11 @@ impl ConnectorError {
         let mut data = self.data.take().unwrap_or_else(|| json!({}));
         if let (Some(obj), Value::Object(extra)) = (data.as_object_mut(), detail) {
             for (k, v) in extra {
-                obj.insert(k, v);
+                if k == "code" {
+                    obj.entry(k).or_insert(v);
+                } else {
+                    obj.insert(k, v);
+                }
             }
         }
         self.data = Some(data);
@@ -152,5 +156,22 @@ impl From<tamma_git::GitError> for ConnectorError {
             tamma_git::GitError::SecretBlocked(b) => err.with_data(b.data()),
             _ => err,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_details_keep_retry_classification_and_merge_other_fields() {
+        let err = ConnectorError::conflict(codes::UNCERTAIN, "reply lost")
+            .with_detail(json!({"attempt": 1}))
+            .with_detail(json!({"code": codes::REMOTE, "attempt": 2}));
+        assert!(err.is_uncertain());
+        assert_eq!(
+            err.data,
+            Some(json!({"code": codes::UNCERTAIN, "attempt": 2}))
+        );
     }
 }
