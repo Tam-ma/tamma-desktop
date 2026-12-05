@@ -105,3 +105,20 @@ fn a_session_approval_cannot_stand_in_for_the_next_commit_review() {
     .unwrap();
     assert!(!exec.session_grant_applies(&req));
 }
+
+#[test]
+fn the_approvals_listener_hears_each_approval_raised_or_resolved_with_the_workflow_id() {
+    let registry = ActiveTurnRegistry::new(crate::events::null_sink());
+    // Installed after the turn started: it still hears that turn.
+    let (turn, _) = active(&registry, "workflow");
+    let heard = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = heard.clone();
+    registry.set_approvals_listener(Arc::new(move |workflow: &str| {
+        sink.lock().unwrap().push(workflow.to_owned());
+    }));
+    turn.push(json!({"type": "text_delta", "text": "fixture"}));
+    turn.push(json!({"type": "approval_requested", "request_id": "r1"}));
+    turn.push(json!({"type": "tool_call_started"}));
+    turn.push(json!({"type": "approval_resolved", "request_id": "r1"}));
+    assert_eq!(*heard.lock().unwrap(), ["workflow", "workflow"]);
+}

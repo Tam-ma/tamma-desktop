@@ -62,8 +62,7 @@ it("leaves models selectable when the project override read fails and persists a
   expect(state.savedModel).toBe("two");
 });
 
-// BUG: a refused project-model change leaves the unsaved model selected.
-it.fails("shows the confirmed project model after its replacement is refused", async () => {
+it("shows the confirmed project model after its replacement is refused", async () => {
   const state = host();
   state.modelReadRefused = false;
   render(ProjectsSection, { show: "projects" });

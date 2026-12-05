@@ -41,8 +41,7 @@ it("opens the segment's own account and closes it when a later snapshot removes 
   expect(screen.queryByText("First credit")).toBeNull();
 });
 
-// BUG: a rejected reset for the last account is displayed when a different account drawer opens.
-it.fails("clears the previous account's redemption error when opening another account", async () => {
+it("clears the previous account's redemption error when opening another account", async () => {
   loadAccounts();
   vi.spyOn(usage, "redeem").mockRejectedValue(new Error("First credit expired"));
   render(LimitsTab, { now: 1 });

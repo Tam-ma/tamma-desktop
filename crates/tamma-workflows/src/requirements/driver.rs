@@ -204,7 +204,7 @@ struct ListParams {
 struct RouteParams {
     run_id: String,
     message_id: String,
-    /// `answer` or `new_request`.
+    /// `answer`, `new_request` or `dismiss`.
     route: String,
 }
 
@@ -1483,12 +1483,7 @@ impl Workflows {
                 data.change_request = change;
             }
             if let Some(message_id) = held {
-                let mut list = match data.held_message.take() {
-                    Some(Value::Array(a)) => a,
-                    _ => Vec::new(),
-                };
-                list.retain(|m| m["message_id"] != message_id);
-                data.held_message = (!list.is_empty()).then_some(Value::Array(list));
+                take_held(&mut data, message_id);
             }
             row.phase = phase::RESPOND.into();
             row.pending_choice = Some(choice.clone());
@@ -1977,8 +1972,10 @@ impl Workflows {
     }
 
     /// `requirements.route`: the person's answer to "Answer to the open questions, or a new
-    /// request?" for a held chat message. `answer` gives it to the run; `new_request` returns
-    /// it for a normal Tamma turn (the caller runs it).
+    /// request?" for a held chat message. `answer` gives it to the run (to the open wait, or,
+    /// while the run works, to its answers for the next steps to read); `new_request` returns
+    /// it for a normal Tamma turn (the caller runs it); `dismiss` drops it. Each resolves the
+    /// held message, so no card is left for a choice the person already made.
     pub(crate) fn requirements_route_held(
         &self,
         raw: Value,
@@ -1990,9 +1987,9 @@ impl Workflows {
                 "Only the person can say where their message goes.",
             ));
         }
-        if !matches!(p.route.as_str(), "answer" | "new_request") {
+        if !matches!(p.route.as_str(), "answer" | "new_request" | "dismiss") {
             return Err(WorkflowError::invalid(
-                "`route` must be answer or new_request",
+                "`route` must be answer, new_request or dismiss",
             ));
         }
         // The held message stays held until it is applied (an answer consumes it in the same
@@ -2009,17 +2006,32 @@ impl Workflows {
             .ok_or_else(|| WorkflowError::not_found("No held message with that id."))?;
             Ok((row, message["text"].as_str().unwrap_or_default().to_owned()))
         })?;
-        if p.route == "answer" {
-            let wait_id = row
-                .wait
-                .as_ref()
-                .map(|w| w.wait_id.clone())
-                .unwrap_or_default();
-            let clipped = Some(clip(&text, MAX_ANSWER_CHARS));
+        match p.route.as_str() {
+            "answer" => self.route_held_answer(&row, &p.message_id, &text, principal)?,
+            "dismiss" => self.requirements_drop_held(&row.run_id, &p.message_id, "dismiss")?,
+            _ => {}
+        }
+        Ok((row, p.message_id, text))
+    }
+
+    /// A held message the person says is an answer. While the run waits for the person it
+    /// answers that wait (a change, at the document); while the run works on its own it joins
+    /// the answers its next steps read. Either way it stops being held. An ended run takes
+    /// no answer.
+    fn route_held_answer(
+        &self,
+        row: &RequirementsRunRow,
+        message_id: &str,
+        text: &str,
+        principal: &str,
+    ) -> Result<()> {
+        let clipped = clip(text, MAX_ANSWER_CHARS);
+        let at_wait = row.status == status::ACTIVE && row.phase == phase::HUMAN;
+        if let (true, Some(wait)) = (at_wait, row.wait.as_ref()) {
             let approve = row.stage == APPROVE;
-            self.requirements_answer(
+            let answered = self.requirements_answer(
                 &row.run_id,
-                &wait_id,
+                &wait.wait_id,
                 AnswerInput {
                     choice: if approve {
                         policy::CHOICE_CHANGE
@@ -2027,33 +2039,90 @@ impl Workflows {
                         policy::CHOICE_ANSWER
                     },
                     answers: Vec::new(),
-                    note: if approve { None } else { clipped.clone() },
-                    change: if approve { clipped } else { None },
+                    note: (!approve).then(|| clipped.clone()),
+                    change: approve.then(|| clipped.clone()),
                     by: "person",
                     on_device: self.device_of(principal),
-                    command_id: Some(&p.message_id),
-                    held: Some(&p.message_id),
+                    command_id: Some(message_id),
+                    held: Some(message_id),
                     receipt: None,
                 },
-            )?;
-            self.kick_requirements(&row.run_id);
+            );
+            match answered {
+                Ok(_) => {
+                    self.kick_requirements(&row.run_id);
+                    return Ok(());
+                }
+                // The run moved on meanwhile: it is no longer waiting, record it below.
+                Err(e) if e.code == tamma_core::ErrorCode::Conflict => {}
+                Err(e) => return Err(e),
+            }
         }
-        Ok((row, p.message_id, text))
-    }
-
-    /// Drops a held chat message once it was handled as a new request.
-    pub(crate) fn requirements_drop_held(&self, run_id: &str, message_id: &str) -> Result<()> {
+        let now_ms = self.now_ms();
         self.tx(|tx| {
-            let mut data = store::data(tx, run_id)?;
-            let mut list = match data.held_message.take() {
-                Some(Value::Array(a)) => a,
-                _ => Vec::new(),
-            };
-            list.retain(|m| m["message_id"] != message_id);
-            data.held_message = (!list.is_empty()).then_some(Value::Array(list));
-            store::save_data(tx, run_id, &data)
+            let mut row = store::load(tx, &row.run_id)?;
+            if row.status != status::ACTIVE {
+                return Err(WorkflowError::conflict(
+                    "Tamma is no longer waiting for this answer.",
+                ));
+            }
+            let mut data = store::data(tx, &row.run_id)?;
+            if !take_held(&mut data, message_id) {
+                return Err(WorkflowError::not_found("No held message with that id."));
+            }
+            data.answers.push(AnswerRound {
+                round: row.round,
+                answers: Vec::new(),
+                note: Some(clipped.clone()),
+            });
+            row.updated_at_ms = now_ms;
+            store::save(tx, &row)?;
+            store::save_data(tx, &row.run_id, &data)?;
+            event(
+                tx,
+                "REQUIREMENTS.ROUTE.RESOLVED",
+                &row,
+                json!({"messageId": message_id, "route": "answer"}),
+            )
         })
     }
+
+    /// Drops a held chat message once it was handled as a new request, or dismissed, and says
+    /// so (ids only: the message's text stays in the store).
+    pub(crate) fn requirements_drop_held(
+        &self,
+        run_id: &str,
+        message_id: &str,
+        route: &str,
+    ) -> Result<()> {
+        self.tx(|tx| {
+            let row = store::load(tx, run_id)?;
+            let mut data = store::data(tx, run_id)?;
+            if !take_held(&mut data, message_id) {
+                return Err(WorkflowError::not_found("No held message with that id."));
+            }
+            store::save_data(tx, run_id, &data)?;
+            event(
+                tx,
+                "REQUIREMENTS.ROUTE.RESOLVED",
+                &row,
+                json!({"messageId": message_id, "route": route}),
+            )
+        })
+    }
+}
+
+/// Removes held message `message_id` from the run's data; false when it is not held.
+fn take_held(data: &mut store::LocalData, message_id: &str) -> bool {
+    let mut list = match data.held_message.take() {
+        Some(Value::Array(a)) => a,
+        _ => Vec::new(),
+    };
+    let before = list.len();
+    list.retain(|m| m["message_id"] != message_id);
+    let taken = list.len() != before;
+    data.held_message = (!list.is_empty()).then_some(Value::Array(list));
+    taken
 }
 
 /// The open requirements run of a project's thread, if any.
