@@ -394,7 +394,7 @@ fn task_respond_records_whether_the_note_is_the_persons() {
         assert_eq!(response["feedback"], "Revision requested in Lawh");
         assert_eq!(
             response.get("system_note"),
-            system_note.then(|| json!(true)).as_ref(),
+            system_note.then_some(json!(true)).as_ref(),
             "{response}"
         );
     }
