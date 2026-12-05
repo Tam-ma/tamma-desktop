@@ -1058,7 +1058,8 @@ describe("PR #413 & PR #415 UI audit bug fixes", () => {
     ]);
   });
 
-  it("recovers out of clarification loading when daemon disconnects mid-fetch and retries on reconnect", async () => {
+  it("recovers out of clarification loading when native tammad.connection disconnects mid-fetch and retries on reconnect", async () => {
+    applyBatch(daemon.state, [{ kind: "tammad.connection", state: "connected" }]);
     let resolveFirst!: (v: LawhDecision[]) => void;
     const firstFetch = new Promise<LawhDecision[]>((resolve) => {
       resolveFirst = resolve;
@@ -1094,15 +1095,59 @@ describe("PR #413 & PR #415 UI audit bug fixes", () => {
     expect(screen.getByTestId("clarification-loading")).toBeInTheDocument();
     expect(refreshSpy).toHaveBeenCalledTimes(1);
 
-    // Disconnect mid-fetch: spinner clears and fallback actions appear immediately.
-    daemon.connection.phase = "error";
+    // Native disconnect updates state.live while connection.phase stays "connected":
+    // spinner clears and fallback actions appear immediately.
+    applyBatch(daemon.state, [{ kind: "tammad.connection", state: "disconnected", reason: "socket closed" }]);
+    expect(daemon.connection.phase).toBe("connected");
     await waitFor(() => expect(screen.queryByTestId("clarification-loading")).toBeNull());
     expect(screen.getByTestId("decision-option-reject")).toBeEnabled();
     expect(screen.getByTestId("decision-option-request_revision")).toBeEnabled();
 
-    // Settling the stale discarded promise does not break state; reconnecting retries once cleanly.
+    // Settling the stale discarded promise does not break state; native reconnect retries once cleanly.
     resolveFirst([]);
-    daemon.connection.phase = "connected";
+    applyBatch(daemon.state, [{ kind: "tammad.connection", state: "connected" }]);
+    await waitFor(() => expect(refreshSpy).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByTestId("clarification-loading")).toBeNull());
+  });
+
+  it("retries clarification fetch on native reconnect after an earlier fetch rejected", async () => {
+    applyBatch(daemon.state, [{ kind: "tammad.connection", state: "connected" }]);
+    const refreshSpy = vi
+      .spyOn(daemon, "refreshTasks")
+      .mockRejectedValueOnce(new Error("daemon disconnected"))
+      .mockResolvedValueOnce([]);
+
+    const decision: LawhDecision = {
+      id: "task-clarify-reject-reconn",
+      projectId: "gridcalc",
+      workflowId: "wf-reject-reconn",
+      title: "Clarify requirements",
+      summary: "Open questions.",
+      url: "",
+      status: "pending",
+      at: 1000,
+      severity: "normal",
+      source: "task",
+      taskKind: "clarification",
+      taskRevision: 1,
+      options: [
+        { id: "accept", label: "Accept", votes: 0, recommended: true },
+        { id: "request_revision", label: "Request revision", votes: 0, recommended: false },
+        { id: "reject", label: "Reject", votes: 0, recommended: false },
+      ],
+      myVote: null,
+      lockedOption: null,
+    };
+
+    render(DecisionCard, { props: { decision } });
+    await waitFor(() => expect(screen.queryByTestId("clarification-loading")).toBeNull());
+    expect(refreshSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("decision-option-reject")).toBeEnabled();
+
+    // Native disconnect clears the failed fetch guard; reconnect triggers a fresh retry.
+    applyBatch(daemon.state, [{ kind: "tammad.connection", state: "disconnected" }]);
+    flushSync();
+    applyBatch(daemon.state, [{ kind: "tammad.connection", state: "connected" }]);
     await waitFor(() => expect(refreshSpy).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(screen.queryByTestId("clarification-loading")).toBeNull());
   });

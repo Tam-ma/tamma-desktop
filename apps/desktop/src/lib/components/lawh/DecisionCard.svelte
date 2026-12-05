@@ -168,18 +168,25 @@
   }
 
   let lastClarificationFetchId: string | null = null;
+  let lastClarificationFetchLive: typeof daemon.state.live = null;
   $effect(() => {
     if (!isClarification || locked || questions.length > 0) return;
     const id = decision.id;
     const phase = daemon.connection.phase;
+    const live = daemon.state.live;
+    const liveState = live?.state ?? null;
     if (phase === "connecting") return;
-    if (phase !== "connected") {
-      if (lastClarificationFetchId === id) lastClarificationFetchId = null;
+    if (phase !== "connected" || (liveState !== null && liveState !== "connected")) {
+      if (lastClarificationFetchId === id) {
+        lastClarificationFetchId = null;
+        lastClarificationFetchLive = null;
+      }
       clarificationFetch = { id, status: "failed" };
       return;
     }
-    if (lastClarificationFetchId === id) return;
+    if (lastClarificationFetchId === id && lastClarificationFetchLive === live) return;
     lastClarificationFetchId = id;
+    lastClarificationFetchLive = live;
     clarificationFetch = { id, status: "loading" };
     let cancelled = false;
     let settled = false;
@@ -201,6 +208,7 @@
       cancelled = true;
       if (!settled && lastClarificationFetchId === id) {
         lastClarificationFetchId = null;
+        lastClarificationFetchLive = null;
       }
     };
   });
