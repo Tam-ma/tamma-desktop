@@ -906,3 +906,15 @@ mod tests {
         assert!(store.effective("p"));
     }
 }
+
+#[cfg(test)]
+#[test]
+fn replacing_a_hook_requires_a_named_file() {
+    let tmp = tempfile::tempdir().expect("private fixture");
+    let meta = std::fs::metadata(tmp.path()).expect("fixture metadata");
+    assert!(matches!(
+        replace(Path::new(""), b"", &meta),
+        Err(GitError::UnsafePath(_))
+    ));
+    assert_eq!(std::fs::read_dir(tmp.path()).expect("fixture").count(), 0);
+}

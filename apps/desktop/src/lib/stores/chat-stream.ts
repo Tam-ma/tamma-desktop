@@ -111,17 +111,15 @@ export function appendChatTurnEvents(
     } else if (e.type === "tool_call_completed") {
       sealed = true;
       const callId = e.callId ?? "";
-      const target =
-        (callId
-          ? segments.find(
-              (s): s is Extract<ChatStreamSegment, { kind: "tool" }> =>
-                s.kind === "tool" && s.turn === turn && s.callId === callId,
-            ) ??
-            segments.find(
-              (s): s is Extract<ChatStreamSegment, { kind: "tool" }> => s.kind === "tool" && s.callId === callId,
-            )
-          : undefined) ??
-        [...segments].reverse().find(
+      const target = callId
+        ? segments.find(
+            (s): s is Extract<ChatStreamSegment, { kind: "tool" }> =>
+              s.kind === "tool" && s.turn === turn && s.callId === callId,
+          ) ??
+          segments.find(
+            (s): s is Extract<ChatStreamSegment, { kind: "tool" }> => s.kind === "tool" && s.callId === callId,
+          )
+        : [...segments].reverse().find(
           (s): s is Extract<ChatStreamSegment, { kind: "tool" }> => s.kind === "tool" && s.status === "running",
         );
       if (target) target.status = e.isError ? "error" : "done";

@@ -26,6 +26,7 @@
 
   async function showState(seq: string): Promise<void> {
     const generation = ++stateGeneration;
+    historical = null;
     stateLoading = true;
     try {
       const raw = await daemon.call({ op: "activity_replay_state", project_id: projectId, run_id: runId, seq });

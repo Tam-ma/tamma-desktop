@@ -91,7 +91,8 @@ pub fn encrypt_object(
         &aad("blob", tenant_id, sha256, object_id),
         plaintext,
     )?;
-    let wl = u16::try_from(wrapped.len()).map_err(|_| LawhError::internal("wrapped key"))?;
+    let wl = u16::try_from(wrapped.len())
+        .expect("invariant: sealed 32-byte data key length fits in u16");
     let mut out = Vec::with_capacity(6 + wrapped.len() + body.len());
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&wl.to_be_bytes());

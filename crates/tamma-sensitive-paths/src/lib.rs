@@ -502,3 +502,40 @@ fn is_sensitive_file_path(path: &Path) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+#[test]
+fn catalog_entries_connect_classification_to_shared_ignore_rules() {
+    for (rule, sample) in [
+        (
+            entry(Category::Generated, Match::Dir("dist"), "dist/"),
+            "pkg/dist/index.js",
+        ),
+        (
+            entry(Category::Local, Match::Name(".DS_Store"), ".DS_Store"),
+            "a/.DS_Store",
+        ),
+        (
+            entry(Category::Local, Match::Suffix(".log"), "*.log"),
+            "app/server.log",
+        ),
+    ] {
+        assert!(ENTRIES.contains(&rule));
+        assert_eq!(classify(Path::new(sample)), Some(rule.category));
+        assert_eq!(gitignore_rules(sample), [rule.gitignore]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn example_environment_files_and_github_configuration_have_distinct_classifications() {
+    for example in [".env.example", ".ENV.SAMPLE", ".env.template"] {
+        assert!(!is_sensitive_filename(example));
+        assert_eq!(classify(Path::new(example)), None);
+    }
+    assert_eq!(
+        classify(Path::new(".config/gh/hosts.yml/entry")),
+        Some(Category::Secret)
+    );
+    assert_eq!(classify(Path::new(".config/gh/preferences/entry")), None);
+}

@@ -103,7 +103,7 @@ pub fn derive_key(secret: &[u8; 32], scope: &Scope<'_>) -> Zeroizing<[u8; 32]> {
     let mut okm = Zeroizing::new([0u8; 32]);
     // 32 bytes is far below HKDF-SHA256's output limit.
     hk.expand(&info, okm.as_mut_slice())
-        .unwrap_or_else(|_| unreachable!());
+        .expect("invariant: 32 bytes is below HKDF-SHA256 output limit");
     okm
 }
 

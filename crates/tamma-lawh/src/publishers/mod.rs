@@ -508,8 +508,7 @@ pub fn render(doc: &TypedDocument) -> Result<Rendered> {
         .ok_or_else(|| {
             LawhError::coded_invalid("LAWH.DOCUMENT.TYPE_UNKNOWN", "unknown document type")
         })?;
-    let mut body = doc.body.clone();
-    let obj = body.as_object().ok_or_else(|| {
+    let mut obj = doc.body.as_object().cloned().ok_or_else(|| {
         LawhError::coded_invalid("LAWH.DOCUMENT.INVALID", "document body must be an object")
     })?;
     for sec in ty.sections {
@@ -534,10 +533,8 @@ pub fn render(doc: &TypedDocument) -> Result<Rendered> {
             ));
         }
     }
-    redact(&mut body);
-    let obj = body
-        .as_object()
-        .ok_or_else(|| LawhError::internal("body"))?;
+    obj.values_mut().for_each(redact);
+    let obj = &obj;
     let title = doc
         .title
         .clone()
