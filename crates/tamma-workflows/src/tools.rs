@@ -209,6 +209,13 @@ pub fn builtin_tool(name: &str) -> Option<&'static BuiltinTool> {
     BUILTIN_TOOLS.iter().find(|t| t.name == name)
 }
 
+/// How the governance gate answered a tool call.
+#[derive(Debug)]
+pub(crate) enum Governed {
+    Proceed(Value),
+    Stop(Value),
+}
+
 /// Who is calling. The project is always the caller's own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolCaller {
@@ -1085,7 +1092,7 @@ impl Workflows {
 
     /// Builds the governed request for `tool` in `project_id` (abstract view only for remote
     /// deciders; the subject stays in [`LocalContext`]).
-    fn tool_request(
+    pub(crate) fn tool_request(
         &self,
         project_id: &str,
         tool: &BuiltinTool,
@@ -1242,63 +1249,16 @@ impl Workflows {
                 }
             }
         }
-        let (decision, audit) = DecisionModule::with_rules(dial).decide_with_audit(&req);
-        let confirmed = matches!(
-            caller,
-            ToolCaller::Person {
-                confirmed: true,
-                ..
-            }
-        );
-        let human = confirmed && decision.outcome == DecisionOutcome::Escalate;
-        self.tx(|tx| {
-            emit_decision_audit(tx, &audit)?;
-            if human {
-                let resolution = AuditEvent::human_resolution(
-                    &project_id,
-                    "",
-                    DecisionKind::ToolApproval,
-                    &audit.action_id,
-                    &audit.action_label,
-                    decision.level,
-                    decision.dial,
-                    DecisionOutcome::Proceed,
-                    ChoiceId::allow_once(),
-                );
-                emit_decision_audit(tx, &resolution)?;
-            }
-            Ok(())
-        })?;
-        let base = json!({
-            "tool": tool.name,
-            "action_id": tool.action_id,
-            "decision_id": decision.audit_id,
-        });
+        let base = match self.govern_tool_call(caller, tool, &req, dial)? {
+            Governed::Proceed(base) => base,
+            Governed::Stop(answer) => return Ok(answer),
+        };
         let with = |mut v: Value, extra: Value| {
             if let (Some(o), Value::Object(e)) = (v.as_object_mut(), extra) {
                 o.extend(e);
             }
             v
         };
-        match decision.outcome {
-            DecisionOutcome::Refuse => {
-                return Ok(with(
-                    base,
-                    json!({"status": "denied", "reason": decision.reason.message()}),
-                ))
-            }
-            DecisionOutcome::Escalate if !human => {
-                return Ok(with(
-                    base,
-                    json!({
-                        "status": "needs_you",
-                        "reason": decision.reason.message(),
-                        "message": format!("{} needs your OK at the current automation level.", tool.step),
-                    }),
-                ))
-            }
-            _ => {}
-        }
         let result = if let (Planned::Switch(args), Some(mut spec)) = (&planned, switch) {
             spec.context = self.switch_context(&project_id, (**args).clone())?;
             let result = match args.target_kind {
@@ -1324,6 +1284,72 @@ impl Workflows {
             self.run_builtin(caller, tool, planned, claim)?
         };
         Ok(with(base, json!({"status": "completed", "result": result})))
+    }
+
+    /// Decides one governed tool call and records the decision. `Proceed` carries the answer's
+    /// fixed fields (`tool`, `action_id`, `decision_id`); `Stop` is the whole answer of a call
+    /// that was refused or is held for the person.
+    pub(crate) fn govern_tool_call(
+        &self,
+        caller: &ToolCaller,
+        tool: &BuiltinTool,
+        req: &DecisionRequest,
+        dial: u8,
+    ) -> Result<Governed> {
+        let project_id = caller.project_id();
+        let (decision, audit) = DecisionModule::with_rules(dial).decide_with_audit(req);
+        let confirmed = matches!(
+            caller,
+            ToolCaller::Person {
+                confirmed: true,
+                ..
+            }
+        );
+        let human = confirmed && decision.outcome == DecisionOutcome::Escalate;
+        self.tx(|tx| {
+            emit_decision_audit(tx, &audit)?;
+            if human {
+                let resolution = AuditEvent::human_resolution(
+                    project_id,
+                    "",
+                    DecisionKind::ToolApproval,
+                    &audit.action_id,
+                    &audit.action_label,
+                    decision.level,
+                    decision.dial,
+                    DecisionOutcome::Proceed,
+                    ChoiceId::allow_once(),
+                );
+                emit_decision_audit(tx, &resolution)?;
+            }
+            Ok(())
+        })?;
+        let base = json!({
+            "tool": tool.name,
+            "action_id": tool.action_id,
+            "decision_id": decision.audit_id,
+        });
+        let with = |mut v: Value, extra: Value| {
+            if let (Some(o), Value::Object(e)) = (v.as_object_mut(), extra) {
+                o.extend(e);
+            }
+            v
+        };
+        match decision.outcome {
+            DecisionOutcome::Refuse => Ok(Governed::Stop(with(
+                base,
+                json!({"status": "denied", "reason": decision.reason.message()}),
+            ))),
+            DecisionOutcome::Escalate if !human => Ok(Governed::Stop(with(
+                base,
+                json!({
+                    "status": "needs_you",
+                    "reason": decision.reason.message(),
+                    "message": format!("{} needs your OK at the current automation level.", tool.step),
+                }),
+            ))),
+            _ => Ok(Governed::Proceed(base)),
+        }
     }
 
     /// Runs an already governed tool call.
@@ -1730,7 +1756,12 @@ impl Workflows {
     }
 
     /// Metadata-only record of a completed tool call.
-    fn tool_event(&self, caller: &ToolCaller, tool: &BuiltinTool, detail: Value) -> Result<()> {
+    pub(crate) fn tool_event(
+        &self,
+        caller: &ToolCaller,
+        tool: &BuiltinTool,
+        detail: Value,
+    ) -> Result<()> {
         let project_id = caller.project_id().to_owned();
         self.tx(|tx| {
             ev(

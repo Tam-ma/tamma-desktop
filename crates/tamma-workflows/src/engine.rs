@@ -4130,6 +4130,9 @@ impl Workflows {
                         ctx.approval_policy.worktree_edits = false;
                         let evidence = crate::ux_design::project_context(ctx.cwd.as_deref());
                         ctx.brief_extra.push(evidence);
+                        // Juice, when the person has connected it, and the pages already
+                        // downloaded for this project.
+                        ctx.brief_extra.extend(self.design_context(&ctx.project_id));
                         if let Some(note) = snapshot_note.take() {
                             ctx.brief_extra.push(note);
                         }

@@ -310,6 +310,30 @@ impl Threads {
         })
     }
 
+    /// Whether `role` (an id or an alias such as `ux_designer`) may use the role-scoped tool
+    /// `tool`: the role's `allowed_tools` lists it and its `denied_tools` does not. Read only
+    /// from Tamma's built-in roles and the person's own configuration, never from a
+    /// repository's files, so a cloned project cannot hand a tool to its own roles. Anything
+    /// unreadable or unknown is a no.
+    pub fn role_allows_tool(&self, role: &str, tool: &str) -> bool {
+        let Ok(inputs) = self.inputs(None) else {
+            return false;
+        };
+        let config = config::resolve(&inputs);
+        if config.has_errors() {
+            return false;
+        }
+        let Some(role) = config.role(role) else {
+            return false;
+        };
+        let lists = |key: &str| {
+            role[key]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|t| t.as_str() == Some(tool)))
+        };
+        lists("allowed_tools") && !lists("denied_tools")
+    }
+
     /// Daemon-wide opt-in. Project files cannot consent on the user's behalf.
     /// `context_mode` is read only from Tamma-owned runtime config, never from a file a
     /// repository or folder could carry; anything else there means the default (`full`).

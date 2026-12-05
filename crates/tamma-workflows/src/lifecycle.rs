@@ -1545,10 +1545,18 @@ impl Workflows {
         self.cfg.faults.hit("lifecycle.produce.after_commit")?;
         let body = output.get("body").filter(|b| b.is_object()).cloned();
         let now = self.now();
+        // A design step whose Juice call ended in something only the person can clear (not
+        // signed in, out of credits, access off) stops here, whatever it returned: its brief
+        // would be a design made without Juice.
+        let design_stop = (spec.role == crate::ux_design::ROLE)
+            .then(|| self.take_design_stop(&ctx.workflow_id))
+            .flatten();
         let escalated = self.tx(|tx| {
             // A stop reply ("the inputs are not enough" / "a person has to decide") is a
             // question for the person, not an invalid document: no repair round.
-            if let Some(question) = body.as_ref().and_then(crate::ports::needs_person) {
+            if let Some(question) =
+                design_stop.or_else(|| body.as_ref().and_then(crate::ports::needs_person))
+            {
                 op_annotate(tx, &op_id, &[], None)?;
                 self.escalate(
                     tx,

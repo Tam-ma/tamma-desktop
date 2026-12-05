@@ -155,6 +155,17 @@ it("reflects a decision key's presence and removal in verification", async () =>
   expect(await call({ op: "decision_key_verify" })).toMatchObject({ valid: false, status: "missing" });
 });
 
+it("connects and disconnects the demo Juice sign-in without a real account", async () => {
+  const call = session();
+  const off = { connected: false, method: null, sign_in: "idle", sign_in_error: null, sign_in_message: null, store_available: true };
+  expect(await call({ op: "connector_juice_status" })).toEqual(off);
+  await expect(call({ op: "connector_juice_sign_in_start" })).rejects.toMatchObject({ code: "CONNECTOR.JUICE.SIGN_IN" });
+  await expect(call({ op: "connector_juice_key_set", key: "not-a-key" })).rejects.toMatchObject({ code: "CONNECTOR.JUICE.SIGN_IN" });
+  expect(await call({ op: "connector_juice_key_set", key: " ms_live_fixture-only " })).toEqual({ ...off, connected: true, method: "api_key" });
+  expect(await call({ op: "connector_juice_sign_in_cancel" })).toMatchObject({ connected: true });
+  expect(await call({ op: "connector_juice_sign_out" })).toEqual(off);
+});
+
 it("reads back each role's own saved account order", async () => {
   const call = session();
   const roles = ["implementer", "reviewer"].map((role) => ({ role, entries: [{ instance_id: role + "-account", model: "fast" }] }));

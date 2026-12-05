@@ -81,6 +81,7 @@ export class DemoOps {
   /** `project.jev_reasoning` per project (off by default). */
   readonly jevReasoning = new Map<string, boolean>();
   private decisionKeyPresent = false;
+  private juiceConnected = false;
   private decisionKeyLast4: string | null = null;
   private rankings: { role: string; entries: import("../../lib/ipc/daemon-ops").SettingsEntry[] }[] = [];
   private providerTurns = new Map<string, {
@@ -624,11 +625,36 @@ export class DemoOps {
       case "project_jev_reasoning_set":
         this.jevReasoning.set(op.project_id, op.enabled);
         return { project_id: op.project_id, enabled: op.enabled, generation: 1 };
+      case "connector_juice_status":
+      case "connector_juice_sign_in_cancel":
+        return this.juiceStatus();
+      case "connector_juice_sign_in_start":
+        throw new TransportError("CONNECTOR.JUICE.SIGN_IN", "Signing in to Juice needs a live tammad.");
+      case "connector_juice_key_set":
+        if (!op.key.trim().startsWith("ms_live_")) {
+          throw new TransportError("CONNECTOR.JUICE.SIGN_IN", "That is not a Juice API key. Keys start with ms_live_.");
+        }
+        this.juiceConnected = true;
+        return this.juiceStatus();
+      case "connector_juice_sign_out":
+        this.juiceConnected = false;
+        return this.juiceStatus();
       case "decision_key_verify":
         return this.decisionKeyPresent
           ? { valid: true, status: "valid" }
           : { valid: false, status: "missing" };
     }
+  }
+
+  private juiceStatus(): Record<string, unknown> {
+    return {
+      connected: this.juiceConnected,
+      method: this.juiceConnected ? "api_key" : null,
+      sign_in: "idle",
+      sign_in_error: null,
+      sign_in_message: null,
+      store_available: true,
+    };
   }
 
   private promptEntry(p: DemoPrompt, repo?: string): Record<string, unknown> {

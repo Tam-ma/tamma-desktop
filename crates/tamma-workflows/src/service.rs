@@ -318,6 +318,11 @@ pub struct Workflows {
     pub(crate) issues: Mutex<Option<Arc<crate::issue_sources::IssueSources>>>,
     pub(crate) limits: Mutex<Option<Arc<dyn crate::tools::LimitsSource>>>,
     thread_switch: Mutex<Option<Arc<dyn crate::tools::ThreadSwitchSource>>>,
+    /// The Juice connector behind the designer's tools (installed by the host).
+    pub(crate) design: Mutex<Option<Arc<tamma_connectors::juice::Juice>>>,
+    /// Workflow id → the question its design step must ask before it goes on: one of its
+    /// Juice calls ended in something only the person can clear.
+    pub(crate) design_stops: Mutex<HashMap<String, String>>,
     models: Mutex<Option<Arc<dyn crate::tools::ModelsSource>>>,
     pub(crate) thread_history: Mutex<Option<Arc<dyn crate::tools::ThreadHistorySource>>>,
     pub(crate) peer_transport: Mutex<Arc<dyn crate::orc::peer::PeerTransport>>,
@@ -388,6 +393,8 @@ impl Workflows {
             issues: Mutex::new(None),
             limits: Mutex::new(None),
             thread_switch: Mutex::new(None),
+            design: Mutex::new(None),
+            design_stops: Mutex::new(HashMap::new()),
             models: Mutex::new(None),
             thread_history: Mutex::new(None),
             peer_transport: Mutex::new(Arc::new(
