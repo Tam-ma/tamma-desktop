@@ -46,6 +46,7 @@
   import Icon, { type IconName } from "../primitives/Icon.svelte";
   import ToolInstallHelp from "../tools/ToolInstallHelp.svelte";
   import ConnectorConnectDialog from "./ConnectorConnectDialog.svelte";
+  import JuiceConnectorCard from "./JuiceConnectorCard.svelte";
 
   type Tab = "accounts" | "stacks" | "publish";
   let tab = $state<Tab>("accounts");
@@ -357,6 +358,7 @@
               </button>
             </article>
           {/each}
+          <JuiceConnectorCard />
         </div>
       </div>
     </section>

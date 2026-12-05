@@ -5093,6 +5093,7 @@ name = "tamma-agy-usage"
 version = "0.1.40"
 dependencies = [
  "rusqlite",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -5420,6 +5421,7 @@ dependencies = [
  "sha2 0.10.9",
  "shlex",
  "tamma-computer-use",
+ "tamma-connectors",
  "tamma-core",
  "tamma-decide",
  "tamma-git",

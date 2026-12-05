@@ -352,4 +352,9 @@ cases! {
     DecisionKeyClear "decision_key_clear" => "decision.key.clear", "{}";
     DecisionKeyCheck "decision_key_check" => "decision.key.check", "{}";
     DecisionKeyVerify "decision_key_verify" => "decision.key.verify", "{}";
+    ConnectorJuiceStatus "connector_juice_status" => "connector.juice.status", "{}";
+    ConnectorJuiceSignInStart "connector_juice_sign_in_start" => "connector.juice.sign_in.start", "{}";
+    ConnectorJuiceSignInCancel "connector_juice_sign_in_cancel" => "connector.juice.sign_in.cancel", "{}";
+    ConnectorJuiceKeySet "connector_juice_key_set" => "connector.juice.key.set", r#"{"key":"test-only"}"#;
+    ConnectorJuiceSignOut "connector_juice_sign_out" => "connector.juice.sign_out", "{}";
 }

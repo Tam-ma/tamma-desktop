@@ -19,6 +19,7 @@ mod accounts;
 mod forge;
 mod git_push;
 mod issues;
+mod juice;
 mod linear;
 mod publish;
 mod stacks;
@@ -136,6 +137,9 @@ pub struct ConnectorsConfig {
     pub faults: Arc<Faults>,
     /// Shares per-repository locks with the worktree service when present.
     pub workspace: Option<Arc<tamma_git::Workspace>>,
+    /// Where the Juice sign-in is kept: the operating system's credential store. `None` means
+    /// Juice cannot be signed in (there is no file fallback for this credential).
+    pub juice_vault: Option<Arc<dyn SecretVault>>,
     /// Cached data older than this is labeled stale.
     pub stale_after_secs: u64,
     /// Entity lease for one in-flight mutation.
@@ -151,6 +155,7 @@ impl ConnectorsConfig {
             governance: Arc::new(ConfirmAll),
             faults: Faults::new(),
             workspace: None,
+            juice_vault: None,
             stale_after_secs: 15 * 60,
             lease_secs: 120,
         }
@@ -197,6 +202,11 @@ pub const METHODS: &[&str] = &[
     "tracker.jira.sprints",
     "tracker.jira.transitions",
     "tracker.jira.transition",
+    "connector.juice.status",
+    "connector.juice.sign_in.start",
+    "connector.juice.sign_in.cancel",
+    "connector.juice.key.set",
+    "connector.juice.sign_out",
 ];
 
 /// The connector runtime.
@@ -212,6 +222,7 @@ pub struct Connectors {
     credential_change: Mutex<()>,
     /// Supplies accepted D4 documents for publication (`None` → repository sources only).
     documents: Mutex<Option<DocumentSource>>,
+    juice: Arc<crate::juice::Juice>,
 }
 
 /// Loads a stored D4 document by id (`document.get` shape).
@@ -259,7 +270,9 @@ impl Connectors {
             Some(ws) => Some(ws.git().clone()),
             None => tamma_git::Git::system().ok(),
         };
+        let juice = crate::juice::Juice::new(cfg.transport.clone(), cfg.juice_vault.clone());
         let svc = Connectors {
+            juice,
             cfg,
             conn: Mutex::new(conn),
             sink,
@@ -330,6 +343,11 @@ impl Connectors {
             "tracker.jira.sprints" => self.jira_sprints(raw),
             "tracker.jira.transitions" => self.jira_transitions(raw),
             "tracker.jira.transition" => self.jira_transition(raw, principal),
+            "connector.juice.status" => self.juice_status(raw),
+            "connector.juice.sign_in.start" => self.juice_sign_in_start(raw),
+            "connector.juice.sign_in.cancel" => self.juice_sign_in_cancel(raw),
+            "connector.juice.key.set" => self.juice_key_set(raw),
+            "connector.juice.sign_out" => self.juice_sign_out(raw),
             other => Err(ConnectorError::new(
                 ErrorCode::MethodNotFound,
                 format!("unknown method `{other}`"),
