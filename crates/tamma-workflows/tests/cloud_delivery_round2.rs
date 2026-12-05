@@ -298,3 +298,52 @@ fn recovery_rearms_a_cloud_backoff_then_resumes_the_same_stage_once() {
     reopened.drive(id).unwrap();
     assert_eq!(status(&reopened, id)["stages"][0]["state"], "done");
 }
+
+#[test]
+fn chat_selects_a_cloud_playbook_and_preserves_the_persons_request_for_the_planner() {
+    use tamma_workflows::ports::{ChatReply, ToolCall};
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    let cloud = Arc::new(Capture::default());
+    wf.set_cloud_planner(cloud.clone());
+    wf.set_project_folder(Arc::new(move |_| Ok(Some(repo.clone()))));
+    wf.governance_dial_set(json!({"value":100}), "local:test")
+        .unwrap();
+    wf.set_kicker(Arc::new(|_| {}));
+    for (request, explicit, expected) in [
+        (
+            "Parallel work to fix invoice totals",
+            None,
+            "parallel-feature",
+        ),
+        ("Fix the invoice total", None, "bugfix-fast"),
+        ("Add an invoice title", Some("unknown"), "issue-to-pr"),
+        ("Fix invoice ordering", Some("issue-to-pr"), "issue-to-pr"),
+    ] {
+        let mut args = json!({"definition_id":"adl.plan","brief":"Draft wording from the model"});
+        if let Some(playbook) = explicit {
+            args["playbook"] = json!(playbook);
+        }
+        h.chat.push(ChatReply {
+            model: None,
+            text: "Starting work.".into(),
+            tool_calls: vec![ToolCall {
+                tool: "workflow.start".into(),
+                args,
+            }],
+            provider_instance_id: Some("scripted".into()),
+            output_tokens: 1,
+        });
+        let chat = wf
+            .orc_chat(json!({"text":request,"project_id":"shop"}), "local:test")
+            .unwrap();
+        let started = &chat["tool_results"][0];
+        assert_eq!(started["status"], "completed", "{started}");
+        let id = started["result"]["workflow_id"].as_str().unwrap();
+        wf.drive(id).unwrap();
+        let row = cloud.row.lock().unwrap().clone().unwrap();
+        assert_eq!(row.workflow_id, id);
+        assert_eq!(row.definition_id, format!("tamma-ai.{expected}"));
+        assert_eq!(row.params["brief"], request);
+    }
+}
