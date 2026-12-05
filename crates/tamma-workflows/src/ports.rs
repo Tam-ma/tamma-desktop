@@ -613,6 +613,7 @@ impl crate::devruns::stages::DevAgent for HubAgent {
                 .or(v["selected"]["model"].as_str())
                 .filter(|m| !m.is_empty())
                 .map(str::to_owned),
+            shell: crate::devruns::shell::ShellTally::from_value(&v["shell"]),
         })
     }
 }

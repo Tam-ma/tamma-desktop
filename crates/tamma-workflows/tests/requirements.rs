@@ -1552,6 +1552,70 @@ fn open_requirement_points_are_asked_before_planning_and_never_guessed() {
     }
 }
 
+/// Approved requirements that leave points open: each point is asked once, on the open points
+/// card, and nothing asks it again. (A benchmark run asked 5 questions, then 6 "Clarify
+/// requirements" from the ambiguity check restating the document's open points in new words,
+/// then the same points again on the open points card: the reworded answers never matched.)
+#[test]
+fn open_points_in_approved_requirements_are_asked_once() {
+    use tamma_workflows::documents::DocumentTypeKey;
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 100);
+    model.push("write", write_with_open_points());
+    // An ambiguity check that restates the document's open points in its own words.
+    h.agent.push_body(
+        DocumentTypeKey::AmbiguityAssessment,
+        json!({"score": 0.4, "threshold": 0.5, "recommendation": "clarify", "ambiguities": [
+            {"id": "A-1", "kind": "scope", "impact": "medium",
+                "description": "It is not decided whether archived invoices are part of the export."},
+            {"id": "A-2", "kind": "requirement", "impact": "medium",
+                "description": "The time zone of the exported dates is not settled."}
+        ]}),
+    );
+    let (work, run) = start(&wf, "Let people export invoices");
+    respond(&wf, &run, "approve");
+    wf.drive(&work).unwrap();
+    let clarifications = |wf: &Workflows| -> Vec<Value> {
+        wf.task_inbox(json!({"workflow_id": work})).unwrap()["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["kind"] == "clarification")
+            .cloned()
+            .collect()
+    };
+    let cards = clarifications(&wf);
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    assert_eq!(cards[0]["title"], "Open points in the requirements");
+    assert_eq!(
+        cards[0]["subject"]["questions"].as_array().unwrap().len(),
+        2
+    );
+    let ambiguity_turns = h
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.document_type == DocumentTypeKey::AmbiguityAssessment)
+        .count();
+    assert_eq!(ambiguity_turns, 0, "the open points are not assessed again");
+
+    answer_open_points(&wf, &cards[0], "local:test").unwrap();
+    wf.drive(&work).unwrap();
+    // Planning ran on the answers; no card asked the same points again.
+    assert!(h
+        .agent
+        .calls()
+        .iter()
+        .any(|c| c.document_type == DocumentTypeKey::Plan));
+    let pending: Vec<Value> = clarifications(&wf)
+        .into_iter()
+        .filter(|t| t["status"] == "pending")
+        .collect();
+    assert!(pending.is_empty(), "{pending:?}");
+}
+
 /// A document whose assumptions say a point is still open ("open, must not be guessed") is
 /// treated the same: the person answers it first.
 #[test]
