@@ -427,6 +427,7 @@ impl IssueTracker for ConnectorIssues {
 
 #[cfg(test)]
 mod tests {
+    mod account_selection;
     use super::*;
     use std::sync::Mutex;
     use tamma_connectors::testing::FakeProviders;

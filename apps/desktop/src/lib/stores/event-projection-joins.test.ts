@@ -1,0 +1,169 @@
+import { describe, expect, it } from "vitest";
+import { DEFAULT_CONFIG } from "../config/studio";
+import type { StoredEvent } from "../ipc/types";
+import { applyStoredEvents } from "./projection";
+import { initialDaemonState } from "./reducer";
+
+function timeline() {
+  const state = initialDaemonState();
+  let sequence = 0;
+  function append(type: string, payload: Record<string, unknown>, correlation = "request") {
+    const seq = String(++sequence);
+    const event: StoredEvent = { type, seq, payload, tags: [], event_id: "event-" + seq,
+      schema_version: 1, correlation_id: correlation, recorded_at: "2026-01-01T00:00:00Z" };
+    applyStoredEvents(state, [event], false, []);
+  }
+  return { state, append };
+}
+
+describe("stored event consumers", () => {
+  it("joins a routing evaluation to its actual provider usage, keeping unrelated evaluations unchanged", () => {
+    const { state, append } = timeline();
+    const answers = { confidence: { type: "score", score: 0.75, confidence: 0.9, probabilities: { high: 0.9, invalid: "x" } },
+      verdict: { type: "choice", choice: "small", confidence: 0.8, probabilities: { small: 0.8, invalid: null } },
+      level: { type: "noul", noul: 3 }, bad: { type: "choice", choice: null }, other: { type: "unknown" } };
+    append("DECISION.EVALUATE.COMPLETED", { point_id: "P3", answers });
+    append("DECISION.EVALUATE.COMPLETED", { point_id: "P1" });
+    append("DECISION.EVALUATE.COMPLETED", { point_id: "P3" }, "other");
+    append("PROVIDER_RUN.FINISH.SUCCEEDED", { accountId: "local:test", actualModel: "actual", model: "fallback",
+      why_this_model: "Available", usage: { input_tokens: 5, output_tokens: 2, reasoning_tokens: 3,
+        cached_input_tokens: 4, cache_write_input_tokens: 1, cost_usd: 0.001 } });
+    expect(state.usage.at(-1)).toMatchObject({ provider: "local", account: "local:test", model: "actual", input: 5,
+      output: 5, cacheRead: 4, cacheWrite: 1, reportedUsd: 0.001 });
+    expect(state.decisionEvaluations.map(d => d.outcome)).toEqual([{ actualModel: "actual", whyThisModel: "Available" }, undefined, undefined]);
+    expect(state.decisionEvaluations[0]?.answers).toEqual({
+      confidence: { type: "score", score: 0.75, confidence: 0.9, probabilities: { high: 0.9 } },
+      verdict: { type: "choice", choice: "small", confidence: 0.8, probabilities: { small: 0.8 } }, level: { type: "noul", noul: 3 },
+    });
+  });
+
+  it("renders a proposed change only once and retains the valid entries in its diff", () => {
+    const { state, append } = timeline();
+    const proposal = { proposalId: "proposal", config: DEFAULT_CONFIG, changes: [
+      null, { path: "", after: "x" }, { path: "autonomy", before: 20, after: 45 }, { path: "optional" },
+    ] };
+    append("CONFIG.PROPOSAL.PUBLISHED", proposal);
+    append("CONFIG.PROPOSAL.PUBLISHED", { ...proposal, summary: "Duplicate" });
+    expect(state.proposals).toMatchObject([{ id: "proposal", summary: "Tamma proposed a settings change", status: "pending", changes: [
+      { path: "autonomy", before: "20", after: "45" }, { path: "optional", before: "", after: "" },
+    ] }]);
+  });
+
+  it("updates the synchronized issue in place as its source changes priority and status", () => {
+    const { state, append } = timeline();
+    append("TASK.ISSUE.SYNCED", { taskId: "task", title: "Check build", priority: "other", source: "other" });
+    expect(state.tasks).toMatchObject([{ priority: "none", source: "linear", status: "todo" }]);
+    append("TASK.ISSUE.SYNCED", { taskId: "task", title: "Build checked", status: "done", source: "jira", labels: ["release"] });
+    expect(state.tasks).toMatchObject([{ id: "task", title: "Build checked", status: "done", source: "jira", labels: ["release"] }]);
+  });
+
+  it("shows accepted findings exactly once beside the verification result", () => {
+    const { state, append } = timeline();
+    const payload = { workflow_id: "workflow", project_id: "project", passed: true, acceptances: [
+      { finding_id: "one", accepted_by: "Reviewer", reason: "Expected" }, { finding_id: "two", accepted_by: "Reviewer" }, { finding_id: "missing" },
+    ] };
+    append("WORKFLOW.VISUAL_VERIFY.COMPLETED", payload);
+    append("WORKFLOW.VISUAL_VERIFY.COMPLETED", payload);
+    expect(state.subThreads[0]?.lines.map(l => [l.who, l.text])).toEqual([
+      ["tool", "App screens passed visual checks."], ["user", "Accepted one by Reviewer: Expected"], ["user", "Accepted two by Reviewer"],
+    ]);
+  });
+
+  it("delivers the finished turn's reply to the corresponding intervention and receipt", () => {
+    const { state, append } = timeline();
+    state.threads["project"] = [{ kind: "intervention", id: "iv-steer", subThreadId: "sub", agent: "coder", userText: "Continue",
+      agentReply: "", at: 0, silent: true, orcTokens: 0 }];
+    append("PROVIDER_RUN.TURN.STREAMED", { event: { type: "steer_delivered", message_id: "steer" } });
+    expect(state.steerReceipts["steer"]).toEqual({});
+    append("PROVIDER_RUN.TURN.STREAMED", { event: { type: "turn_finished", consumed_steers: ["steer"], result: { output: "Continuing" } } });
+    expect(state.steerReceipts["steer"]).toEqual({ reply: "Continuing" });
+    expect(state.threads["project"][0]).toMatchObject({ agentReply: "Continuing" });
+  });
+});
+
+describe("replaying project history", () => {
+  it("delivers a completion to the project that owns its review even with another project selected", () => {
+    const { state, append } = timeline();
+    state.activeProjectId = "elsewhere";
+    append("SUBTHREAD.SPAWN.RECORDED", { subThreadId: "unrelated", projectId: "elsewhere", workflowId: "other" });
+    append("DOCUMENT.PRODUCE.RECORDED", { workflow_id: "run", projectId: "home", document_type: "review" });
+    append("WORKFLOW.COMPLETION.CHECKED", { workflow_id: "run", verdict: "not_finished",
+      checks: [null, { ok: true }, { id: "tests", ok: false }],
+      asked_items: [{ text: "Repair", done: false }, { text: "Build", done: true }, { text: 1 }],
+      next_step: { label: "Rerun", action: "rerun_tests", command: "test" } });
+    expect(state.threads["home"]?.at(-1)).toMatchObject({ kind: "completion", projectId: "home",
+      missingItems: ["Repair"], checks: [{ id: "tests", ok: false, reason: "" }],
+      nextStep: { label: "Rerun", action: "rerun_tests", command: "test" } });
+    expect(state.threads["elsewhere"] ?? []).toEqual([]);
+  });
+
+  it("uses the project from the decision card when no thread names the completed run", () => {
+    const { state, append } = timeline();
+    append("LAWH.DECISION.PUBLISHED", { decisionId: "decision", title: "Choose", projectId: "home", workflowId: "workflow" });
+    append("WORKFLOW.COMPLETION.CHECKED", { workflow_id: "workflow", verdict: "all_done" });
+    expect(state.threads["home"]?.at(-1)).toMatchObject({ kind: "completion", projectId: "home", verdict: "all_done" });
+  });
+
+  it("uses a known subthread to place a resumed run, clears its failure and refreshes the review version", () => {
+    const { state, append } = timeline();
+    append("SUBTHREAD.SPAWN.RECORDED", { subThreadId: "sub", projectId: "home", workflowId: "run", status: "error",
+      agent: "Tamma AI", failure: { message: "Internal reason", code: "UNKNOWN" } });
+    expect(state.subThreads[0]?.failure?.message).toBe("Needs attention");
+    append("WORKFLOW.RUN.RESUMED", { workflow_id: "run" });
+    expect(state.workflowRuns["run"]).toMatchObject({ status: "running", projectId: "home" });
+    expect(state.subThreads[0]?.status).toBe("running");
+    expect(state.subThreads[0]?.failure).toBeUndefined();
+    append("DOCUMENT.PRODUCE.RECORDED", { workflow_id: "run", document_type: "review" });
+    expect(state.threads["home"]?.at(-1)).toMatchObject({ kind: "review", reviewKind: "diff", version: "event-3" });
+    append("WORKFLOW.STAGE.COMPLETED", { workflow_id: "run", stage_id: "diff_review" });
+    expect(state.threads["home"]?.filter(row => row.kind === "review")).toMatchObject([{ version: "event-4" }]);
+  });
+
+  it("preserves valid step labels and document revisions when an older decision is republished", () => {
+    const { state, append } = timeline();
+    const decision = { decisionId: "decision", projectId: "home", title: "Accept the updated UX spec (version 3)" };
+    append("LAWH.DECISION.PUBLISHED", { ...decision, stepTitles: { "  setup ": " Prepare  ", "": "skip", empty: " ", invalid: 5 } });
+    expect(state.decisions[0]).toMatchObject({ title: "Accept the updated UX spec (version 3)", stepTitles: { setup: "Prepare" } });
+    append("LAWH.DECISION.PUBLISHED", { ...decision, title: "Accept the updated checklist (version 1)", stepTitles: { empty: "  " } });
+    expect(state.decisions).toMatchObject([{ title: "Accept the checklist", stepTitles: { setup: "Prepare" } }]);
+  });
+
+  it("replaces an existing checkpoint on capture and restores only that worktree's checkpoint", () => {
+    const { state, append } = timeline();
+    const cp = { checkpoint_id: "one", worktree_id: "worktree", turn_id: "3" };
+    append("CHECKPOINT.CAPTURE.SUCCEEDED", cp);
+    append("CHECKPOINT.CAPTURE.SUCCEEDED", { ...cp, checkpoint_id: "two" });
+    append("CHECKPOINT.CAPTURE.SUCCEEDED", { ...cp, label: "User label", attribution: { status: "dirty" } });
+    append("CHECKPOINT.RESTORE.SUCCEEDED", { checkpoint_id: "one" });
+    expect(state.checkpoints).toMatchObject([
+      { id: "one", state: "restored", label: "User label", attributionClean: false },
+      { id: "two", state: "sealed", label: "Turn 3", attributionClean: true },
+    ]);
+  });
+
+  it("rejects missing generations and invalid autonomy values before displaying a policy change", () => {
+    const { state, append } = timeline();
+    for (const value of [69, 101, 81.5, null]) append("POLICY.AUTONOMY.CHANGED", { policyGeneration: 1, value });
+    append("POLICY.AUTONOMY.CHANGED", { value: 82 });
+    expect(state.policyHistory).toEqual([]);
+    const before = state.autonomy;
+    append("POLICY.AUTONOMY.CHANGED", { policyGeneration: 2, value: 70 });
+    append("POLICY.AUTONOMY.CHANGED", { policyGeneration: 3, value: 100, previous: 70, changedBy: "owner", surface: "mobile" });
+    expect(state.policyHistory).toMatchObject([{ old: before, new: 70, actor: "you", surface: "desktop" },
+      { old: 70, new: 100, actor: "owner", surface: "mobile" }]);
+    expect(state.autonomy).toBe(100);
+  });
+
+  it("shows a valid plan cap and removes the subscription badge after billing changes", () => {
+    const { state, append } = timeline();
+    const account = { accountId: "account", vendor: "Vendor" };
+    append("PROVIDER.QUOTA.UPDATED", { ...account, billing: "subscription", planCap: { used: 3, cap: 10 } });
+    expect(state.accounts[0]).toMatchObject({ subscriptionCompany: "Vendor", planCap: { used: 3, cap: 10, unit: "requests" } });
+    append("PROVIDER.QUOTA.UPDATED", { ...account, billing: "api", planCap: { used: 5, cap: 0 } });
+    expect(state.accounts[0]?.subscriptionCompany).toBeUndefined();
+    expect(state.accounts[0]?.planCap).toEqual({ used: 3, cap: 10, unit: "requests" });
+    append("PROVIDER.QUOTA.EXHAUSTED", account);
+    append("PROVIDER.QUOTA.RECOVERED", account);
+    expect(state.accounts[0]?.status).toBe("standby");
+  });
+});

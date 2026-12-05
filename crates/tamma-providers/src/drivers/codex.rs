@@ -2313,3 +2313,6 @@ mod shared_folder_tests {
             .is_none());
     }
 }
+
+#[cfg(test)]
+mod notification_tests;
