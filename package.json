@@ -9,7 +9,12 @@
   },
   "scripts": {
     "typecheck": "pnpm -r --if-present typecheck",
+    "coverage": "cd apps/desktop && vitest run --config ../../vitest.coverage.config.mts --coverage --maxWorkers=4",
     "test": "pnpm -r --if-present test",
     "schemas:check": "pnpm -r --if-present schemas:check"
+  },
+  "devDependencies": {
+    "@vitest/coverage-v8": "4.1.12",
+    "vitest": "4.1.12"
   }
 }
