@@ -805,7 +805,6 @@ enum PeerWire {
     Unreachable(String),
 }
 
-/// Saqr refusals that no retry can fix pass through as refusals; anything else is transient.
 /// Timestamp returned to the sending project once the peer receipt has been verified.
 fn receipt_time(receipt: &Value) -> Option<String> {
     receipt["result"]["acked_at"]
@@ -831,6 +830,7 @@ fn relay_auth(
     })
 }
 
+/// Saqr refusals that no retry can fix pass through as refusals; anything else is transient.
 fn saqr_failure(e: &SaqrError) -> PeerWire {
     match e.code {
         tamma_saqr::codes::DEVICE_REPAIR_REQUIRED

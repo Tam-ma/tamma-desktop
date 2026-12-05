@@ -377,3 +377,7 @@ mod windows_tests {
         assert_eq!(lookup(cache, "claude"), Some(local_bin.join("claude.exe")));
     }
 }
+
+#[cfg(test)]
+#[path = "tool_path/tests/diagnostics.rs"]
+mod diagnostics;

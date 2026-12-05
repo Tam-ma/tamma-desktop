@@ -2317,7 +2317,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
     #[cfg(all(unix, not(target_os = "linux")))]
     #[test]
     fn a_missing_process_table_program_reports_a_permanent_failure() {
