@@ -1422,15 +1422,16 @@ impl Connectors {
                         let prs = self
                             .with_api(&account, None, |api| forge.list_prs(api, &repo))
                             .ok()?;
-                        select_pr_for_create(prs, &head, base.as_deref(), false)?
+                        select_pr_for_settled_create(prs, &head, base.as_deref())?
                     }
                 } else {
+                    let required_base = base.as_deref()?;
                     let account = self.require_account(&row.account_id).ok()?;
                     let forge = forge_of(&account).ok()?;
                     let prs = self
                         .with_api(&account, None, |api| forge.list_prs(api, &repo))
                         .ok()?;
-                    select_pr_for_create(prs, &head, base.as_deref(), base.is_some())?
+                    select_open_pr_for_uncertain_create(prs, &head, required_base)?
                 };
 
                 let receipt_response = json!({
@@ -1520,25 +1521,34 @@ fn parse_pr_create_tail(tail: &str) -> (&str, Option<&str>) {
     }
 }
 
-fn select_pr_for_create(
+fn select_pr_for_settled_create(
     prs: Vec<PullRequest>,
     head: &str,
     base: Option<&str>,
-    allow_open_tiebreak: bool,
 ) -> Option<PullRequest> {
     let mut matching: Vec<PullRequest> = prs
         .into_iter()
         .filter(|p| p.head_ref == head && base.is_none_or(|b| p.base_ref == b))
         .collect();
     if matching.len() == 1 {
-        return matching.pop();
+        matching.pop()
+    } else {
+        None
     }
-    if allow_open_tiebreak && base.is_some() {
-        let mut open: Vec<PullRequest> =
-            matching.into_iter().filter(|p| p.state == "open").collect();
-        if open.len() == 1 {
-            return open.pop();
-        }
+}
+
+fn select_open_pr_for_uncertain_create(
+    prs: Vec<PullRequest>,
+    head: &str,
+    base: &str,
+) -> Option<PullRequest> {
+    let mut open: Vec<PullRequest> = prs
+        .into_iter()
+        .filter(|p| p.state == "open" && p.head_ref == head && p.base_ref == base)
+        .collect();
+    if open.len() == 1 {
+        open.pop()
+    } else {
+        None
     }
-    None
 }

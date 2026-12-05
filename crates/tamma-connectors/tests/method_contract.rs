@@ -644,6 +644,98 @@ fn workflow_push_rejects_invalid_targets_before_requesting_a_remote() {
 }
 
 #[test]
+fn uncertain_pr_create_never_binds_merged_pr_or_legacy_baseless_row() {
+    let fx = common::Fx::new();
+    fx.bind_github("gh", common::GH_TOKEN_A);
+    let head = "5".repeat(40);
+    fx.fake.gh_set_branch("team/app", "main", &"0".repeat(40));
+    fx.fake
+        .gh_set_branch("team/app", "release", &"0".repeat(40));
+    fx.fake.gh_set_branch("team/app", "fix", &head);
+
+    // 1. Create and merge an older PR `fix -> main`.
+    let old_main = fx.call(
+        "forge.pr.create",
+        json!({
+            "repo": "team/app",
+            "head": "fix",
+            "base": "main",
+            "title": "Old merged main PR",
+            "command_id": "old-main-create",
+        }),
+    );
+    let old_main_num = old_main["pr"]["number"].as_u64().unwrap();
+    fx.call(
+        "forge.pr.merge",
+        json!({
+            "repo": "team/app",
+            "number": old_main_num,
+            "expected_head_sha": head,
+            "command_id": "old-main-merge",
+        }),
+    );
+
+    // Insert an uncertain `forge.pr.create` row for `fix -> main` whose POST never reached the forge.
+    let db_path = fx.dir.path().join("connectors/connectors.sqlite");
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute(
+            "INSERT INTO outbox_mutations
+                (scope, command_id, actor, action_key, account_id, account_generation, target,
+                 payload_digest, governance, state, lease_until, attempts, detail, created_at, updated_at, metadata)
+             VALUES
+                ('forge.pr.create', 'uncertain-same-base', 'local:test', 'forge.pr.create', 'gh', 1,
+                 'pr:gh:team/app:fix:main', 'digest-1', '{}', 'uncertain', 0, 1, 'lost',
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '{\"base\":\"main\"}')",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Must NOT bind the older merged PR #1 as the receipt for the uncertain create.
+    assert!(
+        fx.svc
+            .reconcile_workflow_effect("uncertain-same-base")
+            .is_none(),
+        "uncertain create must only match an open PR, never a previously merged PR"
+    );
+
+    // 2. Legacy pre-upgrade uncertain row (no base in target and NULL metadata) must also refuse
+    // to bind even an open PR into another base (`fix -> release`).
+    fx.call(
+        "forge.pr.create",
+        json!({
+            "repo": "team/app",
+            "head": "fix",
+            "base": "release",
+            "title": "Release PR",
+            "command_id": "release-create",
+        }),
+    );
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute(
+            "INSERT INTO outbox_mutations
+                (scope, command_id, actor, action_key, account_id, account_generation, target,
+                 payload_digest, governance, state, lease_until, attempts, detail, created_at, updated_at, metadata)
+             VALUES
+                ('forge.pr.create', 'uncertain-legacy-nobase', 'local:test', 'forge.pr.create', 'gh', 1,
+                 'pr:gh:team/app:fix', 'digest-2', '{}', 'uncertain', 0, 1, 'lost',
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', NULL)",
+            [],
+        )
+        .unwrap();
+    }
+
+    assert!(
+        fx.svc
+            .reconcile_workflow_effect("uncertain-legacy-nobase")
+            .is_none(),
+        "legacy uncertain create without a recorded base must not bind a PR into another base"
+    );
+}
+
+#[test]
 fn connector_kind_selects_the_matching_forge_and_tracker_endpoints() {
     use tamma_connectors::{forge::adapter, ids::ConnectorKind};
     for kind in ConnectorKind::ALL {
