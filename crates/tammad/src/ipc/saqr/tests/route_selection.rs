@@ -166,3 +166,84 @@ fn a_closed_writer_leaves_the_saqr_outbox_event_pending_for_retry() {
         "the outbox must retain this event until it can be stored"
     );
 }
+
+#[tokio::test]
+async fn offline_or_rejected_remote_requests_never_publish_an_acceptance_receipt() {
+    use super::super::{ServerState, StoreExecutor};
+    use std::sync::{Arc, OnceLock};
+    use tamma_saqr::{CommandExecutor, Origin, RemoteCommand};
+    use tamma_store::Store;
+    use tamma_workflows::{Workflows, WorkflowsConfig};
+    let dir = tempfile::tempdir().unwrap();
+    let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+    let store = Store::open(&root, Default::default()).unwrap();
+    let build_state = || {
+        ServerState::new(
+            store.clone(),
+            root.clone(),
+            tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::from_secs(1),
+        )
+    };
+    let command = |method: &str, params| RemoteCommand {
+        device_id: "fixture-device".into(),
+        device_label: "Fixture computer".into(),
+        command_id: tamma_core::CommandId::generate().to_string(),
+        method: method.into(),
+        params,
+        origin: Origin::Held,
+        generation: 1,
+    };
+    let state = Arc::new(build_state());
+    let cell = Arc::new(OnceLock::new());
+    cell.set(Arc::downgrade(&state)).unwrap();
+    let executor = StoreExecutor(store.clone(), cell);
+    let head = store.head().unwrap();
+    assert_eq!(
+        executor
+            .execute(&command("remote.ping", json!({})))
+            .unwrap()["ok"],
+        true
+    );
+    for method in ["thread.list", "thread.read", "workflow.list", "quota.read"] {
+        let error = executor.execute(&command(method, json!({}))).unwrap_err();
+        assert_eq!(error.code, tamma_saqr::codes::COMMAND_FAILED);
+        assert_eq!(error.message, "service unavailable");
+    }
+    drop(state);
+    let error = executor
+        .execute(&command("remote.ping", json!({})))
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Internal);
+    assert!(error.message.contains("shutting down"));
+
+    let mut state = build_state();
+    state.workflows = Some(Arc::new(
+        Workflows::open(
+            WorkflowsConfig::new(dir.path().join("workflows"), state.agent_pids.clone()),
+            tamma_workflows::null_sink(),
+        )
+        .unwrap(),
+    ));
+    let state = Arc::new(state);
+    let cell = Arc::new(OnceLock::new());
+    cell.set(Arc::downgrade(&state)).unwrap();
+    let executor = StoreExecutor(store.clone(), cell);
+    for (method, params) in [
+        ("task.respond", json!(null)),
+        (
+            "task.respond",
+            json!({"task_id":"missing","response":"accept"}),
+        ),
+        ("workflow.read", json!({"workflow_id":"missing"})),
+    ] {
+        let error = executor.execute(&command(method, params)).unwrap_err();
+        assert_eq!(error.code, tamma_saqr::codes::COMMAND_FAILED);
+        assert!(!error.message.is_empty());
+    }
+    let list = executor
+        .execute(&command("workflow.list", json!({})))
+        .unwrap();
+    assert_eq!(list["workflows"], json!([]));
+    assert_eq!(store.head().unwrap(), head);
+}
