@@ -1,0 +1,154 @@
+#![allow(clippy::unwrap_used)]
+
+use super::*;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+fn interrupt<T>(lock: &Mutex<T>) {
+    let stopped = catch_unwind(AssertUnwindSafe(|| {
+        let _guard = lock.lock().unwrap();
+        panic!("interrupted while holding the lock");
+    }));
+    assert!(stopped.is_err());
+}
+
+#[test]
+fn interrupted_transaction_rolls_back_and_the_next_writer_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let threads =
+        Threads::open(ThreadsConfig::new(dir.path().into()), Arc::new(|_| Ok(()))).unwrap();
+    let record = |tx: &Transaction<'_>, name: &str| {
+        receipt_store(
+            tx,
+            "scope",
+            name,
+            &digest(&json!(name)),
+            &json!({"saved":name}),
+        )
+    };
+    let stopped = catch_unwind(AssertUnwindSafe(|| {
+        threads.tx::<()>(|tx| {
+            record(tx, "partial")?;
+            panic!("interrupted before commit");
+        })
+    }));
+    assert!(stopped.is_err());
+    threads.tx(|tx| record(tx, "complete")).unwrap();
+    for (name, saved) in [
+        ("partial", None),
+        ("complete", Some(json!({"saved":"complete"}))),
+    ] {
+        let receipt = threads
+            .read(|conn| receipt_lookup(conn, "scope", name, &json!(name)))
+            .unwrap();
+        assert_eq!(receipt.1, saved);
+    }
+}
+
+#[test]
+fn interrupted_delivery_leaves_the_committed_event_ready_to_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = AtomicBool::new(true);
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let seen = delivered.clone();
+    let threads = Threads::open(
+        ThreadsConfig::new(dir.path().into()),
+        Arc::new(move |e| {
+            if first.swap(false, Ordering::SeqCst) {
+                panic!("sink interrupted")
+            }
+            seen.lock().unwrap().push(e.event_type.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+    let stopped = catch_unwind(AssertUnwindSafe(|| {
+        threads.tx(|tx| crate::events::ev("THREAD.CREATED", json!({})).emit(tx))
+    }));
+    assert!(stopped.is_err());
+    assert_eq!(threads.outbox_pending().unwrap(), 1);
+    threads.flush();
+    threads.flush();
+    assert_eq!(threads.outbox_pending().unwrap(), 0);
+    assert_eq!(*delivered.lock().unwrap(), ["THREAD.CREATED"]);
+}
+
+#[test]
+fn interrupted_configuration_still_routes_work_and_attributes_actions() {
+    let dir = tempfile::tempdir().unwrap();
+    let threads =
+        Threads::open(ThreadsConfig::new(dir.path().into()), Arc::new(|_| Ok(()))).unwrap();
+    interrupt(&threads.local_device);
+    threads.set_local_device(Arc::new(|| Some("desktop".into())));
+    assert_eq!(threads.device_of("local").as_deref(), Some("desktop"));
+    assert_eq!(threads.device_of("device:phone").as_deref(), Some("phone"));
+    interrupt(&threads.kicker);
+    let (send, receive) = std::sync::mpsc::channel();
+    threads.set_kicker(Arc::new(move |id| send.send(id).unwrap()));
+    threads.kick("queued-thread");
+    assert_eq!(receive.try_recv().unwrap(), "queued-thread");
+    let faults = threads.faults();
+    interrupt(&faults.armed);
+    faults.arm("delivery", 2);
+    assert!(!faults.hit("unrelated"));
+    assert!(faults.hit("delivery"));
+    assert!(faults.hit("delivery"));
+    assert!(!faults.hit("delivery"));
+}
+
+#[test]
+fn a_retry_after_an_interrupted_configuration_edit_publishes_the_saved_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = ThreadsConfig::new(dir.path().join("threads"));
+    config.global_dir = Some(dir.path().into());
+    let threads = Threads::open(config, Arc::new(|_| Ok(()))).unwrap();
+    interrupt(&threads.config_lock);
+    let params = json!({"role":"tester","action":"write-tests"});
+    let mut edit = params.clone();
+    edit["body"] = json!("Review sample results for {{role}}.");
+    assert_eq!(threads.config_prompt_set(edit).unwrap()["source"], "user");
+    assert!(threads
+        .role_prompt(None, "tester", "write-tests")
+        .unwrap()
+        .contains("Review sample results"));
+    assert_eq!(
+        threads.config_prompt_reset(params).unwrap()["source"],
+        "builtin"
+    );
+    let config = threads
+        .call(
+            "config.set_local",
+            "test",
+            json!({"path":"config.max_depth","value":5,"scope":"runtime"}),
+        )
+        .unwrap();
+    assert!(config["generation"].as_u64().unwrap() > 0);
+    let resolved = threads
+        .call("config.resolve", "test", json!({"section":"config"}))
+        .unwrap();
+    assert_eq!(resolved["value"]["max_depth"], 5);
+}
+
+#[test]
+fn an_idle_thread_can_be_driven_again_after_driver_registry_interruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let threads =
+        Threads::open(ThreadsConfig::new(dir.path().into()), Arc::new(|_| Ok(()))).unwrap();
+    let created = threads
+        .call(
+            "thread.create",
+            "test",
+            json!({"project_id":"sample","title":"Plan","role":"planner"}),
+        )
+        .unwrap();
+    let id = created["thread_id"].as_str().unwrap();
+    interrupt(&threads.driving);
+    interrupt(&threads.steer_channels);
+    for _ in 0..2 {
+        let detail = threads
+            .call("thread.drive", "test", json!({"thread_id":id}))
+            .unwrap();
+        assert_eq!(detail["thread"]["thread_id"], id);
+        assert_eq!(detail["thread"]["work_state"], "idle");
+    }
+}

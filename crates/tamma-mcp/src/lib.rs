@@ -1286,6 +1286,33 @@ mod tests {
     }
 
     #[test]
+    fn string_argument_builders_match_the_published_thread_wait_contract() {
+        let tool = tool("tamma_thread_wait").unwrap();
+        let schema = tool.input_schema();
+        for arg in [
+            req("thread_id", "Target thread."),
+            s(
+                "after_message_id",
+                "Wait for work from this message onward.",
+            ),
+        ] {
+            assert_eq!(schema["properties"][arg.name]["type"], "string");
+            assert_eq!(
+                schema["properties"][arg.name]["description"],
+                arg.description
+            );
+            assert_eq!(
+                schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|key| key == arg.name),
+                arg.required
+            );
+        }
+    }
+
+    #[test]
     fn tool_plans_route_and_validate() {
         let wf = tool("tamma_workflow_status").unwrap();
         assert_eq!(
@@ -1445,5 +1472,17 @@ mod tests {
             .collect();
         assert!(full_names.contains(&"tamma_ask_orchestrator"));
         assert!(full_names.contains(&"tamma_ask_orchestrator_reply"));
+        let reply = full_srv
+            .handle(json!({"id":2,"method":"tools/call","params":{
+                "name":"tamma_ask_orchestrator","arguments":{"question":"Proceed?"}
+            }}))
+            .unwrap();
+        assert!(reply["result"]["isError"] == false);
+        let debug = format!("{full_srv:?}");
+        assert!(debug.contains("initialized"));
+        assert!(
+            !debug.contains("cfg-turn-cred"),
+            "debug output included the fixture credential"
+        );
     }
 }

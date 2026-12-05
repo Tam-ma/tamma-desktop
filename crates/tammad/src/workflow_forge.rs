@@ -444,6 +444,7 @@ impl Forge for WorkflowForge {
 
 #[cfg(test)]
 mod tests {
+    mod effect_receipts;
     use super::*;
     use std::path::PathBuf;
     use tamma_connectors::http::{HttpRequest, HttpResponse, HttpTransport, TransportError};
