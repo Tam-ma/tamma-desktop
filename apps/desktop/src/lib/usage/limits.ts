@@ -180,9 +180,12 @@ function kindOf(raw: string, modelScope: string | null): WindowKind {
 const clampPct = (v: number | null): number | null => (v === null ? null : Math.max(0, Math.min(100, v)));
 
 /** `provider.quota.snapshot` → accounts (untrusted JSON, every field checked). */
-export function normalizeQuotaSnapshot(raw: unknown): LimitAccount[] {
+/** An account read from the service: it always carries its credential generation. */
+export type QuotaReading = LimitAccount & { credentialGeneration: number };
+
+export function normalizeQuotaSnapshot(raw: unknown): QuotaReading[] {
   return arr(obj(raw)["accounts"])
-    .map((a): LimitAccount | null => {
+    .map((a): QuotaReading | null => {
       const o = obj(a);
       const id = sOrNull(o["instance_id"]);
       if (!id) return null;
@@ -241,7 +244,7 @@ export function normalizeQuotaSnapshot(raw: unknown): LimitAccount[] {
         limit: normalizeLimit(o["limits"]),
       };
     })
-    .filter((a): a is LimitAccount => a !== null);
+    .filter((a): a is QuotaReading => a !== null);
 }
 
 /** A group's fullest window (null when none is readable). */
@@ -427,11 +430,6 @@ export function poolLimits(accounts: readonly LimitAccount[]): ProviderPool[] {
       return { provider, accounts: ordered, windows, stale: ordered.some((a) => a.stale) };
     })
     .sort((p, q) => p.provider.localeCompare(q.provider));
-}
-
-/** Snapshot for one provider (the `/usage-limits` card and the top-bar popover). */
-export function poolFor(pools: readonly ProviderPool[], provider: string): ProviderPool | null {
-  return pools.find((p) => p.provider === provider) ?? null;
 }
 
 export function formatCountdown(ms: number): string {

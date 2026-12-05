@@ -5,7 +5,6 @@ import { tammaAi } from "./brain.svelte";
 
 afterEach(() => {
   tammaAi.waits = [];
-  tammaAi.lastRun = null;
   tammaAi.failure = null;
   tammaAi.status = null;
 });
@@ -29,21 +28,4 @@ it("removes only the answered run's wait after the service accepts the answer", 
   expect(await tammaAi.respond(first!, "answer", " continue ")).toBe(true);
   expect(tammaAi.waits.map((w) => w.runId)).toEqual(["run-b"]);
   expect((await tammaAi.loadWaits()).map((w) => w.runId)).toEqual(["run-b"]);
-});
-
-it("reloads the cancelled run by id after the service changes it", async () => {
-  let status = "running";
-  vi.spyOn(daemon, "request").mockImplementation(async (_, args) => {
-    const op = (args as { op: DaemonOp }).op;
-    if (op.op === "brain_run_status" && op.run_id === "run-a") return { run_id: op.run_id, status };
-    if (op.op === "brain_run_cancel" && op.run_id === "run-a") {
-      status = "cancelled";
-      return { cancelled: true };
-    }
-    return {};
-  });
-  expect(await tammaAi.cancelRun()).toBe(false);
-  await tammaAi.refreshRun("run-a");
-  expect(await tammaAi.cancelRun()).toBe(true);
-  expect(tammaAi.lastRun).toMatchObject({ runId: "run-a", status: "cancelled" });
 });

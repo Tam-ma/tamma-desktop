@@ -26,11 +26,10 @@
   const docs = $derived(installDocsFor(detection.driver));
   let docsError = $state<string | null>(null);
 
-  async function openDocs(): Promise<void> {
-    if (!docs) return;
+  async function openDocs(url: string): Promise<void> {
     docsError = null;
     try {
-      await openExternal(docs);
+      await openExternal(url);
     } catch (e) {
       docsError = e instanceof Error ? e.message : String(e);
     }
@@ -57,7 +56,7 @@
         type="button"
         class="btn btn-sm !h-8 text-xs"
         data-testid="provider-install-docs"
-        onclick={() => void openDocs()}
+        onclick={() => void openDocs(docs)}
       >
         {i18n.t("provider.tool.installDocs", { tool: toolLabel })}
       </button>

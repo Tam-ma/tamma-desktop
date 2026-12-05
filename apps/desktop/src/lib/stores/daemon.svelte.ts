@@ -265,7 +265,7 @@ export class DaemonStore {
           void this.refreshTasks().catch(() => {});
         }
         if (features.includes("providers")) {
-          void this.loadChatProvider().catch(() => {});
+          void this.loadChatProvider();
         }
       } catch (e) {
         if (stale()) return drop();
@@ -486,7 +486,7 @@ export class DaemonStore {
       this.projectSelectSeq += 1;
       this.markAgentMessagesRead(projectId);
       // Each project can chat with its own model, so the composer's label follows it.
-      if (changed && this.isLive) void this.loadChatProvider().catch(() => {});
+      if (changed && this.isLive) void this.loadChatProvider();
       if (changed && this.isLive) void this.checkRepository(projectId, "project-opened").catch(() => {});
     }
   }
@@ -601,7 +601,7 @@ export class DaemonStore {
         .filter((e) => e.instance_id && !(e.instance_id === choice.instance_id && e.model === choice.model));
       await this.call({ op: "project_tamma_model_set", project_id: projectId, entries: [choice, ...rest].slice(0, 64) });
     }
-    if (projectId === this.chatProjectId) void this.loadChatProvider().catch(() => {});
+    if (projectId === this.chatProjectId) void this.loadChatProvider();
   }
 
   markAgentMessagesRead(threadId: string): void {
@@ -612,10 +612,6 @@ export class DaemonStore {
 
   hasUnreadAgentMessages(threadId: string): boolean {
     return (this.state.unreadAgentMessages[threadId]?.length ?? 0) > 0;
-  }
-
-  unreadAgentMessageCount(threadId: string): number {
-    return this.state.unreadAgentMessages[threadId]?.length ?? 0;
   }
 
   threadTitle(threadId: string | null | undefined, explicit?: string | null): string {
@@ -1734,7 +1730,7 @@ export class DaemonStore {
     this.choices = choices;
     this.configGeneration = Number(obj(resolved)["generation"]);
     this.state.config = config;
-    void this.loadChatProvider().catch(() => {});
+    void this.loadChatProvider();
   }
 
   async applyConfig(config: StudioConfig, revision: number, editorText: string): Promise<void> {

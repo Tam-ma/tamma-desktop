@@ -269,8 +269,9 @@
     pointStatus = null;
     try {
       await daemon.setFastDecisionPoint(pointId, next);
-      const meta = DECISION_POINT_META.find((p) => p.id === pointId);
-      pointStatus = `${meta?.label ?? pointId}: ${DECISION_MODE_LABELS[next.mode]}.`;
+      // Every point ID comes from a DECISION_POINT_META row.
+      const meta = DECISION_POINT_META.find((p) => p.id === pointId)!;
+      pointStatus = `${meta.label}: ${DECISION_MODE_LABELS[next.mode]}.`;
     } catch (e) {
       pointError = e instanceof Error ? e.message : "Could not save this decision setting.";
     } finally {
@@ -285,14 +286,9 @@
     void commitPoint(pointId, { ...current, mode });
   }
 
-  function changePointMode(pointId: DecisionPointId, rawMode: string): void {
-    const current = settings.points[pointId];
-    if (rawMode !== "observe" && rawMode !== "recommend" && rawMode !== "act") return;
-    if (rawMode === "act" && !hasCalibratedThresholds(current)) {
-      pointError = "Automatic use needs calibrated thresholds for this point first.";
-      return;
-    }
-    void commitPoint(pointId, { ...current, mode: rawMode });
+  /** The select offers only active modes, and keeps "act" disabled until thresholds are calibrated. */
+  function changePointMode(pointId: DecisionPointId, mode: (typeof ACTIVE_DECISION_MODES)[number]): void {
+    void commitPoint(pointId, { ...settings.points[pointId], mode });
   }
 
   async function saveRolePair(event: Event): Promise<void> {
@@ -715,7 +711,7 @@
                 value={enabled ? policy.mode : "observe"}
                 disabled={!settings.consent || !enabled || busy}
                 data-testid="fast-decision-mode-{point.id}"
-                onchange={(e) => changePointMode(point.id, e.currentTarget.value)}
+                onchange={(e) => changePointMode(point.id, e.currentTarget.value as (typeof ACTIVE_DECISION_MODES)[number])}
               >
                 {#each ACTIVE_DECISION_MODES as mode (mode)}
                   <option

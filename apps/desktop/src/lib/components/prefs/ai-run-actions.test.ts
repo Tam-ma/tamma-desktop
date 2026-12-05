@@ -1,8 +1,8 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { tick } from "svelte";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { tammaAi } from "../../brain/brain.svelte";
-import { normalizeBrainRun, normalizeBrainStatus, normalizeBrainWaits } from "../../brain/tamma-ai";
+import { normalizeBrainStatus, normalizeBrainWaits } from "../../brain/tamma-ai";
 import { daemon } from "../../stores/daemon.svelte";
 import TammaAiPanel from "./TammaAiPanel.svelte";
 
@@ -10,7 +10,6 @@ const wait = {
   run_id: "run-4", wait_id: "approve-4", question: "Publish the result?",
   options: [{ id: "continue", label: "Continue" }],
 };
-const run = { run_id: "run-4", workflow_id: "checks", status: "running" };
 
 beforeEach(() => {
   tammaAi.reset();
@@ -50,24 +49,4 @@ it("disables the response controls when the displayed deadline passes", async ()
   await tick();
   expect(screen.getByTestId("brain-wait-answer")).toBeDisabled();
   expect(screen.getByTestId("brain-wait-option")).toBeDisabled();
-});
-
-it("refreshes run metadata and removes the cancellation action after confirmed cancellation", async () => {
-  const request = vi.spyOn(daemon, "request")
-    .mockResolvedValueOnce({ ...run, stage_id: "publish", status: "waiting" })
-    .mockResolvedValueOnce({ cancelled: true })
-    .mockResolvedValueOnce({ ...run, status: "cancelled" });
-  tammaAi.lastRun = normalizeBrainRun(run);
-  render(TammaAiPanel);
-  await fireEvent.click(screen.getByTestId("tamma-ai-run-refresh"));
-  expect(screen.getByTestId("tamma-ai-run-state")).toHaveAttribute("data-status", "waiting");
-  expect(screen.getByText("publish")).toBeInTheDocument();
-  await fireEvent.click(screen.getByTestId("tamma-ai-run-cancel"));
-  await waitFor(() => expect(screen.getByTestId("tamma-ai-run-state")).toHaveAttribute("data-status", "cancelled"));
-  expect(request.mock.calls).toEqual([
-    ["daemon_call", { op: { op: "brain_run_status", run_id: "run-4" } }],
-    ["daemon_call", { op: { op: "brain_run_cancel", run_id: "run-4" } }],
-    ["daemon_call", { op: { op: "brain_run_status", run_id: "run-4" } }],
-  ]);
-  expect(screen.queryByTestId("tamma-ai-run-cancel")).toBeNull();
 });

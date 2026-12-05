@@ -9,7 +9,7 @@
  * price book stays canonical for its own ledger).
  */
 import type { ProviderAccount } from "../ipc/types";
-import { normalizeBudget, normalizeQuotaSnapshot, poolLimits, type LedgerBuckets, type LimitAccount, type ProviderPool } from "../usage/limits";
+import { normalizeBudget, normalizeQuotaSnapshot, poolLimits, type LedgerBuckets, type LimitAccount, type ProviderPool, type QuotaReading } from "../usage/limits";
 import { loadOverrides, sanitizeOverrides, saveOverrides, type PriceOverride } from "../usage/model";
 import { normalizeTotals, type TotalsQuery, type TotalsResult } from "../usage/turn-costs";
 import { daemon, type DaemonStore } from "./daemon.svelte";
@@ -108,9 +108,9 @@ export class UsageStore {
   }
 
   /** Account timestamps come from the service. Request order breaks ties on the same reading. */
-  private freshest(row: LimitAccount, previous: LimitAccount | undefined, sequence: number): LimitAccount {
+  private freshest(row: QuotaReading, previous: LimitAccount | undefined, sequence: number): LimitAccount {
     if (previous) {
-      const generationDelta = (row.credentialGeneration ?? 0) - (previous.credentialGeneration ?? 0);
+      const generationDelta = row.credentialGeneration - (previous.credentialGeneration ?? 0);
       const timeDelta = (row.checkedAt ?? 0) - (previous.checkedAt ?? 0);
       const order = generationDelta || timeDelta || sequence - (this.applied.get(row.id) ?? 0);
       if (order < 0) return previous;
@@ -234,11 +234,9 @@ export class UsageStore {
 
   /** Read immediately on connection and then every five to ten minutes while connected. */
   startChecks(): () => void {
-    let stopped = false;
     let running = false;
     let timer: ReturnType<typeof setTimeout>;
     const tick = () => {
-      if (stopped) return;
       if (!running) {
         running = true;
         void this.checkAll().finally(() => { running = false; });
@@ -246,7 +244,7 @@ export class UsageStore {
       timer = setTimeout(tick, AUTO_CHECK_MS * (1 + Math.random()));
     };
     tick();
-    return () => { stopped = true; clearTimeout(timer); this.reset(); };
+    return () => { clearTimeout(timer); this.reset(); };
   }
 
   /** Per-turn usage and API-equivalent cost totals (`provider.usage.totals`), read as stored. */

@@ -80,15 +80,12 @@
     const raw = match[0].replace(/[.,;:)\]}]+$/, "");
     const safe = safeVerificationUri(raw);
     if (!safe) return null;
-    try {
-      const u = new URL(safe);
-      for (const k of u.searchParams.keys()) {
-        if (SENSITIVE_URL_KEYS.has(k.toLowerCase())) return null;
-      }
-      return u.toString();
-    } catch {
-      return null;
+    // safeVerificationUri already parsed and normalized this URL.
+    const u = new URL(safe);
+    for (const k of u.searchParams.keys()) {
+      if (SENSITIVE_URL_KEYS.has(k.toLowerCase())) return null;
     }
+    return u.toString();
   }
 
   function extractCode(text: string): string | null {
@@ -235,10 +232,9 @@
     await writeRaw(payload);
   }
 
-  async function openSignInLink(): Promise<void> {
-    if (!verificationUrl) return;
+  async function openSignInLink(url: string): Promise<void> {
     try {
-      await openExternal(verificationUrl);
+      await openExternal(url);
     } catch {
       error = i18n.t("external.failed");
     }
@@ -318,11 +314,12 @@
         </code>
       {/if}
       {#if verificationUrl}
+        {@const url = verificationUrl}
         <button
           type="button"
           class="btn btn-sm btn-primary !h-6 text-2xs"
           data-testid="auth-open-browser"
-          onclick={() => void openSignInLink()}
+          onclick={() => void openSignInLink(url)}
         >
           <Icon name="external" size={11} />Open sign-in page
         </button>
